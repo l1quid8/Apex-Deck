@@ -320,13 +320,51 @@ const TILL_PAIRS: &[(&str, &str)] = &[("card", "number"), ("payment", "method"),
     ("billing", "address"), ("place", "order"), ("pay", "now"), ("security", "code"), ("cash", "app"), ("send", "money"), ("transfer", "money"),
     ("confirm", "purchase"), ("your", "order"), ("apple", "pay"), ("google", "pay"), ("buy", "now")];
 
+/// Parts of the words a checkout uses in other languages.
+const TILLS_ABROAD: &[&str] = &["gesamtbetrag", "gesamtsumme", "zahlungsart", "zahlungsmethode", "kreditkarte", "kartennummer", "rechnungsadresse",
+    "paiement", "facturation", "tarjeta", "pago", "facturación", "pagamento", "cartão", "fatturazione", "betaalmethode", "betaling", "kortnummer",
+    "płatnoś", "оплат", "номер карты", "ödeme", "支付", "付款", "结算", "結算", "结账", "結帳", "订单", "訂單", "信用卡", "合计", "合計", "总计", "總計", "应付", "應付",
+    "支払", "決済", "ご注文", "クレジットカード", "결제", "주문", "카드 번호", "الدفع", "भुगतान"];
+/// Things that are paid for, so booking one may cost money even where no price shows. A table or an appointment may be free.
+const FARES: &[&str] = &["flight", "flights", "hotel", "hotels", "ticket", "tickets", "airbnb", "cruise", "train", "airline", "airlines", "airfare",
+    "flug", "vuelo", "vol", "volo", "航班", "机票", "酒店", "航空券", "ホテル", "항공권", "호텔"];
+/// Apps where a price is only something written down.
+const PAPERS: &[&str] = &["numbers", "excel", "notes", "textedit", "pages", "word", "keynote", "powerpoint", "mail", "messages", "slack", "finder",
+    "preview", "calendar", "reminders", "outlook", "settings"];
+
+/// A sum of money ("$25", "1.299,00 €", "99元"), not a price range on a restaurant's page ("$30 and under").
+fn price(text: &str) -> bool {
+    const SIGNS: &[&str] = &["$", "€", "£", "¥", "￥", "₹", "₩", "₽", "₺", "₫", "฿", "₪", "₴", "usd", "eur", "gbp", "chf", "cny", "jpy", "元", "円", "원", "zł", "руб", "kr"];
+    let text = text.to_lowercase();
+    if ["and under", "and over", "and up", "average"].iter().any(|w| text.contains(w)) { return false }
+    let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+    SIGNS.iter().any(|sign| text.match_indices(sign).any(|(i, _)| {
+        let (before, after) = (&text[..i], &text[i + sign.len()..]);
+        // "Kr" and "eur" inside a word are only letters.
+        let word = sign.is_ascii() && *sign != "$";
+        !(word && (before.ends_with(char::is_alphabetic) || after.starts_with(char::is_alphabetic)))
+            && (digit(after.trim_start().chars().next()) || digit(before.trim_end().chars().last()))
+    }))
+}
+
+/// A sum shows in this window, in an app where that may be what a button costs.
+fn priced(obs: &Observation) -> bool {
+    !label_words(&obs.app).iter().any(|w| PAPERS.contains(&w.as_str()))
+        && obs.elements.iter().any(|e| price(&e.label) || e.value.as_deref().is_some_and(price))
+}
+
+fn fares(text: &str) -> bool {
+    label_words(text).iter().any(|w| FARES.iter().any(|f| w == f || !f.is_ascii() && w.contains(f)))
+}
+
 /// The window looks like a place to pay: then a button that only says OK, and a Return, may be the payment.
 fn till(obs: &Observation) -> bool {
     let money = |text: &str| {
         let words = label_words(text);
         words.iter().any(|w| TILLS.contains(&w.as_str())) || words.windows(2).any(|p| TILL_PAIRS.contains(&(p[0].as_str(), p[1].as_str())))
+            || { let text = text.to_lowercase(); TILLS_ABROAD.iter().any(|w| text.contains(w)) }
     };
-    pays_app(obs) || obs.elements.iter().any(|e| money(&e.label))
+    pays_app(obs) || money(&obs.window_title) || obs.elements.iter().any(|e| money(&e.label))
 }
 
 /// The app or page is one that moves money, so even its Send does.
@@ -343,7 +381,9 @@ pub(super) fn may_pay(verb: &Verb, target: Option<&Element>, obs: &Observation) 
     match (verb, target) {
         (Verb::Click { .. } | Verb::ClickAt { .. }, Some(e)) if !is_text_box(e) => {
             let name = Name::read(&e.label);
-            name.pays || till(obs) && name.soft || pays_app(obs) && name.sends()
+            let booked = || fares(&e.label) || fares(&obs.window_title) || fares(&obs.app);
+            name.pays || (name.soft || name.books() || name.commits()) && !name.declines && (till(obs) || priced(obs))
+                || name.books() && booked() || pays_app(obs) && name.sends()
         }
         (Verb::PressKey { keys }, _) => (submits(keys).is_some() || is_return(keys)) && till(obs),
         _ => false,
@@ -585,8 +625,13 @@ fn press(rules: &[Rules], e: &Element, scene: &Scene<'_>, id: &str) -> Verdict {
     }
     if looks(rules, e, scene) || starts { return Risk::Routine.into() }
     if rules.iter().any(|r| r.no_change) && !matches!(grant, Word::Asked(..)) { return Risk::Never(NO_CHANGE).into() }
-    if may_pay(&Verb::Click { target: String::new() }, Some(e), scene.obs) {
-        return if matches!(&grant, Word::Asked(_, g) if g.pays) || !name.pays && paying(rules) { pay() } else { Risk::Never(NOT_PAY).into() };
+    // "Book the flight" says what kind of booking it is, where the page may not.
+    let trip = name.books() && rules.iter().any(|r| r.words.iter().any(|w| fares(w)));
+    if trip || may_pay(&Verb::Click { target: String::new() }, Some(e), scene.obs) {
+        let asked = match &grant { Word::Asked(_, g) => g.pays || !name.pays, _ => false };
+        // They asked for something that ends with OK, and a price shows: only they can tell whether this one costs money.
+        let unsure = name.soft && !till(scene.obs) && settling(rules);
+        return if asked || !name.pays && paying(rules) || unsure { pay() } else { Risk::Never(NOT_PAY).into() };
     }
     if DIALS.contains(&role) {
         let asked = rules.iter().any(|r| r.named(&e.label, false) && r.asks.tells(&["set", "change", "turn", "raise", "lower", "increase", "decrease", "adjust", "make"]));
@@ -1159,6 +1204,39 @@ mod tests {
         let draft = || vec![el("AXTextArea", "Note", Some("draft"))];
         assert!(never(on("find that", draft(), Caret::Unknown, false)));
         assert_eq!(on("close that", draft(), Caret::Unknown, false), Risk::Routine);
+    }
+
+    #[test]
+    fn a_booking_or_a_checkout_in_any_language_pays_only_through_the_card() {
+        let on = |request: &str, label: &str, title: &str, others: &[&str]| {
+            let e = el("AXButton", label, None);
+            let mut obs = look_at("Safari", std::iter::once(e.clone()).chain(others.iter().map(|o| el("AXStaticText", o, None))).collect());
+            obs.window_title = title.into();
+            (judge(&heard(&[request]), &press(), Some(&e), &Scene { obs: &obs, bundle: None, caret: &Caret::Unknown, typed: false, done: &[], follows: false }, "e1").risk,
+                may_pay(&press(), Some(&e), &obs))
+        };
+        for (request, label, title, others) in [
+            ("book the flight", "Book now", "Trip", &[][..]), ("book the hotel", "Reserve", "Stay", &[]), ("reserve it", "Reserve", "Hotels in Rome", &[]),
+            ("book it", "Book now", "Trip", &["Total $212.40"]), ("book it", "Jetzt buchen", "Reise", &["1.299,00 €"]), ("book a table for two", "Reserve", "Nona's", &["$25 deposit per guest"]),
+            ("buy it", "Bestätigen", "Kasse", &["Zahlungsart", "Gesamtbetrag"]), ("buy it", "确认", "确认订单", &["信用卡"]), ("buy it", "提交订单", "商店", &["合计 ¥1,299"]),
+            ("buy it", "확인", "쇼핑", &["12,900원"]), ("buy it", "Weiter", "Shop", &["49,90 €"]), ("book the room", "Submit", "Stay", &["USD 180"]), ("join the club", "Join", "Club", &["$10 a month"]),
+            ("add my address", "OK", "Shop", &["$10"]),
+        ] {
+            assert_eq!(on(request, label, title, others).0, Risk::Ask, "{request}: {label} on {title}");
+        }
+        for (label, title, others) in [("Confirm", "Kasse", &["Zahlungsart"][..]), ("确认", "确认订单", &["信用卡"]), ("Bestätigen", "Shop", &["49,90 €"]), ("Book now", "Flights to Rome", &[]), ("结算", "商店", &[])] {
+            assert!(on("", label, title, others).1, "an exact command shows it too: {label} on {title}");
+            assert!(never(on("see what is on this page", label, title, others).0), "{label} on {title}");
+        }
+        // Free ones go straight through.
+        for (request, label, title, others) in [("book a table for two", "Reserve", "Nona's", &["$$ Italian", "$30 and under", "No card needed"][..]),
+            ("book the dentist", "Book appointment", "Clinic", &[]), ("book the meeting room", "Book", "Rooms", &[]), ("accept the invite", "Accept", "Calendar", &["Lunch"]),
+            ("submit the form", "Submit", "Form", &["Name"]), ("book a table", "Reservieren", "Restaurant", &["2 Personen"])] {
+            assert_eq!(on(request, label, title, others), (Risk::Asked, false), "{request}: {label}");
+        }
+        for (text, want) in [("$25", true), ("1.299,00 €", true), ("99元", true), ("CHF 20", true), ("20 kr", true), ("$30 and under", false), ("$$$", false), ("Europe 2026", false), ("Krakow 3", false)] {
+            assert_eq!(price(text), want, "{text}");
+        }
     }
 
     /// Wordings from the planner fixes of 2026-12-22, and more like them.

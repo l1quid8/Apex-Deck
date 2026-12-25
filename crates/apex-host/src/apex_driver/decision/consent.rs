@@ -107,7 +107,7 @@ const NEUTRAL: &[&str] = &["item", "items", "selected", "selection", "message", 
     "conversations", "chat", "chats", "thread", "file", "files", "photo", "photos", "picture", "image", "video", "note", "notes",
     "document", "documents", "folder", "event", "task", "reminder", "link", "draft", "text", "form", "response", "app", "application",
     "enter", "return", "cmd", "command", "ctrl", "control", "shift", "option", "alt", "keyboard", "shortcut", "key", "new", "changes",
-    "anyway", "attachment", "copy", "page", "tab", "window", "entry", "row", "word", "words", "request", "menu", "more", "without", "only",
+    "anyway", "appointment", "booking", "reservation", "attachment", "copy", "page", "tab", "window", "entry", "row", "word", "words", "request", "menu", "more", "without", "only",
     "yes", "ok", "okay", "sure", "started", "recipient", "recipients", "subject", "name", "title", "details", "macos", "mac", "free", "today"];
 /// What an act reaches when its button names one of these is far more than one thing, or something nobody gets back. The
 /// person has to have said it too.
@@ -250,8 +250,11 @@ const FOREIGN: &[(&str, &str)] = &[
     ("send", "senden absenden abschicken verschicken enviar envoyer invia inviare versturen verzenden stuur skicka sende wyślij gönder отправить надіслати 发送 發送 傳送 送信 보내기 전송 إرسال भेजें שלח kirim gửi"),
     ("delete", "löschen entfernen borrar eliminar supprimer elimina eliminare cancella excluir apagar verwijderen radera slet slett usuń sil удалить видалити 删除 刪除 削除 삭제 حذف हटाएं מחק hapus xóa"),
     ("buy", "kaufen jetztkaufen comprar compra acheter acquista acquistare kopen köp kjøp køb kup kupuję купить купити 购买 購買 購入 구매 구입 شراء खरीदें קנה beli mua"),
-    ("pay", "bezahlen zahlen pagar payer paga pagare betalen betala betal zapłać öde оплатить заплатить сплатити 支付 付款 支払う 결제 ادفع भुगतान שלם bayar"),
-    ("order", "bestellen pedir commander ordina ordinare bestel beställ bestil zamów заказать замовити 下单 下單 注文 주문 اطلب pesan"),
+    ("pay", "bezahlen zahlen pagar payer paga pagare betalen betala betal zapłać öde оплатить заплатить сплатити 支付 付款 支払う 결제 ادفع भुगतान שלם bayar kasse zahlungspflichtig paiement pago pagamento afrekenen kassan оплата 结账 結帳 结算 結算 決済"),
+    ("order", "bestellen pedir commander commande ordina ordinare bestel beställ bestil zamów заказать замовити 下单 下單 注文 주문 اطلب pesan"),
+    ("book", "buchen reservieren reservar réserver prenota prenotare boeken reserveren boka zarezerwuj забронировать 预订 預訂 予約 예약 احجز"),
+    ("submit", "einreichen soumettre 提交 送出 제출"),
+    ("continue", "weiter continuer continuar continua doorgaan fortsätt kontynuuj продолжить 继续 繼續 続ける 계속"),
     ("subscribe", "abonnieren suscribirse suscribirme abonner iscriviti assinar inscrever abonneren prenumerera subskrybuj подписаться 订阅 訂閱 登録 구독 اشترك"),
     ("post", "veröffentlichen posten publicar publier pubblica pubblicare plaatsen publicera opublikuj paylaş опубликовать опублікувати 发布 發佈 发表 投稿 게시 نشر"),
     ("reply", "antworten responder répondre rispondi rispondere beantwoorden svara odpowiedz yanıtla ответить 回复 回覆 返信 답장 رد"),
@@ -734,7 +737,7 @@ impl Name {
         for (i, w) in words.iter().enumerate() {
             let led = i > 0 && matches!(words[i - 1].as_str(), "and" | "to" | "then" | "please" | "or");
             match act_of(w) {
-                Some(act) if !has(SOFT, act) && (verbs || led || !has(NOUNISH, act)) => { acts.push(act.to_string()); verbs = false }
+                Some(act) if !has(SOFT, act) && (verbs || led || !has(NOUNISH, act) || foreign(w).is_some()) => { acts.push(act.to_string()); verbs = false }
                 // "Continue to payment", "Place your order".
                 _ if led && w == "payment" => { acts.push("pay".into()); verbs = false }
                 _ if has(SOFT, w) || has(EMPTY, w) || has(&["place", "make", "leave", "quick"], w) => {}
@@ -748,9 +751,17 @@ impl Name {
         if list { acts.clear() }
         let priced = all.windows(2).any(|w| w[0] == "$" && w[1].starts_with(|c: char| c.is_ascii_digit()) || w[1] == "$" && w[0].ends_with(|c: char| c.is_ascii_digit()));
         let pays = !declines && !list && (acts.iter().any(|a| has(PAYS, a)) || words.iter().any(|w| w == "trial") && !acts.is_empty() || priced && words.len() <= 4);
-        let soft = acts.is_empty() && !words.is_empty() && words.iter().any(|w| has(SOFT, w) || foreign(w) == Some("confirm"))
+        let soft = acts.is_empty() && !words.is_empty() && words.iter().any(|w| has(SOFT, w) || matches!(foreign(w), Some("confirm" | "continue")))
             || acts.iter().all(|a| a == "confirm" || has(SOFT, a)) && !acts.is_empty();
         Self { words, acts, objects, pays, soft, declines, list }
+    }
+
+    /// "Book now", "Reserve".
+    pub(super) fn books(&self) -> bool { self.acts.iter().any(|a| has(LEADS_TO_PAYING, a)) }
+
+    /// "Submit", "Join", "Accept": it may be what commits to a price.
+    pub(super) fn commits(&self) -> bool {
+        self.acts.iter().any(|a| matches!(a.as_str(), "submit" | "join" | "signup" | "register" | "enroll" | "apply" | "accept" | "agree"))
     }
 
     /// "Don't Save" throws the text away.
