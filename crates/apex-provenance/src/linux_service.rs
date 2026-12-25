@@ -525,28 +525,21 @@ fn orchestration(
         let bytes = serde_json::to_vec(history).map_err(|e| e.to_string())?;
         write_protected(&history_file, &bytes, 0o600)
     };
-    let mut history = if candidate.manifest().build_number.is_some() {
-        let mut history = History::load(root)?;
-        // Seed legacy history before adding another retained release.
-        if !history_file.try_exists().map_err(|e| e.to_string())? {
-            save_history(&history)?;
-        }
-        if action == Action::Activate && history.already_current(candidate) {
-            let guard = crate::linux_activation::admission()?;
-            if guard.descriptor().manifest_sha256 != candidate.descriptor().manifest_sha256 {
-                return Err("Release history differs from the active installation".into());
-            }
-            return Ok(());
-        }
-        history.authorize(candidate, action)?;
-        Some(history)
-    } else {
-        None
-    };
-    metadata(candidate, manifest, signature, archive)?;
-    if let Some(history) = &history {
-        save_history(history)?;
+    let mut history = History::load(root)?;
+    // Seed legacy history before adding another retained release.
+    if !history_file.try_exists().map_err(|e| e.to_string())? {
+        save_history(&history)?;
     }
+    if action == Action::Activate && history.already_current(candidate) {
+        let guard = crate::linux_activation::admission()?;
+        if guard.descriptor().manifest_sha256 != candidate.descriptor().manifest_sha256 {
+            return Err("Release history differs from the active installation".into());
+        }
+        return Ok(());
+    }
+    history.authorize(candidate, action)?;
+    metadata(candidate, manifest, signature, archive)?;
+    save_history(&history)?;
     write_protected(
         &marker,
         b"admission closed for explicit service transaction\n",
@@ -658,11 +651,8 @@ fn orchestration(
             .and_then(|f| f.sync_all())
             .map_err(|e| e.to_string())?;
         health(true, true)?;
-        if let Some(history) = &mut history {
-            history.healthy();
-            save_history(history)?;
-        }
-        Ok(())
+        history.healthy();
+        save_history(&history)
     })();
     if result.is_err() {
         let _ = write_protected(

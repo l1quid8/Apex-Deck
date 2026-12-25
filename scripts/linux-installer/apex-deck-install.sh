@@ -292,7 +292,9 @@ manager_tree() {
 cmd_update() {
   (( $# <= 1 )) || usage
   require_host
-  [[ $CHANNEL == nightly ]] || die "updates require the Nightly channel."
+  # Only Nightly has a Linux feed to download from.
+  [[ $CHANNEL == nightly || $# == 1 ]] ||
+    die "download and extract the newer $PRODUCT installer, then run: sudo $0 update EXTRACTED_BUNDLE"
   local manager tree
   manager=$(manager_tree)
   WORK=$(work_dir)
@@ -347,7 +349,7 @@ installed_user() {
 
 cmd_repair() {
   require_host
-  if [[ $CHANNEL == nightly && -L $INSTALLER ]]; then
+  if [[ -L $INSTALLER ]]; then
     install_apparmor "$(installed_user)"
     cmd_restore repair-selected-linux-release
     return

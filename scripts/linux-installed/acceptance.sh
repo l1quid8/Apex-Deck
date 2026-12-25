@@ -17,7 +17,12 @@ export LANG=C LC_ALL=C
 
 BUNDLE=$(realpath "$1"); EVIDENCE=$(realpath -m "$2")
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
-SLUG=apex-deck-nightly
+# The bundle's channel: Nightly unless the build says Stable.
+if [[ ${APEX_CHANNEL:-nightly} == stable ]]; then
+  SLUG=apex-deck APP_ID=dev.apexdeck.app PRODUCT='Apex Deck'
+else
+  SLUG=apex-deck-nightly APP_ID=dev.apexdeck.app.nightly PRODUCT='Apex Deck Nightly'
+fi
 SERVICE=$SLUG-provenance.service
 TESTER=${APEX_ACCEPTANCE_USER:-apextest}
 DISPLAY_NUM=:99
@@ -33,7 +38,7 @@ collect() {
   systemctl --no-pager status "$SERVICE" "$SLUG-daemon@*" >"$EVIDENCE/units.txt" 2>&1
   # shellcheck disable=SC2024 # root writes the evidence file
   [[ -n ${UID_T:-} ]] && sudo -u "$TESTER" DISPLAY=$DISPLAY_NUM xwd -root -silent 2>/dev/null >"$EVIDENCE/screen.xwd"
-  local data="$(getent passwd "$TESTER" | cut -d: -f6)/.local/share/dev.apexdeck.app.nightly"
+  local data="$(getent passwd "$TESTER" | cut -d: -f6)/.local/share/$APP_ID"
   stat -c '%U:%G %a %n' "$data" "$data/saved-chats-v1" >"$EVIDENCE/scope-modes.txt" 2>&1
   # The host's project list: tells a project the UI never showed from one it never added.
   find "$data" -maxdepth 3 -name 'lifecycle-v1.json' -exec cp {} "$EVIDENCE/" \; 2>/dev/null
@@ -50,7 +55,7 @@ systemctl start "user@$UID_T.service"
 export XDG_RUNTIME_DIR=/run/user/$UID_T
 as_user() {
   sudo -u "$TESTER" env -i PATH=/usr/bin:/bin HOME="$(getent passwd "$TESTER" | cut -d: -f6)" \
-    DISPLAY=$DISPLAY_NUM XDG_SESSION_TYPE=x11 XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+    APEX_UI_WINDOW="$PRODUCT" DISPLAY=$DISPLAY_NUM XDG_SESSION_TYPE=x11 XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
     DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus" "$@"
 }
 
@@ -92,8 +97,8 @@ step "Check services, launcher assets and refusal to install over authority"
 systemctl is-active --quiet "$SERVICE" || fail "broker is not active"
 systemctl is-active --quiet "$SLUG-daemon@$UID_T.service" || fail "desktop engine is not active"
 test -x /usr/local/bin/$SLUG && test -x /usr/local/sbin/$SLUG-install
-desktop-file-validate /usr/local/share/applications/dev.apexdeck.app.nightly.desktop
-ls /usr/local/share/icons/hicolor/*/apps/dev.apexdeck.app.nightly.png >/dev/null
+desktop-file-validate /usr/local/share/applications/$APP_ID.desktop
+ls /usr/local/share/icons/hicolor/*/apps/$APP_ID.png >/dev/null
 # The agent jail's own bubblewrap: root-owned, only the enrolled account may run it.
 JAIL_DIR=/var/lib/$SLUG-jail
 [[ "$(stat -c '%U:%G %a' $JAIL_DIR $JAIL_DIR/bwrap)" == \
@@ -122,7 +127,7 @@ launch_ui() {
   as_user "$DRIVER" wait-window --timeout 120 || fail "UI window did not appear"
   # The window must belong to the broker's supervised launch, not the launcher.
   local window pid parent
-  window=$(as_user xdotool search --onlyvisible --name '^Apex Deck Nightly$' | head -1)
+  window=$(as_user xdotool search --onlyvisible --name "^$PRODUCT\$" | head -1)
   pid=$(as_user xdotool getwindowpid "$window")
   parent=$(ps -o ppid= -p "$pid" | tr -d ' ')
   [[ $parent == "$(broker_pid)" ]] || fail "UI pid $pid has parent $parent, not the broker $(broker_pid)"
@@ -166,6 +171,12 @@ if [[ -n ${3:-} ]]; then
   first_id=$(sha256sum "$FIRST/release/manifest.json" | cut -d' ' -f1)
   next_id=$(sha256sum "$NEXT/release/manifest.json" | cut -d' ' -f1)
   [[ $first_id != "$next_id" && $(selected_release) == "$first_id" ]] || fail "unexpected initial release"
+  if [[ $SLUG == apex-deck ]]; then
+    # Stable has no feed: it says how to update and changes nothing.
+    if "$ADMIN" update >/tmp/apex-acceptance-no-bundle.log 2>&1; then fail "Stable updated without a bundle"; fi
+    grep -q 'update EXTRACTED_BUNDLE' /tmp/apex-acceptance-no-bundle.log || fail "wrong Stable update instructions"
+    [[ $(selected_release) == "$first_id" ]] || fail "refused update changed the selected release"
+  fi
   "$ADMIN" update "$NEXT"
   [[ $(selected_release) == "$next_id" ]] || fail "new build was not selected"
   if "$ADMIN" update "$FIRST" > /tmp/apex-acceptance-downgrade.log 2>&1; then

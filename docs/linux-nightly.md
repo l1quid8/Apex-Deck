@@ -74,6 +74,8 @@ To rotate the key, add the new public key to the list, ship a release signed wit
 
 Stable has its own publisher key since December 25, 2026, listed under `stable`. The two channels never share a key: a Stable broker refuses a Nightly signature, and a Nightly broker refuses a Stable one. No signed Stable installer has been published yet.
 
+An installed Stable release updates, rolls back and repairs like Nightly, with `sudo apex-deck-install`. Stable has no Linux feed, so `update` needs the path to the newer release's extracted installer bundle. Stable orders releases by their `X.Y.Z` version instead of a build number: it refuses an older version, and a different build of a version it already accepted.
+
 For evaluation, CI's `linux-installed` workflow builds a separate evaluation broker with a throwaway key (`--features linux-evaluation-verifier`) and signs evaluation manifests, which a production broker refuses.
 
 ## Release

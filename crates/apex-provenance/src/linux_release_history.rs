@@ -7,6 +7,7 @@ use std::path::Path;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Release {
+    /// The Nightly build number, or a Stable version packed in order.
     build: u64,
     descriptor: Descriptor,
 }
@@ -14,10 +15,7 @@ struct Release {
 impl Release {
     fn verified(candidate: &VerifiedCandidate) -> Result<Self, String> {
         Ok(Self {
-            build: candidate
-                .manifest()
-                .build_number
-                .ok_or("Missing Nightly build number")?,
+            build: candidate.manifest().release_order()?,
             descriptor: candidate.descriptor().clone(),
         })
     }
@@ -86,7 +84,7 @@ impl History {
                 let name = entry.map_err(|e| e.to_string())?.file_name();
                 if selected.is_none_or(|d| name.to_str() != Some(&d.manifest_sha256)) {
                     return Err(
-                        "Cannot reconstruct absent Nightly history from multiple releases".into(),
+                        "Cannot reconstruct absent release history from multiple releases".into(),
                     );
                 }
             }
@@ -148,12 +146,12 @@ impl History {
                 return Err("Interrupted update requires repair or rollback".into());
             }
             if self.current.as_ref() == Some(&next) {
-                return Err("This Nightly build is already installed".into());
+                return Err("This release is already installed".into());
             }
             if let Some(high) = &self.highest {
                 if next.build < high.build || (next.build == high.build && next != *high) {
                     return Err(
-                        "Nightly build is below the highest accepted release or conflicts with it"
+                        "Release is below the highest accepted release or conflicts with it"
                             .into(),
                     );
                 }
