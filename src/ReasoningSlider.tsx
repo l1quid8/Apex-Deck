@@ -1,14 +1,17 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { effortLabel } from './models';
 
 const label = (value: string, defaultLabel?: string) => value === 'xhigh' ? 'xHigh' : value ? effortLabel(value) : defaultLabel ? `Default (${effortLabel(defaultLabel)})` : 'Default';
 
-export function ReasoningSlider({ efforts, value, onCommit, defaultLabel }: {
+export function ReasoningSlider({ efforts, value, onCommit, defaultLabel, compact = false, accessory }: {
   efforts: string[];
   value: string;
   onCommit: (value: string) => void;
   /** The level the server uses when none is picked; shown on the Default step. */
   defaultLabel?: string;
+  /** Compact phone menu: no overlapping tick captions; an optional control beside the value. */
+  compact?: boolean;
+  accessory?: ReactNode;
 }) {
   const steps = ['', ...efforts];
   const selected = Math.max(0, steps.indexOf(value));
@@ -52,12 +55,12 @@ export function ReasoningSlider({ efforts, value, onCommit, defaultLabel }: {
       document.removeEventListener('pointercancel', abort);
     };
   });
-  return <div className="effort-slider">
-    <div className="effort-heading">Reasoning <span className="effort-value">{efforts.length ? label(steps[stop], defaultLabel) : 'Not supported'}</span></div>
+  return <div className={`effort-slider${compact ? " effort-slider-compact" : ""}`}>
+    <div className="effort-heading"><span>Reasoning</span><span className="effort-value">{efforts.length ? label(steps[stop], defaultLabel) : 'Not supported'}{accessory}</span></div>
     <div className={`effort-control${gesture.current ? ' dragging' : ''}`} style={{ '--effort-position': `${efforts.length ? position / efforts.length * 100 : 0}%` } as CSSProperties}>
       <div className="effort-rail" aria-hidden="true"><div className="effort-fill" /><div className="effort-thumb" /></div>
-      <input ref={input} type="range" aria-label="Reasoning" aria-valuetext={label(steps[stop], defaultLabel)} min={0} max={efforts.length} step="any" value={position} disabled={!efforts.length}
-        onChange={event => { if (gesture.current) update(Number(event.currentTarget.value)); }}
+      <input ref={input} type="range" aria-label="Reasoning" aria-valuetext={label(steps[stop], defaultLabel)} min={0} max={efforts.length} step={compact ? 1 : "any"} value={compact ? stop : position} disabled={!efforts.length}
+        onChange={event => { if (gesture.current) update(Number(event.currentTarget.value)); else if (compact) commit(Math.round(Number(event.currentTarget.value))); }}
         onPointerDown={event => {
           if (event.button !== 0) return;
           event.preventDefault();
@@ -76,7 +79,7 @@ export function ReasoningSlider({ efforts, value, onCommit, defaultLabel }: {
           if (next !== null) { event.preventDefault(); commit(next); }
         }} />
     </div>
-    {!!efforts.length && <div className={`effort-ticks${steps.length > 5 ? ' compact' : ''}`}>
+    {!!efforts.length && !compact && <div className={`effort-ticks${steps.length > 5 ? ' compact' : ''}`}>
       {steps.map((s, i) => <button type="button" key={s || 'default'} className={i === stop ? 'on' : ''}
         style={{ left: `${i / efforts.length * 100}%` }} aria-label={`Reasoning: ${label(s, defaultLabel)}`} aria-pressed={i === stop}
         onClick={() => commit(i)}><span>{label(s)}</span></button>)}

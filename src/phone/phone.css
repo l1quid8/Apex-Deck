@@ -1972,3 +1972,69 @@
     .ph-term-root.viewing > .ph-term-notice { grid-row: 7; }
   }
 }
+
+/* Native iOS agent quick menu. Keep the original anchored geometry, touch
+   handling, themes and all existing provider/host controls. */
+.ph-agent-pull-sheet.ph-sheet-agent-compact {
+  width: min(430px, 100% - var(--pull-l) - var(--pull-r));
+  left: clamp(var(--pull-l), calc(var(--agent-x) - 215px), max(var(--pull-l), 100% - var(--pull-r) - 430px));
+}
+.ph-sheet-agent-compact { padding: 6px 12px 0; }
+.ph-sheet-agent-compact > .ph-sheet-title { margin: 0; align-items: center; }
+.ph-sheet-agent-compact > .ph-sheet-body { padding-bottom: 6px; }
+.ph-agent-menu-head { display: flex; gap: 10px; align-items: center; min-width: 0; flex: 1; }
+.ph-agent-menu-name { display: grid; min-width: 0; align-content: center; }
+.ph-agent-menu-name strong { color: var(--text); font-size: 16px; line-height: 1.15; overflow-wrap: anywhere; }
+.ph-agent-menu-name small { color: var(--muted); font-size: 11px; line-height: 1.25; overflow-wrap: anywhere; }
+.ph-agent-model.ph-agent-model { display: flex; align-items: center; gap: 4px; justify-content: flex-start; min-height: 30px; padding: 0; border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 13px; text-align: left; }
+.ph-agent-model span { min-width: 0; overflow-wrap: anywhere; }
+.ph-agent-model svg { flex: none; }
+.ph-agent-usage { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: 8px 10px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.ph-agent-usage:has(> .ph-reset-bank-summary) { grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); }
+.ph-agent-meters { display: grid; gap: 8px; min-width: 0; }
+.ph-agent-meter { display: grid; gap: 4px; min-width: 0; }
+.ph-agent-meter-line { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 1px 5px; font-size: 13px; line-height: 1.2; }
+.ph-agent-meter-line span { color: var(--text); font-weight: 600; }
+.ph-agent-meter-line b { font-variant-numeric: tabular-nums; }
+.ph-agent-meter.low b { color: var(--amber); }
+.ph-agent-meter-line :is(small, time), .ph-agent-usage-note { color: var(--muted); font-size: 11px; line-height: 1.2; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.ph-agent-meter .ph-meter-track { height: 4px; }
+.ph-agent-meter.low .ph-meter-track i { background: var(--amber); }
+.ph-agent-usage-note { margin: 0; }
+.ph-reset-bank-summary.ph-reset-bank-summary { display: grid; align-content: start; justify-items: start; gap: 7px; padding: 0 0 0 10px; min-width: 0; border: 0; border-left: 1px solid var(--line); border-radius: 0; background: transparent; text-align: left; color: var(--muted); }
+.ph-bank-heading { display: flex; align-items: center; gap: 3px; font-size: 12px; line-height: 1.15; }
+.ph-bank-heading svg { flex: none; }
+.ph-bank-count { color: var(--mint); font-size: 30px; line-height: 1; font-variant-numeric: tabular-nums; }
+.ph-bank-next { display: grid; gap: 3px; font-size: 11px; }
+.ph-bank-next time { font-size: 13px; color: var(--amber); font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.ph-bank-details, .ph-agent-usage > .ph-turn-note { grid-column: 1 / -1; }
+.ph-agent-usage > .ph-turn-note { margin: 0; }
+.ph-agent-settings { display: grid; gap: 10px; align-items: start; border: 0; border-bottom: 1px solid var(--line); padding: 9px 0; }
+.ph-agent-settings:has(> .ph-agent-effort):has(> .ph-agent-access) { grid-template-columns: minmax(0, 1fr) minmax(176px, 1.25fr); }
+.ph-agent-settings:has(> .ph-agent-effort) > .ph-agent-access { border-left: 1px solid var(--line); padding-left: 6px; }
+.ph-agent-effort, .ph-agent-access { min-width: 0; }
+.ph-agent-effort .effort-slider-compact { gap: 0; }
+.ph-agent-effort .effort-heading { display: grid; color: var(--muted); font-size: 12px; }
+.ph-agent-effort .effort-value { display: flex; align-items: center; justify-content: flex-start; min-width: 0; min-height: 34px; text-align: left; gap: 2px; opacity: 1; color: var(--text); font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+.ph-agent-effort .effort-control, .ph-agent-effort .effort-control input[type="range"] { height: 36px; }
+.ph-agent-effort .effort-rail { top: 16px; }
+.ph-agent-effort .effort-thumb { width: 17px; height: 17px; }
+.ph-agent-bolt.ph-agent-bolt { display: inline-grid; flex: none; place-items: center; width: 44px; min-width: 44px; min-height: 44px; height: 44px; border: 0; border-radius: 7px; background: transparent; padding: 0; color: var(--muted); }
+.ph-agent-bolt[aria-pressed="true"] { color: var(--mint); }
+.ph-agent-fast-only { display: flex; align-items: center; justify-content: space-between; color: var(--muted); font-size: 12px; }
+.ph-agent-setting-label { display: block; color: var(--muted); font-size: 12px; }
+.ph-agent-access-options { display: flex; justify-content: space-between; align-items: center; }
+.ph-agent-access-options button { flex: 1 1 0; min-width: 0; min-height: 48px; border: 0; border-radius: 7px; padding: 4px 0 0; background: transparent; display: grid; grid-template-rows: 24px 16px; place-items: center; color: var(--muted); }
+.ph-agent-access-options button[aria-checked="true"], .ph-agent-access-value { color: var(--mint); }
+.ph-agent-access-value { display: block; font-size: 11px; font-weight: 600; text-align: center; }
+.ph-agent-access-description { display: block; color: var(--muted); font-size: 10px; text-align: center; line-height: 1.25; }
+.ph-agent-save-note { font-size: 11px; color: var(--muted); margin: 5px 0 0; }
+.ph-agent-fast-cost { color: var(--amber); }
+.ph-agent-menu-actions { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.ph-agent-menu-actions button { background: transparent; border: 0; padding: 0 0; min-height: 44px; color: var(--mint); text-align: left; font-size: 14px; font-weight: 600; }
+.ph-agent-menu-actions button + button { color: var(--muted); text-align: right; }
+.ph-sheet-agent-compact :is(.ph-agent-model, .ph-agent-bolt, .ph-agent-access-options button, .ph-agent-menu-actions button, .ph-reset-bank-summary):hover:not(:disabled) { background: transparent; box-shadow: none; }
+@media (max-width: 350px) {
+  .ph-agent-settings:has(> .ph-agent-effort):has(> .ph-agent-access) { grid-template-columns: minmax(0, 1fr); }
+  .ph-agent-settings:has(> .ph-agent-effort) > .ph-agent-access { border-left: 0; padding-left: 0; }
+}
