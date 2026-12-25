@@ -569,7 +569,7 @@ impl Participant for AskingBot {
         on_progress: ProgressSink<'_>,
         approver: &dyn Approver,
     ) -> Result<Reply, ParticipantError> {
-        let action = ProposedAction { kind: ActionKind::Edit, title: "Edit a.txt".into(), detail: "-a\n+b\n".into(), expires_at: None, risky: false };
+        let action = ProposedAction { kind: ActionKind::Edit, title: "Edit a.txt".into(), detail: "-a\n+b\n".into(), expires_at: None, risky: false, every_time: false };
         match approver.decide(action).await {
             Decision::Approve | Decision::ApproveAlways => {
                 on_progress(Progress::Change(&FileChange::new("a.txt", "-a\n+b\n")));
@@ -624,20 +624,26 @@ fn say_and_answer(room: &mut Room, approve: Option<bool>) -> Vec<RoomEvent> {
     events.into_inner().unwrap()
 }
 
+/// The id of the first card shown.
+fn asked(events: &[RoomEvent]) -> String {
+    events.iter().find_map(|e| match e { RoomEvent::ApprovalRequested { request, .. } => Some(request.clone()), _ => None }).expect("a card")
+}
+
 #[test]
 fn a_proposed_action_is_shown_and_the_turn_waits_for_the_answer() {
     let (mut room, id) = asking_room();
     let events = say_and_answer(&mut room, Some(true));
-    let action = ProposedAction { kind: ActionKind::Edit, title: "Edit a.txt".into(), detail: "-a\n+b\n".into(), expires_at: None, risky: false };
+    let action = ProposedAction { kind: ActionKind::Edit, title: "Edit a.txt".into(), detail: "-a\n+b\n".into(), expires_at: None, risky: false, every_time: false };
     let about: Vec<&RoomEvent> = events
         .iter()
         .filter(|e| matches!(e, RoomEvent::ApprovalRequested { .. } | RoomEvent::ApprovalResolved { .. } | RoomEvent::Changed { .. }))
         .collect();
+    let request = asked(&events);
     assert_eq!(
         about,
         [
-            &RoomEvent::ApprovalRequested { id: id.clone(), request: "ask-1".into(), action },
-            &RoomEvent::ApprovalResolved { id: id.clone(), request: "ask-1".into(), approved: true },
+            &RoomEvent::ApprovalRequested { id: id.clone(), request: request.clone(), action },
+            &RoomEvent::ApprovalResolved { id: id.clone(), request, approved: true },
             &RoomEvent::Changed { id: id.clone(), change: FileChange { path: "a.txt".into(), diff: "-a\n+b\n".into(), added: 1, removed: 1 } },
         ]
     );
@@ -650,7 +656,7 @@ fn a_rejected_or_abandoned_proposal_changes_nothing() {
     for answer in [Some(false), None] {
         let (mut room, id) = asking_room();
         let events = say_and_answer(&mut room, answer);
-        assert!(events.contains(&RoomEvent::ApprovalResolved { id: id.clone(), request: "ask-1".into(), approved: false }));
+        assert!(events.contains(&RoomEvent::ApprovalResolved { id: id.clone(), request: asked(&events), approved: false }));
         assert!(!events.iter().any(|e| matches!(e, RoomEvent::Changed { .. })));
         assert_eq!(lines(&room), ["human: go", "asker: Left it alone."]);
     }

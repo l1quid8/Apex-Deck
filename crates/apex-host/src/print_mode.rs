@@ -568,7 +568,7 @@ mod tests {
         host.room_create("thread".into(), vec![config.clone(), other.clone()], RoomOptions::default(), Some(folder.clone())).unwrap();
         let handle = host.handle("thread").unwrap();
         let action = apex_core::ProposedAction { kind: apex_core::ActionKind::Command,
-            title: "Run a command".into(), detail: "npm test".into(), expires_at: None, risky: false };
+            title: "Run a command".into(), detail: "npm test".into(), expires_at: None, risky: false, every_time: false };
         assert!(handle.test_approvals().allow_always(&config.id, &action));
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());

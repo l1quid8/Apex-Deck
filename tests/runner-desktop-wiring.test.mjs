@@ -1,11 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  applyIntervalUpdate,
-  runnerHeaderPill,
-  runnerPanelMeta,
-  shouldAutoResumeOnChat,
-} from '../src/runner/desktopHost.ts';
+import { applyIntervalUpdate, runnerAttention, runnerHeaderPill } from '../src/runner/desktopHost.ts';
 import { defaultLimitsForKind } from '../src/runner/types.ts';
 
 function makeGoal(overrides = {}) {
@@ -70,128 +65,38 @@ test('runnerHeaderPill hides for null, dismissed, and all terminal phases', () =
   }
 });
 
-test('runnerHeaderPill renders quiet active pills for goals and loops without fake counts', () => {
-  const activeGoal = runnerHeaderPill(makeGoal(), 0, 31_000);
-  assert.deepEqual(activeGoal, { label: 'Goal · Working', attention: false, tone: 'active' });
-
-  const goalWithChecklist = runnerHeaderPill(
-    makeGoal({
-      checkpoint: {
-        done: 'Step 1',
-        next: 'Step 2',
-        blocker: null,
-        criteria: [
-          { id: 'c1', status: 'done', evidence: [] },
-          { id: 'c2', status: 'pending', evidence: [] },
-          { id: 'c3', status: 'pending', evidence: [] },
-        ],
-      },
-    }),
-    0,
-    31_000,
-  );
-  assert.deepEqual(goalWithChecklist, { label: 'Goal · 1/3', attention: false, tone: 'active' });
-
-  const activeLoop = runnerHeaderPill(makeLoop({ intervalSeconds: 600 }), 0, 31_000);
-  assert.deepEqual(activeLoop, { label: 'Loop · 10m', attention: false, tone: 'active' });
-
-  const exactLoop = runnerHeaderPill(makeLoop({ phase: 'running', intervalSeconds: 90 }), 0, 31_000);
-  assert.deepEqual(exactLoop, { label: 'Loop · 90s', attention: false, tone: 'active' });
+test('the header pill names the run and where it is, without fake counts', () => {
+  const criteria = [{ id: 'c1', status: 'done', evidence: [] }, { id: 'c2', status: 'pending', evidence: [] }, { id: 'c3', status: 'pending', evidence: [] }];
+  assert.deepEqual(runnerHeaderPill(makeGoal()), { label: 'Goal · Working', tone: 'active' });
+  assert.deepEqual(runnerHeaderPill(makeGoal({ checkpoint: { done: 'Step 1', next: 'Step 2', blocker: null, criteria } })), { label: 'Goal · 1/3', tone: 'active' });
+  assert.deepEqual(runnerHeaderPill(makeLoop()), { label: 'Loop · every 10m', tone: 'active' });
+  assert.deepEqual(runnerHeaderPill(makeLoop({ phase: 'running', intervalSeconds: 90 })), { label: 'Loop · every 90s', tone: 'active' });
 });
 
-test('runnerHeaderPill distinguishes human pause, waiting approval, soft check-in, and hard caps', () => {
-  const humanPausedGoal = runnerHeaderPill(makeGoal({ phase: 'paused', reason: 'human' }), 0, 31_000);
-  assert.deepEqual(humanPausedGoal, { label: 'Goal · Paused', attention: false, tone: 'paused' });
-
-  const humanPausedLoop = runnerHeaderPill(makeLoop({ phase: 'paused', reason: 'human' }), 0, 31_000);
-  assert.deepEqual(humanPausedLoop, { label: 'Loop · Paused', attention: false, tone: 'paused' });
-
-  const waitingGoal = runnerHeaderPill(
-    makeGoal({ phase: 'waiting', reason: 'approval', pendingRequestId: 'req-1' }),
-    0,
-    31_000,
-  );
-  assert.deepEqual(waitingGoal, { label: 'Goal · Waiting for you', attention: true, tone: 'waiting' });
-
-  const softCheckIn = runnerHeaderPill(
-    makeGoal({ phase: 'paused', reason: 'limit', limitKind: 'check_in' }),
-    0,
-    31_000,
-  );
-  assert.deepEqual(softCheckIn, { label: 'Goal · Waiting for you', attention: true, tone: 'attention' });
-
-  const loopCheckIn = runnerHeaderPill(
-    makeLoop({ phase: 'paused', reason: 'limit', limitKind: 'check_in' }),
-    0,
-    31_000,
-  );
-  assert.deepEqual(loopCheckIn, { label: 'Loop · Waiting for you', attention: true, tone: 'attention' });
-
-  const costCap = runnerHeaderPill(
-    makeGoal({ phase: 'paused', reason: 'limit', limitKind: 'cost' }),
-    0,
-    31_000,
-  );
-  assert.deepEqual(costCap, { label: 'Goal · Limit hit', attention: true, tone: 'attention' });
-
-  const callCap = runnerHeaderPill(
-    makeLoop({ phase: 'paused', reason: 'limit', limitKind: 'invocations' }),
-    0,
-    31_000,
-  );
-  assert.deepEqual(callCap, { label: 'Loop · Limit hit', attention: true, tone: 'attention' });
-
-  const unknownHardCap = runnerHeaderPill(
-    makeGoal({ phase: 'paused', reason: 'limit', limitKind: null }),
-    0,
-    31_000,
-  );
-  assert.deepEqual(unknownHardCap, { label: 'Goal · Limit hit', attention: true, tone: 'attention' });
+test('a run you paused stays quiet, and one that needs you says why instead of its name', () => {
+  assert.deepEqual(runnerHeaderPill(makeGoal({ phase: 'paused', reason: 'human' })), { label: 'Goal · Paused', tone: 'paused' });
+  assert.deepEqual(runnerHeaderPill(makeLoop({ phase: 'paused', reason: 'human' })), { label: 'Loop · Paused', tone: 'paused' });
+  const needs = (make, change) => runnerHeaderPill(make(change));
+  assert.deepEqual(needs(makeGoal, { phase: 'waiting', reason: 'approval', pendingRequestId: 'req-1' }), { label: 'Needs you', tone: 'needs' });
+  assert.deepEqual(needs(makeGoal, { phase: 'paused', reason: 'limit', limitKind: 'check_in' }), { label: 'Checking in', tone: 'needs' });
+  assert.deepEqual(needs(makeLoop, { phase: 'paused', reason: 'limit', limitKind: 'check_in' }), { label: 'Checking in', tone: 'needs' });
+  assert.deepEqual(needs(makeGoal, { phase: 'paused', reason: 'limit', limitKind: 'cost' }), { label: 'Out of budget', tone: 'needs' });
+  assert.deepEqual(needs(makeLoop, { phase: 'paused', reason: 'limit', limitKind: 'invocations' }), { label: 'Out of calls', tone: 'needs' });
+  assert.deepEqual(needs(makeGoal, { phase: 'paused', reason: 'limit', limitKind: null }), { label: 'Limit hit', tone: 'needs' });
 });
 
-test('runnerPanelMeta maps RightPanel tab label and attention flag across states', () => {
-  assert.equal(runnerPanelMeta(null), undefined);
-  assert.equal(runnerPanelMeta(makeGoal({ dismissed: true })), undefined);
-
-  assert.deepEqual(runnerPanelMeta(makeGoal()), { tabLabel: 'Goal', attention: false });
-  assert.deepEqual(runnerPanelMeta(makeLoop()), { tabLabel: 'Loop', attention: false });
-  assert.deepEqual(runnerPanelMeta(makeGoal({ phase: 'paused', reason: 'human' })), {
-    tabLabel: 'Goal',
-    attention: false,
-  });
-
-  const waiting = runnerPanelMeta(makeGoal({ phase: 'waiting', reason: 'approval' }));
-  assert.equal(waiting?.tabLabel, 'Goal');
-  assert.equal(waiting?.attention, true);
-  assert.match(waiting?.details ?? '', /waiting/i);
-
-  const checkIn = runnerPanelMeta(makeLoop({ phase: 'paused', reason: 'limit', limitKind: 'check_in' }));
-  assert.equal(checkIn?.tabLabel, 'Loop');
-  assert.equal(checkIn?.attention, true);
-  assert.match(checkIn?.details ?? '', /check-in/i);
-
-  const hardLimit = runnerPanelMeta(makeGoal({ phase: 'paused', reason: 'limit', limitKind: 'cost' }));
-  assert.equal(hardLimit?.tabLabel, 'Goal');
-  assert.equal(hardLimit?.attention, true);
-  assert.match(hardLimit?.details ?? '', /cost cap/i);
-
-  // Terminal runs keep their tab label while open for review, but never trigger amber attention
-  // even if a stale limit/error reason remained on the snapshot.
-  for (const phase of ['completed', 'ended', 'failed', 'stopped']) {
-    assert.deepEqual(
-      runnerPanelMeta(makeLoop({ phase, reason: 'limit', limitKind: 'cost' })),
-      { tabLabel: 'Loop', attention: false },
-      `terminal phase ${phase} must not flag attention`,
-    );
-  }
-});
-
-test('shouldAutoResumeOnChat always returns false as a non-resuming guardrail', () => {
-  assert.equal(shouldAutoResumeOnChat(), false);
-  assert.equal(shouldAutoResumeOnChat(null), false);
-  assert.equal(shouldAutoResumeOnChat(makeGoal({ phase: 'paused', reason: 'human' })), false);
-  assert.equal(shouldAutoResumeOnChat(makeGoal({ phase: 'paused', reason: 'limit', limitKind: 'check_in' })), false);
-  assert.equal(shouldAutoResumeOnChat(makeGoal({ phase: 'waiting', reason: 'approval', pendingRequestId: 'req-1' })), false);
+test('only the tab of the run that needs you is flagged, with what it asks', () => {
+  assert.equal(runnerAttention(null), undefined);
+  assert.equal(runnerAttention(makeGoal({ dismissed: true })), undefined);
+  assert.equal(runnerAttention(makeGoal()), undefined);
+  assert.equal(runnerAttention(makeLoop()), undefined);
+  assert.equal(runnerAttention(makeGoal({ phase: 'paused', reason: 'human' })), undefined);
+  assert.deepEqual(runnerAttention(makeGoal({ phase: 'waiting', reason: 'approval' })), { kind: 'goal', details: 'Goal: Needs your answer' });
+  assert.deepEqual(runnerAttention(makeGoal({ phase: 'paused', reason: 'limit', limitKind: 'check_in' })), { kind: 'goal', details: 'Goal: Keep going?' });
+  assert.deepEqual(runnerAttention(makeLoop({ phase: 'paused', reason: 'limit', limitKind: 'check_in' })), { kind: 'loop', details: 'Loop: Keep it going?' });
+  assert.deepEqual(runnerAttention(makeGoal({ phase: 'paused', reason: 'limit', limitKind: 'cost' })), { kind: 'goal', details: 'Goal: Out of budget. Keep going?' });
+  // A run that is over never asks, even if the reason it once stopped for is still on it.
+  for (const phase of ['completed', 'ended', 'failed', 'stopped']) assert.equal(runnerAttention(makeLoop({ phase, reason: 'limit', limitKind: 'cost' })), undefined, phase);
 });
 
 test('applyIntervalUpdate sends update_interval only and returns ok on applied revision', async () => {

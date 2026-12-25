@@ -190,26 +190,36 @@ test('terminal is a single-instance right sidebar tool that survives saves', () 
   assert.ok(restored.tabs.some((t) => t.kind === 'terminal'), 'terminal survives parsing alongside other tools');
 });
 
-test('runner is a single-instance closable tab that is not in the default panel', () => {
+test('Goal and Loop are separate closable tabs that are not in the default panel', () => {
   assert.deepEqual(kinds(defaultPanel()), ['dashboard', 'tasks', 'details'], 'the default panel is unchanged');
-  const first = openTab(defaultPanel(), 'runner', 100);
-  assert.deepEqual(kinds(first), ['dashboard', 'tasks', 'details', 'runner'], 'it sits beside the fixed tabs');
-  assert.equal(first.active, 'runner');
-  const twice = openTab(first, 'runner', 200);
-  assert.equal(kinds(twice).filter((k) => k === 'runner').length, 1, 'opening it again reuses the one tab');
-  assert.equal(twice.tabs.length, first.tabs.length);
-  const closed = closeTab(first, first.active);
-  assert.equal(kinds(closed).includes('runner'), false, 'its x closes only that tab');
-  assert.deepEqual(kinds(closed), ['dashboard', 'tasks', 'details'], 'the fixed tabs stay');
-  assert.equal(parsePanel(JSON.stringify(first)).tabs.some((t) => t.kind === 'runner'), true, 'a saved panel keeps it');
+  const goal = openTab(defaultPanel(), 'goal', 100);
+  assert.deepEqual(kinds(goal), ['dashboard', 'tasks', 'details', 'goal'], 'it sits beside the fixed tabs');
+  const both = openTab(goal, 'loop', 200);
+  assert.deepEqual(kinds(both), ['dashboard', 'tasks', 'details', 'goal', 'loop'], 'a loop does not take the goal\'s tab');
+  assert.equal(both.active, 'loop');
+  const again = openTab(both, 'goal', 300);
+  assert.equal(again.active, 'goal');
+  assert.equal(again.tabs.length, both.tabs.length, 'opening one again reuses its tab');
+  assert.deepEqual(kinds(closeTab(again, 'goal')), ['dashboard', 'tasks', 'details', 'loop'], 'closing one leaves the other');
+  assert.deepEqual(kinds(parsePanel(JSON.stringify(both))), kinds(both), 'a saved panel keeps both');
 });
 
-test('a saved panel from before the runner tab keeps its tabs and selection', () => {
+test('the tab goals and loops used to share comes back as Goal, still in front if it was', () => {
+  const saved = { ...defaultPanel(), open: true, active: 'runner', tabs: [...defaultPanel().tabs, { id: 'runner', kind: 'runner', usedAt: 5 }] };
+  const restored = parsePanel(JSON.stringify(saved));
+  assert.deepEqual(kinds(restored), ['dashboard', 'tasks', 'details', 'goal']);
+  assert.equal(restored.active, 'goal');
+  assert.deepEqual(openTab(restored, 'goal', 9).tabs.length, restored.tabs.length, 'and it is the one Goal tab');
+  const both = parsePanel(JSON.stringify({ ...saved, tabs: [...saved.tabs, { id: 'goal', kind: 'goal', usedAt: 6 }] }));
+  assert.deepEqual(kinds(both), ['dashboard', 'tasks', 'details', 'goal'], 'never twice');
+});
+
+test('a saved panel from before the Goal and Loop tabs keeps its tabs and selection', () => {
   const old = openTab(openTab(defaultPanel(), 'files', 1), 'plan', 2);
   const restored = parsePanel(JSON.stringify(old));
   assert.deepEqual(kinds(restored), ['dashboard', 'tasks', 'details', 'files', 'plan']);
   assert.equal(restored.active, 'plan');
-  assert.equal(openTab(restored, 'runner', 3).active, 'runner');
+  assert.equal(openTab(restored, 'goal', 3).active, 'goal');
 });
 
 test('the Plan tab is a real tool that survives a reload', () => {
