@@ -2046,6 +2046,7 @@ export function PhoneApp() {
       },
     );
     queue.job = () => { const pane = jobPane(); return pane && jobThreadProps(jobsRef.current, pane).jobReopenAfter; };
+    queue.interrupt = () => { const pane = jobPane(); return backend().roomStop(paneId, undefined, (pane && jobThreadProps(jobsRef.current, pane).jobAttempt) ?? 0); };
     for (const id of busyRef.current[queueKey(hostId, paneId)] ?? []) queue.started(id);
     queues.current.set(queueKey(hostId, paneId), queue);
     const shown = roomRef.current;
@@ -2545,6 +2546,9 @@ export function PhoneApp() {
     if (!gate.enabled) { if (gate.reason) setNotice(gate.reason); return; }
     const host = phoneHost(openLink.id);
     if (!host) return;
+    // Files upload before the message goes. Whether it may reopen this job is settled now, so that
+    // stopping the job meanwhile still holds.
+    const reopenAfter = openPane?.assistantTaskId ? jobThreadProps(jobsRef.current, openPane).jobReopenAfter ?? null : undefined;
     // One send at a time: a second tap must not post twice or start a second thread.
     sendingRef.current = true;
     stick(true);
@@ -2664,7 +2668,7 @@ export function PhoneApp() {
       const entry: QueuedDraft = { draft, quotes: sentQuotes, inBox: true, imageWarning: imageNotice?.text };
       queuedDrafts.current.set(key, entry);
       try {
-        await queueFor(sentPane.id, host.machine.id).send(body, "message", sentSkills.length ? { routing: body, parts: { typed: draft.text, paths, tldr: tldrOf(sentBox) }, servers: [], skills: sentSkills } : undefined);
+        await queueFor(sentPane.id, host.machine.id).send(body, "message", sentSkills.length ? { routing: body, parts: { typed: draft.text, paths, tldr: tldrOf(sentBox) }, servers: [], skills: sentSkills } : undefined, reopenAfter);
       }
       catch (error) { queuedDrafts.current.delete(key); throw error; }
       finally { entry.inBox = false; }

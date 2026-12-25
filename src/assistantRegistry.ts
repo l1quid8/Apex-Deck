@@ -101,10 +101,10 @@ export function assistantTaskOfPane(state: AssistantRegistryState, pane: Pick<As
 }
 
 /** What a job's own thread needs to know about it. Empty for an ordinary thread. */
-export function jobThreadProps(state: AssistantRegistryState, pane: Pick<AssistantVisiblePane, 'id' | 'assistantTaskId'>): { composerHint?: string | null; jobReopenAfter?: number | null } {
+export function jobThreadProps(state: AssistantRegistryState, pane: Pick<AssistantVisiblePane, 'id' | 'assistantTaskId'>): { composerHint?: string | null; jobReopenAfter?: number | null; jobAttempt?: number } {
   if (!pane.assistantTaskId) return {};
   const task = assistantTaskOfPane(state, pane);
-  return { composerHint: taskThreadHint(task), jobReopenAfter: reopenAfterAttempts(task) };
+  return { composerHint: taskThreadHint(task), jobReopenAfter: reopenAfterAttempts(task), jobAttempt: task?.attempts?.length ?? 0 };
 }
 
 /** Make a view-only pane list. It never mutates or persists the Mac-owned human session. */

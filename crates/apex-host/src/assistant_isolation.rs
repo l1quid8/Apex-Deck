@@ -34,10 +34,30 @@ pub(crate) fn operation_process_dir(data_dir: &Path, task_id: &str) -> Result<Pa
     Ok(data_dir.join("operation-processes").join(task_id))
 }
 
+/// Counts a job as waiting until it has its slot or gives up.
+#[cfg(test)]
+struct Waiting(Arc<std::sync::atomic::AtomicUsize>);
+#[cfg(test)]
+impl Waiting {
+    fn new(count: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(count.clone())
+    }
+}
+#[cfg(test)]
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[derive(Clone)]
 pub struct IsolatedSlots {
     host: Arc<Semaphore>,
     projects: Arc<Mutex<std::collections::HashMap<PathBuf, Weak<Semaphore>>>>,
+    /// Jobs waiting for a slot that others hold.
+    #[cfg(test)]
+    pub(crate) waiting: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Default for IsolatedSlots {
@@ -51,6 +71,8 @@ impl IsolatedSlots {
         Self {
             host: Arc::new(Semaphore::new(GLOBAL_LIMIT)),
             projects: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            #[cfg(test)]
+            waiting: Arc::default(),
         }
     }
 
@@ -75,6 +97,8 @@ impl IsolatedSlots {
         stop: &mut watch::Receiver<bool>,
     ) -> Result<IsolatedPermit, String> {
         let project_sem = self.project_slot(&project).await?;
+        #[cfg(test)]
+        let _waiting = (project_sem.available_permits() == 0 || self.host.available_permits() == 0).then(|| Waiting::new(&self.waiting));
         let project_permit = acquire_or_cancel(project_sem, stop).await?;
         let host_permit = acquire_or_cancel(self.host.clone(), stop).await?;
         if *stop.borrow() {

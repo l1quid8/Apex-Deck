@@ -607,3 +607,95 @@ test('a message reopens a job only if the job was over when it was sent', async 
   q.idle('a'); over = null; await q.sendOnce('to one', ['a']); await tick();
   assert.deepEqual(sent[3], ['to one', undefined]);
 });
+
+// A job's thread on either client: `over` is how many attempts the job had once it is over, null while it can run.
+async function jobQueue() {
+  const { ParticipantQueues } = await import('../src/turnQueue.ts');
+  const f = { over: null, sent: [], stops: [], interrupts: 0 };
+  f.q = new ParticipantQueues(async () => ['a'], async (text, ...rest) => { f.sent.push([text, rest[7]]); }, async id => { f.stops.push(id); }, () => {});
+  f.q.job = () => f.over;
+  f.q.interrupt = async () => { f.interrupts++; };
+  return f;
+}
+
+test('a message still uploading when its job is stopped does not reopen it', async () => {
+  // The phone reads what `job()` says as Send is pressed, uploads, and only then queues the message.
+  const f = await jobQueue();
+  const pressed = f.q.job();
+  f.over = 1;
+  await f.q.send('with a photo', 'message', undefined, pressed); await tick();
+  assert.deepEqual(f.sent, [['with a photo', undefined]], 'the machine then refuses it');
+  // Pressed once the job was over, and stopped again meanwhile: it still speaks of the first stop.
+  f.q.idle('a'); const second = f.q.job(); f.over = 2;
+  await f.q.send('another', 'message', undefined, second); await tick();
+  assert.deepEqual(f.sent[1], ['another', 1]);
+  const { readFileSync } = await import('node:fs');
+  const phone = readFileSync(new URL('../src/phone/PhoneApp.tsx', import.meta.url), 'utf8');
+  const send = phone.slice(phone.indexOf('  async function send() {'));
+  assert.ok(send.indexOf('const reopenAfter = ') > 0 && send.indexOf('const reopenAfter = ') < send.indexOf('await '), 'read before anything is waited for');
+  assert.match(send, /\.send\(body, "message", [^\n]+, reopenAfter\);/);
+});
+
+test('Steer in a job ends the turn of every worker without stopping the job', async () => {
+  const f = await jobQueue();
+  f.q.started('a'); f.q.started('b');
+  await f.q.sendTo('look here first', ['a']);
+  await f.q.steerQueued(f.q.items[0].id);
+  assert.deepEqual([f.interrupts, f.stops], [1, []], 'one interrupt for the whole job, and no Stop');
+  f.q.idle('a'); await tick();
+  assert.deepEqual(f.sent, [], 'the other worker is still ending');
+  f.q.idle('b'); await tick();
+  assert.deepEqual(f.sent, [['look here first', undefined]]);
+  // Its addressee can be idle while the other works.
+  f.q.idle('a'); f.q.started('b');
+  await f.q.steer('a', 'and this');
+  assert.deepEqual([f.interrupts, f.stops], [2, []]);
+  f.q.idle('b'); await tick();
+  assert.equal(f.sent.length, 2);
+  // An ordinary thread stops only the agents the message is for.
+  f.q.job = () => undefined; f.q.idle('a'); f.q.started('a'); f.q.started('b');
+  await f.q.steer('a', 'ordinary');
+  assert.deepEqual([f.interrupts, f.stops], [2, ['a']]);
+});
+
+test('after Stop in a job, a new message reopens it and what was queued waits for Resume', async () => {
+  for (const stop of ['haltParticipant', 'halt']) {
+    const f = await jobQueue();
+    f.q.started('a');
+    await f.q.send('queued before'); await f.q.send('queued too');
+    await f.q[stop]('a');
+    assert.deepEqual(f.stops, ['a'], stop);
+    f.over = 1; f.q.idle('a'); await tick();
+    assert.deepEqual(f.sent, [], `${stop}: nothing queued goes by itself`);
+    assert.equal(f.q.holdOf(f.q.items[0]), 'stopped');
+    assert.equal(f.q.canSteerQueued(f.q.items[0]), false);
+
+    await f.q.send('new idea'); await tick();
+    assert.deepEqual(f.sent, [['new idea', 1]], `${stop}: no Resume needed`);
+    f.over = null; f.q.idle('a'); await tick();
+    assert.equal(f.sent.length, 1, `${stop}: the older ones still wait`);
+    await f.q.send('and another'); await tick();
+    assert.deepEqual(f.sent[1], ['and another', undefined]);
+    f.q.idle('a'); f.q.resume('a'); await tick(); f.q.idle('a'); await tick();
+    assert.deepEqual(f.sent.slice(2), [['queued before', undefined], ['queued too', undefined]], stop);
+  }
+});
+
+test('Resume after Stop in a job sends what was queued as a new decision', async () => {
+  const f = await jobQueue();
+  f.q.started('a'); await f.q.send('queued before');
+  await f.q.halt('a'); f.over = 1; f.q.idle('a'); await tick();
+  f.q.resume(); await tick();
+  assert.deepEqual(f.sent, [['queued before', 1]]);
+});
+
+test('a message still being prepared when its job is stopped is held too', async () => {
+  const f = await jobQueue();
+  let ready; f.q.started('a');
+  const { done } = f.q.admit({ kind: 'message', routing: 'x', to: ['a'], label: 'x', keep: true, prepare: () => new Promise(resolve => { ready = () => resolve({ text: 'x' }); }) });
+  const plain = f.q.send('y');
+  await tick(); await f.q.halt('a'); ready(); await done; await plain;
+  f.over = 1; f.q.idle('a'); await tick();
+  assert.deepEqual(f.sent, []);
+  assert.deepEqual(f.q.items.map(item => item.held), [true, true]);
+});

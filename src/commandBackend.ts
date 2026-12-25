@@ -177,7 +177,7 @@ export function commandBackend(transport: Transport, shell: Shell): Backend {
     roomHoldRemove: (id, participant, pauseId, messageId) =>
       call("room_hold_remove", { id, participant, pauseId, messageId }),
     roomStopRequest: (id, participant, client_turn_id) => call("room_stop_request", { id, participant, clientTurnId: client_turn_id }),
-    roomStop: (id, participant) => call("room_stop", { id, participant: participant ?? null }),
+    roomStop: (id, participant, steerAttempt) => call("room_stop", { id, participant: participant ?? null, ...(steerAttempt === undefined ? {} : { steerAttempt }) }),
     roomDecide: (id, request, approve, always = false, skip) => call("room_decide", { id, request, approve, always, ...(skip ? { skip } : {}) }),
     roomAnswer: (id, request, answers) => call("room_answer", { id, request, answers }),
     roomSetPlan: (id, on) => call("room_set_plan", { id, on }),

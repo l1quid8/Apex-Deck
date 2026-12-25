@@ -6,7 +6,7 @@ import { TaskViewContext, projectTaskGroup, projectTaskKey, type TaskSummary } f
 import type { Pane, ParticipantConfig, Question } from './types.ts';
 import type { ProjectMonitor } from './apexAgentModel.ts';
 import { assistantDisplayName } from './assistantName.ts';
-import { archivedTaskIds, assistantMessageArgs, assistantTaskActionArgs, assistantTasksForOwner, taskBelongsToAssistant, canReconcileTask, canReopenTask, clearPendingRequest, isArchivedTask, isTaskOwnedBy, isTerminalTask, loadPendingRequest, shouldSuggestArchive, taskDisplayStatus, taskThreadLinks, taskUsageLabel, taskWorkerChoices, type AssistantTask, type AssistantTaskDestination, type AssistantTaskOwner, type AssistantTaskSnapshot, type PendingAssistantRequest } from './assistantTaskModel.ts';
+import { archivedTaskIds, assistantMessageArgs, assistantTaskActionArgs, assistantTasksForOwner, taskBelongsToAssistant, canReconcileTask, canReopenTask, reopenBlockedReason, clearPendingRequest, isArchivedTask, isTaskOwnedBy, isTerminalTask, loadPendingRequest, shouldSuggestArchive, taskDisplayStatus, taskThreadLinks, taskUsageLabel, taskWorkerChoices, type AssistantTask, type AssistantTaskDestination, type AssistantTaskOwner, type AssistantTaskSnapshot, type PendingAssistantRequest } from './assistantTaskModel.ts';
 import { LegacyBadge } from './LegacyImportScreen';
 import { Markdown } from './Markdown';
 import { subscribeToImports } from './legacyImportRefresh.ts';
@@ -504,6 +504,7 @@ export function ApexAgentTasks({ backend, owner, panes, profiles, onMonitorUpdat
         {task.status === 'needs_you' && resultData.startup != null && <p className="assistant-task-warning">Worker startup issue: {objectText(resultData.startup)}</p>}
         {!taskDetailView && task.result && (task.status === 'ready_for_review' ? null : <div className="assistant-task-result"><strong>Result</strong><Markdown text={task.result} onOpen={openResultLink} /></div>)}
         {Array.isArray((resultData as { taskHistory?: unknown }).taskHistory) && <details><summary>Task history</summary><ol className="assistant-task-history">{((resultData as { taskHistory?: { atMs: number; kind: string; text: string }[] }).taskHistory ?? []).map((entry, index) => <li key={`${entry.atMs}:${index}`}><time>{new Date(entry.atMs).toLocaleString()}</time><b>{entry.kind}</b><span>{entry.text}</span></li>)}</ol></details>}
+        {task.resultData?.deletedAtMs == null && !isArchivedTask(task) && reopenBlockedReason(task) && <p className="assistant-task-warning">{reopenBlockedReason(task)}</p>}
         {(resultData as { budgetPaused?: boolean }).budgetPaused && <div className="assistant-task-budget"><p className="assistant-task-warning">Paused at its spend limit. Raise the daily limit in Rules, then resume. This keeps the task ID, edits, and history.</p><button type="button" disabled={busy} onClick={() => void act(task, 'resume_budget')}>Resume task</button></div>}
         {hasCapturedDiff && task.status !== 'ready_for_review' && <details><summary>Review diff</summary><pre>{resultData.reviewDiff}</pre></details>}
         {Array.isArray(resultData.checks) && resultData.checks.length > 0 && <details><summary>Configured checks and results</summary><pre>{objectText({ commands: resultData.checks, results: resultData.checkResults ?? 'Awaiting verification' })}</pre></details>}

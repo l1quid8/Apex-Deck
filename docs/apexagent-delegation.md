@@ -43,16 +43,19 @@ continuation. New message returns to the assistant conversation. Acceptance is
 available only inside current task detail after reviewing its result and criteria.
 
 A task's own thread stays open to you. A message you send while the worker is
-replying waits in the queue and goes in when that reply ends; Steer stops the
-worker and sends it now. Stop in the thread ends the job and keeps its work.
-Sending a message in the thread of a stopped or finished task reopens it as a
-new attempt in the same folder, and Reopen task on the Tasks page does the same
-for a stopped one. A message written before the task was stopped, such as one
-waiting on an offline phone, never reopens it; send it again to do that. While
-another task holds the project's files, reopening is refused and nothing
-changes. A reopened task needs a fresh review, which shows only what changed
-since the result you last accepted. With two workers, a message waits until both
-have replied. Archived tasks stay read only.
+replying waits in the queue and goes in when that reply ends; Steer stops every
+worker on the job and sends it now, without ending the job. Stop in the thread
+ends the job and keeps its work, and messages still queued there wait for
+Resume. Sending a message in the thread of a stopped or finished task reopens
+it as a new attempt in the same folder, and Reopen task on the Tasks page does
+the same for a stopped one. A message written before the task was stopped, such
+as one waiting on an offline phone, never reopens it; send it again to do that.
+While another task holds the project's files, or every slot for isolated work
+is in use, reopening is refused and nothing changes. A task that reached its
+spend limit can't be reopened, because its limit can no longer be raised. A
+reopened task needs a fresh review, which shows only what changed since the
+result you last accepted. With two workers, a message waits until both have
+replied. Archived tasks stay read only.
 
 Read only forces worker read access, takes no checkout writer reservation, and
 works without Git. Its findings use Mark reviewed. Custom CLI workers cannot
@@ -70,6 +73,9 @@ In-place work holds the checkout's Deck writer reservation through review.
 Other Deck writers wait; read-only agents can continue. Accept checks the
 reviewed files and runs the configured checks before marking Done. Request
 changes keeps the reservation and starts a new tracked attempt.
+Accepting isolated work never replaces a file that the review didn't show, such
+as one Git ignores: it names the file and stays ready for review. It is also
+refused while another task holds the project's files.
 
 Isolated work uses independent Git worktrees, up to two tasks per project and
 four per host. Accept merges the immutable result with the current project in

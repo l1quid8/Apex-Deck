@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canReopenTask, reopenAfterAttempts, taskThreadHint, taskChatRemovalBlock, assistantProfileChoices, taskWorkerChoices, isTaskOwnedBy, taskStatusLabel, taskUsageLabel, retainRequestForRetry, taskThreadLinks, isSnapshotForOwner, assistantTasksForOwner, assistantMessageArgs, pendingRequestStorageKey, loadPendingRequest, savePendingRequest, clearPendingRequest, archivedTaskIds, canReconcileTask, shouldSuggestArchive } from '../src/assistantTaskModel.ts';
+import { canReopenTask, reopenAfterAttempts, reopenBlockedReason, taskThreadHint, taskChatRemovalBlock, assistantProfileChoices, taskWorkerChoices, isTaskOwnedBy, taskStatusLabel, taskUsageLabel, retainRequestForRetry, taskThreadLinks, isSnapshotForOwner, assistantTasksForOwner, assistantMessageArgs, pendingRequestStorageKey, loadPendingRequest, savePendingRequest, clearPendingRequest, archivedTaskIds, canReconcileTask, shouldSuggestArchive } from '../src/assistantTaskModel.ts';
 
 const profiles = [
   { id: 'http', backend: { kind: 'open_ai_compatible' }, media: null },
@@ -171,4 +171,10 @@ test('the message box in a job thread says when a message reopens the job', () =
   assert.equal(taskThreadHint({ status: 'cancelled', resultData: { deletedAtMs: 1 } }), null);
   for (const status of ['queued', 'running', 'needs_you', 'ready_for_review', 'failed']) assert.equal(taskThreadHint({ status, resultData: null }), null, status);
   assert.equal(taskThreadHint(undefined), null);
+  // Over its spend limit: the machine says so in place of offering it.
+  const spent = { attempts: [{}], status: 'cancelled', resultData: { reopenBlocked: true } };
+  assert.match(taskThreadHint(spent), /can't be reopened: it reached its spend limit/);
+  assert.match(reopenBlockedReason(spent), /Ask for the rest as a new job/);
+  assert.equal(canReopenTask(spent), false);
+  assert.equal(reopenBlockedReason({ ...over, status: 'cancelled' }), null);
 });

@@ -777,56 +777,10 @@ impl AssistantTasks {
         self.reopen_from(id, revision, owner, &[TaskStatus::Cancelled], "Only a cancelled task can retry its cancellation.")
     }
 
-    /// The person came back to a job that was stopped or accepted. Its earlier
-    /// attempts stay, and it waits as interrupted until the next one begins.
-    pub(crate) fn reopen(&self, id: &str, revision: u64, owner: &TaskOwner) -> Result<AssistantTask, TaskError> {
-        self.reopen_from(id, revision, owner, &[TaskStatus::Cancelled, TaskStatus::Done], "Only a stopped or finished task can be reopened.")
-    }
-
     fn reopen_from(&self, id: &str, revision: u64, owner: &TaskOwner, from: &[TaskStatus], refusal: &str) -> Result<AssistantTask, TaskError> {
         let mut document = self.inner.document.lock().unwrap();
         let before = document.clone();
-        let task = document.tasks.get_mut(id).ok_or_else(|| TaskError::new(TaskErrorKind::NotFound, "Task not found."))?;
-        check_owner_revision(task, revision, owner)?;
-        if !from.contains(&task.status) || (task.status == TaskStatus::Cancelled && !stop_can_retry(task)) {
-            return Err(TaskError::new(TaskErrorKind::InvalidTransition, refusal));
-        }
-        if task.origin == TaskOrigin::Proposal && task.attempts.is_empty()
-            && !task.result_data.as_ref().is_some_and(|data|data["humanApproved"] == true) {
-            return Err(TaskError::new(TaskErrorKind::InvalidTransition, "This cancelled proposal was never approved. Create and approve a new proposal."));
-        }
-        if budget_hit(task.result_data.as_ref(), task.usage.as_ref()) {
-            return Err(TaskError::new(TaskErrorKind::InvalidTransition, "Raise or remove the spend limit, or accept the unreported cost, before starting another attempt."));
-        }
-        let accepted = task.status == TaskStatus::Done;
-        task.status = TaskStatus::Interrupted;
-        task.control.desired_state = DesiredState::Running;
-        task.control.pause_reason = None;
-        task.control.control_revision += 1;
-        task.revision += 1;
-        task.updated_at_ms = now_ms();
-        if let Some(data) = task.result_data.as_mut() {
-            data["pendingApprovals"] = serde_json::json!([]);
-            data["pendingQuestions"] = serde_json::json!([]);
-            if let Some(data) = data.as_object_mut() {
-                // An accepted change is already in the project. Kept on an
-                // interrupted task, its plan reads as one that was cut short.
-                // Its check results were for that change, not the next one.
-                for settled in ["integrationPlan", "applyJournal", "archiveSuggestedAtMs", "checkResults"] { data.remove(settled); }
-                // What was accepted is where the next review and merge start.
-                // It was captured in the task's own folder, and merges check
-                // that a baseline belongs to the project's.
-                if let Some(mut result) = data.get("resultSnapshot").filter(|result| accepted && result.is_object()).cloned() {
-                    let baseline = data.get("baselineSnapshot").cloned().unwrap_or_default();
-                    result["root"] = baseline["root"].clone();
-                    // Later results still have to come from where the folder began.
-                    data.entry("worktreeBase").or_insert_with(|| baseline["commit"].clone());
-                    data.insert("baselineSnapshot".into(), result);
-                    data.insert("baselineAccepted".into(), serde_json::json!(true));
-                }
-            }
-        }
-        let result = task.clone();
+        let result = reopen_in(&mut document, id, revision, owner, from, refusal)?;
         save_mutation(&self.inner, &mut document, before)?;
         Ok(result)
     }
@@ -838,65 +792,56 @@ impl AssistantTasks {
         expected_revision: u64,
         owner: &TaskOwner,
     ) -> Result<(AssistantTask, String), TaskError> {
+        self.claim_attempt(task_id, expected_revision, owner, false, |_| {})
+    }
+
+    /// `begin_attempt`, with what that attempt starts from saved in the same
+    /// step. With `reopen`, the person came back to a job that was stopped or
+    /// accepted: its earlier attempts stay. A refusal changes nothing, so no
+    /// job is left half reopened.
+    pub(crate) fn claim_attempt(
+        &self,
+        task_id: &str,
+        expected_revision: u64,
+        owner: &TaskOwner,
+        reopen: bool,
+        start: impl FnOnce(&mut serde_json::Value),
+    ) -> Result<(AssistantTask, String), TaskError> {
         let mut document = self.inner.document.lock().unwrap();
         let before = document.clone();
-        let current = document
-            .tasks
-            .get(task_id)
-            .cloned()
-            .ok_or_else(|| TaskError::new(TaskErrorKind::NotFound, "Task not found."))?;
-        check_owner_revision(&current, expected_revision, owner)?;
-        if let Some(gate) = &current.announcement_gate {
-            if gate.released_at_ms.is_none() {
-                return Err(TaskError::new(TaskErrorKind::InvalidTransition, "Task announcement gate not released."));
+        let reopened = if reopen {
+            reopen_in(&mut document, task_id, expected_revision, owner, &[TaskStatus::Cancelled, TaskStatus::Done], "Only a stopped or finished task can be reopened.")
+                .map(|task| task.revision)
+        } else {
+            Ok(expected_revision)
+        };
+        let claimed = match reopened.and_then(|revision| begin_in(&mut document, task_id, revision, owner, start)) {
+            Ok(claimed) => claimed,
+            Err(error) => {
+                *document = before;
+                return Err(error);
             }
-        }
-        if current.control.desired_state != DesiredState::Running {
-            return Err(TaskError::new(TaskErrorKind::InvalidTransition, "The task is paused or cancelled."));
-        }
-        let budget_resume = current.status == TaskStatus::NeedsYou
-            && current.result_data.as_ref().is_some_and(|data| data["budgetPaused"] == true || data["restartedWhileWaiting"] == true)
-            && current.attempts.last().is_some_and(|attempt| attempt.finished_at_ms.is_some());
-        if budget_hit(current.result_data.as_ref(), current.usage.as_ref())
-        { return Err(TaskError::new(TaskErrorKind::InvalidTransition, "Raise or remove the spend limit, or accept the unreported cost, before starting another attempt.")); }
-        if !budget_resume && !matches!(
-            current.status,
-            TaskStatus::Queued
-                | TaskStatus::Failed
-                | TaskStatus::Interrupted
-                | TaskStatus::ReadyForReview
-        ) {
-            return Err(TaskError::new(
-                TaskErrorKind::InvalidTransition,
-                "This task is not ready to start or continue.",
-            ));
-        }
-        document.next_run_id += 1;
-        let run_id = format!("run-{:020}", document.next_run_id);
-        let task = document.tasks.get_mut(task_id).unwrap();
-        task.status = TaskStatus::Running;
-        task.conversation_progress = None;
-        task.result = None;
-        if let Some(data) = task.result_data.as_mut() { data["budgetPaused"] = serde_json::json!(false); data["restartedWhileWaiting"] = serde_json::json!(false); }
-        task.updated_at_ms = now_ms();
-        task.revision += 1;
-        if let Some(previous) = task.attempts.last_mut() {
-            previous.review_revision = None;
-        }
-        let number = task.attempts.len() as u64 + 1;
-        task.attempts.push(TaskAttempt {
-            result: None,
-            number,
-            run_id: run_id.clone(),
-            status: TaskStatus::Running,
-            started_at_ms: now_ms(),
-            finished_at_ms: None,
-            review_revision: None,
-            usage: None,
-        });
-        let result = task.clone();
+        };
         save_mutation(&self.inner, &mut document, before)?;
-        Ok((result, run_id))
+        Ok(claimed)
+    }
+
+    /// Take back an attempt whose worker never started, leaving the job as
+    /// `before` has it: still stopped, finished or ready for review.
+    pub(crate) fn withdraw_attempt(&self, before: &AssistantTask, run_id: &str) -> Result<AssistantTask, TaskError> {
+        let mut document = self.inner.document.lock().unwrap();
+        let saved = document.clone();
+        let task = document.tasks.get_mut(&before.id).ok_or_else(|| TaskError::new(TaskErrorKind::NotFound, "Task not found."))?;
+        if task.attempts.last().is_none_or(|attempt| attempt.run_id != run_id || attempt.finished_at_ms.is_some()) {
+            return Err(TaskError::new(TaskErrorKind::StaleRevision, "This run no longer owns the task."));
+        }
+        let mut restored = before.clone();
+        restored.revision = task.revision + 1;
+        restored.control.control_revision = task.control.control_revision;
+        restored.updated_at_ms = now_ms();
+        *task = restored.clone();
+        save_mutation(&self.inner, &mut document, saved)?;
+        Ok(restored)
     }
 
     // Seven fields of one task detail write; they are all-or-nothing parts of
@@ -1790,6 +1735,113 @@ impl AssistantTasks {
     }
 }
 
+/// Clears a stop or an acceptance in the open document, for the caller to save.
+fn reopen_in(document: &mut Document, id: &str, revision: u64, owner: &TaskOwner, from: &[TaskStatus], refusal: &str) -> Result<AssistantTask, TaskError> {
+    let task = document.tasks.get_mut(id).ok_or_else(|| TaskError::new(TaskErrorKind::NotFound, "Task not found."))?;
+    check_owner_revision(task, revision, owner)?;
+    if !from.contains(&task.status) || (task.status == TaskStatus::Cancelled && !stop_can_retry(task)) {
+        return Err(TaskError::new(TaskErrorKind::InvalidTransition, refusal));
+    }
+    if task.origin == TaskOrigin::Proposal && task.attempts.is_empty()
+        && !task.result_data.as_ref().is_some_and(|data|data["humanApproved"] == true) {
+        return Err(TaskError::new(TaskErrorKind::InvalidTransition, "This cancelled proposal was never approved. Create and approve a new proposal."));
+    }
+    if budget_hit(task.result_data.as_ref(), task.usage.as_ref()) {
+        return Err(TaskError::new(TaskErrorKind::InvalidTransition, "Raise or remove the spend limit, or accept the unreported cost, before starting another attempt."));
+    }
+    let accepted = task.status == TaskStatus::Done;
+    task.status = TaskStatus::Interrupted;
+    task.control.desired_state = DesiredState::Running;
+    task.control.pause_reason = None;
+    task.control.control_revision += 1;
+    task.revision += 1;
+    task.updated_at_ms = now_ms();
+    if let Some(data) = task.result_data.as_mut() {
+        data["pendingApprovals"] = serde_json::json!([]);
+        data["pendingQuestions"] = serde_json::json!([]);
+        if let Some(data) = data.as_object_mut() {
+            // An accepted change is already in the project. Kept on an
+            // interrupted task, its plan reads as one that was cut short.
+            // Its check results were for that change, not the next one.
+            for settled in ["integrationPlan", "applyJournal", "archiveSuggestedAtMs", "checkResults"] { data.remove(settled); }
+            // What was accepted is where the next review and merge start.
+            // It was captured in the task's own folder, and merges check
+            // that a baseline belongs to the project's.
+            if let Some(mut result) = data.get("resultSnapshot").filter(|result| accepted && result.is_object()).cloned() {
+                let baseline = data.get("baselineSnapshot").cloned().unwrap_or_default();
+                result["root"] = baseline["root"].clone();
+                // Later results still have to come from where the folder began.
+                data.entry("worktreeBase").or_insert_with(|| baseline["commit"].clone());
+                data.insert("baselineSnapshot".into(), result);
+                data.insert("baselineAccepted".into(), serde_json::json!(true));
+            }
+        }
+    }
+    Ok(task.clone())
+}
+
+/// Adds one attempt in the open document, for the caller to save.
+fn begin_in(document: &mut Document, task_id: &str, expected_revision: u64, owner: &TaskOwner, start: impl FnOnce(&mut serde_json::Value)) -> Result<(AssistantTask, String), TaskError> {
+    let current = document
+        .tasks
+        .get(task_id)
+        .cloned()
+        .ok_or_else(|| TaskError::new(TaskErrorKind::NotFound, "Task not found."))?;
+    check_owner_revision(&current, expected_revision, owner)?;
+    if let Some(gate) = &current.announcement_gate {
+        if gate.released_at_ms.is_none() {
+            return Err(TaskError::new(TaskErrorKind::InvalidTransition, "Task announcement gate not released."));
+        }
+    }
+    if current.control.desired_state != DesiredState::Running {
+        return Err(TaskError::new(TaskErrorKind::InvalidTransition, "The task is paused or cancelled."));
+    }
+    let budget_resume = current.status == TaskStatus::NeedsYou
+        && current.result_data.as_ref().is_some_and(|data| data["budgetPaused"] == true || data["restartedWhileWaiting"] == true)
+        && current.attempts.last().is_some_and(|attempt| attempt.finished_at_ms.is_some());
+    if budget_hit(current.result_data.as_ref(), current.usage.as_ref())
+    { return Err(TaskError::new(TaskErrorKind::InvalidTransition, "Raise or remove the spend limit, or accept the unreported cost, before starting another attempt.")); }
+    if !budget_resume && !matches!(
+        current.status,
+        TaskStatus::Queued
+            | TaskStatus::Failed
+            | TaskStatus::Interrupted
+            | TaskStatus::ReadyForReview
+    ) {
+        return Err(TaskError::new(
+            TaskErrorKind::InvalidTransition,
+            "This task is not ready to start or continue.",
+        ));
+    }
+    document.next_run_id += 1;
+    let run_id = format!("run-{:020}", document.next_run_id);
+    let task = document.tasks.get_mut(task_id).unwrap();
+    task.status = TaskStatus::Running;
+    task.conversation_progress = None;
+    task.result = None;
+    if let Some(data) = task.result_data.as_mut() { data["budgetPaused"] = serde_json::json!(false); data["restartedWhileWaiting"] = serde_json::json!(false); }
+    let mut data = task.result_data.take().unwrap_or_else(|| serde_json::json!({}));
+    start(&mut data);
+    task.result_data = (!data.as_object().is_some_and(|object| object.is_empty())).then_some(data);
+    task.updated_at_ms = now_ms();
+    task.revision += 1;
+    if let Some(previous) = task.attempts.last_mut() {
+        previous.review_revision = None;
+    }
+    let number = task.attempts.len() as u64 + 1;
+    task.attempts.push(TaskAttempt {
+        result: None,
+        number,
+        run_id: run_id.clone(),
+        status: TaskStatus::Running,
+        started_at_ms: now_ms(),
+        finished_at_ms: None,
+        review_revision: None,
+        usage: None,
+    });
+    Ok((task.clone(), run_id))
+}
+
 fn save_mutation(
     inner: &Inner,
     document: &mut Document,
@@ -2027,20 +2079,29 @@ mod tests {
             let (_, run) = store.begin_attempt(&task.id, task.revision, &owner()).unwrap();
             store.finish_attempt(&task.id, &run, TaskOutcome {status,result:None,result_data:Some(serde_json::json!({"integrationPlan":{},"applyJournal":"apply.json","checkResults":[{"success":true}],"baselineSnapshot":{"commit":"before","root":"/project"},"resultSnapshot":{"commit":"after","root":"/worktree"}})),usage:None}).unwrap()
         };
+        let reopen = |task: &AssistantTask, revision: u64| store.claim_attempt(&task.id, revision, &owner(), true, |data| data["leaseHeld"] = serde_json::json!(true));
         let stopped = attempt("reopen-stopped", TaskStatus::Cancelled);
         assert!(stop_can_retry(&stopped));
-        let reopened = store.reopen(&stopped.id, stopped.revision, &owner()).unwrap();
-        assert_eq!((reopened.status, reopened.attempts.len()), (TaskStatus::Interrupted, 1));
+        let (reopened, run) = reopen(&stopped, stopped.revision).unwrap();
+        assert_eq!((reopened.status, reopened.attempts.len()), (TaskStatus::Running, 2));
+        assert_eq!(reopened.result_data.as_ref().unwrap()["leaseHeld"], true, "saved in the same step");
         assert_eq!(reopened.result_data.as_ref().unwrap()["baselineSnapshot"]["commit"], "before", "nothing was accepted");
+        // Its worker never started, so the job is stopped again, as it was.
+        assert!(store.withdraw_attempt(&stopped, "another-run").is_err());
+        let withdrawn = store.withdraw_attempt(&stopped, &run).unwrap();
+        assert!(withdrawn.revision > reopened.revision, "a copy from while it ran is stale");
+        assert_eq!((withdrawn.status, &withdrawn.attempts, &withdrawn.result_data), (TaskStatus::Cancelled, &stopped.attempts, &stopped.result_data));
+        assert_eq!(store.get(&stopped.id).unwrap().unwrap(), withdrawn);
+        assert!(store.withdraw_attempt(&stopped, &run).is_err());
 
         let ready = attempt("reopen-accepted", TaskStatus::ReadyForReview);
-        assert!(store.reopen(&ready.id, ready.revision, &owner()).is_err());
+        assert!(reopen(&ready, ready.revision).is_err());
         let applying = store.transition(&ready.id, ready.revision, &owner(), TaskStatus::Applying, None).unwrap();
-        assert!(store.reopen(&ready.id, applying.revision, &owner()).is_err());
+        assert!(reopen(&ready, applying.revision).is_err());
         let done = store.transition(&ready.id, applying.revision, &owner(), TaskStatus::Done, None).unwrap();
         assert!(store.prepare_cancelled_retry(&done.id, done.revision, &owner()).is_err());
-        let reopened = store.reopen(&done.id, done.revision, &owner()).unwrap();
-        assert_eq!(reopened.status, TaskStatus::Interrupted);
+        let (reopened, _) = reopen(&done, done.revision).unwrap();
+        assert_eq!(reopened.status, TaskStatus::Running);
         assert!(reopened.result_data.as_ref().unwrap().get("integrationPlan").is_none());
         assert!(reopened.result_data.as_ref().unwrap().get("applyJournal").is_none());
         assert!(reopened.result_data.as_ref().unwrap().get("checkResults").is_none(), "those checked the change that was accepted");
@@ -2053,14 +2114,14 @@ mod tests {
         let mut data = costly.result_data.clone().unwrap();
         data["spendLimitMicros"] = serde_json::json!(10);
         let costly = store.set_result_data(&costly.id, costly.revision, &owner(), Some(data)).unwrap();
-        assert!(store.reopen(&costly.id, costly.revision, &owner()).unwrap_err().to_string().contains("spend limit"));
+        assert!(reopen(&costly, costly.revision).unwrap_err().to_string().contains("spend limit"));
         assert_eq!(store.get(&costly.id).unwrap().unwrap(), costly);
 
         // Deck itself ended this one before it started.
         let queued = store.submit_human_request(request("reopen-refused", "Fix it"), "Fix it".into(), Some(destination())).unwrap();
         let refused = store.transition(&queued.id, queued.revision, &owner(), TaskStatus::Cancelled, None).unwrap();
         assert!(!stop_can_retry(&refused));
-        assert!(store.reopen(&refused.id, refused.revision, &owner()).is_err());
+        assert!(reopen(&refused, refused.revision).is_err());
         std::fs::remove_dir_all(path).unwrap();
     }
 

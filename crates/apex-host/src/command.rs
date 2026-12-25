@@ -1196,6 +1196,10 @@ pub enum Command {
     RoomStop {
         id: String,
         participant: Option<ParticipantId>,
+        // Steer in a job's thread: how many attempts the job had. Its workers
+        // stop for the next message, and the job itself isn't cancelled.
+        #[serde(default)]
+        steer_attempt: Option<usize>,
     },
     RoomDecide {
         id: String,
@@ -3455,8 +3459,10 @@ impl Host {
                 )
                 .await?,
             ),
-            RoomStop { id, participant } => {
-                self.room_stop(id, participant);
+            RoomStop { id, participant, steer_attempt } => {
+                if !steer_attempt.is_some_and(|attempts| self.steer_task(&id, attempts)) {
+                    self.room_stop(id, participant);
+                }
                 reply(())
             }
             RoomDecide {

@@ -109,7 +109,7 @@ test('a worker pane finds the job it belongs to, and an ordinary thread finds no
   assert.equal(assistantTaskOfPane(state, pane('worker')), task);
   assert.equal(assistantTaskOfPane(state, pane('gone')), undefined);
   assert.equal(assistantTaskOfPane(state, human), undefined);
-  assert.deepEqual(jobThreadProps(state, pane('worker')), { composerHint: 'This job is finished. Send a message to reopen it.', jobReopenAfter: 1 });
-  assert.deepEqual(jobThreadProps(state, pane('gone')), { composerHint: null, jobReopenAfter: null }, 'still a job thread while its job loads');
+  assert.deepEqual(jobThreadProps(state, pane('worker')), { composerHint: 'This job is finished. Send a message to reopen it.', jobReopenAfter: 1, jobAttempt: 1 });
+  assert.deepEqual(jobThreadProps(state, pane('gone')), { composerHint: null, jobReopenAfter: null, jobAttempt: 0 }, 'still a job thread while its job loads');
   assert.deepEqual(jobThreadProps(state, human), {});
 });

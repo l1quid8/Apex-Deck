@@ -98,6 +98,8 @@ test('a stopped task that ran offers Reopen, which retries it',async()=>{
   button(tree,'Reopen task').props.onClick();await tick();
   assert.equal(h.calls.find(call=>call.cmd==='assistant_task_action').args.action,'retry');
   assert.equal(button((await open(ran)).tree,'Reopen task'),null);
+  const spent=(await open({...ran,resultData:{...baseTask.resultData,reopenBlocked:true}})).tree;
+  assert.equal(button(spent,'Reopen task'),null);assert.ok(find(spent,node=>node.type==='p'&&text(node).includes('reached its spend limit')));
 });
 for(const changed of [false,true])test(`delegation ${changed?'creates current worker room when saved config changed':'reuses saved worker only with identical complete configuration'}`,async()=>{
   let created=0;const saved=changed?{...profile,access:'read',backend:{kind:'open_ai_compatible',base_url:'http://old.invalid',model:'old'}}:{...profile};

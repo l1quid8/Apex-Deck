@@ -163,6 +163,7 @@ const COMMANDS = [
   ['roomTurn', ['t', ['p'], null, false], 'room_turn', { id: 't', participants: ['p'], hops: null, interactive_answers: false }],
   ['roomStop', ['t', undefined], 'room_stop', { id: 't', participant: null }],
   ['roomStop', ['t', 'p'], 'room_stop', { id: 't', participant: 'p' }],
+  ['roomStop', ['t', undefined, 2], 'room_stop', { id: 't', participant: null, steerAttempt: 2 }],
   ['roomDecide', ['t', 'r-1', true], 'room_decide', { id: 't', request: 'r-1', approve: true, always: false }],
   ['roomDecide', ['t', 'r-1', false, true], 'room_decide', { id: 't', request: 'r-1', approve: false, always: true }],
   ['roomAnswer', ['t', 'ask-1', [['blue'], ['apple', 'pear']]], 'room_answer', { id: 't', request: 'ask-1', answers: [['blue'], ['apple', 'pear']] }],

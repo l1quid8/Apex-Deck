@@ -52,7 +52,7 @@ export interface AssistantTask {
   /** Present when this record was imported from an older copy. Never presented as verified. */
   legacy?: import('./legacyImport').LegacyMarker | null;
   result: string | null;
-  resultData?: { deletedAtMs?: number; reopenable?: boolean; startProblem?: { atMs: number; reason: string }; reviewDiff?: string; checks?: unknown[]; checkResults?: unknown[]; exclusions?: string[]; executionPath?: string; baselineCommit?: string; resultCommit?: string; pendingApprovals?: unknown[]; pendingQuestions?: unknown[]; startup?: unknown; startupPreflight?: unknown; integrationPlan?: unknown; applyJournal?: string; archivedAtMs?: number; dismissedAtMs?: number; worktreeDiskBytes?: number; spendLimitMicros?: number | null; budgetPaused?: boolean; taskHistory?: TaskHistoryEntry[] } | null;
+  resultData?: { deletedAtMs?: number; reopenable?: boolean; reopenBlocked?: boolean; startProblem?: { atMs: number; reason: string }; reviewDiff?: string; checks?: unknown[]; checkResults?: unknown[]; exclusions?: string[]; executionPath?: string; baselineCommit?: string; resultCommit?: string; pendingApprovals?: unknown[]; pendingQuestions?: unknown[]; startup?: unknown; startupPreflight?: unknown; integrationPlan?: unknown; applyJournal?: string; archivedAtMs?: number; dismissedAtMs?: number; worktreeDiskBytes?: number; spendLimitMicros?: number | null; budgetPaused?: boolean; taskHistory?: TaskHistoryEntry[] } | null;
   revision: number;
   mode: AssistantTaskMode;
   usage: TaskUsage | null;
@@ -221,10 +221,17 @@ export function canReopenTask(task: Pick<AssistantTask, 'status' | 'resultData'>
   return task.status === 'cancelled' && reopenAfterAttempts(task) !== null;
 }
 
+/** Why a stopped or finished job doesn't offer to reopen: nothing on a job that is over can raise its limit. */
+export function reopenBlockedReason(task: Pick<AssistantTask, 'resultData'>): string | null {
+  return task.resultData?.reopenBlocked === true
+    ? "This job reached its spend limit, or its cost wasn't reported, so it can't be reopened. Ask for the rest as a new job." : null;
+}
+
 /** What writing in a job's own thread does right now, for its empty message box. Null leaves the usual words. */
 export function taskThreadHint(task: Parameters<typeof reopenAfterAttempts>[0]): string | null {
   if (!task || typeof task.resultData?.deletedAtMs === 'number') return null;
   if (isArchivedTask(task)) return "This job is archived, so it can't run again.";
+  if (reopenBlockedReason(task)) return "This job can't be reopened: it reached its spend limit, or its cost wasn't reported.";
   if (reopenAfterAttempts(task) === null) return null;
   return `This job is ${task.status === 'done' ? 'finished' : 'stopped'}. Send a message to reopen it.`;
 }

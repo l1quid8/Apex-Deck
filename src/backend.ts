@@ -192,7 +192,9 @@ export interface Backend extends ArtifactUpdateStore {
    *  follow: null keeps the room's limit (which itself may be unlimited),
    *  0 buys exactly one reply each. */
   roomTurn(id: string, participants: string[], hops: number | null, interactiveAnswers?: boolean): Promise<void>;
-  roomStop(id: string, participant?: string): Promise<void>;
+  /** `steerAttempt` is for Steer in a job's own thread: how many attempts the job has. Every worker
+   * stops for the next message and the job isn't cancelled. */
+  roomStop(id: string, participant?: string, steerAttempt?: number): Promise<void>;
   voiceCapabilities?(): Promise<{voice_turn_correlation_v1:boolean}>;
   postCapabilities?(): Promise<{keep_default_v1:boolean; participant_holds_v1?: boolean}>;
   roomHoldPause?(id: string, participant: string): Promise<{pauseId: string}>;

@@ -121,6 +121,8 @@ export interface ParticipantMessage extends QueuedMessage {
   hostOptions?: { keepDefault?: boolean; interactiveAnswers?: boolean; skills?: string[] };
   /** Set when a job was over as this was sent: how many attempts it had. The message may start it again. */
   reopenAfter?: number;
+  /** Queued in a job's thread when the job was stopped. It waits for Resume; what is sent later passes it. */
+  held?: true;
   failed?: boolean;
   oneOff?: true;
   routing?: string;
@@ -196,6 +198,10 @@ export class ParticipantQueues {
   /** In a job's own thread: how many attempts it had if it is over and can start again, else null.
    * Undefined in any other thread. A job's workers run as one attempt, so a message waits for them all. */
   job: () => number | null | undefined = () => undefined;
+  /** Steer in a job's own thread: ends every worker's turn for the next message, without cancelling the job. */
+  interrupt?: () => Promise<void>;
+  /** How many times the job in this thread was stopped from here. */
+  private jobStops = 0;
   private serial = 0;
   private accepting: Promise<unknown> = Promise.resolve();
   private draining = false;
@@ -358,6 +364,7 @@ export class ParticipantQueues {
     if (this.connectionPaused) return "connection";
     for (const prior of this.items) {
       if (prior.id === item.id) break;
+      if (prior.held) continue;
       if (
         (prior.unmade || prior.refused) &&
         (!prior.to.length ||
@@ -366,7 +373,7 @@ export class ParticipantQueues {
       )
         return "behind";
     }
-    if (this.heldTypedMessage(item)) return "stopped";
+    if (item.held || this.heldTypedMessage(item)) return "stopped";
     const held = item.to.filter((id) => this.paused.has(id));
     return !held.length
       ? null
@@ -377,12 +384,15 @@ export class ParticipantQueues {
   get active() {
     return Object.values(this.state).includes("working");
   }
+  /** `reopenAfter` is what `job()` said when the person pressed Send, for a caller with work to do
+   * before it gets here. By then the job may have been stopped, which the message must not undo. */
   send(
     text: string,
     kind: TurnKind = "message",
     meta?: ItemMeta,
+    reopenAfter?: number | null,
   ): Promise<number> {
-    return this.enqueue(text, kind, undefined, undefined, meta);
+    return this.enqueue(text, kind, undefined, undefined, meta, undefined, reopenAfter);
   }
   sendTo(
     text: string,
@@ -399,11 +409,13 @@ export class ParticipantQueues {
     voice?: { requestId: string; canceled?: () => boolean },
     meta?: ItemMeta,
     hostOptions?: ParticipantMessage["hostOptions"],
+    written: number | null | undefined = this.job(),
   ): Promise<number> {
     const id = ++this.serial;
     const refusedAtCall = this.suspended;
     // Read as it is sent: one that waits past a later cancel must not undo it.
-    const reopenAfter = this.job() ?? undefined;
+    const reopenAfter = written ?? undefined;
+    const jobStops = this.jobStops;
     this.setState(id, this.closed ? "closed" : "preparing");
     const accepted = this.accepting
       .then(async () => {
@@ -419,7 +431,7 @@ export class ParticipantQueues {
         for (const target of ids)
           if (
             this.paused.has(target) &&
-            !this.items.some((i) => i.to.includes(target))
+            !this.items.some((i) => !i.held && i.to.includes(target))
           ) {
             this.paused.delete(target);
             this.halted.delete(target);
@@ -433,6 +445,7 @@ export class ParticipantQueues {
           ...(voice ? { voice } : {}),
           ...(hostOptions ? { hostOptions } : {}),
           ...(reopenAfter ? { reopenAfter } : {}),
+          ...(jobStops !== this.jobStops ? { held: true as const } : {}),
           ...meta,
         });
         this.setState(id, "waiting");
@@ -523,7 +536,7 @@ export class ParticipantQueues {
       for (const target of item.to)
         if (
           this.paused.has(target) &&
-          !this.items.some((i) => i.to.includes(target))
+          !this.items.some((i) => !i.held && i.to.includes(target))
         ) {
           this.paused.delete(target);
           this.halted.delete(target);
@@ -626,8 +639,7 @@ export class ParticipantQueues {
     const item = this.items.find((i) => i.id === id);
     if (!item?.failed) return;
     // Sending it again now is a new decision about the job as it is now.
-    const over = this.job();
-    if (over !== undefined) item.reopenAfter = over ?? undefined;
+    this.decideAgain(item);
     if (item.unmade) {
       if (m?.running) return;
       const remake = m ?? {
@@ -675,9 +687,21 @@ export class ParticipantQueues {
   resume(id?: string) {
     this.resumeQueue(id, true);
   }
+  /** The person sends this one again, knowing how the job stands now. */
+  private decideAgain(item: ParticipantMessage) {
+    delete item.held;
+    const over = this.job();
+    if (over !== undefined) item.reopenAfter = over ?? undefined;
+  }
+  private waiting() {
+    return new Set([...this.items, ...[...this.making.values()].map((m) => m.item)]);
+  }
   private resumeQueue(id: string | undefined, releaseParticipant: boolean) {
     if (this.closed || !this.available()) return;
     this.connectionPaused = false;
+    if (releaseParticipant)
+      for (const item of this.waiting())
+        if (item.held && (!id || item.to.includes(id))) this.decideAgain(item);
     if (id) {
       this.paused.delete(id);
       this.halted.delete(id);
@@ -754,14 +778,22 @@ export class ParticipantQueues {
     this.setState(item.id, "waiting");
     this.publish();
     try {
-      if (this.state[id] === "working") await this.stop(id);
+      await this.stopToSteer([id]);
       this.resumeQueue(id, false);
     } catch (error) {
       this.failed(error);
     }
   }
+  /** A job's workers run as one attempt, so its message waits for them all. */
+  private async stopToSteer(to: string[]) {
+    if (this.job() !== undefined && this.interrupt) {
+      if (this.active) await this.interrupt();
+      return;
+    }
+    await Promise.all(to.filter((t) => this.state[t] === "working").map((t) => this.stop(t)));
+  }
   canSteerQueued(item: ParticipantMessage): boolean {
-    return this.items.includes(item) && !item.unmade && !item.failed &&
+    return this.items.includes(item) && !item.unmade && !item.failed && !item.held &&
       !item.to.some(id => this.isParticipantHalted(id));
   }
   async steerQueued(id: number) {
@@ -773,11 +805,7 @@ export class ParticipantQueues {
     this.items = [item, ...this.items.filter((i) => i !== item)];
     this.publish();
     try {
-      await Promise.all(
-        item.to
-          .filter((t) => this.state[t] === "working")
-          .map((t) => this.stop(t)),
-      );
+      await this.stopToSteer(item.to);
       if (this.closed) return;
       item.to.forEach((t) => this.paused.delete(t));
       this.publish();
@@ -822,18 +850,27 @@ export class ParticipantQueues {
     return item.kind === "message" && !item.voice &&
       item.to.some(id => this.participantHolds.has(id) || behind?.has(id));
   }
+  /** Stop in a job's thread ends the job, whoever it was pressed for. What was queued was written for
+   * the work that ended, so it waits. The next message is a new decision, and goes straight in. */
+  private holdJob(): boolean {
+    if (this.job() === undefined) return false;
+    this.jobStops++;
+    for (const item of this.waiting()) item.held = true;
+    return true;
+  }
   async haltParticipant(id: string) {
     if (this.closed) return;
-    this.participantHolds.add(id);
+    if (!this.holdJob()) this.participantHolds.add(id);
     this.publish();
     await this.requestStop(id);
   }
   async halt(id?: string) {
     if (this.closed) return;
-    for (const t of id ? [id] : Object.keys(this.state)) {
-      this.paused.add(t);
-      this.halted.add(t);
-    }
+    if (!this.holdJob())
+      for (const t of id ? [id] : Object.keys(this.state)) {
+        this.paused.add(t);
+        this.halted.add(t);
+      }
     this.publish();
     await this.requestStop(id);
   }
@@ -883,6 +920,7 @@ export class ParticipantQueues {
           this.remove(id);
           continue;
         }
+        if (item.held) continue;
         if (item.unmade || item.refused) {
           if (!item.to.length || wholeRoom(item.kind)) break;
           item.to.forEach((t) => blocked.add(t));
