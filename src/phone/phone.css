@@ -469,6 +469,100 @@
 .ph-approval .approval-actions button.ghost { flex-basis: 100%; }
 .ph-approval pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
 
+/* Command length only affects the sheet's scroll area, never the thread. */
+.ph-command {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 17px;
+  padding: 3px 10px 10px;
+  overflow-wrap: anywhere;
+}
+.ph-command button { min-height: 44px; padding: 4px; border: none; background: transparent; }
+.ph-command-toggle {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+  text-align: left;
+  font-size: 14px;
+  font-weight: 600;
+}
+.ph-command-toggle > span:last-child { margin-left: auto; color: var(--muted); font-size: 22px; }
+.ph-command p { margin: 0 0 8px; color: var(--amber); font-size: 13px; }
+.ph-command p[role="alert"] { color: var(--danger); max-height: 12dvh; overflow: auto; }
+.ph-command-actions { display: flex; gap: 6px; flex: none; }
+.ph-command-actions button {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.2;
+  border-radius: 18px;
+  background: color-mix(in srgb, var(--text) 10%, var(--panel));
+}
+.ph-command-actions [data-answer="once"] {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--panel));
+}
+.ph-command-actions [data-answer="deny"] {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, var(--panel));
+}
+.ph-command-sheet {
+  position: fixed;
+  inset: auto 0 max(0px, 100dvh - var(--ph-height, 100dvh));
+  width: min(100%, 440px);
+  max-width: 100%;
+  max-height: min(84dvh, var(--ph-height, 84dvh));
+  margin: 0 auto;
+  padding: 8px 14px max(12px, env(safe-area-inset-bottom));
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 22px 22px 0 0;
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+.ph-command-sheet[open] { display: flex; flex-direction: column; }
+.ph-command-sheet::backdrop { background: #0009; }
+.ph-command-bar, .ph-command-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: none;
+  min-height: 36px;
+}
+.ph-command-bar { position: relative; touch-action: none; }
+.ph-command-bar::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: calc(50% - 18px);
+  width: 36px;
+  height: 4px;
+  background: var(--muted);
+  border-radius: 4px;
+}
+.ph-command-bar button, .ph-command-nav button { color: var(--accent); font-size: 14px; }
+.ph-command-context, .ph-command-nav { color: var(--muted); font-size: 13px; }
+.ph-command-context { max-height: 12dvh; overflow: auto; margin: 0 0 8px; }
+.ph-approval .ph-command-sheet pre {
+  margin: 0;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--bg);
+  border-radius: 12px;
+  padding: 12px;
+  font: 13px/1.55 ui-monospace, monospace;
+  -webkit-user-select: text;
+  user-select: text;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .ph-command-sheet[open] { animation: ph-rise 180ms ease-out; }
+}
+
 /* The composer: + for files and tools, then the message box, as in Messages. */
 .ph-composer, .ph-app .apex-agent-all .apex-agent-all-composer {
   flex: none;
