@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
-import { cleanParentId, SUB_THREADS_ANCHOR_CAPABILITY, SUB_THREADS_CAPABILITY, subThreadKey } from "../src/subThreads.ts";
+import { cleanParentId, noteStartedHere, SUB_THREADS_ANCHOR_CAPABILITY, SUB_THREADS_CAPABILITY, subThreadKey } from "../src/subThreads.ts";
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8").replace(/\r\n/g, "\n");
 const app = read("../src/App.tsx");
@@ -23,7 +23,7 @@ const quote = (text) => ({ id: text, name: "Bot", text });
 function deck({ capabilities = [SUB_THREADS_CAPABILITY, SUB_THREADS_ANCHOR_CAPABILITY], fails } = {}) {
   const seen = { calls: [], toasts: [], queued: [], opened: [] };
   const scope = {
-    cleanParentId, subThreadKey, SUB_THREADS_CAPABILITY, SUB_THREADS_ANCHOR_CAPABILITY,
+    cleanParentId, noteStartedHere, startedHere: { current: new Map() }, subThreadKey, SUB_THREADS_CAPABILITY, SUB_THREADS_ANCHOR_CAPABILITY,
     hostOfPane: () => ({ hostId: "vps" }), offlineHost: () => false, toast: (text) => seen.toasts.push(text),
     backendFor: () => ({ supports: (name) => capabilities.includes(name), call: async (command, args) => { if (fails) throw new Error(fails); seen.calls.push([command, args]); } }),
     openSubThread: (hostId, id) => seen.opened.push([hostId, id]), queueQuote: (...args) => seen.queued.push(args),

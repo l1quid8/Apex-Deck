@@ -46,6 +46,8 @@ export interface SubThreadTarget {
   branchOriginSeq?: number;
   /** When it was started. */
   startedAt?: number;
+  /** Where it was started isn't known yet, so it has no link in the conversation until it is. */
+  placeUnknown?: boolean;
 }
 
 /** The thread a sub-thread belongs to, for the link at the top of its conversation. */
@@ -84,6 +86,22 @@ export interface SubThreadRow extends SubThreadLinkable {
   updatedAt?: number;
   branchOriginSeq?: number;
   subThreadStartedAt?: number;
+  /** Its machine hasn't said where it was started yet, so its link waits rather than show in the wrong place. */
+  placeUnknown?: boolean;
+}
+
+/** Where a sub-thread started on this screen came from, kept until its machine lists it. */
+export type StartedHere = Map<string, Pick<SubThreadRow, "branchOriginSeq" | "subThreadStartedAt">>;
+
+/** Remember where one was just started. */
+export function noteStartedHere(started: StartedHere, hostId: string | undefined, id: string, anchor: SubThreadAnchor | undefined, at = Date.now()): void {
+  started.set(subThreadKey(hostId, id), { subThreadStartedAt: at, ...(anchor ? { branchOriginSeq: anchor.fromOriginSeq } : {}) });
+}
+
+/** Where a saved thread was started: what its machine lists, or else what was noted when it was started here. */
+export function startedAtPlace(row: SubThreadRow | undefined, started: StartedHere, hostId: string | undefined, id: string): Pick<SubThreadRow, "branchOriginSeq" | "subThreadStartedAt" | "placeUnknown"> {
+  if (row) return { branchOriginSeq: row.branchOriginSeq, subThreadStartedAt: row.subThreadStartedAt };
+  return started.get(subThreadKey(hostId, id)) ?? { placeUnknown: true };
 }
 
 /** The live sub-threads of one thread on its own machine, most recently used first. */
@@ -102,6 +120,7 @@ export function subThreadTargets<T extends SubThreadRow>(
     id: row.id, title: row.title, ...(used(row) ? { usedAt: used(row) } : {}),
     ...(row.branchOriginSeq !== undefined ? { branchOriginSeq: row.branchOriginSeq } : {}),
     ...(row.subThreadStartedAt ? { startedAt: row.subThreadStartedAt } : {}),
+    ...(row.placeUnknown ? { placeUnknown: true } : {}),
   }));
 }
 
@@ -124,11 +143,11 @@ export interface PlacedSubThreads { first: SubThreadTarget[]; after: Map<number,
 /**
  * Put each sub-thread under the reply it was started from. One started from the menu, or whose reply was
  * reverted away, goes after the last message that was there when it was started. With no time either, it
- * goes first. Several in one place are oldest first, so a link never moves when its thread is used.
+ * goes first. One whose machine hasn't listed it yet waits. Several in one place are oldest first, so a link never moves when its thread is used.
  */
 export function placeSubThreads(messages: readonly Pick<Message, "seq" | "originSeq" | "speaker" | "at">[], targets: readonly SubThreadTarget[]): PlacedSubThreads {
   const placed: PlacedSubThreads = { first: [], after: new Map() };
-  const oldest = [...targets].sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0) || (a.id < b.id ? -1 : 1));
+  const oldest = targets.filter((target) => !target.placeUnknown).sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0) || (a.id < b.id ? -1 : 1));
   for (const target of oldest) {
     const reply = target.branchOriginSeq === undefined ? undefined : messageAtOrigin(messages, target.branchOriginSeq);
     const started = target.startedAt;

@@ -165,7 +165,7 @@ The CLI reaches Deck through `APEX_DECK_PHONE_SOCKET`, which only **Full** agent
 ### 5.3 In-thread link (needs mockup approval)
 - **Child, top of conversation:** a quiet `↰ <parent title> ›` row that jumps to the parent and scrolls to the anchor. If seeded, show the quoted prompt and reply under it, collapsed to two lines each, expandable. It's rendered from `subThreadSeed` and isn't a message: no actions, no pin, no copy-as-message.
 - **Parent, under the anchored reply:** `↳ <child title> ›`, built from children's `branchOriginSeq`. Several children on one reply stack, oldest first.
-- **Parent, no anchor:** a child made from the menu, or whose reply was reverted away, goes after the last message that was there when it was started (`subThreadStartedAt` in the thread list, from the seed's `created_at`). One from before the seed was kept goes above the conversation.
+- **Parent, no anchor:** a child made from the menu, or whose reply was reverted away, goes after the last message that was there when it was started (`subThreadStartedAt` in the thread list, from the seed's `created_at`). One from before the seed was kept goes above the conversation. Until its machine's list has loaded, a child has no row here unless it was just started on this screen, so none shows in the wrong place.
 - These rows, including the quoted prompt and reply, live **inside the conversation**, not in the title area. The title area is unchanged and stays title only, per explicit-sub-threads §1. It's still new chrome, so send the mockup to the user before building.
 
 ## 6. Non-goals

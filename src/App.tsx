@@ -80,7 +80,7 @@ import { CodeReview } from "./CodeReview";
 import { getReviewAttention, reviewUnavailable } from "./reviewQueue";
 import { copyMenuItems, paneMenuItems, projectMenuItems, type CopyKind, type PaneMenuAction, type ProjectMenuAction } from "./paneMenu";
 import type { ReplyQuote } from "./reply.ts";
-import { canNavigateThreadCitation, cleanParentId, formatDeleteFamilyTitle, ONE_LEVEL_MAX, parentThread, readSubThreadFolds, SUB_THREADS_ANCHOR_CAPABILITY, SUB_THREADS_CAPABILITY, subThreadKey, subThreadTargets, type SubThreadRequest, type SubThreadRow, writeSubThreadFolds, type ParsedThreadCitationLink, type SubThreadDeletePreview } from "./subThreads.ts";
+import { canNavigateThreadCitation, cleanParentId, formatDeleteFamilyTitle, noteStartedHere, ONE_LEVEL_MAX, parentThread, readSubThreadFolds, startedAtPlace, type StartedHere, SUB_THREADS_ANCHOR_CAPABILITY, SUB_THREADS_CAPABILITY, subThreadKey, subThreadTargets, type SubThreadRequest, type SubThreadRow, writeSubThreadFolds, type ParsedThreadCitationLink, type SubThreadDeletePreview } from "./subThreads.ts";
 import { ProjectSidebar } from "./Sidebar";
 import { scheduledLoops } from "./scheduledSidebar.ts";
 import { runnerPanelMeta } from "./runner/desktopHost.ts";
@@ -1726,6 +1726,8 @@ export function App() {
     setOpenChat({ hostId, room: row.id });
   };
 
+  /** Where each sub-thread started in this window came from, until its machine lists it. */
+  const startedHere = useRef<StartedHere>(new Map());
   /**
    * Create an explicit one-level sub-thread under `parent`. The thread menu passes no `request` and is told by toast.
    * A message's action passes one, and gets a rejection to show itself.
@@ -1751,6 +1753,7 @@ export function App() {
     const anchor = backend.supports?.(SUB_THREADS_ANCHOR_CAPABILITY) === true ? request?.anchor : undefined;
     try {
       await backend.call("sub_thread_create", { parentId: parent.id, id, ...(anchor ? { fromSeq: anchor.fromSeq, fromOriginSeq: anchor.fromOriginSeq } : {}) });
+      noteStartedHere(startedHere.current, hostId, id, anchor);
       // Expand parent fold so the new child is visible immediately.
       const folds = readSubThreadFolds();
       const fKey = subThreadKey(hostId, parent.id);
@@ -1781,8 +1784,7 @@ export function App() {
     for (const pane of viewPanes) {
       if (pane.kind !== "chat" || (pane as Pane & { assistantTaskId?: string }).assistantTaskId || hostOfPane(pane).hostId !== hostId) continue;
       const row = rows.get(pane.id);
-      // One made a moment ago isn't in its machine's list yet, so it is placed by when it was made here.
-      rows.set(pane.id, { ...row, id: pane.id, hostId, title: pane.title, parentId: pane.parentId ?? row?.parentId, archived: pane.archived, activeAt: pane.activeAt ?? row?.updatedAt, subThreadStartedAt: row ? row.subThreadStartedAt : pane.activeAt });
+      rows.set(pane.id, { ...row, id: pane.id, hostId, title: pane.title, parentId: pane.parentId ?? row?.parentId, archived: pane.archived, activeAt: pane.activeAt ?? row?.updatedAt, ...startedAtPlace(row, startedHere.current, hostId, pane.id) });
     }
     return [...rows.values()].filter((row) => !deleting.has(row.id));
   };

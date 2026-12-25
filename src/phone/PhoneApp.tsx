@@ -139,7 +139,7 @@ import { MediaPinContext } from "../media/MediaView";
 import { usePhonePins } from "../media/artifactPins";
 import { LockRow } from "./LockRow";
 import { deleteThreadGate, deleteThreadWords, removeThreadFrom } from "./threadDelete";
-import { canNavigateThreadCitation, isThreadCitationUrl, messageAtOrigin, ONE_LEVEL_MAX, originRef, parentThread, type ParentThread, type ParsedThreadCitationLink, parseOriginRef, parseThreadCitationLink, placeSubThreads, SUB_THREADS_ANCHOR_CAPABILITY, START_NEW_SUB_THREAD, SUB_THREADS_CAPABILITY, subThreadAnchor, subThreadKey, subThreadTargets, subThreadUsed, type SubThreadAnchor, type SubThreadDeletePreview, type SubThreadRequest, type SubThreadRow, type SubThreadTarget } from "../subThreads";
+import { canNavigateThreadCitation, isThreadCitationUrl, messageAtOrigin, noteStartedHere, ONE_LEVEL_MAX, originRef, parentThread, type ParentThread, type ParsedThreadCitationLink, parseOriginRef, parseThreadCitationLink, placeSubThreads, startedAtPlace, type StartedHere, SUB_THREADS_ANCHOR_CAPABILITY, START_NEW_SUB_THREAD, SUB_THREADS_CAPABILITY, subThreadAnchor, subThreadKey, subThreadTargets, subThreadUsed, type SubThreadAnchor, type SubThreadDeletePreview, type SubThreadRequest, type SubThreadRow, type SubThreadTarget } from "../subThreads";
 import { ParentThreadLink, SubThreadLinks } from "../SubThreadLinks";
 import { AgentSheet } from "./AgentSheet";
 import { cacheLayout, layoutOnly, LiveAgents, watchAgents, loadSheetTemplates } from "./liveAgents";
@@ -816,6 +816,8 @@ export function PhoneApp() {
   const [subThreadPick, setSubThreadPick] = useState<null | { key: string; parent: AssistantVisiblePane; hostId: string; anchor?: SubThreadAnchor; quote: ReplyQuote; targets: SubThreadTarget[] }>(null);
   /** A sub-thread is being made; a second tap does nothing. */
   const subThreadBusy = useRef(false);
+  /** Where each sub-thread started on this phone came from, until its machine lists it. */
+  const startedHere = useRef<StartedHere>(new Map());
   /** A pin or unpin is on its way; one at a time, as on the desktop. */
   const { actions: pinActions, pending: pinning } = useThreadPinActions();
   const [approvalStays, setApprovalStays] = useState<Record<string, boolean>>({});
@@ -2175,7 +2177,7 @@ export function PhoneApp() {
 
   const searchJump = useRef<{ machineId: string; target: MessageTarget } | null>(null);
   /** The parent's reply to land on once it opens, from a sub-thread's ↰. */
-  const replyJump = useRef<{ room: string; originSeq: number } | null>(null);
+  const replyJump = useRef<{ hostId: string; room: string; originSeq: number } | null>(null);
   function openSearchHit(hit: MergedHit) {
     const { target, machineId } = hit;
     if (target.type !== "message" && target.type !== "room") return;
@@ -3172,6 +3174,7 @@ export function PhoneApp() {
     try {
       // The anchor is both numbers or neither.
       await host.backend.call("sub_thread_create", { parentId: parent.id, id, ...(request.anchor ? { fromSeq: request.anchor.fromSeq, fromOriginSeq: request.anchor.fromOriginSeq } : {}) });
+      noteStartedHere(startedHere.current, hId, id, request.anchor);
       let childHost = hId;
       if (!serverCatalog) {
         const child: Pane = { id, workspaceId: parent.workspaceId, kind: "chat", title: "New sub-thread", parentId: parent.id, activeAt: Date.now(), ...(parent.mount ? { mount: parent.mount } : {}) };
@@ -3224,8 +3227,7 @@ export function PhoneApp() {
     const saved = panes.filter((pane) => sessionHost(pane) === hostId).map((pane): SubThreadRow => {
       const row = listed.get(pane.id);
       listed.delete(pane.id);
-      // One made a moment ago isn't in its machine's list yet, so it is placed by when it was made here.
-      return { ...pane, hostId, parentId: pane.parentId ?? row?.parentId, trashedAt: row?.trashedAt, branchOriginSeq: row?.branchOriginSeq, subThreadStartedAt: row ? row.subThreadStartedAt : pane.activeAt };
+      return { ...pane, hostId, parentId: pane.parentId ?? row?.parentId, trashedAt: row?.trashedAt, ...startedAtPlace(row, startedHere.current, hostId, pane.id) };
     });
     return [...saved, ...listed.values()];
   }
@@ -3242,16 +3244,21 @@ export function PhoneApp() {
   function openLinkedThread(target: ParsedThreadCitationLink) {
     const host = openHostId || "local";
     const sourceId = openPane?.id ?? openChat?.id ?? "";
-    const listed = findRoom(chatView, host, target.roomId);
-    const saved = panes.find((item) => item.id === target.roomId && (sessionHost(item) || "local") === host);
-    if (!canNavigateThreadCitation(host, sourceId, target.roomId, threadRows(host)) || (!listed && !saved)) {
+    if (!canNavigateThreadCitation(host, sourceId, target.roomId, threadRows(host))) {
       setNotice("Source unavailable.");
       return;
     }
+    // A thread this phone has no screen for, as an archived one only its machine lists, must not close this one.
+    if (!pickOpenPane(panes, chatPlaces.panes, target.roomId, host, sessionHost)) {
+      setNotice(findRoom(chatView, host, target.roomId)?.archived ? "That thread is archived. Unarchive it to open it." : "Source unavailable.");
+      return;
+    }
     const originSeq = parseOriginRef(target.messageRef);
-    replyJump.current = originSeq === null ? null : { room: target.roomId, originSeq };
-    if (saved && listed?.kind !== "chat") openThread(saved.id);
+    replyJump.current = originSeq === null ? null : { hostId: host, room: target.roomId, originSeq };
+    if (panes.some((pane) => pane.id === target.roomId && sessionHost(pane) === host)) openThread(target.roomId);
     else openChatRow({ hostId: host, id: target.roomId });
+    // Two machines can each have a thread with this id: open the one on this machine.
+    setOpenHost(host);
   }
 
   /** Fork from one message on the same machine and project: the new thread keeps the history up to and including it. */
@@ -3567,9 +3574,14 @@ export function PhoneApp() {
     if (searchHighlightTimer.current !== null) window.clearTimeout(searchHighlightTimer.current);
     searchHighlightNode.current?.classList.remove("search-found");
   }, []);
+  /** The message last landed on, by thread and place. */
+  const landed = useRef<{ key: string | null; seq: string; at: number } | null>(null);
   /** Bring a message to the middle of the open thread and outline it for a moment. */
   const landOn = (element: HTMLElement) => {
     stick(false);
+    landed.current = { key: openKey, seq: element.dataset.seq ?? "", at: Date.now() };
+    // Replies of a goal or loop sit folded away: unfold down to this one.
+    for (let fold = element.closest("details"); fold; fold = fold.parentElement?.closest("details") ?? null) fold.open = true;
     element.scrollIntoView({ block: "center" });
     if (searchHighlightTimer.current !== null) window.clearTimeout(searchHighlightTimer.current);
     searchHighlightNode.current?.classList.remove("search-found");
@@ -3604,13 +3616,20 @@ export function PhoneApp() {
   useEffect(() => {
     const jump = replyJump.current;
     if (!jump) return;
-    if (tab !== "threads" || openId !== jump.room) { replyJump.current = null; return; }
+    if (tab !== "threads" || openId !== jump.room || openHostId !== jump.hostId) { replyJump.current = null; return; }
     if (!openRoom || openRoom.stale) return;
     replyJump.current = null;
     const reply = messageAtOrigin(openRoom.messages, jump.originSeq);
     const element = reply && document.querySelector<HTMLElement>(`.ph-said[data-seq="${reply.seq}"]`);
     if (element) landOn(element);
-  }, [tab, openId, openRoom]);
+  }, [tab, openId, openHostId, openRoom]);
+  // The thread's goal or loop loads on its own. Arriving just after the landing, it folds the reply away again.
+  useEffect(() => {
+    const last = landed.current;
+    if (!runner || !last || last.key !== openKey || Date.now() - last.at > 5000) return;
+    const element = document.querySelector<HTMLElement>(`.ph-said[data-seq="${last.seq}"]`);
+    if (element?.closest("details:not([open])")) landOn(element);
+  }, [runner?.id, openKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const openParentId = openPane && !openPane.assistantTaskId ? openPane.parentId ?? openChat?.parentId ?? openWork?.parentId ?? findRoom(chatView, openHostId, openPane.id)?.parentId : undefined;
   // The links between the open thread and its parent or sub-threads. They stay while the machine is away.
   const openLinks = useMemo(() => {

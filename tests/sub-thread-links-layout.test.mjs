@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import electron from 'electron';
+import { transform } from 'sucrase';
 import { createServer } from 'vite';
 import { runElectronScenario } from './helpers/electron-test.mjs';
 
@@ -19,6 +20,10 @@ test('sub-thread links: ↳ under the reply, ↰ at the top, and the way back la
     const seed={parentId:'p1',parentTitle:'Auth refactor',branchOriginSeq:11,createdAt:1000,prompt:said(true,'Key replay checks on seq?'),reply:said(false,('Use origin_seq. '+'It stays put on revert. ').repeat(40))};
     ${body}
   </script></body></html>`;
+  const phoneSource = fs.readFileSync(new URL('../src/phone/PhoneApp.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  const from = phoneSource.indexOf('  const landOn = ('), to = phoneSource.indexOf('  useEffect(() => {\n    const jump = searchJump.current;', from);
+  assert.ok(from >= 0 && to > from, "the phone's landing is where this test cuts it");
+  const landing = transform(phoneSource.slice(from, to), { transforms: ['typescript'] }).code;
   const pages = {
     '/links-desktop': page(`
       import {ChatPane} from '/src/ChatPane.tsx'; import {getBackend} from '/src/backend.ts';
@@ -36,11 +41,16 @@ test('sub-thread links: ↳ under the reply, ↰ at the top, and the way back la
         onOpenThreadCitation:target=>window.fixture.asked.push(target),onCitationRevealed:(...args)=>window.fixture.revealed.push(args),...props}));}};
       window.ready=true;`),
     '/links-phone': page(`
-      import '/src/phone/phone.css'; import {ParentThreadLink,SubThreadLinks} from '/src/SubThreadLinks.tsx';
+      import '/src/phone/phone.css'; import {ParentThreadLink,SubThreadLinks} from '/src/SubThreadLinks.tsx'; import {RunnerWork} from '/src/runner/RunnerWork.tsx';
       const h=React.createElement;
+      // The phone's own landing, cut from its source, over the real folded goal work.
+      const landed={current:null},openKey='p1',searchHighlightTimer={current:null},searchHighlightNode={current:null},stick=()=>{};
+      ${landing}
+      window.land=()=>landOn(document.querySelector('.ph-said[data-seq="3"]'));
       root.render(h('div',{className:'ph-app'},h('div',{className:'phone-frame'},h('main',{className:'ph-content ph-chat'},h('div',{className:'ph-chat-content'},
         h(ParentThreadLink,{parent:{id:'p1',title:long,open:true},seed,onOpen(){}}),
         h('section',{className:'ph-said'},h('div',{className:'ph-msg'},'Reply')),
+        h(RunnerWork,{snapshot:{kind:'goal'},count:1},h('section',{className:'ph-said','data-seq':'3'},h('div',{className:'ph-msg'},'Folded reply'))),
         h(SubThreadLinks,{targets:[{id:'c1',title:'Token reuse test'},{id:'c2',title:long}],onOpen(){}}))))));
       window.ready=true;`),
   };
@@ -108,6 +118,10 @@ test('sub-thread links: ↳ under the reply, ↰ at the top, and the way back la
           rows:[...document.querySelectorAll('.sub-link')].map(n=>{const b=n.getBoundingClientRect(),t=n.querySelector('.sub-link-title');return {h:b.height,r:b.right,whole:t.scrollWidth<=t.clientWidth+1,one:t.getBoundingClientRect().height<1.6*parseFloat(getComputedStyle(t).fontSize)};})}));
         assert.ok(g.rows.every(r=>r.h>=44&&r.h<46&&r.r<=g.frame+0.5&&r.one),'phone rows are one line, tall enough to tap and inside the screen '+JSON.stringify(g));
         assert.deepEqual(g.rows.map(r=>r.whole),[false,true,false],'phone: only the long titles are cut short '+JSON.stringify(g));
+        const folded=()=>{const n=document.querySelector('.ph-said[data-seq="3"]');return {seen:n.checkVisibility(),found:!!n.querySelector('.ph-msg.search-found')};};
+        assert.deepEqual(await run(phone,folded),{seen:false,found:false},'goal work starts folded');
+        await run(phone,()=>window.land());
+        assert.deepEqual(await run(phone,folded),{seen:true,found:true},'landing on a reply inside it unfolds it');
         app.exit(0);
       }catch(error){console.error(error.stack);app.exit(1);}
     });
