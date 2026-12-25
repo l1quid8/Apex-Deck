@@ -7,6 +7,7 @@ import {
   cardsOutOfView,
   firstUnseen,
   isAtBottom,
+  stillFollowing,
   newPill,
   owners,
   pickReadingPlace,
@@ -25,6 +26,18 @@ test("within 80px of the bottom counts as at the bottom", () => {
   assert.equal(isAtBottom(920, 1500, 500), true);
   assert.equal(isAtBottom(919, 1500, 500), false);
   assert.equal(isAtBottom(0, 1500, 500), false);
+});
+
+test("a pane that shrinks under a transcript doesn't stop it following; moving up does", () => {
+  // The side panel opens: the pane loses 200px in one frame, before the transcript could catch up.
+  assert.equal(stillFollowing(true, 1000, 1000, 1500, 300), true);
+  // A long reply arrives in one piece.
+  assert.equal(stillFollowing(true, 1000, 1000, 2400, 500), true);
+  assert.equal(stillFollowing(true, 1000, 700, 1500, 500), false, "scrolled up past the bottom's margin");
+  assert.equal(stillFollowing(true, 1000, 940, 1500, 500), true, "still within the margin");
+  // Someone reading further up stays there, whatever the pane does, until they reach the end.
+  assert.equal(stillFollowing(false, 400, 400, 1500, 300), false);
+  assert.equal(stillFollowing(false, 400, 1000, 1500, 500), true);
 });
 
 test("a transcript that is not laid out counts as at the bottom", () => {

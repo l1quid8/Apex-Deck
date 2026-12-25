@@ -90,6 +90,7 @@ test('paused loops needing attention rank as Waiting for you, ordinary pauses st
   assert.equal(loopStatus('paused', 'blocked'), 'Waiting for you');
   assert.equal(loopStatus('paused', 'stuck'), 'Waiting for you');
   assert.equal(loopStatus('paused', 'provider_error'), 'Waiting for you');
+  for (const reason of ['provider_usage', 'configuration', 'storage', 'approval', 'question']) assert.equal(loopStatus('paused', reason), 'Waiting for you', reason);
 
   const runners = {
     human: loop({ phase: 'paused', reason: 'human' }),

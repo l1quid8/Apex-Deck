@@ -21,7 +21,7 @@ test('sub-thread links: ↳ under the reply, ↰ at the top, and the way back la
     ${body}
   </script></body></html>`;
   const phoneSource = fs.readFileSync(new URL('../src/phone/PhoneApp.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
-  const from = phoneSource.indexOf('  const unfold = ('), to = phoneSource.indexOf('  useEffect(() => {\n    const jump = searchJump.current;', from);
+  const from = phoneSource.indexOf('  const landOn = ('), to = phoneSource.indexOf('  useEffect(() => {\n    const jump = searchJump.current;', from);
   assert.ok(from >= 0 && to > from, "the phone's landing is where this test cuts it");
   const landing = transform(phoneSource.slice(from, to), { transforms: ['typescript'] }).code;
   const pages = {
@@ -30,7 +30,8 @@ test('sub-thread links: ↳ under the reply, ↰ at the top, and the way back la
       const bot={id:'bot',display_name:'Opussy',persona:'',access:'read',effort:null,backend:{kind:'scripted',lines:['[pass]']}};
       // The parent was cut back once, so each message's place (seq) differs from its stable one (originSeq).
       const parent=[0,1,2,3].map(seq=>({seq,originSeq:seq+10,at:1000+seq*1000,speaker:seq%2?{kind:'bot',id:'bot'}:{kind:'human'},text:(seq%2?'Answer ':'Question ')+seq}));
-      const rooms={p1:{transcript:parent},c1:{transcript:[],subThreadSeed:seed}};
+      const runNote={seq:0,originSeq:20,at:1000,speaker:{kind:'bot',id:'apex-agent'},text:'Goal started: Review the change'};
+      const rooms={run:{transcript:[runNote]},p1:{transcript:parent},c1:{transcript:[],subThreadSeed:seed}};
       const backend={...await getBackend(),
         roomCreate:async()=>{throw Error('no room is made here');},
         roomState:async id=>({recovery_seq:1,snapshot:{participants:[bot],options:{policy:'mention',max_bot_hops:3},...rooms[id]},active:[],approvals:[]}),
@@ -41,17 +42,16 @@ test('sub-thread links: ↳ under the reply, ↰ at the top, and the way back la
         onOpenThreadCitation:target=>window.fixture.asked.push(target),onCitationRevealed:(...args)=>window.fixture.revealed.push(args),...props})));}};
       window.ready=true;`),
     '/links-phone': page(`
-      import '/src/phone/phone.css'; import {ParentThreadLink,SubThreadLinks} from '/src/SubThreadLinks.tsx'; import {RunnerWork} from '/src/runner/RunnerWork.tsx';
+      import '/src/phone/phone.css'; import {ParentThreadLink,SubThreadLinks} from '/src/SubThreadLinks.tsx';
       const h=React.createElement;
-      // The phone's own landing, cut from its source, over the real folded goal work.
-      const landed={current:null},openKey='p1',searchHighlightTimer={current:null},searchHighlightNode={current:null},stick=()=>{};
+      // The phone's own landing, cut from its source, on a goal reply followed by its sub-thread links.
+      const searchHighlightTimer={current:null},searchHighlightNode={current:null},stick=()=>{};
       ${landing}
       window.land=()=>landOn(document.querySelector('.ph-said[data-seq="3"]'));
       root.render(h('div',{className:'ph-app'},h('div',{className:'phone-frame'},h('main',{className:'ph-content ph-chat'},h('div',{className:'ph-chat-content'},
         h(ParentThreadLink,{parent:{id:'p1',title:long,open:true},seed,onOpen(){}}),
         h('section',{className:'ph-said'},h('div',{className:'ph-msg'},'Reply')),
-        h(RunnerWork,{snapshot:{kind:'goal'},count:1},h('section',{className:'ph-said','data-seq':'3'},h('div',{className:'ph-msg'},'Folded reply'))),
-        h('div',{className:'ph-fold-links'},'Links of the folded replies'),
+        h('section',{className:'ph-said','data-seq':'3'},h('div',{className:'ph-msg'},'Goal reply')),
         h(SubThreadLinks,{targets:[{id:'c1',title:'Token reuse test'},{id:'c2',title:long}],onOpen(){}}))))));
       window.ready=true;`),
   };
@@ -119,16 +119,24 @@ test('sub-thread links: ↳ under the reply, ↰ at the top, and the way back la
         await wait(deck,()=>window.fixture.revealed.length===2,'the missing reply');
         assert.deepEqual(await run(deck,()=>window.fixture.revealed[1]),['r2',false],'no notice about a source');
 
+        // A menu-created sub-thread may follow a runner note, which has no regular bot bubble.
+        await run(deck,()=>window.fixture.show('run',{subThreads:[{id:'c4',title:'Review notes',startedAt:1100}]}));
+        await wait(deck,()=>document.querySelector('.human-row[data-seq="0"] + .sub-links .sub-link-title')?.textContent==='Review notes','link after a goal start note');
+
         const phone=await open('/links-phone',393,852);
         await wait(phone,()=>window.ready&&document.querySelectorAll('.sub-link').length===3,'phone page');
         const g=await run(phone,()=>({frame:document.querySelector('.ph-chat-content').getBoundingClientRect().right,
           rows:[...document.querySelectorAll('.sub-link')].map(n=>{const b=n.getBoundingClientRect(),t=n.querySelector('.sub-link-title');return {h:b.height,r:b.right,whole:t.scrollWidth<=t.clientWidth+1,one:t.getBoundingClientRect().height<1.6*parseFloat(getComputedStyle(t).fontSize)};})}));
         assert.ok(g.rows.every(r=>r.h>=44&&r.h<46&&r.r<=g.frame+0.5&&r.one),'phone rows are one line, tall enough to tap and inside the screen '+JSON.stringify(g));
         assert.deepEqual(g.rows.map(r=>r.whole),[false,true,false],'phone: only the long titles are cut short '+JSON.stringify(g));
-        const fold=()=>{const n=document.querySelector('.ph-said[data-seq="3"]');return {seen:n.checkVisibility(),found:!!n.querySelector('.ph-msg.search-found'),under:document.querySelector('.ph-fold-links').checkVisibility()};};
-        assert.deepEqual(await run(phone,fold),{seen:false,found:false,under:true},'goal work starts folded');
+        const reply=()=>{
+          const n=document.querySelector('.ph-said[data-seq="3"]');
+          const links=n.nextElementSibling.querySelectorAll('.sub-link');
+          return {seen:n.checkVisibility(),found:!!n.querySelector('.ph-msg.search-found'),links:[...links].filter(link=>link.checkVisibility()).length};
+        };
+        assert.deepEqual(await run(phone,reply),{seen:true,found:false,links:2});
         await run(phone,()=>window.land());
-        assert.deepEqual(await run(phone,fold),{seen:true,found:true,under:false},'landing on a reply inside it unfolds it');
+        assert.deepEqual(await run(phone,reply),{seen:true,found:true,links:2},'landing highlights the reply and keeps its links visible');
         app.exit(0);
       }catch(error){console.error(error.stack);app.exit(1);}
     });

@@ -276,55 +276,36 @@ test("a tap that can't open leaves you where you are and says why", () => {
 });
 
 /** Run the phone's landing: its own effects and landOn over a small stand-in page. */
-function landing({ jump, openHostId = "mac", openId = "p", room, folds = [], runner = null, last = null }) {
-  const land = between(phone, "  /** The message last landed on", "  useEffect(() => {\n    const jump = searchJump.current;");
+function landing({ jump, openHostId = "mac", openId = "p", room }) {
+  const land = between(phone, "  const landOn = (", "  useEffect(() => {\n    const jump = searchJump.current;");
   const effects = between(phone, "  // A sub-thread's ↰ lands on the reply", "  const openParentId = openPane &&");
   const log = { asked: [], landed: [] }, replyJump = { current: jump };
-  const page = (seq) => {
-    let up = null;
-    for (const fold of folds) { const outer = up; up = Object.assign(fold, { parentElement: { closest: () => outer } }); }
-    const shut = () => folds.some((fold) => !fold.open);
-    return { dataset: { seq: String(seq) }, classList: { add() {}, remove() {} }, querySelector: () => null,
-      closest: (selector) => selector === "details" ? up : selector === "details:not([open])" ? (shut() ? up : null) : assert.fail(selector),
-      scrollIntoView: () => log.landed.push([seq, shut() ? "hidden" : "shown"]) };
-  };
-  const landed = { current: last };
+  const page = (seq) => ({
+    classList: { add() {}, remove() {} }, querySelector: () => null,
+    scrollIntoView: () => log.landed.push(seq),
+  });
   const scope = {
-    useRef: (value) => value === null ? landed : { current: value }, useEffect: (run) => { run(); }, useLayoutEffect: (run) => { run(); }, stick() {}, tab: "threads", openId, openHostId, openKey: "key", replyJump, runner, messageAtOrigin,
+    useEffect: (run) => { run(); }, stick() {}, tab: "threads", openId, openHostId, replyJump, messageAtOrigin,
     openRoom: room, searchHighlightTimer: { current: null }, searchHighlightNode: { current: null }, window: { setTimeout: () => 1, clearTimeout() {} },
     document: { querySelector: (selector) => { const seq = Number(/data-seq="(\d+)"/.exec(selector)[1]); log.asked.push(seq); return page(seq); } },
   };
   new Function(...Object.keys(scope), transform(`${land}\n${effects}`, { transforms: ["typescript"] }).code)(...Object.values(scope));
-  return { ...log, jump: replyJump.current, last: landed.current };
+  return { ...log, jump: replyJump.current };
 }
 const jump = { hostId: "mac", room: "p", originSeq: 7 };
 const loaded = { messages: [human(0, 10, 0), bot(3, 60, 7)] };
 
 test("↰ lands on the reply once the parent has loaded, by its stable place", () => {
-  assert.deepEqual(landing({ jump, room: null }), { asked: [], landed: [], jump, last: null }, "waits for the thread");
+  assert.deepEqual(landing({ jump, room: null }), { asked: [], landed: [], jump }, "waits for the thread");
   assert.deepEqual(landing({ jump, room: { ...loaded, stale: true } }).jump, jump, "and for the fresh copy");
   const there = landing({ jump, room: loaded });
-  assert.deepEqual([there.landed, there.jump], [[[3, "shown"]], null]);
+  assert.deepEqual([there.landed, there.jump], [[3], null]);
   assert.deepEqual(landing({ jump: { ...jump, originSeq: 5 }, room: loaded }).landed, [], "a reverted reply just opens the parent");
 });
 
 test("swiping to a same-id thread on another machine before the parent loads drops the jump", () => {
-  assert.deepEqual(landing({ jump, openHostId: "vps", room: loaded }), { asked: [], landed: [], jump: null, last: null });
-  assert.deepEqual(landing({ jump, openId: "other", room: loaded }), { asked: [], landed: [], jump: null, last: null });
-});
-
-test("a reply folded into goal or loop work is unfolded, also when the fold arrives later", () => {
-  const folds = [{ open: false }, { open: false }];
-  assert.deepEqual(landing({ jump, room: loaded, folds }).landed, [[3, "shown"]]);
-  const late = (more) => {
-    const fold = { open: false };
-    const { landed, last } = landing({ jump: null, room: loaded, folds: [fold], runner: { id: "r" }, last: { key: "key", seq: "3", at: Date.now(), fold: null, ...(typeof more === "function" ? more(fold) : more) } });
-    return [fold.open, landed, last !== null];
-  };
-  assert.deepEqual(late(), [true, [[3, "shown"]], true]);
-  assert.deepEqual(late({ at: Date.now() - 600000 }), [true, [], true], "however late it opens, without moving you");
-  assert.deepEqual(late((fold) => ({ fold })), [false, [], true], "a fold you closed yourself stays closed");
-  assert.deepEqual(late({ key: "another thread" }), [false, [], false], "done with once you leave");
+  assert.deepEqual(landing({ jump, openHostId: "vps", room: loaded }), { asked: [], landed: [], jump: null });
+  assert.deepEqual(landing({ jump, openId: "other", room: loaded }), { asked: [], landed: [], jump: null });
 });
 
 /** The desktop's jump, from App's own code, with the real check of who may link to whom. */
@@ -357,14 +338,21 @@ test("a press on the desktop opens the parent on its own machine and asks for th
   }
 });
 
-test("the phone draws the rows in the conversation, and after a folded run of goal replies", () => {
+test("phone goal and loop replies each keep their sub-thread links after the message", () => {
   assert.match(phone, /className="ph-chat-content">\n\s*\{props\.parentThread && linksReady && <ParentThreadLink/);
-  assert.match(phone, /renderMessage\(message\),\.\.\.linksAfter\(message\)\]/);
-  // Goal replies 1 and 2 are one fold. Open, each link is under its own reply; folded, they are all under the fold.
-  const js = transform(`const draw = (message, index) => {\n${between(phone, "          if(props.runner?.replySeqs?.includes(message.seq)){", "          return [...cutIn,renderMessage(message)")}return [];};`, { transforms: ["typescript", "jsx"], jsxRuntime: "classic" }).code;
-  const React = { createElement: (type, props, ...children) => ({ type, className: props?.className, children: children.flat() }) };
-  const draw = (linked) => new Function("React", "RunnerWork", "props", "cutIn", "renderMessage", "linksAfter", `${js}\nreturn props.messages.flatMap(draw);`)(React, "fold", { runner: { replySeqs: [1, 2] }, messages: [bot(1), bot(2), human(3)] }, [], (row) => `said ${row.seq}`, (row) => linked.includes(row.seq) ? [`link ${row.seq}`] : []);
-  assert.deepEqual(draw([1, 2]), [{ type: "fold", className: undefined, children: ["said 1", "link 1", "said 2", "link 2"] }, { type: "div", className: "ph-fold-links", children: ["link 1", "link 2"] }]);
-  assert.deepEqual(draw([]).map((part) => part.type), ["fold"]);
+  const links = between(phone, "  const linksReady = ", "  const paused = props.link.status");
+  const row = between(phone, "          const cutIn=props.compaction", "        })}");
+  const js = transform(`${links}\nreturn props.messages.flatMap((message, index) => {\n${row}\n});`, { transforms: ["typescript", "jsx"], jsxRuntime: "classic" }).code;
+  const draw = new Function("props", "useMemo", "placeSubThreads", "React", "SubThreadLinks", "renderMessage", "compactedLine", js);
+  const React = { createElement: (_, props) => ids(props.targets).join(",") };
+  for (const kind of ["goal", "loop"]) {
+    const props = {
+      loaded: true, runner: { kind, replySeqs: [1, 2] }, compaction: { upto: 1 },
+      messages: [bot(1, 10, 7), bot(2, 20, 8), human(3, 30, 9)],
+      subThreads: [child("first", { branchOriginSeq: 7 }), child("second", { branchOriginSeq: 8 })],
+    };
+    const rows = draw(props, make => make(), placeSubThreads, React, "links", m => `said ${m.seq}`, () => "cut");
+    assert.deepEqual(rows, ["said 1", "first", "cut", "said 2", "second", "said 3"], kind);
+  }
   assert.match(phone, /if \(!openPane \|\| openPane\.assistantTaskId \|\| viewingPending\) return null;/);
 });

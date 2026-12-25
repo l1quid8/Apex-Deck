@@ -1151,8 +1151,6 @@
 /* The ↰ and ↳ links to a sub-thread's parent and a thread's sub-threads, tall enough to tap. */
 .ph-chat-content .sub-links { max-width: 100%; margin: 0 0 12px; }
 .ph-chat-content .ph-said + .sub-links { margin-top: -10px; }
-/* Opened, goal or loop work shows each link under its own reply instead. */
-.runner-work[open] + .ph-fold-links { display: none; }
 .ph-chat-content .sub-link { min-height: 44px; gap: 8px; padding: 8px; font-size: 14px; }
 .ph-chat-content .sub-link-quote { min-height: 44px; margin: 0 0 0 5px; padding: 2px 0 2px 12px; font-size: 13.5px; }
 .ph-said > .message-actions { flex-wrap: nowrap; gap: 0; }

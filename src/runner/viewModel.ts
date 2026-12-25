@@ -1,5 +1,4 @@
 import type { RunnerLimitKind, RunnerSnapshot } from './types.ts';
-import { formatInterval } from './types.ts';
 
 export interface RunnerViewModel {
   id: string;
@@ -21,21 +20,14 @@ export interface RunnerViewModel {
   waiting: boolean;
   paused: boolean;
   running: boolean;
-  intervalSeconds?: number;
   nextRunAt?: number | null;
   countdown?: string;
   /** True only when the worker reported real criteria; never fabricated from usage. */
   hasChecklist: boolean;
   checklistDone: number;
   checklistTotal: number;
-  /** Descriptive current activity, used when there is no checklist. */
-  activityLine: string;
-  /** Quiet compact transcript label; empty once the run is over. */
-  headerPillLabel: string;
   isTerminal: boolean;
   isCheckIn: boolean;
-  elapsedLabel: string;
-  scheduleLabel: string;
 }
 
 function formatCountdown(nextRunAt: number | null | undefined, nowMs: number): string {
@@ -47,16 +39,11 @@ function formatCountdown(nextRunAt: number | null | undefined, nowMs: number): s
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
-/** "2m 40s" for a short run, "1h 04m" past an hour. Empty before any time passed. */
-export function formatElapsed(elapsedMs: number): string {
-  if (!Number.isFinite(elapsedMs) || elapsedMs < 1000) return '';
-  const totalSec = Math.floor(elapsedMs / 1000);
-  const h = Math.floor(totalSec / 3600);
-  const m = Math.floor((totalSec % 3600) / 60);
-  const s = totalSec % 60;
-  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m`;
-  if (m > 0) return `${m}m ${String(s).padStart(2, '0')}s`;
-  return `${s}s`;
+/** "at 10:42 PM", or "tomorrow at 9:00 AM": when a loop runs next. A loop is never more than a day apart. */
+export function nextRunLabel(at: number): string {
+  const when = new Date(at);
+  const time = when.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  return when.toDateString() === new Date().toDateString() ? `at ${time}` : `tomorrow at ${time}`;
 }
 
 export function runnerView(snapshot: RunnerSnapshot | null, nowMs: number): RunnerViewModel | null {
@@ -65,7 +52,7 @@ export function runnerView(snapshot: RunnerSnapshot | null, nowMs: number): Runn
   const hardLimit = limitKind === 'cost' || limitKind === 'invocations' || (snapshot.reason === 'limit' && limitKind == null);
   const waiting = snapshot.phase === 'waiting';
   const isCheckIn = snapshot.phase === 'paused' && !hardLimit && (limitKind === 'check_in' || snapshot.reason === 'stuck');
-  const needsYou = waiting || hardLimit || isCheckIn || ['blocked','stuck','provider_error','provider_usage','configuration'].includes(snapshot.reason);
+  const needsYou = waiting || hardLimit || isCheckIn || ['approval','question','blocked','stuck','provider_error','provider_usage','configuration','storage'].includes(snapshot.reason);
   const limitHit = hardLimit || snapshot.reason === 'limit' || snapshot.reason === 'provider_usage';
   const obj = snapshot.objective ?? snapshot.prompt ?? '';
   const checklist = snapshot.checkpoint?.criteria;
@@ -94,33 +81,6 @@ export function runnerView(snapshot: RunnerSnapshot | null, nowMs: number): Runn
   const isTerminal = snapshot.phase === 'completed' || snapshot.phase === 'ended';
   const canResume = snapshot.phase === 'paused' && !hardLimit;
 
-  // Descriptive activity, never a fake ratio: only the worker's own words, else a plain state word.
-  let activityLine = '';
-  if (snapshot.kind === 'goal') {
-    activityLine = snapshot.checkpoint?.next || snapshot.checkpoint?.done || 'Working';
-  } else if (snapshot.phase === 'scheduled') {
-    activityLine = 'Monitoring';
-  } else {
-    activityLine = snapshot.checkpoint?.next || snapshot.checkpoint?.done || 'Working';
-  }
-  if (waiting) activityLine = 'Waiting for you';
-  else if (isTerminal) activityLine = snapshot.phase === 'completed' ? 'Goal completed' : 'Ended';
-  else if (hardLimit) activityLine = limitKind === 'cost' ? 'Cost cap reached' : limitKind === 'invocations' ? 'Call cap reached' : 'Limit reached';
-  else if (snapshot.phase === 'paused') activityLine = isCheckIn ? 'Check-in' : 'Paused';
-
-  const scheduleLabel = snapshot.kind === 'loop' && snapshot.intervalSeconds ? `Every ${formatInterval(snapshot.intervalSeconds)}` : '';
-
-  let headerPillLabel = '';
-  if (!isTerminal) {
-    const name = snapshot.kind === 'goal' ? 'Goal' : 'Loop';
-    const tail = hardLimit
-      ? 'Limit hit'
-      : snapshot.kind === 'loop'
-        ? (snapshot.intervalSeconds ? formatInterval(snapshot.intervalSeconds) : 'Scheduled')
-        : hasChecklist ? `${checklistDone}/${checklistTotal}` : (needsYou ? 'Waiting for you' : snapshot.phase === 'paused' ? 'Paused' : 'Working');
-    headerPillLabel = `${name} · ${tail}`;
-  }
-
   return {
     id: snapshot.id,
     kind: snapshot.kind,
@@ -137,17 +97,12 @@ export function runnerView(snapshot: RunnerSnapshot | null, nowMs: number): Runn
     waiting,
     paused: snapshot.phase === 'paused',
     running: snapshot.phase === 'running' || snapshot.phase === 'scheduled',
-    intervalSeconds: snapshot.intervalSeconds,
     nextRunAt: snapshot.nextRunAt ?? null,
     countdown: snapshot.nextRunAt ? formatCountdown(snapshot.nextRunAt, nowMs) : undefined,
     hasChecklist,
     checklistDone,
     checklistTotal,
-    activityLine,
-    headerPillLabel,
     isTerminal,
     isCheckIn,
-    elapsedLabel: isTerminal ? formatElapsed((snapshot.deadlineAt && snapshot.deadlineAt < nowMs ? snapshot.deadlineAt : nowMs) - snapshot.startedAt) : formatElapsed(nowMs - snapshot.startedAt),
-    scheduleLabel,
   };
 }
