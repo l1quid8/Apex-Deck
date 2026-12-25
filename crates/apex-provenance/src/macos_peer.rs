@@ -219,6 +219,12 @@ mod tests {
         let mut installed = SealedFiles::default();
         app.settle();
         assert!(app.accepted(&mut installed));
+        // Kept, so an unchanged app costs the next connection no full read.
+        let path = app.peer().path().unwrap();
+        assert_eq!(path, app.root.join("Deck.app"));
+        installed
+            .check(&app.rule, &path, || Err("read in full again".into()))
+            .unwrap();
         assert!(app.accepted(&mut installed));
 
         let page = app.file("Resources/page.js");

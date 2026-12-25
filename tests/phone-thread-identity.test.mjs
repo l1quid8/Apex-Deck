@@ -82,7 +82,7 @@ test('a Work thread\'s queued rows and Edit stay on their own machine when anoth
   let queued={},drafts={},quotes={};const notices=[],posts=[];
   const hosts=['A','B'].map(id=>({machine:{id},supports:()=>false,connection:{get:()=>({status:'online'})},backend:{roomTargets:async()=>['bot'],roomPostTo:async(room,text,to)=>{posts.push({id,room,text,to})},roomStop:async()=>{}}}));
   const env={machineThreadKey,threadKey,ParticipantQueues,queuedSticky,attachedImages,postFromPhone,splitTldr,quotesBack,giveBack,emptyDraft:()=>({text:'',files:[]}),
-  queues:{current:new Map()},hostsRef:{current:hosts},voiceRoomsRef:{current:{panes:[]}},roomRef:{current:{id:'shared',hostId:'A',participants:[{id:'bot',display_name:'Bot'}],policy:'everyone'}},busyRef:{current:{}},queuedDrafts:{current:new Map()},rostersRef:{current:new Map()},
+  queues:{current:new Map()},hostsRef:{current:hosts},voiceRoomsRef:{current:{panes:[]}},roomRef:{current:{id:'shared',hostId:'A',participants:[{id:'bot',display_name:'Bot'}],policy:'everyone'}},busyRef:{current:{}},queuedDrafts:{current:new Map()},shareDrafts:{delivered(){},returned(){}},rostersRef:{current:new Map()},
   openHostId:'A',setQueued:fn=>queued=fn(queued),setDrafts:fn=>drafts=fn(drafts),setQuotes:fn=>quotes=fn(quotes),setNotice:n=>notices.push(n),words:String,toLink:x=>x};
   const h=new Function('env',`with(env){${code};return {queueFor,unqueue}}`)(env);
   const a=h.queueFor('shared','A');a.started('bot');await a.send('A private queued text');
@@ -150,7 +150,7 @@ test('a queued Work message picks its bots with its own machine\'s rules, not th
   const hosts=['A','B'].map(id=>({machine:{id},supports:()=>false,connection:{get:()=>({status:'online'})},backend:{roomTargets:async(room,text)=>{targetCalls.push({id,room,text});return text.includes('@One')?['one']:['one','two']},roomPostTo:async()=>{},roomStop:async()=>{}}}));
   const people=[{id:'one',display_name:'One'},{id:'two',display_name:'Two'}];
   const env={machineThreadKey,ParticipantQueues,queuedSticky,attachedImages,postFromPhone,splitTldr,quotesBack,giveBack,emptyDraft:()=>({text:'',files:[]}),queues:{current:new Map()},hostsRef:{current:hosts},voiceRoomsRef:{current:{panes:[]}},
-    roomRef:{current:{id:'shared',hostId:'A',participants:people,policy:'everyone'}},busyRef:{current:{}},queuedDrafts:{current:new Map()},useRef:current=>({current}),
+    roomRef:{current:{id:'shared',hostId:'A',participants:people,policy:'everyone'}},busyRef:{current:{}},queuedDrafts:{current:new Map()},shareDrafts:{delivered(){},returned(){}},useRef:current=>({current}),
     setQueued:fn=>{queued=fn(queued)},setDrafts:fn=>{drafts=fn(drafts)},setQuotes:fn=>{quotes=fn(quotes)},setNotice:()=>{},words:String,toLink:x=>x};
   env.room=env.roomRef.current;
   const h=new Function('env',`with(env){${code};return {queueFor}}`)(env);
@@ -181,7 +181,7 @@ test('an offscreen Work queue keeps an untagged follow-up behind its own pending
     // message follows it there.
     const hosts=['A','B'].map(id=>({machine:{id},supports:()=>false,connection:{get:()=>({status:'online'})},backend:{roomTargets:async(room,text)=>{targetCalls.push({id,room,text});return text.includes('@One')?['one']:remembered.get(id)??['two']},roomPostTo:async(room,text,to)=>{posts.push({id,room,text,to});remembered.set(id,to)},roomStop:async()=>{}}}));
     const env={machineThreadKey,ParticipantQueues,queuedSticky,attachedImages,postFromPhone,splitTldr,quotesBack,giveBack,emptyDraft:()=>({text:'',files:[]}),queues:{current:new Map()},hostsRef:{current:hosts},voiceRoomsRef:{current:{panes:[]}},
-      roomRef:{current:{id:'shared',hostId:'A',participants:people,policy:'mention'}},busyRef:{current:{}},queuedDrafts:{current:new Map()},useRef:current=>({current}),
+      roomRef:{current:{id:'shared',hostId:'A',participants:people,policy:'mention'}},busyRef:{current:{}},queuedDrafts:{current:new Map()},shareDrafts:{delivered(){},returned(){}},useRef:current=>({current}),
       setQueued:()=>{},setDrafts:()=>{},setQuotes:()=>{},setNotice:()=>{},words:String,toLink:x=>x};
     env.room=env.roomRef.current;
     const h=new Function('env',`with(env){${code};return {queueFor}}`)(env);
