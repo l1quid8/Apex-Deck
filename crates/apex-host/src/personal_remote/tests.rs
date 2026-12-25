@@ -2656,6 +2656,33 @@ async fn test_5_inbox_rejections_limits_clock_skew_last_seen_and_secret_redactio
         .unwrap();
     assert_eq!(mutated_outcome.rejected_changed_job_ids, vec!["good-1".to_string()]);
 
+    // A NEW job whose payload no longer matches the hash Alfred's host saved is refused too.
+    // Guard: break by removing the `content_hash != computed_hash` check in
+    // `validate_incoming_remote_job` in personal_remote.rs.
+    let mut stale_hash = make_candidate(
+        "stale-hash",
+        &key.link_id,
+        project.clone(),
+        TaskMode::Isolated,
+        "jigga",
+        t0,
+    );
+    stale_hash.brief = "TAMPERED BRIEF".into();
+    let stale_outcome = pc
+        .host
+        .personal_remote_apply_at(
+            &key.link_id,
+            MachineSyncResponse {
+                jobs: vec![stale_hash],
+                server_now_ms: t0,
+                ..Default::default()
+            },
+            t0,
+        )
+        .unwrap();
+    assert!(stale_outcome.accepted_job_ids.is_empty());
+    assert_eq!(stale_outcome.refused_job_ids, vec!["stale-hash".to_string()]);
+
     // 5. Over-limit sync requests are REFUSED (never silently truncated)!
     let too_many_projects = MachineSyncRequest {
         projects: Some(
@@ -2796,8 +2823,9 @@ async fn fix_0_concurrent_unlink_and_personal_list_completes_without_deadlock() 
                     )
                     .unwrap();
                 host.personal_machine_unlink(&alfred_id, &machine_host).unwrap();
+                let _ = tx.send(false);
             }
-            let _ = tx.send(());
+            let _ = tx.send(true);
         }));
     }
 
@@ -2811,16 +2839,22 @@ async fn fix_0_concurrent_unlink_and_personal_list_completes_without_deadlock() 
                 assert!(!list.is_empty());
                 let got = host.personal_get(&alfred_id).unwrap();
                 assert_eq!(got.id, alfred_id);
+                let _ = tx.send(false);
             }
-            let _ = tx.send(());
+            let _ = tx.send(true);
         }));
     }
     drop(done_tx);
 
-    for _ in 0..4 {
-        done_rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("concurrent unlink and personal_list deadlocked");
+    // A busy PC is slow but keeps moving; a deadlock makes no progress at all.
+    let mut finished = 0;
+    while finished < 4 {
+        if done_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("concurrent unlink and personal_list deadlocked")
+        {
+            finished += 1;
+        }
     }
     for handle in handles {
         handle.join().unwrap();

@@ -1181,11 +1181,48 @@ async fn test_18f_revoked_device_cannot_link_and_unreadable_devices_json_fails_c
     assert_eq!(closed_with(&rev_conn).await.0, close::NOT_PAIRED);
     rev_ep.close().await;
 
-    // Shut down the initial VPS daemon, corrupt devices.json, and restart a fresh Daemon on the
-    // same data folder so Devices::open loads the corrupt registry and fails closed.
+    // A LIVE link whose key is listed as revoked in devices.json is refused as well.
+    // Guard: break by making `Devices::lookup_status` ignore revoked ids (devices.rs).
+    let linked_id = SecretKey::from_bytes(&secret).public().to_string();
     vps_accept.abort();
     vps_ep.close().await;
     vps.daemon.host.shutdown();
+    let registry_path = vps.data.join("devices.json");
+    let mut registry: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&registry_path).unwrap()).unwrap();
+    let revoked_entry = registry.to_string().replace(&revoked_id, &linked_id);
+    assert!(revoked_entry.contains(&linked_id));
+    registry = serde_json::from_str(&revoked_entry).unwrap();
+    std::fs::write(&registry_path, registry.to_string()).unwrap();
+    let paths = HostPaths {
+        data: vps.data.clone(),
+        downloads: None,
+    };
+    let host = isolated_host_assuming_verified_ui(paths.clone(), tokio::runtime::Handle::current());
+    let daemon = Arc::new(Daemon::for_harness(host, &paths).unwrap());
+    let vps_ep = remote::bind(remote::key(&vps.data).unwrap(), None, 0)
+        .await
+        .unwrap();
+    let vps_accept = tokio::spawn(remote::accept(Arc::clone(&daemon), vps_ep.clone()));
+    let listed_ep = remote::bind(SecretKey::from_bytes(&secret), None, 0)
+        .await
+        .unwrap();
+    let listed_conn = listed_ep
+        .connect(local_endpoint_addr(&vps_ep), remote::ALPN)
+        .await
+        .unwrap();
+    let refused = tokio::time::timeout(Duration::from_secs(5), closed_with(&listed_conn)).await;
+    assert_eq!(
+        refused.expect("a revoked key must be refused at once").0,
+        close::NOT_PAIRED
+    );
+    listed_ep.close().await;
+
+    // Shut down that daemon, corrupt devices.json, and restart a fresh Daemon on the
+    // same data folder so Devices::open loads the corrupt registry and fails closed.
+    vps_accept.abort();
+    vps_ep.close().await;
+    daemon.host.shutdown();
 
     std::fs::write(vps.data.join("devices.json"), b"{not valid json!!!").unwrap();
     let corrupt_paths = HostPaths {
