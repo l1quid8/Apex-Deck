@@ -124,9 +124,9 @@ export function commandBackend(transport: Transport, shell: Shell): Backend {
       const amount = await call<unknown>("room_bot_balance", { room, participant });
       return typeof amount === "number" && Number.isFinite(amount) ? amount : null;
     },
-    roomPlanReset: (room, tool, credit, key, account) => call("room_plan_reset", { room, tool, credit, key, ...(account ? { account } : {}) }),
+    roomPlanReset: (room, tool, credit, key, account) => call("room_plan_reset", { room, tool, credit, key, ...(account === undefined ? {} : { account: account ?? "" }) }),
     usageSnapshot: () => call<import("./types").UsageSnapshot>("usage_snapshot", {}),
-    usagePlanReset: (tool, credit, key, account) => call<import("./types").UsageResetReply>("usage_plan_reset", { tool, credit, key, ...(account ? { account } : {}) }),
+    usagePlanReset: (tool, credit, key, account) => call<import("./types").UsageResetReply>("usage_plan_reset", { tool, credit, key, ...(account === undefined ? {} : { account: account ?? "" }) }),
     autoResetsGet: () => call<import("./types").AutoResetsState>("auto_resets_get", {}),
     autoResetsSet: (enabled) => call<import("./types").AutoResetsState>("auto_resets_set", { enabled }),
     autoResetsSeen: (notice, results) => call<import("./types").AutoResetsState>("auto_resets_seen", { notice, results }),

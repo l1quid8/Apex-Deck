@@ -62,7 +62,7 @@ export function QuickResets({ credits, windows, provider, tool, backend, use }: 
   /** The credit being asked about; null for the provider's pick, undefined when not asking. */
   const [asking, setAsking] = useState<ResetCredit | null | undefined>(undefined);
   /** Whose credit is being asked about. A later sign-in must not change it. */
-  const askedFor = useRef<string | null>(null);
+  const askedFor = useRef("");
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<{ text: string; good: boolean } | null>(null);
   const [tip, setTip] = useState<{ credit: ResetCredit; at: DOMRect } | null>(null);
@@ -83,10 +83,14 @@ export function QuickResets({ credits, windows, provider, tool, backend, use }: 
         setStatus({ text: outcomeLine(outcome, provider).text, good: outcome === "reset" || outcome === "already_redeemed" });
         setAsking(undefined);
       })
-      .catch((error) => setStatus({ text: `Couldn't use the ${provider} reset: ${error instanceof Error ? error.message : String(error)}`, good: false }))
+      .catch((error) => {
+        setStatus({ text: `Couldn't use the ${provider} reset: ${error instanceof Error ? error.message : String(error)}`, good: false });
+        // Asking again starts from the list as it is now, which can be another account's.
+        setAsking(undefined);
+      })
       .finally(() => setBusy(false));
   };
-  const ask = (credit: ResetCredit | null) => { setTip(null); setStatus(null); askedFor.current = credits.account ?? null; setAsking(credit); };
+  const ask = (credit: ResetCredit | null) => { setTip(null); setStatus(null); askedFor.current = credits.account ?? ""; setAsking(credit); };
 
   const card = (credit: ResetCredit) => {
     const soon = credit.expires_at != null && credit.expires_at - now < SOON_SECONDS;

@@ -42,13 +42,21 @@ async function resetsKeepTheirAccount(Component, trigger, name) {
   check(button('Use reset'), name + ' question stays open');
   button('Use reset').click();
   await wait(() => document.body.innerText.includes('another account is signed in now.'), name + ' refusal shown');
-  button('Cancel').click();
-  await wait(() => button('Use'), name + ' credits again');
+  await wait(() => button('Use') && !button('Use reset'), name + ' question closes and the credits show again');
   button('Use').click();
   await wait(() => button('Use reset'), name + ' second question');
   button('Use reset').click();
   await wait(() => asked.length === 2, name + ' second try');
   check(JSON.stringify(asked) === JSON.stringify([['same', 'first'], ['same', 'second']]), name + ': ' + JSON.stringify(asked));
+  // A list that came without a mark says so, rather than passing for an older app's.
+  await wait(() => button('Use') && !button('Use reset'), name + ' closes again');
+  show(undefined);
+  await new Promise(r => setTimeout(r, 60));
+  button('Use').click();
+  await wait(() => button('Use reset'), name + ' third question');
+  button('Use reset').click();
+  await wait(() => asked.length === 3, name + ' third try');
+  check(asked[2][1] === '', name + ' unmarked: ' + JSON.stringify(asked[2]));
 }
 
 async function accessWaitSurvivesReopening() {
@@ -56,7 +64,7 @@ async function accessWaitSurvivesReopening() {
   let config = { id: 'opus', display_name: 'Opus', backend: { kind: 'agent', tool: 'claude_code', model: null }, access: 'ask' };
   let turn = 100, fail = false, sheet = 0;
   const render = () => root.render(e(BotSheet, { key: 'sheet' + sheet, who: { id: 'opus', display_name: 'Opus', look: { seed: 'null', color: '#ff8200' } }, config, reported: [], apiModels: [],
-    status: '', statusWarn: false, working: turn !== undefined, asking: false, meters: [], shared: '', tokens: '', resets: null, offline: '', accessEditable: true,
+    status: '', statusWarn: false, working: turn !== undefined, asking: false, turn, meters: [], shared: '', tokens: '', resets: null, offline: '', accessEditable: true,
     accessFrom: heldAccess(held, 'opus', turn), onAccessFrom: from => holdAccess(held, 'opus', turn, from),
     onSave: async change => { if (fail) throw Error('offline'); config = withPhoneChange(config, change, [], []); render(); }, onMention() {}, onStop() {}, onClose() {} }));
   const pick = text => [...document.querySelectorAll('[aria-label=Access] button')].find(b => b.textContent.trim() === text).click();
@@ -77,6 +85,11 @@ async function accessWaitSurvivesReopening() {
   await wait(waits, 'waits again');
   turn = undefined; await reopen();
   check(!waits(), 'nothing waits once the reply ends');
+  turn = 300; await reopen();
+  pick(config.access === 'full' ? 'Ask' : 'Full');
+  await wait(waits, 'a change during the next reply waits');
+  turn = 301; render();
+  await wait(() => !waits(), 'a queued reply that starts as the last ends has the new access');
   turn = 200; await reopen();
   check(!waits(), 'the next reply already has the new access');
 }

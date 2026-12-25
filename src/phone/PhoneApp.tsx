@@ -5,6 +5,7 @@ import { PhoneComposerRow } from '../ThreadComposer';
 import { WorkspaceTaskDetails } from '../WorkspaceTaskDetails';
 import { projectTaskKey } from '../apexAgentTaskView.ts';
 import { addTokenUsage } from "../tokenUsage";
+import { spendOnce } from "../resetCredits";
 import { gatewayPlan, planProvider, planModel } from "../gatewayTelemetry";
 import '../runner/runner.css';
 import { useRunner } from '../runner/useRunner.ts';
@@ -5166,14 +5167,11 @@ export function PhoneApp() {
                 const resetBackend = phoneHost(openLink.id)?.backend;
                 const spend = resetBackend?.roomPlanReset;
                 if (!provider || !credits || !resetBackend || !spend || gatewayPlan(config)) return null;
-                return <PhoneResets compact={compactAgent} credits={credits} windows={planOf(room.plans, provider, planModel(config)) ?? []} provider={toolName(provider)} tool={provider} backend={resetBackend} offline={openLink.status !== "online" ? downLine(openLink) : ""} use={(credit, account) => {
-                  const which = `${openLink.id}:${provider}:${account ?? ""}:${credit?.id ?? ""}`;
-                  const key = resetKeys.current.get(which) ?? crypto.randomUUID();
-                  resetKeys.current.set(which, key);
-                  return spend(room.id, provider, credit?.id ?? null, key, account).then((outcome) => { resetKeys.current.delete(which); return outcome; });
-                }} />;
+                return <PhoneResets compact={compactAgent} credits={credits} windows={planOf(room.plans, provider, planModel(config)) ?? []} provider={toolName(provider)} tool={provider} backend={resetBackend} offline={openLink.status !== "online" ? downLine(openLink) : ""} use={(credit, account) =>
+                  spendOnce(resetKeys.current, `${openLink.id}:${provider}`, credit, (key) => spend(room.id, provider, credit?.id ?? null, key, account))} />;
               })()}
               offline={openLink.status !== "online" ? downLine(openLink) : ""}
+              turn={turn?.startedAt}
               accessFrom={heldAccess(accessHeld.current, `${openLink.id}:${room.id}:${who.id}`, turn?.startedAt)}
               onAccessFrom={(from) => holdAccess(accessHeld.current, `${openLink.id}:${room.id}:${who.id}`, turn?.startedAt, from)}
               onSave={(change) => openChat ? saveChatTurn(openChat, who.id)({ change, reported, apiModels }) : saveTurn(room.id, openLink.id, who.id)({ change, reported, apiModels })}
@@ -5708,6 +5706,8 @@ function BotSheet(props: {
   extra?: ReactNode;
   /** A Work thread's bot can change Access here; a chat's Access is fixed. */
   accessEditable?: boolean;
+  /** When the running reply began. */
+  turn?: number;
   /** The Access the running reply started with, when it was changed during it. */
   accessFrom?: Access | null;
   onAccessFrom?(from: Access): void;
@@ -5751,6 +5751,9 @@ function BotSheet(props: {
   }, [savedModel, savedEffort, savedSpeed, savedAccess, settled]);
   // Once the reply ends the bot starts its next one with the new Access, so nothing waits any more.
   useEffect(() => { if (!props.working) setAccessFrom(null); }, [props.working]);
+  // A queued reply can start right as the last one ends, with no pause between them.
+  const heldFrom = props.accessFrom ?? null;
+  useEffect(() => setAccessFrom(heldFrom), [props.turn]); // eslint-disable-line react-hooks/exhaustive-deps
   const choices = tool ? modelChoices(tool, props.reported) : backend.kind === "open_ai_compatible" ? apiModelChoices(props.apiModels, savedModel) : null;
   // Who lists an API bot's models, for the menu's note.
   const lister = tool ? toolName(tool) : apiProviderName(props.config) ?? "this provider";

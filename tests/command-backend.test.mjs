@@ -200,6 +200,7 @@ const COMMANDS = [
   ['usageSnapshot', [], 'usage_snapshot', {}],
   ['usagePlanReset', ['claude_code', 'cr-1', 'attempt-1'], 'usage_plan_reset', { tool: 'claude_code', credit: 'cr-1', key: 'attempt-1' }],
   ['usagePlanReset', ['claude_code', 'cr-1', 'attempt-2', 'mark'], 'usage_plan_reset', { tool: 'claude_code', credit: 'cr-1', key: 'attempt-2', account: 'mark' }],
+  ['usagePlanReset', ['claude_code', 'cr-1', 'attempt-3', ''], 'usage_plan_reset', { tool: 'claude_code', credit: 'cr-1', key: 'attempt-3', account: '' }],
   ['autoResetsGet', [], 'auto_resets_get', {}],
   ['autoResetsSet', [false], 'auto_resets_set', { enabled: false }],
   ['autoResetsSeen', [true, ['r1']], 'auto_resets_seen', { notice: true, results: ['r1'] }],
