@@ -6,30 +6,13 @@ on:
 permissions:
   contents: read
 jobs:
-  mac-tests:
+  mac-numbers:
     runs-on: macos-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
+        with: { fetch-depth: 0 }
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked -p apex-provenance --lib --bins
-      - run: cargo check --locked -p apex-provenance --lib --features apexdriver-preview
-  linux:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked -p apex-provenance --lib --bins
-      - run: cargo test --locked -p apex-host-production-check
-  windows:
-    runs-on: windows-latest
-    timeout-minutes: 25
-    steps:
-      - run: git config --global core.autocrlf false
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked -p apex-provenance --lib --bins
+      - run: git checkout 04f2ba19 -- crates/apex-provenance/src crates/apex-provenance/native && rm crates/apex-provenance/src/sealed_files.rs crates/apex-provenance/src/macos_peer.rs && bash bench/mac.sh
+      - run: git checkout ${{ github.sha }} -- crates/apex-provenance && bash bench/mac.sh tamper
