@@ -1,0 +1,36 @@
+# Scratch, never merged. GitHub's own machines only.
+name: measure-typing
+on:
+  push:
+    branches: [measure/typing]
+permissions:
+  contents: read
+jobs:
+  type:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+        ref: [e8a6c6147b811628f99f6c9d947469a6fd1e53e4, 2e88cd84f8d3332882fbf927f3ca3f6e38eda9e3]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with: { path: bench-src }
+      - uses: actions/checkout@v5
+        with: { path: app, ref: '${{ matrix.ref }}' }
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - run: npm ci
+        working-directory: app
+      - run: node -e "import('electron').then(m => console.log(m.default))"
+        working-directory: app
+      - run: cp ../bench-src/bench/measure-typing.mjs scripts/ && node scripts/measure-typing.mjs --profile
+        working-directory: app
+        env: { SHOTS: '${{ github.workspace }}/shots' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: 'shots-${{ matrix.os }}-${{ matrix.ref }}', path: shots }
