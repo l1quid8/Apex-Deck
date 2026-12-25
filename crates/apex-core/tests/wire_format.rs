@@ -227,10 +227,11 @@ fn room_event_shapes() {
     let credits = apex_core::ResetCredits {
         available: 1,
         credits: vec![apex_core::ResetCredit { id: "c1".into(), title: Some("Full reset".into()), description: None, granted_at: 1790710015, expires_at: Some(1793302015) }],
+        account: Some("mark".into()),
     };
     assert_eq!(
         to_value(RoomEvent::plan(&apex_core::PlanUsage { reset_credits: Some(credits), ..plan })).unwrap()["reset_credits"],
-        json!({ "available": 1, "credits": [{ "id": "c1", "title": "Full reset", "granted_at": 1790710015, "expires_at": 1793302015 }] })
+        json!({ "available": 1, "credits": [{ "id": "c1", "title": "Full reset", "granted_at": 1790710015, "expires_at": 1793302015 }], "account": "mark" })
     );
     assert_eq!(to_value(RoomEvent::Stopped).unwrap(), json!({ "type": "stopped" }));
     assert_eq!(to_value(RoomEvent::Idle).unwrap(), json!({ "type": "idle" }));
