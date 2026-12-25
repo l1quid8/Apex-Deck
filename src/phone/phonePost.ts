@@ -7,8 +7,11 @@ export async function postFromPhone(
   voice?: { requestId: string },
   respectParticipantHolds = false,
   skills?: string[],
+  reopenAfterAttempts?: number,
 ): Promise<void> {
-  if (voice) {
+  if (reopenAfterAttempts && !voice)
+    await backend.roomPostTo(paneId, text, to, undefined, undefined, false, respectParticipantHolds, skills, reopenAfterAttempts);
+  else if (voice) {
     if (skills?.length)
       await backend.roomPostTo(
         paneId,
