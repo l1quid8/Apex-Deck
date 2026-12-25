@@ -1,7 +1,7 @@
 import { stripRunnerReport } from "./runner/report.ts";
-import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 
-import { parseBlocks, parseInline, pathLike, sameBlock, type Block, type Inline } from "./markdownText";
+import { parseBlocks, parseInline, pathLike, type Block, type Inline } from "./markdownText";
 import { RichText } from "./RichText";
 import { copyText } from "./copyText";
 
@@ -30,16 +30,17 @@ export interface CodeInfo { language: string; text: string; index: number }
 
 export function Markdown({ text, onOpen, codeAction, codeBelow, pathExists, fence }: Props) {
   const blocks = useMemo(() => parseBlocks(stripRunnerReport(text)), [text]);
+  const inline = (source: string) => <InlineText source={source} onOpen={onOpen} pathExists={pathExists} />;
   return (
     <div className="md">
       {blocks.map((block, i) => (
-        <BlockView key={i} index={i} block={block} onOpen={onOpen} pathExists={pathExists} codeAction={codeAction} codeBelow={codeBelow} fence={fence} />
+        <BlockView key={i} index={i} block={block} inline={inline} codeAction={codeAction} codeBelow={codeBelow} fence={fence} />
       ))}
     </div>
   );
 }
 
-const InlineText = memo(function InlineText({ source, onOpen, pathExists }: { source: string; onOpen: Props["onOpen"]; pathExists?: Props["pathExists"] }) {
+function InlineText({ source, onOpen, pathExists }: { source: string; onOpen: Props["onOpen"]; pathExists?: Props["pathExists"] }) {
   const spans = useMemo(() => parseInline(source), [source]);
   const draw = (span: Inline, key: number): ReactNode => {
     switch (span.kind) {
@@ -56,7 +57,7 @@ const InlineText = memo(function InlineText({ source, onOpen, pathExists }: { so
     }
   };
   return <>{spans.map(draw)}</>;
-});
+}
 
 /** A path in a code span: a link like any other once it's known to exist, plain code until then. */
 function PathCode({ path, onOpen, pathExists }: { path: string; onOpen: Props["onOpen"]; pathExists: NonNullable<Props["pathExists"]> }) {
@@ -69,19 +70,7 @@ function PathCode({ path, onOpen, pathExists }: { path: string; onOpen: Props["o
   return <code>{real ? <RichText text={`[${path}](${path})`} onOpen={onOpen} /> : path}</code>;
 }
 
-interface BlockProps extends Pick<Props, "onOpen" | "pathExists" | "codeAction" | "codeBelow" | "fence"> { block: Block; index: number }
-
-/**
- * A chat redraws with every word an agent writes, and its finished replies with
- * it. A block that reads the same is left alone. Only a code block shows what
- * codeAction, codeBelow and fence return, so only a code block follows them.
- */
-const sameView = (a: BlockProps, b: BlockProps) =>
-  a.index === b.index && a.onOpen === b.onOpen && a.pathExists === b.pathExists && sameBlock(a.block, b.block) &&
-  (a.block.kind !== "code" || (a.codeAction === b.codeAction && a.codeBelow === b.codeBelow && a.fence === b.fence));
-
-const BlockView = memo(function BlockView({ block, index, onOpen, pathExists, codeAction, codeBelow, fence }: BlockProps) {
-  const inline = (source: string) => <InlineText source={source} onOpen={onOpen} pathExists={pathExists} />;
+function BlockView({ block, index, inline, codeAction, codeBelow, fence }: { block: Block; index: number; inline: (source: string) => ReactNode; codeAction?: Props["codeAction"]; codeBelow?: Props["codeBelow"]; fence?: Props["fence"] }) {
   switch (block.kind) {
     case "paragraph":
       return <p>{inline(block.text)}</p>;
@@ -141,7 +130,7 @@ const BlockView = memo(function BlockView({ block, index, onOpen, pathExists, co
         </div>
       );
   }
-}, sameView);
+}
 
 function CodeBlock({ language, text, action, below }: { language: string; text: string; action?: ReactNode; below?: ReactNode }) {
   const [copied, setCopied] = useState(false);

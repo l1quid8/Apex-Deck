@@ -1525,78 +1525,60 @@ html[data-platform="windows"] .titlebar {
 .lc {
   --lc-ink: #d4d4d4;
   --lc-words: #b8b8b8;
-  --lc-shine-base: var(--lc-words);
-  --lc-shine-hi: color-mix(in srgb, var(--lc-ink) 88%, white);
   flex: 1 1 auto;
   min-width: 0;
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
+  display: flex;
   align-items: center;
-  column-gap: 6px;
+  gap: 6px;
   font-size: 13px;
 }
 :root[data-deck-light="true"] .lc {
   --lc-ink: #3a3a3a;
   --lc-words: #595959;
 }
-/* While the ink cycles, the glyph republishes --lc-ink from the very sequence it
-   draws the shape with, so the words and the shape move through the same colours
-   together. Amber still wins while the line waits on a person. */
-.lc[data-cycle="true"] {
-  --lc-shine-base: var(--lc-ink);
-  --lc-shine-hi: color-mix(in srgb, var(--lc-ink) 55%, white);
-}
-.lc[data-mode="waiting"] {
-  --lc-shine-base: var(--warn);
-  --lc-shine-hi: color-mix(in srgb, var(--warn) 72%, white);
-}
-.lc > .thinking-glyph { grid-area: 1 / 1; }
-.lc-phrase, .lc-shine {
-  grid-area: 1 / 2;
-  min-width: 0;
-  contain: inline-size;
-  overflow: hidden;
-  white-space: nowrap;
-  font-size: 1em;
-  font-weight: 500;
-}
-.lc-phrase {
-  text-overflow: ellipsis;
-  color: var(--lc-shine-base);
-}
 /* The words: a soft band of the chosen ink sweeps across them on a continuous
    loop, so the line reads as alive while the shape turns. The band is tinted
    from --lc-ink, which ParticleActivity sets to the saved colour; the rest of
    the text stays on its own grey, so the sweep reads as light moving over the
-   words rather than a colour swap.
-   The band is a window onto a brighter copy of the words. It slides right while
-   the copy slides left by as much, so the copy stands still behind it. Both are
-   transforms, which the compositor runs without the page: moving a background
-   instead repaints the words on every frame of every busy chat. */
-.lc-shine { pointer-events: none; }
-.lc-shine > span {
-  display: block;
-  width: 300%;
-  -webkit-mask-image: linear-gradient(100deg, transparent 0 32%, #000 50%, transparent 68% 100%);
-  mask-image: linear-gradient(100deg, transparent 0 32%, #000 50%, transparent 68% 100%);
-  animation: lc-shimmer 3.4s linear infinite;
-}
-.lc-shine > span::before {
-  content: attr(data-text);
-  display: block;
-  width: calc(100% / 3);
+   words rather than a colour swap. */
+.lc-phrase {
+  --lc-shine-base: var(--lc-words);
+  --lc-shine-hi: color-mix(in srgb, var(--lc-ink) 88%, white);
+  flex: 1 1 0;
+  width: 0;
+  min-width: 0;
+  contain: inline-size;
   overflow: hidden;
   text-overflow: ellipsis;
-  color: var(--lc-shine-hi);
-  animation: lc-shimmer-words 3.4s linear infinite;
+  white-space: nowrap;
+  font-size: 1em;
+  font-weight: 500;
+  color: transparent;
+  background-image: linear-gradient(100deg,
+    var(--lc-shine-base) 0 32%,
+    var(--lc-shine-hi) 50%,
+    var(--lc-shine-base) 68% 100%);
+  background-size: 300% 100%;
+  background-repeat: no-repeat;
+  background-position: 100% 0;
+  -webkit-background-clip: text;
+  background-clip: text;
+  animation: lc-shimmer 3.4s linear infinite;
+}
+/* While the ink cycles, the glyph republishes --lc-ink every frame from the very
+   sequence it draws the shape with, so the words and the shape move through the
+   same colours together. Amber still wins while the line waits on a person. */
+.lc[data-cycle="true"] .lc-phrase {
+  --lc-shine-base: var(--lc-ink);
+  --lc-shine-hi: color-mix(in srgb, var(--lc-ink) 55%, white);
+}
+.lc[data-mode="waiting"] .lc-phrase {
+  --lc-shine-base: var(--warn);
+  --lc-shine-hi: color-mix(in srgb, var(--warn) 72%, white);
 }
 @keyframes lc-shimmer {
-  from { transform: translateX(calc(-200% / 3)); }
-  to { transform: translateX(0); }
-}
-@keyframes lc-shimmer-words {
-  from { transform: translateX(200%); }
-  to { transform: translateX(0); }
+  from { background-position: 100% 0; }
+  to { background-position: 0% 0; }
 }
 .lc-sr {
   position: absolute;
@@ -1618,8 +1600,12 @@ html[data-platform="windows"] .titlebar {
   background: color-mix(in srgb, var(--accent) 55%, transparent);
 }
 @media (prefers-reduced-motion: reduce) {
-  /* Leave the words one flat colour, matching the still shape. */
-  .lc-shine { display: none; }
+  /* Freeze the sweep to one flat colour, matching the still shape. */
+  .lc-phrase {
+    animation: none;
+    background-image: none;
+    color: var(--lc-shine-base);
+  }
 }
 .working-status {
   min-width: 0;
