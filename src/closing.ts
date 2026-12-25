@@ -382,17 +382,19 @@ export interface PaneNow extends TerminalNow {
 
 /**
  * What Close all does. `now` closes at once: threads, previews, and terminals
- * with nothing to lose. `ask` is every terminal `stillRunning` counts, which
- * includes an agent sitting idle: closing one by its own × is a choice about
- * that one, and a sweep of the deck isn't. They stay open unless `question`
- * is confirmed.
+ * whose program has ended or never started. `ask` is every other terminal,
+ * however quiet: Deck can't tell a shell at its prompt from a dev server or an
+ * editor with unsaved work. Closing one by its own × is a choice about that
+ * one, and a sweep of the deck isn't. They stay open unless `question` is
+ * confirmed.
  */
 export function closeAllPlan(panes: PaneNow[]): { now: string[]; ask: string[]; question: Ask | null } {
   const now: string[] = [], ask: string[] = [], busy: Running[] = [];
   for (const pane of panes) {
-    const running = pane.kind === "terminal" ? stillRunning([pane], []) : [];
-    (running.length ? ask : now).push(pane.id);
-    busy.push(...running);
+    if (pane.kind !== "terminal" || pane.exited) { now.push(pane.id); continue; }
+    ask.push(pane.id);
+    const state = pane.status === "needs_input" ? "waiting" : pane.status === "working" ? "working" : "idle";
+    busy.push({ name: pane.title, thread: "", workspace: pane.workspace, state });
   }
   if (busy.length === 0) return { now, ask, question: null };
   const one = busy.length === 1;

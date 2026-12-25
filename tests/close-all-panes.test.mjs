@@ -14,18 +14,19 @@ test("threads and previews close at once, even while a thread's agent is working
   assert.deepEqual(plan, { now: ["a", "b", "p"], ask: [], question: null });
 });
 
-test("only terminals with something to lose are asked about", () => {
+test("every terminal with a live program is asked about, however quiet", () => {
   const plan = closeAllPlan([
-    now("shell", "terminal"),
-    now("ended", "terminal", { agent: true, exited: true, status: "exited" }),
-    now("busy", "terminal", { status: "working" }),
-    now("Codex", "terminal", { agent: true }),
+    now("stopped", "terminal", { exited: true }),
+    now("ended", "terminal", { agent: true, exited: true, status: "failed" }),
+    now("dev server", "terminal"),
+    now("build", "terminal", { status: "working" }),
+    now("flagged", "terminal", { status: "done" }),
     now("Claude", "terminal", { agent: true, status: "needs_input" }),
   ]);
-  assert.deepEqual(plan.now, ["shell", "ended"]);
-  assert.deepEqual(plan.ask, ["busy", "Codex", "Claude"]);
-  assert.equal(plan.question.title, "3 terminals are still running.");
-  assert.deepEqual(plan.question.rows, ["Claude · Deck · Waiting for you", "busy · Deck · Working", "Codex · Deck · Idle"]);
+  assert.deepEqual(plan.now, ["stopped", "ended"]);
+  assert.deepEqual(plan.ask, ["dev server", "build", "flagged", "Claude"]);
+  assert.equal(plan.question.title, "4 terminals are still running.");
+  assert.deepEqual(plan.question.rows, ["Claude · Deck · Waiting for you", "build · Deck · Working", "dev server · Deck · Idle", "flagged · Deck · Idle"]);
   assert.equal(plan.question.action, "End and close");
   assert.equal(plan.question.cancel, "Keep open");
 });
@@ -37,25 +38,33 @@ test("one running terminal is named, and a long list is cut short", () => {
   assert.equal(many.question.rows.at(-1), "and 3 more");
 });
 
-/** App's own takeOff, endPane, closePane and closeAllPanes, over a deck held in plain variables. */
+const from = app.indexOf("  const takeOff = (id: string) => {");
+const to = app.indexOf("  /** Highlighted text waiting for a sub-thread's message box.", from);
+assert.ok(from >= 0 && to > from, "found the closing functions");
+const source = stripTypeScriptTypes(app.slice(from, to));
+
+/** App's own takeOff, endPane, closePane and closeAllPanes. `render` reads the deck again, as App does after a change. */
 function deck(panes, { visible = panes, runs = {}, status = {}, focused = null, maximized = null } = {}) {
-  const from = app.indexOf("  const takeOff = (id: string) => {");
-  const to = app.indexOf("  /** Highlighted text waiting for a sub-thread's message box.", from);
-  assert.ok(from >= 0 && to > from, "found the closing functions");
-  const state = { panes, runs, focused, maximized, question: null, closedTasks: [], forgotten: [] };
+  const state = { panes, runs, focused, maximized, question: null, closedTasks: [], outside: new Set() };
   const set = (key) => (value) => { state[key] = typeof value === "function" ? value(state[key]) : value; };
-  const scope = {
-    closeAllPlan, closeNeedsConfirm, closeQuestion, isRunning, panes, viewPanes: visible, visiblePanes: visible, runs,
-    maximized, focusedPane: focused, workspaces: [{ id: "w", name: "Deck" }], statusOf: (pane) => status[pane.id] ?? "idle",
-    lastOutput: { current: new Map() }, runStart: { current: new Map() }, forgetServer: (id) => state.forgotten.push(id),
-    setPanes: set("panes"), setRuns: set("runs"), setProgramTitles: () => {}, setPreviewStatus: () => {},
-    setMaximized: set("maximized"), setFocusedPane: set("focused"), setQuestion: set("question"),
-    setTaskPaneClosed: (id, closed) => state.closedTasks.push([id, closed]),
+  const refs = [];
+  const render = () => {
+    let hook = 0;
+    const open = (pane) => !state.outside.has(pane.id) && (pane.assistantTaskId || state.panes.some((p) => p.id === pane.id && !p.closed));
+    const scope = {
+      closeAllPlan, closeNeedsConfirm, closeQuestion, isRunning, panes: state.panes, viewPanes: visible, visiblePanes: visible.filter(open), runs: state.runs,
+      maximized: state.maximized, focusedPane: state.focused, question: state.question, workspaces: [{ id: "w", name: "Deck" }], statusOf: (pane) => status[pane.id] ?? "idle",
+      useRef: (value) => (refs[hook++] ??= { current: value }),
+      lastOutput: { current: new Map() }, runStart: { current: new Map() }, forgetServer: () => {},
+      setPanes: set("panes"), setRuns: set("runs"), setProgramTitles: () => {}, setPreviewStatus: () => {},
+      setMaximized: set("maximized"), setFocusedPane: set("focused"), setQuestion: set("question"),
+      setTaskPaneClosed: (id, closed) => state.closedTasks.push([id, closed]),
+    };
+    return new Function(...Object.keys(scope), `${source}\nreturn { run: closeAllPanes, close: closePane };`)(...Object.values(scope));
   };
-  const js = stripTypeScriptTypes(app.slice(from, to));
-  const fns = new Function(...Object.keys(scope), `${js}\nreturn { run: closeAllPanes, close: closePane };`)(...Object.values(scope));
-  return { state, ...fns };
+  return { state, render, ...render() };
 }
+const live = (generation = 1) => ({ state: "running", generation });
 const pane = (id, kind, extra = {}) => ({ id, kind, title: id, workspaceId: "w", ...extra });
 
 test("on Threads every pane goes in one press; no thread is deleted or archived, and other decks are left alone", () => {
@@ -71,23 +80,46 @@ test("on Threads every pane goes in one press; no thread is deleted or archived,
   assert.equal(state.maximized, null);
 });
 
-test("on Code running terminals stay until the one question is confirmed", () => {
-  const all = [pane("shell", "terminal"), pane("codex", "terminal", { agent: "codex" }), pane("build", "terminal"), pane("web", "preview")];
-  const running = { state: "running" };
-  const { state, run } = deck(all, { runs: { shell: running, codex: running, build: running }, status: { build: "working" }, focused: "codex" });
+test("on Code terminals with a live program stay until the one question is confirmed", () => {
+  const all = [pane("ended", "terminal"), pane("codex", "terminal", { agent: "codex" }), pane("dev", "terminal"), pane("web", "preview")];
+  const { state, run, render } = deck(all, { runs: { ended: { state: "exited", generation: 1 }, codex: live(), dev: live() }, status: { ended: "needs_input" }, focused: "codex" });
   run();
-  assert.deepEqual(state.panes.map((p) => p.id), ["codex", "build"]);
+  assert.deepEqual(state.panes.map((p) => p.id), ["codex", "dev"]);
   assert.equal(state.focused, "codex");
   assert.equal(state.question.title, "2 terminals are still running.");
-  state.question.onConfirm();
+  const { onConfirm } = state.question;
+  state.question = null;
+  render();
+  onConfirm();
   assert.deepEqual(state.panes, []);
   assert.deepEqual(state.runs, {});
   assert.equal(state.focused, null);
 });
 
+test("a terminal popped out or started again while the question is open is not ended", () => {
+  const all = ["popped", "again", "ended", "dev"].map((id) => pane(id, "terminal"));
+  const { state, run, render } = deck(all, { runs: Object.fromEntries(all.map((p) => [p.id, live()])) });
+  run();
+  assert.equal(state.panes.length, 4);
+  state.outside.add("popped");
+  state.runs = { ...state.runs, again: live(2), ended: { state: "exited", generation: 1 } };
+  render();
+  state.question.onConfirm();
+  assert.deepEqual(state.panes.map((p) => p.id), ["popped", "again"]);
+  assert.deepEqual(Object.keys(state.runs), ["popped", "again"]);
+});
+
+test("nothing closes while another question is open", () => {
+  const { state, render } = deck([pane("a", "chat")]);
+  state.question = { title: "Something else?" };
+  render().run();
+  assert.equal(state.panes[0].closed, undefined);
+  assert.equal(state.question.title, "Something else?");
+});
+
 test("× on one pane still asks only about a busy terminal", () => {
   const all = [pane("codex", "terminal", { agent: "codex" }), pane("build", "terminal")];
-  const { state, close } = deck(all, { runs: { codex: { state: "running" }, build: { state: "running" } }, status: { build: "working" } });
+  const { state, close } = deck(all, { runs: { codex: live(), build: live() }, status: { build: "working" } });
   close("codex");
   assert.deepEqual(state.panes.map((p) => p.id), ["build"]);
   assert.equal(state.question, null);
@@ -98,9 +130,18 @@ test("× on one pane still asks only about a busy terminal", () => {
   assert.deepEqual(state.panes, []);
 });
 
-test("the title bar has a named Close all button that is off when no panes are showing", () => {
+test("the title bar button works only while the deck's panes are on screen", () => {
   const button = app.match(/<button className="icon" onClick=\{closeAllPanes\}[\s\S]*?<\/button>/)?.[0] ?? "";
   assert.match(button, /aria-label="Close all panes"/);
   assert.match(button, /disabled=\{!deckShown \|\| visiblePanes\.length === 0\}/);
-  assert.match(button, /threads stay in the list/);
+  assert.match(button, /threads stay in the list, previews don't/);
+  const rule = app.match(/const deckShown = ([^;]+);/)[1];
+  const shown = (over = {}) => {
+    const scope = { mainView: { kind: "workspace" }, creatingAssistant: false, chatShown: false, picking: false, settingsOpen: null, sidePanelFull: false, ...over };
+    return new Function(...Object.keys(scope), `return ${rule};`)(...Object.values(scope));
+  };
+  assert.equal(shown(), true);
+  for (const over of [{ mainView: { kind: "assistant" } }, { creatingAssistant: true }, { chatShown: true }, { picking: true }, { settingsOpen: "general" }, { sidePanelFull: true }]) {
+    assert.equal(shown(over), false, JSON.stringify(over));
+  }
 });

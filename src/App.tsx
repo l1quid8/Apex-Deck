@@ -1698,17 +1698,29 @@ export function App() {
 
   /**
    * Close all, in the title bar: every pane on this deck, each as its own × would.
-   * Threads stay in the rail and their agents keep working. Terminals that still
-   * run something are kept until one question about all of them is answered.
+   * Threads stay in the rail and their agents keep working. Terminals whose program
+   * is running are kept until one question about all of them is answered.
    */
   const closeAllPanes = () => {
+    if (question) return;
     const plan = closeAllPlan(visiblePanes.map((pane) => ({
       id: pane.id, kind: pane.kind, title: pane.title,
       workspace: workspaces.find((w) => w.id === pane.workspaceId)?.name ?? "",
       agent: Boolean(pane.agent), exited: !isRunning(runs[pane.id]), status: statusOf(pane),
     })));
-    for (const id of plan.now) closePane(id);
-    if (plan.question) setQuestion({ ...plan.question, onConfirm: () => { for (const id of plan.ask) endPane(id); } });
+    for (const id of plan.now) {
+      if (visiblePanes.find((pane) => pane.id === id)?.kind === "chat") closePane(id);
+      else endPane(id);
+    }
+    const asked = plan.ask.map((id) => ({ id, generation: runs[id]?.generation }));
+    if (plan.question) setQuestion({ ...plan.question, onConfirm: () => endAsked.current(asked) });
+  };
+  /** Ends what the question was about, as the deck is when it is answered: a terminal popped out or started again since stays. */
+  const endAsked = useRef<(asked: { id: string; generation: number | undefined }[]) => void>(() => {});
+  endAsked.current = (asked) => {
+    for (const { id, generation } of asked) {
+      if (visiblePanes.some((pane) => pane.id === id) && runs[id]?.generation === generation) endPane(id);
+    }
   };
 
   /** Highlighted text waiting for a sub-thread's message box. It is only put there, never sent. */
@@ -2664,8 +2676,8 @@ export function App() {
   // A restored chat its machine no longer lists (deleted, or moved by the phone) is dropped, not shown empty.
   useEffect(() => { if (openChat && restoredChat(chats.catalog, openChat) === "drop") setOpenChat(null); }, [openChat, chats.catalog]);
   const chatShown = !!openChat && mainView.kind === "workspace" && !creatingAssistant;
-  /** The panes themselves are on screen, not a chat, an assistant or the new-pane picker in their place. */
-  const deckShown = mainView.kind === "workspace" && !creatingAssistant && !chatShown && !picking;
+  /** The panes themselves are on screen, with no chat, assistant, new-pane picker, settings or full side panel in their place. */
+  const deckShown = mainView.kind === "workspace" && !creatingAssistant && !chatShown && !picking && !settingsOpen && !sidePanelFull;
   const openChatRow = openChat ? findRoom(chats.catalog, openChat.hostId, openChat.room) : null;
   // Unsent text per chat (machine + room), kept here so switching chats doesn't drop it.
   const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
@@ -3603,7 +3615,7 @@ export function App() {
         <div className="titlebar-end" style={reviewProject ? { visibility: "hidden" } : undefined}>
         <LayoutPicker value={arrangement.mode} disabled={section === "agents" || visiblePanes.length < 2} onSelect={arrange} />
         {(section === "code" || section === "threads") && <button className="icon" onClick={closeAllPanes} disabled={!deckShown || visiblePanes.length === 0} aria-label="Close all panes"
-          title={section === "threads" ? "Close all panes (threads stay in the list)" : "Close all panes"}><DeckIcon name="close-all" /></button>}
+          title={section !== "threads" ? "Close all panes" : visiblePanes.some((pane) => pane.kind === "preview") ? "Close all panes (threads stay in the list, previews don't)" : "Close all panes (threads stay in the list)"}><DeckIcon name="close-all" /></button>}
         {section === "agents" && <button className="primary titlebar-new" onClick={() => setNewAgentRequest((n) => n + 1)}>+ New agent</button>}
         {section !== "agents" && creationBackend && <HostAgents backend={creationBackend} agents={agents}>{hostAgents => <NewMenu
           section={section}
