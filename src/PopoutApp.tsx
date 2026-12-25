@@ -578,8 +578,8 @@ function TabBody({ snapshot, backend, route, title, url, rows, taskRows, taskPro
       />
     );
   }
-  if (tabKind === "plan") {
-    return <div className="right-panel-empty"><p className="muted">This thread's plan is in the main Deck window, where you can approve or stop it.</p><button type="button" className="popout-return" onClick={() => window.close()}>Return to Deck</button></div>;
+  if (tabKind === "plan" || tabKind === "goal" || tabKind === "loop") {
+    return <div className="right-panel-empty"><p className="muted">This thread's {tabKind} is in the main Deck window, where you can {tabKind === "plan" ? "approve" : "pause"} or stop it.</p><button type="button" className="popout-return" onClick={() => window.close()}>Return to Deck</button></div>;
   }
   if (tabKind === "design") {
     // Read through the design's own host when it was pinned there; only fall back to

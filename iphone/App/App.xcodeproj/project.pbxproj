@@ -26,7 +26,38 @@
 		50B271D11FEDC1A000F3C39B /* public in Resources */ = {isa = PBXBuildFile; fileRef = 50B271D01FEDC1A000F3C39B /* public */; };
 		9582B6832FE993A70072D4E8 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9582B6822FE993A50072D4E8 /* SceneDelegate.swift */; };
 		5DCB179A27E7477F95819C45 /* AlfredQuestionNotifications.swift in Sources */ = {isa = PBXBuildFile; fileRef = C347A407CB614777820BD569 /* AlfredQuestionNotifications.swift */; };
+		A11CE5012FF0000100A11CE0 /* ShareInboxStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11CE5022FF0000100A11CE0 /* ShareInboxStore.swift */; };
+		A11CE5032FF0000100A11CE0 /* ShareInboxPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11CE5042FF0000100A11CE0 /* ShareInboxPlugin.swift */; };
+		A11CE5052FF0000100A11CE0 /* ShareInboxStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11CE5022FF0000100A11CE0 /* ShareInboxStore.swift */; };
+		A11CE5062FF0000100A11CE0 /* ActionViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11CE5072FF0000100A11CE0 /* ActionViewController.swift */; };
+		A11CE5082FF0000100A11CE0 /* SharePayloadExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11CE5092FF0000100A11CE0 /* SharePayloadExtractor.swift */; };
+		A11CE50A2FF0000100A11CE0 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A11CE50B2FF0000100A11CE0 /* Assets.xcassets */; };
+		A11CE50F2FF0000100A11CE0 /* AskApexDeck.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A11CE50E2FF0000100A11CE0 /* AskApexDeck.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		A11CE5172FF0000100A11CE0 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 504EC2FC1FED79650016851F /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A11CE5122FF0000100A11CE0;
+			remoteInfo = AskApexDeck;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		A11CE5162FF0000100A11CE0 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				A11CE50F2FF0000100A11CE0 /* AskApexDeck.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		AF61B01D0000000000000001 /* build-version.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = "build-version.xcconfig"; sourceTree = SOURCE_ROOT; };
@@ -50,6 +81,14 @@
 		9582B6822FE993A50072D4E8 /* SceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
 		C347A407CB614777820BD569 /* AlfredQuestionNotifications.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlfredQuestionNotifications.swift; sourceTree = "<group>"; };
 		958DCC722DB07C7200EA8C5F /* debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = debug.xcconfig; path = ../debug.xcconfig; sourceTree = SOURCE_ROOT; };
+		A11CE5022FF0000100A11CE0 /* ShareInboxStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareInboxStore.swift; sourceTree = "<group>"; };
+		A11CE5042FF0000100A11CE0 /* ShareInboxPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareInboxPlugin.swift; sourceTree = "<group>"; };
+		A11CE5072FF0000100A11CE0 /* ActionViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActionViewController.swift; sourceTree = "<group>"; };
+		A11CE5092FF0000100A11CE0 /* SharePayloadExtractor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharePayloadExtractor.swift; sourceTree = "<group>"; };
+		A11CE50B2FF0000100A11CE0 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		A11CE50C2FF0000100A11CE0 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		A11CE50D2FF0000100A11CE0 /* AskApexDeck.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = AskApexDeck.entitlements; sourceTree = "<group>"; };
+		A11CE50E2FF0000100A11CE0 /* AskApexDeck.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = AskApexDeck.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -62,6 +101,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A11CE5142FF0000100A11CE0 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -71,6 +117,8 @@
 				AF61B01D0000000000000001 /* build-version.xcconfig */,
 				958DCC722DB07C7200EA8C5F /* debug.xcconfig */,
 				504EC3061FED79650016851F /* App */,
+				A11CE5102FF0000100A11CE0 /* Shared */,
+				A11CE5112FF0000100A11CE0 /* AskApexDeck */,
 				504EC3051FED79650016851F /* Products */,
 			);
 			sourceTree = "<group>";
@@ -79,8 +127,29 @@
 			isa = PBXGroup;
 			children = (
 				504EC3041FED79650016851F /* App.app */,
+				A11CE50E2FF0000100A11CE0 /* AskApexDeck.appex */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		A11CE5102FF0000100A11CE0 /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				A11CE5022FF0000100A11CE0 /* ShareInboxStore.swift */,
+			);
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		A11CE5112FF0000100A11CE0 /* AskApexDeck */ = {
+			isa = PBXGroup;
+			children = (
+				A11CE5072FF0000100A11CE0 /* ActionViewController.swift */,
+				A11CE5092FF0000100A11CE0 /* SharePayloadExtractor.swift */,
+				A11CE50B2FF0000100A11CE0 /* Assets.xcassets */,
+				A11CE50C2FF0000100A11CE0 /* Info.plist */,
+				A11CE50D2FF0000100A11CE0 /* AskApexDeck.entitlements */,
+			);
+			path = AskApexDeck;
 			sourceTree = "<group>";
 		};
 		504EC3061FED79650016851F /* App */ = {
@@ -90,6 +159,7 @@
 				C347A407CB614777820BD569 /* AlfredQuestionNotifications.swift */,
 				A11CE0622FF0000100A11CE0 /* generated-ui-runtime.json */,
 				A11CE0222FF0000100A11CE0 /* AppLock.swift */,
+				A11CE5042FF0000100A11CE0 /* ShareInboxPlugin.swift */,
 				A11CE0522FF0000100A11CE0 /* GeneratedCardsPlugin.swift */,
 				A11CE0922FF0000100A11CE0 /* BankSignInPlugin.swift */,
 				A11CE0422FF0000100A11CE0 /* GeneratedWidgetStore.swift */,
@@ -119,10 +189,12 @@
 				504EC3001FED79650016851F /* Sources */,
 				504EC3011FED79650016851F /* Frameworks */,
 				504EC3021FED79650016851F /* Resources */,
+				A11CE5162FF0000100A11CE0 /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				A11CE5182FF0000100A11CE0 /* PBXTargetDependency */,
 			);
 			name = App;
 			packageProductDependencies = (
@@ -132,6 +204,23 @@
 			productName = App;
 			productReference = 504EC3041FED79650016851F /* App.app */;
 			productType = "com.apple.product-type.application";
+		};
+		A11CE5122FF0000100A11CE0 /* AskApexDeck */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A11CE5192FF0000100A11CE0 /* Build configuration list for PBXNativeTarget "AskApexDeck" */;
+			buildPhases = (
+				A11CE5132FF0000100A11CE0 /* Sources */,
+				A11CE5142FF0000100A11CE0 /* Frameworks */,
+				A11CE5152FF0000100A11CE0 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = AskApexDeck;
+			productName = AskApexDeck;
+			productReference = A11CE50E2FF0000100A11CE0 /* AskApexDeck.appex */;
+			productType = "com.apple.product-type.app-extension";
 		};
 /* End PBXNativeTarget section */
 
@@ -145,6 +234,10 @@
 					504EC3031FED79650016851F = {
 						CreatedOnToolsVersion = 9.2;
 						LastSwiftMigration = 1100;
+						ProvisioningStyle = Automatic;
+					};
+					A11CE5122FF0000100A11CE0 = {
+						CreatedOnToolsVersion = 16.0;
 						ProvisioningStyle = Automatic;
 					};
 				};
@@ -167,6 +260,7 @@
 			projectRoot = "";
 			targets = (
 				504EC3031FED79650016851F /* App */,
+				A11CE5122FF0000100A11CE0 /* AskApexDeck */,
 			);
 		};
 /* End PBXProject section */
@@ -183,6 +277,14 @@
 				50379B232058CBB4000EE86E /* capacitor.config.json in Resources */,
 				504EC30D1FED79650016851F /* Main.storyboard in Resources */,
 				2FAD9763203C412B000D30F8 /* config.xml in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A11CE5152FF0000100A11CE0 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A11CE50A2FF0000100A11CE0 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -221,6 +323,8 @@
 				9582B6832FE993A70072D4E8 /* SceneDelegate.swift in Sources */,
 				5DCB179A27E7477F95819C45 /* AlfredQuestionNotifications.swift in Sources */,
 				A11CE0212FF0000100A11CE0 /* AppLock.swift in Sources */,
+				A11CE5012FF0000100A11CE0 /* ShareInboxStore.swift in Sources */,
+				A11CE5032FF0000100A11CE0 /* ShareInboxPlugin.swift in Sources */,
 				A11CE0512FF0000100A11CE0 /* GeneratedCardsPlugin.swift in Sources */,
 				A11CE0912FF0000100A11CE0 /* BankSignInPlugin.swift in Sources */,
 				A11CE0412FF0000100A11CE0 /* GeneratedWidgetStore.swift in Sources */,
@@ -228,7 +332,25 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A11CE5132FF0000100A11CE0 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A11CE5052FF0000100A11CE0 /* ShareInboxStore.swift in Sources */,
+				A11CE5062FF0000100A11CE0 /* ActionViewController.swift in Sources */,
+				A11CE5082FF0000100A11CE0 /* SharePayloadExtractor.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		A11CE5182FF0000100A11CE0 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A11CE5122FF0000100A11CE0 /* AskApexDeck */;
+			targetProxy = A11CE5172FF0000100A11CE0 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin PBXVariantGroup section */
 		504EC30B1FED79650016851F /* Main.storyboard */ = {
@@ -363,9 +485,11 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = 958DCC722DB07C7200EA8C5F /* debug.xcconfig */;
 			buildSettings = {
+				APEX_BUNDLE_SUFFIX = "";
 				APEX_DEV_SERVER_URL = "";
 				APP_CHANNEL = stable;
 				APP_DISPLAY_NAME = "Apex Deck";
+				APP_GROUP_ID = group.dev.apexdeck.phone;
 				APP_URL_SCHEME = apexdeck;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
@@ -391,9 +515,11 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = AF61B01D0000000000000001 /* build-version.xcconfig */;
 			buildSettings = {
+				APEX_BUNDLE_SUFFIX = "";
 				APEX_DEV_SERVER_URL = "";
 				APP_CHANNEL = stable;
 				APP_DISPLAY_NAME = "Apex Deck";
+				APP_GROUP_ID = group.dev.apexdeck.phone;
 				APP_URL_SCHEME = apexdeck;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
@@ -528,9 +654,11 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = 958DCC722DB07C7200EA8C5F /* debug.xcconfig */;
 			buildSettings = {
+				APEX_BUNDLE_SUFFIX = "";
 				APEX_DEV_SERVER_URL = "";
 				APP_CHANNEL = nightly;
 				APP_DISPLAY_NAME = "Deck Nightly";
+				APP_GROUP_ID = group.dev.apexdeck.phone.nightly;
 				APP_URL_SCHEME = "apexdeck-nightly";
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIconNightly;
 				CODE_SIGN_STYLE = Automatic;
@@ -556,9 +684,11 @@
 		A11CE1042FF0000100A11CE0 /* Release-Nightly */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				APEX_BUNDLE_SUFFIX = "";
 				APEX_DEV_SERVER_URL = "";
 				APP_CHANNEL = nightly;
 				APP_DISPLAY_NAME = "Deck Nightly";
+				APP_GROUP_ID = group.dev.apexdeck.phone.nightly;
 				APP_URL_SCHEME = "apexdeck-nightly";
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIconNightly;
 				CODE_SIGN_STYLE = Automatic;
@@ -574,6 +704,131 @@
 				PRODUCT_BUNDLE_IDENTIFIER = dev.apexdeck.phone.nightly;
 				DEVELOPMENT_TEAM = 75N5HW62JH;
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = APEX_NIGHTLY;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = "Release-Nightly";
+		};
+		A11CE51A2FF0000100A11CE0 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 958DCC722DB07C7200EA8C5F /* debug.xcconfig */;
+			buildSettings = {
+				APEX_BUNDLE_SUFFIX = .share;
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				APP_CHANNEL = stable;
+				APP_DISPLAY_NAME = "Apex Deck";
+				APP_GROUP_ID = group.dev.apexdeck.phone;
+				APP_URL_SCHEME = apexdeck;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = AskApexDeck/AskApexDeck.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 75N5HW62JH;
+				INFOPLIST_FILE = AskApexDeck/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.1;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.apexdeck.phone.share;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		A11CE51B2FF0000100A11CE0 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = AF61B01D0000000000000001 /* build-version.xcconfig */;
+			buildSettings = {
+				APEX_BUNDLE_SUFFIX = .share;
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				APP_CHANNEL = stable;
+				APP_DISPLAY_NAME = "Apex Deck";
+				APP_GROUP_ID = group.dev.apexdeck.phone;
+				APP_URL_SCHEME = apexdeck;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = AskApexDeck/AskApexDeck.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 75N5HW62JH;
+				INFOPLIST_FILE = AskApexDeck/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.1;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.apexdeck.phone.share;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		A11CE51C2FF0000100A11CE0 /* Debug-Nightly */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 958DCC722DB07C7200EA8C5F /* debug.xcconfig */;
+			buildSettings = {
+				APEX_BUNDLE_SUFFIX = .share;
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				APP_CHANNEL = nightly;
+				APP_DISPLAY_NAME = "Deck Nightly";
+				APP_GROUP_ID = group.dev.apexdeck.phone.nightly;
+				APP_URL_SCHEME = "apexdeck-nightly";
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = AskApexDeck/AskApexDeck.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 44;
+				DEVELOPMENT_TEAM = 75N5HW62JH;
+				INFOPLIST_FILE = AskApexDeck/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.1;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.apexdeck.phone.nightly.share;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG APEX_NIGHTLY";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = "Debug-Nightly";
+		};
+		A11CE51D2FF0000100A11CE0 /* Release-Nightly */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APEX_BUNDLE_SUFFIX = .share;
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				APP_CHANNEL = nightly;
+				APP_DISPLAY_NAME = "Deck Nightly";
+				APP_GROUP_ID = group.dev.apexdeck.phone.nightly;
+				APP_URL_SCHEME = "apexdeck-nightly";
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = AskApexDeck/AskApexDeck.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 44;
+				DEVELOPMENT_TEAM = 75N5HW62JH;
+				INFOPLIST_FILE = AskApexDeck/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.1;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.apexdeck.phone.nightly.share;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = APEX_NIGHTLY;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -601,6 +856,17 @@
 				504EC3181FED79650016851F /* Release */,
 				A11CE1032FF0000100A11CE0 /* Debug-Nightly */,
 				A11CE1042FF0000100A11CE0 /* Release-Nightly */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A11CE5192FF0000100A11CE0 /* Build configuration list for PBXNativeTarget "AskApexDeck" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A11CE51A2FF0000100A11CE0 /* Debug */,
+				A11CE51B2FF0000100A11CE0 /* Release */,
+				A11CE51C2FF0000100A11CE0 /* Debug-Nightly */,
+				A11CE51D2FF0000100A11CE0 /* Release-Nightly */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

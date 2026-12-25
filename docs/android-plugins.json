@@ -27,6 +27,10 @@
     "ios": "GeneratedCardsPlugin.swift", "methods": ["capability", "mount", "layout", "dispose"],
     "exception": { "owner": "Integrator", "target": "17", "reason": "No isolated Android renderer", "fallback": "Keep generated content out of the main WebView" }
   },
+  "ApexShareInbox": {
+    "ios": "ShareInboxPlugin.swift", "methods": ["list", "readFile", "assign", "unassign", "consume"],
+    "exception": { "owner": "Integrator", "target": "15", "reason": "No Android share target or shared inbox", "fallback": "Report an empty inbox and attach from inside Deck" }
+  },
   "CallScreen": {
     "ios": "CallScreenPlugin.swift", "methods": ["keepAwake"],
     "exception": { "owner": "Push and voice availability", "target": "13", "reason": "No window wake control", "fallback": "Use normal device sleep policy" }

@@ -15,7 +15,7 @@ use std::future::Future;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use apex_core::{AgentTool, PlanUsage};
+use apex_core::{AgentTool, PlanUsage, ResetCredits};
 
 /// How long an answer is reused before the next caller reads again.
 const FRESH: Duration = Duration::from_secs(60);
@@ -117,11 +117,15 @@ struct Provider {
     gate: tokio::sync::Mutex<()>,
     /// One slot per model the provider was asked about, keyed by `slot_key`.
     slots: Mutex<HashMap<String, Slot>>,
+    /// The reset credits last read for each signed-in account, and when. A
+    /// slot's answer can outlive a change of login, so its credits can't say
+    /// whose they are.
+    credits: Mutex<HashMap<String, (Instant, ResetCredits)>>,
 }
 
 impl Provider {
     fn new() -> Self {
-        Self { gate: tokio::sync::Mutex::const_new(()), slots: Mutex::new(HashMap::new()) }
+        Self { gate: tokio::sync::Mutex::const_new(()), slots: Mutex::new(HashMap::new()), credits: Mutex::new(HashMap::new()) }
     }
 
     fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<String, Slot>> {
@@ -154,6 +158,17 @@ impl Provider {
     /// Note a plan a turn reported.
     fn note(&self, now: Instant, plan: &PlanUsage) {
         self.slots().entry(String::new()).or_default().remember(now, plan);
+    }
+
+    fn credits(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Instant, ResetCredits)>> {
+        self.credits.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn credit_spent(&self, account: &str, credit: Option<&str>) {
+        if let Some((_, known)) = self.credits().get_mut(account) {
+            known.available = known.available.saturating_sub(1);
+            known.credits.retain(|c| credit.is_some_and(|used| c.id != used));
+        }
     }
 
     /// The last plan noted for a tool whose answer is not per model.
@@ -214,6 +229,26 @@ pub(crate) fn retry_in(tool: AgentTool, model: Option<&str>) -> Option<Duration>
 /// the plan stands while a turn runs, so this is all there is to give.
 pub(crate) fn last(tool: AgentTool) -> Option<PlanUsage> {
     provider(tool).and_then(Provider::last)
+}
+
+/// Note the reset credits just read while `account` was signed in to `tool`.
+pub(crate) fn note_credits(tool: AgentTool, account: &str, credits: ResetCredits) {
+    if let Some(provider) = provider(tool) {
+        provider.credits().insert(account.to_string(), (Instant::now(), credits));
+    }
+}
+
+/// The reset credits last read for `account`, and when.
+pub(crate) fn credits_of(tool: AgentTool, account: &str) -> Option<(Instant, ResetCredits)> {
+    provider(tool)?.credits().get(account).cloned()
+}
+
+/// `account` used `credit`, or one the provider picked, and what is left
+/// couldn't be read.
+pub(crate) fn credit_spent(tool: AgentTool, account: &str, credit: Option<&str>) {
+    if let Some(provider) = provider(tool) {
+        provider.credit_spent(account, credit);
+    }
 }
 
 /// Note a plan a turn reported, so a chat opened just after doesn't get an
@@ -331,6 +366,22 @@ mod tests {
         let fewer = apex_core::ResetCredits { available: 1, credits: vec![] };
         slot.remember(now, &PlanUsage { reset_credits: Some(fewer.clone()), ..plan(0, false) });
         assert_eq!(slot.last.as_ref().unwrap().reset_credits, Some(fewer));
+    }
+
+    #[test]
+    fn a_spent_credit_leaves_only_its_own_accounts_list() {
+        let provider = Provider::new();
+        let credit = |id: &str| apex_core::ResetCredit { id: id.into(), title: None, description: None, granted_at: 0, expires_at: Some(9) };
+        let two = ResetCredits { available: 2, credits: vec![credit("a"), credit("b")] };
+        for account in ["first", "second"] {
+            provider.credits().insert(account.into(), (Instant::now(), two.clone()));
+        }
+        provider.credit_spent("first", Some("a"));
+        assert_eq!(provider.credits()["first"].1, ResetCredits { available: 1, credits: vec![credit("b")] });
+        assert_eq!(provider.credits()["second"].1, two);
+        // The provider picked one, so which are left is unknown.
+        provider.credit_spent("second", None);
+        assert_eq!(provider.credits()["second"].1, ResetCredits { available: 1, credits: vec![] });
     }
 
     #[tokio::test]

@@ -25,6 +25,27 @@ export function closeNeedsConfirm(kind: Pane["kind"], status: PaneStatus): boole
   return kind === "terminal" && (status === "working" || status === "needs_input");
 }
 
+/**
+ * The question before closing one terminal whose machine isn't connected. The
+ * order to end its program can't reach it, so closing only takes the pane away.
+ */
+export function unreachableCloseQuestion(title: string): { title: string; body: string; action: string } {
+  return {
+    title: `${title}'s machine isn't connected.`,
+    body: "Closing the pane now leaves its program running there.",
+    action: "Close anyway",
+  };
+}
+
+/** Asked in its place when that machine connected before the answer: now closing does end the program. */
+export function reconnectedCloseQuestion(title: string): { title: string; body: string; action: string } {
+  return {
+    title: `${title}'s machine is connected again.`,
+    body: "Closing the pane now ends it and anything it's running.",
+    action: "End and close",
+  };
+}
+
 /** The words of the question asked before closing a busy terminal. */
 export function closeQuestion(title: string, status: PaneStatus): { title: string; body: string; action: string } {
   return {
@@ -364,4 +385,53 @@ export function quitQuestion(busy: Running[], stopsWork = true): { title: string
  */
 export function quitQuestions(unsavedFile: string | null, busy: Running[], stopsWork = true): Ask[] {
   return [unsavedFile ? discardQuestion(unsavedFile) : null, quitQuestion(busy, stopsWork)].filter((ask): ask is Ask => ask !== null);
+}
+
+// ------------------------------------------------------- closing them all
+
+/** A pane on the deck when Close all is pressed. */
+export interface PaneNow {
+  id: string;
+  kind: Pane["kind"];
+  title: string;
+  workspace: string;
+  /** A terminal whose program is running. */
+  running: boolean;
+  /** Its machine is connected, so ending its program works. */
+  reachable: boolean;
+}
+
+/**
+ * What Close all does. `now` closes at once: threads, previews, and terminals
+ * whose program has ended or never started. `ask` is every other terminal,
+ * however quiet: Deck can't tell a shell at its prompt from a dev server or an
+ * editor with unsaved work. They stay open unless `question` is confirmed. It
+ * names them all, without a state that changes from second to second. `stay` is
+ * every running terminal whose program can't be ended from here.
+ */
+export function closeAllPlan(panes: PaneNow[]): { now: string[]; ask: string[]; stay: string[]; question: Ask | null } {
+  const running = panes.filter((p) => p.kind === "terminal" && p.running);
+  const now = panes.filter((p) => !running.includes(p)).map((p) => p.id);
+  const stay = running.filter((p) => !p.reachable).map((p) => p.id);
+  const asked = running.filter((p) => p.reachable);
+  const one = asked.length === 1;
+  return {
+    now,
+    ask: asked.map((p) => p.id),
+    stay,
+    question: asked.length === 0 ? null : {
+      title: one ? `${asked[0].title} is still running.` : `${asked.length} terminals are still running.`,
+      body: one ? "Closing it ends it and anything it's running." : "Closing them ends them and anything they're running.",
+      rows: asked.map((p) => [p.title, p.workspace].filter(Boolean).join(" · ")),
+      action: "End and close",
+      cancel: "Keep open",
+    },
+  };
+}
+
+/** Said when Close all leaves terminals of a disconnected machine open. */
+export function stayedOpen(count: number): string {
+  return count === 1
+    ? "1 terminal stayed open because its machine isn't connected."
+    : `${count} terminals stayed open because their machines aren't connected.`;
 }

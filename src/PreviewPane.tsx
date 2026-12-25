@@ -39,6 +39,8 @@ interface Props {
   onStartSource: () => void;
   onShowSource: () => void;
   onOpenInBrowser: (address: string) => void;
+  /** It fills the window, over every other pane, or no longer does. */
+  onFullWindow?: (paneId: string, full: boolean) => void;
 }
 
 type Look = { kind: "checking" } | PreviewProbe | { kind: "invalid"; reason: string };
@@ -54,7 +56,7 @@ const BACK = svg(<path d="M15 5l-7 7 7 7" />);
 const FORWARD = svg(<path d="M9 5l7 7-7 7" />);
 const CORNERS = svg(<><path d="M4 9V4h5" /><path d="M20 9V4h-5" /><path d="M4 15v5h5" /><path d="M20 15v5h-5" /></>);
 
-export function PreviewPane({ pane, backend, visible, behind = false, servers, source, openExternally, onOpenExternallyChange, onAddress, onStatus, onStartSource, onShowSource, onOpenInBrowser }: Props) {
+export function PreviewPane({ pane, backend, visible, behind = false, servers, source, openExternally, onOpenExternallyChange, onAddress, onStatus, onStartSource, onShowSource, onOpenInBrowser, onFullWindow }: Props) {
   const address = pane.url ?? "";
   const host = address ? hostLabel(address) : "";
   const [typed, setTyped] = useState(address);
@@ -139,6 +141,11 @@ export function PreviewPane({ pane, backend, visible, behind = false, servers, s
   // Full window ends when the pane leaves the screen, and on Esc. Esc pressed
   // inside the page stays with the page; ▣ always works.
   useEffect(() => { if (!visible) setFull(false); }, [visible]);
+  useEffect(() => {
+    if (!full) return;
+    onFullWindow?.(pane.id, true);
+    return () => onFullWindow?.(pane.id, false);
+  }, [full, onFullWindow, pane.id]);
   useEffect(() => {
     if (!full) return;
     const key = (event: KeyboardEvent) => {

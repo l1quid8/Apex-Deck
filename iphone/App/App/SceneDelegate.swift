@@ -205,6 +205,7 @@ class AppBridgeViewController: MainViewController {
         bridge?.registerPluginInstance(ApexAppearancePlugin())
         bridge?.registerPluginInstance(ApexAppInfoPlugin())
         bridge?.registerPluginInstance(AppLockPlugin())
+        bridge?.registerPluginInstance(ApexShareInboxPlugin())
         bridge?.registerPluginInstance(ApexGeneratedCardsPlugin())
         bridge?.registerPluginInstance(ApexBankSignInPlugin())
         if let webView {
@@ -298,6 +299,11 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
            response.notification.request.trigger is UNPushNotificationTrigger {
             AlfredQuestionNotifications.shared.didReceive(response: response)
         }
+        if containsShareURL(connectionOptions.urlContexts) {
+            deliverWhenReady {
+                NotificationCenter.default.post(name: ApexShareInboxPlugin.urlReceivedNotification, object: nil)
+            }
+        }
         SceneDelegateProxy.shared.scene(scene, willConnectTo: session, options: connectionOptions)
     }
 
@@ -323,7 +329,25 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
-        deliverWhenReady { SceneDelegateProxy.shared.scene(scene, openURLContexts: URLContexts) }
+        let hasShare = containsShareURL(URLContexts)
+        deliverWhenReady {
+            SceneDelegateProxy.shared.scene(scene, openURLContexts: URLContexts)
+            if hasShare {
+                NotificationCenter.default.post(name: ApexShareInboxPlugin.urlReceivedNotification, object: nil)
+            }
+        }
+    }
+
+    private func containsShareURL(_ contexts: Set<UIOpenURLContext>) -> Bool {
+        let urlTypes = Bundle.main.object(forInfoDictionaryKey: "CFBundleURLTypes") as? [[String: Any]]
+        let configuredSchemes = Set((urlTypes ?? [])
+            .flatMap { ($0["CFBundleURLSchemes"] as? [String]) ?? [] }
+            .map { $0.lowercased() })
+        return contexts.contains { context in
+            let url = context.url
+            guard let scheme = url.scheme?.lowercased(), configuredSchemes.contains(scheme) else { return false }
+            return url.host?.lowercased() == "share"
+        }
     }
 
     func scene(_ scene: UIScene, continue userActivity: NSUserActivity) {

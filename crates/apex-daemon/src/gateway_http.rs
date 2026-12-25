@@ -1682,6 +1682,7 @@ esac
             kind: apex_core::ActionKind::Tool,
             title: "x_mcp: post".into(), detail: "{}".into(),
             expires_at: None, risky: false,
+            every_time: false,
         };
         assert_eq!(super::GatewayApprover.decide(action).await, apex_core::Decision::Reject);
     }

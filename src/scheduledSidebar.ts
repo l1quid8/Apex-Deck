@@ -41,7 +41,10 @@ export function loopStatus(
       || reason === "stuck"
       || reason === "provider_error"
       || reason === "provider_usage"
-      || reason === "configuration";
+      || reason === "configuration"
+      || reason === "storage"
+      || reason === "approval"
+      || reason === "question";
     return needsAttention ? "Waiting for you" : "Paused";
   }
   if (phase === "running") return "Running";
