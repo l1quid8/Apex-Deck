@@ -124,7 +124,7 @@ import { SIDEBAR_DEFAULT, loadWidths, saveWidths, type Sidebar, type SidebarWidt
 import { threadPaneStatus, workingFor } from "./composerStatus";
 import { approvalSnapshot, dueEscalations, escalationKey, openCards, subscribeApprovals } from "./approvals";
 import { AutoResetNotices } from "./AutoResetNotices";
-import { UNDO_MS, closeNeedsConfirm, closeQuestion, loadedPanes, paneSection, quitQuestions, removeCounts, removeProjectQuestion, removeQuestion, restoredArrangements, savedArrangements, savedPanes, stillRunning, assistantsRunning } from "./closing";
+import { UNDO_MS, closeAllPlan, closeNeedsConfirm, closeQuestion, loadedPanes, paneSection, quitQuestions, reconnectedCloseQuestion, removeCounts, removeProjectQuestion, removeQuestion, restoredArrangements, savedArrangements, savedPanes, stayedOpen, stillRunning, assistantsRunning, unreachableCloseQuestion } from "./closing";
 import { remoteProfileEdit, remoteSessionEdit } from "./sessionSync";
 import { activeAfter, addFolders, listedPanes, openThreadIds, removeWorkspacePanes, reopenThreads, shownWorkspaces } from "./workspaces";
 import { RightPanel } from "./RightPanel";
@@ -141,7 +141,7 @@ import { RightFilesTab } from "./RightFiles";
 import { RightWorktreesTab } from "./RightWorktrees";
 import { RightTerminalTab } from "./RightTerminal";
 import { isWindows, pathBase, pathParts } from "./paths";
-import { activate, closeTab, closePanel, defaultPanel, designPlaceOf, loadPanel, openTab, parsePanel, savePanel, setFull, type RightPanelState } from "./rightPanelModel";
+import { activate, closeTab, closePanel, defaultPanel, designPlaceOf, loadPanel, openTab, parsePanel, savePanel, setFull, sideTerminalProject, type RightPanelState, type SideProject } from "./rightPanelModel";
 import { publishDesignContext } from "./designContext";
 import { DesignPanel } from "./DesignPanel";
 import type { AgentInfo, AppSection, AppSession, Pane, PaneStatus, ParticipantConfig, ThreadStatus, ToolServer, Workspace } from "./types";
@@ -1058,6 +1058,9 @@ export function App() {
 
   /** The muted words each Preview shows in its pane head. */
   const [previewStatus, setPreviewStatus] = useState<Record<string, string>>({});
+  /** The preview filling the window, over every other pane. */
+  const [fullPreview, setFullPreview] = useState<string | null>(null);
+  const onFullWindow = useCallback((paneId: string, full: boolean) => setFullPreview((now) => (full ? paneId : now === paneId ? null : now)), []);
   const onPreviewStatus = useCallback((paneId: string, text: string) => {
     setPreviewStatus((all) => (all[paneId] === text ? all : { ...all, [paneId]: text }));
   }, []);
@@ -1663,6 +1666,21 @@ export function App() {
     if (focusedPane === id) setFocusedPane(null);
   };
 
+  /** End a terminal or preview pane for good. Its program, if any, stops with it. */
+  const endPane = (id: string) => {
+    setPanes((list) => list.filter((p) => p.id !== id));
+    lastOutput.current.delete(id);
+    forgetServer(id);
+    runStart.current.delete(id);
+    setRuns(({ [id]: _ended, ...rest }) => rest);
+    setProgramTitles(({ [id]: _gone, ...rest }) => rest);
+    setPreviewStatus(({ [id]: _shown, ...rest }) => rest);
+    takeOff(id);
+  };
+
+  /** A terminal whose program is running on a machine that isn't connected: nothing can end it from here. */
+  const cantEnd = (pane: Pane) => pane.kind === "terminal" && isRunning(runs[pane.id]) && !reachable(hostOfPane(pane).hostId);
+
   /** × on a pane head. It never deletes: a thread is closed and stays in the rail. */
   const closePane = (id: string) => {
     if (viewPanes.find((pane) => pane.id === id && (pane as Pane & { assistantTaskId?: string }).assistantTaskId)) {
@@ -1679,20 +1697,25 @@ export function App() {
       takeOff(id);
       return;
     }
-    const end = () => {
-      setPanes((list) => list.filter((p) => p.id !== id));
-      lastOutput.current.delete(id);
-      forgetServer(id);
-      runStart.current.delete(id);
-      setRuns(({ [id]: _ended, ...rest }) => rest);
-      setProgramTitles(({ [id]: _gone, ...rest }) => rest);
-      setPreviewStatus(({ [id]: _shown, ...rest }) => rest);
-      takeOff(id);
-    };
-    const status = statusOf(pane);
-    if (closeNeedsConfirm(pane.kind, status)) setQuestion({ ...closeQuestion(pane.title, status), onConfirm: end });
-    else end();
+    endOrAsk(id);
   };
+  /**
+   * Close a terminal or preview. `told` is what the person was last told closing it does
+   * to its program, and in which run. If that no longer holds as they answer, they are
+   * asked again: its machine can connect, or drop, while the question is open.
+   */
+  const endOrAsk = (id: string, told?: { run: TerminalRun | undefined; does: "leaves" | "ends" }) => {
+    const pane = panes.find((p) => p.id === id);
+    if (!pane) return;
+    const run = runs[id], status = statusOf(pane);
+    const held = told && told.run === run ? told.does : undefined;
+    const does = cantEnd(pane) ? "leaves" : held === "leaves" || closeNeedsConfirm(pane.kind, status) ? "ends" : undefined;
+    if (!does || does === held) { endPane(id); return; }
+    const words = does === "leaves" ? unreachableCloseQuestion(pane.title) : held === "leaves" ? reconnectedCloseQuestion(pane.title) : closeQuestion(pane.title, status);
+    setQuestion({ ...words, onConfirm: () => endOrAskNow.current(id, { run, does }) });
+  };
+  const endOrAskNow = useRef(endOrAsk);
+  endOrAskNow.current = endOrAsk;
 
   /** Highlighted text waiting for a sub-thread's message box. It is only put there, never sent. */
   const [waitingQuotes, setWaitingQuotes] = useState<WaitingQuotes>({});
@@ -2647,6 +2670,56 @@ export function App() {
   // A restored chat its machine no longer lists (deleted, or moved by the phone) is dropped, not shown empty.
   useEffect(() => { if (openChat && restoredChat(chats.catalog, openChat) === "drop") setOpenChat(null); }, [openChat, chats.catalog]);
   const chatShown = !!openChat && mainView.kind === "workspace" && !creatingAssistant;
+  /** The panes themselves are on screen, with no chat, assistant, new-pane picker, settings, side panel or full-window preview over them. */
+  const deckShown = mainView.kind === "workspace" && !creatingAssistant && !chatShown && !picking && !settingsOpen && !(detailsOpen && (panel.full || overlayDetails)) && !fullPreview;
+
+  /** Terminals Close all is asking about, each in the run it had when the button was pressed. */
+  const [closingAll, setClosingAll] = useState<{ id: string; run: TerminalRun }[] | null>(null);
+  const paneNow = (pane: Pane) => ({
+    id: pane.id, kind: pane.kind, title: pane.title,
+    workspace: workspaces.find((w) => w.id === pane.workspaceId)?.name ?? "",
+    running: isRunning(runs[pane.id]), reachable: !cantEnd(pane),
+  });
+  /**
+   * Close all, in the title bar: every pane on this deck, each as its own × would.
+   * Threads stay in the rail and their agents keep working. Terminals whose program
+   * is running are kept until one question about all of them is answered.
+   */
+  const closeAllPanes = () => {
+    // A dialog can leave this button in reach of the keyboard. Its question comes first.
+    if ([...document.querySelectorAll<HTMLElement>('[aria-modal="true"]')].some((el) => el.getClientRects().length > 0)) return;
+    const plan = closeAllPlan(visiblePanes.map(paneNow));
+    for (const id of plan.now) {
+      if (visiblePanes.find((pane) => pane.id === id)?.kind === "chat") closePane(id);
+      else endPane(id);
+    }
+    if (plan.stay.length) toast(stayedOpen(plan.stay.length));
+    if (plan.ask.length) setClosingAll(plan.ask.map((id) => ({ id, run: runs[id] })));
+  };
+  /**
+   * What the question is about now. It leaves out a terminal that was popped out,
+   * ended or started again since: that one stays, with its output. Every start is a new
+   * run object, while its number begins again when the pane is mounted again.
+   */
+  const closingNow = closingAll && closeAllPlan(visiblePanes.filter((pane) => closingAll.some(({ id, run }) => id === pane.id && runs[id] === run)).map(paneNow));
+  const closingWords = JSON.stringify(closingNow?.question);
+  const endAsked = useRef(() => {});
+  endAsked.current = () => {
+    if (!closingNow) return;
+    for (const id of closingNow.ask) endPane(id);
+    if (closingNow.stay.length) toast(stayedOpen(closingNow.stay.length));
+  };
+  // The same words keep the same question, so the dialog only goes back to Cancel when they change.
+  const closingQuestion = useMemo<Question | null>(() => closingNow?.question ? { ...closingNow.question, onConfirm: () => endAsked.current() } : null, [closingWords]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (!closingNow || closingQuestion) return;
+    setClosingAll(null);
+    if (closingNow.stay.length) toast(stayedOpen(closingNow.stay.length));
+  }, [closingAll, closingQuestion]); // eslint-disable-line react-hooks/exhaustive-deps
+  // End of Close all.
+
+  const sideProject = useRef<SideProject | null>(null);
+  sideProject.current = sideTerminalProject(sideProject.current, listed.find((pane) => pane.id === focusedPane)?.workspaceId ?? null, activeWorkspace, (id) => workspaces.some((w) => w.id === id));
   const openChatRow = openChat ? findRoom(chats.catalog, openChat.hostId, openChat.room) : null;
   // Unsent text per chat (machine + room), kept here so switching chats doesn't drop it.
   const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
@@ -3354,7 +3427,7 @@ export function App() {
   const onShortcut = useRef<(event: KeyboardEvent) => void>(() => {});
   onShortcut.current = (event) => {
     const action = shortcutFor(event, /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent));
-    if (!action || question) return;
+    if (!action || question || closingQuestion) return;
     event.preventDefault();
     event.stopPropagation();
     if (action.kind === "settings") { setSettingsOpen((open) => (open ? null : "general")); return; }
@@ -3583,6 +3656,8 @@ export function App() {
         <SectionNavigation section={mainView.kind==='workspace'&&!creatingAssistant?section:null} flags={sectionFlags} onOpen={openAttention} onMarkReadySeen={() => setAttention(clearReady)} onDecide={decideApproval} onChange={(next) => { setOpenChat(null); setMainView({kind:"workspace"}); setCreatingAssistant(false); setSettingsOpen(null); setSection(next); setPicking(false); setMaximized(null); }} />
         <div className="titlebar-end" style={reviewProject ? { visibility: "hidden" } : undefined}>
         <LayoutPicker value={arrangement.mode} disabled={section === "agents" || visiblePanes.length < 2} onSelect={arrange} />
+        {(section === "code" || section === "threads") && <button className="icon" onClick={closeAllPanes} disabled={!deckShown || visiblePanes.length === 0} aria-label="Close all panes"
+          title={section !== "threads" ? "Close all panes" : visiblePanes.some((pane) => pane.kind === "preview") ? "Close all panes (threads stay in the list, previews don't)" : "Close all panes (threads stay in the list)"}><DeckIcon name="close-all" /></button>}
         {section === "agents" && <button className="primary titlebar-new" onClick={() => setNewAgentRequest((n) => n + 1)}>+ New agent</button>}
         {section !== "agents" && creationBackend && <HostAgents backend={creationBackend} agents={agents}>{hostAgents => <NewMenu
           section={section}
@@ -3781,6 +3856,7 @@ export function App() {
                         onStartSource={() => { const source = sourceOf(pane); if (source) setStartRequests((all) => ({ ...all, [source.pane.id]: (all[source.pane.id] ?? 0) + 1 })); }}
                         onShowSource={() => { const source = sourceOf(pane); if (source) focusPane(source.pane); }}
                         onOpenInBrowser={openInBrowser}
+                        onFullWindow={onFullWindow}
                       />
                     ) : (
                       <ChatPane {...subThreadPaneProps(pane, paneBackend)} runnerSlot={runnerSlot} onOpenRunnerControls={() => openRunnerControls(pane.id)} onRunner={onRunner} onManageSkills={() => openSkills(hostOfPane(pane).hostId)} onCreateSkill={skillCreator(hostOfPane(pane).hostId)} tagThreads={(multiAllowed ? [...multiThreads.values()] : []).map(t => ({paneId:t.paneId,hostId:t.hostId,title:t.title,project:t.project??"",outside:!t.open}))} onTagThread={onTagThread} multiWaiting={multiAllowed && !multiDraft.on && multiDraft.doc.some(line => line.some(token => token.kind !== "text" || token.text.trim()))} onOpenMulti={openMulti} multiBlocked={batches.failed.length > 0} onSendApi={sendApis.register} dock={{ target: !multiOn && composerTarget?.id === pane.id, slot: composerSlot, since: dockSince.current, multi: multiOn }} onWantComposer={onWantComposer} onPlanRuns={onPlanRuns} onOpenPlan={openPlan} voiceSettings={settings.voice} onVoiceSettings={voice => setSettings(s => ({...s,voice}))} onVoiceFocus={id => { const target=viewPanes.find(p=>p.id===id); if(target)focusPane(target); }} visible={visible && section !== "agents"} onStatus={onThreadStatus} onCopy={onThreadCopy} menuRequest={(pane as Pane & { assistantTaskId?: string }).assistantTaskId ? undefined : threadRequests[pane.id]} onMenuDone={(id) => setThreadRequests((all) => all[pane.id]?.id === id ? { ...all, [pane.id]: undefined } : all)} reveal={reveal && reveal.room === pane.id && reveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? reveal : undefined} onRevealed={onRevealed} citationReveal={citationReveal && citationReveal.room === pane.id && citationReveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? citationReveal : undefined} onCitationRevealed={onCitationRevealed} onOpenThreadCitation={(target) => openThreadCitation(workspace ? workspaceHost(workspace) : "local", pane.id, target)} onSeen={onThreadSeen} details={detailsHost} artifactsHost={artifactsHost} onOpenDesign={(path, originCwd) => {
@@ -3967,7 +4043,7 @@ export function App() {
               ...(isWindows ? {} : { phone: (_tab, visible) => <RightPhone phone={backend.phone} visible={visible} /> }),
               terminal: (_tab, visible) => {
                 const pane = listed.find((item) => item.id === focusedPane);
-                const workspace = workspaces.find((item) => item.id === (pane?.workspaceId ?? activeWorkspace)) ?? null;
+                const workspace = workspaces.find((item) => item.id === sideProject.current?.project) ?? null;
                 let route: Backend | null = null;
                 try { if (workspace) route = hostBackend(workspaceHost(workspace)); } catch { /* show the offline state */ }
                 return <RightTerminalTab root={workspace?.path || chatFolder(pane, workspace) || null} backend={route} visible={visible} fontSize={settings.terminal.fontSize} scrollback={settings.terminal.scrollback} typeIn={rightTypeIn} typeInRequest={rightTypeInSeq} />;
@@ -4004,7 +4080,8 @@ export function App() {
         {settingsOpen && <SettingsPage section={settingsOpen} onSection={setSettingsOpen} settings={settings} onChange={setSettings} appearanceStudio={appearanceStudio} agents={agents} profiles={profiles} backend={backend} updates={updates} onRestartToUpdate={restartToUpdate} onClose={closeSettings} jump={settingsJump}
           skills={{ machines: chatMachines, host: skillsHost, onHost: setSkillsHost, backend: skillsBackend(skillsHost) }} />}
       </div>
-      {question && <ConfirmDialog question={question} onCancel={() => setQuestion(null)} />}
+      {question ? <ConfirmDialog question={question} onCancel={() => setQuestion(null)} />
+        : closingQuestion && <ConfirmDialog question={closingQuestion} onCancel={() => setClosingAll(null)} />}
       {connectionDialog && backend.hosts && <ConnectionDialog mode={connectionDialog} hosts={hostList} api={backend.hosts}
         uses={connectionDialog.kind === "edit" ? hostUses(connectionDialog.hostId) : ""}
         onClose={() => setConnectionDialog(null)}

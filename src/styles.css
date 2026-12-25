@@ -3487,8 +3487,8 @@ div.ws-name:focus-visible { outline: 2px solid var(--accent); outline-offset: 1p
 .layout-picker-trigger:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* Now tier, stage 1: what is still running, under the quit question. */
-.confirm-rows { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
-.confirm-rows li { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.confirm-rows { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 3px; max-height: 40vh; overflow-y: auto; font-size: 12px; }
+.confirm-rows li { flex: none; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 
 /* The section tabs are centered independently of the side controls. Keep the
    later right group at its content width: it inherits the titlebar's drag
