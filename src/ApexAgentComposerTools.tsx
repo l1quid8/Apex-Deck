@@ -14,11 +14,14 @@ export type ApexAgentComposerToolsHandle = {
   paths: () => string[];
   pending: () => boolean;
   hasErrors: () => boolean;
+  /** Files that stay on this device until Send. */
+  held: () => boolean;
+  uploadHeld: () => Promise<void>;
   decorate: (text: string) => string;
   clear: (paths?: string[]) => void;
 };
-export type ApexAgentAttachmentState = { paths: string[]; pending: boolean; hasErrors: boolean };
-type PendingAttachment = { id: string; name: string; file?: File; save?: (name: string, bytes: Uint8Array) => Promise<string>; folder?: boolean; pickFolder?: () => Promise<string | null>; path?: string; preview?: string; error?: string; busy: boolean };
+export type ApexAgentAttachmentState = { paths: string[]; pending: boolean; hasErrors: boolean; held?: boolean };
+type PendingAttachment = { id: string; name: string; file?: File; save?: (name: string, bytes: Uint8Array) => Promise<string>; folder?: boolean; pickFolder?: () => Promise<string | null>; path?: string; preview?: string; error?: string; busy: boolean; held?: boolean };
 
 /** Shared ApexAgent composer controls. The host owns file persistence and
  *  command execution because each lane may have a different machine/destination. */
@@ -66,7 +69,7 @@ export const ApexAgentComposerTools = forwardRef<ApexAgentComposerToolsHandle, {
   attachmentStateCallback.current = onAttachmentState;
   useEffect(() => {
     const paths = attachments.flatMap(item => item.path ? [item.path] : []);
-    attachmentStateCallback.current?.({ paths, pending: attachments.some(item => item.busy), hasErrors: attachments.some(item => !!item.error) });
+    attachmentStateCallback.current?.({ paths, pending: attachments.some(item => item.busy), hasErrors: attachments.some(item => !!item.error), held: attachments.some(item => !!item.held) });
   }, [attachments]);
   useEffect(() => {
     const input = chooser.current;
@@ -84,6 +87,13 @@ export const ApexAgentComposerTools = forwardRef<ApexAgentComposerToolsHandle, {
     paths: () => currentAttachments().flatMap(item => item.path ? [item.path] : []),
     pending: () => currentAttachments().some(item => item.busy),
     hasErrors: () => currentAttachments().some(item => !!item.error),
+    held: () => currentAttachments().some(item => !!item.held),
+    uploadHeld: async () => {
+      for (const { id } of currentAttachments().filter(item => item.held)) {
+        const item = currentAttachments().find(current => current.id === id);
+        if (item && !await upload(item)) throw new Error(`Couldn’t attach ${item.name}. Your message is still in the box.`);
+      }
+    },
     decorate: (text) => withAttachments(text, currentAttachments().flatMap(item => item.path ? [item.path] : [])),
     clear: (paths) => {
       const selected = paths ? new Set(paths) : null;
@@ -110,13 +120,18 @@ export const ApexAgentComposerTools = forwardRef<ApexAgentComposerToolsHandle, {
     }
   };
   const retry = (item: PendingAttachment) => { if (item.file) void trackRetry(item); else if (item.folder) void attachFolder(item.id); };
-  const trackRetry = async (item: PendingAttachment) => {
-    setAttachments(previous => previous.map(current => current.id === item.id ? { ...current, busy: true, error: undefined } : current));
+  const trackRetry = async (item: PendingAttachment) => { await upload(item); };
+  const upload = async (item: PendingAttachment): Promise<boolean> => {
+    setAttachments(previous => previous.map(current => current.id === item.id ? { ...current, busy: true, held: undefined, error: undefined } : current));
     try {
       if (!item.save || !item.file) throw new Error('Attachments are unavailable for this destination.');
       const path = await item.save(item.name, new Uint8Array(await item.file.arrayBuffer()));
       setAttachments(previous => previous.map(current => current.id === item.id ? { ...current, path, busy: false } : current));
-    } catch (error) { setAttachments(previous => previous.map(current => current.id === item.id ? { ...current, busy: false, error: String(error) } : current)); }
+      return true;
+    } catch (error) {
+      setAttachments(previous => previous.map(current => current.id === item.id ? { ...current, busy: false, error: String(error) } : current));
+      return false;
+    }
   };
   const attachFolder = async (existingId?: string) => {
     const id = existingId ?? `${Date.now()}-${Math.random()}`;
