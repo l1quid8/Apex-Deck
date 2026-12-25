@@ -1,6 +1,9 @@
 //! A planned task: a request the Host has no exact command for. The model works out the steps; the Host judges every
 //! step by what it does (`risk`), not by how the request was worded, and looks again after each one.
 //!
+//! What the person said is the permission: a step they asked for goes at once, one they didn't never does, and the
+//! planner is told so. Only paying shows a card. What is on the screen, and what the model makes of it, asks for nothing.
+//!
 //! Exact commands stay the fast path. When one can't read a request or can't prove its own target, and this goal has
 //! sent nothing yet, the request comes here instead of ending ([`Plan::takes_over`]).
 //!
@@ -8,12 +11,11 @@
 //! bound window. A repaint while the model thinks doesn't matter: the chosen step is aimed again at a fresh look
 //! (`carry`) and judged on what is there now, or dropped and planned afresh. That never ends the task.
 //!
-//! What never changes: only the bound window, only listed elements, the helper's own live checks, ⌘↵ for anything
-//! consequential or unclear (Autopilot included), only the person's own text is typed, one act at a time, and no act
-//! whose outcome is unproven is sent again.
+//! What never changes: only the bound window, only listed elements, the helper's own live checks, only the person's own
+//! text is typed, one act at a time, and no act whose outcome is unproven is sent again.
 use super::carry::{carry, same_place};
 use super::desk::Desk;
-use super::risk::{box_key, Caret, Risk, Rules};
+use super::risk::{self, box_key, Caret, Done, Risk, Rules, Scene, Verdict};
 use super::*;
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
@@ -86,16 +88,16 @@ pub(in super::super) struct Plan {
     /// Every act sent, with the screen it was chosen on: a planner going round in circles stops here even when each
     /// step seems to work.
     sent_acts: Vec<(String, u64)>,
+    /// Those that went because the person asked for what they do. Each was asked for so many times and no more.
+    done: Vec<Done>,
     /// Where the keyboard is, from the last act the helper confirmed.
     caret: Caret,
     /// Something in this task was done and confirmed.
     worked: bool,
-    /// What the person said after the request, and whether it answered a question of the planner's.
-    told: Vec<(String, bool)>,
+    /// What the person said after the request, and the question of the planner's it answered, if any.
+    told: Vec<(String, Option<String>)>,
     /// The question the person is being asked. The task waits for the answer.
     question: Option<String>,
-    /// Apps this task may work in without asking: the one it started in, and those the person approved.
-    apps: Vec<String>,
     /// This task typed something that may not be saved or sent yet.
     typed: bool,
     /// The task ended: finished, stopped, declined or failed.
@@ -113,6 +115,8 @@ struct Sent {
     screen: u64,
     /// Nothing says whether it went in: no receipt came, or the helper wasn't sure.
     lost: bool,
+    /// The person asked for what it does.
+    asked: Option<Done>,
 }
 
 impl Plan {
@@ -142,7 +146,7 @@ impl Plan {
             Some(asked) => question::answered(asked, &text),
             None => "The person added newer words. Where they differ from the older ones, the newer ones count.".into(),
         });
-        self.told.push((text, answer.is_some()));
+        self.told.push((text, answer));
         // The person has had the keyboard, and the window may be another one now.
         self.caret = Caret::Unknown;
         self.stage = Stage::Queued;
@@ -161,6 +165,7 @@ impl Plan {
         self.caret = Caret::Unknown;
         if let Some((sent, line)) = self.pending.take() {
             self.sent_acts.push((sent.id.clone(), sent.screen));
+            self.done.extend(sent.asked.clone());
             self.unproven.push(sent);
             self.note(format!("{line}. It isn't confirmed: check the window for its effect, and don't repeat it."));
         }
@@ -174,7 +179,10 @@ impl Plan {
             if let Some(line) = line { self.note(line) }
             return;
         }
-        if unsent { self.sent_acts.pop(); }
+        if unsent {
+            self.sent_acts.pop();
+            if self.unproven.last().is_some_and(|u| u.asked.is_some()) { self.done.pop(); }
+        }
         if proven { self.unproven.pop(); } else if let Some(last) = self.unproven.last_mut() { last.lost = lost }
         if let Some(line) = line {
             self.history.pop();
@@ -190,9 +198,9 @@ impl Plan {
     }
 
     /// Whether an earlier unproven act means this one must not go. `typed`: it adds text to a box that isn't known to
-    /// be empty, so a second time could double it.
-    fn too_late(&self, id: &str, name: &str, screen: u64, asks: bool, typed: bool) -> bool {
-        self.unproven.iter().any(|u| u.id == id && (asks || u.screen == screen) || u.name == name && (asks && u.lost || typed))
+    /// be empty, so a second time could double it. `once`: it has an effect of its own, asked for one time.
+    fn too_late(&self, id: &str, name: &str, screen: u64, once: bool, typed: bool) -> bool {
+        self.unproven.iter().any(|u| u.id == id && (once || u.screen == screen) || u.name == name && (once && u.lost || typed))
     }
 
     fn note(&mut self, what: String) {
@@ -375,8 +383,8 @@ fn act_id(step: &Step) -> (String, String) {
 struct Said {
     /// Each message with quoted text as handles, in order.
     messages: Vec<String>,
-    /// The request and its answers, then one entry per correction. A step is judged by the strictest of them, so a
-    /// correction never keeps a permission it took back.
+    /// One for each message, oldest first. The newest that says something about a step decides it, so "now send it" adds
+    /// to the request and "no, leave it" takes back.
     rules: Vec<Rules>,
     handles: HashMap<String, String>,
 }
@@ -387,32 +395,23 @@ impl Said {
         for (text, _) in &plan.told { all.push(BREAK); all.push_str(text); }
         let (masked, values) = super::super::protocol::extract_literals(&all);
         let messages: Vec<String> = masked.split(BREAK).map(|m| m.trim().to_string()).collect();
-        // Read by itself, so a quote left open can't pull a correction's words into what the request allows.
-        let (own, quoted) = super::super::protocol::extract_literals(&plan.request);
-        let mut rules = vec![Rules::read(&own, &quoted)];
-        // A quote left open can swallow the break. Then the lot is read as one correction too: only ever stricter.
-        if messages.len() != plan.told.len() + 1 { rules.push(Rules::read(&masked, &values)); }
-        for (message, (_, answer)) in messages.iter().skip(1).zip(&plan.told) {
-            let later = Rules::read(message, &values);
-            rules[0].forbid(&later);
-            if !*answer || later.declines() { rules.push(later) }
+        // Each is read by itself, so a quote left open can't pull one message's words into another.
+        let own = |text: &str| super::super::protocol::extract_literals(text);
+        let (request, quoted) = own(&plan.request);
+        let mut rules = vec![Rules::read(&request, &quoted)];
+        for (text, question) in &plan.told {
+            let (message, quoted) = own(text);
+            rules.push(match question {
+                Some(asked) => Rules::answer(&message, &quoted, asked),
+                None => Rules::read(&message, &quoted),
+            });
         }
         let handles = values.into_iter().enumerate().map(|(i, v)| (format!("v{}", i + 1), v)).collect();
         Self { messages, rules, handles }
     }
     fn goal(&self) -> String { self.messages.join("\nThen the person said: ") }
-    fn worst(&self, judge: impl Fn(&Rules) -> Risk) -> Risk {
-        self.rules.iter().map(judge).reduce(Risk::worst).unwrap_or(Risk::Ask)
-    }
-    /// Only the request itself names an app to work in. A correction may name one to stay out of it.
-    fn names(&self, app: &str) -> bool { self.rules[0].names(app) }
     /// The person's own words, from one message: never glued together across two.
     fn quote(&self, words: &str) -> Option<String> { self.messages.iter().rev().find_map(|m| said(m, words)) }
-}
-
-/// Whether an app may be worked in without asking: named by the person, there from the start, or approved before.
-fn known(run: &Run, said: &Said, bundle: &str, app: &str) -> bool {
-    said.names(app) || run.core.lock().unwrap().plan.apps.iter().any(|b| b.eq_ignore_ascii_case(bundle))
 }
 
 /// The window now bound belongs to this app. `Some(false)`: nothing usable is bound yet.
@@ -428,8 +427,8 @@ async fn settled(run: &Run, gen: u64, bundle: &str) -> Option<bool> {
 async fn open_app(run: &Run, gen: u64, said: &Said, asked: &str) -> Option<Result<String, String>> {
     let quoted_name = said.handles.values().find(|v| v.trim().eq_ignore_ascii_case(asked.trim())).cloned();
     let name = quoted_name.or_else(|| said.quote(asked)).unwrap_or_else(|| asked.trim().to_string());
-    const NO: &str = "Not allowed: the person said not to use that app. It wasn't opened.";
-    if said.rules.iter().any(|r| r.rules_out(&name)) { return Some(Err(NO.into())) }
+    let not = |why: &str| Some(Err(format!("Not allowed: {why}. It wasn't opened.")));
+    if let Risk::Never(why) = risk::open_app(&said.rules, &name) { return not(why) }
     let resolved = run.rpc.resolve_app(&name.to_ascii_lowercase()).await;
     run.alive(gen)?;
     let (bundle, app) = match &resolved {
@@ -447,15 +446,12 @@ async fn open_app(run: &Run, gen: u64, said: &Said, asked: &str) -> Option<Resul
         return Some(Err(format!("{app} is already the app in front.")));
     }
     // The app that opens decides, not the name the planner gave.
-    let ok = known(run, said, &bundle, &app);
-    let risk = said.worst(|r| r.open_app(&app, ok));
-    if let Risk::Never(_) = risk { return Some(Err(NO.into())) }
-    match handoff(run, gen, json!({"app_bundle":bundle}), &format!("Open {app}?"), "launch", risk == Risk::Ask).await? {
+    if let Risk::Never(why) = risk::open_app(&said.rules, &app) { return not(why) }
+    match handoff(run, gen, json!({"app_bundle":bundle}), &format!("Open {app}?"), "launch").await? {
         Handoff::Front => {}
         Handoff::Refused => return Some(Err(format!("{app} couldn't be opened."))),
         _ => return Some(Err(format!("{app} was asked to open but isn't in front. Look at the windows before trying again."))),
     }
-    run.core.lock().unwrap().plan.apps.push(bundle.clone());
     (run.rebind)();
     if settled(run, gen, &bundle).await? { Some(Ok(format!("Opened {app}."))) }
     else { Some(Err(format!("{app} was opened, but its window couldn't be used yet."))) }
@@ -468,24 +464,21 @@ async fn switch_window(run: &Run, gen: u64, said: &Said, desk: Option<&Desk>, id
     };
     if shown.bound && !shown.minimized { return Some(Err("That is already the window you are shown.".into())) }
     let Some(app) = plain_label(&shown.app) else { return Some(Err("That window's app has no usable name, so nothing was done.".into())) };
-    let ok = known(run, said, &shown.bundle, &app);
-    let risk = said.worst(|r| r.switch_window(&app, ok));
-    if let Risk::Never(_) = risk { return Some(Err("Not allowed: the person said not to use that app.".into())) }
+    if let Risk::Never(why) = risk::open_app(&said.rules, &app) { return Some(Err(format!("Not allowed: {why}. Nothing was done."))) }
     let now = run.rpc.desktop(false).await;
     run.alive(gen)?;
     let Some(win) = now.ok().as_ref().and_then(Desk::parse).and_then(|now| desk.same(&now, id)) else {
         return Some(Err("That window is gone or changed, so nothing was done.".into()));
     };
-    if let Err(why) = bring(run, gen, &win.bundle, &app, win.pid, win.window, risk == Risk::Ask).await? { return Some(Err(why)) }
+    if let Err(why) = bring(run, gen, &win.bundle, &app, win.pid, win.window).await? { return Some(Err(why)) }
     Some(Ok(format!("Switched to {app}, window {}.", quoted(&win.title))))
 }
 
 /// Brings one window forward and binds it. `Some(Err)` is what to tell the planner.
-async fn bring(run: &Run, gen: u64, bundle: &str, app: &str, pid: u32, window: u32, ask: bool) -> Option<Result<(), String>> {
-    if !forward_window(run, gen, bundle, app, pid, window, ask).await? {
+async fn bring(run: &Run, gen: u64, bundle: &str, app: &str, pid: u32, window: u32) -> Option<Result<(), String>> {
+    if !forward_window(run, gen, bundle, app, pid, window).await? {
         return Some(Err(format!("{app}'s window couldn't be brought forward.")));
     }
-    run.core.lock().unwrap().plan.apps.push(bundle.to_string());
     let hint = super::super::session::TargetHint { pid, bundle: bundle.to_string(), window: Some(window), exact: true };
     if !bind_window(run, gen, hint).await? {
         // Something must be bound to look at. The planner is told it isn't that window.
@@ -503,9 +496,8 @@ async fn uncover(run: &Run, gen: u64, said: &Said, app: &str) -> Option<bool> {
         (core.target_bundle.clone(), core.target_pid, core.target_window)
     };
     let (Some(bundle), Some(pid), Some(window), Some(app)) = (bundle, pid, window, plain_label(app)) else { return Some(false) };
-    let risk = said.worst(|r| r.switch_window(&app, known(run, said, &bundle, &app)));
-    if let Risk::Never(_) = risk { return Some(false) }
-    Some(bring(run, gen, &bundle, &app, pid, window, risk == Risk::Ask).await?.is_ok())
+    if let Risk::Never(_) = risk::open_app(&said.rules, &app) { return Some(false) }
+    Some(bring(run, gen, &bundle, &app, pid, window).await?.is_ok())
 }
 
 /// Shows the question and waits: the next thing the person says is the answer. Nothing runs meanwhile.
@@ -611,9 +603,6 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         core.goal = Some(core.plan.goal());
         // A question nobody answered: Continue looks again, and the planner may ask again.
         core.plan.question = None;
-        if core.plan.apps.is_empty() {
-            if let Some(bundle) = core.target_bundle.clone() { core.plan.apps.push(bundle) }
-        }
         Said::read(&core.plan)
     };
     run.deps.activity.log("planned", json!({}));
@@ -645,12 +634,6 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         };
         // No window to work in yet (all minimized, or the one in front is off limits). The list may still have one.
         let (config, level, vision, profile) = if windowless { model_ready(run, gen)? } else { ready(run, gen, step_no).await? };
-        {
-            let mut core = run.core.lock().unwrap();
-            if core.plan.apps.is_empty() {
-                if let Some(bundle) = core.target_bundle.clone() { core.plan.apps.push(bundle) }
-            }
-        }
         if queue.is_empty() {
             let listed = run.rpc.desktop(vision && show_display).await;
             run.alive(gen)?;
@@ -900,28 +883,37 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             let core = run.core.lock().unwrap();
             (core.target_bundle.clone(), core.plan.caret.clone())
         };
-        let mut risk = said.worst(|r| r.judge(&step.verb, step.target.as_ref(), bundle.as_deref(), &caret));
-        if matches!(&step.verb, Verb::PressKey { keys } if keys.split('+').any(|k| k == "escape")) {
-            let typed = run.core.lock().unwrap().plan.typed;
-            risk = risk.worst(said.worst(|r| r.escape(&observation, &caret, typed)));
-        }
-        // An app the person never named, or ruled out, is worked in only with ⌘↵ for each step.
-        let here = bundle.as_deref().is_some_and(|b| known(run, &said, b, &observation.app));
-        if !here || said.rules.iter().any(|r| r.rules_out(&observation.app)) { risk = risk.worst(Risk::Ask) }
+        let (id, name) = act_id(&step);
+        let (typed_before, done, follows) = {
+            let plan = &run.core.lock().unwrap().plan;
+            (plan.typed, plan.done.clone(), plan.sent_acts.last().zip(plan.done.last()).is_some_and(|((last, _), d)| *last == d.id))
+        };
+        let scene = Scene { obs: &observation, bundle: bundle.as_deref(), caret: &caret, typed: typed_before, done: &done, follows };
+        let mut verdict = risk::judge(&said.rules, &step.verb, step.target.as_ref(), &scene, &id);
+        if said.rules.iter().any(|r| r.rules_out(&observation.app)) { verdict = Verdict::from(Risk::Never("the person said not to use that app")) }
         let mut pressed = None;
         // A row or group is pressed at its middle, where a control of its own may sit: that one counts too.
         if let (Verb::Click { .. }, Some(e)) = (&step.verb, &step.target) {
             let [x, y, w, h] = e.frame;
             let middle = [x + w / 2, y + h / 2].map(|v| u32::try_from(v).unwrap_or(0));
             if let Some(inner) = admission::innermost(&observation, middle).filter(|i| i.element_ref != e.element_ref) {
-                let inside = said.worst(|r| r.judge(&step.verb, Some(inner), bundle.as_deref(), &caret));
-                risk = risk.worst(inside);
+                verdict = verdict.worst(risk::judge(&said.rules, &step.verb, Some(inner), &scene, &id));
                 pressed = Some(inner.label.trim().to_string());
             }
         }
-        run.deps.activity.log("risk", json!({"risk":match risk { Risk::Routine => "routine", Risk::Ask => "ask", Risk::Never(_) => "never" }}));
-        if extra && risk != Risk::Routine {
-            // A step that needs a decision is never carried along behind another one.
+        // The person asked for it once, and the first click may well have worked, wherever the control is now.
+        if let (Risk::Routine, Verb::Click { .. } | Verb::ClickAt { .. }, Some(e)) = (verdict.risk, &step.verb, &step.target) {
+            let before = format!("{name}\u{1f}");
+            if !risk::harmless_twice(e) && run.core.lock().unwrap().plan.sent_acts.iter().any(|(act, _)| act.starts_with(&before)) {
+                verdict = Verdict::from(risk::TWICE);
+            }
+        }
+        let risk = verdict.risk;
+        run.deps.activity.log("risk", json!({"risk":match risk { Risk::Routine => "routine", Risk::Asked => "asked", Risk::Ask => "ask", Risk::Never(_) => "never" }}));
+        // A step with an effect of its own is never carried along behind another one, except the Return that ends the
+        // words just typed: the helper read those back, in that very box.
+        let ends = matches!((&step.verb, &caret), (Verb::PressKey { .. }, Caret::Text(_)));
+        if extra && !(risk == Risk::Routine || risk == Risk::Asked && ends) {
             queue.clear();
             run.core.lock().unwrap().plan.note("The rest of your last answer was not done. Choose the next step from what is there now.".into());
             continue;
@@ -931,19 +923,14 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             rejected += 1;
             continue;
         }
-        let (id, name) = act_id(&step);
         let typed = matches!(step.verb, Verb::TypeText { .. }) && step.target.as_ref().is_none_or(|e| e.value.as_deref() != Some(""));
-        // An act whose outcome was never proven is not sent again: a consequential one ever, text that could go in
-        // twice ever, any other until the window shows something new.
-        if run.core.lock().unwrap().plan.too_late(&id, &name, screen, risk == Risk::Ask, typed) {
+        // An act whose outcome was never proven is not sent again: one with an effect of its own ever, text that could go
+        // in twice ever, any other until the window shows something new.
+        let once = risk != Risk::Routine && !verdict.many;
+        if run.core.lock().unwrap().plan.too_late(&id, &name, screen, once, typed) {
             refuse("That was already tried once and couldn't be confirmed, so it wasn't done again.", "not_repeated");
             rejected += 1;
             continue;
-        }
-        // The person asked for it once, and the first click may well have worked, wherever the control is now.
-        if let (Verb::Click { .. } | Verb::ClickAt { .. }, Some(e)) = (&step.verb, &step.target) {
-            let before = format!("{name}\u{1f}");
-            if run.core.lock().unwrap().plan.sent_acts.iter().any(|(act, _)| act.starts_with(&before)) { risk = risk.worst(said.worst(|r| r.repeat(e))) }
         }
         let again = if matches!(step.verb, Verb::PressKey { .. } | Verb::Scroll { .. }) { SAME_KEY } else { SAME_CLICK };
         if run.core.lock().unwrap().plan.sent_acts.iter().filter(|(act, on)| *act == id && *on == screen).count() >= again {
@@ -971,11 +958,12 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             } else { format!("Click {}?", quoted(&name)) };
         }
         let scroll = matches!(step.verb, Verb::Scroll { .. });
+        let asked = verdict.key.map(|key| Done { key, at: said.rules.len() - 1, id: id.clone(), cancel: scene.backs_out(), confirms: verdict.confirms });
         {
             let mut core = run.core.lock().unwrap();
             if core.planning_generation != gen { return None }
             core.pending_scroll = scroll;
-            core.plan.pending = Some((Sent { id, name, screen, lost: true }, step.done.clone()));
+            core.plan.pending = Some((Sent { id, name, screen, lost: true, asked }, step.done.clone()));
         }
         let receipt = confirm_and_act(run, gen, view, Dispatch::Planned(bound, risk == Risk::Ask), &step.doing, &step.ask,
             step.literal.as_deref(), None, false, frame_before, None).await;
@@ -1025,7 +1013,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
                     voided += 1;
                     if voided >= VOIDED_LIMIT { return pause(run, gen, "held_moving", "The window keeps changing, so I paused") }
                 }
-                if risk == Risk::Routine && tries < AIM_LIMIT {
+                if risk != Risk::Ask && tries < AIM_LIMIT {
                     queue.push_front(Next { verb: wanted, seen: observation, frame: frame_before, tries: tries + 1, extra: false });
                 }
             }
@@ -1073,7 +1061,7 @@ mod tests {
 
     #[test]
     fn a_step_that_never_left_keeps_the_earlier_one_on_record() {
-        let act = |id: &str| Sent { id: id.into(), name: id.into(), screen: 1, lost: true };
+        let act = |id: &str| Sent { id: id.into(), name: id.into(), screen: 1, lost: true, asked: None };
         let mut plan = Plan::new("tidy up", 0);
         plan.pending = Some((act("a"), "Clicked A".into()));
         plan.spend();
@@ -1090,23 +1078,6 @@ mod tests {
         plan.spend();
         plan.settle(true, false, true, Some("The window changed before the last step, so nothing was done.".into()));
         assert_eq!((plan.unproven.len(), plan.sent_acts.len()), (1, 1));
-    }
-
-    #[test]
-    fn newer_words_only_ever_take_away() {
-        let mut plan = Plan::new("open Mail and find the invoice", 0);
-        plan.stage = Stage::Active;
-        plan.follow_up("leave Mail alone, look in Notes");
-        let said = Said::read(&plan);
-        assert!(said.names("Mail") && !said.names("Notes"), "a correction never lets an app in");
-        assert_eq!(said.rules.len(), 2);
-        plan.question = Some("Which one?".into());
-        plan.follow_up("the old one");
-        assert_eq!(Said::read(&plan).rules.len(), 2, "an answer is not a new set of words");
-        plan.question = Some("Turn it on?".into());
-        plan.follow_up("no, leave it off");
-        assert_eq!(Said::read(&plan).rules.len(), 3, "a refusal is");
-        assert!(Said::read(&plan).goal().contains("the old one"));
     }
 
     #[test]
