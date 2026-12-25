@@ -485,7 +485,7 @@ fn needs(live: &BoardLive, name: &dyn Fn(&str) -> String) -> Vec<Need> {
     let approvals = live.approvals.iter().filter_map(|pending| {
         let action: ProposedAction = serde_json::from_value(pending["action"].clone()).ok()?;
         let participant = text(&pending["id"]);
-        let risky = action.risky || action.kind == ActionKind::Spend
+        let risky = action.risky || action.asked_every_time()
             || action.kind == ActionKind::Command && crate::checkpoints::irreversible(&action.detail);
         let mut detail = action.detail;
         if let Some((cut, _)) = detail.char_indices().nth(DETAIL_CHARS) { detail.truncate(cut); detail.push('\u{2026}'); }

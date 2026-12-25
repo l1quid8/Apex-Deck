@@ -20962,6 +20962,7 @@ mod assistant_permission_delivery_tests {
     async fn full_access_delegates_only_current_typed_native_actions_without_extra_grants() {
         for (kind, title, detail, risky, allowed) in [
             ("command", "Run command", "true", false, true),
+            ("command", "Trade", "trade request", false, false),
             ("edit", "Edit note.txt", "new content", false, true),
             ("spend", "Reply cost", "model reply", true, false),
             ("spend", "Reply cost", "exhausted budget", true, false),
@@ -21008,7 +21009,7 @@ mod assistant_permission_delivery_tests {
             let handle = host.handle("r").unwrap();
             let (request, mut answer) = handle.approvals.open_for(ParticipantId::new("worker"));
             let action: apex_core::ProposedAction = serde_json::from_value(
-                serde_json::json!({"kind":kind,"title":title,"detail":detail,"risky":risky}),
+                serde_json::json!({"kind":kind,"title":title,"detail":detail,"risky":risky,"every_time":detail == "trade request"}),
             )
             .unwrap();
             host.room_event(
@@ -21069,6 +21070,11 @@ mod assistant_permission_delivery_tests {
                 policy.always_ask.push(crate::alfred::policy::Ask::Send);
             }
             assistant.policy = Some(policy);
+            if detail == "trade request" {
+                assert!(assistant.policy.as_ref().unwrap().always_ask.is_empty());
+                assert!(delegated_operation(&operation, &pending).is_err());
+                assert!(crate::alfred::policy::approval_gate(&assistant, &task, &pending["action"]).is_err());
+            }
             task.decision.as_mut().unwrap().decided_by_event =
                 marker(&assistant, &task, false, true).unwrap();
             assistant.tasks.push(task);
@@ -21140,6 +21146,10 @@ mod assistant_permission_delivery_tests {
                 assert!(host.personal_room_approve("a", "pt-1", &operation).is_err());
             } else {
                 assert!(matches!(answer.try_recv(), Ok(None)));
+                if detail == "trade request" {
+                    host.room_decide("r".into(), request, true, None, None).unwrap();
+                    assert_eq!(answer.await.unwrap(), apex_core::Decision::Approve);
+                }
             }
             drop(host);
             let _ = std::fs::remove_dir_all(root);

@@ -2,6 +2,17 @@ use super::*;
 
 const NOW: u64 = 10 * DAY_MS;
 
+#[test]
+fn every_time_command_requires_confirmation_even_without_risky_flag() {
+    let live = BoardLive {
+        busy: false, active: vec![], questions: vec![], activity: BTreeMap::new(), progress: BTreeMap::new(),
+        approvals: vec![serde_json::json!({"id":"worker","request":"q","action":{
+            "kind":"command","title":"Trade","detail":"sample","risky":false,"every_time":true
+        }})],
+    };
+    assert!(matches!(needs(&live, &str::to_owned).as_slice(), [Need::Approval { risky: true, .. }]));
+}
+
 fn assistant() -> PersonalAssistant {
     serde_json::from_value(serde_json::json!({
         "id":"a","hostId":"h","name":"Juno","style":"","profile":null,"paused":false,

@@ -157,6 +157,7 @@ pub(crate) fn needs_person(assistant: &PersonalAssistant, operation: &OperationS
 
 /// Another agent's request, judged by what it would do once the assistant says yes.
 pub(crate) fn approval_gate(assistant: &PersonalAssistant, task: &PersonalTask, action: &Value) -> Result<(), String> {
+    crate::personal::permissions::check_every_time(action)?;
     let marker = task.decision.as_ref().and_then(|decision| decision.decided_by_event.as_deref()).unwrap_or_default();
     if authorization_is_human_once(marker) { return Ok(()); }
     let text = |key: &str| action[key].as_str().unwrap_or_default();

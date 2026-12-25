@@ -107,7 +107,15 @@ pub(crate) fn routine_marker(assistant:&super::PersonalAssistant,task:&super::Pe
     let auth=Authorization{revision:assistant.permissions.revision,grant_id:Some(format!("routine-request:{}",routine_policy_hash(assistant,op))),operation_hash:op.hash(),human_once:true};
     Ok(format!("permission:{}",serde_json::to_string(&auth).map_err(|e|e.to_string())?))
 }
+/// An approval of Alfred's task cannot substitute for the person's decision on this request.
+pub(crate) fn check_every_time(action: &serde_json::Value) -> Result<(), String> {
+    if action["every_time"] == true {
+        return Err("Only you can approve this action. Answer the request in the thread.".into());
+    }
+    Ok(())
+}
 pub fn delegated_operation(room:&OperationSpec,pending:&serde_json::Value)->Result<OperationSpec,String> {
+    check_every_time(&pending["action"])?;
     let kind=pending["action"]["kind"].as_str().ok_or("Approval action kind unavailable.")?;
     if kind=="edit" {
         let title=pending["action"]["title"].as_str().ok_or("Edit path unavailable.")?;
