@@ -761,8 +761,23 @@ fn check_unresolved_markers(work: &Path, files_to_check: &[String]) -> Vec<Strin
     still_conflicted
 }
 
+/// A fold reads every file missing from the copy as one the agent deleted.
+/// That only holds while the copy still builds on the snapshot it started from:
+/// on another branch, the person's uncommitted files are missing because that
+/// branch never had them. Refuse, which keeps the copy and tells the person.
+fn check_still_on_base(project_data: &Path, copy: &BotCopy) -> Result<(), String> {
+    let head = run_git(project_data, &copy.work, &[], &["rev-parse", "--verify", "HEAD"])?;
+    // Names the base only when HEAD does not contain it.
+    let left = run_git(project_data, &copy.work, &[], &["rev-list", "--max-count=1", &copy.base, "--not", &head])?;
+    if left.is_empty() {
+        return Ok(());
+    }
+    Err("its copy was switched to another branch, and copying that back could delete files in the main folder".into())
+}
+
 pub fn merge_main_into_copy(project_data: &Path, copy: &BotCopy) -> Result<FoldOutcome, String> {
     let root = verify_git_repo(project_data, &copy.root)?;
+    check_still_on_base(project_data, copy)?;
     let work = &copy.work;
     let base_ref = format!("refs/apex-copies/{}/{}/base", copy.thread, copy.bot);
     let base = match run_git(project_data, &root, &[], &["rev-parse", "--verify", &base_ref]) {
@@ -981,6 +996,8 @@ pub fn merge_main_into_copy(project_data: &Path, copy: &BotCopy) -> Result<FoldO
 
 pub fn apply_copy_to_main(project_data: &Path, copy: &BotCopy) -> Result<FoldOutcome, String> {
     let root = verify_git_repo(project_data, &copy.root)?;
+    // Again here: the project check ran in the copy since the merge.
+    check_still_on_base(project_data, copy)?;
     let work = &copy.work;
 
     let base_ref = format!("refs/apex-copies/{}/{}/base", copy.thread, copy.bot);
@@ -3169,6 +3186,80 @@ mod tests {
             fs::read_to_string(root.join("b_folded.txt")).unwrap(),
             "folded content\n"
         );
+    }
+
+    /// A repo whose `review` branch lacks `later.txt` and the person's
+    /// uncommitted work, with an agent's copy of its main folder.
+    fn copy_beside_a_review_branch(name: &str) -> (Temp, PathBuf, PathBuf, BotCopy) {
+        let (tmp, root, data) = init_repo(name);
+        let run = |args: &[&str]| {
+            let out = crate::project_process::fixture_git_command().arg("-C").arg(&root).args(args).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        run(&["branch", "review"]);
+        fs::write(root.join("later.txt"), "committed later\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "later"]);
+        fs::write(root.join("later.txt"), "uncommitted edit\n").unwrap();
+        fs::write(root.join("notes.txt"), "never committed\n").unwrap();
+        let copy = create_copy(&root, &data, "t1", "bot1").unwrap();
+        (tmp, root, data, copy)
+    }
+
+    fn switch_copy(copy: &BotCopy, to: &str) {
+        let out = crate::project_process::fixture_git_command().arg("-C").arg(&copy.work).args(["checkout", "--detach", to]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[tokio::test]
+    async fn a_copy_left_on_another_branch_never_deletes_uncommitted_files() {
+        let (_tmp, root, data, copy) = copy_beside_a_review_branch("fold-switched");
+        switch_copy(&copy, "review");
+        assert!(!copy.work.join("notes.txt").exists());
+
+        let fold_queue = Arc::new(FoldQueue::new(data.clone()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ev_sink = {
+            let ev = Arc::clone(&events);
+            Arc::new(move |e| ev.lock().unwrap().push(e))
+        };
+        let (_room, lookup) = open_room();
+        fold_queue.enqueue(FoldTask {
+            thread: "t1".into(),
+            copy: copy.clone(),
+            editor_handle: Arc::new(Mutex::new(None)),
+            event_sink: ev_sink,
+            reconcile: None,
+            room: Some(lookup),
+        });
+        fold_queue.wait_idle().await;
+
+        assert_eq!(fs::read_to_string(root.join("notes.txt")).ok().as_deref(), Some("never committed\n"));
+        assert_eq!(fs::read_to_string(root.join("later.txt")).ok().as_deref(), Some("uncommitted edit\n"));
+        assert!(copy.work.exists(), "the copy is kept");
+        assert!(matches!(&load_copies(&data)[0].state, CopyState::NeedsYou { reason } if reason.contains("another branch")));
+        assert!(events.lock().unwrap().iter().any(|e| matches!(e, RoomEvent::MessageAdded { message } if message.text.contains("another branch"))), "the person is told");
+    }
+
+    #[test]
+    fn apply_refuses_a_copy_switched_after_the_merge() {
+        let (_tmp, root, data, copy) = copy_beside_a_review_branch("apply-switched");
+        assert!(matches!(merge_main_into_copy(&data, &copy).unwrap(), FoldOutcome::Clean { .. }));
+        switch_copy(&copy, "review");
+        assert!(apply_copy_to_main(&data, &copy).unwrap_err().contains("another branch"));
+        assert!(root.join("notes.txt").exists() && root.join("later.txt").exists());
+    }
+
+    #[test]
+    fn a_copy_switched_away_and_back_still_folds() {
+        let (_tmp, root, data, copy) = copy_beside_a_review_branch("fold-back");
+        switch_copy(&copy, "review");
+        switch_copy(&copy, &copy.base);
+        fs::write(copy.work.join("bot.txt"), "by the agent\n").unwrap();
+        assert!(matches!(merge_main_into_copy(&data, &copy).unwrap(), FoldOutcome::Clean { .. }));
+        assert!(matches!(apply_copy_to_main(&data, &copy).unwrap(), FoldOutcome::Clean { .. }));
+        assert_eq!(fs::read_to_string(root.join("bot.txt")).unwrap(), "by the agent\n");
+        assert_eq!(fs::read_to_string(root.join("notes.txt")).unwrap(), "never committed\n");
     }
 
     #[tokio::test]
