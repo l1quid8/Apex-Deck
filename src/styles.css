@@ -1540,7 +1540,9 @@ html[data-platform="windows"] .titlebar {
    loop, so the line reads as alive while the shape turns. The band is tinted
    from --lc-ink, which ParticleActivity sets to the saved colour; the rest of
    the text stays on its own grey, so the sweep reads as light moving over the
-   words rather than a colour swap. */
+   words rather than a colour swap.
+   The glyph moves the band (--lc-sweep) in the frames it draws in. A CSS
+   animation of it repaints the words on every frame the display can show. */
 .lc-phrase {
   --lc-shine-base: var(--lc-words);
   --lc-shine-hi: color-mix(in srgb, var(--lc-ink) 88%, white);
@@ -1560,10 +1562,9 @@ html[data-platform="windows"] .titlebar {
     var(--lc-shine-base) 68% 100%);
   background-size: 300% 100%;
   background-repeat: no-repeat;
-  background-position: 100% 0;
+  background-position: var(--lc-sweep, 100%) 0;
   -webkit-background-clip: text;
   background-clip: text;
-  animation: lc-shimmer 3.4s linear infinite;
 }
 /* While the ink cycles, the glyph republishes --lc-ink every frame from the very
    sequence it draws the shape with, so the words and the shape move through the
@@ -1575,10 +1576,6 @@ html[data-platform="windows"] .titlebar {
 .lc[data-mode="waiting"] .lc-phrase {
   --lc-shine-base: var(--warn);
   --lc-shine-hi: color-mix(in srgb, var(--warn) 72%, white);
-}
-@keyframes lc-shimmer {
-  from { background-position: 100% 0; }
-  to { background-position: 0% 0; }
 }
 .lc-sr {
   position: absolute;
@@ -1602,7 +1599,6 @@ html[data-platform="windows"] .titlebar {
 @media (prefers-reduced-motion: reduce) {
   /* Freeze the sweep to one flat colour, matching the still shape. */
   .lc-phrase {
-    animation: none;
     background-image: none;
     color: var(--lc-shine-base);
   }
