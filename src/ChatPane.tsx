@@ -75,7 +75,7 @@ import { copyRenamer, savedToAgents, type CopyOutcome, type CopyRename } from ".
 import { nameForModel, uniqueName } from "./quickAdd";
 import { agentLabel, copiesUnderOriginals, copyOriginalId } from "./copyNames";
 import { addInOrder, batchLabel, checkBatch, lineupText, MAX_NEW_BOTS, splitAdded } from "./batchAdd";
-import { Fragment, memo, type CSSProperties, type ReactNode, type WheelEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Fragment, memo, type CSSProperties, type ReactNode, type WheelEvent, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { ComposerMenu, type ComposerMenuHandle } from "./ComposerTools";
 import { appendToolToken, findTrigger, insertAt } from "./composerMenu";
@@ -142,6 +142,7 @@ import { turnFilesFor } from "./turnChanges";
 import { nextReviewNumber, reviewDraft, reviewFileNames, reviewPatch, reviewPatches, reviewerRows } from "./review";
 import { RichText } from "./RichText";
 import { Markdown } from "./Markdown";
+import { StillWhileTyping } from "./StillWhileTyping";
 import { PlanChip } from "./PlanChip";
 import { frontRun, planShowsChip, upsertRun } from "./planRunModel";
 import { PreparingCard } from "./interactiveAnswers/AnswerCard.tsx";
@@ -2691,7 +2692,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   /** "Discuss these settings": the snapshot goes in the message box, never straight to the bots. */
   const discussCard = (snapshot: string) => {
     if (!showComposer()) return;
-    const next = discussDraft(text, snapshot);
+    const next = discussDraft(apiState.current.text, snapshot);
     setText(next);
     setCaret(next.length);
     if (details?.overlay) details.close();
@@ -3094,6 +3095,9 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     [draftOwner, outgoing, queued]);
   const [resolvedRoute, setResolvedRoute] = useState<{ request: typeof routeRequest; ids: string[]; error?: string } | null>(null);
   const serverTargets = resolvedRoute?.ids ?? [];
+  // A key changes these three and nothing in the finished messages: see StillWhileTyping.
+  const typed = useMemo(() => ({}), [text, caret, resolvedRoute]);
+  const typing = useDeferredValue(typed) !== typed;
   useEffect(() => {
     if (!ready || !participants.length) return;
     let live = true;
@@ -3230,7 +3234,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   /** Put a next step in the composer for editing. It tags no agent: the composer decides who gets it. */
   const fillStep = (step: NextStep, by: string) => {
     if (!showComposer()) return;
-    const next = stepDraft(text, step.prompt, participants.find(p => p.id === by));
+    const next = stepDraft(apiState.current.text, step.prompt, participants.find(p => p.id === by));
     setText(next);
     setCaret(next.length);
     wantedCaret.current = next.length;
@@ -4608,7 +4612,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
           </div>
         )}
         {pane.fork && pane.fork.at === 0 && forkLine}
-        {transcriptMounted.current && entries.flatMap((entry) => {
+        {transcriptMounted.current && <StillWhileTyping typing={typing} now={[entries, busy, dividerAt]} draw={() => entries.flatMap((entry) => {
           const note = entry.kind === "message" ? runnerNote(entry.message, participants) : null;
           const renderEntry = () => {
             // The words that started a goal or loop are the person's own, so they read as theirs.
@@ -4732,7 +4736,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
           return entry.kind === "message" && entry.message.seq === dividerAt
             ? [<div key={`u${entry.message.seq}`} className="unseen-divider" role="separator" aria-label="New since you looked"><span>New since you looked</span></div>, item, ...after]
             : [item, ...after];
-        })}
+        })} />}
         {decisionSeq === null && decisionCard}
         {Object.entries(turnProgress).filter(([, turn]) => turn.outcome).map(([id, turn]) => <InterruptedSteps key={`ended-${id}`} name={agentName(id)} turn={turn} renderText={(text) => <Markdown text={text} onOpen={openTarget} />} />)}
         {transcriptMounted.current && liveReplies(([id, partial], turn) => {
