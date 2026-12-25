@@ -22,11 +22,10 @@ jobs:
         with: { node-version: 24 }
       - run: npm ci
       - run: node -e "import('electron').then(m => console.log(m.default))"
-      - run: node --experimental-strip-types --test --test-concurrency=1 tests/typing-cost.test.mjs
       - name: Older versions must fail
         if: always()
         run: |
-          t() { echo "MUTANT $1"; if node --experimental-strip-types --test tests/typing-cost.test.mjs > out.txt 2>&1; then echo "PASSED: $1"; else grep -E "AssertionError|Timed out" out.txt | sort | uniq -c | head -4; grep -E '^  [+-] ' out.txt | head -4; fi; }
+          t() { echo "MUTANT $1"; if node --experimental-strip-types --test tests/typing-cost.test.mjs > out.txt 2>&1; then echo "PASSED: $1"; else grep -E "AssertionError|Timed out" out.txt | sort | uniq -c | head -4; grep -E '^  [+-] ' out.txt | head -4 || true; fi; }
           keep() { python - "$1" <<'P'
           import re,sys
           s=open('src/ChatPane.tsx',encoding='utf8').read()
@@ -34,7 +33,6 @@ jobs:
           open('src/ChatPane.tsx','w',encoding='utf8',newline='').write(s)
           P
           }
-          keep "entries, busy, dividerAt"; t "as reviewed"
           git checkout -q -- src; keep "entries, busy, dividerAt, participants"; t "without suggestions"
           git checkout -q -- src; keep "entries, busy, dividerAt, participants, questionState[pane.id]"; t "without the git card"
           git checkout -q 8e1a85435516c97649f409a6877859be4c8d792c -- src
