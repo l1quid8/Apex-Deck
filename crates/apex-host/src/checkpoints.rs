@@ -201,6 +201,31 @@ impl Snapshots {
     }
 }
 
+/// The coarsest step a file system Deck meets keeps file times in (FAT's).
+const FILE_TIME_STEP: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn set_date(path: &Path, at: std::time::SystemTime) -> std::io::Result<()> {
+    std::fs::OpenOptions::new().write(true).open(path)?.set_modified(at)
+}
+
+/// A copy of the `kept` index, with its date, for the next snapshot to update.
+/// Without one, or if it can't be copied faithfully, that snapshot reads every file.
+fn next_index(kept: &Path) -> PathBuf {
+    let beside = |end: &str| {
+        let mut name = kept.as_os_str().to_owned();
+        name.push(end);
+        PathBuf::from(name)
+    };
+    let next = beside(".next");
+    // Left by a snapshot that was cut short.
+    let _ = std::fs::remove_file(&next);
+    let _ = std::fs::remove_file(beside(".next.lock"));
+    let copied = std::fs::metadata(kept).and_then(|m| m.modified())
+        .and_then(|date| std::fs::copy(kept, &next).and_then(|_| set_date(&next, date)));
+    if copied.is_err() { let _ = std::fs::remove_file(&next); }
+    next
+}
+
 /// Files over `MAX_FILE`, outside the skipped and `ignored` folders, relative to `cwd`.
 fn big_files(cwd: &Path, ignored: &[String]) -> Vec<String> {
     let ignored: BTreeSet<PathBuf> = ignored.iter().map(|folder| cwd.join(folder)).collect();
@@ -379,7 +404,10 @@ impl Snapshots {
     /// `started` is when this snapshot began reading the folder.
     fn write_tree_from(&self, cwd: &Path, thread: &str, started: std::time::SystemTime) -> Result<(String, Vec<String>), String> {
         let store = self.store(cwd)?;
-        let index = self.index(cwd, thread);
+        let kept = self.index(cwd, thread);
+        // Work on a copy, so a snapshot that fails or is cut short leaves the
+        // kept index as it was, still matching its own date.
+        let index = next_index(&kept);
         // Ignored files on their own (a .env) are still saved; ignored folders are not.
         let ignored = self.ignored_folders(&store, cwd);
         let skipped = big_files(cwd, &ignored);
@@ -390,13 +418,13 @@ impl Snapshots {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         // --ignore-errors still exits non-zero when one file can't be read;
         // the rest are added, so carry on to write-tree.
-        let _ = self.git(&store, cwd, Some(&index), &args, None);
+        let mut complete = self.git(&store, cwd, Some(&index), &args, None).is_ok();
         if !ignored.is_empty() {
             // An earlier snapshot may have saved a folder that is ignored now.
             let mut forget: Vec<String> = ["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--"].iter().map(|s| s.to_string()).collect();
             forget.extend(ignored.iter().map(|folder| format!(":(literal){folder}")));
             let forget: Vec<&str> = forget.iter().map(String::as_str).collect();
-            let _ = self.git(&store, cwd, Some(&index), &forget, None);
+            complete &= self.git(&store, cwd, Some(&index), &forget, None).is_ok();
         }
         let write = || self.git(&store, cwd, Some(&index), &["write-tree"], None);
         // Windows Git can briefly deny a concurrent write of the same object.
@@ -409,9 +437,11 @@ impl Snapshots {
         // unless the index is no newer than the file. An edit made while this
         // snapshot ran can match both, so date the index from the start: the
         // next snapshot then reads such a file again instead of missing it.
-        let dated = std::fs::OpenOptions::new().write(true).open(&index).and_then(|file| file.set_modified(started));
-        // Without that date the index can't be trusted; the next one rebuilds it.
-        if dated.is_err() { let _ = std::fs::remove_file(&index); }
+        // Only a complete index may take the later date. Otherwise it could
+        // still describe a file as it was before an edit.
+        let published = complete && written.is_ok()
+            && set_date(&index, started - FILE_TIME_STEP).and_then(|()| std::fs::rename(&index, &kept)).is_ok();
+        if !published { let _ = std::fs::remove_file(&index); }
         let tree = text(written?);
         Ok((tree, skipped))
     }
@@ -836,22 +866,65 @@ mod tests {
         assert_eq!(std::fs::read_to_string(cwd.join("keep.txt")).unwrap(), "human");
     }
 
+    /// A folder whose store can tell two saves of work.txt apart only by reading
+    /// it: same length, same time, and Git told to go by nothing else.
+    fn racy_folder(name: &str) -> (PathBuf, Snapshots, std::time::SystemTime) {
+        let (cwd, snaps) = folder(name);
+        let store = snaps.store(&cwd).unwrap();
+        for setting in [["core.trustctime", "false"], ["core.checkstat", "minimal"]] {
+            snaps.git(&store, &cwd, None, &["config", setting[0], setting[1]], None).unwrap();
+        }
+        (cwd, snaps, std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+    }
+
+    fn save_at(cwd: &Path, text: &str, at: std::time::SystemTime) {
+        std::fs::write(cwd.join("work.txt"), text).unwrap();
+        set_date(&cwd.join("work.txt"), at).unwrap();
+    }
+
+    fn saved(snaps: &Snapshots, cwd: &Path, tree: &str) -> String {
+        let store = snaps.store(cwd).unwrap();
+        text(snaps.git(&store, cwd, None, &["cat-file", "-p", &format!("{tree}:work.txt")], None).unwrap())
+    }
+
     #[test]
     fn an_edit_made_while_a_snapshot_runs_is_in_the_next_one() {
-        use std::time::{Duration, SystemTime, UNIX_EPOCH};
-        let (cwd, snaps) = folder("racy-edit");
-        let file = cwd.join("work.txt");
-        // Both texts have the same length and are saved within one second.
-        let save = |text: &str, at: SystemTime| {
-            std::fs::write(&file, text).unwrap();
-            std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_modified(at).unwrap();
-        };
-        let second = UNIX_EPOCH + Duration::from_secs(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - 10);
-        save("at queue time", second + Duration::from_millis(100));
-        let (before, _) = snaps.write_tree_from(&cwd, "t", second + Duration::from_millis(200)).unwrap();
-        save("at acceptance", second + Duration::from_millis(500));
+        let (cwd, snaps, at) = racy_folder("racy-edit");
+        save_at(&cwd, "at queue time", at);
+        let (before, _) = snaps.write_tree_from(&cwd, "t", at).unwrap();
+        assert_eq!(saved(&snaps, &cwd, &before), "at queue time");
+        save_at(&cwd, "at acceptance", at);
         let (after, _) = snaps.write_tree(&cwd, "t").unwrap();
-        assert_ne!(before, after, "the edit was missed");
+        assert_eq!(saved(&snaps, &cwd, &after), "at acceptance");
+    }
+
+    #[test]
+    fn an_edit_a_failed_snapshot_could_not_read_is_in_the_next_one() {
+        let (cwd, snaps, at) = racy_folder("racy-unreadable");
+        save_at(&cwd, "before", at);
+        snaps.write_tree_from(&cwd, "t", at).unwrap();
+        save_at(&cwd, "edited", at);
+        {
+            // Nothing can read the file while this snapshot runs.
+            #[cfg(windows)]
+            let _held = {
+                use std::os::windows::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new().read(true).share_mode(0).open(cwd.join("work.txt")).unwrap()
+            };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(cwd.join("work.txt"), std::fs::Permissions::from_mode(0o000)).unwrap();
+            }
+            snaps.write_tree(&cwd, "t").unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(cwd.join("work.txt"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let (after, _) = snaps.write_tree(&cwd, "t").unwrap();
+        assert_eq!(saved(&snaps, &cwd, &after), "edited");
     }
 
     #[test]

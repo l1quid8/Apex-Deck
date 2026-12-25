@@ -79,6 +79,13 @@ def states(node):
     return state_set if state_set is not None else None
 
 
+def collapsed(node):
+    """Closed for certain: both answers come from one read of its states."""
+    state_set = states(node)
+    return bool(state_set and state_set.contains(Atspi.StateType.EXPANDABLE)
+                and not state_set.contains(Atspi.StateType.EXPANDED))
+
+
 def has_state(node, state):
     state_set = states(node)
     return bool(state_set and state_set.contains(state))
@@ -424,9 +431,15 @@ def card_for(session, marker):
     for panel in find_all(session.root(), role=("panel", "section", "landmark", "dialog", "alert"), contains="Allow or deny"):
         if any(marker in name_of(node) for node, _ in walk(panel, limit=8)):
             return panel
+        # Only the button that shows the request opens and closes.
         for node in find_all(panel, role=BUTTONS):
-            if has_state(node, Atspi.StateType.EXPANDABLE) and not has_state(node, Atspi.StateType.EXPANDED):
+            if collapsed(node):
                 click(node, f"{name_of(node)!r} to show the request")
+                # A second press would close it again, so let the tree catch up.
+                settled = time.monotonic() + 10
+                while collapsed(node) and time.monotonic() < settled:
+                    time.sleep(0.2)
+                break
     return None
 
 
