@@ -30,8 +30,6 @@ export interface RunnerViewModel {
   checklistTotal: number;
   /** Descriptive current activity, used when there is no checklist. */
   activityLine: string;
-  /** Quiet compact transcript label; empty once the run is over. */
-  headerPillLabel: string;
   isTerminal: boolean;
   isCheckIn: boolean;
   elapsedLabel: string;
@@ -45,6 +43,13 @@ function formatCountdown(nextRunAt: number | null | undefined, nowMs: number): s
   const m = Math.floor(totalSec / 60);
   const s = totalSec % 60;
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+/** "at 10:42 PM", or "tomorrow at 9:00 AM": when a loop runs next. A loop is never more than a day apart. */
+export function nextRunLabel(at: number): string {
+  const when = new Date(at);
+  const time = when.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  return when.toDateString() === new Date().toDateString() ? `at ${time}` : `tomorrow at ${time}`;
 }
 
 /** "2m 40s" for a short run, "1h 04m" past an hour. Empty before any time passed. */
@@ -65,7 +70,7 @@ export function runnerView(snapshot: RunnerSnapshot | null, nowMs: number): Runn
   const hardLimit = limitKind === 'cost' || limitKind === 'invocations' || (snapshot.reason === 'limit' && limitKind == null);
   const waiting = snapshot.phase === 'waiting';
   const isCheckIn = snapshot.phase === 'paused' && !hardLimit && (limitKind === 'check_in' || snapshot.reason === 'stuck');
-  const needsYou = waiting || hardLimit || isCheckIn || ['blocked','stuck','provider_error','provider_usage','configuration'].includes(snapshot.reason);
+  const needsYou = waiting || hardLimit || isCheckIn || ['approval','question','blocked','stuck','provider_error','provider_usage','configuration','storage'].includes(snapshot.reason);
   const limitHit = hardLimit || snapshot.reason === 'limit' || snapshot.reason === 'provider_usage';
   const obj = snapshot.objective ?? snapshot.prompt ?? '';
   const checklist = snapshot.checkpoint?.criteria;
@@ -99,7 +104,7 @@ export function runnerView(snapshot: RunnerSnapshot | null, nowMs: number): Runn
   if (snapshot.kind === 'goal') {
     activityLine = snapshot.checkpoint?.next || snapshot.checkpoint?.done || 'Working';
   } else if (snapshot.phase === 'scheduled') {
-    activityLine = 'Monitoring';
+    activityLine = 'Waiting for the next run';
   } else {
     activityLine = snapshot.checkpoint?.next || snapshot.checkpoint?.done || 'Working';
   }
@@ -109,17 +114,6 @@ export function runnerView(snapshot: RunnerSnapshot | null, nowMs: number): Runn
   else if (snapshot.phase === 'paused') activityLine = isCheckIn ? 'Check-in' : 'Paused';
 
   const scheduleLabel = snapshot.kind === 'loop' && snapshot.intervalSeconds ? `Every ${formatInterval(snapshot.intervalSeconds)}` : '';
-
-  let headerPillLabel = '';
-  if (!isTerminal) {
-    const name = snapshot.kind === 'goal' ? 'Goal' : 'Loop';
-    const tail = hardLimit
-      ? 'Limit hit'
-      : snapshot.kind === 'loop'
-        ? (snapshot.intervalSeconds ? formatInterval(snapshot.intervalSeconds) : 'Scheduled')
-        : hasChecklist ? `${checklistDone}/${checklistTotal}` : (needsYou ? 'Waiting for you' : snapshot.phase === 'paused' ? 'Paused' : 'Working');
-    headerPillLabel = `${name} · ${tail}`;
-  }
 
   return {
     id: snapshot.id,
@@ -144,7 +138,6 @@ export function runnerView(snapshot: RunnerSnapshot | null, nowMs: number): Runn
     checklistDone,
     checklistTotal,
     activityLine,
-    headerPillLabel,
     isTerminal,
     isCheckIn,
     elapsedLabel: isTerminal ? formatElapsed((snapshot.deadlineAt && snapshot.deadlineAt < nowMs ? snapshot.deadlineAt : nowMs) - snapshot.startedAt) : formatElapsed(nowMs - snapshot.startedAt),

@@ -6,7 +6,8 @@ import { register } from "node:module";
 register(new URL("./helpers/tsx-loader.mjs", import.meta.url), { parentURL: import.meta.url });
 const React = await import("react");
 const { renderToStaticMarkup } = await import("react-dom/server");
-const { RunnerSheet, runnerIsTerminal, runnerStatusPill, sheetDragOffset, sheetDragDismissed } = await import("../src/phone/RunnerSheet.tsx");
+const { RunnerSheet, sheetDragOffset, sheetDragDismissed } = await import("../src/phone/RunnerSheet.tsx");
+const { runnerStatus } = await import("../src/runner/ask.ts");
 const { RunnerStartBar } = await import("../src/runner/RunnerStartBar.tsx");
 const { parseIntervalSeconds } = await import("../src/runner/types.ts");
 
@@ -21,7 +22,7 @@ const snapshot = (over = {}) => ({
 const sheet = (over = {}) => {
   const { snapshot: patch, ...rest } = over;
   return renderToStaticMarkup(React.createElement(RunnerSheet, {
-    hostNowOffsetMs: 0, onAction: noop, onReviewChanges: noop, onClose: noop, ...rest,
+    hostNowOffsetMs: 0, onAction: noop, onAnswer: noop, onReviewChanges: noop, onClose: noop, ...rest,
     snapshot: snapshot(patch ?? {}),
   }));
 };
@@ -36,9 +37,9 @@ test("a checkpoint with criteria is shown as a checklist inside the sheet", () =
     { id: "Write the test", status: "done", evidence: ["checkout.test.ts"] },
     { id: "Run the suite", status: "pending", evidence: [] },
   ] } } });
-  assert.match(html, /Write the test/);
-  assert.match(html, /Run the suite/);
-  assert.match(html, /runner-criteria/);
+  assert.match(html, /Done: <\/span>Write the test<small>checkout\.test\.ts/);
+  assert.match(html, /To do: <\/span>Run the suite/);
+  assert.match(html, /runner-steps/);
 });
 
 test("with no criteria the sheet avoids fake 0/0 counts", () => {
@@ -49,22 +50,22 @@ test("with no criteria the sheet avoids fake 0/0 counts", () => {
 
 // ---- header pill ------------------------------------------------------------------------------
 test("the header pill hides once a run is completed or ended", () => {
-  assert.equal(runnerStatusPill(snapshot()), "Working");
-  assert.equal(runnerStatusPill(snapshot({ phase: "completed" })), null);
-  assert.equal(runnerStatusPill(snapshot({ phase: "ended" })), null);
-  assert.equal(runnerStatusPill(snapshot({ dismissed: true })), null);
-  assert.equal(runnerStatusPill(null), null);
-  assert.equal(runnerIsTerminal(snapshot({ phase: "ended" })), true);
+  assert.equal(runnerStatus(snapshot()).text, "Working");
+  assert.equal(runnerStatus(snapshot({ phase: "completed" })), null);
+  assert.equal(runnerStatus(snapshot({ phase: "ended" })), null);
+  assert.equal(runnerStatus(snapshot({ dismissed: true })), null);
+  assert.equal(runnerStatus(null), null);
 });
 
 test("the pill counts checklist progress, shows loop cadence, and flags check-ins", () => {
-  assert.equal(runnerStatusPill(snapshot({ checkpoint: { done: "", next: "", blocker: null, criteria: [
+  assert.equal(runnerStatus(snapshot({ checkpoint: { done: "", next: "", blocker: null, criteria: [
     { id: "a", status: "done", evidence: [] }, { id: "b", status: "pending", evidence: [] },
-  ] } })), "1/2");
-  assert.equal(runnerStatusPill(snapshot({ kind: "loop", intervalSeconds: 600, phase: "scheduled" })), "10m");
-  assert.equal(runnerStatusPill(snapshot({ phase: "waiting" })), "Waiting for you");
-  assert.equal(runnerStatusPill(snapshot({ phase: "paused", reason: "limit", limitKind: "check_in" })), "Waiting for you");
-  assert.equal(runnerStatusPill(snapshot({ kind: "loop", intervalSeconds: 90, phase: "scheduled" })), "90s");
+  ] } })).text, "1/2");
+  assert.equal(runnerStatus(snapshot({ kind: "loop", intervalSeconds: 600, phase: "scheduled" })).text, "10m");
+  assert.equal(runnerStatus(snapshot({ kind: "loop", intervalSeconds: 90, phase: "scheduled" })).text, "90s");
+  assert.deepEqual(runnerStatus(snapshot({ phase: "waiting" })), { text: "Needs you", tone: "needs" });
+  assert.deepEqual(runnerStatus(snapshot({ phase: "paused", reason: "limit", limitKind: "check_in" })), { text: "Checking in", tone: "needs" });
+  assert.match(phone, /const runnerPill = runnerStatus\(props\.runner\);/);
 });
 
 // ---- interval validation ----------------------------------------------------------------------
@@ -75,11 +76,11 @@ test("a loop interval is validated by the runner's own parser", () => {
   assert.throws(() => parseIntervalSeconds("ten"), /expected/);
 });
 
-test("a loop sheet carries a validated interval field and a goal sheet does not", () => {
-  const loop = sheet({ snapshot: { kind: "loop", prompt: "Check CI", intervalSeconds: 600 }, onUpdateInterval: noop });
-  assert.match(loop, /Every/);
-  assert.match(loop, /10s to 24h/);
-  assert.doesNotMatch(sheet(), /10s to 24h/);
+test("a loop sheet says its schedule and offers to change it; a goal sheet has none", () => {
+  const loop = { kind: "loop", prompt: "Check CI", intervalSeconds: 600 };
+  assert.match(sheet({ snapshot: loop, onUpdateInterval: noop }), /Runs every 10 minutes\. <button[^>]*>Change</);
+  assert.doesNotMatch(sheet({ snapshot: loop }), />Change</, "nothing to press where it can't be changed");
+  assert.doesNotMatch(sheet(), /Runs /);
 });
 
 // ---- no limit inputs anywhere -----------------------------------------------------------------
@@ -97,20 +98,25 @@ test("the shared start bar asks for nothing but a loop's cadence", () => {
   const loop = renderToStaticMarkup(React.createElement(RunnerStartBar, { kind: "loop", objective: "Check CI", intervalSeconds: 600, onInterval: noop, onStart: noop, onCancel: noop }));
   assert.match(goal, /Start goal/);
   assert.doesNotMatch(goal, /Change schedule/);
-  assert.match(loop, /Every 10m/);
+  assert.match(goal, /Want me to keep working on this until it&#x27;s done\?/);
+  assert.match(loop, /Want me to do this every 10 minutes\?/);
+  for (const html of [goal, loop]) assert.match(html, />Not now</);
   assert.match(loop, /Change schedule/);
   assert.match(loop, /Start loop/);
   for (const html of [goal, loop]) assert.doesNotMatch(html, /Turns|calls|Lifetime|Spend/);
 });
 
 // ---- soft check-in vs hard limit (delegated to RunnerControlsView) ----------------------------
-test("soft check-in shows Keep going while hard cost limit hides Resume", () => {
+test("a check-in asks to keep going, while a used-up budget names what more would cost", () => {
   const checkIn = sheet({ snapshot: { phase: "paused", reason: "limit", limitKind: "check_in" } });
+  assert.match(checkIn, /Should I keep going\?<\/p>/);
   assert.match(checkIn, />Keep going</);
+  assert.match(checkIn, />Stop here and summarize</);
+  assert.doesNotMatch(checkIn, />Pause</, "the question's own answers stand in for the controls");
   const hardCost = sheet({ snapshot: { phase: "paused", reason: "limit", limitKind: "cost" } });
-  assert.doesNotMatch(hardCost, />Resume</);
-  assert.doesNotMatch(hardCost, />Keep going</);
-  assert.match(hardCost, /spend cap/i);
+  assert.match(hardCost, /used its \$5\.00 budget/);
+  assert.doesNotMatch(hardCost, />Keep going</, "nothing that spends without saying how much");
+  assert.match(hardCost, />Keep going with another \$5\.00</);
 });
 
 // ---- detached composer ------------------------------------------------------------------------
@@ -131,6 +137,19 @@ test("the transcript uses RunnerProgressLine and the header pill opens the sheet
   assert.equal((phone.match(/onRunnerSheet\(true\)/g) ?? []).length, 2);
 });
 
+test("a run's replies are ordinary replies, and its question comes in its agent's bubble", () => {
+  assert.doesNotMatch(phone, /RunnerWork/, "nothing folds a run's replies away");
+  assert.match(phone, /const runnerQuestion = props\.runner && !\(props\.runner\.workers\[0\] in props\.working\) \? runnerAsk\(props\.runner\) : null;/);
+  assert.match(phone, /<RunnerQuestion ask=\{runnerQuestion\} disabled=\{paused \|\| props\.sending\} onAnswer=\{props\.onRunnerAnswer\} \/>/);
+});
+
+test("words that steer a run are posted for it to read, and never name the thread", () => {
+  const send = phone.slice(phone.indexOf("async function send() {"), phone.indexOf("/** Answer the question on the form"));
+  assert.match(send, /runner\?\.roomId === sentPane\.id && !draft\.files\.length && !sentQuotes\.length && !sentSkills\.length/);
+  assert.match(send, /host\.backend\.roomPostTo\(paneId, text, \[\], undefined, undefined, true\)/, "nobody is asked to answer, and the default recipient stays");
+  assert.match(send, /const title = !talk && /);
+});
+
 // ---- messages survive --------------------------------------------------------------------------
 test("pausing, resuming and ending keep every message: nothing clears the transcript", () => {
   const action = phone.slice(phone.indexOf("const onRunnerAction="), phone.indexOf("const armRunner="));
@@ -142,19 +161,20 @@ test("the sheet offers dialog chrome, pause, end, and details of the work", () =
   const running = sheet();
   assert.match(running, />Pause</);
   assert.match(running, />End goal</);
-  assert.match(running, /Working: null/);
+  assert.match(running, /null is working on this/);
   assert.match(running, /role="dialog"/);
   assert.match(running, /aria-modal="true"/);
   assert.match(running, /rs-grip/);
   const paused = sheet({ snapshot: { phase: "paused", reason: "human" } });
-  assert.match(paused, />Resume</);
+  assert.match(paused, />Keep going</);
 });
 
 test("a finished run offers review and dismiss instead of pause", () => {
-  const done = sheet({ snapshot: { phase: "completed" } });
-  assert.match(done, /Review changes/);
+  const done = sheet({ snapshot: { phase: "completed", changedPaths: ["src/checkout.ts"] } });
+  assert.match(done, />Review changes</);
   assert.match(done, />Dismiss</);
   assert.doesNotMatch(done, />Pause</);
+  assert.doesNotMatch(sheet({ snapshot: { phase: "completed" } }), />Review changes</, "nothing to review");
 });
 
 test("the + panel still starts a goal or a loop", () => {
@@ -168,7 +188,7 @@ test("ordinary Send never starts an armed runner mode", () => {
   assert.match(sendBody, /if \('command' in parsed\) \{/);
   assert.doesNotMatch(sendBody, /'command' in parsed \|\| runnerMode/);
   assert.doesNotMatch(sendBody, /runnerMode!/);
-  assert.match(phone, /onStart=\{startRunner\}/);
+  assert.match(phone, /onStart=\{\(\)=>startRunner\(runnerStart\)\}/);
 });
 
 test("clear confirmation is scoped to the runner id and cleared on close or thread switch", () => {

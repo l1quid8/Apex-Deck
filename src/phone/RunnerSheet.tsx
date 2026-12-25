@@ -1,27 +1,9 @@
 import { useEffect, useId, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import { useBackLayer } from '../backLayers.ts';
-import { formatInterval, type RunnerActionTag, type RunnerSnapshot } from '../runner/types.ts';
-import { runnerView } from '../runner/viewModel.ts';
+import type { RunnerActionTag, RunnerSnapshot } from '../runner/types.ts';
+import { runnerStatus, type RunnerAnswer } from '../runner/ask.ts';
 import { RunnerControlsView } from '../runner/RunnerControlsView.tsx';
 import './runner-sheet.css';
-
-/** A goal or loop that is over says nothing in the header. */
-const TERMINAL: string[] = ['completed', 'ended'];
-
-export function runnerIsTerminal(snapshot: RunnerSnapshot | null): boolean {
-  return !!snapshot && TERMINAL.includes(snapshot.phase);
-}
-
-/** The short word or count on the header pill. Null hides the pill entirely. */
-export function runnerStatusPill(snapshot: RunnerSnapshot | null): string | null {
-  if (!snapshot || snapshot.dismissed || TERMINAL.includes(snapshot.phase)) return null;
-  const view = runnerView(snapshot, Date.now());
-  if (snapshot.phase === 'waiting' || view?.isCheckIn || view?.needsYou) return 'Waiting for you';
-  const criteria = snapshot.checkpoint?.criteria ?? [];
-  if (criteria.length) return `${criteria.filter((item) => item.status === 'done').length}/${criteria.length}`;
-  if (snapshot.kind === 'loop' && snapshot.intervalSeconds) return formatInterval(snapshot.intervalSeconds);
-  return snapshot.phase === 'paused' ? 'Paused' : 'Working';
-}
 
 const DISMISS_SWIPE_PX = 64;
 
@@ -36,7 +18,10 @@ export function sheetDragDismissed(startY: number, endY: number): boolean {
 export interface RunnerSheetProps {
   snapshot: RunnerSnapshot;
   hostNowOffsetMs: number;
+  disabled?: boolean;
   onAction(action: RunnerActionTag): void;
+  /** An answer to its question. The sheet steps aside, so you see it land in the thread. */
+  onAnswer(answer: RunnerAnswer): void;
   onReviewChanges(): void;
   onClose(): void;
   onUpdateInterval?(seconds: number): void;
@@ -44,11 +29,10 @@ export interface RunnerSheetProps {
 }
 
 /**
- * The phone bottom-sheet frame around the shared RunnerControlsView.
- * The transcript keeps one quiet RunnerProgressLine; everything you can do to a run
- * happens here, and the pill composer below it never changes shape.
+ * The phone bottom-sheet frame around the shared RunnerControlsView, which says where the run is.
+ * The pill composer below it never changes shape.
  */
-export function RunnerSheet({ snapshot, hostNowOffsetMs, onAction, onReviewChanges, onClose, onUpdateInterval, nameOf = (id) => id }: RunnerSheetProps) {
+export function RunnerSheet({ snapshot, hostNowOffsetMs, disabled, onAction, onAnswer, onReviewChanges, onClose, onUpdateInterval, nameOf = (id) => id }: RunnerSheetProps) {
   const dragStart = useRef<number | null>(null);
   const [dragOffset, setDragOffset] = useState<number | null>(null);
   const sheetRef = useRef<HTMLDivElement>(null);
@@ -57,10 +41,8 @@ export function RunnerSheet({ snapshot, hostNowOffsetMs, onAction, onReviewChang
   const titleId = useId();
   useBackLayer(onClose);
 
-  const terminal = runnerIsTerminal(snapshot);
   const label = snapshot.kind === 'goal' ? 'Goal' : 'Loop';
-  const view = runnerView(snapshot, Date.now() + hostNowOffsetMs);
-  const needsYou = !!view?.needsYou || !!view?.isCheckIn || snapshot.phase === 'waiting';
+  const needsYou = runnerStatus(snapshot)?.tone === 'needs';
 
   useEffect(() => {
     returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -109,17 +91,16 @@ export function RunnerSheet({ snapshot, hostNowOffsetMs, onAction, onReviewChang
       style={dragOffset !== null ? { transform: `translateY(${dragOffset}px)` } : undefined} onClick={(event) => event.stopPropagation()}>
       <div className="rs-grip" aria-hidden="true" onPointerDown={startDrag} onPointerMove={moveDrag} onPointerUp={endDrag} onPointerCancel={cancelDrag}><span /></div>
       <header className="rs-head">
-        <p className="rs-kind" id={titleId}>
-          <span className={`rs-dot ${needsYou ? 'needs' : terminal ? 'done' : snapshot.phase === 'paused' ? 'paused' : 'running'}`} aria-hidden="true">●</span>
-          {label}<span className="rs-state">· {view?.stateLabel ?? snapshot.phase}</span>
-        </p>
+        <p className="rs-kind" id={titleId}>{label}</p>
         <button ref={closeRef} type="button" className="rs-close" aria-label={`Close ${label.toLowerCase()} details`} onClick={onClose}>×</button>
       </header>
       <div className="rs-body">
         <RunnerControlsView
           snapshot={snapshot}
           hostNowOffsetMs={hostNowOffsetMs}
+          disabled={disabled}
           onAction={onAction}
+          onAnswer={(answer) => { onClose(); onAnswer(answer); }}
           onReviewChanges={onReviewChanges}
           onUpdateInterval={onUpdateInterval}
           nameOf={nameOf}

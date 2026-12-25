@@ -1,5 +1,7 @@
 import type { Backend } from '../backend.ts';
+import { moreRoom, oneAtATime, type RunnerAnswer } from './ask.ts';
 import { parseRunnerCommand } from './commands.ts';
+import { replyStillFits, type RunnerReply } from './reply.ts';
 import { validateLimits, type RunnerSnapshot, type RunnerKind, type RunnerLimits, type RunnerActionTag, type RunnerConfig } from './types.ts';
 
 type Transport = Pick<Backend, 'roomRunnerState' | 'roomRunnerStart' | 'roomRunnerAction'> & Partial<Pick<Backend,'roomState'>>;
@@ -31,15 +33,15 @@ export async function runnerCommand(backend: Transport, room: string, kind: Runn
   if (command.kind === 'error') throw Error(command.message);
   const snapshot = await backend.roomRunnerState(room);
   if (command.kind === 'start') {
-    if (snapshot && !['completed','ended'].includes(snapshot.phase)) throw Error(`A ${snapshot.kind} already owns this thread. End it first.`);
+    if (snapshot && !['completed','ended'].includes(snapshot.phase)) throw Error(oneAtATime(snapshot.kind));
     if (!backend.roomRunnerStart) throw Error('This host does not support goals and loops.');
     validateLimits(limits, kind);
     workers=config.workers??workers;
     if (!workers.length) throw Error('Select at least one worker.');
     const roomRevision=backend.roomState?(await backend.roomState(room)).roomRevision:0;
     const result = await backend.roomRunnerStart(room, '', roomRevision??0, crypto.randomUUID(), {schemaVersion:1, kind, objective:command.objective, prompt:command.prompt, intervalSeconds:command.intervalSeconds, workers, limits, checker:config.checker, checks:config.checks});
-    if (!result.applied) throw Error('Another client changed this thread. Review the current runner before starting.');
-    return {snapshot:result.applied as RunnerSnapshot};
+    if (!result.applied) throw Error('This thread just changed on another device. Take a look, then start again.');
+    return {snapshot:result.applied as RunnerSnapshot, started:command.objective ?? command.prompt};
   }
   if (snapshot && snapshot.kind !== kind) throw Error(`This thread has a ${snapshot.kind}. Use /${snapshot.kind} controls.`);
   if (command.kind === 'show') return {snapshot, show:true, message: snapshot ? undefined : `Use /${kind} ${kind === 'goal' ? '<objective>' : '10m <prompt>'} to start.`};
@@ -62,4 +64,35 @@ export async function runnerAction(backend:Transport,room:string,snapshot:Runner
   next=dismissed.applied??dismissed.conflict??next;
  }
  return next;
+}
+
+/**
+ * Carry out what someone said to the run. Their words don't depend on the revision they were
+ * typed at, so a run that moved on first (its next turn began, say) is asked again, as long as it
+ * is the same run and the words still fit it. `done` is false when they no longer do.
+ */
+export async function applyRunnerReply(backend: Transport, room: string, snapshot: RunnerSnapshot, reply: Exclude<RunnerReply, { action: 'none' }>): Promise<{ snapshot: RunnerSnapshot | null; done: boolean }> {
+  const action = reply.action === 'interval' ? 'update_interval' : reply.action;
+  const seconds = reply.action === 'interval' ? reply.seconds : undefined;
+  let current = snapshot;
+  for (let tries = 0; tries < 4; tries++) {
+    const { applied, conflict } = await mutateRunnerDetailed(backend, room, current, action, undefined, seconds);
+    if (applied) return { snapshot: applied, done: true };
+    if (!conflict || conflict.id !== snapshot.id || !replyStillFits(reply, conflict)) return { snapshot: conflict, done: false };
+    current = conflict;
+  }
+  return { snapshot: current, done: false };
+}
+
+/**
+ * Carry out an answer button. Adding to a used-up limit is never retried: if anything changed
+ * since the amount was shown, nothing is spent and the fresh snapshot asks again.
+ */
+export async function applyRunnerAnswer(backend: Transport, room: string, snapshot: RunnerSnapshot, action: RunnerAnswer['action']): Promise<{ snapshot: RunnerSnapshot | null; done: boolean }> {
+  if (action !== 'add') return applyRunnerReply(backend, room, snapshot, { action });
+  const more = moreRoom(snapshot);
+  if (!more) throw Error(`This ${snapshot.kind} can't be given any more. End it and start again.`);
+  const raised = await mutateRunnerDetailed(backend, room, snapshot, 'update_limits', more.limits);
+  if (!raised.applied) return { snapshot: raised.conflict, done: false };
+  return applyRunnerReply(backend, room, raised.applied, { action: 'resume' });
 }
