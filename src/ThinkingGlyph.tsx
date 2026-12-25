@@ -3,8 +3,8 @@ import { useEffect, useRef, type RefObject } from "react";
 import { onGlyphFrame } from "./glyphClock";
 import { beginThinking, drawShape, fitCanvas, inkAt, suspendThinking, type ThinkingIndicator } from "./thinkingMotion";
 
-/** How often the words pick up a cycling colour. It drifts too slowly for a shorter step to show. */
-const INK_STEP_SECONDS = 0.1;
+/** One pass of the light over the words, from just left of them to just right. */
+const SWEEP_MS = 3400;
 
 export function ThinkingGlyph({ runKey, prefs, shell, still = false }: {
   runKey?: string; prefs: ThinkingIndicator; shell?: RefObject<HTMLElement | null>;
@@ -14,6 +14,8 @@ export function ThinkingGlyph({ runKey, prefs, shell, still = false }: {
   const canvas = useRef<HTMLCanvasElement | null>(null);
   /** Seconds already shown, so holding and moving again never jumps. */
   const shown = useRef(0);
+  /** When the light began its passes, so a change of colour or state never restarts one. */
+  const sweepFrom = useRef<number | undefined>(undefined);
   const { shape, random, hex, cycle } = prefs;
   useEffect(() => {
     const node = canvas.current;
@@ -23,22 +25,24 @@ export function ThinkingGlyph({ runKey, prefs, shell, still = false }: {
     const selected = preview ? shape : beginThinking(runKey, { shape, random });
     const motion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
     // Cycling publishes the same ink the canvas draws, so the words can ride the
-    // shape's colour sequence instead of guessing at it with a hue rotation. Each
-    // write restyles and repaints the words, so an unchanged colour isn't written.
+    // shape's colour sequence instead of guessing at it with a hue rotation.
     let published: string | undefined;
-    let publishedAt = 0;
     const paint = (seconds: number) => {
       const ink = cycle ? inkAt(seconds) : hex;
       drawShape(node, selected, seconds, ink, preview);
-      if (ink === published || (published !== undefined && Math.abs(seconds - publishedAt) < INK_STEP_SECONDS)) return;
+      if (ink === published) return;
       published = ink;
-      publishedAt = seconds;
       shell?.current?.style.setProperty("--lc-ink", ink);
     };
     let stop: (() => void) | undefined;
     let start = 0;
     let onScreen = true;
+    const words = shell?.current;
     const tick = (now: number) => {
+      // The light keeps moving over the words while the shape waits on a person.
+      sweepFrom.current ??= now;
+      words?.style.setProperty("--lc-sweep", `${(100 - ((now - sweepFrom.current) % SWEEP_MS) / SWEEP_MS * 100).toFixed(2)}%`);
+      if (still) return;
       shown.current = (now - start) / 1000;
       paint(shown.current);
     };
@@ -48,7 +52,7 @@ export function ThinkingGlyph({ runKey, prefs, shell, still = false }: {
       if (motion?.matches) shown.current = 0;
       start = performance.now() - shown.current * 1000;
       paint(shown.current);
-      if (!motion?.matches && !still && onScreen) stop = onGlyphFrame(tick);
+      if (!motion?.matches && onScreen && (!still || words)) stop = onGlyphFrame(tick);
     };
     let size = node.getBoundingClientRect().width;
     fitCanvas(node, size);

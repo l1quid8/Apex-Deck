@@ -346,27 +346,25 @@ test("garbage or blocked storage falls back instead of throwing", () => {
 
 test("the light sweeps the words on a continuous loop, tinted by the saved colour", () => {
   const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
-  const rule = (selector) => css.split(`\n${selector} {`)[1]?.split("}")[0] ?? "";
+  const phrase = css.match(/\n\.lc-phrase \{[^}]+\}/)?.[0] ?? "";
+  // The glyph moves the band in its own frames. A CSS animation of a background
+  // repaints the words on every frame the display can show.
+  assert.match(phrase, /background-position: var\(--lc-sweep, 100%\) 0;/);
+  assert.doesNotMatch(phrase, /animation/);
+  assert.doesNotMatch(css, /lc-shimmer/);
+  assert.match(phrase, /background-clip: text/);
+  assert.match(phrase, /-webkit-background-clip: text/);
+  assert.match(phrase, /color: transparent/);
   // The band is tinted from the chosen ink, never a hardcoded colour.
-  assert.match(rule(".lc"), /--lc-shine-hi: color-mix\(in srgb, var\(--lc-ink\)/);
-  assert.match(rule(".lc-phrase"), /color: var\(--lc-shine-base\)/);
-  const band = rule(".lc-shine > span");
-  const copy = rule(".lc-shine > span::before");
-  assert.match(band, /mask-image: linear-gradient\(/);
-  assert.match(copy, /content: attr\(data-text\)/);
-  assert.match(copy, /color: var\(--lc-shine-hi\)/);
-  // The band and the copy behind it travel equal and opposite distances in the
-  // same time, so the copy never moves: 200% of a third of the band, against
-  // two thirds of the band.
-  assert.equal(band.match(/animation: lc-shimmer ([\d.]+s linear infinite)/)?.[1], copy.match(/animation: lc-shimmer-words ([\d.]+s linear infinite)/)?.[1]);
-  assert.match(copy, /width: calc\(100% \/ 3\)/);
-  assert.match(css, /@keyframes lc-shimmer \{\s*from \{ transform: translateX\(calc\(-200% \/ 3\)\); \}\s*to \{ transform: translateX\(0\); \}/);
-  assert.match(css, /@keyframes lc-shimmer-words \{\s*from \{ transform: translateX\(200%\); \}\s*to \{ transform: translateX\(0\); \}/);
+  assert.match(phrase, /--lc-shine-hi: color-mix\(in srgb, var\(--lc-ink\)/);
   // Cycling drives the words from the very ink the shape is drawn with, so the
   // two cannot drift apart the way a separate hue rotation can.
-  assert.match(rule('.lc[data-cycle="true"]'), /--lc-shine-base: var\(--lc-ink\);/);
-  // Reduced motion leaves the words in one flat colour.
-  assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{[^{}]*\.lc-shine \{ display: none; \}/);
+  assert.match(css, /\.lc\[data-cycle="true"\] \.lc-phrase \{\s*--lc-shine-base: var\(--lc-ink\);/);
+  assert.doesNotMatch(css, /lc-shine-hue/);
+  // Reduced motion freezes it to one flat colour.
+  const reduced = css.match(/@media \(prefers-reduced-motion: reduce\) \{[\s\S]{0,400}?\.lc-phrase \{[^}]+\}/)?.[0] ?? "";
+  assert.match(reduced, /background-image: none/);
+  assert.match(reduced, /color: var\(--lc-shine-base\)/);
   // The waiting amber still wins over the default grey, and over the cycle.
   assert.match(rule('.lc[data-mode="waiting"]'), /--lc-shine-base: var\(--warn\);/);
   assert.ok(css.indexOf('\n.lc[data-mode="waiting"] {') > css.indexOf('\n.lc[data-cycle="true"] {'), "amber is declared after the cycle so it wins");

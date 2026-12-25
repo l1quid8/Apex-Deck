@@ -1569,17 +1569,30 @@ html[data-platform="windows"] .titlebar {
    from --lc-ink, which ParticleActivity sets to the saved colour; the rest of
    the text stays on its own grey, so the sweep reads as light moving over the
    words rather than a colour swap.
-   The band is a window onto a brighter copy of the words. It slides right while
-   the copy slides left by as much, so the copy stands still behind it. Both are
-   transforms, which the compositor runs without the page: moving a background
-   instead repaints the words on every frame of every busy chat. */
-.lc-shine { pointer-events: none; }
-.lc-shine > span {
-  display: block;
-  width: 300%;
-  -webkit-mask-image: linear-gradient(100deg, transparent 0 32%, #000 50%, transparent 68% 100%);
-  mask-image: linear-gradient(100deg, transparent 0 32%, #000 50%, transparent 68% 100%);
-  animation: lc-shimmer 3.4s linear infinite;
+   The glyph moves the band (--lc-sweep) in the frames it draws in. A CSS
+   animation of it repaints the words on every frame the display can show. */
+.lc-phrase {
+  --lc-shine-base: var(--lc-words);
+  --lc-shine-hi: color-mix(in srgb, var(--lc-ink) 88%, white);
+  flex: 1 1 0;
+  width: 0;
+  min-width: 0;
+  contain: inline-size;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 1em;
+  font-weight: 500;
+  color: transparent;
+  background-image: linear-gradient(100deg,
+    var(--lc-shine-base) 0 32%,
+    var(--lc-shine-hi) 50%,
+    var(--lc-shine-base) 68% 100%);
+  background-size: 300% 100%;
+  background-repeat: no-repeat;
+  background-position: var(--lc-sweep, 100%) 0;
+  -webkit-background-clip: text;
+  background-clip: text;
 }
 .lc-shine > span::before {
   content: attr(data-text);
@@ -1589,14 +1602,6 @@ html[data-platform="windows"] .titlebar {
   text-overflow: ellipsis;
   color: var(--lc-shine-hi);
   animation: lc-shimmer-words 3.4s linear infinite;
-}
-@keyframes lc-shimmer {
-  from { transform: translateX(calc(-200% / 3)); }
-  to { transform: translateX(0); }
-}
-@keyframes lc-shimmer-words {
-  from { transform: translateX(200%); }
-  to { transform: translateX(0); }
 }
 .lc-sr {
   position: absolute;
@@ -1618,8 +1623,11 @@ html[data-platform="windows"] .titlebar {
   background: color-mix(in srgb, var(--accent) 55%, transparent);
 }
 @media (prefers-reduced-motion: reduce) {
-  /* Leave the words one flat colour, matching the still shape. */
-  .lc-shine { display: none; }
+  /* Freeze the sweep to one flat colour, matching the still shape. */
+  .lc-phrase {
+    background-image: none;
+    color: var(--lc-shine-base);
+  }
 }
 .working-status {
   min-width: 0;

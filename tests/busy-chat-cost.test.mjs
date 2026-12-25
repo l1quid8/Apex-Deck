@@ -85,12 +85,23 @@ test('a busy chat redraws only the reply being written, and its working line lea
         await run(()=>{window.emit({type:'delta',id:'bot',text:'tail '});window.emit({type:'activity',id:'bot',text:'Reading notes'});window.emit({type:'delta',id:'bot',text:'after'});});
         await wait(draft=>window.draft()===draft,'Begin. '+words+' tail after');
 
-        // 3. The working line animates without repainting the page.
+        // 3. Nothing beside the reply repaints the page at the display's own rate.
         const moving=await run(()=>document.getAnimations().filter(a=>a.effect.target.closest('.bot-row')?.querySelector('.working-line')).map(a=>({name:a.animationName,loops:a.effect.getTiming().iterations===Infinity,props:[...new Set(a.effect.getKeyframes().flatMap(k=>Object.keys(k)))].filter(k=>!['offset','computedOffset','easing','composite'].includes(k))})));
-        assert.ok(moving.some(a=>a.name==='lc-shimmer')&&moving.some(a=>a.name==='lc-shimmer-words')&&moving.some(a=>a.name==='identicon-shimmer'),JSON.stringify(moving));
+        assert.ok(moving.some(a=>a.name==='identicon-shimmer'),JSON.stringify(moving));
         for(const animation of moving.filter(a=>a.loops))for(const prop of animation.props)assert.ok(['transform','opacity'].includes(prop),animation.name+' animates '+prop+', which repaints the page on every frame');
 
-        // 4. The particle rests between frames, and stops when nobody can see it.
+        // 4. The light still passes over the words, and holds its place when the state changes.
+        const sweep=()=>run(()=>parseFloat(getComputedStyle(document.querySelector('.working-line .lc-phrase')).backgroundPositionX));
+        const gone=(from,to)=>((from-to)%100+100)%100;
+        let before=await sweep();await sleep(500);let after=await sweep();
+        assert.ok(gone(before,after)>10&&gone(before,after)<40,'half a second is about 15% of a pass: '+before+' to '+after);
+        before=after;
+        await run(()=>window.emit({type:'plan_changed',on:true}));
+        await sleep(500);after=await sweep();
+        assert.ok(gone(before,after)>10&&gone(before,after)<40,'new words carry on where the light was: '+before+' to '+after);
+        await run(()=>window.emit({type:'plan_changed',on:false}));
+
+        // 5. The particle rests between frames, and stops when nobody can see it.
         const rate=async()=>{const from=await run(()=>[window.painted,performance.now()]);await sleep(1500);const to=await run(()=>[window.painted,performance.now()]);return (to[0]-from[0])/((to[1]-from[1])/1000);};
         const seen=await rate();
         assert.ok(seen>5&&seen<=42,'the particle draws about 30 times a second, not every display frame: '+seen.toFixed(1));
@@ -101,7 +112,7 @@ test('a busy chat redraws only the reply being written, and its working line lea
         await sleep(400);
         assert.ok(await rate()>5,'and draws again when it is back');
 
-        // 5. The finished reply replaces the draft.
+        // 6. The finished reply replaces the draft.
         await run(()=>window.emit({type:'message_added',message:{seq:40,speaker:{kind:'bot',id:'bot'},text:'Finished reply.'}}));
         await wait(()=>!document.querySelector('.bubble.writing')&&document.querySelectorAll('.message-row').length===41);
         console.log('A busy chat stays cheap');app.exit(0);

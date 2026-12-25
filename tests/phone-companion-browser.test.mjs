@@ -308,7 +308,7 @@ test('working lines scale and retain turn shapes, with live motion and hex setti
           const secondCycle = await readCycle();
           const second = assertMatches(secondCycle, 'advanced cycle frame');
           assert.ok(maxDiff(first.canvasRgb, second.canvasRgb) > 3, 'the canvas fill advances over time');
-          assert.ok(maxDiff(first.base, second.base) > 3, 'the words change colour over time');
+          assert.ok(maxDiff(first.baseStop, second.baseStop) > 3, 'the text gradient advances over time');
           await run(() => { document.getElementById('cycle-line').remove(); window.scrollTo(0, 0); });
           await tick(250);
 
@@ -324,7 +324,7 @@ test('working lines scale and retain turn shapes, with live motion and hex setti
           assert.deepEqual(await run(() => window.paints), still, 'both canvases stop while settings stays open');
           await motion('no-preference');
           const resumed = await run(() => window.paints);
-          await new Promise((resolve) => setTimeout(resolve, 250));
+          await tick(250);
           const moving = await run(() => window.paints);
           assert.ok(moving.preview > resumed.preview && moving.line > resumed.line, 'both restart');
           const enterHex = async text => {

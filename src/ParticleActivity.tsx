@@ -67,7 +67,8 @@ export function ParticleActivity({ runKey, prefs, mode = "full", status, phrases
   status: string;
 }) {
   // The phrase's shimmer band takes its tint from the saved colour; while the
-  // ink cycles the glyph keeps overwriting this with the colour it draws.
+  // ink cycles the glyph overwrites this with each frame's colour. The glyph
+  // moves the band too.
   const shell = useRef<HTMLSpanElement | null>(null);
   const ink = { "--lc-ink": prefs.hex } as CSSProperties;
   return (
