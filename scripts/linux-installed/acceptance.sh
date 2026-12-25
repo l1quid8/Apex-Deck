@@ -62,7 +62,7 @@ systemctl start "user@$UID_T.service"
 export XDG_RUNTIME_DIR=/run/user/$UID_T
 as_user() {
   sudo -u "$TESTER" env -i PATH=/usr/bin:/bin HOME="$(getent passwd "$TESTER" | cut -d: -f6)" \
-    APEX_UI_WINDOW="$PRODUCT" DISPLAY=$DISPLAY_NUM XDG_SESSION_TYPE=x11 XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+    DISPLAY=$DISPLAY_NUM XDG_SESSION_TYPE=x11 XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
     DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus" "$@"
 }
 
@@ -126,12 +126,14 @@ as_user gdbus wait --session --timeout 30 org.a11y.Bus
 as_user busctl --user set-property org.a11y.Bus /org/a11y/bus org.a11y.Status IsEnabled b true
 DRIVER=/usr/local/libexec/apex-installed-test/ui-driver.py
 install -D -m 0755 "$HERE/ui-driver.py" "$DRIVER"
+# Only the driver gets this: the app refuses to start with an APEX_ variable set.
+drive() { as_user APEX_UI_WINDOW="$PRODUCT" "$DRIVER" "$@"; }
 
 broker_pid() { systemctl show -p MainPID --value "$SERVICE"; }
 launch_ui() {
   echo "launching the UI"
   as_user timeout 120 /usr/local/bin/$SLUG >>/tmp/apex-acceptance-launcher.log 2>&1 || true
-  as_user "$DRIVER" wait-window --timeout 120 || fail "UI window did not appear"
+  drive wait-window --timeout 120 || fail "UI window did not appear"
   # The window must belong to the broker's supervised launch, not the launcher.
   local window pid parent
   window=$(as_user xdotool search --onlyvisible --name "^$PRODUCT\$" | head -1)
@@ -145,8 +147,8 @@ MARKERS=$(as_user sh -c 'mktemp -d "$HOME/apex-markers.XXXXXX"')
 
 step "Launch through the broker; Allow once runs the request, Deny does not"
 launch_ui
-as_user "$DRIVER" approve --marker "$MARKERS/allowed-1"
-as_user "$DRIVER" deny --marker "$MARKERS/denied-1"
+drive approve --marker "$MARKERS/allowed-1"
+drive deny --marker "$MARKERS/denied-1"
 [[ -f $MARKERS/allowed-1 ]] || fail "Allow once did not run the request"
 [[ ! -e $MARKERS/denied-1 ]] || fail "Deny still ran the request"
 
@@ -161,7 +163,7 @@ for _ in $(seq 100); do [[ -z $OLD_UI ]] || ! kill -0 "$OLD_UI" 2>/dev/null && b
 [[ -z $OLD_UI ]] || ! kill -0 "$OLD_UI" 2>/dev/null || fail "old UI survived broker restart"
 [[ "$(sha256sum /var/lib/$SLUG-provenance/public-key)" == "$KEY_BEFORE" ]] || fail "authority key changed"
 launch_ui
-as_user "$DRIVER" approve --marker "$MARKERS/allowed-2"
+drive approve --marker "$MARKERS/allowed-2"
 [[ -f $MARKERS/allowed-2 ]] || fail "approval after restart did not run"
 [[ ! -e $MARKERS/denied-1 ]] || fail "denied request ran after restart"
 
@@ -194,7 +196,7 @@ if [[ -n ${3:-} ]]; then
   "$ADMIN" rollback
   [[ $(selected_release) == "$first_id" ]] || fail "rollback did not restore the first release"
   launch_ui
-  as_user "$DRIVER" approve --marker "$MARKERS/after-rollback"
+  drive approve --marker "$MARKERS/after-rollback"
   [[ -f $MARKERS/after-rollback ]] || fail "rollback interrupted approvals"
   "$ADMIN" update "$NEXT"
   [[ $(selected_release) == "$next_id" ]] || fail "reapply did not restore the newer release"
