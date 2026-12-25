@@ -1979,7 +1979,6 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
         turnQueue.items.forEach(item => turnQueue.remove(item.id));
         discardAnswerSettingsAfter(answerCurrent.current, 0);
         messageNumbers.truncate(0);
-        liveText.clear();
         setTurnProgress({});
         loadedSteps.current = new Map();
         setStepsIndex(null);
@@ -2336,7 +2335,6 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
       if (request.chat) {
         setStepsIndex((index) => dropStepsFrom(index, loadedSteps.current, message.seq));
         loadedSteps.current = new Map(loadedSteps.current);
-        liveText.clear();
         setTurnProgress({});
         refreshSteps.current();
       }
@@ -3487,8 +3485,6 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
       <span>Forked from “{pane.fork.title}” on {pane.fork.host}.{started ? "" : " The history is copied; nothing runs until you send."}{pane.fork.crossed ? ` Attachments in it stay on ${pane.fork.host}.` : ""}</span>
     </div>
   ) : null;
-  const liveReplies = (draw: DrawReply<TurnProgress>) =>
-    <LiveReplies text={liveText} drafts={drafts} working={working} onGrow={() => settle.current()} draw={draw} />;
   // The pane head's words (see headLine), and who is replying or stopped on a card, for App.
   const headBots: BotProgress[] = participants
     .filter((p) => working[p.id] && !asks[p.id]?.length)
@@ -3561,6 +3557,9 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
     const { title, subtitle } = replyHeading(replyNames, agentName(id), modelWords(model, groups));
     return <span className="speaker">{title}{subtitle && <><span className="speaker-sep" aria-hidden="true">·</span><small className="speaker-model">{subtitle}</small></>}</span>;
   };
+  /** The replies being written, each drawn by `draw`. New words redraw these alone. */
+  const liveReplies = (draw: DrawReply<TurnProgress>) =>
+    <LiveReplies text={liveText} drafts={drafts} working={working} onGrow={() => settle.current()} draw={draw} />;
   /** Stopping only stops Deck waiting: a picture or video the provider already started may still be billed. */
   const chargeWarning = (ids: string[]) => {
     const kinds = new Set(ids.map((id) => mediaOf(configOf(id))).filter(Boolean));
