@@ -1,21 +1,16 @@
-# Scratch branch only: measures the desktop window's CPU. Never merged.
-name: measure-cpu
+# Scratch branch only: compares the look of the working line. Never merged.
+name: measure-look
 on:
   push:
-    branches: ['measure/**']
+    branches: ['measure/look']
 permissions:
   contents: read
-concurrency:
-  group: measure-${{ github.ref }}
-  cancel-in-progress: true
 jobs:
-  measure:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+  look:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      LOOK: '1'
     steps:
       - uses: actions/checkout@v5
         with:
@@ -26,20 +21,6 @@ jobs:
           cache: npm
       - run: npm ci
       - run: node -e "import('electron').then((m) => console.log(m.default))"
-      - run: git checkout cecb0f3 -- src && node bench/run.mjs before 60
-        if: ${{ !cancelled() }}
-      - run: git checkout ${{ github.sha }} -- src && node bench/run.mjs after 60
-        if: ${{ !cancelled() }}
-      - run: clang -fobjc-arc -framework Foundation -framework Security bench/peer.m -o peer && (node -e "setTimeout(()=>{},60000)" & sleep 2; ./peer $! ; kill $!)
-        if: ${{ !cancelled() && runner.os == 'macOS' }}
-      - run: node --experimental-strip-types --test --test-concurrency=1 tests/busy-chat-cost.test.mjs tests/busy-chat-units.test.mjs tests/thinking-indicator.test.mjs
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
-      - run: node --experimental-strip-types --test --test-concurrency=1 tests/particle-activity-dom.test.mjs tests/phone-companion-browser.test.mjs
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
-      - run: npx tsc --noEmit
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: cpu-${{ matrix.os }}
-          path: bench-out
+      - run: git checkout cecb0f3 -- src && node bench/run.mjs before 6
+      - run: git checkout ${{ github.sha }} -- src && node bench/run.mjs after 6
+      - run: node bench/compare.mjs

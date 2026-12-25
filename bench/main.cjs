@@ -101,6 +101,20 @@ app.whenReady().then(async () => {
       let u = 0; for (const e of traceEvents) if (e.name === 'UpdateLayoutTree' && u++ < 60 && u % 3 === 0) console.log('STYLE', (e.dur / 1000).toFixed(2) + 'ms', e.args.elementCount);
       fs.rmSync(file0, { force: true }); app.exit(0); return;
     }
+    if (process.env.LOOK) {
+      await run(`emitRoom('a', { type: 'message_added', message: { seq: 900, speaker: { kind: 'bot', id: 'bot' }, text: 'Done.', at: 1760000000000 } }); emitRoom('a', { type: 'turn_started', id: 'bot' }); emitRoom('a', { type: 'activity', id: 'bot', text: 'Reading the release notes for tonight' }); 0`);
+      await sleep(900);
+      const rect = await run(`(() => { const p = [...document.querySelectorAll('.lc-phrase')].find((e) => e.textContent.includes('Reading')); window.line = p.closest('.lc'); const r = p.getBoundingClientRect(); return { x: Math.floor(r.x), y: Math.floor(r.y), width: 260, height: Math.ceil(r.height) + 1, words: p.textContent, w: r.width, h: r.height, fx: r.x, fy: r.y }; })()`);
+      console.log('LOOK', tag, JSON.stringify(rect));
+      const { width, height, x, y } = rect;
+      for (const at of [300, 900, 1500, 2100, 2700, 3200]) {
+        await run(`window.line.getAnimations({ subtree: true }).forEach((a) => { a.pause(); a.currentTime = ${at}; }); new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`); await sleep(250);
+        const img = await win.webContents.capturePage({ x, y, width, height });
+        fs.writeFileSync(path.join(out, tag + '-look-' + at + '.bin'), img.toBitmap());
+        if (at === 1500) console.log('PNG', tag, img.toPNG().toString('base64'));
+      }
+      app.exit(0); return;
+    }
     await measure('busy', { profile: true });
     await run('css(".thinking-glyph{display:none!important}")'); await run('css("")'); await trace('busy');
     await run('css(".lc-phrase,.lc-shine *,.lc-shine *::before,.identicon i{animation:none!important}");off.raf=true'); await measure('everything still', { profile: true }); await run('css("");rafOn()');
