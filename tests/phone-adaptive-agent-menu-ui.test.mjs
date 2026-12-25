@@ -129,11 +129,12 @@ test('real iOS quick menu follows provider and model capabilities and retains re
     name:'ios-agent-menu-fixture',enforce:'pre',
     resolveId:id=>id==='/menu-fixture.js'?id:undefined,
     load:id=>id==='/menu-fixture.js'?fixture:undefined,
-    configureServer(s){s.middlewares.use('/menu-fixture',async(_req,res)=>{res.setHeader('content-type','text/html');res.end(await s.transformIndexHtml('/menu-fixture',html));});},
+    // Not '/menu-fixture': a mounted path also answers '/menu-fixture.js', so the script would get this page.
+    configureServer(s){s.middlewares.use('/ios-agent-menu',async(_req,res)=>{res.setHeader('content-type','text/html');res.end(await s.transformIndexHtml('/ios-agent-menu',html));});},
     transform(code,id){if(id.endsWith('/src/phone/PhoneApp.tsx'))return code.replace('function BotSheet(props:', 'export function BotSheet(props:');}
   }]});
   try{
-    await server.listen();const url='http://127.0.0.1:'+server.httpServer.address().port+'/menu-fixture';
+    await server.listen();const url='http://127.0.0.1:'+server.httpServer.address().port+'/ios-agent-menu';
     const {default:electron}=await import('electron');
     const main=path.join(temp,'main.cjs');
     await writeFile(main,`const {app,BrowserWindow}=require('electron');
