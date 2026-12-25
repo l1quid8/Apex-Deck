@@ -6,9 +6,9 @@ const source = fs.readFileSync(new URL('../src/ChatPane.tsx', import.meta.url), 
 const start = source.indexOf('transcriptMounted.current && <StillWhileTyping');
 const expression = source.slice(start, source.indexOf('\n        })} />}', start) + '\n        })} />'.length);
 const compiled = transform(`return (${expression});`, { transforms: ['typescript', 'jsx'], jsxRuntime: 'classic' }).code;
-const render = new Function('transcriptMounted', 'entries', 'React', 'typing', 'busy', 'dividerAt', 'StillWhileTyping', compiled);
+const render = new Function('transcriptMounted', 'entries', 'React', 'typing', 'shownWithMessages', 'StillWhileTyping', compiled);
 const React = { createElement: (part, props) => part(props) };
-const draw = (mounted, entries) => render(mounted, entries, React, false, false, null, ({ draw }) => draw());
+const draw = (mounted, entries) => render(mounted, entries, React, false, [], ({ draw }) => draw());
 test('unvisited saved chats defer transcript rows; hydrated panes keep their DOM', () => {
   let rows = 0;
   const entries = { flatMap: () => { rows++; return 'rendered'; } };

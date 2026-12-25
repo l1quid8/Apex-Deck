@@ -22,7 +22,7 @@ export function useTyping(typed: object): boolean {
 interface Props {
   /** From useTyping. */
   typing: boolean;
-  /** What must show at once, even together with a key. Compared one by one. */
+  /** What the messages show. A change in one of these is drawn at once, also together with a key. */
   now: readonly unknown[];
   draw: () => ReactNode;
 }
@@ -33,7 +33,8 @@ interface Props {
  * The message box keeps its text in the chat's own state, so every key redraws
  * the chat. With hundreds of messages that takes longer than the gap between two
  * keys, and the window shows nothing until the typing stops. A redraw for a key
- * skips this part; any other redraw draws it as usual.
+ * skips this part unless something it shows changed as well; any other redraw draws
+ * it as usual. The redraw after the typing covers whatever `now` leaves out.
  */
 export const StillWhileTyping = memo(function StillWhileTyping({ draw }: Props) {
   return draw();

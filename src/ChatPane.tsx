@@ -3096,7 +3096,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     [draftOwner, outgoing, queued]);
   const [resolvedRoute, setResolvedRoute] = useState<{ request: typeof routeRequest; ids: string[]; error?: string } | null>(null);
   const serverTargets = resolvedRoute?.ids ?? [];
-  // A key changes these three and nothing in the finished messages: see StillWhileTyping.
+  // A key changes these three, and nothing the finished messages show: see StillWhileTyping.
   const typing = useTyping(useMemo(() => ({}), [text, caret, resolvedRoute]));
   useEffect(() => {
     if (!ready || !participants.length) return;
@@ -4525,6 +4525,15 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   const runnerQuestion = runner && !working[runner.workers[0]] ? runnerAsk(runner) : null;
   const reviewRunnerChanges = () => { setTurnPaths(runner?.changedPaths ?? []); setFocusPath(null); details?.show("changes"); loadDiff(); };
   const renderComposer = (content: React.ReactNode) => dock ? (dock.slot ? createPortal(content, dock.slot) : null) : content;
+  // What the finished messages show besides their text. When one of these changes together
+  // with a key, they are drawn at once. Each must stay the same object while nothing changed.
+  const shownWithMessages = [
+    entries, dividerAt, busy, working, stepsIndex, turnFiles, mountHistory, codeRuns.runs,
+    offer, questionState[pane.id], gitCardSeq, gitMenuRequest, interruptedReplies, runner, usedKeys,
+    participants, profiles, plans, contextFill, compactions, mySkills, placedSubThreads, subThreads, subThreadBlocked,
+    copied, messageMenu, goingBack, pins, unpinning, answers, artifacts, artifactsLoaded, panel, artifactsHost,
+    pane, cwd, backend, hostConnection.revision, goneBack, ready, focused, visible, chatReadOnly, codeRunButtons, today,
+  ];
   return (
     <div ref={root} data-bot-chip-style={chipParts.style ?? "classic"} className={`chat ${profileMode ? "" : `thread-chat${landing ? " thread-landing" : ""}`}`}>
       {!profileMode && <ConnectionBanner backend={backend} />}
@@ -4608,7 +4617,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
           </div>
         )}
         {pane.fork && pane.fork.at === 0 && forkLine}
-        {transcriptMounted.current && <StillWhileTyping typing={typing} now={[entries, busy, dividerAt]} draw={() => entries.flatMap((entry) => {
+        {transcriptMounted.current && <StillWhileTyping typing={typing} now={shownWithMessages} draw={() => entries.flatMap((entry) => {
           const note = entry.kind === "message" ? runnerNote(entry.message, participants) : null;
           const renderEntry = () => {
             // The words that started a goal or loop are the person's own, so they read as theirs.
