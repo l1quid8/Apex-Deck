@@ -46,7 +46,7 @@ export interface SubThreadTarget {
   branchOriginSeq?: number;
   /** When it was started. */
   startedAt?: number;
-  /** Where it was started isn't known yet, so it has no link in the conversation until it is. */
+  /** Its machine hasn't listed it yet: it has a link only when the reply it was started from is known. */
   placeUnknown?: boolean;
 }
 
@@ -86,22 +86,23 @@ export interface SubThreadRow extends SubThreadLinkable {
   updatedAt?: number;
   branchOriginSeq?: number;
   subThreadStartedAt?: number;
-  /** Its machine hasn't said where it was started yet, so its link waits rather than show in the wrong place. */
+  /** Its machine hasn't listed it yet, so when it was started isn't known by that machine's clock. */
   placeUnknown?: boolean;
 }
 
-/** Where a sub-thread started on this screen came from, kept until its machine lists it. */
-export type StartedHere = Map<string, Pick<SubThreadRow, "branchOriginSeq" | "subThreadStartedAt">>;
+/** The reply each sub-thread started on this screen came from, kept until its machine lists it. */
+export type StartedHere = Map<string, number>;
 
-/** Remember where one was just started. */
-export function noteStartedHere(started: StartedHere, hostId: string | undefined, id: string, anchor: SubThreadAnchor | undefined, at = Date.now()): void {
-  started.set(subThreadKey(hostId, id), { subThreadStartedAt: at, ...(anchor ? { branchOriginSeq: anchor.fromOriginSeq } : {}) });
+/** Remember the reply one was just started from. Not the time: this screen's clock may differ from its machine's. */
+export function noteStartedHere(started: StartedHere, hostId: string | undefined, id: string, anchor: SubThreadAnchor | undefined): void {
+  if (anchor) started.set(subThreadKey(hostId, id), anchor.fromOriginSeq);
 }
 
 /** Where a saved thread was started: what its machine lists, or else what was noted when it was started here. */
 export function startedAtPlace(row: SubThreadRow | undefined, started: StartedHere, hostId: string | undefined, id: string): Pick<SubThreadRow, "branchOriginSeq" | "subThreadStartedAt" | "placeUnknown"> {
   if (row) return { branchOriginSeq: row.branchOriginSeq, subThreadStartedAt: row.subThreadStartedAt };
-  return started.get(subThreadKey(hostId, id)) ?? { placeUnknown: true };
+  const branchOriginSeq = started.get(subThreadKey(hostId, id));
+  return { placeUnknown: true, ...(branchOriginSeq === undefined ? {} : { branchOriginSeq }) };
 }
 
 /** The live sub-threads of one thread on its own machine, most recently used first. */
@@ -143,13 +144,16 @@ export interface PlacedSubThreads { first: SubThreadTarget[]; after: Map<number,
 /**
  * Put each sub-thread under the reply it was started from. One started from the menu, or whose reply was
  * reverted away, goes after the last message that was there when it was started. With no time either, it
- * goes first. One whose machine hasn't listed it yet waits. Several in one place are oldest first, so a link never moves when its thread is used.
+ * goes first. One its machine hasn't listed yet goes under its reply or waits. Several in one place are oldest first, so a link never moves when its thread is used.
  */
 export function placeSubThreads(messages: readonly Pick<Message, "seq" | "originSeq" | "speaker" | "at">[], targets: readonly SubThreadTarget[]): PlacedSubThreads {
   const placed: PlacedSubThreads = { first: [], after: new Map() };
-  const oldest = targets.filter((target) => !target.placeUnknown).sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0) || (a.id < b.id ? -1 : 1));
+  // One not listed yet was only just started.
+  const when = (target: SubThreadTarget) => target.startedAt ?? (target.placeUnknown ? Infinity : 0);
+  const oldest = [...targets].sort((a, b) => when(a) - when(b) || (a.id < b.id ? -1 : 1));
   for (const target of oldest) {
     const reply = target.branchOriginSeq === undefined ? undefined : messageAtOrigin(messages, target.branchOriginSeq);
+    if (target.placeUnknown && reply?.speaker.kind !== "bot") continue;
     const started = target.startedAt;
     const at = reply?.speaker.kind === "bot" ? reply
       : started === undefined ? undefined

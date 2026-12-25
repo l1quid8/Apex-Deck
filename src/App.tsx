@@ -3228,6 +3228,11 @@ export function App() {
       toast("Close that thread's external window first.");
       return;
     }
+    // Opening a Work thread takes it out of the archive, which following a link shouldn't do.
+    if (pane ? pane.archived : row?.kind === "work" && row.archived) {
+      toast("That thread is archived. Unarchive it to open it.");
+      return;
+    }
     // Expand parent fold if navigating to a hidden sub-thread.
     const parentId = cleanParentId(target.roomId, row?.parentId ?? pane?.parentId);
     if (parentId) {

@@ -17,7 +17,7 @@ test('sub-thread links: ↳ under the reply, ↰ at the top, and the way back la
     const root=createRoot(document.getElementById('test-root'));
     const long='A sub-thread whose title is far too long to fit on one line of any phone or any narrow pane, '.repeat(3);
     const said=(human,text)=>({human,text,originSeq:human?10:11,speakerLabel:human?'You':'Opussy'});
-    const seed={parentId:'p1',parentTitle:'Auth refactor',branchOriginSeq:11,createdAt:1000,prompt:said(true,'Key replay checks on seq?'),reply:said(false,('Use origin_seq. '+'It stays put on revert. ').repeat(40))};
+    const seed={parentId:'p1',parentTitle:'Auth refactor',branchOriginSeq:11,createdAt:1000,prompt:said(true,'Key replay checks on seq?'),reply:said(false,('Use origin_seq. '+'It stays put on revert. ').repeat(400))};
     ${body}
   </script></body></html>`;
   const phoneSource = fs.readFileSync(new URL('../src/phone/PhoneApp.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
@@ -51,6 +51,7 @@ test('sub-thread links: ↳ under the reply, ↰ at the top, and the way back la
         h(ParentThreadLink,{parent:{id:'p1',title:long,open:true},seed,onOpen(){}}),
         h('section',{className:'ph-said'},h('div',{className:'ph-msg'},'Reply')),
         h(RunnerWork,{snapshot:{kind:'goal'},count:1},h('section',{className:'ph-said','data-seq':'3'},h('div',{className:'ph-msg'},'Folded reply'))),
+        h('div',{className:'ph-fold-links'},'Links of the folded replies'),
         h(SubThreadLinks,{targets:[{id:'c1',title:'Token reuse test'},{id:'c2',title:long}],onOpen(){}}))))));
       window.ready=true;`),
   };
@@ -101,6 +102,10 @@ test('sub-thread links: ↳ under the reply, ↰ at the top, and the way back la
         assert.ok(child.lines[0]<1.2&&child.lines[1]>1.5&&child.lines[1]<2.2,'at most two lines each while folded '+JSON.stringify(child));
         await run(deck,()=>document.querySelector('.sub-link-quote').click());
         await wait(deck,()=>{const n=document.querySelector('.sub-link-quote[aria-expanded="true"] .sub-link-said:last-child');return n&&n.getBoundingClientRect().height>3*parseFloat(getComputedStyle(n).lineHeight);},'the whole reply');
+        // It is taller than the pane. The pane was at its end, and must not follow the end past the quote's start.
+        await run(deck,()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>setTimeout(done,50)))));
+        const opened=await run(deck,()=>{const n=document.querySelector('.transcript');return {over:n.scrollHeight-n.clientHeight,top:n.scrollTop};});
+        assert.ok(opened.over>400&&opened.top===0,'the quote opens at its start '+JSON.stringify(opened));
         await run(deck,()=>document.querySelector('.sub-links.parent .sub-link').click());
         assert.deepEqual(await run(deck,()=>window.fixture.asked),[{roomId:'p1',messageRef:'origin:11'}]);
 
@@ -118,10 +123,10 @@ test('sub-thread links: ↳ under the reply, ↰ at the top, and the way back la
           rows:[...document.querySelectorAll('.sub-link')].map(n=>{const b=n.getBoundingClientRect(),t=n.querySelector('.sub-link-title');return {h:b.height,r:b.right,whole:t.scrollWidth<=t.clientWidth+1,one:t.getBoundingClientRect().height<1.6*parseFloat(getComputedStyle(t).fontSize)};})}));
         assert.ok(g.rows.every(r=>r.h>=44&&r.h<46&&r.r<=g.frame+0.5&&r.one),'phone rows are one line, tall enough to tap and inside the screen '+JSON.stringify(g));
         assert.deepEqual(g.rows.map(r=>r.whole),[false,true,false],'phone: only the long titles are cut short '+JSON.stringify(g));
-        const folded=()=>{const n=document.querySelector('.ph-said[data-seq="3"]');return {seen:n.checkVisibility(),found:!!n.querySelector('.ph-msg.search-found')};};
-        assert.deepEqual(await run(phone,folded),{seen:false,found:false},'goal work starts folded');
+        const folded=()=>{const n=document.querySelector('.ph-said[data-seq="3"]');return {seen:n.checkVisibility(),found:!!n.querySelector('.ph-msg.search-found'),under:document.querySelector('.ph-fold-links').checkVisibility()};};
+        assert.deepEqual(await run(phone,folded),{seen:false,found:false,under:true},'goal work starts folded');
         await run(phone,()=>window.land());
-        assert.deepEqual(await run(phone,folded),{seen:true,found:true},'landing on a reply inside it unfolds it');
+        assert.deepEqual(await run(phone,folded),{seen:true,found:true,under:false},'landing on a reply inside it unfolds it');
         app.exit(0);
       }catch(error){console.error(error.stack);app.exit(1);}
     });

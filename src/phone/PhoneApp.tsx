@@ -3574,14 +3574,17 @@ export function PhoneApp() {
     if (searchHighlightTimer.current !== null) window.clearTimeout(searchHighlightTimer.current);
     searchHighlightNode.current?.classList.remove("search-found");
   }, []);
-  /** The message last landed on, by thread and place. */
-  const landed = useRef<{ key: string | null; seq: string; at: number } | null>(null);
+  /** The message last landed on, by thread and place, and the folded work it sat in. */
+  const landed = useRef<{ key: string | null; seq: string; at: number; fold: Element | null } | null>(null);
+  /** Replies of a goal or loop sit folded away: unfold down to this one. */
+  const unfold = (element: HTMLElement) => {
+    for (let fold = element.closest("details"); fold; fold = fold.parentElement?.closest("details") ?? null) fold.open = true;
+  };
   /** Bring a message to the middle of the open thread and outline it for a moment. */
   const landOn = (element: HTMLElement) => {
     stick(false);
-    landed.current = { key: openKey, seq: element.dataset.seq ?? "", at: Date.now() };
-    // Replies of a goal or loop sit folded away: unfold down to this one.
-    for (let fold = element.closest("details"); fold; fold = fold.parentElement?.closest("details") ?? null) fold.open = true;
+    landed.current = { key: openKey, seq: element.dataset.seq ?? "", at: Date.now(), fold: element.closest("details") };
+    unfold(element);
     element.scrollIntoView({ block: "center" });
     if (searchHighlightTimer.current !== null) window.clearTimeout(searchHighlightTimer.current);
     searchHighlightNode.current?.classList.remove("search-found");
@@ -3623,13 +3626,21 @@ export function PhoneApp() {
     const element = reply && document.querySelector<HTMLElement>(`.ph-said[data-seq="${reply.seq}"]`);
     if (element) landOn(element);
   }, [tab, openId, openHostId, openRoom]);
-  // The thread's goal or loop loads on its own. Arriving just after the landing, it folds the reply away again.
-  useEffect(() => {
+  // The thread's goal or loop loads on its own, however late, and then folds the reply away again. A new
+  // fold around it opens; one you closed yourself stays closed. Before paint, so what you read stays put.
+  useLayoutEffect(() => {
     const last = landed.current;
-    if (!runner || !last || last.key !== openKey || Date.now() - last.at > 5000) return;
+    if (!last) return;
+    if (tab !== "threads" || last.key !== openKey) { landed.current = null; return; }
     const element = document.querySelector<HTMLElement>(`.ph-said[data-seq="${last.seq}"]`);
-    if (element?.closest("details:not([open])")) landOn(element);
-  }, [runner?.id, openKey]); // eslint-disable-line react-hooks/exhaustive-deps
+    const fold = element?.closest("details") ?? null;
+    if (!element || fold === last.fold) return;
+    last.fold = fold;
+    if (!fold) return;
+    // Just landed: bring it back to the middle. Later you may have scrolled on.
+    if (Date.now() - last.at <= 5000) landOn(element);
+    else unfold(element);
+  }, [runner, openKey, tab]); // eslint-disable-line react-hooks/exhaustive-deps
   const openParentId = openPane && !openPane.assistantTaskId ? openPane.parentId ?? openChat?.parentId ?? openWork?.parentId ?? findRoom(chatView, openHostId, openPane.id)?.parentId : undefined;
   // The links between the open thread and its parent or sub-threads. They stay while the machine is away.
   const openLinks = useMemo(() => {
@@ -4045,6 +4056,7 @@ export function PhoneApp() {
             hostIcon={machineIcon(openLink.id, 15)}
             started={started}
             messages={openRoom ? openRoom.messages : []}
+            loaded={openRoom !== null}
             load={!viewingPending && openPane && threadLoad?.key === queueKey(openHostId, openPane.id) ? threadLoad : null}
             stale={openRoom?.stale === true}
             onRetryLoad={() => retryThreadLoad.current()}
@@ -5629,6 +5641,8 @@ function ThreadView(props: {
   parentThread?: ParentThread;
   startedFrom?: Room["startedFrom"];
   subThreads?: SubThreadTarget[];
+  /** The conversation is here, from its machine or a saved copy, though it may be empty. */
+  loaded: boolean;
   onOpenThread(target: ParsedThreadCitationLink): void;
   /** An agent copy in the Worktrees pane (opened from ⋯) needs you: ⋯ wears an amber dot. */
   worktreesNeedYou?: boolean;
@@ -5637,9 +5651,9 @@ function ThreadView(props: {
     if (props.onOpenLink) { props.onOpenLink(target); return; }
     if (/^https?:/i.test(target)) window.open(target, "_blank", "noopener");
   };
-  // Until the thread itself is here there's nothing to place the ↳ links by.
   const linksReady = !props.load || props.messages.length > 0;
-  const placedSubThreads = useMemo(() => linksReady && props.subThreads?.length ? placeSubThreads(props.messages, props.subThreads) : null, [props.messages, props.subThreads, linksReady]);
+  // Until the thread itself is here there's nothing to place the ↳ links by, also when its machine is off and no copy was kept.
+  const placedSubThreads = useMemo(() => props.loaded && props.subThreads?.length ? placeSubThreads(props.messages, props.subThreads) : null, [props.messages, props.subThreads, props.loaded]);
   const subThreadLinks = (key: string, targets: readonly SubThreadTarget[] | undefined) => targets?.length
     ? [<SubThreadLinks key={key} targets={targets} onOpen={(roomId) => props.onOpenThread({ roomId, messageRef: null })} />] : [];
   const linksAfter = (message: Message) => subThreadLinks(`sub-links-${message.seq}`, placedSubThreads?.after.get(message.seq));
@@ -5809,6 +5823,11 @@ function ThreadView(props: {
     if (jumpTimerRef.current !== null) { window.clearTimeout(jumpTimerRef.current); jumpTimerRef.current = null; }
   };
   useEffect(() => () => clearJump(), []);
+  /** Opening the quote at the top is reading it: don't follow the end past its start. Folded, go by where you are. */
+  const onStartedFrom = (open: boolean) => {
+    if (open) { props.onScrolled(false); return; }
+    requestAnimationFrame(() => { const box = chatRef.current; if (box) props.onScrolled(isAtBottom(box.scrollTop, box.scrollHeight, box.clientHeight)); });
+  };
   const resizedRef = useRef(props.onResized);
   resizedRef.current = props.onResized;
   useEffect(() => {
@@ -6124,7 +6143,7 @@ function ThreadView(props: {
           props.onScrolled(near);
         }}>
         <div ref={chatContentRef} className="ph-chat-content">
-        {props.parentThread && linksReady && <ParentThreadLink parent={props.parentThread} seed={props.startedFrom}
+        {props.parentThread && linksReady && <ParentThreadLink parent={props.parentThread} seed={props.startedFrom} onQuote={onStartedFrom}
           onOpen={() => { const { id } = props.parentThread!; props.onOpenThread({ roomId: id, messageRef: props.startedFrom?.parentId === id ? originRef(props.startedFrom.branchOriginSeq) : null }); }} />}
         {props.fork && <p className="ph-banner">{forkLine(props.fork, props.messages.length, props.approvalStays)}</p>}
         {!paused && props.link.mismatch && (
@@ -6227,7 +6246,10 @@ function ThreadView(props: {
             const previous=props.messages[index-1];
             if(previous&&props.runner.replySeqs.includes(previous.seq))return cutIn;
             const group=[];for(let n=index;n<props.messages.length;n++){const row=props.messages[n];if(!props.runner.replySeqs.includes(row.seq))break;group.push(row);}
-            return [...cutIn,<RunnerWork key={`runner-${message.seq}`} snapshot={props.runner} count={group.length}>{group.map(renderMessage)}</RunnerWork>,...group.flatMap(linksAfter)];
+            const links=group.flatMap(linksAfter);
+            return [...cutIn,<RunnerWork key={`runner-${message.seq}`} snapshot={props.runner} count={group.length}>{group.flatMap((row) => [renderMessage(row), ...linksAfter(row)])}</RunnerWork>,
+              // Folded, the work hides its links too, so they show under it until it's opened.
+              ...(links.length?[<div key={`runner-links-${message.seq}`} className="ph-fold-links">{links}</div>]:[])];
           }
           return [...cutIn,renderMessage(message),...linksAfter(message)];
         })}

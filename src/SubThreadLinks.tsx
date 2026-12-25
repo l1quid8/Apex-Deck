@@ -16,9 +16,9 @@ function Mark({ up = false }: { up?: boolean }) {
 const Chevron = () => <svg className="sub-link-go" aria-hidden="true" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"><path d="m4.5 2.5 3.5 3.5-3.5 3.5" /></svg>;
 
 /** What the sub-thread was started from: two lines each, or all of it once pressed. */
-function StartedFrom({ messages }: { messages: SeedMessage[] }) {
+function StartedFrom({ messages, onResize }: { messages: SeedMessage[]; onResize?(open: boolean): void }) {
   const [open, setOpen] = useState(false);
-  return <button type="button" className="sub-link-quote" aria-expanded={open} title={open ? "Show less" : "Show all"} onClick={() => setOpen((now) => !now)}>
+  return <button type="button" className="sub-link-quote" aria-expanded={open} title={open ? "Show less" : "Show all"} onClick={() => { onResize?.(!open); setOpen(!open); }}>
     {messages.map((message, index) => <span key={index} className="sub-link-said">
       <strong>{message.human ? "You" : message.speakerLabel}</strong>
       <span className="sub-link-text">{message.human ? splitTldr(message.text).text : visibleReply(message.text)}{message.truncated ? "…" : ""}</span>
@@ -26,8 +26,8 @@ function StartedFrom({ messages }: { messages: SeedMessage[] }) {
   </button>;
 }
 
-/** Top of a sub-thread: its parent, and the reply it was started from when there was one. */
-export function ParentThreadLink({ parent, seed, onOpen }: { parent: ParentThread; seed?: SubThreadSeed | null; onOpen(): void }) {
+/** Top of a sub-thread: its parent, and the reply it was started from when there was one. `onQuote` hears that the quote is about to open or fold. */
+export function ParentThreadLink({ parent, seed, onOpen, onQuote }: { parent: ParentThread; seed?: SubThreadSeed | null; onOpen(): void; onQuote?(open: boolean): void }) {
   // The saved copy belongs to the parent it names; a different one would be the wrong conversation.
   const from = seed?.parentId === parent.id ? seed : null;
   const title = parent.title || from?.parentTitle || "Parent thread";
@@ -36,7 +36,7 @@ export function ParentThreadLink({ parent, seed, onOpen }: { parent: ParentThrea
     <button type="button" className="sub-link" disabled={!parent.open} aria-label={`Back to ${title}`} title={parent.open ? undefined : "That thread is in Trash or was deleted."} onClick={onOpen}>
       <Mark up /><span className="sub-link-title">{title}</span>{parent.open && <Chevron />}
     </button>
-    {said.length > 0 && <StartedFrom messages={said} />}
+    {said.length > 0 && <StartedFrom messages={said} onResize={onQuote} />}
   </div>;
 }
 

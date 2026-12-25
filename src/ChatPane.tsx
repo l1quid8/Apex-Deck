@@ -1819,6 +1819,11 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
     if (stuck.current) { setUnread(0); markSeen.current(); }
     measureCards();
   };
+  /** Opening the quote at the top is reading it: don't follow the end past its start. Folded, go by where you are. */
+  const onStartedFrom = (open: boolean) => {
+    if (open) { manualUp.current = true; stuck.current = false; }
+    else { manualUp.current = false; requestAnimationFrame(onTranscriptScroll); }
+  };
   const jumpToLatest = () => {
     pinToBottom();
     setUnread(0);
@@ -4490,7 +4495,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
           ...(subThreads ?? []).map((target, index) => ({ key: `into:${target.id}`, label: `↳ ${target.title}`, side: subThreadUsed(target) || undefined, separated: index === 0, onSelect: () => void askSubThread({ quote: subThreadPick.quote, into: target.id }) })),
         ]} />, document.body)}
         <div className="transcript-content" ref={transcriptContent}>
-        {parentThread && roomReady && onOpenThreadCitation && <ParentThreadLink parent={parentThread} seed={startedFrom}
+        {parentThread && roomReady && onOpenThreadCitation && <ParentThreadLink parent={parentThread} seed={startedFrom} onQuote={onStartedFrom}
           onOpen={() => onOpenThreadCitation({ roomId: parentThread.id, messageRef: startedFrom?.parentId === parentThread.id ? originRef(startedFrom.branchOriginSeq) : null })} />}
         {subThreadLinks("sub-links-first", placedSubThreads?.first)}
         {landing && (
