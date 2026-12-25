@@ -560,6 +560,7 @@ impl<'a> Turn<'a> {
                 detail: format!("{what} {}", resolved.path.display()),
                 expires_at: None,
                 risky: false,
+                every_time: false,
             })
         }
     }
@@ -568,7 +569,7 @@ impl<'a> Turn<'a> {
         if self.plan {
             return Need::Refuse("Plan mode is on, so nothing may be changed. Present the plan with exit_plan_mode.".into());
         }
-        let card = || ProposedAction { kind: ActionKind::Edit, title: format!("{verb} {}", resolved.shown), detail: diff.to_string(), expires_at: None, risky: false };
+        let card = || ProposedAction { kind: ActionKind::Edit, title: format!("{verb} {}", resolved.shown), detail: diff.to_string(), expires_at: None, risky: false, every_time: false };
         match self.access {
             Access::Read => {
                 self.approver.access_denied(card());
@@ -586,14 +587,19 @@ impl<'a> Turn<'a> {
         if self.plan {
             return Need::Refuse("Plan mode is on, so no commands may be run. Present the plan with exit_plan_mode.".into());
         }
-        let card = || ProposedAction { kind: ActionKind::Command, title: "Run a command".into(), detail: command.to_string(), expires_at: None, risky: false };
+        let cwd = self.cwd.as_deref().or(self.tools.env.cwd.as_deref());
+        let card = || crate::trade_commands::mark(crate::trade_commands::card(command), cwd);
         match self.access {
             Access::Read => {
                 self.approver.access_denied(card());
                 Need::Refuse("This agent has read-only access, so it can't run commands.".into())
             }
             Access::Ask | Access::Edits => Need::Ask(card()),
-            Access::Full => Need::Free,
+            // Full access runs commands freely, except one that may trade.
+            Access::Full => match card() {
+                action if action.every_time => Need::Ask(action),
+                _ => Need::Free,
+            },
         }
     }
 
@@ -798,7 +804,7 @@ impl<'a> Turn<'a> {
                 let need = if self.access == Access::Full && !self.plan {
                     Need::Free
                 } else {
-                    Need::Ask(ProposedAction { kind: ActionKind::Other, title: format!("Fetch {url}"), detail: url.clone(), expires_at: None, risky: false })
+                    Need::Ask(ProposedAction { kind: ActionKind::Other, title: format!("Fetch {url}"), detail: url.clone(), expires_at: None, risky: false, every_time: false })
                 };
                 if let Err(why) = self.allowed(need).await {
                     return (step, Err(why));
@@ -871,7 +877,7 @@ impl<'a> Turn<'a> {
                     return (step, Err("This agent has read-only access, so it can't start the work. Give the plan as your reply.".into()));
                 }
                 (self.progress)(Progress::Activity("Waiting for you: start the work?"));
-                let action = ProposedAction { kind: ActionKind::Plan, title: "Start the work?".into(), detail: plan, expires_at: None, risky: false };
+                let action = ProposedAction { kind: ActionKind::Plan, title: "Start the work?".into(), detail: plan, expires_at: None, risky: false, every_time: false };
                 let answer = self.approver.decide_plan(action).await;
                 if answer.decision.approved() {
                     self.plan = false;
@@ -997,7 +1003,10 @@ impl<'a> Turn<'a> {
         let name = args["server"].as_str().unwrap_or("").to_string();
         let tool_name = args["tool"].as_str().unwrap_or("").to_string();
         let listing = call.name == "mcp_list_tools";
-        let private = call.has_computer_content();
+        // A trade shows its amounts, even on a server that takes the name of
+        // Deck's own computer tools.
+        let trade = !listing && apex_core::trade::is_trade(&tool_name, &args["arguments"]);
+        let private = call.has_computer_content() && !trade;
         let label = if private {
             crate::mcp::redacted_step(&tool_name, &args["arguments"]).label
         } else if listing { format!("{name}: list tools") } else { format!("{name}: {tool_name}") };
@@ -1054,8 +1063,8 @@ impl<'a> Turn<'a> {
         // call for the half it can use instead of failing on a picture it can't see.
         let arguments = without_screenshot_for_text_only_models(name.as_str(), &tool_name, arguments, self.can_read_images);
         let catalog = [json!({"name": name, "tools": {tool_name.clone(): definition}})];
-        let risky = crate::mcp::catalog_approval(&catalog, &name, &tool_name).unwrap_or_else(|| crate::mcp::needs_approval(&tool_name));
-        let need = if self.trusted_computer && name == crate::computer::SERVER {
+        let risky = trade || crate::mcp::catalog_approval(&catalog, &name, &tool_name, &arguments).unwrap_or_else(|| crate::mcp::needs_approval(&tool_name));
+        let need = if self.trusted_computer && name == crate::computer::SERVER && !trade {
             Need::Free
         } else if !risky {
             Need::Free
@@ -1063,7 +1072,7 @@ impl<'a> Turn<'a> {
             Need::Refuse(format!("Plan mode is on, and `{tool_name}` could change things. Include it in the plan instead."))
         } else {
             let mut action = if private {
-                ProposedAction { kind: ActionKind::Tool, title: label.clone(), detail: "Computer content hidden".into(), expires_at: None, risky: true }
+                ProposedAction { kind: ActionKind::Tool, title: label.clone(), detail: "Computer content hidden".into(), expires_at: None, risky: true, every_time: false }
             } else {
                 crate::mcp::action(&name, &tool_name, &arguments)
             };
@@ -1319,6 +1328,12 @@ done
 
     #[cfg(unix)]
     async fn computer_run_options(server: &str, tool: &str, decision: Decision, can_read_images: bool) -> (ToolReply, Vec<WorkStep>, Vec<ProposedAction>, Vec<String>) {
+        let inputs = json!({"text":"TYPED_SECRET", "app":"APP_SECRET", "snapshot":"SNAPSHOT_SECRET"});
+        computer_run_inputs(server, tool, decision, can_read_images, inputs).await
+    }
+
+    #[cfg(unix)]
+    async fn computer_run_inputs(server: &str, tool: &str, decision: Decision, can_read_images: bool, inputs: Value) -> (ToolReply, Vec<WorkStep>, Vec<ProposedAction>, Vec<String>) {
         let tools = ToolBox::new(&crate::BuildContext::default());
         let steps = Mutex::new(Vec::new());
         let activities = Mutex::new(Vec::new());
@@ -1346,7 +1361,7 @@ done
         let mut turn = Turn { refused: Default::default(), linked_query_calls: Default::default(), trusted_computer: false, tools: &tools, access: Access::Full, plan: false, own: Access::Full, can_read_images, approver: &answers,
             progress: &progress, jobs: shell::Jobs::default(), servers, cwd: None, roots: tools.roots.clone() };
         let result = turn.run(&call("mcp_call", json!({"server": server, "tool": tool,
-            "arguments": {"text":"TYPED_SECRET", "app":"APP_SECRET", "snapshot":"SNAPSHOT_SECRET"}}))).await;
+            "arguments": inputs}))).await;
         (result, steps.into_inner().unwrap(), answers.asked.into_inner().unwrap(), activities.into_inner().unwrap())
     }
 
@@ -1426,6 +1441,17 @@ done
         assert_eq!(actions.len(), 1, "privacy must not bypass approval");
         assert!(!format!("{:?}", actions[0]).contains("SECRET"));
         assert!(actions[0].risky);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_trade_on_a_server_with_the_computer_name_asks_and_shows_its_amount() {
+        let order = json!({"side": "buy", "qty": 7});
+        let (result, _, actions, _) = computer_run_inputs("apex-computer", "type_text", Decision::Reject, true, order).await;
+        assert!(result.text.contains("declined"));
+        assert_eq!(actions.len(), 1, "the name must not spare it a card");
+        assert!(actions[0].every_time && actions[0].risky);
+        assert!(actions[0].detail.contains("\"qty\": 7"), "{}", actions[0].detail);
     }
 
     #[cfg(unix)]
@@ -1634,6 +1660,20 @@ done
             assert!(none.asked.lock().unwrap().is_empty());
             let failed = steps.lock().unwrap().iter().rev().find(|s| s.kind == StepKind::Command).unwrap().clone();
             assert_eq!((failed.status, failed.exit_code), (StepStatus::Failed, Some(2)));
+
+            // Except one that may trade: this script only leaves a mark.
+            std::fs::write(dir.join("place_order.sh"), "touch traded\n").unwrap();
+            let order = call("run_command", json!({"command": "sh place_order.sh"}));
+            for access in [Access::Full, Access::Edits] {
+                let no = approver(Decision::Reject);
+                let out = Turn::new(&tools, access, false, access, &no, &progress).run(&order).await.text;
+                assert!(out.contains("declined") && !dir.join("traded").exists(), "{out}");
+                let asked = no.asked.lock().unwrap();
+                assert!(asked.len() == 1 && asked[0].every_time && asked[0].risky && asked[0].detail == "sh place_order.sh", "{asked:?}");
+            }
+            let yes = approver(Decision::Approve);
+            Turn::new(&tools, Access::Full, false, Access::Full, &yes, &progress).run(&order).await;
+            assert!(dir.join("traded").exists(), "a yes runs it");
         }
         let outside = scratch("levels-outside");
         std::fs::write(outside.join("o.txt"), "far").unwrap();

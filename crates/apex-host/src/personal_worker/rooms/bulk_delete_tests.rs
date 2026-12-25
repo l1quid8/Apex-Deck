@@ -6,7 +6,11 @@ use crate::HostPaths;
 struct Fixture { root:std::path::PathBuf, host:Arc<Host>, assistant:String }
 impl Fixture {
     fn new(full:bool)->Self {
-        let root=std::env::temp_dir().join(format!("apex-native-bulk-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        // Counted, not timed: a clock that ticks in microseconds, as on macOS,
+        // can give two tests that start together the same folder.
+        static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+        let root=std::env::temp_dir().join(format!("apex-native-bulk-{}-{}",std::process::id(),NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)));
+        let _=std::fs::remove_dir_all(&root);
         let host=Host::new(HostPaths{data:root.join("data"),downloads:None},tokio::runtime::Handle::current());
         std::fs::write(root.join("data/host-id"),"owner").unwrap();
         let cwd=root.join("project");std::fs::create_dir_all(&cwd).unwrap();

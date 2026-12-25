@@ -42,6 +42,21 @@ export interface SubThreadTarget {
   title: string;
   /** When it was last used, which tells unnamed ones apart. */
   usedAt?: number;
+  /** The parent reply it was started from, by `originSeq`. */
+  branchOriginSeq?: number;
+  /** When it was started. */
+  startedAt?: number;
+  /** Its machine hasn't listed it yet: it has a link only when the reply it was started from is known. */
+  placeUnknown?: boolean;
+}
+
+/** The thread a sub-thread belongs to, for the link at the top of its conversation. */
+export interface ParentThread {
+  id: string;
+  /** Its title now. Absent when this machine's list doesn't have it. */
+  title?: string;
+  /** False when it is in Trash or gone, so there's nothing to open. */
+  open: boolean;
 }
 
 /** First row of the picker. Existing sub-threads are often still called "New sub-thread". */
@@ -62,8 +77,36 @@ export function subThreadAnchor(message: Pick<Message, "seq" | "originSeq" | "sp
   return { fromSeq: message.seq, fromOriginSeq: message.originSeq ?? message.seq };
 }
 
+/** A row that can name a thread's parent or sub-threads. */
+export interface SubThreadRow extends SubThreadLinkable {
+  title: string;
+  archived?: boolean;
+  trashedAt?: number | null;
+  activeAt?: number;
+  updatedAt?: number;
+  branchOriginSeq?: number;
+  subThreadStartedAt?: number;
+  /** Its machine hasn't listed it yet, so when it was started isn't known by that machine's clock. */
+  placeUnknown?: boolean;
+}
+
+/** The reply each sub-thread started on this screen came from, kept until its machine lists it. */
+export type StartedHere = Map<string, number>;
+
+/** Remember the reply one was just started from. Not the time: this screen's clock may differ from its machine's. */
+export function noteStartedHere(started: StartedHere, hostId: string | undefined, id: string, anchor: SubThreadAnchor | undefined): void {
+  if (anchor) started.set(subThreadKey(hostId, id), anchor.fromOriginSeq);
+}
+
+/** Where a saved thread was started: what its machine lists, or else what was noted when it was started here. */
+export function startedAtPlace(row: SubThreadRow | undefined, started: StartedHere, hostId: string | undefined, id: string): Pick<SubThreadRow, "branchOriginSeq" | "subThreadStartedAt" | "placeUnknown"> {
+  if (row) return { branchOriginSeq: row.branchOriginSeq, subThreadStartedAt: row.subThreadStartedAt };
+  const branchOriginSeq = started.get(subThreadKey(hostId, id));
+  return { placeUnknown: true, ...(branchOriginSeq === undefined ? {} : { branchOriginSeq }) };
+}
+
 /** The live sub-threads of one thread on its own machine, most recently used first. */
-export function subThreadTargets<T extends SubThreadLinkable & { title: string; archived?: boolean; trashedAt?: number | null; activeAt?: number; updatedAt?: number }>(
+export function subThreadTargets<T extends SubThreadRow>(
   rows: readonly T[], hostId: string | undefined, parentId: string,
 ): SubThreadTarget[] {
   const used = (row: T) => row.activeAt ?? row.updatedAt ?? 0;
@@ -74,7 +117,62 @@ export function subThreadTargets<T extends SubThreadLinkable & { title: string; 
     seen.add(row.id);
     return true;
   });
-  return live.sort((a, b) => used(b) - used(a)).map((row) => ({ id: row.id, title: row.title, ...(used(row) ? { usedAt: used(row) } : {}) }));
+  return live.sort((a, b) => used(b) - used(a)).map((row) => ({
+    id: row.id, title: row.title, ...(used(row) ? { usedAt: used(row) } : {}),
+    ...(row.branchOriginSeq !== undefined ? { branchOriginSeq: row.branchOriginSeq } : {}),
+    ...(row.subThreadStartedAt ? { startedAt: row.subThreadStartedAt } : {}),
+    ...(row.placeUnknown ? { placeUnknown: true } : {}),
+  }));
+}
+
+/** The parent of thread `id`, or undefined for a top-level thread. */
+export function parentThread(rows: readonly SubThreadRow[], hostId: string | undefined, id: string, parentId: unknown): ParentThread | undefined {
+  const parent = cleanParentId(id, parentId);
+  if (!parent) return undefined;
+  const row = rows.find((item) => item.id === parent && (item.hostId || "local") === (hostId || "local"));
+  return { id: parent, ...(row ? { title: row.title } : {}), open: Boolean(row && !row.trashedAt) };
+}
+
+/** The message a stable `originSeq` names. Messages saved before it was kept go by their position. */
+export function messageAtOrigin<T extends Pick<Message, "seq" | "originSeq">>(messages: readonly T[], originSeq: number): T | undefined {
+  return messages.find((message) => (message.originSeq ?? message.seq) === originSeq);
+}
+
+/** Where a sub-thread's link goes in its parent: `after` a message, by `seq`, or `first`, above them all. */
+export interface PlacedSubThreads { first: SubThreadTarget[]; after: Map<number, SubThreadTarget[]> }
+
+/**
+ * Put each sub-thread under the reply it was started from. One started from the menu, or whose reply was
+ * reverted away, goes after the last message that was there when it was started. With no time either, it
+ * goes first. One its machine hasn't listed yet goes under its reply or waits. Several in one place are oldest first, so a link never moves when its thread is used.
+ */
+export function placeSubThreads(messages: readonly Pick<Message, "seq" | "originSeq" | "speaker" | "at">[], targets: readonly SubThreadTarget[]): PlacedSubThreads {
+  const placed: PlacedSubThreads = { first: [], after: new Map() };
+  // One not listed yet was only just started.
+  const when = (target: SubThreadTarget) => target.startedAt ?? (target.placeUnknown ? Infinity : 0);
+  const oldest = [...targets].sort((a, b) => when(a) - when(b) || (a.id < b.id ? -1 : 1));
+  for (const target of oldest) {
+    const reply = target.branchOriginSeq === undefined ? undefined : messageAtOrigin(messages, target.branchOriginSeq);
+    if (target.placeUnknown && reply?.speaker.kind !== "bot") continue;
+    const started = target.startedAt;
+    const at = reply?.speaker.kind === "bot" ? reply
+      : started === undefined ? undefined
+      : messages.filter((message) => typeof message.at === "number" && message.at <= started).at(-1);
+    if (!at) { placed.first.push(target); continue; }
+    const row = placed.after.get(at.seq);
+    if (row) row.push(target);
+    else placed.after.set(at.seq, [target]);
+  }
+  return placed;
+}
+
+/** The message reference that opens the parent at the reply a sub-thread was started from. */
+export const originRef = (originSeq: number | null | undefined): string | null => typeof originSeq === "number" ? `origin:${originSeq}` : null;
+
+/** The `originSeq` in such a reference; null for any other kind. */
+export function parseOriginRef(ref: string | null): number | null {
+  const match = ref === null ? null : /^origin:(\d+)$/.exec(ref);
+  return match ? Number(match[1]) : null;
 }
 
 export interface SubThreadLinkable {

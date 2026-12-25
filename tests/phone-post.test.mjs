@@ -61,6 +61,17 @@ test("capable multi-recipient sends ask the Host to enforce any concurrent pause
   assert.deepEqual(calls, [["room", "hello", ["maya", "sam"], undefined, undefined, false, true]]);
 });
 
+test("words picked for one agent leave who the next message goes to as it was", async () => {
+  const calls = [];
+  const backend = { roomPostTo: async (...args) => calls.push(args) };
+  await postFromPhone(backend, "room", "stop here and summarize", ["maya"], undefined, false, undefined, undefined, true);
+  await postFromPhone(backend, "room", "stop here and summarize", ["maya"], undefined, false, ["ui-101"], undefined, true);
+  assert.deepEqual(calls, [
+    ["room", "stop here and summarize", ["maya"], undefined, undefined, true, false],
+    ["room", "stop here and summarize", ["maya"], undefined, undefined, true, false, ["ui-101"]],
+  ]);
+});
+
 test("a recovered interrupted held reply is tied to the original human message and participant", async () => {
   const { interruptedWorkReplies } = await import("../src/workParticipantHolds.ts");
   const snapshot = {

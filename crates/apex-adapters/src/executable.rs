@@ -46,6 +46,45 @@ pub fn program(program: &str, path: Option<&str>) -> std::path::PathBuf {
     program.into()
 }
 
+/// The file to start for a bare `program` that Windows can't start by name:
+/// npm is `npm.cmd`, and a tool installed since Deck started is only on the
+/// saved `path`. `None` when Windows finds it by itself, which must keep
+/// starting what it always did, or when it is on neither.
+#[cfg(windows)]
+pub fn not_started_by_name(program: &str, path: &str) -> Option<std::path::PathBuf> {
+    // Where Windows looks for a bare name, whatever the order.
+    let mut by_name: Vec<_> = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_path_buf())).into_iter().collect();
+    if let Some(windows) = std::env::var_os("SystemRoot").map(std::path::PathBuf::from) {
+        by_name.extend([windows.join("System32"), windows]);
+    }
+    by_name.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+    find_unstartable(program, &by_name, path.as_ref())
+}
+
+#[cfg(any(windows, test))]
+fn find_unstartable(
+    program: &str,
+    by_name: &[std::path::PathBuf],
+    path: &std::ffi::OsStr,
+) -> Option<std::path::PathBuf> {
+    let name = std::path::Path::new(program);
+    // A path, or a name that says which kind of file it is, is used as given.
+    if name.components().count() != 1 || name.is_absolute() || name.extension().is_some() {
+        return None;
+    }
+    let exe = format!("{program}.exe");
+    if by_name.iter().any(|dir| dir.join(&exe).is_file()) {
+        return None;
+    }
+    // A relative folder would depend on where Deck happens to run.
+    let dirs: Vec<_> = std::env::split_paths(path).filter(|dir| dir.is_absolute()).collect();
+    // A program anywhere on the path comes before a batch file.
+    let find = |ending: &str| dirs.iter().map(|dir| dir.join(format!("{program}{ending}"))).find(|file| file.is_file());
+    find(".exe").or_else(|| dirs.iter().find_map(|dir| {
+        [".cmd", ".bat"].iter().map(|ending| dir.join(format!("{program}{ending}"))).find(|file| file.is_file())
+    }))
+}
+
 #[cfg(windows)]
 pub fn on_path(program: &str, path: &str) -> bool {
     find_windows(program, std::ffi::OsStr::new(path)).is_some()
@@ -80,6 +119,23 @@ mod tests {
         );
         assert_eq!(find_windows("not-a-file", &path), None);
         assert_eq!(find_windows("missing", &path), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_batch_file_is_found_only_when_no_program_has_the_name() {
+        let root = std::env::temp_dir().join(format!("apx-shim-{}", std::process::id()));
+        let (first, second) = (root.join("first"), root.join("second"));
+        for dir in [&first, &second] { std::fs::create_dir_all(dir).unwrap(); }
+        std::fs::write(first.join("git.cmd"), "").unwrap();
+        std::fs::write(second.join("git.exe"), "").unwrap();
+        std::fs::write(second.join("npm.cmd"), "").unwrap();
+        let path = std::env::join_paths([std::path::Path::new("first"), &first, &second]).unwrap();
+        let find = |program: &str, by_name: &[std::path::PathBuf]| find_unstartable(program, by_name, &path);
+        assert_eq!(find("git", std::slice::from_ref(&second)), None, "Windows already starts git.exe");
+        assert_eq!(find("git", &[]), Some(second.join("git.exe")), "a program comes before an earlier batch file");
+        assert_eq!(find("npm", &[]), Some(second.join("npm.cmd")));
+        for given in ["npm.cmd", "tools/npm", "./npm", "missing"] { assert_eq!(find(given, &[]), None, "{given}"); }
         std::fs::remove_dir_all(root).unwrap();
     }
 

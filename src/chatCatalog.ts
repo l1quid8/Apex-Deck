@@ -35,6 +35,10 @@ export interface ChatEntry {
   profiles: Record<string, string>;
   /** Explicit one-level parent room ID (omitted for top-level roots). */
   parentId?: string;
+  /** The parent reply it was started from, by `originSeq`. Absent when it was started from the menu. */
+  branchOriginSeq?: number;
+  /** When the sub-thread was started. Absent on ones made before this was kept, and from older hosts. */
+  subThreadStartedAt?: number;
   /** The newest pull request sent from this thread. */
   pr?: ThreadPull;
 }
@@ -99,6 +103,8 @@ function entry(hostId: string, raw: unknown): ChatEntry | null {
     movedTo: moved,
     profiles,
     ...(parentId ? { parentId } : {}),
+    ...(parentId && Number.isSafeInteger(raw.branchOriginSeq) && (raw.branchOriginSeq as number) >= 0 ? { branchOriginSeq: raw.branchOriginSeq as number } : {}),
+    ...(parentId && typeof raw.subThreadStartedAt === "number" && Number.isFinite(raw.subThreadStartedAt) && raw.subThreadStartedAt > 0 ? { subThreadStartedAt: raw.subThreadStartedAt } : {}),
     ...(pr ? { pr } : {}),
   };
 }

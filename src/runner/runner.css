@@ -187,54 +187,90 @@
 .runner-advanced label:has(textarea){display:grid;}
 .runner-advanced textarea{min-height:70px;background:transparent;color:inherit;resize:vertical;}
 .runner-setup:has(.runner-advanced) {position:relative;}
-/* Conversational surfaces: a quiet transcript line, a shared controls body, and a detached start bar. */
-.runner-line {border:1px solid var(--line,#8884);border-radius:10px;background:var(--panel,var(--color-background-secondary,#292929));font-size:12px;min-width:0;overflow:hidden;}
-.runner-line.needs-you {border-color:#b58015;background:var(--warning-bg,#b580151a);}
-.runner-line.terminal {opacity:.8;}
-.runner-line-head {display:flex;align-items:center;gap:8px;width:100%;min-height:32px;padding:6px 10px;border:0;background:transparent;color:inherit;text-align:left;cursor:pointer;font-size:12px;box-sizing:border-box;}
-.runner-line-head:focus-visible {outline:2px solid var(--accent,var(--color-text-info,#80ceca));outline-offset:-2px;}
-.runner-line-text {flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted,var(--color-text-secondary));}
-.runner-line-count {font-size:11px;color:var(--muted,var(--color-text-tertiary));white-space:nowrap;}
-.runner-line-chevron {font-size:10px;color:var(--muted,var(--color-text-tertiary));}
-.runner-line-trace {display:grid;gap:6px;padding:0 10px 10px;font-size:12px;}
-.runner-line-trace p {margin:0;line-height:1.5;}
-.runner-line-activity {color:var(--muted,var(--color-text-secondary));}
-.runner-line-blocker {color:#f59e0b;}
-.runner-line-workers {color:var(--muted,var(--color-text-tertiary));}
-.runner-open-controls {justify-self:start;min-height:24px;padding:2px 8px;border:1px solid var(--line,#8884);border-radius:6px;background:var(--panel-2,var(--color-background-tertiary,#333));color:inherit;cursor:pointer;font-size:11px;}
-.runner-line .runner-criteria {padding:0;}
-.runner-controls {display:grid;gap:8px;font-size:12px;min-width:0;padding:4px 2px;}
-.runner-controls-title {margin:0;font-size:12px;font-weight:600;letter-spacing:.02em;}
-.runner-controls-objective {margin:0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5;}
-.runner-controls-activity {margin:0;color:var(--muted,var(--color-text-secondary));}
-.runner-controls-checkin {margin:0;padding:6px 8px;border-radius:6px;background:var(--warning-bg,#b580151a);border:1px solid #b58015;line-height:1.5;}
-.runner-controls-meta {margin:0;color:var(--muted,var(--color-text-tertiary));}
-.runner-controls-hint {margin:0;color:var(--muted,var(--color-text-tertiary));font-size:11px;line-height:1.4;}
-.runner-controls-error {margin:0;color:#f87171;font-size:11px;}
+/* Goals and loops in the thread, the side panel and the phone. App tokens only, so every theme follows. */
+/* The mark is drawn, since each font has its own idea of how big a bullet is. */
+.runner-dot,.runner-note-mark {flex:none;width:7px;height:7px;border-radius:50%;background:currentColor;color:var(--muted);font-size:0;}
+.runner-dot.running {color:var(--accent);}
+.runner-dot.paused {color:var(--muted);}
+.runner-dot.needs {color:var(--warn);}
+
+/* The quiet line at the end of the thread. */
+.runner-line {align-self:stretch;min-width:0;font-size:13px;}
+.runner-line-head {display:flex;align-items:center;gap:10px;max-width:100%;min-height:28px;padding:2px 8px 2px 5px;border:0;border-radius:6px;background:transparent;color:var(--muted);text-align:left;}
+.runner-line-head:hover:not(:disabled) {background:var(--panel-2);}
+.runner-line-text {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.runner-line-text strong {color:var(--text);font-weight:600;}
+.runner-line-count {flex:none;font-size:12px;}
+.runner-line-chevron {flex:none;font-size:10px;}
+.runner-line-trace {display:grid;justify-items:start;gap:10px;max-width:560px;padding:6px 8px 8px 22px;}
+.runner-line-trace p {margin:0;overflow-wrap:anywhere;}
+
+/* Steps the run reported, with what proves each one. */
+.runner-steps {display:grid;gap:12px;margin:0;padding:0;list-style:none;}
+.runner-steps li {display:grid;grid-template-columns:18px minmax(0,1fr);gap:10px;line-height:1.4;overflow-wrap:anywhere;}
+.runner-steps li.pending {color:var(--muted);}
+.runner-steps small {display:block;margin-top:2px;color:var(--muted);font-size:11px;}
+.runner-step-mark {display:grid;place-items:center;width:18px;height:18px;border:1px solid var(--muted);border-radius:50%;font-size:11px;font-weight:700;line-height:1;}
+.runner-steps .done .runner-step-mark {border-color:var(--accent);background:var(--accent);color:var(--accent-ink);}
+.runner-steps .failed .runner-step-mark {border-color:var(--warn);color:var(--warn);}
+
+/* What the run asks, in its agent's bubble and in its tab. */
+.runner-question {gap:12px;}
+.runner-question-answers {display:flex;flex-wrap:wrap;gap:8px;}
+.runner-question-answers button {min-height:32px;padding:4px 14px;}
+
+/* Deck's notes about a run, and the label under the words that started it. */
+.runner-note {display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;padding-left:5px;color:var(--muted);font-size:13px;}
+.runner-note summary {cursor:pointer;}
+.runner-note details p {max-width:560px;margin:6px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;}
+.runner-note.finished {align-items:baseline;}
+.runner-note.finished .runner-note-mark {width:auto;height:auto;margin-left:-3px;background:none;color:var(--accent);font-size:13px;font-weight:700;}
+.runner-note strong {color:var(--text);font-weight:600;}
+.runner-started {display:block;margin-top:4px;color:var(--muted);font-size:11px;white-space:normal;}
+
+/* The Goal or Loop tab, and the phone's sheet. */
+.runner-controls {display:grid;gap:14px;min-width:0;}
+.runner-controls p {margin:0;overflow-wrap:anywhere;}
+.runner-controls-state {display:flex;align-items:center;gap:7px;font-size:12px;font-weight:600;}
+.runner-controls .runner-controls-objective {margin-top:-8px;font-size:14px;font-weight:600;line-height:1.45;white-space:pre-wrap;}
+.runner-meter {height:4px;border-radius:2px;background:var(--line);overflow:hidden;}
+.runner-meter i {display:block;height:100%;border-radius:inherit;background:var(--accent);}
+.runner-meter.needs i {background:var(--warn);}
+.runner-controls-activity,.runner-controls-meta {color:var(--muted);font-size:12px;}
+.runner-controls-hint {color:var(--muted);font-size:11px;line-height:1.5;}
+.runner-controls .runner-question {padding-top:14px;border-top:1px solid var(--line);}
+.runner-controls-actions {display:flex;align-items:center;flex-wrap:wrap;gap:8px;}
+.runner-controls-actions button {min-height:32px;padding:4px 14px;}
+.runner-controls-error,.runner-start-error {margin:0;color:var(--danger);font-size:12px;}
 .runner-schedule {display:grid;gap:6px;}
-.runner-schedule-edit {display:flex;align-items:center;gap:6px;flex-wrap:wrap;}
-.runner-schedule-edit input {width:80px;min-height:24px;padding:2px 6px;border:1px solid var(--line,#8884);border-radius:6px;background:transparent;color:inherit;font:inherit;box-sizing:border-box;}
-.runner-schedule-edit button,.runner-controls-actions button {min-height:28px;padding:3px 10px;border:1px solid var(--line,#8884);border-radius:6px;background:var(--panel-2,var(--color-background-secondary,#333));color:inherit;cursor:pointer;font-size:12px;}
-.runner-controls-actions {display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
-.runner-controls-actions .danger {background:#fee2e2;border-color:#fecaca;color:#7f1d1d;}
-.runner-start {display:grid;gap:6px;padding:8px 10px;border:1px solid var(--line,#8884);border-radius:10px;background:var(--panel,var(--color-background-secondary,#292929));font-size:12px;}
-.runner-start-head {margin:0;line-height:1.5;overflow-wrap:anywhere;}
+.runner-schedule-edit,.runner-start-schedule {display:flex;align-items:center;flex-wrap:wrap;gap:8px;}
+.runner-schedule-edit .runner-controls-hint {flex-basis:100%;}
+.runner-schedule-edit input,.runner-start-schedule input {width:76px;min-height:32px;padding:4px 8px;line-height:1.4;}
+.runner-schedule-edit button,.runner-start-schedule button:not(.link) {min-height:32px;padding:4px 12px;}
+.right-runner-slot > :is(.runner-controls,.runner-empty) {padding:16px;}
+.runner-empty {display:grid;justify-items:start;gap:8px;font-size:12px;}
+.runner-empty p {margin:0;line-height:1.55;}
+.runner-empty ul {display:grid;gap:4px;margin:0;padding:0;list-style:none;}
+
+/* The offer above the message box. */
+.runner-start {display:grid;gap:10px;margin-bottom:8px;padding:12px 14px;border:1px solid var(--line);border-radius:var(--radius);background:var(--panel-2);}
+.runner-start-head {margin:0;line-height:1.5;}
 .runner-start-head strong {font-weight:600;}
-.runner-start-head span {color:var(--muted,var(--color-text-secondary));}
-.runner-start-schedule {display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:var(--muted,var(--color-text-secondary));}
-.runner-start-schedule input {width:80px;min-height:26px;padding:2px 6px;border:1px solid var(--line,#8884);border-radius:6px;background:transparent;color:inherit;font:inherit;box-sizing:border-box;}
-.runner-start-sr {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);}
-.runner-start-error {margin:0;color:#f87171;font-size:11px;}
-.runner-start-actions {display:flex;gap:8px;flex-wrap:wrap;}
-.runner-start-actions button {min-height:28px;padding:3px 10px;border:1px solid var(--line,#8884);border-radius:6px;background:var(--panel-2,var(--color-background-secondary,#333));color:inherit;cursor:pointer;font-size:12px;}
-.runner-start-actions .primary {background:#111;color:#fff;border-color:#111;}
-.runner-start .link {border:0;background:transparent;color:var(--accent,var(--color-text-info,#80ceca));cursor:pointer;padding:0;min-height:24px;}
-.runner-controls button:disabled,.runner-start button:disabled {opacity:.5;cursor:default;}
-@media(max-width:600px){.runner-line-head{min-height:44px;}.runner-controls-actions button,.runner-schedule-edit button,.runner-start-actions button,.runner-open-controls{min-height:44px;}.runner-schedule-edit input,.runner-start-schedule input{min-height:44px;}}
-.runner-work {margin:10px 0;padding:8px;border:1px solid var(--line,#8884);border-radius:8px;min-width:0;}
-.runner-work>summary {cursor:pointer;font-size:12px;color:var(--muted,var(--color-text-secondary));padding:4px;min-height:24px;}
-.ph-chat .runner-work>summary {min-height:44px;display:flex;align-items:center;}
-/* The thread header's quiet pill: opens the goal or loop controls in the side panel. */
-.runner-pill {white-space:nowrap;}
-.runner-pill.attention,.runner-pill.waiting {color:#f59e0b;}
-.right-runner-slot > .runner-controls {padding:12px;}
+.runner-start-head span {display:block;max-height:4.5em;overflow:auto;color:var(--muted);overflow-wrap:anywhere;}
+.runner-start-actions {display:flex;flex-wrap:wrap;gap:8px;}
+.runner-start-actions button {min-height:32px;padding:4px 14px;}
+:is(.runner-note,.runner-controls,.runner-start) .link {font-size:inherit;color:var(--accent);}
+
+/* The thread header's pill, which opens the run's tab. */
+.runner-pill {display:inline-flex;align-items:center;gap:6px;white-space:nowrap;}
+.runner-pill::before {content:"";width:6px;height:6px;border-radius:50%;background:var(--muted);}
+.runner-pill.active::before {background:var(--accent);}
+.runner-pill.needs {border-color:color-mix(in srgb,var(--warn) 55%,transparent);background:color-mix(in srgb,var(--warn) 14%,transparent);color:color-mix(in srgb,var(--warn) 60%,var(--text));}
+.runner-pill.needs::before {background:var(--warn);}
+
+/* Thumb-sized on the phone, whichever way it is held. */
+.ph-app :is(.runner-line-head,.runner-line-trace button,.runner-question-answers button,.runner-controls button,.runner-start button,.runner-note button,.runner-schedule-edit input,.runner-start-schedule input) {min-height:44px;}
+.ph-app .runner-note summary {padding:12px 0;}
+.ph-app .runner-start {margin-inline:10px;}
+.ph-app .runner-line {margin-bottom:12px;}
+.ph-app .runner-controls-objective {font-size:16px;}

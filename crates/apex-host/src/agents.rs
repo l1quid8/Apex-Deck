@@ -184,6 +184,55 @@ impl RememberedPath {
     }
 }
 
+/// How to start a check's program. Finding it can touch slow folders, so do it
+/// before taking a lock.
+pub struct CheckProgram {
+    program: String,
+    /// The saved PATH the program was found on. It and what it starts (npm
+    /// starts Node) need the same one; `None` keeps Deck's own.
+    path: Option<String>,
+}
+
+impl CheckProgram {
+    /// On Windows a bare `npm` starts nothing, because npm is `npm.cmd`.
+    /// Everywhere else, and for all Windows can start, the name is used as given.
+    pub async fn find(program: &str) -> Result<Self, String> {
+        #[cfg(windows)]
+        {
+            let program = program.to_string();
+            return tokio::task::spawn_blocking(move || Self::on(&program, &search_path())).await.map_err(|e| e.to_string())?;
+        }
+        #[cfg(not(windows))]
+        Ok(Self { program: program.into(), path: None })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn on(program: &str, path: &str) -> Result<Self, String> {
+        Ok(match apex_adapters::program_not_started_by_name(program, path) {
+            Some(found) => Self { program: found.to_str().ok_or("The check program's path is not valid text.")?.into(), path: Some(path.into()) },
+            None => Self { program: program.into(), path: None },
+        })
+    }
+
+    pub(crate) fn command(&self, data: &Path, cwd: &Path) -> Result<crate::project_process::ProjectAsyncCommand, String> {
+        let mut command = crate::project_process::tokio_command_in(data, &self.program, cwd)?;
+        if let Some(path) = &self.path { command.env("PATH", path); }
+        Ok(command)
+    }
+
+    /// A batch file that needs a second one, both only on the PATH returned,
+    /// like npm and Node. It prints its first argument.
+    #[cfg(all(windows, test))]
+    pub(crate) fn fixture(folder: &Path) -> (String, String) {
+        std::fs::create_dir_all(folder).unwrap();
+        let name = format!("apx-check-{}", std::process::id());
+        std::fs::write(folder.join(format!("{name}.cmd")), format!("@echo off\r\ncall {name}-helper \"%~1\"\r\n")).unwrap();
+        std::fs::write(folder.join(format!("{name}-helper.cmd")), "@echo helped \"%~1\"\r\n").unwrap();
+        let path = format!("{};{}", std::env::var("PATH").unwrap_or_default(), folder.display());
+        (name, path)
+    }
+}
+
 /// The PATH to search for installed tools: the login PATH when known, else the app's own.
 pub fn search_path() -> String {
     login_path().unwrap_or_else(|| std::env::var("PATH").unwrap_or_default())

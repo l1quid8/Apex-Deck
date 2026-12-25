@@ -6978,9 +6978,10 @@ impl Host {
             }
             handle.context.clone()
         };
-        let (outcome, plan) =
-            apex_adapters::use_plan_reset(tool, credit.as_deref(), key.as_deref(), &context)
+        let (outcome, plan, whose) =
+            apex_adapters::use_plan_reset(tool, credit.as_deref(), key.as_deref(), None, &context)
                 .await?;
+        self.note_reset_by_hand(tool, whose.as_deref(), credit.as_deref(), outcome.into());
         if let Some(plan) = plan {
             // The plan is the account's, so every open chat shows the change.
             let open: Vec<String> = self.rooms.lock().unwrap().keys().cloned().collect();
@@ -10593,6 +10594,7 @@ mod tests {
                     detail: "fixture-only action".into(),
                     expires_at: None,
                     risky: false,
+                    every_time: false,
                 })
                 .await
                 .approved();
@@ -13176,6 +13178,7 @@ mod tests {
             detail: cmd.into(),
             expires_at: None,
             risky: false,
+            every_time: false,
         };
         let null = ParticipantId::new("null");
         futures::executor::block_on(async {
@@ -15347,6 +15350,7 @@ done
             detail: "1. Do it".into(),
             expires_at: None,
             risky: false,
+            every_time: false,
         };
         host.room_event(
             "r",
@@ -15411,6 +15415,7 @@ done
                 detail: detail.into(),
                 expires_at: None,
                 risky: false,
+                every_time: false,
             }
         }
         /// A card the desk really waits on, so `room_decide` can answer it.
@@ -21298,6 +21303,8 @@ mod assistant_permission_delivery_tests {
         assert_eq!((listed("c").branch_origin_seq, listed("parent").branch_origin_seq), (Some(11), None));
         let menu = create("menu", None).unwrap().sub_thread_seed.unwrap();
         assert_eq!((menu.parent_title.as_str(), menu.branch_origin_seq, menu.prompt, menu.reply), ("Auth", None, None, None));
+        // The parent places a link by when the sub-thread was started, so the list says it.
+        assert_eq!((listed("menu").sub_thread_started_at, listed("parent").sub_thread_started_at), (Some(menu.created_at), None));
 
         // The parent is renamed and emptied: the copy stays, and a retry still finds its sub-thread.
         host.chat_update_meta("parent".into(), Some("Renamed".into()), None, None).unwrap();
