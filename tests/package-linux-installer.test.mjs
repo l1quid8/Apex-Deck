@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { generateKeyPairSync, verify, createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, copyFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -136,4 +136,22 @@ ${body}cmd_update "$@"`;
       return true;
     });
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('rollback and repair ask for Python 3 before they change anything', { skip: process.platform !== 'linux' }, () => {
+  const text = renderInstaller(template, { channel: 'stable', arch: 'x64' });
+  const start = text.indexOf('cmd_restore() {');
+  const body = text.slice(start, text.indexOf('\n}\n', start) + 3);
+  const restore = (python) => spawnSync('/bin/bash', ['-c', `set -euo pipefail
+INSTALLER=/none AUTHORITY=/none PRODUCT='Apex Deck'
+say() { echo "$*"; }; die() { echo "$*" >&2; exit 1; }; require_host() { :; }
+manager_tree() { echo /manager; }; active_tree() { echo /opt/tree-1; }; broker() { echo "$2"; }
+pin_manager() { :; }; install_launcher() { echo launcher; }
+${python ? 'python3() { echo other; }' : 'PATH=/none'}
+${body}cmd_restore rollback-linux-release`], { encoding: 'utf8' });
+  assert.equal(restore(true).stdout, 'rollback-linux-release\nlauncher\nRestored Apex Deck at /opt/tree-1.\n');
+  const refused = restore(false);
+  assert.equal(refused.status, 1);
+  assert.equal(refused.stdout, '', 'nothing runs before the refusal');
+  assert.match(refused.stderr, /Python 3 is required/);
 });

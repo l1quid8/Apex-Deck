@@ -32,7 +32,8 @@ export function linuxProvenGreen(runs, commit, jobsByRun) {
 
 export function planLinuxStable({ commit, version, packageVersion, keys, runs, jobsByRun = {}, date }) {
   if (!/^[a-f0-9]{40}$/.test(commit ?? '')) throw new Error('The Stable commit must be a full lowercase SHA.');
-  if (!/^\d+\.\d+\.\d+$/.test(version ?? '')) throw new Error('The Stable version must be X.Y.Z.');
+  // The installer orders releases by these numbers and takes nothing above 65535.
+  if (!/^\d+\.\d+\.\d+$/.test(version ?? '') || version.split('.').some((n) => n > 65535 || n !== String(Number(n)))) throw new Error('The Stable version must be X.Y.Z, with no number above 65535.');
   if (!/^\d{8}$/.test(date ?? '')) throw new Error('The Stable date must be YYYYMMDD.');
   if (packageVersion !== version) throw new Error(`${commit} is version ${packageVersion}, not ${version}.`);
   const stable = Array.isArray(keys?.stable) ? keys.stable : [];

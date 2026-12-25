@@ -316,6 +316,8 @@ cmd_update() {
 
 cmd_restore() {
   require_host
+  # Needed after the switch, so check before anything changes.
+  command -v python3 >/dev/null || die "Python 3 is required. Install it, then run this again."
   local manager tree
   manager=$(manager_tree)
   broker "$manager" "$1"

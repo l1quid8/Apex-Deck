@@ -515,7 +515,8 @@ fn orchestration(
     let registry = crate::linux_registration::RegistrationStore::open()?;
     registry.publish_scopes()?;
     let registrations = registry.list()?;
-    let recovery = action != Action::Activate;
+    let mut history = History::load(root)?;
+    let recovery = action != Action::Activate || history.repair_failed();
     let marker = root.join("service.pending");
     if marker.try_exists().map_err(|e| e.to_string())? && !recovery {
         return Err("Interrupted service transaction; explicit recovery required".into());
@@ -525,7 +526,6 @@ fn orchestration(
         let bytes = serde_json::to_vec(history).map_err(|e| e.to_string())?;
         write_protected(&history_file, &bytes, 0o600)
     };
-    let mut history = History::load(root)?;
     // Seed legacy history before adding another retained release.
     if !history_file.try_exists().map_err(|e| e.to_string())? {
         save_history(&history)?;

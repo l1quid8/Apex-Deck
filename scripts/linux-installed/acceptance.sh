@@ -177,6 +177,28 @@ if [[ -n ${3:-} ]]; then
   selected_release() {
     python3 -I -c 'import json,sys; s=json.load(open(sys.argv[1])); assert s["phase"]=="ready"; print(s["active"]["manifestSha256"])' "/var/lib/$SLUG-provenance/installation.json"
   }
+  # Every approval and denial the broker recorded, one a line.
+  approvals() {
+    python3 -I - "/var/lib/$SLUG-provenance" <<'PY' | sort
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+journal = json.loads((root / "journal.json").read_bytes())
+entries = journal["entries"]
+log = root / "journal.log"
+for line in log.read_bytes().splitlines() if log.exists() else []:
+    change = json.loads(line)
+    if change["g"] == journal["logGeneration"]:
+        entries.update(change.get("e", {}))
+for key, entry in entries.items():
+    if entry["claimed"]:
+        print(json.dumps([key, entry["receipt"]], sort_keys=True))
+PY
+  }
+  approvals >"$WORK/approvals"
+  [[ $(wc -l <"$WORK/approvals") -ge 3 ]] || fail "the approvals given before the update were not recorded"
+  kept_approvals() {
+    [[ -z "$(comm -23 "$WORK/approvals" <(approvals))" ]] || fail "$1 lost earlier approvals"
+  }
   first_id=$(sha256sum "$FIRST/release/manifest.json" | cut -d' ' -f1)
   next_id=$(sha256sum "$NEXT/release/manifest.json" | cut -d' ' -f1)
   [[ $first_id != "$next_id" && $(selected_release) == "$first_id" ]] || fail "unexpected initial release"
@@ -188,6 +210,7 @@ if [[ -n ${3:-} ]]; then
   fi
   "$ADMIN" update "$NEXT"
   [[ $(selected_release) == "$next_id" ]] || fail "new build was not selected"
+  kept_approvals "the update"
   if "$ADMIN" update "$FIRST" > /tmp/apex-acceptance-downgrade.log 2>&1; then
     fail "update accepted an older build"
   fi
@@ -195,11 +218,37 @@ if [[ -n ${3:-} ]]; then
   [[ $(selected_release) == "$next_id" ]] || fail "downgrade refusal changed the selected release"
   "$ADMIN" rollback
   [[ $(selected_release) == "$first_id" ]] || fail "rollback did not restore the first release"
+  kept_approvals "the rollback"
   launch_ui
   drive approve --marker "$MARKERS/after-rollback"
   [[ -f $MARKERS/after-rollback ]] || fail "rollback interrupted approvals"
   "$ADMIN" update "$NEXT"
   [[ $(selected_release) == "$next_id" ]] || fail "reapply did not restore the newer release"
+  kept_approvals "the second update"
+
+  step "Repair after a write that was cut short, then roll back from a repair that failed"
+  AUTHORITY=/var/lib/$SLUG-provenance
+  (umask 077 && printf '{"schema":1,"ep' >"$AUTHORITY/installation.unfinished")
+  "$ADMIN" repair
+  [[ $(selected_release) == "$next_id" && ! -e $AUTHORITY/installation.unfinished ]] || fail "repair did not recover from an unfinished write"
+  kept_approvals "the repair"
+  # What a repair of the current release leaves when it never becomes healthy.
+  python3 -I - "$AUTHORITY/release-history.json" <<'PY'
+import json, sys
+with open(sys.argv[1], "r+") as file:
+    history = json.load(file)
+    history["pending"] = history["current"]
+    file.seek(0)
+    file.truncate()
+    json.dump(history, file)
+PY
+  (umask 077 && echo pending >"$AUTHORITY/service.pending")
+  "$ADMIN" rollback
+  [[ $(selected_release) == "$first_id" ]] || fail "rollback after a failed repair did not restore the first release"
+  kept_approvals "the rollback after a failed repair"
+  launch_ui
+  drive approve --marker "$MARKERS/after-failed-repair"
+  [[ -f $MARKERS/after-failed-repair ]] || fail "rollback after a failed repair interrupted approvals"
   [[ "$(sha256sum /var/lib/$SLUG-provenance/public-key)" == "$KEY_BEFORE" ]] || fail "update replaced authority"
 fi
 
