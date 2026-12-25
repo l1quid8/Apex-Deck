@@ -5,7 +5,8 @@ const SECONDS = 6;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 app.commandLine.appendSwitch('force-prefers-no-reduced-motion');
 app.whenReady().then(async () => {
-  const win = new BrowserWindow({ show: true, width: 1500, height: 900, webPreferences: { contextIsolation: true, sandbox: true, backgroundThrottling: false } });
+  const win = new BrowserWindow({ show: true, width: 1900, height: 1000, enableLargerThanScreen: true, webPreferences: { contextIsolation: true, sandbox: true, backgroundThrottling: false } });
+  win.setContentSize(1900, 1000);
   win.webContents.on('console-message', (e) => { if (e.level === 'error') console.log('[page]', e.message); });
   const run = (code) => win.webContents.executeJavaScript(code);
   const dbg = win.webContents.debugger;
@@ -44,9 +45,12 @@ app.whenReady().then(async () => {
         const { profile: p } = await dbg.sendCommand('Profiler.stop'); await dbg.sendCommand('Profiler.disable');
         const self = new Map(), byId = new Map(p.nodes.map((x) => [x.id, x])); const total = p.endTime - p.startTime;
         p.samples.forEach((id, i) => { const f = byId.get(id).callFrame; const k = (f.functionName || '(anon)') + ' ' + f.url.split('/').pop() + ':' + f.lineNumber; self.set(k, (self.get(k) ?? 0) + p.timeDeltas[i]); });
+        const parent = new Map(); for (const x of p.nodes) for (const c of x.children ?? []) parent.set(c, x.id);
+        const incl = new Map(); p.samples.forEach((id, i) => { const seen = new Set(); for (let at = id; at !== undefined; at = parent.get(at)) { const f = byId.get(at).callFrame; if (f.functionName) seen.add(f.functionName + ' ' + f.url.split('/').pop() + ':' + f.lineNumber); } for (const k of seen) incl.set(k, (incl.get(k) ?? 0) + p.timeDeltas[i]); });
+        results[name].inclusive = [...incl].sort((a, b) => b[1] - a[1]).slice(0, 45).map(([k, v]) => ((v / total) * 100).toFixed(1) + '% ' + k);
         results[name].top = [...self].sort((a, b) => b[1] - a[1]).slice(0, 14).map(([k, v]) => ((v / total) * 100).toFixed(1) + '% ' + k);
       }
-      console.log(name, JSON.stringify(results[name]));
+      const { top, inclusive, ...rest } = results[name]; console.log(tag, '|', name, JSON.stringify(rest)); if (top) console.log('  self:', top.join('\n        ')); if (inclusive) console.log('  inclusive:', inclusive.join('\n        '));
     };
     const trace = async (name) => {
       await contentTracing.startRecording({ included_categories: ['devtools.timeline', 'disabled-by-default-devtools.timeline', 'cc', 'blink', 'viz'] });
@@ -69,16 +73,14 @@ app.whenReady().then(async () => {
     fs.writeFileSync(path.join(out, tag + '-busy.png'), (await win.webContents.capturePage()).toPNG());
     await measure('busy', { profile: true });
     await trace('busy');
-    await run('off.ink=true'); await measure('busy, no --lc-ink writes'); await run('off.ink=false');
-    await run('off.raf=true'); await measure('busy, glyph stopped'); await run('rafOn()');
-    await run('css(".lc-phrase{animation:none!important}")'); await measure('busy, no shimmer');
-    await run('css(".identicon i{animation:none!important}")'); await measure('busy, no avatar wave');
-    await run('css(".lc-phrase,.identicon i{animation:none!important}")'); await measure('busy, no css animations');
-    await run('css(".lc-phrase,.identicon i{animation:none!important}");off.raf=true'); await measure('busy, everything still'); await run('css("");rafOn()');
-    await run(`window.streams = setInterval(() => ['a','b','c'].forEach((r) => emitRoom(r, { type: 'delta', id: 'bot', text: ' and then the next words arrive' })), 50); 0`);
-    await measure('busy + 20 text events/s per chat', { profile: true }); await trace('streaming');
-    await run('css(".lc-phrase,.identicon i{animation:none!important}");off.raf=true'); await measure('streaming, animations still'); await run('css("");rafOn()');
-    await run('clearInterval(window.streams);0');
+    await run('css(".lc-phrase,.lc-shine *,.lc-shine *::before,.identicon i{animation:none!important}");off.raf=true'); await measure('everything still', { profile: true }); await run('css("");rafOn()');
+    await run('css(".identicon i{animation:none!important}")'); await measure('busy, no avatar wave'); await run('css("")');
+    // Real replies: about 25 pieces of text a second, a new message after each, the way an agent streams.
+    await run(`window.reply = ${JSON.stringify(process.env.REPLY)}; window.seq = 1000; window.streams = ['a','b','c'].map((r, n) => { let at = n * 200; return setInterval(() => {
+      if (at >= reply.length) { at = 0; emitRoom(r, { type: 'message_added', message: { seq: seq++, speaker: { kind: 'bot', id: 'bot' }, text: reply, at: Date.now() } }); emitRoom(r, { type: 'turn_started', id: 'bot' }); return; }
+      emitRoom(r, { type: 'delta', id: 'bot', text: reply.slice(at, at + 16) }); at += 16; }, 40); }); 0`);
+    await measure('streaming 25/s per chat', { profile: true }); await trace('streaming');
+    await run('streams.forEach(clearInterval);0'); await sleep(300);
     fs.writeFileSync(path.join(out, tag + '.json'), JSON.stringify(results, null, 1));
     app.exit(0);
   } catch (error) { console.error(error); app.exit(1); }

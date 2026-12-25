@@ -5,23 +5,29 @@ on:
     branches: ['measure/**']
 permissions:
   contents: read
+concurrency:
+  group: measure-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   measure:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: npm
       - run: npm ci
       - run: node -e "import('electron').then((m) => console.log(m.default))"
-      - run: node bench/run.mjs run 60
+      - run: git checkout cecb0f3 -- src && node bench/run.mjs before 60
+      - run: git checkout ${{ github.sha }} -- src && node bench/run.mjs after 60
       - uses: actions/upload-artifact@v4
         if: always()
         with:

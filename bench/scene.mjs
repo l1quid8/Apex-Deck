@@ -1,6 +1,6 @@
 // Three busy chats in the real App, built for production, with a fake host.
 export const ROOMS = ['a', 'b', 'c'];
-const reply = (i) => `## Step ${i}: the sync path
+export const reply = (i) => `## Step ${i}: the sync path
 
 I looked at \`src/sync/engine.ts\` and \`crates/apex-host/src/host.rs\`. The retry **doubles** each time, which is why the second run felt slow.
 

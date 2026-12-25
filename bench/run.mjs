@@ -1,6 +1,6 @@
 import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path'; import { spawnSync } from 'node:child_process';
 import { build, preview } from 'vite'; import electron from 'electron';
-import { busyRooms, session } from './scene.mjs';
+import { busyRooms, reply, session } from './scene.mjs';
 const out = path.resolve(process.env.BENCH_OUT ?? 'bench-out'); fs.mkdirSync(out, { recursive: true });
 const tag = process.argv[2] ?? 'run', messages = Number(process.argv[3] ?? 60);
 const dist = fs.mkdtempSync(path.join(os.tmpdir(), 'bench-'));
@@ -8,6 +8,6 @@ await build({ logLevel: 'error', plugins: [busyRooms(messages)], build: { outDir
 const server = await preview({ logLevel: 'error', build: { outDir: dist }, preview: { port: 0, host: 'localhost' } });
 const url = `http://localhost:${server.httpServer.address().port}/`;
 import { spawn } from 'node:child_process';
-const child = spawn(electron, [path.resolve('bench/main.cjs')], { stdio: 'inherit', env: { ...process.env, BENCH: [url, JSON.stringify(session), out, tag].join('\n') } });
+const child = spawn(electron, [path.resolve('bench/main.cjs')], { stdio: 'inherit', env: { ...process.env, REPLY: reply(1) + '\n\n' + reply(2), BENCH: [url, JSON.stringify(session), out, tag].join('\n') } });
 const code = await new Promise((r) => child.on('exit', r));
 await server.close(); process.exit(code ?? 1);
