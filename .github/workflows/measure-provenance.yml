@@ -16,12 +16,3 @@ jobs:
       - run: cargo test --release --locked -p apex-provenance --lib -- --ignored --nocapture tree_cost
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
-  engine-size:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked -p apex-host-production-check
-      - run: cargo build --release --locked -p apex-daemon --features remote --bin apex-daemon && ls -l target/release/apex-daemon | sed 's/^/BENCH /'

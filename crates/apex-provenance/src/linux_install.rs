@@ -814,7 +814,7 @@ mod scratch_bench {
     #[test]
     #[ignore]
     fn tree_cost() {
-        let root = std::path::PathBuf::from("/opt/bench-tree");
+        unsafe { libc::umask(0o022) }; let root = std::path::PathBuf::from("/root/bench-tree");
         std::fs::create_dir_all(&root).unwrap();
         let mut files = vec![];
         for n in 0..300 {
