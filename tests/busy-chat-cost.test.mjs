@@ -28,10 +28,10 @@ const counters = {
 test('a busy chat redraws only the reply being written, and its working line leaves the page alone', { timeout: 200000 }, async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'apex-busy-chat-'));
   const html = `<!doctype html><html><meta name="viewport" content="width=device-width,initial-scale=1"><body style="margin:0"><div id="root" style="height:100vh;display:flex"></div><script type="module">
-    window.chatDraws=0;window.blockDraws=0;window.painted=0;
+    window.chatDraws=0;window.blockDraws=0;window.painted=0;window.measured=0;
     const {default:React}=await import('react');const{createRoot}=await import('react-dom/client');
     await import('/src/styles.css');await import('/src/thinkingGlyph.css');
-    const{ChatPane}=await import('/src/ChatPane.tsx');const{getBackend}=await import('/src/backend.ts');
+    const{ChatPane}=await import('/src/ChatPane.tsx');const{BrowserView}=await import('/src/BrowserView.tsx');const{getBackend}=await import('/src/backend.ts');
     const bot={id:'bot',display_name:'Bot',persona:'',access:'read',effort:null,backend:{kind:'scripted',lines:['[pass]']}};
     const reply=n=>'## Case '+n+'\\n\\nI read the **sync** path.\\n\\n- one\\n- two\\n\\n\`\`\`ts\\nrun('+n+');\\n\`\`\`\\n\\nThat is all for '+n+'.';
     const transcript=Array.from({length:40},(_,seq)=>seq%2?{seq,speaker:{kind:'bot',id:'bot'},text:reply(seq),at:1760000000000+seq*60000}:{seq,speaker:{kind:'human'},text:'Look at case '+seq,at:1760000000000+seq*60000});
@@ -42,8 +42,14 @@ test('a busy chat redraws only the reply being written, and its working line lea
     canvas.restore=function(){restore.call(this);if(this.canvas.matches('.working-line .thinking-glyph'))window.painted++;};
     window.emit=event=>listeners.forEach(handler=>handler('r',event));
     window.draft=()=>document.querySelector('.bubble.writing .draft-text')?.innerText.trim()??'';
-    createRoot(document.getElementById('root')).render(React.createElement(ChatPane,{pane:{id:'r',workspaceId:'w',kind:'chat',title:'Thread'},cwd:'/repo',backend,agents:[],focused:true,onActivity(){},profiles:[],onProfilesChange(){},disabledProviders:[],
-      thinkingIndicator:{shape:'sphere',random:false,hex:'#00FF88',cycle:false}}));
+    const rect=Element.prototype.getBoundingClientRect;
+    Element.prototype.getBoundingClientRect=function(){if(this.classList.contains('browser-place'))window.measured++;return rect.call(this);};
+    const browser={show:async()=>{},bounds(){},hide:async()=>null,navigate:async()=>{},reload:async()=>{},back:async()=>{},forward:async()=>{},close:async()=>{},onState:()=>()=>{},zoom:()=>1};
+    // As the App does: a new link handler every time it redraws.
+    const root=createRoot(document.getElementById('root'));
+    window.draw=(docked,cycle)=>root.render(React.createElement(React.Fragment,null,React.createElement(ChatPane,{onOpenThreadCitation(){},pane:{id:'r',workspaceId:'w',kind:'chat',title:'Thread'},cwd:'/repo',backend,agents:[],focused:true,onActivity(){},profiles:[],onProfilesChange(){},disabledProviders:[],
+      thinkingIndicator:{shape:'sphere',random:false,hex:'#00FF88',cycle}}),docked&&React.createElement('div',{style:{position:'fixed',right:0,top:0,width:200,height:150,display:'flex'}},React.createElement(BrowserView,{pane:'side',url:'http://localhost:3000/',browser,visible:true,onState(){}}))));
+    window.draw(false,false);
     window.ready=true;
   </script></body></html>`;
   const server = await createServer({ cacheDir: path.join(temp, 'cache'), server: { port: 0 }, logLevel: 'error', plugins: [counters, { name: 'busy-chat-fixture', configureServer(s) { s.middlewares.use('/__busy', async (_req, res) => { res.setHeader('Content-Type', 'text/html'); res.end(await s.transformIndexHtml('/__busy', html)); }); } }] });
@@ -84,6 +90,15 @@ test('a busy chat redraws only the reply being written, and its working line lea
         // 2. Another event takes the held words into the chat, once, before itself.
         await run(()=>{window.emit({type:'delta',id:'bot',text:'tail '});window.emit({type:'activity',id:'bot',text:'Reading notes'});window.emit({type:'delta',id:'bot',text:'after'});});
         await wait(draft=>window.draft()===draft,'Begin. '+words+' tail after');
+        await wait(()=>/writing/i.test(document.querySelector('.working-line [role=status]')?.textContent??''));
+        await run(()=>window.emit({type:'activity',id:'bot',text:'Reading notes'}));
+        await wait(()=>!/writing/i.test(document.querySelector('.working-line [role=status]')?.textContent??'writing'));
+        await run(()=>window.emit({type:'delta',id:'bot',text:' again'}));
+        await wait(()=>/writing/i.test(document.querySelector('.working-line [role=status]')?.textContent??''));
+
+        // The App redrawing around the chat leaves its finished messages alone.
+        const redrawn=await run(async()=>{const from=[window.chatDraws,window.blockDraws];window.draw(false,false);await new Promise(resolve=>setTimeout(resolve,100));return [window.chatDraws-from[0],window.blockDraws-from[1]];});
+        assert.ok(redrawn[0]>=1&&redrawn[1]<=redrawn[0]*25,'only code blocks draw again: '+redrawn);
 
         // 3. Nothing beside the reply repaints the page at the display's own rate.
         const moving=await run(()=>document.getAnimations().filter(a=>a.effect.target.closest('.bot-row')?.querySelector('.working-line')).map(a=>({name:a.animationName,loops:a.effect.getTiming().iterations===Infinity,props:[...new Set(a.effect.getKeyframes().flatMap(k=>Object.keys(k)))].filter(k=>!['offset','computedOffset','easing','composite'].includes(k))})));
@@ -112,7 +127,16 @@ test('a busy chat redraws only the reply being written, and its working line lea
         await sleep(400);
         assert.ok(await rate()>5,'and draws again when it is back');
 
-        // 6. The finished reply replaces the draft.
+        // 6. A docked browser measures itself on its own second, not with every frame of the light.
+        for(const cycle of [false,true]){
+          await run(cycle=>window.draw(true,cycle),cycle);await sleep(600);
+          const wakes=await run(async()=>{let lit=0;const watch=new MutationObserver(all=>lit+=all.length);watch.observe(document.querySelector('.working-line .lc'),{attributes:true,attributeFilter:['style']});const from=window.measured;await new Promise(resolve=>setTimeout(resolve,2000));watch.disconnect();return {lit,measured:window.measured-from};});
+          assert.ok(wakes.lit>20,'the light is moving: '+wakes.lit);
+          assert.ok(wakes.measured>0&&wakes.measured<=14,'the browser measured itself '+wakes.measured+' times in two seconds');
+        }
+        await run(()=>window.draw(false,false));
+
+        // 7. The finished reply replaces the draft.
         await run(()=>window.emit({type:'message_added',message:{seq:40,speaker:{kind:'bot',id:'bot'},text:'Finished reply.'}}));
         await wait(()=>!document.querySelector('.bubble.writing')&&document.querySelectorAll('.message-row').length===41);
         console.log('A busy chat stays cheap');app.exit(0);

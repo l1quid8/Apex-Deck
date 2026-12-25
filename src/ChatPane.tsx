@@ -1702,11 +1702,14 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   }, [running, quickSettings]);
 
   /** Open a file, folder or web address a message links to. A local server opens in the Browser tab. */
+  // Every message on screen holds this, so it has to stay the same when the App redraws.
+  const openCitation = useRef(onOpenThreadCitation);
+  openCitation.current = onOpenThreadCitation;
   const openTarget = useCallback((target: string, reveal = false) => {
     if (isThreadCitationUrl(target)) {
       const parsed = parseThreadCitationLink(target);
-      if (parsed && onOpenThreadCitation) {
-        onOpenThreadCitation(parsed);
+      if (parsed && openCitation.current) {
+        openCitation.current(parsed);
       } else {
         notify("Source unavailable.", "info");
       }
@@ -1716,7 +1719,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     const address = /^https?:\/\//i.test(target) ? normalizeAddress(target) : null;
     if (address && isLocalHost(new URL(address).hostname) && preview.current) return preview.current(address, false);
     backend.openTarget(target, cwd || null, reveal).catch((error) => notify(`Could not open ${target}: ${String(error)}`, "error"));
-  }, [backend, cwd, talkOnly, notify, onOpenThreadCitation]);
+  }, [backend, cwd, talkOnly, notify]);
 
   // Paths named in code spans, asked about once per folder; a file written
   // later is picked up when the thread is opened again.

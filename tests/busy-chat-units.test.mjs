@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { parseBlocks, sameBlock } from '../src/markdownText.ts';
 import { createLiveText, TEXT_REST_MS } from '../src/liveText.ts';
 import { GLYPH_REST_MS, onGlyphFrame } from '../src/glyphClock.ts';
+import { pageObserver } from '../src/pageChanges.ts';
 
 const REPLY = '## Plan\n\nFirst **this**.\n\n- one\n- two\n\n1. a\n2. b\n\n> quoted\n\n---\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n```ts\nrun();\n```';
 
@@ -87,4 +89,32 @@ test('every particle shares one rested frame, and none runs once the last stops'
   } finally {
     globalThis.requestAnimationFrame = saved.raf; globalThis.cancelAnimationFrame = saved.caf;
   }
+});
+
+test('what floats over the page ignores the light of a working line, and only that', () => {
+  const saved = globalThis.MutationObserver;
+  let report;
+  globalThis.MutationObserver = class { constructor(callback) { report = callback; } };
+  try {
+    let woken = 0;
+    pageObserver(() => { woken++; });
+    const on = (...names) => ({ classList: { contains: (name) => names.includes(name) } });
+    const light = { type: 'attributes', attributeName: 'style', target: on('lc') };
+    report([light, light]);
+    assert.equal(woken, 0);
+    for (const change of [
+      { type: 'attributes', attributeName: 'style', target: on('pane') },
+      { type: 'attributes', attributeName: 'class', target: on('lc') },
+      { type: 'childList', target: on('lc') },
+    ]) {
+      const before = woken;
+      report([light, change, light]);
+      assert.equal(woken, before + 1, `${change.type} ${change.attributeName ?? ''}`);
+    }
+  } finally { globalThis.MutationObserver = saved; }
+  for (const file of ['BrowserView.tsx', 'interactiveAnswers/GeneratedAnswerCard.tsx', 'phone/PhoneGeneratedCard.tsx']) {
+    const source = fs.readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8');
+    assert.match(source, /pageObserver\(/, file);
+  }
+  assert.match(fs.readFileSync(new URL('../src/ParticleActivity.tsx', import.meta.url), 'utf8'), /className="lc"[^>]* style=\{ink\}/, 'the style of a working line is only its colour');
 });
