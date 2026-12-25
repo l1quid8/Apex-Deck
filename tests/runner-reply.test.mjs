@@ -50,6 +50,7 @@ test('the question on screen takes a yes or a no, with or without more words', (
   each('end+', goal(checkIn), nothing, ['stop here and summarize', 'Stop here and summarize.', 'wrap it up', 'wrap it up and give me a summary', 'no, just summarize what you have', 'stop and tell me where you are', 'end it and give me a summary']);
   each(null, goal(checkIn), nothing, [
     'yes, wait', 'yes wait', 'wait', 'wait, no', 'pause', 'stop for now', 'yes, stop for now', 'yes, but not yet', 'yes, but let me check first', 'yes, once CI is green', 'yes, tomorrow', 'not now', 'later',
+    "yes, but don't resume", "yes, don't resume", "sure, but don't resume", "yes, go ahead, but don't resume", "yes, but don't continue", "yes, but don't do it yet", 'yes, but pause', 'yes, but stop for now', 'yes, but only if I approve',
     "ok, I'll do it myself", 'sure, let me look first', 'no, use the other branch', 'stop, use the other approach', "what's left?", 'yes?', 'thanks', 'finish it',
   ]);
 });
@@ -133,7 +134,8 @@ test('nothing said about code, and nothing taken back, ends a run', () => {
     }
   }
   each(null, goal(), { ...nothing, busy: true }, [
-    'end the goal, but not yet', 'end the goal. Actually wait', 'end the goal when the tests pass', 'end the goal after this step', 'end the goal tomorrow', 'end the goal, if you can', "don't end the goal", 'you should end the goal',
+    'end the goal, but not yet', "End the goal, but don't do it yet", "end the goal, don't do it yet", "end the goal, it is fine, but don't do it yet", "end the goal, but don't end it", 'end the goal, but not right now', 'end the goal, but wait until I approve', 'end the goal, but only if I approve',
+    'end the goal. Actually wait', 'end the goal when the tests pass', 'end the goal after this step', 'end the goal tomorrow', 'end the goal, if you can', "don't end the goal", 'you should end the goal',
     'drop goal and assist from the stats table', 'remove the goal and the assist columns', 'delete the goal, keep the assist', 'finish the goal', 'finish the goal and send me a summary', 'the end goal is speed', 'end the paragraph there', 'end this section with a summary',
   ]);
 });
@@ -155,6 +157,7 @@ test('a loop takes a new schedule in plain words', () => {
   each(null, loop(), nothing, [
     'make it 5 minutes', 'every test should pass', 'every hour the backup runs', 'every hour, I think', 'every 30 minutes?', 'check the CI every 5 minutes and email me', '30 minutes', 'every time it fails', 'it runs every hour',
     'update it every 30 seconds', 'go over it every day', 'do that every hour',
+    'Change the loop to every 10 seconds, but only if I approve', 'change the loop to every 10 seconds, if I approve', 'change the loop to every 10 seconds. Only if I approve', "change the loop to every 10 seconds, but don't do it yet", 'change the loop to every 10 seconds, but not yet', 'set the schedule to 30 minutes, only if I approve', 'set the interval to 30 minutes, actually never mind',
   ]);
   each(null, goal(), nothing, ['every 30 minutes', 'hourly', 'make it hourly']);
 });
