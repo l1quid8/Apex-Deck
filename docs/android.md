@@ -68,7 +68,8 @@ seconds. Wait for `device` plus `sys.boot_completed=1` before installing.
 ## Parity and verification
 
 See the [Android build specification](android-parity.md) for the release
-criteria, platform gaps and test journeys. After npm ci, run:
+criteria, platform gaps and test journeys, and the
+[build order](android-build-order.md) for what is left. After npm ci, run:
 
 ```sh
 node scripts/android-preflight.mjs --native
