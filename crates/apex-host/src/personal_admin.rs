@@ -1084,6 +1084,19 @@ mod tests {
         assert!(listed.data.as_array().unwrap().iter().any(|row| row["id"] == "unbound" && row["readOnly"] == true && row["project"].is_null()));
         let renamed = call(&host, "app.thread.rename", json!({"id":"chat","title":"Renamed"})).await;
         assert!(renamed.ok, "{:?}", renamed.receipt.error);
+        let mut preview = host.personal_get("a").unwrap();
+        // The client receipt only advertises availability. Recent Actions checks the stored patch.
+        let receipt = preview.admin_receipts.iter().find(|r| r.id == renamed.receipt.id).unwrap().clone();
+        preview.workspace_config_version = Some(4);
+        preview.profile = Some(serde_json::from_value(json!({
+            "id":"helper","display_name":"Helper","backend":{"kind":"scripted"},"access":"ask"
+        })).unwrap());
+        preview.projects[0].tools = crate::personal_workspace::ProjectTools::Ask;
+        assert_eq!(host.admin_undo_refusal(&preview, &receipt), None);
+        preview.profile.as_mut().unwrap().access = apex_core::Access::Full;
+        preview.projects[0].tools = crate::personal_workspace::ProjectTools::Full;
+        preview.allowed_folders.clear();
+        assert!(host.admin_undo_refusal(&preview, &receipt).is_some());
         host.personal_admin_undo("a", &renamed.receipt.id).await.unwrap();
         assert!(host.personal_admin_undo("a", &created.receipt.id).await.is_err(), "a later metadata revision invalidates the original undo");
         let unused = call(&host, "app.thread.create", json!({"id":"unused-chat","kind":"chat"})).await;

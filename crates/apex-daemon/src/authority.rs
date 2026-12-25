@@ -346,7 +346,7 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         PersonalSend { .. } => None,
         PersonalReact { .. } => None,
         PersonalApprovalOptions { .. } => None,
-        PersonalDecideAlways { .. } => None,
+        PersonalDecideAlways { .. } => Raises,
         PersonalDecide { .. } => None,
         PersonalArchive { .. } => None,
         PersonalTaskLifecycle { .. } => None,
@@ -373,7 +373,8 @@ pub fn access_effect(command: &Command) -> AccessEffect {
             || input.settings.as_ref().is_some_and(|s| s.pointer("/policy/alwaysAsk").is_some()) => Raises,
         PersonalConfigure { settings, .. } if settings.policy.as_ref().is_some_and(|p| p.always_ask.is_some()) => Raises,
         PersonalWorkspaceConfigure { .. } | PersonalConfigure { .. } => None,
-        PersonalPermissionSet { .. } => None,
+        PersonalPermissionSet { mode: apex_host::personal::permissions::GrantMode::Ask, delegate: false, .. } => None,
+        PersonalPermissionSet { .. } => Raises,
         PersonalRuleAdd { .. } => None,
         PersonalRuleRemove { .. } => None,
         PersonalMemoryAdd { .. } => None,
@@ -980,6 +981,18 @@ pub(crate) mod tests {
 
     #[test]
     fn alfred_raising_commands_require_device_authority() {
+        for (name, expected, patch) in [
+            ("personal_decide_always", AccessEffect::Raises, json!({})),
+            ("personal_permission_set", AccessEffect::Raises, json!({})),
+            ("personal_permission_set", AccessEffect::Raises, json!({"mode":"onRequest"})),
+            ("personal_permission_set", AccessEffect::Raises, json!({"mode":"ask","delegate":true})),
+            ("personal_permission_set", AccessEffect::None, json!({"mode":"ask"})),
+        ] {
+            let (_, _, mut args) = table().into_iter().find(|(n, _, _)| *n == name).unwrap();
+            args.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
+            let command = Command::from_json(json!({"cmd":name,"args":args})).unwrap();
+            assert_eq!(access_effect(&command), expected, "{name}");
+        }
         for (name, patch) in [
             ("personal_watch_set", json!({"on":true})),
             ("personal_workspace_configure", json!({"profile":{"access":"full"}})),

@@ -29,7 +29,7 @@ const escape = (close: () => void) => (e: KeyboardEvent) => {
 };
 
 export default function Advanced() {
-  const { lane, record, name, machineName, offline, save, run, onRemoved } = useAlfred();
+  const { lane, record, name, machineName, offline, modern, save, run, onRemoved } = useAlfred();
   const privacy = record.privacy ?? { localOnly: false, allowedEndpoints: [] }, addressList = privacy.allowedEndpoints ?? [];
   const unfinished = (record.schedules ?? []).filter((x) => x.status !== "cancelled").length;
   const [adding, setAdding] = useState(false), [draft, setDraft] = useState(""), [wrong, setWrong] = useState(false);
@@ -99,7 +99,7 @@ export default function Advanced() {
       </div>}
     </Group>
     <div ref={remove} className="al-advanced-remove" onKeyDown={removing ? escape(shut) : undefined}>
-      <Group note={!lane.archiveAssistant ? `Update Deck on ${machineName} to remove ${name}.` : removing && unfinished > 0 ? <span role="alert">{name} still has {tasks} under Scheduled, in {name}'s menu, before you remove it.</span> : undefined}>
+      <Group note={!lane.archiveAssistant ? `Update Deck on ${machineName} to remove ${name}.` : removing && unfinished > 0 ? <span role="alert">{name} still has {tasks} under {modern ? "Watches and schedules" : "Scheduled"} in {name}'s menu, before you remove it.</span> : undefined}>
         <button type="button" className="settings-row al-row al-link" data-danger aria-expanded={removing} disabled={offline || busy || !lane.archiveAssistant} onClick={() => setRemoving(!removing)}>
           <span className="settings-label"><strong>Remove {name}</strong></span>
         </button>

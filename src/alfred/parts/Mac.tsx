@@ -23,7 +23,7 @@ function picker(): (() => Promise<string | null>) | null {
 }
 
 export default function Mac() {
-  const { lane, backend, record, name, phone, machineName, access, offline, run, say } = useAlfred();
+  const { lane, backend, record, name, phone, machineName, access, offline, run, save, say } = useAlfred();
   const laneNow = useRef(lane); laneNow.current = lane;
   const [asking, setAsking] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -139,7 +139,7 @@ export default function Mac() {
         </select>
         {selected && <Confirm title="Allow this folder and its subfolders?" actions={<>
           <Button onClick={() => setPath("")}>Cancel</Button>
-          <Button kind="main" onClick={() => void run(() => lane.configureWorkspace!({ expectedRevision: record.revision, folderGrant: selected }), "Folder allowed").then(ok => { if (ok) setPath(""); })}>Allow folder</Button>
+          <Button kind="main" onClick={() => void save({ folderGrant: selected }, "Folder allowed", false).then(ok => { if (ok) setPath(""); })}>Allow folder</Button>
         </>}>{selected.cwd}</Confirm>}
       </Row>}
     </Group>

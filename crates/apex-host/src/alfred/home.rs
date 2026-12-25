@@ -338,17 +338,14 @@ fn clock(minutes: u32) -> String {
 /// "today at 5:00 PM" in the assistant's local time.
 fn when(assistant: &PersonalAssistant, at: u64, now: u64) -> String {
     let time = clock(assistant.local_minutes(at));
-    let (day, today) = (assistant.local_day_start(at), assistant.local_day_start(now));
+    let zone = assistant.time_zone();
+    let day = super::interruptions::zoned(&zone, at).date();
+    let today = super::interruptions::zoned(&zone, now).date();
     if day == today {
         return format!("today at {time}");
     }
-    if day == today + DAY_MS {
+    if today.tomorrow().ok() == Some(day) {
         return format!("tomorrow at {time}");
     }
-    let local = at as i64 + i64::from(assistant.utc_offset_minutes) * 60_000;
-    let date = jiff::Timestamp::from_millisecond(local).map(|t| t.to_zoned(jiff::tz::TimeZone::UTC).strftime("%b %-d").to_string());
-    match date {
-        Ok(date) => format!("{date} at {time}"),
-        Err(_) => time,
-    }
+    format!("{} at {time}", day.strftime("%b %-d"))
 }

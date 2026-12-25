@@ -79,7 +79,7 @@ pub(crate) fn time_zone(name: &str, offset_minutes: i32) -> TimeZone {
     TimeZone::fixed(Offset::from_seconds(offset_minutes.clamp(-14 * 60, 14 * 60) * 60).unwrap_or(Offset::UTC))
 }
 
-fn zoned(zone: &TimeZone, at: u64) -> jiff::Zoned {
+pub(super) fn zoned(zone: &TimeZone, at: u64) -> jiff::Zoned {
     i64::try_from(at).ok().and_then(|at| Timestamp::from_millisecond(at).ok()).unwrap_or(Timestamp::UNIX_EPOCH).to_zoned(zone.clone())
 }
 
@@ -246,7 +246,8 @@ impl crate::Host {
                     || (prefix == "watchdog" && run == "restart" && job.status == JobStatus::Running)
             }
             "thread-need" | "thread-own" => thread_target(rest)
-                .is_some_and(|(thread, request)| !self.handle(thread).is_ok_and(|handle| handle.waits_for(request))),
+                .is_some_and(|(thread, request)| !self.handle(thread).is_ok_and(|handle| handle.waits_for(request))
+                    || !self.can_notify_thread(assistant, thread)),
             "watch-ask" => !assistant.responsibilities.iter().any(|watch| {
                 watch.decision.as_ref().is_some_and(|d| d.message_id == rest && d.status == WatchStatus::Pending)
             }),
@@ -298,6 +299,14 @@ impl crate::Host {
         }
     }
 
+    fn can_notify_thread(&self, assistant: &PersonalAssistant, room: &str) -> bool {
+        use crate::personal_worker::rooms::{can_auto_read_context, STATUS};
+        // Read lookup verifies local ownership and the protected room record.
+        !assistant.paused && assistant.archived_at.is_none()
+            && self.personal_room_operation_target(assistant, room, STATUS)
+                .is_ok_and(|target| can_auto_read_context(assistant, &target, STATUS, ""))
+    }
+
     fn thread_asks(&self, room: &str, agent: &str, request: &str, question: bool) -> Result<(), String> {
         let lineage = self.assistant_tasks.execution(room).ok().flatten()
             .and_then(|entry| self.assistant_tasks.get(&entry.task_id).ok().flatten())
@@ -317,10 +326,11 @@ impl crate::Host {
         let now = crate::personal::now();
         self.change_personal(|assistants| {
             let ours = |a: &PersonalAssistant| {
-                a.archived_at.is_none() && owner.as_ref().is_none_or(|o| o.assistant_id == a.id && o.host_id == a.host_id)
+                owner.as_ref().is_none_or(|o| o.assistant_id == a.id && o.host_id == a.host_id)
+                    && self.can_notify_thread(a, room)
             };
             // One thing, one notice: the assistant that can text takes it.
-            let Some(index) = assistants.iter().position(|a| ours(a) && a.sendblue().enabled)
+            let Some(index) = assistants.iter().position(|a| a.sendblue().enabled && ours(a))
                 .or_else(|| assistants.iter().position(ours)) else { return Ok(()) };
             let assistant = &mut assistants[index];
             let (prefix, kind) = if owner.is_some() { ("thread-own", Kind::OwnAsk) } else { ("thread-need", Kind::Need) };
@@ -359,6 +369,27 @@ mod tests {
             "paused": false, "revision": 1, "createdAt": 0, "counters": {"message":0,"event":0,"task":0,"decision":0},
             "messages": [], "events": [], "tasks": []
         })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn thread_notices_require_active_local_status_access() {
+        use crate::personal::permissions::{Capability, GrantMode, Scope};
+        let root = std::env::temp_dir().join(format!("alfred-notice-{}-{}", std::process::id(), crate::personal::now()));
+        let host = crate::Host::new(crate::HostPaths { data: root.clone(), downloads: None }, tokio::runtime::Handle::current());
+        std::fs::write(root.join("host-id"), "h").unwrap();
+        host.chat_create("chat".into(), Some("Standalone".into()), vec![], Default::default()).unwrap();
+        let mut a = blank();
+        assert!(host.can_notify_thread(&a, "chat"));
+        a.paused = true;
+        assert!(!host.can_notify_thread(&a, "chat"));
+        a.paused = false;
+        a.host_id = "other".into();
+        assert!(!host.can_notify_thread(&a, "chat"));
+        a.host_id = "h".into();
+        let scope = Scope::Thread { host:"h".into(), cwd:String::new(), thread:"chat".into() };
+        a.permissions.set(Capability::StatusRead, scope, GrantMode::Ask, false).unwrap();
+        assert!(!host.can_notify_thread(&a, "chat"));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     fn quiet(start: &str, end: &str, zone: &str, offset: i32) -> Quiet {

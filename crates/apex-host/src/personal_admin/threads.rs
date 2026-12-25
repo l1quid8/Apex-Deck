@@ -12,14 +12,17 @@ impl Host {
     }
 
     pub(super) fn require_admin_thread_write(&self, owner: &str, id: &str, allow_archived: bool) -> Result<(), String> {
-        let assistant = self.personal_get(owner)?;
-        let (room, _) = self.personal_scoped_room(&assistant, id, allow_archived)
+        self.check_admin_thread_write(&self.personal_get(owner)?, id, allow_archived)
+    }
+
+    pub(super) fn check_admin_thread_write(&self, assistant: &crate::personal::PersonalAssistant, id: &str, allow_archived: bool) -> Result<(), String> {
+        let (room, _) = self.personal_scoped_room(assistant, id, allow_archived)
             .map_err(|_| ASSIGN_PROJECT.to_string())?;
         if room.tools != crate::personal_workspace::ProjectTools::Full
-            && !(room.tools == crate::personal_workspace::ProjectTools::Ask && ask_admin(&assistant)) {
+            && !(room.tools == crate::personal_workspace::ProjectTools::Ask && ask_admin(assistant)) {
             return Err("This project requires approval for that change.".into());
         }
-        crate::alfred::projects::may_work_in(&assistant, &room.project)?;
+        crate::alfred::projects::may_work_in(assistant, &room.project)?;
         Ok(())
     }
 

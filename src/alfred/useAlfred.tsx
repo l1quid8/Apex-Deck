@@ -34,7 +34,7 @@ export type Place = "settings" | "memory" | "watches" | "actions" | "notices" | 
 /** The small message after a change. `undo` puts back exactly what that change replaced. */
 export type Toast = { id: number; text: string; undo?: () => void; problem?: boolean };
 /** Only what changes. `profile` is merged into the saved profile. */
-export type Change = { settings?: PersonalWorkspaceConfigure["settings"]; profile?: Partial<ParticipantConfig>; avatar?: AvatarSelection };
+export type Change = { folderGrant?: PersonalWorkspaceConfigure["folderGrant"]; settings?: PersonalWorkspaceConfigure["settings"]; profile?: Partial<ParticipantConfig>; avatar?: AvatarSelection };
 
 export type AlfredEnv = {
   lane: PersonalLane; backend: Backend; phone?: boolean;
@@ -174,7 +174,7 @@ export function AlfredProvider({ children, ...env }: AlfredEnv & { children: Rea
         if (!here()) return true;
         const next = saved ?? laneNow.current.assistant;
         if (next && next.revision >= latest.current.revision) latest.current = next;
-        const undo: Pending | null = undoable && !sent.avatar ? { owner: pending.owner, change: inverse(before, sent), base: overlay(before, sent), undo: true } : null;
+        const undo: Pending | null = undoable && !sent.avatar && !sent.folderGrant ? { owner: pending.owner, change: inverse(before, sent), base: overlay(before, sent), undo: true } : null;
         say(text, undo ? { undo: () => { void commit(undo, "Put back", false); } } : {});
         return true;
       } catch (cause) { if (here()) say(`Couldn't save. ${plain(cause)}`, { problem: true }); return false; }

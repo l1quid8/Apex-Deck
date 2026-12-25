@@ -25,9 +25,7 @@ impl Host {
             }.into());
         };
         if let (true, Some(UiTarget::Thread { thread_id })) = (receipt.tool.starts_with("app.thread."), &receipt.ui_target) {
-            let writable = self.personal_scoped_room(assistant, thread_id, receipt.tool == "app.thread.archive")
-                .is_ok_and(|(room, _)| room.tools == crate::personal_workspace::ProjectTools::Full);
-            if !writable {
+            if self.check_admin_thread_write(assistant, thread_id, receipt.tool == "app.thread.archive").is_err() {
                 return Some("Can't be undone from here".into());
             }
         }

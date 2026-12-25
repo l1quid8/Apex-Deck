@@ -71,6 +71,7 @@ export default function Connections() {
     : linked(textingState(texting) === "on", textingState(texting) === "problem");
 
   const machines = record.machines ?? [], here = lane.localHostId ?? record.hostId;
+  const onHere = record.hostId === here || machines.some((m) => m.hostId === here);
   const others = machines.filter((machine) => machine.hostId !== here);
   return <>
     {local && <Paused what="Connected apps, texting and web pages are paused" />}
@@ -78,7 +79,7 @@ export default function Connections() {
       <LinkRow lead={lead(GitBranch)} label={TITLE.github} value={app(on("github"))} onClick={() => go("github")} />
       <LinkRow lead={lead(Globe)} label={TITLE.google} note="Gmail and Drive" value={app(on("gmail", "drive"))} onClick={() => go("google")} />
       {lane.sendblue && <LinkRow lead={lead(MessageSquare)} label={TITLE.imessage} value={imessage} onClick={() => go("imessage")} />}
-      <LinkRow lead={lead(Laptop)} label={machineName} value={<Status state={machines.some((m) => m.hostId === here) ? "on" : "off"}>{machines.some((m) => m.hostId === here) ? "On" : "Off"}</Status>} onClick={() => go("mac")} />
+      <LinkRow lead={lead(Laptop)} label={machineName} value={<Status state={onHere ? "on" : "off"}>{onHere ? "On" : "Off"}</Status>} onClick={() => go("mac")} />
     </Group>
     {(failed || texting === "failed") && <Failed onRetry={() => { setTexting(undefined); setAsked(asked + 1); void reload(); }} />}
     {lane.browserView && <Browser available={on("browser")} known={!!list} failed={failed} />}

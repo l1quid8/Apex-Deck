@@ -59,3 +59,31 @@ test('a phone gets no key boxes, because it cannot save keys', () => {
     assert.doesNotMatch(html, /<input/);
   }
 });
+
+test('Connections identifies the home computer without a separate machine link', () => {
+  for (const [localHostId, machines, expected] of [['home', [], 'on'], ['other', [], 'off'], ['other', [{hostId:'other'}], 'on']]) {
+    const { Connections } = load('Connections.tsx', 'Connections', {
+      useState: initial => [initial, () => {}], useRef: current => ({current}), useEffect() {}, useCallback: fn => fn,
+      useAlfred: () => ({ lane: {localHostId}, record: {hostId:'home', machines}, machineName:'Studio' }),
+      Group:'group', LinkRow:'link-row', Status:'status', GitBranch:'git', Globe:'globe', Laptop:'laptop', TITLE:{},
+    });
+    const row = nodes(Connections()).find(n => n.props.label === 'Studio');
+    assert.equal(row.props.value.props.state, expected);
+  }
+});
+
+test('only schedules can be cancelled, including paused and unconfirmed ones', () => {
+  const cancelled = [];
+  const lane = { cancelSchedule: id => cancelled.push(id), setWatch() {} };
+  const record = { schedules: ['paused','pending','old'].map(id => ({ id, goal:id, status:id === 'old' ? 'cancelled' : 'proposed' })) };
+  const { Watches } = load('../home/Pages.tsx', 'Watches', {
+    useState: initial => [initial, () => {}], useRef: current => ({current}),
+    useAlfred: () => ({lane, record, run: async fn => fn()}),
+    Button:'button', Switch:'switch', Group:'group', Row:'row', Note:'note',
+  });
+  const watches = ['active','paused','watch'].map(id => ({id, title:id, on:id !== 'paused', repeats:id !== 'watch'}));
+  const rows = nodes(Watches({home:{watches}, refresh() {}}));
+  for (const button of rows.filter(n => n.type === 'button')) button.props.onClick();
+  assert.deepEqual(cancelled, ['active','paused','pending']);
+  assert.equal(rows.filter(n => n.type === 'switch').length, 3);
+});

@@ -162,3 +162,14 @@ fn handoff_is_a_human_step_even_when_also_on_the_ask_list() {
     assert_eq!(home.needs[0].why, "Only you can do this step.");
     assert!(brief::words(&home, "Ada", true).0.contains("Only you can do this step"));
 }
+
+#[test]
+fn schedule_labels_follow_local_dates_across_daylight_saving() {
+    let mut a = assistant();
+    a.timezone = "America/New_York".into();
+    a.utc_offset_minutes = -300;
+    let ms = |s: &str| s.parse::<jiff::Timestamp>().unwrap().as_millisecond() as u64;
+    let now = ms("2026-03-08T06:00:00Z");
+    assert!(when(&a, ms("2026-03-09T12:00:00Z"), now).starts_with("tomorrow at "));
+    assert!(when(&a, ms("2026-03-11T04:30:00Z"), now).starts_with("Mar 11 at "));
+}

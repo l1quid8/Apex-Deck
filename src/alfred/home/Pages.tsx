@@ -28,14 +28,23 @@ function useRowWork(refresh: () => void) {
 }
 
 function Watches({ home, refresh }: { home: AlfredHome; refresh(): void }) {
-  const { lane, name, machineName } = useAlfred(), { busy, work } = useRowWork(refresh);
-  const group = (title: string, list: AlfredHomeWatch[]) => <Group title={title}>{list.length ? list.map((w) => <Row key={w.id} label={w.title} note={w.on ? w.note : "Off"}>
+  const { lane, record, name, machineName } = useAlfred(), { busy, work } = useRowWork(refresh);
+  const schedules = home.watches.filter(w => w.repeats);
+  // Unconfirmed proposals have no pause switch, but also block removal.
+  const pending = record.schedules?.filter(s => s.status === "proposed" && !schedules.some(w => w.id === s.id));
+  const cancel = (id: string, title: string) => <Button kind="danger" label={`Cancel schedule: ${title}`}
+    disabled={busy.has(id) || !lane.cancelSchedule}
+    onClick={() => void work(id, () => lane.cancelSchedule!(id), "Cancellation requested")}>Cancel</Button>;
+  const group = (title: string, list: AlfredHomeWatch[]) => <Group title={title}>{list.length ? list.map((w) => <Row key={w.id} label={w.title} note={w.on || w.repeats ? w.note : "Off"}>
+    {w.repeats && cancel(w.id, w.title)}
     <Switch label={w.title} on={w.on} disabled={busy.has(w.id) || !lane.setWatch} onChange={(on) => void work(w.id, () => lane.setWatch!(w.id, on), "")} />
   </Row>) : <div className="settings-row al-row"><Note>Nothing yet.</Note></div>}</Group>;
   return <>
     {!lane.setWatch && <Note>Update Deck on {machineName} to change these.</Note>}
     {group("Watching", home.watches.filter((w) => !w.repeats))}
-    {group("On a schedule", home.watches.filter((w) => w.repeats))}
+    {group("On a schedule", schedules)}
+    {!!pending?.length && <Group title="Unconfirmed schedules">{pending.map(s =>
+      <Row key={s.id} label={s.goal}>{cancel(s.id, s.goal)}</Row>)}</Group>}
     <Note>To add one, tell {name} in the chat. For example: “Watch the release thread, only ping me if it's blocked.”</Note>
   </>;
 }
