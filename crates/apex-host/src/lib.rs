@@ -143,4 +143,4 @@ pub fn write_device_registry(data: &std::path::Path, bytes: &[u8]) -> std::io::R
 }
 
 #[cfg(all(target_os = "macos", debug_assertions, feature = "driver-practice", not(feature = "dev-computer-use")))]
-pub use apex_driver::practice::serve_practice;
+pub use apex_driver::practice::{serve_live, serve_practice};

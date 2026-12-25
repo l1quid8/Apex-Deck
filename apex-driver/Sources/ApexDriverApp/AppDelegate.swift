@@ -94,18 +94,19 @@ enum DriverAgentMenu {
 public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     #if APEX_DRIVER_PRACTICE
     private let controller = PracticeRuntime.controller()
-    private var practiceDisplays: [PracticeDisplay] = []
-
-    private func displays() -> [PracticeDisplay] {
-        NSScreen.screens.map { screen in
-            let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
-            return PracticeDisplay(id: number?.uint32Value ?? 0, frame: screen.frame,
-                                   visible: screen.visibleFrame, scale: screen.backingScaleFactor)
-        }
-    }
+    #elseif APEX_DRIVER_DEV_LIVE
+    private let controller = PracticeRuntime.live()
     #else
     private let controller = IslandController()
     #endif
+    private var placed: [DisplayPlace] = []
+    private func displays() -> [DisplayPlace] {
+        NSScreen.screens.map { screen in
+            let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+            return DisplayPlace(id: number?.uint32Value ?? 0, frame: screen.frame,
+                                visible: screen.visibleFrame, scale: screen.backingScaleFactor)
+        }
+    }
     private let loginItem = LoginItemManager()
     private lazy var registrar = ShortcutRegistrar { [weak self] in self?.shortcutPressed() }
     private var panel: IslandPanel?
@@ -134,6 +135,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         _ = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
             if getppid() != parent { exit(0) }
         }
+        #elseif APEX_DRIVER_DEV_LIVE
+        let parent = getppid()
+        guard parent > 1 else { exit(1) }
+        _ = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in if getppid() != parent { exit(0) } }
+        DevCommands.listen { [weak self] in self?.dev($0) }
         #else
         var voiceParts = VoiceEngineParts()
         voiceParts.makeCloudRoute = { [weak controller] in
@@ -159,16 +165,49 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             appleEvent: NSAppleEventManager.shared().currentAppleEvent,
             arguments: ProcessInfo.processInfo.arguments
         )
-        #if !APEX_DRIVER_PRACTICE
+        #if !APEX_DRIVER_PRACTICE && !APEX_DRIVER_DEV_LIVE
         if UserDefaults.standard.bool(forKey: "shortcutEnabled") {
             enableShortcut()
             if registrar.current == nil { return }
         }
         #endif
+        #if !APEX_DRIVER_DEV_LIVE
         if !backgroundLaunch {
             invoke()
         }
+        #endif
     }
+
+    #if APEX_DRIVER_DEV_LIVE
+    /// Does what the Island's own box does, for a test run from the terminal. It can't approve a step: that takes ⌘↵ from
+    /// the person, as in the installed app.
+    private func dev(_ command: DevCommands) {
+        switch command {
+        case .stop: stop()
+        case .escape: controller.dismissText()
+        case .type(let words, let send):
+            if !controller.model.isVisible || controller.model.phase == .ended { invoke() }
+            Task { @MainActor in
+                let until = ContinuousClock.now + .seconds(20)
+                while !controller.model.canOpenText || controller.busy {
+                    guard ContinuousClock.now < until else { NSLog("[Driver Dev] not ready for text"); return }
+                    try? await Task.sleep(for: .milliseconds(30))
+                }
+                controller.openText()
+                while !controller.canBecomeKey || controller.busy {
+                    guard ContinuousClock.now < until else { NSLog("[Driver Dev] the box did not open"); return }
+                    try? await Task.sleep(for: .milliseconds(30))
+                }
+                // Nobody types faster than the Host can say it holds the task for them.
+                try? await Task.sleep(for: .milliseconds(400))
+                controller.updateDraft(words)
+                refresh()
+                NSLog("[Driver Dev] typed")
+                if send { controller.submitDraft(); NSLog("[Driver Dev] sent") }
+            }
+        }
+    }
+    #endif
 
     public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
@@ -183,12 +222,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     public func applicationDidChangeScreenParameters(_ notification: Notification) {
-        #if APEX_DRIVER_PRACTICE
         let current = displays()
-        if PracticeDisplay.onlyDockInsetChanged(from: practiceDisplays, to: current) {
-            practiceDisplays = current
-            return
-        }
+        if DisplayPlace.sameButForTheDock(placed, current) { return }
+        #if APEX_DRIVER_PRACTICE || APEX_DRIVER_DEV_LIVE
         if controller.model.isVisible { NSLog("[Driver Dev] Stopping because the display layout changed") }
         #endif
         if controller.model.isVisible { stop() }
@@ -245,9 +281,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             return
         }
         selectedScreen = nil
-        #if APEX_DRIVER_PRACTICE
-        practiceDisplays = displays()
-        #endif
+        placed = displays()
         controller.reveal()
     }
 
@@ -638,7 +672,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if controller.capabilities["supervised"] == true {
             controller.setCapability("supervised", on: false)
         } else if confirm("Allow supervised clicks?",
-                          "ApexDriver may click, scroll and fill one field at a time in the app you are using. " +
+                          "ApexDriver may click, scroll, fill one field at a time, switch apps and restore minimized windows. " +
                           "Each action waits for you to press ⌘↵. Esc declines.", button: "Allow") {
             controller.setCapability("supervised", on: true)
         }
@@ -648,8 +682,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if controller.capabilities["autopilot"] == true {
             controller.setCapability("autopilot", on: false)
         } else if confirm("Turn on Autopilot?",
-                          "ApexDriver will click, scroll and fill fields in the app you are using without waiting for ⌘↵. " +
-                          "When it works out the steps itself, it still asks before anything that looks like sending, deleting or paying. " +
+                          "ApexDriver will click, scroll, fill fields, switch apps and restore minimized windows without waiting for ⌘↵. " +
+                          "When it works out the steps itself, it still waits for ⌘↵ before \(ConsentCopy.alwaysAsks). " +
+                          "It never types passwords, codes or payment details. " +
                           "Moving the mouse, typing, Esc or Stop takes control back at once.", button: "Turn on") {
             controller.setCapability("autopilot", on: true)
         }
@@ -815,8 +850,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func askConsent() {
         guard consent == nil else { return }
+        #if APEX_DRIVER_DEV_LIVE
+        // Starting this build from a terminal is the consent.
+        controller.consentGiven()
+        return
+        #endif
         rememberFocus()
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 230),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 425),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.collectionBehavior.insert(.moveToActiveSpace)
@@ -834,7 +874,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         window.title = "Start an ApexDriver preview?"
         let body = NSTextField(wrappingLabelWithString: controller.consentText())
         #endif
-        body.frame = NSRect(x: 20, y: 65, width: 360, height: 145)
+        body.frame = NSRect(x: 20, y: 65, width: 360, height: 340)
         let start = NSButton(title: "Start Preview", target: self, action: #selector(consentGiven))
         #if APEX_DRIVER_PRACTICE
         start.title = "Start Practice"

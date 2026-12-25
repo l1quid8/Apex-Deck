@@ -234,6 +234,13 @@ impl EventReader {
         }
     }
 
+    /// The words of a finished turn with no failure and nothing but words in it, exactly as [`Self::outcome`] gives them.
+    pub(crate) fn reply(&self) -> Option<String> {
+        if self.failure.is_some() || self.earlier.is_some() || !self.images.is_empty() { return None }
+        let text = self.final_text.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or(&self.streamed).trim();
+        (!text.is_empty()).then(|| text.to_string())
+    }
+
     pub(crate) fn outcome(self) -> Outcome {
         let last = self.final_text.filter(|t| !t.trim().is_empty());
         let mut text = match (self.earlier, last) {

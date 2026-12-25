@@ -103,6 +103,10 @@ impl Approver for RefuseNative {
 #[derive(Clone)]
 pub struct CliParticipant {
     config: ParticipantConfig,
+    /// A session opened before its turn was known ([`Self::open_ahead`]). Taken by the first turn, never reused.
+    ahead: std::sync::Arc<Mutex<Option<codex_server::CodexLive>>>,
+    /// Told the reply of a tool-free Codex turn as soon as it is final ([`Self::telling`]).
+    over: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     timeout: Duration,
     watchdog_managed: bool,
     live: Option<std::sync::Arc<Slot>>,
@@ -144,7 +148,7 @@ pub struct CliParticipant {
 
 impl CliParticipant {
     pub fn new(config: ParticipantConfig) -> Self {
-        Self { config, live: None, timeout: TURN_TIMEOUT, watchdog_managed: false, cwd: None, path: None, codex_hook: None, temp: None, plan: None, tools_disabled: false, native_guarded: false, review_scoped: false, mcp_disabled: false, isolation: None, processes: Registry::default(), cargo_target_dir: None, attachment_roots: Vec::new(), deck: None, data_dir: None, observed_addrs: Vec::new(), computer: None, computer_only: false, own_login: false, prefer_agy: false, code_mode: None, code_mode_cancel: Default::default() }
+        Self { config, ahead: Default::default(), over: None, live: None, timeout: TURN_TIMEOUT, watchdog_managed: false, cwd: None, path: None, codex_hook: None, temp: None, plan: None, tools_disabled: false, native_guarded: false, review_scoped: false, mcp_disabled: false, isolation: None, processes: Registry::default(), cargo_target_dir: None, attachment_roots: Vec::new(), deck: None, data_dir: None, observed_addrs: Vec::new(), computer: None, computer_only: false, own_login: false, prefer_agy: false, code_mode: None, code_mode_cancel: Default::default() }
     }
 
     /// Start a conversation turn with tools disabled at both the CLI and
@@ -666,21 +670,16 @@ fn random_token() -> String {
         Ok((child, hook))
     }
 
-    async fn run_codex_turn(
-        &self, model: Option<&str>, prompt: &str, follow_up: Option<&str>, images: &[crate::attachments::Image],
-        on_progress: ProgressSink<'_>, approver: &dyn Approver, live: Option<&mut LiveTurn>,
-    ) -> Result<Reply, ParticipantError> {
-        let program = "codex";
-        let effort = clean_effort(self.config.effort.as_deref());
+    fn codex_turn<'a>(&'a self, model: Option<&'a str>, effort: Option<&'a str>) -> codex_server::Turn<'a> {
         // Only the Linux jail counts as an external sandbox. A `cfg!` test alone
         // would still make the compiler resolve `linux_jail`, which Windows lacks.
         #[cfg(target_os = "linux")]
         let external_sandbox = crate::linux_jail::should_jail(self.config.access);
         #[cfg(not(target_os = "linux"))]
         let external_sandbox = false;
-        let turn = codex_server::Turn {
+        codex_server::Turn {
             model: clean_model(model),
-            effort: effort.as_deref(),
+            effort,
             service_tier: self.config.speed.map(codex_service_tier),
             external_sandbox,
             access: self.config.access,
@@ -689,7 +688,45 @@ fn random_token() -> String {
             mcp_disabled: self.mcp_disabled,
             tools_disabled: self.tools_disabled,
             trusted_computer: self.computer_on(),
-        };
+        }
+    }
+
+    /// Take the turn on the session `other` opened ahead.
+    pub(crate) fn taking_over(mut self, other: &Self) -> Self {
+        self.ahead = other.ahead.clone();
+        self
+    }
+
+    /// Tell `over` the reply as soon as it is final (`CodexLive::over`).
+    pub(crate) fn telling(mut self, over: tokio::sync::mpsc::UnboundedSender<String>) -> Self {
+        self.over = Some(over);
+        self
+    }
+
+    /// The session opened ahead, if it is still there. One that ended meanwhile is dropped, and the turn opens its own.
+    fn ahead_session(&self) -> Option<codex_server::CodexLive> {
+        self.ahead.lock().unwrap().take().filter(|_| self.tools_disabled).and_then(|mut s| s.is_alive().then_some(s))
+    }
+
+    /// Open this tool-free participant's Codex session before its turn is known: starting it takes as long as the answer
+    /// to a small question, and none of it depends on the question.
+    pub(crate) async fn open_ahead(&self) -> Result<(), ParticipantError> {
+        let Backend::Agent { tool: AgentTool::Codex, model } = &self.config.backend else { return Ok(()) };
+        let effort = clean_effort(self.config.effort.as_deref());
+        let (child, hook) = self.start_codex().await?;
+        let session = codex_server::CodexLive::start(child, &self.codex_turn(model.as_deref(), effort.as_deref()), hook.as_ref(), &|_| {})
+            .await.map_err(|_| ParticipantError::Failed("Codex could not be opened ahead of its turn.".into()))?;
+        *self.ahead.lock().unwrap() = Some(session);
+        Ok(())
+    }
+
+    async fn run_codex_turn(
+        &self, model: Option<&str>, prompt: &str, follow_up: Option<&str>, images: &[crate::attachments::Image],
+        on_progress: ProgressSink<'_>, approver: &dyn Approver, live: Option<&mut LiveTurn>,
+    ) -> Result<Reply, ParticipantError> {
+        let program = "codex";
+        let effort = clean_effort(self.config.effort.as_deref());
+        let turn = self.codex_turn(model, effort.as_deref());
         let result = if let Some(live) = live {
             let run = match live.process.take() {
                 Some(Process::Codex(process, hook)) => Ok((process, hook)),
@@ -723,8 +760,21 @@ fn random_token() -> String {
                 Err(error) => Err(error),
             }
         } else {
-            let (child, hook) = self.start_codex().await?;
-            codex_server::run_with_images(child, turn, prompt, on_progress, approver, hook.as_ref(), images).await
+            let opened = match self.ahead_session() {
+                Some(session) => Ok((session, None)),
+                None => {
+                    let (child, hook) = self.start_codex().await?;
+                    codex_server::CodexLive::start(child, &turn, hook.as_ref(), on_progress).await.map(|session| (session, hook))
+                }
+            };
+            match opened {
+                Ok((mut session, hook)) => {
+                    session.over = self.over.clone().filter(|_| self.tools_disabled);
+                    let result = session.turn(&turn, prompt, on_progress, approver, hook.as_ref(), images).await;
+                    session.close().await.and(result)
+                }
+                Err(error) => Err(error),
+            }
         };
         match result {
             Ok(reply) => Ok(reply),
@@ -2240,6 +2290,102 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"G
         assert!(matches!(result,Err(ParticipantError::Failed(ref why)) if why.contains("native action")),"{result:?}");
         assert!(!bot.cancel_active_turn().await.unwrap(),"native process must already be stopped");
     }
+    #[tokio::test]
+    async fn a_codex_session_opened_ahead_takes_exactly_one_turn() {
+        use std::os::unix::fs::PermissionsExt;
+        let files=crate::attachments::Staged::new().unwrap();
+        let program=files.dir.join("codex");
+        let script=r#"#!/bin/sh
+case "$*" in *"mcp list"*) echo '[]'; exit 0 ;; esac
+while IFS= read -r line; do
+  id=$(echo "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) echo '{"id":0,"result":{}}' ;;
+    *'"plugin/list"'*) echo "{\"id\":$id,\"result\":{}}" ;;
+    *'"mcpServerStatus/list"'*) echo "{\"id\":$id,\"result\":{\"data\":[]}}" ;;
+    *'"thread/start"'*) echo '{"id":1,"result":{"thread":{"id":"T"}}}' ;;
+    *'"turn/start"'*)
+      echo "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"u1\"}}}"
+      echo '{"method":"item/completed","params":{"threadId":"T","turnId":"u1","item":{"type":"agentMessage","id":"m1","text":"@LABEL@"}}}'
+      echo '{"method":"turn/completed","params":{"threadId":"T","turn":{"id":"u1","status":"completed"}}}' ;;
+    *) [ -z "$id" ] || echo "{\"id\":$id,\"result\":{}}" ;;
+  esac
+done
+"#;
+        let config:ParticipantConfig=serde_json::from_value(serde_json::json!({"id":"fixture","display_name":"Fixture","backend":{"kind":"agent","tool":AgentTool::Codex}})).unwrap();
+        let context=BuildContext {path:Some(format!("{}:/usr/bin:/bin",files.dir.display())),..Default::default()};
+        let bot=||{
+            let mut bot=CliParticipant::new(config.clone()).with_context(&context).with_tools_disabled();
+            bot.isolation=Some(std::sync::Arc::new(crate::gateway_sandbox::Isolation::new(&Backend::Scripted {lines:vec![]}).unwrap()));
+            bot
+        };
+        // Every process answers with the name it had when it started.
+        let next=|name:&str| {
+            let new=files.dir.join(name);
+            std::fs::write(&new,script.replace("@LABEL@",name)).unwrap();
+            std::fs::set_permissions(&new,std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::rename(&new,&program).unwrap();
+        };
+        let ask=|bot:CliParticipant| async move {
+            // Told once, with the reply itself, whichever session the turn ran on.
+            let (tx,mut over)=tokio::sync::mpsc::unbounded_channel();
+            let text=bot.telling(tx).respond(TurnRequest::default(), &|_|{}).await.unwrap().text;
+            assert_eq!((over.recv().await,over.recv().await),(Some(text.clone()),None));
+            text
+        };
+        let early=bot();
+        next("ahead");
+        early.open_ahead().await.unwrap();
+        next("second");
+        assert_eq!(ask(bot().taking_over(&early)).await,"ahead","the turn ran on the session that was already open");
+        assert_eq!(ask(bot().taking_over(&early)).await,"second","and the next one never does");
+        // One that ended while it waited costs nothing but the head start.
+        early.open_ahead().await.unwrap();
+        next("third");
+        early.ahead.lock().unwrap().as_mut().unwrap().terminate_now();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(ask(bot().taking_over(&early)).await,"third");
+    }
+
+    /// Only the message Codex marks as its final answer is told before the turn is over.
+    #[tokio::test]
+    async fn a_reply_is_told_early_only_when_it_is_marked_final() {
+        use std::os::unix::fs::PermissionsExt;
+        for (phase, early) in [("\"final_answer\"", true), ("\"commentary\"", false), ("null", false)] {
+            let files=crate::attachments::Staged::new().unwrap();
+            let program=files.dir.join("codex");
+            std::fs::write(&program, r#"#!/bin/sh
+case "$*" in *"mcp list"*) echo '[]'; exit 0 ;; esac
+while IFS= read -r line; do
+  id=$(echo "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) echo '{"id":0,"result":{}}' ;;
+    *'"plugin/list"'*) echo "{\"id\":$id,\"result\":{}}" ;;
+    *'"mcpServerStatus/list"'*) echo "{\"id\":$id,\"result\":{\"data\":[]}}" ;;
+    *'"thread/start"'*) echo '{"id":1,"result":{"thread":{"id":"T"}}}' ;;
+    *'"turn/start"'*)
+      echo "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"u1\"}}}"
+      echo '{"method":"item/completed","params":{"threadId":"T","turnId":"u1","item":{"type":"agentMessage","id":"m1","text":"the answer","phase":@PHASE@}}}'
+      sleep 2
+      echo '{"method":"turn/completed","params":{"threadId":"T","turn":{"id":"u1","status":"completed"}}}' ;;
+    *) [ -z "$id" ] || echo "{\"id\":$id,\"result\":{}}" ;;
+  esac
+done
+"#.replace("@PHASE@",phase)).unwrap();
+            std::fs::set_permissions(&program,std::fs::Permissions::from_mode(0o700)).unwrap();
+            let config:ParticipantConfig=serde_json::from_value(serde_json::json!({"id":"fixture","display_name":"Fixture","backend":{"kind":"agent","tool":AgentTool::Codex}})).unwrap();
+            let context=BuildContext {path:Some(format!("{}:/usr/bin:/bin",files.dir.display())),..Default::default()};
+            let (tx,mut over)=tokio::sync::mpsc::unbounded_channel();
+            let mut bot=CliParticipant::new(config).with_context(&context).with_tools_disabled().telling(tx);
+            bot.isolation=Some(std::sync::Arc::new(crate::gateway_sandbox::Isolation::new(&Backend::Scripted {lines:vec![]}).unwrap()));
+            let turn=tokio::spawn(async move { bot.respond(TurnRequest::default(), &|_|{}).await.unwrap().text });
+            assert_eq!(over.recv().await.as_deref(),Some("the answer"));
+            let told=std::time::Instant::now();
+            assert_eq!((turn.await.unwrap().as_str(),over.recv().await),("the answer",None),"told once, and the turn says the same");
+            assert_eq!(told.elapsed()>std::time::Duration::from_secs(1),early,"{phase}: the turn takes two seconds more to end");
+        }
+    }
+
     #[tokio::test]
     async fn tool_free_grok_rejects_native_tools_even_with_valid_final_text() {
         let script=r#"#!/bin/sh

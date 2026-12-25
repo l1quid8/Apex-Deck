@@ -1,4 +1,4 @@
-#if APEX_DRIVER_PRACTICE
+#if APEX_DRIVER_PRACTICE || APEX_DRIVER_DEV_LIVE
 #if !DEBUG
 #error("ApexDriver practice is debug-only")
 #endif
@@ -11,6 +11,25 @@ final class PracticeRuntime: @unchecked Sendable {
     private let lock = NSLock()
     private var stop: RuntimeSocket?
     private var helperProcess: Process?
+
+    #if APEX_DRIVER_DEV_LIVE
+    /// The shipped Island, with this checkout's own Host and Helper as its children.
+    @MainActor static func live() -> IslandController {
+        let runtime = PracticeRuntime()
+        let controller = IslandController(connections: .init(
+            service: { try runtime.start() },
+            activate: { throw InstalledRuntime.Failure.unavailable },
+            helper: { try runtime.takeStop() }
+        ))
+        controller.chooseVoice(.off)
+        controller.chooseProfile("live")
+        controller.readSettings = {
+            ([.init(id: "live", name: ProcessInfo.processInfo.environment["APEX_DRIVER_DEV_MODEL"] ?? "Model", level: "supervised", vision: true)],
+             .init(decide: true, supervised: true, autopilot: true))
+        }
+        return controller
+    }
+    #endif
 
     // A prior run or another checkout can have the same bundle identifier.
     // Only the live helper's own child is eligible for activation.

@@ -15,7 +15,9 @@ public struct LiveElement: Codable, Equatable {
   public let frame: [Int]
   public let value: String?
   public let actions: [String]
-  enum CodingKeys: String, CodingKey { case ref, role, label, enabled, frame, value, actions }
+  /// In the window's own sidebar (`LiveNode.sidebar`). On the wire only when true.
+  public var sidebar: Bool? = nil
+  enum CodingKeys: String, CodingKey { case ref, role, label, enabled, frame, value, actions, sidebar }
   public func encode(to encoder: Encoder) throws {
     var c = encoder.container(keyedBy: CodingKeys.self)
     try c.encode(ref, forKey: .ref); try c.encode(role, forKey: .role)
@@ -23,6 +25,7 @@ public struct LiveElement: Codable, Equatable {
     try c.encode(frame, forKey: .frame)
     if let value { try c.encode(value, forKey: .value) } else { try c.encodeNil(forKey: .value) }
     try c.encode(actions, forKey: .actions)
+    if sidebar == true { try c.encode(true, forKey: .sidebar) }
   }
 }
 
@@ -153,6 +156,8 @@ public struct LiveNode<H> {
   public var recognized: LiveRecognized?
   /// For a list, table or outline: the scroll area it sat in when read (`LiveArea`). nil otherwise.
   public var area: LiveArea<H>?
+  /// In the list down the left edge of the window, before its first divider: picking there changes what is shown.
+  public var sidebar = false
   public init(role: String, subrole: String = "", label: String, value: String? = nil, enabled: Bool = true,
               frame: CGRect?, actions: [String] = [], handle: H, zone: LiveZone = .body, focused: Bool = false) {
     self.zone = zone; self.focused = focused
@@ -281,7 +286,8 @@ public enum LiveObservationBuilder {
       let actions = n.actions.compactMap { actionNames[$0] }
       out.append(LiveElement(ref: ref, role: role, label: secure ? "secure field" : LiveText.clean(n.label),
                              enabled: n.enabled, frame: [r.x, r.y, r.w, r.h],
-                             value: secure ? nil : n.value.map { LiveText.clean($0) }, actions: actions))
+                             value: secure ? nil : n.value.map { LiveText.clean($0) }, actions: actions,
+                             sidebar: n.sidebar ? true : nil))
       table[ref] = n.recognized.map {
         LiveEntry(handle: n.handle, role: $0.backingRole, frame: $0.backingFrame, signature: $0.backingSignature, recognized: $0,
                   exact: $0.backingExact)

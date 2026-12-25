@@ -4,6 +4,8 @@ import SpikeCore
 
 #if APEX_DRIVER_PRACTICE
 PracticeHelper.run()
+#elseif APEX_DRIVER_DEV_LIVE
+DevHelper.run()
 #else
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)

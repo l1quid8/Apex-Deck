@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { setTimeout as wait } from 'node:timers/promises'
-import { affected, allowCompanion, reloader } from '../scripts/driver-dev.mjs'
+import { affected, allowCompanion, qualifiedOnly, reloader } from '../scripts/driver-dev.mjs'
 import { hmrFolder, hmrDaemon, folder } from '../desktop/dev-test/profile.mjs'
 
 test('only an explicit verified macOS Dev-HMR profile can start a companion', () => {
@@ -85,4 +85,11 @@ test('shutting down during signing cancels launch and ignores subsequent saves',
   assert.equal(current(), false)
   gate.resolve()
   await stop
+})
+
+test('a live dev session can use only the model it was started for', () => {
+  const terra = { model: 'gpt-6.1-terra', route: 'subscription' }
+  assert.deepEqual(qualifiedOnly([terra, { model: 'other', route: 'subscription' },
+    { model: 'gpt-6.1-terra', route: 'responses' }], 'gpt-6.1-terra'), [terra])
+  assert.throws(() => qualifiedOnly([], 'gpt-6.1-terra'), /hasn't been tested/)
 })

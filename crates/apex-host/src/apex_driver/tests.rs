@@ -316,6 +316,8 @@ async fn disabled_never_starts_helper_and_cutoff_drops_stalled_session_before_sa
 // ───────────────────────── session loop: fake app + fake helper ─────────────
 mod live {
     mod planned;
+    mod planned_desktop;
+    mod planned_safety;
     use super::*;
     use crate::apex_driver::decision::{
         BoxFut, Capabilities, Decider, Decision, DecisionConfig, DecisionError, DecisionRequest,
@@ -400,6 +402,8 @@ mod live {
             "driver/cue" => json!({"pending":p["pending"]}),
             "driver/act" => json!({"action_id":p["binding"]["action_id"],"view":p["binding"]["view"],
                 "status":"verified","effects":1,"detail":"selection_changed","next_view":null}),
+            // Someone is busy at the Mac, so a task they took over stays held, but nobody has pressed Escape.
+            "driver/idle" => json!({"idle_ms":0,"front":false,"escaped":false,"escape_ms":86_400_000}),
             _ => json!({}),
         })
     }
@@ -478,7 +482,7 @@ mod live {
                     self.cancelled.store(true, Ordering::SeqCst);
                     return Err(DecisionError::Cancelled);
                 }
-                (self.script)(n, &request).map(|proposal| Decision { proposal, usage: Default::default() })
+                (self.script)(n, &request).map(|proposal| Decision { proposal, more: Vec::new(), usage: Default::default() })
             })
         }
     }
@@ -1285,6 +1289,28 @@ mod live {
         assert_eq!(last_text(&done), "Opened TextEdit, but I couldn't work in its window");
         assert_eq!(r.decider.calls.load(Ordering::SeqCst), 0);
         assert_eq!(r.count("driver/act"), 0);
+    }
+
+    /// Independent review, 2026-12-22: Escape while the app was still opening was seen by nobody, and the rest went ahead.
+    #[tokio::test]
+    async fn escape_while_an_app_opens_stops_what_comes_after() {
+        for escapes in [false, true] {
+            let inner = launch_reply(json!({"app":"TextEdit","bundle_id":"com.apple.TextEdit"}), "com.apple.TextEdit");
+            let pressed: Arc<StdMutex<Option<std::time::Instant>>> = Default::default();
+            let reply: Arc<Reply> = Arc::new(move |m, p| {
+                if m == "driver/navigate" && escapes { *pressed.lock().unwrap() = Some(std::time::Instant::now()) }
+                match *pressed.lock().unwrap() {
+                    Some(at) if m == "driver/idle" => Some(json!({"idle_ms":0,"front":true,"escaped":false,"escape_ms":at.elapsed().as_millis() as u64})),
+                    _ => inner(m, p),
+                }
+            });
+            let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, "open TextEdit and click the blue adapter").await;
+            let done = r.app.goal_over().await;
+            assert_eq!((r.count("driver/navigate"), r.count("driver/act")), (1, usize::from(!escapes)), "{done:?}");
+            if escapes { assert_eq!(last_text(&done), "Stopped, because you pressed Escape") }
+        }
     }
 
     #[tokio::test]

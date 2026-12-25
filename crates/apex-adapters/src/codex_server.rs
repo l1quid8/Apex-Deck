@@ -729,6 +729,9 @@ pub(crate) struct CodexLive {
     next_id: u64,
     baseline: UsageBaseline,
     reusable: bool,
+    /// Told the reply once, the moment it is final: ending the turn, reading the plan's limits and closing the session can
+    /// take seconds more, and change nothing about it.
+    pub(crate) over: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 }
 
 impl CodexLive {
@@ -820,6 +823,7 @@ impl CodexLive {
             tool_catalog,
             next_id: 2,
             reusable: true,
+            over: None,
             baseline: UsageBaseline {
                 input: Some(0),
                 output: Some(0),
@@ -1212,6 +1216,8 @@ impl CodexLive {
                 }
             }
             report(reader.push(&format!("{line}\n")), on_progress);
+            // The message Codex marks as the turn's last word is whole; the turn itself ends up to a second later.
+            if self.over.is_some() && says_last(&line, thread) { tell(&mut self.over, &reader).await; }
         }
         if gave_up {
             reader.add_note("(Some helpers were still working after 30 minutes, so this reply was handed in without them.)");
@@ -1222,6 +1228,7 @@ impl CodexLive {
             && completed_cleanly
             && !gave_up
             && !approvals.always.load(std::sync::atomic::Ordering::Relaxed);
+        if clean { tell(&mut self.over, &reader).await; }
         let limits_id = take_turn_id(&mut self.next_id);
         if send(stdin, &rate_limits_read(limits_id)).await.is_ok() {
             let read_limits = async {
@@ -1278,6 +1285,21 @@ impl CodexLive {
             }
         }
     }
+}
+
+async fn tell(over: &mut Option<tokio::sync::mpsc::UnboundedSender<String>>, reader: &EventReader) {
+    // A turn that reached for a tool is stopped here, before anyone hears its reply.
+    tokio::task::yield_now().await;
+    if let (Some(text), Some(over)) = (reader.reply(), over.take()) { let _ = over.send(text); }
+}
+
+/// A whole message in this thread that Codex marked as the turn's final answer. One with another mark, or none, waits for
+/// the turn to end.
+fn says_last(line: &str, thread: &str) -> bool {
+    line.contains("final_answer") && serde_json::from_str::<Value>(line).is_ok_and(|m| {
+        let item = &m["params"]["item"];
+        m["method"] == "item/completed" && m["params"]["threadId"] == thread && item["type"] == "agentMessage" && item["phase"] == "final_answer"
+    })
 }
 
 /// Setup uses ids 10 through 122 for discovery. Keep ids unique even

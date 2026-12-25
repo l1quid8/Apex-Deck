@@ -183,7 +183,7 @@ impl Command {
             "dial" => &[6, 7, 8, 9],
             "island_rects" => &[10, 15],
             "voice_token" => &[11],
-            "pause" | "resume" | "mute" | "unmute" | "stop" | "continue" => &[],
+            "pause" | "resume" | "mute" | "unmute" | "stop" | "continue" | "typing" => &[],
             _ => return false,
         };
         if has.iter().enumerate().any(|(i, set)| *set && !allowed.contains(&i)) {

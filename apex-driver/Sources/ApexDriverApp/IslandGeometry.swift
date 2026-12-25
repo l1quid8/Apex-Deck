@@ -1,26 +1,23 @@
 import CoreGraphics
 
-#if DEBUG
-/// A Dock tile appearing or disappearing changes only the lower work-area inset.
+/// A Dock tile appearing or disappearing changes only the work-area inset the Dock takes, as when a task opens an app.
 /// The Island is anchored to the top. No screen coordinates change, and the
-/// practice helper independently revalidates the child window before input.
-struct PracticeDisplay: Equatable {
+/// helper independently revalidates the window before input.
+struct DisplayPlace: Equatable {
     let id: UInt32
     let frame: CGRect
     let visible: CGRect
     let scale: CGFloat
 
-    static func onlyDockInsetChanged(from old: [Self], to new: [Self]) -> Bool {
-        guard old.count == new.count, old != new else { return false }
+    static func sameButForTheDock(_ old: [Self], _ new: [Self]) -> Bool {
+        guard old.count == new.count, !old.isEmpty else { return false }
         return zip(old, new).allSatisfy { a, b in
             a.id != 0 && a.id == b.id && a.frame == b.frame && a.scale == b.scale &&
-            a.visible.minX == b.visible.minX && a.visible.maxX == b.visible.maxX &&
             a.visible.maxY == b.visible.maxY && !a.visible.isEmpty && !b.visible.isEmpty &&
             a.frame.contains(a.visible) && b.frame.contains(b.visible)
         }
     }
 }
-#endif
 
 /// Where the Island draws, in screen coordinates (origin bottom-left, as AppKit
 /// uses). Every value comes from the screen, never from the panel.

@@ -21,7 +21,7 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
   private var filter: SCContentFilter?
   private var latest: CVPixelBuffer?
   private var frame: CGRect = .zero
-  private var scale: CGFloat = 1
+  private var scale: CGFloat = max(1, min(3, NSScreen.main?.backingScaleFactor ?? 2))
   private var stopped = false
   private var watchdog: DispatchSourceTimer?
   private var geometry: StreamGeometry?
@@ -77,17 +77,53 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
   struct DecisionFrames {
     private var anchor: [UInt8]?
     private var lastIgnored: [UInt8]?
+    /// The last few revisions and when each gave way, newest last: macOS fades a cursor in and out over several.
+    private var before: [(frame: [UInt8], at: Double)] = []
+    /// A few cells that changed and changed right back, every way each has looked, and when they last changed: a text
+    /// cursor. Looking one of those ways again is not news. A new look is, once; anything else that moves, or a pause in
+    /// the blinking, ends it.
+    private var blink: (shown: [Int: Set<UInt8>], at: Double)?
+    /// A cursor covers a few of the thumbnail's 6,144 cells and blinks about once a second.
+    private static let blinkCells = 12, blinkPause = 1.5
 
-    mutating func advance(_ frame: [UInt8]?) -> Bool {
+    mutating func advance(_ frame: [UInt8]?, at now: Double = .infinity) -> Bool {
       guard let frame, !frame.isEmpty else {
         self = DecisionFrames()
         return true
+      }
+      if let blink, let anchor, anchor.count == frame.count {
+        var still = frame, blinked = false
+        var unseen = [Int]()
+        for (i, values) in blink.shown where still[i] != anchor[i] {
+          if !values.contains(where: { abs(Int($0) - Int(frame[i])) <= ChangeEvidence.moveThreshold }) { unseen.append(i) }
+          still[i] = anchor[i]; blinked = true
+        }
+        if now - blink.at > Self.blinkPause { self.blink = nil }
+        else if blinked, !Self.moved(anchor, still) {
+          self.blink?.at = now
+          if unseen.isEmpty { return false }
+          for i in unseen { self.blink?.shown[i]?.insert(frame[i]) }
+          self.anchor = frame; lastIgnored = nil
+          return true
+        }
       }
       // Compare with the last revision to catch gradual drift. Also catch a sudden
       // jump between opposite sides of the anchor, even if each was close to it.
       if let anchor, !Self.moved(anchor, frame), lastIgnored.map({ !Self.moved($0, frame) }) ?? true {
         lastIgnored = frame
         return false
+      }
+      blink = nil
+      before.removeAll { now - $0.at > Self.blinkPause || $0.frame.count != frame.count }
+      if let anchor, anchor.count == frame.count, now.isFinite {
+        before = before.suffix(7) + [(anchor, now)]
+        if let back = before.firstIndex(where: { !Self.moved($0.frame, frame) }) {
+          let cells = Set(frame.indices.filter { i in before[back...].contains { $0.frame[i] != frame[i] } })
+          if cells.count <= Self.blinkCells {
+            blink = (Dictionary(uniqueKeysWithValues: cells.map { i in
+              (i, Set(before[back...].map { $0.frame[i] } + [frame[i]])) }), now)
+          }
+        }
       }
       anchor = frame
       lastIgnored = nil
@@ -304,7 +340,7 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
       watchdog?.schedule(deadline: .now() + max(0, remaining))
       if let s = sample.scale { scale = CGFloat(s) }
       // Dirty rectangles are hints. Even a clean report cannot conceal a new geometry.
-      if decisionFrames.advance(small) {
+      if decisionFrames.advance(small, at: displayed) {
         frameRevision &+= 1
         notice = frameRevision
       }
@@ -394,6 +430,9 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
   static func pixelSize(_ size: CGSize, scale: CGFloat) -> (width: Int, height: Int) {
     (max(1, Int((size.width * scale).rounded())), max(1, Int((size.height * scale).rounded())))
   }
+
+  /// Pixels to a point in this window's pictures.
+  var density: CGFloat { lock.lock(); defer { lock.unlock() }; return scale }
 
   /// A fresh one-shot capture of `rect` (points, relative to the top-left of a window of `windowSize`), taken
   /// now rather than read from the stream, at the stream's pixel scale. Nil when stopped, failed or over `timeout`.

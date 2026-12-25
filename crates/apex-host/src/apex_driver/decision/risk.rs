@@ -4,7 +4,7 @@
 //! sends, deletes, pays, installs, grants, overwrites, or whose effect the Host can't tell: it always waits for ⌘↵,
 //! Autopilot included. `Never` is what the person ruled out, and fields the person must fill in themselves.
 //! Word lists here can only make a step ask more. A word nobody listed is unclear, and unclear asks.
-use super::{fold_keys, is_neg, is_return, is_text_box, label_words, submits, Element, Verb};
+use super::{fold_keys, is_neg, is_return, is_text_box, label_words, submits, Element, Observation, Verb};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Risk {
@@ -67,7 +67,7 @@ const HEAVY: &[&str] = &[
     "clear", "empty", "reset", "leave", "block", "report", "merge", "push", "commit", "quit", "restart", "shut", "trash",
     "format", "eject", "ok", "yes", "continue", "proceed", "done", "finish", "connect", "renew", "redeem", "claim", "refund",
     "exchange", "convert", "vote", "upvote", "downvote", "activate", "register", "enroll", "enrol", "opt", "verify", "trial",
-    "unblock", "unlock", "unban", "untrash",
+    "unblock", "unlock", "unban", "untrash", "cut", "paste", "signin", "signout", "signup", "logon", "logoff",
 ];
 /// Heavy only as the first word, where it is what the control does ("Like", never "More like this"). They are everyday
 /// words in a request too, so the person having said them somewhere proves nothing.
@@ -123,7 +123,10 @@ const PLAIN_VERBS: &[&str] = &["press", "click", "type", "hit", "tap", "do", "an
 const SECRET: &[&str] = &["password", "passcode", "passphrase", "pin", "cvv", "cvc", "ssn", "otp", "iban"];
 const SECRET_PAIRS: &[(&str, &str)] = &[("card", "number"), ("credit", "card"), ("debit", "card"), ("security", "code"),
     ("verification", "code"), ("social", "security"), ("account", "number"), ("routing", "number"), ("one", "time"),
-    ("recovery", "key"), ("api", "key"), ("secret", "key")];
+    ("recovery", "key"), ("api", "key"), ("secret", "key"), ("digit", "code"), ("sms", "code"), ("auth", "code"),
+    ("authentication", "code"), ("access", "code"), ("confirmation", "code"), ("login", "code"), ("card", "details")];
+/// Secret when a box is named by nothing else ("Enter code", never "Postal code").
+const SECRET_ALONE: &[&str] = &["code", "card"];
 
 /// One word without its ending, so "saving" and "save" or "deleted" and "delete" compare equal.
 fn stem(word: &str) -> &str {
@@ -145,6 +148,16 @@ fn looks_only(words: &[String]) -> bool {
     }) || matches!(words, [one] if matches!(one.as_str(), "cancel" | "dismiss"))
 }
 
+/// A word split where a name may be written either way ("Text-Edit").
+fn pieces(word: &str) -> impl Iterator<Item = String> + '_ {
+    word.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string)
+}
+
+/// The window's own list of pages: picking one only shows it. A button that does something is neither.
+fn page_item(e: &Element, words: &[String]) -> bool {
+    e.sidebar && !words.is_empty() && !acts(words) && (matches!(e.role.as_str(), "AXButton" | "AXStaticText") || SELECTS.contains(&e.role.as_str()))
+}
+
 /// The name starts like something that happens, not something to look at.
 fn acts(words: &[String]) -> bool {
     words.first().is_some_and(|w| ACTS.contains(&w.as_str()) || ENDS.contains(&w.as_str()) && words.len() > 1)
@@ -153,10 +166,19 @@ fn acts(words: &[String]) -> bool {
 /// Heavy words that are as often a noun in a title ("Quarterly report", "Blog post", "Audio book").
 const NOUNS: &[&str] = &["report", "post", "call", "book", "run", "format", "share", "block", "log", "update"];
 
+/// A row named like a file ("Report Final (old).pdf"). A noun it starts with is then its title, not an action. Rows only:
+/// a click selects them, while a link or picture with such a name may do what it says ("Share report.pdf").
+fn file_name(label: &str) -> bool {
+    !label.contains('@') && label.trim().rsplit_once('.').is_some_and(|(name, end)| {
+        name.chars().any(char::is_alphanumeric) && (2..=5).contains(&end.len()) && end.bytes().all(|b| b.is_ascii_alphanumeric())
+            && end.bytes().any(|b| b.is_ascii_alphabetic())
+    })
+}
+
 /// Whether a control with this name does something consequential. A row or other content with a long name is a title or
 /// a message: its first two words can name an action, and so can one after "to" or "and" ("Click here to confirm and place
 /// your order"). In content, a word that is also a noun counts only where an action would stand: first.
-fn heavy(role: &str, label: &str) -> bool {
+pub(super) fn heavy(role: &str, label: &str) -> bool {
     let words = label_words(label);
     let Some(first) = words.first().map(String::as_str) else { return false };
     if HEAVY_FIRST.contains(&first) { return true }
@@ -165,10 +187,11 @@ fn heavy(role: &str, label: &str) -> bool {
     let selects = SELECTS.contains(&role);
     let content = CONTENT.contains(&role) || selects;
     let long = words.len() > if selects { 3 } else { 6 };
+    let file = selects && file_name(label);
+    let noun = |w: &str| NOUNS.contains(&w) || file && w.split_once('.').is_some_and(|(name, _)| NOUNS.contains(&name));
     words.iter().enumerate().any(|(i, w)| {
         let led = i > 0 && matches!(words[i - 1].as_str(), "to" | "and" | "please" | "now" | "then" | "&");
-        heavy_word(w) && (!content || !long && !NOUNS.contains(&w.as_str()) || i == 0
-            || long && i == 1 && !NOUNS.contains(&w.as_str()) || led && !selects)
+        heavy_word(w) && (!content || !long && !noun(w) || i == 0 && !(file && noun(w)) || long && i == 1 && !noun(w) || led && !selects)
     })
 }
 
@@ -184,9 +207,14 @@ pub(super) fn lookup_box(e: &Element) -> bool {
 }
 
 fn secret_box(e: &Element) -> bool {
-    let words = label_words(&e.label);
+    // Split at hyphens too: a "6-digit code" is a digit code.
+    let words: Vec<String> = label_words(&e.label).iter()
+        .flat_map(|w| w.split(|c: char| !c.is_alphanumeric())).filter(|w| !w.is_empty() && !w.bytes().all(|b| b.is_ascii_digit()))
+        .map(str::to_string).collect();
     is_text_box(e) && (words.iter().any(|w| SECRET.contains(&w.as_str()))
-        || words.windows(2).any(|p| SECRET_PAIRS.contains(&(p[0].as_str(), p[1].as_str()))))
+        || words.windows(2).any(|p| SECRET_PAIRS.contains(&(p[0].as_str(), p[1].as_str())))
+        || matches!(words.iter().filter(|w| !FILLER.contains(&w.as_str()) && w.as_str() != "enter").collect::<Vec<_>>().as_slice(),
+            [one] if SECRET_ALONE.contains(&one.as_str())))
 }
 
 /// What the person's own words allow and rule out. Read once from the request with quoted text masked.
@@ -201,6 +229,9 @@ pub(super) struct Rules {
     /// The person wants to know something. Nothing they name is then a thing to change.
     question: bool,
     forbidden: Vec<String>,
+    /// What was asked for and what was ruled out, word by word in order. An empty word parts one stretch from the next.
+    asked: Vec<String>,
+    denied: Vec<String>,
     no_send: bool,
     no_change: bool,
 }
@@ -224,29 +255,96 @@ impl Rules {
             || pair(&["check", "see", "out", "know"], &["if", "what", "which", "how", "who", "when", "that"])
             || spoken.first().is_some_and(|w| matches!(*w, "is" | "are" | "does" | "did" | "has" | "was" | "were" | "what" | "whats"
                 | "which" | "who" | "whos" | "when" | "how" | "where" | "wheres" | "why"));
-        for clause in folded.split([',', ';', '.', '!', '?', ':', '(', ')']) {
+        // Each clause, and whether it goes on a list the one before it began: "don't use Safari, Mail or Notes".
+        let clauses = folded.split([';', '.', '!', '?', ':', '(', ')']).flat_map(|sentence| {
+            let parts: Vec<&str> = sentence.split(',').collect();
+            (0..parts.len()).map(move |i| {
+                let short = parts[i..].iter().map(|p| p.split_whitespace().collect::<Vec<_>>()).take_while(|w| w.len() <= 3);
+                (parts[i], i > 0 && short.into_iter().any(|w| w.contains(&"or") || w.contains(&"nor")))
+            }).collect::<Vec<_>>()
+        });
+        let mut denying = false;
+        for (clause, listed) in clauses {
             let words: Vec<&str> = clause.split_whitespace().collect();
             // "if it isn't playing" is a condition for the planner to check, not a prohibition.
             let first = words.iter().find(|w| !matches!(**w, "and" | "but" | "then" | "so"));
             if first.is_some_and(|w| matches!(*w, "if" | "when" | "unless" | "while" | "where")) { continue }
-            let mut on = false;
+            let mut on = denying && listed;
+            for list in [&mut rules.asked, &mut rules.denied] { list.push(String::new()) }
             for (i, word) in words.iter().enumerate() {
-                if matches!(*word, "but" | "then") { on = false; continue }
+                if matches!(*word, "but" | "then") { on = false; rules.asked.push(String::new()); continue }
                 if *word == "unsent" { rules.no_send = true; continue }
                 if matches!(*word, "not" | "never" | "without" | "avoid" | "dont" | "cannot") || word.ends_with("n't") {
                     // "don't forget to send it" asks for it.
                     on = words.get(i + 1) != Some(&"forget");
+                    for list in [&mut rules.asked, &mut rules.denied] { list.push(String::new()) }
                     continue;
                 }
+                if on { &mut rules.denied } else { &mut rules.asked }.extend(pieces(word));
                 let word = word.trim_matches(|c: char| !c.is_alphanumeric());
                 if !on || word.is_empty() || FILLER.contains(&word) || PLAIN_VERBS.contains(&word) || is_neg(word) { continue }
                 rules.forbidden.push(stem(word).to_string());
             }
+            denying = on;
         }
         let any = |list: &[&str]| rules.forbidden.iter().any(|w| list.contains(&w.as_str()));
         rules.no_send |= any(&["send", "submit", "submitt", "post", "publish", "return", "enter", "deliver", "shar", "reply"]);
         rules.no_change = any(&["chang", "modify", "edit", "alter", "touch"]);
         rules
+    }
+
+    /// What this message says about working in an app at all. "Don't change any settings" rules nothing out about System
+    /// Settings for someone who asked for it, here or in an `earlier` message; "don't open Chrome" does for Google Chrome.
+    pub(super) fn app(&self, app: &str, earlier: &[Rules]) -> Risk {
+        const NO: Risk = Risk::Never("the person said not to do that");
+        if !self.rules_out(app) { return Risk::Routine }
+        let name: Vec<String> = label_words(app).iter().flat_map(|w| pieces(w)).collect();
+        if name.is_empty() { return NO }
+        // The word before it, past "the" and "my", tells an app ("in Notes") from a thing ("my notes").
+        let before = |list: &[String], at: usize| list[..at].iter().rev().find(|w| !matches!(w.as_str(), "the" | "my")).cloned().unwrap_or_default();
+        let opened = |list: &[String], at: usize| matches!(before(list, at).as_str(), "open" | "opening" | "launch" | "start" | "use" | "using" | "to");
+        let inside = |list: &[String], at: usize| matches!(before(list, at).as_str(), "in" | "inside" | "within" | "into" | "from");
+        let asks = |r: &Rules| (0..r.asked.len()).any(|at| r.asked[at..].starts_with(&name) && (opened(&r.asked, at) || inside(&r.asked, at)));
+        let ruled = |w: &String| self.forbidden.iter().any(|f| f == stem(w));
+        let part = |at: usize| name.contains(&self.denied[at]) && ruled(&self.denied[at]);
+        let (own, d) = (asks(self), &self.denied);
+        // The app itself is ruled out: by its whole name, or by part of it where only an app can stand.
+        if (0..d.len()).any(|at| d[at..].starts_with(&name) && !inside(d, at) || part(at) && opened(d, at)) { return if own { Risk::Ask } else { NO } }
+        // "Don't move anything in Finder" is about what happens there, for someone who asked for Finder.
+        if own || earlier.iter().any(asks) { return Risk::Routine }
+        if (0..d.len()).any(|at| part(at) && inside(d, at)) { return NO }
+        // Part of its name was asked for as well as ruled out ("open Settings, don't change any settings").
+        let said = |w: &String| self.asked.contains(w) || earlier.iter().any(|r| r.asked.contains(w));
+        if name.iter().filter(|w| ruled(w)).all(said) { Risk::Ask } else { NO }
+    }
+
+    /// Every word of the app's name was said by the person, outside quotes.
+    pub(super) fn names(&self, app: &str) -> bool {
+        let words = label_words(app);
+        !words.is_empty() && words.iter().all(|w| self.spoken.contains(w))
+    }
+
+    /// Adds what newer words rule out. Never what they allow, so a correction can't widen the task.
+    pub(super) fn forbid(&mut self, later: &Rules) {
+        self.forbidden.extend(later.forbidden.iter().cloned());
+        self.no_send |= later.no_send;
+        self.no_change |= later.no_change;
+    }
+
+    /// The words turn something down ("no, leave it off"). Then they are a correction, whatever they answer.
+    pub(super) fn declines(&self) -> bool {
+        !self.forbidden.is_empty() || self.no_send || self.no_change
+            || self.spoken.iter().any(|w| is_neg(w) || matches!(w.as_str(), "no" | "nope" | "not" | "dont" | "leave" | "keep" | "stop"
+                | "off" | "wait" | "cancel" | "neither" | "none" | "nothing" | "never"))
+    }
+
+    /// Escape can throw a draft away: it asks while this task has unsaved typing (`typed`), or any box that does more
+    /// than look things up holds text.
+    pub(super) fn escape(&self, obs: &Observation, caret: &Caret, typed: bool) -> Risk {
+        let draft = obs.elements.iter().any(|e| {
+            is_text_box(e) && !lookup_box(e) && e.value.as_deref().is_some_and(|v| !v.trim().is_empty())
+        });
+        if typed || matches!(caret, Caret::Text(_)) || draft { Risk::Ask } else { Risk::Routine }
     }
 
     fn says(&self, words: &[&str]) -> bool {
@@ -320,13 +418,17 @@ impl Rules {
         if CHOICES.contains(&role) {
             return if !self.no_change && !self.question && self.named(&e.label, true) { Risk::Routine } else { Risk::Ask };
         }
+        // While nothing may change, only a page the person named.
+        if page_item(e, &words) {
+            return if !self.no_change || self.named(&e.label, false) { Risk::Routine } else { Risk::Ask };
+        }
         // "Did I already save this?" names a button and asks for nothing: a control that isn't content must only look.
         if self.question && !OPENERS.contains(&role) && !SELECTS.contains(&role) && (!CONTENT.contains(&role) || acts(&words)) {
             return if looks_only(&words) { Risk::Routine } else { Risk::Ask };
         }
         if self.no_change {
             // Looking around only: no row that may be a setting, nothing that plays, hides or rearranges.
-            let looks = OPENERS.contains(&role) || role == "AXTab" || role == "AXLink" && !acts(&words)
+            let looks = OPENERS.contains(&role) || role == "AXTab" || SELECTS.contains(&role) && file_name(&e.label) || role == "AXLink" && !acts(&words)
                 || !words.is_empty() && words.iter().all(|w| LOOK.contains(&w.as_str()) && !ADJUSTS.contains(&w.as_str()));
             return if looks { Risk::Routine } else { Risk::Ask };
         }
@@ -337,11 +439,18 @@ impl Rules {
         if routine { Risk::Routine } else { Risk::Ask }
     }
 
+    /// Plain words where a row is pressed: they say nothing about the press unless they name an action.
+    pub(super) fn beside(&self, e: &Element) -> Risk {
+        let words = super::carry::says(e);
+        if self.rules_out(words) { return Risk::Never("the person said not to do that") }
+        if heavy(&e.role, words) || acts(&label_words(words)) { Risk::Ask } else { Risk::Routine }
+    }
+
     /// A second click on something with this name. Opening, selecting and
     /// looking again do no harm; anything else could happen twice (two in the cart, two copies).
     pub(super) fn repeat(&self, e: &Element) -> Risk {
         let (role, words) = (e.role.as_str(), label_words(&e.label));
-        let harmless = is_text_box(e) || OPENERS.contains(&role) || SELECTS.contains(&role) || CHOICES.contains(&role)
+        let harmless = is_text_box(e) || page_item(e, &words) || OPENERS.contains(&role) || SELECTS.contains(&role) || CHOICES.contains(&role)
             || looks_only(&words) || CONTENT.contains(&role) && !acts(&words);
         if harmless { Risk::Routine } else { Risk::Ask }
     }
@@ -419,13 +528,26 @@ mod tests {
 
     fn el(role: &str, label: &str, value: Option<&str>) -> Element {
         Element { element_ref: "e1".into(), role: role.into(), label: label.into(), enabled: true, frame: [0, 0, 9, 9],
-                  value: value.map(Into::into), actions: vec![] }
+                  value: value.map(Into::into), actions: vec![], sidebar: false }
     }
     fn click(request: &str, role: &str, label: &str) -> Risk {
         Rules::read(request, &[]).judge(&Verb::Click { target: "e1".into() }, Some(&el(role, label, None)), None, &Caret::Unknown)
     }
     fn key(request: &str, keys: &str, bundle: Option<&str>, caret: Caret) -> Risk {
         Rules::read(request, &[]).judge(&Verb::PressKey { keys: keys.into() }, None, bundle, &caret)
+    }
+
+    #[test]
+    fn a_file_whose_name_starts_with_a_noun_is_only_selected() {
+        for (role, label, asks) in [
+            ("AXRow", "Report Final (old).pdf", false), ("AXRow", "report.pdf", false), ("AXRow", "delete.pdf", true),
+            ("AXButton", "report.pdf", true), ("AXCell", "Report Draft.docx", false), ("AXLink", "report old.txt", true),
+            ("AXLink", "Block bob@example.com", true), ("AXImage", "Share report.pdf", true), ("AXLink", "Run build.sh", true), ("AXRow", "Block bob@example.com", true),
+            ("AXRow", "Report", true), ("AXButton", "Report message.pdf", true), ("AXMenuItem", "Report spam", true),
+            ("AXRow", "Delete old.pdf", true), ("AXStaticText", "Send now.txt", true), ("AXLink", "Report user", true),
+        ] {
+            assert_eq!(heavy(role, label), asks, "{role} {label}");
+        }
     }
 
     #[test]
@@ -620,5 +742,159 @@ mod tests {
         for (role, label) in [("AXButton", "Next page"), ("AXButton", "7"), ("AXLink", "Spring report"), ("AXRow", "Sam"), ("AXTextField", "Name")] {
             assert_eq!(again(role, label), Risk::Routine, "{role} {label}");
         }
+    }
+
+    #[test]
+    fn a_consequential_control_asks_on_every_role_even_when_named() {
+        for label in ["Send", "Submit", "Delete", "Delete Immediately", "Move to Trash", "Empty Trash", "Pay", "Pay now", "Buy",
+            "Purchase", "Install", "Sign in", "Sign In", "Signin", "Sign out", "Log in", "Log out", "Logout", "Grant access",
+            "Allow", "Paste", "Paste and Match Style", "Cut"] {
+            for role in ["AXButton", "AXMenuItem", "AXMenuBarItem", "AXMenuButton", "AXPopUpButton", "AXLink", "AXStaticText",
+                "AXImage", "AXRow", "AXCell", "AXTab", "AXRadioButton", "AXCheckBox"] {
+                assert_eq!(click(&format!("please {label} for me"), role, label), Risk::Ask, "{role} {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn consequential_keys_ask_even_when_named() {
+        let request = "paste, cut, delete it, move it to the Trash, submit and press return";
+        for bundle in [None, Some("com.apple.Safari"), Some("com.apple.finder")] {
+            for keys in ["cmd+v", "cmd+shift+v", "cmd+option+shift+v", "cmd+x", "delete", "cmd+delete", "cmd+option+delete",
+                "cmd+shift+delete", "return", "cmd+return"] {
+                for caret in [Caret::Unknown, Caret::Text("AXTextArea\u{1f}Note".into())] {
+                    assert_eq!(key(request, keys, bundle, caret), Risk::Ask, "{keys} {bundle:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn secret_fields_are_never_clicked_or_typed_into() {
+        let rules = Rules::read("type my password, passcode, PIN, code and card", &[]);
+        let add = Verb::TypeText { target: Some("e1".into()), value: "v1".into() };
+        for label in ["Password", "Passcode", "PIN", "Code", "Enter the code", "Verification code", "6-digit code", "Card",
+            "Card number", "Card details", "CVV"] {
+            for role in ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"] {
+                let e = el(role, label, None);
+                for verb in [&Verb::Click { target: "e1".into() }, &add] {
+                    assert!(matches!(rules.judge(verb, Some(&e), None, &Caret::Unknown), Risk::Never(_)), "{role} {label}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn apps_run_alone_only_when_known_and_not_ruled_out() {
+        let rules = Rules::read("open Google Chrome but don't open Mail", &["Notes".into()]);
+        assert!(rules.names("Google Chrome"));
+        assert!(!rules.names("Notes") && !rules.names("Chrome Canary") && !rules.names(""));
+        assert_eq!(rules.app("Notes", &[]), Risk::Routine);
+        assert!(matches!(rules.app("Mail", &[]), Risk::Never(_)));
+        let mut merged = Rules::read("tidy up", &[]);
+        merged.forbid(&rules);
+        assert!(matches!(merged.app("Mail", &[]), Risk::Never(_)));
+        assert!(!merged.names("Google Chrome"), "newer words add no permission");
+    }
+
+    /// Live on 2026-12-22: "Open System Settings … Don't change any settings or files" never opened System Settings.
+    #[test]
+    fn ruling_out_changes_does_not_rule_out_the_app_that_was_asked_for() {
+        let app = |request: &str, app: &str| Rules::read(request, &[]).app(app, &[]);
+        for (request, name) in [
+            ("Open System Settings and show the Displays page. Then go to Finder and select Report Final 2.pdf in the Finder test window. Don't change any settings or files.", "System Settings"),
+            ("Open System Settings and show Displays, but don't touch any settings", "System Settings"),
+            ("Without changing any settings, open System Settings", "System Settings"),
+            ("Select notes.txt in Finder. Don't move anything in the Finder window.", "Finder"),
+        ] {
+            assert_eq!(app(request, name), Risk::Routine, "{request}");
+        }
+        // Asked for in one breath and ruled out in the next: the person decides.
+        for (request, name) in [
+            ("Open Settings and show Displays. Don't change any settings.", "System Settings"),
+            ("Open Mail and find the invoice. Don't use Mail for anything else.", "Mail"),
+            ("Open Mail Merge Pro. Don't open Mail.", "Mail"),
+            ("Open Mail Merge Pro. Don't open Mail.", "Mail Merge Pro"),
+        ] {
+            assert_eq!(app(request, name), Risk::Ask, "{request}");
+        }
+        for (request, name) in [
+            ("Show me the Displays page but don't open System Settings", "System Settings"),
+            ("Pick notes.txt. Don't open Settings.", "System Settings"),
+            ("Pick notes.txt. Don't change settings or use Mail.", "Mail"),
+            ("Pick notes.txt, and don't do anything in Mail", "Mail"),
+            ("Open Safari, not Chrome", "Google Chrome"),
+            // Its name is only a word in what they want.
+            ("Find the Google Chrome download page in Safari. Don't open Chrome.", "Google Chrome"),
+            ("Find my Microsoft Word receipt in Mail but don't open Word", "Microsoft Word"),
+            ("Find my meeting notes in Obsidian. Don't look in Notes.", "Notes"),
+            ("Find my meeting notes in Obsidian. Don't open Notes.", "Notes"),
+            ("Find the mail from Bob in Outlook and don't do anything in Mail", "Mail"),
+            // Every one of a list.
+            ("Find a flight. Don't use Safari, Mail or Notes.", "Safari"),
+            ("Find a flight. Don't use Safari, Mail or Notes.", "Mail"),
+            ("Find a flight. Don't use Safari, Mail or Notes.", "Notes"),
+            ("Find a flight. Don't use Safari, Mail, or Notes.", "Mail"),
+        ] {
+            assert!(matches!(app(request, name), Risk::Never(_)), "{request}: {name}");
+        }
+        // The list ends where the person asks for something again.
+        assert_eq!(app("Don't use Safari, open Mail and look for red or blue shoes", "Mail"), Risk::Routine);
+    }
+
+    #[test]
+    fn a_later_message_about_an_app_is_read_with_the_request() {
+        let first = [Rules::read("Open System Settings and show Displays", &[])];
+        let later = |words: &str| Rules::read(words, &[]).app("System Settings", &first);
+        assert_eq!(later("but don't change any settings"), Risk::Routine);
+        assert!(matches!(later("Actually don't open System Settings"), Risk::Never(_)));
+        assert!(matches!(later("don't use Settings"), Risk::Never(_)));
+    }
+
+    #[test]
+    fn a_page_picked_in_the_sidebar_is_looking_and_a_control_beside_it_is_not() {
+        let pick = |request: &str, role: &str, label: &str, sidebar: bool| {
+            let e = Element { sidebar, ..el(role, label, None) };
+            Rules::read(request, &[]).judge(&Verb::Click { target: "e1".into() }, Some(&e), None, &Caret::Unknown)
+        };
+        let show = "Open System Settings and show these pages: Appearance, Desktop & Dock, Displays. Don't change any settings.";
+        for label in ["Appearance", "Desktop & Dock", "Displays"] {
+            assert_eq!(pick(show, "AXButton", label, true), Risk::Routine, "{label}");
+            assert_eq!(pick(show, "AXButton", label, false), Risk::Ask, "{label} in the page itself");
+        }
+        // Not asked for, while nothing may change.
+        assert_eq!(pick(show, "AXButton", "Sound", true), Risk::Ask);
+        assert_eq!(pick("Make the text on my Mac bigger", "AXButton", "Accessibility", true), Risk::Routine);
+        assert_eq!(pick("Is Bluetooth on?", "AXButton", "Bluetooth", true), Risk::Routine);
+        // A switch in the sidebar is still a switch, the first time and the second.
+        let switch = Element { sidebar: true, ..el("AXCheckBox", "Work", Some("1")) };
+        assert_ne!(Rules::read("Show my Work calendar", &[]).repeat(&Element { sidebar: true, ..el("AXSwitch", "Work", Some("1")) }), Risk::Routine);
+        assert_eq!(Rules::read("Turn off the Work calendar", &[]).click(&switch), Rules::read("Turn off the Work calendar", &[]).click(&Element { sidebar: false, ..switch.clone() }));
+        for (role, label) in [("AXButton", "Eject"), ("AXButton", "Add List"), ("AXButton", "Empty Trash"), ("AXButton", ""),
+            ("AXCheckBox", "Displays"), ("AXSlider", "Displays"), ("AXPopUpButton", "Delete")] {
+            assert_ne!(pick("show Displays", role, label, true), Risk::Routine, "{role} {label}");
+        }
+        assert!(matches!(pick("open Sound but don't open Displays", "AXButton", "Displays", true), Risk::Never(_)));
+    }
+
+    #[test]
+    fn selecting_a_file_changes_nothing() {
+        let pick = |role: &str, label: &str| click("Select report.pdf. Don't change any files.", role, label);
+        assert_eq!(pick("AXRow", "report.pdf"), Risk::Routine);
+        assert_eq!(pick("AXRow", "HomePod"), Risk::Ask);
+        assert_eq!(pick("AXButton", "report.pdf"), Risk::Ask);
+    }
+
+    #[test]
+    fn escape_asks_when_it_could_throw_text_away() {
+        let rules = Rules::read("close that", &[]);
+        let look = |elements: Vec<Element>| Observation { view: 1, scene: 1, app: "Notes".into(), window_title: "Notes".into(),
+            image_size: [9, 9], elements, image: None, withheld: None };
+        let empty = look(vec![el("AXSearchField", "Search", Some("jazz")), el("AXTextArea", "Note", Some("  "))]);
+        assert_eq!(rules.escape(&empty, &Caret::Unknown, false), Risk::Routine);
+        assert_eq!(rules.escape(&empty, &Caret::Lookup, false), Risk::Routine);
+        assert_eq!(rules.escape(&empty, &Caret::Unknown, true), Risk::Ask);
+        assert_eq!(rules.escape(&empty, &Caret::Text("x".into()), false), Risk::Ask);
+        assert_eq!(rules.escape(&look(vec![el("AXTextArea", "Note", Some("draft"))]), &Caret::Unknown, false), Risk::Ask);
     }
 }

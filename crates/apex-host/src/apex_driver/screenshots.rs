@@ -122,6 +122,8 @@ fn challenge(x: u32, y: u32) -> Option<DecisionRequest> {
         },
         allow_image: true,
         planned: None,
+        desktop: None,
+        desktop_image: None,
     })
 }
 

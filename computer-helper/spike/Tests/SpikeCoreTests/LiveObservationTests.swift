@@ -84,6 +84,14 @@ final class LiveObservationTests: XCTestCase {
     XCTAssertEqual(kept.map(\.handle), kept.map(\.handle).sorted())
   }
 
+  func testOnlyASidebarItemSaysSoOnTheWire() throws {
+    let plain = LiveElement(ref: "e1", role: "AXButton", label: "Dark", enabled: true, frame: [1, 1, 9, 9], value: nil, actions: [])
+    var side = plain; side.sidebar = true
+    XCTAssertFalse(String(decoding: try JSONEncoder().encode(plain), as: UTF8.self).contains("sidebar"))
+    XCTAssertTrue(String(decoding: try JSONEncoder().encode(side), as: UTF8.self).contains("\"sidebar\":true"))
+    XCTAssertEqual(try JSONDecoder().decode(LiveElement.self, from: JSONEncoder().encode(side)), side)
+  }
+
   func testPrioritizeUnderTheCapKeepsEverythingAllowedInOrder() {
     let nodes = [node("AXGroup", "g", handle: 0), node("AXSwitch", "s", handle: 1), node("AXTabGroup", "t", handle: 2), node("AXButton", "b", handle: 3)]
     XCTAssertEqual(LiveObservationBuilder.prioritize(nodes).map(\.handle), [1, 2, 3])

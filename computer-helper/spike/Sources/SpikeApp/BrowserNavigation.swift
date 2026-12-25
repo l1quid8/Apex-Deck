@@ -9,13 +9,23 @@ struct BrowserNavigation {
   let team: String?
   /// nil: open the app itself (`init(launch:)`).
   let url: URL?
+  /// Both set only by `init(launch:window:pid:)`: one window of one running process.
+  let window: UInt32?
+  let pid: Int32?
 
   /// Bring an installed app forward. The bundle came from `AppDirectory.resolve`; it is checked
   /// again here against the same target policy (never any build of ApexDriver or the UCU helper, never a
   /// security surface).
   init?(launch bundle: String) {
     guard bundle.utf8.count <= 255, LiveTargetChoice.allowed(bundle) else { return nil }
-    self.bundle = bundle; self.team = nil; self.url = nil
+    self.bundle = bundle; self.team = nil; self.url = nil; self.window = nil; self.pid = nil
+  }
+
+  /// Bring one window of an already running app forward. Never launches, and never settles for
+  /// another window or process than the one named.
+  init?(launch bundle: String, window: UInt32, pid: Int32) {
+    guard bundle.utf8.count <= 255, LiveTargetChoice.allowed(bundle), window > 0, pid > 0 else { return nil }
+    self.bundle = bundle; self.team = nil; self.url = nil; self.window = window; self.pid = pid
   }
 
   private static let browsers: [String:(bundle:String,team:String?)] = [
@@ -29,6 +39,7 @@ struct BrowserNavigation {
   init?(browser: String, address: String) {
     guard let identity = Self.browsers[browser] else { return nil }
     (bundle,team) = identity
+    window = nil; pid = nil
     guard address.utf8.count <= 4096, address.utf8.allSatisfy({ (33...126).contains($0) }),
       !address.contains("\\"), let url = URL(string: address), url.scheme == "https",
       url.user == nil, url.password == nil, url.port == nil, let host = url.host,
@@ -48,13 +59,16 @@ struct BrowserNavigation {
     guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle) else { return nil }
     if url == nil {
       // Launch only: no URL is handed over, so any validly signed copy of that bundle will do.
-      var code: SecStaticCode?
-      guard SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess, let code,
-        SecStaticCodeCheckValidity(code, [], nil) == errSecSuccess,
-        Bundle(url: app)?.bundleIdentifier?.lowercased() == bundle.lowercased() else { return nil }
-      return app
+      return Self.signedCopy(app, bundle: bundle) ? app : nil
     }
     return Self.verifiedApplication(app,bundle:bundle,team:team)
+  }
+
+  private static func signedCopy(_ app: URL, bundle: String) -> Bool {
+    var code: SecStaticCode?
+    return SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess && code.map {
+      SecStaticCodeCheckValidity($0, [], nil) == errSecSuccess
+    } == true && Bundle(url: app)?.bundleIdentifier?.lowercased() == bundle.lowercased()
   }
 
   /// A native tab belongs to this running signed browser. No app launch,
@@ -94,6 +108,7 @@ struct BrowserNavigation {
     #if APEX_DRIVER_PRACTICE
     return .refused
     #else
+    if let window, let pid { return openWindow(window, pid: pid, guardOpen: guardOpen) }
     guard let app = application() else { return .refused }
     let done = DispatchSemaphore(value: 0)
     final class Result: @unchecked Sendable { var browser: NSRunningApplication? }
@@ -131,6 +146,47 @@ struct BrowserNavigation {
       AXUIElementSetAttributeValue(root, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
     })
     #endif
+  }
+
+  private func openWindow(_ number: UInt32, pid: pid_t, guardOpen: () -> Bool) -> Outcome {
+    guard guardOpen(), let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated,
+      app.bundleIdentifier?.lowercased() == bundle.lowercased(), let path = app.bundleURL,
+      Self.signedCopy(path, bundle: bundle) else { return .refused }
+    let root = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(root, 0.5)
+    guard let element = BackgroundSupport.allWindows(root: root).first(where: { windowNumber($0) == number })
+    else { return .refused }
+    AXUIElementSetMessagingTimeout(element, 0.5)
+    return Self.raise(guardOpen: { !app.isTerminated && guardOpen() },
+      isMinimized: { BackgroundSupport.isMinimized(element) },
+      restore: { AXUIElementSetAttributeValue(element, kAXMinimizedAttribute as CFString, kCFBooleanFalse) },
+      raise: { AXUIElementPerformAction(element, kAXRaiseAction as CFString) },
+      setMain: { AXUIElementSetAttributeValue(element, kAXMainAttribute as CFString, kCFBooleanTrue) },
+      setFocused: { AXUIElementSetAttributeValue(root, kAXFocusedWindowAttribute as CFString, element) },
+      isFront: {
+        guard NSWorkspace.shared.frontmostApplication == app,
+          let raw = attr(root, kAXFocusedWindowAttribute), CFGetTypeID(raw) == AXUIElementGetTypeID()
+        else { return false }
+        return windowNumber(raw as! AXUIElement) == number
+      },
+      requestFocus: { AXUIElementSetAttributeValue(root, kAXFrontmostAttribute as CFString, kCFBooleanTrue) })
+  }
+
+  /// The order of writes for one window, the approval re-checked before each. `.refused` means
+  /// nothing was sent; once something was, a closed guard is `.uncertain`.
+  static func raise(guardOpen: () -> Bool, isMinimized: () -> Bool, restore: () -> Void,
+    raise: () -> Void, setMain: () -> Void, setFocused: () -> Void,
+    isFront: () -> Bool, requestFocus: () -> Void) -> Outcome {
+    guard guardOpen() else { return .refused }
+    var sent = false
+    func send(_ write: () -> Void) -> Bool {
+      guard guardOpen() else { return false }
+      write(); sent = true
+      return true
+    }
+    if isMinimized(), !send(restore) { return sent ? .uncertain : .refused }
+    guard send(raise), send(setMain), send(setFocused) else { return sent ? .uncertain : .refused }
+    return focus(guardOpen: guardOpen, isFront: isFront, requestFocus: requestFocus)
   }
 
   static func hasWindow(_ pid: pid_t) -> Bool {

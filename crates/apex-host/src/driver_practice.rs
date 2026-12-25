@@ -17,7 +17,10 @@ async fn main() {
         inherit(std::io::stdin().as_fd()),
         inherit(std::io::stdout().as_fd()),
     ) {
-        apex_host::serve_practice(app, helper).await;
+        match std::env::var_os("APEX_DRIVER_DEV_DATA") {
+            Some(data) => apex_host::serve_live(app, helper, data.into()).await,
+            None => apex_host::serve_practice(app, helper).await,
+        }
     } else {
         std::process::exit(2);
     }

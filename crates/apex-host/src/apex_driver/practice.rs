@@ -10,6 +10,47 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 
 pub async fn serve_practice(app: UnixStream, helper: UnixStream) {
+    let deps = Deps {
+        decider: Arc::new(Practice::default()),
+        caps: Arc::new(|| Capabilities { decide: true, supervised: true, ..Default::default() }),
+        profile: Arc::new(|id| {
+            let config = DecisionConfig { base_url: String::new(), route: Route::ChatCompletions, model: "practice".into(), key_name: None };
+            (id == Some("practice")).then_some((config, Level::Supervised, false))
+        }),
+        ..Deps::inert()
+    };
+    serve(app, helper, deps).await
+}
+
+/// `npm run driver:dev -- --live`: the shipped planner, model call and rules, for this checkout. `data` holds a copy of
+/// the model's own qualification and this session's log. Never reads or writes Deck's protected settings.
+pub async fn serve_live(app: UnixStream, helper: UnixStream, data: std::path::PathBuf) {
+    let records = apex_adapters::live_qualify::load_records(&data.join("driver-qualifications.json"));
+    let resolved = profiles_from_records(&records).iter()
+        .find_map(|p| resolve_profile(&records, p["id"].as_str()?));
+    let deps = Deps {
+        decider: Arc::new(Direct),
+        caps: Arc::new(|| Capabilities { decide: true, supervised: true, autopilot: true, ..Default::default() }),
+        profile: Arc::new(move |id| resolved.clone().filter(|_| id == Some("live"))),
+        activity: super::Activity::new(&data),
+        general: true,
+        ..Deps::inert()
+    };
+    serve(app, helper, deps).await
+}
+
+/// The model call the installed Host makes, without its on/off switches: running this build is the switch.
+struct Direct;
+
+impl Decider for Direct {
+    fn decide<'a>(&'a self, config: &'a DecisionConfig, request: DecisionRequest, cancel: watch::Receiver<bool>)
+        -> BoxFut<'a, Result<Decision, DecisionError>> {
+        Box::pin(apex_adapters::live_decision::decide_with_path(config, request, cancel, crate::agents::login_path()))
+    }
+    fn ahead(&self, config: &DecisionConfig) { super::decision::open_ahead(config) }
+}
+
+async fn serve(app: UnixStream, helper: UnixStream, deps: Deps) {
     let mut app = BufReader::new(app);
     let mut helper = BufReader::new(helper);
     let Ok(Some(request)) = timeout(Duration::from_secs(2), read::<Opening>(&mut app)).await else {
@@ -30,29 +71,7 @@ pub async fn serve_practice(app: UnixStream, helper: UnixStream) {
     if !matches!(held, Ok(Some(true))) {
         return;
     }
-    session.deps = Deps {
-        decider: Arc::new(Practice::default()),
-        caps: Arc::new(|| Capabilities {
-            decide: true,
-            supervised: true,
-            ..Default::default()
-        }),
-        profile: Arc::new(|id| {
-            (id == Some("practice")).then(|| {
-                (
-                    DecisionConfig {
-                        base_url: String::new(),
-                        route: Route::ChatCompletions,
-                        model: "practice".into(),
-                        key_name: None,
-                    },
-                    Level::Supervised,
-                    false,
-                )
-            })
-        }),
-        ..Deps::inert()
-    };
+    session.deps = deps;
     run(app, helper, session).await;
 }
 
@@ -166,6 +185,7 @@ impl Decider for Practice {
                     verb,
                     note: None,
                 },
+                more: Vec::new(),
                 usage: Default::default(),
             })
         })
@@ -248,6 +268,7 @@ mod tests {
                 frame: [0; 4],
                 value: Some("Blue adapter  ·  0 characters  ·  Applied 2 times".into()),
                 actions: vec![],
+                sidebar: false,
             },
             Element {
                 element_ref: "e2".into(),
@@ -257,6 +278,7 @@ mod tests {
                 frame: [0; 4],
                 value: None,
                 actions: vec![],
+                sidebar: false,
             },
             Element {
                 element_ref: "e3".into(),
@@ -266,6 +288,7 @@ mod tests {
                 frame: [0; 4],
                 value: None,
                 actions: vec![],
+                sidebar: false,
             },
         ];
         let mut receipt = Receipt {
@@ -330,6 +353,7 @@ mod tests {
             frame: [0; 4],
             value: None,
             actions: vec![],
+            sidebar: false,
         };
         let one = std::slice::from_ref(&e);
         assert!(matches!(plan("select Blue cable", one), Verb::Click { .. }));

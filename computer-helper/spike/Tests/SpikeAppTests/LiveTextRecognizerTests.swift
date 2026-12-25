@@ -81,6 +81,21 @@ func unwrap(_ r: Result<[RecognizedLine], RecognizeError>, file: StaticString = 
 }
 
 final class LiveTextRecognizerTests: XCTestCase {
+  func testWordsStandOnlyForTheSamePicture() {
+    let frame = CGRect(x: 10, y: 20, width: 800, height: 600)
+    let line = RecognizedLine(text: "Report", box: CGRect(x: 0.1, y: 0.1, width: 0.2, height: 0.05), confidence: 1)
+    var words = LiveWordsSeen<Int>()
+    XCTAssertNil(words.lines(stamp: 1, frame: frame, at: 0), "nothing read yet")
+    words.keep([line], stamp: 1, frame: frame, at: 100)
+    XCTAssertEqual(words.lines(stamp: 1, frame: frame, at: 102), [line])
+    XCTAssertNil(words.lines(stamp: 2, frame: frame, at: 102), "it repainted")
+    XCTAssertNil(words.lines(stamp: nil, frame: frame, at: 102), "the capture was lost")
+    XCTAssertNil(words.lines(stamp: 1, frame: frame.offsetBy(dx: 1, dy: 0), at: 102), "the window moved")
+    XCTAssertNil(words.lines(stamp: 1, frame: frame, at: 111), "too long ago")
+    words.keep([line], stamp: nil, frame: frame, at: 103)
+    XCTAssertNil(words.lines(stamp: 1, frame: frame, at: 104), "a picture nothing vouches for is never remembered")
+  }
+
   func testOnlyAnUnchangedReadingAtTheSameLocationCanConfirmWeakText() {
     let box = CGRect(x: 0.1, y: 0.6, width: 0.2, height: 0.1)
     let weak = RecognizedLine(text: "Q7-19", box: box, confidence: 0.3)
