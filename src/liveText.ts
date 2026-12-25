@@ -6,8 +6,24 @@
 // its words wait here instead: LiveReplies draws them, and the chat takes them
 // into its state together with the next event that is anything else.
 
-/** The least time between two redraws of a growing reply. */
-export const TEXT_REST_MS = 50;
+/**
+ * How long words wait before they show. Every chat shares the wait, so three
+ * busy chats draw their new words in one frame instead of three.
+ */
+export const TEXT_REST_MS = 80;
+
+const waiting = new Set<() => void>();
+let beat: ReturnType<typeof setTimeout> | undefined;
+
+function showOnBeat(tell: () => void): void {
+  waiting.add(tell);
+  beat ??= setTimeout(() => {
+    beat = undefined;
+    const due = [...waiting];
+    waiting.clear();
+    for (const show of due) show();
+  }, TEXT_REST_MS);
+}
 
 export interface LiveText {
   /** This agent's reply is on screen and growing: from now on `add` takes its words. */
@@ -25,43 +41,33 @@ export interface LiveText {
 
 const NOTHING: Readonly<Record<string, string>> = Object.freeze({});
 
-export function createLiveText(now: () => number = Date.now): LiveText {
+export function createLiveText(): LiveText {
   const open = new Set<string>();
   const listeners = new Set<() => void>();
   let words = NOTHING;
-  let toldAt = -Infinity;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const tell = () => {
-    clearTimeout(timer);
-    timer = undefined;
-    toldAt = now();
-    listeners.forEach((changed) => changed());
-  };
+  const tell = () => listeners.forEach((changed) => changed());
   const empty = () => {
-    clearTimeout(timer);
-    timer = undefined;
     open.clear();
-    if (words === NOTHING) return false;
+    waiting.delete(tell);
+    if (words === NOTHING) return;
     words = NOTHING;
-    return true;
+    tell();
   };
   return {
     open: (id) => { open.add(id); },
     add(id, text) {
       if (!open.has(id)) return false;
       words = { ...words, [id]: (words[id] ?? "") + text };
-      const wait = toldAt + TEXT_REST_MS - now();
-      if (wait <= 0) tell();
-      else timer ??= setTimeout(tell, wait);
+      showOnBeat(tell);
       return true;
     },
     held: () => words,
     take() {
       const taken = Object.entries(words);
-      if (empty()) tell();
+      empty();
       return taken;
     },
-    clear() { if (empty()) tell(); },
+    clear: empty,
     subscribe(changed) {
       listeners.add(changed);
       return () => { listeners.delete(changed); };
