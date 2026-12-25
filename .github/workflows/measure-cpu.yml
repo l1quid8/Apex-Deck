@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest]
+        os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -26,15 +26,18 @@ jobs:
           cache: npm
       - run: npm ci
       - run: node -e "import('electron').then((m) => console.log(m.default))"
-      - run: node bench/run.mjs probe 60
-        env:
-          PROBE: '1'
+      - run: git checkout cecb0f3 -- src && node bench/run.mjs before 60
+        if: ${{ !cancelled() }}
+      - run: git checkout ${{ github.sha }} -- src && node bench/run.mjs after 60
+        if: ${{ !cancelled() }}
+      - run: clang -fobjc-arc -framework Foundation -framework Security bench/peer.m -o peer && (node -e "setTimeout(()=>{},60000)" & sleep 2; ./peer $! ; kill $!)
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
       - run: node --experimental-strip-types --test --test-concurrency=1 tests/busy-chat-cost.test.mjs tests/busy-chat-units.test.mjs tests/thinking-indicator.test.mjs
-        if: always()
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
       - run: node --experimental-strip-types --test --test-concurrency=1 tests/particle-activity-dom.test.mjs tests/phone-companion-browser.test.mjs
-        if: always()
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
       - run: npx tsc --noEmit
-        if: always()
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
