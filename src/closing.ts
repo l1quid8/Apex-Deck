@@ -37,6 +37,15 @@ export function unreachableCloseQuestion(title: string): { title: string; body: 
   };
 }
 
+/** Asked in its place when that machine connected before the answer: now closing does end the program. */
+export function reconnectedCloseQuestion(title: string): { title: string; body: string; action: string } {
+  return {
+    title: `${title}'s machine is connected again.`,
+    body: "Closing the pane now ends it and anything it's running.",
+    action: "End and close",
+  };
+}
+
 /** The words of the question asked before closing a busy terminal. */
 export function closeQuestion(title: string, status: PaneStatus): { title: string; body: string; action: string } {
   return {
@@ -397,8 +406,8 @@ export interface PaneNow {
  * whose program has ended or never started. `ask` is every other terminal,
  * however quiet: Deck can't tell a shell at its prompt from a dev server or an
  * editor with unsaved work. They stay open unless `question` is confirmed. It
- * names them all, without a state that could change while it is open. `stay`
- * is every running terminal whose program can't be ended from here.
+ * names them all, without a state that changes from second to second. `stay` is
+ * every running terminal whose program can't be ended from here.
  */
 export function closeAllPlan(panes: PaneNow[]): { now: string[]; ask: string[]; stay: string[]; question: Ask | null } {
   const running = panes.filter((p) => p.kind === "terminal" && p.running);
