@@ -375,7 +375,8 @@ enum SharePayloadExtractor {
     private static func isFileSizeAllowed(_ url: URL, name: String, limit: Int, appendWarning: (String) -> Void) -> Bool {
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         if size > limit {
-            appendWarning("\(name) wasn’t attached (over 5 MB).")
+            let limitMB = max(1, limit / 1_000_000)
+            appendWarning("\(name) wasn’t attached (over \(limitMB) MB).")
             return false
         }
         return true

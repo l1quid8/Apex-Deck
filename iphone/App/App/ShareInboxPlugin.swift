@@ -39,10 +39,13 @@ public final class ApexShareInboxPlugin: CAPPlugin, CAPBridgedPlugin {
     @objc private func inboxMayHaveChanged() {
         DispatchQueue.main.async { [weak self] in
             guard let self, !AppLock.shared.locked else { return }
-            let count = self.openStore()?.pendingCount() ?? 0
-            if count > 0 {
-                self.notifyListeners("inboxChanged", data: ["pendingCount": count])
-            }
+            let batches = self.openStore()?.listBatches() ?? []
+            guard !batches.isEmpty else { return }
+            let pendingCount = batches.filter { $0.assigned == nil }.count
+            self.notifyListeners("inboxChanged", data: [
+                "pendingCount": pendingCount,
+                "totalCount": batches.count,
+            ])
         }
     }
 

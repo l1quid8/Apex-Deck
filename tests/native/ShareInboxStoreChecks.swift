@@ -98,6 +98,51 @@ struct ShareInboxStoreChecks {
         precondition(bounded.first?.text == "note 4")
         precondition(bounded.last?.text == "note \(ShareInboxStore.maxQueuedBatches + 3)")
 
+        // 7. Overflow pruning drops oldest unassigned batches before older assigned drafts,
+        //    and never deletes a brand-new share even when all existing batches are assigned.
+        for batch in bounded {
+            try store.consume(batchId: batch.id)
+        }
+        let pinnedOld = try store.saveBatch(
+            text: "pinned draft",
+            files: [],
+            now: Date(timeIntervalSince1970: 1_700_002_000)
+        )
+        _ = try store.assign(
+            batchId: pinnedOld.id,
+            destination: ShareDestination(kind: "alfred", key: "alfred")
+        )
+        for i in 1..<(ShareInboxStore.maxQueuedBatches + 2) {
+            _ = try store.saveBatch(
+                text: "unassigned \(i)",
+                files: [],
+                now: Date(timeIntervalSince1970: 1_700_002_000 + Double(i))
+            )
+        }
+        let afterUnassignedOverflow = store.listBatches()
+        precondition(afterUnassignedOverflow.count == ShareInboxStore.maxQueuedBatches)
+        precondition(afterUnassignedOverflow.contains(where: { $0.id == pinnedOld.id }))
+        precondition(!afterUnassignedOverflow.contains(where: { $0.text == "unassigned 1" }))
+        precondition(!afterUnassignedOverflow.contains(where: { $0.text == "unassigned 2" }))
+        precondition(afterUnassignedOverflow.contains(where: { $0.text == "unassigned \(ShareInboxStore.maxQueuedBatches + 1)" }))
+
+        // Assign every remaining batch, then save one brand-new share: oldest assigned gets pruned, new share survives.
+        for batch in afterUnassignedOverflow where batch.assigned == nil {
+            _ = try store.assign(
+                batchId: batch.id,
+                destination: ShareDestination(kind: "thread", key: "local:\(batch.id)", hostId: "local", paneId: batch.id)
+            )
+        }
+        let brandNew = try store.saveBatch(
+            text: "brand new share",
+            files: [],
+            now: Date(timeIntervalSince1970: 1_700_003_000)
+        )
+        let afterAllAssignedOverflow = store.listBatches()
+        precondition(afterAllAssignedOverflow.count == ShareInboxStore.maxQueuedBatches)
+        precondition(afterAllAssignedOverflow.contains(where: { $0.id == brandNew.id }))
+        precondition(!afterAllAssignedOverflow.contains(where: { $0.id == pinnedOld.id }))
+
         print("Passed ShareInboxStore atomic save, sanitization, traversal guard, assign/unassign/consume, limits and bounds")
     }
 }

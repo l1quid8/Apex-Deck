@@ -292,7 +292,7 @@ public final class ShareInboxStore {
             let encoded = try JSONEncoder().encode(manifest)
             try encoded.write(to: tmpDir.appendingPathComponent("manifest.json"), options: Self.writeOptions())
             try fm.moveItem(at: tmpDir, to: finalDir)
-            pruneExcessBatches()
+            pruneExcessBatches(keeping: id)
             return manifest
         } catch {
             try? fm.removeItem(at: tmpDir)
@@ -383,12 +383,15 @@ public final class ShareInboxStore {
         }
     }
 
-    private func pruneExcessBatches() {
+    private func pruneExcessBatches(keeping newestId: String) {
         let batches = listBatches()
         guard batches.count > Self.maxQueuedBatches else { return }
         let excess = batches.count - Self.maxQueuedBatches
-        // Prefer pruning oldest unassigned first if needed, otherwise oldest overall.
-        for stale in batches.prefix(excess) {
+        // Prefer pruning oldest unassigned batches first (never the brand-new share),
+        // then oldest assigned batches only if still over the limit.
+        let evictable = batches.filter { $0.id != newestId }
+        let candidates = evictable.filter { $0.assigned == nil } + evictable.filter { $0.assigned != nil }
+        for stale in candidates.prefix(excess) {
             try? consume(batchId: stale.id)
         }
     }
