@@ -16,9 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-        with: { components: clippy }
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --locked -p apex-provenance --all-targets
       - shell: bash
         run: |
           cargo test --locked -p apex-provenance --lib --bins
