@@ -26,14 +26,13 @@ impl ConfiguredCheck {
 
 /// Execute only checks from protected start configuration, after the host has
 /// applied the worker's current room permission. No shell interpolation.
+/// `program` is `check.argv[0]`, found before the caller took its locks.
 /// Uses `project_process` so tainted-folder tracking and Full-gate share one entry.
-pub fn prepare_check(data: &std::path::Path, check: &ConfiguredCheck, cwd: &std::path::Path, process_dir: &std::path::Path) -> Result<PreparedCheck,String> {
+pub fn prepare_check(data: &std::path::Path, check: &ConfiguredCheck, program: &crate::agents::CheckProgram, cwd: &std::path::Path, process_dir: &std::path::Path) -> Result<PreparedCheck,String> {
     use tokio::io::AsyncReadExt;
     check.validate()?;
     let cwd = cwd.canonicalize().map_err(|e|e.to_string())?;
-    // On Windows npm is `npm.cmd`, which a bare name does not start.
-    let program = apex_adapters::executable_program(&check.argv[0], crate::agents::login_path().as_deref());
-    let mut cmd = crate::project_process::tokio_command_in(data, program.to_str().ok_or("check program is not valid text")?, &cwd)?;
+    let mut cmd = program.command(data, &cwd)?;
     cmd.args(&check.argv[1..]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
     std::fs::create_dir_all(process_dir).map_err(|e|e.to_string())?;
     let process_dir=process_dir.canonicalize().map_err(|e|e.to_string())?;
@@ -74,7 +73,9 @@ impl PreparedCheck {
 
 pub async fn run_check(data:&std::path::Path,check:&ConfiguredCheck,cwd:&std::path::Path,process_dir:&std::path::Path,cancelled:impl std::future::Future<Output=()>)->Result<VerificationResult,String>{
     crate::project_process::prepare(data).await?;
-    prepare_check(data,check,cwd,process_dir)?.finish(cancelled).await
+    check.validate()?;
+    let program = crate::agents::CheckProgram::find(&check.argv[0]).await?;
+    prepare_check(data,check,&program,cwd,process_dir)?.finish(cancelled).await
 }
 
 #[cfg(test)]
@@ -166,14 +167,17 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn configured_check_starts_npm_by_its_bare_name() {
+    async fn configured_check_starts_a_batch_file_by_its_bare_name() {
         let root = std::env::temp_dir().join(format!("runner-npm-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
         let project = root.join("project");
         let data = root.join("data");
         std::fs::create_dir_all(&project).unwrap();
-        let check = ConfiguredCheck { id: "npm".into(), argv: vec!["npm".into(), "--version".into()], timeout_ms: Some(120_000) };
-        let result = run_check(&data, &check, &project, &data.join("processes"), std::future::pending()).await.unwrap();
-        assert!(matches!(&result, VerificationResult::Passed { output } if output.trim().starts_with(|c: char| c.is_ascii_digit())), "{result:?}");
+        let (name, path) = crate::agents::CheckProgram::fixture(&root.join("batch tools"));
+        let program = crate::agents::CheckProgram::on(&name, &path).unwrap();
+        let check = ConfiguredCheck { id: "npm".into(), argv: vec![name, "one & two".into()], timeout_ms: Some(120_000) };
+        let result = prepare_check(&data, &check, &program, &project, &data.join("processes")).unwrap().finish(std::future::pending()).await.unwrap();
+        assert!(matches!(&result, VerificationResult::Passed { output } if output.trim() == "helped \"one & two\""), "{result:?}");
         let _ = std::fs::remove_dir_all(root);
     }
 

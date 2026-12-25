@@ -73,6 +73,8 @@ pub use owned_process::{OwnedChild as OwnedProcessChild, Registry as OwnedProces
 pub use executable::program as executable_program;
 #[cfg(windows)]
 pub use executable::on_path as executable_on_path;
+#[cfg(windows)]
+pub use executable::not_started_by_name as program_not_started_by_name;
 
 /// Pass on what a tool's output amounted to: text, activity, changes,
 /// work steps and the to-do list.

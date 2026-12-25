@@ -3360,13 +3360,23 @@ async fn run_check(project_data: &std::path::Path,
     cargo_target_dir: Option<&Path>,
     process_dir: &Path,
 ) -> Result<Value, String> {
-    let (program, args) = argv.split_first().ok_or("Check command cannot be empty.")?;
+    let program = argv.first().ok_or("Check command cannot be empty.")?;
     if program.contains('/') || program.contains('\\') || program.trim().is_empty() {
         return Err("Check command must name a program on PATH.".into());
     }
-    // On Windows npm is `npm.cmd`, which a bare name does not start.
-    let found = apex_adapters::executable_program(program, crate::agents::login_path().as_deref());
-    let mut command = crate::project_process::tokio_command_in(project_data, found.to_str().ok_or("The check program's path is not valid text.")?, cwd)?;
+    let program = crate::agents::CheckProgram::find(program).await?;
+    run_check_program(project_data, cwd, &program, argv, cargo_target_dir, process_dir).await
+}
+
+async fn run_check_program(project_data: &std::path::Path,
+    cwd: &Path,
+    program: &crate::agents::CheckProgram,
+    argv: &[String],
+    cargo_target_dir: Option<&Path>,
+    process_dir: &Path,
+) -> Result<Value, String> {
+    let args = argv.get(1..).unwrap_or_default();
+    let mut command = program.command(project_data, cwd)?;
     command
         .args(args)
         .current_dir(cwd)
@@ -3853,20 +3863,24 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn verification_check_starts_npm_by_its_bare_name() {
+    fn verification_check_starts_a_batch_file_by_its_bare_name() {
         let f = fixture();
         let process_dir =
             crate::assistant_isolation::operation_process_dir(&f.data, "npm-check").unwrap();
+        let (name, path) = crate::agents::CheckProgram::fixture(&f.data.join("batch tools"));
+        let program = crate::agents::CheckProgram::on(&name, &path).unwrap();
         let result = f
             .runtime
-            .block_on(run_check(&f.data,
+            .block_on(run_check_program(&f.data,
                 &f.root,
-                &["npm".into(), "--version".into()],
+                &program,
+                &[name, "one & two".into()],
                 None,
                 &process_dir,
             ))
             .unwrap();
         assert_eq!(result["success"], true, "{result}");
+        assert_eq!(result["stdout"].as_str().unwrap().trim(), "helped \"one & two\"");
     }
 
     #[test]
