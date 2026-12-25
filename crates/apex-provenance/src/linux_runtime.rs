@@ -5,6 +5,7 @@ use crate::{
     linux::{launch::ExecGuard, KernelPeer},
     linux_activation::{self, Activation, Descriptor, VerifiedCandidate},
     linux_registration::{LinuxRegistration, RegistrationStore},
+    sealed_files::SealedFiles,
     DOMAIN, ROOT,
 };
 use serde_json::{json, Value};
@@ -88,6 +89,7 @@ pub struct Context {
     candidate: VerifiedCandidate,
     launches: Vec<Launch>,
     instance: String,
+    tree: std::sync::Mutex<SealedFiles>,
 }
 impl Context {
     pub fn open() -> Result<Self, String> {
@@ -130,6 +132,7 @@ impl Context {
             candidate,
             launches: Vec::new(),
             instance: crate::io::challenge()?,
+            tree: Default::default(),
         })
     }
     pub fn descriptor(&self) -> &Descriptor {
@@ -156,7 +159,16 @@ impl Context {
         if state.service_descriptor()? != &self.descriptor {
             return Err("Selected service installation changed".into());
         }
-        crate::linux_install::validate_tree(&self.descriptor.tree, self.candidate.manifest())
+        // Every request asks this. The tree is read in full again as soon as
+        // anything in it changes; starting the app or the daemon always reads it.
+        let tree = &self.descriptor.tree;
+        crate::linux_install::protected_path(tree)?;
+        self.tree
+            .lock()
+            .map_err(|_| "Installed file check unavailable")?
+            .check(&self.descriptor.manifest_sha256, tree, || {
+                crate::linux_install::validate_tree(tree, self.candidate.manifest())
+            })
     }
     pub fn role(&self, peer: &KernelPeer) -> Result<Option<Role>, String> {
         for launch in &self.launches {
