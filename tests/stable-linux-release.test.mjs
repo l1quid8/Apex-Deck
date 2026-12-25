@@ -13,7 +13,10 @@ const yaml = createRequire(import.meta.url)('js-yaml');
 const text = readFileSync(new URL('../.github/workflows/stable-linux.yml', import.meta.url), 'utf8');
 const commit = 'a'.repeat(40);
 const green = { id: 1, head_branch: 'main', head_sha: commit, status: 'completed', conclusion: 'success' };
-const good = { commit, version: '1.2.0', packageVersion: '1.2.0', date: '20261225', keys: { stable: ['S'], nightly: ['N'] }, runs: [green] };
+const jobs = ['test (ubuntu-22.04, host)', 'test (ubuntu-22.04-arm, host)', 'build (ubuntu-22.04, x86_64)', 'build (ubuntu-22.04-arm, arm64)', 'changes']
+  .map((name) => ({ name, status: 'completed', conclusion: 'success' }));
+const jobsWith = (name, conclusion) => ({ 1: jobs.map((job) => (job.name === name ? { ...job, conclusion } : job)) });
+const good = { commit, version: '1.2.0', packageVersion: '1.2.0', date: '20261225', keys: { stable: ['S'], nightly: ['N'] }, runs: [green], jobsByRun: { 1: jobs } };
 
 test('plans only a green main commit of the requested version that lists its own Stable key', () => {
   assert.deepEqual(planLinuxStable(good), { commit, version: '1.2.0', date: '20261225' });
@@ -24,10 +27,18 @@ test('plans only a green main commit of the requested version that lists its own
     [{ keys: { stable: [], nightly: ['N'] } }, /no Stable publisher key/],
     [{ keys: { nightly: ['N'] } }, /no Stable publisher key/],
     [{ keys: { stable: ['N'], nightly: ['N'] } }, /must not share/],
-    [{ runs: [] }, /no green Linux run/],
-    [{ runs: [{ ...green, conclusion: 'failure' }] }, /no green Linux run/],
-    [{ runs: [{ ...green, head_branch: 'other' }] }, /no green Linux run/],
-    [{ runs: [{ ...green, head_sha: 'b'.repeat(40) }] }, /no green Linux run/],
+    [{ runs: [] }, /ran and passed/],
+    [{ runs: [{ ...green, head_branch: 'other' }] }, /ran and passed/],
+    [{ runs: [{ ...green, head_sha: 'b'.repeat(40) }] }, /ran and passed/],
+    // A run that succeeded overall proves nothing when its Linux jobs were skipped or never ran.
+    [{ jobsByRun: {} }, /ran and passed/],
+    [{ jobsByRun: { 1: [{ name: 'changes', status: 'completed', conclusion: 'success' }] } }, /ran and passed/],
+    [{ jobsByRun: jobsWith('test (ubuntu-22.04-arm, host)', 'skipped') }, /ran and passed/],
+    [{ jobsByRun: jobsWith('build (ubuntu-22.04-arm, arm64)', 'skipped') }, /ran and passed/],
+    [{ jobsByRun: jobsWith('test (ubuntu-22.04, host)', 'failure') }, /ran and passed/],
+    [{ jobsByRun: { 1: jobs.filter((job) => !job.name.includes('-arm')) } }, /ran and passed/],
+    // A newer failed run outweighs an older green one.
+    [{ runs: [green, { ...green, id: 2, conclusion: 'failure' }], jobsByRun: { 1: jobs, 2: jobsWith('test (ubuntu-22.04, host)', 'failure')[1] } }, /ran and passed/],
   ]) assert.throws(() => planLinuxStable({ ...good, ...change }), pattern);
 });
 
@@ -50,6 +61,10 @@ test('the workflow starts by hand on main, signs only with the Stable key, and n
   for (const step of sign.steps.filter((row) => row.uses)) assert.match(step.uses, /@[0-9a-f]{40}$/, `${step.uses} is pinned`);
   assert.equal(sign.steps[0].with.ref, '${{ github.sha }}');
   assert.equal(workflow.jobs.build.env.APEX_CHANNEL, 'stable');
+  const opened = workflow.jobs.build.steps.findIndex((step) => step.run?.includes('scripts/open-linux-appimage.sh'));
+  assert.ok(opened > workflow.jobs.build.steps.findIndex((step) => step.run === 'npm run desktop:linux'), 'the finished app is opened');
+  assert.equal(workflow.jobs.build.steps[opened]['continue-on-error'], undefined);
+  assert.deepEqual(sign.needs, ['plan', 'build']);
   assert.equal(workflow.jobs.build.env.APEX_BUILD_NUMBER, undefined);
 });
 
@@ -109,6 +124,7 @@ test('the signing step signs with the listed Stable key and stops for a missing,
 
     for (const [secret, committed, pattern] of [
       ['', keys, /LINUX_STABLE_SIGNING_KEY is not set/],
+      ['-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2Vw', keys, /not a complete PEM private key/],
       [pem(nightly), keys, /not a stable publisher key/],
       [pem(generateKeyPairSync('ed25519').privateKey), keys, /not a stable publisher key/],
       [pem(stable), { ...keys, stable: [] }, /not a stable publisher key/],

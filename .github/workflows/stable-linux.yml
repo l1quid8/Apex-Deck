@@ -1,10 +1,10 @@
 # Builds and signs the full Linux Stable installers. Started by hand, from main,
 # and it never publishes: the signed files stay on the run as artifacts.
 #
-#   1. plan: the commit must be on main with green Linux jobs, be the requested
-#      version, and list a Stable publisher key.
+#   1. plan: the commit must be on main, with Linux tests and builds that ran and
+#      passed, be the requested version, and list a Stable publisher key.
 #   2. build: x86_64 and arm64 Stable AppImages and an unsigned installer bundle
-#      with the production broker.
+#      with the production broker. The finished app has to open its window here.
 #   3. sign: in the `linux-stable-signing` environment (main only, and it waits
 #      for its reviewer), with no npm or cargo code in the job, seal each bundle
 #      with the Linux Stable publisher key. The seal refuses any key that isn't
@@ -88,7 +88,7 @@ jobs:
         with:
           key: stable
       - run: npm ci
-      - run: node --test tests/package-linux.test.mjs tests/package-linux-installer.test.mjs tests/seal-linux-installer.test.mjs tests/stable-linux-release.test.mjs
+      - run: node --test tests/package-linux.test.mjs tests/package-linux-installer.test.mjs tests/seal-linux-installer.test.mjs
       - name: Build the Stable AppImage and its daemon
         run: npm run desktop:linux
       - name: Build the production broker and the unsigned protected installer
@@ -102,14 +102,26 @@ jobs:
             --provenance target/release/apex-provenance \
             --appimage-json "$(ls release/*.AppImage.json)" \
             --out release/installer-unsigned --unsigned production
-          cd release
-          sha256sum --check ./*.AppImage.sha256
+      - name: Install Linux desktop libraries and a virtual display
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-0 libnss3 libasound2 libgbm1 xvfb xdotool
+      - name: Open the finished app before anything is signed
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd release && sha256sum --check ./*.AppImage.sha256)
+          appimage=$(realpath release/*.AppImage)
+          chmod +x "$appimage"
+          (cd "$RUNNER_TEMP" && "$appimage" --appimage-extract >/dev/null)
+          APEX_DECK_DATA_DIR="$(mktemp -d /tmp/apex-image.XXXXXX)" \
+            scripts/open-linux-appimage.sh "$RUNNER_TEMP/squashfs-root" "Apex Deck"
       - uses: actions/upload-artifact@v4
         with:
           name: stable-linux-installer-unsigned-${{ matrix.arch }}
           path: release/installer-unsigned/*.unsigned.tar
           if-no-files-found: error
-          retention-days: 3
+          # As long as the signing approval may take.
+          retention-days: 30
       - uses: actions/upload-artifact@v4
         with:
           name: stable-linux-${{ matrix.arch }}

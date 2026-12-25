@@ -5,14 +5,30 @@
 //     [--repo OWNER/REPO] [--github-output PATH]
 //
 // The commit must be on this checkout's history, carry the requested version in
-// package.json, have green Linux jobs on main, and list a Stable publisher key.
+// package.json, have Linux tests and builds that ran and passed on main, and list a Stable publisher key.
 // Without the key the broker would refuse the finished installer, so stop before
 // the build rather than after it.
 import { appendFileSync } from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_REPO, DEFAULT_WORKFLOW, loadJobsUntilGreen, pickGreenMainCommit } from './nightly-linux-release.mjs';
+import { DEFAULT_REPO, DEFAULT_WORKFLOW, linuxJobsGreen } from './nightly-linux-release.mjs';
+
+/**
+ * True when the commit's newest finished run on main ran and passed the Linux
+ * tests and builds on both architectures. A run can succeed with them skipped,
+ * which Nightly accepts and a Stable release must not.
+ */
+export function linuxProvenGreen(runs, commit, jobsByRun) {
+  const newest = (Array.isArray(runs) ? runs : [])
+    .filter((run) => run?.head_branch === 'main' && run.head_sha === commit && run.status === 'completed')
+    .sort((a, b) => Number(b.id) - Number(a.id))[0];
+  const jobs = jobsByRun?.[newest?.id];
+  if (!linuxJobsGreen(jobs)) return false;
+  const linux = jobs.filter((job) => /^(test|build) \(ubuntu/.test(job.name));
+  return linux.every((job) => job.conclusion === 'success') &&
+    ['test (ubuntu-22.04,', 'test (ubuntu-22.04-arm,', 'build (ubuntu-22.04,', 'build (ubuntu-22.04-arm,'].every((name) => linux.some((job) => job.name.startsWith(name)));
+}
 
 export function planLinuxStable({ commit, version, packageVersion, keys, runs, jobsByRun = {}, date }) {
   if (!/^[a-f0-9]{40}$/.test(commit ?? '')) throw new Error('The Stable commit must be a full lowercase SHA.');
@@ -23,7 +39,7 @@ export function planLinuxStable({ commit, version, packageVersion, keys, runs, j
   const nightly = Array.isArray(keys?.nightly) ? keys.nightly : [];
   if (!stable.length) throw new Error(`${commit} lists no Stable publisher key in linux-publisher-keys.json.`);
   if (stable.some((key) => nightly.includes(key))) throw new Error('Stable and Nightly must not share a publisher key.');
-  if (!pickGreenMainCommit(runs, { targetSha: commit, jobsByRun })) throw new Error(`${commit} has no green Linux run of ${DEFAULT_WORKFLOW} on main.`);
+  if (!linuxProvenGreen(runs, commit, jobsByRun)) throw new Error(`${commit} has no ${DEFAULT_WORKFLOW} run on main whose Linux tests and builds all ran and passed.`);
   return { commit, version, date };
 }
 
@@ -44,10 +60,7 @@ function main([command, ...rest]) {
   const show = (file) => JSON.parse(run('git', ['show', `${commit}:${file}`]));
   const api = (url) => JSON.parse(run('gh', ['api', url]));
   const runs = api(`repos/${repo}/actions/workflows/${DEFAULT_WORKFLOW}/runs?branch=main&status=completed&head_sha=${commit}&per_page=30`).workflow_runs ?? [];
-  const jobsByRun = loadJobsUntilGreen(runs, {
-    targetSha: commit,
-    fetchJobs: (id) => api(`repos/${repo}/actions/runs/${id}/jobs?filter=latest&per_page=100`).jobs,
-  });
+  const jobsByRun = Object.fromEntries(runs.map(({ id }) => [id, api(`repos/${repo}/actions/runs/${id}/jobs?filter=latest&per_page=100`).jobs]));
   const plan = planLinuxStable({
     commit, version: flag('--version'), packageVersion: show('package.json').version,
     keys: show('crates/apex-provenance/linux-publisher-keys.json'), runs, jobsByRun,

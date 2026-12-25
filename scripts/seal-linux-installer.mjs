@@ -86,7 +86,9 @@ export function seal({ unsigned, keyPath, out, dataRoot = repo, keysFile = path.
   checkIdentity(id);
   const keyStat = lstatSync(keyPath);
   if (!keyStat.isFile() || keyStat.mode & 0o077) throw new Error('the signing key must be a regular file readable only by its owner');
-  const privateKey = createPrivateKey(readFileSync(keyPath));
+  let privateKey;
+  try { privateKey = createPrivateKey(readFileSync(keyPath)); }
+  catch { throw new Error('the signing key is not a complete PEM private key; paste the whole file, with its BEGIN and END lines'); }
   if (privateKey.asymmetricKeyType !== 'ed25519') throw new Error('the signing key must be Ed25519');
   const raw = rawPublicKey(privateKey);
   if (!publisherKeys(id.channel, keysFile).includes(raw)) throw new Error(`the signing key is not a ${id.channel} publisher key in linux-publisher-keys.json`);
