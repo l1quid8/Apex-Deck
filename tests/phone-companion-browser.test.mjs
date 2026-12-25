@@ -298,6 +298,9 @@ test('working lines scale and retain turn shapes, with live motion and hex setti
             assert.ok(maxDiff(expectedHi, hi) <= 4, label + ': the light mixes the live ink toward white (' + JSON.stringify([expectedHi, hi]) + ')');
             return { canvasRgb, base };
           };
+          // A particle out of view rests, so bring this one into view.
+          await run(() => document.getElementById('cycle-line').scrollIntoView());
+          await tick(250);
           const firstCycle = await readCycle();
           const first = assertMatches(firstCycle, 'initial cycle frame');
           await new Promise((resolve) => setTimeout(resolve, 700));
@@ -306,7 +309,8 @@ test('working lines scale and retain turn shapes, with live motion and hex setti
           const second = assertMatches(secondCycle, 'advanced cycle frame');
           assert.ok(maxDiff(first.canvasRgb, second.canvasRgb) > 3, 'the canvas fill advances over time');
           assert.ok(maxDiff(first.base, second.base) > 3, 'the words change colour over time');
-          await run(() => document.getElementById('cycle-line').remove());
+          await run(() => { document.getElementById('cycle-line').remove(); window.scrollTo(0, 0); });
+          await tick(250);
 
           const dbg = win.webContents.debugger;
           dbg.attach('1.3');

@@ -19,34 +19,46 @@ test('a reply parsed again has the same blocks, and any change shows', () => {
 });
 
 test('streamed words are held only while a reply is open, and handed over in order', (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const live = createLiveText();
   let told = 0;
   const off = live.subscribe(() => { told++; });
   assert.equal(live.add('a', 'x'), false, 'the first words go to the chat');
   live.open('a');
-  t.mock.timers.tick(TEXT_REST_MS);
   assert.equal(live.add('a', 'one '), true);
   assert.equal(live.add('b', 'other'), false, 'another agent has to open its own');
-  assert.equal(told, 1, 'the first held words show at once');
   for (let i = 0; i < 20; i++) live.add('a', `${i} `);
-  assert.equal(told, 1, 'a burst waits');
+  assert.equal(told, 0, 'a burst waits');
   t.mock.timers.tick(TEXT_REST_MS);
-  assert.equal(told, 2, 'and shows together');
-  const held = live.held();
-  assert.equal(live.held(), held, 'the same object until something changes');
+  assert.equal(told, 1, 'and shows together');
+  assert.equal(live.held(), live.held(), 'the same object until something changes');
   const words = `one ${Array.from({ length: 20 }, (_, i) => `${i} `).join('')}`;
+  assert.deepEqual(live.held(), { a: words });
   assert.deepEqual(live.take(), [['a', words]]);
-  assert.equal(told, 3);
+  assert.equal(told, 2);
   assert.deepEqual(live.held(), {});
   assert.equal(live.add('a', 'later'), false, 'after another event the chat goes first again');
   assert.deepEqual(live.take(), []);
-  assert.equal(told, 3, 'nothing to hand over, nothing to redraw');
+  assert.equal(told, 2, 'nothing to hand over, nothing to redraw');
   live.open('a'); live.add('a', 'gone'); live.clear();
+  assert.equal(told, 3, 'dropped words leave the screen at once');
   assert.deepEqual(live.take(), [], 'a replaced chat drops its words');
-  const last = told;
+  t.mock.timers.tick(TEXT_REST_MS);
+  assert.equal(told, 3, 'and its wait is over');
   off(); live.open('a'); live.add('a', 'x'); t.mock.timers.tick(1000);
-  assert.equal(told, last);
+  assert.equal(told, 3);
+});
+
+test('busy chats show their new words in the same frame', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const chats = [createLiveText(), createLiveText(), createLiveText()], order = [];
+  chats.forEach((chat, i) => { chat.open('a'); chat.subscribe(() => order.push(i)); });
+  chats.forEach((chat) => { chat.add('a', 'word '); t.mock.timers.tick(TEXT_REST_MS / 4); });
+  assert.deepEqual(order, []);
+  t.mock.timers.tick(TEXT_REST_MS / 4);
+  assert.deepEqual(order, [0, 1, 2], 'one wait for all three');
+  t.mock.timers.tick(TEXT_REST_MS * 5);
+  assert.deepEqual(order, [0, 1, 2], 'and none once the words stop');
 });
 
 test('every particle shares one rested frame, and none runs once the last stops', (t) => {

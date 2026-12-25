@@ -41,7 +41,7 @@ test('a busy chat redraws only the reply being written, and its working line lea
     const canvas=CanvasRenderingContext2D.prototype,{restore}=canvas;
     canvas.restore=function(){restore.call(this);if(this.canvas.matches('.working-line .thinking-glyph'))window.painted++;};
     window.emit=event=>listeners.forEach(handler=>handler('r',event));
-    window.draft=()=>document.querySelector('.bubble.writing .draft-text')?.innerText??'';
+    window.draft=()=>document.querySelector('.bubble.writing .draft-text')?.innerText.trim()??'';
     createRoot(document.getElementById('root')).render(React.createElement(ChatPane,{pane:{id:'r',workspaceId:'w',kind:'chat',title:'Thread'},cwd:'/repo',backend,agents:[],focused:true,onActivity(){},profiles:[],onProfilesChange(){},disabledProviders:[],
       thinkingIndicator:{shape:'sphere',random:false,hex:'#00FF88',cycle:false}}));
     window.ready=true;
@@ -55,7 +55,7 @@ test('a busy chat redraws only the reply being written, and its working line lea
       const win=new BrowserWindow({show:false,width:1000,height:800,webPreferences:{contextIsolation:true,offscreen:true,backgroundThrottling:false}});
       const run=(fn,...args)=>win.webContents.executeJavaScript('('+fn.toString()+')('+args.map(a=>JSON.stringify(a)).join(',')+')');
       const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-      const wait=async(fn,...args)=>{for(let i=0;i<400;i++){if(await run(fn,...args))return;await sleep(25);}throw Error('Timed out '+fn+' '+await run(()=>document.body.innerText.slice(-600)));};
+      const wait=async(fn,...args)=>{for(let i=0;i<400;i++){if(await run(fn,...args))return;await sleep(25);}throw Error('Timed out '+fn+' '+await run(()=>document.body.innerText.slice(-600)+' DRAFT '+JSON.stringify(window.draft?.())+document.querySelector('.bubble.writing')?.outerHTML.slice(0,900)));};
       try{
         await win.loadURL(${JSON.stringify(`http://localhost:${server.httpServer.address().port}/__busy`)});
         await wait(()=>window.ready&&document.querySelectorAll('.message-row').length===40&&!document.querySelector('textarea')?.disabled);
