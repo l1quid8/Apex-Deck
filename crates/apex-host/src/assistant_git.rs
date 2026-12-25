@@ -474,6 +474,42 @@ pub fn capture_result(project_data: &Path, worktree: &Path, task_id: &str) -> Re
     capture(project_data, worktree, task_id, "result")
 }
 
+/// A reopened job's result, placed after the one that was already accepted.
+/// Snapshots only follow the worktree's own commits, so without this the next
+/// merge would start before the accepted change and conflict with it. The new
+/// commit follows the accepted one whatever the result is, so whether the
+/// worktree is still on the history it `started_from` is checked here.
+pub(crate) fn after_accepted(project_data: &Path, root: &Path, task_id: &str, started_from: &str, accepted: &str, result: &str) -> Result<String, String> {
+    if !safe_component(task_id) {
+        return Err("Invalid task id.".into());
+    }
+    if run_git(project_data, root, None, &["merge-base", "--is-ancestor", started_from, result], None).is_err() {
+        return Err("The task result is not based on its captured baseline.".into());
+    }
+    let tree = git(project_data, root, &["rev-parse", &format!("{result}^{{tree}}")])?;
+    let commit = String::from_utf8_lossy(&run_git(project_data,
+        root,
+        None,
+        &[
+            "-c",
+            "user.name=ApexAgent",
+            "-c",
+            "user.email=apexagent@localhost",
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            accepted,
+            "-p",
+            result,
+        ],
+        Some(format!("ApexAgent {task_id} reopened\n").as_bytes()),
+    )?)
+    .trim()
+    .to_string();
+    git(project_data, root, &["update-ref", &format!("refs/apex/tasks/{task_id}/snapshots/{commit}"), &commit])?;
+    Ok(commit)
+}
+
 pub fn review_diff(project_data: &Path, root: &Path, baseline: &str, result: &str) -> Result<String, String> {
     git(project_data,
         root,
@@ -790,6 +826,65 @@ fn write_journal(path: &Path, journal: &ApplyJournal) -> Result<(), String> {
     Ok(())
 }
 
+/// The file names a tree holds, as Git spells them.
+fn tree_files(project_data: &Path, root: &Path, tree: &str) -> Result<std::collections::BTreeSet<Vec<u8>>, String> {
+    Ok(run_git(project_data, root, None, &["ls-tree", "-r", "--name-only", "-z", tree], None)?
+        .split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| p.to_vec()).collect())
+}
+
+/// Whether the project already has exactly the file this change puts there.
+/// Asked for files that no capture includes, such as ignored ones.
+fn holds_merged_file(project_data: &Path, plan: &IntegrationPlan, path: &str) -> Result<bool, String> {
+    if !std::fs::symlink_metadata(plan.root.join(safe_relative(path)?)).is_ok_and(|meta| meta.is_file()) { return Ok(false); }
+    let wanted = git(project_data, &plan.root, &["rev-parse", &format!("{}:{path}", plan.merged_commit)])?;
+    Ok(git(project_data, &plan.root, &["hash-object", "--", path])?.trim() == wanted.trim())
+}
+
+/// Refuse to write where the project has something the captured tree doesn't:
+/// an ignored file, or one left out of the capture for its size or its name.
+/// The review never saw it, and nothing could bring it back.
+fn refuse_unseen_files(project_data: &Path, plan: &IntegrationPlan, seen: &std::collections::BTreeSet<Vec<u8>>, merged: &std::collections::BTreeSet<Vec<u8>>) -> Result<(), String> {
+    let in_the_way = |path: &Path| format!(
+        "{} is already in the project, but Git ignores it or Deck leaves it out, so this change would overwrite it unseen. Move or rename it, then accept again.",
+        path.strip_prefix(&plan.root).unwrap_or(path).display()
+    );
+    let known = |path: &Path| path.strip_prefix(&plan.root).ok()
+        .and_then(|name| name.iter().map(|part| part.to_str()).collect::<Option<Vec<_>>>())
+        .is_some_and(|parts| seen.contains(parts.join("/").as_bytes()));
+    // Where names ignore case, a file this change renames answers to its new name too.
+    let renamed = |path: &Path, name: &str| std::fs::canonicalize(path).ok().is_some_and(|real| {
+        seen.iter().filter(|old| !merged.contains(*old)).filter_map(|old| std::str::from_utf8(old).ok())
+            .any(|old| old.to_lowercase() == name.to_lowercase() && std::fs::canonicalize(plan.root.join(old)).is_ok_and(|old| old == real))
+    });
+    fn unseen_inside(dir: &Path, known: &dyn Fn(&Path) -> bool) -> Result<Option<PathBuf>, String> {
+        for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                if let Some(found) = unseen_inside(&path, known)? { return Ok(Some(found)); }
+            } else if !known(&path) {
+                return Ok(Some(path));
+            }
+        }
+        Ok(None)
+    }
+    for path in plan.changed_paths.iter().filter(|path| merged.contains(path.as_bytes()) && !seen.contains(path.as_bytes())) {
+        let to = plan.root.join(safe_relative(path)?);
+        // A folder above it that is really an unseen file or link would be replaced as well.
+        for above in to.ancestors().skip(1).take_while(|above| *above != plan.root) {
+            if std::fs::symlink_metadata(above).is_ok_and(|meta| !meta.is_dir()) && !known(above) { return Err(in_the_way(above)); }
+        }
+        match std::fs::symlink_metadata(&to) {
+            Ok(meta) if meta.is_dir() => {
+                if let Some(found) = unseen_inside(&to, &known)? { return Err(in_the_way(&found)); }
+            }
+            Ok(_) if !renamed(&to, path) && !holds_merged_file(project_data, plan, path)? => return Err(in_the_way(&to)),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Revalidate the primary checkout, then materialize only merged working files.
 /// The index and HEAD are never written by this function.
 pub fn apply_integration(project_data: &Path, plan: &IntegrationPlan, journal_path: &Path) -> Result<(), String> {
@@ -819,9 +914,8 @@ pub fn apply_integration(project_data: &Path, plan: &IntegrationPlan, journal_pa
     }
     // Git's merged tree defines file leaves. A deleted file can now be a
     // directory in scratch, and a deleted child can have a file ancestor.
-    let merged_leaves: std::collections::BTreeSet<Vec<u8>> = run_git(project_data,
-        &plan.root, None, &["ls-tree", "-r", "--name-only", "-z", &plan.merged_commit], None
-    )?.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| p.to_vec()).collect();
+    let merged_leaves = tree_files(project_data, &plan.root, &plan.merged_commit)?;
+    refuse_unseen_files(project_data, plan, &tree_files(project_data, &plan.root, &expected.tree)?, &merged_leaves)?;
     let mut journal = ApplyJournal {
         version: 1,
         task_id: plan.task_id.clone(),
@@ -918,7 +1012,20 @@ pub fn apply_integration(project_data: &Path, plan: &IntegrationPlan, journal_pa
         &["rev-parse", &format!("{}^{{tree}}", plan.merged_commit)],
     )?;
     if applied.tree != expected_tree.trim() {
-        return Err("The applied working files do not match the verified integration tree. The task remains recoverable for review.".into());
+        // A capture leaves out what Git ignores, even when this change added
+        // it, so those files are compared one by one. Anything else is wrong.
+        let captured = tree_files(project_data, &plan.root, &applied.tree)?;
+        let differing = run_git(project_data, &plan.root, None, &["diff", "--no-renames", "--name-only", "-z", &applied.tree, expected_tree.trim(), "--"], None)?;
+        for path in differing.split(|b| *b == 0).filter(|path| !path.is_empty()) {
+            let left_out = match std::str::from_utf8(path) {
+                Ok(name) => merged_leaves.contains(path) && !captured.contains(path)
+                    && plan.changed_paths.iter().any(|changed| changed == name) && holds_merged_file(project_data, plan, name)?,
+                Err(_) => false,
+            };
+            if !left_out {
+                return Err("The applied working files do not match the verified integration tree. The task remains recoverable for review.".into());
+            }
+        }
     }
     journal.phase = "applied".into();
     write_journal(journal_path, &journal)
@@ -1592,6 +1699,48 @@ mod tests {
         let _ = archive_worktree(&root, "task-stale", &data);
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn a_change_never_overwrites_a_file_the_review_did_not_see() {
+        // What the task adds, and what the project has there instead.
+        for (case, (adds, already)) in [("notes.local", "notes.local"), ("logs/today", "logs"), ("cache", "cache/kept.local"), ("cache", "cache/deep/kept.local")].into_iter().enumerate() {
+            let root = fixture();
+            let data = root.with_extension("data");
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::write(root.join(".gitignore"), "*.local\nlogs\n").unwrap();
+            let id = format!("task-unseen-{case}");
+            let baseline = capture(&data, &root, &id, "baseline").unwrap();
+            let task = prepare_worktree(&baseline, &id, &data).unwrap();
+            let added = task.join(adds);
+            std::fs::create_dir_all(added.parent().unwrap()).unwrap();
+            std::fs::write(&added, "from the task\n").unwrap();
+            std::fs::write(task.join("tracked.txt"), "from the task\n").unwrap();
+            git(&data, &task, &["add", "-f", "--", adds, "tracked.txt"]).unwrap();
+            git(&data, &task, &["-c", "user.name=Worker", "-c", "user.email=worker@localhost", "commit", "-qm", "work"]).unwrap();
+            let result = capture_result(&data, &task, &id).unwrap().commit;
+
+            // Ignored, so neither the capture nor its list of exclusions has it.
+            let kept = root.join(already);
+            std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+            std::fs::write(&kept, "only copy\n").unwrap();
+            let plan = stage_integration(&root, &baseline, &result, &id, &data).unwrap();
+            let journal = data.join("unseen.json");
+            let refused = apply_integration(&data, &plan, &journal).unwrap_err();
+            assert!(refused.contains("is already in the project"), "{already}: {refused}");
+            assert_eq!(std::fs::read_to_string(&kept).unwrap(), "only copy\n", "{already}");
+            assert_eq!(std::fs::read_to_string(root.join("tracked.txt")).unwrap(), "base\n", "nothing else was written either");
+            assert!(!journal.exists(), "so there is nothing to recover");
+
+            // Out of the way, the same change goes in.
+            let top = root.join(Path::new(already).iter().next().unwrap());
+            if top.is_dir() { std::fs::remove_dir_all(top).unwrap() } else { std::fs::remove_file(top).unwrap() }
+            apply_integration(&data, &plan, &journal).unwrap();
+            assert_eq!(std::fs::read_to_string(root.join(adds)).unwrap(), "from the task\n");
+            let _ = archive_worktree(&root, &id, &data);
+            std::fs::remove_dir_all(root).unwrap();
+            std::fs::remove_dir_all(data).unwrap();
+        }
     }
 
     #[test]

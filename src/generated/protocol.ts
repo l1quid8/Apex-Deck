@@ -3147,6 +3147,7 @@ export type Command = {
     interactiveAnswers?: boolean | null;
     keepDefault?: boolean;
     maxBotHops?: number | null;
+    reopenAfterAttempts?: number | null;
     respectParticipantHolds?: boolean;
     skills?: Array<string>;
     targets: Array<ParticipantId>;
@@ -3219,6 +3220,7 @@ export type Command = {
   args: {
     id: string;
     participant?: ParticipantId | null;
+    steerAttempt?: number | null;
   };
   cmd: "room_stop";
 } | {
@@ -5478,6 +5480,7 @@ export interface Commands {
     interactiveAnswers?: boolean | null;
     keepDefault?: boolean;
     maxBotHops?: number | null;
+    reopenAfterAttempts?: number | null;
     respectParticipantHolds?: boolean;
     skills?: Array<string>;
     targets: Array<ParticipantId>;
@@ -5553,6 +5556,7 @@ export interface Commands {
   room_stop: {
     id: string;
     participant?: ParticipantId | null;
+    steerAttempt?: number | null;
   };
   room_stop_request: {
     clientTurnId: string;
