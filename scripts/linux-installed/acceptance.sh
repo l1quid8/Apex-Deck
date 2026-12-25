@@ -45,8 +45,15 @@ collect() {
   find "$data" -maxdepth 3 -printf '%M %u %s %p\n' >"$EVIDENCE/data-files.txt" 2>&1
   cp /tmp/apex-acceptance-*.log /tmp/apex-acceptance-*.xwd "$EVIDENCE/" 2>/dev/null
   chmod -R a+rX "$EVIDENCE"
+  # The reason a run failed, in the job's own log as well as in the evidence.
+  if (( status != 0 )); then
+    for file in "$EVIDENCE"/apex-acceptance-launcher.log "$EVIDENCE"/units.txt "$EVIDENCE"/journal.txt "$EVIDENCE"/user-journal.txt "$EVIDENCE"/apparmor.txt; do
+      printf '\n--- %s\n' "$(basename "$file")" >&2
+      tail -n 60 "$file" >&2
+    done
+  fi
 }
-trap collect EXIT
+trap 'status=$?; collect' EXIT
 
 step "Prepare a desktop account and its user manager (as a login would)"
 id "$TESTER" >/dev/null 2>&1 || useradd --create-home --shell /bin/bash "$TESTER"
