@@ -115,7 +115,7 @@ export function PhoneResets({ credits, windows, provider, tool, backend, offline
     </p>;
 
   if (compact) return <>
-    <button type="button" className="ph-reset-bank-summary" aria-label="Banked resets" aria-expanded={expanded} disabled={count === 0} onClick={toggle}>
+    <button type="button" className="ph-reset-bank-summary" aria-label={`Banked resets, ${count} left${first?.expires_at != null ? `, next expires ${exactDeadline(first.expires_at)}` : ""}`} aria-expanded={expanded} disabled={count === 0} onClick={toggle}>
       <span className="ph-bank-heading">Banked resets {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}</span>
       <strong className="ph-bank-count">{count}</strong>
       {first?.expires_at != null ? <span className="ph-bank-next">Next expires <time dateTime={new Date(first.expires_at * 1000).toISOString()} title={exactDeadline(first.expires_at)}>{clockCountdown(first.expires_at, now)}</time></span> : <span className="ph-bank-next">{first ? "No expiry" : count > 0 ? "Expiry not given" : "No available resets"}</span>}

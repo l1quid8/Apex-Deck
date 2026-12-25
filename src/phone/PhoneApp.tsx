@@ -5864,6 +5864,7 @@ function BotSheet(props: {
             defaultLabel={props.apiModels.find(m => m.id === model)?.default_effort ?? undefined} accessory={bolt}
             onCommit={(value) => { setEffort(value); if (value !== (levels.includes(effort) ? effort : "")) void apply({ effort: value }); }} />
             : <div className="ph-agent-fast-only"><span>Fast mode</span>{bolt}</div>}
+          {fastAvailable && speed !== "" && <button type="button" className="ph-agent-speed-default" onClick={() => { setSpeed(""); void apply({ speed: "" }); }}>Use default speed</button>}
         </div>}
         {showAccess && <div className="ph-agent-access">
           <span className="ph-agent-setting-label">Access</span>
@@ -5872,7 +5873,7 @@ function BotSheet(props: {
               const Icon = accessIcon[option.value];
               return <button key={option.value} type="button" role="radio" aria-label={option.text} aria-checked={access === option.value} title={option.title} onClick={() => pickAccess(option.value)}>
                 <Icon size={20} />
-                {access === option.value && <span className="ph-agent-access-value">{option.value === "read" ? "Read" : option.text}</span>}
+                <span className="ph-agent-access-value">{option.value === "read" ? "Read" : option.text}</span>
               </button>;
             })}
           </div>
@@ -5887,7 +5888,7 @@ function BotSheet(props: {
           : result.saving ? "Saving…"
           : result.saved ? props.working ? `Saved. ${name} finishes this reply first, then uses it.` : "Saved for the next reply."
           : "Changes save for this thread only."}
-        {fastAvailable && speed === "fast" && <span className="ph-agent-fast-cost"> Fast may cost more or use more of your plan.</span>}
+        {fastAvailable && <span className={speed === "fast" ? "ph-agent-fast-cost" : undefined}> Fast may cost more or use more of your plan.</span>}
       </p>}
       {props.extra}
       <div className="ph-agent-menu-actions">
