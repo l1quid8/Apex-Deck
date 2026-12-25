@@ -783,6 +783,20 @@ pub enum Command {
     PersonalShipOffers {
         assistant_id: String,
     },
+    PersonalHome {
+        assistant_id: String,
+    },
+    PersonalWatchSet {
+        assistant_id: String,
+        request_id: String,
+        watch_id: String,
+        on: bool,
+    },
+    PersonalProposalDecide {
+        assistant_id: String,
+        message_id: String,
+        accept: bool,
+    },
     PersonalAdminTrustSet {
         assistant_id: String,
         trust: crate::personal_admin::AdminTrustTier,
@@ -1631,6 +1645,8 @@ impl Command {
             | RoomThreadGitAction { .. }
             | PersonalShip { .. }
             | PersonalAdminTrustSet { .. }
+            | PersonalWatchSet { .. }
+            | PersonalProposalDecide { .. }
             | PersonalAdminExecute { .. }
             | PersonalAdminUndo { .. }
             | RoomFork { .. }
@@ -1700,6 +1716,7 @@ impl Command {
             | RoomReplyDecision { .. }
             | RoomReplyDecisionDismiss { .. }
             | PersonalShipOffers { .. }
+            | PersonalHome { .. }
             | RoomTargets { .. }
             | RoomRefreshPlans { .. }
             | RoomApplyAccess { .. }
@@ -3092,6 +3109,13 @@ impl Host {
             RoomReplyDecision { id } => reply(self.room_reply_decision(id).await?),
             RoomReplyDecisionDismiss { id, key } => {
                 reply(self.room_reply_decision_dismiss(id, key)?)
+            }
+            PersonalHome { assistant_id } => reply(self.personal_home(&assistant_id)?),
+            PersonalWatchSet { assistant_id, request_id, watch_id, on } => {
+                reply(self.personal_watch_set(&assistant_id, &request_id, &watch_id, on)?)
+            }
+            PersonalProposalDecide { assistant_id, message_id, accept } => {
+                reply(self.personal_proposal_decide(&assistant_id, &message_id, accept)?)
             }
             PersonalAdminTrustSet {
                 assistant_id,

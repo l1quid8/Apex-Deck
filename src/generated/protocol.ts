@@ -6,7 +6,7 @@
 export const PROTOCOL = 1 as const;
 
 /** What a daemon may list in its welcome; clients gate features on these. */
-export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "auto_compact_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "auto_resets_v1", "finance_v1", "skills_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1"] as const;
+export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "alfred_home_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "auto_compact_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "auto_resets_v1", "finance_v1", "skills_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1"] as const;
 export type Capability = (typeof CAPABILITIES)[number];
 
 /** What a participant is allowed to do to the workspace it runs in. */
@@ -68,6 +68,28 @@ export type AgentAppearance = {
  * command. The adapter builds the right command line for each one.
  */
 export type AgentTool = "claude_code" | "codex" | "gemini" | "grok" | "muse";
+
+/** One thing Deck can recognise from the operation itself and always hold. */
+export type AlfredAsk = "send" | "browser" | "commands" | "files" | "apps" | "reading" | "delete" | "tidy" | "work" | "approve" | "deck";
+
+/** When Alfred writes without being asked. */
+export type AlfredAttention = "asked" | "needed" | "posted";
+
+export type AlfredBrief = {
+  /** `HH:MM`, the user's local time. */
+  at: string;
+  on: boolean;
+};
+
+/** What a settings save may change. Everything is optional; lists replace. */
+export type AlfredPolicyPatch = {
+  alwaysAsk?: Array<AlfredAsk> | null;
+  attention?: AlfredAttention | null;
+  brief?: AlfredBrief | null;
+  /** Preference texts, in order. Existing ones keep their id. */
+  preferences?: Array<string> | null;
+  urgentThroughQuiet?: boolean | null;
+};
 
 /** Something the person chose "Always allow" for. Saved with the thread. */
 export type AllowedRule = {
@@ -1159,6 +1181,7 @@ export type Settings = {
   look?: Look | null;
   modes?: ActionModes | null;
   name?: string | null;
+  policy?: AlfredPolicyPatch | null;
   privacy?: Privacy | null;
   /** `null` turns quiet hours off. */
   quietHours?: QuietHours | null;
@@ -2687,6 +2710,26 @@ export type Command = {
     assistantId: string;
   };
   cmd: "personal_ship_offers";
+} | {
+  args: {
+    assistantId: string;
+  };
+  cmd: "personal_home";
+} | {
+  args: {
+    assistantId: string;
+    on: boolean;
+    requestId: string;
+    watchId: string;
+  };
+  cmd: "personal_watch_set";
+} | {
+  args: {
+    accept: boolean;
+    assistantId: string;
+    messageId: string;
+  };
+  cmd: "personal_proposal_decide";
 } | {
   args: {
     assistantId: string;
@@ -4921,6 +4964,9 @@ export interface Commands {
     selection: HandoffSelection;
     slot: HandoffSlot;
   };
+  personal_home: {
+    assistantId: string;
+  };
   personal_list: Record<string, never>;
   personal_machine_allow: {
     assistantHostId: string;
@@ -5017,6 +5063,11 @@ export interface Commands {
     reviewCriteria?: Array<string>;
     sourceEventId: string;
   };
+  personal_proposal_decide: {
+    accept: boolean;
+    assistantId: string;
+    messageId: string;
+  };
   personal_push_register: {
     assistantId: string;
     token: string;
@@ -5099,6 +5150,12 @@ export interface Commands {
     remindAt?: number | null;
     text?: string | null;
     todoId?: string | null;
+  };
+  personal_watch_set: {
+    assistantId: string;
+    on: boolean;
+    requestId: string;
+    watchId: string;
   };
   personal_workspace_configure: {
     assistantId: string;

@@ -35,6 +35,7 @@ pub struct Settings {
     pub budget: Option<Budget>,
     pub privacy: Option<Privacy>,
     pub context_budget_chars: Option<u64>,
+    pub policy: Option<crate::alfred::policy::PolicyPatch>,
 }
 
 fn some<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
@@ -115,6 +116,7 @@ pub(crate) fn apply_settings(assistant: &mut PersonalAssistant, settings: Settin
     if let Some(privacy) = settings.privacy {
         assistant.privacy = Privacy { local_only: privacy.local_only, allowed_endpoints: privacy.allowed_endpoints.into_iter().map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty()).collect() };
     }
+    if let Some(patch) = settings.policy { crate::alfred::policy::apply(assistant, patch, now())?; }
     if let Some(chars) = settings.context_budget_chars { assistant.context_budget_chars = chars.clamp(4_000, 400_000); }
     Ok(())
 }

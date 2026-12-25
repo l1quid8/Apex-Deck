@@ -425,6 +425,7 @@ mod tests {
             announcement_receipts: Default::default(),
             archived_at: None,
             pending_handoffs: vec![draft.clone()],
+            policy: None,
         };
         let input = HandoffSelectInput {
             assistant_id: "asst-1".into(),
@@ -485,6 +486,7 @@ mod tests {
             announcement_receipts: Default::default(),
             archived_at: None,
             pending_handoffs: vec![],
+            policy: None,
         };
         let mut input = HandoffSelectInput {
             assistant_id: "asst-1".into(),
@@ -565,6 +567,7 @@ mod tests {
             announcement_receipts: Default::default(),
             archived_at: None,
             pending_handoffs: vec![],
+            policy: None,
         };
         let input = HandoffSelectInput {
             assistant_id: "asst-1".into(),
@@ -645,6 +648,7 @@ mod tests {
             announcement_receipts: Default::default(),
             archived_at: None,
             pending_handoffs: vec![],
+            policy: None,
         };
         let input = HandoffSelectInput {
             assistant_id: "asst-1".into(),

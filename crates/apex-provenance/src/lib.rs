@@ -812,6 +812,8 @@ pub fn protected(name: &str) -> bool {
             | "personal_archive"
             | "personal_reply_cancel"
             | "personal_schedule_cancel"
+            | "personal_watch_set"
+            | "personal_proposal_decide"
             // Mints the session for the person's browser surface: one receipt, not one per frame.
             | "personal_browser_session"
             | "room_create"

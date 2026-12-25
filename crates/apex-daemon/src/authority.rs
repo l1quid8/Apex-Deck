@@ -44,6 +44,7 @@ pub fn command_needs(command: &Command) -> Need {
         RoomDiff { .. } | RoomGitStatus { .. } | RoomReplyDecision { .. } | RoomReplyDecisionDismiss { .. } => Need::Paired,
         PersonalAdminTrustSet { .. } | PersonalAdminExecute { .. } | PersonalAdminUndo { .. } => Need::Paired,
         PersonalShipOffers { .. } | PersonalShip { .. } => Need::Paired,
+        PersonalHome { .. } | PersonalWatchSet { .. } | PersonalProposalDecide { .. } => Need::Paired,
         RoomThreadGitAction { .. } | RoomGitAction { .. } => Need::Paired,
         ArtifactsLoad { .. } => Need::Paired,
         AnswersLoad { .. } => Need::Paired,
@@ -465,6 +466,8 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         // A pull request's card in an assistant's conversation and its Ship it tap: a merge, never an access level.
         PersonalAdminTrustSet { .. } | PersonalAdminExecute { .. } | PersonalAdminUndo { .. } => Raises,
         PersonalShipOffers { .. } | PersonalShip { .. } => None,
+        // Reading the home, stopping a watch, and answering a card that can only add caution.
+        PersonalHome { .. } | PersonalWatchSet { .. } | PersonalProposalDecide { .. } => None,
         ExportThread { .. } => None,
         SaveAttachment { .. } => None,
         CopyAttachment { .. } => None,
@@ -639,6 +642,9 @@ pub(crate) mod tests {
             ("personal_reply_cancel", true, json!({ "assistantId": "asst-1", "requestId": "r5", "eventId": "ev-1" })),
             ("personal_pause", true, json!({ "assistantId": "asst-1", "requestId": "r4", "paused": true })),
             ("personal_conversation_new", true, json!({ "assistantId": "asst-1" })),
+            ("personal_home", true, json!({ "assistantId": "asst-1" })),
+            ("personal_watch_set", true, json!({ "assistantId": "asst-1", "requestId": "r6", "watchId": "w-1", "on": false })),
+            ("personal_proposal_decide", true, json!({ "assistantId": "asst-1", "messageId": "pm-1", "accept": true })),
             ("personal_schedule_cancel", true, json!({ "assistantId": "asst-1", "requestId": "r5", "scheduleId": "ps-1" })),
             ("personal_project_delegate", true, json!({"assistantId":"asst-1","project":{"hostId":"host","workspaceId":"w","cwd":"/p"},"sourceEventId":"pe-1","delegationId":"d","brief":"Fix login","destination":{"threadId":"mine","workers":["null"],"newThread":false},"mode":"isolated","reviewCriteria":[],"expectedRevision":1})),
             ("personal_project_delegate_ui", true, json!({"assistantId":"asst-1","project":{"hostId":"host","workspaceId":"w","cwd":"/p"},"sourceEventId":"","delegationId":"d","brief":"Fix login","destination":{"threadId":"mine","workers":["null"],"newThread":false},"mode":"isolated","reviewCriteria":[],"expectedRevision":1})),

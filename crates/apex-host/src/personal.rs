@@ -407,6 +407,9 @@ pub struct PersonalAssistant {
     /// Conversational handoff drafts (Task 2): one missing slot at a time, revision bound.
     #[serde(default)]
     pub pending_handoffs: Vec<crate::personal_handoff::PendingHandoff>,
+    /// The one access level's exceptions and interruptions. `None` until migrated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<crate::alfred::policy::Policy>,
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -469,6 +472,9 @@ pub struct PersonalMessage {
     pub outside: Option<OutsideSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy: Option<crate::legacy_import::LegacyMarker>,
+    /// Drawn by Deck as a card. Only host code sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<crate::alfred::home::Card>,
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -933,7 +939,7 @@ impl PersonalAssistant {
 
     pub(crate) fn post(&mut self, role: &str, kind: &str, text: String, task_id: Option<String>, event_id: Option<String>, at: u64) {
         let id = self.next_message_id();
-        self.messages.push(PersonalMessage { id, role: role.into(), kind: kind.into(), text, at, task_id, event_id, reactions: Vec::new(), step_count: None, next_steps: Vec::new(), outside: None, legacy: None });
+        self.messages.push(PersonalMessage { id, role: role.into(), kind: kind.into(), text, at, task_id, event_id, reactions: Vec::new(), step_count: None, next_steps: Vec::new(), outside: None, legacy: None, card: None });
         if self.messages.len() > MAX_MESSAGES {
             let extra = self.messages.len() - MAX_MESSAGES;
             self.messages.drain(..extra);
@@ -1146,6 +1152,9 @@ pub struct PersonalAssistantView {
     pub announcement_receipts: std::collections::BTreeMap<String, AnnouncementReceipt>,
     #[serde(default)]
     pub pending_handoffs: Vec<crate::personal_handoff::PendingHandoff>,
+    /// The one access level's exceptions and interruptions. `None` until migrated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<crate::alfred::policy::Policy>,
 }
 
 impl From<&PersonalAssistant> for PersonalAssistantView {
@@ -1191,6 +1200,7 @@ impl From<&PersonalAssistant> for PersonalAssistantView {
             push_devices: a.push_devices.clone(),
             announcement_receipts: a.announcement_receipts.clone(),
             pending_handoffs: a.pending_handoffs.clone(),
+            policy: a.policy.clone(),
         }
     }
 }
@@ -1423,6 +1433,7 @@ impl crate::Host {
                 context_budget_chars: default_context_budget(), facts: vec![], schedules: vec![], notices: vec![], costs: vec![],
                 machines: vec![], push_devices: vec![], announcement_receipts: Default::default(),
                 pending_handoffs: vec![],
+                policy: None,
             };
             let mut assistant = assistant;
             if let Some(mut look) = input.look { if image.is_some() && (look.image.is_none() || look.image == image) {look.image=None;look.kind=None;} assistant.look = Some(crate::personal_workspace::merge_look(&assistant,look)?); }

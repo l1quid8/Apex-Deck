@@ -1345,7 +1345,7 @@ fn result_message(at: u64) -> PersonalMessage {
         event_id: None,
         reactions: Vec::new(),
         outside: None,
-        legacy: None,
+        card: None, legacy: None,
         step_count: None,
         next_steps: vec![],
     }

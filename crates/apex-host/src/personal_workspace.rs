@@ -107,6 +107,7 @@ fn parse_settings(value: Value) -> Result<Settings, String> {
             "budget",
             "privacy",
             "contextBudgetChars",
+            "policy",
         ],
     )?;
     for (key, allowed) in [
