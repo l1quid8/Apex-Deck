@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 
 import type { BrowserApi, BrowserState } from "./backend";
 import { covered, MODAL, OVERLAYS, viewBounds } from "./browserGeometry";
+import { pageObserver } from "./pageChanges.ts";
 
 // The Electron app's docked browser: a placeholder in the layout, with the
 // real page (a native view drawn above the whole window) kept over it. The
@@ -91,7 +92,7 @@ export function BrowserView({ pane, url, browser, visible, onState }: Props) {
     };
     const resize = new ResizeObserver(() => schedule.current());
     resize.observe(el);
-    const changes = new MutationObserver(() => schedule.current());
+    const changes = pageObserver(() => schedule.current());
     changes.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["role", "aria-modal", "class", "style", "hidden", "data-moving", "data-focus-moving", "data-pinned"] });
     const moved = () => schedule.current();
     window.addEventListener("resize", moved);

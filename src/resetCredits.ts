@@ -67,3 +67,16 @@ export function resetAsk(windows: PlanWindow[], credit: ResetCredit | null, prov
     spends: `${credit?.expires_at != null ? `Spends the credit that expires in ${clockCountdown(credit.expires_at, nowSeconds)}.` : `${provider} picks which credit to spend.`} Can't be undone.`,
   };
 }
+
+/**
+ * Use `credit` with the key of its last attempt, when that one was never
+ * answered: asking again with the same key can't spend a second reset. `keys`
+ * keeps it until an answer settles it. `where` names the machine and provider.
+ */
+export function spendOnce<T>(keys: Map<string, string>, where: string, credit: ResetCredit | null, spend: (key: string) => Promise<T>): Promise<T> {
+  // Not the account's mark: it can appear or change before the retry.
+  const which = `${where}:${credit?.id ?? ""}`;
+  const key = keys.get(which) ?? crypto.randomUUID();
+  keys.set(which, key);
+  return spend(key).then((answer) => { keys.delete(which); return answer; });
+}

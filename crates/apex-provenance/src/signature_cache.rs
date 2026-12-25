@@ -1,9 +1,15 @@
 //! Only successful signature checks may be reused, briefly, for unchanged files.
 use std::{
     collections::HashMap,
+    hash::Hash,
     time::{Duration, Instant},
 };
 
+/// How long a check stands in for the next one. It covers what a file's identity
+/// cannot show, all of which takes an administrator to do.
+const KEPT: Duration = Duration::from_secs(60);
+
+#[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(crate) struct ModuleIdentity {
     pub volume: u64,
@@ -13,32 +19,68 @@ pub(crate) struct ModuleIdentity {
     pub size: u64,
 }
 
-#[derive(Default)]
-pub(crate) struct SignatureCache {
-    entries: HashMap<ModuleIdentity, Instant>,
+pub(crate) struct SignatureCache<K> {
+    entries: HashMap<K, Instant>,
 }
 
-impl SignatureCache {
-    pub(crate) fn verify(
-        &mut self,
-        key: ModuleIdentity,
-        now: Instant,
-        verify: impl FnOnce() -> Result<(), String>,
-    ) -> Result<(), String> {
+impl<K> Default for SignatureCache<K> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Eq + Hash> SignatureCache<K> {
+    fn holds(&mut self, key: &K, now: Instant) -> bool {
         self.entries.retain(|_, checked| {
             now.checked_duration_since(*checked)
-                .is_some_and(|age| age < Duration::from_secs(60))
+                .is_some_and(|age| age < KEPT)
         });
-        if self.entries.contains_key(&key) {
-            return Ok(());
-        }
-        verify()?;
+        self.entries.contains_key(key)
+    }
+    fn keep(&mut self, key: K, now: Instant) {
         // Bounded even when many distinct modules are presented. Eviction only
         // causes another verification; it cannot confer trust on a new file.
         if self.entries.len() >= 256 {
             self.entries.clear();
         }
         self.entries.insert(key, now);
+    }
+    /// For a file the caller holds open against writes until this returns.
+    #[cfg(any(windows, test))]
+    pub(crate) fn verify(
+        &mut self,
+        key: K,
+        now: Instant,
+        verify: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.holds(&key, now) {
+            return Ok(());
+        }
+        verify()?;
+        self.keep(key, now);
+        Ok(())
+    }
+    /// For files that could change while they are being verified: a success is
+    /// kept only if `identity` answers the same before and after. While it
+    /// answers None, every call verifies.
+    pub(crate) fn verify_unchanged(
+        &mut self,
+        now: Instant,
+        identity: impl Fn() -> Option<K>,
+        verify: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let before = identity();
+        if before.as_ref().is_some_and(|key| self.holds(key, now)) {
+            return Ok(());
+        }
+        verify()?;
+        if let Some(key) = before {
+            if identity().as_ref() == Some(&key) {
+                self.keep(key, now);
+            }
+        }
         Ok(())
     }
 }

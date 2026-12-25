@@ -363,20 +363,23 @@ impl Host {
     }
 
     /// Spend one of `tool`'s usage resets outside any thread, and broadcast the
-    /// refreshed plan to every currently open room on this host.
+    /// refreshed plan to every currently open room on this host. `account` is
+    /// the mark the credit was shown with, as for `room_plan_reset`.
     pub async fn usage_plan_reset(
         &self,
         tool: AgentTool,
         credit: Option<String>,
         key: Option<String>,
+        account: Option<String>,
     ) -> Result<UsageResetReply, String> {
-        let (reply, whose) = self.spend_reset(tool, credit.clone(), key, None).await?;
+        let (reply, whose) = self.spend_reset(tool, credit.clone(), key, None, account.as_deref()).await?;
         self.note_reset_by_hand(tool, whose.as_deref(), credit.as_deref(), reply.outcome);
         Ok(reply)
     }
 
     /// `usage_plan_reset`, keeping why it failed for a caller that tries again.
-    /// With `account`, nothing is sent unless that is who is signed in. Gives
+    /// With `account`, nothing is sent unless that is who is signed in, and
+    /// with `shown`, unless the credit was shown for that account. Gives
     /// whose reset it was too, when that is known.
     pub(crate) async fn spend_reset(
         &self,
@@ -384,6 +387,7 @@ impl Host {
         credit: Option<String>,
         key: Option<String>,
         account: Option<&str>,
+        shown: Option<&str>,
     ) -> Result<(UsageResetReply, Option<String>), apex_adapters::ResetFailure> {
         let context = self.usage_build_context();
         let (outcome, plan, whose) = apex_adapters::use_plan_reset(
@@ -391,6 +395,7 @@ impl Host {
             credit.as_deref(),
             key.as_deref(),
             account,
+            shown,
             &context,
         )
         .await?;
@@ -507,6 +512,7 @@ mod tests {
                 granted_at: 1_900_000_000,
                 expires_at: Some(1_900_500_000),
             }],
+            account: None,
         };
         let distinct_a = vec![PlanWindow {
             name: "argon".into(),

@@ -1356,6 +1356,9 @@ pub enum Command {
         credit: Option<String>,
         #[serde(default)]
         key: Option<String>,
+        /// The mark the credit was shown with.
+        #[serde(default)]
+        account: Option<String>,
     },
     UsageSnapshot {},
     UsagePlanReset {
@@ -1364,6 +1367,9 @@ pub enum Command {
         credit: Option<String>,
         #[serde(default)]
         key: Option<String>,
+        /// The mark the credit was shown with.
+        #[serde(default)]
+        account: Option<String>,
     },
     AutoResetsGet {},
     AutoResetsSet {
@@ -3713,10 +3719,11 @@ impl Host {
                 tool,
                 credit,
                 key,
-            } => reply(self.room_plan_reset(&room, tool, credit, key).await?),
+                account,
+            } => reply(self.room_plan_reset(&room, tool, credit, key, account).await?),
             UsageSnapshot {} => reply(self.usage_snapshot().await?),
-            UsagePlanReset { tool, credit, key } => {
-                reply(self.usage_plan_reset(tool, credit, key).await?)
+            UsagePlanReset { tool, credit, key, account } => {
+                reply(self.usage_plan_reset(tool, credit, key, account).await?)
             }
             AutoResetsGet {} => reply(self.auto_resets_get()),
             AutoResetsSet { enabled } => reply(self.auto_resets_set(enabled)?),

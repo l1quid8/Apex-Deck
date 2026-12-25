@@ -2,6 +2,14 @@
 
 Status: **incomplete; protected desktop approvals are not supported yet**.
 
+## 2026-12-25 production publisher trust for Stable
+
+`linux-publisher-keys.json` now lists a Stable Ed25519 key, separate from the
+Nightly one. The private half is held by the repository owner and in the
+`linux-stable-signing` environment. This only provisions trust: no Stable
+installer has been signed, and installed acceptance has not run on a Stable
+bundle.
+
 ## 2026-11-26 production publisher trust for Nightly
 
 The production broker now trusts the Ed25519 keys listed per channel in

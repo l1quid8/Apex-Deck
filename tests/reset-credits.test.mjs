@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { availableCount, exactDeadline, liveCredits, outcomeLine, clockCountdown, resetAsk } from '../src/resetCredits.ts';
+import { availableCount, exactDeadline, liveCredits, outcomeLine, clockCountdown, resetAsk, spendOnce } from '../src/resetCredits.ts';
 
 const credits = {
   available: 3,
@@ -57,4 +57,19 @@ test('asking before a reset names the binding window, warns when barely used, an
   assert.equal(full.barely, false);
   assert.equal(full.spends, "Claude Code picks which credit to spend. Can't be undone.");
   assert.equal(resetAsk([], null, 'Codex', now).usage, null);
+});
+
+test('an attempt nobody answered is asked again with the same key, whatever its account mark does', async () => {
+  const keys = new Map(), used = [];
+  const spend = (answer) => (key) => { used.push(key); return answer; };
+  // The answer is lost, so this may have gone through. The next list can come with a mark, or without one.
+  await assert.rejects(spendOnce(keys, 'mac:codex', null, spend(Promise.reject(Error('lost')))));
+  await assert.rejects(spendOnce(keys, 'mac:codex', null, spend(Promise.reject(Error('lost again')))));
+  assert.equal(await spendOnce(keys, 'mac:codex', null, spend(Promise.resolve('already_redeemed'))), 'already_redeemed');
+  assert.equal(new Set(used).size, 1, 'one key until it is settled');
+  await spendOnce(keys, 'mac:codex', null, spend(Promise.resolve('reset')));
+  await spendOnce(keys, 'pc:codex', null, spend(Promise.resolve('reset')));
+  await spendOnce(keys, 'mac:codex', { id: 'c1' }, spend(Promise.resolve('reset')));
+  assert.equal(new Set(used).size, 4, 'a new attempt, machine or credit gets its own');
+  assert.equal(keys.size, 0);
 });

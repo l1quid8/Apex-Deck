@@ -96,6 +96,8 @@ test('the committed publisher keys are valid Ed25519 keys and no channel shares 
   }
   assert.deepEqual(stable.filter((key) => nightly.includes(key)), []);
   assert.equal(new Set(nightly).size, nightly.length);
+  assert.equal(new Set(stable).size, stable.length);
+  assert.ok(stable.length && nightly.length, 'both channels can sign releases');
 });
 
 test('the seal checks against the planned commit\'s data root, not only this checkout', { skip: !linux }, () => {

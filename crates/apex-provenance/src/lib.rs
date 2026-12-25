@@ -5,8 +5,12 @@ pub mod provisioner;
 pub mod linux_runtime;
 #[cfg(target_os="linux")]
 mod linux_release_history;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 mod signature_cache;
+#[cfg(any(target_os = "macos", target_os = "linux", all(unix, test)))]
+mod sealed_files;
+#[cfg(target_os = "macos")]
+pub mod macos_peer;
 #[cfg(any(windows, test))]
 mod trust_policy;
 #[cfg(any(windows, test))]

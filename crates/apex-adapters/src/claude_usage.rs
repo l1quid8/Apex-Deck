@@ -120,7 +120,7 @@ pub(crate) fn reset_credits(block: &Value, now: u64) -> Option<ResetCredits> {
         return Some(ResetCredits::default());
     }
     credits.sort_by_key(|c| c.expires_at.unwrap_or(u64::MAX));
-    Some(ResetCredits { available, credits })
+    Some(ResetCredits { available, credits, account: None })
 }
 
 fn grant_id_ok(id: &str) -> bool {

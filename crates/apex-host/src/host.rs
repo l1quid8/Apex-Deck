@@ -6962,13 +6962,16 @@ impl Host {
     /// Use one of `tool`'s usage resets (`credit`, or the next one) for the
     /// account a bot in `room` is signed in to, then send every open chat the
     /// plan as it stands after. `key` names the person's attempt, so a retry
-    /// can't spend a second credit. Gives what the provider said happened.
+    /// can't spend a second credit. `account` is the mark the credit was shown
+    /// with, and nothing is spent once another account is signed in. Gives what
+    /// the provider said happened.
     pub async fn room_plan_reset(
         &self,
         room: &str,
         tool: AgentTool,
         credit: Option<String>,
         key: Option<String>,
+        account: Option<String>,
     ) -> Result<apex_adapters::ResetOutcome, String> {
         let context = {
             let handle = self.handle(room)?;
@@ -6981,7 +6984,7 @@ impl Host {
             handle.context.clone()
         };
         let (outcome, plan, whose) =
-            apex_adapters::use_plan_reset(tool, credit.as_deref(), key.as_deref(), None, &context)
+            apex_adapters::use_plan_reset(tool, credit.as_deref(), key.as_deref(), None, account.as_deref(), &context)
                 .await?;
         self.note_reset_by_hand(tool, whose.as_deref(), credit.as_deref(), outcome.into());
         if let Some(plan) = plan {

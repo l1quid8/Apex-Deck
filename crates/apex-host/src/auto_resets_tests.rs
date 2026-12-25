@@ -53,7 +53,7 @@ impl Fake {
         }
         let credits: Vec<ResetCredit> = inner.credits.iter()
             .map(|(id, expires_at)| ResetCredit { id: id.clone(), title: None, description: None, granted_at: 0, expires_at: *expires_at }).collect();
-        let credits = ResetCredits { available: credits.len() as u64, credits };
+        let credits = ResetCredits { available: credits.len() as u64, credits, account: None };
         let account = inner.account.clone();
         let now = inner.now;
         inner.known.insert(account, (now, credits.clone()));

@@ -912,6 +912,11 @@ export type ResetCredit = {
 
 /** The usage resets an account can use, as its provider lists them. */
 export type ResetCredits = {
+  /**
+   * An opaque mark for the account they belong to. Given back with a request
+   * to use one, so a reset shown for one account is never used on another.
+   */
+  account?: string | null;
   /** How many are available. The provider may list fewer than this. */
   available: number;
   /** The ones it listed, soonest to expire first. */
@@ -3435,6 +3440,8 @@ export type Command = {
   cmd: "room_bot_balance";
 } | {
   args: {
+    /** The mark the credit was shown with. */
+    account?: string | null;
     credit?: string | null;
     key?: string | null;
     room: string;
@@ -3446,6 +3453,8 @@ export type Command = {
   cmd: "usage_snapshot";
 } | {
   args: {
+    /** The mark the credit was shown with. */
+    account?: string | null;
     credit?: string | null;
     key?: string | null;
     tool: AgentTool;
@@ -5519,6 +5528,8 @@ export interface Commands {
     id: string;
   };
   room_plan_reset: {
+    /** The mark the credit was shown with. */
+    account?: string | null;
     credit?: string | null;
     key?: string | null;
     room: string;
@@ -5777,6 +5788,8 @@ export interface Commands {
   };
   trust_status: Record<string, never>;
   usage_plan_reset: {
+    /** The mark the credit was shown with. */
+    account?: string | null;
     credit?: string | null;
     key?: string | null;
     tool: AgentTool;
