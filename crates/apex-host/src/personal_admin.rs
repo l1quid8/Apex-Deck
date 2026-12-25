@@ -961,6 +961,9 @@ mod tests {
         assert!(host.personal_admin_undo("a", &add.receipt.id).await.is_err());
         host.personal_admin_undo("a", &rename.receipt.id).await.unwrap();
         assert_eq!(host.store().project_list().unwrap()[0].name, "Original");
+        assert!(!call(&host, "app.project.remove", json!({"path":path})).await.ok, "removing waits for the user under the default list");
+        assert!(!host.store().project_list().unwrap()[0].removed);
+        host.change_assistant("a", |a| { a.policy = Some(crate::alfred::policy::Policy { always_ask: vec![], ..Default::default() }); Ok(()) }).unwrap();
         let removed = call(&host, "app.project.remove", json!({"path":path})).await;
         let restored = call(&host, "app.project.add", json!({"path":path,"name":"New name"})).await;
         assert!(removed.ok && restored.ok);

@@ -4337,12 +4337,17 @@ impl Host {
         self.require_not_trashed(&id)?;
         self.refuse_moved_chat(&id)?;
         let targets = self.admin_recipients(owner, &id, text, targets)?;
+        // Deck holds agents with less than Full access itself. One that has it is told.
+        let full = handle.checkpoint.lock().unwrap().snapshot.participants.iter()
+            .any(|p| targets.contains(&p.id) && p.access == apex_core::Access::Full);
+        let note = if full { crate::alfred::policy::note_for_agents(&self.personal_get(owner)?) } else { String::new() };
+        let text = format!("{text}{note}");
         let speaker = apex_core::Speaker::Bot(ParticipantId::new(format!("assistant:{owner}")));
         let batch = handle
             .runtime
             .begin_post_with_commit_keeping_default(
                 speaker,
-                text,
+                &text,
                 Some(targets),
                 true,
                 &|snapshot| self.commit_client_snapshot(&id, &handle, snapshot),

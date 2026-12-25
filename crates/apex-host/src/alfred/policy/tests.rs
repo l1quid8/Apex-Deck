@@ -128,3 +128,12 @@ fn another_agents_deletion_or_spending_is_never_waved_through() {
     assert!(approval_gate(&a, &task, &ask("edit", "Delete a.txt")).is_ok());
     assert!(approval_gate(&a, &task, &ask("spend", "Make a picture")).is_err());
 }
+
+#[test]
+fn agents_with_full_access_are_told_the_list() {
+    let mut a = assistant();
+    migrate(&mut a, 1);
+    assert_eq!(note_for_agents(&a), "\n\nAsk the user in this thread before any of these: Sending or publishing, Deleting for good.");
+    apply(&mut a, PolicyPatch { always_ask: Some(vec![Ask::Tidy]), ..Default::default() }, 2).unwrap();
+    assert_eq!(note_for_agents(&a), "", "renaming a thread is only Alfred's to do");
+}
