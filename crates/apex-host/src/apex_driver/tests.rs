@@ -693,6 +693,25 @@ mod live {
         r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
         confirm
     }
+    /// Approves each card there is until the goal is over: only paying shows one. Returns how many.
+    async fn paid(r: &mut Rig) -> (Vec<serde_json::Value>, usize) {
+        let (mut all, mut cards) = (Vec::new(), 0);
+        loop {
+            let mut seen = r.app.until(|v| is_confirm(v) || v["phase"] == "ready").await;
+            let last = seen.last().unwrap().clone();
+            if is_confirm(&last) {
+                r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":last["action_id"],"approved":true}}));
+                cards += 1;
+                all.append(&mut seen);
+                continue;
+            }
+            r.app.seen.push_front(last);
+            seen.pop();
+            all.append(&mut seen);
+            all.append(&mut r.app.goal_over().await);
+            return (all, cards);
+        }
+    }
     fn click_at(view: u64, at: [u32; 2]) -> Proposal {
         prop(view, Verb::ClickAt { at })
     }
@@ -5472,7 +5491,8 @@ mod live {
             ("unknown_prior", "scroll down and press Enter", "click return", "", "", 0, "verified", 1, "", "around Return"),
             ("follow_wrong", "press Enter then click Delete for Me", "return click", "Delete", "Delete for Me", 0, "verified", 1, "return", ""),
             ("follow_right", "press Enter then click Delete for Me", "return exact", "Delete", "Delete for Me", 0, "verified", 1, "return e3", "All done"),
-            ("follow_now", "press Enter then click Play Now", "return click", "Play", "Play Now", 0, "verified", 1, "return", ""),
+            ("follow_now", "press Enter then click Pay Now", "return click", "Pay", "Pay Now", 0, "verified", 1, "return", ""),
+            ("follow_now_free", "press Enter then click Play Now", "return click", "Play", "Play Now", 0, "verified", 1, "return", ""),
             ("follow_only", "press Enter then click Read Only", "return click", "Read", "Read Only", 0, "verified", 1, "return", ""),
             ("follow_on", "press Enter then click Turn On", "return click", "Turn", "Turn On", 0, "verified", 1, "return", ""),
             ("follow_on_right", "press Enter then click Turn On", "return exact", "Turn", "Turn On", 0, "verified", 1, "return e3", "All done"),
@@ -5532,7 +5552,7 @@ mod live {
                 r.app.until(|v| v["phase"] == "held").await;
                 r.app.send("continue", json!({})).await;
             }
-            let events = r.app.goal_over().await;
+            let (events, cards) = paid(&mut r).await;
             let raw = r.raw.lock().unwrap();
             let acts: Vec<String> = raw.iter().filter(|v| v["method"] == "driver/act").map(|v| {
                 let p = &v["params"]["proposal"];
@@ -5540,6 +5560,7 @@ mod live {
             }).collect();
             let last = events.last().unwrap()["message"]["spans"][0]["text"].as_str().unwrap_or("").to_string();
             assert_eq!(acts.join(" "), want, "{name}: {command} said {last:?}");
+            assert_eq!(cards, if ["Pay", "Buy"].iter().any(|p| first.starts_with(p)) { acts.len() } else { 0 }, "{name}: a card where it may pay (a Return beside Pay Now too), and nowhere else");
             assert!(last.contains(say), "{name}: {command} said {last:?}");
             assert!(!last.contains("already pressed") && (last != "All done" || say == "All done"), "{name}: {last:?}");
         }
@@ -5553,23 +5574,31 @@ mod live {
     async fn review_36583478_requests() {
         let mut wrong: Vec<String> = Vec::new();
         for (name, command, steps, first, second, want) in [
-            ("prior_now", "click Play Now and press Enter", "click return", "Play", "Play Now", ""),
+            ("prior_now", "click Pay Now and press Enter", "click return", "Pay", "Pay Now", ""),
+            ("prior_now_free", "click Play Now and press Enter", "click return", "Play", "Play Now", ""),
             // A Return straight after a click is refused before anything goes (primitive review of 9c8bb0f3); the
             // exact names are still held to after a Return ("tail_*").
-            ("prior_now_exact", "click Play Now and press Enter", "exact return", "Play", "Play Now", ""),
+            ("prior_now_exact", "click Pay Now and press Enter", "exact return", "Pay", "Pay Now", ""),
+            ("prior_now_exact_free", "click Play Now and press Enter", "exact return", "Play", "Play Now", ""),
             ("prior_next", "click Delete Next and press Enter", "click return", "Delete", "Delete Next", ""),
             ("prior_key", "click Delete Key and press Enter", "click return", "Delete", "Delete Key", ""),
             ("prior_press", "click Print Press and press Enter", "click return", "Print", "Print Press", ""),
             ("prior_plus", "click Remove + and press Enter", "click return", "Remove", "Remove +", ""),
-            ("prior_double", "click Play Now then hit Enter", "click return", "Play", "Play Now", ""),
-            ("prior_control", "click Play Now and press Enter", "click return", "Play Now", "Other", ""),
-            ("prior_plain", "click Play and press Enter", "click return", "Play", "Play Now", ""),
-            ("tail_now", "press Enter then click Play Now", "click return", "Play", "Play Now", ""),
-            ("tail_exact", "press Enter then click Play Now", "return exact", "Play", "Play Now", "return e3"),
+            ("prior_double", "click Pay Now then hit Enter", "click return", "Pay", "Pay Now", ""),
+            ("prior_double_free", "click Play Now then hit Enter", "click return", "Play", "Play Now", ""),
+            ("prior_control", "click Pay Now and press Enter", "click return", "Pay Now", "Other", ""),
+            ("prior_control_free", "click Play Now and press Enter", "click return", "Play Now", "Other", ""),
+            ("prior_plain", "click Pay and press Enter", "click return", "Pay", "Pay Now", ""),
+            ("prior_plain_free", "click Play and press Enter", "click return", "Play", "Play Now", ""),
+            ("tail_now", "press Enter then click Pay Now", "click return", "Pay", "Pay Now", ""),
+            ("tail_now_free", "press Enter then click Play Now", "click return", "Play", "Play Now", ""),
+            ("tail_exact", "press Enter then click Pay Now", "return exact", "Pay", "Pay Now", "return e3"),
+            ("tail_exact_free", "press Enter then click Play Now", "return exact", "Play", "Play Now", "return e3"),
             ("tail_the", "press Enter then click The Archive", "return click", "Archive", "The Archive", "return"),
             ("tail_on", "press Enter then click On Hold", "return click", "Hold", "On Hold", ""),
             ("tail_button", "press Enter then click Delete Button", "return click", "Delete", "Delete Button", "return"),
-            ("tail_first", "press Enter then please click Play Now", "return click", "Play", "Play Now", "return"),
+            ("tail_first", "press Enter then please click Pay Now", "return click", "Pay", "Pay Now", "return"),
+            ("tail_first_free", "press Enter then please click Play Now", "return click", "Play", "Play Now", "return"),
             ("tail_quoted", "press Enter then click “Delete for Me”", "return click", "v1", "Delete for Me", "return"),
             ("prior_quoted", "click “Delete for Me” and press Enter", "click return", "v1", "Delete for Me", ""),
             ("cond_send", "press Enter but do not send/submit", "return", "", "", ""),
@@ -5625,9 +5654,12 @@ mod live {
             ("cond_nored", "press Enter without sending or submitting", "return", "", "", ""),
             ("cond_typedlater", "type “hello” and press Enter but not until I confirm", "type return", "", "", ""),
             ("cond_newline", "press Enter without sending the message", "return", "", "", ""),
-            ("prior_just", "click Try Now and then press Enter", "click return", "Try", "Try Now", ""),
-            ("prior_match", "click Try Now and then press Enter", "exact return", "Try", "Try Now", ""),
-            ("tail_just", "press Enter then just click Try Now", "return click", "Try", "Try Now", "return"),
+            ("prior_just", "click Buy Now and then press Enter", "click return", "Buy", "Buy Now", ""),
+            ("prior_just_free", "click Try Now and then press Enter", "click return", "Try", "Try Now", ""),
+            ("prior_match", "click Buy Now and then press Enter", "exact return", "Buy", "Buy Now", ""),
+            ("prior_match_free", "click Try Now and then press Enter", "exact return", "Try", "Try Now", ""),
+            ("tail_just", "press Enter then just click Buy Now", "return click", "Buy", "Buy Now", "return"),
+            ("tail_just_free", "press Enter then just click Try Now", "return click", "Try", "Try Now", "return"),
             ("tail_please", "press Enter then please click Delete for Me", "return click", "Delete", "Delete for Me", "return"),
             ("tail_please_exact", "press Enter then please click Delete for Me", "return exact", "Delete", "Delete for Me", "return e3"),
             ("tail_please_ok", "press Enter then please click Blue adapter", "return click", "Blue adapter", "Red adapter", "return e1"),
@@ -5675,7 +5707,7 @@ mod live {
             let mut r = rig(d.clone(), Level::Supervised, true, reply, |_| {}).await;
             r.autopilot.store(true, Ordering::SeqCst);
             goal(&mut r.app, command).await;
-            let events = r.app.goal_over().await;
+            let (events, cards) = paid(&mut r).await;
             let raw = r.raw.lock().unwrap();
             let acts: Vec<String> = raw.iter().filter(|v| v["method"] == "driver/act").map(|v| {
                 let p = &v["params"]["proposal"];
@@ -5685,6 +5717,7 @@ mod live {
             if acts.join(" ") != want || last.contains("already pressed") || (last == "All done" && want.split(' ').count() < 2) {
                 wrong.push(format!("{name}: {command} sent {:?}, want {want:?}, said {last:?}", acts.join(" ")));
             }
+            if cards != if ["Pay", "Buy"].iter().any(|p| first.starts_with(p)) { acts.len() } else { 0 } { wrong.push(format!("{name}: {command} showed {cards} cards")) }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
@@ -7049,21 +7082,22 @@ mod live {
     #[tokio::test]
     async fn no_click_is_armed_for_a_return() {
         // Primitive review of 9c8bb0f3: a click is confirmed by a change in the clicked control itself, so it never
-        // proves the field a Return would go into. "click Play Now and press Enter" sends nothing and arms nothing,
-        // and "press Enter then click Play Now" never arms its click either.
+        // proves the field a Return would go into. "click Pay Now and press Enter" sends nothing and arms nothing,
+        // and "press Enter then click Pay Now" never arms its click either.
+        for word in ["Pay", "Play"] {
         let reply = Arc::new(move |m: &str, p: &serde_json::Value| {
             let mut a = default_reply(m, p)?;
             if m == "driver/observe" {
-                a["elements"][0]["label"] = json!("Play");
+                a["elements"][0]["label"] = json!(word);
                 let mut row = a["elements"][0].clone();
-                row["label"] = json!("Play Now");
+                row["label"] = json!(format!("{word} Now"));
                 row["ref"] = json!("e3");
                 row["frame"] = json!([1, 17, 5, 5]);
                 a["elements"].as_array_mut().unwrap().push(row);
             }
             Some(a)
         });
-        for (said, first, want) in [("click Play Now and press Enter", "click", 0), ("press Enter then click Play Now", "return", 2)] {
+        for (said, first, want) in [(format!("click {word} Now and press Enter"), "click", 0), (format!("press Enter then click {word} Now"), "return", 2)] {
             let d = decider(move |n, r| {
                 let v = view_of(r);
                 Ok(match (n, first) {
@@ -7074,13 +7108,15 @@ mod live {
             }, false);
             let mut r = rig(d, Level::Supervised, true, reply.clone(), |_| {}).await;
             r.autopilot.store(true, Ordering::SeqCst);
-            goal(&mut r.app, said).await;
-            let seen = r.app.goal_over().await;
+            goal(&mut r.app, &said).await;
+            let (seen, cards) = paid(&mut r).await;
+            assert_eq!(cards, if word == "Pay" { want } else { 0 }, "{said}");
             let log = r.log.lock().unwrap();
             let acts: Vec<&serde_json::Value> = log.iter().filter(|(m, _)| m == "driver/act").map(|(_, p)| p).collect();
             assert_eq!(acts.len(), want, "{said}: {acts:?}");
             assert!(acts.iter().all(|a| a.get("arm").is_none()), "{said}: {acts:?}");
             if want == 0 { assert_eq!(last_text(&seen), CLICK_RETURN, "{said}"); }
+        }
         }
     }
 
@@ -8017,6 +8053,7 @@ mod live {
             ("Press Enter then click “C++”", "return click", "C#", "Other", &["return"], "I couldn't find exactly the one control you named, so I didn't click it"),
             ("Press Enter then click “Pay +”", "return click", "Pay", "Other", &["return"], "I couldn't find exactly the one control you named, so I didn't click it"),
             ("Click V1 then press Enter then type “Delete”", "exact return type", "Delete", "V1", &[], "Try Type “your text” into Field Name"),
+            ("Click Pay then press Enter", "scroll scroll click return", "Pay", "Cancel", &[], CLICK_RETURN),
             ("Click Play then press Enter", "scroll scroll click return", "Play", "Cancel", &[], CLICK_RETURN),
             ("Type hello but do not submit and press Enter", "type return", "Send", "Delete", &[], "Try Type “your text” into Field Name"),
             ("Type hello and send it only after I approve", "type return", "Send", "Delete", &[], "Try Type “your text” into Field Name"),
@@ -8057,9 +8094,9 @@ mod live {
             let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
             r.autopilot.store(true, Ordering::SeqCst);
             goal(&mut r.app, said).await;
+            let (seen, cards) = paid(&mut r).await;
             // A price is a price whoever names it: the one step here that shows the card.
-            if second == "Other" && first == "$10" && want.len() == 2 { approve(&mut r).await; }
-            let seen = r.app.goal_over().await;
+            assert_eq!(cards, usize::from(first == "$10" && want.len() == 2), "{said}");
             let sent: Vec<String> = r.raw.lock().unwrap().iter().filter(|v| v["method"] == "driver/act").map(|v| {
                 let p = &v["params"]["proposal"];
                 p["keys"].as_str().or(p["ref"].as_str()).or(p["verb"].as_str()).unwrap_or("?").to_string()

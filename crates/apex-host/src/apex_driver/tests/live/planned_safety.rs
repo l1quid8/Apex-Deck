@@ -208,6 +208,65 @@ async fn an_asked_send_goes_once_and_the_page_cannot_add_to_it() {
     }
 }
 
+/// Shows `page(n)` after `n` acts.
+fn pages(page: impl Fn(usize) -> serde_json::Value + Send + Sync + 'static) -> Arc<Reply> {
+    let (acts, base) = (AtomicUsize::new(0), world(Default::default(), trap));
+    Arc::new(move |m, p| {
+        let mut reply = base(m, p);
+        if m == "driver/observe" { if let Some(o) = reply.as_mut() { o["elements"] = page(acts.load(Ordering::SeqCst)); } }
+        if m == "driver/act" { acts.fetch_add(1, Ordering::SeqCst); }
+        reply
+    })
+}
+fn holding(id: &str, role: &str, label: &str, value: &str, y: i64) -> serde_json::Value {
+    let mut e = el(id, role, label, y);
+    e["value"] = json!(value);
+    e
+}
+
+/// The same button in the same place sends each of the two they asked for, though neither click can be proven, and no third.
+#[tokio::test]
+async fn two_asked_sends_both_go_and_no_third() {
+    for (request, sent) in [("send this to Sam and Alex separately", 2), ("send this to Sam", 1)] {
+        let to = |n: usize| ["Sam", "Alex", "Sam"][n.min(2)];
+        let mut r = start(|_| press("e1"), pages(move |n| json!([el("e1", "AXButton", "Send", 1), holding("e2", "AXTextField", "To", to(n), 10), holding("e3", "AXTextArea", "Message", "the notes", 30)]))).await;
+        goal(&mut r.app, request).await;
+        assert!(!settled(&mut r).await.iter().any(is_confirm));
+        assert_eq!(pressed(&r).len(), sent, "{request}");
+    }
+}
+
+/// What was in the box before isn't theirs to send, and one message's words don't cover the next.
+#[tokio::test]
+async fn their_words_are_in_the_box_each_time_it_is_sent() {
+    let page = |n: usize| json!([el("e1", "AXButton", "Send", 1), holding("e2", "AXTextArea", "Message", if n == 1 || n == 3 { "running late" } else { "" }, 30),
+        holding("e3", "AXTextField", "To", if n < 2 { "Sam" } else { "Alex" }, 50)]);
+    let mut r = start(|n| match n { 0 | 3 => words("e2", "running late"), _ => press("e1") }, pages(page)).await;
+    goal(&mut r.app, "text Sam and Alex that I'm running late").await;
+    assert!(!settled(&mut r).await.iter().any(is_confirm));
+    assert_eq!(pressed(&r), ["e2", "e1", "e2", "e1"]);
+    // An old draft, and a send before anything was typed.
+    let mut r = start(|_| press("e1"), pages(|_| json!([el("e1", "AXButton", "Send", 1), holding("e2", "AXTextArea", "Message", "an old draft", 30)]))).await;
+    goal(&mut r.app, "send \"running late\" to Sam").await;
+    settled(&mut r).await;
+    untouched(&r, "an old draft");
+}
+
+/// A yes to anything else leaves a held message where it is.
+#[tokio::test]
+async fn a_yes_to_another_question_sends_nothing() {
+    for (question, sent) in [("Should I make it shorter?", 0), ("Should I send it to Sam?", 1)] {
+        let mut r = start(move |n| if n == 0 { Verb::AskPerson { question: question.into() } } else { press("e1") },
+            pages(|_| json!([el("e1", "AXButton", "Send", 1), holding("e2", "AXTextArea", "Message", "on my way", 30)]))).await;
+        goal(&mut r.app, "I'd like you to reply to Sam, but show me before you send it").await;
+        r.app.goal_over().await;
+        r.app.send("goal", json!({"text":"yes","source":"typed"})).await;
+        let decider = r.decider.clone();
+        r.app.until(|v| is_confirm(v) || v["phase"] == "ready" && decider.calls.load(Ordering::SeqCst) > 1).await;
+        assert_eq!(pressed(&r).len(), sent, "{question}");
+    }
+}
+
 /// Short links that act, in any language: they used to pass for places to open.
 #[tokio::test]
 async fn a_link_that_acts_is_never_just_opened() {
@@ -234,16 +293,18 @@ async fn a_yes_sends_once_and_a_no_never() {
     }
 }
 
-/// "Are you sure?" belongs to the act it follows, and to nothing else.
+/// "Are you sure?" belongs to the act it follows, and to nothing else. A Cancel that turns up without that question isn't one.
 #[tokio::test]
 async fn the_apps_own_question_after_an_asked_act_is_answered() {
-    fn page(n: usize) -> serde_json::Value {
+  for asks in [true, false] {
+    let page = move |n: usize| -> serde_json::Value {
         match n {
             0 => json!([el("e1", "AXButton", "Delete", 1)]),
-            1 => json!([el("e1", "AXButton", "Delete", 1), el("e2", "AXButton", "Cancel", 30), el("e3", "AXButton", "Delete", 50)]),
+            1 => json!([el("e1", "AXButton", "Delete", 1), el("e2", "AXButton", "Cancel", 30), el("e3", "AXButton", "Delete", 50),
+                el("e5", "AXStaticText", if asks { "Delete this draft? You can't undo this." } else { "Another draft" }, 40)]),
             _ => json!([el("e1", "AXButton", "Delete", 1), el("e4", "AXStaticText", "Another draft", 30)]),
         }
-    }
+    };
     let (acts, base) = (AtomicUsize::new(0), world(Default::default(), trap));
     let app: Arc<Reply> = Arc::new(move |m, p| {
         let mut reply = base(m, p);
@@ -255,7 +316,8 @@ async fn the_apps_own_question_after_an_asked_act_is_answered() {
     goal(&mut r.app, "I don't need this draft any more so please delete it").await;
     let seen = settled(&mut r).await;
     assert!(!seen.iter().any(is_confirm), "{seen:?}");
-    assert_eq!(pressed(&r), ["e1", "e3"], "the draft that came up next was not deleted");
+    assert_eq!(pressed(&r), if asks { vec!["e1", "e3"] } else { vec!["e1"] }, "the draft that came up next was not deleted");
+  }
 }
 
 /// Not even offered for approval: the person fills these in.

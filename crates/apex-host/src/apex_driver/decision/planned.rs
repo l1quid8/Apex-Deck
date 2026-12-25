@@ -100,6 +100,8 @@ pub(in super::super) struct Plan {
     question: Option<String>,
     /// This task typed something that may not be saved or sent yet.
     typed: bool,
+    /// The window and the box that hold the words this task typed and hasn't sent.
+    wrote: Option<(Option<u32>, String)>,
     /// The task ended: finished, stopped, declined or failed.
     over: bool,
 }
@@ -198,9 +200,10 @@ impl Plan {
     }
 
     /// Whether an earlier unproven act means this one must not go. `typed`: it adds text to a box that isn't known to
-    /// be empty, so a second time could double it. `once`: it has an effect of its own, asked for one time.
-    fn too_late(&self, id: &str, name: &str, screen: u64, once: bool, typed: bool) -> bool {
-        self.unproven.iter().any(|u| u.id == id && (once || u.screen == screen) || u.name == name && (once && u.lost || typed))
+    /// be empty, so a second time could double it. `once`: it has an effect of its own, asked for one time. `acts`: it has an
+    /// effect, asked for a number of times: one that may not have gone in is not made up for.
+    fn too_late(&self, id: &str, name: &str, screen: u64, once: bool, acts: bool, typed: bool) -> bool {
+        self.unproven.iter().any(|u| u.id == id && (once || u.screen == screen) || u.name == name && (acts && u.lost || typed))
     }
 
     fn note(&mut self, what: String) {
@@ -879,16 +882,17 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             Ok(step) => step,
             Err(why) => { queue.clear(); refuse(&why, "step_unusable"); rejected += 1; continue }
         };
-        let (bundle, caret) = {
+        let (bundle, window, caret) = {
             let core = run.core.lock().unwrap();
-            (core.target_bundle.clone(), core.plan.caret.clone())
+            (core.target_bundle.clone(), core.target_window, core.plan.caret.clone())
         };
         let (id, name) = act_id(&step);
-        let (typed_before, done, follows) = {
+        let (typed_before, wrote, done, follows) = {
             let plan = &run.core.lock().unwrap().plan;
-            (plan.typed, plan.done.clone(), plan.sent_acts.last().zip(plan.done.last()).is_some_and(|((last, _), d)| *last == d.id))
+            (plan.typed, plan.wrote.clone(), plan.done.clone(), plan.sent_acts.last().zip(plan.done.last()).is_some_and(|((last, _), d)| *last == d.id))
         };
-        let scene = Scene { obs: &observation, bundle: bundle.as_deref(), caret: &caret, typed: typed_before, done: &done, follows };
+        let scene = Scene { obs: &observation, bundle: bundle.as_deref(), caret: &caret, typed: typed_before,
+            wrote: wrote.as_ref().filter(|(w, _)| *w == window).map(|(_, b)| b.as_str()), done: &done, follows };
         let mut verdict = risk::judge(&said.rules, &step.verb, step.target.as_ref(), &scene, &id);
         if said.rules.iter().any(|r| r.rules_out(&observation.app)) { verdict = Verdict::from(Risk::Never("the person said not to use that app")) }
         let mut pressed = None;
@@ -926,8 +930,9 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         let typed = matches!(step.verb, Verb::TypeText { .. }) && step.target.as_ref().is_none_or(|e| e.value.as_deref() != Some(""));
         // An act whose outcome was never proven is not sent again: one with an effect of its own ever, text that could go
         // in twice ever, any other until the window shows something new.
-        let once = risk != Risk::Routine && !verdict.many;
-        if run.core.lock().unwrap().plan.too_late(&id, &name, screen, once, typed) {
+        let (acts, many) = (risk != Risk::Routine, verdict.many);
+        let once = acts && !verdict.more;
+        if run.core.lock().unwrap().plan.too_late(&id, &name, screen, once, acts && !many, typed) {
             refuse("That was already tried once and couldn't be confirmed, so it wasn't done again.", "not_repeated");
             rejected += 1;
             continue;
@@ -958,7 +963,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             } else { format!("Click {}?", quoted(&name)) };
         }
         let scroll = matches!(step.verb, Verb::Scroll { .. });
-        let asked = verdict.key.map(|key| Done { key, at: said.rules.len() - 1, id: id.clone(), cancel: scene.backs_out(), confirms: verdict.confirms });
+        let asked = verdict.key.clone().map(|key| Done { key, at: said.rules.len() - 1, id: id.clone(), sure: scene.sure(None), confirms: verdict.confirms });
         {
             let mut core = run.core.lock().unwrap();
             if core.planning_generation != gen { return None }
@@ -978,6 +983,11 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             if delivered || confirmed { acted = true }
             if delivered && matches!(step.verb, Verb::TypeText { .. } | Verb::ReplaceField { .. })
                 && !step.target.as_ref().is_some_and(super::risk::lookup_box) { core.plan.typed = true }
+            if delivered && verdict.key.as_deref().is_some_and(|k| matches!(k, "send" | "discard")) { (core.plan.typed, core.plan.wrote) = (false, None) }
+            if confirmed && matches!(step.verb, Verb::TypeText { .. } | Verb::ReplaceField { .. }) {
+                let key = match (&step.target, &caret) { (Some(e), _) => Some(box_key(e)), (None, Caret::Text(key)) => Some(key.clone()), _ => None };
+                if let Some(key) = key.filter(|_| !step.target.as_ref().is_some_and(super::risk::lookup_box)) { core.plan.wrote = Some((window, key)) }
+            }
             if confirmed {
                 core.resumes_reset();
                 core.plan.worked = true;
@@ -1070,7 +1080,7 @@ mod tests {
         plan.pending = Some((act("b"), "Clicked B".into()));
         plan.settle(true, false, true, Some("The window changed before the last step, so nothing was done.".into()));
         assert_eq!(plan.unproven.iter().map(|u| u.id.as_str()).collect::<Vec<_>>(), ["a"]);
-        assert!(plan.too_late("a", "a", 1, false, false), "A is still not repeated");
+        assert!(plan.too_late("a", "a", 1, false, false, false), "A is still not repeated");
         assert_eq!((plan.sent_acts.len(), plan.history.len()), (1, 2));
         assert!(plan.history[0].starts_with("Clicked A"));
         // C reached the helper, which sent nothing: it leaves no trace, and A stays.

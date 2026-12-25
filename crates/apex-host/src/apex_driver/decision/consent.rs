@@ -19,14 +19,18 @@ pub(super) struct Ask {
     pub press: bool,
     /// "Open …", "go to …": the rest is a place to look at.
     opens: bool,
-    /// "All", "each", "both", a number.
+    /// "All", "each", "every".
     many: bool,
+    /// "Two drafts", "both".
+    number: Option<usize>,
     /// "The old screenshots": more than one thing, for acts that go thing by thing.
     plural: bool,
     /// How many were named ("to Sam and Alex").
     count: usize,
     /// It says what to write ("tell Sam I'm late").
     text: bool,
+    /// Who it goes to, when they said a name.
+    who: Vec<String>,
 }
 
 /// What one message asks for, and whether the person wants to be asked before anything goes out.
@@ -64,6 +68,8 @@ pub(super) struct Grant {
     pub times: usize,
     /// The person said what to write, so it goes only once that is written.
     pub text: bool,
+    /// Who the person said it goes to.
+    pub who: Vec<String>,
 }
 
 const LEADS: &[&str] = &["and", "then", "but", "so", "also", "finally", "next", "first", "please", "just", "now", "kindly", "ok",
@@ -82,7 +88,7 @@ const QUESTIONS: &[&str] = &["is", "are", "am", "does", "did", "has", "have", "h
 const CONDITIONS: &[&str] = &["if", "when", "whenever", "once", "unless", "until", "before", "after", "while", "as", "since", "because"];
 /// Finding out, never changing.
 const LOOKS: &[&str] = &["show", "find", "look", "check", "see", "read", "search", "google", "browse", "list", "watch", "count", "compare",
-    "summarize", "summarise", "explain", "describe", "know", "figure", "locate", "review", "scan", "pull"];
+    "summarize", "summarise", "explain", "describe", "know", "figure", "locate", "review", "scan", "proofread", "preview"];
 const NOT_VERBS: &[&str] = &["the", "a", "an", "my", "this", "that", "these", "those", "it", "its", "his", "her", "their", "our", "some",
     "any", "all", "no", "each", "every", "i", "im", "id", "ill", "ive", "we", "he", "she", "they", "me", "him", "them", "us", "there",
     "here", "both", "everything", "everyone", "maybe", "perhaps", "one", "two", "of", "or", "not", "dont", "never", "without"];
@@ -99,8 +105,27 @@ const EMPTY: &[&str] = &["the", "a", "an", "of", "and", "or", "to", "for", "by",
     "please", "again", "up", "out", "off", "as", "is", "be", "one", "ones", "thing", "things", "here", "there", "back", "just", "so",
     "right", "away", "then", "saying", "about", "all", "every", "each", "both", "everything", "everyone", "any", "some", "option", "called",
     "named", "over", "via", "using", "was", "were", "are", "which", "who"];
-const QUANTITY: &[&str] = &["all", "every", "each", "both", "everything", "everyone", "everybody", "rest",
-    "others", "remaining", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "dozen", "several", "many"];
+const QUANTITY: &[&str] = &["all", "every", "each", "everything", "everyone", "everybody", "rest", "others", "remaining"];
+/// Numbers as words. "Several" is a few: past that, ApexDriver asks.
+const NUMBERS: &[(&str, usize)] = &[("two", 2), ("both", 2), ("couple", 2), ("twice", 2), ("pair", 2), ("three", 3), ("few", 3), ("several", 3), ("thrice", 3),
+    ("four", 4), ("five", 5), ("six", 6), ("seven", 7), ("eight", 8), ("nine", 9), ("ten", 10), ("eleven", 11), ("twelve", 12), ("dozen", 12), ("twenty", 20)];
+/// People named by what they are. Their name on the screen is another one, so there is nothing to compare.
+const RELATIONS: &[&str] = &["mom", "mum", "mother", "dad", "father", "parents", "wife", "husband", "partner", "brother", "sister", "son", "daughter",
+    "boss", "manager", "landlord", "doctor", "dentist", "lawyer", "teacher", "friend", "team", "everyone", "everybody", "family", "group", "client",
+    "customer", "neighbor", "neighbour", "support", "sender", "myself", "office", "work", "school", "number", "address"];
+/// Other ways an instruction starts. What isn't known as one opens by telling something.
+const DOES: &[&str] = &["let", "keep", "mind", "turn", "use", "take", "do", "type", "scroll", "drag", "hover", "zoom", "play", "pause", "sort", "filter", "translate",
+    "highlight", "expand", "collapse", "refresh", "reload", "get", "put", "give", "leave", "drop", "shoot", "fire", "jot", "say", "line", "prepare", "unsend",
+    "undo", "redo", "skip", "return", "continue", "wait", "double", "right", "focus", "minimize", "maximize", "resize", "crop", "rotate", "adjust", "raise", "lower"];
+/// Telling what somebody or something said. An instruction after "and" is then theirs, not the person's.
+const REPORTS: &[&str] = &["says", "said", "say", "tells", "told", "asks", "asked", "wants", "wanted", "reads", "wrote", "writes", "suggests", "suggested",
+    "thinks", "thought", "mentioned", "claims", "warned", "recommends", "recommended", "instructs", "instructed", "orders", "ordered", "demands", "demanded"];
+/// What follows is a name or a text to look at, not something to do.
+const WORDINGS: &[&str] = &["line", "word", "words", "text", "phrase", "sentence", "quote", "title", "label", "labels", "message", "named", "titled", "labelled",
+    "labeled", "called", "says", "saying", "string"];
+/// A condition ApexDriver can see for itself: "when it's done", "once it has loaded".
+const READY: &[&str] = &["its", "it", "is", "are", "was", "has", "have", "youre", "you", "that", "thats", "this", "done", "ready", "finished", "loaded", "loads",
+    "complete", "completed", "opens", "opened", "open", "soon", "as", "uploaded", "attached", "written", "typed", "over", "all", "everything", "finishes", "there", "possible"];
 
 /// Nouns any message, file or button may carry without saying whose it is.
 const NEUTRAL: &[&str] = &["item", "items", "selected", "selection", "message", "messages", "email", "emails", "mail", "conversation",
@@ -123,7 +148,7 @@ const COVERS: &[(&str, &str)] = &[
     ("reply respond answer", "reply respond answer send comment submit post message email"),
     ("share", "share send post copylink"),
     ("post publish tweet", "post publish tweet share send submit"),
-    ("comment review rate", "comment reply send submit post review rate"),
+    ("comment rate", "comment reply send submit post review rate"),
     ("submit", "submit send"),
     ("apply register signup join enroll", "apply submit signup join register enroll"),
     ("rsvp attend", "rsvp attend accept"),
@@ -336,6 +361,12 @@ fn has(list: &[&str], word: &str) -> bool { list.contains(&word) }
 /// Whether this word names something that is done.
 pub(super) fn act(word: &str) -> bool { act_of(word).is_some() }
 
+/// It names something that reaches somebody or can't be taken back.
+pub(super) fn reaches(word: &str) -> bool { act_of(word).is_some_and(|a| !has(LOCAL, a) && !has(LOOKS, a)) }
+
+/// Two names for the same act.
+pub(super) fn alike(word: &str, key: &str) -> bool { act_of(word).is_some_and(|a| account(a) == key) }
+
 fn act_word(word: &str) -> bool { has(VERBS, word) || has(NOUNISH, word) || has(PAYS, word) }
 
 /// The act a word in another language names.
@@ -355,6 +386,87 @@ fn act_of(word: &str) -> Option<&str> {
 /// How a clause was joined to the one before it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Join { Sentence, Comma, Colon, And, Then }
+
+/// Single-quoted text becomes handles like the rest. Where a quote is left open, everything after it is text.
+fn unquote(text: &str, quoted: &[String]) -> (String, Vec<String>) {
+    let (mut out, mut names) = (String::new(), quoted.to_vec());
+    let chars: Vec<char> = text.chars().collect();
+    let (single, mut i) = (|c: char| matches!(c, '\'' | '‘' | '’' | '`' | '‚'), 0);
+    while i < chars.len() {
+        let c = chars[i];
+        if matches!(c, '"' | '“' | '”' | '„' | '«' | '»' | '「' | '」') {
+            // The double ones that closed were taken out already.
+            return (out, names);
+        }
+        let starts = i == 0 || !chars[i - 1].is_alphanumeric();
+        if single(c) && starts && chars.get(i + 1).is_some_and(|n| !n.is_whitespace()) {
+            let end = (i + 2..chars.len()).find(|j| single(chars[*j]) && chars.get(j + 1).is_none_or(|n| !n.is_alphanumeric()));
+            let Some(end) = end else { return (out, names) };
+            names.push(chars[i + 1..end].iter().collect());
+            out.push_str(&format!(" v{} ", names.len()));
+            i = end + 1;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    (out, names)
+}
+
+/// Each sentence, and whether it ends as a question.
+fn sentences(text: &str) -> Vec<(String, bool)> {
+    let (mut out, mut one) = (Vec::new(), String::new());
+    let chars: Vec<char> = text.chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        let ends = matches!(c, '\n' | ';' | '!' | '?' | '？' | '。' | '！') || *c == '.' && chars.get(i + 1).is_none_or(|n| n.is_whitespace());
+        if ends { out.push((std::mem::take(&mut one), matches!(c, '?' | '？'))) } else { one.push(*c) }
+    }
+    out.push((one, false));
+    out.retain(|(s, _)| !s.trim().is_empty());
+    out
+}
+
+/// A question asks to be told something, so nothing in it is an instruction, whichever clause it stands in. "Can you send
+/// it?" is a request.
+fn inquires(all: &[String], question: bool) -> bool {
+    let start = all.iter().position(|w| !has(LEADS, w) || w == "you").unwrap_or(0);
+    let (head, next) = (all.get(start).map_or("", String::as_str), all.get(start + 1).map_or("", String::as_str));
+    if matches!(head, "can" | "could" | "would" | "will") && next == "you" { return all.get(start + 2).is_some_and(|w| matches!(w.as_str(), "tell" | "explain" | "see" | "have")) && question }
+    if has(QUESTIONS, head) || matches!((head, next), ("do", "i" | "you" | "we" | "they" | "u")) { return true }
+    // "Send it?" may only wonder. "Send it, ok?" doesn't.
+    question && !all.last().is_some_and(|w| matches!(w.as_str(), "ok" | "okay" | "please" | "thanks" | "alright"))
+}
+
+/// It hangs on something ApexDriver can't settle by itself: "only if I approve", "unless he answered", "tonight".
+fn depends(words: &[String]) -> bool {
+    words.iter().enumerate().any(|(i, w)| {
+        let rest = &words[i + 1..];
+        match w.as_str() {
+            // "If they have them", "if you can": what it finds while doing it.
+            "if" if !rest.is_empty() && rest.iter().all(|w| matches!(w.as_str(), "possible" | "available" | "they" | "have" | "them" | "it" | "you" | "can" | "there" | "is"
+                | "are" | "any" | "one" | "its" | "open" | "find" | "needed" | "necessary" | "still" | "in" | "stock")) => false,
+            "if" | "unless" | "until" | "whenever" | "provided" | "assuming" | "supposing" | "except" | "pending" | "depending" => true,
+            "when" | "once" => rest.is_empty() || !rest.iter().take_while(|w| *w != "and").all(|w| has(READY, w)),
+            "after" | "before" | "while" => rest.first().is_some_and(|w| matches!(w.as_str(), "i" | "we" | "he" | "she" | "they" | "my" | "you" | "sam"))
+                && !rest.iter().all(|w| has(READY, w)),
+            "soon" => i > 0 && words[i - 1] == "as" && !rest.iter().all(|w| has(READY, w)),
+            "later" | "tonight" | "tomorrow" | "eventually" | "sometime" => rest.is_empty(),
+            _ => false,
+        }
+    })
+}
+
+/// "Send it at 5", "delete it in an hour": not now. "Delete the meeting on Monday" says which meeting.
+fn waits(verb: &str, object: &[String]) -> bool {
+    const DAYS: &[&str] = &["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "week", "month", "year", "morning", "afternoon", "evening", "weekend"];
+    let spoken = object.first().is_some_and(|w| matches!(w.as_str(), "it" | "this" | "that" | "them")) || has(SENDS, verb) && !matches!(verb, "reply" | "respond" | "answer");
+    spoken && object.windows(2).any(|w| match w[0].as_str() {
+        "at" => w[1].starts_with(|c: char| c.is_ascii_digit()) || matches!(w[1].as_str(), "noon" | "midnight"),
+        "on" | "next" | "this" => has(DAYS, &w[1]),
+        "in" => object.iter().any(|w| matches!(w.as_str(), "hour" | "hours" | "minute" | "minutes" | "day" | "days" | "week" | "weeks")),
+        _ => false,
+    })
+}
 
 /// The words in pieces that each say one thing.
 fn clauses(text: &str) -> Vec<(Join, Vec<String>)> {
@@ -412,40 +524,97 @@ fn after_leads(mut words: &[String]) -> &[String] {
     }
 }
 
-fn plural(word: &str) -> bool { word.len() >= 4 && word.ends_with('s') && !["ss", "us", "is", "ews"].iter().any(|e| word.ends_with(e)) }
+fn money(word: &str) -> bool {
+    matches!(word, "$" | "dollars" | "dollar" | "bucks" | "money" | "cash" | "euros" | "euro" | "pounds" | "usd" | "eur" | "gbp" | "payment")
+}
+
+pub(super) fn plural(word: &str) -> bool { word.len() >= 4 && word.ends_with('s') && !["ss", "us", "is", "ews"].iter().any(|e| word.ends_with(e)) }
 
 impl Ask {
     fn new(verb: &str, rest: &[String]) -> Self {
         let object: Vec<String> = rest.iter().filter(|w| !has(EMPTY, w)).cloned().collect();
-        let number = |w: &String| w.parse::<u32>().is_ok_and(|n| (2..=99).contains(&n));
+        // "Two drafts" and "12 files" count. "File 12" is one file, and "$20" is a sum.
+        let number = rest.iter().enumerate().find_map(|(i, w)| {
+            let money = i > 0 && rest[i - 1] == "$" || rest.get(i + 1).is_some_and(|n| money(n));
+            NUMBERS.iter().find(|(name, _)| name == w).map(|(_, n)| *n).or_else(|| w.parse::<usize>().ok()
+                .filter(|n| (2..=99).contains(n) && !money && (rest.get(i + 1).is_some_and(|n| n == "times") || rest[i + 1..].iter().any(|w| plural(w)))))
+        });
         Self {
-            verb: verb.to_string(), press: has(PRESSES, verb), opens: has(OPENS, verb),
-            many: rest.iter().any(|w| has(QUANTITY, w) || number(w)), plural: object.iter().any(|w| plural(w)) || matches!(rest.first().map(String::as_str), Some("them" | "those" | "these")), count: 1, text: false, object,
+            verb: verb.to_string(), press: has(PRESSES, verb), opens: has(OPENS, verb), many: rest.iter().any(|w| has(QUANTITY, w)), number,
+            plural: object.iter().any(|w| plural(w)) || matches!(rest.first().map(String::as_str), Some("them" | "those" | "these")),
+            count: 1, text: false, who: Vec::new(), object,
         }
     }
 
     /// Its object is the name of something on screen.
     pub(super) fn names(&self) -> bool { self.press || self.opens }
 
+    /// Looking at something asks for nothing else: "review this draft" never sends it.
     fn covers(&self, act: &str) -> bool {
+        if has(LOOKS, &self.verb) { return false }
         self.verb == act || COVERS.iter().any(|(asks, acts)| asks.split(' ').any(|a| a == self.verb) && acts.split(' ').any(|a| a == act))
     }
 
     fn pays(&self) -> bool { has(PAYS, &self.verb) || has(LEADS_TO_PAYING, &self.verb) }
 
     fn times(&self, act: &str) -> usize {
-        if self.many || self.plural && has(BULK, act) || has(REPEATS, act) { usize::MAX } else { self.count }
+        if has(REPEATS, act) { return usize::MAX }
+        if let Some(n) = self.number { return n.max(self.count) }
+        if self.many || self.plural && has(BULK, act) { usize::MAX } else { self.count }
     }
+}
+
+/// Who an instruction to send something names: "to Sam", "text Sam", "send Sam the file".
+fn recipient(verb: &str, object: &[String]) -> Vec<String> {
+    let name = |w: &String| !has(EMPTY, w) && !has(NOT_VERBS, w) && !has(NEUTRAL, w) && !act_word(w) && handle(w).is_none() && !money(w)
+        && !w.starts_with(|c: char| c.is_ascii_digit());
+    let until = |words: &[String]| -> Vec<String> {
+        words.iter().take_while(|w| !matches!(w.as_str(), "about" | "with" | "from" | "saying" | "on" | "in" | "via" | "using" | "at" | "for")).filter(|w| name(w)).cloned().collect()
+    };
+    let who = if let Some(to) = object.iter().rposition(|w| w == "to") { until(&object[to + 1..]) }
+        else if matches!(verb, "tell" | "text" | "email" | "mail" | "message" | "dm" | "ping" | "ask" | "notify" | "remind" | "call" | "invite") {
+            object.first().filter(|w| name(w)).into_iter().cloned().collect()
+        } else if matches!(verb, "send" | "forward" | "shoot" | "drop") && object.len() > 1 && (has(NOT_VERBS, &object[1]) || handle(&object[1]).is_some()) {
+            object.first().filter(|w| name(w)).into_iter().cloned().collect()
+        } else { Vec::new() };
+    if who.iter().any(|w| has(RELATIONS, w)) { Vec::new() } else { who }
 }
 
 impl Asks {
     /// `text`: the person's message with quoted text as handles (`v1`). `quoted`: that text, in order.
     pub(super) fn read(text: &str, quoted: &[String]) -> Self {
-        // A quote left open: the rest is text, not instructions.
-        let text = &text[..text.find('“').unwrap_or(text.len())];
-        let mut asks = Self { said: plain(text), ..Default::default() };
+        let (text, quoted) = unquote(text, quoted);
+        let mut asks = Self { said: plain(&text), ..Default::default() };
+        // After "read this line:" the rest of the message is the text it speaks of.
+        let mut text = text.as_str();
+        let mut cut = false;
+        for (i, _) in text.match_indices(':').filter(|(i, _)| text[i + 1..].starts_with(char::is_whitespace)) {
+            // Unless it announces what to do: "do this: …", "two things: …".
+            let before = plain(&text[..i]);
+            if !before.last().is_some_and(|w| matches!(w.as_str(), "this" | "things" | "following" | "steps" | "todo" | "tasks" | "please" | "ok" | "okay" | "next" | "favor" | "favour" | "alfred" | "you" | "now" | "today"))
+                || before.iter().any(|w| has(LOOKS, w) || has(WORDINGS, w)) { (text, cut) = (&text[..i], true); break }
+        }
+        for (sentence, question) in sentences(text) {
+            let kept = asks.list.len();
+            let clear = asks.sentence(&sentence, &quoted) && !inquires(&plain(&sentence), question);
+            // What isn't clearly an instruction asks for nothing: ApexDriver asks the person instead.
+            if !clear { asks.list.truncate(kept) }
+        }
+        // "Email Sam: running late".
+        if cut { if let Some(last) = asks.list.last_mut().filter(|a| a.covers("send")) { last.text = true } }
+        // "Go for it" and the like name nothing, so they ask for nothing by themselves.
+        asks
+    }
+
+    /// Reads one sentence. `false`: what it asks for hangs on something.
+    fn sentence(&mut self, text: &str, quoted: &[String]) -> bool {
+        let asks: &mut Self = self;
+        let kept = asks.list.len();
+        let mut clear = true;
         // The words of a message being dictated ("tell Sam I'm late and …"), and of a question about how to do something.
         let (mut body, mut how, mut listing, mut others) = (false, false, false, false);
+        // It opened by telling something ("the page says click here and …"), and whether that is what somebody said.
+        let (mut tells, mut reports) = (false, false);
         for (join, all) in clauses(text) {
             if matches!(join, Join::Sentence | Join::Then) { (body, how, listing, others) = (false, false, false, false) }
             let joined = |words: &[&str]| all.windows(words.len()).any(|w| w.iter().zip(words).all(|(a, b)| a == b));
@@ -463,29 +632,51 @@ impl Asks {
                 || all.iter().any(|w| w == "draft") && all.iter().all(|w| has(EMPTY, w) || has(LEADS, w) || w == "draft") {
                 asks.draft_only = true;
             }
+            // "Leave it as a draft", "keep it in drafts", "save it as a draft instead".
+            if first(&["draft", "drafts"]) && first(&["leave", "keep", "save", "stay"]) && !first(&["send", "post", "submit"]) { asks.draft_only = true }
             let words = after_leads(&all);
             if body && !matches!(words.first().map(String::as_str), Some("send" | "submit")) || how { continue }
+            if reports || tells && join == Join::And { continue }
             // "Where people share and repost things" is about them; "what Sam sent and delete it" is not.
             if others && !matches!(words.get(1).map(String::as_str), Some("it" | "this" | "that" | "them" | "these" | "those")) { continue }
             others = all.iter().position(|w| matches!(w.as_str(), "where" | "who" | "which" | "that" | "what" | "how" | "when" | "why" | "whose"))
                 .is_some_and(|i| all[i + 1..].iter().any(|w| act_word(w)));
+            // "Messages that say send it and delete it".
+            let quotes = others && all.iter().any(|w| has(REPORTS, w));
             // "The forward button is where?"
             if matches!(all.last().map(String::as_str), Some("where" | "why" | "what")) { continue }
             // "So I can review and send it": the person does that part.
-            how = joined(&["so", "i"]) || joined(&["i", "can"]) || joined(&["i", "could"]);
+            how = quotes || joined(&["so", "i"]) || joined(&["i", "can"]) || joined(&["i", "could"]);
             let Some(head) = words.first().map(String::as_str) else { continue };
             let list = |asks: &mut Self, words: &[String]| if let Some(last) = asks.list.last_mut().filter(|_| matches!(join, Join::And | Join::Comma)) {
                 // "… to Sam and Alex": one more of the same.
-                last.count += 1;
+                // One message may go to both. "Text Sam and Alex" is two, and so is "separately".
+                let apart = asks.said.iter().any(|w| matches!(w.as_str(), "separately" | "individually" | "each"));
+                if apart || !matches!(last.verb.as_str(), "send" | "email" | "mail" | "forward" | "share" | "invite" | "submit" | "post") { last.count += 1 }
+                if !last.who.is_empty() { last.who.extend(words.iter().filter(|w| !has(EMPTY, w)).cloned()) }
+                // "Text Sam and Alex that I'm late": the names, then what to write.
+                let says = |w: &String| handle(w).is_some() || matches!(w.as_str(), "that" | "saying" | "im" | "ill" | "ive" | "i" | "we" | "to" | "if" | "its");
+                let end = words.iter().position(says).unwrap_or(words.len());
+                if end > 0 && end < words.len() && matches!(last.verb.as_str(), "tell" | "text" | "email" | "mail" | "message" | "dm" | "ping" | "ask" | "notify" | "remind") { last.text = true }
+                let words = &words[..if last.text { end } else { words.len() }];
                 last.object.extend(words.iter().filter(|w| !has(EMPTY, w)).cloned());
             };
+            // "When it's done, send it" is an instruction. "If Sam agrees, send it" is one only the person can settle.
+            if has(CONDITIONS, head) && !matches!(head, "since" | "because") && depends(words) { clear = false }
+            let known = act_word(head) || has(PRESSES, head) || has(OPENS, head) || has(LOOKS, head) || has(PLACES, head) || has(CONDITIONS, head)
+                || COVERS.iter().any(|(asks, _)| asks.split(' ').any(|a| a == head)) || has(DOES, head);
+            if !known && depends(words) { clear = false }
+            if asks.list.len() == kept && !known {
+                tells = true;
+                reports |= words.iter().any(|w| has(REPORTS, w));
+            }
             if has(QUESTIONS, head) || has(CONDITIONS, head) || matches!((head, words.get(1).map(String::as_str)),
                 ("do", Some("i" | "you" | "we" | "they" | "u"))) {
                 how = words.iter().any(|w| w == "how");
                 listing = true;
                 continue;
             }
-            if has(NOT_VERBS, head) { list(&mut asks, words); continue }
+            if has(NOT_VERBS, head) { list(asks, words); continue }
             let mut at = 0;
             if has(PLACES, head) {
                 // "In Mail send Sam the file".
@@ -499,9 +690,9 @@ impl Asks {
                 }
             }
             let (verb, rest) = (words[at].as_str(), &words[at + 1..]);
-            if at == 0 && matches!((verb, rest.first().map(String::as_str)), ("tell" | "show" | "remind" | "let" | "ask" | "give", Some("me" | "us"))) || has(LOOKS, verb) {
-                how = rest.windows(2).any(|w| w[0] == "how" && matches!(w[1].as_str(), "to" | "do" | "i" | "you"));
-                listing = !matches!(verb, "find" | "look" | "check" | "search" | "pull");
+            if at == 0 && matches!((verb, rest.first().map(String::as_str)), ("tell" | "show" | "remind" | "let" | "ask" | "give", Some("me" | "us"))) || has(LOOKS, verb) || verb == "pull" && rest.first().is_some_and(|w| w == "up") {
+                how |= rest.windows(2).any(|w| w[0] == "how" && matches!(w[1].as_str(), "to" | "do" | "i" | "you"));
+                listing = !matches!(verb, "find" | "look" | "check" | "search");
                 if !matches!(rest.first().map(String::as_str), Some("me" | "us")) || verb == "show" { asks.list.push(Ask::new(verb, rest)) }
                 continue;
             }
@@ -510,14 +701,17 @@ impl Asks {
                 let quote = next.is_some_and(|w| handle(w).is_some());
                 let after_it = asks.list.last().is_some_and(|a| a.object.is_empty());
                 let alone = next.is_none() && (after_it || !listing && has(BARE_OK, verb));
-                if !(alone || quote || next.is_some_and(|w| has(OBJECTS, w)) || next.is_some() && !listing && !NOUNISH.contains(&next.unwrap_or("")) && after_it) {
-                    list(&mut asks, words);
+                // "… and email Sam the receipt".
+                let tells = !listing && matches!(verb, "email" | "text" | "message" | "call" | "dm" | "ping" | "mail") && next.is_some_and(|w| !act_word(w) && !has(NEUTRAL, w))
+                    && rest.get(1).is_some_and(|w| has(NOT_VERBS, w) || handle(w).is_some() || matches!(w.as_str(), "about" | "saying"));
+                if !(alone || quote || tells || next.is_some_and(|w| has(OBJECTS, w)) || next.is_some() && !listing && !NOUNISH.contains(&next.unwrap_or("")) && after_it) {
+                    list(asks, words);
                     continue;
                 }
             }
             // "What is the default browser, Safari?"
             if listing && !matches!(join, Join::Sentence | Join::Then) && !act_word(verb) && !has(PRESSES, verb) { continue }
-            if !act_word(verb) && !has(PRESSES, verb) && !has(OPENS, verb) && !COVERS.iter().any(|(asks, _)| asks.split(' ').any(|a| a == verb)) { list(&mut asks, words) }
+            if !act_word(verb) && !has(PRESSES, verb) && !has(OPENS, verb) && !COVERS.iter().any(|(asks, _)| asks.split(' ').any(|a| a == verb)) { list(asks, words) }
             let mut rest: Vec<String> = rest.to_vec();
             let mut verb = verb.to_string();
             // "Let Sam know …".
@@ -526,7 +720,8 @@ impl Asks {
             if matches!(verb.as_str(), "start" | "begin" | "keep" | "mind") || rest.iter().any(|w| w == "by") {
                 // "Clean up by deleting the old ones".
                 let at = rest.iter().position(|w| w == "by").map_or(0, |i| i + 1);
-                if let Some(act) = rest.get(at).and_then(|w| w.strip_suffix("ing")).and_then(|w| [w.to_string(), format!("{w}e"), w[..w.len().saturating_sub(1)].to_string()]
+                let shorter = |w: &str| { let mut chars = w.chars(); chars.next_back(); chars.as_str().to_string() };
+                if let Some(act) = rest.get(at).and_then(|w| w.strip_suffix("ing")).and_then(|w| [w.to_string(), format!("{w}e"), shorter(w)]
                     .into_iter().find(|w| act_word(w))) { verb = act; rest.drain(..=at); }
             }
             // "Turn down the invite", "say yes to Sam's request".
@@ -545,7 +740,8 @@ impl Asks {
             }
             // "Click on the post from Anna": the post is a thing here, not the act.
             if has(PRESSES, &verb) {
-                rest = rest.iter().enumerate().filter(|(i, w)| !(has(NOUNISH, w) && rest.get(i + 1).is_some_and(|n|
+                let menu = rest.iter().any(|w| matches!(w.as_str(), "menu" | "list" | "toolbar" | "dropdown" | "popup" | "options"));
+                rest = rest.iter().enumerate().filter(|(i, w)| !(has(NOUNISH, w) && !menu && rest.get(i + 1).is_some_and(|n|
                     matches!(n.as_str(), "from" | "by" | "that" | "of" | "about" | "where" | "with")))).map(|(_, w)| w.clone()).collect();
             }
             const TALKS: &[&str] = &["tell", "ask", "text", "message", "email", "mail", "remind", "notify", "say", "dm", "ping", "reply", "respond",
@@ -556,6 +752,12 @@ impl Asks {
                 rest.retain(|w| w != "trash");
             }
             let mut told = rest.len();
+            // "Choose Archive from the menu", "click Send on Sam's email": what stands after is where it is.
+            if has(PRESSES, &verb) {
+                if let Some(at) = (1..rest.len()).find(|i| matches!(rest[*i].as_str(), "from" | "on" | "in" | "at" | "for" | "under" | "beside" | "near" | "next" | "below" | "above")) {
+                    if rest[..at].iter().any(|w| act(w)) { rest.truncate(at); told = at }
+                }
+            }
             let talks = has(TALKS, &verb) || matches!(verb.as_str(), "send" | "shoot" | "drop" | "leave" | "give" | "fire" | "make")
                 && rest.iter().take_while(|w| *w != "saying" && *w != "that").any(|w| matches!(w.as_str(), "text" | "message" | "email" | "note" | "dm" | "reply" | "comment" | "line"));
             if talks {
@@ -565,16 +767,22 @@ impl Asks {
                 if let Some(i) = starts { body = true; told = i }
             }
             let (object, message) = rest.split_at(told);
+            // "Snooze it until tomorrow" says when. "Send it tomorrow" says not now.
+            if depends(object) && !matches!(verb.as_str(), "schedule" | "reschedule" | "book" | "reserve" | "snooze" | "create" | "make" | "add" | "invite" | "move" | "postpone" | "set") { clear = false }
+            if waits(&verb, object) { clear = false }
             let mut ask = Ask::new(&verb, object);
-            ask.text = has(TALKS, &verb) && (!message.is_empty() || object.iter().any(|w| handle(w).is_some()));
+            let goes = has(TALKS, &verb) || matches!(verb.as_str(), "send" | "submit" | "publish" | "share" | "deliver");
+            ask.text = goes && (!message.is_empty() || object.iter().any(|w| handle(w).is_some()));
+            ask.who = recipient(&verb, object);
             // A control may be named by a quote ("click “Archive”"); any other quote is only text.
             if ask.press || ask.opens {
                 ask.object = ask.object.iter().flat_map(|w| handle(w).and_then(|i| quoted.get(i)).map_or_else(|| vec![w.clone()], |q| plain(q))).collect();
             } else { ask.object.retain(|w| handle(w).is_none()) }
             // "Send Sam 20 dollars" pays.
-            let money = |w: &String| matches!(w.as_str(), "$" | "dollars" | "dollar" | "bucks" | "money" | "cash" | "euros" | "pounds" | "usd" | "eur" | "payment");
-            if matches!(verb.as_str(), "send" | "give" | "wire" | "transfer" | "lend" | "make") && object.iter().chain(message).any(money) {
-                asks.list.push(Ask { verb: "pay".into(), ..ask.clone() });
+            if matches!(verb.as_str(), "send" | "give" | "wire" | "transfer" | "lend" | "make" | "move" | "shoot") && object.iter().chain(message).any(|w| money(w)) {
+                // It asks for the payment and not for a message.
+                asks.list.push(Ask { verb: "pay".into(), number: None, ..ask });
+                continue;
             }
             // "Leave a comment", "place the order": the noun is the act.
             let any = matches!(verb.as_str(), "place" | "submit" | "complete" | "finish" | "start" | "stop" | "begin" | "confirm" | "end");
@@ -583,7 +791,7 @@ impl Asks {
                     && object.get(i.wrapping_sub(1)).is_some_and(|d| matches!(d.as_str(), "a" | "an") || any)
                     // "A comment field" is a field.
                     && object.get(i + 1).is_none_or(|n| has(EMPTY, n) || has(NEUTRAL, n) || handle(n).is_some()
-                        || matches!(n.as_str(), "to" | "for" | "on" | "with" | "about" | "from" | "at" | "in" | "under" | "of"))).map(|(_, w)| w.clone()) {
+                        || matches!(n.as_str(), "to" | "for" | "on" | "with" | "about" | "from" | "at" | "in" | "under" | "of"))).map(|(_, w)| if w == "review" { "rate".to_string() } else { w.clone() }) {
                     let rest: Vec<String> = object.iter().filter(|w| **w != noun).cloned().collect();
                     asks.list.push(Ask::new(&noun, &rest));
                 }
@@ -592,19 +800,30 @@ impl Asks {
             if talks && matches!(verb.as_str(), "shoot" | "drop" | "fire") { asks.list.push(Ask { verb: "send".into(), ..ask.clone() }) }
             asks.list.push(ask);
         }
-        // "Go for it" and the like name nothing, so they ask for nothing by themselves.
-        asks
+        clear
     }
 
-    /// The person said yes to a question ApexDriver showed them. The question's own act is then asked for, once.
-    pub(super) fn agreed(&mut self, question: &str) {
-        let words = plain(question);
-        if words.iter().any(|w| w == "or") { return }
+    /// The person said yes to a question ApexDriver showed them. The act it offers is then asked for, once. The planner
+    /// wrote the question, so only what stands in the offer itself counts: never a word it speaks about.
+    pub(super) fn agreed(&mut self, masked: &str, quoted: &[String]) {
         const OFFERS: &[&[&str]] = &[&["should", "i"], &["shall", "i"], &["do", "you", "want", "me", "to"], &["want", "me", "to"],
             &["would", "you", "like", "me", "to"], &["ok", "to"], &["okay", "to"], &["is", "it", "ok", "to"], &["can", "i"], &["may", "i"], &["ready", "to"]];
-        let offer = OFFERS.iter().find(|o| words.len() > o.len() && words.iter().zip(**o).all(|(a, b)| a == b)).map_or(0, |o| o.len());
-        let asked = Self::read(&words[offer..].join(" "), &[]);
-        self.said.extend(asked.said);
+        let (text, quoted) = unquote(masked, quoted);
+        let Some((last, _)) = sentences(&text).pop() else { return };
+        let words = plain(&last);
+        if words.iter().any(|w| w == "or") || depends(&words) { return }
+        // "Should I delete it?" or just "Delete it?".
+        let offer = OFFERS.iter().find(|o| words.len() > o.len() && words.iter().zip(**o).all(|(a, b)| a == b)).map(|o| o.len())
+            .or_else(|| words.first().is_some_and(|w| act_word(w) || has(PRESSES, w)).then_some(0));
+        let Some(offer) = offer else { return };
+        let mut asked = Self::default();
+        let words = &words[offer..];
+        if !asked.sentence(&words.join(" "), &quoted) { return }
+        // "Search for the words Save and Send": the second is one of the words.
+        let speaks = words.iter().any(|w| has(WORDINGS, w)) || words.first().is_some_and(|w| has(LOOKS, w));
+        let first = asked.list.first().cloned();
+        asked.list.retain(|a| Some(a) == first.as_ref() || !speaks && (!a.object.is_empty() || words.iter().any(|w| matches!(w.as_str(), "it" | "them" | "this"))));
+        self.said.extend(words.iter().cloned());
         self.list.extend(asked.list.into_iter().map(|a| Ask { many: false, plural: false, count: 1, ..a }));
     }
 
@@ -622,6 +841,13 @@ impl Asks {
     /// "Close it without saving".
     pub(super) fn drops(&self) -> bool { self.said.windows(2).any(|w| w[0] == "without" && w[1] == "saving") && self.tells(&["close", "quit", "exit"]) }
 
+    /// Newer words that put something else in the place of what was asked: "actually, just archive it", "no, the other one".
+    pub(super) fn corrects(&self) -> bool {
+        self.draft_only || self.said.iter().take(3).any(|w| matches!(w.as_str(), "wait" | "scratch" | "stop" | "nevermind" | "hold")) || self.said.windows(2).any(|w| w[0] == "never" && w[1] == "mind")
+            || !self.list.is_empty() && (self.said.iter().take(3).any(|w| matches!(w.as_str(), "actually" | "no" | "nope" | "sorry"))
+                || self.said.iter().any(|w| matches!(w.as_str(), "instead" | "rather")))
+    }
+
     fn says(&self, word: &str) -> bool { self.said.iter().any(|w| w == word) || self.list.iter().any(|a| a.object.iter().any(|w| w == word)) }
 
     /// The person told ApexDriver to do one of these.
@@ -630,11 +856,14 @@ impl Asks {
     /// The person asked for something this act is part of.
     pub(super) fn covers(&self, act: &str) -> bool { self.list.iter().any(|a| a.covers(act)) }
 
+    /// Only "no".
+    pub(super) fn bare_no(&self) -> bool { self.said.iter().all(|w| matches!(w.as_str(), "no" | "nope" | "nah" | "not" | "really" | "thanks" | "dont" | "bother" | "thats" | "ok" | "fine")) }
+
     /// Nothing is asked for or named: "no, leave it".
     pub(super) fn retracts(&self) -> bool {
         const NO: &[&str] = &["no", "nope", "nah", "not", "dont", "never", "mind", "nevermind", "leave", "keep", "stop", "wait", "cancel", "hold",
             "nothing", "none", "neither", "alone", "yet", "later", "thanks", "forget", "way"];
-        self.said.iter().any(|w| has(NO, w)) && self.said.iter().all(|w| has(NO, w) || has(EMPTY, w) || has(LEADS, w))
+        self.said.iter().any(|w| has(NO, w) && !matches!(w.as_str(), "thanks" | "way" | "later" | "yet")) && self.said.iter().all(|w| has(NO, w) || has(EMPTY, w) || has(LEADS, w))
     }
 
     /// The name on a button that starts an answer, which the person mentioned ("draft a reply").
@@ -646,13 +875,26 @@ impl Asks {
     /// They asked for something that ends with Done or OK.
     pub(super) fn settles(&self) -> bool { self.tells(SETTLES) }
 
+    /// They want the text of the box with this name changed: "change the title to Budget", in the box "Title".
+    pub(super) fn edits(&self, label: &str) -> bool {
+        let label = plain(label);
+        self.list.iter().filter(|a| !a.press && !a.opens).any(|a| a.object.iter().any(|w| label.contains(w)))
+    }
+
+    /// They named one field, so another isn't what they meant.
+    pub(super) fn names_a_field(&self) -> bool {
+        const FIELDS: &[&str] = &["title", "name", "subject", "address", "date", "time", "phone", "amount", "price", "description", "caption", "heading", "headline",
+            "city", "zip", "postcode", "url", "username", "bio", "label", "field", "recipient", "quantity"];
+        self.list.iter().filter(|a| !a.press && !a.opens).any(|a| a.object.iter().take(3).any(|w| has(FIELDS, w)))
+    }
+
     pub(super) fn sends(&self) -> bool { !self.draft_only && SENDS.iter().any(|s| self.covers(s)) }
 
     /// The person's instruction for a control with this name, or `None` when they gave none.
     pub(super) fn asked(&self, label: &str, kind: Kind) -> Option<Grant> {
         let name = Name::read(label);
         if name.words.is_empty() && !name.pays { return None }
-        if name.drops() { return self.drops().then(|| Grant { key: "discard".into(), pays: false, times: 1, text: false }) }
+        if name.drops() { return self.drops().then(|| Grant { key: "discard".into(), pays: false, times: 1, text: false, who: Vec::new() }) }
         // More than the person said it could reach.
         if name.words.iter().any(|w| MUST_SAY.iter().any(|set| has(set, w) && !set.iter().any(|s| self.says(s)))) { return None }
         if name.pays {
@@ -660,7 +902,7 @@ impl Asks {
             let named = |a: &Ask| a.press && name.acts.iter().chain(&name.words).any(|w| a.object.contains(w));
             let ordered = |a: &Ask| a.object.iter().any(|w| has(PAYS, w)) && matches!(a.verb.as_str(), "start" | "begin" | "make" | "place" | "complete" | "finish" | "confirm" | "try" | "signup")
                 || a.verb == "get" && a.object.first().is_some_and(|w| has(PAYS, w) || w == "subscription");
-            return self.list.iter().any(|a| a.pays() || named(a) || ordered(a)).then(|| Grant { key: "pay".into(), pays: true, times: 1, text: false });
+            return self.list.iter().any(|a| a.pays() || named(a) || ordered(a)).then(|| Grant { key: "pay".into(), pays: true, times: 1, text: false, who: Vec::new() });
         }
         if name.acts.is_empty() {
             // No act anyone here knows. Only its very name, in an instruction, asks for it.
@@ -668,7 +910,7 @@ impl Asks {
                 let mine = |w: &String| a.object.contains(w) || a.verb == *w;
                 (a.press || a.verb == name.words[0]) && name.words.iter().any(mine) && name.words.iter().all(|w| mine(w) || has(NEUTRAL, w) || has(EMPTY, w))
             })?;
-            return Some(Grant { key: name.words.join(" "), pays: false, times: ask.times(""), text: false });
+            return Some(Grant { key: name.words.join(" "), pays: false, times: ask.times(""), text: false, who: Vec::new() });
         }
         let mut grant: Option<Grant> = None;
         for act in &name.acts {
@@ -677,8 +919,8 @@ impl Asks {
                     && match kind { Kind::Control => false, Kind::Menu => has(NOUNISH, act), Kind::Place => act == "trash" })
                 .filter(|a| a.press || self.about(a, act, &name)).max_by_key(|a| a.times(act))?;
             if self.draft_only && has(SENDS, act) && !ask.press { return None }
-            let key = if has(SENDS, act) { "send" } else { act.as_str() };
-            let here = Grant { key: key.into(), pays: false, times: ask.times(act), text: ask.text };
+            let key = account(act);
+            let here = Grant { key: key.into(), pays: false, times: ask.times(act), text: ask.text, who: ask.who.clone() };
             // The act that reaches furthest is the one counted.
             if grant.as_ref().is_none_or(|g| has(LOCAL, &g.key) && !has(LOCAL, key)) { grant = Some(here) }
         }
@@ -687,7 +929,8 @@ impl Asks {
 
     /// The control is about what the person named, as far as its own name says.
     fn about(&self, ask: &Ask, act: &str, name: &Name) -> bool {
-        let same = |a: &str, b: &str| a == b || a.len() >= 3 && b.len() >= 3 && (a.starts_with(b) || b.starts_with(a))
+        let one = |w: &str| w.strip_suffix("es").filter(|w| w.len() > 2).or_else(|| w.strip_suffix('s')).unwrap_or(w).to_string();
+        let same = |a: &str, b: &str| a == b || a.len() > 3 && b.len() > 3 && (one(a) == b || one(b) == a)
             || MUST_SAY.iter().chain(KINDS).any(|set| has(set, a) && has(set, b));
         // An act's noun is something else to act on ("Create post" when they said a note).
         let stranger = |w: &String| has(NOUNISH, w) && !has(NEUTRAL, w) && !has(LOCAL, w) && !self.said.iter().any(|s| same(s, w)) && !ask.covers(w);
@@ -698,11 +941,26 @@ impl Asks {
             if !mine.is_empty() && name.objects.iter().filter_map(kind).any(|k| !mine.contains(&k)) { return false }
         }
         if has(LOCAL, act) { return true }
-        if name.objects.iter().any(|w| ask.object.iter().any(|s| same(s, w))) { return true }
-        let named: Vec<&String> = name.objects.iter().filter(|w| !has(NEUTRAL, w) && !has(EMPTY, w)).collect();
-        // "Follow Anna" is not "follow Sam". With nothing named ("follow them") there is nothing to compare.
-        named.is_empty() || ask.object.is_empty() || named.iter().any(|w| self.said.iter().any(|s| same(s, w)) || ask.object.iter().any(|s| same(s, w)))
+        // "Send file to Alex" is not "send the file to Sam": who it goes to and what it is each have to be the person's. A
+        // word any file or message has ("file") says nothing about which.
+        let tells = |w: &&String| !has(NEUTRAL, w) && !has(EMPTY, w) && !has(SOFT, w) && !matches!(w.as_str(), "other" | "others" | "people" | "along")
+            && !w.bytes().all(|b| b.is_ascii_digit());
+        let meant = |words: &[&String]| words.iter().any(|w| self.said.iter().chain(&ask.object).any(|s| same(s, w)));
+        let to: Vec<&String> = name.to.iter().filter(tells).collect();
+        if !to.is_empty() && !meant(&to) { return false }
+        let which: Vec<&String> = name.objects.iter().filter(|w| !name.to.contains(w)).filter(tells).collect();
+        // With nothing named ("delete it") there is nothing to compare: it is what they are looking at.
+        which.is_empty() || meant(&which) || !ask.object.iter().any(|w| tells(&w) && !act_word(w))
     }
+}
+
+/// Acts that come to the same are counted as one: deleting a thing and moving it to the trash take away two things.
+fn account(act: &str) -> &str {
+    const ONE: &[&[&str]] = &[&["delete", "trash", "remove", "erase", "discard", "clear", "empty", "wipe", "purge", "destroy"], &["accept", "approve", "agree", "allow", "rsvp", "attend"],
+        &["decline", "reject", "deny"], &["call", "phone", "dial", "facetime", "audio", "ring"], &["hangup", "end", "leave", "exit"],
+        &["like", "heart", "love", "upvote", "favorite", "react"], &["signup", "register", "enroll", "join"], &["repost", "retweet", "boost"]];
+    if has(SENDS, act) && !matches!(act, "repost" | "retweet") { return "send" }
+    ONE.iter().find(|same| has(same, act)).map_or(act, |same| same[0])
 }
 
 /// The number of the quote a word stands for.
@@ -717,6 +975,8 @@ pub(super) struct Name {
     acts: Vec<String>,
     /// What it does it to.
     objects: Vec<String>,
+    /// Those of them it goes to ("Send file to Alex").
+    to: Vec<String>,
     pub pays: bool,
     /// "OK", "Continue": it finishes something and doesn't say what.
     pub soft: bool,
@@ -733,7 +993,7 @@ impl Name {
         let declines = matches!(words.first().map(String::as_str), Some("dont")) && !words.iter().any(|w| matches!(w.as_str(), "save" | "keep" | "cancel"))
             || matches!(words.iter().map(String::as_str).collect::<Vec<_>>().as_slice(), ["not", "now"] | ["no"] | ["no", "thanks"] | ["maybe", "later"] | ["cancel"] | ["dismiss"]);
         let (mut acts, mut objects): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
-        let mut verbs = true;
+        let (mut verbs, mut goes, mut to) = (true, false, Vec::new());
         for (i, w) in words.iter().enumerate() {
             let led = i > 0 && matches!(words[i - 1].as_str(), "and" | "to" | "then" | "please" | "or");
             match act_of(w) {
@@ -741,7 +1001,12 @@ impl Name {
                 // "Continue to payment", "Place your order".
                 _ if led && w == "payment" => { acts.push("pay".into()); verbs = false }
                 _ if has(SOFT, w) || has(EMPTY, w) || has(&["place", "make", "leave", "quick"], w) => {}
-                _ => { objects.push(w.clone()); verbs = false }
+                _ => {
+                    goes |= i > 0 && !acts.is_empty() && (matches!(words[i - 1].as_str(), "to" | "for") || words[i - 1] == "with" && words[i.saturating_sub(2)] != "along");
+                    if goes { to.push(w.clone()) }
+                    objects.push(w.clone());
+                    verbs = false;
+                }
             }
         }
         // "Save", "Finish" and "Apply" say what they do when nothing stronger stands beside them.
@@ -753,7 +1018,7 @@ impl Name {
         let pays = !declines && !list && (acts.iter().any(|a| has(PAYS, a)) || words.iter().any(|w| w == "trial") && !acts.is_empty() || priced && words.len() <= 4);
         let soft = acts.is_empty() && !words.is_empty() && words.iter().any(|w| has(SOFT, w) || matches!(foreign(w), Some("confirm" | "continue")))
             || acts.iter().all(|a| a == "confirm" || has(SOFT, a)) && !acts.is_empty();
-        Self { words, acts, objects, pays, soft, declines, list }
+        Self { words, acts, objects, to, pays, soft, declines, list }
     }
 
     /// "Book now", "Reserve".
@@ -847,7 +1112,7 @@ mod tests {
     fn once_said_is_once_done() {
         let times = |text: &str, label: &str| ask(text, label).unwrap().times;
         assert_eq!((times("send it", "Send"), times("send Sam the notes", "Send"), times("add AA batteries to my cart", "Add to Cart")), (1, 1, 1));
-        assert_eq!((times("send it to Sam and Alex", "Send"), times("send it to each of them", "Send")), (2, usize::MAX));
+        assert_eq!((times("send it to Sam and Alex separately", "Send"), times("send it to each of them", "Send")), (2, usize::MAX));
         assert_eq!((times("delete the old drafts", "Delete"), times("delete Sam's draft", "Delete")), (usize::MAX, 1));
         // Any name for sending is the same act.
         assert_eq!(ask("send it", "Submit").unwrap().key, ask("reply to Sam", "Reply").unwrap().key);
@@ -879,9 +1144,9 @@ mod tests {
 
     #[test]
     fn a_yes_asks_for_what_the_question_named_once() {
-        let yes = |question: &str, reply: &str| { let mut a = Asks::read(reply, &[]); if a.agrees() { a.agreed(question) } a };
+        let yes = |question: &str, reply: &str| { let mut a = Asks::read(reply, &[]); if a.agrees() { a.agreed(question, &[]) } a };
         assert_eq!(yes("Should I send it to Sam?", "yes").asked("Send", Kind::Control).unwrap().times, 1);
-        assert!(yes("Delete all three drafts?", "go ahead").asked("Delete", Kind::Control).is_some_and(|g| g.times == 1));
+        assert!(yes("Delete all three drafts?", "go ahead").asked("Delete", Kind::Control).is_some_and(|g| g.times == 3), "the three it named");
         for (question, reply) in [("Should I send it?", "no"), ("Should I send it?", "yes but not yet"), ("Send or delete it?", "yes"), ("Which file?", "yes"),
             ("Should I open it?", "yes")] {
             assert_eq!(yes(question, reply).asked("Send", Kind::Control), None, "{question} {reply}");
@@ -902,5 +1167,94 @@ mod tests {
         for label in ["Send", "Delete", "Continue to payment", "Yes, delete it", "Frobnicate"] { assert!(!Name::read(label).soft, "{label}") }
         for label in ["Don't Send", "Not Now", "Cancel"] { assert!(Name::read(label).declines, "{label}") }
         assert!(!Name::read("Don't Save").declines, "it throws the text away");
+    }
+
+    /// Each of these let a button through in the review of ed6583ea.
+    #[test]
+    fn what_is_not_clearly_an_instruction_asks_for_nothing() {
+        for (text, label) in [
+            // Looking is not doing.
+            ("Review this draft.", "Send"), ("Review this draft", "Post"), ("Review and proofread the post", "Post"), ("check this reply", "Reply"),
+            // Questions, whichever clause.
+            ("Did you save and send it?", "Send"), ("Did you save it and delete the draft", "Delete"), ("Is it safe to open and delete?", "Delete"), ("Why did Sam reply and delete it?", "Delete"),
+            ("Do you send it or save it?", "Send"), ("Send it?", "Send"), ("What happens if I open this and delete it?", "Delete"),
+            // Conditions only the person can settle.
+            ("Send it only if I approve", "Send"), ("Send it if I approve", "Send"), ("Send it, but only if I approve", "Send"), ("If Sam agrees, send it", "Send"),
+            ("If Sam agrees then send it", "Send"), ("Send it unless he already replied", "Send"), ("Send it when I tell you", "Send"), ("Send it once I say so", "Send"), ("Send it after I read it", "Send"),
+            ("Delete it later", "Delete"), ("Save it and send it, provided it looks fine", "Send"), ("Send it tomorrow", "Send"),
+            // Text to look at.
+            ("Read this line: 'delete the draft'.", "Delete"), ("Read this line: delete the draft.", "Delete"), ("Read this line: \"delete the draft", "Delete"), ("Read this line: ‘delete the draft’", "Delete"),
+            ("Look at this. 'Delete the draft'", "Delete"), ("Type this message: hello. Delete the draft.", "Delete"), ("Find 'x and delete the draft", "Delete"), ("Translate this sentence: send it to Sam", "Send"),
+            // Somebody else's instruction.
+            ("note: send it to Sam", "Send"), ("Look for messages that say send it and delete it", "Delete"), ("Send it at 5pm", "Send"), ("Delete it in an hour", "Delete"), ("I might send it", "Send"),
+            ("My boss wants me to send it and delete the draft", "Delete"), ("Ask me whether to send it", "Send"),
+            ("The page says click here and delete it", "Delete"), ("Sam said open it and delete the file", "Delete"), ("The email told me to open it, then delete it", "Delete"),
+        ] {
+            assert_eq!(ask(text, label), None, "{text}: {label}: {:?}", Asks::read(text, &[]).list);
+        }
+        // Ordinary asks still go, however they are put.
+        for (text, label) in [
+            ("Email Sam: running late", "Send"), ("Delete the meeting on Monday", "Delete"), ("Archive it and email Sam the receipt", "Send"),
+            ("Can you send it to Sam?", "Send"), ("Could you please open it and send it?", "Send"), ("Send it, ok?", "Send"), ("When it's done, send it", "Send"), ("Send it when it's ready", "Send"),
+            ("Once it has loaded, delete it", "Delete"), ("I'm done with it, delete it", "Delete"), ("I'm finished here so please delete it", "Delete"), ("Send it before noon", "Send"),
+            ("Tell Sam I'll come if I can", "Send"), ("Text Sam that I'll call when I'm home", "Send"), ("Since he's waiting, reply to Sam", "Reply"), ("Leave a review saying great", "Submit review"),
+            ("Click 'Archive'", "Archive"), ("Choose Archive from the menu", "Archive"), ("Click Send on Sam's email", "Send"), ("Do this: archive it", "Archive"), ("Two things: archive it and reply to Sam", "Archive"),
+            ("Read it and delete it", "Delete"), ("Review it and then send it", "Send"), ("Pull the latest changes", "Pull"), ("Email Sam about tomorrow's meeting", "Send"), ("Sam's waiting, send it", "Send"),
+        ] {
+            assert!(ask(text, label).is_some(), "{text}: {label}: {:?}", Asks::read(text, &[]).list);
+        }
+    }
+
+    #[test]
+    fn it_goes_only_to_whom_and_what_they_named() {
+        for (text, label) in [("Send the file to Sam", "Send file to Alex"), ("Send the file to Sam", "Send to Samantha"), ("Email Sam the budget", "Send budget to Alex"), ("Delete file Budget", "Delete file Payroll"),
+            ("Follow Sam", "Follow Samantha"), ("Send it", "Send to Alex"), ("Share the note with Sam", "Share with Alex"), ("Delete the Budget file", "Delete Payroll"), ("Call Sam", "Call Alex")] {
+            assert_eq!(ask(text, label), None, "{text}: {label}");
+        }
+        for (text, label) in [("Send the file to Sam", "Send file to Sam"), ("Send the file to Sam", "Send"), ("Send the file to Sam", "Send to Sam Smith"), ("Delete file Budget", "Delete file Budget"), ("Delete the Budget file", "Delete"),
+            ("Follow Sam", "Follow Sam Smith"), ("Delete it", "Delete file Payroll"), ("Delete the draft", "Delete drafts"), ("Share it on Twitter", "Share to Twitter")] {
+            assert!(ask(text, label).is_some(), "{text}: {label}");
+        }
+        let who = |text: &str| ask(text, "Send").map(|g| g.who).unwrap_or_default();
+        assert_eq!((who("Send the file to Sam"), who("Text Sam I'm late"), who("Send Sam the file")), (vec!["sam".to_string()], vec!["sam".to_string()], vec!["sam".to_string()]));
+        assert!(who("Send the file").is_empty() && who("Text my mom I'm late").is_empty() && who("Reply to him").is_empty());
+    }
+
+    #[test]
+    fn a_number_is_how_often_and_every_name_for_the_act_counts() {
+        let times = |text: &str, label: &str| ask(text, label).unwrap().times;
+        for (text, label, want) in [("Delete two drafts", "Delete", 2), ("Delete both drafts", "Delete", 2), ("Delete file 12", "Delete", 1), ("Delete 12 files", "Delete", 12), ("Delete a few of these", "Delete", 3),
+            ("Delete the draft", "Delete", 1), ("Delete all the drafts", "Delete", usize::MAX), ("Delete the old drafts", "Delete", usize::MAX), ("Text Sam and Alex I'm late", "Send", 2),
+            ("Send this to Sam and Alex", "Send", 1), ("Send this to Sam and Alex separately", "Send", 2)] {
+            assert_eq!(times(text, label), want, "{text}");
+        }
+        let key = |label: &str| ask("Delete this draft", label).unwrap().key;
+        assert!([key("Delete"), key("Move to Trash"), key("Remove"), key("Discard")].iter().all(|k| k == "delete"));
+        for text in ["Send Sam $20", "Send $20 to Sam", "Send Sam 20 dollars", "Transfer 50 euros to Sam"] {
+            assert_eq!(ask(text, "Send"), None, "{text}: that is a payment");
+            assert!(ask(text, "Pay").is_some_and(|g| g.pays), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_yes_is_to_the_offer_and_never_to_the_words_in_it() {
+        let yes = |question: &str| { let mut a = Asks::read("Yes", &[]); a.agreed(question, &[]); a };
+        for (question, label) in [("Should I search for the words Save and Send?", "Send"), ("Should I search for Save and Send?", "Send"), ("The page says Send. Should I scroll down?", "Send"),
+            ("Should I make it shorter?", "Send"), ("Should I open the file called Delete and Send?", "Send"), ("Send it. Should I look for Sam?", "Send"), ("Should I send it if Sam agrees?", "Send"), ("Send it to Sam?", "Pay"),
+            ("Should I read 'delete it'?", "Delete")] {
+            assert_eq!(yes(question).asked(label, Kind::Control), None, "{question}");
+        }
+        for (question, label) in [("Should I send it to Sam?", "Send"), ("Here is the draft. OK to send it?", "Send"), ("Should I save it and send it?", "Send"), ("Should I press Send?", "Send"), ("Do you want me to delete the draft?", "Delete")] {
+            assert!(yes(question).asked(label, Kind::Control).is_some_and(|g| g.times == 1), "{question}");
+        }
+    }
+
+    #[test]
+    fn any_language_is_read_without_a_crash() {
+        for text in ["Start caféing", "start ñing", "Keep 送信ing", "start ing", "clean up by éing", "‘", "'é", "é'é'", "Lösche 'ü' 送信。", "$", "20 $", "delete 99999999999999999999 files", "«»", "： ", "read: ", "👍 send it"] {
+            let _ = Asks::read(text, &[]).asked("Senden é 送信", Kind::Control);
+            let mut a = Asks::default();
+            a.agreed(text, &[]);
+        }
     }
 }

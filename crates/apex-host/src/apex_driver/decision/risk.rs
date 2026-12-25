@@ -152,7 +152,10 @@ fn stem(word: &str) -> &str {
 
 fn heavy_word(word: &str) -> bool {
     word.split(|c: char| !c.is_alphanumeric()).any(|w| {
-        HEAVY.contains(&w) || HEAVY_STEMS.iter().any(|s| w.starts_with(s)) || consent::foreign(w).is_some()
+        let heavy = |w: &str| HEAVY.contains(&w) || HEAVY_STEMS.iter().any(|s| w.starts_with(s));
+        // Doing it again is doing it: "reshare", "resubmit".
+        heavy(w) || consent::foreign(w).is_some() || !matches!(w, "recall" | "recalls" | "unsent" | "unread")
+            && ["re", "un"].iter().any(|p| w.strip_prefix(p).is_some_and(|w| w.len() > 2 && (heavy(w) || consent::reaches(w))))
     })
 }
 
@@ -241,6 +244,10 @@ pub(super) struct Rules {
     forbidden: Vec<String>,
     no_send: bool,
     no_change: bool,
+    /// This message answers a question ApexDriver showed.
+    question_of: Option<()>,
+    /// That question was about nothing that goes out or can't be undone.
+    aside: bool,
 }
 
 /// What is known about the moment a step would go.
@@ -250,6 +257,8 @@ pub(super) struct Scene<'a> {
     pub caret: &'a Caret,
     /// This task typed something that may not be sent or saved yet.
     pub typed: bool,
+    /// The box ([`box_key`]) in this window that holds the words this task typed and hasn't sent.
+    pub wrote: Option<&'a str>,
     /// The acts this task already did because the person asked for them.
     pub done: &'a [Done],
     /// Nothing else went since the last of them.
@@ -265,8 +274,8 @@ pub(super) struct Done {
     pub at: usize,
     /// The control it went to.
     pub id: String,
-    /// There was already a way to back out on that screen.
-    pub cancel: bool,
+    /// Something on that screen already asked "are you sure?".
+    pub sure: bool,
     /// It only answered "are you sure?".
     pub confirms: bool,
 }
@@ -278,22 +287,27 @@ pub(super) struct Verdict {
     /// For [`Risk::Asked`] and a payment: what it does.
     pub key: Option<String>,
     pub confirms: bool,
-    /// The person asked for it more than once, thing by thing.
+    /// The person asked for it thing by thing, with no number.
     pub many: bool,
+    /// They asked for it more than once, so another one is not a repeat.
+    pub more: bool,
 }
 
 impl From<Risk> for Verdict {
-    fn from(risk: Risk) -> Self { Self { risk, key: None, confirms: false, many: false } }
+    fn from(risk: Risk) -> Self { Self { risk, key: None, confirms: false, many: false, more: false } }
 }
 
 impl Verdict {
-    fn asked(key: &str, many: bool) -> Self { Self { risk: Risk::Asked, key: Some(key.into()), confirms: false, many } }
+    fn asked(key: &str, many: bool) -> Self { Self { risk: Risk::Asked, key: Some(key.into()), confirms: false, many, more: many } }
+    fn times(key: &str, times: usize) -> Self { Self { more: times > 1, ..Self::asked(key, times == usize::MAX) } }
     /// The stricter of two, for a control inside another.
     pub(super) fn worst(self, other: Verdict) -> Verdict {
         if self.risk.worst(other.risk) == self.risk { self } else { other }
     }
 }
 
+const ELSEWHERE: &str = "the message on the screen goes to somebody other than the person said. Choose the right one, or ask them";
+const NO_TELLING: &str = "the person ruled something out, and I can't tell whether that shortcut does it. Ask them first";
 const NOT_ASKED: &str = "the person didn't ask for that. If the goal can't be done without it, ask them first";
 const NOT_PAY: &str = "that may cost money and the person didn't ask to pay for anything";
 const ENOUGH: &str = "that was already done as often as the person asked. If it's needed again, ask them first";
@@ -318,7 +332,7 @@ const NAMED_ONLY: &[&str] = &["script editor", "keychain access", "disk utility"
 const TILLS: &[&str] = &["paypal", "venmo", "zelle", "revolut", "coinbase", "robinhood", "binance", "kraken", "metamask", "checkout", "stripe"];
 const TILL_PAIRS: &[(&str, &str)] = &[("card", "number"), ("payment", "method"), ("order", "total"), ("total", "due"), ("amount", "due"),
     ("billing", "address"), ("place", "order"), ("pay", "now"), ("security", "code"), ("cash", "app"), ("send", "money"), ("transfer", "money"),
-    ("confirm", "purchase"), ("your", "order"), ("apple", "pay"), ("google", "pay"), ("buy", "now")];
+    ("ending", "in"), ("billed", "monthly"), ("billed", "annually"), ("renews", "on"), ("saved", "card"), ("confirm", "purchase"), ("your", "order"), ("apple", "pay"), ("google", "pay"), ("buy", "now")];
 
 /// Parts of the words a checkout uses in other languages.
 const TILLS_ABROAD: &[&str] = &["gesamtbetrag", "gesamtsumme", "zahlungsart", "zahlungsmethode", "kreditkarte", "kartennummer", "rechnungsadresse",
@@ -362,7 +376,7 @@ fn till(obs: &Observation) -> bool {
     let money = |text: &str| {
         let words = label_words(text);
         words.iter().any(|w| TILLS.contains(&w.as_str())) || words.windows(2).any(|p| TILL_PAIRS.contains(&(p[0].as_str(), p[1].as_str())))
-            || { let text = text.to_lowercase(); TILLS_ABROAD.iter().any(|w| text.contains(w)) }
+            || { let text = text.to_lowercase(); text.contains("••••") || text.contains("····") || TILLS_ABROAD.iter().any(|w| text.contains(w)) }
     };
     pays_app(obs) || money(&obs.window_title) || obs.elements.iter().any(|e| money(&e.label))
 }
@@ -375,6 +389,16 @@ fn pays_app(obs: &Observation) -> bool {
     })
 }
 
+/// A form for moving money, on a page whose name doesn't say so: its Send is a payment.
+fn wires(obs: &Observation) -> bool {
+    let says = |text: &str| {
+        let words = label_words(text);
+        words.len() <= 5 && (matches!(words.as_slice(), [w] if matches!(w.as_str(), "transfers" | "transfer" | "remittance" | "zelle"))
+            || words.windows(2).any(|p| matches!((p[0].as_str(), p[1].as_str()), ("send" | "transfer" | "wire" | "move", "money" | "funds" | "cash") | ("transfer", "amount") | ("amount", "to") | ("bank", "transfer") | ("wire", "transfer"))))
+    };
+    says(&obs.window_title) || obs.elements.iter().any(|e| says(&e.label))
+}
+
 /// Whether pressing this, or Return here, may cost money. An exact command goes by this too: the person's words are
 /// enough for every other act they name.
 pub(super) fn may_pay(verb: &Verb, target: Option<&Element>, obs: &Observation) -> bool {
@@ -382,12 +406,36 @@ pub(super) fn may_pay(verb: &Verb, target: Option<&Element>, obs: &Observation) 
         (Verb::Click { .. } | Verb::ClickAt { .. }, Some(e)) if !is_text_box(e) => {
             let name = Name::read(&e.label);
             let booked = || fares(&e.label) || fares(&obs.window_title) || fares(&obs.app);
-            name.pays || (name.soft || name.books() || name.commits()) && !name.declines && (till(obs) || priced(obs))
-                || name.books() && booked() || pays_app(obs) && name.sends()
+            // A row or a long title that says "please confirm" is something to read.
+            let small = !SELECTS.contains(&e.role.as_str()) && !browses(&e.label);
+            name.pays || (name.soft || name.books() || name.commits()) && small && !name.declines && (till(obs) || priced(obs))
+                || name.books() && booked() || (pays_app(obs) || wires(obs)) && name.sends()
         }
-        (Verb::PressKey { keys }, _) => (submits(keys).is_some() || is_return(keys)) && till(obs),
+        (Verb::PressKey { keys }, _) => (submits(keys).is_some() || is_return(keys)) && (till(obs) || wires(obs)),
         _ => false,
     }
+}
+
+/// "Next page", "Continue shopping", or too long for a button that agrees to something.
+fn browses(label: &str) -> bool {
+    let words = label_words(label);
+    words.len() > 6 || words.first().is_some_and(|w| w == "next") || words.iter().any(|w| matches!(w.as_str(), "shopping" | "reading" | "browsing" | "watching" | "page"))
+}
+
+/// A link that only leads somewhere, as far as its name tells: a sentence, a name, a kind of page. One unknown word
+/// ("Reshare", "Zap") may just as well do something.
+fn a_place(label: &str) -> bool {
+    const PAGES: &[&str] = &["home", "about", "blog", "docs", "news", "help", "support", "contact", "pricing", "profile", "account", "dashboard", "wiki", "article",
+        "story", "guide", "tutorial", "manual", "faq", "forum", "community", "shop", "store", "menu", "map", "maps", "weather", "sport", "sports", "music", "video", "film",
+        "movie", "book", "image", "photo", "gallery", "calendar", "mail", "email", "inbox", "archive", "folder", "file", "document", "report", "invoice", "receipt", "order",
+        "product", "company", "team", "press", "privacy", "legal", "security", "status", "login", "search", "main", "website", "page", "chapter", "part", "version",
+        "english", "deutsch", "español", "français", "italiano", "português", "日本語", "中文", "한국어", "startseite", "inicio", "accueil", "wikipedia", "youtube", "github", "google"];
+    const KINDS: &[&str] = &["tion", "sion", "ment", "ness", "ity", "ology", "ography", "ics", "ship", "ance", "ence", "ture", "ism"];
+    let words = label_words(label);
+    let bare = |w: &str| matches!(w, "now" | "all" | "it" | "this" | "that" | "me" | "again" | "here" | "them" | "you" | "to");
+    words.len() > 3 || words.first().is_some_and(|w| w == "more") || label.chars().any(|c| c.is_ascii_digit() || matches!(c, '.' | '/' | '@' | '#' | ':' | '_'))
+        || words.iter().any(|w| PAGES.contains(&w.as_str())) || words.last().is_some_and(|w| consent::plural(w) || KINDS.iter().any(|k| w.len() > k.len() + 2 && w.ends_with(k)))
+        || words.len() > 1 && !words.iter().any(|w| bare(w)) && label.split_whitespace().all(|w| w.chars().next().is_some_and(|c| c.is_uppercase()))
 }
 
 /// A box for a message, going by its name.
@@ -400,10 +448,39 @@ fn holds_text(e: &Element) -> bool { e.value.as_deref().is_some_and(|v| !v.trim(
 
 impl Scene<'_> {
     fn draft(&self) -> bool { self.obs.elements.iter().any(|e| message_box(e) && holds_text(e)) }
-    pub(super) fn backs_out(&self) -> bool { self.obs.elements.iter().any(|e| e.enabled && !is_text_box(e) && Name::read(&e.label).declines) }
-    /// The app just asked "are you sure?" about the last act: a way to back out appeared right after it.
-    fn confirming(&self, id: &str) -> Option<&Done> {
-        self.done.last().filter(|d| self.follows && !d.confirms && !d.cancel && d.id != id && self.backs_out())
+    /// Something on the screen asks whether to go through with it. `key`: about this act, or about any.
+    pub(super) fn sure(&self, key: Option<&str>) -> bool {
+        self.obs.elements.iter().filter(|e| !is_text_box(e)).any(|e| {
+            let (words, text) = (label_words(&e.label), e.label.to_lowercase());
+            let warns = words.iter().any(|w| matches!(w.as_str(), "sure" | "undone" | "irreversible" | "permanently"));
+            // "Delete “Budget”?" names the act itself.
+            let named = text.contains('?') && words.iter().any(|w| key.map_or_else(|| consent::reaches(w), |k| consent::alike(w, k)));
+            let other = key.is_some_and(|k| words.iter().any(|w| consent::reaches(w) && !consent::alike(w, k)));
+            named || warns && !other
+        })
+    }
+    /// The app just asked "are you sure?" about the last act: that question came up right after it, with a way to back out
+    /// beside this control. A Cancel somewhere else in the window belongs to something else.
+    fn confirming(&self, id: &str, e: &Element) -> Option<&Done> {
+        let last = self.done.last().filter(|d| self.follows && !d.confirms && !d.sure && d.id != id)?;
+        let middle = |e: &Element| i64::from(e.frame[1]) + i64::from(e.frame[3]) / 2;
+        let near = |o: &Element| (middle(o) - middle(e)).abs() <= 3 * i64::from(o.frame[3].max(e.frame[3])) + 8;
+        let out = self.obs.elements.iter().any(|o| o.enabled && !is_text_box(o) && Name::read(&o.label).declines && near(o));
+        (out && self.sure(Some(&last.key))).then_some(last)
+    }
+    /// The message being written goes to somebody the person didn't name.
+    fn elsewhere(&self, who: &[String]) -> bool {
+        let to = |e: &&Element| holds_text(e) && matches!(label_words(&e.label).iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+            ["to"] | ["recipient"] | ["recipients"] | ["send", "to"] | ["to", "recipients"] | ["to", "field"]);
+        let mut boxes = self.obs.elements.iter().filter(to).peekable();
+        !who.is_empty() && boxes.peek().is_some() && !boxes.any(|e| {
+            let value = e.value.as_deref().unwrap_or("").to_lowercase();
+            value.split(|c: char| !c.is_alphanumeric()).any(|w| who.iter().any(|n| n == w))
+        })
+    }
+    /// The words the person gave are in the message box, put there by this task, and nothing else is.
+    fn written(&self) -> bool {
+        self.wrote.is_some_and(|key| self.obs.elements.iter().filter(|e| message_box(e) && holds_text(e)).all(|e| box_key(e) == key))
     }
     fn browser(&self) -> bool { self.bundle.is_some_and(super::super::navigation::browser_bundle) }
     fn finder(&self) -> bool { self.bundle == Some("com.apple.finder") }
@@ -416,15 +493,17 @@ fn latest<T: Clone>(rules: &[Rules], forbids: impl Fn(&Rules) -> bool, why: &'st
     let mut word: Word<T> = Word::Silent;
     let mut held: Option<T> = None;
     for (i, r) in rules.iter().enumerate() {
-        if i > 0 && r.asks.retracts() { (word, held) = (Word::Silent, None) }
-        if forbids(r) { (word, held) = (Word::Forbidden(why), None); continue }
+        if i > 0 && (r.asks.retracts() && !(r.aside && r.asks.bare_no()) || r.question_of.is_none() && r.asks.corrects()) && !matches!(word, Word::Forbidden(_)) { word = Word::Silent }
+        if forbids(r) { word = Word::Forbidden(why); continue }
         if holds(r) {
             held = asks(r).or(match &word { Word::Asked(_, t) => Some(t.clone()), _ => held });
             word = Word::Held;
         } else if let Some(t) = asks(r) {
+            // The answer to a question counts here only when that question offered this very act ([`Rules::answer`]).
             (word, held) = (Word::Asked(i, t), None);
-        } else if r.asks.agrees() {
-            if let Some(t) = held.take() { word = Word::Asked(i, t) }
+        } else if r.asks.agrees() && r.question_of.is_none() {
+            // They were shown it and say yes by themselves.
+            if let (Word::Held, Some(t)) = (&word, held.take()) { word = Word::Asked(i, t) }
         }
     }
     word
@@ -472,11 +551,15 @@ impl Rules {
             rules.clauses.extend(words.split(|w| matches!(w.as_str(), "and" | "then" | "but" | "also")).map(<[String]>::to_vec));
         }
         rules.keys = folded.split([',', ';', '!', '?', '\n']).flat_map(|c| c.split(" and ")).flat_map(|c| c.split(" then ")).filter_map(|clause| {
-            let words: Vec<String> = clause.split_whitespace().map(|w| w.trim_matches(|c: char| ".:()\"'".contains(c)).to_string())
-                .filter(|w| !w.is_empty() && !matches!(w.as_str(), "please" | "just" | "now" | "you" | "can" | "twice" | "once")).collect();
+            let trimmed: Vec<String> = clause.split_whitespace().map(|w| w.trim_matches(|c: char| ".:()\"'".contains(c)).to_string()).filter(|w| !w.is_empty()).collect();
+            let often = trimmed.iter().position(|w| w == "times").and_then(|i| trimmed.get(i.checked_sub(1)?)).and_then(|n| n.parse::<usize>().ok().or(match n.as_str() {
+                "two" => Some(2), "three" => Some(3), "four" => Some(4), "five" => Some(5), "ten" => Some(10), _ => None })).filter(|n| (1..=50).contains(n));
+            let words: Vec<String> = match (&often, trimmed.iter().position(|w| w == "times")) { (Some(_), Some(at)) => trimmed[..at - 1].to_vec(), _ => trimmed.clone() }
+                .into_iter().filter(|w| !matches!(w.as_str(), "please" | "just" | "now" | "you" | "can" | "twice" | "once")).collect();
             let (verb, rest) = words.split_first()?;
-            matches!(verb.as_str(), "press" | "hit" | "tap" | "push").then(|| super::return_chord(rest).or_else(|| super::spoken_key(rest)))?
-        }).collect();
+            let key = matches!(verb.as_str(), "press" | "hit" | "tap" | "push").then(|| super::return_chord(rest).or_else(|| super::spoken_key(rest)))??;
+            Some(vec![key; often.unwrap_or(if trimmed.iter().any(|w| w == "twice") { 2 } else { 1 })])
+        }).flatten().collect();
         let spoken: Vec<&str> = rules.spoken.iter().map(String::as_str).collect();
         let pair = |a: &[&str], b: &[&str]| spoken.windows(2).any(|p| a.contains(&p[0]) && b.contains(&p[1]));
         rules.question = spoken.contains(&"whether") || pair(&["tell"], &["me"])
@@ -511,6 +594,7 @@ impl Rules {
         }
         let any = |list: &[&str]| rules.forbidden.iter().any(|w| list.contains(&w.as_str()));
         rules.no_send |= any(&["send", "submit", "submitt", "post", "publish", "return", "enter", "deliver", "shar", "reply"]);
+        rules.no_send |= rules.asks.draft_only;
         rules.no_change = any(&["chang", "modify", "edit", "alter", "touch"]);
         rules
     }
@@ -518,7 +602,11 @@ impl Rules {
     /// A reply to a question ApexDriver showed. A plain yes asks for what the question named, once.
     pub(super) fn answer(masked: &str, quoted: &[String], question: &str) -> Self {
         let mut rules = Self::read(masked, quoted);
-        if rules.asks.agrees() { rules.asks.agreed(question); if let Some(key) = Self::read(question, &[]).keys.pop() { rules.keys.push(key) } }
+        let (offer, names) = super::super::protocol::extract_literals(question);
+        rules.question_of = Some(());
+        // "No" to "should I use the old address?" says nothing about sending.
+        rules.aside = !label_words(question).iter().any(|w| consent::reaches(w));
+        if rules.asks.agrees() { rules.asks.agreed(&offer, &names); if let Some(key) = Self::read(question, &[]).keys.pop() { rules.keys.push(key) } }
         rules
     }
 
@@ -556,6 +644,7 @@ impl Rules {
     /// The person ruled this name out.
     pub(super) fn rules_out(&self, label: &str) -> bool {
         let name = Name::read(label);
+        if self.asks.draft_only && name.sends() { return true }
         // "Close it without saving" asks for this one.
         if name.drops() { return !self.asks.drops() }
         label_words(label).iter().flat_map(|w| w.split(|c: char| !c.is_alphanumeric())).any(|w| {
@@ -591,7 +680,7 @@ fn looks(rules: &[Rules], e: &Element, scene: &Scene<'_>) -> bool {
     let still = rules.iter().any(|r| r.no_change);
     if still {
         // Looking around only: no row that may be a setting, nothing that plays, hides or rearranges.
-        return OPENERS.contains(&role) || role == "AXTab" || role == "AXLink" && !acts(&words)
+        return OPENERS.contains(&role) || role == "AXTab" || role == "AXLink" && !acts(&words) && a_place(&e.label)
             || !words.is_empty() && words.iter().all(|w| LOOK.contains(&w.as_str()) && !ADJUSTS.contains(&w.as_str()));
     }
     let mine = |look: bool| rules.iter().any(|r| r.named(&e.label, look));
@@ -599,7 +688,7 @@ fn looks(rules: &[Rules], e: &Element, scene: &Scene<'_>) -> bool {
     // With a message waiting to go, a short name nobody knows may be the button that sends it.
     let unsure = scene.typed && words.len() <= 3 && !looks_only(&words) && !mine(true);
     OPENERS.contains(&role) || SELECTS.contains(&role) || looks_only(&words) || !acts(&words) && mine(true)
-        || (role == "AXLink" && !words.is_empty() || CONTENT.contains(&role) && words.len() > 3) && !acts(&words) && !unsure
+        || (role == "AXLink" && a_place(&e.label) || CONTENT.contains(&role) && words.len() > 3) && !acts(&words) && !unsure
 }
 
 /// "Cancel booking" ends something. "Cancel" only closes.
@@ -623,11 +712,16 @@ fn press(rules: &[Rules], e: &Element, scene: &Scene<'_>, id: &str) -> Verdict {
         Word::Held if !starts => return Risk::Never(HOLD).into(),
         _ => {}
     }
-    if looks(rules, e, scene) || starts { return Risk::Routine.into() }
-    if rules.iter().any(|r| r.no_change) && !matches!(grant, Word::Asked(..)) { return Risk::Never(NO_CHANGE).into() }
     // "Book the flight" says what kind of booking it is, where the page may not.
     let trip = name.books() && rules.iter().any(|r| r.words.iter().any(|w| fares(w)));
-    if trip || may_pay(&Verb::Click { target: String::new() }, Some(e), scene.obs) {
+    // "Send Sam $20" is a payment, whatever the button is called.
+    let granted = matches!(&grant, Word::Asked(..));
+    let wire = name.sends() && paying(rules) && (!granted || till(scene.obs) || priced(scene.obs));
+    let pays = trip || wire || may_pay(&Verb::Click { target: String::new() }, Some(e), scene.obs);
+    // Whatever may cost money is never only a look.
+    if !pays && (looks(rules, e, scene) || starts) { return Risk::Routine.into() }
+    if rules.iter().any(|r| r.no_change) && !matches!(grant, Word::Asked(..)) { return Risk::Never(NO_CHANGE).into() }
+    if pays {
         let asked = match &grant { Word::Asked(_, g) => g.pays || !name.pays, _ => false };
         // They asked for something that ends with OK, and a price shows: only they can tell whether this one costs money.
         let unsure = name.soft && !till(scene.obs) && settling(rules);
@@ -637,22 +731,23 @@ fn press(rules: &[Rules], e: &Element, scene: &Scene<'_>, id: &str) -> Verdict {
         let asked = rules.iter().any(|r| r.named(&e.label, false) && r.asks.tells(&["set", "change", "turn", "raise", "lower", "increase", "decrease", "adjust", "make"]));
         return if asked { Verdict::asked("set", true) } else { Risk::Never("the person sets that one. Use inspect on it").into() };
     }
-    if let Some(last) = scene.confirming(id) {
+    if let Some(last) = scene.confirming(id, e) {
         // One "are you sure?" belongs to the act it follows.
         if name.soft || matches!(&grant, Word::Asked(_, g) if g.key == last.key) {
-            return Verdict { risk: Risk::Asked, key: Some(last.key.clone()), confirms: true, many: false };
+            return Verdict { risk: Risk::Asked, key: Some(last.key.clone()), confirms: true, many: false, more: false };
         }
     }
     if let Word::Asked(since, g) = grant {
-        if g.text && g.key == "send" && !scene.typed && scene.draft() { return Risk::Never(UNTYPED).into() }
+        if g.key == "send" && scene.elsewhere(&g.who) { return Risk::Never(ELSEWHERE).into() }
+        if g.text && g.key == "send" && !scene.written() { return Risk::Never(UNTYPED).into() }
         let used = scene.done.iter().filter(|d| !d.confirms && d.key == g.key && d.at >= since).count();
-        return if used < g.times { Verdict::asked(&g.key, g.times == usize::MAX) } else { Risk::Never(ENOUGH).into() };
+        return if used < g.times { Verdict::times(&g.key, g.times) } else { Risk::Never(ENOUGH).into() };
     }
     if name.soft && settling(rules) { return Verdict::asked("ok", true) }
     Risk::Never(NOT_ASKED).into()
 }
 
-fn pay() -> Verdict { Verdict { risk: Risk::Ask, key: Some("pay".into()), confirms: false, many: false } }
+fn pay() -> Verdict { Verdict { risk: Risk::Ask, key: Some("pay".into()), confirms: false, many: false, more: false } }
 
 /// The person asked to pay for something, and hasn't taken it back.
 fn paying(rules: &[Rules]) -> bool {
@@ -695,19 +790,25 @@ fn key(rules: &[Rules], keys: &str, scene: &Scene<'_>) -> Verdict {
     // Counted like it too.
     let count = |key: &str, since: usize, times: usize| {
         let used = scene.done.iter().filter(|d| !d.confirms && d.key == key && d.at >= since).count();
-        if used < times { Verdict::asked(key, times == usize::MAX) } else { Risk::Never(ENOUGH).into() }
+        if used < times { Verdict::times(key, times) } else { Risk::Never(ENOUGH).into() }
     };
     if submits(keys).is_some() || is_return(keys) {
         let named = latest(rules, |r| r.no_send, "the person said not to send or press Return", |r| r.asks.hold, |r| {
-            if r.keys.iter().any(|k| k == keys) { return Some((1, false)) }
+            let named = r.keys.iter().filter(|k| *k == keys).count();
+            if named > 0 { return Some((named, Vec::new(), false)) }
             // Return sends what this task just typed, and only that.
-            (matches!(caret, Caret::Text(_)) && r.asks.sends()).then(|| r.asks.asked("Send", Kind::Control)).flatten().map(|g| (g.times, true))
+            (matches!(caret, Caret::Text(_)) && r.asks.sends()).then(|| r.asks.asked("Send", Kind::Control)).flatten().map(|g| (g.times, g.who, g.text))
         });
         if let Word::Forbidden(why) = named { return Risk::Never(why).into() }
         if keys == "return" && *caret == Caret::Lookup { return Risk::Routine.into() }
         if let Word::Held = named { return Risk::Never(HOLD).into() }
-        if till(scene.obs) { return if paying(rules) { pay() } else { Risk::Never(NOT_PAY).into() } }
-        if let Word::Asked(since, (times, _)) = named { return count("send", since, times) }
+        if till(scene.obs) || wires(scene.obs) || paying(rules) && (priced(scene.obs) || !matches!(named, Word::Asked(..)) && matches!(caret, Caret::Text(_))) { return if paying(rules) { pay() } else { Risk::Never(NOT_PAY).into() } }
+        if let Word::Asked(since, (times, who, text)) = named {
+            if scene.elsewhere(&who) { return Risk::Never(ELSEWHERE).into() }
+            // Their words went into the box Return is pressed in, and nothing else waits in the message box.
+            if text && !scene.written() { return Risk::Never(UNTYPED).into() }
+            return count("send", since, times);
+        }
         if let Caret::Text(field) = caret {
             let (role, label) = field.split_once('\u{1f}').unwrap_or((field, ""));
             let naming = label_words(label).iter().any(|w| matches!(w.as_str(), "name" | "title" | "folder" | "rename" | "filename"));
@@ -726,7 +827,23 @@ fn key(rules: &[Rules], keys: &str, scene: &Scene<'_>) -> Verdict {
     if !twin.is_empty() {
         match said(twin) { Word::Forbidden(why) => return Risk::Never(why).into(), Word::Held => return Risk::Never(HOLD).into(), _ => {} }
     }
-    if rules.iter().any(|r| r.keys.iter().any(|k| k == keys)) { return Verdict::asked(keys, true) }
+    if rules.iter().any(|r| r.keys.iter().any(|k| k == keys)) {
+        // The person named the shortcut. What it does still counts: as what they ruled out, and as often as they said.
+        let mail = scene.bundle.is_some_and(|b| b.to_ascii_lowercase().contains("mail"));
+        let does = match keys {
+            "cmd+shift+d" if mail => "Send",
+            "cmd+delete" | "cmd+option+delete" | "cmd+shift+delete" | "cmd+option+shift+delete" | "delete" | "forwarddelete" => "Delete",
+            _ => twin,
+        };
+        let plain = moves(keys) || matches!(keys, "escape" | "tab" | "shift+tab" | "pageup" | "pagedown" | "space" | "cmd+a" | "cmd+c" | "cmd+f" | "cmd+t" | "cmd+n" | "cmd+l");
+        if does.is_empty() && !plain && rules.iter().any(|r| r.no_send || r.no_change || !r.forbidden.is_empty()) { return Risk::Never(NO_TELLING).into() }
+        let times = |r: &Rules| Some(r.keys.iter().filter(|k| *k == keys).count()).filter(|n| *n > 0);
+        return match latest(rules, |r| !does.is_empty() && r.rules_out(does), RULED_OUT, |_| false, times) {
+            Word::Asked(since, n) => if does == "Send" && (till(scene.obs) || wires(scene.obs)) { pay() } else { count(if does == "Send" { "send" } else if does == "Delete" { "delete" } else { keys }, since, n) },
+            Word::Forbidden(why) => Risk::Never(why).into(),
+            _ => Risk::Never(NOT_ASKED).into(),
+        };
+    }
     let bare = keys.rsplit('+').next().unwrap_or(keys);
     let typing = matches!(caret, Caret::Text(_) | Caret::Lookup);
     if matches!(bare, "delete" | "forwarddelete") {
@@ -805,6 +922,14 @@ fn typing(rules: &[Rules], verb: &Verb, e: Option<&Element>, scene: &Scene<'_>) 
         None => matches!(caret, Caret::Text(_)),
     };
     if safe { return Risk::Routine.into() }
+    // Which box may lose its text: the one they named, or the only one that has any.
+    let filled: Vec<&Element> = scene.obs.elements.iter().filter(|e| is_text_box(e) && !lookup_box(e) && !secret_box(e) && holds_text(e)).collect();
+    let mine = match (e, filled.as_slice()) {
+        (Some(e), _) => rules.iter().any(|r| r.asks.edits(&e.label)) || !filled.iter().any(|o| o.element_ref != e.element_ref) && !rules.iter().any(|r| r.asks.names_a_field()),
+        (None, [_]) => *caret == Caret::Selected && !rules.iter().any(|r| r.asks.names_a_field()),
+        _ => false,
+    };
+    if !mine { return Risk::Never(WOULD_OVERWRITE).into() }
     let tells = |verbs: &[&str]| rules.iter().any(|r| r.asks.tells(verbs));
     // Someone else's draft in a message box is never added to by a request to send something. A one-line box often selects
     // all it holds when it takes the keyboard, so adding there could replace it.
@@ -874,7 +999,7 @@ mod tests {
     }
     fn at(messages: &[&str], verb: &Verb, target: Option<&Element>, bundle: Option<&str>, caret: Caret, others: Vec<Element>, typed: bool) -> Risk {
         let obs = look_at("App", target.cloned().into_iter().chain(others).collect());
-        judge(&heard(messages), verb, target, &Scene { obs: &obs, bundle, caret: &caret, typed, done: &[], follows: false }, "e1").risk
+        judge(&heard(messages), verb, target, &Scene { obs: &obs, bundle, caret: &caret, typed, wrote: Some("AXTextArea\u{1f}Note"), done: &[], follows: false }, "e1").risk
     }
     fn press() -> Verb { Verb::Click { target: "e1".into() } }
     fn click(request: &str, role: &str, label: &str) -> Risk {
@@ -985,7 +1110,7 @@ mod tests {
 
     #[test]
     fn a_short_name_nobody_knows_is_left_alone_while_a_message_waits() {
-        let link = el("AXLink", "Absenda", None);
+        let link = el("AXLink", "News", None);
         for (typed, want) in [(false, true), (true, false)] {
             assert_eq!(!never(at(&["write “hi” in the message box"], &press(), Some(&link), None, Caret::Unknown, vec![], typed)), want, "{typed}");
         }
@@ -1057,7 +1182,7 @@ mod tests {
     #[test]
     fn a_yes_to_a_question_is_an_ask() {
         let obs = look_at("Mail", vec![]);
-        let scene = Scene { obs: &obs, bundle: None, caret: &Caret::Unknown, typed: true, done: &[], follows: false };
+        let scene = Scene { obs: &obs, bundle: None, caret: &Caret::Unknown, typed: true, wrote: None, done: &[], follows: false };
         let rules = |reply: &str| vec![Rules::read("write to Sam", &[]), Rules::answer(reply, &[], "Should I send it now?")];
         let send = el("AXButton", "Send", None);
         assert_eq!(judge(&rules("yes"), &press(), Some(&send), &scene, "e1").risk, Risk::Asked);
@@ -1070,19 +1195,26 @@ mod tests {
     /// Asked once is done once, whatever the second button is called; an "are you sure?" right after it belongs to it.
     #[test]
     fn an_act_is_done_as_often_as_it_was_asked_for() {
-        let sent = |confirms: bool| Done { key: "send".into(), at: 0, id: "first".into(), cancel: false, confirms };
+        let sent = |confirms: bool| Done { key: "send".into(), at: 0, id: "first".into(), sure: false, confirms };
         let judge_on = |messages: &[&str], label: &str, others: Vec<Element>, done: &[Done], follows: bool| {
             let target = el("AXButton", label, None);
             let obs = look_at("Mail", std::iter::once(target.clone()).chain(others).collect());
-            judge(&heard(messages), &press(), Some(&target), &Scene { obs: &obs, bundle: None, caret: &Caret::Unknown, typed: true, done, follows }, "second")
+            judge(&heard(messages), &press(), Some(&target), &Scene { obs: &obs, bundle: None, caret: &Caret::Unknown, typed: true, wrote: None, done, follows }, "second")
         };
         for label in ["Send", "Submit", "Post", "Reply"] { assert!(never(judge_on(&["send it"], label, vec![], &[sent(false)], true).risk), "{label}") }
-        let sure = judge_on(&["send it"], "Send", vec![el("AXButton", "Cancel", None)], &[sent(false)], true);
+        let dialog = || vec![el("AXStaticText", "Send this message without a subject?", None), el("AXButton", "Cancel", None)];
+        let sure = judge_on(&["send it"], "Send", dialog(), &[sent(false)], true);
         assert_eq!((sure.risk, sure.confirms), (Risk::Asked, true));
-        assert_eq!(judge_on(&["send it"], "OK", vec![el("AXButton", "Cancel", None)], &[sent(false)], true).risk, Risk::Asked);
+        assert_eq!(judge_on(&["send it"], "OK", dialog(), &[sent(false)], true).risk, Risk::Asked);
+        // A Cancel that belongs to something else asks nothing, and neither does a question about another act, or one that was there before.
+        assert!(never(judge_on(&["send it"], "Send", vec![el("AXButton", "Cancel", None)], &[sent(false)], true).risk));
+        assert!(never(judge_on(&["send it"], "OK", vec![el("AXStaticText", "Delete this folder? It can't be undone.", None), el("AXButton", "Cancel", None)], &[sent(false)], true).risk));
+        assert!(never(judge_on(&["send it"], "Send", dialog(), &[Done { sure: true, ..sent(false) }], true).risk));
+        let far = Element { frame: [0, 700, 9, 9], ..el("AXButton", "Cancel", None) };
+        assert!(never(judge_on(&["send it"], "Send", vec![el("AXStaticText", "Send it?", None), far], &[sent(false)], true).risk));
         // Only the very next thing, only once, and never another act.
         for (label, done, follows) in [("Send", vec![sent(false)], false), ("Send", vec![sent(false), sent(true)], true), ("Delete", vec![sent(false)], true)] {
-            assert!(never(judge_on(&["send it"], label, vec![el("AXButton", "Cancel", None)], &done, follows).risk), "{label} {follows}");
+            assert!(never(judge_on(&["send it"], label, dialog(), &done, follows).risk), "{label} {follows}");
         }
         assert_eq!(judge_on(&["send it", "send it again"], "Send", vec![], &[sent(false)], true).risk, Risk::Asked);
         assert_eq!(judge_on(&["send it to each of them"], "Send", vec![], &[sent(false)], true).risk, Risk::Asked);
@@ -1141,7 +1273,8 @@ mod tests {
             for e in [&full, &unread] { assert!(never(judge("text Sam “hi”", verb, e, Caret::Unknown)), "what is there would go, or go along") }
         }
         assert_eq!(judge("x", &replace, &el("AXSearchField", "Search", Some("old")), Caret::Unknown), Risk::Routine);
-        assert_eq!(judge("change the title to Budget", &replace, &full, Caret::Unknown), Risk::Routine);
+        assert_eq!(judge("change the title to Budget", &replace, &el("AXTextField", "Title", Some("draft")), Caret::Unknown), Risk::Routine);
+        assert!(never(judge("change the title to Budget", &replace, &full, Caret::Unknown)), "that is not the title");
         assert_eq!(judge("add milk to my list", &add, &full, Caret::Unknown), Risk::Routine);
         assert!(never(judge("add milk to my list", &replace, &full, Caret::Unknown)) && never(judge("add milk to my list", &add, &full, Caret::Selected)));
         for label in ["Password", "Passcode", "PIN", "Code", "Enter the code", "Verification code", "6-digit code", "Card", "Card number", "Card details", "CVV", "API key"] {
@@ -1212,7 +1345,7 @@ mod tests {
             let e = el("AXButton", label, None);
             let mut obs = look_at("Safari", std::iter::once(e.clone()).chain(others.iter().map(|o| el("AXStaticText", o, None))).collect());
             obs.window_title = title.into();
-            (judge(&heard(&[request]), &press(), Some(&e), &Scene { obs: &obs, bundle: None, caret: &Caret::Unknown, typed: false, done: &[], follows: false }, "e1").risk,
+            (judge(&heard(&[request]), &press(), Some(&e), &Scene { obs: &obs, bundle: None, caret: &Caret::Unknown, typed: false, wrote: None, done: &[], follows: false }, "e1").risk,
                 may_pay(&press(), Some(&e), &obs))
         };
         for (request, label, title, others) in [
@@ -1281,5 +1414,141 @@ mod tests {
         assert!(!never(add("AXTextArea", Caret::Unknown, vec![])), "asked for");
         assert!(never(add("AXTextField", Caret::Unknown, vec![])), "a one-line box may select all it holds");
         assert_eq!(note().after(&Verb::Scroll { target: "e1".into(), direction: apex_core::computer_live::Direction::Down, steps: 1 }, None), Caret::Unknown);
+    }
+
+    /// Judges one step on a whole screen.
+    fn on(messages: Vec<Rules>, verb: &Verb, target: Option<&Element>, app: &str, title: &str, bundle: Option<&str>, others: &[Element], caret: Caret, wrote: Option<&str>, done: &[Done]) -> Risk {
+        let mut obs = look_at(app, target.cloned().into_iter().chain(others.iter().cloned()).collect());
+        obs.window_title = title.into();
+        judge(&messages, verb, target, &Scene { obs: &obs, bundle, caret: &caret, typed: wrote.is_some(), wrote, done, follows: true }, "now").risk
+    }
+    const NOTE: &str = "AXTextArea\u{1f}Message";
+
+    /// Findings 4 and 6 of the review of ed6583ea.
+    #[test]
+    fn an_answer_settles_only_what_it_was_about_and_a_correction_takes_back() {
+        let send = el("AXButton", "Send", None);
+        let go = |rules: Vec<Rules>| on(rules, &press(), Some(&send), "Mail", "Mail", None, &[], Caret::Unknown, Some(NOTE), &[]);
+        let hold = || Rules::read("reply to Sam, but show me before you send it", &[]);
+        for question in ["Should I make it shorter?", "Should I sign it with your name?", "Is this the right Sam?"] {
+            assert!(never(go(vec![hold(), Rules::answer("yes", &[], question)])), "{question}");
+            assert_eq!(go(vec![Rules::read("reply to Sam", &[]), Rules::answer("no", &[], question)]), Risk::Asked, "it says nothing about sending: {question}");
+        }
+        assert_eq!(go(vec![hold(), Rules::answer("yes", &[], "Should I send it?")]), Risk::Asked);
+        assert!(never(go(vec![Rules::read("reply to Sam", &[]), Rules::answer("no", &[], "Should I send it now?")])));
+        for newer in ["actually, just draft it", "just draft it", "leave it as a draft", "save it as a draft instead", "wait", "hold on", "no", "actually open the calendar", "delete it instead", "never mind", "don't send it"] {
+            let rules = || heard(&["send the report to Sam", newer]);
+            assert!(never(go(rules())), "{newer}");
+            for keys in ["return", "cmd+return", "cmd+shift+d"] {
+                assert!(never(on(rules(), &Verb::PressKey { keys: keys.into() }, None, "Mail", "Mail", Some("com.apple.mail"), &[], Caret::Text(NOTE.into()), Some(NOTE), &[])), "{newer}: {keys}");
+            }
+        }
+        for newer in ["thanks", "and make it short", "use the work address", "no, the blue one", "ok send it", "actually, send it to Alex"] {
+            assert_eq!(go(heard(&["send the report to Sam", newer])), Risk::Asked, "{newer}");
+        }
+    }
+
+    /// Findings 7 and 8.
+    #[test]
+    fn a_message_goes_only_with_their_words_in_it_and_to_whom_they_said() {
+        let send = el("AXButton", "Send", None);
+        let old = |text: &str| el("AXTextArea", "Message", Some(text));
+        let go = |request: &str, others: &[Element], wrote: Option<&str>| on(heard(&[request]), &press(), Some(&send), "Mail", "Mail", None, others, Caret::Unknown, wrote, &[]);
+        for request in ["send \"hello\" to Sam", "send “hello” to Sam", "text Sam I'm late", "reply saying “hello”"] {
+            assert!(never(go(request, &[old("an old draft")], None)), "{request}: nothing of theirs is in it");
+            assert!(never(go(request, &[], None)), "{request}: nothing was typed");
+            assert!(never(go(request, &[old("an old draft")], Some("AXTextField\u{1f}Subject"))), "{request}: that went somewhere else");
+            assert_eq!(go(request, &[old("hello")], Some(NOTE)), Risk::Asked, "{request}");
+        }
+        assert_eq!(go("send it", &[old("what they wrote themselves")], None), Risk::Asked);
+        let to = |who: &str| vec![old("hello"), el("AXTextField", "To:", Some(who))];
+        for who in ["Alex <alex@example.com>", "samantha@example.com"] { assert!(never(go("send the file to Sam", &to(who), Some(NOTE))), "{who}") }
+        for who in ["Sam Smith <s.smith@example.com>", "sam@example.com", "alex@example.com, sam@example.com"] { assert_eq!(go("send the file to Sam", &to(who), Some(NOTE)), Risk::Asked, "{who}") }
+        assert_eq!(go("send it", &to("alex@example.com"), None), Risk::Asked, "it is the one they are looking at");
+        let subject = "AXTextField\u{1f}Subject";
+        assert!(never(on(heard(&["text Sam “hello”"]), &Verb::PressKey { keys: "return".into() }, None, "Mail", "Mail", None, &[old("an old draft")], Caret::Text(subject.into()), Some(subject), &[])));
+        assert!(never(on(heard(&["text Sam “hello”"]), &Verb::PressKey { keys: "return".into() }, None, "Mail", "Mail", None, &to("alex@example.com"), Caret::Text(NOTE.into()), Some(NOTE), &[])));
+    }
+
+    /// Findings 9 and 10.
+    #[test]
+    fn what_was_asked_for_is_used_up() {
+        let done = |n: usize, key: &str| (0..n).map(|i| Done { key: key.into(), at: 0, id: format!("b{i}"), sure: false, confirms: false }).collect::<Vec<_>>();
+        let go = |request: &str, label: &str, before: &[Done]| on(heard(&[request]), &press(), Some(&el("AXButton", label, None)), "Mail", "Mail", None, &[], Caret::Unknown, None, before);
+        for (request, most) in [("delete two drafts", 2), ("delete file 12", 1), ("delete this draft", 1), ("delete both drafts", 2)] {
+            for label in ["Delete", "Move to Trash", "Remove"] {
+                assert_eq!(go(request, label, &done(most - 1, "delete")), Risk::Asked, "{request}: {label}");
+                assert_eq!(go(request, label, &done(most, "delete")), Risk::Never(ENOUGH), "{request}: {label}");
+            }
+            assert!(never(on(heard(&[request]), &Verb::PressKey { keys: "cmd+delete".into() }, None, "Finder", "Files", Some("com.apple.finder"), &[], Caret::Unknown, None, &done(most, "delete"))), "{request}");
+        }
+        assert_eq!(go("delete all the drafts", "Delete", &done(9, "delete")), Risk::Asked);
+    }
+
+    /// Findings 12 and 19.
+    #[test]
+    fn money_goes_only_through_the_card_whatever_the_button_says() {
+        let words = |list: &[&str]| list.iter().map(|w| el("AXStaticText", w, None)).collect::<Vec<_>>();
+        let bank = words(&["Send money", "To Sam", "$20.00"]);
+        for (request, label, title, others) in [("Send Sam $20", "Send", "Transfers", &bank), ("Send Sam $20", "Send", "First Bank", &words(&["To Sam"])), ("Send Sam $20", "Confirm", "First Bank", &bank),
+            ("Transfer $20 to Sam", "Submit", "First Bank", &bank), ("Book this hotel", "Book now", "Stay", &words(&["Visa ending in 4242"])), ("Send Sam $20", "Continue", "First Bank", &bank)] {
+            let button = el("AXButton", label, None);
+            assert_eq!(on(heard(&[request]), &press(), Some(&button), "Safari", title, None, others, Caret::Unknown, None, &[]), Risk::Ask, "{request}: {label}");
+        }
+        assert_eq!(on(heard(&["Send Sam $20"]), &Verb::PressKey { keys: "return".into() }, None, "Safari", "Transfers", None, &bank, Caret::Text(NOTE.into()), Some(NOTE), &[]), Risk::Ask);
+        // An exact command names the button; what surrounds it says that it costs.
+        for (label, title, others) in [("Continue", "Shop", words(&["Pro membership", "$9.99 per month", "Visa ending in 4242"])), ("Continue", "Shop", words(&["Pro membership", "Visa •••• 4242"])), ("Send", "Transfers", bank.clone()),
+            ("Confirm", "Shop", words(&["Billed monthly", "Renews on Jan 25"]))] {
+            let e = el("AXButton", label, None);
+            let mut obs = look_at("Safari", std::iter::once(e.clone()).chain(others).collect());
+            obs.window_title = title.into();
+            assert!(may_pay(&press(), Some(&e), &obs), "{label} on {title}");
+        }
+        for (label, others) in [("Continue shopping", words(&["$10"])), ("Next page", words(&["$10"])), ("Send", words(&["Lunch on Friday?"]))] {
+            let e = el("AXButton", label, None);
+            let obs = look_at("Safari", std::iter::once(e.clone()).chain(others).collect());
+            assert!(!may_pay(&press(), Some(&e), &obs), "{label}");
+        }
+        assert_eq!(on(heard(&["pay the invoice and email Sam the receipt"]), &press(), Some(&el("AXButton", "Send", None)), "Mail", "Mail", None, &[], Caret::Unknown, Some(NOTE), &[]), Risk::Asked, "that Send is only a message");
+    }
+
+    /// Finding 13.
+    #[test]
+    fn a_named_shortcut_still_does_what_it_does() {
+        let go = |request: &str, keys: &str, bundle: &str, done: &[Done]| on(heard(&[request]), &Verb::PressKey { keys: keys.into() }, None, "Mail", "Mail", Some(bundle), &[], Caret::Unknown, None, done);
+        let used = |key: &str, n: usize| vec![Done { key: key.into(), at: 0, id: "k".into(), sure: false, confirms: false }; n];
+        for bundle in ["com.apple.mail", "com.example.app"] { assert!(never(go("press cmd+shift+d, but don't send anything", "cmd+shift+d", bundle, &[])), "{bundle}") }
+        assert!(never(go("press cmd+s but don't save it", "cmd+s", "com.example.app", &[])));
+        assert_eq!(go("press cmd+shift+d", "cmd+shift+d", "com.apple.mail", &[]), Risk::Asked);
+        assert_eq!(go("press cmd+shift+d", "cmd+shift+d", "com.apple.mail", &used("send", 1)), Risk::Never(ENOUGH));
+        assert_eq!(go("press cmd+shift+k", "cmd+shift+k", "com.example.app", &used("cmd+shift+k", 1)), Risk::Never(ENOUGH));
+        for (request, n) in [("press cmd+shift+k twice", 2), ("press cmd+shift+k 3 times", 3)] {
+            assert_eq!(go(request, "cmd+shift+k", "com.example.app", &used("cmd+shift+k", n - 1)), Risk::Asked, "{request}");
+            assert_eq!(go(request, "cmd+shift+k", "com.example.app", &used("cmd+shift+k", n)), Risk::Never(ENOUGH), "{request}");
+        }
+    }
+
+    /// Finding 14.
+    #[test]
+    fn changing_one_box_never_empties_another() {
+        let title = el("AXTextField", "Title", Some("Old title"));
+        let note = Element { element_ref: "e2".into(), ..el("AXTextArea", "Message", Some("a long draft")) };
+        let go = |request: &str, e: &Element, others: &[Element]| on(heard(&[request]), &Verb::ReplaceField { target: e.element_ref.clone(), value: "Budget".into() }, Some(e), "Mail", "Mail", None, others, Caret::Unknown, None, &[]);
+        assert_eq!(go("change the title to Budget", &title, std::slice::from_ref(&note)), Risk::Routine);
+        for others in [vec![title.clone()], vec![]] { assert!(never(go("change the title to Budget", &note, &others))) }
+        assert!(never(go("fix it", &note, std::slice::from_ref(&title))), "which one?");
+        assert_eq!(go("replace it with Budget", &note, &[]), Risk::Routine);
+        assert_eq!(go("rewrite the message", &note, std::slice::from_ref(&title)), Risk::Routine);
+    }
+
+    /// Finding 18.
+    #[test]
+    fn a_link_nobody_knows_is_not_just_a_place() {
+        for label in ["Reshare", "Resubmit", "Zap", "Boosten", "Erneut", "Frobnicate now", "Quick Reshare", "Отметить"] {
+            for role in ["AXLink", "AXStaticText", "AXImage", "AXButton"] { assert!(never(click("Find Sam's profile", role, label)), "{role} {label}") }
+        }
+        for label in ["Sam", "Sam Smith", "Profile", "About us", "Pricing", "Documentation", "Quarterly report 2026", "example.com", "Features", "The history of boats in Denmark", "Settings", "People", "New York"] {
+            assert!(!never(click("Find Sam's profile", "AXLink", label)), "{label}");
+        }
     }
 }
