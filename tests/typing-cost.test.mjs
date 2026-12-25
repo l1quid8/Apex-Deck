@@ -24,7 +24,7 @@ const counter = {
 
 test('typing leaves the finished messages of a long thread alone', { timeout: 200000 }, async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'apex-typing-'));
-  const html = `<!doctype html><html><body style="margin:0"><div id="root" style="height:100vh;display:flex"></div><script type="module">
+  const html = `<!doctype html><html><body style="margin:0"><div class="pane-head"><span id="counts"></span></div><div id="root" style="height:90vh;display:flex"></div><script type="module">
     window.drawn=0;window.chatDraws=0;window.asked=0;
     // The catch-up after typing waits here until the test lets it go, so what shows
     // before it did not need it. The chat's own slow polls stay out of the counts.
@@ -42,7 +42,7 @@ test('typing leaves the finished messages of a long thread alone', { timeout: 20
     const transcript=Array.from({length:200},(_,seq)=>({seq,speaker:seq%2?{kind:'bot',id:'bot'}:{kind:'human'},text:'Message **'+seq+'**',at:1760000000000+seq*60000}));
     const snapshot={participants:[bot],options:{policy:'mention',max_bot_hops:0},changes:[],transcript};
     const listeners=new Set();
-    const backend={...await getBackend(),roomCreate:async()=>snapshot,roomState:async()=>({cwd:'/repo',snapshot,active:[],approvals:[],questions:[],mounts:[]}),roomTargets:async()=>{window.asked++;return ['bot'];},roomSteps:async()=>null,roomClose:async()=>{},onRoomEvent:async handler=>{listeners.add(handler);return()=>listeners.delete(handler);},onPtyData:async()=>()=>{},onPtyExit:async()=>()=>{},demo:false,call:async command=>{if(command==='room_reply_decision')return {mode:'next_steps',replySeq:199,checkout:null,decision:null};if(command==='room_git_status')return {root:'/repo',head:'a'.repeat(40),tree:'',branch:'fix/x',target:'main',targetHead:null,ahead:0,behind:0,files:[],checksPassed:false,clean:true,workflow:{head:'a'.repeat(40),repo:'example/deck',branch:'fix/x',root:'/repo',generation:1,receipt_seq:199}};throw Error('Not in this fixture: '+command);}};
+    const backend={...await getBackend(),roomCreate:async()=>snapshot,roomState:async()=>({cwd:'/repo',snapshot,active:[],approvals:[],questions:[],mounts:[]}),roomTargets:async()=>{window.asked++;return ['bot'];},roomSteps:async()=>null,roomClose:async()=>{},onRoomEvent:async handler=>{listeners.add(handler);return()=>listeners.delete(handler);},onPtyData:async()=>()=>{},onPtyExit:async()=>()=>{},demo:false,call:async command=>{if(command==='room_reply_decision')return {mode:'next_steps',replySeq:199,checkout:null,decision:null};if(command==='room_git_status')return {root:'/repo',head:'a'.repeat(40),tree:'',branch:'fix/x',target:'main',targetHead:null,ahead:0,behind:0,files:[],checksPassed:false,clean:true,workflow:{head:'a'.repeat(40),repo:'example/deck',branch:'fix/x',root:'/repo',generation:1,phase:'ready',builder:'bot',builder_model:'',reviewer:null,pr:null,detail:'',pushed:true,fix_requested:false,receipt_seq:199}};throw Error('Not in this fixture: '+command);}};
     window.emit=event=>listeners.forEach(handler=>handler('r',event));
     window.field=()=>document.querySelector('textarea[aria-label="Message the room"]');
     const write=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set;
@@ -53,7 +53,7 @@ test('typing leaves the finished messages of a long thread alone', { timeout: 20
     // React's work so far, without the held catch-up.
     window.settled=async()=>{for(let i=0;i<4;i++)await window.pause();};
     const root=createRoot(document.getElementById('root'));
-    const props={pane:{id:'r',workspaceId:'w',kind:'chat',title:'Thread'},cwd:'/repo',backend,agents:[],focused:true,onActivity(){},profiles:[],onProfilesChange(){},disabledProviders:[]};
+    const props={pane:{id:'r',workspaceId:'w',kind:'chat',title:'Thread'},cwd:'/repo',countsSlot:document.getElementById('counts'),backend,agents:[],focused:true,onActivity(){},profiles:[],onProfilesChange(){},disabledProviders:[]};
     window.draw=()=>root.render(React.createElement(ChatPane,{...props}));
     window.draw();
     window.ready=true;
@@ -135,6 +135,7 @@ test('typing leaves the finished messages of a long thread alone', { timeout: 20
         assert.deepEqual(filled,{added:' Measure it again',left:0});
 
         // 6. /diff opens its card under the reply at once, not when a later message is being written.
+        await wait(()=>/^0/.test(document.querySelector('.git-changes-trigger')?.textContent??''));
         const card=await run(async()=>{
           const box=window.field();
           box.focus();window.replace('/diff');await window.settled();
