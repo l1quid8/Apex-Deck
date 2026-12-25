@@ -59,7 +59,7 @@ impl Pin {
     }
     fn matches(&self, path: &Path) -> bool {
         path.canonicalize().is_ok_and(|path| path == self.path)
-            && win::digest(path).is_ok_and(|hash| hash == self.sha256)
+            && win::has_digest(path, &self.sha256).unwrap_or(false)
     }
 }
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
