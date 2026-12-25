@@ -280,7 +280,7 @@ async fn off_means_nothing_is_used_or_reported() {
     let auto = on(&dir);
     auto.round(&fake).await;
     assert!(auto.view().notice);
-    auto.set(false).unwrap();
+    auto.set(false, fake.now()).unwrap();
     assert!(!auto.view().notice);
     run(&auto, &fake, END - 900, END + 30).await;
     assert!(fake.spends().is_empty() && auto.view().results.is_empty());
@@ -294,7 +294,7 @@ async fn an_unreadable_record_spends_nothing_until_chosen_again() {
     let auto = on(&dir);
     auto.round(&fake).await;
     assert!(!auto.view().enabled && fake.spends().is_empty());
-    auto.set(true).unwrap();
+    auto.set(true, fake.now()).unwrap();
     auto.round(&fake).await;
     assert_eq!(fake.spends().len(), 1);
 }
@@ -338,6 +338,122 @@ async fn an_unreadable_login_waits_instead_of_guessing_whose_credit_it_is() {
     fake.0.lock().unwrap().signed_out = false;
     auto.round(&fake).await;
     assert_eq!(fake.spends().len(), 1);
+    assert_eq!(kinds(&auto), [AutoResetKind::Used]);
+}
+
+/// The credits in `account`, as after signing in to it.
+fn sign_in(fake: &Fake, account: &str, credits: &[(&str, u64)]) {
+    {
+        let mut inner = fake.0.lock().unwrap();
+        inner.account = account.into();
+        inner.credits = credits.iter().map(|(id, at)| (id.to_string(), Some(*at))).collect();
+    }
+    fake.read();
+}
+
+#[tokio::test]
+async fn a_credit_the_person_used_after_deck_was_turned_away_is_not_called_unused() {
+    let turned_away: [Result<ResetOutcome, ResetFailure>; 2] =
+        [Ok(ResetOutcome::NothingToReset), Err(ResetFailure { why: "too fast".into(), limited: true })];
+    for answer in turned_away {
+        let (dir, fake) = (TestDataDir::new(), Fake::new(END - 300, &[("a", Some(END))]));
+        fake.answer([answer]);
+        let auto = on(&dir);
+        auto.round(&fake).await;
+        assert_eq!(fake.spends().len(), 1);
+        // The person uses it, and the plan read after that no longer lists it.
+        sign_in(&fake, "", &[]);
+        run(&auto, &fake, END - 285, END + 30).await;
+        assert_eq!(fake.spends().len(), 1);
+        assert!(auto.view().results.is_empty(), "{:?}", auto.view().results);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_credit_dropped_from_the_list_at_its_deadline_is_still_reported() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 300, &[("a", Some(END))]));
+    fake.answer((0..40).map(|_| Ok(ResetOutcome::NothingToReset)));
+    let auto = on(&dir);
+    run(&auto, &fake, END - 300, END - 1).await;
+    sign_in(&fake, "", &[]);
+    auto.round(fake.at(END)).await;
+    assert_eq!(kinds(&auto), [AutoResetKind::Refused]);
+}
+
+#[tokio::test]
+async fn using_one_accounts_credit_does_not_skip_anothers() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 300, &[("a", Some(END))]));
+    let auto = on(&dir);
+    sign_in(&fake, "first", &[("a", END)]);
+    auto.round(&fake).await;
+    assert_eq!(auto.view().done.len(), 1);
+    // The other account's grant has the same name, as Claude's do.
+    sign_in(&fake, "second", &[("a", END + 60)]);
+    auto.round(fake.at(END - 250)).await;
+    assert!(auto.view().done.is_empty(), "its countdown still shows");
+    run(&auto, &fake, END - 240, END + 90).await;
+    let keys: Vec<String> = fake.spends().into_iter().map(|s| s.2).collect();
+    assert_eq!(keys, [key_of(&id_of(CODEX, "first", "a", END), 0), key_of(&id_of(CODEX, "second", "a", END + 60), 0)]);
+    assert_eq!(kinds(&auto), [AutoResetKind::Used, AutoResetKind::Used]);
+}
+
+#[tokio::test]
+async fn a_credit_waits_while_another_account_is_signed_in() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 300, &[]));
+    let auto = on(&dir);
+    // Seen in its last minutes, but the first try is refused.
+    sign_in(&fake, "first", &[("a", END)]);
+    fake.answer([Ok(ResetOutcome::NothingToReset)]);
+    auto.round(&fake).await;
+    sign_in(&fake, "second", &[("b", END - 30)]);
+    run(&auto, &fake, END - 280, END - 200).await;
+    assert_eq!(fake.spends().last().unwrap().1, "b");
+    sign_in(&fake, "first", &[("a", END)]);
+    run(&auto, &fake, END - 190, END + 30).await;
+    assert_eq!(fake.spends().iter().map(|s| s.1.as_str()).collect::<Vec<_>>(), ["a", "b", "a"]);
+}
+
+#[tokio::test]
+async fn turning_it_on_does_not_report_what_passed_while_it_was_off() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 1000, &[("a", Some(END))]));
+    let auto = on(&dir);
+    auto.set(false, fake.now()).unwrap();
+    run(&auto, &fake, END - 1000, END - 1).await;
+    // Turned on after the deadline, before the next look at the clock.
+    auto.set(true, fake.at(END + 5).now()).unwrap();
+    auto.round(&fake).await;
+    assert!(auto.view().results.is_empty() && fake.spends().is_empty(), "{:?}", auto.view().results);
+
+    // Turned on a moment before the deadline, with no time left for a try.
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 1000, &[("a", Some(END))]));
+    let auto = on(&dir);
+    auto.set(false, fake.now()).unwrap();
+    auto.round(&fake).await;
+    auto.set(true, fake.at(END - 1).now()).unwrap();
+    auto.round(fake.at(END)).await;
+    assert!(auto.view().results.is_empty(), "{:?}", auto.view().results);
+}
+
+#[tokio::test]
+async fn a_credit_that_was_going_to_be_skipped_is_not_reported_as_missed() {
+    // Deck closes or sleeps after using the first of two.
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 300, &[("a", Some(END)), ("b", Some(END + 100)), ("later", Some(END + 9000))]));
+    on(&dir).round(&fake).await;
+    assert_eq!(fake.spends().len(), 1);
+    let auto = on(&dir);
+    auto.round(fake.at(END + 500)).await;
+    assert_eq!(kinds(&auto), [AutoResetKind::Used]);
+    // One too far from it to be skipped is still missed.
+    auto.round(fake.at(END + 9500)).await;
+    assert_eq!(kinds(&auto), [AutoResetKind::Used, AutoResetKind::Missed]);
+
+    // The second one is only listed after the first was used.
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 300, &[("a", Some(END))]));
+    let auto = on(&dir);
+    auto.round(&fake).await;
+    sign_in(&fake, "", &[("b", END + 100)]);
+    auto.round(fake.at(END - 290)).await;
+    auto.round(fake.at(END + 500)).await;
     assert_eq!(kinds(&auto), [AutoResetKind::Used]);
 }
 

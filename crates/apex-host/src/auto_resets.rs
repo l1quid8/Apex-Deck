@@ -141,6 +141,8 @@ struct State {
     /// When each provider may be tried again, and was last read.
     next: BTreeMap<String, u64>,
     read_at: BTreeMap<String, u64>,
+    /// Who each provider was last signed in as.
+    accounts: BTreeMap<String, String>,
 }
 
 pub(crate) struct AutoResets {
@@ -171,6 +173,16 @@ fn slot(tool: AgentTool) -> String {
 fn id_of(tool: AgentTool, account: &str, credit: &str, expires_at: u64) -> String {
     let hash = Sha256::digest(format!("apex-auto-reset\n{tool:?}\n{account}\n{credit}\n{expires_at}"));
     hash.iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether `account` holds this credit. The id is made from the account, so
+/// the account itself never has to be saved.
+fn owned(id: &str, t: &Tracked, tool: AgentTool, account: &str) -> bool {
+    t.tool == tool && id == id_of(tool, account, &t.credit, t.expires_at)
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// The UUID-shaped key for a try. It stays the same until the provider
@@ -205,6 +217,13 @@ impl State {
         self.record.credits.retain(|_, t| {
             t.tool != tool || t.stage != Stage::Waiting || t.expires_at <= now + LEAD || listed.iter().any(|(id, at)| same(t, id, *at))
         });
+        // Refused or turned away, then gone from the list before its deadline:
+        // probably used by the person, so Deck can't say that it went unused.
+        for (id, t) in &mut self.record.credits {
+            if t.stage == Stage::Waiting && !t.unsure && t.expires_at > now && owned(id, t, tool, account) && !listed.iter().any(|(credit, at)| same(t, credit, *at)) {
+                t.last = Last::Nothing;
+            }
+        }
         for (credit, at) in listed {
             if at <= now {
                 continue;
@@ -219,7 +238,23 @@ impl State {
                 });
             }
         }
+        self.finish_siblings(tool, account);
         before != self.record.credits
+    }
+
+    /// Resets one after the other gain almost nothing, so of an account's
+    /// credits that expire together only one is used. Finish the others once
+    /// it is. True when there were any.
+    fn finish_siblings(&mut self, tool: AgentTool, account: &str) -> bool {
+        let used: Vec<u64> = self.record.credits.iter().filter(|(id, t)| t.stage == Stage::Used && owned(id, t, tool, account)).map(|(_, t)| t.expires_at).collect();
+        let mut found = false;
+        for (id, t) in &mut self.record.credits {
+            if t.stage == Stage::Waiting && used.iter().any(|at| t.expires_at.abs_diff(*at) <= LEAD) && owned(id, t, tool, account) {
+                t.stage = Stage::Done;
+                found = true;
+            }
+        }
+        found
     }
 
     /// Mark `tool`'s credits in their last five minutes as watched. `None` when
@@ -298,14 +333,25 @@ impl AutoResets {
             enabled,
             lead_seconds: LEAD,
             notice: enabled && !state.record.noticed && state.record.credits.values().any(|t| t.stage == Stage::Waiting),
-            done: state.record.credits.values().filter(|t| t.stage != Stage::Waiting).map(|t| AutoResetCredit { provider: t.tool, credit: t.credit.clone() }).collect(),
+            // Another account can hold a waiting credit with the same name.
+            done: state.record.credits.iter()
+                .filter(|(id, t)| t.stage != Stage::Waiting && state.accounts.get(&slot(t.tool)).is_none_or(|account| owned(id, t, t.tool, account)))
+                .map(|(_, t)| AutoResetCredit { provider: t.tool, credit: t.credit.clone() }).collect(),
             results: state.record.results.clone(),
         }
     }
 
-    pub(crate) fn set(&self, enabled: bool) -> Result<(), String> {
+    pub(crate) fn set(&self, enabled: bool, now: u64) -> Result<(), String> {
         let mut state = self.lock();
         let (was, unreadable) = (state.record.clone(), state.unreadable);
+        if enabled && !self.on(&state) {
+            // What passed while this was off was never Deck's to use, and for
+            // what is in its last minutes Deck is here from now on.
+            state.expire(false, now);
+            for tool in TOOLS {
+                state.watch(tool, now);
+            }
+        }
         state.record.enabled = Some(enabled);
         // Whoever uses the switch knows what it does.
         state.record.noticed = true;
@@ -377,6 +423,7 @@ impl AutoResets {
             self.watch(tool, provider.now());
             return;
         };
+        self.lock().accounts.insert(slot(tool), account.clone());
         if let Some(credits) = provider.known(tool) {
             self.take_in(tool, &account, &credits, provider.now());
         }
@@ -400,7 +447,7 @@ impl AutoResets {
         let listed = provider.known(tool);
         let Some((id, credit, key, was_unsure)) = self.claim(tool, &account, listed.as_ref(), provider.now()) else { return };
         let answer = provider.spend(tool, &credit, &key).await;
-        self.settle(tool, &id, was_unsure, answer, provider.now());
+        self.settle(tool, &account, &id, was_unsure, answer, provider.now());
     }
 
     /// The next credit to try, saved as being tried.
@@ -410,23 +457,18 @@ impl AutoResets {
         if !self.on(&state) {
             return None;
         }
+        if state.finish_siblings(tool, account) {
+            self.save_or_log(&state);
+        }
+        // One of another account's stays for when that account is back.
         let mut due: Vec<(u64, String)> = state.record.credits.iter()
-            .filter(|(_, t)| t.tool == tool && t.stage == Stage::Waiting && t.expires_at > now && t.expires_at <= now + LEAD)
+            .filter(|(id, t)| owned(id, t, tool, account) && t.stage == Stage::Waiting && t.expires_at > now && t.expires_at <= now + LEAD)
             .map(|(id, t)| (t.expires_at, id.clone())).collect();
         due.sort();
-        for (expires_at, id) in due {
-            // Resets one after the other gain almost nothing, so of several
-            // that expire together only one is used.
-            let spent = state.record.credits.values().any(|t| t.tool == tool && t.stage == Stage::Used && t.expires_at.abs_diff(expires_at) <= LEAD);
+        for (_, id) in due {
             let t = state.record.credits.get_mut(&id)?;
-            if spent {
-                t.stage = Stage::Done;
-                self.save_or_log(&state);
-                continue;
-            }
-            let gone = listed.is_some_and(|list| !list.credits.iter().any(|c| c.id == t.credit));
-            // Signed in to another account now, or already used elsewhere.
-            if id != id_of(tool, account, &t.credit, t.expires_at) || (gone && !t.unsure) {
+            // Already used elsewhere.
+            if !t.unsure && listed.is_some_and(|list| !list.credits.iter().any(|c| c.id == t.credit)) {
                 continue;
             }
             let was = t.clone();
@@ -443,7 +485,7 @@ impl AutoResets {
         None
     }
 
-    fn settle(&self, tool: AgentTool, id: &str, was_unsure: bool, answer: Result<ResetOutcome, ResetFailure>, now: u64) {
+    fn settle(&self, tool: AgentTool, account: &str, id: &str, was_unsure: bool, answer: Result<ResetOutcome, ResetFailure>, now: u64) {
         let mut state = self.lock();
         let Some(t) = state.record.credits.get_mut(id) else { return };
         let left = t.expires_at.saturating_sub(now);
@@ -480,6 +522,8 @@ impl AutoResets {
                 }
             }
         }
+        // Now, not when their turn comes: Deck may be closed by then.
+        state.finish_siblings(tool, account);
         self.save_or_log(&state);
     }
 }
@@ -490,7 +534,7 @@ struct Live<'a> {
 
 impl Provider for Live<'_> {
     fn now(&self) -> u64 {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+        unix_now()
     }
 
     fn known(&self, tool: AgentTool) -> Option<ResetCredits> {
@@ -557,7 +601,7 @@ impl Host {
     }
 
     pub fn auto_resets_set(&self, enabled: bool) -> Result<AutoResetsState, String> {
-        self.auto_resets.set(enabled)?;
+        self.auto_resets.set(enabled, unix_now())?;
         self.emit(HostEvent::AutoResetsChanged {});
         Ok(self.auto_resets.view())
     }

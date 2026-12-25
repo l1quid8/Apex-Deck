@@ -601,12 +601,13 @@ pub async fn fresh_reset_credits(tool: AgentTool, context: &BuildContext) -> Opt
     plan.reset_credits
 }
 
-/// What tells one signed-in account from another where a provider's credit ids
-/// may be the same for both. Claude names grants, not people; Codex names each credit.
+/// What tells one signed-in account from another, so one's credits are never
+/// taken for the other's. Claude's credit ids can even be the same for both.
 /// `None` when the login can't be read, so nothing can be said about whose credits these are.
 pub async fn reset_account(tool: AgentTool) -> Option<String> {
     match tool {
         AgentTool::ClaudeCode => claude_usage::organization().await,
+        AgentTool::Codex => catalog::codex_account().await,
         _ => Some(String::new()),
     }
 }
