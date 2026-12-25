@@ -75,7 +75,7 @@ import { copyRenamer, savedToAgents, type CopyOutcome, type CopyRename } from ".
 import { nameForModel, uniqueName } from "./quickAdd";
 import { agentLabel, copiesUnderOriginals, copyOriginalId } from "./copyNames";
 import { addInOrder, batchLabel, checkBatch, lineupText, MAX_NEW_BOTS, splitAdded } from "./batchAdd";
-import { Fragment, memo, type CSSProperties, type ReactNode, type WheelEvent, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Fragment, memo, type CSSProperties, type ReactNode, type WheelEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { ComposerMenu, type ComposerMenuHandle } from "./ComposerTools";
 import { appendToolToken, findTrigger, insertAt } from "./composerMenu";
@@ -142,7 +142,7 @@ import { turnFilesFor } from "./turnChanges";
 import { nextReviewNumber, reviewDraft, reviewFileNames, reviewPatch, reviewPatches, reviewerRows } from "./review";
 import { RichText } from "./RichText";
 import { Markdown } from "./Markdown";
-import { StillWhileTyping } from "./StillWhileTyping";
+import { StillWhileTyping, useTyping } from "./StillWhileTyping";
 import { PlanChip } from "./PlanChip";
 import { frontRun, planShowsChip, upsertRun } from "./planRunModel";
 import { PreparingCard } from "./interactiveAnswers/AnswerCard.tsx";
@@ -3096,8 +3096,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   const [resolvedRoute, setResolvedRoute] = useState<{ request: typeof routeRequest; ids: string[]; error?: string } | null>(null);
   const serverTargets = resolvedRoute?.ids ?? [];
   // A key changes these three and nothing in the finished messages: see StillWhileTyping.
-  const typed = useMemo(() => ({}), [text, caret, resolvedRoute]);
-  const typing = useDeferredValue(typed) !== typed;
+  const typing = useTyping(useMemo(() => ({}), [text, caret, resolvedRoute]));
   useEffect(() => {
     if (!ready || !participants.length) return;
     let live = true;
