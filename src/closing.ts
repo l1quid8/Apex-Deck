@@ -332,6 +332,16 @@ export function assistantsRunning(assistants: readonly AssistantNow[], thisMac: 
 const STATE_WORDS: Record<Running["state"], string> ={ waiting: "Waiting for you", working: "Working", replying: "Replying", idle: "Idle" };
 const STATE_ORDER: Running["state"][] = ["waiting", "working", "replying", "idle"];
 
+/** Running things as a question lists them: most urgent first, at most QUIT_ROWS, then "and n more". */
+function runningRows(busy: Running[]): string[] {
+  const sorted = [...busy].sort((a, b) => STATE_ORDER.indexOf(a.state) - STATE_ORDER.indexOf(b.state));
+  const rows = sorted
+    .slice(0, QUIT_ROWS)
+    .map((r) => [r.thread ? `${r.name} in ${r.thread}` : r.name, r.workspace, STATE_WORDS[r.state]].filter(Boolean).join(" · "));
+  if (sorted.length > QUIT_ROWS) rows.push(`and ${sorted.length - QUIT_ROWS} more`);
+  return rows;
+}
+
 /**
  * The question asked before quitting, or `null` to quit at once because
  * nothing is running or, with `stopsWork` false, because quitting ends none
@@ -341,11 +351,7 @@ const STATE_ORDER: Running["state"][] = ["waiting", "working", "replying", "idle
 export function quitQuestion(busy: Running[], stopsWork = true): { title: string; body: string; rows: string[]; action: string } | null {
   // On another machine, or a daemon this app didn't start, quitting ends nothing.
   if (busy.length === 0 || !stopsWork) return null;
-  const sorted = [...busy].sort((a, b) => STATE_ORDER.indexOf(a.state) - STATE_ORDER.indexOf(b.state));
-  const rows = sorted
-    .slice(0, QUIT_ROWS)
-    .map((r) => [r.thread ? `${r.name} in ${r.thread}` : r.name, r.workspace, STATE_WORDS[r.state]].filter(Boolean).join(" · "));
-  if (sorted.length > QUIT_ROWS) rows.push(`and ${sorted.length - QUIT_ROWS} more`);
+  const rows = runningRows(busy);
   const title = busy.length === 1 && busy[0].state === "waiting"
     ? `${busy[0].name} is waiting for you.`
     : busy.length === 1 ? "1 agent is still running." : `${busy.length} agents are still running.`;
@@ -364,4 +370,41 @@ export function quitQuestion(busy: Running[], stopsWork = true): { title: string
  */
 export function quitQuestions(unsavedFile: string | null, busy: Running[], stopsWork = true): Ask[] {
   return [unsavedFile ? discardQuestion(unsavedFile) : null, quitQuestion(busy, stopsWork)].filter((ask): ask is Ask => ask !== null);
+}
+
+// ------------------------------------------------------- closing them all
+
+/** A pane on the deck when Close all is pressed. */
+export interface PaneNow extends TerminalNow {
+  id: string;
+  kind: Pane["kind"];
+}
+
+/**
+ * What Close all does. `now` closes at once: threads, previews, and terminals
+ * with nothing to lose. `ask` is every terminal `stillRunning` counts, which
+ * includes an agent sitting idle: closing one by its own × is a choice about
+ * that one, and a sweep of the deck isn't. They stay open unless `question`
+ * is confirmed.
+ */
+export function closeAllPlan(panes: PaneNow[]): { now: string[]; ask: string[]; question: Ask | null } {
+  const now: string[] = [], ask: string[] = [], busy: Running[] = [];
+  for (const pane of panes) {
+    const running = pane.kind === "terminal" ? stillRunning([pane], []) : [];
+    (running.length ? ask : now).push(pane.id);
+    busy.push(...running);
+  }
+  if (busy.length === 0) return { now, ask, question: null };
+  const one = busy.length === 1;
+  return {
+    now,
+    ask,
+    question: {
+      title: one ? `${busy[0].name} is still running.` : `${busy.length} terminals are still running.`,
+      body: one ? "Closing it ends it and anything it's running." : "Closing them ends them and anything they're running.",
+      rows: runningRows(busy),
+      action: "End and close",
+      cancel: "Keep open",
+    },
+  };
 }

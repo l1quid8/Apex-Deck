@@ -123,7 +123,7 @@ import { SidebarHandle } from "./SidebarHandle";
 import { SIDEBAR_DEFAULT, loadWidths, saveWidths, type Sidebar, type SidebarWidths } from "./sidebars";
 import { threadPaneStatus, workingFor } from "./composerStatus";
 import { approvalSnapshot, dueEscalations, escalationKey, openCards, subscribeApprovals } from "./approvals";
-import { UNDO_MS, closeNeedsConfirm, closeQuestion, loadedPanes, paneSection, quitQuestions, removeCounts, removeProjectQuestion, removeQuestion, restoredArrangements, savedArrangements, savedPanes, stillRunning, assistantsRunning } from "./closing";
+import { UNDO_MS, closeAllPlan, closeNeedsConfirm, closeQuestion, loadedPanes, paneSection, quitQuestions, removeCounts, removeProjectQuestion, removeQuestion, restoredArrangements, savedArrangements, savedPanes, stillRunning, assistantsRunning } from "./closing";
 import { remoteProfileEdit, remoteSessionEdit } from "./sessionSync";
 import { activeAfter, addFolders, listedPanes, openThreadIds, removeWorkspacePanes, reopenThreads, shownWorkspaces } from "./workspaces";
 import { RightPanel } from "./RightPanel";
@@ -1662,6 +1662,18 @@ export function App() {
     if (focusedPane === id) setFocusedPane(null);
   };
 
+  /** End a terminal or preview pane for good. Its program, if any, stops with it. */
+  const endPane = (id: string) => {
+    setPanes((list) => list.filter((p) => p.id !== id));
+    lastOutput.current.delete(id);
+    forgetServer(id);
+    runStart.current.delete(id);
+    setRuns(({ [id]: _ended, ...rest }) => rest);
+    setProgramTitles(({ [id]: _gone, ...rest }) => rest);
+    setPreviewStatus(({ [id]: _shown, ...rest }) => rest);
+    takeOff(id);
+  };
+
   /** × on a pane head. It never deletes: a thread is closed and stays in the rail. */
   const closePane = (id: string) => {
     if (viewPanes.find((pane) => pane.id === id && (pane as Pane & { assistantTaskId?: string }).assistantTaskId)) {
@@ -1678,19 +1690,24 @@ export function App() {
       takeOff(id);
       return;
     }
-    const end = () => {
-      setPanes((list) => list.filter((p) => p.id !== id));
-      lastOutput.current.delete(id);
-      forgetServer(id);
-      runStart.current.delete(id);
-      setRuns(({ [id]: _ended, ...rest }) => rest);
-      setProgramTitles(({ [id]: _gone, ...rest }) => rest);
-      setPreviewStatus(({ [id]: _shown, ...rest }) => rest);
-      takeOff(id);
-    };
     const status = statusOf(pane);
-    if (closeNeedsConfirm(pane.kind, status)) setQuestion({ ...closeQuestion(pane.title, status), onConfirm: end });
-    else end();
+    if (closeNeedsConfirm(pane.kind, status)) setQuestion({ ...closeQuestion(pane.title, status), onConfirm: () => endPane(id) });
+    else endPane(id);
+  };
+
+  /**
+   * Close all, in the title bar: every pane on this deck, each as its own × would.
+   * Threads stay in the rail and their agents keep working. Terminals that still
+   * run something are kept until one question about all of them is answered.
+   */
+  const closeAllPanes = () => {
+    const plan = closeAllPlan(visiblePanes.map((pane) => ({
+      id: pane.id, kind: pane.kind, title: pane.title,
+      workspace: workspaces.find((w) => w.id === pane.workspaceId)?.name ?? "",
+      agent: Boolean(pane.agent), exited: !isRunning(runs[pane.id]), status: statusOf(pane),
+    })));
+    for (const id of plan.now) closePane(id);
+    if (plan.question) setQuestion({ ...plan.question, onConfirm: () => { for (const id of plan.ask) endPane(id); } });
   };
 
   /** Highlighted text waiting for a sub-thread's message box. It is only put there, never sent. */
@@ -2643,6 +2660,8 @@ export function App() {
   // A restored chat its machine no longer lists (deleted, or moved by the phone) is dropped, not shown empty.
   useEffect(() => { if (openChat && restoredChat(chats.catalog, openChat) === "drop") setOpenChat(null); }, [openChat, chats.catalog]);
   const chatShown = !!openChat && mainView.kind === "workspace" && !creatingAssistant;
+  /** The panes themselves are on screen, not a chat, an assistant or the new-pane picker in their place. */
+  const deckShown = mainView.kind === "workspace" && !creatingAssistant && !chatShown && !picking;
   const openChatRow = openChat ? findRoom(chats.catalog, openChat.hostId, openChat.room) : null;
   // Unsent text per chat (machine + room), kept here so switching chats doesn't drop it.
   const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
@@ -3579,6 +3598,8 @@ export function App() {
         <SectionNavigation section={mainView.kind==='workspace'&&!creatingAssistant?section:null} flags={sectionFlags} onOpen={openAttention} onMarkReadySeen={() => setAttention(clearReady)} onDecide={decideApproval} onChange={(next) => { setOpenChat(null); setMainView({kind:"workspace"}); setCreatingAssistant(false); setSettingsOpen(null); setSection(next); setPicking(false); setMaximized(null); }} />
         <div className="titlebar-end" style={reviewProject ? { visibility: "hidden" } : undefined}>
         <LayoutPicker value={arrangement.mode} disabled={section === "agents" || visiblePanes.length < 2} onSelect={arrange} />
+        {(section === "code" || section === "threads") && <button className="icon" onClick={closeAllPanes} disabled={!deckShown || visiblePanes.length === 0} aria-label="Close all panes"
+          title={section === "threads" ? "Close all panes (threads stay in the list)" : "Close all panes"}><DeckIcon name="close-all" /></button>}
         {section === "agents" && <button className="primary titlebar-new" onClick={() => setNewAgentRequest((n) => n + 1)}>+ New agent</button>}
         {section !== "agents" && creationBackend && <HostAgents backend={creationBackend} agents={agents}>{hostAgents => <NewMenu
           section={section}
