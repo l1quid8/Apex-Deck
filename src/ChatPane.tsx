@@ -217,6 +217,8 @@ interface Props {
   onManageSkills?: () => void;
   onCreateSkill?: () => void;
   chatBlocked?: string | null;
+  /** What a message here would do, shown in the empty box in place of the usual words. */
+  composerHint?: string | null;
   chatReadOnly?: boolean;
   onChatAddBot?: () => void;
   chatDelivery?: import('react').ReactNode;
@@ -689,7 +691,7 @@ const NO_RENAMES: CopyRename[] = [];
 /** Where each thread was last scrolled (session-scoped, keyed by host and pane id). */
 const savedReadingPlaces = new Map<string, ReadingPlace>();
 
-export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = false, multiBlocked = false, onOpenMulti, onSendApi, dock, onWantComposer, onPlanRuns, onOpenPlan, talkOnly = false, chatDraft = "", onChatDraft, onChatSend, onManageSkills, onCreateSkill, chatBlocked, chatReadOnly = false, onChatAddBot, chatDelivery, onChatParticipants, voiceSettings, onVoiceSettings, onVoiceFocus, runnerSlot, onOpenRunnerControls, pane, cwd, onFolder, onWorktrees, workspaceName = "", onStatus, onSeen, addRequest, agents, backend, focused, visible = true, onActivity, onSignal, onApprovals, onServer, onPreview, onFork, moveAsk, work, menuRequest, onMenuDone, reveal, onRevealed, onOpenThreadCitation, citationReveal, onCitationRevealed, onCopy, profiles, onProfilesChange, disabledProviders, newThread = { policy: "mention", max_bot_hops: null, status_emojis: false }, newBotAccess = "read", confirmSteer = true, onConfirmSteer, chipParts = ALL_PARTS, landingTexture = DEFAULT_LANDING_TEXTURE, thinkingIndicator = DEFAULT_THINKING_INDICATOR, workingPhrases, profileMode = false, copyRenames = NO_RENAMES, onCopyRenamed, details, artifactsHost, onOpenDesign, followArtifacts = false, countsSlot, attach = false, codeRunButtons = true, replyNames = DEFAULT_REPLY_NAMES, onOpenTerminal, onSubThread, subThreadAnchors = false, subThreadBlocked, subThreads, incomingQuotes, onIncomingQuotesTaken }: Props) {
+export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = false, multiBlocked = false, onOpenMulti, onSendApi, dock, onWantComposer, onPlanRuns, onOpenPlan, talkOnly = false, chatDraft = "", onChatDraft, onChatSend, onManageSkills, onCreateSkill, chatBlocked, composerHint, chatReadOnly = false, onChatAddBot, chatDelivery, onChatParticipants, voiceSettings, onVoiceSettings, onVoiceFocus, runnerSlot, onOpenRunnerControls, pane, cwd, onFolder, onWorktrees, workspaceName = "", onStatus, onSeen, addRequest, agents, backend, focused, visible = true, onActivity, onSignal, onApprovals, onServer, onPreview, onFork, moveAsk, work, menuRequest, onMenuDone, reveal, onRevealed, onOpenThreadCitation, citationReveal, onCitationRevealed, onCopy, profiles, onProfilesChange, disabledProviders, newThread = { policy: "mention", max_bot_hops: null, status_emojis: false }, newBotAccess = "read", confirmSteer = true, onConfirmSteer, chipParts = ALL_PARTS, landingTexture = DEFAULT_LANDING_TEXTURE, thinkingIndicator = DEFAULT_THINKING_INDICATOR, workingPhrases, profileMode = false, copyRenames = NO_RENAMES, onCopyRenamed, details, artifactsHost, onOpenDesign, followArtifacts = false, countsSlot, attach = false, codeRunButtons = true, replyNames = DEFAULT_REPLY_NAMES, onOpenTerminal, onSubThread, subThreadAnchors = false, subThreadBlocked, subThreads, incomingQuotes, onIncomingQuotesTaken }: Props) {
   // Hydrate on first display, then keep the DOM so switching chats preserves
   // selection, scroll position, expanded messages and loaded media.
   const transcriptMounted = useRef(visible);
@@ -4959,7 +4961,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
             }
           }}
           rows={1}
-          placeholder={chatBlocked ?? (waitingForOwner ? "Waiting for Deck…" : voiceHint ?? suggestionHint(form, text, Boolean(offer?.decision)) ?? copy.placeholder)}
+          placeholder={chatBlocked ?? (waitingForOwner ? "Waiting for Deck…" : voiceHint ?? suggestionHint(form, text, Boolean(offer?.decision)) ?? composerHint ?? copy.placeholder)}
           disabled={chatReadOnly || !roomReady || participants.length === 0}
         />
           </div>

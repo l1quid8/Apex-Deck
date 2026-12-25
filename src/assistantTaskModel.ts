@@ -209,6 +209,21 @@ export function taskChatRemovalBlock(task: Pick<AssistantTask, 'status' | 'resul
   return typeof task.resultData?.deletedAtMs === 'number' ? 'Restore this deleted task in Tasks first.' : 'This task can still continue. Finish or cancel it in Tasks first.';
 }
 
+/** A job that ran and was stopped. Retry starts it again in the same worker thread. */
+export function canReopenTask(task: Pick<AssistantTask, 'status' | 'resultData'> & Partial<Pick<AssistantTask, 'attempts' | 'desiredState'>>): boolean {
+  return task.status === 'cancelled' && !!task.attempts?.length && task.desiredState !== 'paused'
+    && !isArchivedTask(task) && typeof task.resultData?.deletedAtMs !== 'number';
+}
+
+/** What writing in a job's own thread does right now, for its empty message box. Null leaves the usual words. */
+export function taskThreadHint(task: Pick<AssistantTask, 'status' | 'resultData'> | undefined): string | null {
+  if (!task || typeof task.resultData?.deletedAtMs === 'number') return null;
+  if (isArchivedTask(task)) return "This job is archived, so it can't run again.";
+  if (task.status === 'cancelled') return 'This job is stopped. Send a message to reopen it.';
+  if (task.status === 'done') return 'This job is finished. Send a message to reopen it.';
+  return null;
+}
+
 export function shouldSuggestArchive(task: Pick<AssistantTask, 'mode' | 'status' | 'updatedAtMs' | 'resultData'>, nowMs = Date.now()): boolean {
   return task.mode === 'isolated' && isTerminalTask(task.status) && !isArchivedTask(task)
     && nowMs - task.updatedAtMs >= 14 * 24 * 60 * 60 * 1000;

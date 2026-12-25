@@ -58,7 +58,7 @@ import { usePersonalAssistants } from "../usePersonalAssistants.ts";
 import { PhoneTasks } from "./PhoneTasks";
 import { formatAppBuildLine, formatDevServerLine } from "./buildSummary";
 import { collectPhoneTasks, phoneTaskBackend, phoneTasksNeedAttention, phonePersonalTaskSources, phoneHandoffTasks, handoffQuestionThread, onAlfredThreadRoute, backReturnsToAlfred, type AlfredThreadRoute } from "./taskFeed.ts";
-import { currentAssistantRegistry, emptyAssistantRegistry, mergeAssistantPanes, reduceAssistantSnapshot, type AssistantRegistryState, type AssistantVisiblePane } from "../assistantRegistry";
+import { assistantTaskOfPane, currentAssistantRegistry, emptyAssistantRegistry, mergeAssistantPanes, reduceAssistantSnapshot, type AssistantRegistryState, type AssistantVisiblePane } from "../assistantRegistry";
 import { ReasoningSlider } from "../ReasoningSlider";
 import { SPEED_OPTIONS, speedHint } from "../speed";
 import { accessOptions } from "../accessChange";
@@ -178,7 +178,7 @@ import { phoneTrace, roughKb } from "./phoneTrace";
 import { copyAge, createThreadCopies, loadRetryDelay, RESUME_CHECK_MS, SLOW_LOAD_MS, whenSlow } from "./threadCopies";
 import { ConnectionLog } from "./ConnectionLog";
 import { mergePhoneSessionChange } from "../sessionSync";
-import type { AssistantTaskOwner, AssistantTaskSnapshot } from "../assistantTaskModel";
+import { taskThreadHint, type AssistantTaskOwner, type AssistantTaskSnapshot } from "../assistantTaskModel";
 import type { ProjectMonitor } from "../apexAgentModel";
 import { folderCopyText } from "../threadCopy";
 import { ReplyDecisionCard, useReplyOffer } from "../ReplyDecisionCard";
@@ -4045,6 +4045,7 @@ export function PhoneApp() {
             }}
             queued={queuedRows}
             queueing={queueing}
+            composerHint={openPane ? taskThreadHint(assistantTaskOfPane(visibleAssistantRegistry, openPane)) : null}
             steerAsk={steerAsk}
             onSteerAsk={setSteerAsk}
             onSteer={(item) => openPane && steerNow(openPane.id, item)}
@@ -5518,6 +5519,8 @@ function ThreadView(props: {
   onHoldAction(participant: string, pauseId: string, action: PhoneHoldAction): Promise<void>;
   /** Everyone the next message goes to is mid-reply, so Send queues it. */
   queueing: boolean;
+  /** What a message here would do, shown in the empty box in place of the usual words. */
+  composerHint?: string | null;
   /** The queued message whose Steer now is asking first. */
   steerAsk: number | null; onSteerAsk(id: number | null): void; onSteer(id: number): void;
   onRetryQueued(id: number): void; onUnqueue(id: number): void; onRemoveQueued(id: number): void; onResume(): void;
@@ -6395,7 +6398,7 @@ function ThreadView(props: {
                 event.preventDefault();
                 props.onPasteFiles(files);
               }}
-              placeholder={props.callSlot.live ? props.callSlot.hint : props.quotes.length ? "e.g. Check this against the tests and say what breaks" : props.plan ? "Plan with the agents — nothing gets changed…" : heldTarget ? `Hold for ${heldTarget}…` : queueCopy ? queueCopy.placeholder : props.tldr ? (props.to ? `TL;DR to ${props.to}…` : "TL;DR: short answers…") : props.to ? `Message ${props.to}…` : "Message the group…"}
+              placeholder={props.callSlot.live ? props.callSlot.hint : props.quotes.length ? "e.g. Check this against the tests and say what breaks" : props.plan ? "Plan with the agents — nothing gets changed…" : heldTarget ? `Hold for ${heldTarget}…` : queueCopy ? queueCopy.placeholder : props.composerHint ? props.composerHint : props.tldr ? (props.to ? `TL;DR to ${props.to}…` : "TL;DR: short answers…") : props.to ? `Message ${props.to}…` : "Message the group…"}
               onChange={(event) => { composerHistory.setText(event.target.value); setCaret(event.target.selectionStart); }}
               onKeyDown={(event) => {
                 if (picking && picking.picks.length > 0) return;

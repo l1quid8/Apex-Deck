@@ -6,7 +6,7 @@ import { TaskViewContext, projectTaskGroup, projectTaskKey, type TaskSummary } f
 import type { Pane, ParticipantConfig, Question } from './types.ts';
 import type { ProjectMonitor } from './apexAgentModel.ts';
 import { assistantDisplayName } from './assistantName.ts';
-import { archivedTaskIds, assistantMessageArgs, assistantTaskActionArgs, assistantTasksForOwner, taskBelongsToAssistant, canReconcileTask, clearPendingRequest, isArchivedTask, isTaskOwnedBy, isTerminalTask, loadPendingRequest, shouldSuggestArchive, taskDisplayStatus, taskThreadLinks, taskUsageLabel, taskWorkerChoices, type AssistantTask, type AssistantTaskDestination, type AssistantTaskOwner, type AssistantTaskSnapshot, type PendingAssistantRequest } from './assistantTaskModel.ts';
+import { archivedTaskIds, assistantMessageArgs, assistantTaskActionArgs, assistantTasksForOwner, taskBelongsToAssistant, canReconcileTask, canReopenTask, clearPendingRequest, isArchivedTask, isTaskOwnedBy, isTerminalTask, loadPendingRequest, shouldSuggestArchive, taskDisplayStatus, taskThreadLinks, taskUsageLabel, taskWorkerChoices, type AssistantTask, type AssistantTaskDestination, type AssistantTaskOwner, type AssistantTaskSnapshot, type PendingAssistantRequest } from './assistantTaskModel.ts';
 import { LegacyBadge } from './LegacyImportScreen';
 import { Markdown } from './Markdown';
 import { subscribeToImports } from './legacyImportRefresh.ts';
@@ -549,6 +549,7 @@ export function ApexAgentTasks({ backend, owner, panes, profiles, onMonitorUpdat
           {task.legacy && !isArchivedTask(task) && (task.status === 'failed' || task.status === 'interrupted' || task.status === 'needs_you')
             && <p className="assistant-task-warning">Came from an older copy. It was saved for <span className="mono">{task.owner.cwd}</span> — check that folder exists here before you retry it.</p>}
           {(task.status === 'failed' || task.status === 'interrupted') && !isArchivedTask(task) && !canReconcileTask(task) && <><button type="button" disabled={busy || task.desiredState === 'paused'} onClick={() => void act(task, 'retry')}>Retry task</button><button type="button" disabled={busy} onClick={() => void act(task, 'cancel')}>Cancel task</button></>}
+          {canReopenTask(task) && <button type="button" disabled={busy} onClick={() => void act(task, 'retry')}>Reopen task</button>}
           {canReconcileTask(task) && <button type="button" disabled={busy} onClick={() => void act(task, 'reconcile')}>Recover interrupted integration</button>}
         </div>}
       </article>;

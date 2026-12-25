@@ -42,6 +42,15 @@ receives Request changes, and working tasks receive notes queued for the next
 continuation. New message returns to the assistant conversation. Acceptance is
 available only inside current task detail after reviewing its result and criteria.
 
+A task's own thread stays open to you. A message you send while the worker is
+replying waits in the queue and goes in when that reply ends; Steer stops the
+worker and sends it now. Stop in the thread ends the job and keeps its work.
+Sending a message in the thread of a stopped or finished task reopens it as a
+new attempt in the same folder, and Reopen task on the Tasks page does the same
+for a stopped one. A reopened task needs a fresh review. Accepting it again
+merges against the original baseline, so its review shows the earlier accepted
+changes too. Archived tasks stay read only.
+
 Read only forces worker read access, takes no checkout writer reservation, and
 works without Git. Its findings use Mark reviewed. Custom CLI workers cannot
 enforce this mode and require a supported adapter. Read-only tasks do not run

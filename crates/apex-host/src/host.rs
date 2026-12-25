@@ -1179,8 +1179,7 @@ impl Host {
         if !active
             && !unsettled
             && !hazardous
-            && task.status == S::Cancelled
-            && task.control.desired_state == DesiredState::Cancelled
+            && crate::assistant_tasks::stop_can_retry(task)
         {
             actions.insert(0, "retry");
         }

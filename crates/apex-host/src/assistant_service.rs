@@ -1703,8 +1703,14 @@ impl Host {
     ) -> Result<bool, String> {
         // Ordinary chats do not participate in task integration. Let their
         // read turns continue while another task is being accepted.
-        if self.assistant_tasks.execution(id).map_err(|e| e.to_string())?.is_none() {
+        let Some(entry) = self.assistant_tasks.execution(id).map_err(|e| e.to_string())? else {
             return Ok(false);
+        };
+        // A task action names the revision it was made on. Without one, this
+        // is the person writing in the thread.
+        let typed_here = expected_revision.is_none();
+        if typed_here {
+            self.wait_for_closing_attempt(&entry.task_id, id).await?;
         }
         let _lifecycle_lock = self.assistant_apply.lock().await;
         let Some(entry) = self
@@ -1723,7 +1729,9 @@ impl Host {
             return Err("Task ownership or revision is stale.".into());
         }
         require_current_execution_thread(&task, id)?;
-        if let Some(refusal) = task_continuation_refusal(&task) {
+        let reopening = typed_here && is_reopenable(&task);
+        let refusal = if reopening { reopen_refusal(&task) } else { task_continuation_refusal(&task) };
+        if let Some(refusal) = refusal {
             return Err(refusal);
         }
         self.require_current_assignment(&task)?;
@@ -1744,7 +1752,11 @@ impl Host {
             );
         }
         let current = self.assistant_tasks.get(&task.id).map_err(|e| e.to_string())?.ok_or("The assistant task for this chat is missing.")?;
-        require_no_open_wait(&current, handle.has_pending_human_waits())?;
+        // A stopped attempt can leave its unanswered questions saved. Nobody is
+        // waiting on those any more, and reopening clears them.
+        if !reopening || handle.has_pending_human_waits() {
+            require_no_open_wait(&current, handle.has_pending_human_waits())?;
+        }
         require_task_workers(&task, &targets)?;
         let selected = if targets.is_empty() {
             task.workers
@@ -1803,6 +1815,7 @@ impl Host {
         };
         let work_path = task_work_path(&task);
         let baseline = if task.mode == TaskMode::ReadOnly { None } else { Some(assistant_git::capture(self.data_dir(), &work_path, &task.id, "baseline")?) };
+        let task = if reopening { self.reopen_task(&task)? } else { task };
         let (mut next, run_id) = self
             .begin_delegated_attempt(&task, &task.owner)
             .map_err(|e| e.to_string())?;
@@ -1870,6 +1883,42 @@ impl Host {
             isolated_permit,
         );
         Ok(true)
+    }
+
+    /// A message sent as the worker stops gets here before its attempt is
+    /// saved. Wait that out, so writing straight after a reply or a Stop isn't
+    /// refused. A worker that is still going isn't waited for.
+    async fn wait_for_closing_attempt(&self, task_id: &str, thread: &str) -> Result<(), String> {
+        let Some(run) = self.assistant_runs.lock().unwrap().get(task_id).cloned() else { return Ok(()) };
+        let started = std::time::Instant::now();
+        while !run.finished.load(Ordering::SeqCst) {
+            let working = self.handle(thread).is_ok_and(|handle| handle.runtime.busy());
+            if working && started.elapsed() >= CLOSING_GRACE {
+                return Ok(());
+            }
+            if started.elapsed() >= CLOSING_LIMIT {
+                return Err("This job is still saving its last result. Send your message again in a moment.".into());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        Ok(())
+    }
+
+    /// Whatever could refuse the new attempt is asked first, so a refusal
+    /// leaves the job stopped or finished, as it was.
+    fn reopen_task(&self, task: &AssistantTask) -> Result<AssistantTask, String> {
+        self.validate_delegated_attempt(task)?;
+        // The next acceptance writes this same journal. Left from the last one,
+        // it would say a change was applied before it had been.
+        if let Some(journal) = task.result_data.as_ref().and_then(|data| data["applyJournal"].as_str()) {
+            match std::fs::remove_file(journal) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(format!("This job couldn't be reopened: {error}"));
+                }
+                _ => {}
+            }
+        }
+        self.assistant_tasks.reopen(&task.id, task.revision, &task.owner).map_err(|e| e.to_string())
     }
 
     /// What the service did with a message the app is unsure about: null when it never arrived.
@@ -3058,6 +3107,34 @@ fn require_task_workers(task: &AssistantTask, targets: &[ParticipantId]) -> Resu
     Ok(())
 }
 
+/// How long a message waits for a worker that looks busy but may be ending.
+const CLOSING_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long it waits for the ended attempt's result to be saved.
+const CLOSING_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// A job that ran and was then stopped or accepted. Writing in its thread
+/// starts it again.
+fn is_reopenable(task: &AssistantTask) -> bool {
+    matches!(task.status, TaskStatus::Cancelled | TaskStatus::Done) && !task.attempts.is_empty()
+}
+
+/// A message can still be queued when its job is cancelled from Tasks. It then
+/// arrives as the worker ends, and must not undo the cancel.
+const LEFT_OVER_MS: u64 = 3_000;
+
+fn reopen_refusal(task: &AssistantTask) -> Option<String> {
+    let just_cancelled = task.control.desired_state == crate::assistant_tasks::DesiredState::Cancelled
+        && crate::personal::now().saturating_sub(task.updated_at_ms) < LEFT_OVER_MS;
+    archived_refusal(task)
+        .or_else(|| just_cancelled.then(|| "This job was just cancelled, so your message wasn't sent. Send it again to reopen the job.".into()))
+        .or_else(|| crate::assistant_tasks::is_deleted(task).then(|| crate::assistant_tasks::DELETED_TASK.into()))
+        .or_else(|| budget_refusal(task))
+}
+
+fn budget_refusal(task: &AssistantTask) -> Option<String> {
+    budget_exceeded(task).then(|| "Raise or remove this task's spend limit, or resume it from its pause to accept an unreported cost, before resuming.".into())
+}
+
 /// Why this task's worker chat can't start another turn, if it can't.
 pub(crate) fn task_continuation_refusal(task: &AssistantTask) -> Option<String> {
     if let Some(refusal) = archived_refusal(task) {
@@ -3072,13 +3149,15 @@ pub(crate) fn task_continuation_refusal(task: &AssistantTask) -> Option<String> 
             && task.attempts.last().is_some_and(|attempt| attempt.finished_at_ms.is_some()) => {},
         TaskStatus::NeedsYou => return Some("Answer the worker's open question or approval first, or cancel the current attempt.".into()),
         TaskStatus::Running | TaskStatus::Applying => return Some("This assistant task is still running.".into()),
+        TaskStatus::Cancelled if is_reopenable(task) => return Some("This job is stopped. Send a message in its thread to reopen it.".into()),
+        TaskStatus::Done if is_reopenable(task) => return Some("This job is finished. Send a message in its thread to reopen it.".into()),
         _ => return Some("This assistant task cannot be continued in its current state.".into()),
     }
     // Deleting keeps the status, so a failed task still looks like it could run.
     if crate::assistant_tasks::is_deleted(task) {
         return Some(crate::assistant_tasks::DELETED_TASK.into());
     }
-    budget_exceeded(task).then(|| "Raise or remove this task's spend limit, or resume it from its pause to accept an unreported cost, before resuming.".into())
+    budget_refusal(task)
 }
 
 fn budget_exceeded(task: &AssistantTask) -> bool {
@@ -4801,6 +4880,147 @@ mod tests {
         f.host.assistant_tasks.lifecycle(&task.id, deleted.revision, &task.owner, true).unwrap();
         f.runtime.block_on(f.host.room_rewind(child.clone(), 1)).unwrap();
         assert_eq!(saved_transcript(&f, &child).as_array().unwrap().len(), 1);
+    }
+
+    /// The person writes to the worker in the job's own thread.
+    fn write_in_thread(f: &Fixture, child: &str, text: &str) -> Result<(), String> {
+        f.runtime.block_on(f.host.room_post_to(child.into(), text.into(), vec![ParticipantId::new("null")]))
+    }
+
+    fn act_on(f: &Fixture, task: &AssistantTask, action: &str) -> AssistantTask {
+        f.runtime.block_on(f.host.assistant_task_action(AssistantActionInput {
+            task_id: task.id.clone(), revision: task.revision, owner: task.owner.clone(), action: action.into(), mode: None,
+            text: None, destination: None, new_worker_profiles: vec![], checks: None, spend_limit_micros: None,
+        })).unwrap()
+    }
+
+    /// What Stop inside the thread saves: the attempt ends as cancelled, and
+    /// nothing asked for the job itself to be cancelled.
+    fn stopped_in_thread(f: &Fixture, request_id: &str) -> (AssistantTask, String) {
+        let (task, child) = reviewable_task(f, request_id);
+        let (_, run_id) = f.host.assistant_tasks.begin_attempt(&task.id, task.revision, &task.owner).unwrap();
+        let mut data = task.result_data.clone().unwrap();
+        // The question it was stopped on was never answered.
+        data["pendingQuestions"] = json!([{"request":"q"}]);
+        let running = f.host.assistant_tasks.get(&task.id).unwrap().unwrap();
+        f.host.assistant_tasks.set_result_data(&task.id, running.revision, &task.owner, Some(data.clone())).unwrap();
+        let stopped = f.host.assistant_tasks.finish_attempt(&task.id, &run_id, TaskOutcome {
+            status: TaskStatus::Cancelled, result: None, result_data: Some(data), usage: None,
+        }).unwrap();
+        assert_eq!(stopped.control.desired_state, crate::assistant_tasks::DesiredState::Running);
+        (stopped, child)
+    }
+
+    #[test]
+    fn a_message_in_the_thread_reopens_a_job_stopped_there() {
+        let f = fixture();
+        let (stopped, child) = stopped_in_thread(&f, "req-reopen-stopped");
+        write_in_thread(&f, &child, "Carry on, but skip the tests.").unwrap();
+        let ready = wait_for(&f, &stopped.id);
+        assert_eq!(ready.status, TaskStatus::ReadyForReview, "{:?}", ready.result);
+        assert_eq!(ready.attempts.len(), stopped.attempts.len() + 1);
+        assert_eq!(ready.attempts[..stopped.attempts.len()].iter().map(|a| &a.run_id).collect::<Vec<_>>(), stopped.attempts.iter().map(|a| &a.run_id).collect::<Vec<_>>());
+        assert_eq!(ready.result_data.as_ref().unwrap()["pendingQuestions"], json!([]));
+        assert!(saved_transcript(&f, &child).to_string().contains("skip the tests"));
+    }
+
+    #[test]
+    fn retry_from_tasks_reopens_a_job_stopped_in_its_thread() {
+        let f = fixture();
+        let (stopped, _) = stopped_in_thread(&f, "req-retry-stopped");
+        assert!(f.host.task_conversation_view(&stopped)["availableHandoffActions"].as_array().unwrap().contains(&json!("retry")));
+        act_on(&f, &stopped, "retry");
+        let ready = wait_for(&f, &stopped.id);
+        assert_eq!(ready.status, TaskStatus::ReadyForReview, "{:?}", ready.result);
+        assert_eq!(ready.attempts.len(), stopped.attempts.len() + 1);
+    }
+
+    #[test]
+    fn a_message_reopens_a_cancelled_or_finished_job() {
+        for finish in ["cancel", "review"] {
+            let f = fixture();
+            let (task, child) = reviewable_task(&f, &format!("req-reopen-{finish}"));
+            let over = act_on(&f, &task, finish);
+            assert_eq!(over.status, if finish == "cancel" { TaskStatus::Cancelled } else { TaskStatus::Done });
+            if finish == "cancel" {
+                // One that was already queued doesn't undo the cancel.
+                assert!(write_in_thread(&f, &child, "Queued earlier.").unwrap_err().contains("just cancelled"));
+                assert_eq!(f.host.assistant_tasks.get(&task.id).unwrap().unwrap(), over);
+                std::thread::sleep(std::time::Duration::from_millis(LEFT_OVER_MS + 100));
+            }
+            write_in_thread(&f, &child, "One more thing.").unwrap();
+            let ready = wait_for(&f, &task.id);
+            assert_eq!(ready.status, TaskStatus::ReadyForReview, "{finish}: {:?}", ready.result);
+            assert_eq!(ready.attempts.len(), 2, "{finish}");
+            assert_eq!(ready.control.desired_state, crate::assistant_tasks::DesiredState::Running, "{finish}");
+        }
+    }
+
+    #[test]
+    fn a_reopened_job_can_be_accepted_again() {
+        let f = fixture();
+        let task = isolated_task(&f, "req-reopen-accept");
+        settled(&f, &task);
+        let child = task.execution_thread_id.clone().unwrap();
+        let task = set_isolated_result(&f, &task, "tracked.txt", "first version\n");
+        let accepted = act_on(&f, &task, "accept");
+        assert_eq!(accepted.status, TaskStatus::Done);
+        let journal = PathBuf::from(accepted.result_data.as_ref().unwrap()["applyJournal"].as_str().unwrap());
+        assert!(journal.exists());
+        std::fs::write(f.root.join("mine.txt"), "written since\n").unwrap();
+
+        write_in_thread(&f, &child, "Change the wording.").unwrap();
+        let ready = wait_for(&f, &task.id);
+        assert_eq!(ready.status, TaskStatus::ReadyForReview, "{:?}", ready.result);
+        settled(&f, &ready);
+        assert!(!journal.exists(), "the first acceptance's journal can't stand for the next one");
+        assert!(ready.result_data.as_ref().unwrap()["integrationPlan"].is_null());
+        assert_eq!(std::fs::read_to_string(f.root.join("tracked.txt")).unwrap(), "first version\n", "reopening takes nothing back");
+
+        let ready = set_isolated_result(&f, &ready, "tracked.txt", "second version\n");
+        assert_eq!(act_on(&f, &ready, "accept").status, TaskStatus::Done);
+        assert_eq!(std::fs::read_to_string(f.root.join("tracked.txt")).unwrap(), "second version\n");
+        assert_eq!(std::fs::read_to_string(f.root.join("mine.txt")).unwrap(), "written since\n");
+    }
+
+    #[test]
+    fn a_refused_reopen_leaves_the_job_finished() {
+        let f = fixture();
+        let (task, child, assistant) = reviewable_delegation(&f);
+        let done = act_on(&f, &task, "review");
+        f.host.personal_pause(&assistant, "pause-owner", true).unwrap();
+        let before = saved_transcript(&f, &child);
+        assert_eq!(write_in_thread(&f, &child, "One more thing."), Err("The owning assistant is paused.".into()));
+        assert_eq!(f.host.assistant_tasks.get(&task.id).unwrap().unwrap(), done);
+        assert_eq!(saved_transcript(&f, &child), before);
+
+        f.host.personal_pause(&assistant, "resume-owner", false).unwrap();
+        write_in_thread(&f, &child, "One more thing.").unwrap();
+        assert_eq!(wait_for(&f, &task.id).status, TaskStatus::ReadyForReview);
+    }
+
+    #[test]
+    fn a_message_sent_while_the_result_is_saved_waits_for_it() {
+        let f = fixture();
+        let (task, child) = reviewable_task(&f, "req-reply-saving");
+        let run = Arc::new(AssistantRun::new());
+        f.host.assistant_runs.lock().unwrap().insert(task.id.clone(), run.clone());
+        let (_, run_id) = f.host.assistant_tasks.begin_attempt(&task.id, task.revision, &task.owner).unwrap();
+        let (host, id) = (f.host.clone(), child.clone());
+        let post = f.runtime.spawn(async move { host.room_post_to(id, "And the header.".into(), vec![ParticipantId::new("null")]).await });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!post.is_finished(), "the worker has stopped, so the message waits instead of being refused");
+
+        f.host.assistant_tasks.finish_attempt(&task.id, &run_id, TaskOutcome {
+            status: TaskStatus::ReadyForReview, result: None, result_data: task.result_data.clone(), usage: None,
+        }).unwrap();
+        f.host.assistant_runs.lock().unwrap().remove(&task.id);
+        run.finished.store(true, Ordering::SeqCst);
+        f.runtime.block_on(post).unwrap().unwrap();
+        let ready = wait_for(&f, &task.id);
+        assert_eq!(ready.status, TaskStatus::ReadyForReview, "{:?}", ready.result);
+        assert_eq!(ready.attempts.len(), 3);
+        assert!(saved_transcript(&f, &child).to_string().contains("And the header."));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import { assistantTasksForOwner, type AssistantExecutionPane, type AssistantTaskOwner, type AssistantTaskSnapshot } from './assistantTaskModel.ts';
+import { assistantTasksForOwner, type AssistantExecutionPane, type AssistantTask, type AssistantTaskOwner, type AssistantTaskSnapshot } from './assistantTaskModel.ts';
 import type { Pane } from './types.ts';
 
 export interface AssistantOwnerRegistry {
@@ -91,6 +91,13 @@ export function reduceAssistantSnapshot(
       },
     },
   };
+}
+
+/** The job a worker pane belongs to, as its machine last listed it. */
+export function assistantTaskOfPane(state: AssistantRegistryState, pane: Pick<AssistantVisiblePane, 'id' | 'assistantTaskId'>): AssistantTask | undefined {
+  if (!pane.assistantTaskId) return undefined;
+  const entry = Object.values(state.owners).find((owner) => pane.id in owner.panes);
+  return entry?.snapshot?.tasks.find((task) => task.id === pane.assistantTaskId);
 }
 
 /** Make a view-only pane list. It never mutates or persists the Mac-owned human session. */

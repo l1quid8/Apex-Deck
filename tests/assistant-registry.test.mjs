@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { assistantPaneForOwner, currentAssistantRegistry, emptyAssistantRegistry, mergeAssistantPanes, reduceAssistantSnapshot } from '../src/assistantRegistry.ts';
+import { assistantPaneForOwner, assistantTaskOfPane, currentAssistantRegistry, emptyAssistantRegistry, mergeAssistantPanes, reduceAssistantSnapshot } from '../src/assistantRegistry.ts';
 
 const owner = (conversationId = 'monitor-a') => ({ workspaceId: 'project', cwd: '/project', hostId: 'server-a', conversationId });
 const pane = (id, extra = {}) => ({ id, workspaceId: 'project', kind: 'chat', title: id, participants: [], options: { policy: 'mention', max_bot_hops: 3 }, started: true, assistantTaskId: `task-${id}`, hostId: 'server-a', executionPath: `/work/${id}`, ...extra });
@@ -101,4 +101,12 @@ test('phone hides children on monitor removal and reassignment even when stale h
   state = reduceAssistantSnapshot(state, owner('monitor-a'), snapshot(9, [execution('worker-old')]));
   assert.deepEqual(mergeAssistantPanes(savedHuman, currentAssistantRegistry(state, { project: owner('monitor-b') })), [human, pane('worker-b')]);
   assert.deepEqual(savedHuman, [human], 'synthetic children never enter the user session pane array');
+});
+
+test('a worker pane finds the job it belongs to, and an ordinary thread finds none', () => {
+  const task = { id: 'task-worker', workspaceId: 'project', owner: owner(), status: 'done' };
+  const state = reduceAssistantSnapshot(emptyAssistantRegistry(), owner(), { ...snapshot(1, [execution('worker')]), tasks: [task] });
+  assert.equal(assistantTaskOfPane(state, pane('worker')), task);
+  assert.equal(assistantTaskOfPane(state, pane('gone')), undefined);
+  assert.equal(assistantTaskOfPane(state, human), undefined);
 });

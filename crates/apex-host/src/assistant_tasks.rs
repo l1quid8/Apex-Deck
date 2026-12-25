@@ -774,12 +774,22 @@ impl AssistantTasks {
     /// Persist Interrupted first, so a crash before the next attempt cannot
     /// turn this authorization into automatic queued dispatch.
     pub fn prepare_cancelled_retry(&self, id: &str, revision: u64, owner: &TaskOwner) -> Result<AssistantTask, TaskError> {
+        self.reopen_from(id, revision, owner, &[TaskStatus::Cancelled], "Only a cancelled task can retry its cancellation.")
+    }
+
+    /// The person came back to a job that was stopped or accepted. Its earlier
+    /// attempts stay, and it waits as interrupted until the next one begins.
+    pub(crate) fn reopen(&self, id: &str, revision: u64, owner: &TaskOwner) -> Result<AssistantTask, TaskError> {
+        self.reopen_from(id, revision, owner, &[TaskStatus::Cancelled, TaskStatus::Done], "Only a stopped or finished task can be reopened.")
+    }
+
+    fn reopen_from(&self, id: &str, revision: u64, owner: &TaskOwner, from: &[TaskStatus], refusal: &str) -> Result<AssistantTask, TaskError> {
         let mut document = self.inner.document.lock().unwrap();
         let before = document.clone();
         let task = document.tasks.get_mut(id).ok_or_else(|| TaskError::new(TaskErrorKind::NotFound, "Task not found."))?;
         check_owner_revision(task, revision, owner)?;
-        if task.status != TaskStatus::Cancelled || task.control.desired_state != DesiredState::Cancelled {
-            return Err(TaskError::new(TaskErrorKind::InvalidTransition, "Only a cancelled task can retry its cancellation."));
+        if !from.contains(&task.status) || (task.status == TaskStatus::Cancelled && !stop_can_retry(task)) {
+            return Err(TaskError::new(TaskErrorKind::InvalidTransition, refusal));
         }
         if task.origin == TaskOrigin::Proposal && task.attempts.is_empty()
             && !task.result_data.as_ref().is_some_and(|data|data["humanApproved"] == true) {
@@ -794,6 +804,11 @@ impl AssistantTasks {
         if let Some(data) = task.result_data.as_mut() {
             data["pendingApprovals"] = serde_json::json!([]);
             data["pendingQuestions"] = serde_json::json!([]);
+            if let Some(data) = data.as_object_mut() {
+                // An accepted change is already in the project. Kept on an
+                // interrupted task, its plan reads as one that was cut short.
+                for settled in ["integrationPlan", "applyJournal", "archiveSuggestedAtMs"] { data.remove(settled); }
+            }
         }
         let result = task.clone();
         save_mutation(&self.inner, &mut document, before)?;
@@ -1528,6 +1543,15 @@ fn handoff_receipt(document: &Document, input: &HandoffPreparation) -> Result<Op
 /// latest. Nothing is wrong with the task; the writer has to read it again.
 pub(crate) const TASK_CHANGED: &str = "This task changed; reload it before acting.";
 
+/// A stop the person can take back. Stop inside the thread ends a running job
+/// without changing its control, so an attempt counts as much as a cancel. A
+/// queued job Deck itself refused to start has neither.
+pub(crate) fn stop_can_retry(task: &AssistantTask) -> bool {
+    task.status == TaskStatus::Cancelled
+        && (task.control.desired_state == DesiredState::Cancelled
+            || (task.control.desired_state == DesiredState::Running && !task.attempts.is_empty()))
+}
+
 pub(crate) const DELETED_TASK: &str = "Restore this deleted task before acting.";
 
 pub(crate) fn is_deleted(task: &AssistantTask) -> bool {
@@ -1975,6 +1999,39 @@ mod tests {
         assert_ne!(new_run, run); assert_eq!(retry.attempts.len(), 2);
         assert_eq!(retry.attempts[0], cancelled.attempts[0]);
         assert!(reopened.finish_attempt(&task.id, &run, TaskOutcome {status:TaskStatus::ReadyForReview,result:Some("late".into()),result_data:None,usage:None}).is_err());
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn only_a_job_that_ran_and_was_stopped_or_accepted_can_be_reopened() {
+        let path = folder();
+        let store = AssistantTasks::open(ledger(&path)).unwrap();
+        let attempt = |key: &str, status: TaskStatus| {
+            let task = store.submit_human_request(request(key, "Fix it"), "Fix it".into(), Some(destination())).unwrap();
+            let (_, run) = store.begin_attempt(&task.id, task.revision, &owner()).unwrap();
+            store.finish_attempt(&task.id, &run, TaskOutcome {status,result:None,result_data:Some(serde_json::json!({"integrationPlan":{},"applyJournal":"apply.json"})),usage:None}).unwrap()
+        };
+        let stopped = attempt("reopen-stopped", TaskStatus::Cancelled);
+        assert!(stop_can_retry(&stopped));
+        let reopened = store.reopen(&stopped.id, stopped.revision, &owner()).unwrap();
+        assert_eq!((reopened.status, reopened.attempts.len()), (TaskStatus::Interrupted, 1));
+
+        let ready = attempt("reopen-accepted", TaskStatus::ReadyForReview);
+        assert!(store.reopen(&ready.id, ready.revision, &owner()).is_err());
+        let applying = store.transition(&ready.id, ready.revision, &owner(), TaskStatus::Applying, None).unwrap();
+        assert!(store.reopen(&ready.id, applying.revision, &owner()).is_err());
+        let done = store.transition(&ready.id, applying.revision, &owner(), TaskStatus::Done, None).unwrap();
+        assert!(store.prepare_cancelled_retry(&done.id, done.revision, &owner()).is_err());
+        let reopened = store.reopen(&done.id, done.revision, &owner()).unwrap();
+        assert_eq!(reopened.status, TaskStatus::Interrupted);
+        assert!(reopened.result_data.as_ref().unwrap().get("integrationPlan").is_none());
+        assert!(reopened.result_data.as_ref().unwrap().get("applyJournal").is_none());
+
+        // Deck itself ended this one before it started.
+        let queued = store.submit_human_request(request("reopen-refused", "Fix it"), "Fix it".into(), Some(destination())).unwrap();
+        let refused = store.transition(&queued.id, queued.revision, &owner(), TaskStatus::Cancelled, None).unwrap();
+        assert!(!stop_can_retry(&refused));
+        assert!(store.reopen(&refused.id, refused.revision, &owner()).is_err());
         std::fs::remove_dir_all(path).unwrap();
     }
 
