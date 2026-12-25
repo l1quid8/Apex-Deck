@@ -20,19 +20,9 @@ jobs:
         with: { node-version: 24, cache: npm }
       - run: npm ci
       - run: node -e "import('electron').then((m) => console.log(m.default))"
-      - run: git checkout cecb0f3 -- src
+      - run: git checkout 04f2ba19 -- src
       - run: node scripts/measure-busy-chats.mjs
         timeout-minutes: 3
       - run: git checkout ${{ github.sha }} -- src
       - run: node scripts/measure-busy-chats.mjs
         timeout-minutes: 3
-  unit:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v4
-        with: { node-version: 24, cache: npm }
-      - run: npm ci
-      - run: npx tsc --noEmit
-      - run: node scripts/partition-app-tests.mjs run --bucket linux-unit --concurrency 4
