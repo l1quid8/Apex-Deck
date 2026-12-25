@@ -6,17 +6,21 @@ on:
 permissions:
   contents: read
 jobs:
-  lease:
+  unit:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        os: [ubuntu-24.04, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v5
-        with: { fetch-depth: 0 }
       - uses: dtolnay/rust-toolchain@stable
+        with: { components: clippy }
       - uses: Swatinem/rust-cache@v2
-      - run: git checkout 04f2ba19 -- crates/apex-provenance/src/linux_launch.rs && (cargo test --locked -p apex-provenance --test linux_exec_guard && echo "BENCH OLD PASSED" || echo "BENCH OLD FAILED")
-      - run: git checkout ${{ github.sha }} -- crates && for i in 1 2 3 4 5; do cargo test --locked -p apex-provenance --test linux_exec_guard; done
+      - run: cargo clippy --locked -p apex-provenance --all-targets
+      - shell: bash
+        run: |
+          cargo test --locked -p apex-provenance --lib --bins
+          for i in 1 2 3; do cargo test --locked -p apex-provenance --lib --bins >a$i.txt 2>&1 & p=$!; cargo test --locked -p apex-provenance --lib --bins >b$i.txt 2>&1 || { cat b$i.txt; exit 1; }; wait $p || { cat a$i.txt; exit 1; }; done
+          grep -h 'test result' a*.txt b*.txt
