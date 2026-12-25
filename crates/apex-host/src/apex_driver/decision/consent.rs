@@ -35,6 +35,8 @@ pub(super) struct Asks {
     pub list: Vec<Ask>,
     /// "Show me before you send it."
     pub hold: bool,
+    /// What that is about, when they said ("before you save it").
+    held: Vec<String>,
     /// "Just draft it": nothing is sent, whatever else the words say.
     pub draft_only: bool,
     /// Every word outside quotes, plain.
@@ -328,6 +330,9 @@ pub(super) fn plain(text: &str) -> Vec<String> {
 }
 
 fn has(list: &[&str], word: &str) -> bool { list.contains(&word) }
+/// Whether this word names something that is done.
+pub(super) fn act(word: &str) -> bool { act_of(word).is_some() }
+
 fn act_word(word: &str) -> bool { has(VERBS, word) || has(NOUNISH, word) || has(PAYS, word) }
 
 /// The act a word in another language names.
@@ -449,6 +454,7 @@ impl Asks {
                 || ["see", "check", "review", "approve", "look", "read"].iter().any(|w| joined(&["let", "me", w]))
                 || ["say", "approve", "confirm"].iter().any(|w| joined(&["when", "i", w])) {
                 asks.hold = true;
+                asks.held.extend(all.iter().filter_map(|w| act_of(w)).filter(|w| !has(LOOKS, w)).map(str::to_string));
             }
             if first(&["only", "just"]) && first(&["draft", "type", "write", "compose", "prepare"]) && !first(&["send", "post", "submit"])
                 || all.iter().any(|w| w == "draft") && all.iter().all(|w| has(EMPTY, w) || has(LEADS, w) || w == "draft") {
@@ -607,6 +613,12 @@ impl Asks {
         yes && !words.iter().any(|w| matches!(*w, "no" | "not" | "dont" | "nope" | "wait" | "stop" | "never" | "cancel" | "hold" | "but" | "instead" | "except"))
     }
 
+    /// They want to be asked before this. `out`: it reaches someone or can't be taken back.
+    pub(super) fn holds(&self, name: &Name, out: bool) -> bool { self.hold && (out || name.acts.iter().any(|a| self.held.contains(a))) }
+
+    /// "Close it without saving".
+    pub(super) fn drops(&self) -> bool { self.said.windows(2).any(|w| w[0] == "without" && w[1] == "saving") && self.tells(&["close", "quit", "exit"]) }
+
     fn says(&self, word: &str) -> bool { self.said.iter().any(|w| w == word) || self.list.iter().any(|a| a.object.iter().any(|w| w == word)) }
 
     /// The person told ApexDriver to do one of these.
@@ -637,6 +649,7 @@ impl Asks {
     pub(super) fn asked(&self, label: &str, kind: Kind) -> Option<Grant> {
         let name = Name::read(label);
         if name.words.is_empty() && !name.pays { return None }
+        if name.drops() { return self.drops().then(|| Grant { key: "discard".into(), pays: false, times: 1, text: false }) }
         // More than the person said it could reach.
         if name.words.iter().any(|w| MUST_SAY.iter().any(|set| has(set, w) && !set.iter().any(|s| self.says(s)))) { return None }
         if name.pays {
@@ -739,6 +752,9 @@ impl Name {
             || acts.iter().all(|a| a == "confirm" || has(SOFT, a)) && !acts.is_empty();
         Self { words, acts, objects, pays, soft, declines, list }
     }
+
+    /// "Don't Save" throws the text away.
+    pub(super) fn drops(&self) -> bool { self.words.iter().map(String::as_str).eq(["dont", "save"]) }
 
     pub(super) fn sends(&self) -> bool { self.acts.iter().any(|a| has(SENDS, a)) }
 

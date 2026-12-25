@@ -56,7 +56,8 @@ impl Caret {
             (Verb::TypeText { .. } | Verb::ReplaceField { .. }, Some(e)) if lookup_box(e) => Caret::Lookup,
             (Verb::TypeText { .. } | Verb::ReplaceField { .. }, Some(e)) => Caret::Text(box_key(e)),
             (Verb::TypeText { target: None, .. }, _) if matches!(self, Caret::Text(_)) => self,
-            (Verb::Scroll { .. }, _) => self,
+            // After a scroll the box listed under that name may be another one.
+            (Verb::Scroll { .. }, _) => if matches!(self, Caret::Text(_)) { Caret::Unknown } else { self },
             (Verb::PressKey { keys }, _) if keys == "cmd+a" || moves(keys) && keys.contains("shift") => Caret::Selected,
             _ => Caret::Unknown,
         }
@@ -371,13 +372,13 @@ impl Scene<'_> {
 /// The newest message that says something about a step decides it.
 enum Word<T> { Silent, Asked(usize, T), Forbidden(&'static str), Held }
 
-fn latest<T: Clone>(rules: &[Rules], forbids: impl Fn(&Rules) -> bool, why: &'static str, holds: bool, asks: impl Fn(&Rules) -> Option<T>) -> Word<T> {
+fn latest<T: Clone>(rules: &[Rules], forbids: impl Fn(&Rules) -> bool, why: &'static str, holds: impl Fn(&Rules) -> bool, asks: impl Fn(&Rules) -> Option<T>) -> Word<T> {
     let mut word: Word<T> = Word::Silent;
     let mut held: Option<T> = None;
     for (i, r) in rules.iter().enumerate() {
         if i > 0 && r.asks.retracts() { (word, held) = (Word::Silent, None) }
         if forbids(r) { (word, held) = (Word::Forbidden(why), None); continue }
-        if holds && r.asks.hold {
+        if holds(r) {
             held = asks(r).or(match &word { Word::Asked(_, t) => Some(t.clone()), _ => held });
             word = Word::Held;
         } else if let Some(t) = asks(r) {
@@ -387,6 +388,34 @@ fn latest<T: Clone>(rules: &[Rules], forbids: impl Fn(&Rules) -> bool, why: &'st
         }
     }
     word
+}
+
+/// Whether the word at `at` turns something down, and then whether the person means it as an order. "The email didn't
+/// send, send it again" and "a flight without stops" only tell how things are or what is wanted.
+fn turns_down(words: &[&str], at: usize) -> Option<bool> {
+    let word = |i: Option<usize>| i.and_then(|i| words.get(i)).copied().unwrap_or("");
+    let (before, next) = (word(at.checked_sub(1)), word(Some(at + 1)));
+    let what = words[at + 1..].iter().find(|w| !FILLER.contains(*w)).copied().unwrap_or("");
+    // "Make sure it doesn't send", "it can't be sent yet", "this isn't to be sent".
+    let ordered = words[..at].iter().any(|w| matches!(*w, "sure" | "ensure" | "careful" | "so" | "must" | "should"))
+        || words[at + 1..].iter().take(3).any(|w| matches!(*w, "be" | "to"));
+    let tells = |w: &str| matches!(w, "i" | "we" | "they" | "he" | "she" | "it" | "that" | "this" | "there") && !matches!(next, "want" | "wish" | "need");
+    Some(match words[at] {
+        "don't" | "dont" | "never" => ordered || !tells(before),
+        "not" if before == "do" => ordered || !tells(word(at.checked_sub(2))),
+        "not" => ordered || !matches!(before, "is" | "are" | "was" | "were" | "am" | "does" | "did" | "has" | "have" | "had" | "could" | "will" | "would"),
+        // "Hold off on sending", "wait to send it", "no sending yet", "instead of sending it".
+        "off" if before == "hold" => true,
+        "wait" if matches!(next, "to" | "with" | "on") => true,
+        "rather" if next == "than" => true,
+        "refrain" => true,
+        "no" | "skip" | "instead" if what.ends_with("ing") && consent::act(stem(what)) || matches!(what, "send" | "delete") => true,
+        "without" => next.ends_with("ing") || consent::act(what) || words[at + 1..].iter().any(|w| matches!(stem(w), "chang" | "modify" | "edit" | "touch")),
+        "avoid" | "shouldn't" | "mustn't" | "needn't" => true,
+        "cannot" | "can't" => ordered || before == "you",
+        w if w.ends_with("n't") => ordered,
+        _ => return None,
+    })
 }
 
 impl Rules {
@@ -415,23 +444,29 @@ impl Rules {
             || spoken.first().is_some_and(|w| matches!(*w, "is" | "are" | "does" | "did" | "has" | "was" | "were" | "what" | "whats"
                 | "which" | "who" | "whos" | "when" | "how" | "where" | "wheres" | "why"));
         for clause in folded.split([',', ';', '.', '!', '?', ':', '(', ')']) {
+            // "Don't save/publish it", "don't check-in yet".
+            let clause = clause.replace('/', " or ").replace('-', " ");
             let words: Vec<&str> = clause.split_whitespace().collect();
             // "if it isn't playing" is a condition for the planner to check, not a prohibition.
             let first = words.iter().find(|w| !matches!(**w, "and" | "but" | "then" | "so"));
             if first.is_some_and(|w| matches!(*w, "if" | "when" | "unless" | "while" | "where")) { continue }
-            let mut on = false;
+            // `act`: what is ruled out was named already, so the rest is what it is about ("don't delete the message").
+            let (mut on, mut act) = (false, false);
             for (i, word) in words.iter().enumerate() {
                 // "I don't need this any more so please delete it".
                 if matches!(*word, "but" | "then" | "so" | "please" | "because") { on = false; continue }
                 if *word == "unsent" { rules.no_send = true; continue }
-                if matches!(*word, "not" | "never" | "without" | "avoid" | "dont" | "cannot") || word.ends_with("n't") {
+                if let Some(firm) = turns_down(&words, i) {
                     // "don't forget to send it" asks for it.
-                    on = words.get(i + 1) != Some(&"forget");
+                    (on, act) = (firm && words.get(i + 1) != Some(&"forget"), false);
                     continue;
                 }
                 let word = word.trim_matches(|c: char| !c.is_alphanumeric());
                 if !on || word.is_empty() || FILLER.contains(&word) || PLAIN_VERBS.contains(&word) || is_neg(word) { continue }
-                rules.forbidden.push(stem(word).to_string());
+                let another = words[..i].iter().rev().find(|w| !FILLER.contains(*w) || matches!(**w, "and" | "or")).is_some_and(|w| matches!(*w, "and" | "or" | "nor"));
+                if act && !another { continue }
+                act |= consent::act(word);
+                rules.forbidden.push(stem(if word == "sent" { "send" } else { word }).to_string());
             }
         }
         let any = |list: &[&str]| rules.forbidden.iter().any(|w| list.contains(&w.as_str()));
@@ -481,6 +516,8 @@ impl Rules {
     /// The person ruled this name out.
     pub(super) fn rules_out(&self, label: &str) -> bool {
         let name = Name::read(label);
+        // "Close it without saving" asks for this one.
+        if name.drops() { return !self.asks.drops() }
         label_words(label).iter().flat_map(|w| w.split(|c: char| !c.is_alphanumeric())).any(|w| {
             self.forbidden.iter().any(|f| f == stem(w))
                 || self.no_send && matches!(stem(w), "send" | "submit" | "post" | "publish" | "shar" | "reply")
@@ -535,12 +572,12 @@ fn press(rules: &[Rules], e: &Element, scene: &Scene<'_>, id: &str) -> Verdict {
     let name = Name::read(&e.label);
     // The button that starts an answer, with nothing written yet, sends nothing.
     let starts = name.answers() && !scene.typed && !scene.draft() && rules.iter().any(|r| r.asks.mentions(&name));
-    let forbids = |r: &Rules| if starts { r.forbidden.iter().any(|f| label_words(&e.label).iter().any(|w| stem(w) == f)) } else { r.rules_out(&e.label) };
+    let forbids = |r: &Rules| if starts || is_text_box(e) { r.forbidden.iter().any(|f| label_words(&e.label).iter().any(|w| stem(w) == f)) } else { r.rules_out(&e.label) };
     if is_text_box(e) { return if rules.iter().any(forbids) { Risk::Never(RULED_OUT) } else { Risk::Routine }.into() }
     if SWITCHES.contains(&role) { return switch(rules, e) }
     let out = !name.acts_out();
     let kind = if OPENERS.contains(&role) { Kind::Menu } else if SELECTS.contains(&role) || role == "AXLink" { Kind::Place } else { Kind::Control };
-    let grant = latest(rules, forbids, RULED_OUT, !out, |r| r.asks.asked(&e.label, kind));
+    let grant = latest(rules, forbids, RULED_OUT, |r| r.asks.holds(&name, !out), |r| r.asks.asked(&e.label, kind));
     match grant {
         Word::Forbidden(why) => return Risk::Never(why).into(),
         Word::Held if !starts => return Risk::Never(HOLD).into(),
@@ -574,12 +611,12 @@ fn pay() -> Verdict { Verdict { risk: Risk::Ask, key: Some("pay".into()), confir
 
 /// The person asked to pay for something, and hasn't taken it back.
 fn paying(rules: &[Rules]) -> bool {
-    matches!(latest(rules, |r| r.forbidden.iter().any(|f| matches!(f.as_str(), "pay" | "buy" | "order" | "purchas" | "spend")), RULED_OUT, false,
+    matches!(latest(rules, |r| r.forbidden.iter().any(|f| matches!(f.as_str(), "pay" | "buy" | "order" | "purchas" | "spend")), RULED_OUT, |_| false,
         |r| r.asks.asked("Pay", Kind::Control)), Word::Asked(..))
 }
 
 fn settling(rules: &[Rules]) -> bool {
-    matches!(latest(rules, |_| false, RULED_OUT, false, |r| r.asks.settles().then_some(())), Word::Asked(..))
+    matches!(latest(rules, |_| false, RULED_OUT, |_| false, |r| r.asks.settles().then_some(())), Word::Asked(..))
 }
 
 fn switch(rules: &[Rules], e: &Element) -> Verdict {
@@ -591,7 +628,7 @@ fn switch(rules: &[Rules], e: &Element) -> Verdict {
         _ => None,
     };
     let ticked = |r: &Rules| r.wanted(&e.label).or_else(|| (r.asks.tells(&["check", "tick", "mark", "complete", "select", "click", "press", "choose"]) && r.named(&e.label, false)).then_some(true));
-    match (latest(rules, |r| r.rules_out(&e.label) && r.wanted(&e.label).is_none(), RULED_OUT, false, ticked), now) {
+    match (latest(rules, |r| r.rules_out(&e.label) && r.wanted(&e.label).is_none(), RULED_OUT, |_| false, ticked), now) {
         (Word::Forbidden(why), _) => Risk::Never(why).into(),
         (Word::Asked(_, want), Some(now)) if want == now => Risk::Never("that switch is already the way the person asked").into(),
         (Word::Asked(..), Some(_)) => Verdict::asked("set", true),
@@ -604,13 +641,19 @@ fn key(rules: &[Rules], keys: &str, scene: &Scene<'_>) -> Verdict {
     let (caret, browser, finder) = (scene.caret, scene.browser(), scene.finder());
     let tells = |verbs: &[&str]| rules.iter().any(|r| r.asks.tells(verbs));
     let no_change = rules.iter().any(|r| r.no_change);
-    // Counted like the button that does the same.
+    // What the person said about the button that does the same.
+    let said = |label: &str| { let name = Name::read(label); latest(rules, |r| r.rules_out(label), RULED_OUT, |r| r.asks.holds(&name, true), |r| r.asks.asked(label, Kind::Control)) };
+    let twin = match keys {
+        "cmd+s" => "Save", "cmd+w" => "Close", "cmd+q" => "Quit", "cmd+v" => "Paste", "cmd+x" => "Cut", "cmd+z" => "Undo", "cmd+shift+z" => "Redo",
+        "cmd+r" => "Reload", "cmd+p" => "Print", "cmd+d" => "Duplicate", _ => "",
+    };
+    // Counted like it too.
     let count = |key: &str, since: usize, times: usize| {
         let used = scene.done.iter().filter(|d| !d.confirms && d.key == key && d.at >= since).count();
         if used < times { Verdict::asked(key, times == usize::MAX) } else { Risk::Never(ENOUGH).into() }
     };
     if submits(keys).is_some() || is_return(keys) {
-        let named = latest(rules, |r| r.no_send, "the person said not to send or press Return", true, |r| {
+        let named = latest(rules, |r| r.no_send, "the person said not to send or press Return", |r| r.asks.hold, |r| {
             if r.keys.iter().any(|k| k == keys) { return Some((1, false)) }
             // Return sends what this task just typed, and only that.
             (matches!(caret, Caret::Text(_)) && r.asks.sends()).then(|| r.asks.asked("Send", Kind::Control)).flatten().map(|g| (g.times, true))
@@ -635,6 +678,9 @@ fn key(rules: &[Rules], keys: &str, scene: &Scene<'_>) -> Verdict {
     }
     let edits = matches!(keys, "cmd+z" | "cmd+shift+z" | "cmd+s" | "cmd+v" | "cmd+x") || keys.ends_with("delete");
     if edits && no_change { return Risk::Never(NO_CHANGE).into() }
+    if !twin.is_empty() {
+        match said(twin) { Word::Forbidden(why) => return Risk::Never(why).into(), Word::Held => return Risk::Never(HOLD).into(), _ => {} }
+    }
     if rules.iter().any(|r| r.keys.iter().any(|k| k == keys)) { return Verdict::asked(keys, true) }
     let bare = keys.rsplit('+').next().unwrap_or(keys);
     let typing = matches!(caret, Caret::Text(_) | Caret::Lookup);
@@ -647,9 +693,10 @@ fn key(rules: &[Rules], keys: &str, scene: &Scene<'_>) -> Verdict {
             _ => "Delete",
         };
         if typing { return if tells(REWRITES) { Verdict::asked("edit", true) } else { Risk::Never(WOULD_OVERWRITE).into() } }
-        return match latest(rules, |r| r.rules_out(label), RULED_OUT, false, |r| r.asks.asked(label, Kind::Control)) {
+        return match said(label) {
             Word::Asked(since, g) => count(&g.key, since, g.times),
             Word::Forbidden(why) => Risk::Never(why).into(),
+            Word::Held => Risk::Never(HOLD).into(),
             _ => Risk::Never(NOT_ASKED).into(),
         };
     }
@@ -701,19 +748,23 @@ fn key(rules: &[Rules], keys: &str, scene: &Scene<'_>) -> Verdict {
 fn typing(rules: &[Rules], verb: &Verb, e: Option<&Element>, scene: &Scene<'_>) -> Verdict {
     if e.is_some_and(secret_box) { return Risk::Never(SECRETS).into() }
     let caret = scene.caret;
+    // Another box of the same name would pass for the one typed in.
+    let here = |e: &Element| *caret == Caret::Text(box_key(e)) && scene.obs.elements.iter().filter(|o| box_key(o) == box_key(e)).count() < 2;
     let looks = e.map_or(*caret == Caret::Lookup, lookup_box);
     if !looks && rules.iter().any(|r| r.no_change) { return Risk::Never(NO_CHANGE).into() }
     // Typing replaces whatever is selected, and focusing a box keeps its selection. So a box that already holds text, or
     // one that can't be read, is only added to after this task put a plain cursor in it, or when that is what was asked.
     let safe = looks || match e {
         Some(e) if e.value.as_deref().is_some_and(|v| v.trim().is_empty()) => true,
-        Some(e) => !matches!(verb, Verb::ReplaceField { .. }) && *caret == Caret::Text(box_key(e)),
+        Some(e) => !matches!(verb, Verb::ReplaceField { .. }) && here(e),
         None => matches!(caret, Caret::Text(_)),
     };
     if safe { return Risk::Routine.into() }
     let tells = |verbs: &[&str]| rules.iter().any(|r| r.asks.tells(verbs));
-    // Someone else's draft in a message box is never added to by a request to send something.
-    let adds = !matches!(verb, Verb::ReplaceField { .. }) && *caret != Caret::Selected && tells(ADDS);
+    // Someone else's draft in a message box is never added to by a request to send something. A one-line box often selects
+    // all it holds when it takes the keyboard, so adding there could replace it.
+    let line = e.is_some_and(|e| e.role != "AXTextArea");
+    let adds = !matches!(verb, Verb::ReplaceField { .. }) && *caret != Caret::Selected && !line && tells(ADDS);
     if tells(REWRITES) || adds { Risk::Routine.into() } else { Risk::Never(WOULD_OVERWRITE).into() }
 }
 
@@ -1108,5 +1159,49 @@ mod tests {
         let draft = || vec![el("AXTextArea", "Note", Some("draft"))];
         assert!(never(on("find that", draft(), Caret::Unknown, false)));
         assert_eq!(on("close that", draft(), Caret::Unknown, false), Risk::Routine);
+    }
+
+    /// Wordings from the planner fixes of 2026-12-22, and more like them.
+    #[test]
+    fn what_was_ruled_out_or_put_off_never_goes() {
+        for (request, label) in [("fill it in but don't save/publish it", "Save"), ("make sure you don't save it", "Save"), ("I don't want it saved", "Save"),
+            ("you shouldn't save it", "Save"), ("I'd rather you not save it", "Save"), ("when it's done don't save it", "Save"), ("wait until I say save", "Save"),
+            ("fix the title, but ask me before you save it", "Save"), ("open my booking but don't check-in yet", "Check-in"), ("open my booking", "Check-in"),
+            ("tidy up but don't click “Archive all”", "Archive all"), ("get a hello ready but whatever happens don't send it", "Send"),
+            ("email Sam a draft but make sure it doesn't send", "Send"), ("email Sam but it can't be sent yet", "Send"), ("email Sam but this is not to be sent", "Send"),
+            ("text Sam, no sending yet", "Send"), ("email Sam, hold off on sending", "Send"), ("email Sam but wait to send it", "Send"), ("email Sam but leave it unsent", "Send"),
+            ("email Sam a draft without a send", "Send"), ("email Sam, but save it instead of sending it", "Send"), ("don't send or delete anything, archive it", "Delete"),
+            ("delete the old ones but show me before you delete anything", "Delete")] {
+            assert!(never(click(request, "AXButton", label)), "{request}: {:?}", click(request, "AXButton", label));
+        }
+        for (request, keys) in [("fix the title but don't save it", "cmd+s"), ("open the report but don't close the window", "cmd+w"), ("look, don't undo anything", "cmd+z"),
+            ("fix the title, but ask me before you save it", "cmd+s"), ("delete the old ones but show me before you delete anything", "cmd+delete")] {
+            assert!(never(key(request, keys, Some("com.apple.finder"), Caret::Unknown)), "{request}");
+        }
+    }
+
+    #[test]
+    fn telling_how_things_are_rules_nothing_out() {
+        for (request, role, label) in [("the music isn't playing, press play", "AXButton", "Play"), ("find a flight without stops and book it", "AXButton", "Book"),
+            ("I don't like my wallpaper, open Wallpaper", "AXButton", "Wallpaper"), ("find it without ads and open the page", "AXButton", "Open page"),
+            ("close this document without saving", "AXButton", "Don't Save"), ("the email didn't send, send it again", "AXButton", "Send"),
+            ("it won't save, click save", "AXButton", "Save"), ("the file isn't deleted yet, delete it", "AXButton", "Delete"),
+            ("open the message from Sam but don't delete the message", "AXRow", "Message from Sam"), ("draft hi to Sam but don't send the message", "AXTextArea", "Message Sam")] {
+            assert!(!never(click(request, role, label)), "{request}: {:?}", click(request, role, label));
+        }
+        assert!(never(click("close this document", "AXButton", "Don't Save")), "that throws the text away");
+        assert!(!never(key("save the note", "cmd+s", None, Caret::Unknown)));
+    }
+
+    #[test]
+    fn typing_adds_only_where_the_text_there_is_safe() {
+        let add = |role: &str, caret: Caret, others: Vec<Element>| {
+            let e = el(role, "Note", Some("old"));
+            at(&["add “new” to it"], &Verb::TypeText { target: Some("e1".into()), value: "new".into() }, Some(&e), None, caret, others, false)
+        };
+        assert_eq!(add("AXTextArea", note(), vec![]), Risk::Routine);
+        assert!(!never(add("AXTextArea", Caret::Unknown, vec![])), "asked for");
+        assert!(never(add("AXTextField", Caret::Unknown, vec![])), "a one-line box may select all it holds");
+        assert_eq!(note().after(&Verb::Scroll { target: "e1".into(), direction: apex_core::computer_live::Direction::Down, steps: 1 }, None), Caret::Unknown);
     }
 }
