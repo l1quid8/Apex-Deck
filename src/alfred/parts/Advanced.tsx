@@ -1,9 +1,10 @@
-// The few things most people never touch: Local only, allowed model addresses, removing the assistant.
+// The few things most people never touch: the daily spending limit, Local only, allowed model addresses, removing the assistant.
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { useAlfred } from "../useAlfred.tsx";
 import { Plus } from "../../phone/icons";
 import { Button, Chip, Confirm, Group, Row, Switch } from "../kit.tsx";
 import type { ParticipantConfig } from "../../types.ts";
+import Limit from "./Limit.tsx";
 import "./Advanced.css";
 
 /** The name the service compares with the allowed list: no scheme, path or port. Empty when it isn't an address. */
@@ -77,6 +78,7 @@ export default function Advanced() {
   const why = blocked(record.profile, { localOnly: privacy.localOnly, allowedEndpoints: addressList });
 
   return <>
+    <Limit />
     <Group note={why && <span role="status">{name} can't reply now. {why === "local" ? "Its model is not on your own computers. Change the model or turn off Local only." : "Its model's address is not on the allowed list."}</span>}>
       <div ref={local}>
         <Row label="Local only" note="Only models on your own computers. Web tools and connections pause.">

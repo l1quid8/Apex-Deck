@@ -296,7 +296,7 @@ fn why(assistant: &PersonalAssistant, kind: DecisionKind, listed: Option<Ask>) -
         DecisionKind::Schedule => "Confirm it before it starts repeating.",
         DecisionKind::Uncertain => "It may have already happened, so it needs your OK to run again.",
         DecisionKind::HandOff => "Only you can do this step.",
-        DecisionKind::Spend => "This earlier request needs your approval to proceed.",
+        DecisionKind::Spend => "Spending on this needs your OK.",
         DecisionKind::Approve if assistant.profile.as_ref().is_some_and(|p| p.access == apex_core::Access::Read) => "Access is Read only.",
         DecisionKind::Approve if permissions::full_access(assistant) => "This one needs your OK even with Full access.",
         DecisionKind::Approve => "Access is Ask first.",

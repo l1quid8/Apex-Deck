@@ -298,15 +298,13 @@ async fn full_access_never_reaches_unassigned_native_targets_or_private_files() 
 }
 
 #[tokio::test]
-async fn full_access_ignores_a_saved_zero_daily_limit_without_an_override_card() {
+async fn full_access_refuses_an_exhausted_daily_budget_without_an_override_card() {
     let f=Fixture::new();f.project_chat(crate::personal_workspace::ProjectTools::Full);f.full_access();
     f.host.change_assistant(&f.id,|a|{a.budget.daily_limit_micros=Some(0);Ok(())}).unwrap();
-    let fake=Fake::new(true);let sent=f.host.personal_send(&f.id,"budget","Hello").unwrap();f.drain(&fake.tools()).await;
-    let after = f.get();
-    assert_eq!(fake.reason_calls.load(Ordering::SeqCst),1);
-    assert!(!after.messages.iter().any(|m|m.kind=="approval"));
-    assert!(after.events.iter().any(|e| e.id == sent.event_id && e.state == EventState::Done));
-    assert!(after.messages.iter().any(|m| m.event_id.as_deref() == Some(sent.event_id.as_str()) && m.role == "assistant" && m.text == "ok"));
+    let fake=Fake::new(true);f.host.personal_send(&f.id,"budget","Hello").unwrap();f.drain(&fake.tools()).await;
+    assert_eq!(fake.reason_calls.load(Ordering::SeqCst),0);
+    assert!(!f.get().messages.iter().any(|m|m.kind=="approval"));
+    assert!(f.get().events.iter().any(|e|e.state==EventState::Failed&&e.error.as_ref().is_some_and(|e|e.contains("daily limit"))));
 }
 
 #[tokio::test]
@@ -490,10 +488,10 @@ async fn an_endpoint_refusal_is_said_out_loud_not_only_failed() {
 }
 
 #[tokio::test]
-async fn full_delegation_with_a_saved_zero_cap_allows_reply_helper_and_final_provider_admission() {
+async fn full_delegated_budget_reservations_block_reply_helper_and_final_provider_admission() {
     for phase in ["reply","helper","final"] {
         let f=Fixture::new();let project=f.project_chat(crate::personal_workspace::ProjectTools::Full);f.full_access();
-        f.host.change_assistant(&f.id,|a|{a.budget.daily_limit_micros=Some(0);a.budget.unknown_cost_ok=false;Ok(())}).unwrap();
+        f.host.change_assistant(&f.id,|a|{a.budget.daily_limit_micros=Some(50_000);a.budget.unknown_cost_ok=true;Ok(())}).unwrap();
         let fake=Fake::new(true);
         if phase=="helper" {
             fake.say(r#"{"reply":"Researching.","helpers":[{"assignment":"Inspect the project"}]}"#);
@@ -509,62 +507,32 @@ async fn full_delegation_with_a_saved_zero_cap_allows_reply_helper_and_final_pro
             destination:crate::assistant_tasks::TaskDestination{thread_id:Some(THREAD.into()),workers:vec!["jigga".into()],new_thread: false, new_thread_title: None},mode:crate::assistant_tasks::TaskMode::ReadOnly,review_criteria:vec![],expected_revision:f.get().revision,
         }).unwrap();
         assert_eq!(receipt["standingTrust"],true);
-        let delegated = f.host.assistant_tasks.get(receipt["taskId"].as_str().unwrap()).unwrap().unwrap();
-        assert!(delegated.result_data.as_ref().unwrap()["spendLimitMicros"].is_null());
         let before=f.get();let calls=fake.reason_calls.load(Ordering::SeqCst);
         if phase=="final" {
             let event=f.host.personal_send(&f.id,"final-source","One more question.").unwrap();
             f.host.change_assistant(&f.id,|a|{a.events.iter_mut().find(|saved|saved.id==event.event_id).unwrap().state=EventState::Processing;Ok(())}).unwrap();
-            assert!(f.host.personal_model_event_admission(&f.id,&event.event_id,&profile).unwrap());
-            assert_eq!(f.get().events.iter().find(|e| e.id == event.event_id).unwrap().state, EventState::Processing);
+            assert!(!f.host.personal_model_event_admission(&f.id,&event.event_id,&profile).unwrap(),"the final admission must include delegated reservations");
         }else{
             if phase=="reply" {f.host.personal_send(&f.id,"reply-source","One more question.").unwrap();}
             f.drain(&fake.tools()).await;
         }
-        let after = f.get();
-        let expected_calls = match phase {
-            "helper" => {
-                let helper = f.task();
-                assert_eq!(helper.status, TaskStatus::Done);
-                assert_eq!(helper.receipts[0].phase, OpPhase::Verified);
-                assert!(after.events.iter().any(|event| event.request_id.starts_with("internal:consolidate:") && event.state == EventState::Done));
-                2
-            }
-            "reply" => {
-                assert!(after.events.iter().any(|event| event.request_id == "reply-source" && event.state == EventState::Done));
-                1
-            }
-            _ => 0, // Final admission alone does not invoke a provider.
-        };
-        assert_eq!(fake.reason_calls.load(Ordering::SeqCst), calls + expected_calls, "{phase}");
-        assert_eq!(after.budget, before.budget);
-        assert_eq!(after.costs.len(), before.costs.len() + expected_calls, "only actual provider calls should be recorded");
-        assert!(!after.messages.iter().any(|message|message.kind=="approval"),"{phase}: legacy daily limit created an approval");
-        if phase == "final" {
-            f.host.validate_standing_delegation(&delegated).unwrap();
-            f.host.change_assistant(&f.id, |a| {
-                a.budget.daily_limit_micros = None;
-                a.budget.unknown_cost_ok = true;
-                Ok(())
-            }).unwrap();
-            f.host.validate_standing_delegation(&delegated).expect("a budget-only edit preserves the queued delegation");
-            f.host.change_assistant(&f.id, |a| {
-                a.policy.as_mut().unwrap().always_ask.push(crate::alfred::policy::Ask::Work);
-                Ok(())
-            }).unwrap();
-            assert!(f.host.validate_standing_delegation(&delegated).is_err(), "starting work now requires a decision");
-        }
+        let after=f.get();assert_eq!(fake.reason_calls.load(Ordering::SeqCst),calls,"{phase}: provider ran with an already-reserved daily budget");
+        if phase=="helper" {assert_eq!(f.task().status,TaskStatus::Blocked);}
+        else {assert!(after.events.iter().any(|event|event.state==EventState::Failed&&event.error.as_deref().is_some_and(|reason|reason.contains("daily limit"))),"{phase}: no budget refusal");}
+        assert_eq!(after.budget,before.budget);assert_eq!(after.costs,before.costs,"reservation accounting must not invent model costs");
+        assert!(!after.messages.iter().any(|message|message.kind=="approval"),"{phase}: Full budget refusal must not create another approval");
     }
 }
 
 #[tokio::test]
-async fn reported_and_unknown_reply_costs_do_not_impose_a_limit_on_authorized_delegation() {
-    for (reported,spent) in [(Some(5_000),5_000),(None,0)] {
+async fn full_paid_reply_reserves_only_the_budget_remaining_after_its_actual_cost() {
+    for (reported,remaining,spent) in [(Some(5_000),45_000,5_000),(None,50_000,0)] {
     let f=Fixture::new();let project=f.project_chat(crate::personal_workspace::ProjectTools::Full);f.full_access();
     f.host.change_assistant(&f.id,|a|{
-        // Keep the authorized handoff free of outside content.
+        // This checks budget accounting for an authorized model handoff. The
+        // shared Full fixture's outside report would correctly taint its prompt.
         a.messages.retain(|message|message.outside.is_none());
-        a.budget.daily_limit_micros=Some(0);a.budget.unknown_cost_ok=false;Ok(())
+        a.budget.daily_limit_micros=Some(50_000);a.budget.unknown_cost_ok=true;Ok(())
     }).unwrap();
     let mut worker=f.host.store().room(THREAD).unwrap().unwrap().snapshot.participants[0].clone();
     worker.backend=apex_core::Backend::Scripted{lines:vec!["Project inspection completed.".into()]};
@@ -576,13 +544,10 @@ async fn reported_and_unknown_reply_costs_do_not_impose_a_limit_on_authorized_de
     f.host.personal_send(&f.id,"paid-delegation","Inspect the project using the selected worker.").unwrap();
     assert!(f.host.personal_step(&tools).await.unwrap());
     let tasks=f.host.assistant_tasks.list(None).unwrap();assert_eq!(tasks.len(),1,"{:?}",f.get().messages);
-    let data = tasks[0].result_data.as_ref().unwrap();
-    assert_eq!(data["standingTrust"], true);
-    assert!(data["spendLimitMicros"].is_null(), "a legacy limit cannot create a new task cap");
+    assert_eq!(tasks[0].result_data.as_ref().unwrap()["spendLimitMicros"],remaining,"the current actual reply cost must be reserved before queuing its delegation");
     assert_ne!(tasks[0].status,crate::assistant_tasks::TaskStatus::Cancelled);
     let assistant=f.get();assert_eq!(assistant.spent_today(now()),spent);assert_eq!(assistant.costs.len(),1);
-    assert_eq!(assistant.costs[0].micros, reported);
-    assert_eq!(assistant.budget.daily_limit_micros,Some(0));
+    assert_eq!(assistant.budget.daily_limit_micros,Some(50_000));
     assert!(!assistant.messages.iter().any(|message|message.kind=="approval"));
     }
 }
@@ -2112,13 +2077,31 @@ async fn a_rule_tightened_after_an_automatic_start_asks_before_it_runs() {
 }
 
 #[tokio::test]
-async fn unknown_cost_ignores_legacy_limits_but_respects_an_explicit_spend_grant() {
+async fn an_unknown_cost_under_a_budget_waits_for_the_human() {
+    let fixture = Fixture::new();
+    fixture.host.change_assistant(&fixture.id, |a| { a.budget.daily_limit_micros = Some(1_000_000); Ok(()) }).unwrap();
+    let fake = Fake::new(true);
+    fixture.host.personal_send(&fixture.id, "p1", "hello").unwrap();
+    fixture.drain(&fake.tools()).await;
+    assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 0, "no model call before the OK");
+    let task = fixture.task();
+    assert_eq!(task.decision.as_ref().unwrap().kind, DecisionKind::Spend);
+    fixture.decide("m1", true);
+    fixture.drain(&fake.tools()).await;
+    assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.lines("assistant", "chat"), 1);
+    let cost = fixture.get().costs.pop().unwrap();
+    assert_eq!(cost.source, crate::personal::CostSource::Unknown);
+    assert!(cost.micros.is_none(), "unknown is never $0");
+}
+
+#[tokio::test]
+async fn without_a_limit_an_unknown_cost_waits_only_for_an_explicit_spend_grant() {
     use crate::personal::permissions::{Capability, GrantMode, Scope};
     for ask in [false, true] {
         let fixture = Fixture::new();
         fixture.host.change_assistant(&fixture.id, |a| {
-            a.budget.daily_limit_micros = Some(0);
-            a.budget.unknown_cost_ok = false;
+            assert!(a.budget.daily_limit_micros.is_none());
             if ask { a.permissions.set(Capability::Spend, Scope::AllProjects, GrantMode::Ask, false)?; }
             Ok(())
         }).unwrap();
@@ -2141,6 +2124,62 @@ async fn unknown_cost_ignores_legacy_limits_but_respects_an_explicit_spend_grant
         let cost = fixture.get().costs.pop().unwrap();
         assert_eq!(cost.source, crate::personal::CostSource::Unknown);
         assert!(cost.micros.is_none(), "unknown is never $0");
+    }
+}
+
+#[tokio::test]
+async fn ask_first_stops_at_the_daily_limit_until_the_human_allows_one_reply() {
+    let f = Fixture::new();
+    f.host.change_assistant(&f.id, |a| {
+        a.budget.daily_limit_micros = Some(2_000);
+        a.costs.push(crate::personal::CostEntry {
+            at: now(), purpose: "reply".into(), kind: "text".into(), source: crate::personal::CostSource::Reported,
+            micros: Some(2_000), input_tokens: None, output_tokens: None, bytes_out: 0, endpoint: endpoint(a.profile.as_ref().unwrap()),
+        });
+        Ok(())
+    }).unwrap();
+    let fake = Fake::new(true);
+    f.host.personal_send(&f.id, "over", "hello").unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 0);
+    let prompt = f.task().decision.unwrap().prompt;
+    assert!(prompt.contains("daily limit") && prompt.contains("Reply anyway?"), "{prompt}");
+    f.decide("once", true);
+    f.drain(&fake.tools()).await;
+    assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 1);
+    // One OK covers one reply. Raising the limit needs none.
+    f.host.personal_send(&f.id, "again", "hello again").unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 1);
+    f.host.change_assistant(&f.id, |a| { a.budget.daily_limit_micros = Some(50_000); a.budget.unknown_cost_ok = true; Ok(()) }).unwrap();
+    f.host.personal_send(&f.id, "raised", "and now").unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_saved_limit_runs_model_calls_one_at_a_time_so_each_sees_the_last_cost() {
+    for limited in [false, true] {
+        let f = Fixture::new();
+        let fake = Fake::new(true);
+        let first = f.host.personal_send(&f.id, "source", "hello").unwrap();
+        f.drain(&fake.tools()).await;
+        f.host.change_assistant(&f.id, |a| {
+            if limited { a.budget.daily_limit_micros = Some(50_000); a.budget.unknown_cost_ok = true; }
+            let mut own = a.events.iter().find(|e| e.id == first.event_id).unwrap().clone();
+            own.id = "pe-own".into(); own.request_id = "internal:own".into(); own.state = EventState::Received; own.saved_reply = None;
+            own.source = EventSource::Internal { what: format!("consolidate:{}", first.event_id) };
+            a.events.push(own);
+            Ok(())
+        }).unwrap();
+        f.host.personal_send(&f.id, "next", "one more").unwrap();
+        let claimed = f.host.personal_claim(&fake.tools(), &HashSet::new(), usize::MAX, MAX_JOBS).unwrap();
+        assert_eq!(claimed.len(), if limited { 1 } else { 2 }, "limited: {limited}");
+        assert_eq!(claimed[0].0, vec![format!("reply:{}", f.id)], "the person goes first");
+        let busy = HashSet::from([format!("report:{}", f.id)]);
+        f.host.personal_send(&f.id, "last", "and another").unwrap();
+        let during_report = f.host.personal_claim(&fake.tools(), &busy, usize::MAX, MAX_JOBS).unwrap();
+        assert_eq!(during_report.iter().any(|(keys, _)| keys[0].starts_with("reply:")), !limited);
     }
 }
 

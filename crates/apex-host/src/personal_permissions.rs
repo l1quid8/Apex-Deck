@@ -92,13 +92,19 @@ fn full_policy_hash(assistant:&super::PersonalAssistant,op:&OperationSpec)->Stri
 }
 /// Authorize a typed native approval under the assistant's standing trust.
 /// Unsupported approvals cannot be upgraded into wider agent privileges.
-pub(crate) fn full_delegated_authority(assistant:&super::PersonalAssistant,op:&OperationSpec)->Result<Vec<String>,String> {
+pub(crate) fn full_delegated_authority(assistant:&super::PersonalAssistant,op:&OperationSpec,may_spend:bool,spent_or_reserved:u64)->Result<Vec<String>,String> {
     if !full_access(assistant) || assistant.paused || assistant.archived_at.is_some() {return Err("Full access is no longer active.".into())}
     if !matches!(op.tool.as_str(),"room.delegateEdit"|"room.delegateCommand"|"room.delegateSpend") {return Err("This approval has no supported typed adapter.".into())}
     let binding=assistant.projects.iter().find(|binding|binding.project.host_id==op.host&&binding.project.cwd==op.cwd).ok_or("That approval's project is not assigned.")?;
     if binding.tools!=crate::personal_workspace::ProjectTools::Full {return Err("Full delegation requires Full tools in this existing project.".into())}
     let cwd=crate::personal_worker::gateway::resolved(std::path::Path::new(&op.cwd)).ok_or("The project folder is unavailable.")?;
     if !assistant.allowed_folders.iter().filter_map(|folder|crate::personal_worker::gateway::resolved(std::path::Path::new(folder))).any(|folder|cwd.starts_with(folder)) {return Err("The approval is outside the existing folder grants.".into())}
+    if may_spend || op.tool=="room.delegateSpend" {
+        if let Some(limit)=assistant.budget.daily_limit_micros {
+            if spent_or_reserved>=limit {return Err("Today's daily spending limit is spent or reserved by delegated work. Change it in Settings, Advanced before continuing.".into())}
+            if !assistant.budget.unknown_cost_ok {return Err("This approval doesn't say what it could cost, so it can't keep to the daily spending limit. Allow unknown costs in Settings, Advanced before continuing.".into())}
+        }
+    }
     Ok(vec![format!("runtime-full:{}",full_policy_hash(assistant,op)),"runtime-full:delegation".into()])
 }
 pub(crate) fn routine_marker(assistant:&super::PersonalAssistant,task:&super::PersonalTask)->Result<String,String> {
@@ -202,7 +208,8 @@ impl PermissionPolicy {
         Ok((underlying,delegation.id.clone()))
     }
 }
-/// Reply cost authority is separate from computer or command authority.
+/// Reply cost authority is separate from computer or command authority. A saved
+/// daily limit remains an independent ceiling enforced by the worker afterwards.
 pub fn model_spend_operation(assistant:&super::PersonalAssistant,purpose:&str,id:&str,source:&super::EventSource,payload:&str)->OperationSpec {
     use sha2::{Digest,Sha256};
     OperationSpec{tool:format!("model.{purpose}"),host:assistant.host_id.clone(),cwd:String::new(),argv:vec![id.into(),assistant.permissions.revision.to_string(),format!("{:x}",Sha256::digest(serde_json::to_vec(source).unwrap_or_default())),format!("{:x}",Sha256::digest(payload.as_bytes()))],plan:None}

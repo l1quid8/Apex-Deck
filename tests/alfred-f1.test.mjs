@@ -11,7 +11,7 @@ function load(file,scope){
 }
 const nodes=tree=>{const out=[];const walk=n=>{if(Array.isArray(n))return n.forEach(walk);if(!n||typeof n!=='object')return;out.push(n);walk(n.props?.children);walk(n.props?.actions);};walk(tree);return out;};
 const hooks={useState:initial=>[initial,()=>{}],useEffect:()=>{},useRef:current=>({current})};
-const kit=Object.fromEntries(['Button','Chip','Confirm','Group','Row','Switch','Plus','Clock','Laptop'].map(name=>[name,name]));
+const kit=Object.fromEntries(['Button','Chip','Confirm','Group','Row','Switch','Plus','Clock','Laptop','Limit'].map(name=>[name,name]));
 const agent=tool=>({backend:{kind:'agent',tool}});
 
 test('typed addresses are saved as the name the service compares',()=>{

@@ -70,7 +70,7 @@ fn relevant_facts<'a>(assistant: &'a PersonalAssistant, text: &str, now: u64) ->
 fn describe_mode(assistant: &PersonalAssistant) -> String {
     use crate::personal::{ActionMode::*, ToolClass};
     if crate::personal::permissions::full_access(assistant) {
-        return "Saved Full access authorizes supported actions without approval cards, including native chat management, bulk deletion, delegation and recurring work. Always ask rules, folder permissions, privacy, stop and operating-system limits still apply. Do not ask the user to approve work already covered by this saved access; the app validates each operation and returns its result or refusal.".into();
+        return "Saved Full access authorizes supported actions without approval cards, including native chat management, bulk deletion, delegation and recurring work. Always ask rules, folder permissions, privacy, any daily spending limit, stop and operating-system limits still apply. Do not ask the user to approve work already covered by this saved access; the app validates each operation and returns its result or refusal.".into();
     }
     let say = |class| match assistant.mode_for(class) { Auto => "runs without asking", OnRequest => "runs only when the user asked for it", Ask => "asks first", HandOff => "is handed to the user to do" };
     let routine = if assistant.workspace_config_version == Some(4) && assistant.profile.as_ref().is_some_and(|p|p.access==apex_core::Access::Ask) {

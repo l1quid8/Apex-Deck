@@ -555,10 +555,38 @@ pub(crate) fn endpoint_refusal(assistant: &PersonalAssistant, profile: &Particip
     None
 }
 
-/// Why this reply needs the user's OK to spend, if it does.
-/// There is no spending cap: a saved daily limit holds nothing. Only a Spend grant can.
-pub(crate) fn spend_hold(assistant: &PersonalAssistant, _profile: &ParticipantConfig, event: &PersonalEvent, _spent: u64) -> Option<String> {
-    crate::personal::permissions::reply_spend_hold(assistant,event)
+fn dollars(micros: u64) -> String {
+    format!("${:.2}", micros as f64 / 1e6)
+}
+
+/// Whether what this model costs is unknown until the bill comes.
+fn cost_unknown(assistant: &PersonalAssistant, profile: &ParticipantConfig) -> bool {
+    let host = endpoint(profile);
+    match assistant.costs.iter().rev().find(|c| c.endpoint == host) {
+        Some(last) => last.source == CostSource::Unknown,
+        // No history yet: an API profile may not report cost.
+        None => matches!(profile.backend, apex_core::Backend::OpenAiCompatible { .. }),
+    }
+}
+
+/// Why this reply needs the user's OK to spend, if it does. A daily limit the
+/// user saved stops every kind of access; with none saved, only a Spend grant can hold a reply.
+pub(crate) fn spend_hold(assistant: &PersonalAssistant, profile: &ParticipantConfig, event: &PersonalEvent, spent: u64) -> Option<String> {
+    if let Some(prompt) = crate::personal::permissions::reply_spend_hold(assistant,event) { return Some(prompt); }
+    let limit = assistant.budget.daily_limit_micros?;
+    let full = crate::personal::permissions::full_access(assistant);
+    if !full && event.spend_approved && (assistant.permissions.revision==0 || crate::personal::permissions::model_spend_approved(assistant,&crate::personal::permissions::reply_spend_operation(assistant,event))) {
+        return None;
+    }
+    if spent >= limit {
+        let used = format!("Today's spending and work in progress use {} of your {} daily limit.", dollars(spent), dollars(limit));
+        return Some(if full { format!("{used} Change the limit in Settings, Advanced to continue.") } else { format!("{used} Reply anyway?") });
+    }
+    (cost_unknown(assistant, profile) && !assistant.budget.unknown_cost_ok).then(|| if full {
+        "This model doesn't report its cost, so it can't keep to your daily limit. Allow unknown costs in Settings, Advanced to continue.".to_owned()
+    } else {
+        "This model doesn't report what each reply costs, so I can't keep to your daily limit. Reply anyway?".to_owned()
+    })
 }
 
 fn cost_entry(purpose: &str, out: &ReasonOut, bytes_out: usize, endpoint: String, at: u64) -> CostEntry {
@@ -778,7 +806,8 @@ impl Host {
     /// Claim up to `max` jobs that don't clash with `busy`, at most `room` of
     /// them replies or operations. Each comes with the keys it holds while it
     /// runs: `reply:<assistant>` (one reply to the person at a time),
-    /// `report:<assistant>` (one of its own at a time), `task:<assistant>:<task>`,
+    /// `report:<assistant>` (one of its own at a time; with a daily limit it
+    /// shares the reply's key), `task:<assistant>:<task>`,
     /// and `write:<assistant>` for an operation that isn't safe to repeat.
     /// A person's message doesn't wait for room.
     pub(crate) fn personal_claim(&self, tools: &WorkerTools, busy: &HashSet<String>, max: usize, room: usize) -> Result<Vec<(Vec<String>, Work)>, String> {
@@ -807,12 +836,17 @@ impl Host {
                     if !matches!(e.source,EventSource::Human{..}|EventSource::Internal{..}) {0}
                     else if e.saved_reply.is_some() {1} else if matches!(e.source,EventSource::Human{..}) {2} else {3}
                 });
+                // Within a saved daily limit, the person's replies and Alfred's own
+                // reports take turns, so each one sees what the last one cost.
+                let limited = assistant.budget.daily_limit_micros.is_some();
+                let reporting = taken.contains(&format!("report:{id}"));
                 for index in order {
                     let event=&mut assistant.events[index];
                     let human = matches!(event.source, EventSource::Human { .. });
                     if people_only && !human { continue; }
                     let internal = matches!(event.source, EventSource::Internal { .. });
-                    let key = if human { format!("reply:{id}") } else if internal { format!("report:{id}") } else { format!("event:{id}:{}", event.id) };
+                    if limited && reporting && (human || internal) { continue; }
+                    let key = if human || (limited && internal) { format!("reply:{id}") } else if internal { format!("report:{id}") } else { format!("event:{id}:{}", event.id) };
                     if out.len() + events.len() >= max || (internal && heavy >= room) || taken.contains(&key) { continue; }
                     heavy += usize::from(human || internal);
                     taken.insert(key.clone());
@@ -1574,7 +1608,15 @@ impl Host {
     }
 
     async fn personal_run_stoppable(self: &Arc<Self>, tools: &WorkerTools, assistant_id: &str, task_id: &str, local: &str, stop: &tokio::sync::Notify) -> Result<(), String> {
-        let claimed = self.change_assistant(assistant_id, |assistant| Ok(claim_run(assistant, tools, task_id, local, now())))?;
+        let claimed = self.change_assistant(assistant_id, |assistant| {
+            let at = now();
+            if assistant.tasks.iter().any(|task| task.id == task_id && task.kind == TaskKind::Helper && task.status == TaskStatus::Queued)
+                && assistant.budget.daily_limit_micros.is_some_and(|limit| self.effective_personal_spent_today(assistant, at) >= limit) {
+                block_standing_task(assistant, task_id, "Today's daily limit is spent or reserved by work in progress. Change it in Settings, Advanced to run this helper.", at);
+                return Ok(None);
+            }
+            Ok(claim_run(assistant, tools, task_id, local, at))
+        })?;
         let operation = match claimed {
             None => return Ok(()),
             Some(Claimed::Helper(profile, assignment)) => return self.personal_helper(tools, assistant_id, task_id, profile, assignment, stop).await,
@@ -1633,6 +1675,10 @@ impl Host {
             }
             if a.paused||a.archived_at.is_some() {if let Some(saved)=a.task_mut(task_id){saved.status=TaskStatus::Queued;}return Ok(false)}
             if let Some(why)=endpoint_refusal(a,&profile) {fail::<()>(a,task_id,&why,now());return Ok(false)}
+            if a.budget.daily_limit_micros.is_some_and(|limit|self.effective_personal_spent_today(a,now())>=limit) {
+                if let Some(saved)=a.task_mut(task_id) {saved.status=TaskStatus::Blocked;saved.last_update=Some("Over today's spending limit, counting work in progress. Change it in Settings, Advanced to run this helper.".into());}
+                return Ok(false)
+            }
             Ok(true)
         })?;
         if !admitted {return Ok(())}
@@ -1721,6 +1767,18 @@ fn claim_run(assistant: &mut PersonalAssistant, tools: &WorkerTools, task_id: &s
         }
         // Save the exact admitted operation, including revision and assignment.
         assistant.task_mut(task_id)?.operation=Some(operation);
+        let blocked = match assistant.budget.daily_limit_micros {
+            Some(limit) if assistant.spent_today(at) >= limit => Some("Over today's spending limit. Change it in Settings, Advanced or stop this helper."),
+            Some(_) if !assistant.budget.unknown_cost_ok && cost_unknown(assistant, &profile) => Some("Its model doesn't report its cost, so it can't keep to your daily limit. Allow unknown costs in Settings, Advanced or stop this helper."),
+            _ => None,
+        };
+        if let Some(why) = blocked {
+            let task = assistant.task_mut(task_id)?;
+            task.status = TaskStatus::Blocked;
+            task.last_update = Some(why.into());
+            task.updated_at = at;
+            return None;
+        }
         let task = assistant.task_mut(task_id)?;
         let op_id = next_op_id(task);
         task.receipts.push(attempt(op_id, String::new(), at, false));

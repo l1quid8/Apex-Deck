@@ -253,6 +253,8 @@ pub fn gate(assistant: &PersonalAssistant, task: &PersonalTask, asked: Option<&s
         ActionMode::HandOff => Gate::HandOff,
         ActionMode::Ask => Gate::Ask,
         _ if held || private || ((project_asks || profile_asks) && !global_allow) => Gate::Ask,
+        // Spending without asking needs a saved daily limit to stay inside.
+        ActionMode::Auto if class == ToolClass::Spend && assistant.budget.daily_limit_micros.is_none() => Gate::Ask,
         ActionMode::Auto => Gate::Run(mode),
         // The model only proposes these from a human message; `Target::gate`
         // holds them back when that message doesn't name the chat or bot.

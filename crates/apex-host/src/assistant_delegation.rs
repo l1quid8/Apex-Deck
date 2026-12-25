@@ -120,19 +120,36 @@ fn standing_worker_hash(profiles: &[apex_core::ParticipantConfig], mode: TaskMod
     format!("{:x}",Sha256::digest(serde_json::to_vec(&effective).expect("serializable worker profiles")))
 }
 
-fn standing_authority(assistant: &PersonalAssistant, project: &ProjectRef, profiles: &[apex_core::ParticipantConfig], mode: TaskMode) -> Result<Option<crate::assistant_tasks::StandingHandoffAuthority>,String> {
+/// A model call whose cost isn't in the ledger yet.
+fn personal_cost_inflight(assistant: &PersonalAssistant, returned_event: Option<&str>) -> bool {
+    assistant.events.iter().any(|event|event.state==crate::personal::EventState::Processing&&Some(event.id.as_str())!=returned_event)
+        || assistant.tasks.iter().any(|task|task.kind==crate::personal::TaskKind::Helper&&task.status==crate::personal::TaskStatus::Running)
+}
+
+/// A saved daily limit is judged here from the live record, not from the policy
+/// hash, so changing it doesn't cancel queued work that still fits.
+fn standing_authority(assistant: &PersonalAssistant, project: &ProjectRef, profiles: &[apex_core::ParticipantConfig], mode: TaskMode, returned_event: Option<&str>) -> Result<Option<crate::assistant_tasks::StandingHandoffAuthority>,String> {
     if !crate::personal::permissions::full_access(assistant)
         || !assistant.projects.iter().any(|binding|binding.project==*project&&binding.tools==ProjectTools::Full) {return Ok(None)}
     // Starting work on the Always ask list stays a proposal for the user to start.
     if crate::alfred::policy::holds(assistant,crate::alfred::policy::Ask::Work) {return Ok(None)}
     if assistant.paused || assistant.archived_at.is_some() {return Err("The owning assistant is paused or archived.".into())}
+    let limited=assistant.budget.daily_limit_micros.is_some();
+    if limited && personal_cost_inflight(assistant,returned_event) {
+        return Err("Waiting for the current assistant reply or helper to finish and record its cost before using the daily spending limit.".into())
+    }
     for profile in profiles {
         if let Some(reason)=crate::personal_worker::endpoint_refusal(assistant,profile) {return Err(reason)}
+        if limited && !assistant.budget.unknown_cost_ok && matches!(profile.backend,apex_core::Backend::OpenAiCompatible{..}) {
+            return Err("This worker may not report its cost, so it can't keep to the daily spending limit. Allow unknown costs in Settings, Advanced first.".into())
+        }
     }
     let now=crate::personal::now();
+    let remaining=assistant.budget.daily_limit_micros.map(|limit|limit.saturating_sub(assistant.spent_today(now)));
+    if remaining==Some(0) {return Err("Today's daily spending limit is used up. Change it in Settings, Advanced before starting more work.".into())}
     Ok(Some(crate::assistant_tasks::StandingHandoffAuthority {
         policy_hash:standing_policy_hash(assistant,project),worker_hash:standing_worker_hash(profiles,mode),
-        budget_day:assistant.local_day_start(now),remaining_budget_micros:None,
+        budget_day:assistant.local_day_start(now),remaining_budget_micros:remaining,
         unknown_cost_accepted:assistant.budget.unknown_cost_ok,
     }))
 }
@@ -140,7 +157,7 @@ fn standing_authority(assistant: &PersonalAssistant, project: &ProjectRef, profi
 fn check_standing_delegation(host: &crate::host::Host, assistant: &PersonalAssistant, task: &crate::assistant_tasks::AssistantTask, profiles: &[apex_core::ParticipantConfig]) -> Result<(),String> {
     let Some(data)=task.result_data.as_ref().filter(|data|data["standingTrust"]==true) else {return Ok(())};
     let lineage=task.lineage.as_ref().ok_or("Standing delegation lineage is unavailable.")?;
-    let authority=standing_authority(assistant,&lineage.project,profiles,task.mode)?.ok_or("The saved Full authority for this delegated task is no longer active.")?;
+    let authority=standing_authority(assistant,&lineage.project,profiles,task.mode,None)?.ok_or("The saved Full authority for this delegated task is no longer active.")?;
     let binding=assistant.projects.iter().find(|binding|binding.project==lineage.project).ok_or("Project delegation is no longer enabled.")?;
     if host.validate_project_binding(assistant,binding.clone())?.project!=lineage.project {return Err("Project identity changed.".into())}
     if assistant.events.iter().any(|event|event.id==lineage.source_event_id&&event.state==crate::personal::EventState::Failed) {return Err("The originating conversation request was stopped or failed.".into())}
@@ -361,6 +378,10 @@ impl crate::host::Host {
             if current.status!=crate::assistant_tasks::TaskStatus::Queued || !current.attempts.is_empty() || current.control.desired_state!=crate::assistant_tasks::DesiredState::Running {return Ok(false)}
             if let Some(assistant)=current.lineage.as_ref().and_then(|lineage|assistants.iter().find(|assistant|assistant.id==lineage.assistant.assistant_id&&assistant.host_id==lineage.assistant.host_id)) {
                 if assistant.paused {return Ok(false)}
+                if assistant.budget.daily_limit_micros.is_some() && personal_cost_inflight(assistant,None) {
+                    self.assistant_tasks.hold_standing_queue(&current,"Waiting for the current assistant reply or helper to finish and record its cost before launch.").map_err(|e|e.to_string())?;
+                    return Ok(false)
+                }
                 if check_standing_delegation(self,assistant,&current,&profiles).is_ok() {return Ok(false)}
             }
             #[cfg(test)]
@@ -675,7 +696,7 @@ impl crate::host::Host {
         self.prepare_personal_delegation_scoped(input,returned_reply_cost,force_proposal,preparation,false)
     }
 
-    fn prepare_personal_delegation_scoped(&self, mut input: DelegationInput, _returned_reply_cost: Option<u64>, force_proposal: bool, preparation: Option<(TaskOwner,u64)>, explicit_ui: bool) -> Result<Value, String> {
+    fn prepare_personal_delegation_scoped(&self, mut input: DelegationInput, returned_reply_cost: Option<u64>, force_proposal: bool, preparation: Option<(TaskOwner,u64)>, explicit_ui: bool) -> Result<Value, String> {
         let assistants = self.store().personal()?.unwrap_or_default().assistants;
         let assistant = assistants
             .iter()
@@ -768,7 +789,11 @@ impl crate::host::Host {
             if force_proposal && self.assistant_tasks.handoff_for_request(&plan.preparation.request_id).map_err(|e|e.to_string())?.is_some_and(|(_, task)|task.result_data.as_ref().is_some_and(|data|data["standingTrust"]==true)) {
                 return Err("This delegation ID already belongs to executable standing-authority work. Use a new proposal ID.".into());
             }
-            let authority=if force_proposal {None} else {standing_authority(current,&input.project,&profiles,input.mode)?};
+            let returned_event=returned_reply_cost.map(|_|input.source_event_id.as_str());
+            let mut authority=if force_proposal {None} else {standing_authority(current,&input.project,&profiles,input.mode,returned_event)?};
+            if let Some(authority)=authority.as_mut() {
+                authority.remaining_budget_micros=authority.remaining_budget_micros.map(|remaining|remaining.saturating_sub(returned_reply_cost.unwrap_or(0)));
+            }
             self.prepare_project_handoff_authorized_gated(plan.preparation.clone(),authority,gate.clone())
         })?;
         let task: crate::assistant_tasks::AssistantTask = serde_json::from_value(response["task"].clone()).map_err(|e|e.to_string())?;

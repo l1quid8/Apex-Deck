@@ -5815,7 +5815,12 @@ impl Host {
             let requested = permissions::explicit_request(assistant, task);
             let full = permissions::full_access(assistant);
             let mut grants = if full {
-                permissions::full_delegated_authority(assistant, &underlying)?
+                permissions::full_delegated_authority(
+                    assistant,
+                    &underlying,
+                    pending["action"]["risky"] == true,
+                    self.effective_personal_spent_today(assistant, crate::personal::now()),
+                )?
             } else {
                 let (auth, delegation) = assistant.permissions.authorize_delegated(
                     &underlying,
@@ -5917,7 +5922,12 @@ impl Host {
             }
             crate::alfred::policy::approval_gate(assistant, task, &pending["action"])?;
             if permissions::full_access(assistant) {
-                permissions::full_delegated_authority(assistant, &underlying)?;
+                permissions::full_delegated_authority(
+                    assistant,
+                    &underlying,
+                    pending["action"]["risky"] == true,
+                    self.effective_personal_spent_today(assistant, crate::personal::now()),
+                )?;
             }
             let result = handle
                 .approvals

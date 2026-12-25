@@ -205,7 +205,7 @@ fn carried_over(assistant: &PersonalAssistant) -> Vec<Ask> {
             ToolClass::Read => &[Reading],
             ToolClass::Write => &[Commands, Files, Apps, Delete, Tidy, Work, Approve, Deck],
             ToolClass::Send => &[Send, Work, Browser],
-            // There is no spending exception or cap any more.
+            // Not an exception: a saved daily limit is enforced where models are called.
             ToolClass::Spend => &[],
         }
     };

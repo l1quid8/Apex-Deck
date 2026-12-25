@@ -44,7 +44,7 @@ function Main() {
     <Group note={phone ? "Voice is shared by every agent. Change it in Deck on your computer." : <>Voice is shared by every agent. Change it in <button type="button" className="al-inline-link" onClick={() => open("calls")}>app Settings</button>.</>}>
       <LinkRow label="Connections" onClick={() => go("connections")} />
       <LinkRow label="Memory" onClick={() => open("memory")} />
-      <LinkRow label="Advanced" note={`Local only, remove ${name}`} onClick={() => go("advanced")} />
+      <LinkRow label="Advanced" note={`Daily spending limit, Local only, remove ${name}`} onClick={() => go("advanced")} />
     </Group>
   </div>;
 }

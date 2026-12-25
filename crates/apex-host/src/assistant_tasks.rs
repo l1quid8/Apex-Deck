@@ -664,6 +664,17 @@ impl AssistantTasks {
         standing_budget_committed(&self.inner.document.lock().unwrap(), assistant, day, None)
     }
 
+    pub(crate) fn hold_standing_queue(&self, current: &AssistantTask, reason: &str) -> Result<AssistantTask, TaskError> {
+        let mut document=self.inner.document.lock().unwrap();let before=document.clone();
+        let task=document.tasks.get_mut(&current.id).ok_or_else(||TaskError::new(TaskErrorKind::NotFound,"Task not found."))?;
+        check_owner_revision(task,current.revision,&current.owner)?;
+        if task.status!=TaskStatus::Queued || !task.attempts.is_empty() || task.result_data.as_ref().is_none_or(|data|data["standingTrust"]!=true) {
+            return Err(TaskError::new(TaskErrorKind::InvalidTransition,"Only an unstarted standing delegation can wait for a provider cost."));
+        }
+        if task.result.as_deref()==Some(reason) {return Ok(task.clone())}
+        task.result=Some(reason.into());task.updated_at_ms=now_ms();
+        let held=task.clone();save_mutation(&self.inner,&mut document,before)?;Ok(held)
+    }
 
     /// Proactive proposals never dispatch until separately authorized.
     pub fn create_proposal(
