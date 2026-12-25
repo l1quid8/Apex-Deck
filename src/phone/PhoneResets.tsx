@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { availableCount, clockCountdown, exactDeadline, liveCredits, outcomeLine, resetAsk, SOON_SECONDS, type ResetOutcome } from "../resetCredits.ts";
 import { useBackLayer } from "../backLayers.ts";
@@ -34,14 +34,16 @@ export function PhoneResets({ credits, windows, provider, tool, backend, offline
   embedded?: boolean;
   /** Row label override, e.g. "Claude resets". Defaults to `${provider} resets` when embedded, or "Resets" standalone. */
   label?: string;
-  /** Spend `credit`, or the provider's pick when null. */
-  use(credit: ResetCredit | null): Promise<ResetOutcome>;
+  /** Spend `credit`, or the provider's pick when null. `account` marks whose it was when Use was pressed. */
+  use(credit: ResetCredit | null, account: string | null): Promise<ResetOutcome>;
 }) {
   const now = useSeconds();
   const auto = useAutoResets(backend);
   const [open, setOpen] = useState(false);
   /** The credit being asked about; null for the provider's pick, undefined when not asking. */
   const [asking, setAsking] = useState<ResetCredit | null | undefined>(undefined);
+  /** Whose credit is being asked about. A later sign-in must not change it. */
+  const askedFor = useRef<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<{ text: string; good: boolean } | null>(null);
   const live = liveCredits(credits, now);
@@ -53,7 +55,7 @@ export function PhoneResets({ credits, windows, provider, tool, backend, offline
 
   const confirm = (credit: ResetCredit | null) => {
     setBusy(true);
-    use(credit)
+    use(credit, askedFor.current)
       .then((outcome) => {
         setStatus({ text: outcomeLine(outcome, provider).text, good: outcome === "reset" || outcome === "already_redeemed" });
         setAsking(undefined);
@@ -61,7 +63,7 @@ export function PhoneResets({ credits, windows, provider, tool, backend, offline
       .catch((error) => setStatus({ text: `Couldn't use the ${provider} reset: ${error instanceof Error ? error.message : String(error)}`, good: false }))
       .finally(() => setBusy(false));
   };
-  const ask = (credit: ResetCredit | null) => { setStatus(null); setAsking(credit); };
+  const ask = (credit: ResetCredit | null) => { setStatus(null); askedFor.current = credits.account ?? null; setAsking(credit); };
 
   const row = (credit: ResetCredit | null) => {
     const soon = credit?.expires_at != null && credit.expires_at - now < SOON_SECONDS;

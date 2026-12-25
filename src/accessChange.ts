@@ -19,3 +19,17 @@ export function accessOptions(tool: string | null): { value: Access; text: strin
     { value: "full", text: "Full", title: "Full access." },
   ];
 }
+
+/** The Access a reply started with, by agent, for one changed while it runs. */
+export type HeldAccess = Map<string, { from: Access; turn: number }>;
+
+/** Note that `agent`'s reply, begun at `turn`, runs on `from` until it ends. */
+export function holdAccess(held: HeldAccess, agent: string, turn: number | undefined, from: Access): void {
+  if (turn !== undefined) held.set(agent, { from, turn });
+}
+
+/** What `agent`'s running reply started with, or null when nothing changed during it. A later reply never matches. */
+export function heldAccess(held: HeldAccess, agent: string, turn: number | undefined): Access | null {
+  const entry = held.get(agent);
+  return entry && entry.turn === turn ? entry.from : null;
+}

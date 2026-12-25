@@ -609,11 +609,30 @@ async fn attributed<T, E, A: std::future::Future<Output = Option<String>>>(accou
 
 /// Read `tool`'s plan, keeping its reset credits with the account they are for.
 async fn noting_credits<E>(tool: AgentTool, read: impl std::future::Future<Output = Result<PlanUsage, E>>) -> Result<PlanUsage, E> {
-    let (plan, account) = attributed(|| reset_account(tool), read).await?;
-    if let (Some(credits), Some(account)) = (&plan.reset_credits, account) {
-        plan_cache::note_credits(tool, &account, credits.clone());
+    let (mut plan, account) = attributed(|| reset_account(tool), read).await?;
+    if let Some(credits) = &mut plan.reset_credits {
+        credits.account = Some(account_mark(tool, account.as_deref()));
+        if let Some(account) = account {
+            plan_cache::note_credits(tool, &account, credits.clone());
+        }
     }
     Ok(plan)
+}
+
+/// Stands in for `account` outside this machine, so its real id never leaves.
+/// An account that couldn't be told has a mark of its own, which no signed-in
+/// account shares.
+fn account_mark(tool: AgentTool, account: Option<&str>) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (format!("{tool:?}"), account).hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+/// Whether a reset shown with `shown` may be used while `signed_in` is signed
+/// in. An older app sends no mark, and is taken at its word.
+fn same_account(tool: AgentTool, shown: Option<&str>, signed_in: Option<&str>) -> bool {
+    shown.is_none_or(|shown| shown == account_mark(tool, signed_in))
 }
 
 /// `account`'s reset credits from the last plan read for it, without reading,
@@ -650,11 +669,12 @@ pub async fn reset_account(tool: AgentTool) -> Option<String> {
 /// plan could be read after, where it stands now, which is also what the
 /// next `plan_usage` gives, and last whose reset it was, unless the login
 /// changed so that it can't be said. With `account`, nothing is sent unless
-/// that is who is signed in.
-pub async fn use_plan_reset(tool: AgentTool, credit: Option<&str>, key: Option<&str>, account: Option<&str>, context: &BuildContext) -> Result<(ResetOutcome, Option<PlanUsage>, Option<String>), ResetFailure> {
+/// that is who is signed in. `shown` is the mark the credit was shown with
+/// (`ResetCredits::account`), and nothing is sent for another account's.
+pub async fn use_plan_reset(tool: AgentTool, credit: Option<&str>, key: Option<&str>, account: Option<&str>, shown: Option<&str>, context: &BuildContext) -> Result<(ResetOutcome, Option<PlanUsage>, Option<String>), ResetFailure> {
     let key = key.map_or_else(attempt_key, str::to_string);
     let signed_in = reset_account(tool).await;
-    if account.is_some() && signed_in.as_deref() != account {
+    if (account.is_some() && signed_in.as_deref() != account) || !same_account(tool, shown, signed_in.as_deref()) {
         return Err(ResetFailure::other_account());
     }
     let (outcome, mut plan) = match tool {
@@ -688,6 +708,9 @@ pub async fn use_plan_reset(tool: AgentTool, credit: Option<&str>, key: Option<&
         }
     }
     let same_login = reset_account(tool).await == signed_in;
+    if let Some(credits) = plan.as_mut().and_then(|plan| plan.reset_credits.as_mut()) {
+        credits.account = Some(account_mark(tool, signed_in.as_deref().filter(|_| same_login)));
+    }
     // Claude's request names its account. Codex's goes to whoever is signed in.
     let whose = signed_in.filter(|_| same_login || tool == AgentTool::ClaudeCode);
     if let Some(account) = &whose {
@@ -816,7 +839,32 @@ pub use claude_session::list_servers_passive as claude_passive_tool_servers;
 
 #[cfg(test)]
 mod tests {
-    use super::Utf8Chunks;
+    use super::*;
+
+    #[test]
+    fn a_reset_shown_for_one_account_is_refused_on_another() {
+        let tool = AgentTool::ClaudeCode;
+        let shown = account_mark(tool, Some("first"));
+        assert!(same_account(tool, Some(&shown), Some("first")));
+        assert!(!same_account(tool, Some(&shown), Some("second")));
+        assert!(!same_account(tool, Some(&shown), None), "a login that can't be read is no proof");
+        // Credits read while the login changed fit nobody who is signed in.
+        assert!(!same_account(tool, Some(&account_mark(tool, None)), Some("second")));
+        assert!(same_account(tool, None, Some("second")), "an older app sends no mark");
+        assert!(!shown.contains("first"), "the account's own id is never shown");
+        assert_ne!(shown, account_mark(AgentTool::Codex, Some("first")));
+    }
+
+    #[tokio::test]
+    async fn another_accounts_reset_stops_before_the_provider_is_asked() {
+        // Grok offers no resets, so nothing here could spend one.
+        let context = BuildContext::default();
+        let refused = use_plan_reset(AgentTool::Grok, Some("c1"), None, None, Some("another"), &context).await.unwrap_err();
+        assert_eq!(refused, ResetFailure::other_account());
+        let mine = account_mark(AgentTool::Grok, reset_account(AgentTool::Grok).await.as_deref());
+        let asked = use_plan_reset(AgentTool::Grok, Some("c1"), None, None, Some(&mine), &context).await.unwrap_err();
+        assert!(asked.why.contains("only Codex and Claude"), "{}", asked.why);
+    }
 
     #[tokio::test]
     async fn an_answer_read_while_the_login_changed_belongs_to_nobody() {

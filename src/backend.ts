@@ -130,11 +130,11 @@ export interface Backend extends ArtifactUpdateStore {
   /** Use one of `tool`'s usage resets (`credit`, or the next one) for the account a bot in `room` is signed in to.
    *  Every open chat then gets the plan as it stands after. Codex and Claude offer them. `key` names this attempt:
    *  send the same one to try again, so a reset that went through unseen isn't spent twice. */
-  roomPlanReset?(room: string, tool: AgentTool, credit: string | null, key: string): Promise<import("./resetCredits").ResetOutcome>;
+  roomPlanReset?(room: string, tool: AgentTool, credit: string | null, key: string, account?: string | null): Promise<import("./resetCredits").ResetOutcome>;
   /** Host-scoped plan limits, reset credits, and prepaid API balances across saved profiles. */
   usageSnapshot?(): Promise<import("./types").UsageSnapshot>;
   /** Spend one of `tool`'s usage resets outside any thread, broadcasting updated plans to open rooms. */
-  usagePlanReset?(tool: AgentTool, credit: string | null, key: string): Promise<import("./types").UsageResetReply>;
+  usagePlanReset?(tool: AgentTool, credit: string | null, key: string, account?: string | null): Promise<import("./types").UsageResetReply>;
   /** Whether this machine uses resets before they expire, and what came of it. */
   autoResetsGet?(): Promise<import("./types").AutoResetsState>;
   autoResetsSet?(enabled: boolean): Promise<import("./types").AutoResetsState>;

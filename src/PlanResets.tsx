@@ -1,4 +1,4 @@
-import { useEffect, useState, type MouseEvent } from "react";
+import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { createPortal } from "react-dom";
 
 import { availableCount, clockCountdown, exactDeadline, liveCredits, outcomeLine, resetAsk, SOON_SECONDS, type ResetOutcome } from "./resetCredits.ts";
@@ -48,8 +48,8 @@ interface Props {
   tool: AgentTool;
   /** The machine that holds the credits, for its automatic use of them. */
   backend: Backend;
-  /** Spend `credit`, or the provider's pick when null. */
-  use(credit: ResetCredit | null): Promise<ResetOutcome>;
+  /** Spend `credit`, or the provider's pick when null. `account` marks whose it was when Use was pressed. */
+  use(credit: ResetCredit | null, account: string | null): Promise<ResetOutcome>;
 }
 
 /** The Resets cell of a bot's quick menu: a count on the reset icon and the time to
@@ -61,6 +61,8 @@ export function QuickResets({ credits, windows, provider, tool, backend, use }: 
   const [open, setOpen] = useState(false);
   /** The credit being asked about; null for the provider's pick, undefined when not asking. */
   const [asking, setAsking] = useState<ResetCredit | null | undefined>(undefined);
+  /** Whose credit is being asked about. A later sign-in must not change it. */
+  const askedFor = useRef<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<{ text: string; good: boolean } | null>(null);
   const [tip, setTip] = useState<{ credit: ResetCredit; at: DOMRect } | null>(null);
@@ -76,7 +78,7 @@ export function QuickResets({ credits, windows, provider, tool, backend, use }: 
 
   const confirm = (credit: ResetCredit | null) => {
     setBusy(true);
-    use(credit)
+    use(credit, askedFor.current)
       .then((outcome) => {
         setStatus({ text: outcomeLine(outcome, provider).text, good: outcome === "reset" || outcome === "already_redeemed" });
         setAsking(undefined);
@@ -84,7 +86,7 @@ export function QuickResets({ credits, windows, provider, tool, backend, use }: 
       .catch((error) => setStatus({ text: `Couldn't use the ${provider} reset: ${error instanceof Error ? error.message : String(error)}`, good: false }))
       .finally(() => setBusy(false));
   };
-  const ask = (credit: ResetCredit | null) => { setTip(null); setStatus(null); setAsking(credit); };
+  const ask = (credit: ResetCredit | null) => { setTip(null); setStatus(null); askedFor.current = credits.account ?? null; setAsking(credit); };
 
   const card = (credit: ResetCredit) => {
     const soon = credit.expires_at != null && credit.expires_at - now < SOON_SECONDS;

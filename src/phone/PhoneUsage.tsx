@@ -130,11 +130,11 @@ function HostUsageSection({
               tool={entry.provider}
               backend={host.backend}
               offline={offlineReason}
-              use={(credit) => {
-                const which = `${host.machine.id}:${entry.provider}:${credit?.id ?? ""}`;
+              use={(credit, account) => {
+                const which = `${host.machine.id}:${entry.provider}:${account ?? ""}:${credit?.id ?? ""}`;
                 const key = resetKeys.current.get(which) ?? crypto.randomUUID();
                 resetKeys.current.set(which, key);
-                return spendReset(entry.provider, credit?.id ?? null, key).then((reply) => {
+                return spendReset(entry.provider, credit?.id ?? null, key, account).then((reply) => {
                   resetKeys.current.delete(which);
                   if (reply.plan) {
                     applyUsagePlanUpdate(host.backend, entry.provider, reply.plan);

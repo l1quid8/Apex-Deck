@@ -743,6 +743,14 @@ fn a_usage_reset_is_only_for_a_provider_a_bot_in_the_chat_uses() {
     // Nothing here runs Codex, so no credit is spent and no app server starts.
     assert!(host.call(json!({"cmd":"room_plan_reset","args":{"room":"r","tool":"codex"}})).unwrap_err().contains("provider"));
     assert!(host.call(json!({"cmd":"room_plan_reset","args":{"room":"missing","tool":"codex","credit":"c1"}})).is_err());
+    // A reset shown for another account stops there. Grok offers none, so nothing could be spent.
+    let grok = json!({ "id": "g", "display_name": "g", "persona": "", "access": "read", "backend": { "kind": "agent", "tool": "grok", "model": null } });
+    host.call(json!({"cmd":"room_create","args":{"id":"s","participants":[grok],"options":RoomOptions::default(),"cwd":null}})).unwrap();
+    for (cmd, mut args) in [("room_plan_reset", json!({"room":"s","tool":"grok","credit":"c1"})), ("usage_plan_reset", json!({"tool":"grok","credit":"c1"}))] {
+        assert!(host.call(json!({"cmd":cmd,"args":args.clone()})).unwrap_err().contains("only Codex and Claude"));
+        args["account"] = json!("another");
+        assert!(host.call(json!({"cmd":cmd,"args":args})).unwrap_err().contains("another account is signed in"), "{cmd}");
+    }
     drop(host);
     std::fs::remove_dir_all(data).unwrap();
 }

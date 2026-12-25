@@ -66,7 +66,7 @@ import { collectPhoneTasks, phoneTaskBackend, phoneTasksNeedAttention, phonePers
 import { currentAssistantRegistry, emptyAssistantRegistry, jobThreadProps, mergeAssistantPanes, reduceAssistantSnapshot, type AssistantRegistryState, type AssistantVisiblePane } from "../assistantRegistry";
 import { ReasoningSlider } from "../ReasoningSlider";
 import { SPEED_OPTIONS, speedHint } from "../speed";
-import { accessOptions } from "../accessChange";
+import { accessOptions, heldAccess, holdAccess, type HeldAccess } from "../accessChange";
 import { latestSaveQueue } from "../settingsSave";
 import { elapsed, phoneQueueCopy } from "../composerStatus";
 import { legacyAppearance } from "../identicon";
@@ -844,6 +844,8 @@ export function PhoneApp() {
   /** One key per reset asked for, by machine, provider and credit. Kept after a failure, so trying
    *  again can't spend a second credit if the first went through unseen. */
   const resetKeys = useRef(new Map<string, string>());
+  /** The Access each working agent's reply started with, for a change made during it. Kept here because the agent's sheet can close and reopen meanwhile. */
+  const accessHeld = useRef<HeldAccess>(new Map());
   /** Models each machine's tools offer, asked for when a bot's sheet opens. Keyed by machine and tool. */
   const [offered, setOffered] = useState<Record<string, ModelChoice[]>>({});
   /** What each API account offers and has left, asked for through a bot on it. Keyed by machine and account. */
@@ -5161,14 +5163,16 @@ export function PhoneApp() {
                 const resetBackend = phoneHost(openLink.id)?.backend;
                 const spend = resetBackend?.roomPlanReset;
                 if (!provider || !credits || !resetBackend || !spend || gatewayPlan(config)) return null;
-                return <PhoneResets credits={credits} windows={planOf(room.plans, provider, planModel(config)) ?? []} provider={toolName(provider)} tool={provider} backend={resetBackend} offline={openLink.status !== "online" ? downLine(openLink) : ""} use={(credit) => {
-                  const which = `${openLink.id}:${provider}:${credit?.id ?? ""}`;
+                return <PhoneResets credits={credits} windows={planOf(room.plans, provider, planModel(config)) ?? []} provider={toolName(provider)} tool={provider} backend={resetBackend} offline={openLink.status !== "online" ? downLine(openLink) : ""} use={(credit, account) => {
+                  const which = `${openLink.id}:${provider}:${account ?? ""}:${credit?.id ?? ""}`;
                   const key = resetKeys.current.get(which) ?? crypto.randomUUID();
                   resetKeys.current.set(which, key);
-                  return spend(room.id, provider, credit?.id ?? null, key).then((outcome) => { resetKeys.current.delete(which); return outcome; });
+                  return spend(room.id, provider, credit?.id ?? null, key, account).then((outcome) => { resetKeys.current.delete(which); return outcome; });
                 }} />;
               })()}
               offline={openLink.status !== "online" ? downLine(openLink) : ""}
+              accessFrom={heldAccess(accessHeld.current, `${openLink.id}:${room.id}:${who.id}`, turn?.startedAt)}
+              onAccessFrom={(from) => holdAccess(accessHeld.current, `${openLink.id}:${room.id}:${who.id}`, turn?.startedAt, from)}
               onSave={(change) => openChat ? saveChatTurn(openChat, who.id)({ change, reported, apiModels }) : saveTurn(room.id, openLink.id, who.id)({ change, reported, apiModels })}
               accessEditable={!openChat}
               extra={openChat ? <TalkOnlyRow name={who.display_name} onMove={openChat.promotedTo ? undefined : () => { setBotPanel(null); setChatSheet({ kind: "move" }); }} /> : undefined}
@@ -5699,6 +5703,9 @@ function BotSheet(props: {
   extra?: ReactNode;
   /** A Work thread's bot can change Access here; a chat's Access is fixed. */
   accessEditable?: boolean;
+  /** The Access the running reply started with, when it was changed during it. */
+  accessFrom?: Access | null;
+  onAccessFrom?(from: Access): void;
 }) {
   const backend = props.config.backend;
   const tool = backend.kind === "agent" ? backend.tool : null;
@@ -5708,7 +5715,7 @@ function BotSheet(props: {
   const [speed, setSpeed] = useState<Speed | "">(props.config.speed ?? "");
   const [access, setAccess] = useState<Access>(props.config.access);
   // The Access the bot had when it was changed mid-reply; the change waits for that reply to end.
-  const [accessFrom, setAccessFrom] = useState<Access | null>(null);
+  const [accessFrom, setAccessFrom] = useState<Access | null>(props.accessFrom ?? null);
   const [typed, setTyped] = useState(savedModel);
   const [view, setView] = useState<"bot" | "models">("bot");
   const [result, setResult] = useState<{ saving: boolean; error: string; saved: boolean }>({ saving: false, error: "", saved: false });
@@ -5776,14 +5783,17 @@ function BotSheet(props: {
       setEffort(now.effort ?? "");
       setSpeed(now.speed ?? "");
       setAccess(now.access);
-      setAccessFrom(null);
       setResult({ saving: false, error: words(error), saved: false });
     }
   };
   const pickAccess = (value: Access) => {
     if (value === access) return;
     // Only the first change mid-reply counts as "from": a second one still compares with what the bot runs on.
-    if (props.working) setAccessFrom((from) => from ?? access);
+    if (props.working) {
+      const from = accessFrom ?? access;
+      setAccessFrom(from);
+      props.onAccessFrom?.(from);
+    }
     setAccess(value);
     void apply({ access: value });
   };

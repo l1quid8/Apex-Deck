@@ -3709,11 +3709,11 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     const state = planStateOf(p);
     if (!provider || !state?.credits || !backend.roomPlanReset || accountOf(p) || gatewayPlan(p)) return null;
     const spend = backend.roomPlanReset;
-    return <QuickResets credits={state.credits} windows={state.windows} provider={AGENT_LABEL[provider]} tool={provider} backend={backend} use={(credit) => {
-      const which = credit?.id ?? "";
+    return <QuickResets credits={state.credits} windows={state.windows} provider={AGENT_LABEL[provider]} tool={provider} backend={backend} use={(credit, account) => {
+      const which = `${account ?? ""}:${credit?.id ?? ""}`;
       const key = resetKeys.current.get(which) ?? crypto.randomUUID();
       resetKeys.current.set(which, key);
-      return spend(pane.id, provider, credit?.id ?? null, key).then((outcome) => { resetKeys.current.delete(which); return outcome; });
+      return spend(pane.id, provider, credit?.id ?? null, key, account).then((outcome) => { resetKeys.current.delete(which); return outcome; });
     }} />;
   };
 
