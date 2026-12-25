@@ -1,8 +1,10 @@
 // Who the assistant is: photo, name and reply style.
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Avatar } from "../../Avatar.tsx";
 import { Camera } from "../../phone/icons";
-import { getSettings, go, offline, save, say, useSettings } from "../useAlfred.tsx";
+import { createAssistantAvatarApi } from "../../assistantAvatar.ts";
+import { assistantAppearance } from "../../assistantIdentity.ts";
+import { useAlfred } from "../useAlfred.tsx";
 import "./Identity.css";
 
 /** A text box that is as tall as its words and follows the saved value while you're not in it. */
@@ -36,26 +38,44 @@ export function useBox(saved: string) {
   return { ref, draft, setDraft, escape };
 }
 
-export default function Identity() {
-  const s = useSettings();
-  const name = useBox(s.name);
+/** The saved look, and what it takes to fetch or make a picture for it. */
+export function useFace() {
+  const { record, lane, backend } = useAlfred();
+  const ref = lane.ref ?? { hostId: record.hostId, assistantId: record.id };
+  const look = assistantAppearance(ref, record.look);
+  const api = useMemo(() => createAssistantAvatarApi(backend), [backend]);
+  return { ref, look, api, image: look.kind === "image" ? look.image : undefined };
+}
 
-  // Afterwards the box shows what was really saved, so a failed save puts the old text back.
+/** The same rules the service applies to a name. */
+export function nameProblem(name: string) {
+  if (!name) return "Your assistant needs a name";
+  if ([...name].length > 64) return "Names can be up to 64 characters";
+  return /\p{Cc}/u.test(name) ? "Names can't contain hidden characters" : null;
+}
+
+export default function Identity() {
+  const { record, offline, save, say, go } = useAlfred();
+  const { ref, look, api, image } = useFace();
+  const name = useBox(record.name);
+
+  // A refused save changes record.name back, and the box follows it.
   const saveName = () => {
-    const next = name.draft.trim();
-    if (!next) say("Your assistant needs a name", { problem: true });
-    else if (next !== getSettings().name) save({ name: next }, `Name is now ${next}`);
-    name.setDraft(getSettings().name);
+    const next = name.draft.trim(), problem = nameProblem(next);
+    if (next === record.name || offline) return name.setDraft(record.name);
+    if (problem) { say(problem, { problem: true }); return name.setDraft(record.name); }
+    name.setDraft(next);
+    void save({ settings: { name: next } }, `Name is now ${next}`);
   };
   return <>
     <div className="settings-row al-row al-identity-who">
       <button type="button" className="al-photo-button al-identity-photo" aria-label="Photo: change it" onClick={() => go("photo")}>
-        {s.look.image ? <img className="identicon identicon-lg" src={s.look.image} alt="" /> : <Avatar seed={s.look.seed} color={s.look.color} size="lg" />}
+        <Avatar seed={look.seed} color={look.color} image={image} assistant={ref} avatarApi={api} size="lg" />
         <span className="al-identity-camera" aria-hidden="true"><Camera size={11} /></span>
       </button>
       <div className="al-field al-identity-name">
         <label htmlFor="al-identity-name">Name</label>
-        <textarea id="al-identity-name" ref={name.ref} rows={1} maxLength={40} value={name.draft} disabled={offline} autoComplete="off" spellCheck={false} enterKeyHint="done"
+        <textarea id="al-identity-name" ref={name.ref} rows={1} maxLength={64} value={name.draft} disabled={offline} autoComplete="off" spellCheck={false} enterKeyHint="done"
           onChange={(e) => name.setDraft(e.target.value.replace(/[\r\n]+/g, " "))} onBlur={saveName}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.nativeEvent.isComposing) { e.preventDefault(); saveName(); }

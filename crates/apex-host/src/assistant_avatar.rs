@@ -676,25 +676,6 @@ impl Host {
                     if known.is_some_and(|ids| ids.len() >= 10000) {
                         return Err("Avatar cost reservation ledger is full.".into());
                     }
-                    let today = crate::personal::now().saturating_sub(86_400_000);
-                    let spent: u64 = a
-                        .costs
-                        .iter()
-                        .filter(|c| c.at >= today)
-                        .filter_map(|c| c.micros)
-                        .sum();
-                    if let Some(limit) = a.budget.daily_limit_micros {
-                        match job.cost.as_ref().and_then(|c| c.micros) {
-                            Some(c) if spent.saturating_add(c) <= limit => {}
-                            None if a.budget.unknown_cost_ok => {}
-                            _ => {
-                                return Err(
-                                    "Avatar generation exceeds the assistant's spend policy."
-                                        .into(),
-                                )
-                            }
-                        }
-                    }
                     a.costs.push(
                         job.cost
                             .clone()
@@ -1307,7 +1288,9 @@ mod tests {
         .unwrap();
         let mut next = job;
         next.generation_id = "over-budget".into();
-        assert!(host.avatar_reserve(next, &profile).is_err());
+        let (_, dispatch) = host.avatar_reserve(next, &profile).unwrap();
+        assert!(dispatch, "a legacy daily cap must not block a new generation");
+        assert_eq!(host.personal_get(&a.id).unwrap().costs.len(), 2);
         let _ = std::fs::remove_dir_all(root);
     }
     #[tokio::test]

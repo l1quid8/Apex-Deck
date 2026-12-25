@@ -13,3 +13,7 @@
   .al-quiet-times{display:grid;grid-template-columns:auto auto;justify-content:start;align-items:center}
   .al-quiet-times>span{display:contents}
 }
+.al-attention{display:flex;min-width:0;margin:0;padding:0;border:0}
+.al-attention>.segmented{flex:1}
+.al-attention .seg:disabled{opacity:.55;cursor:default}
+.al-zone{display:flex;flex-direction:column;align-items:flex-start;gap:8px}

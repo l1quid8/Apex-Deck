@@ -42,6 +42,7 @@ export type AlfredEnv = {
   machineName: string;
   open(place: Place): void;
   openThread(threadId: string): void;
+  openJob?(workspace: string, id: string): void;
   /** The assistant was removed; leave its screens. */
   onRemoved?(): void;
 };
@@ -92,11 +93,38 @@ export function inverse(record: PersonalAssistantRecord, change: Change): Change
   return old;
 }
 
+const same = (a: unknown, b: unknown): boolean => a === b || (!!a && !!b && typeof a === "object" && typeof b === "object"
+  && [...new Set([...Object.keys(a), ...Object.keys(b)])].every(key => same((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key])));
+/** `change` was made looking at `base`; say it again against `now`. Lists keep only what was added or
+ * taken off, so another device's entries stay. An undo leaves alone whatever has changed since. */
+export function rebase(change: Change, base: PersonalAssistantRecord, now: PersonalAssistantRecord, undo = false): Change {
+  const was = inverse(base, change), is = inverse(now, change);
+  const merge = (want: object, before: object = {}, current: object = {}): Record<string, unknown> => Object.fromEntries(Object.entries(want).flatMap(([key, value]) => {
+    const old = (before as Record<string, unknown>)[key], cur = (current as Record<string, unknown>)[key];
+    if (key === "policy") return [[key, merge(value as object, old as object, cur as object)]];
+    if (same(old, cur)) return [[key, value]];
+    if (key === "alwaysAsk" || key === "preferences") {
+      const had = old as string[], next = value as string[], has = cur as string[];
+      return [[key, [...has.filter(item => next.includes(item) || !had.includes(item)), ...next.filter(item => !had.includes(item) && !has.includes(item))]]];
+    }
+    return undo ? [] : [[key, value]];
+  }));
+  return {
+    ...change,
+    ...(change.settings ? { settings: merge(change.settings, was.settings, is.settings) as Change["settings"] } : {}),
+    ...(change.profile ? { profile: merge(change.profile, was.profile, is.profile) as Change["profile"] } : {}),
+  };
+}
+type Pending = { owner: string; change: Change; base: PersonalAssistantRecord; undo: boolean };
+const ownerOf = (record?: PersonalAssistantRecord | null) => `${record?.hostId}/${record?.id}`;
+
 export function AlfredProvider({ children, ...env }: AlfredEnv & { children: ReactNode }) {
   const { lane, phone = false, machineName } = env, saved = lane.assistant!;
   const latest = useRef(saved), laneNow = useRef(lane); laneNow.current = lane;
-  if (latest.current.id !== saved.id || saved.revision >= latest.current.revision) latest.current = saved;
-  const [waiting, setWaiting] = useState<Change[]>([]), queue = useRef<Promise<unknown>>(Promise.resolve());
+  const owner = ownerOf(saved);
+  if (ownerOf(latest.current) !== owner || saved.revision >= latest.current.revision) latest.current = saved;
+  const ownerNow = useRef(owner); ownerNow.current = owner;
+  const [waiting, setWaiting] = useState<Pending[]>([]), queue = useRef<Promise<unknown>>(Promise.resolve());
   const [page, go] = useState<PageId>("main"), [toast, setToast] = useState<Toast | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined), seq = useRef(0), alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; clearTimeout(timer.current); }; }, []);
@@ -105,38 +133,62 @@ export function AlfredProvider({ children, ...env }: AlfredEnv & { children: Rea
   /** One at a time, so each save carries the revision the one before it produced. */
   const inOrder = useCallback(<T,>(work: () => Promise<T>) => { const next = queue.current.then(work, work); queue.current = next.catch(() => {}); return next; }, []);
   const offlineText = `${machineName} is offline. Nothing was changed.`;
+  useEffect(() => { clearTimeout(timer.current); setToast(null); }, [owner]);
+  /** Anything queued or offered for one assistant must never reach another. */
   const run = useCallback((work: () => Promise<unknown>, text: string, undo?: () => void) => {
     if (laneNow.current.offline) { say(offlineText, { problem: true }); return Promise.resolve(false); }
-    return inOrder(async () => { try { await work(); if (text) say(text, { undo }); return true; } catch (cause) { say(`Couldn't save. ${plain(cause)}`, { problem: true }); return false; } });
+    const mine = ownerNow.current, here = () => ownerNow.current === mine;
+    return inOrder(async () => {
+      if (!here()) return false;
+      try {
+        if (laneNow.current.offline) { say(offlineText, { problem: true }); return false; }
+        await work();
+        if (text && here()) say(text, { undo: undo && (() => { if (here()) undo(); }) });
+        return true;
+      } catch (cause) { if (here()) say(`Couldn't save. ${plain(cause)}`, { problem: true }); return false; }
+    });
   }, [inOrder, offlineText, say]);
-  const save = useCallback((change: Change, text: string, undoable = true): Promise<boolean> => {
+  const commit = useCallback(function commit(pending: Pending, text: string, undoable: boolean): Promise<boolean> {
+    const here = () => ownerNow.current === pending.owner;
+    if (!here()) return Promise.resolve(false);
     if (laneNow.current.offline) { say(offlineText, { problem: true }); return Promise.resolve(false); }
-    setWaiting(all => [...all, change]);
+    setWaiting(all => [...all, pending]);
     return inOrder(async () => {
       try {
+        if (!here()) return false;
+        let before = latest.current, sent = pending.change;
         const write = () => {
+          if (laneNow.current.offline) throw new Error(`${machineName} is offline.`);
           const configure = laneNow.current.configureWorkspace; if (!configure) throw new Error(`Update Deck on ${machineName} to change this.`);
-          const base = latest.current, { profile, ...rest } = change;
-          return configure({ expectedRevision: base.revision, ...rest, ...(profile && base.profile ? { profile: { ...base.profile, ...profile } } : {}) });
+          before = latest.current; sent = rebase(pending.change, pending.base, before, pending.undo);
+          const { profile, ...rest } = sent;
+          return configure({ expectedRevision: before.revision, ...rest, ...(profile && before.profile ? { profile: { ...before.profile, ...profile } } : {}) });
         };
-        const before = latest.current;
         // Alfred's own messages move the revision too. Look again and try once more.
-        const saved = await Promise.resolve().then(write).catch(async cause => { if (!stale(cause)) throw cause; const fresh = await env.backend.call<PersonalAssistantRecord>("personal_get", { assistantId: before.id }); if (fresh.id !== before.id) throw cause; latest.current = fresh; return write(); });
-        const undo = undoable && !change.avatar ? inverse(before, change) : null;
+        const saved = await Promise.resolve().then(write).catch(async cause => {
+          if (!stale(cause) || !here()) throw cause;
+          const fresh = await env.backend.call<PersonalAssistantRecord>("personal_get", { assistantId: before.id });
+          if (!here() || fresh.id !== before.id) throw cause;
+          latest.current = fresh; return write();
+        });
+        if (!here()) return true;
         const next = saved ?? laneNow.current.assistant;
         if (next && next.revision >= latest.current.revision) latest.current = next;
-        say(text, undo ? { undo: () => { void save(undo, "Put back", false); } } : {});
+        const undo: Pending | null = undoable && !sent.avatar ? { owner: pending.owner, change: inverse(before, sent), base: overlay(before, sent), undo: true } : null;
+        say(text, undo ? { undo: () => { void commit(undo, "Put back", false); } } : {});
         return true;
-      } catch (cause) { say(`Couldn't save. ${plain(cause)}`, { problem: true }); return false; }
-      finally { if (alive.current) setWaiting(all => all.filter(item => item !== change)); }
+      } catch (cause) { if (here()) say(`Couldn't save. ${plain(cause)}`, { problem: true }); return false; }
+      finally { if (alive.current) setWaiting(all => all.filter(item => item !== pending)); }
     });
   }, [env.backend, inOrder, machineName, offlineText, say]);
-  const record = waiting.reduce(overlay, latest.current);
+  const record = waiting.filter(item => item.owner === owner).reduce((now, item) => overlay(now, rebase(item.change, item.base, now, item.undo)), latest.current);
   const value = useMemo<Alfred>(() => ({
     ...env, phone, record, name: record.name, policy: record.policy ?? DEFAULT_POLICY, access: record.profile?.access ?? "ask",
     offline: lane.offline, modern: !!lane.home, page, go, back: () => { const up = PARENT[page]; if (up) go(up); },
-    toast, say, hold: () => clearTimeout(timer.current), release: () => later(6_000), dismiss: () => { clearTimeout(timer.current); setToast(null); }, save, run,
-  }), [lane, record.revision, waiting, page, toast, phone, machineName, env.open, env.openThread, env.backend, save, run]);
+    toast, say, hold: () => clearTimeout(timer.current), release: () => later(6_000), dismiss: () => { clearTimeout(timer.current); setToast(null); }, run,
+    // Bound to the record this render shows, which is what the person's choice was made from.
+    save: (change, text, undoable = true) => commit({ owner, change, base: record, undo: false }, text, undoable),
+  }), [lane, record.revision, waiting, page, toast, phone, machineName, env.open, env.openThread, env.backend, commit, run]);
   return <Context.Provider value={value}>{children}</Context.Provider>;
 }
 /** "10:00 PM" from "22:00". */

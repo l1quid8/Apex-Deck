@@ -1,19 +1,27 @@
 // Quiet hours, what may break through them, and the daily brief.
-import { Group, Note, Row, Switch } from "../kit.tsx";
-import { offline, save, useSettings } from "../useAlfred.tsx";
-import Quiet from "./Quiet.tsx";
+import { Button, Group, Note, Row, Switch } from "../kit.tsx";
+import { useAlfred } from "../useAlfred.tsx";
+import Quiet, { TimeBox } from "./Quiet.tsx";
+
+/** "Los Angeles time" from "America/Los_Angeles". */
+const zoneName = (zone: string) => zone.includes("/") ? `${zone.split("/").pop()!.replace(/_/g, " ")} time` : zone;
 
 export default function Interruptions() {
-  const s = useSettings();
+  const { record, policy, modern, machineName, save } = useAlfred(), { brief, urgentThroughQuiet: urgent } = policy;
+  const here = Intl.DateTimeFormat().resolvedOptions().timeZone;
   return <>
     <Group>
       <Quiet />
-      {s.quiet.on && <Row label="Let urgent things through" note="Approvals and work that is blocked."><Switch label="Let urgent things through" on={s.urgent} onChange={(urgent) => save({ urgent }, urgent ? "Urgent things get through" : "Quiet hours hold everything")} /></Row>}
+      {record.quietHours && <Row label="Let urgent things through" note="Approvals and work that is blocked."><Switch label="Let urgent things through" on={urgent} disabled={!modern} onChange={(urgentThroughQuiet) => save({ settings: { policy: { urgentThroughQuiet } } }, urgentThroughQuiet ? "Urgent things get through" : "Quiet hours hold everything")} /></Row>}
     </Group>
-    <Group>
-      <Row label="Daily brief" note="What needs you, what finished and what is running."><Switch label="Daily brief" on={s.brief.on} onChange={(on) => save({ brief: { ...s.brief, on } }, `Daily brief is ${on ? "on" : "off"}`)} /></Row>
-      {s.brief.on && <Row label="Time"><input type="time" aria-label="Daily brief time" value={s.brief.at} disabled={offline} onChange={(e) => e.target.value && save({ brief: { ...s.brief, at: e.target.value } }, "Daily brief time changed")} /></Row>}
+    <Group note={modern ? undefined : `Update Deck on ${machineName} to change ${record.quietHours ? "urgent things and the daily brief" : "the daily brief"}.`}>
+      <Row label="Daily brief" note="What needs you, what finished and what is running."><Switch label="Daily brief" on={brief.on} disabled={!modern} onChange={(on) => save({ settings: { policy: { brief: { ...brief, on } } } }, `Daily brief is ${on ? "on" : "off"}`)} /></Row>
+      {brief.on && <Row label="Time"><TimeBox label="Daily brief time" value={brief.at} disabled={!modern} onCommit={(at) => save({ settings: { policy: { brief: { ...brief, at } } } }, "Daily brief time changed")} /></Row>}
     </Group>
-    <Note>You can always say “Catch me up” in the chat.</Note>
+    {(record.quietHours || brief.on) && record.timezone !== here && <div className="al-zone">
+      <Note>Times are in {zoneName(record.timezone)}.</Note>
+      <Button onClick={() => save({ settings: { timezone: here, utcOffsetMinutes: -new Date().getTimezoneOffset() } }, `Times are in ${zoneName(here)}`)}>Use this device's time zone</Button>
+    </div>}
+    {modern && <Note>You can always say “Catch me up” in the chat.</Note>}
   </>;
 }

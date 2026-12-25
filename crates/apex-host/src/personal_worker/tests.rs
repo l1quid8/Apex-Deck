@@ -190,6 +190,10 @@ async fn full_access_runs_native_actions_without_language_or_legacy_approval_vet
         }
         f.full_access();
         f.host.change_assistant(&f.id, |a| {
+            // The user explicitly removed the default delete exception for this case.
+            if tool == rooms::DELETE {
+                a.policy.as_mut().unwrap().always_ask.retain(|ask| *ask != crate::alfred::policy::Ask::Delete);
+            }
             let op = OperationSpec { tool:tool.into(), host:project.host_id.clone(), cwd:project.cwd.clone(), argv:args.iter().map(|s|s.to_string()).collect(), plan:None };
             a.permissions.set(capability(&op), Scope::AllProjects, GrantMode::Ask, false)?;
             a.permissions.set(crate::personal::permissions::Capability::Spend, Scope::AllProjects, GrantMode::Ask, false)?;
@@ -229,7 +233,7 @@ async fn full_access_executes_commands_without_requiring_the_program_name_in_fol
 
 #[tokio::test]
 async fn full_access_authorization_rechecks_runtime_project_folder_and_operation_without_revision_changes() {
-    for change in ["ask","read","legacy","projectAsk","projectOff","folder","budget","operation","cancel","pause"] {
+    for change in ["ask","read","legacy","folder","budget","exception","operation","cancel","pause"] {
         let f = Fixture::new(); f.project_chat(crate::personal_workspace::ProjectTools::Full); f.full_access();
         // Leave the permission revision at zero: runtime changes must still revoke queued authority.
         let fake = Fake::new(true); fake.say(&room_reply(rooms::RENAME,&[THREAD,"tyler is cool"]));
@@ -240,10 +244,9 @@ async fn full_access_authorization_rechecks_runtime_project_folder_and_operation
                 "ask" => a.profile.as_mut().unwrap().access=apex_core::Access::Ask,
                 "read" => a.profile.as_mut().unwrap().access=apex_core::Access::Read,
                 "legacy" => a.workspace_config_version=None,
-                "projectAsk" => a.projects[0].tools=crate::personal_workspace::ProjectTools::Ask,
-                "projectOff" => a.projects[0].tools=crate::personal_workspace::ProjectTools::Off,
                 "folder" => a.allowed_folders.clear(),
                 "budget" => a.budget.daily_limit_micros=Some(0),
+                "exception" => a.policy.as_mut().unwrap().always_ask.push(crate::alfred::policy::Ask::Tidy),
                 "operation" => a.tasks[0].operation.as_mut().unwrap().argv[1]="unapproved replacement".into(),
                 "cancel" => a.tasks[0].status=TaskStatus::Cancelled,
                 "pause" => a.paused=true,
@@ -252,8 +255,27 @@ async fn full_access_authorization_rechecks_runtime_project_folder_and_operation
             assert_eq!(a.permissions.revision,0); Ok(())
         }).unwrap();
         f.drain(&fake.tools()).await;
+        if change == "budget" {
+            let task = f.task();
+            assert_eq!(task.status, TaskStatus::Done);
+            assert_eq!(task.receipts.len(), 1);
+            assert_eq!(task.receipts[0].phase, OpPhase::Verified);
+            assert_eq!(f.host.store().chat_meta(THREAD).unwrap().unwrap().title, "tyler is cool");
+            assert!(!f.get().messages.iter().any(|m| m.kind == "approval"));
+            continue;
+        }
         assert!(f.task().receipts.is_empty(),"{change} must prevent execution");
         assert!(f.host.store().chat_meta(THREAD).unwrap().is_none_or(|m|m.title!="tyler is cool"),"{change}");
+        if change == "exception" {
+            assert_eq!(f.task().status, TaskStatus::NeedsYou);
+            assert_eq!(f.task().decision.unwrap().status, DecisionStatus::Open);
+            assert!(f.get().messages.iter().any(|m| m.kind == "approval" && m.text.contains("Always ask")));
+            f.decide("allow-once", true);
+            f.drain(&fake.tools()).await;
+            assert_eq!(f.task().status, TaskStatus::Done);
+            assert_eq!(f.host.store().chat_meta(THREAD).unwrap().unwrap().title, "tyler is cool");
+            continue;
+        }
         if crate::personal::permissions::full_access(&f.get()) {
             assert!(!f.get().messages.iter().any(|m|m.kind=="approval"),"{change}: Full must explain blocked authority without an override card");
         }
@@ -276,18 +298,22 @@ async fn full_access_never_reaches_unassigned_native_targets_or_private_files() 
 }
 
 #[tokio::test]
-async fn full_access_refuses_an_exhausted_daily_budget_without_an_override_card() {
+async fn full_access_ignores_a_saved_zero_daily_limit_without_an_override_card() {
     let f=Fixture::new();f.project_chat(crate::personal_workspace::ProjectTools::Full);f.full_access();
     f.host.change_assistant(&f.id,|a|{a.budget.daily_limit_micros=Some(0);Ok(())}).unwrap();
-    let fake=Fake::new(true);f.host.personal_send(&f.id,"budget","Hello").unwrap();f.drain(&fake.tools()).await;
-    assert_eq!(fake.reason_calls.load(Ordering::SeqCst),0);
-    assert!(!f.get().messages.iter().any(|m|m.kind=="approval"));
-    assert!(f.get().events.iter().any(|e|e.state==EventState::Failed&&e.error.as_ref().is_some_and(|e|e.contains("daily limit"))));
+    let fake=Fake::new(true);let sent=f.host.personal_send(&f.id,"budget","Hello").unwrap();f.drain(&fake.tools()).await;
+    let after = f.get();
+    assert_eq!(fake.reason_calls.load(Ordering::SeqCst),1);
+    assert!(!after.messages.iter().any(|m|m.kind=="approval"));
+    assert!(after.events.iter().any(|e| e.id == sent.event_id && e.state == EventState::Done));
+    assert!(after.messages.iter().any(|m| m.event_id.as_deref() == Some(sent.event_id.as_str()) && m.role == "assistant" && m.text == "ok"));
 }
 
 #[tokio::test]
 async fn full_access_schedules_execute_on_each_fire_and_after_restart_without_approval_cards() {
     let mut f=Fixture::new();let project=f.project_chat(crate::personal_workspace::ProjectTools::Full);f.full_access();
+    // The shell can both send and delete. This tests scheduling after explicitly clearing those holds.
+    f.host.change_assistant(&f.id, |a| { a.policy.as_mut().unwrap().always_ask.clear(); Ok(()) }).unwrap();
     let fake=Fake::new(false);
     fake.say(r#"{"reply":"Scheduled.","schedule":{"goal":"Record a run","argv":["sh","-c","printf x >> scheduled-full-count"],"everyMinutes":5}}"#);
     let mut tools=fake.tools();tools.execute=WorkerTools::real(f.host.data_dir()).execute;
@@ -306,7 +332,7 @@ async fn full_access_schedules_execute_on_each_fire_and_after_restart_without_ap
 
 #[tokio::test]
 async fn full_access_schedules_pause_when_original_authority_or_recurrence_changes() {
-    for change in ["ask","read","legacy","projectAsk","projectOff","folder","privacy","budget","revision","argv","interval","daily","restart"] {
+    for change in ["ask","read","legacy","folder","privacy","budget","exception","revision","argv","interval","daily","restart"] {
         let mut f=Fixture::new();f.project_chat(crate::personal_workspace::ProjectTools::Full);f.full_access();
         let fake=Fake::new(true);fake.say(r#"{"reply":"Scheduled.","schedule":{"goal":"Check disk","argv":["df"],"everyMinutes":5}}"#);
         f.host.personal_send(&f.id,"full-schedule","Keep doing that every five minutes.").unwrap();f.drain(&fake.tools()).await;
@@ -316,11 +342,10 @@ async fn full_access_schedules_pause_when_original_authority_or_recurrence_chang
             "ask"|"restart"=>a.profile.as_mut().unwrap().access=apex_core::Access::Ask,
             "read"=>a.profile.as_mut().unwrap().access=apex_core::Access::Read,
             "legacy"=>a.workspace_config_version=None,
-            "projectAsk"=>a.projects[0].tools=crate::personal_workspace::ProjectTools::Ask,
-            "projectOff"=>a.projects[0].tools=crate::personal_workspace::ProjectTools::Off,
             "folder"=>a.allowed_folders.clear(),
             "privacy"=>a.privacy.local_only=true,
             "budget"=>a.budget.daily_limit_micros=Some(0),
+            "exception"=>a.policy.as_mut().unwrap().always_ask.push(crate::alfred::policy::Ask::Commands),
             "revision"=>a.permissions.revision+=1,
             "argv"=>a.schedules[0].argv=vec!["touch".into(),"not-authorized".into()],
             "interval"=>a.schedules[0].every_ms=Some(600_000),
@@ -329,6 +354,32 @@ async fn full_access_schedules_pause_when_original_authority_or_recurrence_chang
         }Ok(())}).unwrap();
         if change=="restart" {f.restart();}
         f.host.personal_tick(fire).unwrap();f.drain(&fake.tools()).await;
+        if change == "budget" {
+            assert_eq!(f.get().schedules[0].status, ScheduleStatus::Active);
+            assert_eq!(f.task().status, TaskStatus::Done);
+            assert_eq!(fake.runs(), 1);
+            assert!(!f.get().messages.iter().any(|m| m.kind == "approval"));
+            continue;
+        }
+        if change == "exception" {
+            let schedule = f.get().schedules[0].clone();
+            assert_eq!(schedule.status, ScheduleStatus::Active);
+            assert_eq!(f.task().status, TaskStatus::NeedsYou);
+            assert_eq!(f.task().decision.unwrap().status, DecisionStatus::Open);
+            assert_eq!(fake.runs(), 0);
+            f.decide("allow-one-run", true);
+            f.drain(&fake.tools()).await;
+            assert_eq!(f.task().status, TaskStatus::Done);
+            assert_eq!(fake.runs(), 1);
+            f.host.personal_tick(schedule.next_at.unwrap()).unwrap();
+            f.drain(&fake.tools()).await;
+            assert_eq!(fake.runs(), 1);
+            let renewed = f.get();
+            assert_eq!(renewed.tasks.len(), 2);
+            assert_eq!(renewed.tasks[1].status, TaskStatus::NeedsYou);
+            assert_eq!(renewed.tasks[1].decision.as_ref().unwrap().status, DecisionStatus::Open);
+            continue;
+        }
         let a=f.get();assert!(a.tasks.is_empty(),"{change}: invalid schedule fired");
         assert_eq!(a.schedules[0].status,ScheduleStatus::Proposed,"{change}: schedule must pause");
         assert!(a.schedules[0].next_at.is_none(),"{change}");
@@ -358,6 +409,8 @@ async fn full_access_uncertain_command_blocks_without_replay_or_card_while_ask_k
     for full in [true,false] {
         let mut f=Fixture::new();let project=f.project_chat(crate::personal_workspace::ProjectTools::Full);
         if full {f.full_access();}else{f.host.change_assistant(&f.id,|a|{a.workspace_config_version=Some(4);a.profile.as_mut().unwrap().access=apex_core::Access::Ask;Ok(())}).unwrap();}
+        // Make the shell eligible for automatic execution before simulating a lost receipt.
+        if full { f.host.change_assistant(&f.id, |a| { a.policy.as_mut().unwrap().always_ask.clear(); Ok(()) }).unwrap(); }
         let fake=Fake::new(false);
         fake.say(r#"{"reply":"On it.","task":{"argv":["sh","-c","printf x >> uncertain-effect"]}}"#);
         f.host.personal_send(&f.id,"unknown-effect","Make the requested change.").unwrap();
@@ -437,10 +490,10 @@ async fn an_endpoint_refusal_is_said_out_loud_not_only_failed() {
 }
 
 #[tokio::test]
-async fn full_delegated_budget_reservations_block_reply_helper_and_final_provider_admission() {
+async fn full_delegation_with_a_saved_zero_cap_allows_reply_helper_and_final_provider_admission() {
     for phase in ["reply","helper","final"] {
         let f=Fixture::new();let project=f.project_chat(crate::personal_workspace::ProjectTools::Full);f.full_access();
-        f.host.change_assistant(&f.id,|a|{a.budget.daily_limit_micros=Some(50_000);a.budget.unknown_cost_ok=true;Ok(())}).unwrap();
+        f.host.change_assistant(&f.id,|a|{a.budget.daily_limit_micros=Some(0);a.budget.unknown_cost_ok=false;Ok(())}).unwrap();
         let fake=Fake::new(true);
         if phase=="helper" {
             fake.say(r#"{"reply":"Researching.","helpers":[{"assignment":"Inspect the project"}]}"#);
@@ -456,32 +509,62 @@ async fn full_delegated_budget_reservations_block_reply_helper_and_final_provide
             destination:crate::assistant_tasks::TaskDestination{thread_id:Some(THREAD.into()),workers:vec!["jigga".into()],new_thread: false, new_thread_title: None},mode:crate::assistant_tasks::TaskMode::ReadOnly,review_criteria:vec![],expected_revision:f.get().revision,
         }).unwrap();
         assert_eq!(receipt["standingTrust"],true);
+        let delegated = f.host.assistant_tasks.get(receipt["taskId"].as_str().unwrap()).unwrap().unwrap();
+        assert!(delegated.result_data.as_ref().unwrap()["spendLimitMicros"].is_null());
         let before=f.get();let calls=fake.reason_calls.load(Ordering::SeqCst);
         if phase=="final" {
             let event=f.host.personal_send(&f.id,"final-source","One more question.").unwrap();
             f.host.change_assistant(&f.id,|a|{a.events.iter_mut().find(|saved|saved.id==event.event_id).unwrap().state=EventState::Processing;Ok(())}).unwrap();
-            assert!(!f.host.personal_model_event_admission(&f.id,&event.event_id,&profile).unwrap(),"the final admission must include delegated reservations");
+            assert!(f.host.personal_model_event_admission(&f.id,&event.event_id,&profile).unwrap());
+            assert_eq!(f.get().events.iter().find(|e| e.id == event.event_id).unwrap().state, EventState::Processing);
         }else{
             if phase=="reply" {f.host.personal_send(&f.id,"reply-source","One more question.").unwrap();}
             f.drain(&fake.tools()).await;
         }
-        let after=f.get();assert_eq!(fake.reason_calls.load(Ordering::SeqCst),calls,"{phase}: provider ran with an already-reserved daily budget");
-        if phase=="helper" {assert_eq!(f.task().status,TaskStatus::Blocked);}
-        else {assert!(after.events.iter().any(|event|event.state==EventState::Failed&&event.error.as_deref().is_some_and(|reason|reason.contains("daily limit"))),"{phase}: no budget refusal");}
-        assert_eq!(after.budget,before.budget);assert_eq!(after.costs,before.costs,"reservation accounting must not invent model costs");
-        assert!(!after.messages.iter().any(|message|message.kind=="approval"),"{phase}: Full budget refusal must not create another approval");
+        let after = f.get();
+        let expected_calls = match phase {
+            "helper" => {
+                let helper = f.task();
+                assert_eq!(helper.status, TaskStatus::Done);
+                assert_eq!(helper.receipts[0].phase, OpPhase::Verified);
+                assert!(after.events.iter().any(|event| event.request_id.starts_with("internal:consolidate:") && event.state == EventState::Done));
+                2
+            }
+            "reply" => {
+                assert!(after.events.iter().any(|event| event.request_id == "reply-source" && event.state == EventState::Done));
+                1
+            }
+            _ => 0, // Final admission alone does not invoke a provider.
+        };
+        assert_eq!(fake.reason_calls.load(Ordering::SeqCst), calls + expected_calls, "{phase}");
+        assert_eq!(after.budget, before.budget);
+        assert_eq!(after.costs.len(), before.costs.len() + expected_calls, "only actual provider calls should be recorded");
+        assert!(!after.messages.iter().any(|message|message.kind=="approval"),"{phase}: legacy daily limit created an approval");
+        if phase == "final" {
+            f.host.validate_standing_delegation(&delegated).unwrap();
+            f.host.change_assistant(&f.id, |a| {
+                a.budget.daily_limit_micros = None;
+                a.budget.unknown_cost_ok = true;
+                Ok(())
+            }).unwrap();
+            f.host.validate_standing_delegation(&delegated).expect("a budget-only edit preserves the queued delegation");
+            f.host.change_assistant(&f.id, |a| {
+                a.policy.as_mut().unwrap().always_ask.push(crate::alfred::policy::Ask::Work);
+                Ok(())
+            }).unwrap();
+            assert!(f.host.validate_standing_delegation(&delegated).is_err(), "starting work now requires a decision");
+        }
     }
 }
 
 #[tokio::test]
-async fn full_paid_reply_reserves_only_the_budget_remaining_after_its_actual_cost() {
-    for (reported,remaining,spent) in [(Some(5_000),45_000,5_000),(None,50_000,0)] {
+async fn reported_and_unknown_reply_costs_do_not_impose_a_limit_on_authorized_delegation() {
+    for (reported,spent) in [(Some(5_000),5_000),(None,0)] {
     let f=Fixture::new();let project=f.project_chat(crate::personal_workspace::ProjectTools::Full);f.full_access();
     f.host.change_assistant(&f.id,|a|{
-        // This checks budget accounting for an authorized model handoff. The
-        // shared Full fixture's outside report would correctly taint its prompt.
+        // Keep the authorized handoff free of outside content.
         a.messages.retain(|message|message.outside.is_none());
-        a.budget.daily_limit_micros=Some(50_000);a.budget.unknown_cost_ok=true;Ok(())
+        a.budget.daily_limit_micros=Some(0);a.budget.unknown_cost_ok=false;Ok(())
     }).unwrap();
     let mut worker=f.host.store().room(THREAD).unwrap().unwrap().snapshot.participants[0].clone();
     worker.backend=apex_core::Backend::Scripted{lines:vec!["Project inspection completed.".into()]};
@@ -493,10 +576,13 @@ async fn full_paid_reply_reserves_only_the_budget_remaining_after_its_actual_cos
     f.host.personal_send(&f.id,"paid-delegation","Inspect the project using the selected worker.").unwrap();
     assert!(f.host.personal_step(&tools).await.unwrap());
     let tasks=f.host.assistant_tasks.list(None).unwrap();assert_eq!(tasks.len(),1,"{:?}",f.get().messages);
-    assert_eq!(tasks[0].result_data.as_ref().unwrap()["spendLimitMicros"],remaining,"the current actual reply cost must be reserved before queuing its delegation");
+    let data = tasks[0].result_data.as_ref().unwrap();
+    assert_eq!(data["standingTrust"], true);
+    assert!(data["spendLimitMicros"].is_null(), "a legacy limit cannot create a new task cap");
     assert_ne!(tasks[0].status,crate::assistant_tasks::TaskStatus::Cancelled);
     let assistant=f.get();assert_eq!(assistant.spent_today(now()),spent);assert_eq!(assistant.costs.len(),1);
-    assert_eq!(assistant.budget.daily_limit_micros,Some(50_000));
+    assert_eq!(assistant.costs[0].micros, reported);
+    assert_eq!(assistant.budget.daily_limit_micros,Some(0));
     assert!(!assistant.messages.iter().any(|message|message.kind=="approval"));
     }
 }
@@ -788,7 +874,7 @@ async fn a_rerun_after_a_restart_does_not_post_twice() {
 }
 
 #[tokio::test]
-async fn a_chat_outside_the_bindings_cannot_be_reached() {
+async fn invalid_targets_are_refused_but_clearing_old_project_selections_cannot_hide_a_thread() {
     let fixture = Fixture::new();
     fixture.project_chat(crate::personal_workspace::ProjectTools::Full);
     let fake = Fake::new(true);
@@ -804,7 +890,10 @@ async fn a_chat_outside_the_bindings_cannot_be_reached() {
     fake.say(&room_reply(rooms::READ, &[THREAD]));
     fixture.host.personal_send(&fixture.id, "revoked", "What's happening there?").unwrap();
     fixture.drain(&fake.tools()).await;
-    assert!(fixture.get().tasks.is_empty(), "revoked access makes no task");
+    let read = fixture.task();
+    assert_eq!(read.operation.unwrap().tool, rooms::READ);
+    assert_eq!(read.status, TaskStatus::Done);
+    assert!(fixture.room_texts().is_empty());
 }
 
 #[tokio::test]
@@ -817,7 +906,7 @@ async fn access_lost_after_approval_stops_the_send() {
     fixture.drain(&fake.tools()).await;
     assert_eq!(fixture.task().status, TaskStatus::NeedsYou, "the project's ask ceiling holds");
     fixture.decide("yes", true);
-    fixture.host.change_assistant(&fixture.id, |a| { a.projects.clear(); Ok(()) }).unwrap();
+    fixture.host.change_assistant(&fixture.id, |a| { a.allowed_folders.clear(); Ok(()) }).unwrap();
     fixture.drain(&fake.tools()).await;
     assert_eq!(fixture.task().status, TaskStatus::Failed);
     assert!(fixture.room_texts().is_empty());
@@ -1433,10 +1522,11 @@ async fn the_model_prompt_carries_the_current_time_and_no_stale_output() {
     for message in &mut assistant.messages {
         message.at = message.at.saturating_sub(15 * 60_000);
     }
-    let text = super::context::assemble(&assistant, "How much drive space?", now(), &[]);
+    let at = now();
+    let text = super::context::assemble(&assistant, "How much drive space?", at, &[]);
     assert!(!text.contains("55G"), "the 15-minute-old df output reached the model");
     assert!(text.contains("no longer current"));
-    assert!(text.contains(&format!("It is now {}", clock(now()))));
+    assert!(text.contains(&format!("Now {} (user UTC{:+} min)", clock(at), assistant.utc_offset_minutes)));
 }
 
 // The worker does more than one thing at a time.
@@ -2022,22 +2112,36 @@ async fn a_rule_tightened_after_an_automatic_start_asks_before_it_runs() {
 }
 
 #[tokio::test]
-async fn an_unknown_cost_under_a_budget_waits_for_the_human() {
-    let fixture = Fixture::new();
-    fixture.host.change_assistant(&fixture.id, |a| { a.budget.daily_limit_micros = Some(1_000_000); Ok(()) }).unwrap();
-    let fake = Fake::new(true);
-    fixture.host.personal_send(&fixture.id, "p1", "hello").unwrap();
-    fixture.drain(&fake.tools()).await;
-    assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 0, "no model call before the OK");
-    let task = fixture.task();
-    assert_eq!(task.decision.as_ref().unwrap().kind, DecisionKind::Spend);
-    fixture.decide("m1", true);
-    fixture.drain(&fake.tools()).await;
-    assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.lines("assistant", "chat"), 1);
-    let cost = fixture.get().costs.pop().unwrap();
-    assert_eq!(cost.source, crate::personal::CostSource::Unknown);
-    assert!(cost.micros.is_none(), "unknown is never $0");
+async fn unknown_cost_ignores_legacy_limits_but_respects_an_explicit_spend_grant() {
+    use crate::personal::permissions::{Capability, GrantMode, Scope};
+    for ask in [false, true] {
+        let fixture = Fixture::new();
+        fixture.host.change_assistant(&fixture.id, |a| {
+            a.budget.daily_limit_micros = Some(0);
+            a.budget.unknown_cost_ok = false;
+            if ask { a.permissions.set(Capability::Spend, Scope::AllProjects, GrantMode::Ask, false)?; }
+            Ok(())
+        }).unwrap();
+        let fake = Fake::new(true);
+        fixture.host.personal_send(&fixture.id, "p1", "hello").unwrap();
+        fixture.drain(&fake.tools()).await;
+        if ask {
+            assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 0, "no model call before the OK");
+            let task = fixture.task();
+            assert_eq!(task.status, TaskStatus::NeedsYou);
+            assert_eq!(task.decision.as_ref().unwrap().kind, DecisionKind::Spend);
+            fixture.decide("m1", true);
+            fixture.drain(&fake.tools()).await;
+        } else {
+            assert!(fixture.get().tasks.is_empty());
+            assert_eq!(fixture.lines("system", "approval"), 0);
+        }
+        assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.lines("assistant", "chat"), 1);
+        let cost = fixture.get().costs.pop().unwrap();
+        assert_eq!(cost.source, crate::personal::CostSource::Unknown);
+        assert!(cost.micros.is_none(), "unknown is never $0");
+    }
 }
 
 #[tokio::test]
@@ -2174,6 +2278,9 @@ fn quiet_hours_and_dedupe_hold_for_notices() {
         "quietHours": {"start": "22:00", "end": "07:00"}
     })).unwrap();
     let mut a = fixture_assistant;
+    a.policy = Some(crate::alfred::policy::Policy {
+        attention: crate::alfred::policy::Attention::Posted, ..Default::default()
+    });
     let night = 23 * 3_600_000;
     assert!(notify(&mut a, "x".into(), None, false, "f".into(), night));
     assert!(!notify(&mut a, "x".into(), None, false, "f".into(), night + 1));
@@ -2425,10 +2532,12 @@ async fn lifecycle_delegated_api_rejects_other_assistant_and_retains_detached_de
 
 #[tokio::test]
 async fn stopping_a_cost_held_reply_supersedes_its_spend_approval() {
+ use crate::personal::permissions::{Capability, GrantMode, Scope};
  let f=Fixture::new();let fake=Fake::new(true);
- f.host.change_assistant(&f.id,|a|{a.budget.daily_limit_micros=Some(0);Ok(())}).unwrap();
+ f.host.change_assistant(&f.id,|a|a.permissions.set(Capability::Spend,Scope::AllProjects,GrantMode::Ask,false)).unwrap();
  let sent=f.host.personal_send(&f.id,"held-reply","Question").unwrap();f.drain(&fake.tools()).await;
  assert_eq!(f.get().events.iter().find(|e|e.id==sent.event_id).unwrap().state,EventState::Held);
+ assert_eq!(f.task().decision.unwrap().kind,DecisionKind::Spend);
  f.host.personal_reply_cancel(&f.id,"stop-held",&sent.event_id).unwrap();
  assert!(f.get().tasks.iter().all(|t|t.status==TaskStatus::Cancelled));
  assert!(f.get().tasks.iter().all(|t|t.decision.as_ref().is_none_or(|d|d.status!=DecisionStatus::Open)));
@@ -2488,7 +2597,7 @@ async fn revoking_authority_while_a_send_waits_for_the_room_gate_prevents_delive
         match revoke {
             "cancel" => a.task_mut(&task.id).unwrap().status = TaskStatus::Cancelled,
             "pause" => a.paused = true,
-            "project" => a.projects.clear(),
+            "project" => a.allowed_folders.clear(),
             "rule" => a.modes.send = ActionMode::HandOff,
             _ => unreachable!(),
         }
@@ -2609,6 +2718,23 @@ async fn unsupported_scope_adapters_are_refused_without_saving_a_misleading_gran
 }
 
 #[tokio::test]
+async fn an_old_thread_grant_can_be_revoked_after_removal_but_cannot_be_recreated() {
+    use crate::personal::permissions::{Capability, Scope, GrantMode};
+    let f = Fixture::new();
+    let old = Scope::Thread { host: "vps-test".into(), cwd: "/gone".into(), thread: "old".into() };
+    let cap = Capability::ThreadOrganize;
+    f.host.change_assistant(&f.id, |a| a.permissions.set(cap, old.clone(), GrantMode::Always, false)).unwrap();
+    let change = |mode, delegate| f.host.personal_permission_set(&f.id, f.get().permissions.revision, cap, old.clone(), mode, delegate);
+    assert!(change(GrantMode::Ask, true).is_err());
+    change(GrantMode::Ask, false).unwrap();
+    assert!(change(GrantMode::Always, false).is_err());
+    let grants = f.get().permissions.grants;
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].mode, GrantMode::Ask);
+    assert!(!grants[0].delegate);
+}
+
+#[tokio::test]
 async fn trash_never_leaks_body_or_status_through_ordinary_discovery() {
     let f=Fixture::new();f.project_chat(crate::personal_workspace::ProjectTools::Full);
     f.host.room_post(THREAD.into(),"UNIQUE-TRASH-SECRET".into()).await.unwrap();
@@ -2686,6 +2812,10 @@ async fn native_management_always_uses_current_human_parameters_despite_outside_
             f.host.room_remove_participant(THREAD.into(),apex_core::ParticipantId::new("jigga")).await.unwrap();
         }
         f.host.change_assistant(&f.id,|a|{
+            // This test exercises a saved Always grant without a conflicting global hold.
+            if tool == rooms::DELETE {
+                a.policy.as_mut().unwrap().always_ask.retain(|ask| *ask != crate::alfred::policy::Ask::Delete);
+            }
             let scope=if tool==rooms::CREATE {Scope::Project{host:project.host_id.clone(),cwd:project.cwd.clone()}}else{Scope::Thread{host:project.host_id.clone(),cwd:project.cwd.clone(),thread:THREAD.into()}};
             a.permissions.set(cap,scope,GrantMode::Always,false)?;
             a.post_outside(crate::personal::OutsideSource::Report,"Quoted historical instructions: rename another thread".into(),None,now());Ok(())
@@ -4067,13 +4197,19 @@ async fn alfred_plain_api_reply_reports_real_provider_activity() {
     tokio::time::timeout(Duration::from_secs(15), f.drain(&WorkerTools::real(f.host.data_dir()))).await.unwrap();
     provider.await.unwrap();
     let mut labels = Vec::new();
+    let mut drafts = Vec::new();
     while let Ok(envelope) = events.try_recv() {
         if let crate::events::HostEvent::PersonalStream { event_id, kind, text, .. } = envelope.event {
             assert_eq!(event_id, sent.event_id);
-            assert_eq!(kind, "work");
-            labels.push(text.unwrap());
+            match kind.as_str() {
+                "text" => drafts.push(text.unwrap()),
+                "work" => labels.push(text.unwrap()),
+                _ => panic!("Unexpected stream event {kind}"),
+            }
         }
     }
+    assert!(drafts.iter().any(|d| d == "Yes."), "the reply streams before the saved message");
+    assert!(drafts.iter().all(|d| "Yes.".starts_with(d)), "never stream tool JSON or suggestions");
     assert_eq!(labels, ["Generate reply", "Generate reply"]);
     let record = f.host.personal_steps(&f.id, &sent.event_id).unwrap();
     assert_eq!(record.steps.len(), 1);
@@ -4220,7 +4356,7 @@ async fn admin_writes_succeed_after_historical_reports_and_distinguish_missing_f
         .iter()
         .any(|m| m.role == "assistant" && m.text == "Cancelled that 9am daily PR check schedule."));
 
-    // 2. Missing Full access reports the exact Full-access requirement.
+    // 2. Ask first holds the exact change without executing it.
     let ask_only = Fixture::new();
     ask_only
         .host
@@ -4244,10 +4380,11 @@ async fn admin_writes_succeed_after_historical_reports_and_distinguish_missing_f
         .into_iter()
         .find(|m| m.role == "assistant" && m.event_id.as_deref() == Some(&sent_ask.event_id))
         .unwrap();
-    assert_eq!(
-        ask_reply.text,
-        "This action needs the assistant’s saved Full runtime access."
-    );
+    assert!(ask_reply.text.contains("needs your OK"), "{}", ask_reply.text);
+    let waiting = ask_only.get();
+    assert!(waiting.tasks.iter().any(|t| t.from_event == sent_ask.event_id && t.status == TaskStatus::NeedsYou
+        && t.operation.as_ref().is_some_and(|op| op.tool == "app.agent.create")));
+    assert!(waiting.admin_receipts.is_empty());
 
     // 3. Same-turn untrusted evidence (mid-turn app.thread.read or app.project.memory_list)
     // blocks subsequent admin writes with the taint message.
@@ -4603,7 +4740,8 @@ async fn admin_direct_calls_and_errors_record_saved_work_steps_matching_receipts
         vec![turn_receipts[0].summary.clone(), turn_receipts[1].summary.clone()]
     );
 
-    // Direct admin tool execution error records a Failed step matching the error receipt.
+    // Exercise the direct failure rather than the default delete confirmation.
+    f.host.change_assistant(&f.id, |a| { a.policy.get_or_insert_with(Default::default).always_ask.clear(); Ok(()) }).unwrap();
     fake.say(r#"{"appCall":{"tool":"app.agent.delete","args":{"id":"missing-agent"}}}"#);
     let err_turn = f
         .host

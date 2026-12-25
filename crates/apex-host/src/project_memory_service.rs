@@ -188,6 +188,7 @@ impl Host {
             let binding=assistant.projects.iter().find(|b|b.project==*project).ok_or("Assign this project to the assistant before opening its notebook.")?;
             let checked=self.validate_project_binding(assistant,binding.clone())?;
             if checked.project != *project { return Err("The project path changed. Reassign its canonical folder.".into()); }
+            crate::alfred::projects::require_folder_grant(assistant, project)?;
             op(assistant)
         })
     }

@@ -263,7 +263,6 @@ type Waiting<T> = Mutex<HashMap<String, (Option<ParticipantId>, oneshot::Sender<
 #[derive(Default)]
 pub struct ApprovalDesk {
     waiting: Waiting<Decision>,
-    next: AtomicU64,
     /// "Always allow" answers, oldest first.
     always: Mutex<Vec<AllowedRule>>,
     /// Questions waiting for words, not a yes or no.
@@ -304,6 +303,17 @@ impl ApprovalDesk {
         rules.len() != before
     }
 
+    // A brief or phone notification can outlive this desk and its room.
+    // Never reuse a request ID when a thread is reopened.
+    fn request_id() -> String {
+        static NEXT_REQUEST: AtomicU64 = AtomicU64::new(0);
+        static PROCESS_EPOCH: std::sync::LazyLock<u128> = std::sync::LazyLock::new(|| {
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+        });
+        let sequence = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
+        format!("ask-{:x}-{:x}-{sequence:x}", *PROCESS_EPOCH, std::process::id())
+    }
+
     /// Register a new proposal. Returns its id and the place its answer
     /// will arrive. If the desk is dropped first, the answer is an error,
     /// which callers treat as a rejection.
@@ -316,7 +326,7 @@ impl ApprovalDesk {
     }
 
     fn open_owned(&self, owner: Option<ParticipantId>) -> (String, oneshot::Receiver<Decision>) {
-        let id = format!("ask-{}", self.next.fetch_add(1, Ordering::SeqCst) + 1);
+        let id = Self::request_id();
         let (sender, receiver) = oneshot::channel();
         self.waiting.lock().unwrap().insert(id.clone(), (owner, sender));
         (id, receiver)
@@ -326,13 +336,7 @@ impl ApprovalDesk {
     /// question is dropped (stop, or the desk goes away) the receiver gets
     /// an error, which callers show as dropped and tell the bot was skipped.
     pub fn open_question_for(&self, participant: ParticipantId) -> (String, oneshot::Receiver<Answer>) {
-        // A delayed phone notification can outlive this desk and its room.
-        static NEXT_QUESTION: AtomicU64 = AtomicU64::new(0);
-        static PROCESS_EPOCH: std::sync::LazyLock<u128> = std::sync::LazyLock::new(|| {
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
-        });
-        let sequence = NEXT_QUESTION.fetch_add(1, Ordering::Relaxed);
-        let id = format!("ask-{:x}-{:x}-{sequence:x}", *PROCESS_EPOCH, std::process::id());
+        let id = Self::request_id();
         let (sender, receiver) = oneshot::channel();
         self.asking.lock().unwrap().insert(id.clone(), (Some(participant), sender));
         (id, receiver)
@@ -477,6 +481,18 @@ mod tests {
         assert_eq!(block_on(card_again), Ok(Decision::Reject));
         assert!(block_on(dropped_all).is_err());
         assert_eq!(desk.waiting(), 0);
+    }
+
+    #[test]
+    fn a_delayed_approval_cannot_answer_a_reopened_thread() {
+        let (old, _) = ApprovalDesk::default().open();
+        let reopened = ApprovalDesk::default();
+        let (current, answer) = reopened.open();
+        assert_ne!(old, current);
+        assert!(!reopened.resolve(&old, Decision::Approve));
+        assert_eq!(reopened.waiting(), 1);
+        assert!(reopened.resolve(&current, Decision::Reject));
+        assert_eq!(block_on(answer), Ok(Decision::Reject));
     }
 
     #[test]

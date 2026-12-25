@@ -4,6 +4,7 @@
 
 pub mod board;
 pub mod home;
+pub(crate) mod interruptions;
 pub mod policy;
 pub mod projects;
 pub mod proposals;

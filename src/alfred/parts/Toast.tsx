@@ -1,11 +1,11 @@
 // The small message after a change, with Undo.
 import { useEffect, useLayoutEffect, useRef } from "react";
 import { X } from "../../phone/icons";
-import { dismiss, hold, release, useToast } from "../useAlfred.tsx";
+import { useAlfred } from "../useAlfred.tsx";
 import "./Toast.css";
 
 export default function Toast() {
-  const toast = useToast();
+  const { toast, hold, release, dismiss } = useAlfred();
   const root = useRef<HTMLDivElement>(null), box = useRef<HTMLDivElement>(null), tapped = useRef<HTMLElement | null>(null), trail = useRef<HTMLElement[]>([]);
   // If it sits on the question or row just used, scroll that up above it (the page keeps room for this).
   const keepClear = () => {

@@ -108,7 +108,7 @@ fn switching_to_full_does_not_autoapprove_an_existing_ask_proposal() {
 
 #[test]
 fn queued_full_delegation_rechecks_saved_authority_before_any_worker_start() {
-    for change in ["ask","projectAsk","folder","paused","cancelledSource","runtime","privacy","budget"] {
+    for change in ["ask","projectAsk","folder","paused","cancelledSource","runtime","privacy","workException"] {
         let f=fixture(Access::Full,ProjectTools::Full,Some(4));
         let receipt=f.host.prepare_personal_delegation(f.input.clone()).unwrap();
         let queued=task(&f,&receipt);
@@ -122,7 +122,7 @@ fn queued_full_delegation_rechecks_saved_authority_before_any_worker_start() {
                 "cancelledSource"=>a.events[0].state=EventState::Failed,
                 "runtime"=>a.profile.as_mut().unwrap().persona="Changed runtime".into(),
                 "privacy"=>a.privacy.allowed_endpoints=vec!["no-worker.example".into()],
-                "budget"=>a.budget.daily_limit_micros=Some(0),
+                "workException"=>a.policy.as_mut().unwrap().always_ask.push(crate::alfred::policy::Ask::Work),
                 _=>unreachable!(),
             }
             Ok(())
@@ -165,18 +165,40 @@ fn full_research_delegation_runs_with_read_only_child_access() {
 }
 
 #[test]
-fn full_delegation_reserves_remaining_daily_budget_and_retains_unknown_cost_policy() {
+fn full_delegations_queue_without_reserving_a_legacy_daily_limit() {
     let f=fixture(Access::Full,ProjectTools::Full,Some(4));
     f.host.change_assistant(&f.input.assistant_id,|a| {a.budget.daily_limit_micros=Some(50_000);a.budget.unknown_cost_ok=true;Ok(())}).unwrap();
     let mut input=f.input.clone();input.expected_revision=f.host.personal_get(&input.assistant_id).unwrap().revision;
     let first=f.host.prepare_personal_delegation(input.clone()).unwrap();
     let queued=task(&f,&first);let data=queued.result_data.as_ref().unwrap();
-    assert_eq!(data["spendLimitMicros"],50_000);assert_eq!(data["unknownCostAccepted"],true);
+    assert_eq!(queued.status,TaskStatus::Queued);assert_eq!(first["standingTrust"],true);
+    assert!(data["spendLimitMicros"].is_null());assert_eq!(data["unknownCostAccepted"],true);
     let assistant=f.host.personal_get(&input.assistant_id).unwrap();
-    assert_eq!(f.host.effective_personal_spent_today(&assistant,crate::personal::now()),50_000);
-    input.delegation_id="another-worker".into();
-    assert!(f.host.prepare_personal_delegation(input).is_err());
-    assert_eq!(f.host.assistant_tasks.list(None).unwrap().len(),1,"budget refusal must not leave another approval card");
+    assert_eq!(f.host.effective_personal_spent_today(&assistant,crate::personal::now()),0);
+    input.delegation_id="another-worker".into();input.expected_revision=assistant.revision;
+    let second=f.host.prepare_personal_delegation(input).unwrap();
+    assert_ne!(first["taskId"],second["taskId"]);assert_eq!(second["standingTrust"],true);
+    let next=task(&f,&second);
+    assert_eq!(next.status,TaskStatus::Queued);
+    assert!(next.result_data.as_ref().unwrap()["spendLimitMicros"].is_null());
+    assert_eq!(f.host.assistant_tasks.list(None).unwrap().len(),2);
+}
+
+#[test]
+fn a_legacy_zero_limit_still_leaves_work_on_the_always_ask_list_for_review() {
+    let f=fixture(Access::Full,ProjectTools::Full,Some(4));
+    f.host.change_assistant(&f.input.assistant_id,|assistant| {
+        assistant.budget.daily_limit_micros=Some(0);
+        assistant.policy.as_mut().unwrap().always_ask.push(crate::alfred::policy::Ask::Work);
+        Ok(())
+    }).unwrap();
+    let mut input=f.input.clone();input.expected_revision=f.host.personal_get(&input.assistant_id).unwrap().revision;
+    let receipt=f.host.prepare_personal_delegation(input).unwrap();
+    assert_eq!(receipt["standingTrust"],false);
+    f.host.redispatch_recovered_queued().unwrap();
+    let proposed=task(&f,&receipt);
+    assert_eq!(proposed.status,TaskStatus::Proposed);
+    assert!(proposed.attempts.is_empty());
 }
 
 #[test]
@@ -234,7 +256,7 @@ fn alfred_delegating_to_a_new_project_connects_it_with_paid_checks_off() {
 }
 
 #[test]
-fn reported_finished_worker_cost_releases_unused_reserve_without_reconciliation_charging_twice() {
+fn reported_worker_cost_is_counted_once_without_limiting_the_next_delegation() {
     let f=fixture(Access::Full,ProjectTools::Full,Some(4));
     f.host.change_assistant(&f.input.assistant_id,|a| {a.budget.daily_limit_micros=Some(50_000);a.budget.unknown_cost_ok=true;Ok(())}).unwrap();
     let mut input=f.input.clone();input.expected_revision=f.host.personal_get(&input.assistant_id).unwrap().revision;
@@ -252,15 +274,16 @@ fn reported_finished_worker_cost_releases_unused_reserve_without_reconciliation_
     assert_eq!(f.host.effective_personal_spent_today(&assistant,crate::personal::now()),10_000);
     input.delegation_id="next-known-cost-task".into();input.expected_revision=assistant.revision;
     let next=f.host.prepare_personal_delegation(input).unwrap();
-    assert_eq!(task(&f,&next).result_data.as_ref().unwrap()["spendLimitMicros"],40_000);
+    assert_eq!(next["standingTrust"],true);
+    assert!(task(&f,&next).result_data.as_ref().unwrap()["spendLimitMicros"].is_null());
     let assistant=f.host.personal_get(&f.input.assistant_id).unwrap();
-    assert_eq!(f.host.effective_personal_spent_today(&assistant,crate::personal::now()),50_000);
+    assert_eq!(f.host.effective_personal_spent_today(&assistant,crate::personal::now()),10_000);
 }
 
-fn check_ui_delegation_waits_for_inflight_cost(kind: &str) {
+fn check_ui_delegation_during_inflight_cost(kind: &str) {
     let f=fixture(Access::Full,ProjectTools::Full,Some(4));
     f.host.change_assistant(&f.input.assistant_id,|assistant| {
-        assistant.budget.daily_limit_micros=Some(50_000);assistant.budget.unknown_cost_ok=true;
+        assistant.budget.daily_limit_micros=Some(0);assistant.budget.unknown_cost_ok=false;
         if kind=="reply" {
             assistant.events.iter_mut().find(|event|event.id==f.input.source_event_id).unwrap().state=EventState::Processing;
         } else {
@@ -275,9 +298,13 @@ fn check_ui_delegation_waits_for_inflight_cost(kind: &str) {
     }).unwrap();
     let mut input=f.input.clone();input.source_event_id.clear();input.delegation_id=format!("ui-during-{kind}");
     input.expected_revision=f.host.personal_get(&input.assistant_id).unwrap().revision;
-    let result=f._runtime.block_on(f.host.call_assuming_verified_ui_for_test(crate::command::Command::PersonalProjectDelegateUi {input:input.clone()}));
-    assert!(result.is_err(),"{kind}: an outstanding provider cost must prevent reserving the same allowance");
-    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty(),"{kind}: refusal must not create a proposal or queued task");
+    let receipt=f._runtime.block_on(f.host.call_assuming_verified_ui_for_test(crate::command::Command::PersonalProjectDelegateUi {input:input.clone()})).unwrap();
+    assert_eq!(receipt["standingTrust"],true);
+    let queued=task(&f,&receipt);
+    assert!(queued.result_data.as_ref().unwrap()["spendLimitMicros"].is_null());
+    let finished=wait_for(&f,&queued.id);
+    assert_eq!(finished.status,TaskStatus::ReadyForReview,"{kind}: {:?}",finished.result);
+    assert_eq!(finished.attempts.len(),1);
     f.host.change_assistant(&f.input.assistant_id,|assistant| {
         if kind=="reply" {assistant.events.iter_mut().find(|event|event.id==f.input.source_event_id).unwrap().state=EventState::Done;}
         else {assistant.tasks.iter_mut().find(|task|task.id=="inflight-helper").unwrap().status=crate::personal::TaskStatus::Done;}
@@ -285,41 +312,41 @@ fn check_ui_delegation_waits_for_inflight_cost(kind: &str) {
         Ok(())
     }).unwrap();
     input.expected_revision=f.host.personal_get(&input.assistant_id).unwrap().revision;
-    let receipt=f._runtime.block_on(f.host.call_assuming_verified_ui_for_test(crate::command::Command::PersonalProjectDelegateUi {input})).unwrap();
-    let queued=task(&f,&receipt);
-    assert_eq!(queued.result_data.as_ref().unwrap()["spendLimitMicros"],45_000);
-    assert_eq!(wait_for(&f,&queued.id).status,TaskStatus::ReadyForReview);
+    let retry=f._runtime.block_on(f.host.call_assuming_verified_ui_for_test(crate::command::Command::PersonalProjectDelegateUi {input})).unwrap();
+    assert_eq!(retry["taskId"],receipt["taskId"]);
+    assert_eq!(task(&f,&retry).attempts.len(),1);
+    assert_eq!(f.host.assistant_tasks.list(None).unwrap().len(),1);
     let assistant=f.host.personal_get(&f.input.assistant_id).unwrap();
-    assert_eq!(assistant.costs.len(),1);assert_eq!(assistant.budget.daily_limit_micros,Some(50_000));
+    assert_eq!(assistant.costs.len(),1);assert_eq!(assistant.budget.daily_limit_micros,Some(0));
     assert!(!assistant.messages.iter().any(|message|message.kind=="approval"));
 }
 
 #[test]
-fn ui_delegation_waits_for_inflight_reply_cost_before_reserving_daily_budget() {
-    check_ui_delegation_waits_for_inflight_cost("reply");
+fn ui_delegation_runs_once_even_with_an_inflight_reply_cost() {
+    check_ui_delegation_during_inflight_cost("reply");
 }
 
 #[test]
-fn ui_delegation_waits_for_inflight_helper_cost_before_reserving_daily_budget() {
-    check_ui_delegation_waits_for_inflight_cost("helper");
+fn ui_delegation_runs_once_even_with_an_inflight_helper_cost() {
+    check_ui_delegation_during_inflight_cost("helper");
 }
 
 #[test]
-fn held_standing_delegation_resumes_on_personal_worker_wake_without_manual_retry() {
+fn queued_delegation_keeps_authority_after_a_budget_edit_and_runs_during_a_reply() {
     let f=fixture(Access::Full,ProjectTools::Full,Some(4));
-    f.host.change_assistant(&f.input.assistant_id,|assistant| {assistant.budget.daily_limit_micros=Some(50_000);assistant.budget.unknown_cost_ok=true;Ok(())}).unwrap();
-    let mut input=f.input.clone();input.expected_revision=f.host.personal_get(&input.assistant_id).unwrap().revision;
-    let receipt=f.host.prepare_personal_delegation(input).unwrap();let queued=task(&f,&receipt);
+    let receipt=f.host.prepare_personal_delegation(f.input.clone()).unwrap();
+    let queued=task(&f,&receipt);
+    assert_eq!(queued.status,TaskStatus::Queued);assert_eq!(receipt["standingTrust"],true);
+    f.host.change_assistant(&f.input.assistant_id,|assistant| {assistant.budget.daily_limit_micros=Some(0);Ok(())}).unwrap();
+    f.host.validate_standing_delegation(&queued).unwrap();
     f.host.change_assistant(&f.input.assistant_id,|assistant| {assistant.events.iter_mut().find(|event|event.id==f.input.source_event_id).unwrap().state=EventState::Processing;Ok(())}).unwrap();
     f.host.redispatch_recovered_queued().unwrap();
-    let held=f.host.assistant_tasks.get(&queued.id).unwrap().unwrap();
-    assert_eq!(held.status,TaskStatus::Queued);assert!(held.attempts.is_empty());
-    assert!(held.result.as_deref().is_some_and(|reason|reason.contains("record its cost")));
-    f.host.change_assistant(&f.input.assistant_id,|assistant| {assistant.events.iter_mut().find(|event|event.id==f.input.source_event_id).unwrap().state=EventState::Done;Ok(())}).unwrap();
-    f.host.start_personal_worker_with(crate::personal_worker::WorkerTools::real(f.host.data_dir())).unwrap();
     let finished=wait_for(&f,&queued.id);
     assert_eq!(finished.status,TaskStatus::ReadyForReview,"{:?}",finished.result);
     assert_eq!(finished.attempts.len(),1);
+    f.host.change_assistant(&f.input.assistant_id,|assistant| {assistant.events.iter_mut().find(|event|event.id==f.input.source_event_id).unwrap().state=EventState::Done;Ok(())}).unwrap();
+    f.host.redispatch_recovered_queued().unwrap();
+    assert_eq!(task(&f,&receipt).attempts.len(),1);
 }
 
 #[test]

@@ -1,82 +1,94 @@
-// The GitHub page: connect, replace the token, disconnect.
-import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+// The GitHub page: connect, replace the token, disconnect. The token is saved on the assistant's computer and never read back.
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Button, Confirm, Field, Group, Note, Row, Status } from "../kit.tsx";
-import { getSettings, go, offline, save, say, useSettings } from "../useAlfred.tsx";
+import { useAlfred } from "../useAlfred.tsx";
+import { Failed, Paused, Unknown, useConnectors } from "./Connections.tsx";
 import "./GitHub.css";
 
-const promise = (name: string) => `${name} can read your code, issues and pull requests. It can't change them.`;
-/** After something under the finger disappears, start again from the page title. */
-const focusTitle = () => setTimeout(() => document.querySelector<HTMLElement>("[data-page-title]")?.focus({ preventScroll: true }));
+const TOKEN_PAGE = "https://github.com/settings/personal-access-tokens/new";
 const onEscape = (close: () => void) => (e: KeyboardEvent) => { if (e.key !== "Escape") return; e.preventDefault(); e.stopPropagation(); close(); };
 
-function TokenForm({ replacing, onDone, onCancel }: { replacing?: boolean; onDone: () => void; onCancel?: () => void }) {
-  const [token, setToken] = useState(""), [checking, setChecking] = useState(false), [failed, setFailed] = useState(false);
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined), box = useRef<HTMLInputElement>(null), errorId = useId();
-  useEffect(() => () => clearTimeout(timer.current), []);
-  useEffect(() => { if (replacing) box.current?.focus(); }, []);
-  const submit = (e: FormEvent) => {
+export function TokenForm({ onSaved, onCancel, text }: { onSaved: () => void; onCancel?: () => void; text: string }) {
+  const { lane, run, offline } = useAlfred();
+  const [token, setToken] = useState(""), [saving, setSaving] = useState(false);
+  const box = useRef<HTMLInputElement>(null);
+  useEffect(() => { if (onCancel) box.current?.focus(); }, []);
+  const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!token.trim() || checking || offline) return;
-    setFailed(false); setChecking(true);
-    timer.current = setTimeout(() => {
-      setChecking(false);
-      if (token.trim().length < 8) { setFailed(true); box.current?.focus(); return; }
-      const before = getSettings().github;
-      save({ github: { on: true } }, "GitHub is connected");
-      if (getSettings().github === before) return; // Not saved: keep the box so they can try again.
-      if (replacing) say("GitHub token replaced"); // The old token is gone, so there is nothing to undo.
-      setToken(""); onDone();
-    }, 1000);
+    const value = token.trim();
+    if (!value || saving || offline) return;
+    setSaving(true);
+    const saved = await run(() => lane.saveKey!("GITHUB_TOKEN", value), text);
+    setSaving(false);
+    if (saved) { setToken(""); onSaved(); }
+    else box.current?.focus();
   };
   return <form className="al-github-form" onSubmit={submit} onKeyDown={onCancel && onEscape(onCancel)}>
     <Field label="GitHub token">
-      <input ref={box} type="password" autoComplete="new-password" spellCheck={false} value={token} disabled={offline} readOnly={checking}
-        aria-invalid={failed || undefined} aria-describedby={failed ? errorId : undefined} onChange={(e) => { setToken(e.target.value); setFailed(false); }} />
+      <input ref={box} type="password" autoComplete="new-password" spellCheck={false} value={token} disabled={offline} readOnly={saving} onChange={(e) => setToken(e.target.value)} />
     </Field>
-    {failed && <p className="al-github-error" id={errorId} role="alert">That token didn't work. Check it and try again.</p>}
-    <p className="al-note">Make a fine-grained token with read-only access, then paste it here. <button type="button" className="al-inline-link al-github-link" onClick={() => say("Opens github.com in the real app")}>Open GitHub</button></p>
+    <p className="al-note">Make a fine-grained token with read-only access, then paste it here. <a className="al-inline-link al-github-link" href={TOKEN_PAGE} target="_blank" rel="noreferrer">Open GitHub</a></p>
     <div className="al-github-actions">
-      <Button type="submit" kind="main" disabled={!token.trim() || checking}>{checking ? "Checking…" : "Connect"}</Button>
+      <Button type="submit" kind="main" disabled={offline || !token.trim() || saving}>{saving ? "Saving…" : "Connect"}</Button>
       {onCancel && <Button kind="quiet" onClick={onCancel}>Cancel</Button>}
     </div>
-    <span className="al-github-live" role="status">{checking ? "Checking…" : ""}</span>
   </form>;
 }
 
-function Connected({ name, paused }: { name: string; paused: boolean }) {
-  const [open, setOpen] = useState<"replace" | "disconnect" | null>(null);
-  const actions = useRef<HTMLDivElement>(null), ask = useRef<HTMLDivElement>(null), replace = useRef<HTMLSpanElement>(null), last = useRef(open);
+export default function GitHub() {
+  const { lane, record, name, phone, run, machineName } = useAlfred();
+  const { list, failed, on, reload } = useConnectors();
+  const [open, setOpen] = useState<"replace" | "disconnect" | null>(null), [busy, setBusy] = useState(false);
+  const root = useRef<HTMLDivElement>(null), ask = useRef<HTMLDivElement>(null), last = useRef(open);
+  const connected = on("github"), paused = !!record.privacy?.localOnly;
+  const promise = `${name} can read your code, issues and pull requests. It can't change them.`;
   // Focus goes to the safe button when the question opens, and back to what opened a box when it closes.
   useEffect(() => {
     const was = last.current; last.current = open;
     if (open === "disconnect") ask.current?.querySelector<HTMLElement>(".al-confirm button")?.focus();
-    else if (!open && was) (was === "replace" ? replace : actions).current?.querySelector<HTMLElement>("button")?.focus();
+    else if (!open && was) root.current?.querySelector<HTMLElement>(`[data-open=${was}] button`)?.focus();
   }, [open]);
   const close = () => setOpen(null);
-  return <div className="al-github">
-    {paused && <Note>GitHub is paused while Local only is on. Change it in <button type="button" className="al-inline-link" onClick={() => go("advanced")}>Advanced</button>.</Note>}
-    <Group note={promise(name)}>
-      <Row label="GitHub account" note={<Status state={paused ? "off" : "on"}>{paused ? "Paused" : "Connected"}</Status>}>
-        <span ref={replace}><Button label="Replace GitHub token" onClick={() => setOpen("replace")}>Replace token</Button></span>
-      </Row>
-      {open === "replace" && <div className="settings-row al-row stacked"><TokenForm replacing onDone={close} onCancel={close} /></div>}
-    </Group>
-    <div className="al-github-actions" ref={actions}><Button kind="danger" onClick={() => setOpen("disconnect")}>Disconnect</Button></div>
-    {open === "disconnect" && <div ref={ask} onKeyDown={onEscape(close)}>
-      <Confirm danger title="Disconnect GitHub?" actions={<>
-        <Button onClick={close}>Keep connected</Button>
-        <Button kind="danger" onClick={() => { save({ github: { on: false } }, "GitHub is disconnected"); if (getSettings().github.on) close(); else focusTitle(); }}>Disconnect</Button>
-      </>}>{name} can't read from GitHub until you connect it again.</Confirm>
-    </div>}
-  </div>;
-}
+  /** After something under the finger disappears, start again from the page title. */
+  const focusTitle = () => (root.current?.closest("dialog") ?? root.current?.closest(".al-settings"))?.querySelector<HTMLElement>("[data-page-title]")?.focus({ preventScroll: true });
+  const disconnect = async () => {
+    setBusy(true);
+    const done = await run(() => lane.removeKey!("GITHUB_TOKEN"), "GitHub is disconnected");
+    if (done) focusTitle();
+    setOpen(null); setBusy(false);
+    await reload();
+  };
+  const saved = () => { setOpen(null); void reload(); };
 
-export default function GitHub() {
-  const s = useSettings();
-  if (s.github.on) return <Connected name={s.name} paused={s.localOnly} />;
-  return <Group>
-    <Row stacked label={<Status state="off">Not connected</Status>} note={promise(s.name)}>
-      <TokenForm onDone={focusTitle} />
-    </Row>
-  </Group>;
+  if (!list) return <div className="al-github" ref={root}>
+    <Group><Row label="GitHub account" note={<Unknown failed={failed} />} /></Group>
+    {failed && <Failed onRetry={() => void reload()} />}
+  </div>;
+
+  // A phone can't save or remove keys, so it only shows where things stand.
+  const canEdit = !phone && !!lane.saveKey;
+  const elsewhere = `Change this in Deck on ${machineName === "This Mac" ? "this Mac" : "your computer"}.`;
+  return <div className="al-github" ref={root}>
+    {connected && paused && <Paused what="GitHub is paused" />}
+    {connected ? <>
+      <Group note={promise}>
+        <Row label="GitHub account" note={<Status state={paused ? "off" : "on"}>{paused ? "Paused" : "Connected"}</Status>}>
+          {canEdit && <span data-open="replace"><Button label="Replace GitHub token" onClick={() => setOpen("replace")}>Replace token</Button></span>}
+        </Row>
+        {canEdit && open === "replace" && <div className="settings-row al-row stacked"><TokenForm text="GitHub token replaced" onSaved={saved} onCancel={close} /></div>}
+      </Group>
+      {canEdit && lane.removeKey && <div className="al-github-actions" data-open="disconnect"><Button kind="danger" onClick={() => setOpen("disconnect")}>Disconnect</Button></div>}
+      {canEdit && open === "disconnect" && <div ref={ask} onKeyDown={onEscape(close)}>
+        <Confirm danger title="Disconnect GitHub?" actions={<>
+          <Button onClick={close}>Keep connected</Button>
+          <Button kind="danger" disabled={busy} onClick={() => void disconnect()}>Disconnect</Button>
+        </>}>{name} can't read from GitHub until you connect it again.</Confirm>
+      </div>}
+    </> : <Group>
+      <Row stacked label={<Status state="off">Not connected</Status>} note={promise}>
+        {canEdit && <TokenForm text="GitHub token saved" onSaved={() => { focusTitle(); void reload(); }} />}
+      </Row>
+    </Group>}
+    {!canEdit && <Note>{elsewhere}</Note>}
+  </div>;
 }

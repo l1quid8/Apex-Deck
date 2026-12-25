@@ -2,6 +2,4 @@
 .al-banner-words{display:flex;flex:1 1 220px;gap:10px;min-width:0;overflow-wrap:anywhere}
 .al-banner-words>svg{flex:none;margin-top:.25em;color:var(--warn)}
 .al-banner-button{display:inline-flex;flex:none;align-items:center;justify-content:center;gap:6px;margin-left:auto}
-.al-banner-button[aria-busy=true]>svg{animation:al-banner-spin .8s linear infinite}
-@keyframes al-banner-spin{to{transform:rotate(360deg)}}
 .ph-app .al-banner{margin:0 -16px;padding:4px 16px 12px;border-width:0 0 1px;border-radius:0}

@@ -177,11 +177,13 @@ pub enum Gate {
 /// message that started it, for "only when I say so".
 pub fn gate(assistant: &PersonalAssistant, task: &PersonalTask, asked: Option<&str>) -> Gate {
     let Some(op) = &task.operation else { return Gate::Refuse("The task has no operation.") };
+    // An admin tool only becomes a task when the Always ask list holds it.
+    if op.tool.starts_with("app.") { return Gate::Ask; }
     if assistant.privacy.local_only && uses_network(op) {
         return Gate::Refuse("Local-only mode is on, so nothing that uses the network runs.");
     }
     let folders: Vec<String> = if op.host == assistant.host_id {
-        assistant.allowed_folders.clone()
+        crate::alfred::projects::tool_folders(assistant)
     } else {
         assistant.machines.iter().filter(|m| m.host_id == op.host).map(|m| m.folder.clone()).collect()
     };
@@ -206,30 +208,51 @@ pub fn gate(assistant: &PersonalAssistant, task: &PersonalTask, asked: Option<&s
     for binding in assistant.projects.iter().filter(|binding| binding.project.host_id == op.host && (!chat || binding.project.cwd == op.cwd)) {
         match binding.tools {
             crate::personal_workspace::ProjectTools::Off => return Gate::Refuse("An assigned project's tools are off, so this assistant cannot run tools on this host."),
-            crate::personal_workspace::ProjectTools::Ask => project_asks = true,
+            // Ask first is about changes; reading a project never waits.
+            crate::personal_workspace::ProjectTools::Ask => project_asks |= class != ToolClass::Read,
             crate::personal_workspace::ProjectTools::Full => {},
         }
+    }
+    // A chat in a folder too wide to work in can be read and nothing else.
+    let chat_read = matches!(op.tool.as_str(), crate::personal_worker::rooms::READ | crate::personal_worker::rooms::STATUS);
+    if chat && !chat_read && op.host == assistant.host_id && !inside(&op.cwd, &op.cwd, &folders) {
+        return Gate::Refuse("That folder's threads can be read, but nothing in them can be changed.");
     }
     // A helper only ever reads (Dot's "research only reads").
     if task.kind == TaskKind::Helper && class != ToolClass::Read {
         return Gate::Refuse("A helper can only read, so it can't do that.");
     }
+    let held = crate::alfred::policy::asks_first(assistant, op).is_some();
     if crate::personal::permissions::full_access_operation(assistant,op) {
-        if (chat || op.tool==crate::personal_worker::COMMAND_TOOL) && !inside(&op.cwd,&op.cwd,&folders) {
+        if (op.tool==crate::personal_worker::COMMAND_TOOL) && !inside(&op.cwd,&op.cwd,&folders) {
             return Gate::Refuse("The operation's folder is outside this assistant's existing folder grants.");
         }
         if private {return Gate::Refuse("The operation reads outside this assistant's existing folder grants.")}
         if project_asks || profile_asks {return Gate::Refuse("This operation is outside the assistant's current project access.")}
+        if held {return Gate::Ask}
         return Gate::Run(ActionMode::Auto);
     }
+    // A confirmed global exception can satisfy Ask first on the local host.
+    // Never promote a pre-migration grant, a one-off approval, or delegation.
+    let global_allow = profile_asks && op.host == assistant.host_id
+        && assistant.profile.as_ref().is_some_and(|p| p.access == apex_core::Access::Ask)
+        && assistant.permissions.resolve(op, false, false).is_some_and(|grant| {
+            !grant.revoked && grant.confirmed_global
+                && grant.mode == crate::personal::permissions::GrantMode::Always
+                && grant.scope == crate::personal::permissions::Scope::AllProjects
+        })
+        && (match op.tool.as_str() {
+            crate::personal_worker::COMMAND_TOOL => inside(&op.cwd, &op.cwd, &folders),
+            "room.approve" | "room.deleteMany" => false,
+            "browser.open" => true,
+            _ => chat,
+        });
     let mode = operation_mode(assistant, op, class);
     if mode == ActionMode::OnRequest && assistant.permissions.resolve(op,false,false).is_some() && !crate::personal::permissions::explicit_request(assistant,task) {return Gate::Ask;}
     match mode {
         ActionMode::HandOff => Gate::HandOff,
         ActionMode::Ask => Gate::Ask,
-        _ if private || project_asks || profile_asks => Gate::Ask,
-        // Spending without asking needs a bounded budget to stay inside.
-        ActionMode::Auto if class == ToolClass::Spend && assistant.budget.daily_limit_micros.is_none() => Gate::Ask,
+        _ if held || private || ((project_asks || profile_asks) && !global_allow) => Gate::Ask,
         ActionMode::Auto => Gate::Run(mode),
         // The model only proposes these from a human message; `Target::gate`
         // holds them back when that message doesn't name the chat or bot.
@@ -263,7 +286,7 @@ mod tests {
     }
 
     #[test]
-    fn full_existing_read_connectors_bypass_legacy_preferences_and_retain_privacy_ceiling() {
+    fn full_read_connectors_respect_migrated_exceptions_and_retain_privacy_ceiling() {
         use crate::personal::permissions::{capability,marker,validate_marker,GrantMode,Scope};
         for tool in ["github.get","gmail.search","gmail.read","drive.search","drive.read"] {
             let mut assistant:PersonalAssistant=serde_json::from_value(serde_json::json!({"id":"a","name":"A","style":"","hostId":"h","workspaceConfigVersion":4,"profile":{"id":"worker","display_name":"Worker","backend":{"kind":"open_ai_compatible","base_url":"http://localhost","model":"m"},"access":"full"},"allowedFolders":[],"paused":false,"revision":1,"createdAt":0,"counters":{"message":0,"event":0,"task":0,"decision":0},"messages":[],"events":[],"tasks":[]})).unwrap();
@@ -271,7 +294,11 @@ mod tests {
             let task:PersonalTask=serde_json::from_value(serde_json::json!({"id":"pt-1","goal":"Read connected evidence","completionCriteria":[],"targetHost":"h","status":"queued","operation":operation,"fromEvent":"pe-1","maxAttempts":1,"createdAt":0,"updatedAt":0})).unwrap();
             assistant.modes.read=ActionMode::HandOff;
             assistant.permissions.set(capability(&operation),Scope::AllProjects,GrantMode::Ask,false).unwrap();
-            assert_eq!(gate(&assistant,&task,None),Gate::Run(ActionMode::Auto),"{tool}: saved Full must cover existing read adapters");
+            assert_eq!(gate(&assistant,&task,None),Gate::Ask,"{tool}: the saved restriction must carry over");
+            assert!(marker(&assistant,&task,false,true).is_err());
+            crate::alfred::policy::migrate(&mut assistant, 0);
+            assistant.policy.as_mut().unwrap().always_ask.retain(|ask| *ask != crate::alfred::policy::Ask::Reading);
+            assert_eq!(gate(&assistant,&task,None),Gate::Run(ActionMode::Auto),"{tool}: the user removed the exception");
             let authority=marker(&assistant,&task,false,true).unwrap().unwrap();validate_marker(&assistant,&task,&authority).unwrap();
             assistant.privacy.local_only=true;assert!(matches!(gate(&assistant,&task,None),Gate::Refuse(_)),"{tool}: local-only must still hold");
             assert!(validate_marker(&assistant,&task,&authority).is_err());
@@ -320,6 +347,35 @@ mod tests {
         assert_eq!(gate(&assistant,&task,None),Gate::Ask,"memory text cannot restore Full after a downgrade");
         assistant.projects[0].tools=crate::personal_workspace::ProjectTools::Off;
         assert!(matches!(gate(&assistant,&task,None),Gate::Refuse(_)),"memory text cannot override project Off");
+    }
+
+    #[test]
+    fn only_a_confirmed_global_grant_can_satisfy_ask_and_it_cannot_override_a_hold() {
+        use crate::personal::permissions::{Capability, GrantMode, Scope};
+        use crate::alfred::policy::{Ask, Policy};
+        let mut a: PersonalAssistant = serde_json::from_value(serde_json::json!({
+            "id":"a","name":"Assistant","style":"","hostId":"h","workspaceConfigVersion":4,
+            "profile":{"id":"worker","display_name":"Worker","backend":{"kind":"scripted"},"access":"ask"},
+            "allowedFolders":["/srv/a"],"paused":false,"revision":1,"createdAt":0,
+            "counters":{"message":0,"event":0,"task":0,"decision":0},"messages":[],"events":[],"tasks":[],
+            "projects":[{"project":{"hostId":"h","workspaceId":"w","cwd":"/srv/a"},"tools":"ask"}],
+            "permissions":{"revision":1,"grants":[{"id":"g","capability":"commandRun","scope":{"kind":"allProjects"},"mode":"always","delegate":false,"revoked":false}]}
+        })).unwrap();
+        let task: PersonalTask = serde_json::from_value(serde_json::json!({
+            "id":"pt-1","goal":"change","completionCriteria":[],"targetHost":"h","status":"queued",
+            "operation":op(&["touch","file"]),"fromEvent":"pe-1","maxAttempts":1,"createdAt":0,"updatedAt":0
+        })).unwrap();
+        assert_eq!(gate(&a,&task,None),Gate::Ask);
+        a.permissions.set(Capability::CommandRun,Scope::AllProjects,GrantMode::Always,false).unwrap();
+        assert_eq!(gate(&a,&task,None),Gate::Run(ActionMode::Auto));
+        a.policy = Some(Policy { always_ask: vec![Ask::Files], ..Policy::default() });
+        assert_eq!(gate(&a,&task,None),Gate::Ask);
+        a.policy.as_mut().unwrap().always_ask.clear();
+        a.profile.as_mut().unwrap().access = apex_core::Access::Read;
+        assert!(matches!(gate(&a,&task,None),Gate::Refuse(_)));
+        a.profile.as_mut().unwrap().access = apex_core::Access::Ask;
+        a.allowed_folders.clear();
+        assert_eq!(gate(&a,&task,None),Gate::Ask);
     }
 
     #[test]

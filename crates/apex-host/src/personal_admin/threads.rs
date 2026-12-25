@@ -12,11 +12,14 @@ impl Host {
     }
 
     pub(super) fn require_admin_thread_write(&self, owner: &str, id: &str, allow_archived: bool) -> Result<(), String> {
-        let (room, _) = self.personal_scoped_room(&self.personal_get(owner)?, id, allow_archived)
+        let assistant = self.personal_get(owner)?;
+        let (room, _) = self.personal_scoped_room(&assistant, id, allow_archived)
             .map_err(|_| ASSIGN_PROJECT.to_string())?;
-        if room.tools != crate::personal_workspace::ProjectTools::Full {
+        if room.tools != crate::personal_workspace::ProjectTools::Full
+            && !(room.tools == crate::personal_workspace::ProjectTools::Ask && ask_admin(&assistant)) {
             return Err("This project requires approval for that change.".into());
         }
+        crate::alfred::projects::may_work_in(&assistant, &room.project)?;
         Ok(())
     }
 
@@ -52,6 +55,7 @@ impl Host {
             .filter(|b| b.tools != crate::personal_workspace::ProjectTools::Off)
             .filter_map(|b| self.validate_project_binding(&assistant, b.clone()).ok())
             .filter(|b| project.is_none_or(|project| project == &b.project))
+            .filter(|b| crate::alfred::projects::may_work_in(&assistant, &b.project).is_ok())
             .filter(|b| {
                 requested
                     .as_ref()
@@ -61,7 +65,8 @@ impl Host {
         if eligible.next().is_some() {
             return Err("Choose which assigned project should own this thread".into());
         }
-        if chosen.tools != crate::personal_workspace::ProjectTools::Full {
+        if chosen.tools != crate::personal_workspace::ProjectTools::Full
+            && !(chosen.tools == crate::personal_workspace::ProjectTools::Ask && ask_admin(&assistant)) {
             return Err(
                 "This project requires approval. Use its existing thread creation request.".into(),
             );

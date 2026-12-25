@@ -1,5 +1,5 @@
 import { AlfredSettingsPhone } from "../alfred/AlfredSettings.tsx";
-import type { Place } from "../alfred/useAlfred.tsx";
+import { AlfredMemory } from "./AlfredMemory";
 import { useEffect, useState } from "react";
 import { ChevronRight, Settings } from "./icons";
 import { AssistantCreationDialog } from "../AssistantCreationDialog";
@@ -17,10 +17,11 @@ type Collection = ReturnType<typeof usePersonalAssistants>;
 export type EditorTarget = { routeId: string; hostId: string; assistant?: AssistantRef };
 const emptyProfiles: ParticipantConfig[] = [];
 
-export function PhoneAssistantRoster({ collection, hosts, onOpen }: {
+export function PhoneAssistantRoster({ collection, hosts, onOpen, onThread }: {
   collection: Collection;
   hosts: PhoneHost[];
   onOpen(): void;
+  onThread(id: string, source: EditorTarget): void;
 }) {
   const [target, setTarget] = useState<EditorTarget | null>(null);
   const [restoreError, setRestoreError] = useState("");
@@ -57,27 +58,29 @@ export function PhoneAssistantRoster({ collection, hosts, onOpen }: {
       }}>Restore {row.name} on {row.hostName}</button>)}
       {restoreError && <p role="alert">{restoreError}</p>}
     </details>}
-    {target && <PhoneAssistantEditor target={target} collection={collection} hosts={hosts} onOpen={open} onClose={() => setTarget(null)} />}
+    {target && <PhoneAssistantEditor target={target} collection={collection} hosts={hosts} onOpen={open} onClose={() => setTarget(null)} onThread={id => onThread(id, target)} />}
   </>;
 }
 
-export function PhoneAssistantEditor({ target, collection, hosts, onOpen, onClose, onPlace, onThread }: {
+export function PhoneAssistantEditor({ target, collection, hosts, onOpen, onClose, onThread }: {
   target: EditorTarget;
   collection: Collection;
   hosts: PhoneHost[];
   onOpen(ref: AssistantRef): void;
   onClose(): void;
-  onPlace?(place: Place): void;
-  onThread?(threadId: string): void;
+  onThread(threadId: string): void;
 }) {
   const route = collection.hosts.find(h => h.routeHostId === target.routeId && h.hostId === target.hostId);
   const backend = hosts.find(h => h.machine.id === route?.routeHostId)?.backend;
+  const editing = target.assistant ? collection.lane(target.assistant) : null;
+  const modern = !!editing?.home;
   const [snapshot, setSnapshot] = useState<{ backend: typeof backend; profiles: ParticipantConfig[]; projects: Workspace[] }>();
   const [problem, setProblem] = useState("");
+  const [memoryOpen, setMemoryOpen] = useState(false);
   useEffect(() => {
     let active = true;
     setProblem("");
-    if (backend) {
+    if (backend && !modern) {
       const owner = target.hostId;
       void Promise.all([backend.sessionLoad(), backend.call<ProjectMonitor[]>("monitor_list")])
         .then(([session, monitors]) => {
@@ -93,12 +96,15 @@ export function PhoneAssistantEditor({ target, collection, hosts, onOpen, onClos
         }).catch(error => { if (active) setProblem(String(error)); });
     }
     return () => { active = false; };
-  }, [backend, target]);
-  const editing = target.assistant ? collection.lane(target.assistant) : null;
+  }, [backend, target, modern]);
   const available = route?.state === "ready" || route?.state === "empty";
-  if (editing?.assistant && backend) return <AlfredSettingsPhone lane={editing} backend={backend} machineName={route?.name ?? editing.hostName} onClose={onClose} onRemoved={onClose} open={place => onPlace?.(place)} openThread={id => onThread?.(id)} />;
+  if (modern && editing?.assistant && backend) return <>
+    <AlfredSettingsPhone lane={editing} backend={backend} machineName={route?.name ?? editing.hostName}
+      onClose={onClose} onRemoved={onClose} open={place => { if (place === "memory") setMemoryOpen(true); }} openThread={onThread} />
+    {memoryOpen && <AlfredMemory lane={editing} onClose={() => setMemoryOpen(false)} />}
+  </>;
   return <AssistantCreationDialog title={target.assistant ? "Assistant settings" : "Add a teammate"} onClose={onClose}>
-      {!backend || !available || (target.assistant && !editing) ? <p role="alert">Reconnect the assistant’s machine to continue.</p>
+      {!backend || !available || (target.assistant && !editing?.assistant) ? <p role="alert">Reconnect the assistant’s machine to continue.</p>
         : problem ? <p role="alert">{problem}</p>
         : snapshot?.backend !== backend ? <p role="status">Loading this machine…</p>
         : <AssistantEditor key={target.assistant ? assistantIdentityKey(target.assistant) : target.hostId}

@@ -22,12 +22,14 @@ export type AlfredThreadNeed =
   | { kind: "approval"; request: string; participant: string; who: string; title: string; detail: string; risky: boolean }
   | { kind: "question"; request: string; participant: string; who: string; title: string; payload: unknown };
 export type AlfredHomeNeed = { id: string; threadId: string | null; threadTitle: string; projectName: string; why: string; since: number } & (
+  | { from: "waiting" }
   | { from: "thread"; need: AlfredThreadNeed }
-  | { from: "alfred"; decisionId: string; paramsHash: string; title: string; detail: string });
+  | { from: "alfred"; decisionId: string; decisionKind?: PersonalDecision["kind"]; paramsHash: string; title: string; detail: string; risky?: boolean });
 export type AlfredHomeWork = { threadId: string; title: string; who: string[]; projectName: string; at: number; progress: [number, number] | null; now: string | null; failed: boolean };
 export type AlfredHomeWatch = { id: string; title: string; note: string; on: boolean; repeats: boolean; threadId: string | null };
 export type AlfredHomeAction = { id: string; text: string; place: string; at: number; undo: string | null; undone: boolean; fixed: string | null };
-export type AlfredHome = { at: number; needs: AlfredHomeNeed[]; finished: AlfredHomeWork[]; running: AlfredHomeWork[]; watches: AlfredHomeWatch[]; actions: AlfredHomeAction[] };
+export type AlfredHomeJob = { id: string; workspace: string; thread: string | null; title: string; status: string; needsYou: boolean; listedInNeeds?: boolean; at: number };
+export type AlfredHome = { at: number; jobs?: AlfredHomeJob[]; needs: AlfredHomeNeed[]; finished: AlfredHomeWork[]; running: AlfredHomeWork[]; watches: AlfredHomeWatch[]; actions: AlfredHomeAction[] };
 export type ToolClass = "read" | "write" | "send" | "spend";
 /** Dot's four rule choices: do it without asking, only when I say so, ask first, hand it to me. */
 export type ActionMode = "auto" | "onRequest" | "ask" | "handOff";
@@ -67,7 +69,7 @@ export type StandingRule = { id: string; text: string; class: ToolClass; mode: A
 export type AssistantCapability = 'conversationRead' | 'fileRead' | 'statusRead' | 'threadCreate' | 'threadOrganize' | 'threadArchive' | 'threadTrash' | 'threadDelete' | 'participantAdd' | 'participantRemove' | 'agentAssign' | 'agentMessage' | 'workPause' | 'workResume' | 'fileEdit' | 'commandRun' | 'browserUse' | 'computerUse' | 'spend' | 'publish' | 'approvalDelegate';
 export type PermissionScope = {kind:'allProjects'} | {kind:'project';host:string;cwd:string} | {kind:'thread';host:string;cwd:string;thread:string};
 export type PersonalApprovalOptions = {decisionId:string;paramsHash:string;permissionRevision:number;capability:AssistantCapability;label:string;scopes:{scope:PermissionScope;label:string}[];reason?:string|null};
-export type CapabilityGrant = { id:string; capability:AssistantCapability; scope:PermissionScope; mode:'ask'|'onRequest'|'always'; delegate:boolean; revoked:boolean };
+export type CapabilityGrant = { id:string; capability:AssistantCapability; scope:PermissionScope; mode:'ask'|'onRequest'|'always'; delegate:boolean; revoked:boolean; confirmedGlobal?:boolean };
 export type PersonalSettings = {
   name: string; style: string; look?: AssistantLook;
   timezone: string; quietHours?: { start: string; end: string };
@@ -125,6 +127,7 @@ export type PersonalAssistantRecord = PersonalSettings & {
 
 /** Versioned transaction: callers retain the revision from their editor draft. */
 export type PersonalWorkspaceConfigure = {
+  folderGrant?: AssistantProjectBinding["project"];
   expectedRevision: number;
   avatar?: import("./assistantAvatar.ts").AvatarSelection;
   settings?: Omit<Partial<PersonalSettings>, 'quietHours'> & { policy?: import("./generated/protocol").AlfredPolicyPatch; quietHours?: PersonalSettings['quietHours'] | null };

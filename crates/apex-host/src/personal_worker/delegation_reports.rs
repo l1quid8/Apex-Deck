@@ -126,7 +126,9 @@ impl Host {
             if let Some(cost)=charge {a.add_cost(cost);}
             if publish {
                 let source=task.lineage.as_ref().map(|l|l.source_event_id.clone()).unwrap_or_else(||event.id.clone());
-                post(a,text,task.id.clone(),source,now());
+                let at=now();
+                post(a,text,task.id.clone(),source,at);
+                crate::alfred::interruptions::job_report(a,&task,attempt,at);
             }
             Ok(())
         })

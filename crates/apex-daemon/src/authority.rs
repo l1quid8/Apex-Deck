@@ -367,8 +367,12 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         PersonalAvatarStatus { .. } => None,
         PersonalAvatarCancel { .. } => None,
         PersonalAvatarAsset { .. } => None,
-        PersonalWorkspaceConfigure { .. } => None,
-        PersonalConfigure { .. } => None,
+        // A profile, a folder grant or a replacement exception list can widen access.
+        PersonalWorkspaceConfigure { input } if input.profile.is_some()
+            || input.folder_grant.is_some()
+            || input.settings.as_ref().is_some_and(|s| s.pointer("/policy/alwaysAsk").is_some()) => Raises,
+        PersonalConfigure { settings, .. } if settings.policy.as_ref().is_some_and(|p| p.always_ask.is_some()) => Raises,
+        PersonalWorkspaceConfigure { .. } | PersonalConfigure { .. } => None,
         PersonalPermissionSet { .. } => None,
         PersonalRuleAdd { .. } => None,
         PersonalRuleRemove { .. } => None,
@@ -466,8 +470,9 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         // A pull request's card in an assistant's conversation and its Ship it tap: a merge, never an access level.
         PersonalAdminTrustSet { .. } | PersonalAdminExecute { .. } | PersonalAdminUndo { .. } => Raises,
         PersonalShipOffers { .. } | PersonalShip { .. } => None,
-        // Reading the home, stopping a watch, and answering a card that can only add caution.
-        PersonalHome { .. } | PersonalWatchSet { .. } | PersonalProposalDecide { .. } => None,
+        // Resuming a saved schedule can re-enable unattended commands.
+        PersonalWatchSet { on: true, .. } => Raises,
+        PersonalHome { .. } | PersonalWatchSet { on: false, .. } | PersonalProposalDecide { .. } => None,
         ExportThread { .. } => None,
         SaveAttachment { .. } => None,
         CopyAttachment { .. } => None,
@@ -970,6 +975,22 @@ pub(crate) mod tests {
     fn a_paired_device_receives_every_event_but_quit() {
         for (event, paired) in events() {
             assert_eq!(may_receive(&event), paired, "{}", event.name());
+        }
+    }
+
+    #[test]
+    fn alfred_raising_commands_require_device_authority() {
+        for (name, patch) in [
+            ("personal_watch_set", json!({"on":true})),
+            ("personal_workspace_configure", json!({"profile":{"access":"full"}})),
+            ("personal_workspace_configure", json!({"settings":{"policy":{"alwaysAsk":[]}}})),
+            ("personal_configure", json!({"settings":{"policy":{"alwaysAsk":[]}}})),
+        ] {
+            let (_, _, mut args) = table().into_iter().find(|(n, _, _)| *n == name).unwrap();
+            let command = |args: &Value| Command::from_json(json!({"cmd":name,"args":args})).unwrap();
+            assert_eq!(access_effect(&command(&args)), AccessEffect::None, "{name}");
+            args.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
+            assert_eq!(access_effect(&command(&args)), AccessEffect::Raises, "{name}");
         }
     }
 

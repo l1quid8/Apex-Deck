@@ -27,8 +27,8 @@ class Part extends Component<{ name: string; children: ReactNode }, { error?: Er
 
 function Main() {
   const { record, policy, access, name, phone, open, go } = useAlfred(), quiet = record.quietHours;
-  const always = policy.alwaysAsk.length + policy.preferences.length, never = access === "ask" ? neverAsk(record).length : 0;
-  const exceptions = [always && `${always} always ask`, never && `${never} never ask`].filter(Boolean).join(", ");
+  const always = policy.alwaysAsk.length, never = access === "ask" ? neverAsk(record).length : 0;
+  const exceptions = [always && `${always} always ask`, never && `${never} never ask`, policy.preferences.length && `${policy.preferences.length} preferences`].filter(Boolean).join(", ");
   return <div className="al-page">
     <Group><Part name="Identity"><Identity /></Part></Group>
     <Group><Part name="Model"><Model /></Part></Group>

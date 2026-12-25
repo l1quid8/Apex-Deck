@@ -393,6 +393,18 @@ impl AssistantTasks {
         }
     }
 
+    /// Copy only summary fields. A status request must not clone execution logs or output.
+    pub(crate) fn alfred_jobs(&self, assistant: &crate::personal::PersonalAssistant, at: u64, needs: &[crate::alfred::home::HomeNeed]) -> Vec<crate::alfred::home::Job> {
+        let document = self.inner.document.lock().unwrap();
+        let mut jobs: Vec<_> = document.tasks.values().filter(|t| !is_deleted(t)
+            && t.result_data.as_ref().is_none_or(|data| data["archivedAtMs"].is_null())
+            && t.lineage.as_ref().is_some_and(|l| l.assistant.assistant_id == assistant.id && l.assistant.host_id == assistant.host_id)
+            && t.announcement_gate.as_ref().is_none_or(|gate| gate.released_at_ms.is_some()))
+            .filter_map(|t| crate::alfred::home::Job::from_task(t, at, needs)).collect();
+        jobs.sort_by_key(|j| (!j.needs_you, std::cmp::Reverse(j.at)));
+        jobs
+    }
+
     pub fn list(&self, workspace_id: Option<&str>) -> Result<Vec<AssistantTask>, TaskError> {
         let document = self.inner.document.lock().unwrap();
         Ok(document
@@ -652,17 +664,6 @@ impl AssistantTasks {
         standing_budget_committed(&self.inner.document.lock().unwrap(), assistant, day, None)
     }
 
-    pub(crate) fn hold_standing_queue(&self, current: &AssistantTask, reason: &str) -> Result<AssistantTask, TaskError> {
-        let mut document=self.inner.document.lock().unwrap();let before=document.clone();
-        let task=document.tasks.get_mut(&current.id).ok_or_else(||TaskError::new(TaskErrorKind::NotFound,"Task not found."))?;
-        check_owner_revision(task,current.revision,&current.owner)?;
-        if task.status!=TaskStatus::Queued || !task.attempts.is_empty() || task.result_data.as_ref().is_none_or(|data|data["standingTrust"]!=true) {
-            return Err(TaskError::new(TaskErrorKind::InvalidTransition,"Only an unstarted standing delegation can wait for a provider cost."));
-        }
-        if task.result.as_deref()==Some(reason) {return Ok(task.clone())}
-        task.result=Some(reason.into());task.updated_at_ms=now_ms();
-        let held=task.clone();save_mutation(&self.inner,&mut document,before)?;Ok(held)
-    }
 
     /// Proactive proposals never dispatch until separately authorized.
     pub fn create_proposal(
@@ -1792,6 +1793,59 @@ fn now_ms() -> u64 {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn alfred_job_snapshot_tracks_pending_reviews_only_for_the_owning_assistant() {
+        let path = folder();
+        let store = AssistantTasks::open(ledger(&path)).unwrap();
+        let task = store.submit_human_request(request("brief-test", "Inspect"), "Inspect".into(), Some(destination())).unwrap();
+        let mut assistant: crate::personal::PersonalAssistant = serde_json::from_value(serde_json::json!({
+            "id":"a","hostId":"h","name":"A","style":"","profile":null,"allowedFolders":[],"paused":false,
+            "revision":1,"createdAt":0,"counters":{"message":0,"event":0,"task":0,"decision":0},
+            "messages":[],"events":[],"tasks":[]
+        })).unwrap();
+        assert!(store.alfred_jobs(&assistant, now_ms(), &[]).is_empty());
+        {
+            let mut doc = store.inner.document.lock().unwrap();
+            let job = doc.tasks.get_mut(&task.id).unwrap();
+            job.lineage = Some(AssistantLineage {
+                assistant: crate::personal_workspace::AssistantRef { host_id: "h".into(), assistant_id: "a".into() },
+                project: crate::personal_workspace::ProjectRef { host_id: "h".into(), workspace_id: owner().workspace_id, cwd: owner().cwd },
+                source_event_id: "e".into(), delegation_id: "d".into(),
+            });
+            job.status = TaskStatus::ReadyForReview;
+        }
+        let jobs = store.alfred_jobs(&assistant, now_ms(), &[]);
+        assert_eq!(jobs.len(), 1);
+        assert!(jobs[0].needs_you);
+        assert_eq!(jobs[0].status, "Ready for review");
+        let mut worker = store.inner.document.lock().unwrap().tasks[&task.id].clone();
+        worker.execution_thread_id = Some("thread".into());
+        worker.result_data = Some(serde_json::json!({"pendingQuestions":[{"request":"q1"}]}));
+        use crate::alfred::{board::Need, home::{HomeNeed, Job, NeedKind}};
+        let mut question = HomeNeed {
+            id: "thread:q1".into(), thread_id: Some("thread".into()), thread_title: String::new(),
+            project_name: String::new(), why: String::new(), since: 1,
+            need: NeedKind::Thread { need: Need::Question { request: "q1".into(), participant: "w".into(),
+                who: "Worker".into(), title: "Question".into(), payload: serde_json::Value::Null } },
+        };
+        let listed = |t: &AssistantTask, q: &HomeNeed| Job::from_task(t, now_ms(), std::slice::from_ref(q)).unwrap().listed_in_needs;
+        assert!(!listed(&worker, &question), "a review is separate from a question");
+        worker.status = TaskStatus::NeedsYou;
+        assert!(listed(&worker, &question));
+        question.thread_id = Some("other".into());
+        assert!(!listed(&worker, &question));
+        question.thread_id = Some("thread".into());
+        worker.result_data = Some(serde_json::json!({"pendingQuestions":[{"request":"q2"}]}));
+        assert!(!listed(&worker, &question));
+        assistant.host_id = "different".into();
+        assert!(store.alfred_jobs(&assistant, now_ms(), &[]).is_empty());
+        assistant.host_id = "h".into();
+        store.inner.document.lock().unwrap().tasks.get_mut(&task.id).unwrap().result_data = Some(serde_json::json!({"archivedAtMs":1}));
+        assert!(store.alfred_jobs(&assistant, now_ms(), &[]).is_empty());
+        store.inner.document.lock().unwrap().tasks.get_mut(&task.id).unwrap().result_data = Some(serde_json::json!({"deletedAtMs":1}));
+        assert!(store.alfred_jobs(&assistant, now_ms(), &[]).is_empty());
+    }
 
     #[test]
     fn deleted_task_authority_cannot_start_an_attempt() {

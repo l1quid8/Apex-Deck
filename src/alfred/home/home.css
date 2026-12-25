@@ -8,12 +8,15 @@
 .al-need{display:flex;flex-direction:column;gap:10px;min-width:0;padding:15px 16px;border:1px solid var(--line);border-radius:14px;background:var(--panel)}
 .al-need h4{font-size:14px;font-weight:600;line-height:1.4;overflow-wrap:anywhere}
 .al-need>p{color:color-mix(in srgb,var(--text) 82%,transparent)}
-.al-need-head{display:flex;gap:11px;align-items:flex-start;min-width:0}
-.al-need-head>div{min-width:0}
+.al-need-head{display:flex;flex-direction:column;align-items:flex-start;min-width:0}
 .al-home .al-from{display:block;max-width:100%;padding:0;border:0;background:none;color:var(--muted);font-size:12.5px;text-align:left;overflow-wrap:anywhere;cursor:pointer}
 .al-home :is(.al-from,.al-more,.al-brief-more button):hover{color:var(--text);text-decoration:underline;text-underline-offset:3px;background:none}
 .al-need-actions{display:flex;flex-wrap:wrap;gap:8px}
-.al-need-actions .al-button{min-height:32px;border-radius:9px;padding:5px 13px}
+.al-need-actions .al-button{min-height:32px;max-width:100%;border-radius:9px;padding:5px 13px;white-space:normal;overflow-wrap:anywhere}
+.al-slot{display:contents}
+.al-text{white-space:pre-wrap;overflow-wrap:anywhere}
+.al-need .settings-confirm{margin:0}
+.al-problem{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;color:var(--warn)}
 .al-need-why{color:var(--muted);font-size:12px}
 .al-need-facts summary{width:max-content;color:var(--muted);font-size:12.5px;cursor:pointer}
 .al-need-facts summary:hover{color:var(--text)}
@@ -22,9 +25,9 @@
 .al-need-change{display:flex;flex-direction:column;gap:10px}
 .al-need-change label{display:flex;flex-direction:column;gap:6px;font-size:13px;font-weight:600}
 .al-need-change textarea{box-sizing:border-box;width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text);font:inherit;font-weight:400;resize:vertical}
-.al-need.is-done{flex-direction:row;align-items:flex-start;gap:12px;padding:10px 0;border:0;border-radius:0;background:none}
+.al-need.is-done{flex-direction:row;flex-wrap:wrap;align-items:flex-start;gap:12px;padding:10px 0;border:0;border-radius:0;background:none}
 .al-need.is-done .al-mark{margin-top:5px}
-.al-need-result{flex:1;min-width:0;color:var(--muted);overflow-wrap:anywhere}
+.al-need-result{flex:1 1 10em;min-width:0;color:var(--muted);overflow-wrap:anywhere}
 .al-need-result:focus{outline:none}
 .al-need-result strong{display:block;color:var(--text);font-weight:500}
 .al-home.al-home .al-work>h4{margin-bottom:4px;font-size:13px;font-weight:600;color:var(--muted)}
@@ -78,10 +81,10 @@
 .ph-app .al-need{gap:12px;padding:16px;border-radius:20px}
 .ph-app .al-need.is-done{padding:6px 0}
 .ph-app .al-need h4{font-size:16px}
-.ph-app .al-home .al-from{min-height:0;padding:3px 0;font-size:14px}
+.ph-app .al-home .al-from{min-height:44px;font-size:14px}
 .ph-app .al-need-actions .al-button{min-height:44px;border-radius:12px;padding-inline:16px}
 .ph-app :is(.al-need-facts summary,.al-need-why,.al-work-row small){font-size:13.5px}
-.ph-app .al-need-facts summary{padding:8px 0}
+.ph-app .al-need-facts summary{box-sizing:border-box;width:auto;min-height:44px;padding:12px 0}
 .ph-app .al-need-facts :is(ul,code){font-size:14px}
 .ph-app .al-need-change textarea{font-size:16px}
 .ph-app .al-work>h4{font-size:14px}
@@ -89,6 +92,7 @@
 .ph-app .al-work-row>svg{display:none}
 .ph-app .al-home :is(.al-more,.al-brief-more button){min-height:44px;font-size:15px}
 .al-mark.is-check{display:block;color:var(--accent)}
+.al-mark.is-failed{display:block;color:var(--warn)}
 .assistant-workspace .assistant-conversation:has(.al-pill-line):has(>.assistant-thread-composer:not([hidden])) .apex-agent-tabpanel{padding-bottom:calc(var(--assistant-browser-bottom,112px) + 52px)}
 .al-offline{color:var(--warn)}
 .al-home.al-home small{font-size:12px}

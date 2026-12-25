@@ -1,7 +1,7 @@
 .al-photo-top{display:flex;flex-direction:column;align-items:center;gap:12px}
 .al-photo-preview{display:block;width:96px;height:96px}
-.al-photo-preview>.identicon{width:96px;height:96px;box-sizing:border-box;border-radius:20px;--cell:14px;--gap:3px}
-.al-photo-preview>img,.al-photo-result>img{width:96px;height:96px;border-radius:20px;object-fit:cover}
+.al-photo-preview>.identicon{overflow:hidden;width:96px;height:96px;box-sizing:border-box;border-radius:20px;--cell:14px;--gap:3px}
+.al-photo-result>img{width:96px;height:96px;border-radius:20px;object-fit:cover}
 fieldset.al-photo-color{margin:0;border-width:1px 0 0;min-width:0}
 .al-photo-color .hex-picker-row{gap:8px}
 /* "Color" reads like the other row names. The hint only shows when a colour is too dark to read. */
@@ -11,6 +11,8 @@ fieldset.al-photo-color{margin:0;border-width:1px 0 0;min-width:0}
 .al-photo-color .hex-hint{font-size:12px}
 .al-photo-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 .al-photo-result{display:flex;flex-wrap:wrap;align-items:center;gap:16px}
+.al-photo-result>span{color:var(--muted)}
+.al-photo-ask{align-self:stretch;min-width:0}
 .ph-app .al-photo-color .hex-swatch{width:44px;height:44px}
 .ph-app .al-photo-color .hex-swatch>span{width:28px;height:28px}
 .ph-app .al-photo-color .hex-well{width:44px;height:44px}

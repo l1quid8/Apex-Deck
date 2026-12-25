@@ -259,6 +259,9 @@ pub struct Schedule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_at: Option<u64>,
     pub status: ScheduleStatus,
+    /// Turned off by the user. `status` stays `proposed` so nothing, an older service included, runs it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
     pub created_at: u64,
     /// What the user confirmed: the operation every firing runs.
     pub params_hash: String,
@@ -912,15 +915,16 @@ impl PersonalAssistant {
 
     /// Local wall-clock minutes since midnight for a UTC time in ms.
     pub fn local_minutes(&self, at: u64) -> u32 {
-        let local = at as i64 / 60_000 + i64::from(self.utc_offset_minutes);
-        local.rem_euclid(24 * 60) as u32
+        crate::alfred::interruptions::local_minutes(&self.time_zone(), at)
     }
 
     /// The UTC ms when today's local day started.
     pub fn local_day_start(&self, at: u64) -> u64 {
-        let offset = i64::from(self.utc_offset_minutes) * 60_000;
-        let local = at as i64 + offset;
-        (local - local.rem_euclid(86_400_000) - offset).max(0) as u64
+        crate::alfred::interruptions::day_start(&self.time_zone(), at)
+    }
+
+    pub(crate) fn time_zone(&self) -> jiff::tz::TimeZone {
+        crate::alfred::interruptions::time_zone(&self.timezone, self.utc_offset_minutes)
     }
 
     pub(crate) fn add_cost(&mut self, entry: CostEntry) {
@@ -1436,11 +1440,12 @@ impl crate::Host {
                 policy: None,
             };
             let mut assistant = assistant;
+            crate::alfred::policy::migrate(&mut assistant, at);
             if let Some(mut look) = input.look { if image.is_some() && (look.image.is_none() || look.image == image) {look.image=None;look.kind=None;} assistant.look = Some(crate::personal_workspace::merge_look(&assistant,look)?); }
-            if let Some(projects) = input.projects { assistant.projects = self.workspace_projects(&assistant,projects)?; }
             if let Some(image) = image {let look=assistant.look.get_or_insert_with(Look::default);look.kind=Some(crate::personal_workspace::AvatarKind::Image);look.image=Some(image);}
             if let Some(draft)=input.avatar_draft_id {assistant.costs.extend(self.avatar_creation_costs_locked(&draft)?);assistant.extra.insert("avatarCreationDraftId".into(),serde_json::Value::String(draft));}
             assistant.workspace_config_version=input.workspace_version;
+            self.keep_alfred_projects(&mut assistant);
             let intro = format!(
                 "Hi, I'm {name}. I can follow an assigned thread and come back here when something needs you. \
                  I can keep watching after you close Apex while my home machine is awake and its Apex service is running. \

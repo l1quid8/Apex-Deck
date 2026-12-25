@@ -48,6 +48,8 @@ const DEFAULT_BASE: &str = "https://api.sendblue.co";
 /// One poll every five seconds. Sendblue publishes no poll rate limit for this
 /// endpoint, so the poller backs off whenever a `429` says to.
 const POLL_MS: u64 = 5_000;
+/// How soon to look again while a text from the phone is still being answered.
+const REPLY_CHECK_MS: u64 = 1_000;
 /// Handles remembered so a replayed poll is never a second request.
 const MAX_SEEN: usize = 2_000;
 /// Messages remembered as already texted.
@@ -368,6 +370,9 @@ pub(crate) fn with_reply_context(text: &str, parent: &CachedMessage, assistant_n
 pub(crate) struct Schedule {
     next_poll: AtomicU64,
     running: AtomicBool,
+    /// When the early delivery pass is due, and when the next full one is.
+    quick_at: AtomicU64,
+    full_at: AtomicU64,
     pub(crate) presence: crate::personal_sendblue_presence::PresenceTracker,
 }
 
@@ -387,7 +392,13 @@ impl Schedule {
     }
     /// Poll now: settings changed.
     fn wake(&self, at: u64) {
+        self.full_at.store(at, Ordering::SeqCst);
         self.next_poll.store(at, Ordering::SeqCst);
+    }
+    /// An early pass that only looks for a reply to send, so that without the
+    /// stream Sendblue is still not asked more often than every `POLL_MS`.
+    fn delivery_only(&self, at: u64) -> bool {
+        at >= self.quick_at.load(Ordering::SeqCst) && at < self.full_at.load(Ordering::SeqCst)
     }
     /// When the next pass is due.
     pub(crate) fn wait(&self, at: u64) -> u64 {
@@ -1195,6 +1206,10 @@ pub(crate) fn pending(assistant: &PersonalAssistant, tracked: &HashSet<String>, 
         if !tracked.contains(event) {
             continue;
         }
+        let asked = assistant.events.iter().find(|known| known.id == event).map(|known| known.received_at);
+        if crate::alfred::interruptions::holds_text(assistant, message, asked, now()) || answered_approval(assistant, message) {
+            continue;
+        }
         if state.sent.iter().chain(state.unclear.iter()).any(|done| done == &message.id) {
             continue;
         }
@@ -1460,6 +1475,26 @@ fn deadline_covered_by_task_update(
     })
 }
 
+/// "Waiting for your OK" is not news once the OK was given or withdrawn.
+fn answered_approval(assistant: &PersonalAssistant, message: &PersonalMessage) -> bool {
+    message.kind == "approval"
+        && message.task_id.as_deref()
+            .and_then(|id| assistant.tasks.iter().find(|task| task.id == id))
+            .and_then(|task| task.decision.as_ref())
+            .is_some_and(|decision| decision.status != crate::personal::DecisionStatus::Open)
+}
+
+/// Whether the conversation line behind a notice already goes to the phone.
+fn covered_by_text(assistant: &PersonalAssistant, tracked: &HashSet<String>, state: &State, notice: &Notice) -> bool {
+    let watch = notice.fingerprint.strip_prefix("watch-ask:").or_else(|| notice.fingerprint.strip_prefix("watch:"));
+    let coming: HashSet<String> = pending(assistant, tracked, state).into_iter().map(|out| out.id).collect();
+    assistant.messages.iter().any(|message| {
+        (watch == Some(message.id.as_str())
+            || (notice.task_id.is_some() && message.task_id == notice.task_id && message.at == notice.at))
+            && (coming.contains(&message.id) || state.sent.contains(&message.id))
+    })
+}
+
 /// Whether the request behind a message ended in failure.
 fn event_failed(assistant: &PersonalAssistant, event_id: &str) -> bool {
     assistant.events.iter().any(|event| event.id == event_id && event.state == EventState::Failed)
@@ -1647,7 +1682,9 @@ impl Host {
         self.sendblue_stream.begin_pass();
         // With the live stream up, texts ring the doorbell and this fetch is
         // only a safety net; replies still go out on every pass.
-        let fetch = self.sendblue_stream.fetch_due(at);
+        let delivery_only = !self.sendblue_stream.connected() && self.sendblue.delivery_only(at);
+        let fetch = !delivery_only && self.sendblue_stream.fetch_due(at);
+        let mut awaiting_reply = false;
         let assistants = match self.personal_list() {
             Ok(assistants) => assistants,
             Err(error) => {
@@ -1674,12 +1711,30 @@ impl Host {
                     eprintln!("Sendblue: {error}");
                 }
             }
-            if let Err(error) = self.sendblue_deliver(&assistant, &path).await {
-                eprintln!("Sendblue: {error}");
+            match self.sendblue_deliver(&assistant, &path).await {
+                Ok(active) => awaiting_reply |= active,
+                Err(error) => eprintln!("Sendblue: {error}"),
             }
         }
         // Nothing switched on: one look a minute is enough to notice a change.
-        self.sendblue.defer(if enabled == 0 { at + 60_000 } else { self.sendblue_stream.next_pass(now(), at + POLL_MS) });
+        if enabled == 0 {
+            self.sendblue.defer(at + 60_000);
+            return;
+        }
+        if !delivery_only {
+            self.sendblue.full_at.store(at + POLL_MS, Ordering::SeqCst);
+        }
+        let mut regular = self.sendblue.full_at.load(Ordering::SeqCst);
+        if awaiting_reply {
+            let quick = now() + REPLY_CHECK_MS;
+            self.sendblue.quick_at.store(quick, Ordering::SeqCst);
+            regular = regular.min(quick);
+        }
+        self.sendblue.defer(self.sendblue_stream.next_pass(now(), regular));
+        // The worker went to sleep on the slower time, so have it look again.
+        if awaiting_reply {
+            self.personal_wake.notify_one();
+        }
     }
 
     /// Why this machine won't poll right now, if it won't.
@@ -2201,19 +2256,20 @@ impl Host {
     /// messages never come through here, because only this bridge's requests
     /// are tracked. Each part is recorded before its one attempt and is never
     /// repeated: a reply that may not have arrived is reported, not resent.
-    async fn sendblue_deliver(self: &Arc<Self>, assistant: &PersonalAssistant, path: &PathBuf) -> Result<(), String> {
+    async fn sendblue_deliver(self: &Arc<Self>, assistant: &PersonalAssistant, path: &PathBuf) -> Result<bool, String> {
         // Before waiting for the lock: most passes have nothing to say.
+        // The result says whether a reply is still being worked on.
         if self.sendblue_off(assistant) {
-            return Ok(());
+            return Ok(false);
         }
-        let Some(keys) = Keys::load() else { return Ok(()) };
+        let Some(keys) = Keys::load() else { return Ok(false) };
         let lock = self.sendblue_lock(&assistant.id);
         let _guard = lock.lock().await;
         // Settings can change while this waits. The reply goes out from the line
         // that is saved now, not the one saved when the pass began.
         let assistant = self.personal_get(&assistant.id)?;
         if self.sendblue_off(&assistant) {
-            return Ok(());
+            return Ok(false);
         }
         let cfg = Configure::load(&assistant);
         let mut state = read_state(path);
@@ -2236,7 +2292,7 @@ impl Host {
                 .presence
                 .sync_after_deliver(&assistant.id, &api_base, &keys, &cfg, false, false, false)
                 .await;
-            return Ok(());
+            return Ok(false);
         }
         let mut remaining = PER_PASS;
         for outgoing in pending(&assistant, &tracked_ids, &state) {
@@ -2287,7 +2343,7 @@ impl Host {
             }
             if failed {
                 write_state(path, &state)?;
-                return Ok(());
+                return Ok(false);
             }
             push_bounded(&mut state.sent, outgoing.id, MAX_SENT);
             write_state(path, &state)?;
@@ -2302,7 +2358,7 @@ impl Host {
             .presence
             .sync_after_deliver(&latest.id, &api_base, &keys, &cfg, active_work, more_pending, adopt)
             .await;
-        Ok(())
+        Ok(active_work || more_pending)
     }
 
     /// Mirror the notices the phone would have pushed, when the assistant asked
@@ -2314,7 +2370,12 @@ impl Host {
             return;
         }
         let Some(keys) = Keys::load() else { return };
+        // What is due together, such as everything quiet hours held, goes as one text.
+        let mut due: std::collections::BTreeMap<String, Vec<Notice>> = Default::default();
         for (assistant_id, notice) in urgent {
+            due.entry(assistant_id).or_default().push(notice);
+        }
+        for (assistant_id, notices) in due {
             let Ok(assistant) = self.personal_get(&assistant_id) else { continue };
             let cfg = Configure::load(&assistant);
             if !cfg.enabled || cfg.notices != NoticeMode::Urgent || !cfg.ready() {
@@ -2327,10 +2388,6 @@ impl Host {
             let lock = self.sendblue_lock(&assistant.id);
             let _guard = lock.lock().await;
             let mut state = read_state(&path);
-            let key = format!("notice-{}", notice.id);
-            if state.sent.iter().any(|sent| sent == &key) {
-                continue;
-            }
             let tracked_ids = tracked(&assistant, &state, |task_id| {
                 self.assistant_tasks
                     .get(task_id)
@@ -2338,21 +2395,41 @@ impl Host {
                     .flatten()
                     .and_then(|task| task.lineage.map(|lineage| lineage.source_event_id))
             });
-            if deadline_covered_by_task_update(&assistant, &tracked_ids, &state, &notice) {
-                push_bounded(&mut state.sent, key, MAX_SENT);
-                let _ = write_state(&path, &state);
-                self.sendblue.wake(0);
-                continue;
+            let mut keys_due = Vec::new();
+            let mut lines = Vec::new();
+            for notice in notices {
+                let key = format!("notice-{}", notice.id);
+                if state.sent.iter().any(|sent| sent == &key) {
+                    continue;
+                }
+                if deadline_covered_by_task_update(&assistant, &tracked_ids, &state, &notice)
+                    || covered_by_text(&assistant, &tracked_ids, &state, &notice)
+                {
+                    push_bounded(&mut state.sent, key, MAX_SENT);
+                    let _ = write_state(&path, &state);
+                    self.sendblue.wake(0);
+                    self.personal_wake.notify_one();
+                    continue;
+                }
+                let line = plain_text(&notice.text);
+                if line.is_empty() {
+                    continue;
+                }
+                keys_due.push(key);
+                lines.push(line);
             }
-            let text = plain_text(&notice.text);
-            if text.is_empty() {
-                continue;
-            }
-            if let Ok(handle) = send_text(&base(), &keys, &cfg, &cfg.owner_number, &text, &format!("apex-{}-{}", safe_name(&assistant.id), safe_name(&key))).await {
+            let text = match lines.as_slice() {
+                [] => continue,
+                [one] => one.clone(),
+                many => format!("{} things need you:\n- {}", many.len(), many.join("\n- ")),
+            };
+            if let Ok(handle) = send_text(&base(), &keys, &cfg, &cfg.owner_number, &text, &format!("apex-{}-{}", safe_name(&assistant.id), safe_name(&keys_due[0]))).await {
                 if let Some(message_handle) = handle.as_deref() {
                     remember_message(&mut state.history, message_handle, "assistant", &text);
                 }
-                push_bounded(&mut state.sent, key, MAX_SENT);
+                for key in keys_due {
+                    push_bounded(&mut state.sent, key, MAX_SENT);
+                }
                 let _ = write_state(&path, &state);
             }
         }

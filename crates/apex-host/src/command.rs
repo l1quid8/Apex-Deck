@@ -4387,8 +4387,11 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 321);
+        assert_eq!(names.len(), 324);
         for name in [
+            "personal_home",
+            "personal_watch_set",
+            "personal_proposal_decide",
             "worktree_managed",
             "folder_create",
             "settings_telemetry_layer_set",

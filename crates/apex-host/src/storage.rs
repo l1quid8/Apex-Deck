@@ -425,6 +425,8 @@ pub struct Store {
     // Hold only this gate while the broker admits a print turn. Unrelated
     // room and settings writes can proceed while the broker is responding.
     profile_changes: RwLock<()>,
+    /// Counts saves that can change which projects this machine knows.
+    catalog_generation: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     fail_room_save: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -444,6 +446,7 @@ impl Store {
             root,
             writes: Mutex::new(()),
             profile_changes: RwLock::new(()),
+            catalog_generation: Default::default(),
             #[cfg(test)]
             fail_room_save: Default::default(),
             #[cfg(test)]
@@ -545,7 +548,18 @@ impl Store {
             sync_directory(parent)?;
             Ok(())
         })();
+        if matches!(path.file_name().and_then(|n| n.to_str()), Some("session.json" | "lifecycle-v1.json" | "monitor.json")) {
+            self.catalog_changed();
+        }
         result.map_err(|e| format!("Could not save data: {e}"))
+    }
+
+    pub(crate) fn catalog_generation(&self) -> u64 {
+        self.catalog_generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn catalog_changed(&self) {
+        self.catalog_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn session(&self) -> Result<Option<serde_json::Value>, String> {
@@ -994,8 +1008,10 @@ impl Store {
     }
 
     fn write_room_authorities(&self, entries: serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
-        RoomAuthorityDocument(entries).write_to(&self.root.join(crate::legacy_import::ROOMS))
-            .map_err(|error| error.to_string())
+        let written = RoomAuthorityDocument(entries).write_to(&self.root.join(crate::legacy_import::ROOMS))
+            .map_err(|error| error.to_string());
+        self.catalog_changed();
+        written
     }
 
     fn save_room_authority(&self,id:&str,room:&SavedRoom)->Result<(),String>{
@@ -1063,6 +1079,7 @@ impl Store {
             }
             Ok(())
         }).map_err(|error| error.to_string())?;
+        self.catalog_changed();
         Ok(outcome)
     }
 
@@ -2132,6 +2149,14 @@ impl RoomReader<'_> {
     }
 
     pub(crate) fn meta(&self, id: &str) -> Option<&ChatRoomMeta> { self.metas.get(id) }
+
+    /// The room file alone, for a caller that keeps it and applies `settled` on each use.
+    pub(crate) fn file_room(&self, id: &str) -> Result<Option<SavedRoom>, String> { self.store.room_file(id) }
+
+    /// `room` as this read's manifest has it, as `room` would return it.
+    pub(crate) fn settled(&self, id: &str, room: SavedRoom) -> Result<Option<SavedRoom>, String> {
+        self.store.settled_room(id, room, self.authority.get(id)?)
+    }
 
     /// The saved thread file for `id`, for a reader that keeps its own cache.
     pub(crate) fn file(&self, id: &str) -> PathBuf { self.store.room_path(id) }

@@ -4917,7 +4917,7 @@ mod tests {
     }
 
     fn unassign_projects(f: &Fixture, assistant: &str) -> Result<(), String> {
-        f.host.workspace_projects(&f.host.personal_get(assistant).unwrap(), vec![]).map(|_| ())
+        f.host.check_project_removals(&f.host.personal_get(assistant).unwrap(), &[])
     }
 
     #[test]

@@ -5,3 +5,5 @@
 .ph-app .al-model-link{padding-block:13px;margin-block:-13px}
 .al-row>:is([aria-label=Model],[aria-label=Thinking]){min-width:160px}
 .ph-app .al-row:has(>[aria-label=Model])>.settings-label{flex-basis:4em}
+/* A long model name wraps inside the pill instead of running off the side. */
+.al-pill>span{min-width:0;overflow-wrap:anywhere;text-align:left}

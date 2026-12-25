@@ -9,3 +9,4 @@
 .al-advanced-remove .al-confirm{margin:0 14px 14px}
 .ph-app .al-advanced-remove .al-confirm{margin:0 0 13px}
 .al-advanced-add .al-button{display:inline-flex;align-items:center;gap:6px}
+.al-advanced-remove .al-link:disabled{opacity:.55}

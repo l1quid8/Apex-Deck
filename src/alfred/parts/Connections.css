@@ -5,6 +5,13 @@
 .al-connections-computer .settings-label{flex:1 1 7em;min-width:0}
 .al-connections-ask{padding:0 12px 12px}
 .ph-app .al-connections-ask{padding:0 0 13px}
+.al-connections-failed{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.al-connections-failed>p{flex:1 1 12em;min-width:0}
+.al-connections-browser{box-sizing:border-box;width:min(900px,calc(100% - 32px));height:min(640px,calc(100% - 32px));max-width:none;max-height:none;padding:0;border:1px solid var(--line);border-radius:12px;background:var(--panel);color:var(--text);overflow:hidden}
+.ph-app .al-connections-browser{width:100%;height:var(--ph-height,100dvh);margin:0;padding:env(safe-area-inset-top) 0 0;border:0;border-radius:0}
+.ph-app .al-connections-browser .personal-browser{top:env(safe-area-inset-top)}
+.ph-app .al-connections-browser .personal-browser button{min-height:44px;min-width:44px}
+.ph-app .al-connections-browser .personal-browser input{min-height:44px;font-size:16px}
 /* Names keep whole words; a long account email wraps instead. */
 .al-link:has(>.al-connections-icon)>.settings-label{flex:1 1 0;min-width:min-content;overflow-wrap:normal;word-break:normal}
 .al-link:has(>.al-connections-icon)>.settings-label>*{overflow-wrap:normal;word-break:normal}

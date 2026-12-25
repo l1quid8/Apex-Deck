@@ -164,6 +164,10 @@ impl RoomHandle {
         let live = self.live.lock().unwrap();
         !live.view.approvals.is_empty() || !live.view.questions.is_empty()
     }
+    pub(crate) fn waits_for(&self, request: &str) -> bool {
+        let live = self.live.lock().unwrap();
+        live.view.approvals.iter().chain(&live.view.questions).any(|wait| wait["request"].as_str() == Some(request))
+    }
     /// When a worker last did something, and whether a command is still running.
     pub(crate) fn worker_activity(&self) -> (u64, bool) {
         let live = self.live.lock().unwrap();
@@ -241,8 +245,10 @@ pub struct Host {
     /// post a Deck note once the turn lets go of the thread.
     pub(crate) me: std::sync::OnceLock<std::sync::Weak<Host>>,
     pub(crate) reply_suggestions: crate::reply_suggestions::ReplySuggestions,
+    pub(crate) alfred_board: crate::alfred::board::Board,
     pub(crate) thread_titles: crate::thread_titles::ThreadTitles,
     pub(crate) ship_relay: crate::ship_relay::ShipRelay,
+    pub(crate) alfred_projects: crate::alfred::projects::State,
     pub(crate) search: crate::search::Search,
     snapshots: Arc<checkpoints::Snapshots>,
     quit: QuitGate,
@@ -552,6 +558,7 @@ impl Host {
             print_grants: crate::print_grants::PrintGrants::new(&paths.data),
             task_branches: Arc::new(crate::task_branches::TaskBranches::new(&paths.data)),
             me: std::sync::OnceLock::new(),
+            alfred_board: Default::default(),
             reply_suggestions: crate::reply_suggestions::ReplySuggestions::new(
                 &paths.data,
                 crate::reply_suggestions::Mode::from_settings(
@@ -560,6 +567,7 @@ impl Host {
             ),
             thread_titles: crate::thread_titles::ThreadTitles::new(),
             ship_relay: Default::default(),
+            alfred_projects: Default::default(),
             search: Default::default(),
             #[cfg(all(
                 target_os = "macos",
@@ -903,6 +911,9 @@ impl Host {
     }
 
     pub(crate) fn emit(&self, event: HostEvent) {
+        if let HostEvent::Room { room, event: what, .. } = &event {
+            self.observe_thread_board(room, what);
+        }
         self.events.emit(event);
     }
 
@@ -1019,7 +1030,9 @@ impl Host {
         let plan_off = handle.is_some_and(|handle| handle.live.lock().unwrap().observe(&event));
         if let Some(handle) = handle {
             self.observe_assistant_event(room, handle, &event, recovery_seq.unwrap_or(0));
+            self.interruptions_room_event(room, &event);
         }
+        self.watch_room_event(room, &event);
         let (plan_changes, plan_save) = handle
             .map(|handle| track_plan_runs(handle, &event, plan_off))
             .unwrap_or_default();
@@ -5371,6 +5384,24 @@ impl Host {
             .get(id)
             .is_some_and(|handle| handle.runtime.busy())
     }
+    /// `None` when nothing is running or waiting in the thread.
+    pub(crate) fn board_live(&self, id: &str) -> Option<crate::alfred::board::BoardLive> {
+        let handle = self.handle(id).ok()?;
+        let busy = handle.runtime.busy();
+        let live = handle.live.lock().unwrap();
+        let view = &live.view;
+        if !busy && view.active.is_empty() && view.approvals.is_empty() && view.questions.is_empty() {
+            return None;
+        }
+        Some(crate::alfred::board::BoardLive {
+            busy,
+            active: view.active.iter().cloned().collect(),
+            approvals: view.approvals.clone(),
+            questions: view.questions.clone(),
+            activity: view.activity.clone(),
+            progress: self.steps.snapshot(id),
+        })
+    }
     pub(crate) fn computer_participant_label(
         &self,
         thread: &str,
@@ -5745,15 +5776,11 @@ impl Host {
             if underlying.argv.get(2) != Some(expected) {
                 return Err("The underlying approval changed. Read it again.".into());
             }
+            crate::alfred::policy::approval_gate(assistant, task, &pending["action"])?;
             let requested = permissions::explicit_request(assistant, task);
             let full = permissions::full_access(assistant);
             let mut grants = if full {
-                permissions::full_delegated_authority(
-                    assistant,
-                    &underlying,
-                    pending["action"]["risky"] == true,
-                    self.effective_personal_spent_today(assistant, crate::personal::now()),
-                )?
+                permissions::full_delegated_authority(assistant, &underlying)?
             } else {
                 let (auth, delegation) = assistant.permissions.authorize_delegated(
                     &underlying,
@@ -5853,13 +5880,9 @@ impl Host {
             if underlying.argv.get(2) != Some(expected) {
                 return Err("The underlying approval changed.".into());
             }
+            crate::alfred::policy::approval_gate(assistant, task, &pending["action"])?;
             if permissions::full_access(assistant) {
-                permissions::full_delegated_authority(
-                    assistant,
-                    &underlying,
-                    pending["action"]["risky"] == true,
-                    self.effective_personal_spent_today(assistant, crate::personal::now()),
-                )?;
+                permissions::full_delegated_authority(assistant, &underlying)?;
             }
             let result = handle
                 .approvals
@@ -17982,7 +18005,7 @@ done
     /// An assistant, Alfred, whose one project is the thread's repository.
     fn alfred(t: &ShipThread, access: &str, tools: &str) {
         let cwd = t.repo.root().display().to_string();
-        let assistant: crate::personal::PersonalAssistant = serde_json::from_value(serde_json::json!({"id":"alfred","name":"Alfred","style":"","hostId":"h","profile":{"id":"p","display_name":"P","backend":{"kind":"agent","tool":"claude_code"},"access":access},"workspaceConfigVersion":4,"allowedFolders":[cwd],"projects":[{"project":{"hostId":"h","workspaceId":"w","cwd":cwd},"tools":tools}],"paused":false,"revision":1,"createdAt":0,"counters":{"message":0,"event":0,"task":0,"decision":0},"messages":[],"events":[],"tasks":[]})).unwrap();
+        let assistant: crate::personal::PersonalAssistant = serde_json::from_value(serde_json::json!({"id":"alfred","name":"Alfred","style":"","hostId":"h","profile":{"id":"p","display_name":"P","backend":{"kind":"agent","tool":"claude_code"},"access":access},"workspaceConfigVersion":4,"policy":{"alwaysAsk":["delete"]},"allowedFolders":[cwd],"projects":[{"project":{"hostId":"h","workspaceId":"w","cwd":cwd},"tools":tools}],"paused":false,"revision":1,"createdAt":0,"counters":{"message":0,"event":0,"task":0,"decision":0},"messages":[],"events":[],"tasks":[]})).unwrap();
         t.host
             .store()
             .save_personal(&crate::personal::PersonalDocument {
@@ -18009,6 +18032,26 @@ done
             pr,
             serde_json::json!({"state":"OPEN","headRefName":format!("fix/{who}"),"headRefOid":head,"baseRefName":"main","isCrossRepository":false}),
         );
+    }
+
+    #[test]
+    fn full_access_still_holds_a_spoken_ship_request_under_the_default_send_exception() {
+        use crate::thread_git::{Checks, Phase};
+        let t = ship_thread(
+            "relay-held",
+            &["a"],
+            &[("a", apex_core::Access::Full, &["Built.\nDeck built {sha:a}"])],
+        );
+        t.say("a", "@a fix the alert");
+        alfred(&t, "full", "full");
+        t.host.change_assistant("alfred", |a| { a.policy = None; Ok(()) }).unwrap();
+        open_pull(9019, "a", t.sha("a"));
+        crate::thread_git::fake_checks(t.sha("a"), Checks::Passed { pr: 9019 });
+        t.host.relay_ship_later("alfred", "pe-1", "ship PR 9019");
+        t.until(|| told(&t).len() == 1);
+        assert!(told(&t)[0].contains("Always ask"));
+        assert_eq!(t.workflow().unwrap().phase, Phase::Ready);
+        t.finish();
     }
 
     #[test]
@@ -20876,11 +20919,11 @@ mod assistant_permission_delivery_tests {
         for (kind, title, detail, risky, allowed) in [
             ("command", "Run command", "true", false, true),
             ("edit", "Edit note.txt", "new content", false, true),
-            ("spend", "Reply cost", "model reply", true, true),
+            ("spend", "Reply cost", "model reply", true, false),
             ("spend", "Reply cost", "exhausted budget", true, false),
             ("spend", "Reply cost", "delegated reservation", true, false),
             ("spend", "Reply cost", "unknown cost", true, false),
-            ("spend", "Reply cost", "unknown cost accepted", true, true),
+            ("spend", "Reply cost", "unknown cost accepted", true, false),
             ("plan", "Change access", "enable full", false, false),
             (
                 "other",
@@ -20891,6 +20934,7 @@ mod assistant_permission_delivery_tests {
             ),
             ("edit", "Edit ../outside", "new content", false, false),
             ("command", "Run risky command", "opaque payload", true, true),
+            ("command", "Run risky command", "held payload", true, false),
         ] {
             let root = std::env::temp_dir().join(format!(
                 "apex-full-delegated-{}-{}-{kind}",
@@ -20973,6 +21017,14 @@ mod assistant_permission_delivery_tests {
                     .unwrap();
             }
             let mut task:PersonalTask=serde_json::from_value(serde_json::json!({"id":"pt-1","goal":"Approve","completionCriteria":[],"targetHost":"h","status":"running","operation":operation,"fromEvent":"pe-1","maxAttempts":1,"createdAt":0,"updatedAt":0,"decision":{"id":"pd-1","kind":"approve","paramsHash":operation.hash(),"prompt":"Approve","status":"approved","openedAt":0}})).unwrap();
+            // A migrated ApprovalDelegate Ask must stop even Full access. Exercise
+            // typed delivery below only after the user clears that hold.
+            assert!(marker(&assistant, &task, false, true).unwrap_err().contains("Always ask"));
+            let mut policy = crate::alfred::policy::Policy::default();
+            if detail == "held payload" {
+                policy.always_ask.push(crate::alfred::policy::Ask::Send);
+            }
+            assistant.policy = Some(policy);
             task.decision.as_mut().unwrap().decided_by_event =
                 marker(&assistant, &task, false, true).unwrap();
             assistant.tasks.push(task);

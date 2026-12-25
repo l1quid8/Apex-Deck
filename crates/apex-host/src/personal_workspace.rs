@@ -81,6 +81,8 @@ pub struct Configure {
     pub folder_grant: Option<ProjectRef>,
 }
 
+type SavedProjects = (Vec<Value>, Vec<crate::monitor::ProjectMonitor>);
+
 fn identifier(value: &str) -> bool {
     !value.is_empty() && value == value.trim() && !value.chars().any(char::is_control)
 }
@@ -361,12 +363,16 @@ impl Host {
         Ok(profile)
     }
 
-    fn validate_project_identity(&self, mut project: ProjectRef) -> Result<ProjectRef, String> {
+    fn validate_project_identity(&self, project: ProjectRef) -> Result<ProjectRef, String> {
+        self.validate_project_identity_in(project, &self.saved_projects()?)
+    }
+
+    fn saved_projects(&self) -> Result<SavedProjects, String> {
+        Ok((self.session()?.and_then(|s| s.workspaces).unwrap_or_default(), self.monitor_list()?))
+    }
+
+    fn validate_project_identity_in(&self, mut project: ProjectRef, (workspaces, monitors): &SavedProjects) -> Result<ProjectRef, String> {
         let local = self.local_host_id()?;
-        let workspaces = self
-            .session()?
-            .and_then(|s| s.workspaces)
-            .unwrap_or_default();
         if !identifier(&project.host_id)
             || !identifier(&project.workspace_id)
             || !identifier(&project.cwd)
@@ -395,8 +401,8 @@ impl Host {
                         .as_ref()
                         == Some(&cwd)
             });
-        let monitor = self.monitor_get(&project.workspace_id)?;
-        let monitored = monitor.as_ref().is_some_and(|m| {
+        let monitor = monitors.iter().find(|m| m.workspace_id == project.workspace_id);
+        let monitored = monitor.is_some_and(|m| {
             (m.host_id == local || m.host_id == "local")
                 && Path::new(&m.cwd).canonicalize().ok().as_ref() == Some(&cwd)
         });
@@ -410,53 +416,41 @@ impl Host {
         Ok(project)
     }
 
-    pub(crate) fn validate_project_binding(&self, assistant: &PersonalAssistant, mut binding: AssistantProjectBinding) -> Result<AssistantProjectBinding, String> {
-        binding.project = self.validate_project_identity(binding.project)?;
-        let cwd = Path::new(&binding.project.cwd);
-        if !assistant
-            .allowed_folders
-            .iter()
-            .filter_map(|folder| Path::new(folder).canonicalize().ok())
-            .any(|folder| cwd.starts_with(folder))
-        {
-            return Err("That project has no existing folder grant for this assistant.".into());
+    /// The bindings that still name a saved folder on this machine, from one
+    /// read of the workspaces and monitors. Threads in them may be read;
+    /// `alfred::projects::may_work_in` says where work may happen.
+    pub(crate) fn live_project_bindings(&self, assistant: &PersonalAssistant) -> Result<Vec<AssistantProjectBinding>, String> {
+        let saved = self.saved_projects()?;
+        Ok(assistant.projects.iter().filter_map(|binding| self.validate_project_binding_in(binding.clone(), &saved).ok()).collect())
+    }
+
+    pub(crate) fn validate_project_binding(&self, assistant: &PersonalAssistant, binding: AssistantProjectBinding) -> Result<AssistantProjectBinding, String> {
+        if binding.project.host_id != assistant.host_id {
+            return Err("This project belongs to a different machine.".into());
         }
+        self.validate_project_binding_in(binding, &self.saved_projects()?)
+    }
+
+    fn validate_project_binding_in(&self, mut binding: AssistantProjectBinding, saved: &SavedProjects) -> Result<AssistantProjectBinding, String> {
+        let project = &binding.project;
+        // A folder only threads name has no saved workspace to check against.
+        if project.workspace_id == crate::alfred::projects::folder_id(&project.cwd) && project.host_id == self.local_host_id()? {
+            if !Path::new(&project.cwd).canonicalize().is_ok_and(|real| real.is_dir() && real == Path::new(&project.cwd)) {
+                return Err(format!("The project folder {} no longer exists on its owning host.", project.cwd));
+            }
+            return Ok(binding);
+        }
+        binding.project = self.validate_project_identity_in(binding.project, saved)?;
         Ok(binding)
     }
 
-    pub(crate) fn workspace_projects(
-        &self,
-        assistant: &PersonalAssistant,
-        projects: Vec<AssistantProjectBinding>,
-    ) -> Result<Vec<AssistantProjectBinding>, String> {
-        if projects.len() > 100 {
-            return Err("Too many project assignments.".into());
-        }
+    /// Retain the identity of projects with ongoing work, without granting new tools.
+    pub(crate) fn check_project_removals(&self, assistant: &PersonalAssistant, canonical: &[AssistantProjectBinding]) -> Result<(), String> {
         let local = self.local_host_id()?;
-        let mut canonical = Vec::new();
-        for binding in projects {
-            // A saved assignment whose folder was deleted can't be re-validated.
-            // Drop it instead of blocking every later save; it is checked for
-            // active work below like any other removal.
-            if assistant.projects.iter().any(|old| old.project == binding.project)
-                && Path::new(&binding.project.cwd).canonicalize().is_err()
-            {
-                continue;
-            }
-            let binding = self.validate_project_binding(assistant, binding)?;
-            let project = &binding.project;
-            if canonical
-                .iter()
-                .any(|b: &AssistantProjectBinding| b.project == *project)
-            {
-                return Err("The same project was assigned twice.".into());
-            }
-            canonical.push(binding);
-        }
         for old in &assistant.projects {
             if canonical
                 .iter()
-                .any(|b| b.project == old.project && b.tools == old.tools)
+                .any(|b| b.project == old.project)
             {
                 continue;
             }
@@ -495,7 +489,7 @@ impl Host {
                 );
             }
         }
-        Ok(canonical)
+        Ok(())
     }
 
     pub async fn personal_workspace_configure(&self, input: Configure) -> Result<Changed, String> {
@@ -513,6 +507,9 @@ impl Host {
             // Validate the project against this host's saved identity and canonical folder.
             // No mkdir, parent broadening, remote grants or assignment changes occur here.
             let project = self.validate_project_identity(project)?;
+            if !crate::alfred::projects::safe_grant(Path::new(&project.cwd)) {
+                return Err("Choose a specific project folder outside private system and account folders.".into());
+            }
             return self.change_personal(|assistants| {
                 let assistant = assistants.iter_mut().find(|a| a.id == input.assistant_id)
                     .ok_or("That assistant does not exist on this host.")?;
@@ -553,10 +550,6 @@ impl Host {
                 return Err("The assistant changed. Refresh before saving this draft.".into());
             }
             let before = assistant.clone();
-            let projects = input
-                .projects
-                .map(|projects| self.workspace_projects(assistant, projects))
-                .transpose()?;
             if let Some(settings) = settings.as_mut() {
                 if let Some(mut look) = settings.look.take() {
                     if image.is_some() && (look.image.is_none() || look.image == image) {look.image=None;look.kind=None;}
@@ -584,9 +577,9 @@ impl Host {
                 assistant.profile = Some(profile);
                 assistant.workspace_config_version = Some(4);
             }
-            if let Some(projects) = projects {
-                assistant.projects = projects;
-            }
+            // Older clients still send `projects`. Every thread is always listed and
+            // the access level alone decides the tools, so their list changes nothing.
+            self.keep_alfred_projects(assistant);
             if *assistant != before {
                 assistant.revision += 1;
             }
@@ -596,7 +589,7 @@ impl Host {
         })).inspect(|changed| {
             // A running computer turn holds the access it started with.
             let saved = &changed.assistant;
-            if saved.modes != snapshot.modes || saved.privacy != snapshot.privacy || saved.profile != snapshot.profile || saved.projects != snapshot.projects {
+            if saved.policy != snapshot.policy || saved.modes != snapshot.modes || saved.privacy != snapshot.privacy || saved.profile != snapshot.profile || saved.projects != snapshot.projects {
                 self.computer.revoke(Some(&thread), None);
             }
         })
@@ -638,39 +631,6 @@ mod tests {
         drop(host);let _=std::fs::remove_dir_all(root);
     }
 
-    #[tokio::test]
-    async fn saved_projects_with_deleted_folders_are_dropped_not_blocking() {
-        use crate::{Host,HostPaths};
-        let root=std::env::temp_dir().join(format!("assistant-missing-project-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let host=Host::new(HostPaths{data:root.join("data"),downloads:None},tokio::runtime::Handle::current());std::fs::write(root.join("data/host-id"),"qa").unwrap();
-        let profile:apex_core::ParticipantConfig=serde_json::from_value(serde_json::json!({"id":"a","display_name":"Assistant","backend":{"kind":"agent","tool":"claude_code"}})).unwrap();
-        let mut assistant=host.personal_create(serde_json::from_value(serde_json::json!({"name":"QA","style":"","folder":root.join("project"),"profile":profile})).unwrap()).unwrap();
-        let gone=root.join("deleted-project").to_string_lossy().into_owned();
-        let stale:super::AssistantProjectBinding=serde_json::from_value(serde_json::json!({"project":{"hostId":"qa","workspaceId":"old","cwd":gone},"tools":"full"})).unwrap();
-        assistant.projects=vec![stale.clone()];
-        // Keeping or removing a saved project whose folder is gone both succeed, and it is dropped.
-        assert!(host.workspace_projects(&assistant,vec![stale.clone()]).unwrap().is_empty());
-        assert!(host.workspace_projects(&assistant,vec![]).unwrap().is_empty());
-        // A new assignment to a missing folder is still refused, and the error names it.
-        assistant.projects.clear();
-        let error=host.workspace_projects(&assistant,vec![stale.clone()]).unwrap_err();
-        assert!(error.contains(&gone),"{error}");
-        // Unfinished personal work on the same host blocks removal even when the task
-        // saved the folder under another spelling (a symlink) that can no longer be compared.
-        assistant.projects=vec![stale.clone()];
-        let link=root.join("link-to-deleted").to_string_lossy().into_owned();
-        assistant.tasks=vec![serde_json::from_value(serde_json::json!({"id":"t","goal":"g","completionCriteria":[],"targetHost":"qa","status":"running","operation":{"tool":"host.command","host":"qa","cwd":link,"argv":[]},"fromEvent":"e","maxAttempts":1,"createdAt":0,"updatedAt":0})).unwrap()];
-        let error=host.workspace_projects(&assistant,vec![]).unwrap_err();
-        assert!(error.contains("active project work"),"{error}");
-        // Finished work no longer blocks, so the stale assignment is dropped.
-        assistant.tasks[0].status=crate::personal::TaskStatus::Done;
-        assert!(host.workspace_projects(&assistant,vec![]).unwrap().is_empty());
-        // Work on a different host does not block either.
-        assistant.tasks[0].status=crate::personal::TaskStatus::Running;
-        assistant.tasks[0].operation.as_mut().unwrap().host="other".into();
-        assert!(host.workspace_projects(&assistant,vec![]).unwrap().is_empty());
-        drop(host);let _=std::fs::remove_dir_all(root);
-    }
     #[test]
     fn personal_workspace_accepts_existing_mixed_case_credential_references() {
         let profile = serde_json::json!({"id":"profile","display_name":"Profile","backend":{"kind":"open_ai_compatible","base_url":"https://api.example.com/v1","model":"text","api_key_env":"Venice_api_key"}});
@@ -678,8 +638,6 @@ mod tests {
     }
 }
 
-/// Two folders match when both resolve to the same place, or, when either
-/// one no longer exists, when their saved paths are identical.
 fn same_folder(a: &str, b: &str) -> bool {
     match (Path::new(a).canonicalize(), Path::new(b).canonicalize()) {
         (Ok(a), Ok(b)) => a == b,

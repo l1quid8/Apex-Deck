@@ -212,12 +212,20 @@ async fn revoked_watch_pauses_without_revealing_new_evidence() {
     let mut f = Fixture::new("revoke");
     f.start(100_000);
     f.assistant.allowed_folders.clear();
+    // Revoking command and file access leaves the saved thread available to a watch.
+    let watch = &f.assistant.responsibilities[0];
+    assert!(crate::alfred::projects::may_work_in(&f.assistant, &watch.project).is_err());
+    assert!(f.host.responsibility_target_allowed(&f.assistant, watch));
+    let checkpoint = watch.next_origin_seq;
     f.report(vec![worker(
         0,
         "maya",
         "Private sample. Receipt missing.",
         100,
     )]);
+    // Trash the actual thread before the next poll can read its new evidence.
+    f.host.room_set_trashed("qa".into(), true).unwrap();
+    assert!(!f.host.responsibility_target_allowed(&f.assistant, &f.assistant.responsibilities[0]));
     f.tick(4_000);
     f.tick(9_000);
     assert_eq!(
@@ -225,6 +233,7 @@ async fn revoked_watch_pauses_without_revealing_new_evidence() {
         ResponsibilityState::Paused
     );
     assert!(f.assistant.responsibilities[0].decision.is_none());
+    assert_eq!(f.assistant.responsibilities[0].next_origin_seq, checkpoint);
     assert_eq!(f.assistant.messages.len(), 1);
     assert!(!f.assistant.messages[0].text.contains("Private sample"));
 }

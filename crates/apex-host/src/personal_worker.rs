@@ -5,8 +5,10 @@
 //! dependencies, schedules and notices are moved along by a clock in code.
 //!
 //! Jobs run side by side: a slow reply doesn't hold up approvals, cancels or
-//! commands. Per assistant there is at most one reply in flight (so each one
-//! sees the last), and an operation that isn't safe to repeat runs alone.
+//! commands. Per assistant there is at most one reply to the person in flight
+//! (so each one sees the last), and at most one report Alfred gives by itself,
+//! which never holds up the person. An operation that isn't safe to repeat
+//! runs alone.
 
 use std::{collections::{HashMap, HashSet}, future::Future, pin::Pin, sync::Arc, time::Duration};
 
@@ -123,6 +125,7 @@ impl WorkerTools {
 fn tool_repeatable(tools: &WorkerTools, op: &OperationSpec) -> Option<bool> {
     // Bulk deletion resumes through its durable per-ID journal; it never
     // replays an in-flight deletion whose outcome remains uncertain.
+    if op.tool.starts_with("app.") { return Some(false); }
     if rooms::known(&op.tool) { Some(matches!(op.tool.as_str(),rooms::READ|rooms::READ_FILE|rooms::STATUS|rooms::DELETE_MANY)) } else { (tools.tool)(op) }
 }
 
@@ -505,7 +508,7 @@ fn machine_name(assistant: &PersonalAssistant, host: &str) -> String {
 
 /// Replies and operations count toward `MAX_JOBS`; approvals and cancels don't.
 fn heavy_key(key: &str) -> bool {
-    key.starts_with("reply:") || key.starts_with("task:")
+    key.starts_with("reply:") || key.starts_with("report:") || key.starts_with("task:")
 }
 
 /// The model host a profile sends its requests to.
@@ -552,29 +555,10 @@ pub(crate) fn endpoint_refusal(assistant: &PersonalAssistant, profile: &Particip
     None
 }
 
-fn dollars(micros: u64) -> String {
-    format!("${:.2}", micros as f64 / 1e6)
-}
-
 /// Why this reply needs the user's OK to spend, if it does.
-pub(crate) fn spend_hold(assistant: &PersonalAssistant, profile: &ParticipantConfig, event: &PersonalEvent, spent: u64) -> Option<String> {
-    if let Some(prompt) = crate::personal::permissions::reply_spend_hold(assistant,event) { return Some(prompt); }
-    let limit = assistant.budget.daily_limit_micros?;
-    let full=crate::personal::permissions::full_access(assistant);
-    if !full && event.spend_approved && (assistant.permissions.revision==0 || crate::personal::permissions::model_spend_approved(assistant,&crate::personal::permissions::reply_spend_operation(assistant,event))) {
-        return None;
-    }
-    if spent >= limit {
-        if full {return Some(format!("Today's spending and delegated reservations use {} of your {} daily limit. Change the budget before continuing.",dollars(spent),dollars(limit)))}
-        return Some(format!("Today's spending and delegated reservations use {} of your {} daily limit. Reply anyway?", dollars(spent), dollars(limit)));
-    }
-    let host = endpoint(profile);
-    let unknown = match assistant.costs.iter().rev().find(|c| c.endpoint == host) {
-        Some(last) => last.source == CostSource::Unknown,
-        // No history yet: an API profile may not report cost.
-        None => matches!(profile.backend, apex_core::Backend::OpenAiCompatible { .. }),
-    };
-    (unknown && !assistant.budget.unknown_cost_ok).then(|| if full {"This model doesn't report cost, so it cannot keep to your daily limit. Allow unknown cost in Settings before continuing.".to_owned()} else {"This model doesn't report what each reply costs, so I can't keep to your daily limit. Reply anyway?".to_owned()})
+/// There is no spending cap: a saved daily limit holds nothing. Only a Spend grant can.
+pub(crate) fn spend_hold(assistant: &PersonalAssistant, _profile: &ParticipantConfig, event: &PersonalEvent, _spent: u64) -> Option<String> {
+    crate::personal::permissions::reply_spend_hold(assistant,event)
 }
 
 fn cost_entry(purpose: &str, out: &ReasonOut, bytes_out: usize, endpoint: String, at: u64) -> CostEntry {
@@ -597,6 +581,22 @@ fn read_only_request(system: String) -> TurnRequest {
 pub(crate) enum Work {
     Event(PersonalAssistant, PersonalEvent),
     Task(String, String),
+}
+
+fn run_claimed(host: &Arc<Host>, tools: &WorkerTools, claimed: Vec<(Vec<String>, Work)>, jobs: &mut tokio::task::JoinSet<()>, held: &mut HashMap<tokio::task::Id, Vec<String>>) {
+    for (keys, work) in claimed {
+        let (host, tools) = (host.clone(), tools.clone());
+        // The scheduler's permit keeps admission open until every claimed job
+        // owns its own permit.
+        let job_maintenance = host.maintenance.enter().expect("scheduler owns admission");
+        let job = jobs.spawn(async move {
+            let _maintenance = job_maintenance;
+            if let Err(error) = host.personal_do(&tools, work).await {
+                eprintln!("Personal assistant: {error}");
+            }
+        });
+        held.insert(job.id(), keys);
+    }
 }
 
 /// What the clock found: when to wake next, and notices to push.
@@ -625,6 +625,7 @@ impl Host {
         self.personal_recover()?;
         self.reconcile_personal_handoff_announcements()?;
         self.use_assistant_browser();
+        self.warm_thread_board();
         let owner = Arc::downgrade(self);
         let wake = self.personal_wake.clone();
         *worker = Some(self.runtime().spawn(async move {
@@ -640,6 +641,12 @@ impl Host {
                     continue;
                 };
                 let mut delay = Duration::from_secs(60);
+                // A person's message starts before any housekeeping reads the disk.
+                let busy: HashSet<String> = held.values().flatten().cloned().collect();
+                match host.personal_claim_events(&tools, &busy, usize::MAX, 0, true) {
+                    Ok(claimed) => run_claimed(&host, &tools, claimed, &mut jobs, &mut held),
+                    Err(error) => eprintln!("Personal assistant: {error}"),
+                }
                 let at = now();
                 if let Err(error) = host.watch_delegated_work(at, watch_clock.pass(at)) {
                     eprintln!("Delegated work watchdog: {error}");
@@ -671,21 +678,7 @@ impl Host {
                 let busy: HashSet<String> = held.values().flatten().cloned().collect();
                 let heavy = busy.iter().filter(|key| heavy_key(key)).count();
                 match host.personal_claim(&tools, &busy, usize::MAX, MAX_JOBS.saturating_sub(heavy)) {
-                    Ok(claimed) => {
-                        for (keys, work) in claimed {
-                            let (host, tools) = (host.clone(), tools.clone());
-                            // The scheduler's permit keeps admission open until
-                            // every claimed job owns its own permit.
-                            let job_maintenance = host.maintenance.enter().expect("scheduler owns admission");
-                            let job = jobs.spawn(async move {
-                                let _maintenance = job_maintenance;
-                                if let Err(error) = host.personal_do(&tools, work).await {
-                                    eprintln!("Personal assistant: {error}");
-                                }
-                            });
-                            held.insert(job.id(), keys);
-                        }
-                    }
+                    Ok(claimed) => run_claimed(&host, &tools, claimed, &mut jobs, &mut held),
                     Err(error) => {
                         eprintln!("Personal assistant: {error}");
                         delay = delay.min(Duration::from_secs(5));
@@ -760,14 +753,20 @@ impl Host {
     /// Move timers, dependencies, deadlines, schedules and notices along.
     pub(crate) fn personal_tick(&self, at: u64) -> Result<Tick, String> {
         let local = self.local_host_id().unwrap_or_default();
+        self.warm_alfred_projects();
         self.change_personal(|assistants| {
             let mut tick = Tick { next: None, pushes: vec![] };
             for assistant in assistants.iter_mut() {
                 if assistant.archived_at.is_some(){continue;}
                 let before = assistant.clone();
+                crate::alfred::policy::migrate(assistant, at);
+                self.keep_alfred_projects(assistant);
+                // Before the clock, so its notice goes out on this pass.
+                let brief_check = self.tick_brief(assistant, at);
+                self.settle_notices(assistant, at);
                 let (next, pushes) = tick_assistant(assistant, &local, at);
                 let watch_check = self.tick_responsibilities(assistant, at);
-                let next = next.into_iter().chain(watch_check).min();
+                let next = next.into_iter().chain(watch_check).chain(brief_check).min();
                 tick.next = match (tick.next, next) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) };
                 tick.pushes.extend(pushes.into_iter().map(|n| (assistant.id.clone(), n)));
                 if *assistant != before { assistant.revision += 1; }
@@ -778,9 +777,16 @@ impl Host {
 
     /// Claim up to `max` jobs that don't clash with `busy`, at most `room` of
     /// them replies or operations. Each comes with the keys it holds while it
-    /// runs: `reply:<assistant>` (one reply at a time), `task:<assistant>:<task>`,
+    /// runs: `reply:<assistant>` (one reply to the person at a time),
+    /// `report:<assistant>` (one of its own at a time), `task:<assistant>:<task>`,
     /// and `write:<assistant>` for an operation that isn't safe to repeat.
+    /// A person's message doesn't wait for room.
     pub(crate) fn personal_claim(&self, tools: &WorkerTools, busy: &HashSet<String>, max: usize, room: usize) -> Result<Vec<(Vec<String>, Work)>, String> {
+        self.personal_claim_events(tools, busy, max, room, false)
+    }
+
+    /// With `people_only`, only messages from the person are claimed.
+    fn personal_claim_events(&self, tools: &WorkerTools, busy: &HashSet<String>, max: usize, room: usize, people_only: bool) -> Result<Vec<(Vec<String>, Work)>, String> {
         self.change_personal(|assistants| {
             let mut taken = busy.clone();
             let mut out = Vec::new();
@@ -788,6 +794,10 @@ impl Host {
             for assistant in assistants.iter_mut() {
                 if assistant.archived_at.is_some(){continue;}
                 let id = assistant.id.clone();
+                // A reply starts from the projects as they are now.
+                if assistant.events.iter().any(|e| e.state == EventState::Received) && self.sync_alfred_projects(assistant) == Ok(true) {
+                    assistant.revision += 1;
+                }
                 let mut events = Vec::new();
                 let mut order=assistant.events.iter().enumerate().filter(|(_,e)|e.state==EventState::Received).map(|(i,_)|i).collect::<Vec<_>>();
                 // Controls remain first. Within reply work, consume completed
@@ -795,14 +805,16 @@ impl Host {
                 order.sort_by_key(|i| {
                     let e=&assistant.events[*i];
                     if !matches!(e.source,EventSource::Human{..}|EventSource::Internal{..}) {0}
-                    else if e.saved_reply.is_some() {1} else {2}
+                    else if e.saved_reply.is_some() {1} else if matches!(e.source,EventSource::Human{..}) {2} else {3}
                 });
                 for index in order {
                     let event=&mut assistant.events[index];
-                    let model = matches!(event.source, EventSource::Human { .. } | EventSource::Internal { .. });
-                    let key = if model { format!("reply:{id}") } else { format!("event:{id}:{}", event.id) };
-                    if out.len() + events.len() >= max || (model && heavy >= room) || taken.contains(&key) { continue; }
-                    heavy += usize::from(model);
+                    let human = matches!(event.source, EventSource::Human { .. });
+                    if people_only && !human { continue; }
+                    let internal = matches!(event.source, EventSource::Internal { .. });
+                    let key = if human { format!("reply:{id}") } else if internal { format!("report:{id}") } else { format!("event:{id}:{}", event.id) };
+                    if out.len() + events.len() >= max || (internal && heavy >= room) || taken.contains(&key) { continue; }
+                    heavy += usize::from(human || internal);
                     taken.insert(key.clone());
                     event.state = EventState::Processing;
                     event.attempts += 1;
@@ -815,7 +827,7 @@ impl Host {
                     out.push((vec![key], Work::Event(assistant.clone(), event)));
                 }
                 // Paused: messages and controls above still go through, but no task starts.
-                for task in assistant.tasks.iter().filter(|t| t.status == TaskStatus::Queued && !assistant.paused) {
+                for task in assistant.tasks.iter().filter(|t| t.status == TaskStatus::Queued && !assistant.paused && !people_only) {
                     if out.len() >= max || heavy >= room { break; }
                     let mut keys = vec![format!("task:{id}:{}", task.id)];
                     // Unknown tools count as unsafe to repeat; the gateway then refuses them.
@@ -842,7 +854,9 @@ impl Host {
     async fn personal_event(self: &Arc<Self>, tools: &WorkerTools, snapshot: PersonalAssistant, event: PersonalEvent) -> Result<(), String> {
         match &event.source {
             EventSource::Human { text, .. } => {
+                if self.home_human(&snapshot, &event, text)? { return Ok(()); }
                 if self.responsibility_human(tools, &snapshot, &event, text)? { return Ok(()); }
+                if self.proposal_human(&snapshot, &event, text)? { return Ok(()); }
                 if self.personal_handoff_human_reply(&snapshot, &event, text).await? { return Ok(()); }
                 self.personal_answer(tools, snapshot, &event, text.clone()).await
             },
@@ -873,6 +887,7 @@ impl Host {
         let Some(profile) = snapshot.profile.clone() else {
             return self.finish_event(&snapshot.id, &event.id, Err("This assistant has no model profile.".into()));
         };
+        let started = std::time::Instant::now();
         let at = now();
         if let Some(why) = endpoint_refusal(&snapshot, &profile) {
             return self.refuse_event(&snapshot.id, &event.id, why);
@@ -896,11 +911,17 @@ impl Host {
         let preview = if let Some(design) = design.filter(|_| !routing) {
             Some(design.preview(room_budget, &self.attachment_dir(&snapshot.id)?))
         } else { None };
-        let reserved = catalog.chars().count() + preview.as_ref().map_or(0, |p| p.chars().count());
-        let (mut system, mut seen) = context::assemble_seen_reserved(&snapshot, &text, at, &tools_on, reserved);
+        // Facts are always there; agents' words only when the message asks how things stand.
+        let (board, board_words) = self.thread_board_prompt(&snapshot, &text, crate::alfred::board::asks_for_status(&text), crate::alfred::board::prompt_limit(&snapshot))
+            .unwrap_or_else(|error| { eprintln!("Personal assistant thread board: {error}"); Default::default() });
+        let (jobs, job_words) = self.job_context(&snapshot, at, crate::alfred::board::asks_for_status(&text));
+        let board_words = board_words || job_words;
+        let reserved = jobs.chars().count() + catalog.chars().count() + board.chars().count() + preview.as_ref().map_or(0, |p| p.chars().count());
+        let (mut system, mut seen) = context::assemble_seen_reserved(&snapshot, &text, at, &tools_on, reserved, Some(&event.id));
+        system.push_str(&jobs);
         system.push_str(&catalog);
-        seen.report |= outside;
-        let turn_outside = outside || preview.is_some();
+        seen.report |= outside || board_words;
+        let turn_outside = outside || board_words || preview.is_some();
         if design.is_some() {
             // Keep authored HTML out of routing decisions. The worker receives
             // the complete frozen evidence when the human requests a handoff.
@@ -912,12 +933,20 @@ impl Host {
                 seen.report = true;
             }
         }
+        // Last of the context, so a refresh replaces exactly this.
+        system.push_str(&board);
 
         let mut request = read_only_request(system);
         request.turns.push(apex_core::ViewTurn { role: apex_core::Role::User, content: text.clone() });
         // The composer saves attachments using the assistant's stable id as its room key.
         let attachment_roots = vec![self.attachment_dir(&snapshot.id)?.canonicalize()
             .map_err(|error| format!("Could not resolve assistant attachments: {error}"))?];
+        let voice_reply = reply_details::is_voice_request(&event.request_id);
+        // Heard or texted: short, and with as little thinking as the model allows.
+        if voice_reply || event.request_id.starts_with("sendblue:") {
+            request.system.push_str(reply_details::SPOKEN_PROMPT);
+            request.effort_override = reply_details::lowest_effort(&profile).await;
+        }
         // No lock is held across the model call. A restart here leaves the
         // event `Processing`, which recovery turns back into `Received`; a
         // call without computer tools has no side effects, so running it again
@@ -954,7 +983,6 @@ impl Host {
         }
         let admission=self.personal_model_event_admission(&snapshot.id,&event.id,&profile)?;
         if !admission {drop(lease);self.computer.revoke(Some(&computer::thread(&snapshot.id)),None);self.personal_stops.lock().unwrap().remove(&key);return Ok(())}
-        let voice_reply = reply_details::is_voice_request(&event.request_id);
         // Chips are sent as the user's own words, so outside text must not shape them.
         let wants_next_steps = !voice_reply && !computing && !seen.any()
             && self.reply_suggestions.mode() == crate::reply_suggestions::Mode::NextSteps;
@@ -962,8 +990,10 @@ impl Host {
             request.system.push_str(reply_details::NEXT_STEPS_PROMPT);
         }
         let bytes = request.system.len();
-        let (progress, collected) = reply_details::listen(self, &snapshot.id, &event.id);
+        let (progress, collected, draft) = reply_details::listen(self, &snapshot.id, &event.id, !computing && reply_details::may_stream(&current, &text));
         request.admin = Some(progress);
+        let drafting = draft.wrap(tools);
+        let _timing = draft.timing(event.received_at, started);
         // Stop first: nothing of a stopped reply may run, and dropping the call ends its tools.
         let answer=tokio::select! {
             biased;
@@ -971,13 +1001,14 @@ impl Host {
             _=ended.notified(),if computing=>Some(Err(computer::STOPPED.to_owned())),
             output=async {
                 if !computing && snapshot.workspace_config_version==Some(4) {
-                    self.admin_conversation(tools,&snapshot.id,&event.id,&text,profile.clone(),request,attachment_roots,turn_outside).await
-                } else {(tools.reason)(profile.clone(),request,attachment_roots).await.map(|out| (out, admin::AdminTurn::default()))}
+                    self.admin_conversation(&drafting,&snapshot.id,&event.id,&text,profile.clone(),request,attachment_roots,turn_outside).await
+                } else {(drafting.reason)(profile.clone(),request,attachment_roots).await.map(|out| (out, admin::AdminTurn::default()))}
             }=>Some(output),
         };
         drop(lease);
         self.personal_stops.lock().unwrap().remove(&key);
         let Some(answer)=answer else {
+            draft.clear();
             self.computer.revoke(Some(&computer::thread(&snapshot.id)),None);
             return Ok(());
         };
@@ -1351,7 +1382,7 @@ impl Host {
         let facts:Vec<ProposedFact>=prepared.remember.iter().cloned().map(serde_json::from_value).collect::<Result<_,_>>().map_err(|e|format!("Invalid saved memory: {e}"))?;
         let current=self.personal_get(assistant_id)?;
         let bulk_error=prepared.proposed_task.as_ref().and_then(|task|task["preparationError"].as_str()).map(str::to_owned);
-        let room=proposed_task.as_ref().filter(|task|task.tool.as_deref().is_some_and(rooms::known)).map(|task|match &bulk_error {Some(error)=>Err(error.clone()),None=>self.personal_room_target(&current,task.argv.first().map(String::as_str).unwrap_or_default())});
+        let room=proposed_task.as_ref().filter(|task|task.tool.as_deref().is_some_and(rooms::known)).map(|task|match &bulk_error {Some(error)=>Err(error.clone()),None=>self.personal_room_operation_target(&current,task.argv.first().map(String::as_str).unwrap_or_default(),task.tool.as_deref().unwrap_or_default())});
         let full=crate::personal::permissions::full_access(&current);
         let native=if full {None} else {room.as_ref().and_then(|r|r.as_ref().ok()).and_then(|target|proposed_task.as_ref().and_then(|task|self.personal_management_request(&current,target,event_id,asked,task)))};
         let routine=if full {None} else {room.as_ref().and_then(|r|r.as_ref().ok()).and_then(|target|proposed_task.as_ref().and_then(|task|self.personal_routine_request(&current,target,event_id,asked,task)))};
@@ -1543,20 +1574,14 @@ impl Host {
     }
 
     async fn personal_run_stoppable(self: &Arc<Self>, tools: &WorkerTools, assistant_id: &str, task_id: &str, local: &str, stop: &tokio::sync::Notify) -> Result<(), String> {
-        let claimed = self.change_assistant(assistant_id, |assistant| {
-            let at=now();
-            if assistant.tasks.iter().any(|task|task.id==task_id&&task.kind==TaskKind::Helper&&task.status==TaskStatus::Queued)
-                && assistant.budget.daily_limit_micros.is_some_and(|limit|self.effective_personal_spent_today(assistant,at)>=limit) {
-                block_standing_task(assistant,task_id,"Today's daily limit is spent or reserved by delegated work. Change the budget before running this helper.",at);return Ok(None);
-            }
-            Ok(claim_run(assistant, tools, task_id, local, at))
-        })?;
+        let claimed = self.change_assistant(assistant_id, |assistant| Ok(claim_run(assistant, tools, task_id, local, now())))?;
         let operation = match claimed {
             None => return Ok(()),
             Some(Claimed::Helper(profile, assignment)) => return self.personal_helper(tools, assistant_id, task_id, profile, assignment, stop).await,
             Some(Claimed::Operation(op_id, operation)) => (op_id, operation),
         };
         let (op_id, operation) = operation;
+        if operation.tool.starts_with("app.") { return self.run_held_admin(assistant_id, task_id, &op_id, &operation).await; }
         // Chat operations are short and own their stop check: dropping one
         // mid-post could call a delivered message stopped.
         if rooms::known(&operation.tool) {
@@ -1608,7 +1633,6 @@ impl Host {
             }
             if a.paused||a.archived_at.is_some() {if let Some(saved)=a.task_mut(task_id){saved.status=TaskStatus::Queued;}return Ok(false)}
             if let Some(why)=endpoint_refusal(a,&profile) {fail::<()>(a,task_id,&why,now());return Ok(false)}
-            if a.budget.daily_limit_micros.is_some_and(|limit|self.effective_personal_spent_today(a,now())>=limit) {if let Some(saved)=a.task_mut(task_id){saved.status=TaskStatus::Blocked;saved.last_update=Some("Over today's spending limit, including delegated reservations. Change the budget before running this helper.".into());}return Ok(false)}
             Ok(true)
         })?;
         if !admitted {return Ok(())}
@@ -1697,20 +1721,6 @@ fn claim_run(assistant: &mut PersonalAssistant, tools: &WorkerTools, task_id: &s
         }
         // Save the exact admitted operation, including revision and assignment.
         assistant.task_mut(task_id)?.operation=Some(operation);
-        let host = endpoint(&profile);
-        let unknown = assistant.costs.iter().rev().find(|c| c.endpoint == host).map_or(matches!(profile.backend, apex_core::Backend::OpenAiCompatible { .. }), |c| c.source == CostSource::Unknown);
-        let blocked = match assistant.budget.daily_limit_micros {
-            Some(limit) if assistant.spent_today(at) >= limit => Some("Over today's spending limit. Raise it in Settings or stop this helper."),
-            Some(_) if unknown && !assistant.budget.unknown_cost_ok => Some("Its model doesn't report cost, so it can't keep to your daily limit. Allow unknown cost in Settings or stop this helper."),
-            _ => None,
-        };
-        if let Some(why) = blocked {
-            let task = assistant.task_mut(task_id)?;
-            task.status = TaskStatus::Blocked;
-            task.last_update = Some(why.into());
-            task.updated_at = at;
-            return None;
-        }
         let task = assistant.task_mut(task_id)?;
         let op_id = next_op_id(task);
         task.receipts.push(attempt(op_id, String::new(), at, false));
@@ -1720,7 +1730,7 @@ fn claim_run(assistant: &mut PersonalAssistant, tools: &WorkerTools, task_id: &s
         return Some(Claimed::Helper(profile, task.assignment.clone().unwrap_or_default()));
     }
     let host_id = assistant.host_id.clone();
-    let folders: Vec<String> = assistant.allowed_folders.clone();
+    let folders = crate::alfred::projects::tool_folders(assistant);
     let (Some(operation), Some(decision)) = (task.operation.clone(), task.decision.clone()) else {
         return fail(assistant, task_id, "The task has no approved operation.", at);
     };
@@ -1766,6 +1776,10 @@ fn claim_run(assistant: &mut PersonalAssistant, tools: &WorkerTools, task_id: &s
     }
     // What let it through must still hold now.
     let by = decision.decided_by_event.clone().unwrap_or_default();
+    if crate::alfred::policy::needs_person(assistant, &operation, &by).is_some() {
+        reask(assistant, task_id, &operation, "This now needs your OK.", at);
+        return None;
+    }
     if let Err(why) = crate::personal::permissions::validate_marker(assistant, &task, &by) {
         if crate::personal::permissions::full_access(assistant) {
             block_standing_task(assistant,task_id,&why,at);return None;
@@ -2019,7 +2033,7 @@ fn set_place(assistant: &mut PersonalAssistant, task_id: &str, local_id: &str, a
 }
 
 /// The next time a schedule fires after `at`.
-fn next_fire(assistant: &PersonalAssistant, schedule: &Schedule, at: u64) -> Option<u64> {
+pub(crate) fn next_fire(assistant: &PersonalAssistant, schedule: &Schedule, at: u64) -> Option<u64> {
     if let Some(every) = schedule.every_ms {
         let base = schedule.next_at.unwrap_or(at);
         let mut next = base.max(at.saturating_sub(every)) + every;
@@ -2027,10 +2041,8 @@ fn next_fire(assistant: &PersonalAssistant, schedule: &Schedule, at: u64) -> Opt
         return Some(next);
     }
     let (h, m) = schedule.daily_at.as_deref()?.split_once(':')?;
-    let minutes = u64::from(h.trim().parse::<u32>().ok()?) * 60 + u64::from(m.trim().parse::<u32>().ok()?);
-    let mut next = assistant.local_day_start(at) + minutes * 60_000;
-    while next <= at { next += 86_400_000; }
-    Some(next)
+    let minutes = h.trim().parse::<u32>().ok()? * 60 + m.trim().parse::<u32>().ok()?;
+    crate::alfred::interruptions::next_local(&assistant.time_zone(), minutes, at, false)
 }
 
 #[derive(serde::Serialize, Deserialize)]
@@ -2064,6 +2076,8 @@ fn standing_schedule_authorization(assistant:&PersonalAssistant,schedule:&Schedu
         || operation.hash()!=schedule.params_hash || binding.fingerprint!=schedule_fingerprint(schedule) {
         return Err("The scheduled operation or recurrence changed.".into())
     }
+    // Held schedules stay on and ask at each run instead of pausing.
+    if crate::alfred::policy::asks_first(assistant,operation).is_some() {return Ok(None)}
     let task=scheduled_task(assistant,schedule,operation.clone(),decision.clone(),String::new(),at);
     crate::personal::permissions::validate_marker(assistant,&task,&binding.authorization)?;
     Ok(Some(binding.authorization))
@@ -2339,7 +2353,9 @@ fn task_check(assistant: &PersonalAssistant, tools: &WorkerTools, proposed: &Pro
             .ok_or_else(|| format!("there's no machine called \"{name}\" linked to the assistant")),
     };
     let probe = OperationSpec { tool: tool.clone(), host: String::new(), cwd: String::new(), argv: proposed.argv.clone(), plan: None };
-    let problem = if tool == COMMAND_TOOL && proposed.argv.first().is_some_and(|name| rooms::known(name)) {
+    let problem = if tool.starts_with("app.") {
+        Some("Use an appCall for Deck actions.".to_owned())
+    } else if tool == COMMAND_TOOL && proposed.argv.first().is_some_and(|name| rooms::known(name)) {
         Some("native room actions are not command-line programs; set task.tool to the room action and omit it from argv, for example {\"tool\":\"room.assign\",\"argv\":[\"thread\",\"worker\",\"message\"]}".to_owned())
     } else if tool_repeatable(tools, &probe).is_none() {
         Some(format!("{tool} isn't something this machine can run for the assistant"))
@@ -2383,10 +2399,10 @@ fn propose_schedule(assistant: &mut PersonalAssistant, event_id: &str, proposed:
     let goal = proposed.goal.trim().chars().take(300).collect::<String>();
     let mut schedule=Schedule {
         id, goal: if goal.is_empty() { shown(&operation) } else { goal }, argv: proposed.argv, every_ms, daily_at,
-        next_at: None, status: ScheduleStatus::Proposed, created_at: at, params_hash: operation.hash(),
+        next_at: None, status: ScheduleStatus::Proposed, paused: false, created_at: at, params_hash: operation.hash(),
         last_task_id: None, runs: 0, decision: Some(decision),
     };
-    if !needs_ok && crate::personal::permissions::full_access_operation(assistant,&operation) {
+    if !needs_ok && crate::personal::permissions::full_access_operation(assistant,&operation) && crate::alfred::policy::asks_first(assistant,&operation).is_none() {
         let task=scheduled_task(assistant,&schedule,operation.clone(),schedule.decision.clone().unwrap(),String::new(),at);
         let refusal=match gateway::gate(assistant,&task,None) {
             gateway::Gate::Run(ActionMode::Auto)=>None,
@@ -2649,7 +2665,8 @@ fn apply_memory(assistant: &mut PersonalAssistant, remember: &[ProposedFact], fo
 }
 
 fn open_decision(assistant: &mut PersonalAssistant, kind: DecisionKind, operation: &OperationSpec, at: u64) -> PendingDecision {
-    PendingDecision {
+    let held = if kind == DecisionKind::Approve { crate::alfred::policy::why(assistant, operation) } else { String::new() };
+    let mut decision = PendingDecision {
         id: assistant.next_decision_id(),
         kind,
         params_hash: operation.hash(),
@@ -2664,7 +2681,9 @@ fn open_decision(assistant: &mut PersonalAssistant, kind: DecisionKind, operatio
         opened_at: at,
         decided_at: None,
         decided_by_event: None,
-    }
+    };
+    if !held.is_empty() { decision.prompt = format!("{} {held}", decision.prompt); }
+    decision
 }
 
 fn approval_line(assistant: &PersonalAssistant, decision: &PendingDecision, operation: &OperationSpec) -> String {
@@ -2922,7 +2941,7 @@ pub(crate) mod computer;
 pub(crate) mod connectors;
 mod context;
 mod admin;
-mod reply_details;
+pub(crate) mod reply_details;
 pub(crate) mod delegation_reports;
 pub(crate) mod gateway;
 pub(crate) mod machine;
