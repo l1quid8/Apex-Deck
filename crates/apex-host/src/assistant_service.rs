@@ -6027,7 +6027,7 @@ mod tests {
             RoomEvent::ApprovalRequested {
                 id: ParticipantId::new("null"),
                 request: "approval-1".into(),
-                action: apex_core::ProposedAction { kind: apex_core::ActionKind::Command, title: "Run command".into(), detail: "make change".into(), expires_at: None, risky: false },
+                action: apex_core::ProposedAction { kind: apex_core::ActionKind::Command, title: "Run command".into(), detail: "make change".into(), expires_at: None, risky: false, every_time: false },
             },
         ];
         for (index, wait) in waits.into_iter().enumerate() {

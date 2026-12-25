@@ -113,6 +113,7 @@ fn edit_summary_without_one_known_file_omits_path() {
         writer.approval_required("thread", &apex_core::ProposedAction {
             kind: apex_core::ActionKind::Edit, title: title.into(), detail: "diff".into(),
             expires_at: None, risky: false,
+            every_time: false,
         });
         let event: Value = serde_json::from_slice(&out).unwrap();
         assert!(event.get("path").is_none());

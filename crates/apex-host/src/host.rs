@@ -10594,6 +10594,7 @@ mod tests {
                     detail: "fixture-only action".into(),
                     expires_at: None,
                     risky: false,
+                    every_time: false,
                 })
                 .await
                 .approved();
@@ -13177,6 +13178,7 @@ mod tests {
             detail: cmd.into(),
             expires_at: None,
             risky: false,
+            every_time: false,
         };
         let null = ParticipantId::new("null");
         futures::executor::block_on(async {
@@ -15348,6 +15350,7 @@ done
             detail: "1. Do it".into(),
             expires_at: None,
             risky: false,
+            every_time: false,
         };
         host.room_event(
             "r",
@@ -15412,6 +15415,7 @@ done
                 detail: detail.into(),
                 expires_at: None,
                 risky: false,
+                every_time: false,
             }
         }
         /// A card the desk really waits on, so `room_decide` can answer it.

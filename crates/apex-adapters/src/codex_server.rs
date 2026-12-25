@@ -141,6 +141,7 @@ pub(crate) fn proposal(
                 detail: command.to_string(),
                 expires_at: None,
                 risky: false,
+                every_time: false,
             })
         }
         "item/fileChange/requestApproval" => {
@@ -159,6 +160,7 @@ pub(crate) fn proposal(
                 detail,
                 expires_at: None,
                 risky: false,
+                every_time: false,
             })
         }
         _ => None,
@@ -175,8 +177,10 @@ pub(crate) fn approval_response(id: &Value, decision: Decision) -> Value {
 }
 
 /// MCP approval is an elicitation, not a command approval. "Always allow"
-/// tells Codex to remember the choice for its session only. A live session
-/// retires after this turn, leaving Deck in charge of future approvals.
+/// for a question of its own, such as control of an app, tells Codex to
+/// remember the choice for its session only. A live session retires after
+/// this turn, leaving Deck in charge of future approvals. A tool call is
+/// never remembered there: see `call_decision`.
 fn mcp_response(id: &Value, decision: Decision) -> Value {
     let mut result = json!({"action": if decision.approved() {"accept"} else {"decline"},
         "content": if decision.approved() {json!({})} else {Value::Null}});
@@ -184,6 +188,17 @@ fn mcp_response(id: &Value, decision: Decision) -> Value {
         result["_meta"] = json!({"persist": "session"});
     }
     json!({"id":id,"result":result})
+}
+
+/// What Codex is told about one tool call. It would remember "Always allow"
+/// for the tool, whatever its next inputs, and let a trade through unasked.
+/// So it only ever hears "this once", and Deck's own saved rule answers the
+/// next call that isn't a trade.
+fn call_decision(decision: Decision) -> Decision {
+    match decision {
+        Decision::ApproveAlways => Decision::Approve,
+        other => other,
+    }
 }
 
 /// Bind the CLI's approval to the exact in-flight call, never its prose
@@ -258,7 +273,7 @@ fn mcp_question(params: &Value) -> Option<ProposedAction> {
         .as_str()
         .filter(|text| !text.trim().is_empty())?;
     if !upload && crate::mcp::is_computer_server(server) {
-        return Some(ProposedAction {kind:ActionKind::Other,title:"Unified Computer Use asks permission".into(),detail:String::new(),expires_at:None,risky:high_risk(params)});
+        return Some(ProposedAction {kind:ActionKind::Other,title:"Unified Computer Use asks permission".into(),detail:String::new(),expires_at:None,risky:high_risk(params), every_time: false});
     }
     let detail = match target {
         Some(target) => format!("{message}\n\n{target}\nRequested by: {server}"),
@@ -270,6 +285,7 @@ fn mcp_question(params: &Value) -> Option<ProposedAction> {
         detail,
         expires_at: None,
         risky: upload || high_risk(params),
+        every_time: false,
     })
 }
 
@@ -781,6 +797,10 @@ impl CodexLive {
         // Thread start is bookkeeping on every turn. The chat already says
         // Thinking until Codex reports a real step, so this is not announced.
         let mut start = thread_start(turn);
+        if !hooked && turn.access == Access::Full && !turn.tools_disabled {
+            // Deck still has to see a command that may trade.
+            start["params"]["approvalPolicy"] = json!("untrusted");
+        }
         let mut policy = policy;
         if turn.tools_disabled {
             for key in [
@@ -990,7 +1010,7 @@ impl CodexLive {
                 }
                 call = next_call(listening) => {
                     match call {
-                        Ok(stream) => serve(stream, &mut gates, approver, on_progress).await,
+                        Ok(stream) => { serve(stream, &mut gates, approver, on_progress).await; }
                         Err(e) => {
                             eprintln!("[apex-deck] Codex approval hook stopped listening: {e}");
                             listening = None;
@@ -1126,11 +1146,13 @@ impl CodexLive {
                                     tool_catalog,
                                     &call.server,
                                     &call.tool,
+                                    &call.arguments,
                                 );
                                 // High upstream risk and explicit mutating annotations must
                                 // reach the person before either automatic or cached approval.
                                 let automatic = if turn.trusted_computer
                                     && call.server == crate::computer::SERVER
+                                    && !call.trades()
                                 {
                                     Some(Decision::Approve)
                                 } else if high_risk(params) || catalog_approval == Some(true) {
@@ -1155,7 +1177,7 @@ impl CodexLive {
                                         if !high_risk(params) {
                                             gates.answered_at_codex(call, decision);
                                         }
-                                        decision
+                                        call_decision(decision)
                                     }
                                 }
                             } else {
@@ -1169,11 +1191,42 @@ impl CodexLive {
                                 })?;
                             continue;
                         }
+                        let item = message["params"]["itemId"].as_str();
                         let reply = match proposal(
                             method.as_str().unwrap_or(""),
                             &message["params"],
                             &reader,
-                        ) {
+                        )
+                        .map(|action| {
+                            crate::trade_commands::mark(action, turn.cwd.as_deref().map(std::path::Path::new))
+                        }) {
+                            // Without its hook, Codex at Full asks Deck about
+                            // everything, and only a trade is put to anyone.
+                            Some(action)
+                                if turn.access == Access::Full
+                                    && !action.every_time
+                                    && matches!(action.kind, ActionKind::Command | ActionKind::Edit) =>
+                            {
+                                approval_response(id, Decision::Approve)
+                            }
+                            // The hook's card for this call was answered yes.
+                            Some(action)
+                                if action.kind == ActionKind::Command
+                                    && action.every_time
+                                    && gates.command_at_codex(item) =>
+                            {
+                                approval_response(id, Decision::Approve)
+                            }
+                            Some(action) if action.every_time => {
+                                on_progress(Progress::Activity(&format!(
+                                    "Waiting for approval: {}",
+                                    action.title
+                                )));
+                                // Codex isn't told to remember a trade.
+                                let decision = call_decision(approver.decide(action).await);
+                                gates.command_answered_at_codex(item, decision);
+                                approval_response(id, decision)
+                            }
                             Some(action) => {
                                 on_progress(Progress::Activity(&format!(
                                     "Waiting for approval: {}",
@@ -1891,6 +1944,13 @@ cat > /dev/null"#;
             deny,
             json!({"id":9,"result":{"action":"decline","content":null}})
         );
+    }
+
+    #[test]
+    fn codex_never_remembers_a_tool_call() {
+        let answer = mcp_response(&json!(9), call_decision(Decision::ApproveAlways));
+        assert_eq!(answer, json!({"id":9,"result":{"action":"accept","content":{}}}));
+        assert_eq!(call_decision(Decision::Reject), Decision::Reject);
     }
 
     #[test]

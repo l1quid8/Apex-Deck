@@ -46,6 +46,14 @@ test("a start-the-work card offers Start the work and Keep planning, never Alway
   assert.equal(kindLabel(start), "Has a plan");
 });
 
+test("a trade is asked every time, with no Always allow", () => {
+  const order = { kind: "tool", title: "robinhood: place_order", detail: "{}", risky: true, every_time: true };
+  assert.deepEqual(choicesFor(order), ["once", "deny"]);
+  assert.equal(showsScope(order), false);
+  assert.equal(kindLabel(order), "Wants to call an MCP tool · a trade, asked every time");
+  assert.deepEqual(answerLabel(order, "once"), { ask: "Allow once", done: "Allowed once" });
+});
+
 const video = { kind: "spend", title: "Make a video · $2.91", detail: "Seedance 2.5 US · 10s · 480p · 9:16 · sound\n\na long prompt", risky: true };
 
 test("a spend card offers Make it and Don't make it, never Always allow", () => {

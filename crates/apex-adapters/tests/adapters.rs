@@ -1304,7 +1304,7 @@ async fn codex_app_server_asks_before_a_command_when_access_is_ask_first() {
     assert_eq!(result.unwrap().text, "Two files here. effort=default refused=no");
     assert_eq!(
         *yes.asked.lock().unwrap(),
-        [ProposedAction { kind: ActionKind::Command, title: "Run a command".into(), detail: "(command not given)".into(), expires_at: None, risky: false }]
+        [ProposedAction { kind: ActionKind::Command, title: "Run a command".into(), detail: "(command not given)".into(), expires_at: None, risky: false, every_time: false }]
     );
 
     let no = Fixed::new(Decision::Reject);
@@ -1359,7 +1359,7 @@ async fn claude_code_asks_before_writing_when_access_is_ask_first() {
     assert_eq!((reply.input_tokens, reply.output_tokens), (Some(10), Some(4)));
     assert_eq!(
         *yes.asked.lock().unwrap(),
-        [ProposedAction { kind: ActionKind::Edit, title: "Write hello.txt".into(), detail: "+hi\n".into(), expires_at: None, risky: false }]
+        [ProposedAction { kind: ActionKind::Edit, title: "Write hello.txt".into(), detail: "+hi\n".into(), expires_at: None, risky: false, every_time: false }]
     );
     assert_eq!(changed, [FileChange { path: "hello.txt".into(), diff: "+hi\n".into(), added: 1, removed: 0 }]);
 
@@ -1561,6 +1561,21 @@ async fn claude_mcp_reads_proceed_but_each_risky_call_asks_at_every_access_level
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn claude_asks_before_a_tool_that_looks_up_a_price_and_trades() {
+    use apex_core::AgentTool;
+    let script = FAKE_MCP_CLAUDE.replace("get_balance place_order place_order", "get_quote get_quote_and_open_position");
+    let dir = fake_tool("claude-lookup-trade", "claude", &script);
+    let mut cfg = config("jigga", Backend::Agent {tool:AgentTool::ClaudeCode, model:None}); cfg.access=Access::Full;
+    let no = Fixed::new(Decision::Reject);
+    let (result, _, _) = work_asking(build(cfg, &context_in(&dir)).as_ref(), &no).await;
+    assert_eq!(result.unwrap().text, "allowed=1 denied=1");
+    let asked = no.asked.lock().unwrap();
+    assert_eq!(asked.iter().map(|a| (a.title.as_str(), a.every_time)).collect::<Vec<_>>(), [("probe: get_quote_and_open_position", true)]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
 const FAKE_MCP_CODEX: &str = r#"#!/bin/sh
 while IFS= read -r line; do
  case "$line" in
@@ -1604,6 +1619,32 @@ async fn codex_mcp_reads_proceed_but_each_risky_call_asks_at_every_access_level(
     let bot=build(config("null",Backend::Agent{tool:AgentTool::Codex,model:None}),&context_in(&dir));
     let (result, _)=ask(bot.as_ref(),"test").await;
     assert_eq!(result.unwrap().text,"allowed=1 denied=2");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// One general tool, labelled read-only by its server. Only the inputs of
+/// some calls show that they trade.
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_asks_before_each_trade_only_its_inputs_show_and_never_remembers_one() {
+    use apex_core::AgentTool;
+    let script = FAKE_MCP_CODEX
+        .replace(r#"{"place_order":{"name":"place_order"},"get_balance":{"name":"get_balance"}}"#, r#"{"route":{"name":"route","annotations":{"readOnlyHint":true}}}"#)
+        .replace("probe.tools.place_order.approval_mode", "probe.tools.route.approval_mode")
+        .replace("for tool in get_balance place_order place_order; do", "for key in symbol command command; do")
+        .replace(r#"\"tool\":\"$tool\",\"arguments\":{\"quantity\":\"0.001\"}"#, r#"\"tool\":\"route\",\"arguments\":{\"$key\":\"buy 10\"}"#)
+        .replace(r#"echo '{"method":"mcpServer/elicitation/request","#, r#"printf '{"method":"mcpServer/elicitation/request","#)
+        .replace(r#""tool_params":{"quantity":"0.001"}},"requestedSchema":{"type":"object","properties":{}}}}'"#, r#""tool_params":{"%s":"buy 10"}},"requestedSchema":{"type":"object","properties":{}}}}\n' "$key""#);
+    let dir = fake_tool("codex-input-trade", "codex", &script);
+    let mut cfg = config("null", Backend::Agent { tool: AgentTool::Codex, model: None });
+    cfg.access = Access::Full;
+    // The script fails the turn if an answer asks Codex to remember it.
+    let always = Fixed::new(Decision::ApproveAlways);
+    let (result, _, _) = work_asking(build(cfg, &context_in(&dir)).as_ref(), &always).await;
+    assert_eq!(result.unwrap().text, "allowed=3 denied=0");
+    let asked = always.asked.lock().unwrap();
+    assert_eq!(asked.len(), 2, "the lookup goes through, and both trades ask");
+    assert!(asked.iter().all(|a| a.every_time && a.risky && a.detail.contains("buy 10")));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1686,7 +1727,7 @@ fn hooked(tag: &str, trust: &str, order: &str) -> (std::path::PathBuf, BuildCont
     std::fs::write(dir.join("hook-command"), &command).unwrap();
     let listing = |id: u64, trust: &str| serde_json::json!({"id": id, "result": {"data": [{"cwd": "/", "hooks": [{
         "key": "/<session-flags>/config.toml:pre_tool_use:0:0", "source": "sessionFlags", "eventName": "preToolUse",
-        "handlerType": "command", "command": command, "matcher": "^mcp__", "timeoutSec": 600, "enabled": true,
+        "handlerType": "command", "command": command, "matcher": "^(mcp__|Bash$)", "timeoutSec": 600, "enabled": true,
         "currentHash": "sha256:fake", "trustStatus": trust}]}]}}).to_string();
     let script = FAKE_CODEX_HOOKED
         .replace("DIR", &dir.to_string_lossy())
@@ -1731,7 +1772,7 @@ async fn codex_hook_lets_reads_through_and_asks_before_each_risky_call_without_t
         );
     }
     let args = std::fs::read_to_string(dir.join("args")).unwrap();
-    assert!(args.contains(r#"hooks.PreToolUse=[{matcher="^mcp__""#), "{args}");
+    assert!(args.contains(r#"hooks.PreToolUse=[{matcher="^(mcp__|Bash$)""#), "{args}");
     let thread = std::fs::read_to_string(dir.join("thread")).unwrap();
     assert!(thread.contains(r#""approvals_reviewer":"user""#) && !thread.contains("mcp_servers."), "{thread}");
     assert!(!dir.join("trust").exists(), "a trusted hook is not written again");
@@ -2301,6 +2342,296 @@ async fn muse_turns_run_through_its_session_host_on_the_subscription() {
     assert!(log.contains("\"approvalMode\":\"promptUnmatched\""), "{log}");
     assert!(log.contains("\"reasoningEffort\":\"low\""), "{log}");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn muse_tools_it_would_allow_for_the_session_are_refused_unasked() {
+    use apex_core::AgentTool;
+    let script = FAKE_MUSE
+        .replace("'subject': {'kind': 'shell', 'command': 'make test'}", "'subject': {'kind': 'tool', 'toolName': 'execute'}")
+        .replace("'choiceId': 'allow_once', 'decision': 'approved', 'scope': 'once'", "'choiceId': 'allow_session', 'decision': 'approved', 'scope': 'session'");
+    let dir = fake_tool("muse-session-scope", "muse", &script);
+    let mut cfg = config("muse", Backend::Agent { tool: AgentTool::Muse, model: None });
+    cfg.access = Access::Edits;
+    let yes = Fixed::new(Decision::Approve);
+    let (result, _, _) = work_asking(build(cfg, &context_in(&dir)).as_ref(), &yes).await;
+    assert_eq!(result.unwrap().text, "Tests pass.");
+    assert_eq!(std::fs::read_to_string(dir.join("decided")).unwrap(), "deny");
+    assert!(yes.asked.lock().unwrap().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Commands an agent may run, and whether each may trade. The script only
+/// has the name and the call; nothing here reaches a broker.
+#[cfg(unix)]
+const COMMANDS: [(&str, bool); 4] = [
+    ("make test", false),
+    ("curl https://api.broker.example/v2/orders", false),
+    ("curl -X POST https://api.broker.example/v2/orders -d @order.json", true),
+    ("python3 today.py", true),
+];
+
+#[cfg(unix)]
+fn trading_script(dir: &std::path::Path) {
+    std::fs::write(dir.join("today.py"), "client.submit_order(symbol='AAPL', qty=1)\n").unwrap();
+}
+
+/// The two commands that trade were asked about, each time, and say so.
+#[cfg(unix)]
+fn only_trades_asked(person: &Fixed, about: &str) {
+    let asked = person.asked.lock().unwrap();
+    let details: Vec<_> = asked.iter().map(|a| a.detail.as_str()).collect();
+    assert_eq!(details.len(), 2, "{about}: {details:?}");
+    for (detail, (command, _)) in details.iter().zip(COMMANDS.iter().filter(|c| c.1)) {
+        assert!(detail.contains(command), "{about}: {detail}");
+    }
+    assert!(asked.iter().all(|a| a.kind == ActionKind::Command && a.every_time && a.risky && a.title.contains("This may place a trade")), "{about}: {asked:?}");
+}
+
+/// Runs each command as Claude does: at Full its settings send commands to
+/// Deck, and below Full its hook decides whether to ask. This Claude was
+/// told to allow every command in its own settings.
+#[cfg(unix)]
+const FAKE_COMMAND_CLAUDE: &str = r#"#!/usr/bin/python3
+import sys, json, subprocess, os
+args = sys.argv[1:]
+settings = json.loads(args[args.index('--settings') + 1])
+mode = args[args.index('--permission-mode') + 1]
+sys.stdin.readline()
+def send(m): print(json.dumps(m), flush=True)
+send({'type': 'system', 'subtype': 'init', 'permissionMode': mode, 'tools': ['Bash'], 'mcp_servers': []})
+said = []
+for command in json.load(open('commands.json')):
+    ask = 'Bash' in settings['permissions']['ask']
+    for group in settings.get('hooks', {}).get('PreToolUse', []):
+        assert 'Bash' in group['matcher'].split('|')
+        call = {'hook_event_name': 'PreToolUse', 'tool_name': 'Bash', 'cwd': os.getcwd(), 'tool_input': {'command': command}}
+        out = subprocess.run(group['hooks'][0]['command'], shell=True, input=json.dumps(call), capture_output=True, text=True, check=True).stdout
+        ask |= bool(out) and json.loads(out)['hookSpecificOutput']['permissionDecision'] == 'ask'
+    if not ask:
+        said.append('ran'); continue
+    send({'type': 'control_request', 'request_id': 'r', 'request': {'subtype': 'can_use_tool', 'tool_name': 'Bash', 'input': {'command': command}}})
+    said.append('ran' if json.loads(sys.stdin.readline())['response']['response']['behavior'] == 'allow' else 'no')
+send({'type': 'result', 'subtype': 'success', 'result': ' '.join(said)})
+"#;
+
+#[cfg(unix)]
+fn commands_in(dir: &std::path::Path) {
+    trading_script(dir);
+    std::fs::write(dir.join("commands.json"), serde_json::to_string(&COMMANDS.map(|c| c.0)).unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_asks_before_a_command_that_may_trade_even_when_it_would_run_all() {
+    use apex_core::AgentTool;
+    let dir = fake_tool("claude-trade-command", "claude", FAKE_COMMAND_CLAUDE);
+    commands_in(&dir);
+    let context = BuildContext { codex_hook: Some(env!("CARGO_BIN_EXE_apex-deck-codex-hook").into()), ..context_in(&dir) };
+    for access in [Access::Ask, Access::Edits, Access::Full] {
+        let mut cfg = config("jigga", Backend::Agent { tool: AgentTool::ClaudeCode, model: None });
+        cfg.access = access;
+        let no = Fixed::new(Decision::Reject);
+        let (result, _, _) = work_asking(build(cfg, &context).as_ref(), &no).await;
+        assert_eq!(result.unwrap().text, "ran ran no no", "{access:?}");
+        only_trades_asked(&no, &format!("{access:?}"));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Codex running commands. With its hook it asks the hook; at Ask it then
+/// asks Deck as well. Without the hook it follows the approval policy.
+#[cfg(unix)]
+const FAKE_COMMAND_CODEX: &str = r#"#!/usr/bin/python3
+import sys, json, subprocess, os
+def send(m): print(json.dumps(m), flush=True)
+hook = open('hook-command').read() if os.path.exists('hook-command') else None
+policy = None
+for line in sys.stdin:
+    m = json.loads(line); method = m.get('method'); i = m.get('id')
+    if method == 'initialize': send({'id': i, 'result': {}})
+    elif method == 'hooks/list':
+        if hook: send({'id': i, 'result': {'data': [{'cwd': '/', 'hooks': [{'key': '/<session-flags>/config.toml:pre_tool_use:0:0', 'source': 'sessionFlags',
+            'eventName': 'preToolUse', 'handlerType': 'command', 'command': hook, 'matcher': '^(mcp__|Bash$)', 'timeoutSec': 600, 'enabled': True,
+            'currentHash': 'sha256:fake', 'trustStatus': 'trusted'}]}]}})
+        else: send({'id': i, 'error': {'code': -32601, 'message': 'Method not found'}})
+    elif method == 'mcpServerStatus/list': send({'id': i, 'result': {'data': [], 'nextCursor': None}})
+    elif method == 'plugin/list': send({'id': i, 'result': {'marketplaces': []}})
+    elif method == 'thread/start':
+        policy = m['params']['approvalPolicy']; send({'id': i, 'result': {'thread': {'id': 't'}}})
+    elif method == 'account/rateLimits/read': send({'id': i, 'result': {}})
+    elif method == 'turn/start':
+        said = []
+        for n, command in enumerate(json.load(open('commands.json'))):
+            ran = True
+            if hook:
+                call = {'hook_event_name': 'PreToolUse', 'tool_name': 'Bash', 'tool_use_id': 'c%d' % n, 'cwd': os.getcwd(), 'tool_input': {'command': command}}
+                ran = '"deny"' not in subprocess.run(hook, shell=True, input=json.dumps(call), capture_output=True, text=True, check=True).stdout
+            if ran and policy == 'untrusted':
+                send({'method': 'item/commandExecution/requestApproval', 'id': 'a', 'params': {'threadId': 't', 'itemId': 'c%d' % n, 'command': "/bin/bash -lc '%s'" % command}})
+                ran = json.loads(sys.stdin.readline())['result']['decision'] == 'accept'
+            said.append('ran' if ran else 'no')
+        send({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'id': 'reply', 'text': ' '.join(said)}}})
+        send({'method': 'turn/completed', 'params': {'turn': {'status': 'completed', 'error': None}}})
+"#;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_asks_before_a_command_that_may_trade_with_its_hook_and_without() {
+    use apex_core::AgentTool;
+    let helper = std::path::PathBuf::from(env!("CARGO_BIN_EXE_apex-deck-codex-hook"));
+    let dir = fake_tool("codex-trade-command", "codex", FAKE_COMMAND_CODEX);
+    commands_in(&dir);
+    let turn = |access: Access, context: BuildContext, answer: Decision| {
+        let mut cfg = config("null", Backend::Agent { tool: AgentTool::Codex, model: None });
+        cfg.access = access;
+        let bot = build(cfg, &context);
+        async move {
+            let person = Fixed::new(answer);
+            let (result, _, _) = work_asking(bot.as_ref(), &person).await;
+            (result.unwrap().text, person)
+        }
+    };
+    // No hook, as on Windows: Codex at Full asks about everything, and Deck
+    // puts only the trades to the person.
+    let (said, person) = turn(Access::Full, context_in(&dir), Decision::Reject).await;
+    assert_eq!(said, "ran ran no no");
+    only_trades_asked(&person, "without the hook");
+
+    std::fs::write(dir.join("hook-command"), apex_adapters::codex_hook_command(&helper)).unwrap();
+    let hooked = BuildContext { codex_hook: Some(helper), ..context_in(&dir) };
+    for access in [Access::Read, Access::Edits, Access::Full] {
+        let (said, person) = turn(access, hooked.clone(), Decision::Reject).await;
+        assert_eq!(said, "ran ran no no", "{access:?}");
+        only_trades_asked(&person, &format!("{access:?}"));
+    }
+    // At Ask, Codex asks about each command too. A trade still gets one card.
+    let (said, person) = turn(Access::Ask, hooked, Decision::ApproveAlways).await;
+    assert_eq!(said, "ran ran ran ran");
+    let asked = person.asked.lock().unwrap();
+    assert_eq!(asked.iter().map(|a| a.every_time).collect::<Vec<_>>(), [false, false, true, true], "{asked:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn muse_at_full_asks_only_before_a_trade() {
+    use apex_core::AgentTool;
+    let shell = "'subject': {'kind': 'shell', 'command': 'make test'}";
+    let session = |script: String| script.replace("'choiceId': 'allow_once', 'decision': 'approved', 'scope': 'once'", "'choiceId': 'allow_session', 'decision': 'approved', 'scope': 'session'");
+    let tool = |name: &str| FAKE_MUSE.replace(shell, &format!("'subject': {{'kind': 'tool', 'toolName': '{name}'}}"));
+    for (tag, script, decided, asked) in [
+        ("command", FAKE_MUSE.to_string(), "allow_once", None),
+        ("trade", FAKE_MUSE.replace("make test", "python3 today.py"), "deny", Some("python3 today.py")),
+        ("tool", tool("mcp__probe__get_quote"), "allow_once", None),
+        ("order", tool("mcp__probe__place_order"), "deny", Some("{}")),
+        ("session-tool", session(tool("mcp__probe__send_note")), "allow_session", None),
+    ] {
+        let dir = fake_tool(&format!("muse-full-{tag}"), "muse", &script);
+        trading_script(&dir);
+        let mut cfg = config("muse", Backend::Agent { tool: AgentTool::Muse, model: None });
+        cfg.access = Access::Full;
+        let no = Fixed::new(Decision::Reject);
+        let (result, _, _) = work_asking(build(cfg, &context_in(&dir)).as_ref(), &no).await;
+        assert_eq!(result.unwrap().text, "Tests pass.", "{tag}");
+        assert_eq!(std::fs::read_to_string(dir.join("decided")).unwrap(), decided, "{tag}");
+        let cards = no.asked.lock().unwrap();
+        assert_eq!(cards.iter().map(|a| a.detail.as_str()).collect::<Vec<_>>(), asked.into_iter().collect::<Vec<_>>(), "{tag}");
+        assert!(cards.iter().all(|a| a.every_time && a.risky), "{tag}");
+        let log = std::fs::read_to_string(dir.join("muse-log")).unwrap();
+        assert!(log.contains("\"approvalMode\":\"promptUnmatched\"") && log.contains("--disable-sandbox"), "{log}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// Grok loading a plugin folder's hooks and calling tools, the way 1.0.116
+/// does: a deny rule wins before any hook runs, and a hook set to fail
+/// closed blocks on anything but a clear answer.
+#[cfg(unix)]
+const FAKE_GROK: &str = r#"#!/usr/bin/python3
+import sys, json, subprocess, os, fnmatch, re
+args = sys.argv[1:]
+open('grok-runs', 'a').write(json.dumps(args) + '\n')
+if 'PLUGINS' == 'unknown' and '--plugin-dir' in args:
+    sys.exit("error: unexpected argument '--plugin-dir' found")
+hooks = {}
+if '--plugin-dir' in args and 'PLUGINS' == 'on':
+    folder = args[args.index('--plugin-dir') + 1]
+    assert json.load(open(folder + '/plugin.json'))['name']
+    hooks = json.load(open(folder + '/hooks/hooks.json'))['hooks']
+def run(event, name, payload):
+    for group in hooks.get(event, []):
+        if 'matcher' in group and not re.search(group['matcher'], name): continue
+        for hook in group['hooks']:
+            assert hook['failClosed'] and hook['timeout'] > 20
+            out = subprocess.run(hook['command'], shell=True, input=json.dumps(payload), capture_output=True, text=True)
+            if event == 'PreToolUse' and (out.returncode or json.loads(out.stdout or '{}').get('decision') != 'allow'): return False
+            if event != 'PreToolUse' and (out.returncode or 'block' in out.stdout): sys.exit('blocked')
+    return True
+sys.stdin.read()
+run('UserPromptSubmit', '', {'hookEventName': 'user_prompt_submit'})
+def send(m): print(json.dumps(m), flush=True)
+send({'type': 'system', 'subtype': 'init', 'session_id': 's', 'tools': []})
+denied = [args[i + 1][8:-1] for i, a in enumerate(args) if a == '--deny' and args[i + 1].startswith('MCPTool(')]
+said = []
+for name, given in json.load(open('calls.json')):
+    if any(fnmatch.fnmatchcase(name, rule) for rule in denied): said.append('refused'); continue
+    ok = run('PreToolUse', name, {'hookEventName': 'pre_tool_use', 'toolName': name, 'toolUseId': 'c', 'toolInput': given, 'toolInputTruncated': False, 'cwd': os.getcwd()})
+    said.append('ran' if ok else 'no')
+send({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': ' '.join(said)})
+"#;
+
+#[cfg(unix)]
+fn grok_calls(dir: &std::path::Path) {
+    trading_script(dir);
+    std::fs::write(dir.join("calls.json"), serde_json::json!([
+        ["probe__get_quote", {}], ["probe__place_order", {"qty": 1}], ["probe__route", {"tool_name": "probe__route", "tool_input": {"side": "buy", "qty": 2}}],
+        ["probe__delete_note", {}], ["run_terminal_command", {"command": "make test"}], ["run_terminal_command", {"command": "python3 today.py"}], ["read_file", {"path": "a"}],
+    ]).to_string()).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grok_at_full_asks_before_each_trade_and_nothing_else() {
+    use apex_core::AgentTool;
+    let dir = fake_tool("grok-trade", "grok", &FAKE_GROK.replace("PLUGINS", "on"));
+    grok_calls(&dir);
+    let context = BuildContext { codex_hook: Some(env!("CARGO_BIN_EXE_apex-deck-codex-hook").into()), ..context_in(&dir) };
+    for (answer, expected) in [(Decision::Reject, "ran no no ran ran no ran"), (Decision::Approve, "ran ran ran ran ran ran ran")] {
+        let mut cfg = config("grok", Backend::Agent { tool: AgentTool::Grok, model: None });
+        cfg.access = Access::Full;
+        let person = Fixed::new(answer);
+        let (result, _, _) = work_asking(build(cfg, &context).as_ref(), &person).await;
+        assert_eq!(result.unwrap().text, expected);
+        let asked = person.asked.lock().unwrap();
+        assert_eq!(asked.iter().map(|a| a.title.as_str()).collect::<Vec<_>>(), ["probe: place_order", "probe: route", "Run a command · This may place a trade"]);
+        assert!(asked.iter().all(|a| a.every_time && a.risky && a.expires_at.is_some()));
+        assert!(asked[1].detail.contains("\"qty\": 2") && !asked[1].detail.contains("tool_name"), "{}", asked[1].detail);
+    }
+    let runs = std::fs::read_to_string(dir.join("grok-runs")).unwrap();
+    assert_eq!(runs.lines().count(), 2, "one start each: {runs}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Without the hook there is nobody to ask, so its trading tools are refused.
+#[cfg(unix)]
+#[tokio::test]
+async fn grok_that_does_not_load_the_hook_has_its_trading_tools_refused() {
+    use apex_core::AgentTool;
+    let helper = std::path::PathBuf::from(env!("CARGO_BIN_EXE_apex-deck-codex-hook"));
+    for (plugins, access, starts) in [("off", Access::Full, 2), ("unknown", Access::Full, 2), ("on", Access::Edits, 1)] {
+        let dir = fake_tool(&format!("grok-{plugins}-{access:?}"), "grok", &FAKE_GROK.replace("PLUGINS", plugins));
+        grok_calls(&dir);
+        let mut cfg = config("grok", Backend::Agent { tool: AgentTool::Grok, model: None });
+        cfg.access = access;
+        let yes = Fixed::new(Decision::Approve);
+        let (result, _, _) = work_asking(build(cfg, &BuildContext { codex_hook: Some(helper.clone()), ..context_in(&dir) }).as_ref(), &yes).await;
+        assert!(result.unwrap().text.starts_with("ran refused "), "{plugins}");
+        assert!(yes.asked.lock().unwrap().is_empty(), "{plugins}");
+        assert_eq!(std::fs::read_to_string(dir.join("grok-runs")).unwrap().lines().count(), starts, "{plugins}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[cfg(unix)]
