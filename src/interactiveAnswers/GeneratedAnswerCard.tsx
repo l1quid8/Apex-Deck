@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { GeneratedCard } from "./schema.ts";
 import { GeneratedRun, type GeneratedBounds, type GeneratedIdentity, type GeneratedState } from "./generatedRun.ts";
+import { pageObserver } from "../pageChanges.ts";
 import "./generated-card.css";
 
 interface Props {
@@ -137,7 +138,7 @@ export function GeneratedAnswerCard({ card, source, version, author, identity, h
       if (run && run.state.phase !== "idle") run.place(null);
     });
     themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-deck-light", "data-deck-theme", "data-deck-palette"] });
-    const observer = new MutationObserver(place);
+    const observer = pageObserver(place);
     observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style", "open", "hidden"] });
     const timer = window.setInterval(place, 125);
     return () => {

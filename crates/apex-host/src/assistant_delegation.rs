@@ -511,6 +511,32 @@ impl crate::host::Host {
         } else { self.assistant_tasks.begin_attempt(&task.id,task.revision,owner).map_err(|e|e.to_string()) }
     }
 
+    /// `begin_delegated_attempt` for the job's own thread, saving in the same
+    /// step what the attempt starts from. `reopening` is the person coming back
+    /// to a job that was stopped or finished: its folder, its permission and its
+    /// project's coordinator can all have changed since, so they are asked
+    /// again, as they are when a job first starts. Personal lock, then monitors.
+    pub(crate) fn begin_thread_attempt(&self, task: &crate::assistant_tasks::AssistantTask, reopening: bool, start: impl FnOnce(&mut serde_json::Value)) -> Result<(crate::assistant_tasks::AssistantTask, String), String> {
+        let claim = || {
+            let claim = || self.assistant_tasks.claim_attempt(&task.id, task.revision, &task.owner, reopening, start).map_err(|e| e.to_string());
+            if !reopening { return claim(); }
+            self.holding_monitors(|monitors| {
+                crate::assistant_service::require_assigned(monitors, task)?;
+                claim()
+            })
+        };
+        let Some(lineage) = &task.lineage else { return claim() };
+        let profiles = self.delegated_worker_profiles(task)?;
+        self.change_personal(|assistants| {
+            check_delegated_attempt(self, assistants, lineage, task, &profiles)?;
+            if reopening {
+                let assistant = assistants.iter().find(|a| a.id == lineage.assistant.assistant_id && a.host_id == lineage.assistant.host_id).ok_or("The owning assistant is unavailable.")?;
+                self.check_delegated_task(assistant, lineage, true)?;
+            }
+            claim()
+        })
+    }
+
     /// Result and permanent receipt share one atomic personal-store save.
     pub(crate) fn reconcile_delegation_results(&self) -> Result<(), String> {
         let tasks = self.assistant_tasks.list(None).map_err(|e|e.to_string())?;

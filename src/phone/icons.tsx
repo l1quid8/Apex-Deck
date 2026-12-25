@@ -54,3 +54,8 @@ export const Coins = icon(<><circle cx="8" cy="8" r="6" /><path d="M18.09 10.37A
 export const CreditCard = icon(<><rect width="20" height="14" x="2" y="5" rx="2" /><line x1="2" x2="22" y1="10" y2="10" /></>);
 export const Eye = icon(<><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z" /><circle cx="12" cy="12" r="3" /></>);
 export const EyeOff = icon(<><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24" /><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c6.4 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68" /><path d="M6.61 6.61A13.52 13.52 0 0 0 2 12s3.6 7 10 7a9.74 9.74 0 0 0 5.39-1.61" /><line x1="2" x2="22" y1="2" y2="22" /></>);
+
+export const Lightning = icon(<path d="m13 2-9 12h7l-1 8 10-12h-7l1-8Z" />);
+export const AskAccess = icon(<><circle cx="12" cy="12" r="10" /><path d="M9 9a3 3 0 1 1 4 3c-1 .5-1 1-1 2m0 3h.01" /></>);
+export const EditAccess = icon(<><path d="m15 5 4 4M4 20l5-1 12-12-4-4L5 15z" /></>);
+export const FullAccess = icon(<><rect width="18" height="11" x="3" y="11" rx="2" /><path d="M7 11V7a5 5 0 0 1 9.5-2" /></>);

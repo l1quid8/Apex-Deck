@@ -24,7 +24,7 @@
   animation: rs-rise 220ms ease-out;
 }
 
-.rs-sheet.needs-you { border-top-color: #b58015; }
+.rs-sheet.needs-you { border-top-color: var(--warn); }
 
 .rs-grip {
   flex: none;
@@ -64,14 +64,6 @@
   font-weight: 600;
   letter-spacing: 0.01em;
 }
-
-.rs-state { font-weight: 400; color: var(--muted); }
-
-.rs-dot { font-size: 9px; line-height: 1; }
-.rs-dot.running { color: #22c55e; }
-.rs-dot.paused { color: var(--muted); }
-.rs-dot.needs { color: #b58015; }
-.rs-dot.done { color: var(--mint); }
 
 .rs-close {
   flex: none;
@@ -300,7 +292,7 @@
   cursor: pointer;
 }
 
-.rs-pill.needs { border-color: #b58015; color: #b58015; }
+.rs-pill.needs { border-color: color-mix(in srgb, var(--warn) 55%, transparent); color: color-mix(in srgb, var(--warn) 60%, var(--text)); }
 .rs-pill:focus-visible { outline: 2px solid var(--mint); outline-offset: 2px; }
 .rs-pill .rs-pill-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 

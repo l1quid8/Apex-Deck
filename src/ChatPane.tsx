@@ -1,4 +1,5 @@
 import { useComposerHistory } from "./useComposerHistory";
+import { spendOnce } from "./resetCredits";
 import { threadHistoryTexts } from "./composerHistory";
 import { stepDraft } from "./phone/stepDraft";
 import { addTokenUsage } from "./tokenUsage";
@@ -6,10 +7,15 @@ import { gatewayPlan, planProvider, planModel } from "./gatewayTelemetry";
 import { RunnerProgressLine } from "./runner/RunnerProgressLine.tsx";
 import { RunnerControlsView } from "./runner/RunnerControlsView.tsx";
 import { RunnerStartBar } from "./runner/RunnerStartBar.tsx";
+import { RunnerNoteLine, RunnerStartedLabel } from "./runner/RunnerNoteLine.tsx";
+import { RunnerQuestion } from "./runner/RunnerQuestion.tsx";
+import { oneAtATime, runnerAsk, type RunnerAnswer } from './runner/ask.ts';
+import { runnerNote } from './runner/notes.ts';
+import { runnerAnswerTalk, runnerTalk, type RunnerOutcome } from './runner/talk.ts';
 import { useRunner } from './runner/useRunner.ts';
 import { runnerCommand, runnerAction } from './runner/client.ts';
 import { applyIntervalUpdate, runnerHeaderPill } from './runner/desktopHost.ts';
-import { detectRunnerProposal, proposalObjective } from './runner/proposal.ts';
+import { useRunnerOffer, type RunnerOffer } from './runner/useRunnerOffer.ts';
 import { defaultLimitsForKind, formatInterval, type RunnerKind, type RunnerConfig, type RunnerSnapshot } from './runner/types.ts';
 import { ThreadComposerBox, ComposerModeControls } from './ThreadComposer';
 import { pathBase } from "./paths";
@@ -131,6 +137,8 @@ import { DEFAULT_THINKING_INDICATOR, type ThinkingIndicator } from "./thinkingMo
 import { companionModeFor, companionStatusFor } from "./liveCompanionState.ts";
 import { applyStepEvent, createStepsIndexLoader, currentActivityLabel, dropStepsFrom, emptyTurnSteps, hasLiveActivityWindow, restoreTurnSteps, readReplySteps, savedEntry, type TurnSteps } from "./workSteps.ts";
 import { applyProgressEvent, restoreProgress, type TurnProgress as TurnProgressMap } from "./turnProgress.ts";
+import { createLiveText } from "./liveText.ts";
+import { LiveReplies, type DrawReply } from "./LiveReplies.tsx";
 import { turnFilesFor } from "./turnChanges";
 import { nextReviewNumber, reviewDraft, reviewFileNames, reviewPatch, reviewPatches, reviewerRows } from "./review";
 import { RichText } from "./RichText";
@@ -148,7 +156,8 @@ import { queueSync } from "./phoneQueue";
 import { handOffChoices, handOffLabel, moreDetailsText, partQuote, quoteFor, quoteTarget, replyText, replyLead, replyWith, type ReplyQuote } from "./reply";
 import { SelectionActions } from "./SelectionActions";
 import { MenuList } from "./Menu";
-import { START_NEW_SUB_THREAD, SUB_THREAD_FROM_REPLY, subThreadAnchor, subThreadUsed, type SubThreadRequest, type SubThreadTarget } from "./subThreads";
+import { messageAtOrigin, originRef, type ParentThread, parseOriginRef, placeSubThreads, START_NEW_SUB_THREAD, SUB_THREAD_FROM_REPLY, subThreadAnchor, subThreadUsed, type SubThreadRequest, type SubThreadTarget } from "./subThreads";
+import { ParentThreadLink, SubThreadLinks } from "./SubThreadLinks";
 import { checkingImages, imageInputNotice } from "./imageInput";
 import { attachedAudio, attachedImages, attachedVideos, attachmentName, isImage, replyAudio, replyImages, replyVideos, withAttachments, type Attachment } from "./attachments";
 import { mediaKind, priceLabel } from "./media";
@@ -160,7 +169,7 @@ import { AttachedMedia } from "./AttachedImages";
 import type { MediaRead } from "./media/useMediaUrl";
 import { LinkedMedia } from "./media/LinkedMedia";
 import { saveTldr, splitTldr, tldrFor, wiggle, withTldr } from "./tldr";
-import { applyReadingPlace, cardsOutOfView, firstUnseen, isAtBottom, nestedScrollTakesWheelUp, newPill, owners, placeToRestore, readReadingPlace, seenList, seenMark, unseenCount, waitingLine, type CardBox, type ReadingPlace } from "./transcriptPlace";
+import { applyReadingPlace, cardsOutOfView, firstUnseen, isAtBottom, nestedScrollTakesWheelUp, stillFollowing, newPill, owners, placeToRestore, readReadingPlace, seenList, seenMark, unseenCount, waitingLine, type CardBox, type ReadingPlace } from "./transcriptPlace";
 import { exampleRows, recipientName, pickLead, namedIn, keptNames, hasMention, asksOnlyNewCopyOf } from "./recipients";
 import { askerOf, hopNotice, letLabel, liveActions, retryFor, stillHere, type NoticeAction } from "./noticeActions";
 import { parseComposer, parseQueueEdit, postable, type Command } from "./commands";
@@ -194,7 +203,7 @@ import { composeWire } from "./wireText";
 import { Unsent } from "./turnQueue";
 import { interruptedWorkReplies } from "./workParticipantHolds";
 import { HostHeldRow, InterruptedReply } from "./HostHeldRow";
-import type { ParticipantHold } from "./generated/protocol";
+import type { ParticipantHold, SubThreadSeed } from "./generated/protocol";
 import { ParticipantPause, QueueRowResume } from "./QueueResumeControls";
 import type { PendingFile, QueueRef, ThreadSendApi } from "./threadSendApi";
 
@@ -217,6 +226,12 @@ interface Props {
   onManageSkills?: () => void;
   onCreateSkill?: () => void;
   chatBlocked?: string | null;
+  /** What a message here would do, shown in the empty box in place of the usual words. */
+  composerHint?: string | null;
+  /** Set for a job's own thread: how many attempts it had if it is over and a message may start it again, else null. */
+  jobReopenAfter?: number | null;
+  /** In a job's own thread: how many attempts the job has, so Steer ends the one on screen and no later one. */
+  jobAttempt?: number;
   chatReadOnly?: boolean;
   onChatAddBot?: () => void;
   chatDelivery?: import('react').ReactNode;
@@ -225,12 +240,15 @@ interface Props {
   voiceSettings?: VoiceSettings;
   onVoiceSettings?: (settings:VoiceSettings)=>void;
   onVoiceFocus?: (roomId:string)=>void;
-  /** Right-panel portal slot for conversational Goal/Loop controls (Wave 2). */
-  runnerSlot?: HTMLElement | null;
-  /** Opens the right-panel Goal/Loop tab when controls are requested. */
-  onOpenRunnerControls?: () => void;
+  /** The side panel's Goal and Loop tabs. This thread draws its run into the one that matches. */
+  goalSlot?: HTMLElement | null;
+  loopSlot?: HTMLElement | null;
+  /** Bring that tab to the front. */
+  onOpenRunnerControls?: (kind: RunnerKind) => void;
   /** This thread's goal or loop as it changes, on any machine, so the panel tab can name it. */
   onRunner?: (paneId: string, snapshot: RunnerSnapshot | null) => void;
+  /** A goal or loop started here, with these words. */
+  onRunnerStarted?: (objective: string) => void;
   pane: Pane;
   /** The workspace folder. Command-line participants run here. */
   cwd: string;
@@ -273,8 +291,10 @@ interface Props {
   subThreadAnchors?: boolean;
   /** Why sub-threads are off here, such as "1-level max". */
   subThreadBlocked?: string;
-  /** This thread's live sub-threads, for the highlight menu. */
+  /** This thread's live sub-threads, for the highlight menu and the ↳ links in the conversation. */
   subThreads?: readonly SubThreadTarget[];
+  /** The thread this one was started under, for the ↰ link at the top of the conversation. */
+  parentThread?: ParentThread;
   /** Quotes sent here from the parent thread, added to the message box once per id. */
   incomingQuotes?: { id: string; quotes: ReplyQuote[] };
   onIncomingQuotesTaken?: (id: string) => void;
@@ -689,7 +709,7 @@ const NO_RENAMES: CopyRename[] = [];
 /** Where each thread was last scrolled (session-scoped, keyed by host and pane id). */
 const savedReadingPlaces = new Map<string, ReadingPlace>();
 
-export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = false, multiBlocked = false, onOpenMulti, onSendApi, dock, onWantComposer, onPlanRuns, onOpenPlan, talkOnly = false, chatDraft = "", onChatDraft, onChatSend, onManageSkills, onCreateSkill, chatBlocked, chatReadOnly = false, onChatAddBot, chatDelivery, onChatParticipants, voiceSettings, onVoiceSettings, onVoiceFocus, runnerSlot, onOpenRunnerControls, pane, cwd, onFolder, onWorktrees, workspaceName = "", onStatus, onSeen, addRequest, agents, backend, focused, visible = true, onActivity, onSignal, onApprovals, onServer, onPreview, onFork, moveAsk, work, menuRequest, onMenuDone, reveal, onRevealed, onOpenThreadCitation, citationReveal, onCitationRevealed, onCopy, profiles, onProfilesChange, disabledProviders, newThread = { policy: "mention", max_bot_hops: null, status_emojis: false }, newBotAccess = "read", confirmSteer = true, onConfirmSteer, chipParts = ALL_PARTS, landingTexture = DEFAULT_LANDING_TEXTURE, thinkingIndicator = DEFAULT_THINKING_INDICATOR, workingPhrases, profileMode = false, copyRenames = NO_RENAMES, onCopyRenamed, details, artifactsHost, onOpenDesign, followArtifacts = false, countsSlot, attach = false, codeRunButtons = true, replyNames = DEFAULT_REPLY_NAMES, onOpenTerminal, onSubThread, subThreadAnchors = false, subThreadBlocked, subThreads, incomingQuotes, onIncomingQuotesTaken }: Props) {
+export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, multiWaiting = false, multiBlocked = false, onOpenMulti, onSendApi, dock, onWantComposer, onPlanRuns, onOpenPlan, talkOnly = false, chatDraft = "", onChatDraft, onChatSend, onManageSkills, onCreateSkill, chatBlocked, composerHint, jobReopenAfter, jobAttempt, chatReadOnly = false, onChatAddBot, chatDelivery, onChatParticipants, voiceSettings, onVoiceSettings, onVoiceFocus, goalSlot, loopSlot, onOpenRunnerControls, pane, cwd, onFolder, onWorktrees, workspaceName = "", onStatus, onSeen, addRequest, agents, backend, focused, visible = true, onActivity, onSignal, onApprovals, onServer, onPreview, onFork, moveAsk, work, menuRequest, onMenuDone, reveal, onRevealed, onOpenThreadCitation, citationReveal, onCitationRevealed, onCopy, profiles, onProfilesChange, disabledProviders, newThread = { policy: "mention", max_bot_hops: null, status_emojis: false }, newBotAccess = "read", confirmSteer = true, onConfirmSteer, chipParts = ALL_PARTS, landingTexture = DEFAULT_LANDING_TEXTURE, thinkingIndicator = DEFAULT_THINKING_INDICATOR, workingPhrases, profileMode = false, copyRenames = NO_RENAMES, onCopyRenamed, details, artifactsHost, onOpenDesign, followArtifacts = false, countsSlot, attach = false, codeRunButtons = true, replyNames = DEFAULT_REPLY_NAMES, onOpenTerminal, onSubThread, subThreadAnchors = false, subThreadBlocked, subThreads, parentThread, incomingQuotes, onIncomingQuotesTaken }: Props) {
   // Hydrate on first display, then keep the DOM so switching chats preserves
   // selection, scroll position, expanded messages and loaded media.
   const transcriptMounted = useRef(visible);
@@ -700,6 +720,8 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
   const [participants, setParticipants] = useState<ParticipantConfig[]>(profileMode ? profiles : []);
   const [options, setOptions] = useState<RoomOptions>(newThread);
   const [entries, setEntries] = useState<Entry[]>([]);
+  /** What this sub-thread was started from, as its machine saved it. */
+  const [startedFrom, setStartedFrom] = useState<SubThreadSeed | null>(null);
   // Saved steps per finished reply: the index says which replies have them; a reply's own steps load when its line is opened.
   const [stepsIndex, setStepsIndex] = useState<import("./types").StepsIndex | null>(null);
   const [turnProgress, setTurnProgress] = useState<TurnProgressMap>({});
@@ -717,12 +739,9 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
   useEffect(()=>{runnerClear.current=null;},[pane.id,runner?.id]);
   useEffect(()=>{onRunner?.(pane.id,runner);},[onRunner,pane.id,runner]);
   useEffect(()=>()=>onRunner?.(pane.id,null),[onRunner,pane.id]);
-  /** The schedule picked on an offered loop, and whether the offer was turned down for this draft. */
-  const [offerInterval,setOfferInterval]=useState<number|null>(null);
-  const [offerOff,setOfferOff]=useState(false);
   const runnerUnfinished=!!runner&&!['completed','ended'].includes(runner.phase);
   const armRunner=(kind:RunnerKind)=>{
-    if(runnerUnfinished){notify(`A ${runner!.kind} is unfinished here. End it first.`);return;}
+    if(runnerUnfinished){notify(oneAtATime(runner!.kind));return;}
     if(planOn){notify('Turn off Plan before selecting Goal or Loop.');return;}
     setRunnerMode(kind);input.current?.focus();
   };
@@ -744,6 +763,8 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
   /** Each running turn: when it began, the steps taken so far, and whether
    *  the bot is thinking, using a tool, or writing right now. */
   const [working, setWorking] = useState<Record<string, TurnProgress>>({});
+  /** Words streamed since drafts and working last changed. */
+  const [liveText] = useState(() => createLiveText());
   /** The clock, ticking once a second while any turn runs, for "12s". */
   const [now, setNow] = useState(() => Date.now());
   /** Tokens each participant has used in this thread, saved with it. */
@@ -1087,6 +1108,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
   }, [profileMode, composerMounted, dock?.slot]);
   /** Open approval cards wholly out of view, oldest first. */
   const [cardsAway, setCardsAway] = useState<CardBox[]>([]);
+  const cardsAwayNow = useRef("");
   /** Find the open cards on screen and note which are out of view. */
   const measureCards = () => {
     const el = scroller.current;
@@ -1097,7 +1119,11 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
       return { by: card.dataset.by ?? "", request: card.dataset.request ?? "", top: box.top, bottom: box.bottom };
     });
     const away = cardsOutOfView(boxes, view.top, view.bottom);
-    setCardsAway((old) => (old.map((c) => c.request).join("\n") === away.map((c) => c.request).join("\n") ? old : away));
+    // This runs with every word. Setting the same cards would still redraw the chat.
+    const requests = away.map((c) => c.request).join("\n");
+    if (requests === cardsAwayNow.current) return;
+    cardsAwayNow.current = requests;
+    setCardsAway(away);
   };
   /** Bring a card to the middle of the view and put focus on its Allow once. */
   const showCard = (request: string) => {
@@ -1179,7 +1205,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
     const key=`${runner.id}:${runner.phase}:${runner.reason}`;
     if(runnerSignalKey.current===key)return;runnerSignalKey.current=key;
     if(runner.phase==='completed')signal.current?.(pane.id,'done',`${runner.kind==='goal'?'Goal':'Loop'} finished`);
-    else if(runner.phase==='waiting'||runner.phase==='paused'&&!['human','recovery','none'].includes(runner.reason))signal.current?.(pane.id,'needs_input',`${runner.kind}: ${runner.reason.replaceAll('_',' ')}`);
+    else if(runner.phase==='waiting'||runner.phase==='paused'&&!['human','recovery','none'].includes(runner.reason))signal.current?.(pane.id,'needs_input',runnerAsk(runner)?.short??'Needs your answer');
     else if(['running','scheduled'].includes(runner.phase))signal.current?.(pane.id,null);
   },[runner?.id,runner?.phase,runner?.reason,pane.id]);
 
@@ -1282,13 +1308,27 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
       apply: applyHolds,
       fail: error => notify(`Could not refresh paused agents: ${String(error)}`, "error"),
     });
+    const addWords = (id: string, text: string) => {
+      const event = { type: "delta" as const, id, text };
+      setTurnProgress((progress) => applyProgressEvent(progress, event));
+      setDrafts((d) => ({ ...d, [id]: (d[id] ?? "") + text }));
+      setWorking((w) => {
+        const turn = w[id];
+        if (!turn) return w;
+        return { ...w, [id]: { ...turn, work: applyStepEvent(turn.work, event), phase: "writing" } };
+      });
+    };
     const onEvent = (event: RoomEvent) => {
       if (!alive) return;
       if (recoveredState && representedRoomEvent(recoveredState, event)) return;
       if (event.type === "message_added") {
         if (!messageNumbers.accept(event.message)) return;
       }
-      setTurnProgress((progress) => applyProgressEvent(progress, event));
+      // Anything but more words needs the chat's own state up to date first.
+      if (event.type !== "delta") {
+        for (const [id, text] of liveText.take()) addWords(id, text);
+        setTurnProgress((progress) => applyProgressEvent(progress, event));
+      }
       recordApproval(pane.id, event, backend.host?.id);
       recordQuestion(pane.id, event);
       if (event.type === "question_requested") reportApprovals();
@@ -1369,12 +1409,9 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
           setWorking((w) => ({ ...w, [event.id]: { startedAt: Date.now(), steps: [], work: emptyTurnSteps, phase: "thinking" } }));
           break;
         case "delta":
-          setDrafts((d) => ({ ...d, [event.id]: (d[event.id] ?? "") + event.text }));
-          setWorking((w) => {
-            const turn = w[event.id];
-            if (!turn) return w;
-            return { ...w, [event.id]: { ...turn, work: applyStepEvent(turn.work, event), phase: "writing" } };
-          });
+          if (liveText.add(event.id, event.text)) break;
+          addWords(event.id, event.text);
+          liveText.open(event.id);
           break;
         case "activity":
           setWorking((w) => {
@@ -1550,6 +1587,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
         if (state.cwd && state.cwd !== cwd) folderChanged.current?.(state.cwd);
         closeGitCard();
         recoveredState = state;
+        liveText.clear();
         setTurnProgress(restoreProgress(state.progress, state.active));
         refreshSteps.current();
         messageNumbers.restore(saved.transcript);
@@ -1580,6 +1618,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
         setParticipants(saved.participants);
         setOptions(saved.options);
         setPins(saved.pins ?? []);
+        setStartedFrom(saved.subThreadSeed ?? null);
         setAllowed(saved.allowed ?? []);
         setUsed(saved.usage ?? {});
         setContextFill(savedContext(pane.id));
@@ -1664,11 +1703,14 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
   }, [running, quickSettings]);
 
   /** Open a file, folder or web address a message links to. A local server opens in the Browser tab. */
+  // Every message on screen holds this, so it has to stay the same when the App redraws.
+  const openCitation = useRef(onOpenThreadCitation);
+  openCitation.current = onOpenThreadCitation;
   const openTarget = useCallback((target: string, reveal = false) => {
     if (isThreadCitationUrl(target)) {
       const parsed = parseThreadCitationLink(target);
-      if (parsed && onOpenThreadCitation) {
-        onOpenThreadCitation(parsed);
+      if (parsed && openCitation.current) {
+        openCitation.current(parsed);
       } else {
         notify("Source unavailable.", "info");
       }
@@ -1678,7 +1720,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
     const address = /^https?:\/\//i.test(target) ? normalizeAddress(target) : null;
     if (address && isLocalHost(new URL(address).hostname) && preview.current) return preview.current(address, false);
     backend.openTarget(target, cwd || null, reveal).catch((error) => notify(`Could not open ${target}: ${String(error)}`, "error"));
-  }, [backend, cwd, talkOnly, notify, onOpenThreadCitation]);
+  }, [backend, cwd, talkOnly, notify]);
 
   // Paths named in code spans, asked about once per folder; a file written
   // later is picked up when the thread is opened again.
@@ -1806,12 +1848,18 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
     const el = scroller.current;
     if (!el || el.clientHeight === 0) return;
     const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (el.scrollTop > lastScrollTop.current + 1 || gap <= 4) manualUp.current = false;
+    const before = lastScrollTop.current;
+    if (el.scrollTop > before + 1 || gap <= 4) manualUp.current = false;
     lastScrollTop.current = el.scrollTop;
-    stuck.current = isAtBottom(el.scrollTop, el.scrollHeight, el.clientHeight) && !manualUp.current;
+    stuck.current = stillFollowing(stuck.current, before, el.scrollTop, el.scrollHeight, el.clientHeight) && !manualUp.current;
     rememberDesktopPlace();
     if (stuck.current) { setUnread(0); markSeen.current(); }
     measureCards();
+  };
+  /** Opening the quote at the top is reading it: don't follow the end past its start. Folded, go by where you are. */
+  const onStartedFrom = (open: boolean) => {
+    if (open) { manualUp.current = true; stuck.current = false; }
+    else { manualUp.current = false; requestAnimationFrame(onTranscriptScroll); }
   };
   const jumpToLatest = () => {
     pinToBottom();
@@ -1996,8 +2044,8 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
 
   const shownSendErrors = useRef(new Set<unknown>());
   const finalCheck = useRef<(to: string[], item: ParticipantMessage) => string | null>(() => null);
-  const dispatch = useRef<(message: string, to: string[], kind: TurnKind, hops?: number | null, oneOff?: true, parts?: import("./turnQueue").WireParts, skills?: string[]) => Promise<void>>(async () => {});
-  dispatch.current = async (message, to, kind, hops, oneOff, parts, skills) => {
+  const dispatch = useRef<(message: string, to: string[], kind: TurnKind, hops?: number | null, oneOff?: true, parts?: import("./turnQueue").WireParts, skills?: string[], reopenAfter?: number) => Promise<void>>(async () => {});
+  dispatch.current = async (message, to, kind, hops, oneOff, parts, skills, reopenAfter) => {
     if (kind === "compact") {
       try { await backend.roomCompact(pane.id); }
       finally { to.forEach(id => turnQueue.idle(id)); }
@@ -2019,6 +2067,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
         shownSendErrors.current.add(error);
         throw error;
       } finally {
+        liveText.clear();
         setDrafts({});
         setWorking({});
         to.forEach(id => turnQueue.idle(id));
@@ -2027,8 +2076,8 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
     else if (oneOff) {
       const named = namedIn(parts?.typed ?? message, participants);
       const posted = pickLead(to.filter(id => !named.includes(id)), participants) + message;
-      await backend.roomPostTo(pane.id, posted, to, undefined, undefined, true, hostHoldsEnabled && to.length > 1, skills);
-    } else await backend.roomPostTo(pane.id, message, to, undefined, undefined, undefined, hostHoldsEnabled && to.length > 1, skills);
+      await backend.roomPostTo(pane.id, posted, to, undefined, undefined, true, hostHoldsEnabled && to.length > 1, skills, reopenAfter);
+    } else await backend.roomPostTo(pane.id, message, to, undefined, undefined, undefined, hostHoldsEnabled && to.length > 1, skills, reopenAfter);
   };
   // The queue lives as long as the pane; a thread moved before it started runs somewhere else, so it asks the current backend.
   const current = useRef(backend);
@@ -2040,8 +2089,8 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
   const voiceBridges = useRef(new Map<string, ReturnType<typeof createThreadVoiceBridge>>());
   const [turnQueue] = useState(() => new ParticipantQueues(
     async (message): Promise<string[]> => stickyFor(message, turnQueue.items) ?? current.current.roomTargets(pane.id, message),
-    async (message, to, kind, hops, voice, oneOff, parts, skills) => {
-      if (!voice) return dispatch.current(message, to, kind, hops, oneOff, parts, skills);
+    async (message, to, kind, hops, voice, oneOff, parts, skills, reopenAfter) => {
+      if (!voice) return dispatch.current(message, to, kind, hops, oneOff, parts, skills, reopenAfter);
       try { await current.current.roomPostTo(pane.id, message, to, false, {client_turn_id:voice.requestId,max_bot_hops:0}, undefined, undefined, skills?.length ? skills : undefined); }
       catch(error) { voiceBridges.current.get(to[0])?.fail(voice.requestId,error); throw error; }
     },
@@ -2068,6 +2117,8 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
       newCopyOnly: item => asksOnlyNewCopyOf(item.parts?.typed ?? item.text, routing.current.people, item.to[0]),
     },
   ));
+  turnQueue.job = () => jobReopenAfter;
+  turnQueue.interrupt = () => current.current.roomStop(pane.id, undefined, jobAttempt ?? 0);
   useEffect(() => () => turnQueue.close(), [turnQueue]);
   useEffect(() => {
     const store = backend.host?.connection;
@@ -2359,7 +2410,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
           </label>
         </li>)}
       </ul>}
-      {showFiles && plan.skipped.length > 0 && <p>Too big to save, so left as they are: {plan.skipped.join(", ")}</p>}
+      {showFiles && plan.skipped.length > 0 && <p>Not saved then, so left as they are: {plan.skipped.join(", ")}</p>}
       {plan.effects.length > 0 && <p className="goback-effects">Can't be undone: {plan.effects.map((effect, i) => <span key={i}><code>{effect.command}</code> ({agentName(effect.by)}){i < plan.effects.length - 1 ? ", " : ""}</span>)}</p>}
       {kind === "revert" && scope !== "files" && <p>Your message goes back in the box, unsent.</p>}
       <div className="row">
@@ -2487,9 +2538,10 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
             const workers=stickyFor(text,turnQueue.items)??await backend.roomTargets(pane.id,command.arg);
             const result=await runnerCommand(backend,pane.id,command.name,command.arg,workers,defaultLimitsForKind(command.name),runnerConfig);
             setRunner(result.snapshot??null);
-            if(result.confirmEnd&&result.snapshot){runnerClear.current=result.snapshot.id;onOpenRunnerControls?.();}
-            if(result.show)onOpenRunnerControls?.();
+            if(result.confirmEnd&&result.snapshot){runnerClear.current=result.snapshot.id;onOpenRunnerControls?.(command.name);}
+            if(result.show)onOpenRunnerControls?.(command.name);
             if(result.message)notify(result.message);
+            if(result.started)onRunnerStarted?.(result.started);
             setText('');setRunnerMode(null);
           }catch(error){notify(String(error),'error');}
         })();return;
@@ -3290,6 +3342,41 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
     return () => onSendApi(pane.id, null);
   }, [onSendApi, pane.id, backend, canPickAgent, turnQueue, profileMode, talkOnly, providerCatalog, participants, queued, lastMessage?.seq, options.policy]);
 
+  /** Show what came of telling this thread's goal or loop something. */
+  const showOutcome = ({ snapshot, notice, failed }: RunnerOutcome) => {
+    if (snapshot) setRunner(snapshot);
+    if (notice) notify(notice, failed ? "error" : "info");
+  };
+  /**
+   * Do what the words ask once they are in the thread. Words that failed to send do it when Retry gets
+   * them there, unless they were changed or taken away first. Returns what there is to wait for by now.
+   */
+  const onceSaid = (id: number, act: () => Promise<RunnerOutcome>) => {
+    const words = () => turnQueue.items.find(item => item.id === id)?.text;
+    const first = words();
+    let acting: Promise<void> | undefined;
+    const stop = turnQueue.watch(id, state => {
+      const changed = (state === "waiting" || state === "failed") && words() !== first;
+      if (!changed && !["posted", "removed", "closed", "unknown"].includes(state)) return;
+      queueMicrotask(() => stop());
+      if (state === "posted") acting = act().then(showOutcome);
+    });
+    return acting;
+  };
+  /** Answer the run's question with a button: it is said in the thread, then done. */
+  const answerRunner = (answer: RunnerAnswer) => {
+    if (!runner || admittingOwn.current || !ready || chatReadOnly || chatBlocked) return;
+    const { to, act } = runnerAnswerTalk(backend, pane.id, runner, answer, participants);
+    pinToBottom();
+    // The buttons go away with the question, so the keyboard carries on from the message box.
+    if (document.activeElement?.closest(".runner-question")) showComposer();
+    admittingOwn.current = true; setOwnSending(true);
+    const { done } = submitDraft({ body: answer.text, routing: answer.text, lead: "", servers: [], replies: null, paths: [], files: [], tldr: false, to: canPickAgent ? to : null }, false);
+    void done.then(id => onceSaid(id, act))
+      .catch(error => notify(String(error), "error"))
+      .finally(() => { admittingOwn.current = false; setOwnSending(false); });
+  };
+
   const send = async (steer = false) => {
     if (admittingOwn.current || (dock?.since && Date.now() - dock.since < 600)) return;
     if (!ready || chatReadOnly || chatBlocked || draftImageNotice?.blocked) return;
@@ -3326,10 +3413,13 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
     setDividerAt(null);
     const lead = replyLead(parsed.text, replies, participants);
     const sentSkills = [...selectedSkills];
-    const { done } = submitDraft({ body: parsed.text, routing: replyWith(parsed.text, replies, lead), lead, servers: parseServerRequests(text).map(s => s.name), skills: sentSkills, replies, paths: sendable.map(a => a.path!), files: [], imageWarning: draftImageNotice?.text, tldr, to: null }, false);
+    // Plain words can steer this thread's goal or loop: "pause", "keep going", "every 30 minutes".
+    const talk = runner && !sendable.length && !replies.length && !sentSkills.length ? runnerTalk(backend, pane.id, runner, parsed.text, { people: participants, last: lastMessage, busy }) : null;
+    admittingOwn.current = true; setOwnSending(true);
+    if (talk?.first) showOutcome(await talk.act());
+    const { done } = submitDraft({ body: parsed.text, routing: replyWith(parsed.text, replies, lead), lead, servers: parseServerRequests(text).map(s => s.name), skills: sentSkills, replies, paths: sendable.map(a => a.path!), files: [], imageWarning: draftImageNotice?.text, tldr, to: talk && canPickAgent ? talk.to : null }, false);
     if (tldr) wiggle(field.current);
     setSendingFirst(true);
-    admittingOwn.current = true; setOwnSending(true);
     void done.then(id => {
       setText(current => current === text ? "" : current);
       setReplies(current => current.filter(quote => !replies.includes(quote)));
@@ -3339,6 +3429,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
       const item = turnQueue.items.find(queuedItem => queuedItem.id === id);
       if (steer && item) askToSteer(item);
       if (item) void current.current.phone?.chatQueued(pane.id).catch(() => {});
+      return talk && !talk.first ? onceSaid(id, talk.act) : undefined;
     }).catch(error => { setSendingFirst(false); notify(String(error), "error"); })
       .finally(() => { admittingOwn.current = false; setOwnSending(false); });
   };
@@ -3463,6 +3554,10 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
       <span>Forked from “{pane.fork.title}” on {pane.fork.host}.{started ? "" : " The history is copied; nothing runs until you send."}{pane.fork.crossed ? ` Attachments in it stay on ${pane.fork.host}.` : ""}</span>
     </div>
   ) : null;
+  // The links between a sub-thread and its parent. A window that can't open the other thread shows none.
+  const placedSubThreads = useMemo(() => roomReady && subThreads?.length ? placeSubThreads(messagesOf(entries), subThreads) : null, [entries, subThreads, roomReady]);
+  const subThreadLinks = (key: string, targets: readonly SubThreadTarget[] | undefined) => targets?.length && onOpenThreadCitation
+    ? [<SubThreadLinks key={key} targets={targets} onOpen={(roomId) => onOpenThreadCitation({ roomId, messageRef: null })} />] : [];
   // The pane head's words (see headLine), and who is replying or stopped on a card, for App.
   const headBots: BotProgress[] = participants
     .filter((p) => working[p.id] && !asks[p.id]?.length)
@@ -3535,6 +3630,9 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
     const { title, subtitle } = replyHeading(replyNames, agentName(id), modelWords(model, groups));
     return <span className="speaker">{title}{subtitle && <><span className="speaker-sep" aria-hidden="true">·</span><small className="speaker-model">{subtitle}</small></>}</span>;
   };
+  /** The replies being written, each drawn by `draw`. New words redraw these alone. */
+  const liveReplies = (draw: DrawReply<TurnProgress>) =>
+    <LiveReplies text={liveText} drafts={drafts} working={working} onGrow={() => settle.current()} draw={draw} />;
   /** Stopping only stops Deck waiting: a picture or video the provider already started may still be billed. */
   const chargeWarning = (ids: string[]) => {
     const kinds = new Set(ids.map((id) => mediaOf(configOf(id))).filter(Boolean));
@@ -3606,7 +3704,10 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
     }
     let seq: number | null = null;
     const seqMatch = /^seq:(\d+)$/.exec(ref);
-    if (seqMatch) {
+    const origin = parseOriginRef(ref);
+    if (origin !== null) {
+      seq = messageAtOrigin(messagesOf(entries), origin)?.seq ?? null;
+    } else if (seqMatch) {
       seq = Number(seqMatch[1]);
     } else {
       const matched = entries.find(
@@ -3617,7 +3718,8 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
     }
     const row = seq !== null ? scroller.current?.querySelector<HTMLElement>(`[data-seq="${seq}"]`) : null;
     if (!row) {
-      onCitationRevealed?.(citationReveal.id, true);
+      // A sub-thread's link still opened its parent; the reply it came from may just be reverted away.
+      onCitationRevealed?.(citationReveal.id, origin === null);
       return;
     }
     const calm = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
@@ -3636,12 +3738,8 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
     const state = planStateOf(p);
     if (!provider || !state?.credits || !backend.roomPlanReset || accountOf(p) || gatewayPlan(p)) return null;
     const spend = backend.roomPlanReset;
-    return <QuickResets credits={state.credits} windows={state.windows} provider={AGENT_LABEL[provider]} tool={provider} backend={backend} use={(credit) => {
-      const which = credit?.id ?? "";
-      const key = resetKeys.current.get(which) ?? crypto.randomUUID();
-      resetKeys.current.set(which, key);
-      return spend(pane.id, provider, credit?.id ?? null, key).then((outcome) => { resetKeys.current.delete(which); return outcome; });
-    }} />;
+    return <QuickResets credits={state.credits} windows={state.windows} provider={AGENT_LABEL[provider]} tool={provider} backend={backend} use={(credit, account) =>
+      spendOnce(resetKeys.current, provider, credit, (key) => spend(pane.id, provider, credit?.id ?? null, key, account))} />;
   };
 
   /** The usage card for a chip: context, plan, session tokens, and a way to compact. */
@@ -4308,11 +4406,11 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
     {removedNote && <p className="allowed-removed" role="status"><span aria-hidden="true">✓</span>{removedNote}</p>}
   </>;
   const newArtifacts = unseenArtifacts > 0 && !liveView;
-  const runnerPill = profileMode || talkOnly || !onOpenRunnerControls ? null : runnerHeaderPill(runner, runnerHostOffset);
+  const runnerPill = profileMode || talkOnly || !onOpenRunnerControls ? null : runnerHeaderPill(runner);
   // Labels hide on a crowded top line, so each button names itself for screen readers.
   const threadCounts = (
     <div className="thread-counts">
-      {runnerPill && <button type="button" className={`ghost small runner-pill ${runnerPill.tone}`} title="Open the goal or loop controls" onClick={() => onOpenRunnerControls?.()}>{runnerPill.label}</button>}
+      {runnerPill && <button type="button" className={`ghost small runner-pill ${runnerPill.tone}`} title={`Open this thread's ${runner!.kind}`} onClick={() => onOpenRunnerControls?.(runner!.kind)}>{runnerPill.label}</button>}
       {artifacts.artifacts.length > 0 && <button key={artifactGlow || undefined} className={`ghost small${liveView ? " on" : ""}${artifactGlow ? " artifact-glow" : ""}`} aria-pressed={liveView !== null} aria-label={`Artifacts · ${artifacts.artifacts.length}${newArtifacts ? `, ${unseenArtifacts} new` : ""}`} title="Artifacts" onClick={toggleArtifacts}>
         <ArtifactsIcon /><span className="count-label">Artifacts · </span>{artifacts.artifacts.length}{newArtifacts && <span className="new-dot" aria-hidden="true" />}
       </button>}
@@ -4414,15 +4512,15 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
     kind: "thread" as const, paneId: thread.paneId, hostId: thread.hostId, label: thread.title, detail: thread.project,
     disabledReason: thread.outside ? "In its own window" : threadBlock ?? undefined,
   }));
-  // A message that reads like a goal or loop is offered as one. Only Start starts it; Send still just sends.
-  useEffect(() => { if (!text.trim()) { setOfferInterval(null); setOfferOff(false); } }, [text]);
-  const offerable = !offerOff && !runnerMode && !runnerUnfinished && !planOn && !profileMode && !talkOnly && !chatReadOnly && !dock?.multi
+  const offerable = !runnerMode && !runnerUnfinished && !planOn && !profileMode && !talkOnly && !chatReadOnly && !dock?.multi
     && participants.length > 0 && !attached.length && !replies.length && !selectedSkills.length && !text.trimStart().startsWith("/")
     && !!backend.roomRunnerStart && backend.supports?.('room_runner_v1') !== false;
-  const proposal = useMemo(() => offerable ? detectRunnerProposal(text) : null, [offerable, text]);
-  const offeredTask = proposal ? proposalObjective(text, proposal) : "";
-  const startBar = runnerMode && !runnerUnfinished ? { kind: runnerMode, objective: text, interval: runnerInterval }
-    : proposal && offeredTask ? { kind: proposal.kind, objective: offeredTask, interval: offerInterval ?? proposal.intervalSeconds ?? runnerInterval } : null;
+  const runnerOffer = useRunnerOffer(pane.id, text, offerable);
+  const startBar: RunnerOffer | null = runnerMode && !runnerUnfinished ? { kind: runnerMode, objective: text, interval: runnerInterval } : runnerOffer.offer;
+  const runnerSlot = runner?.kind === "loop" ? loopSlot : goalSlot;
+  /** What this thread's run is asking, held back while its agent is mid-reply. */
+  const runnerQuestion = runner && !working[runner.workers[0]] ? runnerAsk(runner) : null;
+  const reviewRunnerChanges = () => { setTurnPaths(runner?.changedPaths ?? []); setFocusPath(null); details?.show("changes"); loadDiff(); };
   const renderComposer = (content: React.ReactNode) => dock ? (dock.slot ? createPortal(content, dock.slot) : null) : content;
   return (
     <div ref={root} data-bot-chip-style={chipParts.style ?? "classic"} className={`chat ${profileMode ? "" : `thread-chat${landing ? " thread-landing" : ""}`}`}>
@@ -4476,6 +4574,9 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
           ...(subThreads ?? []).map((target, index) => ({ key: `into:${target.id}`, label: `↳ ${target.title}`, side: subThreadUsed(target) || undefined, separated: index === 0, onSelect: () => void askSubThread({ quote: subThreadPick.quote, into: target.id }) })),
         ]} />, document.body)}
         <div className="transcript-content" ref={transcriptContent}>
+        {parentThread && roomReady && onOpenThreadCitation && <ParentThreadLink parent={parentThread} seed={startedFrom} onQuote={onStartedFrom}
+          onOpen={() => onOpenThreadCitation({ roomId: parentThread.id, messageRef: startedFrom?.parentId === parentThread.id ? originRef(startedFrom.branchOriginSeq) : null })} />}
+        {subThreadLinks("sub-links-first", placedSubThreads?.first)}
         {landing && (
           <div className={`empty${quickAdd === "dock" ? " away" : ""}`}>
             <LandingTexture settings={landingTexture} visible={visible} />
@@ -4505,7 +4606,18 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
         )}
         {pane.fork && pane.fork.at === 0 && forkLine}
         {transcriptMounted.current && entries.flatMap((entry) => {
-          const renderEntry=(entry:(typeof entries)[number])=>{
+          const note = entry.kind === "message" ? runnerNote(entry.message, participants) : null;
+          const renderEntry = () => {
+            // The words that started a goal or loop are the person's own, so they read as theirs.
+            if (entry.kind === "message" && note) return note.event === "started" ? (
+            <div key={`m${entry.message.seq}`} className="message-row human-row" data-seq={entry.message.seq}>
+              <div className="bubble human"><RichText text={note.words} onOpen={openTarget} /><RunnerStartedLabel note={note} /></div>
+            </div>
+          ) : (
+            <div key={`m${entry.message.seq}`} data-seq={entry.message.seq}>
+              <RunnerNoteLine note={note} onReviewChanges={note.event !== "checked_in" && runner?.id === note.id && runner.changedPaths?.length && details ? reviewRunnerChanges : undefined} />
+            </div>
+          );
             return entry.kind === "notice" ? (
             <p key={`n${entry.notice.key}`} className={`notice ${entry.notice.tone}${entry.notice.action ? " with-action" : ""}`}>
               <span>{entry.notice.text}</span>
@@ -4598,6 +4710,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
                   const designs = onOpenDesign ? files.filter((file) => kindForPath(file.path) === "design") : [];
                   return <>{designs.map((design) => <DesignChip key={design.path} path={design.path} onOpen={path => openTurnDesign!(path, entry.message.seq)} />)}<ChangedFilesStrip files={files} expanded={Boolean(gitMenuRequest && gitCardSeq === entry.message.seq)} onOpenTurn={() => openTurnDiff(entry.message.seq)} />{slot}</>;
                 })()}
+                {subThreadLinks("sub-links", placedSubThreads?.after.get(entry.message.seq))}
                 {entry.message.seq === decisionSeq && decisionCard}
                 {inlineSteps && !busy && lastMessage?.seq === entry.message.seq && inlineSteps.by === entry.message.speaker.id &&
                   <ReplyNextSteps offer={inlineSteps} onStep={fillStep} />}
@@ -4606,17 +4719,20 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
             </div>
           );
           };
-          const item=renderEntry(entry);
+          const item = renderEntry();
           // "New since you looked" goes above the first reply you have not seen.
-          const after = entry.kind === "message" && entry.message.seq === forkAfter ? [forkLine] : [];
+          const after = entry.kind === "message" ? [
+            // Only ordinary bot replies render their links inside the bubble.
+            ...(note || entry.message.speaker.kind === "human" ? subThreadLinks(`sub-links-${entry.message.seq}`, placedSubThreads?.after.get(entry.message.seq)) : []),
+            ...(entry.message.seq === forkAfter ? [forkLine] : []),
+          ] : [];
           return entry.kind === "message" && entry.message.seq === dividerAt
             ? [<div key={`u${entry.message.seq}`} className="unseen-divider" role="separator" aria-label="New since you looked"><span>New since you looked</span></div>, item, ...after]
             : [item, ...after];
         })}
         {decisionSeq === null && decisionCard}
         {Object.entries(turnProgress).filter(([, turn]) => turn.outcome).map(([id, turn]) => <InterruptedSteps key={`ended-${id}`} name={agentName(id)} turn={turn} renderText={(text) => <Markdown text={text} onOpen={openTarget} />} />)}
-        {transcriptMounted.current && Object.entries(drafts).map(([id, partial]) => {
-          const turn = working[id];
+        {transcriptMounted.current && liveReplies(([id, partial], turn) => {
           const steps = turn?.steps ?? [];
           // Long turns take many steps; the latest few say where it is.
           const shown = steps.slice(-MAX_STEPS_SHOWN);
@@ -4696,7 +4812,14 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
             </div>
           );
         })}
-        {runner && !runner.dismissed && <RunnerProgressLine key={`runner-line-${runner.id}`} snapshot={runner} hostNowOffsetMs={runnerHostOffset} nameOf={agentName} onOpenControls={() => onOpenRunnerControls?.()} />}
+        {runnerQuestion && <div className="bot-row runner-asking">
+          <Avatar seed={appearance(runner!.workers[0]).seed} color={color(runner!.workers[0])} />
+          <div className="bubble bot completed" data-activity="waiting" style={{ "--agent-color": color(runner!.workers[0]) } as CSSProperties}>
+            <span className="speaker">{agentName(runner!.workers[0])}<span className="speaker-sep" aria-hidden="true">·</span><small className="speaker-model">{runnerQuestion.state}</small></span>
+            <RunnerQuestion ask={runnerQuestion} disabled={ownSending || !ready || chatReadOnly} onAnswer={answerRunner} />
+          </div>
+        </div>}
+        {runner && !runner.dismissed && <RunnerProgressLine key={`runner-line-${runner.id}`} snapshot={runner} hostNowOffsetMs={runnerHostOffset} nameOf={agentName} onOpenControls={onOpenRunnerControls && (() => onOpenRunnerControls(runner.kind))} />}
         {accessNotes.map((note) => <div key={note.key} className="access-note muted" role="status">{note.text}</div>)}
         {transcriptMounted.current && planChipRun && <PlanChip key={planChipRun.request} run={planChipRun} onOpen={() => onOpenPlan?.(pane.id, planChipRun.request)} />}
         {hostHoldsEnabled && Object.entries(hostHolds).map(([id, hold]) => <Fragment key={id}>
@@ -4737,7 +4860,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
             {item.parts && (item.parts.paths.length > 0 || item.parts.tldr) && <span className="q-added">{[item.parts.paths.length ? `+ ${item.parts.paths.length} attachment${item.parts.paths.length === 1 ? "" : "s"}` : "", item.parts.tldr ? "TL;DR" : ""].filter(Boolean).join(" · ")}</span>}
             {(item.unmade || item.refused) && <span className="q-why">{item.refused ?? (turnQueue.status(item.id) === "preparing" ? "Preparing…" : item.failure ?? "Not sent")}</span>}
             <div className="q-meta">
-              <span className="q-for">{item.unmade || item.refused ? "Not sent for" : item.failed ? "Send unconfirmed for" : hold === "connection" ? "Waiting for the connection for" : hold && !sharedHold ? "Paused for" : "Queued for"} {item.to.slice(0, 1).map((id) => <Avatar key={id} seed={appearance(id).seed} color={color(id)} size="sm" />)}<span>{who}</span>{hold && hold !== "connection" && !sharedHold && <span className="q-why"> · {HOLD_REASON[hold]}</span>}</span>
+              <span className="q-for">{item.unmade || item.refused ? "Not sent" : item.failed ? "Send unconfirmed" : hold === "connection" ? "Waiting for the connection" : hold && !sharedHold ? "Paused" : "Queued"}{who && " for"} {item.to.slice(0, 1).map((id) => <Avatar key={id} seed={appearance(id).seed} color={color(id)} size="sm" />)}<span>{who}</span>{hold && hold !== "connection" && !sharedHold && <span className="q-why"> · {HOLD_REASON[hold]}</span>}</span>
               <QueueRowResume queue={turnQueue} item={item} hold={hold} nameOf={agentName} disabled={!ready || chatReadOnly} />
               {steerable && <><i className="q-sep" /><button type="button" title={`Send to ${who} now, mid-turn (⌘↵)`} onClick={() => askToSteer(item)}>Steer <SteerArrow /></button></>}
               <i className="q-sep" />
@@ -4876,11 +4999,13 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
               void applyIntervalUpdate(backend, pane.id, runner, seconds)
                 .then(({ conflict, snapshot }) => {
                   if (snapshot) setRunner(snapshot);
-                  if (conflict) notify('Schedule changed elsewhere — refreshed.', 'info');
+                  if (conflict) notify('This loop just changed, so the schedule stayed as it was. Try again.', 'info');
                 })
                 .catch(error => notify(String(error), 'error'));
             } : undefined}
-            onReviewChanges={() => { setTurnPaths(runner.changedPaths ?? []); setFocusPath(null); details?.show('changes'); loadDiff(); }}
+            disabled={ownSending}
+            onAnswer={answerRunner}
+            onReviewChanges={reviewRunnerChanges}
           />,
           runnerSlot,
         )}
@@ -4889,13 +5014,13 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
             kind={startBar.kind}
             objective={startBar.objective}
             intervalSeconds={startBar.interval}
-            onInterval={runnerMode ? setRunnerInterval : setOfferInterval}
+            onInterval={runnerMode ? setRunnerInterval : runnerOffer.reschedule}
             onStart={() => {
               const body = startBar.objective.trim();
               if (!body) return;
               runCommand({ name: startBar.kind, arg: startBar.kind === 'loop' ? `${formatInterval(startBar.interval)} ${body}` : `start ${body}` });
             }}
-            onCancel={() => { if (runnerMode) setRunnerMode(null); else setOfferOff(true); }}
+            onCancel={() => { if (runnerMode) setRunnerMode(null); else runnerOffer.turnDown(); }}
           />
         )}
         {selectedSkills.length > 0 && <div className="skill-chips" role="list" aria-label="Selected skills for this message">
@@ -4910,7 +5035,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
         </div>}
         <ThreadComposerBox stacked={stacked} withTray={!!work && !work.started} adding={quickAdd === "dock" && !dock} ref={field}>
           {quickAdd === "dock" && quickAddMenu}
-          <ComposerMenu threadItems={threadItems} threadNotice={threadBlock && <div role="status" className="muted">{threadBlock}{multiWaiting && !multiBlocked && <button type="button" onPointerDown={event => event.preventDefault()} onClick={onOpenMulti}>Open it</button>}</div>} talkOnly={talkOnly} disabled={chatReadOnly} ref={composerMenu} planOn={planOn} disabledCommands={runnerUnfinished?{goal:`A ${runner!.kind} is unfinished here. End it first.`,loop:`A ${runner!.kind} is unfinished here. End it first.`}:planOn?{goal:'Turn off Plan first',loop:'Turn off Plan first'}:backend.supports?.('room_runner_v1')===false?{goal:'Update this host to use goals and loops',loop:'Update this host to use goals and loops'}:{}} participants={mentionPeople} mods={modHost.allCommands()} servers={serverTargets.flatMap(agent => (serverLists[agent] ?? []).map(entry => ({agent, ...entry})))} serverStatus={serverTargets.map(id => serverErrors[id] ?? (serverLists[id] ? "" : `Loading ${agentName(id)}’s servers, apps and plugins…`)).filter(Boolean).join(" · ")} serverMeta={[toolsLastChecked, toolsError].filter(Boolean).join(" · ")} refreshingServers={serverRefreshing} onRefreshServers={canRefreshTools ? refreshTools : undefined} selectedSkills={selectedSkills} onToggleSkill={profileMode ? undefined : toggleSkill} onClearSkills={clearSkills} mySkills={mySkills} onManageSkills={onManageSkills} onCreateSkill={onCreateSkill} trigger={threadTrigger} choose={(item, trigger) => {
+          <ComposerMenu threadItems={threadItems} threadNotice={threadBlock && <div role="status" className="muted">{threadBlock}{multiWaiting && !multiBlocked && <button type="button" onPointerDown={event => event.preventDefault()} onClick={onOpenMulti}>Open it</button>}</div>} talkOnly={talkOnly} disabled={chatReadOnly} ref={composerMenu} planOn={planOn} disabledCommands={runnerUnfinished?{goal:oneAtATime(runner!.kind),loop:oneAtATime(runner!.kind)}:planOn?{goal:'Turn off Plan first',loop:'Turn off Plan first'}:backend.supports?.('room_runner_v1')===false?{goal:'Update this host to use goals and loops',loop:'Update this host to use goals and loops'}:{}} participants={mentionPeople} mods={modHost.allCommands()} servers={serverTargets.flatMap(agent => (serverLists[agent] ?? []).map(entry => ({agent, ...entry})))} serverStatus={serverTargets.map(id => serverErrors[id] ?? (serverLists[id] ? "" : `Loading ${agentName(id)}’s servers, apps and plugins…`)).filter(Boolean).join(" · ")} serverMeta={[toolsLastChecked, toolsError].filter(Boolean).join(" · ")} refreshingServers={serverRefreshing} onRefreshServers={canRefreshTools ? refreshTools : undefined} selectedSkills={selectedSkills} onToggleSkill={profileMode ? undefined : toggleSkill} onClearSkills={clearSkills} mySkills={mySkills} onManageSkills={onManageSkills} onCreateSkill={onCreateSkill} trigger={threadTrigger} choose={(item, trigger) => {
             if (item.kind === "thread") {
               if (!trigger || threadBlock || item.disabledReason || !onTagThread) return;
               onTagThread(pane.id, { paneId: item.paneId, hostId: item.hostId }, { text, tldr }, trigger.start, trigger.end);
@@ -4959,7 +5084,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
             }
           }}
           rows={1}
-          placeholder={chatBlocked ?? (waitingForOwner ? "Waiting for Deck…" : voiceHint ?? suggestionHint(form, text, Boolean(offer?.decision)) ?? copy.placeholder)}
+          placeholder={chatBlocked ?? (waitingForOwner ? "Waiting for Deck…" : voiceHint ?? suggestionHint(form, text, Boolean(offer?.decision)) ?? composerHint ?? copy.placeholder)}
           disabled={chatReadOnly || !roomReady || participants.length === 0}
         />
           </div>

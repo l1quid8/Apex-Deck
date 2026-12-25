@@ -117,6 +117,15 @@ fn dispatch_lease_serializes_revocation_before_replacement_continuation() {
         "dispatch lease was revoked during its transaction"
     );
     assert!(!std::path::Path::new(&marker).exists());
+    // A request made while the replaced image waits for this lease is refused at
+    // once. It used to wait out its whole three seconds.
+    let asked = Instant::now();
+    assert!(guard.lease().is_err());
+    assert!(
+        asked.elapsed() < Duration::from_secs(1),
+        "refused only after {:?}",
+        asked.elapsed()
+    );
     drop(lease);
     let start = Instant::now();
     while guard.is_live() && start.elapsed() < Duration::from_secs(2) {
@@ -125,6 +134,20 @@ fn dispatch_lease_serializes_revocation_before_replacement_continuation() {
     assert!(!guard.is_live());
     assert!(guard.lease().is_err());
     assert!(!std::path::Path::new(&marker).exists());
+}
+
+// The desktop app and the daemon start threads and programs all the time. A
+// request that met one of those events used to be dropped unanswered.
+#[test]
+fn a_lease_is_granted_while_the_image_keeps_starting_processes() {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "while :; do ( : ); done"]);
+    let guard = ExecGuard::spawn(command).unwrap();
+    for request in 0..300 {
+        if let Err(error) = guard.lease() {
+            panic!("request {request}: {error}");
+        }
+    }
 }
 
 #[test]

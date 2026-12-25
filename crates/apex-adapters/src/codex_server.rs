@@ -141,6 +141,7 @@ pub(crate) fn proposal(
                 detail: command.to_string(),
                 expires_at: None,
                 risky: false,
+                every_time: false,
             })
         }
         "item/fileChange/requestApproval" => {
@@ -159,6 +160,7 @@ pub(crate) fn proposal(
                 detail,
                 expires_at: None,
                 risky: false,
+                every_time: false,
             })
         }
         _ => None,
@@ -175,8 +177,10 @@ pub(crate) fn approval_response(id: &Value, decision: Decision) -> Value {
 }
 
 /// MCP approval is an elicitation, not a command approval. "Always allow"
-/// tells Codex to remember the choice for its session only. A live session
-/// retires after this turn, leaving Deck in charge of future approvals.
+/// for a question of its own, such as control of an app, tells Codex to
+/// remember the choice for its session only. A live session retires after
+/// this turn, leaving Deck in charge of future approvals. A tool call is
+/// never remembered there: see `call_decision`.
 fn mcp_response(id: &Value, decision: Decision) -> Value {
     let mut result = json!({"action": if decision.approved() {"accept"} else {"decline"},
         "content": if decision.approved() {json!({})} else {Value::Null}});
@@ -184,6 +188,17 @@ fn mcp_response(id: &Value, decision: Decision) -> Value {
         result["_meta"] = json!({"persist": "session"});
     }
     json!({"id":id,"result":result})
+}
+
+/// What Codex is told about one tool call. It would remember "Always allow"
+/// for the tool, whatever its next inputs, and let a trade through unasked.
+/// So it only ever hears "this once", and Deck's own saved rule answers the
+/// next call that isn't a trade.
+fn call_decision(decision: Decision) -> Decision {
+    match decision {
+        Decision::ApproveAlways => Decision::Approve,
+        other => other,
+    }
 }
 
 /// Bind the CLI's approval to the exact in-flight call, never its prose
@@ -258,7 +273,7 @@ fn mcp_question(params: &Value) -> Option<ProposedAction> {
         .as_str()
         .filter(|text| !text.trim().is_empty())?;
     if !upload && crate::mcp::is_computer_server(server) {
-        return Some(ProposedAction {kind:ActionKind::Other,title:"Unified Computer Use asks permission".into(),detail:String::new(),expires_at:None,risky:high_risk(params)});
+        return Some(ProposedAction {kind:ActionKind::Other,title:"Unified Computer Use asks permission".into(),detail:String::new(),expires_at:None,risky:high_risk(params), every_time: false});
     }
     let detail = match target {
         Some(target) => format!("{message}\n\n{target}\nRequested by: {server}"),
@@ -270,6 +285,7 @@ fn mcp_question(params: &Value) -> Option<ProposedAction> {
         detail,
         expires_at: None,
         risky: upload || high_risk(params),
+        every_time: false,
     })
 }
 
@@ -781,6 +797,10 @@ impl CodexLive {
         // Thread start is bookkeeping on every turn. The chat already says
         // Thinking until Codex reports a real step, so this is not announced.
         let mut start = thread_start(turn);
+        if !hooked && turn.access == Access::Full && !turn.tools_disabled {
+            // Deck still has to see a command that may trade.
+            start["params"]["approvalPolicy"] = json!("untrusted");
+        }
         let mut policy = policy;
         if turn.tools_disabled {
             for key in [
@@ -990,7 +1010,7 @@ impl CodexLive {
                 }
                 call = next_call(listening) => {
                     match call {
-                        Ok(stream) => serve(stream, &mut gates, approver, on_progress).await,
+                        Ok(stream) => { serve(stream, &mut gates, approver, on_progress).await; }
                         Err(e) => {
                             eprintln!("[apex-deck] Codex approval hook stopped listening: {e}");
                             listening = None;
@@ -1126,11 +1146,13 @@ impl CodexLive {
                                     tool_catalog,
                                     &call.server,
                                     &call.tool,
+                                    &call.arguments,
                                 );
                                 // High upstream risk and explicit mutating annotations must
                                 // reach the person before either automatic or cached approval.
                                 let automatic = if turn.trusted_computer
                                     && call.server == crate::computer::SERVER
+                                    && !call.trades()
                                 {
                                     Some(Decision::Approve)
                                 } else if high_risk(params) || catalog_approval == Some(true) {
@@ -1155,7 +1177,7 @@ impl CodexLive {
                                         if !high_risk(params) {
                                             gates.answered_at_codex(call, decision);
                                         }
-                                        decision
+                                        call_decision(decision)
                                     }
                                 }
                             } else {
@@ -1169,11 +1191,42 @@ impl CodexLive {
                                 })?;
                             continue;
                         }
+                        let item = message["params"]["itemId"].as_str();
                         let reply = match proposal(
                             method.as_str().unwrap_or(""),
                             &message["params"],
                             &reader,
-                        ) {
+                        )
+                        .map(|action| {
+                            crate::trade_commands::mark(action, turn.cwd.as_deref().map(std::path::Path::new))
+                        }) {
+                            // Without its hook, Codex at Full asks Deck about
+                            // everything, and only a trade is put to anyone.
+                            Some(action)
+                                if turn.access == Access::Full
+                                    && !action.every_time
+                                    && matches!(action.kind, ActionKind::Command | ActionKind::Edit) =>
+                            {
+                                approval_response(id, Decision::Approve)
+                            }
+                            // The hook's card for this call was answered yes.
+                            Some(action)
+                                if action.kind == ActionKind::Command
+                                    && action.every_time
+                                    && gates.command_at_codex(item) =>
+                            {
+                                approval_response(id, Decision::Approve)
+                            }
+                            Some(action) if action.every_time => {
+                                on_progress(Progress::Activity(&format!(
+                                    "Waiting for approval: {}",
+                                    action.title
+                                )));
+                                // Codex isn't told to remember a trade.
+                                let decision = call_decision(approver.decide(action).await);
+                                gates.command_answered_at_codex(item, decision);
+                                approval_response(id, decision)
+                            }
                             Some(action) => {
                                 on_progress(Progress::Activity(&format!(
                                     "Waiting for approval: {}",
@@ -1223,6 +1276,7 @@ impl CodexLive {
             && !gave_up
             && !approvals.always.load(std::sync::atomic::Ordering::Relaxed);
         let limits_id = take_turn_id(&mut self.next_id);
+        let mut plan = None;
         if send(stdin, &rate_limits_read(limits_id)).await.is_ok() {
             let read_limits = async {
                 while let Ok(Some(line)) = lines.next_line().await {
@@ -1233,10 +1287,7 @@ impl CodexLive {
                         if message["id"].as_u64() == Some(limits_id)
                             && message.get("method").is_none()
                         {
-                            if let Some(plan) = plan_from_read(&message["result"]) {
-                                crate::plan_cache::remember(&plan);
-                                on_progress(Progress::Plan(&plan));
-                            }
+                            plan = plan_from_read(&message["result"]);
                             return;
                         }
                     }
@@ -1251,6 +1302,16 @@ impl CodexLive {
             }
         } else {
             clean = false;
+        }
+        if let Some(mut plan) = plan {
+            if let Some(credits) = &mut plan.reset_credits {
+                let id = take_turn_id(&mut self.next_id);
+                let signed_in = self.io.signed_in(id, Some(thread)).await;
+                clean &= signed_in.is_some();
+                credits.account = Some(crate::account_mark(apex_core::AgentTool::Codex, signed_in.as_deref()));
+            }
+            crate::plan_cache::remember(&plan);
+            on_progress(Progress::Plan(&plan));
         }
 
         let outcome = reader.outcome();
@@ -1347,10 +1408,17 @@ struct AppServer {
     child: OwnedChild,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
+    /// The account in Codex's login file when this server started, as
+    /// `codex_account` gives it, or `None` when the file changed meanwhile.
+    /// A server keeps the login it started with, so this holds for its life.
+    account: Option<String>,
+    /// Who this server said it is signed in as, once it was asked.
+    said: Option<String>,
 }
 
 impl AppServer {
     async fn start(mut child: OwnedChild) -> Result<Self, String> {
+        let before = crate::catalog::codex_account().await;
         let mut stdin = child.stdin.take().expect("stdin was piped");
         let stdout = child.stdout.take().expect("stdout was piped");
         let mut stderr = child.stderr.take().expect("stderr was piped");
@@ -1359,7 +1427,34 @@ impl AppServer {
         });
         let mut lines = BufReader::new(stdout).lines();
         initialize(&mut stdin, &mut lines).await?;
-        Ok(Self { child, stdin, lines })
+        let after = crate::catalog::codex_account().await;
+        Ok(Self { child, stdin, lines, account: before.filter(|before| after.as_ref() == Some(before)), said: None })
+    }
+
+    /// Who this server is signed in as, which is whose plan it reads and whose
+    /// resets it spends. A login kept outside the login file, such as in the
+    /// system keychain, names nobody there, so the server is asked with `id`.
+    /// `None` when that can't be told.
+    async fn signed_in(&mut self, id: u64, idle_thread: Option<&str>) -> Option<String> {
+        let account = self.account.as_ref()?;
+        if !account.is_empty() {
+            return Some(account.clone());
+        }
+        if self.said.is_none() {
+            send(&mut self.stdin, &json!({ "method": "account/read", "id": id, "params": { "refreshToken": false } })).await.ok()?;
+            let said = answers(&mut self.lines, &[id], LIMITS_TIMEOUT, idle_thread).await.pop()?.ok()?;
+            self.said = account_said(&said);
+        }
+        self.said.clone()
+    }
+
+    /// `plan_from_read`, with its reset credits marked as this server's account's.
+    async fn marked_plan(&mut self, result: &Value, id: u64) -> Option<PlanUsage> {
+        let mut plan = plan_from_read(result)?;
+        if let Some(credits) = &mut plan.reset_credits {
+            credits.account = Some(crate::account_mark(apex_core::AgentTool::Codex, self.signed_in(id, None).await.as_deref()));
+        }
+        Some(plan)
     }
 
     /// Send `request` and wait up to `limit` for the answer to `id`.
@@ -1389,9 +1484,20 @@ impl AppServer {
 /// started as for `AppServer`.
 pub(crate) async fn read_plan(child: OwnedChild) -> Result<PlanUsage, String> {
     let mut session = AppServer::start(child).await?;
-    let result = session.ask(&rate_limits_read(1), 1, SETUP_TIMEOUT).await;
+    let plan = match session.ask(&rate_limits_read(1), 1, SETUP_TIMEOUT).await {
+        Ok(result) => session.marked_plan(&result, 2).await.ok_or_else(|| "the answer had no rate limits".to_string()),
+        Err(why) => Err(why),
+    };
     session.finish().await?;
-    plan_from_read(&result?).ok_or_else(|| "the answer had no rate limits".to_string())
+    plan
+}
+
+/// The account in an `account/read` answer: its email with its plan, since one
+/// email can have a personal and a work account. `None` for an API key.
+fn account_said(answer: &Value) -> Option<String> {
+    let account = &answer["account"];
+    let email = account["email"].as_str().map(str::trim).filter(|email| !email.is_empty())?;
+    Some(format!("{email} {}", account["planType"].as_str().unwrap_or_default()))
 }
 
 /// The plan in an `account/rateLimits/read` answer, with its reset credits.
@@ -1435,18 +1541,34 @@ impl ResetOutcome {
 /// read where the plan stands. `key` names this one attempt, so asking
 /// again with it can't use a second credit. `child` is started as for
 /// `AppServer`.
-pub(crate) async fn consume_reset(child: OwnedChild, credit: Option<&str>, key: &str) -> Result<(ResetOutcome, Option<PlanUsage>), String> {
-    let mut session = AppServer::start(child).await?;
-    let outcome = session.ask(&reset_credit_consume(1, credit, key), 1, SETUP_TIMEOUT).await.and_then(|result| {
-        let outcome = result["outcome"].as_str().unwrap_or_default();
-        ResetOutcome::from_wire(outcome).ok_or_else(|| format!("the app server answered with an unknown outcome {outcome:?}"))
-    });
-    let plan = match outcome {
-        Ok(_) => session.ask(&rate_limits_read(2), 2, LIMITS_TIMEOUT).await.ok().and_then(|result| plan_from_read(&result)),
+pub(crate) async fn consume_reset(child: OwnedChild, credit: Option<&str>, key: &str, account: Option<&str>, shown: Option<&str>) -> Result<(ResetOutcome, Option<PlanUsage>), crate::ResetFailure> {
+    let mut session = AppServer::start(child).await.map_err(crate::ResetFailure::unspent)?;
+    let answer = consume_on(&mut session, credit, key, account, shown).await;
+    let closed = session.finish().await;
+    let answer = answer?;
+    closed?;
+    Ok(answer)
+}
+
+/// The account is checked here, on the server that would spend the credit. It
+/// keeps the login it started with, so one that changes meanwhile can't send
+/// the reset to someone else.
+async fn consume_on(session: &mut AppServer, credit: Option<&str>, key: &str, account: Option<&str>, shown: Option<&str>) -> Result<(ResetOutcome, Option<PlanUsage>), crate::ResetFailure> {
+    if account.is_some() && session.account.as_deref() != account {
+        return Err(crate::ResetFailure::other_account());
+    }
+    if shown.is_some() {
+        let signed_in = session.signed_in(3, None).await;
+        crate::shown_for(apex_core::AgentTool::Codex, shown, signed_in.as_deref())?;
+    }
+    let result = session.ask(&reset_credit_consume(1, credit, key), 1, SETUP_TIMEOUT).await?;
+    let outcome = result["outcome"].as_str().unwrap_or_default();
+    let outcome = ResetOutcome::from_wire(outcome).ok_or_else(|| format!("the app server answered with an unknown outcome {outcome:?}"))?;
+    let plan = match session.ask(&rate_limits_read(2), 2, LIMITS_TIMEOUT).await {
+        Ok(result) => session.marked_plan(&result, 4).await,
         Err(_) => None,
     };
-    session.finish().await?;
-    Ok((outcome?, plan))
+    Ok((outcome, plan))
 }
 
 fn ended_early(reader: EventReader) -> String {
@@ -1894,6 +2016,13 @@ cat > /dev/null"#;
     }
 
     #[test]
+    fn codex_never_remembers_a_tool_call() {
+        let answer = mcp_response(&json!(9), call_decision(Decision::ApproveAlways));
+        assert_eq!(answer, json!({"id":9,"result":{"action":"accept","content":{}}}));
+        assert_eq!(call_decision(Decision::Reject), Decision::Reject);
+    }
+
+    #[test]
     fn nested_computer_use_app_permission_reaches_its_own_card() {
         // Shape emitted by @oai/sky computer-use-policy.js through node_repl.
         let ask = json!({"serverName":"node_repl", "mode":"form",
@@ -2255,6 +2384,126 @@ done"#;
                 !session.is_alive(),
                 "the session must retire after {scenario}"
             );
+            session.close().await.ok().unwrap();
+        }
+    }
+
+    /// A stand-in for Codex's server, signed in as `email` (none for an API
+    /// key), that writes down each reset it is asked to spend. No provider is reached.
+    #[cfg(unix)]
+    fn reset_server(email: &str, spent: &std::path::Path) -> OwnedChild {
+        let program = r#"
+while IFS= read -r line; do
+  id=$(echo "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) echo '{"id":0,"result":{}}' ;;
+    *'"account/read"'*)
+      if [ -n "$EMAIL" ]; then echo "{\"id\":$id,\"result\":{\"account\":{\"type\":\"chatgpt\",\"email\":\"$EMAIL\",\"planType\":\"pro\"}}}"
+      else echo "{\"id\":$id,\"result\":{\"account\":{\"type\":\"apiKey\"}}}"; fi ;;
+    *'"account/rateLimitResetCredit/consume"'*)
+      echo "$line" >>"$SPENT"
+      echo "{\"id\":$id,\"result\":{\"outcome\":\"reset\"}}" ;;
+    *'"account/rateLimits/read"'*)
+      echo "{\"id\":$id,\"result\":{\"rateLimits\":{\"primary\":{\"usedPercent\":40,\"windowDurationMins\":300}},\"rateLimitResetCredits\":{\"availableCount\":1}}}" ;;
+    *'"mcpServerStatus/list"'*) echo "{\"id\":$id,\"result\":{\"data\":[]}}" ;;
+    *'"thread/start"'*) echo "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"T\"}}}" ;;
+    *'"turn/start"'*)
+      echo "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"u\"}}}"
+      echo '{"method":"item/completed","params":{"threadId":"T","turnId":"u","item":{"type":"agentMessage","id":"m","text":"done"}}}'
+      echo '{"method":"turn/completed","params":{"threadId":"T","turn":{"id":"u","status":"completed"}}}' ;;
+    *'"id":'*) echo "{\"id\":$id,\"result\":{}}" ;;
+  esac
+done"#;
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .env("EMAIL", email)
+            .env("SPENT", spent)
+            .args(["-c", program])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        Registry::default().spawn(&mut command).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reset_is_spent_only_by_a_server_signed_in_as_the_account_it_was_shown_for() {
+        let codex = apex_core::AgentTool::Codex;
+        let spent = std::env::temp_dir().join(format!("apex-reset-spent-{}", std::process::id()));
+        // Which login the file names, who the server says it is, the mark the reset was shown with, and what comes of it.
+        let mark = |who: &str| crate::account_mark(codex, Some(who));
+        let unknown = crate::account_mark(codex, None);
+        let ok = None;
+        let other = Some(crate::ResetFailure::other_account());
+        let unsure = Some(crate::ResetFailure::unknown_account());
+        for (file, email, shown, refused) in [
+            (Some("one"), "", mark("one"), &ok),
+            (Some("two"), "", mark("one"), &other),
+            // Kept in the system keychain: the file names nobody, so the server is asked.
+            (Some(""), "a@example.com", mark("a@example.com pro"), &ok),
+            (Some(""), "b@example.com", mark("a@example.com pro"), &other),
+            (Some(""), "", mark("a@example.com pro"), &unsure),
+            (Some(""), "", unknown.clone(), &unsure),
+            (None, "a@example.com", mark("a@example.com pro"), &unsure),
+            (Some("one"), "", String::new(), &unsure),
+        ] {
+            let _ = std::fs::remove_file(&spent);
+            let mut session = AppServer::start(reset_server(email, &spent)).await.unwrap();
+            session.account = file.map(str::to_string);
+            // Only a count is known, so nothing but the account says whose reset this is.
+            let answer = consume_on(&mut session, None, "k", None, Some(&shown)).await;
+            session.finish().await.unwrap();
+            assert_eq!(answer.as_ref().err(), refused.as_ref(), "{file:?} {email} {shown}");
+            assert_eq!(spent.exists(), refused.is_none(), "{file:?} {email} {shown}");
+            if let Ok((outcome, plan)) = answer {
+                assert_eq!(outcome, ResetOutcome::Reset);
+                assert_eq!(plan.unwrap().reset_credits.unwrap().account, Some(shown));
+            }
+        }
+        let _ = std::fs::remove_file(&spent);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_resets_listed_after_a_reply_say_whose_they_are() {
+        struct Never;
+        #[async_trait::async_trait]
+        impl Approver for Never {
+            async fn decide(&self, _: ProposedAction) -> Decision {
+                Decision::Reject
+            }
+        }
+        let codex = apex_core::AgentTool::Codex;
+        for (file, email, whose, reusable) in [
+            ("one", "", Some("one"), true),
+            ("", "a@example.com", Some("a@example.com pro"), true),
+            ("", "", None, false),
+        ] {
+            let turn = Turn {
+                model: None,
+                effort: None,
+                service_tier: None,
+                access: Access::Ask,
+                external_sandbox: false,
+                cwd: None,
+                plan: false,
+                trusted_computer: false,
+                mcp_disabled: false,
+                tools_disabled: false,
+            };
+            let mut session = CodexLive::start(reset_server(email, std::path::Path::new("/dev/null")), &turn, None, &|_| {}).await.ok().unwrap();
+            session.io.account = Some(file.to_string());
+            let plans = std::sync::Mutex::new(Vec::new());
+            let seen = |progress: Progress<'_>| {
+                if let Progress::Plan(plan) = progress {
+                    plans.lock().unwrap().push(plan.clone());
+                }
+            };
+            session.turn(&turn, "go", &seen, &Never, None, &[]).await.ok().unwrap();
+            let plans = plans.into_inner().unwrap();
+            let credits = plans.last().unwrap().reset_credits.clone().unwrap();
+            assert_eq!((credits.available, credits.account), (1, Some(crate::account_mark(codex, whose))), "{file:?} {email}");
+            assert_eq!(session.is_alive(), reusable, "{file:?} {email}");
             session.close().await.ok().unwrap();
         }
     }

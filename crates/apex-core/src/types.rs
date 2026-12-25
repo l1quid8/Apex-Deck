@@ -357,6 +357,10 @@ pub struct ResetCredits {
     pub available: u64,
     /// The ones it listed, soonest to expire first.
     pub credits: Vec<ResetCredit>,
+    /// An opaque mark for the account they belong to. Given back with a request
+    /// to use one, so a reset shown for one account is never used on another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 /// One usage reset a provider granted.

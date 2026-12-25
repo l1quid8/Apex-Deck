@@ -146,6 +146,20 @@ removes writable ACLs, rejects bundle symlinks escaping the protected tree and
 pins the copied artifacts after validating them. It refuses an existing
 installation rather than resetting keys or overwriting records.
 
+Every connection checks the running process, its pin, its flags and entitlements,
+and the ownership of its path. Reading every installed byte against its seal is
+the expensive part, so a pass is reused for at most 60 seconds, and only while
+nothing in that bundle or file has changed: any file, folder or link that is
+edited, swapped, added, removed or given other permissions gets a new inode or
+change time and brings the full check back at the next request. Failures are never
+reused, and neither is a check made within two seconds of a change. A user's
+programs cannot set a change time. Someone who is already root can hide a change
+from it, by moving the clock back, writing to the raw disk or holding a file
+mapped for writing, until the 60 seconds are up; root is outside this boundary.
+Linux reuses its check of the installed tree in the same way, and still reads the
+whole tree before it starts the app or the daemon. Windows reuses the digest of
+the pinned program by the file identity described above.
+
 ## Client and host admission
 
 `desktop/provenance.mjs` sends protected intents from the authenticated Deck

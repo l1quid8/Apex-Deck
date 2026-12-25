@@ -81,11 +81,14 @@ import { CodeReview } from "./CodeReview";
 import { getReviewAttention, reviewUnavailable } from "./reviewQueue";
 import { copyMenuItems, paneMenuItems, projectMenuItems, type CopyKind, type PaneMenuAction, type ProjectMenuAction } from "./paneMenu";
 import type { ReplyQuote } from "./reply.ts";
-import { canNavigateThreadCitation, cleanParentId, formatDeleteFamilyTitle, ONE_LEVEL_MAX, readSubThreadFolds, SUB_THREADS_ANCHOR_CAPABILITY, SUB_THREADS_CAPABILITY, subThreadKey, subThreadTargets, type SubThreadRequest, writeSubThreadFolds, type ParsedThreadCitationLink, type SubThreadDeletePreview } from "./subThreads.ts";
+import { canNavigateThreadCitation, cleanParentId, formatDeleteFamilyTitle, noteStartedHere, ONE_LEVEL_MAX, parentThread, readSubThreadFolds, startedAtPlace, type StartedHere, SUB_THREADS_ANCHOR_CAPABILITY, SUB_THREADS_CAPABILITY, subThreadKey, subThreadTargets, type SubThreadRequest, type SubThreadRow, writeSubThreadFolds, type ParsedThreadCitationLink, type SubThreadDeletePreview } from "./subThreads.ts";
 import { ProjectSidebar } from "./Sidebar";
 import { scheduledLoops } from "./scheduledSidebar.ts";
-import { runnerPanelMeta } from "./runner/desktopHost.ts";
-import type { RunnerSnapshot } from "./runner/types.ts";
+import { runnerAttention } from "./runner/desktopHost.ts";
+import { RunnerEmptyTab } from "./runner/RunnerEmptyTab.tsx";
+import { runnerAsk } from "./runner/ask.ts";
+import { runThreadName } from "./runner/talk.ts";
+import type { RunnerKind, RunnerSnapshot } from "./runner/types.ts";
 import { ConnectionDialog, type ConnectionMode } from "./ConnectionDialog";
 import { MenuList, type MenuAnchor, type MenuEntry } from "./Menu";
 import { archiveThreads, hostTints, noteActive, reorderProject, setCollapsed, setUnread, toggleProjectPin, twinPath, unarchiveThreads } from "./sidebarModel.ts";
@@ -111,7 +114,7 @@ import type { MessageTarget, RecentPlace, SearchPort } from "./globalSearch.ts";
 import { CATALOG_ENTRIES, CATALOG_SECTIONS, searchSettings } from "./settingsCatalog.ts";
 import { monitorAttentionEntries, reconcileMonitorHost, withMonitorSnapshot, type MonitorAttentionState } from "./monitorAttention.ts";
 import { assistantTaskAttentionCount, assistantTaskAttentionSignal } from "./monitorAttention.ts";
-import { currentAssistantRegistry as selectCurrentAssistantRegistry, emptyAssistantRegistry, mergeAssistantPanes, reduceAssistantSnapshot, type AssistantRegistryState } from "./assistantRegistry.ts";
+import { currentAssistantRegistry as selectCurrentAssistantRegistry, emptyAssistantRegistry, jobThreadProps, mergeAssistantPanes, reduceAssistantSnapshot, type AssistantRegistryState } from "./assistantRegistry.ts";
 import { assistantMessageArgs, clearPendingRequest, loadPendingRequest, savePendingRequest, type AssistantTaskOwner, type AssistantTaskSnapshot, type PendingAssistantRequest, type AssistantTask, type HandoffBatch, handoffPreparationArgs, taskChatRemovalBlock } from "./assistantTaskModel.ts";
 import { assistantStatus, assistantWorkItems, delegatedTasksForAssistant, type WorkItem } from "./assistantStatus";
 import { personalTaskKey, projectTaskKey } from "./apexAgentTaskView";
@@ -125,7 +128,7 @@ import { SIDEBAR_DEFAULT, loadWidths, saveWidths, type Sidebar, type SidebarWidt
 import { threadPaneStatus, workingFor } from "./composerStatus";
 import { approvalSnapshot, dueEscalations, escalationKey, openCards, subscribeApprovals } from "./approvals";
 import { AutoResetNotices } from "./AutoResetNotices";
-import { UNDO_MS, closeNeedsConfirm, closeQuestion, loadedPanes, paneSection, quitQuestions, removeCounts, removeProjectQuestion, removeQuestion, restoredArrangements, savedArrangements, savedPanes, stillRunning, assistantsRunning } from "./closing";
+import { UNDO_MS, closeAllPlan, closeNeedsConfirm, closeQuestion, loadedPanes, paneSection, quitQuestions, reconnectedCloseQuestion, removeCounts, removeProjectQuestion, removeQuestion, restoredArrangements, savedArrangements, savedPanes, stayedOpen, stillRunning, assistantsRunning, unreachableCloseQuestion } from "./closing";
 import { remoteProfileEdit, remoteSessionEdit } from "./sessionSync";
 import { activeAfter, addFolders, listedPanes, openThreadIds, removeWorkspacePanes, reopenThreads, shownWorkspaces } from "./workspaces";
 import { RightPanel } from "./RightPanel";
@@ -142,7 +145,7 @@ import { RightFilesTab } from "./RightFiles";
 import { RightWorktreesTab } from "./RightWorktrees";
 import { RightTerminalTab } from "./RightTerminal";
 import { isWindows, pathBase, pathParts } from "./paths";
-import { activate, closeTab, closePanel, defaultPanel, designPlaceOf, loadPanel, openTab, parsePanel, savePanel, setFull, type RightPanelState } from "./rightPanelModel";
+import { activate, closeTab, closePanel, defaultPanel, designPlaceOf, loadPanel, openTab, parsePanel, savePanel, setFull, sideTerminalProject, type RightPanelState, type SideProject } from "./rightPanelModel";
 import { publishDesignContext } from "./designContext";
 import { DesignPanel } from "./DesignPanel";
 import type { AgentInfo, AppSection, AppSession, Pane, PaneStatus, ParticipantConfig, ThreadStatus, ToolServer, Workspace } from "./types";
@@ -674,20 +677,21 @@ export function App() {
   const [detailsCollapsed, setDetailsCollapsed] = useState<Partial<Record<DetailsSection, boolean>>>({});
   const [detailsSlot, setDetailsSlot] = useState<HTMLElement | null>(null);
   const [artifactsSlot, setArtifactsSlot] = useState<HTMLElement | null>(null);
-  const [runnerSlot, setRunnerSlot] = useState<HTMLElement | null>(null);
-  /** Every thread's goal or loop, by thread id, for the runner tab and the Scheduled rail section. */
+  const [goalSlot, setGoalSlot] = useState<HTMLElement | null>(null);
+  const [loopSlot, setLoopSlot] = useState<HTMLElement | null>(null);
+  /** Every thread's goal or loop, by thread id, for the Goal and Loop tabs and the Scheduled rail section. */
   const [roomRunners, setRoomRunners] = useState<Record<string, RunnerSnapshot>>({});
   /** The same for threads on screen, as each chat reads it from its own machine. */
   const [openRunners, setOpenRunners] = useState<Record<string, RunnerSnapshot | null>>({});
   const onRunner = useCallback((id: string, snapshot: RunnerSnapshot | null) => setOpenRunners((all) => (all[id] ?? null) === snapshot ? all : { ...all, [id]: snapshot }), []);
-  const openRunnerControls = (paneId: string) => {
+  const openRunnerControls = (paneId: string, kind: RunnerKind) => {
     setFocusedPane(paneId);
-    setPanel((p) => openTab({ ...p, open: true }, "runner", Date.now()));
+    setPanel((p) => openTab({ ...p, open: true }, kind, Date.now()));
   };
-  const artifactsTabActive = panel.tabs.find((t) => t.id === panel.active)?.kind === "artifacts";
-  const detailsTabActive = panel.tabs.find((t) => t.id === panel.active)?.kind === "details";
-  /** The runner tab is in front, so the thread portals its controls into it. */
-  const runnerTabActive = panel.tabs.find((t) => t.id === panel.active)?.kind === "runner";
+  const frontTab = panel.tabs.find((t) => t.id === panel.active)?.kind;
+  const artifactsTabActive = frontTab === "artifacts";
+  const detailsTabActive = frontTab === "details";
+  const frontRunnerSlot = frontTab === "goal" ? goalSlot : frontTab === "loop" ? loopSlot : null;
   const bodyRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLElement>(null);
   const [availableWidth, setAvailableWidth] = useState(0);
@@ -775,11 +779,10 @@ export function App() {
       focusDetails.current = false;
     }
   }, [detailsOpen, detailsSlot, detailsCollapsed]);
-  // Opening the runner tab puts focus in it, so its controls are reachable without a tab hunt.
+  // Opening the Goal or Loop tab puts focus in it, so its controls are reachable without a tab hunt.
   useEffect(() => {
-    if (!panel.open || !runnerTabActive || !runnerSlot) return;
-    runnerSlot.focus();
-  }, [panel.open, runnerTabActive, runnerSlot]);
+    if (panel.open) frontRunnerSlot?.focus();
+  }, [panel.open, frontRunnerSlot]);
   useEffect(() => {
     if (!detailsOpen || section !== "threads" || !overlayDetails || !detailsTargetRef.current) return;
     const key = (event: KeyboardEvent) => { if (event.key === "Escape") { event.preventDefault(); closeDetails(); } };
@@ -1059,6 +1062,9 @@ export function App() {
 
   /** The muted words each Preview shows in its pane head. */
   const [previewStatus, setPreviewStatus] = useState<Record<string, string>>({});
+  /** The preview filling the window, over every other pane. */
+  const [fullPreview, setFullPreview] = useState<string | null>(null);
+  const onFullWindow = useCallback((paneId: string, full: boolean) => setFullPreview((now) => (full ? paneId : now === paneId ? null : now)), []);
   const onPreviewStatus = useCallback((paneId: string, text: string) => {
     setPreviewStatus((all) => (all[paneId] === text ? all : { ...all, [paneId]: text }));
   }, []);
@@ -1180,11 +1186,16 @@ export function App() {
   /** The thread the details sidebar shows; null when no thread is on screen. */
   const detailsTarget = section === "threads" && !picking ? detailsThread(focusedPane, shown.filter((p) => p.kind === "chat").map((p) => p.id), recentThreads) : null;
   detailsTargetRef.current = detailsTarget;
-  // The runner tab follows the thread in front, so its label and body always describe the same run.
+  // The Goal and Loop tabs follow the thread in front, which has one run at a time.
   const runnerSnapshot = detailsTarget ? openRunners[detailsTarget] ?? roomRunners[detailsTarget] ?? null : null;
-  const runnerMeta = runnerPanelMeta(runnerSnapshot);
-  const runnerTabLabel = runnerMeta?.tabLabel;
-  const runnerAttention = runnerMeta?.attention ? { active: true, details: runnerMeta.details } : undefined;
+  /** The thread draws its own run into the tab that matches; the other tab says how to start one. */
+  const runnerTab = (kind: RunnerKind, slot: (element: HTMLElement | null) => void, visible: boolean) => {
+    const run = runnerSnapshot && !runnerSnapshot.dismissed ? runnerSnapshot : null;
+    return <div ref={slot} tabIndex={-1} className="right-runner-slot" hidden={!visible}>
+      {!detailsTarget ? <p className="muted right-panel-empty">Open a thread to see its {kind}.</p>
+        : run?.kind !== kind && <RunnerEmptyTab kind={kind} other={!!run && run.phase !== "completed" && run.phase !== "ended"} onOpenOther={() => openRunnerControls(detailsTarget, kind === "goal" ? "loop" : "goal")} />}
+    </div>;
+  };
   /** The rail's Scheduled section: only loops that are still going, named by their thread. */
   const scheduled = useMemo(() => scheduledLoops(roomRunners, (roomId) => viewPanes.find((p) => p.id === roomId && p.kind === "chat")?.title), [roomRunners, viewPanes]);
   const artifactsHost: ArtifactsHost = {
@@ -1664,6 +1675,21 @@ export function App() {
     if (focusedPane === id) setFocusedPane(null);
   };
 
+  /** End a terminal or preview pane for good. Its program, if any, stops with it. */
+  const endPane = (id: string) => {
+    setPanes((list) => list.filter((p) => p.id !== id));
+    lastOutput.current.delete(id);
+    forgetServer(id);
+    runStart.current.delete(id);
+    setRuns(({ [id]: _ended, ...rest }) => rest);
+    setProgramTitles(({ [id]: _gone, ...rest }) => rest);
+    setPreviewStatus(({ [id]: _shown, ...rest }) => rest);
+    takeOff(id);
+  };
+
+  /** A terminal whose program is running on a machine that isn't connected: nothing can end it from here. */
+  const cantEnd = (pane: Pane) => pane.kind === "terminal" && isRunning(runs[pane.id]) && !reachable(hostOfPane(pane).hostId);
+
   /** × on a pane head. It never deletes: a thread is closed and stays in the rail. */
   const closePane = (id: string) => {
     if (viewPanes.find((pane) => pane.id === id && (pane as Pane & { assistantTaskId?: string }).assistantTaskId)) {
@@ -1680,20 +1706,25 @@ export function App() {
       takeOff(id);
       return;
     }
-    const end = () => {
-      setPanes((list) => list.filter((p) => p.id !== id));
-      lastOutput.current.delete(id);
-      forgetServer(id);
-      runStart.current.delete(id);
-      setRuns(({ [id]: _ended, ...rest }) => rest);
-      setProgramTitles(({ [id]: _gone, ...rest }) => rest);
-      setPreviewStatus(({ [id]: _shown, ...rest }) => rest);
-      takeOff(id);
-    };
-    const status = statusOf(pane);
-    if (closeNeedsConfirm(pane.kind, status)) setQuestion({ ...closeQuestion(pane.title, status), onConfirm: end });
-    else end();
+    endOrAsk(id);
   };
+  /**
+   * Close a terminal or preview. `told` is what the person was last told closing it does
+   * to its program, and in which run. If that no longer holds as they answer, they are
+   * asked again: its machine can connect, or drop, while the question is open.
+   */
+  const endOrAsk = (id: string, told?: { run: TerminalRun | undefined; does: "leaves" | "ends" }) => {
+    const pane = panes.find((p) => p.id === id);
+    if (!pane) return;
+    const run = runs[id], status = statusOf(pane);
+    const held = told && told.run === run ? told.does : undefined;
+    const does = cantEnd(pane) ? "leaves" : held === "leaves" || closeNeedsConfirm(pane.kind, status) ? "ends" : undefined;
+    if (!does || does === held) { endPane(id); return; }
+    const words = does === "leaves" ? unreachableCloseQuestion(pane.title) : held === "leaves" ? reconnectedCloseQuestion(pane.title) : closeQuestion(pane.title, status);
+    setQuestion({ ...words, onConfirm: () => endOrAskNow.current(id, { run, does }) });
+  };
+  const endOrAskNow = useRef(endOrAsk);
+  endOrAskNow.current = endOrAsk;
 
   /** Highlighted text waiting for a sub-thread's message box. It is only put there, never sent. */
   const [waitingQuotes, setWaitingQuotes] = useState<WaitingQuotes>({});
@@ -1728,6 +1759,8 @@ export function App() {
   };
   const openSubThread = (hostId: string, id: string) => openListedThread(hostId, id, "sub-thread");
 
+  /** Where each sub-thread started in this window came from, until its machine lists it. */
+  const startedHere = useRef<StartedHere>(new Map());
   /**
    * Create an explicit one-level sub-thread under `parent`. The thread menu passes no `request` and is told by toast.
    * A message's action passes one, and gets a rejection to show itself.
@@ -1753,6 +1786,7 @@ export function App() {
     const anchor = backend.supports?.(SUB_THREADS_ANCHOR_CAPABILITY) === true ? request?.anchor : undefined;
     try {
       await backend.call("sub_thread_create", { parentId: parent.id, id, ...(anchor ? { fromSeq: anchor.fromSeq, fromOriginSeq: anchor.fromOriginSeq } : {}) });
+      noteStartedHere(startedHere.current, hostId, id, anchor);
       // Expand parent fold so the new child is visible immediately.
       const folds = readSubThreadFolds();
       const fKey = subThreadKey(hostId, parent.id);
@@ -1775,18 +1809,17 @@ export function App() {
     }
   };
 
-  /** The sub-threads of a deck thread: what its machine lists, overlaid with what's saved here. */
-  const subThreadsOf = (parent: Pane) => {
-    const { hostId } = hostOfPane(parent);
-    const rows = new Map<string, { id: string; hostId: string; title: string; parentId?: string; archived?: boolean; trashedAt?: number | null; activeAt?: number; updatedAt?: number }>(
+  /** The sub-threads of a deck thread, and its parent: what its machine lists, overlaid with what's saved here. */
+  const threadRows = (hostId: string): SubThreadRow[] => {
+    const rows = new Map<string, SubThreadRow>(
       (chats.catalog.hosts[hostId]?.rooms ?? []).map((row) => [row.id, row]),
     );
     for (const pane of viewPanes) {
       if (pane.kind !== "chat" || (pane as Pane & { assistantTaskId?: string }).assistantTaskId || hostOfPane(pane).hostId !== hostId) continue;
       const row = rows.get(pane.id);
-      rows.set(pane.id, { ...row, id: pane.id, hostId, title: pane.title, parentId: pane.parentId ?? row?.parentId, archived: pane.archived, activeAt: pane.activeAt ?? row?.updatedAt });
+      rows.set(pane.id, { ...row, id: pane.id, hostId, title: pane.title, parentId: pane.parentId ?? row?.parentId, archived: pane.archived, activeAt: pane.activeAt ?? row?.updatedAt, ...startedAtPlace(row, startedHere.current, hostId, pane.id) });
     }
-    return subThreadTargets([...rows.values()].filter((row) => !deleting.has(row.id)), hostId, parent.id);
+    return [...rows.values()].filter((row) => !deleting.has(row.id));
   };
 
   /** Delete a thread once the undo time runs out. Quitting before then keeps it. */
@@ -2291,11 +2324,14 @@ export function App() {
   const subThreadPaneProps = (pane: Pane, route: Backend) => {
     const { hostId } = hostOfPane(pane);
     const offered = !(pane as Pane & { assistantTaskId?: string }).assistantTaskId && !offlineHost(hostId) && route.supports?.(SUB_THREADS_CAPABILITY) === true;
+    // The links stay while the machine is away: its threads are still listed here.
+    const rows = (pane as Pane & { assistantTaskId?: string }).assistantTaskId ? [] : threadRows(hostId);
     return {
       onSubThread: offered ? (request: SubThreadRequest) => createSubThread(pane, request) : undefined,
       subThreadAnchors: route.supports?.(SUB_THREADS_ANCHOR_CAPABILITY) === true,
       subThreadBlocked: cleanParentId(pane.id, pane.parentId) ? ONE_LEVEL_MAX : undefined,
-      subThreads: offered ? subThreadsOf(pane) : undefined,
+      subThreads: subThreadTargets(rows, hostId, pane.id),
+      parentThread: parentThread(rows, hostId, pane.id, pane.parentId),
       incomingQuotes: waitingQuotes[subThreadKey(hostId, pane.id)]?.[0],
       onIncomingQuotesTaken,
     };
@@ -2649,6 +2685,56 @@ export function App() {
   // A restored chat its machine no longer lists (deleted, or moved by the phone) is dropped, not shown empty.
   useEffect(() => { if (openChat && restoredChat(chats.catalog, openChat) === "drop") setOpenChat(null); }, [openChat, chats.catalog]);
   const chatShown = !!openChat && mainView.kind === "workspace" && !creatingAssistant;
+  /** The panes themselves are on screen, with no chat, assistant, new-pane picker, settings, side panel or full-window preview over them. */
+  const deckShown = mainView.kind === "workspace" && !creatingAssistant && !chatShown && !picking && !settingsOpen && !(detailsOpen && (panel.full || overlayDetails)) && !fullPreview;
+
+  /** Terminals Close all is asking about, each in the run it had when the button was pressed. */
+  const [closingAll, setClosingAll] = useState<{ id: string; run: TerminalRun }[] | null>(null);
+  const paneNow = (pane: Pane) => ({
+    id: pane.id, kind: pane.kind, title: pane.title,
+    workspace: workspaces.find((w) => w.id === pane.workspaceId)?.name ?? "",
+    running: isRunning(runs[pane.id]), reachable: !cantEnd(pane),
+  });
+  /**
+   * Close all, in the title bar: every pane on this deck, each as its own × would.
+   * Threads stay in the rail and their agents keep working. Terminals whose program
+   * is running are kept until one question about all of them is answered.
+   */
+  const closeAllPanes = () => {
+    // A dialog can leave this button in reach of the keyboard. Its question comes first.
+    if ([...document.querySelectorAll<HTMLElement>('[aria-modal="true"]')].some((el) => el.getClientRects().length > 0)) return;
+    const plan = closeAllPlan(visiblePanes.map(paneNow));
+    for (const id of plan.now) {
+      if (visiblePanes.find((pane) => pane.id === id)?.kind === "chat") closePane(id);
+      else endPane(id);
+    }
+    if (plan.stay.length) toast(stayedOpen(plan.stay.length));
+    if (plan.ask.length) setClosingAll(plan.ask.map((id) => ({ id, run: runs[id] })));
+  };
+  /**
+   * What the question is about now. It leaves out a terminal that was popped out,
+   * ended or started again since: that one stays, with its output. Every start is a new
+   * run object, while its number begins again when the pane is mounted again.
+   */
+  const closingNow = closingAll && closeAllPlan(visiblePanes.filter((pane) => closingAll.some(({ id, run }) => id === pane.id && runs[id] === run)).map(paneNow));
+  const closingWords = JSON.stringify(closingNow?.question);
+  const endAsked = useRef(() => {});
+  endAsked.current = () => {
+    if (!closingNow) return;
+    for (const id of closingNow.ask) endPane(id);
+    if (closingNow.stay.length) toast(stayedOpen(closingNow.stay.length));
+  };
+  // The same words keep the same question, so the dialog only goes back to Cancel when they change.
+  const closingQuestion = useMemo<Question | null>(() => closingNow?.question ? { ...closingNow.question, onConfirm: () => endAsked.current() } : null, [closingWords]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (!closingNow || closingQuestion) return;
+    setClosingAll(null);
+    if (closingNow.stay.length) toast(stayedOpen(closingNow.stay.length));
+  }, [closingAll, closingQuestion]); // eslint-disable-line react-hooks/exhaustive-deps
+  // End of Close all.
+
+  const sideProject = useRef<SideProject | null>(null);
+  sideProject.current = sideTerminalProject(sideProject.current, listed.find((pane) => pane.id === focusedPane)?.workspaceId ?? null, activeWorkspace, (id) => workspaces.some((w) => w.id === id));
   const openChatRow = openChat ? findRoom(chats.catalog, openChat.hostId, openChat.room) : null;
   // Unsent text per chat (machine + room), kept here so switching chats doesn't drop it.
   const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
@@ -3237,6 +3323,15 @@ export function App() {
       toast("Source unavailable.");
       return;
     }
+    if (pane && poppedIds.has(pane.id)) {
+      toast("Close that thread's external window first.");
+      return;
+    }
+    // Opening a Work thread takes it out of the archive, which following a link shouldn't do.
+    if (pane ? pane.archived : row?.kind === "work" && row.archived) {
+      toast("That thread is archived. Unarchive it to open it.");
+      return;
+    }
     // Expand parent fold if navigating to a hidden sub-thread.
     const parentId = cleanParentId(target.roomId, row?.parentId ?? pane?.parentId);
     if (parentId) {
@@ -3372,7 +3467,7 @@ export function App() {
   const onShortcut = useRef<(event: KeyboardEvent) => void>(() => {});
   onShortcut.current = (event) => {
     const action = shortcutFor(event, /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent));
-    if (!action || question) return;
+    if (!action || question || closingQuestion) return;
     event.preventDefault();
     event.stopPropagation();
     if (action.kind === "settings") { setSettingsOpen((open) => (open ? null : "general")); return; }
@@ -3601,6 +3696,8 @@ export function App() {
         <SectionNavigation section={mainView.kind==='workspace'&&!creatingAssistant?section:null} flags={sectionFlags} onOpen={openAttention} onMarkReadySeen={() => setAttention(clearReady)} onDecide={decideApproval} onChange={(next) => { setOpenChat(null); setMainView({kind:"workspace"}); setCreatingAssistant(false); setSettingsOpen(null); setSection(next); setPicking(false); setMaximized(null); }} />
         <div className="titlebar-end" style={reviewProject ? { visibility: "hidden" } : undefined}>
         <LayoutPicker value={arrangement.mode} disabled={section === "agents" || visiblePanes.length < 2} onSelect={arrange} />
+        {(section === "code" || section === "threads") && <button className="icon" onClick={closeAllPanes} disabled={!deckShown || visiblePanes.length === 0} aria-label="Close all panes"
+          title={section !== "threads" ? "Close all panes" : visiblePanes.some((pane) => pane.kind === "preview") ? "Close all panes (threads stay in the list, previews don't)" : "Close all panes (threads stay in the list)"}><DeckIcon name="close-all" /></button>}
         {section === "agents" && <button className="primary titlebar-new" onClick={() => setNewAgentRequest((n) => n + 1)}>+ New agent</button>}
         {section !== "agents" && creationBackend && <HostAgents backend={creationBackend} agents={agents}>{hostAgents => <NewMenu
           section={section}
@@ -3743,6 +3840,8 @@ export function App() {
               const workspace = workspaces.find((w) => w.id === pane.workspaceId);
               let paneBackend: Backend | null = null; let destinationError = "";
               try { paneBackend = backendFor(pane); } catch (error) { destinationError = String(error); }
+              // The thread's own goal or loop pill already says this in the same header.
+              const runnerNews = runnerAsk(openRunners[pane.id] ?? null)?.short;
               return (
                 <section
                   key={pane.id}
@@ -3767,7 +3866,7 @@ export function App() {
                     if (pane.unread && !(pane as Pane & { assistantTaskId?: string }).assistantTaskId) setPanes(list => setUnread(list, pane.id, false));
                   }}
                 >
-                  <PaneHead pane={pane} workspace={workspace} status={status} attention={attention[pane.id]}
+                  <PaneHead pane={pane} workspace={workspace} status={status} attention={attention[pane.id]?.note === runnerNews ? undefined : attention[pane.id]}
                     route={routeFor(pane.id)}
                     statusText={pane.kind === "chat" ? threadStatus[pane.id]?.text ?? "" : pane.kind === "preview" ? previewStatus[pane.id] ?? "" : status === "working" ? workingFor(runStart.current.get(pane.id) ?? Date.now(), Date.now()) : stateWord(runs[pane.id], false)}
                     server={servers[pane.id]} host={paneBackend?.host ?? null} maximized={maximized === pane.id}
@@ -3799,9 +3898,10 @@ export function App() {
                         onStartSource={() => { const source = sourceOf(pane); if (source) setStartRequests((all) => ({ ...all, [source.pane.id]: (all[source.pane.id] ?? 0) + 1 })); }}
                         onShowSource={() => { const source = sourceOf(pane); if (source) focusPane(source.pane); }}
                         onOpenInBrowser={openInBrowser}
+                        onFullWindow={onFullWindow}
                       />
                     ) : (
-                      <ChatPane {...subThreadPaneProps(pane, paneBackend)} runnerSlot={runnerSlot} onOpenRunnerControls={() => openRunnerControls(pane.id)} onRunner={onRunner} onManageSkills={() => openSkills(hostOfPane(pane).hostId)} onCreateSkill={skillCreator(hostOfPane(pane).hostId)} tagThreads={(multiAllowed ? [...multiThreads.values()] : []).map(t => ({paneId:t.paneId,hostId:t.hostId,title:t.title,project:t.project??"",outside:!t.open}))} onTagThread={onTagThread} multiWaiting={multiAllowed && !multiDraft.on && multiDraft.doc.some(line => line.some(token => token.kind !== "text" || token.text.trim()))} onOpenMulti={openMulti} multiBlocked={batches.failed.length > 0} onSendApi={sendApis.register} dock={{ target: !multiOn && composerTarget?.id === pane.id, slot: composerSlot, since: dockSince.current, multi: multiOn }} onWantComposer={onWantComposer} onPlanRuns={onPlanRuns} onOpenPlan={openPlan} voiceSettings={settings.voice} onVoiceSettings={voice => setSettings(s => ({...s,voice}))} onVoiceFocus={id => { const target=viewPanes.find(p=>p.id===id); if(target)focusPane(target); }} visible={visible && section !== "agents"} onStatus={onThreadStatus} onCopy={onThreadCopy} menuRequest={(pane as Pane & { assistantTaskId?: string }).assistantTaskId ? undefined : threadRequests[pane.id]} onMenuDone={(id) => setThreadRequests((all) => all[pane.id]?.id === id ? { ...all, [pane.id]: undefined } : all)} reveal={reveal && reveal.room === pane.id && reveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? reveal : undefined} onRevealed={onRevealed} citationReveal={citationReveal && citationReveal.room === pane.id && citationReveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? citationReveal : undefined} onCitationRevealed={onCitationRevealed} onOpenThreadCitation={(target) => openThreadCitation(workspace ? workspaceHost(workspace) : "local", pane.id, target)} onSeen={onThreadSeen} details={detailsHost} artifactsHost={artifactsHost} onOpenDesign={(path, originCwd) => {
+                      <ChatPane {...subThreadPaneProps(pane, paneBackend)} {...jobThreadProps(currentAssistantRegistry, pane)} goalSlot={goalSlot} loopSlot={loopSlot} onOpenRunnerControls={(kind) => openRunnerControls(pane.id, kind)} onRunner={onRunner} onRunnerStarted={(objective) => { const name = runThreadName(pane.title, objective); if (name) renamePane(pane.id, name); }} onManageSkills={() => openSkills(hostOfPane(pane).hostId)} onCreateSkill={skillCreator(hostOfPane(pane).hostId)} tagThreads={(multiAllowed ? [...multiThreads.values()] : []).map(t => ({paneId:t.paneId,hostId:t.hostId,title:t.title,project:t.project??"",outside:!t.open}))} onTagThread={onTagThread} multiWaiting={multiAllowed && !multiDraft.on && multiDraft.doc.some(line => line.some(token => token.kind !== "text" || token.text.trim()))} onOpenMulti={openMulti} multiBlocked={batches.failed.length > 0} onSendApi={sendApis.register} dock={{ target: !multiOn && composerTarget?.id === pane.id, slot: composerSlot, since: dockSince.current, multi: multiOn }} onWantComposer={onWantComposer} onPlanRuns={onPlanRuns} onOpenPlan={openPlan} voiceSettings={settings.voice} onVoiceSettings={voice => setSettings(s => ({...s,voice}))} onVoiceFocus={id => { const target=viewPanes.find(p=>p.id===id); if(target)focusPane(target); }} visible={visible && section !== "agents"} onStatus={onThreadStatus} onCopy={onThreadCopy} menuRequest={(pane as Pane & { assistantTaskId?: string }).assistantTaskId ? undefined : threadRequests[pane.id]} onMenuDone={(id) => setThreadRequests((all) => all[pane.id]?.id === id ? { ...all, [pane.id]: undefined } : all)} reveal={reveal && reveal.room === pane.id && reveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? reveal : undefined} onRevealed={onRevealed} citationReveal={citationReveal && citationReveal.room === pane.id && citationReveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? citationReveal : undefined} onCitationRevealed={onCitationRevealed} onOpenThreadCitation={(target) => openThreadCitation(workspace ? workspaceHost(workspace) : "local", pane.id, target)} onSeen={onThreadSeen} details={detailsHost} artifactsHost={artifactsHost} onOpenDesign={(path, originCwd) => {
                         const origin = designOrigin(pane, workspace);
                         openDesign(path, { ...origin, cwd: originCwd ?? origin.cwd });
                       }} onFork={(title, upto, at) => (pane as Pane & { assistantTaskId?: string }).assistantTaskId ? Promise.resolve("") : forkThread(pane, title, upto, at)} moveAsk={askFor(pane)} work={workFor(pane)} pane={pane} cwd={chatFolder(pane, workspace)} onFolder={cwd => setChatFolder(pane.id, cwd)} onWorktrees={() => setPanel(p => openTab({...p, open:true}, "worktrees", Date.now()))} workspaceName={workspace?.name ?? ""} agents={hostAgents} backend={paneBackend} profiles={profiles} copyRenames={copyRenames} onCopyRenamed={onCopyRenamed} disabledProviders={disabledProviders} newThread={settings.newThread} newBotAccess={settings.newBotAccess} confirmSteer={settings.confirmSteer} chipParts={settings.botChips} thinkingIndicator={settings.thinkingIndicator} workingPhrases={findRoom(chats.catalog, hostOfPane(pane).hostId, pane.id)?.workingPhrases} codeRunButtons={settings.codeRunButtons} replyNames={settings.replyNames} onOpenTerminal={(command) => openTerminalWith(pane.workspaceId, command)} landingTexture={effectiveLandingTexture(settings.landingTexture ?? DEFAULT_LANDING_TEXTURE, appearance)} onConfirmSteer={(confirmSteer) => setSettings((s) => ({ ...s, confirmSteer }))} onProfilesChange={saveAgents} focused={pane.id === focusedPane && visible && !picking && !settingsOpen} onActivity={onActivity} onSignal={onSignal} onApprovals={onApprovals} onServer={onServer} onPreview={(address, auto) => openPreview(address, pane.id, auto)} />
@@ -3942,7 +4042,7 @@ export function App() {
               const docked = poppedTabs.find((p) => p.tab.kind === "design")?.tab;
               const designPath = docked?.designPath ?? panel.tabs.find((t) => t.kind === "design")?.designPath ?? "";
               openDesign(designPath, docked?.designCwd && docked?.designHost ? { cwd: docked.designCwd, host: docked.designHost } : undefined);
-            }} onPopout={(tabId) => popOutTab(tabId)} onPopoutDragOut={(tabId, x, y) => popOutTab(tabId, { x: Math.round(x - 380), y: Math.round(y - 60), width: 760, height: 560 })} taskAttention={{ count: workspaceTaskRows.filter(row => row.group === 'waiting').length, details: workspaceTaskRows.filter(row => row.group === 'waiting').map(row => `${row.assistantName} · ${row.projectName}: ${row.title}`).join("\n") }} runnerTabLabel={runnerTabLabel} runnerAttention={runnerAttention} bodies={{
+            }} onPopout={(tabId) => popOutTab(tabId)} onPopoutDragOut={(tabId, x, y) => popOutTab(tabId, { x: Math.round(x - 380), y: Math.round(y - 60), width: 760, height: 560 })} taskAttention={{ count: workspaceTaskRows.filter(row => row.group === 'waiting').length, details: workspaceTaskRows.filter(row => row.group === 'waiting').map(row => `${row.assistantName} · ${row.projectName}: ${row.title}`).join("\n") }} runnerAttention={runnerAttention(runnerSnapshot)} bodies={{
               dashboard: (_tab, visible) => <RightDashboard rows={dashboardRows} onOpen={openDashboard} visible={visible && detailsOpen} />,
               design: (tab, visible) => {
                 const pane = listed.find((item) => item.id === focusedPane);
@@ -3985,7 +4085,7 @@ export function App() {
               ...(isWindows ? {} : { phone: (_tab, visible) => <RightPhone phone={backend.phone} visible={visible} /> }),
               terminal: (_tab, visible) => {
                 const pane = listed.find((item) => item.id === focusedPane);
-                const workspace = workspaces.find((item) => item.id === (pane?.workspaceId ?? activeWorkspace)) ?? null;
+                const workspace = workspaces.find((item) => item.id === sideProject.current?.project) ?? null;
                 let route: Backend | null = null;
                 try { if (workspace) route = hostBackend(workspaceHost(workspace)); } catch { /* show the offline state */ }
                 return <RightTerminalTab root={workspace?.path || chatFolder(pane, workspace) || null} backend={route} visible={visible} fontSize={settings.terminal.fontSize} scrollback={settings.terminal.scrollback} typeIn={rightTypeIn} typeInRequest={rightTypeInSeq} />;
@@ -4007,9 +4107,8 @@ export function App() {
               artifacts: (_tab, visible) => detailsTarget
                 ? <div ref={setArtifactsSlot} tabIndex={-1} className="right-artifacts-slot" hidden={!visible} />
                 : <p className="muted right-panel-empty">Open a thread to see its artifacts.</p>,
-              runner: (_tab, visible) => <div ref={setRunnerSlot} tabIndex={-1} className="right-runner-slot" hidden={!visible}>
-                {detailsTarget && runnerSnapshot && !runnerSnapshot.dismissed ? null : <p className="muted right-panel-empty">No active goal or loop in this thread.</p>}
-              </div>,
+              goal: (_tab, visible) => runnerTab("goal", setGoalSlot, visible),
+              loop: (_tab, visible) => runnerTab("loop", setLoopSlot, visible),
               details: (_tab, visible) => mainView.kind === "assistant" && selectedAssistant
                 ? <AssistantDetails lane={selectedAssistant} backend={assistantBackend??undefined} profiles={profiles} tasks={selectedDelegatedTasks} outputs={assistantOutputsState.outputs} outputsLoading={assistantOutputsState.loading} outputsProblem={assistantOutputsState.problem} onOpenFile={(path, cwd) => { void assistantBackend?.openTarget(path, cwd, false); }} onClose={closeDetails} onNavigate={navigateAssistant} onOpenBrowser={openAssistantBrowser} onOpenBrowserTab={openAssistantBrowserTab} onRefresh={() => void assistants.refresh()} onStartCall={startAssistantCall} onGoToChat={() => { if (overlayDetails) closeDetails(); }} />
                 : detailsTarget
@@ -4022,7 +4121,8 @@ export function App() {
         {settingsOpen && <SettingsPage section={settingsOpen} onSection={setSettingsOpen} settings={settings} onChange={setSettings} appearanceStudio={appearanceStudio} agents={agents} profiles={profiles} backend={backend} updates={updates} onRestartToUpdate={restartToUpdate} onClose={closeSettings} jump={settingsJump}
           skills={{ machines: chatMachines, host: skillsHost, onHost: setSkillsHost, backend: skillsBackend(skillsHost) }} />}
       </div>
-      {question && <ConfirmDialog question={question} onCancel={() => setQuestion(null)} />}
+      {question ? <ConfirmDialog question={question} onCancel={() => setQuestion(null)} />
+        : closingQuestion && <ConfirmDialog question={closingQuestion} onCancel={() => setClosingAll(null)} />}
       {connectionDialog && backend.hosts && <ConnectionDialog mode={connectionDialog} hosts={hostList} api={backend.hosts}
         uses={connectionDialog.kind === "edit" ? hostUses(connectionDialog.hostId) : ""}
         onClose={() => setConnectionDialog(null)}

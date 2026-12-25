@@ -163,6 +163,7 @@ const COMMANDS = [
   ['roomTurn', ['t', ['p'], null, false], 'room_turn', { id: 't', participants: ['p'], hops: null, interactive_answers: false }],
   ['roomStop', ['t', undefined], 'room_stop', { id: 't', participant: null }],
   ['roomStop', ['t', 'p'], 'room_stop', { id: 't', participant: 'p' }],
+  ['roomStop', ['t', undefined, 2], 'room_stop', { id: 't', participant: null, steerAttempt: 2 }],
   ['roomDecide', ['t', 'r-1', true], 'room_decide', { id: 't', request: 'r-1', approve: true, always: false }],
   ['roomDecide', ['t', 'r-1', false, true], 'room_decide', { id: 't', request: 'r-1', approve: false, always: true }],
   ['roomAnswer', ['t', 'ask-1', [['blue'], ['apple', 'pear']]], 'room_answer', { id: 't', request: 'ask-1', answers: [['blue'], ['apple', 'pear']] }],
@@ -198,6 +199,8 @@ const COMMANDS = [
   ['roomDelete', ['t'], 'room_delete', { id: 't' }],
   ['usageSnapshot', [], 'usage_snapshot', {}],
   ['usagePlanReset', ['claude_code', 'cr-1', 'attempt-1'], 'usage_plan_reset', { tool: 'claude_code', credit: 'cr-1', key: 'attempt-1' }],
+  ['usagePlanReset', ['claude_code', 'cr-1', 'attempt-2', 'mark'], 'usage_plan_reset', { tool: 'claude_code', credit: 'cr-1', key: 'attempt-2', account: 'mark' }],
+  ['usagePlanReset', ['claude_code', 'cr-1', 'attempt-3', ''], 'usage_plan_reset', { tool: 'claude_code', credit: 'cr-1', key: 'attempt-3', account: '' }],
   ['autoResetsGet', [], 'auto_resets_get', {}],
   ['autoResetsSet', [false], 'auto_resets_set', { enabled: false }],
   ['autoResetsSeen', [true, ['r1']], 'auto_resets_seen', { notice: true, results: ['r1'] }],
@@ -319,9 +322,11 @@ test('a usage reset is asked for by thread and provider', async () => {
   const backend = commandBackend(transport, stubShell());
   assert.equal(await backend.roomPlanReset('r', 'codex', 'c1', 'k1'), 'reset');
   await backend.roomPlanReset('r', 'codex', null, 'k2');
+  await backend.roomPlanReset('r', 'codex', 'c1', 'k3', 'mark');
   assert.deepEqual(transport.calls, [
     { cmd: 'room_plan_reset', args: { room: 'r', tool: 'codex', credit: 'c1', key: 'k1' } },
     { cmd: 'room_plan_reset', args: { room: 'r', tool: 'codex', credit: null, key: 'k2' } },
+    { cmd: 'room_plan_reset', args: { room: 'r', tool: 'codex', credit: 'c1', key: 'k3', account: 'mark' } },
   ]);
 });
 

@@ -124,9 +124,9 @@ export function commandBackend(transport: Transport, shell: Shell): Backend {
       const amount = await call<unknown>("room_bot_balance", { room, participant });
       return typeof amount === "number" && Number.isFinite(amount) ? amount : null;
     },
-    roomPlanReset: (room, tool, credit, key) => call("room_plan_reset", { room, tool, credit, key }),
+    roomPlanReset: (room, tool, credit, key, account) => call("room_plan_reset", { room, tool, credit, key, ...(account === undefined ? {} : { account: account ?? "" }) }),
     usageSnapshot: () => call<import("./types").UsageSnapshot>("usage_snapshot", {}),
-    usagePlanReset: (tool, credit, key) => call<import("./types").UsageResetReply>("usage_plan_reset", { tool, credit, key }),
+    usagePlanReset: (tool, credit, key, account) => call<import("./types").UsageResetReply>("usage_plan_reset", { tool, credit, key, ...(account === undefined ? {} : { account: account ?? "" }) }),
     autoResetsGet: () => call<import("./types").AutoResetsState>("auto_resets_get", {}),
     autoResetsSet: (enabled) => call<import("./types").AutoResetsState>("auto_resets_set", { enabled }),
     autoResetsSeen: (notice, results) => call<import("./types").AutoResetsState>("auto_resets_seen", { notice, results }),
@@ -168,7 +168,7 @@ export function commandBackend(transport: Transport, shell: Shell): Backend {
     roomTargets: (id, text) => call<string[]>("room_targets", { id, text }),
     roomRefreshPlans: (id) => call<void>("room_refresh_plans", { id }),
     roomApplyAccess: (id, participant) => call<void>("room_apply_access", { id, participant }),
-    roomPostTo: (id, text, targets, interactiveAnswers, voice, keepDefault, respectParticipantHolds, skills) => call("room_post_to", { id, text, targets, ...voice, ...(respectParticipantHolds ? { respectParticipantHolds } : {}), ...(interactiveAnswers === undefined ? {} : { interactive_answers: interactiveAnswers }), ...(keepDefault ? {keep_default: true} : {}), ...(skills?.length ? { skills } : {}) }),
+    roomPostTo: (id, text, targets, interactiveAnswers, voice, keepDefault, respectParticipantHolds, skills, reopenAfterAttempts) => call("room_post_to", { id, text, targets, ...voice, ...(respectParticipantHolds ? { respectParticipantHolds } : {}), ...(interactiveAnswers === undefined ? {} : { interactive_answers: interactiveAnswers }), ...(keepDefault ? {keep_default: true} : {}), ...(skills?.length ? { skills } : {}), ...(reopenAfterAttempts ? { reopenAfterAttempts } : {}) }),
     roomTurn: (id, participants, hops, interactiveAnswers) => call("room_turn", { id, participants, hops, ...(interactiveAnswers === undefined ? {} : { interactive_answers: interactiveAnswers }) }),
     voiceCapabilities: () => call("voice_capabilities", {}),
     postCapabilities: () => call("post_capabilities", {}),
@@ -181,7 +181,7 @@ export function commandBackend(transport: Transport, shell: Shell): Backend {
     roomHoldRemove: (id, participant, pauseId, messageId) =>
       call("room_hold_remove", { id, participant, pauseId, messageId }),
     roomStopRequest: (id, participant, client_turn_id) => call("room_stop_request", { id, participant, clientTurnId: client_turn_id }),
-    roomStop: (id, participant) => call("room_stop", { id, participant: participant ?? null }),
+    roomStop: (id, participant, steerAttempt) => call("room_stop", { id, participant: participant ?? null, ...(steerAttempt === undefined ? {} : { steerAttempt }) }),
     roomDecide: (id, request, approve, always = false, skip) => call("room_decide", { id, request, approve, always, ...(skip ? { skip } : {}) }),
     roomAnswer: (id, request, answers) => call("room_answer", { id, request, answers }),
     roomSetPlan: (id, on) => call("room_set_plan", { id, on }),

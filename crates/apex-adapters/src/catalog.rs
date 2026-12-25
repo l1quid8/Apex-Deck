@@ -273,6 +273,22 @@ fn codex_home() -> Option<PathBuf> {
     Some(home_dir()?.join(".codex"))
 }
 
+/// The account Codex is signed in to. Empty when its login names none, as
+/// with an API key, or is kept outside `auth.json`. `None` when the file is
+/// there but can't be read, such as while Codex is writing it.
+pub(crate) async fn codex_account() -> Option<String> {
+    match tokio::fs::read_to_string(codex_home()?.join("auth.json")).await {
+        Ok(login) => codex_account_in(&login),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        Err(_) => None,
+    }
+}
+
+fn codex_account_in(login: &str) -> Option<String> {
+    let login: Value = serde_json::from_str(login).ok()?;
+    Some(login["tokens"]["account_id"].as_str().unwrap_or_default().trim().to_string())
+}
+
 /// Where Grok keeps its settings: `$GROK_HOME`, or `.grok` in the home
 /// folder.
 pub(crate) fn grok_home() -> Option<PathBuf> {
@@ -387,6 +403,13 @@ pub fn codex_models_from_cache(json: &str) -> Vec<ModelChoice> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_codex_login_names_its_account() {
+        assert_eq!(codex_account_in(r#"{"auth_mode":"chatgpt","tokens":{"account_id":"one"}}"#).as_deref(), Some("one"));
+        assert_eq!(codex_account_in(r#"{"OPENAI_API_KEY":"k","tokens":null}"#).as_deref(), Some(""));
+        assert_eq!(codex_account_in("{\"tokens\":"), None, "still being written");
+    }
 
     #[test]
     fn listed_models_are_read_with_their_names_and_effort_levels() {

@@ -245,6 +245,10 @@ pub struct ChatListEntry {
     /// The parent reply it was started from, as `ChatRoomMeta::branch_origin_seq`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_origin_seq: Option<usize>,
+    /// When it was started, as `SubThreadSeed::created_at`. Places its link in
+    /// the parent when it wasn't started from a reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_thread_started_at: Option<u64>,
     /// The newest pull request sent from this thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr: Option<crate::thread_pulls::ThreadPull>,
@@ -2032,6 +2036,7 @@ impl Store {
                 moved_to: meta.moved_to,
                 profiles,
                 branch_origin_seq: parent_id.as_ref().and(meta.branch_origin_seq),
+                sub_thread_started_at: parent_id.as_ref().and(saved.snapshot.sub_thread_seed.as_ref()).map(|seed| seed.created_at),
                 parent_id,
                 pr: meta.pulls.last().cloned(),
             });

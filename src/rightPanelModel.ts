@@ -5,7 +5,7 @@
 
 export { designName, designWhere } from "./designId.ts";
 
-export type TabKind = "dashboard" | "tasks" | "details" | "artifacts" | "design" | "browser" | "assistantbrowser" | "files" | "worktrees" | "phone" | "terminal" | "plan" | "runner";
+export type TabKind = "dashboard" | "tasks" | "details" | "artifacts" | "design" | "browser" | "assistantbrowser" | "files" | "worktrees" | "phone" | "terminal" | "plan" | "goal" | "loop";
 /** `designPath` is the design folder a Design tab is showing. There is one Design
  *  tab, and opening another design switches this path rather than adding a tab. */
 export interface PanelTab { id: string; kind: TabKind; url?: string; designPath?: string; designCwd?: string; designHost?: string; usedAt: number }
@@ -34,7 +34,9 @@ const pinOf = (place?: DesignPlace): Pick<PanelTab, "designCwd" | "designHost"> 
 export interface RightPanelState { open: boolean; full: boolean; tabs: PanelTab[]; active: string }
 
 export const FIXED: TabKind[] = ["dashboard", "tasks"];
-export const KINDS: TabKind[] = ["dashboard", "tasks", "details", "artifacts", "design", "browser", "assistantbrowser", "files", "worktrees", "phone", "terminal", "plan", "runner"];
+export const KINDS: TabKind[] = ["dashboard", "tasks", "details", "artifacts", "design", "browser", "assistantbrowser", "files", "worktrees", "phone", "terminal", "plan", "goal", "loop"];
+/** Goals and loops used to share one tab, saved under this id and kind. It comes back as the Goal tab. */
+const SHARED_RUNNER = "runner";
 export const BROWSER_CAP = 8;
 const STORAGE_KEY = "apex-deck.right-panel.v1";
 
@@ -122,7 +124,8 @@ export function parsePanel(raw: string | null, externalTabIds: readonly string[]
   const seen = new Set<string>(FIXED);
   const kept: PanelTab[] = [];
   for (const t of p.tabs as unknown[]) {
-    const tab = t as Partial<PanelTab>;
+    const saved = t as Partial<PanelTab>;
+    const tab = (saved?.kind as string) === SHARED_RUNNER ? { ...saved, id: "goal", kind: "goal" as const } : saved;
     if (!tab || typeof tab.id !== "string" || !KINDS.includes(tab.kind as TabKind) || FIXED.includes(tab.kind as TabKind) || seen.has(tab.id)) continue;
     if (tab.kind !== "browser" && kept.some((k) => k.kind === tab.kind)) continue;
     seen.add(tab.id);
@@ -132,7 +135,8 @@ export function parsePanel(raw: string | null, externalTabIds: readonly string[]
   const external = new Set(externalTabIds);
   const browsers = kept.filter((t) => t.kind === "browser" && !external.has(t.id)).sort((a, b) => b.usedAt - a.usedAt).slice(0, BROWSER_CAP).map((t) => t.id);
   const tabs = [fixedTab("dashboard"), fixedTab("tasks"), ...kept.filter((t) => t.kind !== "browser" || external.has(t.id) || browsers.includes(t.id))];
-  const active = typeof p.active === "string" && tabs.some((t) => t.id === p.active) ? p.active : "dashboard";
+  const front = p.active === SHARED_RUNNER ? "goal" : p.active;
+  const active = typeof front === "string" && tabs.some((t) => t.id === front) ? front : "dashboard";
   return { open: p.open === true, full: p.full === true, tabs, active };
 }
 
@@ -196,4 +200,18 @@ export function fitTabs(labelWidths: number[], activeIndex: number, avail: numbe
   const shown = labelWidths.map((_, i) => i < slots);
   if (activeIndex >= slots && activeIndex < n) { shown[slots - 1] = false; shown[activeIndex] = true; }
   return { fit, shown };
+}
+
+/** The project the side terminal is in, and the sidebar's project when it was chosen. */
+export interface SideProject { project: string | null; active: string | null }
+
+/**
+ * Which project the side terminal shows. It follows the pane in use. With no pane
+ * in use it stays where it is until another project is picked: moving it ends what
+ * it is running, so closing panes must not.
+ */
+export function sideTerminalProject(last: SideProject | null, focused: string | null, active: string | null, listed: (project: string) => boolean): SideProject {
+  if (focused) return { project: focused, active };
+  if (last?.project && last.active === active && listed(last.project)) return last;
+  return { project: active, active };
 }

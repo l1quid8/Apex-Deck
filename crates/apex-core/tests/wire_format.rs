@@ -164,12 +164,12 @@ fn room_event_shapes() {
         to_value(RoomEvent::Usage { id: id.clone(), input_tokens: Some(10), output_tokens: None, cost_micros: None, cost_estimated: false, cached_input_tokens: None }).unwrap(),
         json!({ "type": "usage", "id": "opus", "input_tokens": 10, "output_tokens": null })
     );
-    let action = apex_core::ProposedAction { kind: apex_core::ActionKind::Command, title: "Run a command".into(), detail: "ls".into(), expires_at: None, risky: false };
+    let action = apex_core::ProposedAction { kind: apex_core::ActionKind::Command, title: "Run a command".into(), detail: "ls".into(), expires_at: None, risky: false, every_time: false };
     assert_eq!(
         to_value(RoomEvent::ApprovalRequested { id: id.clone(), request: "ask-1".into(), action }).unwrap(),
         json!({ "type": "approval_requested", "id": "opus", "request": "ask-1", "action": { "kind": "command", "title": "Run a command", "detail": "ls", "risky": false } })
     );
-    let mut rule = apex_core::AllowedRule::new(&id, &apex_core::ProposedAction { kind: apex_core::ActionKind::Command, title: "Run a command".into(), detail: "npm test".into(), expires_at: None, risky: false });
+    let mut rule = apex_core::AllowedRule::new(&id, &apex_core::ProposedAction { kind: apex_core::ActionKind::Command, title: "Run a command".into(), detail: "npm test".into(), expires_at: None, risky: false, every_time: false });
     rule.allowed_at = 1_791_100_800;
     assert_eq!(
         to_value(RoomEvent::AllowedChanged { allowed: vec![rule] }).unwrap(),
@@ -227,10 +227,11 @@ fn room_event_shapes() {
     let credits = apex_core::ResetCredits {
         available: 1,
         credits: vec![apex_core::ResetCredit { id: "c1".into(), title: Some("Full reset".into()), description: None, granted_at: 1790710015, expires_at: Some(1793302015) }],
+        account: Some("mark".into()),
     };
     assert_eq!(
         to_value(RoomEvent::plan(&apex_core::PlanUsage { reset_credits: Some(credits), ..plan })).unwrap()["reset_credits"],
-        json!({ "available": 1, "credits": [{ "id": "c1", "title": "Full reset", "granted_at": 1790710015, "expires_at": 1793302015 }] })
+        json!({ "available": 1, "credits": [{ "id": "c1", "title": "Full reset", "granted_at": 1790710015, "expires_at": 1793302015 }], "account": "mark" })
     );
     assert_eq!(to_value(RoomEvent::Stopped).unwrap(), json!({ "type": "stopped" }));
     assert_eq!(to_value(RoomEvent::Idle).unwrap(), json!({ "type": "idle" }));
@@ -295,6 +296,7 @@ fn a_card_from_codexs_hook_says_when_it_is_denied() {
         detail: "{}".into(),
         expires_at: None,
         risky: false,
+        every_time: false,
     };
     assert_eq!(to_value(&action).unwrap(), json!({ "kind": "tool", "title": "x-mcp: post_tweet", "detail": "{}", "risky": false }), "no deadline, no field");
     action.expires_at = Some(1_791_100_000_000);
@@ -309,7 +311,7 @@ fn a_card_from_codexs_hook_says_when_it_is_denied() {
 
 #[test]
 fn proposed_actions_say_whether_they_are_risky() {
-    let risky = apex_core::ProposedAction { kind: apex_core::ActionKind::Tool, title: "x-mcp: post_tweet".into(), detail: "{}".into(), expires_at: None, risky: true };
+    let risky = apex_core::ProposedAction { kind: apex_core::ActionKind::Tool, title: "x-mcp: post_tweet".into(), detail: "{}".into(), expires_at: None, risky: true, every_time: false };
     assert_eq!(
         to_value(&risky).unwrap(),
         json!({ "kind": "tool", "title": "x-mcp: post_tweet", "detail": "{}", "risky": true })
@@ -318,6 +320,13 @@ fn proposed_actions_say_whether_they_are_risky() {
     let old: apex_core::ProposedAction =
         serde_json::from_value(json!({ "kind": "command", "title": "Run a command", "detail": "ls" })).unwrap();
     assert!(!old.risky);
+    assert!(!old.every_time);
+    // Only an action asked every time carries the field, so older apps read the rest unchanged.
+    let order = apex_core::ProposedAction { title: "robinhood: place_order".into(), every_time: true, ..risky };
+    assert_eq!(
+        to_value(&order).unwrap(),
+        json!({ "kind": "tool", "title": "robinhood: place_order", "detail": "{}", "risky": true, "every_time": true })
+    );
 }
 
 #[test]
@@ -330,7 +339,7 @@ fn rules_saved_before_dates_and_risk_still_load_and_match() {
     assert_eq!((old[0].allowed_at, old[0].risky), (0, true), "only risky tools ever reached a card");
     assert_eq!((old[1].allowed_at, old[1].risky), (0, false));
     let null = ParticipantId::new("null");
-    let run = apex_core::ProposedAction { kind: apex_core::ActionKind::Command, title: "Run a command".into(), detail: "npm test".into(), expires_at: None, risky: false };
+    let run = apex_core::ProposedAction { kind: apex_core::ActionKind::Command, title: "Run a command".into(), detail: "npm test".into(), expires_at: None, risky: false, every_time: false };
     assert!(old[1].covers(&null, &run), "an old rule still answers");
     let desk = apex_core::ApprovalDesk::default();
     desk.set_allowed(old.clone());

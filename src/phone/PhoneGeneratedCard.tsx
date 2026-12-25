@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import type { GeneratedCard } from "../../shared/generatedCard.mjs";
+import { pageObserver } from "../pageChanges.ts";
 import { cardGeometry, nativeCards } from "./generatedCards";
 
 interface Props {
@@ -80,7 +81,7 @@ export function PhoneGeneratedCard({ card, hostId, threadId, messageId, onDiscus
       document.addEventListener("visibilitychange", place);
       document.addEventListener("scroll", place, true);
       window.addEventListener("resize", place);
-      observer = new MutationObserver(place);
+      observer = pageObserver(place);
       observer.observe(document.body, { attributes: true, attributeFilter: ["style", "class", "open", "inert", "hidden"], childList: true, subtree: true });
       timer = window.setInterval(place, 200);
       place();

@@ -61,6 +61,17 @@ test("capable multi-recipient sends ask the Host to enforce any concurrent pause
   assert.deepEqual(calls, [["room", "hello", ["maya", "sam"], undefined, undefined, false, true]]);
 });
 
+test("words picked for one agent leave who the next message goes to as it was", async () => {
+  const calls = [];
+  const backend = { roomPostTo: async (...args) => calls.push(args) };
+  await postFromPhone(backend, "room", "stop here and summarize", ["maya"], undefined, false, undefined, undefined, true);
+  await postFromPhone(backend, "room", "stop here and summarize", ["maya"], undefined, false, ["ui-101"], undefined, true);
+  assert.deepEqual(calls, [
+    ["room", "stop here and summarize", ["maya"], undefined, undefined, true, false],
+    ["room", "stop here and summarize", ["maya"], undefined, undefined, true, false, ["ui-101"]],
+  ]);
+});
+
 test("a recovered interrupted held reply is tied to the original human message and participant", async () => {
   const { interruptedWorkReplies } = await import("../src/workParticipantHolds.ts");
   const snapshot = {
@@ -72,4 +83,12 @@ test("a recovered interrupted held reply is tied to the original human message a
   };
   assert.deepEqual(interruptedWorkReplies(snapshot), { 0: { participant: "maya" } });
   assert.deepEqual(interruptedWorkReplies({}), {});
+});
+
+test('a message that reopens a job says after how many attempts', async () => {
+  const calls = [];
+  const backend = { roomPostTo: async (...a) => calls.push(a) };
+  await postFromPhone(backend, 'room', 'again', ['null'], undefined, false, undefined, 2);
+  await postFromPhone(backend, 'room', 'hi', ['null'], undefined, false, undefined, undefined);
+  assert.deepEqual(calls, [['room', 'again', ['null'], undefined, undefined, false, false, undefined, 2], ['room', 'hi', ['null']]]);
 });

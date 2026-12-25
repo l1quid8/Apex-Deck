@@ -1055,7 +1055,7 @@ impl crate::Host {
             }
             HandoffControlAction::Stop | HandoffControlAction::Retry => {
                 use crate::assistant_tasks::TaskStatus;
-                if input.action == HandoffControlAction::Retry && !(task.status == TaskStatus::Cancelled && task.control.desired_state == crate::assistant_tasks::DesiredState::Cancelled) {
+                if input.action == HandoffControlAction::Retry && !crate::assistant_tasks::stop_can_retry(&task) {
                     return Err("Retry requires a settled stop.".into());
                 }
                 if input.action == HandoffControlAction::Stop && matches!(task.status, TaskStatus::Done | TaskStatus::ReadyForReview | TaskStatus::Applying | TaskStatus::Failed | TaskStatus::Interrupted | TaskStatus::Cancelled) {

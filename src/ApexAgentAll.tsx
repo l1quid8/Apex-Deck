@@ -39,6 +39,8 @@ import { withTldr } from './tldr';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Markdown } from './Markdown';
+import { attachedImages } from './attachments';
+import { PhonePictures } from './phone/PhonePictures';
 import { LegacyBadge } from './LegacyImportScreen';
 import './apex-agent-panel.css';
 import './assistant-tasks.css';
@@ -359,7 +361,9 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     setReplyQuotes((list) => list.some((item) => item.messageId === quote.messageId && item.laneId === quote.laneId && item.text === quote.text) ? list : [...list, quote]);
     setDraftTaskContext(null); onClearTaskContext?.(); setFocus(quote.laneId); setDraftFallback(quote.laneId); requestAnimationFrame(() => composerInput.current?.focus());
   };
-  const [attachmentState, setAttachmentState] = useAssistantComposerDraftState<{ paths: string[]; pending: boolean; hasErrors: boolean }>(draftKey, 'attachmentState', { paths: [], pending: false, hasErrors: false });
+  const [attachmentState, setAttachmentState] = useAssistantComposerDraftState<{ paths: string[]; pending: boolean; hasErrors: boolean; held?: boolean }>(draftKey, 'attachmentState', { paths: [], pending: false, hasErrors: false });
+  // Tells whoever filled this box from outside that it empties because its message is going out.
+  const [, setGoingOut] = useAssistantComposerDraftState(draftKey, 'sending', false);
   const [fileAttachmentLane, setAttachmentLane] = useAssistantComposerDraftState<string | null>(draftKey, 'attachmentLane', null);
   const attachmentLane = attachedDesign ? PERSONAL : fileAttachmentLane;
   const [draftTaskContext, setDraftTaskContext] = useAssistantComposerDraftState<ApexAgentTaskContext | null | undefined>(draftKey, 'draftTaskContext', undefined);
@@ -658,8 +662,9 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     }
     const message = parsed.text.startsWith('//') ? parsed.text.slice(1) : parsed.text;
     const capturedTools = composerTools.current;
-    const capturedPaths = capturedTools?.paths() ?? [];
-    if ((!message && !capturedPaths.length) || (!selectedTaskContext && !target && !globalReply)) return;
+    const held = capturedTools?.held() ?? false;
+    let capturedPaths = capturedTools?.paths() ?? [];
+    if ((!message && !capturedPaths.length && !held) || (!selectedTaskContext && !target && !globalReply)) return;
     sending.current = true;
     if (phoneTab && scroller.current) {
       phoneScrollGesture.current = false;
@@ -671,14 +676,20 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     const capturedQuotes = replyQuotes;
     const sendLane = attachmentLane ?? capturedQuotes[0]?.laneId ?? target;
     const withQuote = capturedQuotes.length ? `${formatApexAgentQuote(capturedQuotes)}${message}` : message;
-    const decorated=capturedTools?.decorate(withQuote) ?? withQuote;
-    const outgoing=withTldr(planOn?`Plan only. Inspect and propose a plan; do not execute or edit files.\n\n${decorated}`:decorated,tldr);
+    const compose=()=>{
+      const decorated=capturedTools?.decorate(withQuote) ?? withQuote;
+      return withTldr(planOn?`Plan only. Inspect and propose a plan; do not execute or edit files.\n\n${decorated}`:decorated,tldr);
+    };
+    let outgoing=compose();
+    setGoingOut(true);
     const sentDraft = phoneDraft?.beginSend(text);
     if (sentDraft) writeDraftText('');
     else setText('');
     setDraftFallback(null); setDraftTaskContext(undefined); setFocus(globalReply ? '*' : sendLane);
     void run(async () => {
       try {
+        // Files that waited for Send leave the device now, before the message that names them.
+        if (held) { await capturedTools!.uploadHeld(); capturedPaths = capturedTools!.paths(); outgoing = compose(); }
         if (capturedTask) await capturedTask.send(outgoing);
         else if (globalReply || sendLane === '*') await onOverview!(outgoing);
         else if (sendLane === PERSONAL) {
@@ -697,7 +708,10 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
           }
         } else setText((current) => { if (current.trim()) return current; setDraftTaskContext(capturedTask); return message; });
         throw cause;
-      } finally { sending.current = false; }
+      } finally {
+        sending.current = false;
+        setGoingOut(false);
+      }
     });
   };
   const online = monitors.filter((monitor) => !offlineWorkspaceIds.includes(monitor.workspaceId));
@@ -942,7 +956,8 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     setText(value); setReplyQuotes([]); setDraftTaskContext(null); onClearTaskContext?.(); setFocus(lane); setDraftFallback(lane);
     requestAnimationFrame(() => composerInput.current?.focus());
   };
-  const round=composerButton({hasContent:!!text.trim()||!!attachmentState.paths.length,canCall:!!window.apexDeck?.voice&&voice.candidates.length>0,live:voice.slot.live,look:voice.slot.look});
+  const hasFiles = !!attachmentState.paths.length || !!attachmentState.held;
+  const round=composerButton({hasContent:!!text.trim()||hasFiles,canCall:!!window.apexDeck?.voice&&voice.candidates.length>0,live:voice.slot.live,look:voice.slot.look});
   const composerDestination = attachmentLane ?? replyQuotes[0]?.laneId ?? target;
   const composerLane = composerDestination ?? PERSONAL;
   // The Host handles one personal reply at a time and accepts the next message immediately.
@@ -954,8 +969,8 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     : selectedTaskContext ? 'Reply to this task…'
     : queueCopy?.placeholder ?? (composerDestination === PERSONAL ? `Message ${personal!.name}…` : 'Ask about any project…');
 
-  const sendDisabled = busy || (!text.trim() && !attachmentState.paths.length) || attachmentState.pending || attachmentState.hasErrors || (!selectedTaskContext && !target && !globalReply);
-  const hasDraftContent = !!text.trim() || !!attachmentState.paths.length || attachmentState.pending || attachmentState.hasErrors;
+  const sendDisabled = busy || (!text.trim() && !hasFiles) || attachmentState.pending || attachmentState.hasErrors || (!selectedTaskContext && !target && !globalReply);
+  const hasDraftContent = !!text.trim() || hasFiles || attachmentState.pending || attachmentState.hasErrors;
   const phoneMic = phone && !phoneTab && !embedded && !!personal && !!assistant && !selectedTaskContext && !globalReply && composerLane === PERSONAL && !hasDraftContent;
   const showDictateMic = phoneTab && !embedded && !!speech?.canListen && !calling && (!phoneCall?.live || !hasDraftContent);
   const showPhoneSend = phoneTab ? (!dictating && (hasDraftContent || (!showDictateMic && !phoneCall?.live))) : !phoneMic;
@@ -981,7 +996,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
           {showDictateMic && dictating && <span className="ph-dictate-live" aria-hidden="true"><i /><i /><i /></span>}
           {showDictateMic && <button type="button" className={`ph-dictate-mic${dictating ? ' active' : ''}`} aria-pressed={dictating} aria-label={phoneCall?.live ? 'Dictation unavailable during a call' : dictating ? 'Stop dictation' : 'Dictate message'} disabled={dictateDisabled} onClick={() => void dictate()}>{dictating ? <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><rect x="6.5" y="6.5" width="11" height="11" rx="2.5" fill="currentColor"/></svg> : <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0014 0v-2M12 19v3m-4 0h8"/></svg>}</button>}
           {showPhoneSend && <button type="submit" className="ph-send assistant-phone-send" aria-label={busy ? "Sending…" : queueCopy?.sendLabel ?? "Send"} disabled={sendDisabled}><ArrowUp size={21}/></button>}</>}
-        {embedded&&round.send&&<button type="submit" className="round-send" aria-label="Send" disabled={busy||attachmentState.pending||attachmentState.hasErrors||(!text.trim()&&!attachmentState.paths.length)}>↑</button>}</>;
+        {embedded&&round.send&&<button type="submit" className="round-send" aria-label="Send" disabled={busy||attachmentState.pending||attachmentState.hasErrors||(!text.trim()&&!hasFiles)}>↑</button>}</>;
   const composerToolsView = <ApexAgentComposerTools phone={phone && !embedded} render={phone && !embedded
     ? (tools, tray) => <>{tray}{dictationError && <p className="ph-caption warn ph-dictate-error" role="alert"><span>{dictationError}</span><button type="button" className="ph-dictate-error-dismiss" aria-label="Dismiss dictation error" onClick={() => setDictationError('')}>×</button></p>}<PhoneComposerRow tools={tools} inputClassName={!phoneTab && phoneCall?.live ? 'ph-in-call' : dictating ? 'ph-dictating' : undefined}>{composerField}{composerControls}</PhoneComposerRow></>
     : (tools, tray) => <>{tray}<ThreadComposerBox>{tools}<div className="composer-field">{composerField}</div>{composerControls}</ThreadComposerBox></>} draftKey={draftKey} ref={composerTools} value={text} disabled={busy} onChange={(value) => { stopDictation(true); setDictationError(''); setText(value); setCaret(composerInput.current?.selectionStart ?? value.length); }} inputRef={composerInput} menuRef={composerMenu} planOn={planOn} participants={lanes.map((lane) => ({ id: lane.id, display_name: lane.name, mention: laneHandles.get(lane.id) }))} servers={serversByLane[composerLane] ?? []} serverStatus={serverStatusByLane[composerLane]} includeAll={!!onOverview && !filterWorkspaceId} allMentionDetail="Ask across projects" onTools={composerLane === PERSONAL && assistant ? homeEnabled ? onAlfredSettings : () => setPanelOpen('connections') : undefined} folderUnavailableReason={pickFolderUnavailableReason} filesUnavailableReason={!saveAttachment ? 'File attachments are unavailable on this destination.' : undefined} trigger={dictating ? null : findTrigger(text, caret)}
@@ -994,7 +1009,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
           pickFolder={pickAttachmentFolder && !selectedTaskContext && !busy ? () => pickAttachmentFolder(composerLane) : undefined}
           onChooseAttachment={() => { if (!selectedTaskContext) setAttachmentLane((current) => current ?? composerLane); }}
           onChooseFolder={() => { if (!selectedTaskContext) setAttachmentLane((current) => current ?? composerLane); }}
-          onAttachmentState={(next) => { setAttachmentState(next); if (next.paths.length || next.pending || next.hasErrors) setAttachmentLane((current) => current ?? composerLane); else setAttachmentLane(null); }}
+          onAttachmentState={(next) => { setAttachmentState(next); if (next.paths.length || next.held || next.pending || next.hasErrors) setAttachmentLane((current) => current ?? composerLane); else setAttachmentLane(null); }}
           disabledCommands={{
             ...(!onClear ? { clear: 'Clear is unavailable here.' } : {}),
             ...(!onCommand ? {
@@ -1175,7 +1190,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
           </span>) } : null;
           const personalBody = <>
             <small className={`apex-agent-message-meta${phoneTab && lanes.length <= 1 && !item.legacy && item.kind !== 'helper' && item.role !== 'system' ? ' alfred-dot-redundant-author' : ''}`}>{embedded&&item.role==='assistant'&&assistantAvatar}{item.role === 'human' ? 'You' : item.role === 'system' ? 'App' : personal!.name}{lanes.length > 1 && <> · <button type="button" className="apex-agent-project-tag" onClick={() => { setFocus(PERSONAL); setDraftFallback(PERSONAL); }} title={`Reply to ${personal!.name}`}>{personal!.hostName}</button></>}{item.legacy && <LegacyBadge />}{item.kind === 'helper' && <span className="apex-agent-helper-label">Helper</span>}{embedded&&item.role==='assistant'&&<time>{clock(item.at)}</time>}</small>
-            {item.role === 'human' ? <p>{message.text}</p> : rich ? <Rich message={item} newest={item.id === newestBrief} /> : <>
+            {item.role === 'human' ? <><p>{message.text}</p>{phone && phoneAssistantBackend && <PhonePictures paths={attachedImages(message.text)} read={phoneAssistantBackend.readAttachment} blocked={personal!.offline ? `${personal!.hostName} is offline.` : null} />}</> : rich ? <Rich message={item} newest={item.id === newestBrief} /> : <>
               {(!attachedHandoffs.length || Boolean(message.text?.trim())) && <div className={`apex-agent-message-body${phone ? " ph-md" : ""}`}><Markdown text={message.text} onOpen={openMessageLink} /></div>}
               {attachedHandoffs.map((job, index) => <div className="assistant-handoff-attached" key={job.id}>{handoffPill(job, message.text?.trim() ? '' : index === 0 ? undefined : '')}<HandoffTaskQuestion task={job} lane={personal!} onOpenQuestion={onOpenQuestion} /></div>)}
             </>}

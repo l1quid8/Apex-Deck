@@ -261,6 +261,8 @@ pub struct Host {
     startup: Mutex<Option<Vec<String>>>,
     pub(crate) assistant_conversations: crate::assistant_conversation::ConversationStore,
     pub(crate) assistant_runs: Mutex<HashMap<String, Arc<crate::assistant_service::AssistantRun>>>,
+    /// Messages about to start an attempt in a job's thread, by thread.
+    pub(crate) assistant_starting: Mutex<Vec<(String, Arc<crate::assistant_service::AssistantRun>)>>,
     /// Jobs whose start lost to another save, and their quick retries.
     pub(crate) assistant_moved_starts: Mutex<HashMap<String, crate::assistant_service::MovedStart>>,
     /// How long a job may wait for another task's checkout before the person is told.
@@ -611,6 +613,7 @@ impl Host {
             project_memory,
             assistant_conversations,
             assistant_runs: Mutex::default(),
+            assistant_starting: Mutex::default(),
             assistant_moved_starts: Mutex::default(),
             checkout_wait_notice_ms: 60_000.into(),
             assistant_apply: tokio::sync::Mutex::new(()),
@@ -1184,7 +1187,9 @@ impl Host {
         let hazardous = task.result_data.as_ref().is_some_and(|d| {
             d["applyJournal"].is_string()
                 || d["integrationPlan"].is_object()
-                || d["leaseHeld"] == true
+                // A job stopped in its thread still holds the checkout, for the
+                // retry that would use it.
+                || (d["leaseHeld"] == true && task.status != S::Cancelled)
         });
         let mut actions = vec!["open"];
         if matches!(
@@ -1197,8 +1202,8 @@ impl Host {
         if !active
             && !unsettled
             && !hazardous
-            && task.status == S::Cancelled
-            && task.control.desired_state == DesiredState::Cancelled
+            && crate::assistant_tasks::stop_can_retry(task)
+            && !crate::assistant_tasks::budget_hit(task.result_data.as_ref(), task.usage.as_ref())
         {
             actions.insert(0, "retry");
         }
@@ -3962,6 +3967,22 @@ impl Host {
                 .await;
             }
         }
+        self.check_requested_servers(id, handle, text, targets).await
+    }
+
+    /// What a message can be refused for before anything else happens to it.
+    pub(crate) async fn check_post(&self, id: &str, handle: &RoomHandle, text: &str, targets: Option<&[ParticipantId]>) -> Result<(), String> {
+        self.refuse_moved_chat(id)?;
+        self.check_requested_servers(id, handle, text, targets).await
+    }
+
+    async fn check_requested_servers(
+        &self,
+        id: &str,
+        handle: &RoomHandle,
+        text: &str,
+        targets: Option<&[ParticipantId]>,
+    ) -> Result<(), String> {
         let requested = apex_core::server_request::parse_server_requests(text);
         self.validate_computer_request(&requested)?;
         if !requested.is_empty() {
@@ -4457,6 +4478,7 @@ impl Host {
             capability,
             keep_default,
             respect_participant_holds,
+            None,
         )
         .await
     }
@@ -4472,6 +4494,7 @@ impl Host {
         capability: apex_core::GeneratedUiCapability,
         keep_default: bool,
         respect_participant_holds: bool,
+        reopen_after: Option<usize>,
     ) -> Result<(), String> {
         if self
             .assistant_continue_thread_keeping_default_with_skills(
@@ -4482,6 +4505,7 @@ impl Host {
                 answers,
                 capability,
                 keep_default,
+                reopen_after,
             )
             .await?
         {
@@ -5505,10 +5529,6 @@ impl Host {
     }
 
     pub fn room_stop(&self, id: String, participant: Option<ParticipantId>) {
-        self.command_wake
-            .cancel(&id, participant.as_ref().map(ParticipantId::as_str));
-        self.computer
-            .revoke(Some(&id), participant.as_ref().map(ParticipantId::as_str));
         // Runner: Stop during countdown also pauses
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -5524,18 +5544,33 @@ impl Host {
             if let Some(run) = self.assistant_runs.lock().unwrap().get(&entry.task_id) {
                 run.stop.store(true, Ordering::SeqCst);
             }
+            // A message still waiting to start an attempt here is stopped too.
+            for (_, run) in self.assistant_starting.lock().unwrap().iter().filter(|(thread, _)| *thread == id) {
+                run.stop.store(true, Ordering::SeqCst);
+                run.stop_tx.send_replace(true);
+            }
         }
-        if let Ok(handle) = self.handle(&id) {
+        self.stop_turns(&id, participant.as_ref());
+    }
+
+    /// End the turns running in a thread, or one agent's, and what they were
+    /// waiting on. What that means for a job is the caller's to say.
+    pub(crate) fn stop_turns(&self, id: &str, participant: Option<&ParticipantId>) {
+        self.command_wake
+            .cancel(id, participant.map(ParticipantId::as_str));
+        self.computer
+            .revoke(Some(id), participant.map(ParticipantId::as_str));
+        if let Ok(handle) = self.handle(id) {
             handle.observation_revision.fetch_add(1, Ordering::SeqCst);
-            handle.context.retire_sessions(participant.as_ref());
-            handle.runtime.stop(participant.as_ref());
+            handle.context.retire_sessions(participant);
+            handle.runtime.stop(participant);
             // Compact/curate hold the transcript lock but do not reserve a
             // normal turn slot. Their bubble's Stop must reach the shared flag.
             if participant.is_none() || !handle.runtime.busy() {
                 handle.stop.store(true, Ordering::SeqCst);
             }
             if let Some(participant) = participant {
-                handle.approvals.reject_for(&participant);
+                handle.approvals.reject_for(participant);
             } else {
                 handle.approvals.reject_all();
             }
@@ -6948,13 +6983,16 @@ impl Host {
     /// Use one of `tool`'s usage resets (`credit`, or the next one) for the
     /// account a bot in `room` is signed in to, then send every open chat the
     /// plan as it stands after. `key` names the person's attempt, so a retry
-    /// can't spend a second credit. Gives what the provider said happened.
+    /// can't spend a second credit. `account` is the mark the credit was shown
+    /// with, and nothing is spent once another account is signed in. Gives what
+    /// the provider said happened.
     pub async fn room_plan_reset(
         &self,
         room: &str,
         tool: AgentTool,
         credit: Option<String>,
         key: Option<String>,
+        account: Option<String>,
     ) -> Result<apex_adapters::ResetOutcome, String> {
         let context = {
             let handle = self.handle(room)?;
@@ -6966,9 +7004,10 @@ impl Host {
             }
             handle.context.clone()
         };
-        let (outcome, plan) =
-            apex_adapters::use_plan_reset(tool, credit.as_deref(), key.as_deref(), &context)
+        let (outcome, plan, whose) =
+            apex_adapters::use_plan_reset(tool, credit.as_deref(), key.as_deref(), None, account.as_deref(), &context)
                 .await?;
+        self.note_reset_by_hand(tool, whose.as_deref(), credit.as_deref(), outcome.into());
         if let Some(plan) = plan {
             // The plan is the account's, so every open chat shows the change.
             let open: Vec<String> = self.rooms.lock().unwrap().keys().cloned().collect();
@@ -10581,6 +10620,7 @@ mod tests {
                     detail: "fixture-only action".into(),
                     expires_at: None,
                     risky: false,
+                    every_time: false,
                 })
                 .await
                 .approved();
@@ -13164,6 +13204,7 @@ mod tests {
             detail: cmd.into(),
             expires_at: None,
             risky: false,
+            every_time: false,
         };
         let null = ParticipantId::new("null");
         futures::executor::block_on(async {
@@ -14635,6 +14676,7 @@ mod host_tests {
                 client_message_id: None,
                 keep_default: false,
                 skills: vec![],
+                reopen_after_attempts: None,
             };
             host.call_with_client_capability_assuming_verified_ui_for_test(post_to, verified)
                 .await
@@ -15334,6 +15376,7 @@ done
             detail: "1. Do it".into(),
             expires_at: None,
             risky: false,
+            every_time: false,
         };
         host.room_event(
             "r",
@@ -15398,6 +15441,7 @@ done
                 detail: detail.into(),
                 expires_at: None,
                 risky: false,
+                every_time: false,
             }
         }
         /// A card the desk really waits on, so `room_decide` can answer it.
@@ -21314,6 +21358,8 @@ mod assistant_permission_delivery_tests {
         assert_eq!((listed("c").branch_origin_seq, listed("parent").branch_origin_seq), (Some(11), None));
         let menu = create("menu", None).unwrap().sub_thread_seed.unwrap();
         assert_eq!((menu.parent_title.as_str(), menu.branch_origin_seq, menu.prompt, menu.reply), ("Auth", None, None, None));
+        // The parent places a link by when the sub-thread was started, so the list says it.
+        assert_eq!((listed("menu").sub_thread_started_at, listed("parent").sub_thread_started_at), (Some(menu.created_at), None));
 
         // The parent is renamed and emptied: the copy stays, and a retry still finds its sub-thread.
         host.chat_update_meta("parent".into(), Some("Renamed".into()), None, None).unwrap();

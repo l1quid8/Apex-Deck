@@ -303,9 +303,9 @@ impl Approver for TurnApprover<'_> {
 impl RoomApprover<'_> {
     /// Ask, and say which card it was (none when a saved rule answered).
     async fn decide_tracked(&self, action: ProposedAction) -> (Option<String>, Decision) {
-        // Starting the work after a plan, and paying for a picture or
-        // video, are asked every time.
-        let once = action.kind.asked_every_time();
+        // Starting the work after a plan, paying for a picture or video, and
+        // placing a trade are asked every time.
+        let once = action.asked_every_time();
         if !once && self.desk.always_allowed(self.id, &action) {
             eprintln!("[apex-deck] answered without a card (always allowed): {}", action.title);
             (self.on_event)(RoomEvent::Activity { id: self.id.clone(), text: format!("Always allowed: {}", action.title) });
@@ -2211,7 +2211,7 @@ mod approver_tests {
             async fn respond(&self, _: TurnRequest, _: crate::participant::DeltaSink<'_>) -> Result<Reply, ParticipantError> { unreachable!() }
             async fn respond_with_approvals(&self, _: TurnRequest, _: ProgressSink<'_>, approver: &dyn Approver) -> Result<Reply, ParticipantError> {
                 for title in ["first", "queued"] {
-                    approver.decide(ProposedAction { kind: ActionKind::Edit, title: title.into(), detail: String::new(), expires_at: None, risky: false }).await;
+                    approver.decide(ProposedAction { kind: ActionKind::Edit, title: title.into(), detail: String::new(), expires_at: None, risky: false, every_time: false }).await;
                 }
                 Ok(Reply::text("done"))
             }
@@ -2236,30 +2236,21 @@ mod approver_tests {
         assert_eq!(desk.waiting(), 0);
     }
 
-    fn capture_approval(request: &Mutex<String>) -> impl Fn(RoomEvent) + '_ {
-        move |event| {
-            if let RoomEvent::ApprovalRequested { request: id, .. } = event {
-                *request.lock().unwrap() = id;
-            }
-        }
-    }
-
     #[test]
     fn a_start_the_work_card_is_never_always_allowed() {
         let desk = ApprovalDesk::default();
         let id = ParticipantId::new("jigga");
-        let request = Mutex::new(String::new());
-        let sink = capture_approval(&request);
+        let sink = |_: RoomEvent| {};
         let approver = RoomApprover { desk: &desk, id: &id, on_event: &sink };
-        let start = ProposedAction { kind: ActionKind::Plan, title: "Start the work?".into(), detail: "1. Do it".into(), expires_at: None, risky: false };
+        let start = ProposedAction { kind: ActionKind::Plan, title: "Start the work?".into(), detail: "1. Do it".into(), expires_at: None, risky: false, every_time: false };
         let (decision, _) = futures::executor::block_on(async {
-            futures::join!(approver.decide(start.clone()), async { desk.resolve(&request.lock().unwrap(), Decision::ApproveAlways) })
+            futures::join!(approver.decide(start.clone()), async { desk.resolve(&desk.asked(), Decision::ApproveAlways) })
         });
         assert_eq!(decision, Decision::Approve, "an always answer counts once");
         assert!(desk.allowed().is_empty(), "no rule is saved");
         desk.allow_always(&id, &start);
         let (_, asked) = futures::executor::block_on(async {
-            futures::join!(approver.decide(start.clone()), async { desk.resolve(&request.lock().unwrap(), Decision::Approve) })
+            futures::join!(approver.decide(start.clone()), async { desk.resolve(&desk.asked(), Decision::Approve) })
         });
         assert!(asked, "a saved rule never answers it");
     }
@@ -2268,36 +2259,34 @@ mod approver_tests {
     fn room_approver_returns_the_desk_note() {
         let desk = ApprovalDesk::default();
         let id = ParticipantId::new("jigga");
-        let request = Mutex::new(String::new());
-        let sink = capture_approval(&request);
+        let sink = |_: RoomEvent| {};
         let approver = RoomApprover { desk: &desk, id: &id, on_event: &sink };
-        let start = ProposedAction { kind: ActionKind::Plan, title: "Start the work?".into(), detail: "1. A\n2. B".into(), expires_at: None, risky: false };
+        let start = ProposedAction { kind: ActionKind::Plan, title: "Start the work?".into(), detail: "1. A\n2. B".into(), expires_at: None, risky: false, every_time: false };
         let (answer, _) = futures::executor::block_on(async {
             futures::join!(approver.decide_plan(start.clone()), async {
-                desk.set_plan_note(&request.lock().unwrap(), "Skip step 2".into());
-                desk.resolve(&request.lock().unwrap(), Decision::Approve)
+                desk.set_plan_note(&desk.asked(), "Skip step 2".into());
+                desk.resolve(&desk.asked(), Decision::Approve)
             })
         });
         assert_eq!(answer, crate::PlanAnswer { decision: Decision::Approve, note: Some("Skip step 2".into()) });
-        assert_eq!(desk.take_plan_note(&request.lock().unwrap()), None, "taken once");
+        assert_eq!(desk.plan_notes_left(), 0, "taken once");
     }
 
     #[test]
     fn a_rejected_plan_has_no_note() {
         let desk = ApprovalDesk::default();
         let id = ParticipantId::new("jigga");
-        let request = Mutex::new(String::new());
-        let sink = capture_approval(&request);
+        let sink = |_: RoomEvent| {};
         let approver = RoomApprover { desk: &desk, id: &id, on_event: &sink };
-        let start = ProposedAction { kind: ActionKind::Plan, title: "Start the work?".into(), detail: "1. A".into(), expires_at: None, risky: false };
+        let start = ProposedAction { kind: ActionKind::Plan, title: "Start the work?".into(), detail: "1. A".into(), expires_at: None, risky: false, every_time: false };
         let (answer, _) = futures::executor::block_on(async {
             futures::join!(approver.decide_plan(start.clone()), async {
-                desk.set_plan_note(&request.lock().unwrap(), "stale".into());
-                desk.resolve(&request.lock().unwrap(), Decision::Reject)
+                desk.set_plan_note(&desk.asked(), "stale".into());
+                desk.resolve(&desk.asked(), Decision::Reject)
             })
         });
         assert_eq!(answer, crate::PlanAnswer { decision: Decision::Reject, note: None });
-        assert_eq!(desk.take_plan_note(&request.lock().unwrap()), None, "nothing left behind");
+        assert_eq!(desk.plan_notes_left(), 0, "nothing left behind");
     }
 
     #[test]
@@ -2318,15 +2307,35 @@ mod approver_tests {
     fn a_price_card_is_never_always_allowed() {
         let desk = ApprovalDesk::default();
         let id = ParticipantId::new("allison");
-        let request = Mutex::new(String::new());
-        let sink = capture_approval(&request);
+        let sink = |_: RoomEvent| {};
         let approver = RoomApprover { desk: &desk, id: &id, on_event: &sink };
-        let pay = ProposedAction { kind: ActionKind::Spend, title: "Make a video · $2.91".into(), detail: "a city".into(), expires_at: None, risky: true };
+        let pay = ProposedAction { kind: ActionKind::Spend, title: "Make a video · $2.91".into(), detail: "a city".into(), expires_at: None, risky: true, every_time: false };
         let (decision, _) = futures::executor::block_on(async {
-            futures::join!(approver.decide(pay.clone()), async { desk.resolve(&request.lock().unwrap(), Decision::ApproveAlways) })
+            futures::join!(approver.decide(pay.clone()), async { desk.resolve(&desk.asked(), Decision::ApproveAlways) })
         });
         assert_eq!(decision, Decision::Approve);
         assert!(desk.allowed().is_empty());
+    }
+
+    #[test]
+    fn a_trade_is_never_always_allowed() {
+        let desk = ApprovalDesk::default();
+        let id = ParticipantId::new("null");
+        let sink = |_: RoomEvent| {};
+        let approver = RoomApprover { desk: &desk, id: &id, on_event: &sink };
+        let order = ProposedAction { kind: ActionKind::Tool, title: "robinhood: place_order".into(), detail: "{\"qty\": 1}".into(), expires_at: None, risky: true, every_time: true };
+        let (decision, _) = futures::executor::block_on(async {
+            futures::join!(approver.decide(order.clone()), async { desk.resolve(&desk.asked(), Decision::ApproveAlways) })
+        });
+        assert_eq!(decision, Decision::Approve, "an always answer counts once");
+        assert!(desk.allowed().is_empty(), "no rule is saved");
+        // A rule saved by an older Deck covers this tool, and still doesn't answer.
+        assert!(desk.allow_always(&id, &order) && desk.always_allowed(&id, &order));
+        let (decision, asked) = futures::executor::block_on(async {
+            futures::join!(approver.decide(order.clone()), async { desk.resolve(&desk.asked(), Decision::Reject) })
+        });
+        assert!(asked, "the next order shows a card");
+        assert_eq!(decision, Decision::Reject);
     }
 
     #[test]
@@ -2460,7 +2469,7 @@ mod approver_tests {
     }
 
     fn action() -> ProposedAction {
-        ProposedAction { kind: ActionKind::Tool, title: "probe: place_order".into(), detail: "{}".into(), expires_at: None, risky: false }
+        ProposedAction { kind: ActionKind::Tool, title: "probe: place_order".into(), detail: "{}".into(), expires_at: None, risky: false, every_time: false }
     }
 
     #[test]
@@ -2488,11 +2497,7 @@ mod approver_tests {
         let approver = RoomApprover { desk: &desk, id: &id, on_event: &sink };
         let mut waiting = approver.decide(action());
         assert!(waiting.as_mut().now_or_never().is_none());
-        let request = match &events.lock().unwrap()[0] {
-            RoomEvent::ApprovalRequested { request, .. } => request.clone(),
-            _ => panic!("missing approval request"),
-        };
-        assert!(desk.resolve(&request, Decision::Approve));
+        assert!(desk.resolve(&desk.asked(), Decision::Approve));
         assert_eq!(futures::executor::block_on(waiting), Decision::Approve);
         let events = events.into_inner().unwrap();
         assert!(matches!(events.as_slice(), [RoomEvent::ApprovalRequested { .. }, RoomEvent::ApprovalResolved { approved: true, .. }]), "{events:?}");
@@ -2507,11 +2512,7 @@ mod approver_tests {
         let approver = RoomApprover { desk: &desk, id: &id, on_event: &sink };
         let mut first = approver.decide(action());
         assert!(first.as_mut().now_or_never().is_none());
-        let request = match &events.lock().unwrap()[0] {
-            RoomEvent::ApprovalRequested { request, .. } => request.clone(),
-            _ => panic!("missing approval request"),
-        };
-        assert!(desk.resolve(&request, Decision::ApproveAlways));
+        assert!(desk.resolve(&desk.asked(), Decision::ApproveAlways));
         assert_eq!(futures::executor::block_on(first), Decision::ApproveAlways);
         let second = approver.decide(action()).now_or_never();
         assert_eq!(second, Some(Decision::Approve), "answered without waiting, as a plain yes so no tool is told to remember it");

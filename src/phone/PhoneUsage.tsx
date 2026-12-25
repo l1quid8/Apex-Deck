@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { spendOnce } from "../resetCredits";
 import { countdown, isLow, liveWindows, percent, windowLabel } from "../battery";
 import {
   applyUsagePlanUpdate,
@@ -130,12 +131,8 @@ function HostUsageSection({
               tool={entry.provider}
               backend={host.backend}
               offline={offlineReason}
-              use={(credit) => {
-                const which = `${host.machine.id}:${entry.provider}:${credit?.id ?? ""}`;
-                const key = resetKeys.current.get(which) ?? crypto.randomUUID();
-                resetKeys.current.set(which, key);
-                return spendReset(entry.provider, credit?.id ?? null, key).then((reply) => {
-                  resetKeys.current.delete(which);
+              use={(credit, account) => {
+                return spendOnce(resetKeys.current, `${host.machine.id}:${entry.provider}`, credit, (key) => spendReset(entry.provider, credit?.id ?? null, key, account)).then((reply) => {
                   if (reply.plan) {
                     applyUsagePlanUpdate(host.backend, entry.provider, reply.plan);
                   } else {

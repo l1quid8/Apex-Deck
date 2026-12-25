@@ -280,11 +280,11 @@ async function scenario(url) {
       document.documentElement.removeAttribute('data-keyboard');
       document.documentElement.style.removeProperty('--ph-height');
     });
-    // Memory lives in the avatar menu; the ☰ menu keeps only Tasks, Notifications, Scheduled and Costs.
+    // Memory lives in the avatar menu; the ☰ menu keeps only Tasks, Notifications and Scheduled.
     await run(() => {
       document.querySelector('.alfred-dot-header .apex-agent-more').open = true;
     });
-    assert.deepEqual(await run(() => [...document.querySelectorAll('.alfred-dot-header .apex-agent-more [role="menuitem"]')].map(button => button.querySelector('span')?.textContent)), ['Tasks', 'Notifications', 'Scheduled', 'Costs']);
+    assert.deepEqual(await run(() => [...document.querySelectorAll('.alfred-dot-header .apex-agent-more [role="menuitem"]')].map(button => button.querySelector('span')?.textContent)), ['Tasks', 'Notifications', 'Scheduled']);
     await run(() => {
       document.querySelector('.alfred-dot-header .apex-agent-more').open = false;
       document.querySelector('.alfred-avatar-trigger').click();

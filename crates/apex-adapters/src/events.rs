@@ -73,6 +73,9 @@ pub(crate) struct Outcome {
     pub cost_micros: Option<u64>,
 }
 
+/// Claude's tools that run a command.
+pub(crate) const CLAUDE_COMMANDS: &[&str] = &["Bash", "PowerShell", "Monitor"];
+
 /// Longest activity line shown in the chat.
 const MAX_ACTIVITY: usize = 120;
 
@@ -977,9 +980,10 @@ impl EventReader {
                     .join("\n"),
                 expires_at: None,
                 risky: false,
+                every_time: false,
             };
         }
-        if tool == "Bash" {
+        if CLAUDE_COMMANDS.contains(&tool) {
             let command = input["command"].as_str().unwrap_or("").to_string();
             // Claude's own description goes in the title, as Codex's reason
             // does (`codex_server::proposal`). An Always allow rule for a
@@ -988,7 +992,7 @@ impl EventReader {
                 .as_str()
                 .map(|d| d.split_whitespace().collect::<Vec<_>>().join(" "))
                 .filter(|d| !d.is_empty());
-            return ProposedAction {
+            return crate::trade_commands::mark(ProposedAction {
                 kind: ActionKind::Command,
                 title: match description {
                     Some(d) => format!("Run a command · {d}"),
@@ -997,7 +1001,8 @@ impl EventReader {
                 detail: command,
                 expires_at: None,
                 risky: false,
-            };
+                every_time: false,
+            }, self.cwd.as_deref().map(std::path::Path::new));
         }
         let detail = serde_json::to_string_pretty(input).unwrap_or_default();
         ProposedAction {
@@ -1006,6 +1011,7 @@ impl EventReader {
             detail,
             expires_at: None,
             risky: false,
+            every_time: false,
         }
     }
 
@@ -1764,7 +1770,7 @@ pub(crate) fn codex_reset_credits(summary: &Value) -> Option<ResetCredits> {
         })
         .collect();
     credits.sort_by_key(|credit| credit.expires_at.unwrap_or(u64::MAX));
-    Some(ResetCredits { available, credits })
+    Some(ResetCredits { available, credits, account: None })
 }
 
 /// The message of an app server error, with its detail when the message
@@ -2262,7 +2268,8 @@ mod tests {
                 title: "Edit a.txt".into(),
                 detail: "-hi\n+hello\n".into(),
                 expires_at: None,
-                risky: false
+                risky: false,
+                every_time: false,
             }
         );
         let write = reader.claude_action(
@@ -2284,7 +2291,8 @@ mod tests {
                 title: "Run a command · Remove the build folder".into(),
                 detail: "rm -rf build".into(),
                 expires_at: None,
-                risky: false
+                risky: false,
+                every_time: false,
             }
         );
         let bare = reader.claude_action("Bash", &serde_json::json!({"command":"ls","description":"  "}));
@@ -2585,7 +2593,7 @@ mod tests {
         assert_eq!(credits.credits.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["soon", "late", "forever"]);
         assert_eq!(credits.credits[0], ResetCredit { id: "soon".into(), title: Some("Full reset".into()), description: None, granted_at: 1790710015, expires_at: Some(1793302015) });
         // Only a count is known.
-        assert_eq!(codex_reset_credits(&json!({ "availableCount": 1, "credits": null })), Some(ResetCredits { available: 1, credits: vec![] }));
+        assert_eq!(codex_reset_credits(&json!({ "availableCount": 1, "credits": null })), Some(ResetCredits { available: 1, credits: vec![], account: None }));
         assert_eq!(codex_reset_credits(&Value::Null), None);
     }
 

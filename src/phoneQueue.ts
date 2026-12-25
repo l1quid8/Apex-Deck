@@ -50,7 +50,7 @@ export function queuedViews(
 ): QueuedView[] {
   return items.filter((item) => item.kind === "message").map((item) => {
     const who = list(item.to.map(name));
-    const held = lost || item.to.some((id) => paused.includes(id));
+    const held = lost || !!item.held || item.to.some((id) => paused.includes(id));
     const unconfirmed = !!(item.failed && item.hostMessageId);
     return {
       id: item.id,
@@ -58,7 +58,7 @@ export function queuedViews(
       text: splitTldr(item.text).text,
       who,
       line: unconfirmed ? `Delivery to ${who} unconfirmed` : item.refused ?? (lost ? `Waiting for ${machine}` : held ? `Paused for ${who}` : `Queued for ${who}`),
-      steerable: !lost && item.to.some((id) => working.includes(id)),
+      steerable: !lost && !item.held && item.to.some((id) => working.includes(id)),
       held,
     };
   });

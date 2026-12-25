@@ -865,6 +865,12 @@ export type ProposedAction = {
   /** The whole of it: the diff, the command, or the tool's arguments. */
   detail: string;
   /**
+   * Asked every time, whatever the participant's access: placing, changing
+   * or closing a trade (`trade::is_trade`). The card offers no "Always
+   * allow", and a rule saved before this existed doesn't answer it.
+   */
+  every_time?: boolean;
+  /**
    * When the asking tool gives up and denies it, in Unix milliseconds.
    * Only Codex MCP calls checked by Deck's hook have one; everything
    * else waits as long as the person takes.
@@ -919,6 +925,11 @@ export type ResetCredit = {
 
 /** The usage resets an account can use, as its provider lists them. */
 export type ResetCredits = {
+  /**
+   * An opaque mark for the account they belong to. Given back with a request
+   * to use one, so a reset shown for one account is never used on another.
+   */
+  account?: string | null;
   /** How many are available. The provider may list fewer than this. */
   available: number;
   /** The ones it listed, soonest to expire first. */
@@ -3190,6 +3201,7 @@ export type Command = {
     interactiveAnswers?: boolean | null;
     keepDefault?: boolean;
     maxBotHops?: number | null;
+    reopenAfterAttempts?: number | null;
     respectParticipantHolds?: boolean;
     skills?: Array<string>;
     targets: Array<ParticipantId>;
@@ -3262,6 +3274,7 @@ export type Command = {
   args: {
     id: string;
     participant?: ParticipantId | null;
+    steerAttempt?: number | null;
   };
   cmd: "room_stop";
 } | {
@@ -3436,6 +3449,8 @@ export type Command = {
   cmd: "room_bot_balance";
 } | {
   args: {
+    /** The mark the credit was shown with. */
+    account?: string | null;
     credit?: string | null;
     key?: string | null;
     room: string;
@@ -3447,6 +3462,8 @@ export type Command = {
   cmd: "usage_snapshot";
 } | {
   args: {
+    /** The mark the credit was shown with. */
+    account?: string | null;
     credit?: string | null;
     key?: string | null;
     tool: AgentTool;
@@ -5515,6 +5532,8 @@ export interface Commands {
     id: string;
   };
   room_plan_reset: {
+    /** The mark the credit was shown with. */
+    account?: string | null;
     credit?: string | null;
     key?: string | null;
     room: string;
@@ -5535,6 +5554,7 @@ export interface Commands {
     interactiveAnswers?: boolean | null;
     keepDefault?: boolean;
     maxBotHops?: number | null;
+    reopenAfterAttempts?: number | null;
     respectParticipantHolds?: boolean;
     skills?: Array<string>;
     targets: Array<ParticipantId>;
@@ -5610,6 +5630,7 @@ export interface Commands {
   room_stop: {
     id: string;
     participant?: ParticipantId | null;
+    steerAttempt?: number | null;
   };
   room_stop_request: {
     clientTurnId: string;
@@ -5771,6 +5792,8 @@ export interface Commands {
   };
   trust_status: Record<string, never>;
   usage_plan_reset: {
+    /** The mark the credit was shown with. */
+    account?: string | null;
     credit?: string | null;
     key?: string | null;
     tool: AgentTool;
