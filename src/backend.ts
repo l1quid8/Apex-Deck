@@ -186,7 +186,7 @@ export interface Backend extends ArtifactUpdateStore {
   roomRefreshPlans(id: string): Promise<void>;
   /** Stop a working bot and run it again under the access just saved. */
   roomApplyAccess(id: string, participant: string): Promise<void>;
-  roomPostTo(id: string, text: string, targets: string[], interactiveAnswers?: boolean, voice?: { client_turn_id: string; max_bot_hops: 0 }, keepDefault?: boolean, respectParticipantHolds?: boolean, skills?: string[]): Promise<void>;
+  roomPostTo(id: string, text: string, targets: string[], interactiveAnswers?: boolean, voice?: { client_turn_id: string; max_bot_hops: 0 }, keepDefault?: boolean, respectParticipantHolds?: boolean, skills?: string[], reopenAfterAttempts?: number): Promise<void>;
   /** Run participants on the transcript as it is, one after another, without
    *  posting anything. `hops` caps the rounds of bots answering bots that may
    *  follow: null keeps the room's limit (which itself may be unlimited),

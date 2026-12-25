@@ -569,3 +569,41 @@ test('a new copy mention does not follow the queued message to someone else', ()
   assert.equal(queuedSticky('@negron-2 sleep 45', people, 'mention', queued), null, 'the host decides');
   assert.deepEqual(queuedSticky('sleep 45', people, 'mention', queued), ['opussy']);
 });
+
+test('a message to one worker of a job waits for the other, and an ordinary thread does not', async () => {
+  const { ParticipantQueues } = await import('../src/turnQueue.ts');
+  for (const job of [undefined, null]) {
+    const sent = [];
+    const q = new ParticipantQueues(async () => ['a'], async text => { sent.push(text); }, async () => {}, () => {});
+    q.job = () => job;
+    q.started('a'); q.started('b'); q.idle('a');
+    await q.sendTo('for a', ['a']); await tick();
+    assert.deepEqual(sent, job === null ? [] : ['for a']);
+    q.idle('b'); await tick();
+    assert.deepEqual(sent, ['for a']);
+  }
+});
+
+test('a message reopens a job only if the job was over when it was sent', async () => {
+  const { ParticipantQueues } = await import('../src/turnQueue.ts');
+  let over = null, refuse = false; const sent = [];
+  const q = new ParticipantQueues(async () => ['a'], async (text, ...rest) => {
+    sent.push([text, rest[7]]);
+    if (refuse) throw Error('This job is stopped.');
+  }, async () => {}, () => {});
+  q.job = () => over;
+  // Written while the worker replies, and still queued when the job is cancelled.
+  q.started('a');
+  await q.send('typed before');
+  over = 1; refuse = true;
+  q.idle('a'); await tick();
+  assert.deepEqual(sent, [['typed before', undefined]]);
+  // Sending it again is the person's own decision, made with the job stopped.
+  refuse = false;
+  q.retry(q.items[0].id); await tick();
+  assert.deepEqual(sent[1], ['typed before', 1]);
+  q.idle('a'); await q.send('typed after'); await tick();
+  assert.deepEqual(sent[2], ['typed after', 1]);
+  q.idle('a'); over = null; await q.sendOnce('to one', ['a']); await tick();
+  assert.deepEqual(sent[3], ['to one', undefined]);
+});

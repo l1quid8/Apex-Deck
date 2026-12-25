@@ -795,6 +795,9 @@ impl AssistantTasks {
             && !task.result_data.as_ref().is_some_and(|data|data["humanApproved"] == true) {
             return Err(TaskError::new(TaskErrorKind::InvalidTransition, "This cancelled proposal was never approved. Create and approve a new proposal."));
         }
+        if budget_hit(task.result_data.as_ref(), task.usage.as_ref()) {
+            return Err(TaskError::new(TaskErrorKind::InvalidTransition, "Raise or remove the spend limit, or accept the unreported cost, before starting another attempt."));
+        }
         let accepted = task.status == TaskStatus::Done;
         task.status = TaskStatus::Interrupted;
         task.control.desired_state = DesiredState::Running;
@@ -808,12 +811,16 @@ impl AssistantTasks {
             if let Some(data) = data.as_object_mut() {
                 // An accepted change is already in the project. Kept on an
                 // interrupted task, its plan reads as one that was cut short.
-                for settled in ["integrationPlan", "applyJournal", "archiveSuggestedAtMs"] { data.remove(settled); }
+                // Its check results were for that change, not the next one.
+                for settled in ["integrationPlan", "applyJournal", "archiveSuggestedAtMs", "checkResults"] { data.remove(settled); }
                 // What was accepted is where the next review and merge start.
                 // It was captured in the task's own folder, and merges check
                 // that a baseline belongs to the project's.
                 if let Some(mut result) = data.get("resultSnapshot").filter(|result| accepted && result.is_object()).cloned() {
-                    result["root"] = data.get("baselineSnapshot").map_or(serde_json::Value::Null, |baseline| baseline["root"].clone());
+                    let baseline = data.get("baselineSnapshot").cloned().unwrap_or_default();
+                    result["root"] = baseline["root"].clone();
+                    // Later results still have to come from where the folder began.
+                    data.entry("worktreeBase").or_insert_with(|| baseline["commit"].clone());
                     data.insert("baselineSnapshot".into(), result);
                     data.insert("baselineAccepted".into(), serde_json::json!(true));
                 }
@@ -2018,7 +2025,7 @@ mod tests {
         let attempt = |key: &str, status: TaskStatus| {
             let task = store.submit_human_request(request(key, "Fix it"), "Fix it".into(), Some(destination())).unwrap();
             let (_, run) = store.begin_attempt(&task.id, task.revision, &owner()).unwrap();
-            store.finish_attempt(&task.id, &run, TaskOutcome {status,result:None,result_data:Some(serde_json::json!({"integrationPlan":{},"applyJournal":"apply.json","baselineSnapshot":{"commit":"before","root":"/project"},"resultSnapshot":{"commit":"after","root":"/worktree"}})),usage:None}).unwrap()
+            store.finish_attempt(&task.id, &run, TaskOutcome {status,result:None,result_data:Some(serde_json::json!({"integrationPlan":{},"applyJournal":"apply.json","checkResults":[{"success":true}],"baselineSnapshot":{"commit":"before","root":"/project"},"resultSnapshot":{"commit":"after","root":"/worktree"}})),usage:None}).unwrap()
         };
         let stopped = attempt("reopen-stopped", TaskStatus::Cancelled);
         assert!(stop_can_retry(&stopped));
@@ -2036,7 +2043,18 @@ mod tests {
         assert_eq!(reopened.status, TaskStatus::Interrupted);
         assert!(reopened.result_data.as_ref().unwrap().get("integrationPlan").is_none());
         assert!(reopened.result_data.as_ref().unwrap().get("applyJournal").is_none());
+        assert!(reopened.result_data.as_ref().unwrap().get("checkResults").is_none(), "those checked the change that was accepted");
+        assert_eq!(reopened.result_data.as_ref().unwrap()["worktreeBase"], "before");
         assert_eq!(reopened.result_data.as_ref().unwrap()["baselineSnapshot"], serde_json::json!({"commit":"after","root":"/project"}));
+
+        // A job over its limit stays as it is, instead of being left half reopened.
+        let costly = attempt("reopen-over-limit", TaskStatus::Cancelled);
+        let costly = store.set_usage(&costly.id, TaskUsage {input_tokens:None,output_tokens:None,cost_micros:Some(20),unknown_cost_turns:0}).unwrap();
+        let mut data = costly.result_data.clone().unwrap();
+        data["spendLimitMicros"] = serde_json::json!(10);
+        let costly = store.set_result_data(&costly.id, costly.revision, &owner(), Some(data)).unwrap();
+        assert!(store.reopen(&costly.id, costly.revision, &owner()).unwrap_err().to_string().contains("spend limit"));
+        assert_eq!(store.get(&costly.id).unwrap().unwrap(), costly);
 
         // Deck itself ended this one before it started.
         let queued = store.submit_human_request(request("reopen-refused", "Fix it"), "Fix it".into(), Some(destination())).unwrap();

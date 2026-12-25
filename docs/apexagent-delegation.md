@@ -47,8 +47,12 @@ replying waits in the queue and goes in when that reply ends; Steer stops the
 worker and sends it now. Stop in the thread ends the job and keeps its work.
 Sending a message in the thread of a stopped or finished task reopens it as a
 new attempt in the same folder, and Reopen task on the Tasks page does the same
-for a stopped one. A reopened task needs a fresh review, which shows only what
-changed since the result you last accepted. Archived tasks stay read only.
+for a stopped one. A message written before the task was stopped, such as one
+waiting on an offline phone, never reopens it; send it again to do that. While
+another task holds the project's files, reopening is refused and nothing
+changes. A reopened task needs a fresh review, which shows only what changed
+since the result you last accepted. With two workers, a message waits until both
+have replied. Archived tasks stay read only.
 
 Read only forces worker read access, takes no checkout writer reservation, and
 works without Git. Its findings use Mark reviewed. Custom CLI workers cannot

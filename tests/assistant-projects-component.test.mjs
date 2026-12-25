@@ -93,10 +93,11 @@ for(const [status,label,action] of [['running','Cancel task','cancel'],['failed'
 });
 test('a stopped task that ran offers Reopen, which retries it',async()=>{
   const open=async extra=>{const h=harness({taskScopes:[{project,owner}]},{...baseTask,status:'cancelled',...extra});let tree=h.render();await tick();tree=h.render();find(tree,node=>node.type==='button'&&node.props.className==='assistant-project-task').props.onClick();return {h,tree:h.render()};};
-  const {h,tree}=await open({attempts:[{number:1,runId:'run',status:'cancelled',startedAtMs:1,finishedAtMs:2}]});
+  const ran={attempts:[{number:1,runId:'run',status:'cancelled',startedAtMs:1,finishedAtMs:2}]};
+  const {h,tree}=await open({...ran,resultData:{...baseTask.resultData,reopenable:true}});
   button(tree,'Reopen task').props.onClick();await tick();
   assert.equal(h.calls.find(call=>call.cmd==='assistant_task_action').args.action,'retry');
-  assert.equal(button((await open({attempts:[]})).tree,'Reopen task'),null);
+  assert.equal(button((await open(ran)).tree,'Reopen task'),null);
 });
 for(const changed of [false,true])test(`delegation ${changed?'creates current worker room when saved config changed':'reuses saved worker only with identical complete configuration'}`,async()=>{
   let created=0;const saved=changed?{...profile,access:'read',backend:{kind:'open_ai_compatible',base_url:'http://old.invalid',model:'old'}}:{...profile};

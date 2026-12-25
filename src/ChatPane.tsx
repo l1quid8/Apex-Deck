@@ -219,6 +219,8 @@ interface Props {
   chatBlocked?: string | null;
   /** What a message here would do, shown in the empty box in place of the usual words. */
   composerHint?: string | null;
+  /** Set for a job's own thread: how many attempts it had if it is over and a message may start it again, else null. */
+  jobReopenAfter?: number | null;
   chatReadOnly?: boolean;
   onChatAddBot?: () => void;
   chatDelivery?: import('react').ReactNode;
@@ -691,7 +693,7 @@ const NO_RENAMES: CopyRename[] = [];
 /** Where each thread was last scrolled (session-scoped, keyed by host and pane id). */
 const savedReadingPlaces = new Map<string, ReadingPlace>();
 
-export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = false, multiBlocked = false, onOpenMulti, onSendApi, dock, onWantComposer, onPlanRuns, onOpenPlan, talkOnly = false, chatDraft = "", onChatDraft, onChatSend, onManageSkills, onCreateSkill, chatBlocked, composerHint, chatReadOnly = false, onChatAddBot, chatDelivery, onChatParticipants, voiceSettings, onVoiceSettings, onVoiceFocus, runnerSlot, onOpenRunnerControls, pane, cwd, onFolder, onWorktrees, workspaceName = "", onStatus, onSeen, addRequest, agents, backend, focused, visible = true, onActivity, onSignal, onApprovals, onServer, onPreview, onFork, moveAsk, work, menuRequest, onMenuDone, reveal, onRevealed, onOpenThreadCitation, citationReveal, onCitationRevealed, onCopy, profiles, onProfilesChange, disabledProviders, newThread = { policy: "mention", max_bot_hops: null, status_emojis: false }, newBotAccess = "read", confirmSteer = true, onConfirmSteer, chipParts = ALL_PARTS, landingTexture = DEFAULT_LANDING_TEXTURE, thinkingIndicator = DEFAULT_THINKING_INDICATOR, workingPhrases, profileMode = false, copyRenames = NO_RENAMES, onCopyRenamed, details, artifactsHost, onOpenDesign, followArtifacts = false, countsSlot, attach = false, codeRunButtons = true, replyNames = DEFAULT_REPLY_NAMES, onOpenTerminal, onSubThread, subThreadAnchors = false, subThreadBlocked, subThreads, incomingQuotes, onIncomingQuotesTaken }: Props) {
+export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = false, multiBlocked = false, onOpenMulti, onSendApi, dock, onWantComposer, onPlanRuns, onOpenPlan, talkOnly = false, chatDraft = "", onChatDraft, onChatSend, onManageSkills, onCreateSkill, chatBlocked, composerHint, jobReopenAfter, chatReadOnly = false, onChatAddBot, chatDelivery, onChatParticipants, voiceSettings, onVoiceSettings, onVoiceFocus, runnerSlot, onOpenRunnerControls, pane, cwd, onFolder, onWorktrees, workspaceName = "", onStatus, onSeen, addRequest, agents, backend, focused, visible = true, onActivity, onSignal, onApprovals, onServer, onPreview, onFork, moveAsk, work, menuRequest, onMenuDone, reveal, onRevealed, onOpenThreadCitation, citationReveal, onCitationRevealed, onCopy, profiles, onProfilesChange, disabledProviders, newThread = { policy: "mention", max_bot_hops: null, status_emojis: false }, newBotAccess = "read", confirmSteer = true, onConfirmSteer, chipParts = ALL_PARTS, landingTexture = DEFAULT_LANDING_TEXTURE, thinkingIndicator = DEFAULT_THINKING_INDICATOR, workingPhrases, profileMode = false, copyRenames = NO_RENAMES, onCopyRenamed, details, artifactsHost, onOpenDesign, followArtifacts = false, countsSlot, attach = false, codeRunButtons = true, replyNames = DEFAULT_REPLY_NAMES, onOpenTerminal, onSubThread, subThreadAnchors = false, subThreadBlocked, subThreads, incomingQuotes, onIncomingQuotesTaken }: Props) {
   // Hydrate on first display, then keep the DOM so switching chats preserves
   // selection, scroll position, expanded messages and loaded media.
   const transcriptMounted = useRef(visible);
@@ -1998,8 +2000,8 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
 
   const shownSendErrors = useRef(new Set<unknown>());
   const finalCheck = useRef<(to: string[], item: ParticipantMessage) => string | null>(() => null);
-  const dispatch = useRef<(message: string, to: string[], kind: TurnKind, hops?: number | null, oneOff?: true, parts?: import("./turnQueue").WireParts, skills?: string[]) => Promise<void>>(async () => {});
-  dispatch.current = async (message, to, kind, hops, oneOff, parts, skills) => {
+  const dispatch = useRef<(message: string, to: string[], kind: TurnKind, hops?: number | null, oneOff?: true, parts?: import("./turnQueue").WireParts, skills?: string[], reopenAfter?: number) => Promise<void>>(async () => {});
+  dispatch.current = async (message, to, kind, hops, oneOff, parts, skills, reopenAfter) => {
     if (kind === "compact") {
       try { await backend.roomCompact(pane.id); }
       finally { to.forEach(id => turnQueue.idle(id)); }
@@ -2029,8 +2031,8 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
     else if (oneOff) {
       const named = namedIn(parts?.typed ?? message, participants);
       const posted = pickLead(to.filter(id => !named.includes(id)), participants) + message;
-      await backend.roomPostTo(pane.id, posted, to, undefined, undefined, true, hostHoldsEnabled && to.length > 1, skills);
-    } else await backend.roomPostTo(pane.id, message, to, undefined, undefined, undefined, hostHoldsEnabled && to.length > 1, skills);
+      await backend.roomPostTo(pane.id, posted, to, undefined, undefined, true, hostHoldsEnabled && to.length > 1, skills, reopenAfter);
+    } else await backend.roomPostTo(pane.id, message, to, undefined, undefined, undefined, hostHoldsEnabled && to.length > 1, skills, reopenAfter);
   };
   // The queue lives as long as the pane; a thread moved before it started runs somewhere else, so it asks the current backend.
   const current = useRef(backend);
@@ -2042,8 +2044,8 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
   const voiceBridges = useRef(new Map<string, ReturnType<typeof createThreadVoiceBridge>>());
   const [turnQueue] = useState(() => new ParticipantQueues(
     async (message): Promise<string[]> => stickyFor(message, turnQueue.items) ?? current.current.roomTargets(pane.id, message),
-    async (message, to, kind, hops, voice, oneOff, parts, skills) => {
-      if (!voice) return dispatch.current(message, to, kind, hops, oneOff, parts, skills);
+    async (message, to, kind, hops, voice, oneOff, parts, skills, reopenAfter) => {
+      if (!voice) return dispatch.current(message, to, kind, hops, oneOff, parts, skills, reopenAfter);
       try { await current.current.roomPostTo(pane.id, message, to, false, {client_turn_id:voice.requestId,max_bot_hops:0}, undefined, undefined, skills?.length ? skills : undefined); }
       catch(error) { voiceBridges.current.get(to[0])?.fail(voice.requestId,error); throw error; }
     },
@@ -2070,6 +2072,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
       newCopyOnly: item => asksOnlyNewCopyOf(item.parts?.typed ?? item.text, routing.current.people, item.to[0]),
     },
   ));
+  turnQueue.job = () => jobReopenAfter;
   useEffect(() => () => turnQueue.close(), [turnQueue]);
   useEffect(() => {
     const store = backend.host?.connection;

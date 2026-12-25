@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { assistantPaneForOwner, assistantTaskOfPane, currentAssistantRegistry, emptyAssistantRegistry, mergeAssistantPanes, reduceAssistantSnapshot } from '../src/assistantRegistry.ts';
+import { assistantPaneForOwner, assistantTaskOfPane, currentAssistantRegistry, emptyAssistantRegistry, jobThreadProps, mergeAssistantPanes, reduceAssistantSnapshot } from '../src/assistantRegistry.ts';
 
 const owner = (conversationId = 'monitor-a') => ({ workspaceId: 'project', cwd: '/project', hostId: 'server-a', conversationId });
 const pane = (id, extra = {}) => ({ id, workspaceId: 'project', kind: 'chat', title: id, participants: [], options: { policy: 'mention', max_bot_hops: 3 }, started: true, assistantTaskId: `task-${id}`, hostId: 'server-a', executionPath: `/work/${id}`, ...extra });
@@ -104,9 +104,12 @@ test('phone hides children on monitor removal and reassignment even when stale h
 });
 
 test('a worker pane finds the job it belongs to, and an ordinary thread finds none', () => {
-  const task = { id: 'task-worker', workspaceId: 'project', owner: owner(), status: 'done' };
+  const task = { id: 'task-worker', workspaceId: 'project', owner: owner(), status: 'done', attempts: [{}], resultData: { reopenable: true } };
   const state = reduceAssistantSnapshot(emptyAssistantRegistry(), owner(), { ...snapshot(1, [execution('worker')]), tasks: [task] });
   assert.equal(assistantTaskOfPane(state, pane('worker')), task);
   assert.equal(assistantTaskOfPane(state, pane('gone')), undefined);
   assert.equal(assistantTaskOfPane(state, human), undefined);
+  assert.deepEqual(jobThreadProps(state, pane('worker')), { composerHint: 'This job is finished. Send a message to reopen it.', jobReopenAfter: 1 });
+  assert.deepEqual(jobThreadProps(state, pane('gone')), { composerHint: null, jobReopenAfter: null }, 'still a job thread while its job loads');
+  assert.deepEqual(jobThreadProps(state, human), {});
 });

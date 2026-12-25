@@ -1137,6 +1137,10 @@ pub enum Command {
         decision_key: Option<String>,
         #[serde(default)]
         skills: Vec<String>,
+        // Start a stopped or finished job again with this message, if it still
+        // has this many attempts.
+        #[serde(default)]
+        reopen_after_attempts: Option<usize>,
     },
     /// Work-thread participant Stop, with a hold shared by modern clients.
     RoomHoldPause {
@@ -3380,7 +3384,7 @@ impl Host {
             }
             RoomRefreshPlans { id } => reply(self.room_refresh_plans(id)?),
             RoomApplyAccess { id, participant } => reply(self.room_apply_access(id, participant).await?),
-            RoomPostTo { id, text, targets, interactive_answers, client_turn_id, max_bot_hops, client_message_id, keep_default, decision_key, respect_participant_holds, skills } => {
+            RoomPostTo { id, text, targets, interactive_answers, client_turn_id, max_bot_hops, client_message_id, keep_default, decision_key, respect_participant_holds, skills, reopen_after_attempts } => {
                 if let Some(key) = decision_key {
                     return reply(
                         self.answer_reply_question(id, key, text, targets, capability)
@@ -3394,7 +3398,7 @@ impl Host {
                 } else {
                     match client_message_id {
                         Some(request_id) if self.store().room(&id)?.ok_or("This room has no saved data")?.snapshot.kind.is_chat() => reply(self.room_client_post_with_skills(id, text, skills, Some(targets), request_id, false, true, max_bot_hops, interactive_answers, capability, keep_default, crate::host::ClientTurn::Normal, &|| Ok(())).await?),
-                        _ => reply(self.room_post_to_with_skills(id, text, skills, targets, interactive_answers, capability, keep_default, respect_participant_holds).await?),
+                        _ => reply(self.room_post_to_with_skills(id, text, skills, targets, interactive_answers, capability, keep_default, respect_participant_holds, reopen_after_attempts).await?),
                     }
                 }
             }

@@ -3120,6 +3120,7 @@ export type Command = {
     interactiveAnswers?: boolean | null;
     keepDefault?: boolean;
     maxBotHops?: number | null;
+    reopenAfterAttempts?: number | null;
     respectParticipantHolds?: boolean;
     skills?: Array<string>;
     targets: Array<ParticipantId>;
@@ -5426,6 +5427,7 @@ export interface Commands {
     interactiveAnswers?: boolean | null;
     keepDefault?: boolean;
     maxBotHops?: number | null;
+    reopenAfterAttempts?: number | null;
     respectParticipantHolds?: boolean;
     skills?: Array<string>;
     targets: Array<ParticipantId>;

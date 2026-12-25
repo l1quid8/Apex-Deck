@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canReopenTask, taskThreadHint, taskChatRemovalBlock, assistantProfileChoices, taskWorkerChoices, isTaskOwnedBy, taskStatusLabel, taskUsageLabel, retainRequestForRetry, taskThreadLinks, isSnapshotForOwner, assistantTasksForOwner, assistantMessageArgs, pendingRequestStorageKey, loadPendingRequest, savePendingRequest, clearPendingRequest, archivedTaskIds, canReconcileTask, shouldSuggestArchive } from '../src/assistantTaskModel.ts';
+import { canReopenTask, reopenAfterAttempts, taskThreadHint, taskChatRemovalBlock, assistantProfileChoices, taskWorkerChoices, isTaskOwnedBy, taskStatusLabel, taskUsageLabel, retainRequestForRetry, taskThreadLinks, isSnapshotForOwner, assistantTasksForOwner, assistantMessageArgs, pendingRequestStorageKey, loadPendingRequest, savePendingRequest, clearPendingRequest, archivedTaskIds, canReconcileTask, shouldSuggestArchive } from '../src/assistantTaskModel.ts';
 
 const profiles = [
   { id: 'http', backend: { kind: 'open_ai_compatible' }, media: null },
@@ -152,17 +152,21 @@ test('a worker chat can be deleted once its task is finished, or archived so it 
 });
 
 test('a stopped job that ran can be reopened from Tasks', () => {
-  const stopped = { status: 'cancelled', attempts: [{}], desiredState: 'running', resultData: null };
+  const stopped = { status: 'cancelled', attempts: [{}], desiredState: 'running', resultData: { reopenable: true } };
   assert.equal(canReopenTask(stopped), true);
   assert.equal(canReopenTask({ ...stopped, desiredState: 'cancelled' }), true);
   assert.equal(canReopenTask({ ...stopped, attempts: [] }), false, 'a dismissed proposal never ran');
-  for (const resultData of [{ archivedAtMs: 1 }, { deletedAtMs: 1 }]) assert.equal(canReopenTask({ ...stopped, resultData }), false);
+  assert.equal(canReopenTask({ ...stopped, resultData: null }), false, 'an older machine, or one whose worker thread is gone, never says it can');
   for (const status of ['running', 'done', 'failed', 'interrupted', 'ready_for_review']) assert.equal(canReopenTask({ ...stopped, status }), false, status);
 });
 
 test('the message box in a job thread says when a message reopens the job', () => {
-  assert.equal(taskThreadHint({ status: 'cancelled', resultData: null }), 'This job is stopped. Send a message to reopen it.');
-  assert.equal(taskThreadHint({ status: 'done', resultData: null }), 'This job is finished. Send a message to reopen it.');
+  const over = { attempts: [{}, {}], resultData: { reopenable: true } };
+  assert.equal(taskThreadHint({ ...over, status: 'cancelled' }), 'This job is stopped. Send a message to reopen it.');
+  assert.equal(taskThreadHint({ ...over, status: 'done' }), 'This job is finished. Send a message to reopen it.');
+  assert.equal(taskThreadHint({ ...over, status: 'done', resultData: null }), null, 'nothing is promised that the machine may refuse');
+  assert.equal(reopenAfterAttempts({ ...over, status: 'done' }), 2);
+  assert.equal(reopenAfterAttempts({ ...over, status: 'running' }), null);
   assert.equal(taskThreadHint({ status: 'done', resultData: { archivedAtMs: 1 } }), "This job is archived, so it can't run again.");
   assert.equal(taskThreadHint({ status: 'cancelled', resultData: { deletedAtMs: 1 } }), null);
   for (const status of ['queued', 'running', 'needs_you', 'ready_for_review', 'failed']) assert.equal(taskThreadHint({ status, resultData: null }), null, status);

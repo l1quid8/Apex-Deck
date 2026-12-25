@@ -58,7 +58,7 @@ import { usePersonalAssistants } from "../usePersonalAssistants.ts";
 import { PhoneTasks } from "./PhoneTasks";
 import { formatAppBuildLine, formatDevServerLine } from "./buildSummary";
 import { collectPhoneTasks, phoneTaskBackend, phoneTasksNeedAttention, phonePersonalTaskSources, phoneHandoffTasks, handoffQuestionThread, onAlfredThreadRoute, backReturnsToAlfred, type AlfredThreadRoute } from "./taskFeed.ts";
-import { assistantTaskOfPane, currentAssistantRegistry, emptyAssistantRegistry, mergeAssistantPanes, reduceAssistantSnapshot, type AssistantRegistryState, type AssistantVisiblePane } from "../assistantRegistry";
+import { currentAssistantRegistry, emptyAssistantRegistry, jobThreadProps, mergeAssistantPanes, reduceAssistantSnapshot, type AssistantRegistryState, type AssistantVisiblePane } from "../assistantRegistry";
 import { ReasoningSlider } from "../ReasoningSlider";
 import { SPEED_OPTIONS, speedHint } from "../speed";
 import { accessOptions } from "../accessChange";
@@ -178,7 +178,7 @@ import { phoneTrace, roughKb } from "./phoneTrace";
 import { copyAge, createThreadCopies, loadRetryDelay, RESUME_CHECK_MS, SLOW_LOAD_MS, whenSlow } from "./threadCopies";
 import { ConnectionLog } from "./ConnectionLog";
 import { mergePhoneSessionChange } from "../sessionSync";
-import { taskThreadHint, type AssistantTaskOwner, type AssistantTaskSnapshot } from "../assistantTaskModel";
+import type { AssistantTaskOwner, AssistantTaskSnapshot } from "../assistantTaskModel";
 import type { ProjectMonitor } from "../apexAgentModel";
 import { folderCopyText } from "../threadCopy";
 import { ReplyDecisionCard, useReplyOffer } from "../ReplyDecisionCard";
@@ -1867,6 +1867,8 @@ export function PhoneApp() {
   }
   const voiceRoomsRef = useRef({ panes, workspaces });
   voiceRoomsRef.current = { panes, workspaces };
+  const jobsRef = useRef(visibleAssistantRegistry);
+  jobsRef.current = visibleAssistantRegistry;
   const resolvePersonalVoiceRoute = (hostId: string, roomId: string) => {
     const owner = personalCollection.hosts.find(home => home.routeHostId === hostId)?.hostId;
     const connection = phoneHost(hostId)?.connection.get().status;
@@ -1977,9 +1979,10 @@ export function PhoneApp() {
       if (sent) { takeBack(hostId, paneId, text); return new Error(`${words(error)}. Your message is back in the box.`); }
       return error;
     };
-    const sharedWork = () => !voiceRoomsRef.current.panes.some(pane => pane.id === paneId && pane.assistantTaskId && pane.hostId === hostId);
+    const jobPane = () => voiceRoomsRef.current.panes.find(pane => pane.id === paneId && pane.assistantTaskId && pane.hostId === hostId);
+    const sharedWork = () => !jobPane();
     const sharedDelivery = () => sharedWork() && !!host()?.supports("participant_holds_v1");
-    const postMessage = async (text: string, to: string[], voice?: { requestId: string }, item?: ParticipantMessage, skills?: string[]) => {
+    const postMessage = async (text: string, to: string[], voice?: { requestId: string }, item?: ParticipantMessage, skills?: string[], reopenAfter?: number) => {
       const key = `${queueKey(hostId, paneId)}\u0000${text}`;
       const chosenSkills = skills ?? item?.skills ?? item?.hostOptions?.skills;
       try {
@@ -2004,7 +2007,7 @@ export function PhoneApp() {
           queuedDrafts.current.delete(key);
           return reply;
         }
-        await postFromPhone(api, paneId, text, to, voice, sharedDelivery() && to.length > 1, chosenSkills);
+        await postFromPhone(api, paneId, text, to, voice, sharedDelivery() && to.length > 1, chosenSkills, reopenAfter);
       } catch (error) {
         if (item?.hostWireText && error instanceof Error && error.message === LOST) throw error;
         if (voice) { phoneVoice.failed(hostId,paneId,to[0],voice.requestId,error); throw error; }
@@ -2022,10 +2025,10 @@ export function PhoneApp() {
         const sticky = own ? queuedSticky(text, own.participants, own.policy, queue.items) : null;
         return sticky ?? backend().roomTargets(paneId, text);
       },
-      async (text, to, kind, hops, voice, _oneOff, _parts, skills) => {
+      async (text, to, kind, hops, voice, _oneOff, _parts, skills, reopenAfter) => {
         // Retry asks the bot again on the chat as it is, posting nothing, as on the desktop.
         if (kind === "turn") { await backend().roomTurn(paneId, to, hops ?? null); return; }
-        await postMessage(text, to, voice, undefined, skills);
+        await postMessage(text, to, voice, undefined, skills, reopenAfter);
       },
       (id) => backend().roomStop(paneId, id),
       (items) => setQueued((all) => ({ ...all, [queueKey(hostId, paneId)]: { items, paused: [...queue.paused], lost: queue.connectionPaused } })),
@@ -2042,6 +2045,7 @@ export function PhoneApp() {
         newCopyOnly: item => { const own = ownRoom(); return !!own && asksOnlyNewCopyOf(item.text, own.participants, item.to[0]); },
       },
     );
+    queue.job = () => { const pane = jobPane(); return pane && jobThreadProps(jobsRef.current, pane).jobReopenAfter; };
     for (const id of busyRef.current[queueKey(hostId, paneId)] ?? []) queue.started(id);
     queues.current.set(queueKey(hostId, paneId), queue);
     const shown = roomRef.current;
@@ -4045,7 +4049,7 @@ export function PhoneApp() {
             }}
             queued={queuedRows}
             queueing={queueing}
-            composerHint={openPane ? taskThreadHint(assistantTaskOfPane(visibleAssistantRegistry, openPane)) : null}
+            composerHint={openPane ? jobThreadProps(visibleAssistantRegistry, openPane).composerHint : null}
             steerAsk={steerAsk}
             onSteerAsk={setSteerAsk}
             onSteer={(item) => openPane && steerNow(openPane.id, item)}

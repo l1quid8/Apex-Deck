@@ -476,10 +476,15 @@ pub fn capture_result(project_data: &Path, worktree: &Path, task_id: &str) -> Re
 
 /// A reopened job's result, placed after the one that was already accepted.
 /// Snapshots only follow the worktree's own commits, so without this the next
-/// merge would start before the accepted change and conflict with it.
-pub(crate) fn after_accepted(project_data: &Path, root: &Path, task_id: &str, accepted: &str, result: &str) -> Result<String, String> {
+/// merge would start before the accepted change and conflict with it. The new
+/// commit follows the accepted one whatever the result is, so whether the
+/// worktree is still on the history it `started_from` is checked here.
+pub(crate) fn after_accepted(project_data: &Path, root: &Path, task_id: &str, started_from: &str, accepted: &str, result: &str) -> Result<String, String> {
     if !safe_component(task_id) {
         return Err("Invalid task id.".into());
+    }
+    if run_git(project_data, root, None, &["merge-base", "--is-ancestor", started_from, result], None).is_err() {
+        return Err("The task result is not based on its captured baseline.".into());
     }
     let tree = git(project_data, root, &["rev-parse", &format!("{result}^{{tree}}")])?;
     let commit = String::from_utf8_lossy(&run_git(project_data,
@@ -504,6 +509,7 @@ pub(crate) fn after_accepted(project_data: &Path, root: &Path, task_id: &str, ac
     git(project_data, root, &["update-ref", &format!("refs/apex/tasks/{task_id}/snapshots/{commit}"), &commit])?;
     Ok(commit)
 }
+
 pub fn review_diff(project_data: &Path, root: &Path, baseline: &str, result: &str) -> Result<String, String> {
     git(project_data,
         root,

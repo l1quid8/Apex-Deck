@@ -1166,7 +1166,9 @@ impl Host {
         let hazardous = task.result_data.as_ref().is_some_and(|d| {
             d["applyJournal"].is_string()
                 || d["integrationPlan"].is_object()
-                || d["leaseHeld"] == true
+                // A job stopped in its thread still holds the checkout, for the
+                // retry that would use it.
+                || (d["leaseHeld"] == true && task.status != S::Cancelled)
         });
         let mut actions = vec!["open"];
         if matches!(
@@ -4438,6 +4440,7 @@ impl Host {
             capability,
             keep_default,
             respect_participant_holds,
+            None,
         )
         .await
     }
@@ -4453,6 +4456,7 @@ impl Host {
         capability: apex_core::GeneratedUiCapability,
         keep_default: bool,
         respect_participant_holds: bool,
+        reopen_after: Option<usize>,
     ) -> Result<(), String> {
         if self
             .assistant_continue_thread_keeping_default_with_skills(
@@ -4463,6 +4467,7 @@ impl Host {
                 answers,
                 capability,
                 keep_default,
+                reopen_after,
             )
             .await?
         {
@@ -14606,6 +14611,7 @@ mod host_tests {
                 client_message_id: None,
                 keep_default: false,
                 skills: vec![],
+                reopen_after_attempts: None,
             };
             host.call_with_client_capability_assuming_verified_ui_for_test(post_to, verified)
                 .await

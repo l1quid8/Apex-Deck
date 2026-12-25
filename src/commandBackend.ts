@@ -164,7 +164,7 @@ export function commandBackend(transport: Transport, shell: Shell): Backend {
     roomTargets: (id, text) => call<string[]>("room_targets", { id, text }),
     roomRefreshPlans: (id) => call<void>("room_refresh_plans", { id }),
     roomApplyAccess: (id, participant) => call<void>("room_apply_access", { id, participant }),
-    roomPostTo: (id, text, targets, interactiveAnswers, voice, keepDefault, respectParticipantHolds, skills) => call("room_post_to", { id, text, targets, ...voice, ...(respectParticipantHolds ? { respectParticipantHolds } : {}), ...(interactiveAnswers === undefined ? {} : { interactive_answers: interactiveAnswers }), ...(keepDefault ? {keep_default: true} : {}), ...(skills?.length ? { skills } : {}) }),
+    roomPostTo: (id, text, targets, interactiveAnswers, voice, keepDefault, respectParticipantHolds, skills, reopenAfterAttempts) => call("room_post_to", { id, text, targets, ...voice, ...(respectParticipantHolds ? { respectParticipantHolds } : {}), ...(interactiveAnswers === undefined ? {} : { interactive_answers: interactiveAnswers }), ...(keepDefault ? {keep_default: true} : {}), ...(skills?.length ? { skills } : {}), ...(reopenAfterAttempts ? { reopenAfterAttempts } : {}) }),
     roomTurn: (id, participants, hops, interactiveAnswers) => call("room_turn", { id, participants, hops, ...(interactiveAnswers === undefined ? {} : { interactive_answers: interactiveAnswers }) }),
     voiceCapabilities: () => call("voice_capabilities", {}),
     postCapabilities: () => call("post_capabilities", {}),
