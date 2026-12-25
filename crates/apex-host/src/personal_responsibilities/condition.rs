@@ -42,6 +42,18 @@ pub(super) struct Live {
 
 const SOON_MS: u64 = 5_000;
 
+/// The agent's own words say there is more to come, so going quiet isn't the end.
+fn unfinished(said: &str) -> bool {
+    let said = said.to_lowercase().replace('’', "'");
+    [
+        "still working", "still running", "still in progress", "in progress", "working on it", "not finished", "isn't finished",
+        "haven't finished", "hasn't finished", "not done", "isn't done", "not ready", "isn't ready", "not complete", "almost done",
+        "almost finished", "nearly done", "nearly finished", "will continue", "i'll continue", "i'll keep going",
+    ]
+    .iter()
+    .any(|words| said.contains(words))
+}
+
 impl Responsibility {
     /// Returns how soon to look again when a reply is waiting for the thread to go quiet.
     pub(super) fn report_condition(
@@ -113,7 +125,12 @@ impl Responsibility {
                     plain.unreported.clear();
                     lines.push((format!("{name}'s reply in {title} failed, so it isn't finished."), false));
                 } else if !live.busy && !live.waiting {
-                    if let Some((name, excerpt, kind)) = plain.unreported.last().and_then(|id| said(&self.workers, id)) {
+                    let last = plain.unreported.last().and_then(|id| said(&self.workers, id));
+                    let more = last.as_ref().is_some_and(|(_, excerpt, kind)| *kind != ReportKind::Risk && unfinished(excerpt));
+                    if let (true, Some((name, excerpt, _))) = (more, &last) {
+                        lines.push((format!("{title} went quiet, but it isn't finished. {name} said “{excerpt}” I'm still watching it."), true));
+                        plain.unreported.clear();
+                    } else if let Some((name, excerpt, kind)) = last {
                         lines.push((
                             if kind == ReportKind::Risk {
                                 format!("{title} stopped, and {name} reported a problem: “{excerpt}”")

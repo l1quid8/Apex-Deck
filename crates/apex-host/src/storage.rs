@@ -872,12 +872,15 @@ impl Store {
 
     /// Personal assistants: their conversations, events, tasks and receipts.
     pub fn personal(&self) -> Result<Option<crate::personal::PersonalDocument>, String> {
-        crate::personal::PersonalDocument::read_optional(&self.root.join("personal-assistants.json"))
-            .map_err(|e| e.to_string())
+        let mut document = crate::personal::PersonalDocument::read_optional(&self.root.join("personal-assistants.json"))
+            .map_err(|e| e.to_string())?;
+        if let Some(document) = &mut document { crate::alfred::update::give_back(document); }
+        Ok(document)
     }
 
     pub fn save_personal(&self, document: &crate::personal::PersonalDocument) -> Result<(), String> {
-        document.write_to(&self.root.join("personal-assistants.json")).map_err(|e| e.to_string())
+        let kept = crate::alfred::update::with_kept(document);
+        kept.as_ref().unwrap_or(document).write_to(&self.root.join("personal-assistants.json")).map_err(|e| e.to_string())
     }
 
     /// Which remote assistants may run commands on this machine, and where.

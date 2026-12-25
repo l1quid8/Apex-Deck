@@ -358,6 +358,10 @@ impl Host {
         let _guard = self.personal_admin.admission.lock().await;
         self.change_assistant(id, |assistant| {
             assistant.admin_trust = trust;
+            // The access level decides here, so an older app's Read only becomes exceptions to it.
+            if assistant.workspace_config_version == Some(4) && trust == AdminTrustTier::ReadOnly {
+                crate::alfred::policy::hold_deck(assistant, now())?;
+            }
             Ok(())
         })?;
         Ok(PersonalAssistantView::from(&self.personal_get(id)?))

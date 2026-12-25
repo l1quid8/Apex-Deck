@@ -75,7 +75,7 @@ fn full_delegation_queues_and_runs_isolated_without_a_human_approval_card() {
     assert_eq!(finished.status,TaskStatus::ReadyForReview,"{:?}",finished.result);
     assert_eq!(finished.attempts.len(),1);assert_eq!(finished.mode,TaskMode::Isolated);
     let execution=f.host.store().room(finished.execution_thread_id.as_deref().unwrap()).unwrap().unwrap();
-    assert_eq!(execution.snapshot.participants[0].access,Access::Full);
+    assert_eq!(execution.snapshot.participants[0].access,Access::Edits,"sending and deleting are always asked about, so the worker isn't raised to Full");
     assert_ne!(execution.cwd.as_deref(),Some(f.input.project.cwd.as_str()));
     assert_eq!(f.host.store().room("worker-chat").unwrap().unwrap().snapshot.participants[0].access,Access::Ask);
     assert_eq!(f.host.assistant_tasks.list(None).unwrap().len(),1);
@@ -1078,4 +1078,71 @@ fn a_start_problem_ends_as_a_sentence() {
     ] {
         assert_eq!(said(reason), format!("**Please fix login in this project** needs you before it can start. {shown} Open the task to continue."));
     }
+}
+
+#[test]
+fn a_worker_gets_full_access_only_when_nothing_it_could_do_is_always_asked_about() {
+    use crate::alfred::policy::Ask;
+    for (list,access) in [(vec![],Access::Full),(vec![Ask::Tidy,Ask::Deck],Access::Full),(vec![Ask::Commands],Access::Edits),(vec![Ask::Files],Access::Ask)] {
+        let f=fixture(Access::Full,ProjectTools::Full,Some(4));
+        f.host.change_assistant(&f.input.assistant_id,|a|{a.policy.as_mut().unwrap().always_ask=list.clone();Ok(())}).unwrap();
+        let mut input=f.input.clone();input.expected_revision=f.host.personal_get(&input.assistant_id).unwrap().revision;
+        let receipt=f.host.prepare_personal_delegation(input).unwrap();
+        f.host.redispatch_recovered_queued().unwrap();
+        let finished=wait_for(&f,&task(&f,&receipt).id);
+        assert_eq!(finished.status,TaskStatus::ReadyForReview,"{list:?}: {:?}",finished.result);
+        let execution=f.host.store().room(finished.execution_thread_id.as_deref().unwrap()).unwrap().unwrap();
+        assert_eq!(execution.snapshot.participants[0].access,access,"{list:?}");
+    }
+}
+
+#[test]
+fn a_handoff_queued_before_an_update_still_starts_and_takes_the_always_ask_list() {
+    let f=fixture(Access::Full,ProjectTools::Full,Some(4));
+    let receipt=f.host.prepare_personal_delegation(f.input.clone()).unwrap();
+    let queued=task(&f,&receipt);
+    // As the older Deck left it: no policy, and a hash over its own fields.
+    let earlier=earlier_standing_policy_hash(&f.host.personal_get(&f.input.assistant_id).unwrap());
+    let mut data=queued.result_data.clone().unwrap();
+    data["standingTrustPolicy"]=json!(earlier);data.as_object_mut().unwrap().remove("alwaysAsk");
+    f.host.assistant_tasks.set_result_data(&queued.id,queued.revision,&queued.owner,Some(data)).unwrap();
+    f.host.change_assistant(&f.input.assistant_id,|a|{a.policy=None;Ok(())}).unwrap();
+    f.host.personal_tick(crate::personal::now()).unwrap();
+    let carried=task(&f,&receipt).result_data.unwrap();
+    assert_ne!(carried["standingTrustPolicy"],json!(earlier));
+    assert_eq!(carried["alwaysAsk"],json!(["send","delete"]));
+    f.host.redispatch_recovered_queued().unwrap();
+    assert_eq!(wait_for(&f,&queued.id).status,TaskStatus::ReadyForReview);
+}
+
+#[test]
+fn a_job_approved_by_hand_counts_toward_the_daily_limit() {
+    let f=fixture(Access::Ask,ProjectTools::Full,Some(4));
+    let receipt=f.host.prepare_personal_delegation(f.input.clone()).unwrap();
+    let proposed=task(&f,&receipt);
+    f._runtime.block_on(f.host.assistant_task_action(crate::assistant_service::AssistantActionInput {
+        task_id:proposed.id.clone(),revision:proposed.revision,owner:proposed.owner.clone(),
+        action:"approve".into(),mode:None,text:None,destination:proposed.destination.clone(),
+        new_worker_profiles:vec![],checks:None,spend_limit_micros:None,
+    })).unwrap();
+    let finished=wait_for(&f,&proposed.id);
+    let assistant=f.host.personal_get(&f.input.assistant_id).unwrap();
+    let started=finished.attempts[0].started_at_ms;
+    let before=f.host.effective_personal_spent_today(&assistant,started);
+    f.host.assistant_tasks.record_run_usage(&finished.id,&finished.attempts[0].run_id,crate::assistant_tasks::TaskUsage {input_tokens:None,output_tokens:None,cost_micros:Some(70_000),unknown_cost_turns:0}).unwrap();
+    assert_eq!(f.host.effective_personal_spent_today(&assistant,started),before+70_000);
+    assert_eq!(f.host.effective_personal_spent_today(&assistant,started+2*86_400_000),0,"it counts on the day it ran");
+}
+
+#[test]
+fn a_queued_handoff_loses_a_permission_for_unknown_costs_that_is_taken_back() {
+    let f=fixture(Access::Full,ProjectTools::Full,Some(4));
+    f.host.change_assistant(&f.input.assistant_id,|a|{a.budget.daily_limit_micros=Some(1_000_000);a.budget.unknown_cost_ok=true;Ok(())}).unwrap();
+    let mut input=f.input.clone();input.expected_revision=f.host.personal_get(&input.assistant_id).unwrap().revision;
+    let receipt=f.host.prepare_personal_delegation(input).unwrap();
+    assert_eq!(task(&f,&receipt).result_data.unwrap()["unknownCostAccepted"],true);
+    f.host.personal_configure(&f.input.assistant_id,serde_json::from_value(json!({"budget":{"dailyLimitMicros":1_000_000,"unknownCostOk":false}})).unwrap()).unwrap();
+    let queued=task(&f,&receipt);
+    assert_eq!(queued.status,TaskStatus::Queued);
+    assert_eq!(queued.result_data.unwrap()["unknownCostAccepted"],false);
 }

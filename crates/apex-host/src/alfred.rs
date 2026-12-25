@@ -9,3 +9,4 @@ pub mod policy;
 pub mod projects;
 pub mod proposals;
 pub(crate) mod speech;
+pub(crate) mod update;

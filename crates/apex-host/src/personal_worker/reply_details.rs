@@ -17,6 +17,8 @@ pub(super) struct CompletedReply<'a> {
     pub(super) read_outside: bool,
     /// The reply came after a tool step, so a list or a change came first.
     pub(super) followed_step: bool,
+    /// Agents' own words were in the prompt because the message asked how things stand.
+    pub(super) read_for_status: bool,
     /// Deck wrote the reply text, not Alfred.
     pub(super) host_written: bool,
     /// Alfred tried a Deck change this turn (not just a read).

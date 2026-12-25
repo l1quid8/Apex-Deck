@@ -118,7 +118,12 @@ pub(super) fn minutes(at: &str) -> Option<u32> {
     (hour < 24 && minute < 60).then_some(hour * 60 + minute)
 }
 
+/// The local day whose brief had nothing to say at its time, saved on the assistant.
+const QUIET_DAY: &str = "alfredQuietBriefDay";
+const LOOK_AGAIN_MS: u64 = 5 * 60_000;
+
 /// One brief a local day, at the set time or as soon after as the service is up.
+/// On a quiet morning it waits for the first thing that needs the user.
 pub(super) fn tick(
     assistant: &mut PersonalAssistant,
     at: u64,
@@ -142,10 +147,22 @@ pub(super) fn tick(
     }
     let attention = policy.attention;
     let Ok(home) = board(assistant) else { return Some(at + 60_000) };
-    if !(home.jobs.is_empty() && home.needs.is_empty() && home.finished.is_empty() && home.running.is_empty()) {
+    let quiet = assistant.extra.get(QUIET_DAY).and_then(serde_json::Value::as_u64) == Some(today);
+    let nothing = if quiet {
+        home.needs.is_empty() && !home.jobs.iter().any(|job| job.needs_you)
+    } else {
+        home.jobs.is_empty() && home.needs.is_empty() && home.finished.is_empty() && home.running.is_empty()
+    };
+    if nothing {
+        if !quiet { assistant.extra.insert(QUIET_DAY.into(), today.into()); }
+        return Some(next.min(at + LOOK_AGAIN_MS));
+    }
+    assistant.extra.remove(QUIET_DAY);
+    {
         let (text, outside) = words(&home, &assistant.name, false);
         post(assistant, text, outside, None, at);
-        if attention != Attention::Asked && notify::quiet_until(assistant, at).is_none() {
+        // Later in the day, what needs the user sends its own notice.
+        if !quiet && attention != Attention::Asked && notify::quiet_until(assistant, at).is_none() {
             // Host words only: notices can be texted and collected into chat.
             let fingerprint = format!("brief:{today}");
             if notify::notify(assistant, "Your daily brief is ready.".into(), None, false, fingerprint, at) {

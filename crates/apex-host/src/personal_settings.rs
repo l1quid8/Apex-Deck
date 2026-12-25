@@ -99,12 +99,14 @@ pub(crate) fn validate_settings(settings: &Settings) -> Result<(), String> {
 
 
 pub(crate) fn apply_settings(assistant: &mut PersonalAssistant, settings: Settings) -> Result<(), String> {
+    let zone = (assistant.timezone.clone(), assistant.utc_offset_minutes);
 
     if let Some(name) = settings.name { assistant.name = name.trim().to_owned(); }
     if let Some(style) = settings.style { assistant.style = style.trim().to_owned(); }
     if let Some(look) = settings.look { assistant.look = Some(look); }
     if let Some(zone) = settings.timezone { assistant.timezone = zone.trim().chars().take(64).collect(); }
     if let Some(offset) = settings.utc_offset_minutes { assistant.utc_offset_minutes = offset; }
+    if zone != (assistant.timezone.clone(), assistant.utc_offset_minutes) { crate::personal_worker::retime_schedules(assistant, now()); }
     if let Some(quiet) = settings.quiet_hours { assistant.quiet_hours = quiet; }
     if let Some(budget) = settings.budget { assistant.budget = budget; }
     if let Some(modes) = settings.modes {
@@ -139,7 +141,7 @@ impl crate::Host {
                 }
             }
             apply_settings(assistant, settings)
-        }).inspect(|_| self.computer.revoke(Some(&crate::personal_worker::computer_thread(id)), None))
+        }).inspect(|changed| self.withdraw_unknown_costs(&changed.assistant)).inspect(|_| self.computer.revoke(Some(&crate::personal_worker::computer_thread(id)), None))
     }
 
     pub fn personal_conversation_new(&self, id: &str) -> Result<Changed, String> {
@@ -161,15 +163,16 @@ impl crate::Host {
             if assistant.rules.len() >= 50 { return Err("That's the most rules an assistant can have.".into()); }
             let rule_id = assistant.next_rule_id();
             assistant.rules.push(StandingRule { id: rule_id, text: text.to_owned(), class, mode, created_at: now() });
+            crate::alfred::policy::rule_added(assistant, text, now());
             Ok(())
         }).inspect(|_| self.computer.revoke(Some(&crate::personal_worker::computer_thread(id)), None))
     }
 
     pub fn personal_rule_remove(&self, id: &str, rule_id: &str) -> Result<Changed, String> {
         self.changed(id, |assistant| {
-            let before = assistant.rules.len();
-            assistant.rules.retain(|r| r.id != rule_id);
-            if assistant.rules.len() == before { return Err("That rule doesn't exist.".into()); }
+            let at = assistant.rules.iter().position(|r| r.id == rule_id).ok_or("That rule doesn't exist.")?;
+            let removed = assistant.rules.remove(at);
+            crate::alfred::policy::rule_removed(assistant, &removed.text);
             Ok(())
         })
     }
@@ -511,11 +514,12 @@ mod personal_workspace_tests {
         }]);
         // Older clients can still send project lists. They cannot invent a binding,
         // substitute another machine or change the assistant's access level.
+        let saved_too = json!({"project":expected[0]["project"],"tools":"full"});
         for (host_id,workspace,cwd) in [("other","project",root.join("project")),("owner","invented",root.join("project")),("owner","project",root.clone())] {
             let current = host.personal_get("asst-1").unwrap();
             let result = configure(&host,json!({
                 "assistantId":current.id,"expectedRevision":current.revision,
-                "projects":[{"project":{"hostId":host_id,"workspaceId":workspace,"cwd":cwd},"tools":"full"}]
+                "projects":[saved_too,{"project":{"hostId":host_id,"workspaceId":workspace,"cwd":cwd},"tools":"full"}]
             })).await.unwrap();
             assert_eq!(result["assistant"]["projects"], expected);
             let saved = host.personal_get("asst-1").unwrap();
@@ -525,7 +529,13 @@ mod personal_workspace_tests {
         host.session_save(json!({"version":1,"workspaces":[{"id":"project","path":root.join("project/../project"),"hostId":"local"}]})).unwrap();
         host.change_assistant("asst-1",|assistant| { assistant.tasks.push(serde_json::from_value(pending_task(&project)).unwrap()); Ok(()) }).unwrap();
         let active=host.personal_get("asst-1").unwrap();
-        configure(&host,json!({"assistantId":"asst-1","expectedRevision":active.revision,"projects":[],"settings":{"name":"Renamed"}})).await.unwrap();
+        // Leaving a project out used to turn it off. That can't be done now, so it is said, not ignored.
+        for projects in [json!([]),json!([{"project":expected[0]["project"],"tools":"off"}])] {
+            let error=configure(&host,json!({"assistantId":"asst-1","expectedRevision":active.revision,"projects":projects,"settings":{"name":"Renamed"}})).await.unwrap_err();
+            assert!(error.contains("can't be turned off here"),"{error}");
+            assert_eq!(host.personal_get("asst-1").unwrap(),active);
+        }
+        configure(&host,json!({"assistantId":"asst-1","expectedRevision":active.revision,"projects":[saved_too],"settings":{"name":"Renamed"}})).await.unwrap();
         let saved=host.personal_get("asst-1").unwrap();
         assert_eq!(saved.name, "Renamed");
         assert_eq!(json!(saved.projects), expected);

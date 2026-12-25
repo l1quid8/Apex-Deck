@@ -199,3 +199,18 @@ async fn exact_decision_rejects_stale_questions_and_cannot_dispatch_twice() {
     assert!(reply(&f, "repeat", "Yes. Only ask Maya."));
     assert_eq!(f.host.personal_get("a").unwrap().tasks.len(), 1);
 }
+
+#[tokio::test]
+async fn an_agent_that_says_it_is_still_working_has_not_finished() {
+    let mut f = Fixture::new("still-working");
+    f.start(100_000);
+    f.assistant.responsibilities[0].plain = Some(serde_json::from_value(serde_json::json!({"condition":"finished","failedAfter":0})).unwrap());
+    f.report(vec![worker(1, "sam", "Still working on it, the installer is next.", 10)]);
+    f.tick(4_000);
+    assert_eq!(f.assistant.responsibilities[0].state, ResponsibilityState::Watching);
+    assert!(f.assistant.messages.last().unwrap().text.contains("it isn't finished"));
+    f.report(vec![worker(2, "sam", "The installer is fixed and tested.", 5_000)]);
+    f.tick(8_000);
+    assert_eq!(f.assistant.responsibilities[0].state, ResponsibilityState::Finished);
+    assert!(f.assistant.messages.last().unwrap().text.contains("is finished."));
+}

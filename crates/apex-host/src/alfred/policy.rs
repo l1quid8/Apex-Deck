@@ -93,6 +93,17 @@ fn label(ask: Ask) -> &'static str {
     }
 }
 
+/// The list in words, for a worker's brief.
+pub(crate) fn labels(asks: &[Ask]) -> String { asks.iter().copied().map(label).collect::<Vec<_>>().join(", ") }
+
+/// The exceptions that also reach work handed to another agent. The rest only
+/// name things Alfred does inside Deck.
+pub(crate) fn worker_asks(assistant: &PersonalAssistant) -> Vec<Ask> {
+    use Ask::*;
+    let list = list(assistant);
+    EVERY.into_iter().filter(|ask| list.contains(ask) && matches!(ask, Send | Delete | Browser | Apps | Files | Reading | Commands)).collect()
+}
+
 fn reason(ask: Ask) -> String { format!("\"{}\" is on your Always ask list.", label(ask)) }
 
 /// An assistant not migrated yet is held to what `migrate` would give it.
@@ -234,7 +245,38 @@ fn carried_over(assistant: &PersonalAssistant) -> Vec<Ask> {
     if assistant.modes.write == ActionMode::HandOff { add(of_class(ToolClass::Write)); }
     if assistant.modes.send == ActionMode::HandOff { add(of_class(ToolClass::Send)); }
     for grant in assistant.permissions.grants.iter().filter(|grant| grant.revoked || grant.mode == GrantMode::Ask) { add(of_capability(grant.capability)); }
+    // App management had its own setting, which the one access level replaced.
+    if assistant.admin_trust == crate::personal_admin::AdminTrustTier::ReadOnly { add(MANAGING_DECK); }
     out
+}
+
+/// What app management on Read only kept Alfred from changing.
+const MANAGING_DECK: &[Ask] = &[Ask::Deck, Ask::Tidy];
+
+/// An older app can still set app management to Read only. Hold the same things.
+pub(crate) fn hold_deck(assistant: &mut PersonalAssistant, at: u64) -> Result<(), String> {
+    let mut always_ask = list(assistant);
+    for ask in MANAGING_DECK { if !always_ask.contains(ask) { always_ask.push(*ask); } }
+    apply(assistant, PolicyPatch { always_ask: Some(always_ask), ..PolicyPatch::default() }, at)
+}
+
+/// An older rule's words as they show among the preferences.
+fn rule_words(text: &str) -> String { text.trim().chars().take(MAX_PREFERENCE_CHARS).collect() }
+
+/// A rule added in an older app shows among the preferences, so it can be removed there.
+pub(crate) fn rule_added(assistant: &mut PersonalAssistant, text: &str, at: u64) {
+    let text = rule_words(text);
+    let id = assistant.next_rule_id();
+    let Some(policy) = assistant.policy.as_mut() else { return };
+    if text.is_empty() || policy.preferences.len() >= MAX_PREFERENCES || policy.preferences.iter().any(|kept| kept.text == text) { return; }
+    policy.preferences.push(Preference { id, text, created_at: at });
+}
+
+/// A rule removed in an older app takes its copy among the preferences with it.
+pub(crate) fn rule_removed(assistant: &mut PersonalAssistant, text: &str) {
+    let text = rule_words(text);
+    if assistant.rules.iter().any(|rule| rule_words(&rule.text) == text) { return; }
+    if let Some(policy) = assistant.policy.as_mut() { policy.preferences.retain(|kept| kept.text != text); }
 }
 
 /// Fold the older permission systems into `Policy` once. Never loosens anything.
@@ -242,7 +284,7 @@ pub fn migrate(assistant: &mut PersonalAssistant, _at: u64) {
     if assistant.policy.is_some() { return; }
     let mut policy = Policy { always_ask: carried_over(assistant), ..Policy::default() };
     let rules: Vec<(String, u64)> = assistant.rules.iter()
-        .map(|rule| (rule.text.trim().chars().take(MAX_PREFERENCE_CHARS).collect::<String>(), rule.created_at))
+        .map(|rule| (rule_words(&rule.text), rule.created_at))
         .collect();
     for (text, created_at) in rules {
         if text.is_empty() || policy.preferences.len() >= MAX_PREFERENCES || policy.preferences.iter().any(|kept| kept.text == text) { continue; }
@@ -278,6 +320,9 @@ pub fn apply(assistant: &mut PersonalAssistant, patch: PolicyPatch, at: u64) -> 
         for ask in asks { if !policy.always_ask.contains(&ask) { policy.always_ask.push(ask); } }
     }
     if let Some(texts) = texts {
+        // A preference that came from an older rule was still enforced as one.
+        let dropped: Vec<String> = policy.preferences.iter().map(|kept| kept.text.clone()).filter(|text| !texts.contains(text)).collect();
+        assistant.rules.retain(|rule| !dropped.contains(&rule_words(&rule.text)));
         policy.preferences = texts.into_iter().map(|text| {
             policy.preferences.iter().find(|kept| kept.text == text).cloned()
                 .unwrap_or_else(|| Preference { id: assistant.next_rule_id(), text, created_at: at })

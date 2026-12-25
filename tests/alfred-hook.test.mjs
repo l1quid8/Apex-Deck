@@ -12,7 +12,7 @@ async function load(path, deps = {}, createElement = () => null) {
   return exports;
 }
 const react = { createContext: () => ({}), useEffect: () => {}, useSyncExternalStore: (_, get) => get() };
-const { overlay, inverse, DEFAULT_POLICY } = await load('../src/alfred/useAlfred.tsx', { react });
+const { overlay, inverse, rebase, DEFAULT_POLICY } = await load('../src/alfred/useAlfred.tsx', { react });
 const { HomeStore, homeStore, ago, DONE_MS, STUCK_MS, POLL_MS } = await load('../src/alfred/home/homeData.ts', { react, '../useAlfred.tsx': {} });
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -130,6 +130,25 @@ test("an old assistant's Undo does nothing after switching", async () => {
   f.lane.assistant = f.record({}, 'b'); f.view();
   toast.undo(); await tick();
   assert.equal(f.server.sent.length, 1);
+});
+
+test('a device that is out of date changes only the field it touched', () => {
+  const policy = { ...DEFAULT_POLICY };
+  const base = { budget: { unknownCostOk: false }, privacy: { localOnly: false, allowedEndpoints: ['a.example', 'b.example'] }, policy };
+  const now = { budget: { dailyLimitMicros: 5_000_000, unknownCostOk: false }, privacy: { localOnly: true, allowedEndpoints: ['a.example', 'b.example', 'c.example'] }, policy: { ...policy, brief: { on: false, at: '08:00' } } };
+  const settings = change => rebase({ settings: change }, base, now).settings;
+  assert.deepEqual(settings({ budget: { unknownCostOk: true } }), { budget: { dailyLimitMicros: 5_000_000, unknownCostOk: true } }, 'the limit set on the other device stays');
+  assert.deepEqual(settings({ privacy: { localOnly: false, allowedEndpoints: ['a.example'] } }), { privacy: { localOnly: true, allowedEndpoints: ['a.example', 'c.example'] } }, 'Local only stays on');
+  assert.deepEqual(settings({ policy: { brief: { on: true, at: '09:00' } } }), { policy: { brief: { on: false, at: '09:00' } } });
+  // Taking a limit away is a change too.
+  assert.equal(rebase({ settings: { budget: { unknownCostOk: false } } }, now, { ...now, budget: { dailyLimitMicros: 5_000_000, unknownCostOk: true } }).settings.budget.dailyLimitMicros, undefined);
+});
+
+test('undoing one field leaves the other as another device set it', () => {
+  const change = { settings: { budget: { dailyLimitMicros: 1_000_000, unknownCostOk: false } } };
+  const before = { budget: { dailyLimitMicros: 9_000_000, unknownCostOk: false } }, after = overlay(before, change), undo = inverse(before, change);
+  assert.deepEqual(rebase(undo, after, { budget: { dailyLimitMicros: 1_000_000, unknownCostOk: true } }, true).settings, { budget: { dailyLimitMicros: 9_000_000, unknownCostOk: true } });
+  assert.deepEqual(rebase(undo, after, { budget: { dailyLimitMicros: 2_000_000, unknownCostOk: true } }, true).settings, {}, 'the limit was changed again, so nothing is put back');
 });
 
 test('ago says how long in plain words', () => {

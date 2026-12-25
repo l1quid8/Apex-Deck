@@ -787,8 +787,7 @@ impl Host {
             for assistant in assistants.iter_mut() {
                 if assistant.archived_at.is_some(){continue;}
                 let before = assistant.clone();
-                crate::alfred::policy::migrate(assistant, at);
-                self.keep_alfred_projects(assistant);
+                self.adopt_alfred(assistant, at);
                 // Before the clock, so its notice goes out on this pass.
                 let brief_check = self.tick_brief(assistant, at);
                 self.settle_notices(assistant, at);
@@ -824,8 +823,10 @@ impl Host {
                 if assistant.archived_at.is_some(){continue;}
                 let id = assistant.id.clone();
                 // A reply starts from the projects as they are now.
-                if assistant.events.iter().any(|e| e.state == EventState::Received) && self.sync_alfred_projects(assistant) == Ok(true) {
-                    assistant.revision += 1;
+                if assistant.events.iter().any(|e| e.state == EventState::Received) {
+                    let adopted = assistant.policy.is_none();
+                    if adopted { self.adopt_alfred(assistant, now()); }
+                    if adopted || self.sync_alfred_projects(assistant) == Ok(true) { assistant.revision += 1; }
                 }
                 let mut events = Vec::new();
                 let mut order=assistant.events.iter().enumerate().filter(|(_,e)|e.state==EventState::Received).map(|(i,_)|i).collect::<Vec<_>>();
@@ -868,6 +869,8 @@ impl Host {
                     if task.kind == TaskKind::Command && !task.operation.as_ref().and_then(|op| tool_repeatable(tools, op)).unwrap_or(false) {
                         keys.push(format!("write:{id}"));
                     }
+                    // Within a daily limit, each helper sees what the last one cost.
+                    if limited && task.kind == TaskKind::Helper { keys.push(format!("helper:{id}")); }
                     if keys.iter().any(|key| taken.contains(key)) { continue; }
                     heavy += 1;
                     taken.extend(keys.iter().cloned());
@@ -888,9 +891,12 @@ impl Host {
     async fn personal_event(self: &Arc<Self>, tools: &WorkerTools, snapshot: PersonalAssistant, event: PersonalEvent) -> Result<(), String> {
         match &event.source {
             EventSource::Human { text, .. } => {
-                if self.home_human(&snapshot, &event, text)? { return Ok(()); }
-                if self.responsibility_human(tools, &snapshot, &event, text)? { return Ok(()); }
-                if self.proposal_human(&snapshot, &event, text)? { return Ok(()); }
+                if self.home_human(&snapshot, &event, text)?
+                    || self.responsibility_human(tools, &snapshot, &event, text)?
+                    || self.proposal_human(&snapshot, &event, text)?
+                {
+                    return self.expire_handoff_plan(&snapshot.id, &event.id);
+                }
                 if self.personal_handoff_human_reply(&snapshot, &event, text).await? { return Ok(()); }
                 self.personal_answer(tools, snapshot, &event, text.clone()).await
             },
@@ -930,7 +936,7 @@ impl Host {
             return self.change_assistant(&snapshot.id, |assistant| { hold_for_spend(assistant, &event.id, prompt, at); Ok(()) });
         }
         if matches!(self.personal_computer_reach(&snapshot, &profile, false), computer::Reach::Tools(_))
-            && snapshot.permissions.grants.iter().any(|grant| grant.capability == crate::personal::permissions::Capability::ComputerUse)
+            && computer::may_hold(&snapshot, event)
             && self.change_assistant(&snapshot.id, |assistant| Ok(computer::hold_for_permission(assistant, event, at)))? {
             return Ok(());
         }
@@ -1084,6 +1090,7 @@ impl Host {
                     next_steps,
                     read_outside,
                     followed_step: admin_acted,
+                    read_for_status: board_words,
                     host_written,
                     tried_change: turn.tried_change,
                     dropped,
@@ -1259,7 +1266,11 @@ impl Host {
         let mut host_written = details.host_written;
         // Others' text is in the prompt and a lookup came first: he may not act
         // on it by himself, not even with Full access.
-        let needs_ok = details.followed_step && seen.any();
+        // The same goes for a status question, whose answer comes with agents' own
+        // words: nothing they suggest may change or repeat anything without a yes.
+        let suggested = details.read_for_status
+            && (reply.schedule.is_some() || reply.task.as_ref().is_some_and(|task| !looks_once(task, &initial.allowed_folders)));
+        let needs_ok = (details.followed_step || suggested) && seen.any();
         let human_turn=initial.events.iter().find(|e|e.id==event_id).is_some_and(|e|matches!(e.source,EventSource::Human{..}));
         let wants_work=!reply.delegations.is_empty()||reply.handoff_draft.is_some()||reply.bad_delegations>0;
         // Several clean jobs at once keep the per-job path below; one job (or
@@ -2101,6 +2112,52 @@ pub(crate) fn next_fire(assistant: &PersonalAssistant, schedule: &Schedule, at: 
     let (h, m) = schedule.daily_at.as_deref()?.split_once(':')?;
     let minutes = h.trim().parse::<u32>().ok()? * 60 + m.trim().parse::<u32>().ok()?;
     crate::alfred::interruptions::next_local(&assistant.time_zone(), minutes, at, false)
+}
+
+/// Daily schedules follow the clock on the wall. After the time zone changes, each
+/// gets its next local time, on a day it hasn't already run.
+pub(crate) fn retime_schedules(assistant: &mut PersonalAssistant, at: u64) {
+    for index in 0..assistant.schedules.len() {
+        let schedule = &assistant.schedules[index];
+        // One that is due now runs first and gets its next time then.
+        if schedule.status != ScheduleStatus::Active || schedule.daily_at.is_none() || schedule.next_at.is_none_or(|next| next <= at) { continue; }
+        let Some(mut next) = next_fire(assistant, schedule, at) else { continue };
+        let ran = schedule.last_task_id.as_ref().and_then(|id| assistant.tasks.iter().find(|task| &task.id == id)).map(|task| task.created_at);
+        if ran.is_some_and(|ran| assistant.local_day_start(ran) == assistant.local_day_start(next)) {
+            next = next_fire(assistant, schedule, next).unwrap_or(next);
+        }
+        assistant.schedules[index].next_at = Some(next);
+    }
+}
+
+/// Whether a proposed task only looks at something, one time.
+fn looks_once(task: &ProposedTask, folders: &[String]) -> bool {
+    let tool = task.tool.clone().unwrap_or_else(|| COMMAND_TOOL.to_owned());
+    let operation = OperationSpec { tool, host: String::new(), cwd: String::new(), argv: task.argv.clone(), plan: None };
+    task.every_minutes.is_none() && gateway::classify(&operation, folders).0 == ToolClass::Read
+}
+
+/// After an update, write the Full access markers an older Deck saved for schedules
+/// and waiting tasks the way this one reads them. See `carried_marker`.
+pub(crate) fn carry_full_access(before: &PersonalAssistant, assistant: &mut PersonalAssistant) {
+    use crate::personal::permissions::carried_marker;
+    let now = assistant.clone();
+    if let Some(folder) = now.allowed_folders.first() {
+        for schedule in assistant.schedules.iter_mut().filter(|schedule| schedule.status == ScheduleStatus::Active) {
+            let operation = OperationSpec { tool: COMMAND_TOOL.into(), host: now.host_id.clone(), cwd: folder.clone(), argv: schedule.argv.clone(), plan: None };
+            let Some(decision) = schedule.decision.as_mut() else { continue };
+            let saved = decision.decided_by_event.as_deref().and_then(|marker| marker.strip_prefix("standingFull:"));
+            let Some(mut binding) = saved.and_then(|raw| serde_json::from_str::<StandingScheduleAuthority>(raw).ok()) else { continue };
+            let Some(marker) = carried_marker(before, &now, &operation, &binding.authorization) else { continue };
+            binding.authorization = marker;
+            if let Ok(raw) = serde_json::to_string(&binding) { decision.decided_by_event = Some(format!("standingFull:{raw}")); }
+        }
+    }
+    for task in assistant.tasks.iter_mut().filter(|task| !task.status.settled()) {
+        let (Some(operation), Some(decision)) = (task.operation.as_ref(), task.decision.as_mut()) else { continue };
+        let carried = decision.decided_by_event.as_deref().and_then(|marker| carried_marker(before, &now, operation, marker));
+        if carried.is_some() { decision.decided_by_event = carried; }
+    }
 }
 
 #[derive(serde::Serialize, Deserialize)]

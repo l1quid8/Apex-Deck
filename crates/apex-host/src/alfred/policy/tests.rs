@@ -63,3 +63,39 @@ fn rejected_patch_changes_nothing_and_saved_empty_list_stays_empty() {
     migrate(&mut a, 3);
     assert_eq!(asks_first(&a, &operation("room.delete")), None);
 }
+
+#[test]
+fn app_management_on_read_only_becomes_always_ask_entries() {
+    let mut a = assistant();
+    migrate(&mut a, 1);
+    assert!(!holds(&a, Ask::Deck), "the untouched setting adds nothing");
+    let mut a = assistant();
+    a.admin_trust = crate::personal_admin::AdminTrustTier::ReadOnly;
+    migrate(&mut a, 1);
+    assert!(admin_asks_first(&a, "app.settings.update").is_some());
+    assert!(admin_asks_first(&a, "app.thread.rename").is_some());
+    assert!(admin_asks_first(&a, "app.settings.get").is_none());
+}
+
+#[test]
+fn removing_a_preference_ends_the_older_rule_behind_it() {
+    let mut a = assistant();
+    a.rules = serde_json::from_value(json!([
+        {"id":"pr-1","text":" Ask before changes ","class":"write","mode":"ask","createdAt":1},
+        {"id":"pr-2","text":"Hand me the invoices","class":"send","mode":"handOff","createdAt":2}
+    ])).unwrap();
+    migrate(&mut a, 3);
+    assert_eq!(a.policy.as_ref().unwrap().preferences.len(), 2);
+    apply(&mut a, PolicyPatch { preferences: Some(vec!["Hand me the invoices".into(), "Be brief".into()]), ..Default::default() }, 4).unwrap();
+    assert_eq!(a.rules.iter().map(|rule| rule.id.as_str()).collect::<Vec<_>>(), ["pr-2"]);
+}
+
+#[test]
+fn a_rule_changed_in_an_older_app_shows_among_the_preferences() {
+    let mut a = assistant();
+    migrate(&mut a, 1);
+    rule_added(&mut a, "Ask before changes", 2);
+    assert_eq!(a.policy.as_ref().unwrap().preferences[0].text, "Ask before changes");
+    rule_removed(&mut a, "Ask before changes");
+    assert!(a.policy.as_ref().unwrap().preferences.is_empty());
+}

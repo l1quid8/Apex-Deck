@@ -25,6 +25,8 @@ pub(crate) fn resolve_proposal(destination: Option<TaskDestination>, brief: Stri
     resolve::Proposal { destination, brief, mode }
 }
 
+const SET_ASIDE: &str = "I set aside the earlier job that was waiting for you. Nothing was started for it.";
+
 /// Which piece is still missing from a pending handoff.
 #[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -752,6 +754,19 @@ impl crate::Host {
         Ok(saved.then(|| format!("{label} Confirm below; execution is unchanged.")))
     }
 
+    /// A plan waiting for Start expires on any other message, so a later "yes" can't
+    /// fire it. For messages that something else answered before this could see them.
+    pub(crate) fn expire_handoff_plan(&self,assistant_id:&str,event_id:&str)->Result<(),String> {
+        self.change_assistant(assistant_id,|a|{
+            let before=a.pending_handoffs.len();
+            a.pending_handoffs.retain(|d|d.missing!=HandoffSlot::Confirm);
+            if a.pending_handoffs.len()!=before {
+                a.post("system","update",SET_ASIDE.into(),None,Some(event_id.to_owned()),crate::personal::now());
+            }
+            Ok(())
+        })
+    }
+
     /// Runs only for the saved authenticated Human event, before the reasoner sees its text.
     pub(crate) async fn personal_handoff_human_reply(self:&std::sync::Arc<Self>,assistant:&PersonalAssistant,event:&crate::personal::PersonalEvent,text:&str)->Result<bool,String> {
         use crate::personal::{EventSource,EventState};
@@ -799,7 +814,7 @@ impl crate::Host {
                 self.change_assistant(&assistant.id,|a|{
                     if a.pending_handoffs.iter().any(|d|d.id==id) {
                         a.pending_handoffs.retain(|d|d.id!=id);
-                        a.post("system","update","I set aside the earlier job that was waiting for you. Nothing was started for it.".into(),None,Some(event.id.clone()),crate::personal::now());
+                        a.post("system","update",SET_ASIDE.into(),None,Some(event.id.clone()),crate::personal::now());
                     }
                     Ok(())
                 })?;

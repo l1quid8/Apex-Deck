@@ -161,6 +161,8 @@ pub(crate) struct StandingHandoffAuthority {
     pub budget_day: u64,
     pub remaining_budget_micros: Option<u64>,
     pub unknown_cost_accepted: bool,
+    /// What the worker may not do without the user, from the Always ask list.
+    pub always_ask: Vec<crate::alfred::policy::Ask>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -645,6 +647,7 @@ impl AssistantTasks {
             data["budgetDay"] = serde_json::json!(authority.budget_day);
             data["spendLimitMicros"] = serde_json::json!(remaining);
             data["unknownCostAccepted"] = serde_json::json!(authority.unknown_cost_accepted);
+            data["alwaysAsk"] = serde_json::json!(authority.always_ask);
         }
         document.tasks.insert(task.id.clone(), task.clone());
         document.handoffs.insert(input.request_id.clone(), HandoffReceipt { payload: input, task_id: task.id.clone() });
@@ -662,6 +665,38 @@ impl AssistantTasks {
 
     pub(crate) fn standing_spent_or_reserved(&self, assistant: &crate::personal_workspace::AssistantRef, day: u64) -> u64 {
         standing_budget_committed(&self.inner.document.lock().unwrap(), assistant, day, None)
+    }
+
+    /// Change the saved terms of this assistant's standing handoffs that haven't started.
+    fn change_queued_standing(&self, assistant: &crate::personal_workspace::AssistantRef, change: impl Fn(&crate::personal_workspace::ProjectRef, &mut serde_json::Value) -> bool) -> Result<(), TaskError> {
+        let mut document = self.inner.document.lock().unwrap();
+        let before = document.clone();
+        let mut changed = false;
+        for task in document.tasks.values_mut().filter(|task| task.status == TaskStatus::Queued && task.attempts.is_empty()) {
+            let Some(lineage) = task.lineage.as_ref().filter(|lineage| &lineage.assistant == assistant) else { continue };
+            let Some(data) = task.result_data.as_mut().filter(|data| data["standingTrust"] == true) else { continue };
+            changed |= change(&lineage.project, data);
+        }
+        if changed { save_mutation(&self.inner, &mut document, before)?; }
+        Ok(())
+    }
+
+    /// Handoffs saved under `earlier` move to the policy hash that means the same now.
+    pub(crate) fn carry_standing(&self, assistant: &crate::personal_workspace::AssistantRef, earlier: &str, now: impl Fn(&crate::personal_workspace::ProjectRef) -> String, always_ask: &[crate::alfred::policy::Ask]) -> Result<(), TaskError> {
+        self.change_queued_standing(assistant, |project, data| {
+            if data["standingTrustPolicy"].as_str() != Some(earlier) { return false; }
+            data["standingTrustPolicy"] = serde_json::json!(now(project));
+            data["alwaysAsk"] = serde_json::json!(always_ask);
+            true
+        })
+    }
+
+    pub(crate) fn withdraw_unknown_cost(&self, assistant: &crate::personal_workspace::AssistantRef) -> Result<(), TaskError> {
+        self.change_queued_standing(assistant, |_, data| {
+            let accepted = data["unknownCostAccepted"] == true;
+            if accepted { data["unknownCostAccepted"] = serde_json::json!(false); }
+            accepted
+        })
     }
 
     pub(crate) fn hold_standing_queue(&self, current: &AssistantTask, reason: &str) -> Result<AssistantTask, TaskError> {
@@ -1435,10 +1470,19 @@ impl AssistantTasks {
     }
 }
 
+/// What this assistant's handed-off jobs cost today or may still cost. A job the
+/// user approved by hand reserves nothing, so it counts what it has reported.
 fn standing_budget_committed(document: &Document, assistant: &crate::personal_workspace::AssistantRef, day: u64, exclude: Option<&str>) -> u64 {
-    document.tasks.values().filter(|task| {
+    const DAY_MS: u64 = 86_400_000;
+    let standing = |task: &AssistantTask| task.result_data.as_ref().is_some_and(|data| data["standingTrust"] == true);
+    let jobs: Vec<&AssistantTask> = document.tasks.values().filter(|task| {
         exclude != Some(task.id.as_str()) && task.lineage.as_ref().is_some_and(|lineage|&lineage.assistant==assistant)
-            && task.result_data.as_ref().is_some_and(|data|data["standingTrust"]==true && data["budgetDay"].as_u64()==Some(day))
+    }).collect();
+    let by_hand = jobs.iter().copied().filter(|task| !standing(task)).flat_map(|task| &task.attempts)
+        .filter(|attempt| (day..day.saturating_add(DAY_MS)).contains(&attempt.started_at_ms))
+        .filter_map(|attempt| attempt.usage.as_ref()?.cost_micros).fold(0u64, u64::saturating_add);
+    jobs.into_iter().filter(|task| {
+        standing(task) && task.result_data.as_ref().is_some_and(|data|data["budgetDay"].as_u64()==Some(day))
     }).map(|task| {
         if matches!(task.status,TaskStatus::Done|TaskStatus::Cancelled|TaskStatus::Failed) && task.attempts.is_empty() {return 0}
         let settled=task.attempts.last().is_some_and(|attempt|attempt.finished_at_ms.is_some());
@@ -1448,7 +1492,7 @@ fn standing_budget_committed(document: &Document, assistant: &crate::personal_wo
             }
         }
         task.result_data.as_ref().and_then(|data|data["spendLimitMicros"].as_u64()).unwrap_or(0)
-    }).fold(0u64,u64::saturating_add)
+    }).fold(by_hand,u64::saturating_add)
 }
 
 fn make_task(

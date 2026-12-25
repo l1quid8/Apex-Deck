@@ -82,6 +82,14 @@ pub(super) fn line(text: &str) -> Vec<Ask> {
     operation(&OperationSpec { tool: crate::personal_worker::COMMAND_TOOL.into(), host: String::new(), cwd: String::new(), argv, plan: None })
 }
 
+/// Whether a long option is there, also shortened (`--exec` as `--ex`) or with its value.
+fn long(args: &[&str], option: &str) -> bool {
+    args.iter().any(|arg| {
+        let arg = arg.split('=').next().unwrap_or(arg);
+        arg.len() > 2 && option.starts_with(arg)
+    })
+}
+
 /// What the words say beyond "a command runs".
 fn special(argv: &[String]) -> Vec<Ask> {
     let every = || EVERY.to_vec();
@@ -131,8 +139,8 @@ fn special(argv: &[String]) -> Vec<Ask> {
         "sort" if starts("--co") => return every(),
         "man" if starts("-P") || starts("--pager") => return every(),
         "tar" => {
-            if starts("--to-command") || starts("--checkpoint-action") || starts("--use-compress-program") || starts("-I") || starts("--rsh") { return every(); }
-            if has("--remove-files") { out.push(Ask::Delete); }
+            if ["--to-command", "--checkpoint-action", "--use-compress-program", "--rsh-command", "--info-script", "--new-volume-script"].iter().any(|option| long(&args, option)) || starts("-I") || starts("-F") { return every(); }
+            if long(&args, "--remove-files") { out.push(Ask::Delete); }
         }
         "zip" => {
             if starts("-TT") || starts("--unzip-command") { return every(); }
@@ -236,37 +244,42 @@ fn git(args: &[&str]) -> Vec<Ask> {
     }
     let Some((sub, rest)) = rest.split_first() else { return every() };
     let has = |word: &str| rest.contains(&word);
+    // Git accepts shortened long options.
+    let long = |option: &str| long(rest, option);
     // Short flags can be bundled: -fd, -Df.
     let short = |letter: char| rest.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains(letter));
     let mut out = Vec::new();
     match *sub {
         "push" | "send-pack" | "http-push" => {
             out.push(Ask::Send);
-            if has("--delete") || has("--mirror") || has("--prune") || rest.iter().any(|a| a.starts_with("--force")) || short('d') || short('f') || rest.iter().any(|a| a.starts_with(':') || a.starts_with('+')) { out.push(Ask::Delete); }
-            if rest.iter().any(|a| a.starts_with("--receive-pack") || a.starts_with("--exec") || a.contains("::")) { return every(); }
+            if long("--delete") || long("--mirror") || long("--prune") || long("--force") || rest.iter().any(|a| a.starts_with("--force")) || short('d') || short('f') || rest.iter().any(|a| a.starts_with(':') || a.starts_with('+')) { out.push(Ask::Delete); }
+            if long("--receive-pack") || long("--exec") || rest.iter().any(|a| a.contains("::")) { return every(); }
         }
         "send-email" | "svn" => out.push(Ask::Send),
         "clean" => if !(has("-n") || has("--dry-run")) { out.push(Ask::Delete); },
-        "rm" | "prune" | "gc" => if *sub != "gc" || rest.iter().any(|a| a.starts_with("--prune")) { out.push(Ask::Delete); },
-        "branch" => if short('d') || short('D') || short('M') || short('C') || short('f') || has("--delete") || has("--force") { out.push(Ask::Delete); },
-        "tag" => if short('d') || short('f') || has("--delete") || has("--force") { out.push(Ask::Delete); },
+        "rm" | "prune" | "gc" => if *sub != "gc" || long("--prune") { out.push(Ask::Delete); },
+        "branch" => if short('d') || short('D') || short('M') || short('C') || short('f') || long("--delete") || long("--force") { out.push(Ask::Delete); },
+        "tag" => if short('d') || short('f') || long("--delete") || long("--force") { out.push(Ask::Delete); },
         "stash" => if has("drop") || has("clear") { out.push(Ask::Delete); },
         "reflog" => if has("expire") || has("delete") { out.push(Ask::Delete); },
-        "reset" => if has("--hard") || has("--merge") || has("--keep") { out.push(Ask::Delete); },
-        "checkout" => if short('f') || has("--force") || has("--") || has(".") || short('B') { out.push(Ask::Delete); },
-        "switch" => if short('f') || short('C') || has("--force") || has("--discard-changes") { out.push(Ask::Delete); },
-        "restore" => if !has("--staged") || has("--worktree") || short('W') { out.push(Ask::Delete); },
+        "reset" => if long("--hard") || long("--merge") || long("--keep") { out.push(Ask::Delete); },
+        // `git checkout notes` changes branch or throws away edits to a file of that
+        // name, and the words don't say which. Only a new branch is plain; to change
+        // to one that exists there is `git switch`.
+        "checkout" => if !(has("-b") || long("--orphan")) || short('f') || long("--force") || has("--") || short('B') { out.push(Ask::Delete); },
+        "switch" => if short('f') || short('C') || long("--force") || long("--force-create") || long("--discard-changes") { out.push(Ask::Delete); },
+        "restore" => if !has("--staged") || long("--worktree") || short('W') { out.push(Ask::Delete); },
         "worktree" => if has("remove") || has("prune") { out.push(Ask::Delete); },
         "update-ref" => if short('d') { out.push(Ask::Delete); },
-        "rebase" => if short('x') || rest.iter().any(|a| a.starts_with("--exec")) { return every(); },
+        "rebase" => if short('x') || long("--exec") { return every(); },
         "fetch" | "pull" | "clone" | "ls-remote" => {
-            if rest.iter().any(|a| a.contains("::") || a.starts_with("--upload-pack") || a.starts_with("--config") || *a == "-u" || *a == "-c") { return every(); }
+            if rest.iter().any(|a| a.contains("::") || *a == "-u" || *a == "-c") || long("--upload-pack") || long("--config") { return every(); }
             // An address spelled out here can carry data to whoever owns it.
             if rest.iter().any(|a| a.contains("://") || a.contains('@')) { out.push(Ask::Send); }
         }
-        "grep" => if rest.iter().any(|a| a.starts_with("-O") || a.starts_with("--open-files-in-pager")) { return every(); },
+        "grep" => if rest.iter().any(|a| a.starts_with("-O")) || long("--open-files-in-pager") { return every(); },
         "config" => if rest.iter().any(|a| { let a = a.to_lowercase(); ["alias", "hook", "pager", "command", "program", "editor", "external", "textconv", "fsmonitor", "helper", "driver"].iter().any(|word| a.contains(word)) }) { return every(); },
-        "diff" | "show" | "log" => if has("--ext-diff") { return every(); },
+        "diff" | "show" | "log" => if long("--ext-diff") { return every(); },
         "status" | "add" | "commit" | "merge" | "remote" | "rev-parse" | "ls-files" | "describe" | "blame" | "init" | "mv" | "apply" | "am"
         | "cherry-pick" | "revert" | "shortlog" | "cat-file" | "ls-tree" | "merge-base" | "rev-list" | "for-each-ref" | "symbolic-ref" | "version" => {}
         // Anything else may be a saved shortcut that runs a shell.
@@ -325,6 +338,26 @@ mod tests {
             "taskset 1 rm x", "systemctl stop x", "defaults write a b c", "git myalias", "echo a; rm b",
             "ls-2", "git-9 status", "rg --hostname-bin x y", "sort --compress-prog x", ""] {
             assert_eq!(line(text), EVERY.to_vec(), "{text}");
+        }
+    }
+
+    #[test]
+    fn shortened_options_are_read_as_the_whole_ones() {
+        for text in ["git rebase --ex make main", "git rebase --exe=make main", "git push --rec=x origin", "git clone --upl=x u", "tar xf a --to-comm=x", "git grep --open-f=x y", "git log --ext"] {
+            assert_eq!(line(text), EVERY.to_vec(), "{text}");
+        }
+        for text in ["git reset --har", "git branch --del old", "git tag --del v1", "git switch --disc main", "git checkout --forc -b x", "git push --del origin x", "git push --mir origin", "git gc --pru=now"] {
+            assert!(line(text).contains(&Ask::Delete), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_checkout_that_could_throw_away_edits_is_held() {
+        for text in ["git checkout src/a.rs", "git checkout notes", "git checkout main src/a.rs", "git checkout HEAD~1 -- a", "git checkout ."] {
+            assert!(line(text).contains(&Ask::Delete), "{text}");
+        }
+        for text in ["git checkout -b feature", "git checkout -b feature main", "git switch main", "git switch -c feature", "git rebase main", "git log --stat", "git status", "git reset --soft main", "git fetch origin main"] {
+            assert!(!line(text).contains(&Ask::Delete), "{text}");
         }
     }
 

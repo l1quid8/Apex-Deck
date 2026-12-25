@@ -125,6 +125,16 @@ fn once_approved(assistant:&PersonalAssistant,event:&crate::personal::PersonalEv
     let operation=permission_operation(assistant,event);
     assistant.tasks.iter().any(|task|task.operation.as_ref()==Some(&operation)&&task.status==crate::personal::TaskStatus::Done&&task.decision.as_ref().is_some_and(|d|d.status==crate::personal::DecisionStatus::Approved&&d.params_hash==operation.hash()&&d.decided_by_event.as_deref().is_some_and(crate::personal::permissions::authorization_is_human_once)))
 }
+/// Whether an approval card could be needed for this message. With only sending and
+/// deleting on the Always ask list, looking at the screen needs none (`held_reach`).
+pub(super) fn may_hold(assistant:&PersonalAssistant,event:&crate::personal::PersonalEvent)->bool {
+    use crate::alfred::policy::{holds,why,Ask};
+    if !computer_request(event) {return false}
+    if computer_policy(assistant).is_some() {return true}
+    let crate::personal::EventSource::Human{text,..}=&event.source else {return false};
+    let acts=text.to_lowercase().split(|c:char|!c.is_alphanumeric()).any(|w|["open","click","navigate","scroll","type","press","use"].contains(&w));
+    (acts||holds(assistant,Ask::Apps)||holds(assistant,Ask::Browser)) && !why(assistant,&permission_operation(assistant,event)).is_empty()
+}
 /// Holds only an explicit computer request, before registration or model work.
 /// Native per-app grants remain a second independent gate after this approval.
 pub(super) fn hold_for_permission(assistant:&mut PersonalAssistant,event:&crate::personal::PersonalEvent,at:u64)->bool {
@@ -214,6 +224,31 @@ mod tests {
         let mut assistant: PersonalAssistant = serde_json::from_value(serde_json::json!({"id":"a","name":"A","style":"","hostId":"h","profile":null,"allowedFolders":[],"paused":false,"revision":1,"createdAt":0,"counters":{"message":0,"event":0,"task":0,"decision":0},"messages":[],"events":[],"tasks":[]})).unwrap();
         assistant.modes = ActionModes::default();
         (assistant, profile)
+    }
+
+    #[test]
+    fn a_new_assistant_gets_a_card_before_it_acts_on_the_computer() {
+        for access in [Access::Ask, Access::Full] {
+            let (mut assistant, mut profile) = assistant();
+            profile.access = access;
+            assistant.profile = Some(profile);
+            assistant.workspace_config_version = Some(4);
+            crate::alfred::policy::migrate(&mut assistant, 1);
+            assert!(assistant.permissions.grants.is_empty());
+            let mut event = |text: &str| -> crate::personal::PersonalEvent {
+                let event: crate::personal::PersonalEvent = serde_json::from_value(serde_json::json!({"id":"pe-1","requestId":"human-1","source":{"kind":"human","text":text},"receivedAt":1,"state":"processing"})).unwrap();
+                assistant.events = vec![event.clone()];
+                event
+            };
+            let look = event("Look at my screen");
+            let act = event("Use my computer to open the invoice");
+            assert!(!may_hold(&assistant, &look), "looking needs no yes while only sending and deleting are held");
+            assert!(may_hold(&assistant, &act));
+            assert!(hold_for_permission(&mut assistant, &act, 2));
+            assert_eq!(assistant.tasks.len(), 1);
+            assistant.policy.as_mut().unwrap().always_ask.clear();
+            assert!(!may_hold(&assistant, &act), "nothing on the list, nothing to ask");
+        }
     }
 
     #[test]

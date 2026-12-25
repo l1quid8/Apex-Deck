@@ -48,6 +48,14 @@ fn strip_states(clause: &str) -> Option<(&str, WatchCondition, &'static str)> {
             let rest = clause.strip_suffix(state)?;
             (rest.is_empty() || rest.ends_with(' ')).then(|| (rest.trim_end(), *condition, *state))
         })
+    }).filter(|(rest, _, _)| !negated(rest))
+}
+
+/// "It is not", "no longer", "never" right before a state asks for its opposite,
+/// which is no watch this module knows.
+fn negated(before: &str) -> bool {
+    before.split(' ').rev().take(3).any(|word| {
+        matches!(word, "not" | "never" | "no" | "without" | "cannot" | "stops" | "stopped" | "nothing" | "nobody") || word.ends_with("n't")
     })
 }
 
@@ -171,6 +179,9 @@ fn notify_form(core: &str) -> Option<Plain> {
     }
     for marker in [" finishes with ", " is done with ", " finishes ", " completes ", " wraps up "] {
         if let Some((agent, topic)) = clause.split_once(marker) {
+            if negated(agent) {
+                return None;
+            }
             return plain(topic, Some(agent), WatchCondition::Finished);
         }
     }
@@ -299,6 +310,12 @@ mod tests {
             "watch the release. Then delete the old builds",
             "watch the release, tell me if it's blocked and ship it",
             "watch the installer release through Friday and tell me if it's at risk",
+            "watch the login fix and tell me if it is not blocked",
+            "watch the login fix, ping me when it isn't blocked",
+            "watch the login fix, tell me when it's no longer stuck",
+            "ping me when the build no longer fails",
+            "tell me if coder never finishes the login fix",
+            "let me know when it stops being blocked",
         ] {
             assert_eq!(read(text), None, "{text}");
         }

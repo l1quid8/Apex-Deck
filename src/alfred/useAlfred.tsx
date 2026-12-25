@@ -95,17 +95,37 @@ export function inverse(record: PersonalAssistantRecord, change: Change): Change
 
 const same = (a: unknown, b: unknown): boolean => a === b || (!!a && !!b && typeof a === "object" && typeof b === "object"
   && [...new Set([...Object.keys(a), ...Object.keys(b)])].every(key => same((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key])));
+/** Saved whole, though each screen changes one field of them. */
+const PARTS = ["budget", "privacy", "brief"];
+const isPart = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object";
+const mergeList = (next: string[], had: string[], has: string[]) => [...has.filter(item => next.includes(item) || !had.includes(item)), ...next.filter(item => !had.includes(item) && !has.includes(item))];
+/** The current fields with only the ones this change made laid over them. Null for an undo with nothing left to put back. */
+function mergePart(want: Record<string, unknown>, old: Record<string, unknown>, cur: Record<string, unknown>, undo: boolean) {
+  const out = { ...cur };
+  let changed = false;
+  for (const key of new Set([...Object.keys(want), ...Object.keys(old)])) {
+    const value = want[key], before = old[key], current = cur[key];
+    if (same(value, before)) continue;
+    if (Array.isArray(value) && Array.isArray(before) && Array.isArray(current)) out[key] = mergeList(value, before, current);
+    else if (undo && !same(before, current)) continue;
+    else out[key] = value;
+    changed = true;
+  }
+  return changed || !undo ? out : null;
+}
 /** `change` was made looking at `base`; say it again against `now`. Lists keep only what was added or
- * taken off, so another device's entries stay. An undo leaves alone whatever has changed since. */
+ * taken off, so another device's entries stay, and so do the other fields of a setting saved whole.
+ * An undo leaves alone whatever has changed since. */
 export function rebase(change: Change, base: PersonalAssistantRecord, now: PersonalAssistantRecord, undo = false): Change {
   const was = inverse(base, change), is = inverse(now, change);
   const merge = (want: object, before: object = {}, current: object = {}): Record<string, unknown> => Object.fromEntries(Object.entries(want).flatMap(([key, value]) => {
     const old = (before as Record<string, unknown>)[key], cur = (current as Record<string, unknown>)[key];
     if (key === "policy") return [[key, merge(value as object, old as object, cur as object)]];
     if (same(old, cur)) return [[key, value]];
-    if (key === "alwaysAsk" || key === "preferences") {
-      const had = old as string[], next = value as string[], has = cur as string[];
-      return [[key, [...has.filter(item => next.includes(item) || !had.includes(item)), ...next.filter(item => !had.includes(item) && !has.includes(item))]]];
+    if (key === "alwaysAsk" || key === "preferences") return [[key, mergeList(value as string[], old as string[], cur as string[])]];
+    if (PARTS.includes(key) && isPart(value) && isPart(old) && isPart(cur)) {
+      const merged = mergePart(value, old, cur, undo);
+      return merged ? [[key, merged]] : [];
     }
     return undo ? [] : [[key, value]];
   }));
@@ -115,6 +135,8 @@ export function rebase(change: Change, base: PersonalAssistantRecord, now: Perso
     ...(change.profile ? { profile: merge(change.profile, was.profile, is.profile) as Change["profile"] } : {}),
   };
 }
+/** Nothing in it, not even inside its policy. */
+const blank = (part?: object): boolean => !part || Object.entries(part).every(([key, value]) => key === "policy" && blank(value as object));
 type Pending = { owner: string; change: Change; base: PersonalAssistantRecord; undo: boolean };
 const ownerOf = (record?: PersonalAssistantRecord | null) => `${record?.hostId}/${record?.id}`;
 
@@ -156,12 +178,14 @@ export function AlfredProvider({ children, ...env }: AlfredEnv & { children: Rea
     return inOrder(async () => {
       try {
         if (!here()) return false;
-        let before = latest.current, sent = pending.change;
+        let before = latest.current, sent = pending.change, skipped = false;
         const write = () => {
           if (laneNow.current.offline) throw new Error(`${machineName} is offline.`);
           const configure = laneNow.current.configureWorkspace; if (!configure) throw new Error(`Update Deck on ${machineName} to change this.`);
           before = latest.current; sent = rebase(pending.change, pending.base, before, pending.undo);
           const { profile, ...rest } = sent;
+          skipped = pending.undo && blank(rest.settings) && blank(profile);
+          if (skipped) return undefined;
           return configure({ expectedRevision: before.revision, ...rest, ...(profile && before.profile ? { profile: { ...before.profile, ...profile } } : {}) });
         };
         // Alfred's own messages move the revision too. Look again and try once more.
@@ -172,6 +196,7 @@ export function AlfredProvider({ children, ...env }: AlfredEnv & { children: Rea
           latest.current = fresh; return write();
         });
         if (!here()) return true;
+        if (skipped) { say("Nothing was put back, because this has changed since"); return true; }
         const next = saved ?? laneNow.current.assistant;
         if (next && next.revision >= latest.current.revision) latest.current = next;
         const undo: Pending | null = undoable && !sent.avatar && !sent.folderGrant ? { owner: pending.owner, change: inverse(before, sent), base: overlay(before, sent), undo: true } : null;

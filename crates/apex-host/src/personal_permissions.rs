@@ -90,6 +90,23 @@ fn full_policy_hash(assistant:&super::PersonalAssistant,op:&OperationSpec)->Stri
         &assistant.machines,&assistant.privacy,assistant.policy.as_ref().map(|p| &p.always_ask)
     )).unwrap_or_default()))
 }
+/// What `full_policy_hash` covered before the Always ask list.
+pub(crate) fn earlier_full_policy_hash(assistant:&super::PersonalAssistant)->String {
+    use sha2::{Digest,Sha256};
+    format!("{:x}",Sha256::digest(serde_json::to_vec(&(
+        assistant.workspace_config_version,&assistant.profile,&assistant.projects,&assistant.allowed_folders,
+        &assistant.machines,&assistant.privacy,&assistant.budget
+    )).unwrap_or_default()))
+}
+/// A Full access marker that an older Deck made for `before`, written for the same
+/// access after the update. Anything on the Always ask list is still held at the run.
+pub(crate) fn carried_marker(before:&super::PersonalAssistant,now:&super::PersonalAssistant,op:&OperationSpec,marker:&str)->Option<String> {
+    let mut auth:Authorization=serde_json::from_str(marker.strip_prefix("permission:")?).ok()?;
+    let policy=auth.grant_id.as_deref()?.strip_prefix("runtime-full:")?;
+    if policy!=earlier_full_policy_hash(before) || !full_access_operation(now,op) {return None}
+    auth.grant_id=Some(format!("runtime-full:{}",full_policy_hash(now,op)));
+    Some(format!("permission:{}",serde_json::to_string(&auth).ok()?))
+}
 /// Authorize a typed native approval under the assistant's standing trust.
 /// Unsupported approvals cannot be upgraded into wider agent privileges.
 pub(crate) fn full_delegated_authority(assistant:&super::PersonalAssistant,op:&OperationSpec,may_spend:bool,spent_or_reserved:u64)->Result<Vec<String>,String> {

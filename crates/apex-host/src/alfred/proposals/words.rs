@@ -201,6 +201,7 @@ fn ask_for(item: &str) -> Option<Ask> {
     const TABLE: &[(Ask, &str, &str)] = &[
         (Ask::Send, "send sending publish publishing deploy deploying email emailing post posting",
          "|anything|something|things|stuff|anything out|anything publicly|anything online|online|email|emails|an email|any email|any emails|message|messages|a message|any message|any messages"),
+        (Ask::Tidy, "trash trashing", "thread|threads|a thread|any thread|any threads|my threads|chat|chats|a chat"),
         (Ask::Delete, "delete deleting erase erasing remove removing trash trashing",
          "|anything|something|things|stuff|file|files|a file|any file|any files|my files|thread|threads|a thread|any thread|any threads|folder|folders|a folder|any folder"),
         (Ask::Commands, "run running execute executing",

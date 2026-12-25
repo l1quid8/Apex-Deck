@@ -113,6 +113,15 @@ fn standing_policy_hash(assistant: &PersonalAssistant, project: &ProjectRef) -> 
     )).expect("serializable assistant policy")))
 }
 
+/// What `standing_policy_hash` covered before the Always ask list.
+fn earlier_standing_policy_hash(assistant: &PersonalAssistant) -> String {
+    format!("{:x}",Sha256::digest(serde_json::to_vec(&(
+        assistant.workspace_config_version,&assistant.profile,&assistant.projects,
+        &assistant.allowed_folders,&assistant.machines,&assistant.privacy,&assistant.budget,
+        assistant.utc_offset_minutes,
+    )).expect("serializable assistant policy")))
+}
+
 fn standing_worker_hash(profiles: &[apex_core::ParticipantConfig], mode: TaskMode) -> String {
     let mut effective=profiles.to_vec();
     effective.sort_by_key(|profile|profile.id.to_string());
@@ -151,6 +160,7 @@ fn standing_authority(assistant: &PersonalAssistant, project: &ProjectRef, profi
         policy_hash:standing_policy_hash(assistant,project),worker_hash:standing_worker_hash(profiles,mode),
         budget_day:assistant.local_day_start(now),remaining_budget_micros:remaining,
         unknown_cost_accepted:assistant.budget.unknown_cost_ok,
+        always_ask:crate::alfred::policy::worker_asks(assistant),
     }))
 }
 
@@ -357,6 +367,22 @@ impl crate::host::Host {
     pub(crate) fn effective_personal_spent_today(&self, assistant: &PersonalAssistant, at: u64) -> u64 {
         let reference=AssistantRef {host_id:assistant.host_id.clone(),assistant_id:assistant.id.clone()};
         assistant.spent_today(at).saturating_add(self.assistant_tasks.standing_spent_or_reserved(&reference,assistant.local_day_start(at)))
+    }
+
+    /// Queued handoffs that an older Deck started under the same Full access keep
+    /// it after the update, and take the Always ask list with them.
+    pub(crate) fn carry_standing_handoffs(&self, before: &PersonalAssistant, now: &PersonalAssistant) -> Result<(),String> {
+        if !crate::personal::permissions::full_access(now) {return Ok(())}
+        let reference=AssistantRef {host_id:now.host_id.clone(),assistant_id:now.id.clone()};
+        self.assistant_tasks.carry_standing(&reference,&earlier_standing_policy_hash(before),|project|standing_policy_hash(now,project),&crate::alfred::policy::worker_asks(now))
+            .map_err(|e|e.to_string())
+    }
+
+    /// Queued handoffs don't keep a permission for unknown costs that was taken back.
+    pub(crate) fn withdraw_unknown_costs(&self, assistant: &PersonalAssistant) {
+        if assistant.budget.unknown_cost_ok {return}
+        let reference=AssistantRef {host_id:assistant.host_id.clone(),assistant_id:assistant.id.clone()};
+        if let Err(why)=self.assistant_tasks.withdraw_unknown_cost(&reference) {eprintln!("Personal assistant handoffs: {why}");}
     }
 
     pub(crate) fn validate_standing_delegation(&self, task: &crate::assistant_tasks::AssistantTask) -> Result<(),String> {

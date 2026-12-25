@@ -6199,3 +6199,111 @@ async fn an_unverified_thread_does_not_stop_a_reply() {
     let mut batch: ProposedTask = serde_json::from_value(serde_json::json!({"tool":rooms::DELETE_MANY,"argv":[THREAD, serde_json::json!([THREAD, "legacy-room"]).to_string()]})).unwrap();
     assert_eq!(f.host.personal_normalize_bulk_delete(&a, &mut batch).err(), Some(legacy));
 }
+
+#[tokio::test]
+async fn what_agents_suggest_in_a_status_answer_waits_for_a_yes() {
+    let asked = "What is the status of the project?";
+    for (reply, waits) in [
+        (r#"{"reply":"Watching it.","schedule":{"goal":"Check disk","argv":["df"],"everyMinutes":5}}"#, true),
+        (r#"{"reply":"On it.","task":{"argv":["touch","suggested"]}}"#, true),
+        (r#"{"reply":"Checking.","task":{"argv":["df"],"everyMinutes":5}}"#, true),
+        (r#"{"reply":"Checking.","task":{"argv":["df"]}}"#, false),
+    ] {
+        let f = Fixture::new(); f.project_chat(crate::personal_workspace::ProjectTools::Full); f.full_access();
+        let accepted = f.host.personal_send(&f.id, "status", asked).unwrap();
+        f.host.change_assistant(&f.id, |a| { a.events.iter_mut().find(|e| e.id == accepted.event_id).unwrap().state = EventState::Processing; Ok(()) }).unwrap();
+        let details = reply_details::CompletedReply { read_for_status: true, ..Default::default() };
+        f.host.commit_reply(&Fake::new(true).tools(), &f.id, &accepted.event_id, asked, parse_reply(reply), saved_reply_fixture("unused").cost, context::Seen { screen: false, report: true }, false, details).unwrap();
+        let a = f.get();
+        assert_eq!(a.tasks.len() + a.schedules.len(), 1, "{reply}");
+        assert!(a.schedules.iter().all(|s| s.status == ScheduleStatus::Proposed), "{reply}");
+        assert!(a.tasks.iter().all(|t| (t.status == TaskStatus::NeedsYou) == waits), "{reply}");
+    }
+}
+
+#[tokio::test]
+async fn a_settings_card_sets_aside_the_job_that_was_waiting_for_start() {
+    let f = Fixture::new(); f.project_chat(crate::personal_workspace::ProjectTools::Full); f.full_access();
+    let draft = |id: &str, missing: &str| -> crate::personal_handoff::PendingHandoff {
+        serde_json::from_value(serde_json::json!({"id":id,"revision":1,"sourceEventId":"pe-0","originalRequest":"Fix login","brief":"Fix login","missing":missing})).unwrap()
+    };
+    f.host.change_assistant(&f.id, |a| { a.pending_handoffs = vec![draft("waiting", "confirm")]; Ok(()) }).unwrap();
+    let fake = Fake::new(true);
+    f.host.personal_send(&f.id, "rule", "Never run scripts without asking me").unwrap();
+    f.drain(&fake.tools()).await;
+    let a = f.get();
+    assert!(a.messages.iter().any(|m| matches!(m.card, Some(crate::alfred::home::Card::Proposal { .. }))));
+    assert!(a.pending_handoffs.is_empty(), "a later yes has nothing old to start");
+    assert!(a.messages.iter().any(|m| m.text.starts_with("I set aside the earlier job")));
+    // A question that is still open stays.
+    f.host.change_assistant(&f.id, |a| { a.pending_handoffs = vec![draft("asking", "thread")]; Ok(()) }).unwrap();
+    f.host.personal_send(&f.id, "rule-2", "Never edit files without asking me").unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(f.get().pending_handoffs.len(), 1);
+}
+
+#[tokio::test]
+async fn helpers_take_turns_only_within_a_daily_limit() {
+    for limited in [false, true] {
+        let f = Fixture::new();
+        f.host.change_assistant(&f.id, |a| {
+            if limited { a.budget.daily_limit_micros = Some(50_000); a.budget.unknown_cost_ok = true; }
+            for id in ["t-1", "t-2"] {
+                a.tasks.push(serde_json::from_value(serde_json::json!({
+                    "id":id,"goal":"Helper: look","completionCriteria":[],"targetHost":"vps-test","fromEvent":"pe-1","assignment":"look",
+                    "maxAttempts":2,"createdAt":0,"updatedAt":0,"class":"read","kind":"helper","runsDone":0,"receipts":[],"status":"queued"
+                })).unwrap());
+            }
+            Ok(())
+        }).unwrap();
+        let claimed = f.host.personal_claim(&Fake::new(true).tools(), &HashSet::new(), usize::MAX, MAX_JOBS).unwrap();
+        assert_eq!(claimed.len(), if limited { 1 } else { 2 }, "limited: {limited}");
+    }
+}
+
+#[tokio::test]
+async fn a_new_time_zone_never_runs_a_daily_schedule_twice_in_one_day() {
+    // Christmas morning: 10:00 in New York, 07:00 in Los Angeles.
+    const AT: u64 = 1_798_210_800_000;
+    const HOUR: u64 = 3_600_000;
+    let f = Fixture::new();
+    for ran in [true, false] {
+        let mut a = f.get();
+        a.timezone = "America/New_York".into(); a.utc_offset_minutes = -300;
+        a.schedules = vec![serde_json::from_value(serde_json::json!({"id":"s-1","goal":"Check disk","argv":["df"],"dailyAt":"08:00","nextAt":AT + 22 * HOUR,"status":"active","createdAt":1,"paramsHash":"h","lastTaskId":ran.then_some("t-1")})).unwrap()];
+        a.tasks = vec![serde_json::from_value(serde_json::json!({"id":"t-1","goal":"Check disk","completionCriteria":[],"targetHost":"vps-test","fromEvent":"schedule:s-1","maxAttempts":2,"createdAt":AT - 2 * HOUR,"updatedAt":AT - 2 * HOUR,"receipts":[],"status":"done"})).unwrap()];
+        retime_schedules(&mut a, AT);
+        assert_eq!(a.schedules[0].next_at, Some(AT + 22 * HOUR), "nothing moves while the zone is the same");
+        a.timezone = "America/Los_Angeles".into(); a.utc_offset_minutes = -480;
+        retime_schedules(&mut a, AT);
+        assert_eq!(a.schedules[0].next_at, Some(if ran { AT + 25 * HOUR } else { AT + HOUR }), "ran today: {ran}");
+    }
+}
+
+#[tokio::test]
+async fn a_full_access_schedule_keeps_running_after_an_update() {
+    let f = Fixture::new(); f.project_chat(crate::personal_workspace::ProjectTools::Full); f.full_access();
+    let fake = Fake::new(true);
+    fake.say(r#"{"reply":"Scheduled.","schedule":{"goal":"Check disk","argv":["df"],"everyMinutes":5}}"#);
+    f.host.personal_send(&f.id, "full-schedule", "Keep doing that every five minutes.").unwrap();
+    f.drain(&fake.tools()).await;
+    let fire = f.get().schedules[0].next_at.unwrap();
+    // As the older Deck saved it: no policy, and a marker over its own fields.
+    f.host.change_assistant(&f.id, |a| {
+        a.policy = None;
+        let earlier = crate::personal::permissions::earlier_full_policy_hash(a);
+        let decision = a.schedules[0].decision.as_mut().unwrap();
+        let mut binding: serde_json::Value = serde_json::from_str(decision.decided_by_event.as_deref().unwrap().strip_prefix("standingFull:").unwrap()).unwrap();
+        let mut marker: serde_json::Value = serde_json::from_str(binding["authorization"].as_str().unwrap().strip_prefix("permission:").unwrap()).unwrap();
+        marker["grantId"] = format!("runtime-full:{earlier}").into();
+        binding["authorization"] = format!("permission:{marker}").into();
+        decision.decided_by_event = Some(format!("standingFull:{binding}"));
+        Ok(())
+    }).unwrap();
+    f.host.personal_tick(fire).unwrap();
+    f.drain(&fake.tools()).await;
+    let a = f.get();
+    assert_eq!(a.schedules[0].status, ScheduleStatus::Active);
+    assert_eq!(fake.runs(), 1);
+    assert!(a.policy.is_some() && !a.messages.iter().any(|m| m.text.starts_with("Paused schedule")));
+}

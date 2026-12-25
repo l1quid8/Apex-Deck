@@ -549,6 +549,14 @@ impl Host {
             if assistant.revision != input.expected_revision {
                 return Err("The assistant changed. Refresh before saving this draft.".into());
             }
+            // Every project is always on now. An older app's list may repeat what is
+            // saved, but one that leaves a project out can't be honoured, so say so.
+            let read_only = profile.as_ref().or(assistant.profile.as_ref()).is_some_and(|p| p.access == apex_core::Access::Read);
+            if let Some(wanted) = input.projects.as_ref().filter(|_| !read_only) {
+                if assistant.projects.iter().any(|b| b.tools != ProjectTools::Off && !wanted.iter().any(|w| w.project == b.project && w.tools != ProjectTools::Off)) {
+                    return Err(format!("{} works in every project now, so one can't be turned off here. Nothing was saved. Update this app, or set its access to Read only.", assistant.name));
+                }
+            }
             let before = assistant.clone();
             if let Some(settings) = settings.as_mut() {
                 if let Some(mut look) = settings.look.take() {
@@ -577,8 +585,7 @@ impl Host {
                 assistant.profile = Some(profile);
                 assistant.workspace_config_version = Some(4);
             }
-            // Older clients still send `projects`. Every thread is always listed and
-            // the access level alone decides the tools, so their list changes nothing.
+            // Every thread is always listed and the access level alone decides the tools.
             self.keep_alfred_projects(assistant);
             if *assistant != before {
                 assistant.revision += 1;
@@ -589,6 +596,7 @@ impl Host {
         })).inspect(|changed| {
             // A running computer turn holds the access it started with.
             let saved = &changed.assistant;
+            self.withdraw_unknown_costs(saved);
             if saved.policy != snapshot.policy || saved.modes != snapshot.modes || saved.privacy != snapshot.privacy || saved.profile != snapshot.profile || saved.projects != snapshot.projects {
                 self.computer.revoke(Some(&thread), None);
             }
