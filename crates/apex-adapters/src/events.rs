@@ -1770,7 +1770,7 @@ pub(crate) fn codex_reset_credits(summary: &Value) -> Option<ResetCredits> {
         })
         .collect();
     credits.sort_by_key(|credit| credit.expires_at.unwrap_or(u64::MAX));
-    Some(ResetCredits { available, credits })
+    Some(ResetCredits { available, credits, account: None })
 }
 
 /// The message of an app server error, with its detail when the message
@@ -2593,7 +2593,7 @@ mod tests {
         assert_eq!(credits.credits.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["soon", "late", "forever"]);
         assert_eq!(credits.credits[0], ResetCredit { id: "soon".into(), title: Some("Full reset".into()), description: None, granted_at: 1790710015, expires_at: Some(1793302015) });
         // Only a count is known.
-        assert_eq!(codex_reset_credits(&json!({ "availableCount": 1, "credits": null })), Some(ResetCredits { available: 1, credits: vec![] }));
+        assert_eq!(codex_reset_credits(&json!({ "availableCount": 1, "credits": null })), Some(ResetCredits { available: 1, credits: vec![], account: None }));
         assert_eq!(codex_reset_credits(&Value::Null), None);
     }
 

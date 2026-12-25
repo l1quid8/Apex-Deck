@@ -743,6 +743,16 @@ fn a_usage_reset_is_only_for_a_provider_a_bot_in_the_chat_uses() {
     // Nothing here runs Codex, so no credit is spent and no app server starts.
     assert!(host.call(json!({"cmd":"room_plan_reset","args":{"room":"r","tool":"codex"}})).unwrap_err().contains("provider"));
     assert!(host.call(json!({"cmd":"room_plan_reset","args":{"room":"missing","tool":"codex","credit":"c1"}})).is_err());
+    // A reset shown for another account stops there. Muse offers none and is never asked for its plan, so no provider is contacted.
+    let muse = json!({ "id": "m", "display_name": "m", "persona": "", "access": "read", "backend": { "kind": "agent", "tool": "muse", "model": null } });
+    host.call(json!({"cmd":"room_create","args":{"id":"s","participants":[muse],"options":RoomOptions::default(),"cwd":null}})).unwrap();
+    for (cmd, mut args) in [("room_plan_reset", json!({"room":"s","tool":"muse","credit":"c1"})), ("usage_plan_reset", json!({"tool":"muse","credit":"c1"}))] {
+        assert!(host.call(json!({"cmd":cmd,"args":args.clone()})).unwrap_err().contains("only Codex and Claude"));
+        args["account"] = json!("another");
+        assert!(host.call(json!({"cmd":cmd,"args":args.clone()})).unwrap_err().contains("another account is signed in"), "{cmd}");
+        args["account"] = json!("");
+        assert!(host.call(json!({"cmd":cmd,"args":args})).unwrap_err().contains("can't tell which account"), "{cmd}");
+    }
     drop(host);
     std::fs::remove_dir_all(data).unwrap();
 }

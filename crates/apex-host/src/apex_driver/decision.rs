@@ -4,6 +4,7 @@
 //! loop also aborts this task on any interrupt, so a stale task does nothing.
 mod admission;
 mod carry;
+mod consent;
 mod desk;
 mod direct;
 mod explain;
@@ -2413,7 +2414,16 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             core.pending_step = step_act || ordinary;
             core.pending_scroll = scroll_act;
         }
-        let receipt = confirm_and_act(run, gen, view, Dispatch::Model(bound), &sentence, &ask, value.as_deref(), None, arm, frame_before, refreshed).await;
+        // Playing, going back and choosing a result are looking around. A press or a Return the words name may be the one that pays.
+        let pays = matches!(selection, None | Some(progress::Selection::Switch { .. })) && search.is_none() && {
+            let pressed = match &proposal.verb {
+                Verb::Click { target } => find_element(&observation, target),
+                Verb::ClickAt { at } => admission::innermost(&observation, *at),
+                _ => None,
+            };
+            risk::may_pay(&proposal.verb, pressed, &observation)
+        };
+        let receipt = confirm_and_act(run, gen, view, Dispatch::Model(bound, pays), &sentence, &ask, value.as_deref(), None, arm, frame_before, refreshed).await;
         {
             let mut core = run.core.lock().unwrap();
             if core.planning_generation == gen {
@@ -2666,7 +2676,8 @@ async fn submit(run: &Run, gen: u64, keys: &str) -> Option<()> {
     run.deps.activity.log("submit", json!({}));
     let proposal = Proposal { view, verb: Verb::PressKey { keys: keys.into() }, note: None };
     let doing = format!("Pressing {key}");
-    let receipt = confirm_and_act(run, gen, view, Dispatch::Submit(&proposal), &doing, &ask, None, Some(&target), false, frame_before, None).await?;
+    let pays = risk::may_pay(&proposal.verb, None, &observation);
+    let receipt = confirm_and_act(run, gen, view, Dispatch::Submit(&proposal, pays), &doing, &ask, None, Some(&target), false, frame_before, None).await?;
     match receipt.status {
         // Said only when the Return was seen to go in (review of 26332ff5: a verified receipt with no effect).
         ReceiptStatus::Verified if receipt.effects >= 1 =>
@@ -2726,8 +2737,7 @@ enum Handoff {
 /// One native open: supervised access, budget, ⌘↵ (or Autopilot), the helper's prepared request,
 /// then `driver/navigate`. It neither needs a bound window nor authorizes a keystroke, and never
 /// exposes the request or any window to a model. `None` means the goal already ended.
-/// `must_ask`: waits for ⌘↵ even under Autopilot.
-async fn handoff(run: &Run, gen: u64, fields: Value, ask: &str, verb: &str, must_ask: bool) -> Option<Handoff> {
+async fn handoff(run: &Run, gen: u64, fields: Value, ask: &str, verb: &str) -> Option<Handoff> {
     let initial_caps = (run.deps.caps)();
     let (profile, rev, budget) = {
         let core = run.core.lock().unwrap();
@@ -2756,7 +2766,7 @@ async fn handoff(run: &Run, gen: u64, fields: Value, ask: &str, verb: &str, must
         run.end(gen, "warn", "navigate_prepare_failed", "I couldn't prepare that request");
         return None;
     }
-    let (id, autopilot) = confirm_action(run, gen, ask, Some((fields, rev)), false, must_ask).await?;
+    let (id, autopilot) = confirm_action(run, gen, ask, Some((fields, rev)), false, false).await?;
     if !allowed() || (autopilot && !(run.deps.caps)().autopilot) {
         let _ = run.rpc.fence(false, gen, rev).await;
         run.end(gen, "warn", "access_changed", "Access changed, so I stopped");
@@ -2809,7 +2819,7 @@ async fn navigate(run: &Run, gen: u64, cancel: watch::Receiver<bool>, request: R
     }
     let ask = format!("Open {domain} in {}?", nav.browser);
     let fields = json!({"browser":nav.browser, "url":nav.url.as_str()});
-    match handoff(run, gen, fields, &ask, "navigate", false).await? {
+    match handoff(run, gen, fields, &ask, "navigate").await? {
         Handoff::Front => {}
         Handoff::Behind => return run.end(gen, "warn", "navigate_background", &format!("Opened in {}, but it's behind other windows", nav.browser)),
         Handoff::FocusUnknown => return run.end(gen, "warn", "navigate_focus_unknown", &format!("I couldn't verify that {} came forward", nav.browser)),
@@ -2934,7 +2944,7 @@ async fn finish_back(run: &Run, gen: u64, request: &BackRequest, baseline: u32) 
 /// Bring an installed app forward (⌘↵, or Autopilot). Ends the goal and returns `None` unless it came to the front.
 async fn forward_app(run: &Run, gen: u64, bundle: &str, name: &str) -> Option<()> {
     let fields = json!({"app_bundle":bundle});
-    match handoff(run, gen, fields, &format!("Open {name}?"), "launch", false).await? {
+    match handoff(run, gen, fields, &format!("Open {name}?"), "launch").await? {
         Handoff::Front => {}
         Handoff::Behind => return run.end(gen, "warn", "launch_background", &format!("Opened {name}, but it's behind other windows")),
         Handoff::FocusUnknown => return run.end(gen, "warn", "launch_focus_unknown", &format!("I couldn't verify that {name} came forward")),
@@ -2946,9 +2956,9 @@ async fn forward_app(run: &Run, gen: u64, bundle: &str, name: &str) -> Option<()
 
 /// Bring exactly one listed window forward. `Some(false)`: it was refused, is behind, or can't be told, and the
 /// planner looks again. `None`: the goal already ended (access, budget, a declined ⌘↵).
-async fn forward_window(run: &Run, gen: u64, bundle: &str, name: &str, pid: u32, window: u32, ask: bool) -> Option<bool> {
+async fn forward_window(run: &Run, gen: u64, bundle: &str, name: &str, pid: u32, window: u32) -> Option<bool> {
     let fields = json!({"app_bundle":bundle,"pid":pid,"window":window});
-    let done = handoff(run, gen, fields, &format!("Switch to {name}?"), "launch", ask).await?;
+    let done = handoff(run, gen, fields, &format!("Switch to {name}?"), "launch").await?;
     Some(matches!(done, Handoff::Front))
 }
 
@@ -3039,7 +3049,7 @@ async fn launch_app(run: &Run, gen: u64, cancel: watch::Receiver<bool>, plan: su
     drive(run, gen, cancel).await
 }
 
-/// `must_ask`: a consequential or unclear step (`risk`) waits for ⌘↵ under Autopilot too.
+/// `must_ask`: a step that may cost money (`risk`) waits for ⌘↵ under Autopilot too.
 /// `typed`: this is the Return after a verified edit, so a declined or expired cue says the text stayed typed.
 async fn confirm_action(
     run: &Run, gen: u64, ask: &str, navigation: Option<(Value, u64)>, typed: bool, must_ask: bool,
@@ -3173,11 +3183,12 @@ async fn await_published_cue(run: &Run, gen: u64, action_id: &str, typed: bool,
 }
 
 enum Dispatch<'a> {
-    Model(admission::Bound<'a>),
-    /// `bool`: this step waits for ⌘↵ even under Autopilot (`risk`). An exact command never needs it: the person named
-    /// that very step, and the Host proved it.
+    /// An exact command: the person named that very step, and the Host proved it. `bool`: it may cost money, so it waits
+    /// for ⌘↵ even under Autopilot. Nothing else does.
+    Model(admission::Bound<'a>, bool),
+    /// A planned step the person asked for (`risk`). `bool`: as above.
     Planned(admission::Bound<'a>, bool),
-    Submit(&'a Proposal),
+    Submit(&'a Proposal, bool),
     Direct(&'a direct::Ready),
 }
 
@@ -3213,19 +3224,19 @@ async fn confirm_and_act(
 ) -> Option<Receipt> {
     let local = match &dispatch { Dispatch::Direct(request) => Some(request.kind), _ => None };
     let planned = matches!(&dispatch, Dispatch::Planned(..));
-    let must_ask = matches!(&dispatch, Dispatch::Planned(_, true));
+    let must_ask = matches!(&dispatch, Dispatch::Planned(_, true) | Dispatch::Model(_, true) | Dispatch::Submit(_, true));
     let (wire, verb) = match dispatch {
         Dispatch::Planned(bound, _) if submit_into.is_none() && !arm && refreshed.is_none() => {
             let (wire,verb) = bound.wire()?;
             (wire,Some(verb))
         }
-        Dispatch::Model(bound) if submit_into.is_none() => {
+        Dispatch::Model(bound, _) if submit_into.is_none() => {
             let (wire,verb) = bound.wire()?;
             (wire,Some(verb))
         }
-        Dispatch::Submit(p) if submit_into.is_some() && value.is_none() && !arm && refreshed.is_none() =>
+        Dispatch::Submit(p, _) if submit_into.is_some() && value.is_none() && !arm && refreshed.is_none() =>
             (act_json(p)?,Some(&p.verb)),
-        Dispatch::Submit(_) | Dispatch::Model(_) | Dispatch::Planned(..) => return None,
+        Dispatch::Submit(..) | Dispatch::Model(..) | Dispatch::Planned(..) => return None,
         Dispatch::Direct(d) if value.is_none() && !arm && submit_into.is_none() && refreshed.is_none()
             && run.search_origin.get().is_none() && run.search_page.get().is_none() && run.back.get().is_none() =>
                 (d.proposal(view)?,None),

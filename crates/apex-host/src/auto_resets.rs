@@ -773,7 +773,7 @@ impl Provider for Live<'_> {
     }
 
     async fn spend(&self, tool: AgentTool, account: &str, credit: &str, key: &str) -> Result<ResetOutcome, ResetFailure> {
-        let (reply, _) = self.host.spend_reset(tool, Some(credit.to_string()), Some(key.to_string()), Some(account)).await?;
+        let (reply, _) = self.host.spend_reset(tool, Some(credit.to_string()), Some(key.to_string()), Some(account), None).await?;
         Ok(match reply.outcome {
             UsageResetOutcome::Reset => ResetOutcome::Reset,
             UsageResetOutcome::NothingToReset => ResetOutcome::NothingToReset,
