@@ -149,6 +149,32 @@ final class LiveHelperBackendTests: XCTestCase {
     }
   }
 
+  /// A native field selects all it holds when it takes the keyboard. "Type urgent into Title" must not lose "Dentist".
+  func testTypingIntoABoxThatSelectsEverythingKeepsWhatItHeld() throws {
+    func run(_ selection: @escaping (Double, Bool) -> Int??, moves: Bool = true, stops: Bool = false) -> (moved: Int, code: String?, time: Double) {
+      var time = 0.0, moved = 0
+      do {
+        try LiveHelperBackend.keepText(stillOpen: { if stops { throw LiveNotDelivered(code: "fence_closed") } },
+          selected: { selection(time, moved > 0) }, toEnd: { moved += 1; return moves }, now: { time }, sleep: { time += $0 })
+        return (moved, nil, time)
+      } catch { return (moved, (error as? LiveNotDelivered)?.code, time) }
+    }
+    // Focus lands late with everything selected; the cursor moves once and is seen there before anything is typed.
+    var r = run { time, moved in time < 0.06 ? .none : .some(moved && time >= 0.1 ? 0 : 7) }
+    XCTAssertEqual(r.moved, 1); XCTAssertNil(r.code); XCTAssertGreaterThanOrEqual(r.time, 0.1)
+    // Nothing selected, or a box that doesn't say: typed at its cursor, as before.
+    for length in [0, nil] as [Int?] { r = run { _, _ in .some(length) }; XCTAssertEqual(r.moved, 0); XCTAssertNil(r.code) }
+    // It won't move, or never shows that it did: nothing is typed.
+    r = run({ _, _ in .some(7) }, moves: false); XCTAssertEqual(r.code, "selection_failed")
+    r = run { _, _ in .some(7) }; XCTAssertEqual(r.code, "selection_unverified"); XCTAssertEqual(r.moved, 1)
+    // Stop wins, and a keyboard that never arrives is left to the check before the first key.
+    r = run({ _, _ in .some(7) }, stops: true); XCTAssertEqual(r.code, "fence_closed"); XCTAssertEqual(r.moved, 0)
+    r = run { _, _ in .none }; XCTAssertNil(r.code); XCTAssertEqual(r.moved, 0); XCTAssertLessThanOrEqual(r.time, 0.55)
+    XCTAssertTrue(LiveHelperBackend.startsOver(role: "AXTextField", subrole: "", label: "Address and search bar"))
+    XCTAssertTrue(LiveHelperBackend.startsOver(role: "AXTextField", subrole: "AXSearchField", label: "Search"))
+    XCTAssertFalse(LiveHelperBackend.startsOver(role: "AXTextField", subrole: "", label: "Address line 1"))
+  }
+
   func testReplacementRefusesSelectionOrTextChangedDuringPreflight() {
     for changeSelection in [true, false] {
       var ready = false, posted = 0
@@ -316,6 +342,31 @@ final class LiveHelperBackendTests: XCTestCase {
     // Once the blinking stopped, the same cells count again.
     (decisions, _) = blinking(until: 6)
     XCTAssertFalse(decisions.advance(off, at: 6.2)); XCTAssertTrue(decisions.advance(on, at: 9))
+  }
+
+  /// Live on 2026-12-22: TextEdit's cursor fades, so ten looks a second almost never see the same shade twice, and the
+  /// window counted as changed four times a second for as long as a task lasted.
+  func testAFadingCursorIsKnownAfterOneBlinkWhateverShadeEachLookCatches() {
+    let paper = [UInt8](repeating: 245, count: 96 * 64)
+    func shade(_ now: Double) -> UInt8 {
+      let phase = now.truncatingRemainder(dividingBy: 1.07)
+      let ink = phase < 0.45 ? 1 : phase < 0.62 ? 1 - (phase - 0.45) / 0.17 : phase < 0.9 ? 0 : (phase - 0.9) / 0.17
+      return UInt8(245 - 190 * ink)
+    }
+    var decisions = LiveCapture.DecisionFrames(), news = [Double]()
+    for tick in 0..<80 {
+      let now = Double(tick) * 0.101
+      var frame = paper
+      frame[3000] = shade(now); frame[3001] = UInt8(245 - (245 - Int(shade(now))) / 3)
+      if decisions.advance(frame, at: now) { news.append(now) }
+    }
+    XCTAssertLessThanOrEqual(news.last ?? 0, 2.2, "\(news)")
+    // Words appearing beside it, or anywhere else, are news at once.
+    for cell in [3002, 10] {
+      var known = decisions, frame = paper
+      frame[cell] = 90
+      XCTAssertTrue(known.advance(frame, at: 8.1), "\(cell)")
+    }
   }
 
   func testPlannerRejectsAmbiguousEvidenceAndBroadLowContrastChanges() {
@@ -1316,6 +1367,25 @@ final class LiveHelperBackendTests: XCTestCase {
     XCTAssertEqual(pinned([2, 6]), "field_focus_changed")  // during the role read after it
     XCTAssertEqual(pinned([nil]), "field_focus_changed")
     XCTAssertEqual(pinned([2, 2], refuses: [2]), "field_focus_changed")  // the field stopped taking text
+  }
+
+  /// Typing replaces what is selected, so a box says so, and one that can't be read says nothing.
+  func testABoxSaysWhereItsCursorIsAndWhetherItTakesALineAsText() {
+    func caret(_ role: String = "AXTextArea", _ value: String? = "Agenda", _ selection: [Int]? = [6, 0], editable: Bool = true,
+      enabled: Bool? = nil, places: Int? = nil, insertable: Bool = true) -> String? {
+      LiveHelperBackend.caret(role: role, state: .init(exact: LiveExact(role: role, subrole: "", label: "", value: value, enabled: enabled,
+        title: nil, description: nil), selection: selection, editable: editable), places: places, insertable: { insertable })
+        .map { $0.at.rawValue + ($0.lines ? " lines" : "") }
+    }
+    XCTAssertEqual([caret(), caret("AXTextArea", "Agenda", [0, 0]), caret("AXTextArea", "Agenda", [3, 0]), caret("AXTextArea", "", [0, 0])],
+      ["end lines", "start lines", "middle lines", "end lines"])
+    XCTAssertEqual([caret("AXTextArea", "Agenda", [0, 6]), caret("AXTextArea", "Agenda", [0, 3]), caret(places: 1), caret(places: 2)],
+      ["all", "selection", "end lines", "selection"], "typing goes into each of several cursors")
+    XCTAssertEqual(caret(insertable: false), "end", "a web page's box takes no line as text")
+    XCTAssertEqual(caret("AXTextField"), "end")
+    for unknown in [caret("AXTextArea", nil), caret("AXTextArea", "Agenda", nil), caret(editable: false), caret(enabled: false),
+      caret("AXTextArea", "ab", [2, 5]), caret("AXTextArea", "ab", [3, 0]), caret("AXTextArea", "ab", [-1, 0]),
+      caret("AXTextArea", "ab", [0, Int.max])] { XCTAssertNil(unknown) }
   }
 
   /// Primitive review of the 0a262acf candidate: the drift check compared the signature, whose value is cleaned and

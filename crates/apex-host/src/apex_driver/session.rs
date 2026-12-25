@@ -919,6 +919,12 @@ impl Core {
     /// Something was seen to go in, or the person said to go on: automatic resume starts counting again.
     pub(super) fn resumes_reset(&mut self) { self.resumes = 0; }
 
+    /// The person asked for this, or said to go on. An Escape from before that no longer counts.
+    pub(super) fn asked_again(&mut self) {
+        self.resumes_reset();
+        self.begun = std::time::Instant::now();
+    }
+
     /// Every act this session sent, settled or not.
     pub(super) fn acts_sent(&self) -> u32 { self.effects.saturating_add(self.unresolved_effects) }
 
@@ -1018,7 +1024,6 @@ impl Core {
     /// pending proposal's cue. Returns the cue that was cleared, if any.
     pub(super) fn interrupt(&mut self) -> Option<String> {
         self.planning_generation += 1;
-        self.begun = std::time::Instant::now();
         self.panel.cancel();
         self.acting = false;
         let cue = self.cue.take()?;
@@ -1131,10 +1136,8 @@ impl Preview {
                 self.phase = Paused;
                 effect = Some(Effect::Interrupt);
             }
-            (Paused | Ready, "mute") => {
-                self.muted = true;
-                effect = Some(Effect::Interrupt);
-            }
+            // Only the microphone goes off: speech stops a running task by itself (`onset`).
+            (Paused | Ready, "mute") => self.muted = true,
             (Paused | Ready, "unmute") => self.muted = false,
             (Ready, "text" | "goal") => {
                 let app = match (request.app_pid, request.app_bundle) {

@@ -6065,7 +6065,7 @@ mod live {
     }
 
     const UNCLEAR: &str = "I couldn't tell exactly what to do around Return, so I didn't do anything. Ask for one step and Return, like type “hi” and press enter";
-    const CLICK_RETURN: &str = "I can't press Return right after a click, because I can't confirm where it would go, so I didn't do anything. Type something and press enter instead, like type “hi” and press enter";
+    const CLICK_RETURN: &str = "I can't confirm where Return would go right after a click, so I didn't do anything. Try something like type “hi” and press enter";
 
     /// A request's shape, compactly: "free", "draft", "unclear", or its steps ("key:minus>return",
     /// "return>click:ok", "typed:v1>shift+return"; a click lists every reading of its name with "|").

@@ -127,6 +127,11 @@ pub enum Verb {
     AskPerson { question: String },
     /// Planned tasks only: a thing the person named is not there.
     NotFound { what: String },
+    /// Planned tasks only: a line break where the cursor is. The host turns it into `TypeText`; it is put in as text, so
+    /// no Return is ever pressed for it.
+    NewLine,
+    /// Planned tasks only: open one listed folder or document the way a double-click does.
+    OpenItem { target: String },
     Wait { predicate: WaitPredicate, target: Option<String>, seconds: u8 },
     Ask { reason: AskReason, candidates: Vec<String> },
     Finish { refs: Vec<String> },
@@ -281,7 +286,7 @@ pub fn decode_planned_steps(bytes: &[u8]) -> Result<Vec<Proposal>, ProposalError
         step.push(("view".into(), Strict::Num(Num::Uint(view))));
         let mut proposal = build(step, true)?;
         if chained && !matches!(proposal.verb, Verb::Click { .. } | Verb::Scroll { .. } | Verb::ReplaceField { .. }
-            | Verb::TypeText { .. } | Verb::TypeWords { .. } | Verb::PressKey { .. } | Verb::Wait { target: None, .. }) {
+            | Verb::TypeText { .. } | Verb::TypeWords { .. } | Verb::NewLine | Verb::OpenItem { .. } | Verb::PressKey { .. } | Verb::Wait { target: None, .. }) {
             return Err(E::BadValue);
         }
         proposal.note = proposal.note.or_else(|| note.clone());
@@ -485,7 +490,7 @@ fn build(mut f: Fields, planned: bool) -> Result<Proposal, ProposalError> {
         Strict::Str(s) => s,
         _ => return Err(E::BadValue),
     };
-    let planned_only = matches!(verb_name.as_str(), "open_app" | "switch_window" | "not_found");
+    let planned_only = matches!(verb_name.as_str(), "open_app" | "switch_window" | "not_found" | "new_line" | "open_item");
     if !PROPOSAL_VERBS.contains(&verb_name.as_str()) && !(planned && planned_only) {
         return Err(E::UnknownVerb);
     }
@@ -512,6 +517,8 @@ fn build(mut f: Fields, planned: bool) -> Result<Proposal, ProposalError> {
         "open_app" => &["view", "name"],
         "switch_window" => &["view", "window"],
         "not_found" => &["view", "what"],
+        "new_line" => &["view"],
+        "open_item" => &["view", "ref"],
         "wait" => &["view", "predicate", "ref", "seconds"],
         "ask" if question => &["view", "question"],
         "ask" => &["view", "reason", "candidates"],
@@ -563,6 +570,8 @@ fn build(mut f: Fields, planned: bool) -> Result<Proposal, ProposalError> {
             Verb::SwitchWindow { window }
         }
         "not_found" => Verb::NotFound { what: plain_words(need(&mut f, "what")?, NOT_FOUND_MAX)? },
+        "new_line" => Verb::NewLine,
+        "open_item" => Verb::OpenItem { target: element_ref(need(&mut f, "ref")?)? },
         "ask" if question => Verb::AskPerson { question: plain_words(need(&mut f, "question")?, QUESTION_MAX)? },
         "replace_field" if words.is_some() => Verb::TypeWords {
             target: Some(element_ref(need(&mut f, "ref")?)?),
@@ -859,6 +868,36 @@ pub struct Element {
     /// never sent to a model.
     #[serde(default, skip_serializing)]
     pub sidebar: bool,
+    /// It has the keyboard.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub focused: bool,
+    /// A row, or a file's icon, that is selected in its list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub selected: bool,
+    /// Where the cursor is in the box that has the keyboard, when the helper could read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caret: Option<Cursor>,
+    /// That box holds lines of text and takes a line break as text, without a Return being pressed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lines: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, DeriveDe)]
+#[serde(rename_all = "snake_case")]
+pub enum Cursor {
+    /// Nothing is selected: typing adds text there. An empty box counts as its end.
+    Start,
+    Middle,
+    End,
+    /// Something is selected: typing replaces that.
+    Selection,
+    /// All of it is selected.
+    All,
+}
+
+impl Cursor {
+    /// Typing here replaces nothing.
+    pub fn plain(self) -> bool { matches!(self, Self::Start | Self::Middle | Self::End) }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, DeriveDe)]
@@ -950,6 +989,8 @@ mod tests {
             (r#"{"verb":"ask","view":4,"question":"Which report: A or B?"}"#,
                 Verb::AskPerson { question: "Which report: A or B?".into() }),
             (r#"{"verb":"not_found","view":4,"what":"Budget 2027.pdf"}"#, Verb::NotFound { what: "Budget 2027.pdf".into() }),
+            (r#"{"verb":"new_line","view":4}"#, Verb::NewLine),
+            (r#"{"verb":"open_item","view":4,"ref":"e12"}"#, Verb::OpenItem { target: "e12".into() }),
         ] {
             assert_eq!(decode_planned(doc.as_bytes()).unwrap().verb, verb, "{doc}");
             assert_eq!(decode_planned_steps(doc.as_bytes()).unwrap()[0].verb, verb, "{doc}");

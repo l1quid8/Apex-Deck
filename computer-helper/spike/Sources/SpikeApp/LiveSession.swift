@@ -1224,7 +1224,7 @@ final class LiveSession: @unchecked Sendable {
       act = .replace(ref: ref, text: typed)
     case .typeText(let ref, let typed):
       // Second, independent check; the multi-line rule applies to this verb only.
-      guard LivePolicy.typeTextOK(typed) else { return fail("refused", "bad_value") }
+      guard LivePolicy.typeTextOK(typed) || ref == nil && typed == LivePolicy.newLine else { return fail("refused", "bad_value") }
       act = .typeText(ref: ref, text: typed)
     case .typeTextAt(let at, let typed):
       guard LivePolicy.typeTextOK(typed) else { return fail("refused", "bad_value") }
@@ -1286,9 +1286,9 @@ final class LiveSession: @unchecked Sendable {
       let final = gate()
       guard final.open else { return fail("refused", "fence_closed") }
       guard holds(decisionFrame,final.frame) else { return fail("stale", "frame_changed") }
-      // The picture in which the words beside the control were last read again. Once each, so that the last checks of
-      // the control itself are not left behind by slower reads.
-      var reread: UInt64?
+      // The picture in which the words beside the control were last read: the look the step was chosen on, then again
+      // after each repaint. Once each, so that the last checks of the control itself are not left behind by slower reads.
+      var reread: UInt64? = decisionFrame.revision
       let changed = try backend.deliver(act, view: view, id: id) { sent in
         // Read before the gate, so Stop or a takeover during these reads still counts.
         if !sent, let beside {

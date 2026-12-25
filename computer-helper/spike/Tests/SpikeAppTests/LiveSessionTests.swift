@@ -1300,6 +1300,17 @@ final class LiveSessionTests: XCTestCase {
 
   private let typing: [String: Any] = ["verb": "type_text", "view": 1, "value": "v1"]
 
+  func testALineBreakByItselfGoesOnlyWhereTheCursorIs() {
+    ready()
+    XCTAssertEqual(act(["verb": "type_text", "view": 1, "ref": "e2", "value": "v1"], value: "\n", id: action2)["detail"] as? String, "bad_value")
+    for hidden in ["a\n", "\n\n", "\r", "\t"] {
+      XCTAssertEqual(act(typing, value: hidden, id: action2)["detail"] as? String, "bad_value", hidden.debugDescription)
+    }
+    XCTAssertTrue(backend.delivered.isEmpty)
+    XCTAssertEqual(act(typing, value: "\n", id: action2)["status"] as? String, "verified")
+    XCTAssertEqual(backend.delivered, [.typeText(ref: nil, text: "\n")])
+  }
+
   func testATypingStepTheHostArmsBindsItsReturnAndListensForInput() {
     ready()
     XCTAssertEqual(act(typing, value: "hello", id: action2, arm: true)["status"] as? String, "verified")

@@ -19,6 +19,18 @@ pub(super) fn same_place(old: &Observation, new: &Observation) -> bool {
         && new.elements.iter().filter(modal).all(|e| count(new, e) <= count(old, e))
 }
 
+/// The keyboard is in the same place on both looks, or neither says where. A box is known by its name, and by where it is
+/// when another has the same one.
+pub(super) fn same_hands(old: &Observation, new: &Observation) -> bool {
+    match (super::risk::focused(old), super::risk::focused(new)) {
+        (Some(a), Some(b)) => a.role == b.role && a.label == b.label
+            && (near(a, b) || new.elements.iter().filter(|e| e.role == b.role && e.label == b.label).count() == 1 && !a.label.trim().is_empty()
+                || a.frame[0].abs_diff(b.frame[0]) <= SLACK as u64 && a.frame[1].abs_diff(b.frame[1]) <= SLACK as u64),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// The chosen step as it applies to `new`, or `None` when it must not be performed as chosen.
 /// `still`: the window has not repainted between the looks.
 pub(super) fn carry(verb: &Verb, old: &Observation, new: &Observation, still: bool) -> Option<Verb> {
@@ -26,7 +38,7 @@ pub(super) fn carry(verb: &Verb, old: &Observation, new: &Observation, still: bo
     match &mut out {
         // Scrolling the area at the same spot is the same step, whatever has moved inside it.
         Verb::Scroll { target, .. } => *target = find(target, old, new, Inside::Any)?.element_ref.clone(),
-        Verb::Click { target } => {
+        Verb::Click { target } | Verb::OpenItem { target } => {
             let found = find(target, old, new, Inside::Same(still))?;
             if !still && !speaks_for_same(old, listed(old, target)?, new, found) {
                 return None;
@@ -65,6 +77,7 @@ pub(super) fn carry(verb: &Verb, old: &Observation, new: &Observation, still: bo
         }
         // No target: only the place can be checked.
         Verb::PressKey { .. }
+        | Verb::NewLine
         | Verb::TypeText { target: None, .. }
         | Verb::TypeWords { target: None, .. }
         | Verb::Inspect { target: Target::Crop(_) }
@@ -170,6 +183,18 @@ pub(super) fn row_words<'a>(obs: &'a Observation, e: &Element) -> Vec<&'a str> {
     within.sort_by_key(|x| x.role == "AXImage");
     whole.iter().chain(&within).flat_map(|x| [Some(x.label.trim()), x.value.as_deref().map(str::trim)]).flatten()
         .filter(|s| s.chars().any(char::is_alphabetic)).collect()
+}
+
+/// What an item is called: its own words, or else the first ones in the row it sits in.
+pub(super) fn called<'a>(obs: &'a Observation, e: &'a Element) -> &'a str {
+    if !says(e).is_empty() { return says(e) }
+    if let Some(first) = row_words(obs, e).first() { return first }
+    let (cx, cy) = (e.frame[0].saturating_add(e.frame[2] / 2), e.frame[1].saturating_add(e.frame[3] / 2));
+    obs.elements.iter().filter(|x| matches!(x.role.as_str(), "AXRow" | "AXCell" | "AXOutlineRow") && {
+        let [x0, y0, w, h] = x.frame;
+        x0 <= cx && cx < x0.saturating_add(w) && y0 <= cy && cy < y0.saturating_add(h)
+    }).min_by_key(|x| x.frame[2].saturating_mul(x.frame[3]))
+        .and_then(|row| Some(says(row)).filter(|s| !s.is_empty()).or_else(|| row_words(obs, row).first().copied())).unwrap_or("")
 }
 
 /// The element `id` named in `old`, as it appears in `new`. A lone match may have moved; where either look holds
@@ -283,7 +308,7 @@ mod tests {
             frame,
             value: None,
             actions: vec!["press".into()],
-            sidebar: false,
+            sidebar: false, focused: false, selected: false, caret: None, lines: false,
         }
     }
 

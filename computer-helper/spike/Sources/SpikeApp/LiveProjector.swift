@@ -55,7 +55,7 @@ final class LiveProjector {
   /// part of it: whether it may be read at all depends on the role.
   struct NodeRead {
     static let keys = [kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXTitleAttribute,
-      kAXDescriptionAttribute, kAXEnabledAttribute, kAXChildrenAttribute]
+      kAXDescriptionAttribute, kAXEnabledAttribute, kAXChildrenAttribute, kAXSelectedAttribute]
     let element: AXUIElement
     private var answers: [String: (AXError, CFTypeRef?)] = [:]
 
@@ -157,6 +157,7 @@ final class LiveProjector {
         node.titleRead = title; node.descriptionRead = description
         if LiveArea<AXUIElement>.recorded.contains(role) { node.area = area }
         node.sidebar = Self.picksPage(role: role, frame: f, side: side)
+        node.selected = Self.picked.contains(role) && seen.attr(kAXSelectedAttribute) as? Bool == true
         nodes.append(node)
       }
       let children = practiceTables && role == "AXTable" ? kAXVisibleRowsAttribute : kAXChildrenAttribute
@@ -205,6 +206,9 @@ final class LiveProjector {
   static func foldedAway(_ role: String, _ frame: CGRect?) -> Bool {
     ["AXCell", "AXRow"].contains(role) && frame?.height == 0
   }
+
+  /// What a list says is selected: its rows, or in a list of icons the icons.
+  static let picked: Set<String> = ["AXRow", "AXCell", "AXImage"]
 
   /// Where a node is with respect to the window's sidebar: nowhere near it, in the pane that may hold it (up to this x),
   /// in the list itself, or in a row of it with this frame.

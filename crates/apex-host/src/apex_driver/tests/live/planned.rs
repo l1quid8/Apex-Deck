@@ -385,3 +385,21 @@ async fn a_button_is_not_pressed_twice_alone() {
         assert_eq!(r.count("driver/act"), 1);
     }
 }
+
+/// Nobody answered in time. Only that step is skipped: the task keeps its place, says so, and goes on when told to.
+#[tokio::test]
+async fn an_approval_nobody_answered_holds_the_task_instead_of_ending_it() {
+    let mut r = planned(|n, r| {
+        if n == 1 { assert!(r.planned.as_ref().unwrap().iter().any(|l| l.contains("didn't answer in time")), "{:?}", r.planned) }
+        if n == 0 { press("e2") } else { done() }
+    }, world(library, ok), true).await;
+    r.core.lock().unwrap().cue_window = Duration::from_millis(200);
+    goal(&mut r.app, "I'm finished with this place, get rid of my profile here").await;
+    let seen = r.app.until(|v| v["phase"] == "held").await;
+    assert!(seen.iter().any(|v| v["event"] == "confirm_cleared" && v["outcome"] == "expired"), "{seen:?}");
+    assert_eq!(last_shelf(&seen), "I waited for your OK and didn't do that step · Type to continue");
+    assert!(r.core.lock().unwrap().goal.is_some(), "the task is kept");
+    r.app.send("continue", json!({})).await;
+    r.app.goal_over().await;
+    assert_eq!((r.count("driver/act"), r.decider.calls.load(Ordering::SeqCst)), (0, 2));
+}

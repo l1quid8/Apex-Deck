@@ -996,13 +996,16 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       }
     }
     let scene = capture.revisions.scene
+    // Read once, so what the look says about the keyboard is exactly what a key sent on it is held to.
+    let focus = focusedElement(t), held = focus.flatMap { focusState($0) }, cursor = caret(focus, held)
+    read = LiveProjector.Read(nodes: LiveObservationBuilder.placed(read.nodes, focus: focus, caret: cursor?.at,
+      lines: cursor?.lines == true, same: Self.identical), ax: read.ax, imageSafe: read.imageSafe)
     let observation = try projector.project(view: view, scene: scene, app: appName, title: LiveText.clean(t.title), read: read,
       frozen: frozen, wantImage: wantImage, withheld: withheld, density: capture.density, table: &table)
     searchBinding = LiveSearchBinding(observation)
     if observation.withheld == nil { webView = observeWeb(t,view:view,read:read) }
     resolved = nil
-    let focus = focusedElement(t)
-    observedFocus = (view, focus, focus.flatMap { focusState($0) })
+    observedFocus = (view, focus, held)
     if let frozen, observation.image != nil { self.frozen = (view, frozen) }
     guard let data = try? JSONEncoder().encode(observation),
       let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { throw Refusal("capture_unavailable") }
@@ -1336,6 +1339,20 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     guard live.readable else { return nil }
     let selection = selectedRange(e).map { [$0.location, $0.length] }
     return FocusState(exact: live.exact, selection: selection, editable: editable(e))
+  }
+
+  /// Where the cursor is, and whether a line break can go in there as text. Nothing for a place that takes no text, or whose
+  /// text or selection can't be read.
+  private func caret(_ e: AXUIElement?, _ state: FocusState?) -> (at: LiveCaret, lines: Bool)? {
+    guard let e, let state else { return nil }
+    return Self.caret(role: string(e, kAXRoleAttribute) ?? "", state: state,
+      places: (attr(e, kAXSelectedTextRangesAttribute) as? [AnyObject])?.count, insertable: { self.selectedTextSettable(e) })
+  }
+
+  static func caret(role: String, state: FocusState, places: Int?, insertable: () -> Bool) -> (at: LiveCaret, lines: Bool)? {
+    guard state.editable, state.exact.enabled != false, let value = state.exact.value, let selection = state.selection,
+      let at = LiveCaret(at: selection, count: value.count, places: places) else { return nil }
+    return (at, role == "AXTextArea" && at != .selection && at != .all && insertable())
   }
 
   /// `e` reads exactly as `observed` did. Nothing observed, or nothing readable now, is never unchanged; nor is a field
@@ -2362,12 +2379,12 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
               })
           }
           if case .typeText(let ref, _) = act {
-            keyTarget = try self.prepareTyping(entry: ref == nil ? nil : entry, point: point, window: t, input: input, id: id,
-              mode: delivery, goingOut: { try goingPress(delivery, at: point, aim: aimClick, hold: landed) })
+            keyTarget = try self.prepareTyping(entry: ref == nil ? nil : entry, held: observed?.element, point: point, window: t, input: input, id: id,
+              mode: delivery, stillOpen: stillOpen, goingOut: { try goingPress(delivery, at: point, aim: aimClick, hold: landed) })
           }
           if case .typeTextAt = act {
-            keyTarget = try self.prepareTyping(entry: entry, point: point, window: t, input: input, id: id, pixel:true,
-              mode: delivery, goingOut: { try goingPress(delivery, at: point, aim: aimClick, hold: landed) })
+            keyTarget = try self.prepareTyping(entry: entry, held: nil, point: point, window: t, input: input, id: id, pixel:true,
+              mode: delivery, stillOpen: stillOpen, goingOut: { try goingPress(delivery, at: point, aim: aimClick, hold: landed) })
           }
           switch act {
           case .scroll, .scrollAt:
@@ -2496,9 +2513,10 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
               delivery == .background || NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier
             }
             switch edit {
-            case .unproven:
-              // The act before it typed or pressed a key, and where that went couldn't be proven: no Return follows
-              // it (primitive review of 9b2760b5: it went into whatever field held focus next).
+            case .unproven(let acted) where acted >= view:
+              // The act before it typed, clicked or pressed a key, and where that left the keyboard couldn't be proven: no
+              // Return follows it (primitive review of 9b2760b5: it went into whatever field held focus next). Once the
+              // screen was looked at again, it goes only into what that look says has the keyboard.
               throw LiveNotDelivered(code: "submit_unarmed")
             case .record(let edit):
               guard !documentReturn, edit.windowID == t.windowID else { throw LiveNotDelivered(code: "submit_unarmed") }
@@ -2509,7 +2527,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
                   protected: { self.protectedElement($0) }, inWindow: { self.belongs($0, to: t.window) },
                   kind: { self.fieldKind($0) })
               })
-            case nil:
+            case .unproven, nil:
               func verifyStandalone() throws {
                 if let code = Self.standaloneReturnRefusal(observed: observed?.element, focused: { self.focusedElement(t) },
                   same: { CFEqual($0, $1) }, protected: { self.protectedElement($0) },
@@ -2597,7 +2615,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       let verdict = ActionCheck.confirmed(Self.effectKind(act), before: before, after: after, strayFront: strayFront,
         typed: expected)
       if let player = nativePlayer {
-        lastEdit = .unproven
+        lastEdit = .unproven(view)
         guard case .click = act, verdict == true, sent, dispatchedAt != nil, strayFront == nil,
           before.windowID == t.windowID, after.windowID == t.windowID,
           before.frontPID == pid, after.frontPID == pid,
@@ -2610,7 +2628,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       if let edit = nativeEdit, let binding = edit.scene.binding {
         // A conditional draft cannot become the destination of a later
         // Return. Verify the full result on the same live recipient.
-        lastEdit = .unproven
+        lastEdit = .unproven(view)
         guard verdict == true, sent, strayFront == nil, case .replace(_,let text) = act,
           before.windowID == t.windowID, after.windowID == t.windowID,
           before.frontPID == pid, after.frontPID == pid,
@@ -2622,7 +2640,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         return true
       }
       if let edit = nativeEdit, edit.kind == "selection" {
-        lastEdit = .unproven
+        lastEdit = .unproven(view)
         guard verdict == true, case .typeText(nil,let text) = act, let old = edit.scene.field.value,
           let doc = edit.scene.document, let field = focusedElement(t), CFEqual(field,edit.scene.field.handle),
           LiveEditDocument.read(field,window:t.window,operation:"selection") == doc,
@@ -2632,7 +2650,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         return true
       }
       if let edit = nativeEdit, edit.kind == "newline" {
-        lastEdit = .unproven
+        lastEdit = .unproven(view)
         guard verdict == true, let old = edit.scene.field.value,
           let doc = edit.scene.document, let field = focusedElement(t), CFEqual(field,edit.scene.field.handle),
           LiveEditDocument.read(field,window:t.window,operation:"newline") == doc,
@@ -2643,7 +2661,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       }
       if case .replace(_, let text) = act, let entry {
         // The replacement settled with the caret right after the text (`ApexDriver.replace`).
-        lastEdit = record(entry.handle, was: destination, windowID: t.windowID, text: text, selection: [text.utf16.count, 0])
+        lastEdit = record(entry.handle, was: destination, windowID: t.windowID, text: text, selection: [text.utf16.count, 0], view: view)
         if verdict == true, sent, strayFront == nil, let web, let form = web.form, let webField,
           web.view == view, form.field.handle == entry.handle, webField.field == entry.handle,
           let geometry = table.geometry, geometry.crop == nil, let stamp = captureFrame,
@@ -2673,15 +2691,15 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         if verdict == true, let expected, ActionCheck.typedExactly(before, after, typed: expected),
           after.windowID == t.windowID, let text = after.focusedText, let field,
           Int(bitPattern: UInt(CFHash(field))) == after.focusedElement, self.belongs(field, to: t.window) {
-          lastEdit = record(field, was: destination, windowID: t.windowID, text: text, selection: after.selection)
+          lastEdit = record(field, was: destination, windowID: t.windowID, text: text, selection: after.selection, view: view)
         } else {
-          lastEdit = .unproven
+          lastEdit = .unproven(view)
         }
       } else if Self.effectKind(act) == .click {
         // A click is never a Return's destination (primitive review of 9c8bb0f3). Its proof is a change in the clicked
         // control's own attributes, and a field whose label, role or state changed is not known to be the field that
         // was approved: the one proof that the click worked is the one that it is unsafe to submit into.
-        lastEdit = .unproven
+        lastEdit = .unproven(view)
         // Never issue another click to test an uncertain result. The
         // delivered act owns this proof, which expires before the reply.
         if let proof {
@@ -2744,7 +2762,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       }
       return verdict
     } catch {
-      if LiveSession.armable(act) || act.isTyping || Self.effectKind(act) == .click { lastEdit = .unproven }
+      if LiveSession.armable(act) || act.isTyping || Self.effectKind(act) == .click { lastEdit = .unproven(view) }
       // Passive preparation never raises a window or writes input before
       // the dedicated commit callback. A refusal there spent no effect.
       throw Self.settled(error, sent:sent, acting:acting, passive:exposed || documentReturn || conditionalDraft || nativeSubmit != nil || resultClick != nil)
@@ -2827,8 +2845,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// focus — the named element itself or something in it, or an editable element of the bound window that holds
   /// the clicked point — or nothing is typed. A field elsewhere that merely kept focus (the address bar) never gets
   /// the text. Returns where the keys must land, which `typeText` checks again before every key. Nothing here types.
-  private func prepareTyping(entry: LiveEntry<AXUIElement>?, point: CGPoint, window t: WindowTarget, input: Input,
-    id: String, pixel: Bool = false, mode: DeliveryMode, goingOut: () throws -> Void) throws -> KeyTarget<AXUIElement>? {
+  private func prepareTyping(entry: LiveEntry<AXUIElement>?, held: AXUIElement?, point: CGPoint, window t: WindowTarget, input: Input,
+    id: String, pixel: Bool = false, mode: DeliveryMode, stillOpen: () throws -> Void, goingOut: () throws -> Void) throws -> KeyTarget<AXUIElement>? {
     guard let entry else { return nil }
     let role = string(entry.handle, kAXRoleAttribute) ?? ""
     let subrole = string(entry.handle, kAXSubroleAttribute) ?? ""
@@ -2840,9 +2858,23 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       parent: { element($0, kAXParentAttribute) }, editable: { self.editable($0) })
     else { throw Refusal("not_a_text_field") }
     if entry.recognized == nil && !pixel {
+      // It had the keyboard when it was chosen and still has: go on at its cursor, held to all the look showed. Focusing a
+      // field again can select everything in it, and typing would replace that.
+      if let held, CFEqual(held, entry.handle), let focused = focusedElement(t), CFEqual(focused, held) { return nil }
       var settable: DarwinBoolean = false
       if AXUIElementIsAttributeSettable(entry.handle, kAXFocusedAttribute as CFString, &settable) == .success, settable.boolValue,
         AXUIElementSetAttributeValue(entry.handle, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success {
+        if !Self.startsOver(role: role, subrole: subrole, label: String(decoding: entry.exact?.label ?? [], as: UTF16.self)) {
+          try Self.keepText(stillOpen: stillOpen, selected: {
+            guard let focused = self.focusedElement(t), self.within(focused, entry.handle) else { return nil }
+            return .some(selectedRange(focused)?.length)
+          }, toEnd: {
+            guard let focused = self.focusedElement(t), self.within(focused, entry.handle), let range = selectedRange(focused) else { return false }
+            var end = CFRange(location: string(focused, kAXValueAttribute)?.utf16.count ?? range.location + range.length, length: 0)
+            guard let place = AXValueCreate(.cfRange, &end) else { return false }
+            return AXUIElementSetAttributeValue(focused, kAXSelectedTextRangeAttribute as CFString, place) == .success
+          })
+        }
         return .named(entry.handle)
       }
     }
@@ -2862,6 +2894,36 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         && Self.clickedInto(point, focused: rect(focused), editable: editable(focused), inWindow: belongs(focused, to: t.window))
     guard onTarget else { throw Refusal("not_a_text_field") }
     return .field(focused)
+  }
+
+  /// A box that just took the keyboard can have everything in it selected, and typing would replace that. So its cursor
+  /// goes to the end first, before anything is compared with how the box read. `selected` is nil until the keyboard is
+  /// there, then how much is selected, nil if the box doesn't say. When the cursor can't be moved, nothing is typed.
+  static func keepText(stillOpen: () throws -> Void, selected: () -> Int??, toEnd: () -> Bool,
+    now: () -> Double = { ProcessInfo.processInfo.systemUptime }, sleep: (Double) -> Void = { Thread.sleep(forTimeInterval: $0) }) throws {
+    let deadline = now() + 0.5
+    var moved = false
+    while true {
+      try stillOpen()
+      if let there = selected() {
+        guard let length = there, length > 0 else { return }
+        if !moved {
+          guard toEnd() else { throw LiveNotDelivered(code: "selection_failed") }
+          moved = true
+        }
+      }
+      guard now() < deadline else {
+        // The keyboard never got there: `awaitKeys` says so before the first key.
+        if moved { throw LiveNotDelivered(code: "selection_unverified") }
+        return
+      }
+      sleep(0.02)
+    }
+  }
+
+  /// A search box or a browser's address bar starts over when someone goes into it, so what it held is meant to go.
+  static func startsOver(role: String, subrole: String, label: String) -> Bool {
+    role == "AXSearchField" || ["AXSearchField", "AXURLField"].contains(subrole) || label.lowercased() == "address and search bar"
   }
 
   /// Where typing may be aimed. A named element (`named`) must itself be editable. A word read off the frame or a
@@ -2894,7 +2956,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// proven (a Return refuses).
   enum PriorEdit<Element> {
     case record(SubmitRecord<Element>)
-    case unproven
+    /// An act on this view whose result couldn't be proven.
+    case unproven(UInt64)
   }
 
   /// A verified replacement the Host's Return may follow (`pressKeyIn`).
@@ -2949,9 +3012,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// A record of a proven edit in `e`, or `.unproven` when the caret the edit left is unknown, or `e` is not exactly the
   /// field the act went into reading exactly as it did before (`was`, `Self.keptKind`).
   private func record(_ e: AXUIElement, was: (element: AXUIElement, kind: FieldKind)?, windowID: CGWindowID, text: String,
-    selection: [Int]?) -> PriorEdit<AXUIElement> {
+    selection: [Int]?, view: UInt64) -> PriorEdit<AXUIElement> {
     guard let was, CFEqual(was.element, e), let kind = Self.keptKind(was.kind, now: fieldKind(e)),
-      let selection, selection.count == 2 else { return .unproven }
+      let selection, selection.count == 2 else { return .unproven(view) }
     return .record(SubmitRecord(field: e, windowID: windowID, text: text, kind: kind, selection: selection))
   }
 
@@ -3182,6 +3245,19 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         guard LiveExact.enabledHolds(nil, now.exact.enabled) else { throw LiveNotDelivered(code: "field_value_changed") }
         base = now
       }
+    }
+    if text == LivePolicy.newLine {
+      // Put in as text where the cursor is. No Return is pressed, so an app that sends on Return sends nothing. No key goes
+      // out, so the app need not be in front; Stop and a takeover are still checked last, right before the write.
+      guard prepared == nil, nativeEdit == nil else { throw LiveNotDelivered(code: "bad_proposal") }
+      let checked = try checkKeys(keys, window: t, mode: .background, first: true, batch: batch, stillOpen: stillOpen, goingOut: { _ in })
+      guard let field = checked.element, let now = focusState(field), caret(field, now)?.lines == true else {
+        throw LiveNotDelivered(code: "field_not_editable")
+      }
+      try goingOut(.background)
+      guard AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute as CFString, text as CFString) == .success
+      else { throw LiveNotDelivered(code: "selected_text_failed") }
+      return (field, kind)
     }
     var attempted = 0
     do {
@@ -4996,7 +5072,7 @@ extension LiveHelperBackend {
       let plan = operation.draftPlan(edit.scene), let text = plan.replacement
     else { throw LiveNotDelivered(code:"target_changed") }
     nativeEdit = nil
-    lastEdit = .unproven
+    lastEdit = .unproven(view)
     let field = edit.scene.field.handle
     let input = Input(ax:ax,latch:latch,fullAccess:false)
     latch.beginAction(id)

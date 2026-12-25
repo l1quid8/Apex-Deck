@@ -46,6 +46,8 @@ struct Mac {
     /// They press Escape once, during this request to the helper.
     escapes_during: Option<&'static str>,
     escaped_at: Option<std::time::Instant>,
+    /// The helper only says when Escape was last pressed, as it does once something else has happened since.
+    forgets: bool,
 }
 
 impl Mac {
@@ -81,7 +83,7 @@ impl Mac {
             }
             "driver/idle" if self.escaped_at.is_some() => {
                 let ms = self.escaped_at.unwrap().elapsed().as_millis() as u64;
-                json!({"idle_ms":ms,"front":true,"escaped":true,"escape_ms":ms})
+                json!({"idle_ms":if self.forgets { 3000 } else { ms },"front":true,"escaped":!self.forgets,"escape_ms":ms})
             }
             "driver/idle" => {
                 self.busy = if self.bursts { 1 - self.busy.min(1) } else { self.busy };
@@ -555,4 +557,30 @@ async fn finishing_after_a_correction_ends_once() {
     ends_once(&mut r).await;
     assert_eq!(r.count("driver/act"), 1);
     assert!(r.core.lock().unwrap().goal.is_none());
+}
+
+/// Review on 2026-12-22: Pause and then Play left the Island blank, and the task came back with the next request.
+#[tokio::test]
+async fn play_after_pause_goes_on_with_the_task() {
+    let (mut r, mac, planner) = start(|m| m.bound = FINDER, Some(0), |_, r| two_files(r)).await;
+    goal(&mut r.app, "I want report old.txt and then notes.txt picked out").await;
+    until_calls(&planner, 1).await;
+    r.app.send("pause", json!({})).await;
+    r.app.until(|v| v["phase"] == "paused").await;
+    assert!(clicked(&mac).is_empty());
+    r.app.send("resume", json!({})).await;
+    ends_once(&mut r).await;
+    assert_eq!(clicked(&mac), [hit(FINDER, "report old.txt"), hit(FINDER, "notes.txt")]);
+}
+
+/// Review on 2026-12-22: Escape and then a touch of the mouse made the task forget the Escape and go on by itself.
+#[tokio::test]
+async fn escape_and_then_the_mouse_never_goes_on_alone() {
+    let (mut r, mac, planner) = start(|m| { m.bound = FINDER; m.escapes_during = Some("driver/act"); m.forgets = true }, None, |_, r| two_files(r)).await;
+    goal(&mut r.app, "I want report old.txt and then notes.txt picked out").await;
+    r.app.until(|v| v["phase"] == "held").await;
+    let calls = planner.calls.load(Ordering::SeqCst);
+    r.helper_says(json!({"jsonrpc":"2.0","method":"driver/takeover","params":{"session":r.app.session,"reason":"pointer"}}));
+    sleep(Duration::from_millis(1400)).await;
+    assert_eq!((planner.calls.load(Ordering::SeqCst), clicked(&mac).len()), (calls, 1), "it stays stopped");
 }

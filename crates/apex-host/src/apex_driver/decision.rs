@@ -102,6 +102,7 @@ fn act_json(p: &Proposal) -> Option<Value> {
     let view = p.view;
     Some(match &p.verb {
         Verb::Click { target } => json!({"verb":"click","view":view,"ref":target}),
+        Verb::OpenItem { target } => json!({"verb":"open_item","view":view,"ref":target}),
         Verb::ClickAt { at } => json!({"verb":"click","view":view,"at":at}),
         Verb::ScrollAt { at, direction, steps } => json!({"verb":"scroll","view":view,"at":at,
             "direction":match direction { Direction::Up => "up", Direction::Down => "down" },"steps":steps}),
@@ -1270,6 +1271,8 @@ fn verb_name(verb: &Verb) -> &'static str {
         Verb::SwitchWindow { .. } => "switch_window",
         Verb::AskPerson { .. } => "ask_person",
         Verb::NotFound { .. } => "not_found",
+        Verb::NewLine => "new_line",
+        Verb::OpenItem { .. } => "open_item",
         Verb::Wait { .. } => "wait",
         Verb::Ask { .. } => "ask",
         Verb::Finish { .. } => "finish",
@@ -1297,6 +1300,8 @@ fn verb_facts(verb: &Verb, o: &Observation) -> (&'static str, Option<String>, Op
         Verb::SwitchWindow { .. } => ("switch_window", None),
         Verb::AskPerson { .. } => ("ask_person", None),
         Verb::NotFound { .. } => ("not_found", None),
+        Verb::NewLine => ("new_line", None),
+        Verb::OpenItem { target } => ("open_item", Some(target)),
         Verb::Wait { .. } => ("wait", None),
         Verb::Ask { .. } => ("ask", None),
         Verb::Finish { .. } => ("finish", None),
@@ -2232,7 +2237,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             }
             // Never decoded for an exact command (`decode_proposal`).
             Verb::TypeWords { .. } | Verb::OpenApp { .. } | Verb::SwitchWindow { .. }
-                | Verb::AskPerson { .. } | Verb::NotFound { .. } =>
+                | Verb::AskPerson { .. } | Verb::NotFound { .. } | Verb::NewLine | Verb::OpenItem { .. } =>
                 return run.end(gen, "steer", "action_unbound", "I couldn't match that action to your request, so I stopped"),
             Verb::Finish { .. } if run.core.lock().unwrap().unproven => {
                 return run.end(gen, "warn", "finish_unconfirmed", "I stopped there, but I couldn't confirm every step went in")
@@ -2636,7 +2641,7 @@ fn click_then_return(steps: &[Step]) -> bool {
 fn click_return(run: &Run, gen: u64) -> Option<()> {
     run.deps.activity.log("notice", json!({"code":"click_return"}));
     run.end(gen, "steer", "click_return",
-        "I can't press Return right after a click, because I can't confirm where it would go, so I didn't do anything. Type something and press enter instead, like type “hi” and press enter")
+        "I can't confirm where Return would go right after a click, so I didn't do anything. Try something like type “hi” and press enter")
 }
 
 /// Controls that never take typed text. Typing aimed at one is refused before anything is asked.
@@ -3202,13 +3207,22 @@ async fn await_published_cue(run: &Run, gen: u64, action_id: &str, typed: bool,
             if typed { "Typed, but I didn't press Return" } else { "Okay, I won't do that" }),
         Ok(Err(_)) => None, // invalidated; whoever took the cue reported it
         Err(_) => {
-            {
+            let planned = {
                 let mut core = run.core.lock().unwrap();
                 if core.planning_generation != gen || !core.cue.as_ref().is_some_and(|c| c.action_id == action_id) {
                     return None;
                 }
                 core.cue = None;
                 run.emit(super::protocol::confirm_cleared(action_id, "expired"));
+                let planned = core.plan.planned();
+                if planned { core.plan.unanswered() }
+                planned
+            };
+            // Only this step was skipped: a planned task may have done others, and keeps its place.
+            if planned {
+                planned::pause(run, gen, "approval_expired", "I waited for your OK and didn't do that step · Type to continue");
+                ensure_cue_clear(&run.rpc, &run.core).await;
+                return None;
             }
             // Only the Return expired: the edit before it was made and verified.
             let note = if typed { "Typed, but I didn't press Return" } else { "Nothing was changed — ask again whenever you're ready" };
@@ -3758,7 +3772,7 @@ mod tests {
 
     fn el(r: &str, role: &str, label: &str) -> Element {
         Element { element_ref: r.into(), role: role.into(), label: label.into(), enabled: true, frame: [0, 0, 1, 1],
-                  value: None, actions: vec![], sidebar: false }
+                  value: None, actions: vec![], sidebar: false, focused: false, selected: false, caret: None, lines: false }
     }
     fn refs(elements: &[Element], name: &str) -> Vec<String> {
         named_fields(elements, name).iter().map(|e| e.element_ref.clone()).collect()

@@ -268,7 +268,7 @@ mod tests {
                 frame: [0; 4],
                 value: Some("Blue adapter  ·  0 characters  ·  Applied 2 times".into()),
                 actions: vec![],
-                sidebar: false,
+                sidebar: false, focused: false, selected: false, caret: None, lines: false,
             },
             Element {
                 element_ref: "e2".into(),
@@ -278,7 +278,7 @@ mod tests {
                 frame: [0; 4],
                 value: None,
                 actions: vec![],
-                sidebar: false,
+                sidebar: false, focused: false, selected: false, caret: None, lines: false,
             },
             Element {
                 element_ref: "e3".into(),
@@ -288,7 +288,7 @@ mod tests {
                 frame: [0; 4],
                 value: None,
                 actions: vec![],
-                sidebar: false,
+                sidebar: false, focused: false, selected: false, caret: None, lines: false,
             },
         ];
         let mut receipt = Receipt {
@@ -353,7 +353,7 @@ mod tests {
             frame: [0; 4],
             value: None,
             actions: vec![],
-            sidebar: false,
+            sidebar: false, focused: false, selected: false, caret: None, lines: false,
         };
         let one = std::slice::from_ref(&e);
         assert!(matches!(plan("select Blue cable", one), Verb::Click { .. }));

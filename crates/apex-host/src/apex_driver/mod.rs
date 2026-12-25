@@ -447,12 +447,12 @@ impl Ctx {
     /// takeover's generation. No idle answer, or another app in front once they stop, leaves the task held.
     fn arm_resume(&mut self) {
         self.cancel_resume();
-        let gen = {
+        let (gen, begun) = {
             let core = self.core.lock().unwrap();
             if !core.plan.unfinished() || core.resumes >= MAX_RESUMES {
                 return;
             }
-            core.planning_generation
+            (core.planning_generation, core.begun)
         };
         let (rpc, core, tx, id) = (self.rpc.clone(), self.core.clone(), self.resume_tx.clone(), self.resume_id);
         self.resume = Some(tokio::spawn(async move {
@@ -462,8 +462,8 @@ impl Ctx {
                     return;
                 }
                 let Some(idle) = rpc.idle().await else { return };
-                // Escape means stop, whenever it was pressed.
-                if idle.escaped { return }
+                // Escape means stop, whenever it was pressed, before the takeover too.
+                if idle.escaped || idle.escaped_since(begun) { return }
                 if idle.ms < RESUME_IDLE_MS {
                     continue;
                 }
@@ -681,7 +681,7 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                     // The helper closes immediately. The biased select would otherwise
                     // see EOF before it could deliver this terminal event to the app.
                     ctx.interrupt();
-                    ctx.say(ended_event("revoked"));
+                    ctx.say(ended_event(match cause.as_str() { "escape" | "app_stop" => "stop", "deadline" => "timeout", _ => "revoked" }));
                     reason = "helper_revoked";
                     break 'session Some(());
                 }
@@ -785,7 +785,7 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                         // person may have gone elsewhere to answer, and the planner can switch from there.
                         let unfinished = {
                             let mut core = ctx.core.lock().unwrap();
-                            core.resumes_reset();
+                            core.asked_again();
                             core.plan.unfinished()
                         };
                         ctx.invalidate(true);
@@ -802,7 +802,7 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                         ctx.start_goal(&deps, &target_rx, gen, cancel);
                     }
                     Some(Effect::Continue) => {
-                        ctx.core.lock().unwrap().resumes_reset();
+                        ctx.core.lock().unwrap().asked_again();
                         ctx.go_on(&deps, &target_rx)
                     }
                     Some(Effect::Onset) => {
@@ -822,7 +822,16 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                             ctx.say(phase_event("paused"));
                         }
                     }
-                    Some(Effect::Resume) => ctx.say(phase_event("ready")),
+                    Some(Effect::Resume) => {
+                        // Play goes on with a planned task that was running. One that asked something still waits.
+                        let goes_on = {
+                            let mut core = ctx.core.lock().unwrap();
+                            let on = core.plan.unfinished() && !core.plan.waiting();
+                            if on { core.asked_again() }
+                            on
+                        };
+                        if goes_on { ctx.go_on(&deps, &target_rx) } else { ctx.say(phase_event("ready")) }
+                    }
                     Some(Effect::Rects(rects)) => {
                         let rects = {
                             let mut core = ctx.core.lock().unwrap();

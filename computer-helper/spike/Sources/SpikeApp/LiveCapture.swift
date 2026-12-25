@@ -79,10 +79,10 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastIgnored: [UInt8]?
     /// The last few revisions and when each gave way, newest last: macOS fades a cursor in and out over several.
     private var before: [(frame: [UInt8], at: Double)] = []
-    /// A few cells that changed and changed right back, every way each has looked, and when they last changed: a text
-    /// cursor. Looking one of those ways again is not news. A new look is, once; anything else that moves, or a pause in
-    /// the blinking, ends it.
-    private var blink: (shown: [Int: Set<UInt8>], at: Double)?
+    /// A few cells that changed and changed right back, the darkest and the lightest each has been, and when they last
+    /// changed: a text cursor. Anything between those is not news, because a cursor fades and rarely shows the same shade
+    /// twice. Going past them is, once; anything else that moves, or a pause in the blinking, ends it.
+    private var blink: (shown: [Int: ClosedRange<UInt8>], at: Double)?
     /// A cursor covers a few of the thumbnail's 6,144 cells and blinks about once a second.
     private static let blinkCells = 12, blinkPause = 1.5
 
@@ -94,15 +94,16 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
       if let blink, let anchor, anchor.count == frame.count {
         var still = frame, blinked = false
         var unseen = [Int]()
-        for (i, values) in blink.shown where still[i] != anchor[i] {
-          if !values.contains(where: { abs(Int($0) - Int(frame[i])) <= ChangeEvidence.moveThreshold }) { unseen.append(i) }
+        for (i, shades) in blink.shown where still[i] != anchor[i] {
+          let past = max(Int(shades.lowerBound) - Int(frame[i]), Int(frame[i]) - Int(shades.upperBound))
+          if past > ChangeEvidence.moveThreshold { unseen.append(i) }
           still[i] = anchor[i]; blinked = true
         }
         if now - blink.at > Self.blinkPause { self.blink = nil }
         else if blinked, !Self.moved(anchor, still) {
           self.blink?.at = now
           if unseen.isEmpty { return false }
-          for i in unseen { self.blink?.shown[i]?.insert(frame[i]) }
+          for i in unseen { self.blink?.shown[i] = Self.widened(blink.shown[i], by: frame[i]) }
           self.anchor = frame; lastIgnored = nil
           return true
         }
@@ -121,13 +122,18 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
           let cells = Set(frame.indices.filter { i in before[back...].contains { $0.frame[i] != frame[i] } })
           if cells.count <= Self.blinkCells {
             blink = (Dictionary(uniqueKeysWithValues: cells.map { i in
-              (i, Set(before[back...].map { $0.frame[i] } + [frame[i]])) }), now)
+              (i, before[back...].reduce(frame[i]...frame[i]) { Self.widened($0, by: $1.frame[i]) }) }), now)
           }
         }
       }
       anchor = frame
       lastIgnored = nil
       return true
+    }
+
+    private static func widened(_ shades: ClosedRange<UInt8>?, by shade: UInt8) -> ClosedRange<UInt8> {
+      guard let shades else { return shade...shade }
+      return min(shades.lowerBound, shade)...max(shades.upperBound, shade)
     }
 
     private static func moved(_ a: [UInt8], _ b: [UInt8]) -> Bool {
