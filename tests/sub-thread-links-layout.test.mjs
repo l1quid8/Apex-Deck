@@ -14,9 +14,9 @@ test('sub-thread links: ↳ under the reply, ↰ at the top, and the way back la
   const page = (body) => `<html><meta name="viewport" content="width=device-width,initial-scale=1"><body><div id="test-root"></div><script type="module">
     import React from 'react'; import {createRoot} from 'react-dom/client'; import '/src/styles.css';
     const root=createRoot(document.getElementById('test-root'));
-    const long='A sub-thread whose title is far too long to fit on one line of any phone or any narrow pane';
+    const long='A sub-thread whose title is far too long to fit on one line of any phone or any narrow pane, '.repeat(3);
     const said=(human,text)=>({human,text,originSeq:human?10:11,speakerLabel:human?'You':'Opussy'});
-    const seed={parentId:'p1',parentTitle:'Auth refactor',branchOriginSeq:11,createdAt:1000,prompt:said(true,'Key replay checks on seq?'),reply:said(false,('Use origin_seq. '+'It stays put on revert. ').repeat(20))};
+    const seed={parentId:'p1',parentTitle:'Auth refactor',branchOriginSeq:11,createdAt:1000,prompt:said(true,'Key replay checks on seq?'),reply:said(false,('Use origin_seq. '+'It stays put on revert. ').repeat(40))};
     ${body}
   </script></body></html>`;
   const pages = {
@@ -70,15 +70,16 @@ test('sub-thread links: ↳ under the reply, ↰ at the top, and the way back la
           first:document.querySelector('.transcript-content > .sub-links .sub-link-title').textContent,
           before:!!(document.querySelector('.transcript-content > .sub-links').compareDocumentPosition(document.querySelector('[data-seq="0"]'))&Node.DOCUMENT_POSITION_FOLLOWING),
           afterMine:document.querySelector('.human-row[data-seq="2"] + .sub-links .sub-link-title').textContent,
+          widths:[...document.querySelectorAll('.sub-link-title')].map(n=>[n.scrollWidth,n.clientWidth]),
           tall:[...document.querySelectorAll('.sub-link')].map(n=>n.getBoundingClientRect().height),
-          whole:[...document.querySelectorAll('.sub-link-title')].map(n=>n.scrollWidth<=n.clientWidth),
+          whole:[...document.querySelectorAll('.sub-link-title')].map(n=>n.scrollWidth<=n.clientWidth+1),
           wide:[...document.querySelectorAll('.sub-link')].every(n=>n.getBoundingClientRect().right<=document.querySelector('.transcript').getBoundingClientRect().right),
         }));
         assert.deepEqual(parent.inReply,['Token reuse test'],'the anchored one is inside the reply it was started from');
         assert.equal(parent.first,'Older one'); assert.equal(parent.before,true,'one with no time sits above the conversation');
         assert.match(parent.afterMine,/^A sub-thread whose title/,'a menu one goes where the thread was when it was started');
         assert.ok(parent.wide&&parent.tall.every(h=>Math.abs(h-parent.tall[0])<0.5),'a long title stays on one line '+JSON.stringify(parent));
-        assert.deepEqual(parent.whole,[true,true,false],'only the long title is cut short');
+        assert.deepEqual(parent.whole,[true,true,false],'only the long title is cut short, also under a reply narrower than its link '+JSON.stringify(parent.widths));
         await run(deck,()=>document.querySelector('.bubble.bot[data-seq="1"] .sub-link').click());
         assert.deepEqual(await run(deck,()=>window.fixture.asked),[{roomId:'c1',messageRef:null}]);
 
@@ -104,8 +105,9 @@ test('sub-thread links: ↳ under the reply, ↰ at the top, and the way back la
         const phone=await open('/links-phone',393,852);
         await wait(phone,()=>window.ready&&document.querySelectorAll('.sub-link').length===3,'phone page');
         const g=await run(phone,()=>({frame:document.querySelector('.ph-chat-content').getBoundingClientRect().right,
-          rows:[...document.querySelectorAll('.sub-link')].map(n=>{const b=n.getBoundingClientRect(),t=n.querySelector('.sub-link-title');return {h:b.height,r:b.right,one:t.getBoundingClientRect().height<1.6*parseFloat(getComputedStyle(t).fontSize)};})}));
+          rows:[...document.querySelectorAll('.sub-link')].map(n=>{const b=n.getBoundingClientRect(),t=n.querySelector('.sub-link-title');return {h:b.height,r:b.right,whole:t.scrollWidth<=t.clientWidth+1,one:t.getBoundingClientRect().height<1.6*parseFloat(getComputedStyle(t).fontSize)};})}));
         assert.ok(g.rows.every(r=>r.h>=44&&r.h<46&&r.r<=g.frame+0.5&&r.one),'phone rows are one line, tall enough to tap and inside the screen '+JSON.stringify(g));
+        assert.deepEqual(g.rows.map(r=>r.whole),[false,true,false],'phone: only the long titles are cut short '+JSON.stringify(g));
         app.exit(0);
       }catch(error){console.error(error.stack);app.exit(1);}
     });

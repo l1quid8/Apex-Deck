@@ -4459,7 +4459,8 @@ button.mod-status:hover { color: var(--text); }
 .sub-links { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; max-width: 85%; white-space: normal; }
 .bubble > .sub-links { max-width: 100%; margin-top: 8px; }
 .message-row + .sub-links { margin: -10px 0 0 48px; }
-.sub-link { display: inline-flex; align-items: center; gap: 7px; max-width: 100%; min-width: 0; margin-left: -8px; padding: 4px 8px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); font-size: 12.5px; line-height: 1.4; text-align: left; }
+/* The extra 8px gives back the negative margin, or a reply no wider than its link would cut the title short. */
+.sub-link { display: inline-flex; align-items: center; gap: 7px; max-width: calc(100% + 8px); min-width: 0; margin-left: -8px; padding: 4px 8px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); font-size: 12.5px; line-height: 1.4; text-align: left; }
 .sub-link > svg { flex: none; opacity: .8; }
 .sub-link-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sub-link-quote { display: flex; flex-direction: column; gap: 4px; max-width: 100%; margin: 4px 0 0 5px; padding: 2px 0 2px 12px; border: 0; border-left: 2px solid var(--line); border-radius: 0; background: transparent; color: var(--muted); font-size: 12.5px; line-height: 1.5; text-align: left; }
