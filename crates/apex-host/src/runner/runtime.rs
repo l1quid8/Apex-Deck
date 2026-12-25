@@ -535,6 +535,8 @@ impl Host {
                     .as_deref()
                     .ok_or("Checks require a room folder")?;
                 crate::project_process::prepare(&self.paths.data).await?;
+                check.validate()?;
+                let program = crate::agents::CheckProgram::find(&check.argv[0]).await?;
                 let gate = self.runner_gate(room);
                 let guard = gate.lock().await;
                 let prepared = {
@@ -553,6 +555,7 @@ impl Host {
                     prepare_check(
                         &self.paths.data,
                         check,
+                        &program,
                         cwd,
                         &self.paths.data.join("runner-processes"),
                     )?

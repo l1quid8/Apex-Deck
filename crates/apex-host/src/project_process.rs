@@ -279,7 +279,8 @@ mod tests {
             id: "verify".into(), argv: vec!["missing-check-program".into()], timeout_ms: None,
         };
         let process_dir = data.join("processes");
-        let error = crate::runner::checks::prepare_check(&data, &check, &project, &process_dir)
+        let program = crate::agents::CheckProgram::find(&check.argv[0]).await.unwrap();
+        let error = crate::runner::checks::prepare_check(&data, &check, &program, &project, &process_dir)
             .err().expect("runner must consult folder trust before spawning");
         assert_eq!(error, expected);
         assert!(!process_dir.exists());
