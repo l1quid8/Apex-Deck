@@ -168,6 +168,23 @@ BUTTONS = ("push button", "button", "toggle button", "menu item", "radio menu it
            "check menu item", "radio button", "list item", "option", "link", "tab")
 
 
+def press_once(node, what):
+    """Press `node`, which opens and closes something, a single time.
+
+    The press can land even when its reply is lost, and another would undo it.
+    So unlike `click` this never tries again; the caller looks for the result.
+    """
+    action = safe(node.get_action_iface)
+    count = safe(action.get_n_actions, 0) or 0 if action is not None else 0
+    if not count:
+        click(node, what)
+        return
+    names = [safe(lambda i=i: action.get_action_name(i), "") or "" for i in range(count)]
+    chosen = next((names.index(wanted) for wanted in ("click", "press", "activate") if wanted in names), 0)
+    answered = safe(lambda: action.do_action(chosen), False)
+    log(f"pressed {what} once via action {names[chosen]!r}{'' if answered else ', with no answer'}")
+
+
 def click(node, what):
     """Press `node` through its AT-SPI Action interface."""
     action = safe(node.get_action_iface)
@@ -447,7 +464,7 @@ def card_for(session, marker):
         # Only the button that shows the request opens and closes.
         for node in find_all(panel, role=BUTTONS):
             if collapsed(node):
-                click(node, f"{name_of(node)!r} to show the request")
+                press_once(node, f"{name_of(node)!r} to show the request")
                 # A second press would close it again, so wait for proof that it
                 # opened, for as long as this run has. A state that can't be
                 # read is not proof.

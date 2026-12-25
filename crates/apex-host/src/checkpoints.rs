@@ -8,6 +8,10 @@
 //! Start checkpoint and the next one happened while this thread's bots were
 //! working, so they are this thread's. Changes after an Idle (or Open, or
 //! Restore) checkpoint belong to someone else, and a revert leaves them alone.
+//!
+//! A checkpoint also names the files it couldn't read, and one that failed
+//! outright is still listed. Who changed such a file, and when, isn't known, so
+//! a revert says it may be someone else's work instead of claiming it.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -43,6 +47,29 @@ pub struct Checkpoint {
     pub skipped: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub raw: bool,
+    /// Files and folders it couldn't read. `tree` holds an older copy, or none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missed: Vec<String>,
+    /// Nothing could be saved. `tree` repeats the checkpoint before it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
+}
+
+impl Checkpoint {
+    /// Whether `tree` may not show `path` as it was at this checkpoint.
+    fn unsure(&self, path: &str) -> bool { self.failed || covers(&self.missed, path) }
+}
+
+/// Whether `path` is one of `listed`, or inside one that is a folder.
+fn covers(listed: &[String], path: &str) -> bool {
+    listed.iter().any(|entry| path.strip_prefix(entry.trim_end_matches('/')).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+}
+
+/// The folder as one snapshot found it.
+struct Taken {
+    tree: String,
+    skipped: Vec<String>,
+    missed: Vec<String>,
 }
 
 /// A command a bot ran that a revert can't undo.
@@ -76,7 +103,7 @@ pub struct RevertPlan {
     pub available: bool,
     pub note: Option<String>,
     pub files: Vec<PlanFile>,
-    /// Big files changed since then that weren't saved, so stay as they are.
+    /// Files that weren't saved then, too big or unreadable, so stay as they are.
     pub skipped: Vec<String>,
     pub effects: Vec<SideEffect>,
 }
@@ -218,15 +245,23 @@ struct NextIndex {
 }
 
 impl NextIndex {
-    fn new(kept: &Path) -> Result<Self, String> {
+    /// `old` is where an earlier Deck kept this index.
+    fn new(kept: &Path, old: &Path) -> Result<Self, String> {
         static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let mut name = kept.as_os_str().to_owned();
         name.push(format!(".next-{}-{}-{}", std::process::id(), SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
         let mut next = NextIndex { path: name.into(), from: None };
-        if !kept.exists() { return Ok(next); }
-        let date = std::fs::metadata(kept).and_then(|m| m.modified()).map_err(|e| e.to_string())?;
-        std::fs::copy(kept, &next.path).and_then(|_| set_date(&next.path, date)).map_err(|e| format!("Could not copy the snapshot index: {e}"))?;
+        let (source, date) = if kept.exists() {
+            (kept, std::fs::metadata(kept).and_then(|m| m.modified()).map_err(|e| e.to_string())?)
+        } else if old.exists() {
+            // An earlier Deck could date an index after an edit it had missed.
+            // Dated before every file, all of them are read again, once.
+            (old, std::time::UNIX_EPOCH + std::time::Duration::from_secs(24 * 60 * 60))
+        } else {
+            return Ok(next);
+        };
+        std::fs::copy(source, &next.path).and_then(|_| set_date(&next.path, date)).map_err(|e| format!("Could not copy the snapshot index: {e}"))?;
         next.from = Some(date);
         Ok(next)
     }
@@ -409,29 +444,32 @@ impl Snapshots {
         Ok(store)
     }
 
-    fn index(&self, cwd: &Path, thread: &str) -> PathBuf { self.root.join(folder_key(cwd)).join(format!("index-{}", safe(thread))) }
+    fn index(&self, cwd: &Path, thread: &str) -> PathBuf { self.root.join(folder_key(cwd)).join(format!("dated-index-{}", safe(thread))) }
 
-    /// Write the folder as it is now into the store and return its tree.
-    fn write_tree(&self, cwd: &Path, thread: &str) -> Result<(String, Vec<String>), String> {
+    fn old_index(&self, cwd: &Path, thread: &str) -> PathBuf { self.root.join(folder_key(cwd)).join(format!("index-{}", safe(thread))) }
+
+    /// Write the folder as it is now into the store.
+    fn write_tree(&self, cwd: &Path, thread: &str) -> Result<Taken, String> {
         self.write_tree_from(cwd, thread, std::time::SystemTime::now())
     }
 
     /// `started` is when this snapshot began reading the folder.
-    fn write_tree_from(&self, cwd: &Path, thread: &str, started: std::time::SystemTime) -> Result<(String, Vec<String>), String> {
+    fn write_tree_from(&self, cwd: &Path, thread: &str, started: std::time::SystemTime) -> Result<Taken, String> {
         let store = self.store(cwd)?;
         let kept = self.index(cwd, thread);
         // Work on a copy, so a snapshot that is cut short leaves the kept index
         // as it was, still matching its own date.
-        let next = NextIndex::new(&kept)?;
+        let old = self.old_index(cwd, thread);
+        let next = NextIndex::new(&kept, &old)?;
         let index = next.path.clone();
         // Ignored files on their own (a .env) are still saved; ignored folders are not.
         let ignored = self.ignored_folders(&store, cwd);
         let skipped = big_files(cwd, &ignored);
-        let mut args: Vec<String> = ["add", "-A", "-f", "--ignore-errors", "--", "."].iter().map(|s| s.to_string()).collect();
-        for folder in SKIPPED_FOLDERS { args.push(format!(":(exclude,glob)**/{folder}/**")); }
-        for folder in &ignored { args.push(format!(":(exclude,literal){folder}")); }
-        for file in &skipped { args.push(format!(":(exclude,literal){file}")); }
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut wanted: Vec<String> = vec![".".into()];
+        for folder in SKIPPED_FOLDERS { wanted.push(format!(":(exclude,glob)**/{folder}/**")); }
+        for folder in &ignored { wanted.push(format!(":(exclude,literal){folder}")); }
+        for file in &skipped { wanted.push(format!(":(exclude,literal){file}")); }
+        let args: Vec<&str> = ["add", "-A", "-f", "--ignore-errors", "--"].into_iter().chain(wanted.iter().map(String::as_str)).collect();
         // --ignore-errors still exits non-zero when one file can't be read;
         // the rest are added, so carry on to write-tree.
         let mut complete = self.git(&store, cwd, Some(&index), &args, None).is_ok();
@@ -458,12 +496,19 @@ impl Snapshots {
         // same: a file it did save must not look new to a later snapshot.
         let mut date = started - FILE_TIME_STEP;
         if !(complete && written.is_ok()) { date = next.from.map_or(date, |from| from.min(date)); }
-        if index.exists() {
-            // If this fails the last index stays, which is still right for its date.
-            let _ = set_date(&index, date).and_then(|()| std::fs::rename(&index, &kept));
-        }
-        let tree = text(written?);
-        Ok((tree, skipped))
+        let dated = index.exists() && set_date(&index, date).is_ok();
+        // What the folder holds that the index doesn't is what wasn't read.
+        let missed = if complete { Ok(Vec::new()) } else {
+            let args: Vec<&str> = ["ls-files", "-z", "--modified", "--others", "--"].into_iter().chain(wanted.iter().map(String::as_str)).collect();
+            self.git(&store, cwd, Some(&index), &args, None).map(|out| {
+                let found: BTreeSet<String> = out.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect();
+                found.into_iter().collect()
+            })
+        };
+        // If this fails the last index stays, which is still right for its date.
+        // A later snapshot that can't read a file only saved here names it as missed.
+        if dated && std::fs::rename(&index, &kept).is_ok() { let _ = std::fs::remove_file(&old); }
+        Ok(Taken { tree: text(written?), skipped, missed: missed? })
     }
 
     /// Take a checkpoint for `thread` in `cwd`.
@@ -503,15 +548,28 @@ impl Snapshots {
             }
         }
         epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let (tree, skipped) = self.write_tree(cwd, thread)?;
+        let taken = self.write_tree(cwd, thread);
         let list = self.list_lock(thread); let _list = list.lock().unwrap();
         let mut file = self.load(thread)?;
+        let Taken { tree, skipped, missed } = match taken {
+            Ok(taken) => taken,
+            Err(error) => {
+                // Without a mark here, the next revert would take whatever changed
+                // around this point for work done since the checkpoint before it.
+                if let Some(last) = file.checkpoints.last().filter(|last| last.raw && !(last.failed && !last.kind.working() && !kind.working())) {
+                    let mark = Checkpoint { seq, kind, by, tree: last.tree.clone(), skipped: vec![], raw: true, missed: vec![], failed: true };
+                    file.checkpoints.push(mark);
+                    self.save(thread, &file)?;
+                }
+                return Err(error);
+            },
+        };
         file.cwd = cwd.to_string_lossy().into_owned();
         // Two idle checkpoints in a row with the same tree say nothing new.
         if let Some(last) = file.checkpoints.last() {
-            if last.tree == tree && !kind.working() && !last.kind.working() && last.raw { return Ok(last.clone()); }
+            if last.tree == tree && !kind.working() && !last.kind.working() && last.raw && !last.failed && last.missed == missed { return Ok(last.clone()); }
         }
-        let checkpoint = Checkpoint { seq, kind, by, tree, skipped, raw: true };
+        let checkpoint = Checkpoint { seq, kind, by, tree, skipped, raw: true, missed, failed: false };
         file.checkpoints.push(checkpoint.clone());
         self.save(thread, &file)?;
         Ok(checkpoint)
@@ -548,6 +606,9 @@ impl Snapshots {
         if !file.checkpoints[k].raw {
             return RevertPlan::unavailable("This snapshot is from an older Deck, so only the chat can go back.");
         }
+        if file.checkpoints[k].failed {
+            return RevertPlan::unavailable("The files couldn't be saved at that point, so only the chat can go back.");
+        }
         match self.plan_from(thread, cwd, &file, k) {
             Ok(plan) => plan,
             Err(error) => RevertPlan::unavailable(&format!("Couldn't read the snapshots ({error}), so only the chat can go back.")),
@@ -556,22 +617,29 @@ impl Snapshots {
 
     fn plan_from(&self, thread: &str, cwd: &Path, file: &ThreadFile, k: usize) -> Result<RevertPlan, String> {
         let store = self.store(cwd)?;
-        let (now, now_skipped) = { let lock = self.thread_lock(thread); let _guard = lock.lock().unwrap(); self.write_tree(cwd, thread)? };
+        let now = { let lock = self.thread_lock(thread); let _guard = lock.lock().unwrap(); self.write_tree(cwd, thread)? };
         let list = &file.checkpoints[k..];
         let mut ours = BTreeSet::new();
         let mut theirs = BTreeSet::new();
-        for pair in list.windows(2) {
-            let set = self.changed(&store, cwd, &pair[0].tree, &pair[1].tree)?;
-            if pair[0].kind.working() { ours.extend(set) } else { theirs.extend(set) }
-        }
-        let last = list.last().unwrap();
-        let tail = self.changed(&store, cwd, &last.tree, &now)?;
         // A thread that stopped without an idle checkpoint (the app quit) still owns its last turn.
-        if last.kind.working() { ours.extend(tail) } else { theirs.extend(tail) }
+        for (i, from) in list.iter().enumerate() {
+            let next = list.get(i + 1);
+            for path in self.changed(&store, cwd, &from.tree, next.map_or(&now.tree, |next| &next.tree))? {
+                // A checkpoint that didn't read this file may show a change late,
+                // so it can be from before that one too.
+                let mut start = i;
+                while start > 0 && !list[start].kind.working() && list[start].unsure(&path) { start -= 1; }
+                let unsure = from.unsure(&path) || next.map_or_else(|| covers(&now.missed, &path), |next| next.unsure(&path));
+                if unsure || !from.kind.working() { theirs.insert(path.clone()); }
+                if list[start].kind.working() { ours.insert(path); }
+            }
+        }
         let then = &list[0].tree;
+        // A file that wasn't read then has no copy to go back to.
+        let (unsaved, ours): (BTreeSet<String>, BTreeSet<String>) = ours.into_iter().partition(|path| list[0].unsure(path));
         let existed = self.paths_in(&store, cwd, then, &ours)?;
         let files = ours.iter().map(|path| PlanFile { path: path.clone(), delete: !existed.contains(path), conflict: theirs.contains(path) }).collect();
-        let mut skipped: Vec<String> = list.iter().flat_map(|c| c.skipped.iter().cloned()).chain(now_skipped).collect();
+        let mut skipped: Vec<String> = list.iter().flat_map(|c| c.skipped.iter().cloned()).chain(now.skipped).chain(unsaved).collect();
         skipped.sort();
         skipped.dedup();
         let seq = list[0].seq;
@@ -595,11 +663,15 @@ impl Snapshots {
         if !file.checkpoints[k].raw {
             return Err("This snapshot is from an older Deck, so only the chat can go back.".into());
         }
+        if file.checkpoints[k].failed {
+            return Err("The files couldn't be saved at that point, so only the chat can go back.".into());
+        }
         let tree = file.checkpoints[k].tree.clone();
         let store = self.store(cwd)?;
-        let wanted: BTreeSet<String> = paths.iter().filter(|p| safe_path(p)).cloned().collect();
+        // Not read then, so there is nothing to put back and no proof it was missing.
+        let (mut failed, wanted): (Vec<String>, Vec<String>) = paths.iter().filter(|p| safe_path(p)).cloned().partition(|path| file.checkpoints[k].unsure(path));
+        let wanted: BTreeSet<String> = wanted.into_iter().collect();
         let existed = self.paths_in(&store, cwd, &tree, &wanted)?;
-        let mut failed = Vec::new();
         if !existed.is_empty() {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -656,7 +728,9 @@ impl Snapshots {
         self.bump_epoch(thread);
         let list = self.list_lock(thread); let _list = list.lock().unwrap();
         if let Ok(file) = self.load(thread) {
-            if !file.cwd.is_empty() { let _ = std::fs::remove_file(self.index(Path::new(&file.cwd), thread)); }
+            if !file.cwd.is_empty() {
+                for index in [self.index(Path::new(&file.cwd), thread), self.old_index(Path::new(&file.cwd), thread)] { let _ = std::fs::remove_file(index); }
+            }
         }
         let _ = std::fs::remove_file(self.thread_path(thread));
     }
@@ -684,7 +758,7 @@ impl Snapshots {
         let file = match self.load(thread) { Ok(file) => file, Err(error) => return Some(Err(error)) };
         let first = file.checkpoints.first()?.tree.clone();
         Some(self.store(cwd).and_then(|store| {
-            let (now, _) = { let lock = self.thread_lock(thread); let _guard = lock.lock().unwrap(); self.write_tree(cwd, thread)? };
+            let now = { let lock = self.thread_lock(thread); let _guard = lock.lock().unwrap(); self.write_tree(cwd, thread)?.tree };
             self.git(&store, cwd, None, &["diff", "--no-color", "--no-ext-diff", "--no-renames", &first, &now], None).map(|b| String::from_utf8_lossy(&b).into_owned())
         }))
     }
@@ -693,6 +767,7 @@ impl Snapshots {
     pub fn compact(&self) {
         let Ok(dirs) = std::fs::read_dir(&self.root) else { return };
         for dir in dirs.flatten() {
+            remove_abandoned(&dir.path());
             let store = dir.path().join("store.git");
             if store.join("HEAD").exists() {
                 if self.ensure_store(&store, &dir.path()).is_ok() {
@@ -700,6 +775,17 @@ impl Snapshots {
                 }
             }
         }
+    }
+}
+
+/// Remove working copies of an index left by a snapshot that was cut off. A day
+/// is far longer than any snapshot takes, so none still in use is touched.
+fn remove_abandoned(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().contains(".next-") { continue; }
+        let age = entry.metadata().and_then(|m| m.created().or_else(|_| m.modified())).ok().and_then(|at| at.elapsed().ok());
+        if age.is_some_and(|age| age > std::time::Duration::from_secs(24 * 60 * 60)) { let _ = std::fs::remove_file(entry.path()); }
     }
 }
 
@@ -913,10 +999,10 @@ mod tests {
         save_at(&cwd, "at queue time", at);
         // The folder's file system rounded the save down to before the start.
         let start = at + std::time::Duration::from_secs(1);
-        let (before, _) = snaps.write_tree_from(&cwd, "t", start).unwrap();
+        let before = snaps.write_tree_from(&cwd, "t", start).unwrap().tree;
         assert_eq!(saved(&snaps, &cwd, &before), "at queue time");
         save_at(&cwd, "at acceptance", at);
-        let (after, _) = snaps.write_tree(&cwd, "t").unwrap();
+        let after = snaps.write_tree(&cwd, "t").unwrap().tree;
         assert_eq!(saved(&snaps, &cwd, &after), "at acceptance");
     }
 
@@ -935,6 +1021,7 @@ mod tests {
         };
         #[cfg(unix)]
         allow(0o000);
+        assert!(std::fs::File::open(&path).is_err(), "{name} must be unreadable here; run the tests as a normal user, not root");
         let result = work();
         #[cfg(windows)]
         drop(held);
@@ -949,10 +1036,12 @@ mod tests {
         save_at(&cwd, "before", at);
         snaps.write_tree_from(&cwd, "t", at).unwrap();
         save_at(&cwd, "edited", at);
-        let (missed, _) = unreadable(&cwd, "work.txt", || snaps.write_tree(&cwd, "t")).unwrap();
-        assert_eq!(saved(&snaps, &cwd, &missed), "before", "this snapshot must not have read the edit");
-        let (after, _) = snaps.write_tree(&cwd, "t").unwrap();
-        assert_eq!(saved(&snaps, &cwd, &after), "edited");
+        let partial = unreadable(&cwd, "work.txt", || snaps.write_tree(&cwd, "t")).unwrap();
+        assert_eq!(saved(&snaps, &cwd, &partial.tree), "before", "this snapshot must not have read the edit");
+        assert_eq!(partial.missed, ["work.txt"]);
+        let after = snaps.write_tree(&cwd, "t").unwrap();
+        assert_eq!(saved(&snaps, &cwd, &after.tree), "edited");
+        assert!(after.missed.is_empty());
     }
 
     #[test]
@@ -961,11 +1050,117 @@ mod tests {
         snaps.write_tree(&cwd, "t").unwrap();
         std::fs::write(cwd.join("work.txt"), "human").unwrap();
         std::fs::write(cwd.join("busy.txt"), "busy").unwrap();
-        let (first, _) = unreadable(&cwd, "busy.txt", || snaps.write_tree(&cwd, "t")).unwrap();
-        assert_eq!(saved(&snaps, &cwd, &first), "human");
+        let first = unreadable(&cwd, "busy.txt", || snaps.write_tree(&cwd, "t")).unwrap();
+        assert_eq!(saved(&snaps, &cwd, &first.tree), "human");
+        assert_eq!(first.missed, ["busy.txt"]);
         // Were it missing here, Revert would take it for a file the bot made.
-        let (second, _) = unreadable(&cwd, "work.txt", || snaps.write_tree(&cwd, "t")).unwrap();
-        assert_eq!(saved(&snaps, &cwd, &second), "human");
+        let second = unreadable(&cwd, "work.txt", || snaps.write_tree(&cwd, "t")).unwrap();
+        assert_eq!(saved(&snaps, &cwd, &second.tree), "human");
+        // The index kept its older date, so it can't vouch for a file nothing can
+        // read now: that is said, and a revert asks instead of guessing.
+        assert_eq!(second.missed, ["work.txt"]);
+    }
+
+    /// What a revert to message `at` would do: path, delete, conflict.
+    fn planned(snaps: &Snapshots, cwd: &Path, at: usize) -> Vec<(String, bool, bool)> {
+        let plan = snaps.plan("t", cwd, at, None);
+        assert!(plan.available, "{:?}", plan.note);
+        plan.files.into_iter().map(|f| (f.path, f.delete, f.conflict)).collect()
+    }
+
+    /// Make every snapshot of thread "t" fail while `work` runs, by putting a
+    /// folder where its index goes.
+    fn failing<T>(snaps: &Snapshots, cwd: &Path, work: impl FnOnce() -> T) -> T {
+        let index = snaps.index(cwd, "t");
+        let aside = index.with_extension("aside");
+        std::fs::rename(&index, &aside).unwrap();
+        std::fs::create_dir(&index).unwrap();
+        let result = work();
+        std::fs::remove_dir(&index).unwrap();
+        std::fs::rename(&aside, &index).unwrap();
+        result
+    }
+
+    #[test]
+    fn a_file_unreadable_until_the_bot_finished_is_not_taken_for_its_work() {
+        let (cwd, snaps) = folder("unread-human");
+        std::fs::write(cwd.join("human.txt"), "human").unwrap();
+        std::fs::write(cwd.join("a.txt"), "one").unwrap();
+        unreadable(&cwd, "human.txt", || {
+            snaps.take("t", &cwd, 0, Kind::Open, None).unwrap();
+            snaps.take("t", &cwd, 0, Kind::Send, None).unwrap();
+            snaps.take("t", &cwd, 1, Kind::Start, bot()).unwrap();
+        });
+        std::fs::write(cwd.join("a.txt"), "two").unwrap();
+        snaps.take("t", &cwd, 2, Kind::Idle, None).unwrap();
+        assert_eq!(planned(&snaps, &cwd, 0), [("a.txt".to_string(), false, false)]);
+        assert_eq!(snaps.plan("t", &cwd, 0, None).skipped, ["human.txt"]);
+        assert_eq!(snaps.restore("t", &cwd, 0, None, &["human.txt".into()]).unwrap(), ["human.txt"]);
+        assert_eq!(std::fs::read_to_string(cwd.join("human.txt")).unwrap(), "human");
+        std::fs::remove_dir_all(cwd.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_file_unreadable_when_the_bot_started_is_a_conflict() {
+        let (cwd, snaps) = folder("unread-start");
+        std::fs::write(cwd.join("a.txt"), "one").unwrap();
+        snaps.take("t", &cwd, 0, Kind::Send, None).unwrap();
+        std::fs::write(cwd.join("human.txt"), "human").unwrap();
+        unreadable(&cwd, "human.txt", || snaps.take("t", &cwd, 1, Kind::Start, bot()).unwrap());
+        std::fs::write(cwd.join("a.txt"), "two").unwrap();
+        snaps.take("t", &cwd, 2, Kind::Idle, None).unwrap();
+        assert_eq!(planned(&snaps, &cwd, 0), [("a.txt".to_string(), false, false), ("human.txt".to_string(), true, true)]);
+        std::fs::remove_dir_all(cwd.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn an_edit_after_a_failed_idle_snapshot_is_a_conflict() {
+        let (cwd, snaps) = folder("failed-idle");
+        std::fs::write(cwd.join("a.txt"), "one").unwrap();
+        std::fs::write(cwd.join("b.txt"), "one").unwrap();
+        snaps.take("t", &cwd, 0, Kind::Send, None).unwrap();
+        std::fs::write(cwd.join("a.txt"), "by the bot").unwrap();
+        failing(&snaps, &cwd, || snaps.take("t", &cwd, 1, Kind::Idle, None).unwrap_err());
+        std::fs::write(cwd.join("b.txt"), "by the person").unwrap();
+        // The bot's own change can't be told from the person's any more either.
+        assert_eq!(planned(&snaps, &cwd, 0), [("a.txt".to_string(), false, true), ("b.txt".to_string(), false, true)]);
+        // Once a snapshot works again, later turns are told apart as usual.
+        snaps.take("t", &cwd, 1, Kind::Send, None).unwrap();
+        std::fs::write(cwd.join("a.txt"), "by the bot again").unwrap();
+        snaps.take("t", &cwd, 2, Kind::Idle, None).unwrap();
+        assert_eq!(planned(&snaps, &cwd, 1), [("a.txt".to_string(), false, false)]);
+        std::fs::remove_dir_all(cwd.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_point_whose_snapshot_failed_offers_only_the_chat() {
+        let (cwd, snaps) = folder("failed-send");
+        std::fs::write(cwd.join("a.txt"), "one").unwrap();
+        snaps.take("t", &cwd, 0, Kind::Open, None).unwrap();
+        std::fs::write(cwd.join("a.txt"), "edited before sending").unwrap();
+        failing(&snaps, &cwd, || snaps.take("t", &cwd, 0, Kind::Send, None).unwrap_err());
+        std::fs::write(cwd.join("a.txt"), "by the bot").unwrap();
+        snaps.take("t", &cwd, 1, Kind::Idle, None).unwrap();
+        assert!(!snaps.plan("t", &cwd, 0, None).available);
+        assert!(snaps.restore("t", &cwd, 0, None, &["a.txt".into()]).is_err());
+        assert_eq!(std::fs::read_to_string(cwd.join("a.txt")).unwrap(), "by the bot");
+        std::fs::remove_dir_all(cwd.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn an_index_from_an_earlier_deck_is_read_again() {
+        let (cwd, snaps, at) = racy_folder("old-index");
+        save_at(&cwd, "before", at);
+        snaps.write_tree_from(&cwd, "t", at).unwrap();
+        // An earlier Deck dated its index when it finished, after this edit.
+        save_at(&cwd, "edited", at);
+        let (kept, old) = (snaps.index(&cwd, "t"), snaps.old_index(&cwd, "t"));
+        set_date(&kept, std::time::SystemTime::now()).unwrap();
+        std::fs::rename(&kept, &old).unwrap();
+        let after = snaps.write_tree(&cwd, "t").unwrap();
+        assert_eq!(saved(&snaps, &cwd, &after.tree), "edited");
+        assert!(kept.exists() && !old.exists());
+        std::fs::remove_dir_all(cwd.parent().unwrap()).unwrap();
     }
 
     #[test]
