@@ -373,6 +373,11 @@ impl Snapshots {
 
     /// Write the folder as it is now into the store and return its tree.
     fn write_tree(&self, cwd: &Path, thread: &str) -> Result<(String, Vec<String>), String> {
+        self.write_tree_from(cwd, thread, std::time::SystemTime::now())
+    }
+
+    /// `started` is when this snapshot began reading the folder.
+    fn write_tree_from(&self, cwd: &Path, thread: &str, started: std::time::SystemTime) -> Result<(String, Vec<String>), String> {
         let store = self.store(cwd)?;
         let index = self.index(cwd, thread);
         // Ignored files on their own (a .env) are still saved; ignored folders are not.
@@ -400,6 +405,13 @@ impl Snapshots {
         let written = crate::changes::retry_snapshot_write(write);
         #[cfg(not(windows))]
         let written = write();
+        // Git trusts a file whose size and whole-second time match the index,
+        // unless the index is no newer than the file. An edit made while this
+        // snapshot ran can match both, so date the index from the start: the
+        // next snapshot then reads such a file again instead of missing it.
+        let dated = std::fs::OpenOptions::new().write(true).open(&index).and_then(|file| file.set_modified(started));
+        // Without that date the index can't be trusted; the next one rebuilds it.
+        if dated.is_err() { let _ = std::fs::remove_file(&index); }
         let tree = text(written?);
         Ok((tree, skipped))
     }
@@ -822,6 +834,24 @@ mod tests {
         let error = remove_project_file(&cwd, "keep.txt").unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
         assert_eq!(std::fs::read_to_string(cwd.join("keep.txt")).unwrap(), "human");
+    }
+
+    #[test]
+    fn an_edit_made_while_a_snapshot_runs_is_in_the_next_one() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        let (cwd, snaps) = folder("racy-edit");
+        let file = cwd.join("work.txt");
+        // Both texts have the same length and are saved within one second.
+        let save = |text: &str, at: SystemTime| {
+            std::fs::write(&file, text).unwrap();
+            std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_modified(at).unwrap();
+        };
+        let second = UNIX_EPOCH + Duration::from_secs(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - 10);
+        save("at queue time", second + Duration::from_millis(100));
+        let (before, _) = snaps.write_tree_from(&cwd, "t", second + Duration::from_millis(200)).unwrap();
+        save("at acceptance", second + Duration::from_millis(500));
+        let (after, _) = snaps.write_tree(&cwd, "t").unwrap();
+        assert_ne!(before, after, "the edit was missed");
     }
 
     #[test]
