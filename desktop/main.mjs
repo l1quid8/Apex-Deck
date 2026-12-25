@@ -32,7 +32,7 @@ import { callDaemon, hasRemoteAccessKey, importSavedRemoteAccess, setPhoneConnec
 import { renderDesignExport } from './designExport.mjs';
 import { beginPdfExport, pdfPageSize, pdfRequestAllowed } from './pdfExport.mjs';
 import * as devTest from './dev-test/profile.mjs';
-import { assertTrustedStartup, attestFrame, needsAttestation, printGrantMutations, protectWindowsProcess, requestUpdate } from './provenance.mjs';
+import { assertTrustedStartup, attestFrame, needsAttestation, printGrantMutations, protectWindowsProcess, remoteProtectedError, requestUpdate } from './provenance.mjs';
 import { printGrantConfirmation } from './printGrantConfirmation.mjs';
 import { createLinuxSaves } from './linuxSaves.mjs';
 import { Updater, WINDOWS_FEED_URL, disabledReason, fetchDownload, fetchManifest, packageVerifier, teamFrom, windowsInstaller, windowsLauncher, windowsSigner, windowsVerifier } from './updater.mjs';
@@ -380,13 +380,16 @@ ipcMain.on('daemon:send', async (event, hostId, gen, line) => {
     return;
   }
   if (hostId === LOCAL && linuxSaves?.outgoing(event.sender.id, gen, frame)) return;
-  // Remote coding rooms and phone-grant management use authenticated SSH;
-  // the destination host enforces its own grant boundary. Remote assistant
-  // authority is unavailable until its own broker is deployed.
-  if (needsAttestation(frame.cmd, hostId !== LOCAL)) {
+  const remote = hostId === LOCAL ? null : remoteHost(hostId);
+  // Remote coding rooms, phone-grant management, and explicitly allowlisted
+  // Alfred commands (when this desktop's own saved host record is paired with
+  // tier 'full'; the receiving daemon no longer stores a per-device tier) are
+  // forwarded so the destination host checks its live device grant. Refused-by-
+  // design commands and non-Full/SSH Alfred requests stay refused here.
+  if (needsAttestation(frame.cmd, hostId !== LOCAL, remote)) {
     try {
       if (hostId === LOCAL && plan.protectedSubmissionError) throw new Error(plan.protectedSubmissionError);
-      if (hostId !== LOCAL) throw new Error('Protected assistant submissions currently require the installed UI on the same Mac as the project host.');
+      if (hostId !== LOCAL) throw new Error(remoteProtectedError(frame.cmd, remote));
       const folder = plan.scope?.role==='app' ? plan.dataDir : fs.realpathSync(await dataFolder(bin, dataDir));
       const hmrProfile = devTest.hmrSelected({platform: process.platform, packaged: app.isPackaged, dataDir: folder, binary: bin, repo});
       if (hmrProfile) {
