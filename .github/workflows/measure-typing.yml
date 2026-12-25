@@ -1,8 +1,8 @@
 # Scratch, never merged. GitHub's own machines only.
-name: measure-typing-check
+name: measure-typing-trace
 on:
   push:
-    branches: [measure/typing-check]
+    branches: [measure/typing-trace]
 permissions:
   contents: read
 jobs:
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [windows-latest]
         ref: [3d0eb056a3e77cd04b8667bba377318046e7af0b]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -28,39 +28,9 @@ jobs:
         working-directory: app
       - run: node -e "import('electron').then(m => console.log(m.default))"
         working-directory: app
-      - run: cp ../bench-src/bench/measure-typing.mjs scripts/ && node scripts/measure-typing.mjs --profile --trace
+      - run: cp ../bench-src/bench/measure-typing.mjs scripts/ && node scripts/measure-typing.mjs
         working-directory: app
-        env: { SHOTS: '${{ github.workspace }}/shots' }
+        env: { SHOTS: '${{ github.workspace }}/shots', TRACE: '1', CASES: '60,1000' }
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: 'shots-${{ matrix.os }}-${{ matrix.ref }}', path: shots }
-  types:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-        with: { ref: fix/typing-freeze }
-      - uses: actions/setup-node@v4
-        with: { node-version: 24, cache: npm }
-      - run: npm ci
-      - run: npx tsc --noEmit
-      - run: node --experimental-strip-types --test tests/chat-startup-render.test.mjs tests/interactive-answers-wiring.test.mjs
-      - run: node scripts/partition-app-tests.mjs run --bucket linux-unit --concurrency 4
-  test:
-    runs-on: windows-latest
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - run: git config --global core.autocrlf false
-      - uses: actions/checkout@v5
-        with: { ref: fix/typing-freeze, fetch-depth: 0 }
-      - uses: actions/setup-node@v4
-        with: { node-version: 24, cache: npm }
-      - run: npm ci
-      - run: node -e "import('electron').then(m => console.log(m.default))"
-      - run: node --experimental-strip-types --test --test-concurrency=1 tests/typing-cost.test.mjs tests/busy-chat-cost.test.mjs
-      - name: The old code must fail the new test
-        if: always()
-        run: |
-          git checkout -q origin/main -- src
-          if node --experimental-strip-types --test tests/typing-cost.test.mjs; then echo "PASSED ON OLD CODE"; exit 1; fi

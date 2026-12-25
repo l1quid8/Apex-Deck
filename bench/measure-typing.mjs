@@ -97,7 +97,7 @@ async function inElectron() {
     const per = (key) => ((m1[key] - m0[key]) / words.length * 1000).toFixed(1);
     const row = rows[test.name] = { shown: shown.join('/'), 'key to paint ms': human.median.toFixed(0), 'worst key': human.worst.toFixed(0), 'main ms/key': per('TaskDuration'), script: per('ScriptDuration'), layout: per('LayoutDuration'), style: per('RecalcStyleDuration'), 'long task': human.longest.toFixed(0), 'asks/key': (human.targets / words.length).toFixed(1) };
     await shot('typed');
-    if (process.argv.includes('--trace')) {
+    if (process.env.TRACE) {
       const { contentTracing } = await import('electron');
       await contentTracing.startRecording({ included_categories: ['devtools.timeline', 'blink', 'disabled-by-default-devtools.timeline', 'disabled-by-default-devtools.timeline.invalidationTracking', 'disabled-by-default-blink.debug.layout'] });
       for (let i = 0; i < 20; i++) { void press('x'); await sleep(100); }
