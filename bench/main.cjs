@@ -108,7 +108,7 @@ app.whenReady().then(async () => {
       console.log('LOOK', tag, JSON.stringify(rect));
       const { width, height, x, y } = rect;
       for (const at of [300, 900, 1500, 2100, 2700, 3200]) {
-        await run(`window.line.getAnimations({ subtree: true }).forEach((a) => { a.pause(); a.currentTime = ${at}; }); new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`); await sleep(250);
+        await run(`window.held ??= window.requestAnimationFrame = () => 0; window.line.getAnimations({ subtree: true }).forEach((a) => { a.pause(); a.currentTime = ${at}; }); window.line.style.setProperty("--lc-sweep", (100 - ${at} / 34) + "%"); 0`); await sleep(300);
         const img = await win.webContents.capturePage({ x, y, width, height });
         fs.writeFileSync(path.join(out, tag + '-look-' + at + '.bin'), img.toBitmap());
         if (at === 1500) console.log('PNG', tag, img.toPNG().toString('base64'));

@@ -344,7 +344,7 @@ test("garbage or blocked storage falls back instead of throwing", () => {
   assert.equal(phoneAppearance.savePhoneThinkingIndicator({ setItem: () => { throw new Error("full"); } }, DEFAULT_THINKING_INDICATOR), false);
 });
 
-test("the light sweeps the words on a continuous loop, tinted by the saved colour", () => {
+test("the phrase shimmers on a continuous loop, tinted by the saved colour", () => {
   const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
   const phrase = css.match(/\n\.lc-phrase \{[^}]+\}/)?.[0] ?? "";
   // The glyph moves the band in its own frames. A CSS animation of a background
@@ -366,11 +366,11 @@ test("the light sweeps the words on a continuous loop, tinted by the saved colou
   assert.match(reduced, /background-image: none/);
   assert.match(reduced, /color: var\(--lc-shine-base\)/);
   // The waiting amber still wins over the default grey, and over the cycle.
-  assert.match(rule('.lc[data-mode="waiting"]'), /--lc-shine-base: var\(--warn\);/);
-  assert.ok(css.indexOf('\n.lc[data-mode="waiting"] {') > css.indexOf('\n.lc[data-cycle="true"] {'), "amber is declared after the cycle so it wins");
+  assert.match(css, /\.lc\[data-mode="waiting"\] \.lc-phrase \{\s*--lc-shine-base: var\(--warn\);/);
+  assert.ok(css.indexOf('.lc[data-mode="waiting"] .lc-phrase') > css.indexOf('.lc[data-cycle="true"] .lc-phrase'), 'amber is declared after the cycle so it wins');
 });
 
-test("the glyph publishes its ink so the words follow the shape", () => {
+test("the glyph publishes each frame's ink so the words follow the shape", () => {
   const glyph = readFileSync(new URL("../src/ThinkingGlyph.tsx", import.meta.url), "utf8");
   // One colour sequence feeds both the canvas and the words.
   assert.match(glyph, /const ink = cycle \? inkAt\(seconds\) : hex;/);
@@ -394,8 +394,8 @@ test("the live line carries the saved ink and the cycle flag for the sweep", () 
 test("the phone keeps the sweep and its amber state", () => {
   const phoneCss = readFileSync(new URL("../src/phone/phone.css", import.meta.url), "utf8");
   // The phone override recolours the band rather than replacing the sweep with a flat colour.
-  assert.match(phoneCss, /\.ph-working \.lc\[data-mode="waiting"\] \{ --lc-shine-base: var\(--amber\); \}/);
-  assert.doesNotMatch(phoneCss, /\.ph-working[^{]*\.lc-(phrase|shine)[^{]*\{/);
+  assert.match(phoneCss, /\.ph-working\.asking \.lc\[data-mode="waiting"\] \.lc-phrase,\s*\n\.ph-working \.lc\[data-mode="waiting"\] \.lc-phrase \{ --lc-shine-base: var\(--amber\); \}/);
+  assert.doesNotMatch(phoneCss, /\.ph-working[^{]*\.lc-phrase \{[^}]*color: var\(--amber\)/);
 });
 
 test("desktop and phone display the same contextual batch only on normal turns", () => {

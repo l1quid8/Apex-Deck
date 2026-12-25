@@ -9,20 +9,6 @@ interface PhraseContext {
   activity?: string | null;
 }
 
-/**
- * The words and the light that sweeps over them. The light is a second copy of
- * the same words behind a moving window, which the compositor slides by itself;
- * the copy is drawn from an attribute so the words are in the page once.
- */
-function Words({ text }: { text: string }) {
-  return (
-    <>
-      <span className="lc-phrase" aria-hidden="true">{text}</span>
-      <span className="lc-shine" aria-hidden="true"><span data-text={text} /></span>
-    </>
-  );
-}
-
 /** Keep phrase history and cadence independent of the canvas. */
 function WorkingPhrase({ phrases, activity }: PhraseContext) {
   const [director] = useState(() => new CompanionDirector(createCompanionRng()));
@@ -52,7 +38,7 @@ function WorkingPhrase({ phrases, activity }: PhraseContext) {
     };
   }, [director]);
 
-  return <Words text={phrase} />;
+  return <span className="lc-phrase" aria-hidden="true">{phrase}</span>;
 }
 
 /**
@@ -76,7 +62,7 @@ export function ParticleActivity({ runKey, prefs, mode = "full", status, phrases
       <ThinkingGlyph runKey={runKey} prefs={prefs} shell={shell} still={mode === "waiting"} />
       {mode === "full"
         ? <WorkingPhrase key={phrases?.join("|")} phrases={phrases} activity={activity} />
-        : <Words text={status} />}
+        : <span className="lc-phrase" aria-hidden="true">{status}</span>}
       <span className="lc-sr" role="status">{status}</span>
     </span>
   );

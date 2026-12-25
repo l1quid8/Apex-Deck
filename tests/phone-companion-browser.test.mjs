@@ -253,9 +253,9 @@ test('working lines scale and retain turn shapes, with live motion and hex setti
           });
           assert.deepEqual(preview, [56, '1px', 56, 8, 44, true], 'styled phone preview and tiles at 320px');
 
-          // Compare the actual painted canvas pixels against the computed colours
-          // of the words and of the light sweeping over them, so forcing either
-          // grey or removing the light fails immediately.
+          // Compare the actual painted canvas pixels against the computed text
+          // gradient stops so forcing the canvas grey or removing the gradient
+          // fails immediately.
           const readCycle = () => run(() => {
             const line = document.getElementById('cycle-line');
             const phrase = line.querySelector('.lc-phrase');
@@ -269,34 +269,41 @@ test('working lines scale and retain turn shapes, with live motion and hex setti
                 pixel = [data[i], data[i + 1], data[i + 2], data[i + 3]];
               }
             }
-            const light = line.querySelector('.lc-shine > span');
+            const style = getComputedStyle(phrase);
             return {
               pixel,
-              base: getComputedStyle(phrase).color,
-              hi: getComputedStyle(light, '::before').color,
-              copy: getComputedStyle(light, '::before').content,
-              words: phrase.textContent,
-              window: getComputedStyle(light).maskImage,
+              image: style.backgroundImage,
+              clip: style.backgroundClip || style.webkitBackgroundClip,
+              color: style.color,
             };
           });
-          const rgbOf = (text) => text.startsWith('color(srgb')
-            ? text.match(/[\\d.]+/g).slice(0, 3).map((n) => Math.round(Number(n) * 255))
-            : text.match(/[\\d.]+/g).slice(0, 3).map((n) => Math.round(Number(n)));
+          const parseGradientStops = (image) => {
+            assert.match(image, /^linear-gradient\\(/, 'the words render a linear-gradient shimmer: ' + image);
+            const stops = [];
+            for (const match of image.matchAll(/rgba?\\(([^)]+)\\)|color\\(srgb\\s+([^)]+)\\)/g)) {
+              if (match[1]) {
+                stops.push(match[1].split(/[\\s,/]+/).filter(Boolean).slice(0, 3).map((n) => Math.round(Number(n))));
+              } else {
+                stops.push(match[2].trim().split(/[\\s/]+/).slice(0, 3).map((n) => Math.round(Number(n) * 255)));
+              }
+            }
+            assert.ok(stops.length >= 3, 'the shimmer gradient includes base, highlight and base stops: ' + image);
+            return stops;
+          };
           const maxDiff = (a, b) => Math.max(...a.map((value, i) => Math.abs(value - b[i])));
           const chroma = (rgb) => Math.max(...rgb) - Math.min(...rgb);
           const assertMatches = (sample, label) => {
             assert.ok(sample.pixel && sample.pixel[3] > 0, label + ': canvas painted visible pixels');
-            assert.equal(sample.copy, JSON.stringify(sample.words), label + ': the light repeats the words it passes over');
-            assert.match(sample.window, /^linear-gradient\\(/, label + ': the light is a soft band');
+            assert.equal(sample.clip, 'text', label + ': gradient clips to text');
+            assert.equal(sample.color, 'rgba(0, 0, 0, 0)', label + ': text fill stays transparent so the gradient shows');
             const canvasRgb = sample.pixel.slice(0, 3);
-            const base = rgbOf(sample.base), hi = rgbOf(sample.hi);
-            // The words take the colour ten times a second, so they may trail the shape by a tenth.
-            const TRAIL = 11;
+            const stops = parseGradientStops(sample.image);
             assert.ok(chroma(canvasRgb) > 20, label + ': canvas paints a cycling color, not grey (' + JSON.stringify(canvasRgb) + ')');
-            assert.ok(maxDiff(canvasRgb, base) <= TRAIL, label + ': the words match the canvas (' + JSON.stringify([canvasRgb, base]) + ')');
-            const expectedHi = base.map((c) => Math.round(c * 0.55 + 255 * 0.45));
-            assert.ok(maxDiff(expectedHi, hi) <= 4, label + ': the light mixes the live ink toward white (' + JSON.stringify([expectedHi, hi]) + ')');
-            return { canvasRgb, base };
+            assert.ok(maxDiff(canvasRgb, stops[0]) <= 3, label + ': canvas fill matches gradient start stop (' + JSON.stringify([canvasRgb, stops[0]]) + ')');
+            assert.ok(maxDiff(canvasRgb, stops[stops.length - 1]) <= 3, label + ': canvas fill matches gradient end stop (' + JSON.stringify([canvasRgb, stops[stops.length - 1]]) + ')');
+            const expectedHi = canvasRgb.map((c) => Math.round(c * 0.55 + 255 * 0.45));
+            assert.ok(stops.some((stop) => maxDiff(expectedHi, stop) <= 4), label + ': gradient highlight mixes the live ink toward white (' + JSON.stringify([expectedHi, stops]) + ')');
+            return { canvasRgb, baseStop: stops[0] };
           };
           // A particle out of view rests, so bring this one into view.
           await run(() => document.getElementById('cycle-line').scrollIntoView());

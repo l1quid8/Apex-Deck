@@ -1525,44 +1525,16 @@ html[data-platform="windows"] .titlebar {
 .lc {
   --lc-ink: #d4d4d4;
   --lc-words: #b8b8b8;
-  --lc-shine-base: var(--lc-words);
-  --lc-shine-hi: color-mix(in srgb, var(--lc-ink) 88%, white);
   flex: 1 1 auto;
   min-width: 0;
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
+  display: flex;
   align-items: center;
-  column-gap: 6px;
+  gap: 6px;
   font-size: 13px;
 }
 :root[data-deck-light="true"] .lc {
   --lc-ink: #3a3a3a;
   --lc-words: #595959;
-}
-/* While the ink cycles, the glyph republishes --lc-ink from the very sequence it
-   draws the shape with, so the words and the shape move through the same colours
-   together. Amber still wins while the line waits on a person. */
-.lc[data-cycle="true"] {
-  --lc-shine-base: var(--lc-ink);
-  --lc-shine-hi: color-mix(in srgb, var(--lc-ink) 55%, white);
-}
-.lc[data-mode="waiting"] {
-  --lc-shine-base: var(--warn);
-  --lc-shine-hi: color-mix(in srgb, var(--warn) 72%, white);
-}
-.lc > .thinking-glyph { grid-area: 1 / 1; }
-.lc-phrase, .lc-shine {
-  grid-area: 1 / 2;
-  min-width: 0;
-  contain: inline-size;
-  overflow: hidden;
-  white-space: nowrap;
-  font-size: 1em;
-  font-weight: 500;
-}
-.lc-phrase {
-  text-overflow: ellipsis;
-  color: var(--lc-shine-base);
 }
 /* The words: a soft band of the chosen ink sweeps across them on a continuous
    loop, so the line reads as alive while the shape turns. The band is tinted
@@ -1594,14 +1566,16 @@ html[data-platform="windows"] .titlebar {
   -webkit-background-clip: text;
   background-clip: text;
 }
-.lc-shine > span::before {
-  content: attr(data-text);
-  display: block;
-  width: calc(100% / 3);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  color: var(--lc-shine-hi);
-  animation: lc-shimmer-words 3.4s linear infinite;
+/* While the ink cycles, the glyph republishes --lc-ink every frame from the very
+   sequence it draws the shape with, so the words and the shape move through the
+   same colours together. Amber still wins while the line waits on a person. */
+.lc[data-cycle="true"] .lc-phrase {
+  --lc-shine-base: var(--lc-ink);
+  --lc-shine-hi: color-mix(in srgb, var(--lc-ink) 55%, white);
+}
+.lc[data-mode="waiting"] .lc-phrase {
+  --lc-shine-base: var(--warn);
+  --lc-shine-hi: color-mix(in srgb, var(--warn) 72%, white);
 }
 .lc-sr {
   position: absolute;

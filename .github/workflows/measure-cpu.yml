@@ -1,4 +1,4 @@
-# Scratch branch only: compares the look of the working line. Never merged.
+# Scratch branch only. Never merged.
 name: measure-look
 on:
   push:
@@ -8,9 +8,11 @@ permissions:
 jobs:
   look:
     runs-on: windows-latest
-    timeout-minutes: 15
-    env:
-      LOOK: '1'
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [look, script, tests]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -21,6 +23,11 @@ jobs:
           cache: npm
       - run: npm ci
       - run: node -e "import('electron').then((m) => console.log(m.default))"
-      - run: git checkout cecb0f3 -- src && node bench/run.mjs before 6
-      - run: git checkout ${{ github.sha }} -- src && node bench/run.mjs after 6
-      - run: node bench/compare.mjs
+      - if: matrix.part == 'look'
+        env:
+          LOOK: '1'
+        run: git checkout cecb0f3 -- src && node bench/run.mjs before 6 && git checkout ${{ github.sha }} -- src && node bench/run.mjs after 6 && node bench/compare.mjs
+      - if: matrix.part == 'script'
+        run: git checkout cecb0f3 -- src && node scripts/measure-busy-chats.mjs && git checkout ${{ github.sha }} -- src && node scripts/measure-busy-chats.mjs --profile
+      - if: matrix.part == 'tests'
+        run: npx tsc --noEmit && node --experimental-strip-types --test --test-concurrency=1 tests/busy-chat-cost.test.mjs tests/busy-chat-units.test.mjs tests/thinking-indicator.test.mjs tests/particle-activity-dom.test.mjs tests/phone-companion-browser.test.mjs
