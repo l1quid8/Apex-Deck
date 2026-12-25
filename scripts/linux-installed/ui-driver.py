@@ -422,22 +422,39 @@ def send(session, text, marker_text):
 ERRORS = ("Could not send", "Could not load the chat", "Protected provenance", "Could not add", "turn failed", "could not reply")
 
 
+def approval_cards(session):
+    return find_all(session.root(), role=("panel", "section", "landmark", "dialog", "alert"), contains="Allow or deny")
+
+
+def open_card(session, marker):
+    """The approval card that shows a request naming `marker`."""
+    for panel in approval_cards(session):
+        if any(marker in name_of(node) for node, _ in walk(panel, limit=8)):
+            return panel
+    return None
+
+
 def card_for(session, marker):
     """The approval card whose request names `marker`, opened if need be.
 
-    A closed card says only who asks and for what kind of thing, so open it and
-    let the next look read the whole request.
+    A closed card says only who asks and for what kind of thing, so open it to
+    read the whole request.
     """
-    for panel in find_all(session.root(), role=("panel", "section", "landmark", "dialog", "alert"), contains="Allow or deny"):
-        if any(marker in name_of(node) for node, _ in walk(panel, limit=8)):
-            return panel
+    shown = open_card(session, marker)
+    if shown:
+        return shown
+    for panel in approval_cards(session):
         # Only the button that shows the request opens and closes.
         for node in find_all(panel, role=BUTTONS):
             if collapsed(node):
                 click(node, f"{name_of(node)!r} to show the request")
-                # A second press would close it again, so let the tree catch up.
-                settled = time.monotonic() + 10
-                while collapsed(node) and time.monotonic() < settled:
+                # A second press would close it again, so wait for proof that it
+                # opened, for as long as this run has. A state that can't be
+                # read is not proof.
+                while session.left() > 0 and not has_state(node, Atspi.StateType.EXPANDED):
+                    shown = open_card(session, marker)
+                    if shown:
+                        return shown
                     time.sleep(0.2)
                 break
     return None

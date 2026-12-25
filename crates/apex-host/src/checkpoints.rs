@@ -208,22 +208,37 @@ fn set_date(path: &Path, at: std::time::SystemTime) -> std::io::Result<()> {
     std::fs::OpenOptions::new().write(true).open(path)?.set_modified(at)
 }
 
-/// A copy of the `kept` index, with its date, for the next snapshot to update.
-/// Without one, or if it can't be copied faithfully, that snapshot reads every file.
-fn next_index(kept: &Path) -> PathBuf {
-    let beside = |end: &str| {
+/// A copy of a thread's index for one snapshot to update, removed again unless
+/// it takes the kept one's place. Its name is its own, so nothing another
+/// snapshot left behind, or is still using, can be mistaken for it.
+struct NextIndex {
+    path: PathBuf,
+    /// The kept index's date, when the copy starts from it.
+    from: Option<std::time::SystemTime>,
+}
+
+impl NextIndex {
+    fn new(kept: &Path) -> Result<Self, String> {
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let mut name = kept.as_os_str().to_owned();
-        name.push(end);
-        PathBuf::from(name)
-    };
-    let next = beside(".next");
-    // Left by a snapshot that was cut short.
-    let _ = std::fs::remove_file(&next);
-    let _ = std::fs::remove_file(beside(".next.lock"));
-    let copied = std::fs::metadata(kept).and_then(|m| m.modified())
-        .and_then(|date| std::fs::copy(kept, &next).and_then(|_| set_date(&next, date)));
-    if copied.is_err() { let _ = std::fs::remove_file(&next); }
-    next
+        name.push(format!(".next-{}-{}-{}", std::process::id(), SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
+        let mut next = NextIndex { path: name.into(), from: None };
+        if !kept.exists() { return Ok(next); }
+        let date = std::fs::metadata(kept).and_then(|m| m.modified()).map_err(|e| e.to_string())?;
+        std::fs::copy(kept, &next.path).and_then(|_| set_date(&next.path, date)).map_err(|e| format!("Could not copy the snapshot index: {e}"))?;
+        next.from = Some(date);
+        Ok(next)
+    }
+}
+
+impl Drop for NextIndex {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let mut lock = self.path.as_os_str().to_owned();
+        lock.push(".lock");
+        let _ = std::fs::remove_file(lock);
+    }
 }
 
 /// Files over `MAX_FILE`, outside the skipped and `ignored` folders, relative to `cwd`.
@@ -405,9 +420,10 @@ impl Snapshots {
     fn write_tree_from(&self, cwd: &Path, thread: &str, started: std::time::SystemTime) -> Result<(String, Vec<String>), String> {
         let store = self.store(cwd)?;
         let kept = self.index(cwd, thread);
-        // Work on a copy, so a snapshot that fails or is cut short leaves the
-        // kept index as it was, still matching its own date.
-        let index = next_index(&kept);
+        // Work on a copy, so a snapshot that is cut short leaves the kept index
+        // as it was, still matching its own date.
+        let next = NextIndex::new(&kept)?;
+        let index = next.path.clone();
         // Ignored files on their own (a .env) are still saved; ignored folders are not.
         let ignored = self.ignored_folders(&store, cwd);
         let skipped = big_files(cwd, &ignored);
@@ -437,11 +453,15 @@ impl Snapshots {
         // unless the index is no newer than the file. An edit made while this
         // snapshot ran can match both, so date the index from the start: the
         // next snapshot then reads such a file again instead of missing it.
-        // Only a complete index may take the later date. Otherwise it could
-        // still describe a file as it was before an edit.
-        let published = complete && written.is_ok()
-            && set_date(&index, started - FILE_TIME_STEP).and_then(|()| std::fs::rename(&index, &kept)).is_ok();
-        if !published { let _ = std::fs::remove_file(&index); }
+        // After a snapshot that couldn't read everything, some entries are still
+        // the last one's, so the index keeps that one's date. It is kept all the
+        // same: a file it did save must not look new to a later snapshot.
+        let mut date = started - FILE_TIME_STEP;
+        if !(complete && written.is_ok()) { date = next.from.map_or(date, |from| from.min(date)); }
+        if index.exists() {
+            // If this fails the last index stays, which is still right for its date.
+            let _ = set_date(&index, date).and_then(|()| std::fs::rename(&index, &kept));
+        }
         let tree = text(written?);
         Ok((tree, skipped))
     }
@@ -891,11 +911,36 @@ mod tests {
     fn an_edit_made_while_a_snapshot_runs_is_in_the_next_one() {
         let (cwd, snaps, at) = racy_folder("racy-edit");
         save_at(&cwd, "at queue time", at);
-        let (before, _) = snaps.write_tree_from(&cwd, "t", at).unwrap();
+        // The folder's file system rounded the save down to before the start.
+        let start = at + std::time::Duration::from_secs(1);
+        let (before, _) = snaps.write_tree_from(&cwd, "t", start).unwrap();
         assert_eq!(saved(&snaps, &cwd, &before), "at queue time");
         save_at(&cwd, "at acceptance", at);
         let (after, _) = snaps.write_tree(&cwd, "t").unwrap();
         assert_eq!(saved(&snaps, &cwd, &after), "at acceptance");
+    }
+
+    /// Run `work` while nothing can read `name`.
+    fn unreadable<T>(cwd: &Path, name: &str, work: impl FnOnce() -> T) -> T {
+        let path = cwd.join(name);
+        #[cfg(windows)]
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap()
+        };
+        #[cfg(unix)]
+        let allow = |mode| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        #[cfg(unix)]
+        allow(0o000);
+        let result = work();
+        #[cfg(windows)]
+        drop(held);
+        #[cfg(unix)]
+        allow(0o644);
+        result
     }
 
     #[test]
@@ -904,27 +949,23 @@ mod tests {
         save_at(&cwd, "before", at);
         snaps.write_tree_from(&cwd, "t", at).unwrap();
         save_at(&cwd, "edited", at);
-        {
-            // Nothing can read the file while this snapshot runs.
-            #[cfg(windows)]
-            let _held = {
-                use std::os::windows::fs::OpenOptionsExt;
-                std::fs::OpenOptions::new().read(true).share_mode(0).open(cwd.join("work.txt")).unwrap()
-            };
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(cwd.join("work.txt"), std::fs::Permissions::from_mode(0o000)).unwrap();
-            }
-            snaps.write_tree(&cwd, "t").unwrap();
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(cwd.join("work.txt"), std::fs::Permissions::from_mode(0o644)).unwrap();
-        }
+        let (missed, _) = unreadable(&cwd, "work.txt", || snaps.write_tree(&cwd, "t")).unwrap();
+        assert_eq!(saved(&snaps, &cwd, &missed), "before", "this snapshot must not have read the edit");
         let (after, _) = snaps.write_tree(&cwd, "t").unwrap();
         assert_eq!(saved(&snaps, &cwd, &after), "edited");
+    }
+
+    #[test]
+    fn a_file_saved_by_an_incomplete_snapshot_stays_known_to_the_next() {
+        let (cwd, snaps) = folder("partial-twice");
+        snaps.write_tree(&cwd, "t").unwrap();
+        std::fs::write(cwd.join("work.txt"), "human").unwrap();
+        std::fs::write(cwd.join("busy.txt"), "busy").unwrap();
+        let (first, _) = unreadable(&cwd, "busy.txt", || snaps.write_tree(&cwd, "t")).unwrap();
+        assert_eq!(saved(&snaps, &cwd, &first), "human");
+        // Were it missing here, Revert would take it for a file the bot made.
+        let (second, _) = unreadable(&cwd, "work.txt", || snaps.write_tree(&cwd, "t")).unwrap();
+        assert_eq!(saved(&snaps, &cwd, &second), "human");
     }
 
     #[test]
