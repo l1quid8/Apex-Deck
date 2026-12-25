@@ -861,7 +861,7 @@ fn module_identity(file: &File) -> Result<ModuleIdentity, String> {
 }
 
 fn cached_module_signature(file: &File, path: &Path) -> Result<(), String> {
-    static CACHE: OnceLock<Mutex<SignatureCache>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<SignatureCache<ModuleIdentity>>> = OnceLock::new();
     let key = module_identity(file)?;
     CACHE
         .get_or_init(|| Mutex::new(SignatureCache::default()))
@@ -973,8 +973,40 @@ pub fn peer_intact(pid: u32) -> Result<(), String> {
     Ok(())
 }
 pub fn digest(path: &Path) -> Result<String, String> {
-    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let file = File::open(path).map_err(|e| e.to_string())?;
     protected_handle(&file)?;
+    digest_file(&file)
+}
+/// Whether the protected file at `path` has this digest. Its owner and ACL are
+/// read every time. Its bytes are read again after a minute, or as soon as it is
+/// another file or any of its identity changed.
+pub fn has_digest(path: &Path, sha256: &str) -> Result<bool, String> {
+    static CACHE: OnceLock<Mutex<SignatureCache<(ModuleIdentity, String)>>> = OnceLock::new();
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    protected_handle(&file)?;
+    let mut cache = CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .map_err(|_| "File digest cache unavailable")?;
+    Ok(file_has_digest(&file, sha256, &mut cache, Instant::now()))
+}
+fn file_has_digest(
+    file: &File,
+    sha256: &str,
+    cache: &mut SignatureCache<(ModuleIdentity, String)>,
+    now: Instant,
+) -> bool {
+    let identity = || module_identity(file).ok().map(|id| (id, sha256.to_owned()));
+    cache
+        .verify_unchanged(now, identity, || match digest_file(file)? == sha256 {
+            true => Ok(()),
+            false => Err("Installed file digest mismatch".into()),
+        })
+        .is_ok()
+}
+fn digest_file(mut file: &File) -> Result<String, String> {
+    use std::io::Seek;
+    file.rewind().map_err(|e| e.to_string())?;
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 65536];
     loop {
@@ -1055,6 +1087,33 @@ pub fn identity(path: &Path) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_changed_or_swapped_file_loses_its_digest() {
+        let path = std::env::temp_dir().join(format!("apex-digest-{}", std::process::id()));
+        let other = path.with_extension("other");
+        std::fs::write(&path, b"the program").unwrap();
+        let sha256 = digest_file(&File::open(&path).unwrap()).unwrap();
+        let (mut cache, now) = (SignatureCache::default(), Instant::now());
+        let mut has = |sha256: &str| {
+            file_has_digest(&File::open(&path).unwrap(), sha256, &mut cache, now)
+        };
+        assert!(has(&sha256) && has(&sha256));
+        assert!(!has(&"0".repeat(64)), "one digest answered for another");
+
+        let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::write(&path, b"THE PROGRAM").unwrap();
+        OpenOptions::new().write(true).open(&path).unwrap().set_modified(written).unwrap();
+        assert!(!has(&sha256), "an edit that kept its size and date");
+        std::fs::write(&path, b"the program").unwrap();
+        assert!(has(&sha256));
+
+        std::fs::write(&other, b"THE PROGRAM").unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        assert!(!has(&sha256), "a swapped file");
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn authority_files_and_host_locks_use_the_compiled_channel_root() {

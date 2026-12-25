@@ -13,12 +13,14 @@ use std::{
     io::Write,
     os::unix::{
         fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-        io::AsRawFd,
         net::{UnixListener, UnixStream},
     },
     path::Path,
     time::Duration,
 };
+
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -32,10 +34,6 @@ struct Config {
     cli_standalone_cdhash: Option<String>,
     #[serde(default)]
     daemon_standalone_cdhash: Option<String>,
-}
-#[cfg(target_os = "macos")]
-extern "C" {
-    fn apex_provenance_peer(fd: i32, requirement: *const std::ffi::c_char, uid: *mut u32) -> i32;
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Peer { App, Daemon, Cli }
@@ -59,19 +57,6 @@ fn cli_submission(command: &serde_json::Value) -> bool {
         | "room_add_participant" | "room_update_participant" | "room_remove_participant"
         | "room_set_options" | "room_create" | "room_set_trashed"
         | "agent_profile_save" | "provider_setup_begin" | "backend_stop"))
-}
-fn peer(stream: &UnixStream, hash: Option<&str>, role: Peer) -> (u32, bool) {
-    let uid = u32::MAX;
-    #[cfg(target_os = "macos")]
-    {
-        let mut uid = uid;
-        let Some(rule) = peer_requirement(role, hash) else { return (uid, false) };
-        let requirement = std::ffi::CString::new(rule).unwrap();
-        let trusted = unsafe { apex_provenance_peer(stream.as_raw_fd(), requirement.as_ptr(), &mut uid) } == 1;
-        (uid, trusted)
-    }
-    #[cfg(not(target_os = "macos"))]
-    { let _ = (stream, hash, role); (uid, false) }
 }
 fn atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     let temporary = path.with_extension("pending");
@@ -298,6 +283,8 @@ fn run() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     #[cfg(target_os="linux")]
     linux_runtime::notify_ready()?;
+    #[cfg(target_os = "macos")]
+    let mut installed = macos_peer::SealedFiles::default();
     // Serialize transactions. Issue and claim are acknowledged after fsync.
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
@@ -305,16 +292,23 @@ fn run() -> Result<(), String> {
         let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
         #[cfg(not(target_os="linux"))]
         let (trusted, daemon_uid, uid, trusted_daemon, trusted_cli, cli_uid) = {
-        let (_, trusted) = peer(&stream, config.ui_cdhash.as_deref(), Peer::App);
-        let (daemon_uid, trusted_daemon_primary) = peer(&stream, Some(&config.daemon_cdhash), Peer::Daemon);
-        let uid = daemon_uid;
-        let (_, trusted_daemon_standalone) = peer(&stream, config.daemon_standalone_cdhash.as_deref(), Peer::Daemon);
-        let trusted_daemon = trusted_daemon_primary || trusted_daemon_standalone;
-        let (primary_cli_uid, trusted_cli_primary) = peer(&stream, config.cli_cdhash.as_deref(), Peer::Cli);
-        let (standalone_cli_uid, trusted_cli_standalone) = peer(&stream, config.cli_standalone_cdhash.as_deref(), Peer::Cli);
-        let trusted_cli = trusted_cli_primary || trusted_cli_standalone;
-        let cli_uid = if trusted_cli_primary { primary_cli_uid } else { standalone_cli_uid };
-        (trusted,daemon_uid,uid,trusted_daemon,trusted_cli,cli_uid)
+            #[cfg(target_os = "macos")]
+            let (uid, peer) = macos_peer::Peer::capture(&stream);
+            #[cfg(not(target_os = "macos"))]
+            let uid = u32::MAX;
+            let mut is = |role: Peer, hash: Option<&str>| {
+                let Some(rule) = peer_requirement(role, hash) else { return false };
+                #[cfg(target_os = "macos")]
+                return peer.as_ref().is_some_and(|peer| peer.trusted(&rule, &mut installed));
+                #[cfg(not(target_os = "macos"))]
+                { let _ = rule; false }
+            };
+            let app = is(Peer::App, config.ui_cdhash.as_deref());
+            let daemon = is(Peer::Daemon, Some(&config.daemon_cdhash))
+                || is(Peer::Daemon, config.daemon_standalone_cdhash.as_deref());
+            let cli = is(Peer::Cli, config.cli_cdhash.as_deref())
+                || is(Peer::Cli, config.cli_standalone_cdhash.as_deref());
+            (app, uid, uid, daemon, cli, uid)
         };
         #[cfg(target_os="linux")]
         let kernel_peer = match linux::KernelPeer::capture(&stream) {Ok(peer)=>peer,Err(_)=>continue};
