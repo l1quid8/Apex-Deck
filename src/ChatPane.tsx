@@ -160,7 +160,7 @@ import { AttachedMedia } from "./AttachedImages";
 import type { MediaRead } from "./media/useMediaUrl";
 import { LinkedMedia } from "./media/LinkedMedia";
 import { saveTldr, splitTldr, tldrFor, wiggle, withTldr } from "./tldr";
-import { applyReadingPlace, cardsOutOfView, firstUnseen, isAtBottom, nestedScrollTakesWheelUp, newPill, owners, placeToRestore, readReadingPlace, seenList, seenMark, unseenCount, waitingLine, type CardBox, type ReadingPlace } from "./transcriptPlace";
+import { applyReadingPlace, cardsOutOfView, firstUnseen, isAtBottom, nestedScrollTakesWheelUp, stillFollowing, newPill, owners, placeToRestore, readReadingPlace, seenList, seenMark, unseenCount, waitingLine, type CardBox, type ReadingPlace } from "./transcriptPlace";
 import { exampleRows, recipientName, pickLead, namedIn, keptNames, hasMention, asksOnlyNewCopyOf } from "./recipients";
 import { askerOf, hopNotice, letLabel, liveActions, retryFor, stillHere, type NoticeAction } from "./noticeActions";
 import { parseComposer, parseQueueEdit, postable, type Command } from "./commands";
@@ -1806,9 +1806,10 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
     const el = scroller.current;
     if (!el || el.clientHeight === 0) return;
     const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (el.scrollTop > lastScrollTop.current + 1 || gap <= 4) manualUp.current = false;
+    const before = lastScrollTop.current;
+    if (el.scrollTop > before + 1 || gap <= 4) manualUp.current = false;
     lastScrollTop.current = el.scrollTop;
-    stuck.current = isAtBottom(el.scrollTop, el.scrollHeight, el.clientHeight) && !manualUp.current;
+    stuck.current = stillFollowing(stuck.current, before, el.scrollTop, el.scrollHeight, el.clientHeight) && !manualUp.current;
     rememberDesktopPlace();
     if (stuck.current) { setUnread(0); markSeen.current(); }
     measureCards();
