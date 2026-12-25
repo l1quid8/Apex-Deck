@@ -489,6 +489,25 @@
   font-weight: 600;
 }
 .ph-command-toggle > span:last-child { margin-left: auto; color: var(--muted); font-size: 22px; }
+.ph-command .ph-command-preview {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  background: var(--bg);
+  border-radius: 10px;
+  text-align: left;
+}
+.ph-command-preview code {
+  display: block;
+  font: 13px/20px ui-monospace, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 60px;
+  overflow: hidden;
+}
+.ph-command-preview span { display: block; margin-top: 4px; color: var(--accent); font-size: 13px; }
 .ph-command p { margin: 0 0 8px; color: var(--amber); font-size: 13px; }
 .ph-command p[role="alert"] { color: var(--danger); max-height: 12dvh; overflow: auto; }
 .ph-command-actions { display: flex; gap: 6px; flex: none; }

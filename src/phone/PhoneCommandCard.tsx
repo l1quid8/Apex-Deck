@@ -1,4 +1,5 @@
 import { useId, useLayoutEffect, useRef, useState, type PointerEvent } from "react";
+import { useBackLayer } from "../backLayers";
 import { Avatar } from "../Avatar";
 import { answerLabel, choicesFor, requestLabel, scopeLine, type Answer } from "../approvalChoices";
 import { copyText } from "../copyText";
@@ -25,9 +26,24 @@ export function PhoneCommandCard({ look, name, hostName, action, request, by, de
   const start = useRef<number | null>(null);
   const id = useId();
   const [open, setOpen] = useState(false);
+  useBackLayer(() => dialog.current?.close(), open);
   const [confirm, setConfirm] = useState(false);
   const [copyLabel, setCopyLabel] = useState("Copy");
   const [progress, setProgress] = useState<number | null>(null);
+  const preview = useRef<HTMLElement>(null);
+  const [wrapped, setWrapped] = useState(false);
+  // Bound explicit lines first. A single long argument can also wrap past three rows.
+  const lines = action.detail.split(/\r\n?|\n/, 4);
+  const snippet = lines.slice(0, 3).join("\n");
+  useLayoutEffect(() => {
+    const el = preview.current;
+    if (!el) return;
+    const check = () => setWrapped(el.scrollHeight > el.clientHeight);
+    const observer = new ResizeObserver(check);
+    observer.observe(el);
+    check();
+    return () => observer.disconnect();
+  }, [snippet]);
   const label = requestLabel(name, action);
   const scope = scopeLine(name, action);
   const measure = () => {
@@ -78,6 +94,11 @@ export function PhoneCommandCard({ look, name, hostName, action, request, by, de
         <Avatar seed={look.seed} color={look.color} size="sm" />
         <span><b style={{ color: look.color }}>{name}</b>{label.slice(name.length)}</span>
         <span aria-hidden="true">›</span>
+      </button>
+      <button type="button" className="ph-command-preview" aria-haspopup="dialog" aria-controls={id}
+        aria-expanded={open} onClick={() => show(false)}>
+        <code ref={preview}>{snippet}</code>
+        {(lines.length > 3 || wrapped) && <span>… Show full command</span>}
       </button>
       {notice}
       {buttons}
