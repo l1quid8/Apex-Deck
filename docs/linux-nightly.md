@@ -72,7 +72,7 @@ Signing runs in its own `sign` job in the `linux-nightly-signing` GitHub environ
 
 To rotate the key, add the new public key to the list, ship a release signed with the old key so installs pick up a broker that trusts both, switch the secret, and remove the old key once installs have moved. A leaked key means a new key and a reinstall: there is no revocation list.
 
-Stable has no publisher key yet, so a Stable broker refuses every protected install.
+Stable has its own publisher key since December 25, 2026, listed under `stable`. The two channels never share a key: a Stable broker refuses a Nightly signature, and a Nightly broker refuses a Stable one. No signed Stable installer has been published yet.
 
 For evaluation, CI's `linux-installed` workflow builds a separate evaluation broker with a throwaway key (`--features linux-evaluation-verifier`) and signs evaluation manifests, which a production broker refuses.
 
