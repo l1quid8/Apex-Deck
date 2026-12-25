@@ -73,3 +73,11 @@ test("a recovered interrupted held reply is tied to the original human message a
   assert.deepEqual(interruptedWorkReplies(snapshot), { 0: { participant: "maya" } });
   assert.deepEqual(interruptedWorkReplies({}), {});
 });
+
+test('a message that reopens a job says after how many attempts', async () => {
+  const calls = [];
+  const backend = { roomPostTo: async (...a) => calls.push(a) };
+  await postFromPhone(backend, 'room', 'again', ['null'], undefined, false, undefined, 2);
+  await postFromPhone(backend, 'room', 'hi', ['null'], undefined, false, undefined, undefined);
+  assert.deepEqual(calls, [['room', 'again', ['null'], undefined, undefined, false, false, undefined, 2], ['room', 'hi', ['null']]]);
+});

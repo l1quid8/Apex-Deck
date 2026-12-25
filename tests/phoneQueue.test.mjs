@@ -34,6 +34,15 @@ test('Steer now stops the bot and its message goes first, after the cut-off repl
   assert.deepEqual(sent, ['@null steer this', '@null first queued']);
 });
 
+test('what was queued when a job was stopped reads as paused, whoever else is working', async () => {
+  const q = new ParticipantQueues(async (t) => bots(t), async () => {}, async () => {}, () => {});
+  q.job = () => null;
+  queueHears(q, { type: 'turn_started', id: 'null' });
+  await q.send('@null later'); await q.halt('null');
+  const [view] = queuedViews(q.items, ['null'], [...q.paused], false, (id) => names[id], 'Test Mac');
+  assert.deepEqual([view.line, view.steerable, view.held], ['Paused for Null', false, true]);
+});
+
 test('a stopped bot holds what waits for it, and a failed reply pauses it too', async () => {
   const sent = [];
   const q = new ParticipantQueues(async (t) => bots(t), async (text) => { sent.push(text); }, async () => {}, () => {});

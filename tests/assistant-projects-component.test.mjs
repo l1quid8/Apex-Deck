@@ -91,6 +91,16 @@ test('accepting a result requires opening evidence and acknowledging the current
 for(const [status,label,action] of [['running','Cancel task','cancel'],['failed','Retry task','retry'],['proposed','Approve and start','approve']])test(`${label} submits the host-owned task revision`,async()=>{
   const h=harness({taskScopes:[{project,owner}]},{...baseTask,status});let tree=h.render();await tick();tree=h.render();find(tree,node=>node.type==='button'&&node.props.className==='assistant-project-task').props.onClick();tree=h.render();assert.equal(button(tree,label).props.disabled,false);button(tree,label).props.onClick();await tick();const call=h.calls.find(call=>call.cmd==='assistant_task_action');assert.equal(call.args.action,action);assert.equal(call.args.taskId,baseTask.id);assert.equal(call.args.revision,baseTask.revision);assert.deepEqual(call.args.owner,owner);if(action==='approve')assert.deepEqual(call.args.destination,baseTask.destination);
 });
+test('a stopped task that ran offers Reopen, which retries it',async()=>{
+  const open=async extra=>{const h=harness({taskScopes:[{project,owner}]},{...baseTask,status:'cancelled',...extra});let tree=h.render();await tick();tree=h.render();find(tree,node=>node.type==='button'&&node.props.className==='assistant-project-task').props.onClick();return {h,tree:h.render()};};
+  const ran={attempts:[{number:1,runId:'run',status:'cancelled',startedAtMs:1,finishedAtMs:2}]};
+  const {h,tree}=await open({...ran,resultData:{...baseTask.resultData,reopenable:true}});
+  button(tree,'Reopen task').props.onClick();await tick();
+  assert.equal(h.calls.find(call=>call.cmd==='assistant_task_action').args.action,'retry');
+  assert.equal(button((await open(ran)).tree,'Reopen task'),null);
+  const spent=(await open({...ran,resultData:{...baseTask.resultData,reopenBlocked:true}})).tree;
+  assert.equal(button(spent,'Reopen task'),null);assert.ok(find(spent,node=>node.type==='p'&&text(node).includes('reached its spend limit')));
+});
 for(const changed of [false,true])test(`delegation ${changed?'creates current worker room when saved config changed':'reuses saved worker only with identical complete configuration'}`,async()=>{
   let created=0;const saved=changed?{...profile,access:'read',backend:{kind:'open_ai_compatible',base_url:'http://old.invalid',model:'old'}}:{...profile};
   const h=harness({taskScopes:[{project,owner}],onCreateWorkerThread:async(target,current)=>{created++;assert.deepEqual(current,profile);return 'current-worker-thread';}},null,[{id:'saved-thread',workers:[saved]}]);

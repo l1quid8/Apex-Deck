@@ -1,4 +1,4 @@
-import { assistantTasksForOwner, type AssistantExecutionPane, type AssistantTaskOwner, type AssistantTaskSnapshot } from './assistantTaskModel.ts';
+import { assistantTasksForOwner, reopenAfterAttempts, taskThreadHint, type AssistantExecutionPane, type AssistantTask, type AssistantTaskOwner, type AssistantTaskSnapshot } from './assistantTaskModel.ts';
 import type { Pane } from './types.ts';
 
 export interface AssistantOwnerRegistry {
@@ -91,6 +91,20 @@ export function reduceAssistantSnapshot(
       },
     },
   };
+}
+
+/** The job a worker pane belongs to, as its machine last listed it. */
+export function assistantTaskOfPane(state: AssistantRegistryState, pane: Pick<AssistantVisiblePane, 'id' | 'assistantTaskId'>): AssistantTask | undefined {
+  if (!pane.assistantTaskId) return undefined;
+  const entry = Object.values(state.owners).find((owner) => pane.id in owner.panes);
+  return entry?.snapshot?.tasks.find((task) => task.id === pane.assistantTaskId);
+}
+
+/** What a job's own thread needs to know about it. Empty for an ordinary thread. */
+export function jobThreadProps(state: AssistantRegistryState, pane: Pick<AssistantVisiblePane, 'id' | 'assistantTaskId'>): { composerHint?: string | null; jobReopenAfter?: number | null; jobAttempt?: number } {
+  if (!pane.assistantTaskId) return {};
+  const task = assistantTaskOfPane(state, pane);
+  return { composerHint: taskThreadHint(task), jobReopenAfter: reopenAfterAttempts(task), jobAttempt: task?.attempts?.length ?? 0 };
 }
 
 /** Make a view-only pane list. It never mutates or persists the Mac-owned human session. */
