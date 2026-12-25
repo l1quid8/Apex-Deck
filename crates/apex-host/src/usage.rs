@@ -286,7 +286,7 @@ fn now_ms() -> i64 {
 }
 
 impl Host {
-    fn usage_build_context(&self) -> BuildContext {
+    pub(crate) fn usage_build_context(&self) -> BuildContext {
         BuildContext {
             path: crate::agents::login_path(),
             data_dir: Some(self.data_dir().to_path_buf()),
@@ -370,6 +370,16 @@ impl Host {
         credit: Option<String>,
         key: Option<String>,
     ) -> Result<UsageResetReply, String> {
+        Ok(self.spend_reset(tool, credit, key).await?)
+    }
+
+    /// `usage_plan_reset`, keeping why it failed for a caller that tries again.
+    pub(crate) async fn spend_reset(
+        &self,
+        tool: AgentTool,
+        credit: Option<String>,
+        key: Option<String>,
+    ) -> Result<UsageResetReply, apex_adapters::ResetFailure> {
         let context = self.usage_build_context();
         let (outcome, plan) = apex_adapters::use_plan_reset(
             tool,

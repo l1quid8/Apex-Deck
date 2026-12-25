@@ -434,6 +434,9 @@ export interface UsageResetReply {
   plan?: PlanUsage | null;
 }
 
+/** Using granted resets before they expire (`crates/apex-host/src/auto_resets.rs`). */
+export type { AutoResetResult, AutoResetsState } from "./generated/protocol.ts";
+
 /** BYOK Plaid Trial Finance subsystem (`crates/apex-host/src/finance.rs`). */
 export type {
   FinanceAccount, FinanceCategorySpend, FinanceItem, FinanceKeySource, FinanceMonthSpend,

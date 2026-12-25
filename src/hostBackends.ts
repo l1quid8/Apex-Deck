@@ -25,7 +25,7 @@ const writes = new Set([
   "generateImage", "importReplyImage", "libraryRemove", "libraryRename", "artifactsSave", "artifactsSaveVersioned", "answerSave",
   "monitorAssign", "monitorMessage", "monitorPause", "monitorCheckNow", "monitorResolve", "monitorSourcesUpdate",
   "botCopiesSetCheck", "worktreeAdd", "worktreeRemove", "worktreeForget", "worktreePrune",
-  "usagePlanReset", "financeKeysSave", "financeKeysRemove", "financeLinkBegin", "financeLinkComplete", "financeLinkExchange", "financeSync", "financeItemUnlink",
+  "usagePlanReset", "autoResetsSet", "autoResetsSeen", "financeKeysSave", "financeKeysRemove", "financeLinkBegin", "financeLinkComplete", "financeLinkExchange", "financeSync", "financeItemUnlink",
 ]);
 const rawWrites = new Set([...writes].map(key => key.replace(/[A-Z]/g, letter => "_" + letter.toLowerCase())));
 for (const command of ["settings_code_mode_set", "settings_reply_suggestions_set", "settings_telemetry_layer_set", "settings_agents_open_pull_requests_set", "settings_auto_compact_set", "settings_agent_copies_set", "settings_skills_set", "skill_save", "skill_delete", "skill_export", "skill_draft", "skill_test", "room_dismiss_agent_copy", "room_reply_decision_dismiss", "room_thread_git_action", "project_triage_review", "project_triage_feedback", "project_triage_dispatch_review", "project_triage_merge", "project_triage_ready", "print_grant_create", "print_grant_revoke"]) rawWrites.add(command);

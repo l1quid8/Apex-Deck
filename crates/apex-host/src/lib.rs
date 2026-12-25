@@ -20,6 +20,7 @@ pub mod thread_git;
 pub mod triage;
 mod triage_review_dispatch;
 mod triage_review_ledger;
+pub mod auto_resets;
 mod plan_refresh;
 mod deck_notes;
 pub mod pr_watch;

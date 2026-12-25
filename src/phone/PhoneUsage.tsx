@@ -127,6 +127,8 @@ function HostUsageSection({
               credits={entry.credits}
               windows={entry.windows}
               provider={entry.label}
+              tool={entry.provider}
+              backend={host.backend}
               offline={offlineReason}
               use={(credit) => {
                 const which = `${host.machine.id}:${entry.provider}:${credit?.id ?? ""}`;

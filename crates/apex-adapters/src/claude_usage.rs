@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 
 use crate::codex_server::ResetOutcome;
 use crate::plan_cache::Failure;
+use crate::ResetFailure;
 
 const API: &str = "https://api.anthropic.com";
 /// The usage endpoint, also asked for the reset grants (`cedar_ember`).
@@ -132,10 +133,10 @@ fn request_id_ok(id: &str) -> bool {
 
 /// Use reset grant `grant`. `request` names the attempt: asking again with
 /// it after a failure asks about the same claim, so it can't spend twice.
-pub(crate) async fn consume_reset(grant: &str, request: &str) -> Result<ResetOutcome, String> {
+pub(crate) async fn consume_reset(grant: &str, request: &str) -> Result<ResetOutcome, ResetFailure> {
     const SIGN_IN: &str = "Sign in to Claude Code again to use resets.";
     if !grant_id_ok(grant) || !request_id_ok(request) {
-        return Err("Claude gave a malformed reset credit.".to_string());
+        return Err("Claude gave a malformed reset credit.".into());
     }
     let token = access_token().await.ok_or(SIGN_IN)?;
     let organization = organization().await.ok_or(SIGN_IN)?;
@@ -150,8 +151,8 @@ pub(crate) async fn consume_reset(grant: &str, request: &str) -> Result<ResetOut
         .await
         .map_err(|e| format!("Claude could not use the reset: {e}"))?;
     match reply.status() {
-        reqwest::StatusCode::TOO_MANY_REQUESTS => return Err("Claude is rate limiting resets. Try again soon.".to_string()),
-        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => return Err(SIGN_IN.to_string()),
+        reqwest::StatusCode::TOO_MANY_REQUESTS => return Err(ResetFailure::limited("Claude is rate limiting resets. Try again soon.")),
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => return Err(SIGN_IN.into()),
         _ => {}
     }
     let body: Value = reply
@@ -160,7 +161,7 @@ pub(crate) async fn consume_reset(grant: &str, request: &str) -> Result<ResetOut
         .json()
         .await
         .map_err(|e| format!("Claude could not use the reset: {e}"))?;
-    claim_outcome(&body)
+    claim_outcome(&body).map_err(|why| ResetFailure { why, limited: body["result"] == "cooldown" })
 }
 
 /// What a `reset_rate_limits` answer says happened.
@@ -180,7 +181,7 @@ pub(crate) fn claim_outcome(body: &Value) -> Result<ResetOutcome, String> {
 
 /// The organization Claude Code is signed in to, from `.claude.json` in
 /// `CLAUDE_CONFIG_DIR` or the home folder.
-async fn organization() -> Option<String> {
+pub(crate) async fn organization() -> Option<String> {
     let path = crate::catalog::claude_config()?;
     let config: Value = serde_json::from_str(&tokio::fs::read_to_string(path).await.ok()?).ok()?;
     config["oauthAccount"]["organizationUuid"]

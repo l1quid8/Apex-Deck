@@ -1135,6 +1135,13 @@
 }
 .ph-undo.ph-undo-up { bottom: calc(136px + env(safe-area-inset-bottom)); }
 .ph-undo > span { flex: 1; min-width: 0; }
+/* What Deck did, or will do, with an expiring reset. It stays until answered, so it keeps off open threads. */
+.ph-auto-resets { position: absolute; left: max(calc(14px + env(safe-area-inset-left)), calc(50% - 260px)); right: max(calc(14px + env(safe-area-inset-right)), calc(50% - 260px)); bottom: calc(76px + env(safe-area-inset-bottom)); z-index: 10; display: grid; gap: 8px; }
+.ph-auto-reset { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0 8px; padding: 12px 14px 4px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 7px 24px #0008; font-size: 13px; line-height: 1.45; }
+.ph-auto-reset > span { flex: 1 0 100%; }
+.ph-auto-reset > span > :is(strong, small) { display: block; }
+.ph-auto-reset small { color: var(--muted); }
+.ph-auto-reset button { background: transparent; border: 0; color: var(--mint); font-weight: 600; min-height: 44px; padding: 0 8px !important; }
 .ph-undo button { background: transparent; border: 0; color: var(--mint); font-weight: 600; min-height: 44px; padding: 0 12px !important; }
 /* The desktop's action buttons, with only Reply/Quote and Copy exposed until opened.
    Keep the compact clock and all expanded tools on one line, yours mirrored at the right.
@@ -1567,7 +1574,7 @@
 .ph-reset small { display: block; margin-top: 2px; color: var(--muted); font-size: 13px; }
 .ph-reset.soon { box-shadow: inset 3px 0 0 var(--amber); }
 .ph-reset.soon .ph-reset-left { color: var(--amber); }
-.ph-reset button { flex: none; min-height: 36px; padding: 0 16px; border-radius: 10px; }
+.ph-reset button:not([role="switch"]) { flex: none; min-height: 36px; padding: 0 16px; border-radius: 10px; }
 .ph-reset-more { margin: 0; padding: 8px 14px 10px; border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; }
 .ph-reset-confirm { display: grid; gap: 8px; padding: 12px 14px 14px; border-top: 1px solid var(--line); font-size: 14px; line-height: 1.45; }
 .ph-reset-confirm p { margin: 0; color: var(--muted); }
