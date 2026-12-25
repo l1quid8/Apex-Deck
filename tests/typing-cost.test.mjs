@@ -105,3 +105,11 @@ test('typing leaves the finished messages of a long thread alone', { timeout: 20
     fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+test('no style rule hangs the whole page on what is somewhere inside it', () => {
+  const sheets = fs.readdirSync('src', { recursive: true }).filter((name) => String(name).endsWith('.css'));
+  assert.ok(sheets.length > 10);
+  // The browser checks such a rule by walking every element, at every key and every change.
+  const found = sheets.filter((name) => /(?<![\w-])(?:html|:root|body)(?:\[[^\]]*\]|[.#][\w-]+)*:has\(/.test(fs.readFileSync(path.join('src', String(name)), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')));
+  assert.deepEqual(found, []);
+});

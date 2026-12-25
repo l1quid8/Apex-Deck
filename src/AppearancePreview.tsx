@@ -92,6 +92,12 @@ export function AppearancePreviewPage() {
   }, []);
 
   useLayoutEffect(() => {
+    const { classList } = document.documentElement;
+    classList.add("appearance-preview-document");
+    return () => classList.remove("appearance-preview-document");
+  }, []);
+
+  useLayoutEffect(() => {
     if (message) return applyAppearance(document.documentElement, message.values);
   }, [message?.values]);
 
