@@ -6,13 +6,17 @@ on:
 permissions:
   contents: read
 jobs:
-  mac-numbers:
-    runs-on: macos-latest
-    timeout-minutes: 25
+  lease:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v5
         with: { fetch-depth: 0 }
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: git checkout 04f2ba19 -- crates/apex-provenance/src crates/apex-provenance/native && rm crates/apex-provenance/src/sealed_files.rs crates/apex-provenance/src/macos_peer.rs && bash bench/mac.sh
-      - run: git checkout ${{ github.sha }} -- crates/apex-provenance && bash bench/mac.sh tamper
+      - run: git checkout 04f2ba19 -- crates/apex-provenance/src/linux_launch.rs && (cargo test --locked -p apex-provenance --test linux_exec_guard && echo "BENCH OLD PASSED" || echo "BENCH OLD FAILED")
+      - run: git checkout ${{ github.sha }} -- crates && for i in 1 2 3 4 5; do cargo test --locked -p apex-provenance --test linux_exec_guard; done
