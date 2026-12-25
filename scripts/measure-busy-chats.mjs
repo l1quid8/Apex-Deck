@@ -149,7 +149,8 @@ async function main() {
   }
 }
 
-await (process.versions.electron ? inElectron() : main()).catch(async (error) => {
+// Not awaited: Electron only becomes ready once this file has finished loading.
+(process.versions.electron ? inElectron() : main()).catch(async (error) => {
   console.error(error);
   process.exitCode = 1;
   if (process.versions.electron) (await import('electron')).app.exit(1);
