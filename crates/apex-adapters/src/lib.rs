@@ -27,6 +27,7 @@ pub mod linux_jail;
 mod codex_server;
 pub mod codex_images;
 mod codex_hook;
+mod trade_commands;
 mod events;
 mod executable;
 mod grok_images;

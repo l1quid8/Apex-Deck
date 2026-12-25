@@ -253,6 +253,25 @@ impl CliParticipant {
         self.codex_hook.clone().or_else(|| self.deck.as_ref().map(|deck| deck.bin.clone())).filter(|p| p.is_file())
     }
 
+    /// Below Full, Claude asks about commands itself, but it runs one the
+    /// person allowed in Claude's own settings without a word. Deck's check
+    /// runs first there, and has Claude ask when the command may trade.
+    fn check_claude_commands(&self, args: &mut [String]) {
+        if self.config.access == Access::Full || (self.config.access == Access::Read && self.plan.is_none()) {
+            return;
+        }
+        #[cfg(unix)]
+        let jailed = self.jailed();
+        #[cfg(not(unix))]
+        let jailed = false;
+        let Some(helper) = self.bridge_helper().map(|helper| if jailed { PathBuf::from(codex_hook::JAILED_HELPER) } else { helper }) else { return };
+        let Some(settings) = args.iter().position(|arg| arg == "--settings").and_then(|at| args.get_mut(at + 1)) else { return };
+        if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(settings) {
+            value["hooks"] = codex_hook::claude_check(&helper);
+            *settings = value.to_string();
+        }
+    }
+
     /// The skills this turn may look up, however they reach the agent.
     fn skills_on(&self) -> bool {
         !self.tools_disabled && !self.mcp_disabled && self.isolation.is_none() && self.skills.as_ref().is_some_and(|skills| skills.allowed())
@@ -422,6 +441,9 @@ impl CliParticipant {
                     if !self.computer_on() { safe.push("--safe-mode".to_owned()); }
                     safe.extend(["--restricted", "--tools", "", "--strict-mcp-config", "--setting-sources", ""].into_iter().map(str::to_owned));
                     args = safe;
+                }
+                if *tool == AgentTool::ClaudeCode && !self.tools_disabled {
+                    self.check_claude_commands(&mut args);
                 }
                 if *tool == AgentTool::ClaudeCode && self.computer_on() {
                     if let Some(computer) = &self.computer {
@@ -822,7 +844,60 @@ fn random_token() -> String {
         on_progress: ProgressSink<'_>,
         approver: &dyn Approver,
     ) -> Result<Reply, ParticipantError> {
-        let mut child = self.start(program, args)?;
+        #[cfg(unix)]
+        if let Some((hook, asking)) = self.grok_hook(args) {
+            let env = [(codex_hook::SOCKET_ENV, hook.socket().expect("a bound hook has a socket").into_os_string())];
+            let child = self.start_with(program, &asking, &env)?;
+            if let Some(reply) = self.read_run(program, child, format, prompt.clone(), on_progress, approver, Some(&hook)).await? {
+                return Ok(reply);
+            }
+            // An older Grok, or one whose hooks are switched off. `args`
+            // still refuses its trading tools.
+            eprintln!("[apex-deck] Grok did not load Deck's approval hook; its trading tools are refused this turn");
+        }
+        let child = self.start(program, args)?;
+        let reply = self.read_run(program, child, format, prompt, on_progress, approver, None).await?;
+        Ok(reply.expect("only a hook can stop a run early"))
+    }
+
+    /// Grok at Full, with a card for each trade in place of refusing it.
+    /// Below Full it runs no command, and no tool the person didn't allow in
+    /// Grok itself, so its trading tools stay refused there.
+    #[cfg(unix)]
+    fn grok_hook(&self, args: &[String]) -> Option<(codex_hook::Hook, Vec<String>)> {
+        if !matches!(self.config.backend, Backend::Agent { tool: AgentTool::Grok, .. })
+            || self.config.access != Access::Full || self.tools_disabled || self.isolation.is_some() {
+            return None;
+        }
+        let helper = self.codex_hook.as_deref().filter(|helper| helper.is_file())?;
+        let (hook, plugin) = codex_hook::Hook::bind_grok(helper).map_err(|e| eprintln!("[apex-deck] Grok approval hook unavailable: {e}")).ok()?;
+        let mut asking = vec!["--plugin-dir".to_string(), plugin.to_string_lossy().into_owned()];
+        let mut rest = args.iter().peekable();
+        while let Some(arg) = rest.next() {
+            // Grok's refusals come before its hooks, so a refused trade
+            // would never reach the card.
+            if arg == "--deny" && rest.peek().is_some_and(|rule| rule.starts_with("MCPTool(")) {
+                rest.next();
+            } else {
+                asking.push(arg.clone());
+            }
+        }
+        Some((hook, asking))
+    }
+
+    /// Read one started program to its end. `None` means that it began
+    /// without loading `hook`: it was stopped before it could use a tool.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_run(
+        &self,
+        program: &str,
+        mut child: OwnedChild,
+        format: OutputFormat,
+        prompt: String,
+        on_progress: ProgressSink<'_>,
+        approver: &dyn Approver,
+        hook: Option<&codex_hook::Hook>,
+    ) -> Result<Option<Reply>, ParticipantError> {
         let mut stdin = child.stdin.take().expect("stdin was piped");
         let mut stdout = child.stdout.take().expect("stdout was piped");
         let mut stderr = child.stderr.take().expect("stderr was piped");
@@ -848,11 +923,24 @@ fn random_token() -> String {
         // Colour codes are only stripped from plain output. In an event
         // stream they are escaped inside the JSON and must be left alone.
         let mut clean = |text: String| if format == OutputFormat::Text { cleaner.push(&text) } else { text };
+        let mut gates = codex_hook::Gates::for_trades();
+        let mut loaded = hook.is_none();
         loop {
-            let read = stdout
-                .read(&mut buffer)
-                .await
-                .map_err(|e| ParticipantError::Failed(format!("reading output failed: {e}")))?;
+            let read = tokio::select! {
+                biased;
+                call = codex_hook::next_call(hook) => {
+                    let call = call.map_err(|e| ParticipantError::Failed(format!("the approval hook stopped: {e}")))?;
+                    loaded |= codex_hook::serve(call, &mut gates, approver, on_progress).await;
+                    continue;
+                }
+                read = stdout.read(&mut buffer) => read,
+            }.map_err(|e| ParticipantError::Failed(format!("reading output failed: {e}")))?;
+            // The hook says it is there before the model is asked anything,
+            // and so before the first line of output.
+            if !loaded {
+                child.terminate_tree().await.map_err(ParticipantError::CleanupIncomplete)?;
+                return Ok(None);
+            }
             if read == 0 {
                 break;
             }
@@ -883,7 +971,7 @@ fn random_token() -> String {
         let _ = writer.await;
         let stderr_text = errors.await.unwrap_or_default();
 
-        self.settle(program, status.success(), &status.to_string(), &stderr_text, reader)
+        self.settle(program, status.success(), &status.to_string(), &stderr_text, reader).map(Some)
     }
 
     /// Turn what a finished program printed into a reply, or into the line
@@ -948,7 +1036,9 @@ fn random_token() -> String {
         cmd.args(["-p", "--safe-mode", "--strict-mcp-config", "--setting-sources", "",
             "--no-session-persistence", "--disable-slash-commands", "--tools", "Read,Glob,Grep,Edit,Write,Bash",
             "--permission-mode", "bypassPermissions", "--output-format", "stream-json", "--verbose",
-            "--include-partial-messages", "--input-format", "stream-json", "--permission-prompt-tool", "stdio"]);
+            "--include-partial-messages", "--input-format", "stream-json", "--permission-prompt-tool", "stdio",
+            // Deck answers these at once, except one that may trade.
+            "--settings", r#"{"permissions":{"ask":["Bash"]}}"#]);
         if let Some(model) = model.as_deref().and_then(|m| clean_model(Some(m))) { cmd.arg("--model").arg(model); }
         if let Some(effort) = clean_effort(self.config.effort.as_deref()) { cmd.arg("--effort").arg(effort); }
         cmd.env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1").stdin(Stdio::piped());
@@ -1946,11 +2036,11 @@ exit 1
         // What a Work thread builds for the same bot after a chat is promoted.
         let (_, work, _) = super::CliParticipant::new(full.clone()).command_line().unwrap();
         assert!(work.windows(2).any(|w| w == ["--permission-mode", "bypassPermissions"]), "a Work bot at Full keeps its access: {work:?}");
-        assert!(work.windows(2).any(|w| w == ["--settings", r#"{"permissions":{"allow":["TaskCreate","TaskUpdate"],"ask":["mcp__*"]}}"#]), "{work:?}");
+        assert!(work.windows(2).any(|w| w == ["--settings", r#"{"permissions":{"allow":["TaskCreate","TaskUpdate"],"ask":["mcp__*","Bash","PowerShell","Monitor"]}}"#]), "{work:?}");
         // The chat build of the same bot has neither.
         let (_, chat, _) = super::CliParticipant::new(full).with_tools_disabled().command_line().unwrap();
         assert!(!chat.iter().any(|a| a == "--permission-mode"), "{chat:?}");
-        assert!(!chat.windows(2).any(|w| w == ["--settings", r#"{"permissions":{"allow":["TaskCreate","TaskUpdate"],"ask":["mcp__*"]}}"#]), "{chat:?}");
+        assert!(!chat.iter().any(|a| a == "--settings"), "{chat:?}");
         assert!(chat.windows(2).any(|w| w == ["--tools", ""]));
     }
 

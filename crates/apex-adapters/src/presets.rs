@@ -302,13 +302,16 @@ pub fn agent_command_in(
             // task tools are allowed outright in every access level: they
             // only keep the to-do list, and asking about each one would put a
             // question in front of the person for every step of the plan.
-            let settings = match speed {
-                Some(Speed::Fast) => {
-                    r#"{"permissions":{"allow":["TaskCreate","TaskUpdate"],"ask":["mcp__*"]},"fastMode":true}"#
-                }
-                _ => r#"{"permissions":{"allow":["TaskCreate","TaskUpdate"],"ask":["mcp__*"]}}"#,
-            };
-            push(&["--input-format", "stream-json", "--permission-prompt-tool", "stdio", "--settings", settings]);
+            let mut settings = serde_json::json!({"permissions": {"allow": ["TaskCreate", "TaskUpdate"], "ask": ["mcp__*"]}});
+            if access == Access::Full && !plan {
+                // Commands come to Deck at Full too. It lets them run at
+                // once, except one that may trade (claude_session.rs).
+                settings["permissions"]["ask"] = serde_json::json!(["mcp__*", "Bash", "PowerShell", "Monitor"]);
+            }
+            if speed == Some(Speed::Fast) {
+                settings["fastMode"] = serde_json::json!(true);
+            }
+            push(&["--input-format", "stream-json", "--permission-prompt-tool", "stdio", "--settings", &settings.to_string()]);
             "claude"
         }
         AgentTool::Codex => {
@@ -458,7 +461,7 @@ mod tests {
         assert!(args.windows(2).any(|a| a == ["--input-format", "stream-json"]));
         let settings = args.windows(2).find(|a| a[0] == "--settings").expect("MCP ask rule");
         let value: serde_json::Value = serde_json::from_str(&settings[1]).unwrap();
-        assert_eq!(value["permissions"]["ask"], serde_json::json!(["mcp__*"]));
+        assert_eq!(value["permissions"]["ask"], serde_json::json!(["mcp__*", "Bash", "PowerShell", "Monitor"]), "commands come to Deck, which holds a trade");
         assert_eq!(value["permissions"]["allow"], serde_json::json!(["TaskCreate", "TaskUpdate"]));
         assert!(args.contains(&"bypassPermissions".to_string()));
     }

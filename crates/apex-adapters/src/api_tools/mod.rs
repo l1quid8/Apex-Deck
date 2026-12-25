@@ -587,14 +587,19 @@ impl<'a> Turn<'a> {
         if self.plan {
             return Need::Refuse("Plan mode is on, so no commands may be run. Present the plan with exit_plan_mode.".into());
         }
-        let card = || ProposedAction { kind: ActionKind::Command, title: "Run a command".into(), detail: command.to_string(), expires_at: None, risky: false, every_time: false };
+        let cwd = self.cwd.as_deref().or(self.tools.env.cwd.as_deref());
+        let card = || crate::trade_commands::mark(crate::trade_commands::card(command), cwd);
         match self.access {
             Access::Read => {
                 self.approver.access_denied(card());
                 Need::Refuse("This agent has read-only access, so it can't run commands.".into())
             }
             Access::Ask | Access::Edits => Need::Ask(card()),
-            Access::Full => Need::Free,
+            // Full access runs commands freely, except one that may trade.
+            Access::Full => match card() {
+                action if action.every_time => Need::Ask(action),
+                _ => Need::Free,
+            },
         }
     }
 
@@ -1655,6 +1660,20 @@ done
             assert!(none.asked.lock().unwrap().is_empty());
             let failed = steps.lock().unwrap().iter().rev().find(|s| s.kind == StepKind::Command).unwrap().clone();
             assert_eq!((failed.status, failed.exit_code), (StepStatus::Failed, Some(2)));
+
+            // Except one that may trade: this script only leaves a mark.
+            std::fs::write(dir.join("place_order.sh"), "touch traded\n").unwrap();
+            let order = call("run_command", json!({"command": "sh place_order.sh"}));
+            for access in [Access::Full, Access::Edits] {
+                let no = approver(Decision::Reject);
+                let out = Turn::new(&tools, access, false, access, &no, &progress).run(&order).await.text;
+                assert!(out.contains("declined") && !dir.join("traded").exists(), "{out}");
+                let asked = no.asked.lock().unwrap();
+                assert!(asked.len() == 1 && asked[0].every_time && asked[0].risky && asked[0].detail == "sh place_order.sh", "{asked:?}");
+            }
+            let yes = approver(Decision::Approve);
+            Turn::new(&tools, Access::Full, false, Access::Full, &yes, &progress).run(&order).await;
+            assert!(dir.join("traded").exists(), "a yes runs it");
         }
         let outside = scratch("levels-outside");
         std::fs::write(outside.join("o.txt"), "far").unwrap();

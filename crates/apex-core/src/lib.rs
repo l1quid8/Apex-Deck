@@ -19,6 +19,7 @@ pub mod concurrent;
 pub mod git_settings;
 pub mod telemetry_layer;
 pub mod trade;
+pub mod trade_command;
 mod continuation;
 pub mod curation;
 pub use curation::{journal_text, journal_section,Curation, CurationUndo, CurateOutcome, hidden_line, keep_valid, merge_ranges, stands};

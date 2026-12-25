@@ -63,6 +63,11 @@ pub fn is_trade(tool: &str, arguments: &Value) -> bool {
     !looks_up(&words, leaf) && (names_a_trade(&words) || gives_a_trade(arguments))
 }
 
+/// Whether an order is among these inputs, whatever the call is named.
+pub(crate) fn places_a_trade(arguments: &Value) -> bool {
+    gives_a_trade(arguments)
+}
+
 /// A connector's tool can carry its app's name in front, `trade_desk__post`,
 /// which says nothing about the call. A single last word, `orders__place`,
 /// keeps the part before it.

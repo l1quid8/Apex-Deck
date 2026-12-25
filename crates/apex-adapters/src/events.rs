@@ -73,6 +73,9 @@ pub(crate) struct Outcome {
     pub cost_micros: Option<u64>,
 }
 
+/// Claude's tools that run a command.
+pub(crate) const CLAUDE_COMMANDS: &[&str] = &["Bash", "PowerShell", "Monitor"];
+
 /// Longest activity line shown in the chat.
 const MAX_ACTIVITY: usize = 120;
 
@@ -980,7 +983,7 @@ impl EventReader {
                 every_time: false,
             };
         }
-        if tool == "Bash" {
+        if CLAUDE_COMMANDS.contains(&tool) {
             let command = input["command"].as_str().unwrap_or("").to_string();
             // Claude's own description goes in the title, as Codex's reason
             // does (`codex_server::proposal`). An Always allow rule for a
@@ -989,7 +992,7 @@ impl EventReader {
                 .as_str()
                 .map(|d| d.split_whitespace().collect::<Vec<_>>().join(" "))
                 .filter(|d| !d.is_empty());
-            return ProposedAction {
+            return crate::trade_commands::mark(ProposedAction {
                 kind: ActionKind::Command,
                 title: match description {
                     Some(d) => format!("Run a command · {d}"),
@@ -999,7 +1002,7 @@ impl EventReader {
                 expires_at: None,
                 risky: false,
                 every_time: false,
-            };
+            }, self.cwd.as_deref().map(std::path::Path::new));
         }
         let detail = serde_json::to_string_pretty(input).unwrap_or_default();
         ProposedAction {

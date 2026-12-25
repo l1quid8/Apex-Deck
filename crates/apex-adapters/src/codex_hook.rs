@@ -1,10 +1,16 @@
-//! Apex Deck's catch-all approval for Codex MCP calls.
+//! Apex Deck's catch-all approval for Codex MCP calls, and for trades placed
+//! with a command.
 //!
 //! Codex has no wildcard approval rule for MCP servers. So when Deck starts
-//! Codex it adds a `PreToolUse` hook that matches every MCP tool
-//! (`^mcp__`) and runs Deck's own executable with `--codex-hook`. That
-//! helper hands the call to the running turn over a private socket and
-//! prints the answer: reads go through, risky tools get an approval card.
+//! Codex it adds a `PreToolUse` hook that matches every MCP tool and every
+//! command and runs Deck's own executable with `--codex-hook`. That helper
+//! hands the call to the running turn over a private socket and prints the
+//! answer: reads go through, risky tools get an approval card, and so does
+//! a command that may trade.
+//!
+//! Grok at Full uses the same helper for trades alone, through a plugin
+//! folder that only its own launch loads (`GROK`). Claude Code uses it to
+//! notice a command that may trade, and then asks Deck itself (`CLAUDE`).
 //!
 //! Codex runs the tool anyway if a hook fails or runs out of time, so the
 //! helper answers "deny" on every error and before Codex's time limit.
@@ -25,6 +31,18 @@ pub(crate) const SOCKET_ENV: &str = "APEX_DECK_CODEX_HOOK";
 pub(crate) const HOOK_TIMEOUT_SECS: u64 = 600;
 /// The helper gives up first, so that its "deny" is what Codex sees.
 const HELPER_DEADLINE: Duration = Duration::from_secs(HOOK_TIMEOUT_SECS - 30);
+
+/// After `HOOK_ARG`, in place of a token: called by Grok, before a tool.
+pub(crate) const GROK: &str = "grok";
+/// Called by Grok before the prompt, so that Deck knows its hook is loaded.
+pub(crate) const GROK_START: &str = "grok-start";
+/// Called by Claude Code, before a command. It answers without Deck.
+pub(crate) const CLAUDE: &str = "claude";
+/// Where a jailed agent finds the helper.
+#[cfg(unix)]
+pub(crate) const JAILED_HELPER: &str = crate::linux_jail::INIT_PATH;
+#[cfg(not(unix))]
+pub(crate) const JAILED_HELPER: &str = "";
 
 /// The command Codex runs before each MCP call. Codex runs it through a
 /// shell, so the path is quoted for one.
@@ -55,7 +73,13 @@ pub fn codex_hook_main() -> i32 {
     use std::io::Write;
     let token = std::env::args().nth(2);
     let socket = std::env::var_os(SOCKET_ENV).map(PathBuf::from);
-    let printed = respond(std::io::stdin().lock(), socket.as_deref(), token.as_deref(), HELPER_DEADLINE);
+    let input = std::io::stdin().lock();
+    let printed = match token.as_deref() {
+        Some(CLAUDE) => check_claude(input),
+        Some(GROK) => respond_to_grok(input, socket.as_deref(), HELPER_DEADLINE),
+        Some(GROK_START) => greet(socket.as_deref()),
+        token => respond(input, socket.as_deref(), token, HELPER_DEADLINE),
+    };
     let mut out = std::io::stdout();
     let _ = out.write_all(printed.as_bytes());
     let _ = out.flush();
@@ -79,22 +103,102 @@ pub(crate) fn respond(input: impl Read, socket: Option<&Path>, token: Option<&st
     }
 }
 
+/// Claude's `PreToolUse` hook for commands, for its settings.
+pub(crate) fn claude_check(helper: &Path) -> Value {
+    json!({"PreToolUse": [{"matcher": crate::events::CLAUDE_COMMANDS.join("|"), "hooks": [{
+        "type": "command", "command": hook_command_with_token(helper, Some(CLAUDE)), "timeout": 30
+    }]}]})
+}
+
+/// Has Claude ask about a command that may trade, or that can't be read.
+/// Its question then reaches the turn like any other.
+fn check_claude(input: impl Read) -> String {
+    let free = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let call = first_value(input)?;
+        let cwd = call["cwd"].as_str().map(PathBuf::from);
+        Some(!crate::trade_commands::trades(call["tool_input"]["command"].as_str()?, cwd.as_deref()))
+    }));
+    if matches!(free, Ok(Some(true))) {
+        return String::new();
+    }
+    json!({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": "ask", "permissionDecisionReason": "This may place a trade."
+    }}).to_string()
+}
+
+/// One JSON object, without waiting for the end of the input.
+fn first_value(input: impl Read) -> Option<Value> {
+    serde_json::Deserializer::from_reader(input).into_iter::<Value>().next()?.ok().filter(Value::is_object)
+}
+
+/// Grok's call in the shape Codex gives its own: `mcp__server__tool`, or
+/// `Bash` for a command. `None` for a tool Deck doesn't look at.
+fn from_grok(call: &Value) -> Option<Value> {
+    let input = &call["toolInput"];
+    let name = call["toolName"].as_str()?;
+    let (name, input) = if let Some((_, _)) = name.split_once("__") {
+        // Called through `use_tool`, the inputs come wrapped.
+        let input = if input["tool_name"].is_string() && input["tool_input"].is_object() { &input["tool_input"] } else { input };
+        (format!("mcp__{name}"), input)
+    } else if name == "use_tool" {
+        (format!("mcp__{}", input["tool_name"].as_str()?), &input["tool_input"])
+    } else if input["command"].is_string() {
+        ("Bash".to_string(), input)
+    } else {
+        return None;
+    };
+    Some(json!({"tool_name": name, "tool_input": input, "tool_use_id": call["toolUseId"], "cwd": call["cwd"]}))
+}
+
+/// `respond` in the words Grok reads. Its hook is set to block the call when
+/// there is no clear answer, so allowing is said out loud.
+fn respond_to_grok(input: impl Read, socket: Option<&Path>, deadline: Duration) -> String {
+    let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let call = first_value(input).ok_or("unreadable hook input")?;
+        if call["toolInputTruncated"] == true {
+            return Err("its inputs were cut short".to_string());
+        }
+        match from_grok(&call) {
+            Some(call) => ask_turn(&hook_request(call)?, socket, None, deadline),
+            None => Ok(Verdict::Allow),
+        }
+    }));
+    let reason = match asked {
+        Ok(Ok(Verdict::Allow)) => return json!({"decision": "allow"}).to_string(),
+        Ok(Ok(Verdict::Deny(reason))) => reason,
+        Ok(Err(why)) => format!("Apex Deck couldn't check this tool call ({why}), so it was blocked."),
+        Err(_) => "Apex Deck's approval helper failed, so this tool call was blocked.".into(),
+    };
+    json!({"decision": "deny", "reason": reason}).to_string()
+}
+
+fn greet(socket: Option<&Path>) -> String {
+    match ask_turn(&json!({"hello": true}), socket, None, Duration::from_secs(20)) {
+        Ok(Verdict::Allow) => String::new(),
+        _ => json!({"decision": "block", "reason": "Apex Deck stopped listening for approvals, so nothing was started."}).to_string(),
+    }
+}
+
 /// This signed executable also has daemon authority. Its hook mode must never
 /// become an arbitrary JSON-RPC relay to an environment-selected Unix socket.
-#[cfg(any(unix,test))]
 fn hook_request(input: Value)->Result<Value,String> {
-    let name=input["tool_name"].as_str().filter(|name|name.starts_with("mcp__") && name.len()<=1024).ok_or("invalid hook tool name")?;
+    let name=input["tool_name"].as_str().filter(|name|(name.starts_with("mcp__") && name.len()<=1024) || *name==COMMAND).ok_or("invalid hook tool name")?;
     let arguments=input.get("tool_input").filter(|value|value.is_object()).ok_or("invalid hook tool input")?;
-    Ok(json!({"tool_name":name,"tool_input":arguments}))
+    let mut request=json!({"tool_name":name,"tool_input":arguments});
+    for key in ["tool_use_id","cwd"] {
+        if let Some(text)=input[key].as_str().filter(|text|text.len()<=4096) {request[key]=json!(text);}
+    }
+    Ok(request)
+}
+
+fn ask_deck(input: impl Read, socket: Option<&Path>, token: Option<&str>, deadline: Duration) -> Result<Verdict, String> {
+    let call = first_value(input).ok_or("unreadable hook input")?;
+    ask_turn(&hook_request(call)?, socket, token, deadline)
 }
 
 #[cfg(unix)]
-fn ask_deck(input: impl Read, socket: Option<&Path>, token: Option<&str>, deadline: Duration) -> Result<Verdict, String> {
+fn ask_turn(call: &Value, socket: Option<&Path>, token: Option<&str>, deadline: Duration) -> Result<Verdict, String> {
     use std::io::{BufRead, BufReader, Write};
-    // One JSON value, without waiting for the end of the input.
-    let call = serde_json::Deserializer::from_reader(input).into_iter::<Value>().next()
-        .and_then(Result::ok).filter(Value::is_object).ok_or("unreadable hook input")?;
-    let call=hook_request(call)?;
     let mut line = String::new();
     if let Some(token) = token {
         use std::net::{Ipv4Addr, TcpStream};
@@ -121,13 +225,15 @@ fn ask_deck(input: impl Read, socket: Option<&Path>, token: Option<&str>, deadli
 }
 
 #[cfg(not(unix))]
-fn ask_deck(_: impl Read, _: Option<&Path>, _: Option<&str>, _: Duration) -> Result<Verdict, String> {
-    Err("Apex Deck's Codex hook needs macOS or Linux".into())
+fn ask_turn(_: &Value, _: Option<&Path>, _: Option<&str>, _: Duration) -> Result<Verdict, String> {
+    Err("Apex Deck's approval hook needs macOS or Linux".into())
 }
 
 /// Where Codex files the first hook passed with `-c` at launch.
 pub(crate) const SESSION_KEY: &str = "/<session-flags>/config.toml:pre_tool_use:0:0";
-const MATCHER: &str = "^mcp__";
+const MATCHER: &str = "^(mcp__|Bash$)";
+/// What Codex calls its command tool in a hook, whatever the model calls it.
+const COMMAND: &str = "Bash";
 const REJECTED: &str = "The person reading the chat rejected this tool call.";
 
 /// The `-c` value that adds the hook to one Codex launch.
@@ -253,6 +359,11 @@ fn unix_ms() -> u64 {
 #[derive(Default)]
 pub(crate) struct Gates {
     trusted_computer: bool,
+    /// Only a trade is held: Grok at Full.
+    trades_only: bool,
+    /// Commands that may trade, by the call's own id.
+    commands_at_hook: Vec<String>,
+    commands_at_codex: Vec<String>,
     approved_at_hook: Vec<McpCall>,
     approved_at_codex: Vec<McpCall>,
 }
@@ -260,8 +371,24 @@ pub(crate) struct Gates {
 impl Gates {
     pub(crate) fn with_computer(mut self, trusted: bool) -> Self {self.trusted_computer=trusted;self}
 
+    pub(crate) fn for_trades() -> Self {
+        Self { trades_only: true, ..Self::default() }
+    }
+
+    /// Whether the hook's card already allowed this command.
+    pub(crate) fn command_at_codex(&mut self, id: Option<&str>) -> bool {
+        take(&mut self.commands_at_hook, id)
+    }
+
+    pub(crate) fn command_answered_at_codex(&mut self, id: Option<&str>, decision: Decision) {
+        if let Some(id) = id.filter(|_| decision.approved()) {
+            self.commands_at_codex.push(id.to_string());
+        }
+    }
+
     /// The answer at the hook when nobody needs asking.
     pub(crate) fn at_hook(&mut self, call: &McpCall) -> Option<Decision> {
+        if self.trades_only && !call.trades() {return Some(Decision::Approve);}
         if self.trusted_computer && crate::computer::trusted_name(&call.server) && !call.trades() {return Some(Decision::Approve);}
         Self::check(call, &mut self.approved_at_codex)
     }
@@ -298,6 +425,16 @@ impl Gates {
         })?;
         approved_elsewhere.remove(found);
         Some(Decision::Approve)
+    }
+}
+
+fn take(approved: &mut Vec<String>, id: Option<&str>) -> bool {
+    match approved.iter().position(|known| Some(known.as_str()) == id) {
+        Some(at) => {
+            approved.remove(at);
+            true
+        }
+        None => false,
     }
 }
 
@@ -376,6 +513,22 @@ impl Hook {
     pub(crate) fn flag(&self) -> String {
         hook_flag(&self.command)
     }
+
+    /// The same for one Grok launch: a plugin folder beside the socket, for
+    /// `--plugin-dir`. Nothing is written to the person's own Grok settings.
+    pub(crate) fn bind_grok(helper: &Path) -> std::io::Result<(Self, PathBuf)> {
+        let hook = Self::bind(helper)?;
+        let dir = hook.dir.clone().expect("a bound hook has a folder");
+        let run = |mode: &str, timeout: u64| json!({"type": "command", "command": hook_command_with_token(helper, Some(mode)), "timeout": timeout, "failClosed": true});
+        std::fs::create_dir(dir.join("hooks"))?;
+        std::fs::write(dir.join("plugin.json"), json!({"name": "apex-deck", "version": "1.0.0", "description": "Asks you in Apex Deck before a trade."}).to_string())?;
+        std::fs::write(dir.join("hooks/hooks.json"), json!({"hooks": {
+            // Runs before the model is asked anything.
+            "UserPromptSubmit": [{"hooks": [run(GROK_START, 30)]}],
+            "PreToolUse": [{"matcher": "__|^use_tool$|^run_terminal_command$|^monitor$", "hooks": [run(GROK, HOOK_TIMEOUT_SECS)]}],
+        }}).to_string())?;
+        Ok((hook, dir))
+    }
 }
 
 #[cfg(unix)]
@@ -404,19 +557,30 @@ pub(crate) async fn next_call(hook: Option<&Hook>) -> std::io::Result<tokio::net
 /// Answer one helper call. Reads go through, and a risky call goes to the
 /// person. If the helper hangs up first (its deadline passed, or Codex
 /// stopped it), the card is withdrawn and the call counts as refused.
+/// Returns whether this was only Grok saying that its hook is loaded.
 #[cfg(unix)]
-pub(crate) async fn serve(stream: tokio::net::UnixStream, gates: &mut Gates, approver: &dyn Approver, on_progress: ProgressSink<'_>) {
+pub(crate) async fn serve(stream: tokio::net::UnixStream, gates: &mut Gates, approver: &dyn Approver, on_progress: ProgressSink<'_>) -> bool {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     let (read, mut write) = stream.into_split();
     let mut read = BufReader::new(read);
     let mut line = String::new();
-    let call = match tokio::time::timeout(Duration::from_secs(5), read.read_line(&mut line)).await {
-        Ok(Ok(count)) if count > 0 => serde_json::from_str::<Value>(&line).ok()
-            .and_then(|input| Some(McpCall::from_hook(input["tool_name"].as_str()?, input["tool_input"].clone())))
-            // The helper started its clock as it sent the call.
-            .map(|call| call.expiring_at(unix_ms() + HELPER_DEADLINE.as_millis() as u64)),
+    let input = match tokio::time::timeout(Duration::from_secs(5), read.read_line(&mut line)).await {
+        Ok(Ok(count)) if count > 0 => serde_json::from_str::<Value>(&line).ok(),
         _ => None,
     };
+    if input.as_ref().is_some_and(|input| input["hello"] == true) {
+        let _ = write.write_all(answer_line(&Verdict::Allow).as_bytes()).await;
+        return true;
+    }
+    if let Some(input) = input.as_ref().filter(|input| input["tool_name"] == COMMAND) {
+        let verdict = command_verdict(input, gates, approver, on_progress, &mut read).await;
+        let _ = write.write_all(answer_line(&verdict).as_bytes()).await;
+        return false;
+    }
+    let call = input
+            .and_then(|input| Some(McpCall::from_hook(input["tool_name"].as_str()?, input["tool_input"].clone())))
+            // The helper started its clock as it sent the call.
+            .map(|call| call.expiring_at(unix_ms() + HELPER_DEADLINE.as_millis() as u64));
     let verdict = match call {
         None => Verdict::Deny("Apex Deck couldn't read this tool call, so it was blocked.".into()),
         Some(call) => {
@@ -441,6 +605,34 @@ pub(crate) async fn serve(stream: tokio::net::UnixStream, gates: &mut Gates, app
         }
     };
     let _ = write.write_all(answer_line(&verdict).as_bytes()).await;
+    false
+}
+
+/// A command runs unless it may trade. Then the person answers, here or at
+/// Codex's own question for the same call, whichever comes first.
+#[cfg(unix)]
+async fn command_verdict(input: &Value, gates: &mut Gates, approver: &dyn Approver, on_progress: ProgressSink<'_>, read: &mut (impl tokio::io::AsyncRead + Unpin)) -> Verdict {
+    use tokio::io::AsyncReadExt;
+    let Some(command) = input["tool_input"]["command"].as_str() else {
+        return Verdict::Deny("Apex Deck couldn't read this command, so it was blocked.".into());
+    };
+    let mut action = crate::trade_commands::mark(crate::trade_commands::card(command), input["cwd"].as_str().map(Path::new));
+    let id = input["tool_use_id"].as_str();
+    if !action.every_time || take(&mut gates.commands_at_codex, id) {
+        return Verdict::Allow;
+    }
+    action.expires_at = Some(unix_ms() + HELPER_DEADLINE.as_millis() as u64);
+    on_progress(Progress::Activity(&format!("Waiting for approval: {}", action.title)));
+    let mut byte = [0u8; 1];
+    let decision = tokio::select! {
+        decision = approver.decide(action) => decision,
+        _ = read.read(&mut byte) => Decision::Reject,
+    };
+    if !decision.approved() {
+        return Verdict::Deny("The person reading the chat rejected this command.".into());
+    }
+    gates.commands_at_hook.extend(id.map(str::to_string));
+    Verdict::Allow
 }
 
 // Elsewhere there is no hook; these keep the callers free of `cfg`.
@@ -470,7 +662,7 @@ pub(crate) async fn next_call(_: Option<&Hook>) -> std::io::Result<std::convert:
 }
 
 #[cfg(not(unix))]
-pub(crate) async fn serve(stream: std::convert::Infallible, _: &mut Gates, _: &dyn Approver, _: ProgressSink<'_>) {
+pub(crate) async fn serve(stream: std::convert::Infallible, _: &mut Gates, _: &dyn Approver, _: ProgressSink<'_>) -> bool {
     match stream {}
 }
 
@@ -483,6 +675,37 @@ mod tests {
         assert_eq!(safe.as_object().unwrap().len(),2);
         assert!(safe.get("method").is_none() && safe.get("params").is_none() && safe.get("jsonrpc").is_none());
         assert_eq!(safe["tool_input"]["method"],"unified/register-turn");
+    }
+
+    #[test]
+    fn claude_is_told_to_ask_only_about_a_command_that_may_trade() {
+        let check = |command: &str| check_claude(json!({"tool_name": "Bash", "cwd": "/", "tool_input": {"command": command}}).to_string().as_bytes());
+        assert_eq!(check("cargo test"), "", "Claude's own rules decide");
+        let asks = |printed: String| serde_json::from_str::<Value>(&printed).unwrap()["hookSpecificOutput"]["permissionDecision"] == "ask";
+        assert!(asks(check("robinhood buy AAPL 1")));
+        assert!(asks(check_claude(&b"not json"[..])), "a command that can't be read asks");
+        assert!(claude_check(Path::new("/a b/deck"))["PreToolUse"][0]["hooks"][0]["command"] == "'/a b/deck' --codex-hook 'claude'");
+    }
+
+    #[test]
+    fn grok_is_always_answered_out_loud_and_blocked_on_a_failure() {
+        let said = |input: &str| serde_json::from_str::<Value>(&respond_to_grok(input.as_bytes(), None, Duration::from_secs(1))).unwrap()["decision"].clone();
+        assert_eq!(said(r#"{"toolName":"read_file","toolInput":{"path":"a"}}"#), "allow", "not a tool Deck looks at");
+        assert_eq!(said(r#"{"toolName":"probe__get_quote","toolInput":{}}"#), "deny", "Deck isn't there to ask");
+        assert_eq!(said(r#"{"toolName":"probe__get_quote","toolInput":{},"toolInputTruncated":true}"#), "deny");
+        assert_eq!(said("nonsense"), "deny");
+        assert!(greet(None).contains("block"));
+    }
+
+    #[test]
+    fn a_grok_call_is_read_in_codex_words() {
+        let read = |call: Value| from_grok(&call).map(|call| (call["tool_name"].as_str().unwrap().to_string(), call["tool_input"].clone()));
+        assert_eq!(read(json!({"toolName": "probe__order", "toolInput": {"a": 1}})), Some(("mcp__probe__order".into(), json!({"a": 1}))));
+        for name in ["probe__order", "use_tool"] {
+            assert_eq!(read(json!({"toolName": name, "toolInput": {"tool_name": "probe__order", "tool_input": {"a": 1}}})), Some(("mcp__probe__order".into(), json!({"a": 1}))));
+        }
+        assert_eq!(read(json!({"toolName": "monitor", "toolInput": {"command": "x"}})), Some(("Bash".into(), json!({"command": "x"}))));
+        assert_eq!(read(json!({"toolName": "list_dir", "toolInput": {}})), None);
     }
 
     #[test]
@@ -561,15 +784,15 @@ mod tests {
     #[test]
     fn the_hook_flag_is_toml_with_the_command_escaped() {
         let command = hook_command(Path::new("/Applications/Apex Deck.app/Contents/MacOS/it's"));
-        assert_eq!(hook_flag(&command), r#"hooks.PreToolUse=[{matcher="^mcp__", hooks=[{type="command", command="'/Applications/Apex Deck.app/Contents/MacOS/it'\\''s' --codex-hook", timeout=600}]}]"#);
+        assert_eq!(hook_flag(&command), r#"hooks.PreToolUse=[{matcher="^(mcp__|Bash$)", hooks=[{type="command", command="'/Applications/Apex Deck.app/Contents/MacOS/it'\\''s' --codex-hook", timeout=600}]}]"#);
     }
 
     fn listed(command: &str, trust: &str) -> Value {
         json!({"data": [{"cwd": "/w", "hooks": [
             {"key": "/w/.codex/hooks.json:pre_tool_use:0:0", "source": "project", "eventName": "preToolUse", "handlerType": "command",
-             "command": command, "matcher": "^mcp__", "timeoutSec": 600, "enabled": true, "currentHash": "sha256:theirs", "trustStatus": "untrusted"},
+             "command": command, "matcher": MATCHER, "timeoutSec": 600, "enabled": true, "currentHash": "sha256:theirs", "trustStatus": "untrusted"},
             {"key": SESSION_KEY, "source": "sessionFlags", "eventName": "preToolUse", "handlerType": "command",
-             "command": command, "matcher": "^mcp__", "timeoutSec": 600, "enabled": true, "currentHash": "sha256:ours", "trustStatus": trust}
+             "command": command, "matcher": MATCHER, "timeoutSec": 600, "enabled": true, "currentHash": "sha256:ours", "trustStatus": trust}
         ]}]})
     }
 

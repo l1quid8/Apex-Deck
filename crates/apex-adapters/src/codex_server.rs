@@ -797,6 +797,10 @@ impl CodexLive {
         // Thread start is bookkeeping on every turn. The chat already says
         // Thinking until Codex reports a real step, so this is not announced.
         let mut start = thread_start(turn);
+        if !hooked && turn.access == Access::Full && !turn.tools_disabled {
+            // Deck still has to see a command that may trade.
+            start["params"]["approvalPolicy"] = json!("untrusted");
+        }
         let mut policy = policy;
         if turn.tools_disabled {
             for key in [
@@ -1006,7 +1010,7 @@ impl CodexLive {
                 }
                 call = next_call(listening) => {
                     match call {
-                        Ok(stream) => serve(stream, &mut gates, approver, on_progress).await,
+                        Ok(stream) => { serve(stream, &mut gates, approver, on_progress).await; }
                         Err(e) => {
                             eprintln!("[apex-deck] Codex approval hook stopped listening: {e}");
                             listening = None;
@@ -1187,11 +1191,42 @@ impl CodexLive {
                                 })?;
                             continue;
                         }
+                        let item = message["params"]["itemId"].as_str();
                         let reply = match proposal(
                             method.as_str().unwrap_or(""),
                             &message["params"],
                             &reader,
-                        ) {
+                        )
+                        .map(|action| {
+                            crate::trade_commands::mark(action, turn.cwd.as_deref().map(std::path::Path::new))
+                        }) {
+                            // Without its hook, Codex at Full asks Deck about
+                            // everything, and only a trade is put to anyone.
+                            Some(action)
+                                if turn.access == Access::Full
+                                    && !action.every_time
+                                    && matches!(action.kind, ActionKind::Command | ActionKind::Edit) =>
+                            {
+                                approval_response(id, Decision::Approve)
+                            }
+                            // The hook's card for this call was answered yes.
+                            Some(action)
+                                if action.kind == ActionKind::Command
+                                    && action.every_time
+                                    && gates.command_at_codex(item) =>
+                            {
+                                approval_response(id, Decision::Approve)
+                            }
+                            Some(action) if action.every_time => {
+                                on_progress(Progress::Activity(&format!(
+                                    "Waiting for approval: {}",
+                                    action.title
+                                )));
+                                // Codex isn't told to remember a trade.
+                                let decision = call_decision(approver.decide(action).await);
+                                gates.command_answered_at_codex(item, decision);
+                                approval_response(id, decision)
+                            }
                             Some(action) => {
                                 on_progress(Progress::Activity(&format!(
                                     "Waiting for approval: {}",

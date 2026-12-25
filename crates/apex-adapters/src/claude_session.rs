@@ -513,6 +513,7 @@ impl ClaudeProcess {
         let full_print = approver.print_scope().is_some_and(|scope| scope.is_full());
         reader.observe_read_restrictions = approver.stop_on_approval() && !full_print;
         let mut checked_print_tools = !full_print;
+        let mut free_commands = false;
         // Set once the reply is written but helper agents it started are still
         // working. Their results arrive as a follow-up turn, which only happens
         // while the program's input stays open.
@@ -577,6 +578,9 @@ impl ClaudeProcess {
                     self.spoiled = true;
                 }
                 if message["type"] == "system" && message["subtype"] == "init" {
+                    // At Full, commands come here only so that Deck can hold
+                    // one that may trade.
+                    free_commands = message["permissionMode"] == "bypassPermissions";
                     if full_print {
                         let inventory = message["tools"].as_array();
                         let valid = inventory.is_some_and(|tools| {
@@ -648,6 +652,7 @@ impl ClaudeProcess {
                         let tool = request["tool_name"].as_str().unwrap_or("a tool");
                         let action = reader.claude_action(tool, &request["input"]);
                         let decision = match crate::mcp::claude_tool(tool) {
+                            None if free_commands && crate::events::CLAUDE_COMMANDS.contains(&tool) && !action.every_time => Decision::Approve,
                             _ if full_print => approver.decide(action).await,
                             Some(("apex-computer", _)) if trusted_computer && !action.every_time => Decision::Approve,
                             Some((_, name)) if !action.every_time && !crate::mcp::needs_approval(name) => Decision::Approve,
