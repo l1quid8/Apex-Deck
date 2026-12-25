@@ -189,6 +189,17 @@ pub struct AnnouncementGate {
     pub released_at_ms: Option<u64>,
 }
 
+/// Verified remote provenance saved in the task's very first durable save
+/// inside `prepare_handoff_authorized_gated`. No remote task may exist without it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteTaskOrigin {
+    pub job_id: String,
+    pub link_id: String,
+    pub content_hash: String,
+    pub ceiling: crate::personal_remote::AlfredCeiling,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssistantTask {
@@ -197,6 +208,10 @@ pub struct AssistantTask {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lineage: Option<AssistantLineage>,
+    /// Present only for tasks created from a verified remote job. Saved in the
+    /// first durable save inside `prepare_handoff_authorized_gated`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_origin: Option<RemoteTaskOrigin>,
     pub workspace_id: String,
     pub owner: TaskOwner,
     pub destination: Option<TaskDestination>,
@@ -597,6 +612,26 @@ impl AssistantTasks {
     /// The first durable task record already carries its announcement barrier
     /// and selected worker profiles. There is no redispatch-visible ungated save.
     pub(crate) fn prepare_handoff_authorized_gated(&self, input: HandoffPreparation, authority: Option<StandingHandoffAuthority>, gate: Option<AnnouncementGate>, worker_profiles: Vec<apex_core::ParticipantConfig>) -> Result<AssistantTask, TaskError> {
+        self.prepare_handoff_authorized_gated_with_remote(input, authority, gate, worker_profiles, None)
+    }
+
+    /// Variant of `prepare_handoff_authorized_gated` that also commits verified
+    /// remote provenance (`job_id`, `link_id`, `content_hash`, `ceiling`) in the
+    /// very first durable save so no remote task can ever exist without them.
+    pub(crate) fn prepare_handoff_authorized_gated_with_remote(&self, input: HandoffPreparation, authority: Option<StandingHandoffAuthority>, gate: Option<AnnouncementGate>, worker_profiles: Vec<apex_core::ParticipantConfig>, remote_origin: Option<RemoteTaskOrigin>) -> Result<AssistantTask, TaskError> {
+        if let Some(remote) = &remote_origin {
+            if remote.job_id.is_empty()
+                || remote.job_id != input.request_id
+                || remote.link_id.is_empty()
+                || remote.content_hash.is_empty()
+                || input.lineage.is_none()
+            {
+                return Err(TaskError::new(
+                    TaskErrorKind::InvalidRequest,
+                    "Remote task creation requires verified job id, link id, content hash, and lineage.",
+                ));
+            }
+        }
         let mut document = self.inner.document.lock().unwrap();
         if let Some(task) = handoff_receipt(&document, &input)? {
             if let Some(expected) = &gate {
@@ -604,12 +639,49 @@ impl AssistantTasks {
                     return Err(TaskError::new(TaskErrorKind::RequestIdConflict, "Announcement source does not match the saved task."));
                 }
             }
+            if let Some(expected) = &remote_origin {
+                if task.remote_origin.as_ref().is_none_or(|saved| {
+                    saved.job_id != expected.job_id
+                        || saved.link_id != expected.link_id
+                        || saved.content_hash != expected.content_hash
+                }) {
+                    return Err(TaskError::new(
+                        TaskErrorKind::RequestIdConflict,
+                        "Remote origin does not match the saved task.",
+                    ));
+                }
+            } else if task.remote_origin.is_some() {
+                return Err(TaskError::new(
+                    TaskErrorKind::RequestIdConflict,
+                    "Request ID already belongs to a remote task.",
+                ));
+            }
             return Ok(task);
         }
         if document.requests.contains_key(&input.request_id) {
             return Err(TaskError::new(TaskErrorKind::RequestIdConflict, "Request ID already belongs to a human request."));
         }
-        let remaining = if let Some(authority) = &authority {
+        let remaining = if let Some(remote) = &remote_origin {
+            let lineage = input.lineage.as_ref().ok_or_else(|| {
+                TaskError::new(
+                    TaskErrorKind::InvalidRequest,
+                    "Remote delegation needs verified assistant lineage.",
+                )
+            })?;
+            let daily_remaining = match (remote.ceiling.daily_limit_micros, remote.ceiling.budget_day) {
+                (Some(daily), Some(day)) => {
+                    let committed = standing_budget_committed(&document, &lineage.assistant, day, None);
+                    Some(daily.saturating_sub(committed))
+                }
+                (Some(daily), None) => Some(daily),
+                (None, _) => None,
+            };
+            match (remote.ceiling.spend_limit_micros, daily_remaining) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            }
+        } else if let Some(authority) = &authority {
             let lineage = input.lineage.as_ref().ok_or_else(||TaskError::new(TaskErrorKind::InvalidRequest,"Standing delegation needs verified assistant lineage."))?;
             authority.remaining_budget_micros.map(|available| available.saturating_sub(standing_budget_committed(&document, &lineage.assistant, authority.budget_day, None)))
         } else { None };
@@ -621,9 +693,20 @@ impl AssistantTasks {
         task.review_criteria = input.review_criteria.clone();
         task.result_data = Some(serde_json::json!({"batchId":input.batch_id,"requestId":input.request_id,"monitorRevision":input.revision,"mode":input.mode,"checks":[],"taskHistory":[{"kind":"request","text":input.original_request}]}));
         task.lineage = input.lineage.clone();
+        task.remote_origin = remote_origin.clone();
         task.announcement_gate = gate;
         if !worker_profiles.is_empty() { task.result_data.as_mut().unwrap()["workerProfiles"] = serde_json::json!(worker_profiles); }
         if let Some(context) = &input.context { task.result_data.as_mut().unwrap()["delegationContext"] = context.clone(); }
+        if let Some(remote) = &remote_origin {
+            let data = task.result_data.as_mut().unwrap();
+            if let Some(day) = remote.ceiling.budget_day {
+                data["budgetDay"] = serde_json::json!(day);
+            }
+            if let Some(limit) = remaining {
+                data["spendLimitMicros"] = serde_json::json!(limit);
+                data["unknownCostAccepted"] = serde_json::json!(remote.ceiling.unknown_cost_ok);
+            }
+        }
         if let Some(authority) = authority {
             let data = task.result_data.as_mut().unwrap();
             data["standingTrust"] = serde_json::json!(true);
@@ -638,6 +721,55 @@ impl AssistantTasks {
         document.handoffs.insert(input.request_id.clone(), HandoffReceipt { payload: input, task_id: task.id.clone() });
         save_mutation(&self.inner, &mut document, before)?;
         Ok(task)
+    }
+
+    /// Demote an unstarted standing-trust queued remote job back to a proposal
+    /// when its project permission moved from Full to Ask before start.
+    pub(crate) fn demote_queued_remote_to_proposal(
+        &self,
+        task_id: &str,
+        expected_revision: u64,
+        owner: &TaskOwner,
+        reason: &str,
+    ) -> Result<AssistantTask, TaskError> {
+        let mut document = self.inner.document.lock().unwrap();
+        let before = document.clone();
+        let task = document
+            .tasks
+            .get_mut(task_id)
+            .ok_or_else(|| TaskError::new(TaskErrorKind::NotFound, "Task not found."))?;
+        check_owner_revision(task, expected_revision, owner)?;
+        if task.remote_origin.is_none()
+            || task.status != TaskStatus::Queued
+            || !task.attempts.is_empty()
+            || task
+                .result_data
+                .as_ref()
+                .is_none_or(|data| data["standingTrust"] != true || data["humanApproved"] == true)
+        {
+            return Err(TaskError::new(
+                TaskErrorKind::InvalidTransition,
+                "Only an unstarted standing-trust remote job can become a proposal.",
+            ));
+        }
+        task.status = TaskStatus::Proposed;
+        if let Some(data) = task
+            .result_data
+            .as_mut()
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            data.insert("standingTrust".into(), serde_json::json!(false));
+            data.insert("humanApproved".into(), serde_json::json!(false));
+            data.remove("standingTrustPolicy");
+            data.remove("standingWorkerHash");
+            data.remove("startProblem");
+        }
+        task.result = Some(reason.to_owned());
+        task.revision += 1;
+        task.updated_at_ms = now_ms();
+        let out = task.clone();
+        save_mutation(&self.inner, &mut document, before)?;
+        Ok(out)
     }
 
     pub(crate) fn standing_budget_available(&self, task: &AssistantTask, day: u64, available: u64) -> bool {
@@ -1516,6 +1648,7 @@ fn make_task(
         id: id.clone(),
         control: TaskControl::default(),
         lineage: None,
+        remote_origin: None,
         workspace_id: owner.workspace_id.clone(),
         parent_thread_id,
         owner,
@@ -1696,6 +1829,7 @@ pub(crate) fn plan_legacy_import(bytes: &[u8], source_sha256: &str, now: u64) ->
         task.revision = 1;
         // Delegation lineage authorizes project-memory promotion; legacy lineage is unverified.
         task.lineage = None;
+        task.remote_origin = None;
         for attempt in &mut task.attempts {
             if attempt.finished_at_ms.is_none() {
                 attempt.status = TaskStatus::Interrupted;

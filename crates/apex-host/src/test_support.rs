@@ -278,3 +278,52 @@ pub fn save_test_room(
     meta.title = title.into();
     host.store().save_chat_meta(id, &meta)
 }
+
+/// Initialize a minimal Git repository with one baseline commit in an isolated temp folder.
+pub fn init_git_repo(dir: &Path) -> Result<(), String> {
+    let root = dir.canonicalize().map_err(|e| e.to_string())?;
+    let temporary = std::env::temp_dir()
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    if !root.starts_with(&temporary) || root == temporary {
+        return Err("test_support::init_git_repo requires a temporary directory.".into());
+    }
+    for args in [
+        vec!["init", "-q"],
+        vec!["config", "user.name", "Test"],
+        vec!["config", "user.email", "test@example.invalid"],
+    ] {
+        let ok = crate::project_process::fixture_git_command()
+            .current_dir(&root)
+            .args(args)
+            .status()
+            .map_err(|e| e.to_string())?
+            .success();
+        if !ok {
+            return Err("git init/config failed".into());
+        }
+    }
+    std::fs::write(root.join("tracked.txt"), "baseline\n").map_err(|e| e.to_string())?;
+    for args in [vec!["add", "tracked.txt"], vec!["commit", "-qm", "baseline"]] {
+        let ok = crate::project_process::fixture_git_command()
+            .current_dir(&root)
+            .args(args)
+            .status()
+            .map_err(|e| e.to_string())?
+            .success();
+        if !ok {
+            return Err("git add/commit failed".into());
+        }
+    }
+    Ok(())
+}
+
+/// Snapshot all assistant tasks on an isolated fixture host.
+pub fn list_assistant_tasks(
+    host: &Host,
+) -> Result<Vec<crate::assistant_tasks::AssistantTask>, String> {
+    if !isolated(host.data_dir()) {
+        return Err("test_support::list_assistant_tasks requires an isolated fixture host.".into());
+    }
+    host.assistant_tasks.list(None).map_err(|e| e.to_string())
+}

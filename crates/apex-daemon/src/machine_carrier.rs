@@ -202,6 +202,19 @@ impl MachineCarrier {
 
         inner.reconcile();
 
+        // When at least one thread link is saved, also run a startup inbox pass so
+        // pending stops/repairs/ready jobs are processed even without an open window.
+        if !inner.links.lock().unwrap_or_else(|p| p.into_inner()).is_empty() {
+            let host = Arc::clone(&inner.daemon.host);
+            let start_now = inner.config.timing.now_ms();
+            inner.runtime.spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    host.personal_remote_process_inbox_at(start_now)
+                })
+                .await;
+            });
+        }
+
         // Listen for local permission/key/inbox changes synchronously (zero idle tasks).
         // Job, stop, and report changes emit `LocalInboxChanged { link_id }` and wake ONLY
         // that link immediately; project-list changes are cached and refreshed at most once
@@ -766,7 +779,7 @@ async fn run_single_connection(
             let confirmed_ids = response.confirmed_report_ids.clone();
 
             let apply_now = timing.now_ms();
-            let applied = {
+            let apply_outcome = {
                 let host = Arc::clone(&inner.daemon.host);
                 let lid = spec.link_id.clone();
                 match tokio::task::spawn_blocking(move || {
@@ -774,7 +787,7 @@ async fn run_single_connection(
                 })
                 .await
                 {
-                    Ok(Ok(outcome)) => outcome.applied,
+                    Ok(Ok(outcome)) => outcome,
                     Ok(Err(_)) | Err(_) => {
                         tracing::warn!(
                             link_id = %spec.link_id,
@@ -788,6 +801,42 @@ async fn run_single_connection(
                     }
                 }
             };
+
+            if !apply_outcome.stopped_job_ids.is_empty() {
+                // Stopping a worker can take half a minute. The link keeps syncing meanwhile.
+                let host = Arc::clone(&inner.daemon.host);
+                let (lid, ids) = (spec.link_id.clone(), apply_outcome.stopped_job_ids.clone());
+                inner.runtime.spawn(async move {
+                    host.personal_remote_stop_local_tasks(&lid, &ids).await;
+                });
+            }
+            if !apply_outcome.accepted_job_ids.is_empty()
+                || apply_outcome.released_held
+                || apply_outcome.unpaused
+            {
+                let host = Arc::clone(&inner.daemon.host);
+                match tokio::task::spawn_blocking(move || {
+                    host.personal_remote_process_inbox_at(apply_now)
+                })
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        tracing::warn!(
+                            link_id = %spec.link_id,
+                            "machine carrier process inbox failed: {err}"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            link_id = %spec.link_id,
+                            "machine carrier process inbox panicked: {err}"
+                        );
+                    }
+                }
+            }
+            let applied =
+                apply_outcome.applied || apply_outcome.released_held || apply_outcome.unpaused;
 
             synced_ok = true;
             pending_confirmed_ids = confirmed_ids;

@@ -118,7 +118,7 @@ pub(crate) fn isolated_git_command() -> Command {
     cmd
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn fixture_git_command() -> Command { isolated_git_command() }
 
 /// Protected host state for a fixture, kept outside its mounted project folders.

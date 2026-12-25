@@ -98,10 +98,14 @@ impl crate::host::Host {
     }
 
     fn owner_paused(&self, task: &AssistantTask) -> bool {
-        let Some(lineage) = &task.lineage else { return false };
-        self.store().personal().ok().flatten().is_none_or(|document| {
-            document.assistants.iter().find(|a| a.id == lineage.assistant.assistant_id && a.host_id == lineage.assistant.host_id).is_none_or(|a| a.paused)
-        })
+        if task.lineage.is_none() { return false }
+        match self.resolve_task_owner_in(None, task) {
+            Ok(crate::personal_remote::DelegatedOwner::Local(assistant)) => assistant.paused,
+            Ok(crate::personal_remote::DelegatedOwner::Remote(remote)) => {
+                remote.alfred_paused || remote.inbox_entry.held_until_fresh_sync
+            }
+            Err(_) => true,
+        }
     }
 
     /// The restart is saved before the worker is stopped, so no crash or
@@ -164,24 +168,56 @@ impl crate::host::Host {
     /// Its ordinary receipt carries the words, so this only adds the phone push.
     pub(crate) fn tell_save_too_long(&self, task_id: &str, run_id: &str) -> Result<(), String> {
         let task = self.assistant_tasks.get(task_id).map_err(|e| e.to_string())?.ok_or("The task is gone.")?;
-        let Some(lineage) = &task.lineage else { return Ok(()) };
-        let text = save_too_long_text(&task.brief.chars().take(140).collect::<String>());
-        self.change_assistant(&lineage.assistant.assistant_id, |assistant| {
-            crate::personal_worker::notify::notify(assistant, text.clone(), Some(task.id.clone()), true, format!("watchdog:{}:{run_id}", task.id), crate::personal::now());
-            Ok(())
-        })
+        if task.lineage.is_none() { return Ok(()) }
+        match self.resolve_task_owner_in(None, &task) {
+            Ok(crate::personal_remote::DelegatedOwner::Local(local)) => {
+                let text = save_too_long_text(&task.brief.chars().take(140).collect::<String>());
+                self.change_assistant(&local.id, |assistant| {
+                    crate::personal_worker::notify::notify(assistant, text.clone(), Some(task.id.clone()), true, format!("watchdog:{}:{run_id}", task.id), crate::personal::now());
+                    Ok(())
+                })
+            }
+            Ok(crate::personal_remote::DelegatedOwner::Remote(_)) => {
+                let _ = self.sync_remote_task_status_to_inbox(&task);
+                Ok(())
+            }
+            Err(block) => {
+                if self.is_remote_owned_task(&task) {
+                    let _ = self.sync_remote_task_status_to_inbox(&task);
+                    Ok(())
+                } else {
+                    Err(block.message())
+                }
+            }
+        }
     }
 
     /// A notice alone can be swallowed when the user is on screen, so the
     /// conversation carries the words and the notice carries the phone push.
     fn tell_human(&self, task: &AssistantTask, fingerprint: &str, text: String, at: u64) -> Result<(), String> {
         let lineage = task.lineage.as_ref().ok_or("This job has no owning assistant.")?;
-        self.change_assistant(&lineage.assistant.assistant_id, |assistant| {
-            if crate::personal_worker::notify::notify(assistant, text.clone(), Some(task.id.clone()), true, fingerprint.to_owned(), at) {
-                assistant.post("assistant", "result", text, Some(task.id.clone()), Some(lineage.source_event_id.clone()), at);
+        match self.resolve_task_owner_in(None, task) {
+            Ok(crate::personal_remote::DelegatedOwner::Local(local)) => {
+                self.change_assistant(&local.id, |assistant| {
+                    if crate::personal_worker::notify::notify(assistant, text.clone(), Some(task.id.clone()), true, fingerprint.to_owned(), at) {
+                        assistant.post("assistant", "result", text, Some(task.id.clone()), Some(lineage.source_event_id.clone()), at);
+                    }
+                    Ok(())
+                })
             }
-            Ok(())
-        })
+            Ok(crate::personal_remote::DelegatedOwner::Remote(_)) => {
+                let _ = self.sync_remote_task_status_to_inbox(task);
+                Ok(())
+            }
+            Err(block) => {
+                if self.is_remote_owned_task(task) {
+                    let _ = self.sync_remote_task_status_to_inbox(task);
+                    Ok(())
+                } else {
+                    Err(block.message())
+                }
+            }
+        }
     }
 }
 

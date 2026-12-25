@@ -1151,6 +1151,7 @@ impl Host {
     pub(crate) fn assistant_changed(&self, workspace_id: &str) {
         self.forget_settled_starts();
         let _ = self.reconcile_delegation_results();
+        let _ = self.sync_remote_workspace_tasks_to_inbox(workspace_id);
         self.emit(HostEvent::AssistantTasksChanged {
             workspace_id: workspace_id.into(),
             revision: self.assistant_tasks.snapshot_revision(),

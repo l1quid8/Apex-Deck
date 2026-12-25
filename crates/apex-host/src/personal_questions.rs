@@ -18,20 +18,28 @@ pub struct WorkerQuestionNotice {
 impl Host {
     pub(crate) fn record_worker_question(&self, task: &AssistantTask, room: &str, run: &str, request: &str) {
         let Some(lineage) = &task.lineage else { return };
-        let owner = &lineage.assistant;
-        let target = WorkerQuestionNotice {
-            task_id: task.id.clone(),
-            room_id: room.into(),
-            host_id: lineage.project.host_id.clone(),
-            request: request.into(),
-            run_id: run.into(),
-        };
-        if self.change_assistant(&owner.assistant_id, |assistant| {
-            if assistant.host_id != owner.host_id || assistant.archived_at.is_some() { return Ok(false); }
-            Ok(save_notice(assistant, "A worker has a question for you.".into(), Some(task.id.clone()), true,
-                format!("worker-question:{}:{run}:{request}", task.id), Some(target), now()))
-        }).is_ok_and(|queued| queued) {
-            self.personal_wake.notify_one();
+        match self.resolve_task_owner_in(None, task) {
+            Ok(crate::personal_remote::DelegatedOwner::Local(local)) => {
+                let owner = &lineage.assistant;
+                let target = WorkerQuestionNotice {
+                    task_id: task.id.clone(),
+                    room_id: room.into(),
+                    host_id: lineage.project.host_id.clone(),
+                    request: request.into(),
+                    run_id: run.into(),
+                };
+                if self.change_assistant(&local.id, |assistant| {
+                    if assistant.host_id != owner.host_id || assistant.archived_at.is_some() { return Ok(false); }
+                    Ok(save_notice(assistant, "A worker has a question for you.".into(), Some(task.id.clone()), true,
+                        format!("worker-question:{}:{run}:{request}", task.id), Some(target), now()))
+                }).is_ok_and(|queued| queued) {
+                    self.personal_wake.notify_one();
+                }
+            }
+            Ok(crate::personal_remote::DelegatedOwner::Remote(_)) => {
+                let _ = self.sync_remote_task_status_to_inbox(task);
+            }
+            Err(_) => {}
         }
     }
 

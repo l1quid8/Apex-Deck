@@ -3101,6 +3101,7 @@ async fn fix_2_multibyte_utf8_titles_names_and_reasons_stay_within_byte_limits()
         held_until_fresh_sync: false,
         started: false,
         accepted_boot_id: None,
+        job: None,
         updated_at: t0,
     });
     pc.host.store().save_personal_remote_inbox(&inbox).unwrap();
@@ -3528,6 +3529,7 @@ async fn fix_4_bad_reports_rejected_without_blocking_link_and_clock_skew_retried
         held_until_fresh_sync: false,
         started: false,
         accepted_boot_id: None,
+        job: None,
         updated_at: t0 + 200,
     });
     inbox.jobs.push(RemoteInboxJob {
@@ -3556,6 +3558,7 @@ async fn fix_4_bad_reports_rejected_without_blocking_link_and_clock_skew_retried
         held_until_fresh_sync: false,
         started: false,
         accepted_boot_id: None,
+        job: None,
         updated_at: t0 + 200,
     });
     inbox.pending_receipts.push(RemotePendingReceipt {
@@ -3671,6 +3674,7 @@ async fn fix_4_bad_reports_rejected_without_blocking_link_and_clock_skew_retried
             held_until_fresh_sync: false,
             started: false,
             accepted_boot_id: None,
+            job: None,
             updated_at: t0 + 200,
         });
     }
@@ -3831,6 +3835,7 @@ async fn fix_5_more_stops_holds_jobs_and_drains_over_64_accepted_stops() {
                     held_until_fresh_sync: true,
                     started: false,
                     accepted_boot_id: Some("previous-boot".into()),
+                    job: None,
                     updated_at: t0 + 200,
                 });
                 a.remote_jobs.push(job);
@@ -4036,6 +4041,7 @@ async fn fix_6_inbox_prunes_settled_entries_and_confirmed_stops_only_after_expir
         held_until_fresh_sync: false,
         started: false,
         accepted_boot_id: None,
+        job: None,
         updated_at: t0,
     };
     let inbox = PersonalRemoteInbox {
@@ -4340,4 +4346,2053 @@ async fn fix_9_chat_offered_by_assistant_project_is_accepted_as_job_destination(
         .unwrap();
     assert_eq!(outcome.accepted_job_ids, vec!["job-chat-owned".to_string()]);
     assert_eq!(outcome.refused_job_ids, vec!["job-chat-other".to_string()]);
+}
+
+// ---------------------------------------------------------------------------
+// Step 5: Running the job on the machine
+// ---------------------------------------------------------------------------
+
+fn init_git_repo_at(dir: &std::path::Path) {
+    for args in [
+        vec!["init", "-q"],
+        vec!["config", "user.name", "Test"],
+        vec!["config", "user.email", "test@example.invalid"],
+    ] {
+        assert!(crate::project_process::fixture_git_command()
+            .current_dir(dir)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    std::fs::write(dir.join("tracked.txt"), "baseline\n").unwrap();
+    for args in [vec!["add", "tracked.txt"], vec!["commit", "-qm", "baseline"]] {
+        assert!(crate::project_process::fixture_git_command()
+            .current_dir(dir)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+}
+
+fn add_scripted_worker(host: &Host, id: &str, name: &str, access: &str, lines: Vec<&str>) {
+    let mut session = host
+        .session_load()
+        .unwrap()
+        .unwrap_or_else(|| json!({ "version": 1, "workspaces": [], "profiles": [] }));
+    session["profiles"].as_array_mut().unwrap().push(json!({
+        "id": id,
+        "display_name": name,
+        "persona": "",
+        "access": access,
+        "backend": { "kind": "scripted", "lines": lines },
+    }));
+    host.session_save(session).unwrap();
+}
+
+fn add_http_worker(host: &Host, id: &str, name: &str, access: &str, base_url: &str) {
+    let mut session = host
+        .session_load()
+        .unwrap()
+        .unwrap_or_else(|| json!({ "version": 1, "workspaces": [], "profiles": [] }));
+    session["profiles"].as_array_mut().unwrap().push(json!({
+        "id": id,
+        "display_name": name,
+        "persona": "",
+        "access": access,
+        "backend": { "kind": "open_ai_compatible", "base_url": base_url, "model": "fixture" },
+    }));
+    host.session_save(session).unwrap();
+}
+
+fn start_blocking_http_worker() -> (
+    String,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let release_rx = Arc::clone(&release_rx);
+            let entered_tx = Arc::clone(&entered_tx);
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut data = Vec::new();
+                let mut buf = [0u8; 4096];
+                let (end, len) = loop {
+                    let Ok(n) = stream.read(&mut buf) else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    data.extend_from_slice(&buf[..n]);
+                    if let Some(at) = data.windows(4).position(|s| s == b"\r\n\r\n") {
+                        let header = String::from_utf8_lossy(&data[..at]);
+                        let len = header
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|s| s.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        break (at + 4, len);
+                    }
+                };
+                while data.len() < end + len {
+                    let Ok(n) = stream.read(&mut buf) else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    data.extend_from_slice(&buf[..n]);
+                }
+                let is_get = data.starts_with(b"GET ");
+                if !is_get {
+                    if let Some(tx) = entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = release_rx.lock().unwrap().recv();
+                }
+                let body = if is_get {
+                    r#"{"data":[]}"#.to_owned()
+                } else {
+                    format!(
+                        "data: {}\n\ndata: [DONE]\n\n",
+                        json!({"choices":[{"delta":{"content":"Finished remote task"}}]})
+                    )
+                };
+                let ct = if is_get {
+                    "application/json"
+                } else {
+                    "text/event-stream"
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    (format!("http://127.0.0.1:{port}/v1"), entered_rx, release_tx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn link_machine_for_step5(
+    vps: &TestHost,
+    machine: &TestHost,
+    alfred_id: &str,
+    machine_host_id: &str,
+    machine_name: &str,
+    os: &str,
+    workspace_id: &str,
+    folder_name: &str,
+    tools: RemoteProjectTools,
+    init_git: bool,
+) -> (ProjectRef, LinkKeyInfo) {
+    let project = machine.save_workspace(workspace_id, "apex-deck", folder_name);
+    if init_git {
+        init_git_repo_at(std::path::Path::new(&project.cwd));
+    }
+    let alfred_ep = "a".repeat(64);
+    let allow_folder = machine.root.join(format!("allow-{machine_host_id}"));
+    std::fs::create_dir_all(&allow_folder).unwrap();
+    let key = machine.host.personal_link_key(alfred_id, "vps").unwrap();
+    vps.host
+        .personal_machine_link_with(
+            alfred_id,
+            machine_host_id,
+            machine_name,
+            &project.cwd,
+            Some(&key.link_id),
+            Some(&key.public_id),
+            Some(os),
+        )
+        .unwrap();
+    machine
+        .host
+        .personal_machine_allow_with_link(
+            alfred_id,
+            "vps",
+            &allow_folder.to_string_lossy(),
+            Some(&key.link_id),
+            Some(&alfred_ep),
+            vec!["127.0.0.1:19999".into()],
+        )
+        .unwrap();
+    machine
+        .host
+        .personal_remote_projects_set(
+            alfred_id,
+            "vps",
+            vec![AllowedRemoteProject {
+                workspace_id: project.workspace_id.clone(),
+                cwd: project.cwd.clone(),
+                tools,
+                name: Some("apex-deck".into()),
+            }],
+        )
+        .unwrap();
+    (project, key)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_step5_job(
+    link_id: &str,
+    job_id: &str,
+    source_event_id: &str,
+    project: &ProjectRef,
+    worker_id: &str,
+    mode: TaskMode,
+    ceiling: AlfredCeiling,
+    budget_day: Option<u64>,
+    spend_limit_micros: Option<u64>,
+    created_at: u64,
+) -> RemoteJob {
+    RemoteJob::new(NewRemoteJob {
+        id: job_id.into(),
+        link_id: link_id.into(),
+        host_id: project.host_id.clone(),
+        project: project.clone(),
+        source_event_id: source_event_id.into(),
+        delegation_id: format!("del-{job_id}"),
+        announcement_id: format!("ann-{job_id}"),
+        original_request: format!("Do work for {job_id}"),
+        brief: format!("Run {job_id}"),
+        destination: TaskDestination {
+            thread_id: None,
+            workers: vec![worker_id.into()],
+            new_thread: true,
+            new_thread_title: Some(format!("Job {job_id}")),
+        },
+        mode,
+        review_criteria: vec!["Completed cleanly".into()],
+        ceiling,
+        budget_day,
+        spend_limit_micros,
+        created_at,
+    })
+}
+
+fn full_ceiling_for(worker_id: &str, read_only: bool) -> AlfredCeiling {
+    AlfredCeiling {
+        auto_start: !read_only,
+        read_only,
+        local_only: false,
+        allowed_endpoints: None,
+        max_workers: 1,
+        allowed_workers: vec![worker_id.into()],
+        daily_limit_micros: None,
+        spend_limit_micros: None,
+        budget_day: None,
+        unknown_cost_ok: true,
+    }
+}
+
+async fn sync_once_step5(
+    vps: &Host,
+    machine: &Arc<Host>,
+    key: &LinkKeyInfo,
+    now_ms: u64,
+    process_inbox: bool,
+) -> RemoteApplyOutcome {
+    let pass = machine
+        .personal_remote_outbox_at(&key.link_id, &[], None, now_ms)
+        .unwrap();
+    let resp = vps
+        .personal_machine_sync_verified_at(
+            &key.link_id,
+            &key.public_id,
+            None,
+            pass.request,
+            now_ms,
+            |_| Ok(()),
+        )
+        .unwrap();
+    let outcome = machine
+        .personal_remote_apply_at(&key.link_id, resp, now_ms)
+        .unwrap();
+    if !outcome.stopped_job_ids.is_empty() {
+        machine
+            .personal_remote_stop_local_tasks(&key.link_id, &outcome.stopped_job_ids)
+            .await;
+    }
+    if process_inbox
+        && (!outcome.accepted_job_ids.is_empty() || outcome.released_held || outcome.unpaused)
+    {
+        machine.personal_remote_process_inbox_at(now_ms).unwrap();
+    }
+    outcome
+}
+
+async fn wait_for_task_matching(
+    host: &Host,
+    job_id: &str,
+    pred: impl Fn(&crate::assistant_tasks::AssistantTask) -> bool,
+) -> crate::assistant_tasks::AssistantTask {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        if let Some((_, task)) = host.assistant_tasks.handoff_for_request(job_id).unwrap() {
+            if pred(&task) {
+                return task;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for task {job_id}: {:?}",
+            host.assistant_tasks.handoff_for_request(job_id)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+// Guard (Test 1): break by removing `self.redispatch_queued(&task)?` in
+// `Host::personal_remote_process_inbox_at` in crates/apex-host/src/personal_remote.rs.
+#[tokio::test(flavor = "multi_thread")]
+async fn step5_test_1_two_machines_one_message_runs_pc_and_mac_nothing_on_vps() {
+    let vps = TestHost::new("vps");
+    let pc = TestHost::new("pc");
+    let mac = TestHost::new("mac");
+    let alfred = vps.create_assistant("Alfred", "full");
+
+    let (pc_project, pc_key) = link_machine_for_step5(
+        &vps,
+        &pc,
+        &alfred.id,
+        "pc",
+        "PC",
+        "windows",
+        "ws-pc",
+        "repo-pc",
+        RemoteProjectTools::Full,
+        true,
+    );
+    let (mac_project, mac_key) = link_machine_for_step5(
+        &vps,
+        &mac,
+        &alfred.id,
+        "mac",
+        "MacBook",
+        "macos",
+        "ws-mac",
+        "repo-mac",
+        RemoteProjectTools::Full,
+        true,
+    );
+    add_scripted_worker(&pc.host, "coder", "Coder", "ask", vec!["PC task done."]);
+    add_scripted_worker(&mac.host, "coder", "Coder", "ask", vec!["Mac task done."]);
+
+    let t0 = crate::personal::now();
+    let sent = vps
+        .host
+        .personal_send(&alfred.id, "msg-two-machines", "Fix build on PC and Mac")
+        .unwrap();
+    let pc_job = make_step5_job(
+        &pc_key.link_id,
+        "job-pc-1",
+        &sent.event_id,
+        &pc_project,
+        "coder",
+        TaskMode::Isolated,
+        full_ceiling_for("coder", false),
+        None,
+        None,
+        t0,
+    );
+    let mac_job = make_step5_job(
+        &mac_key.link_id,
+        "job-mac-1",
+        &sent.event_id,
+        &mac_project,
+        "coder",
+        TaskMode::Isolated,
+        full_ceiling_for("coder", false),
+        None,
+        None,
+        t0,
+    );
+    vps.host
+        .change_assistant(&alfred.id, |a| {
+            a.remote_jobs.push(pc_job.clone());
+            a.remote_jobs.push(mac_job.clone());
+            Ok(())
+        })
+        .unwrap();
+
+    sync_once_step5(&vps.host, &pc.host, &pc_key, t0 + 100, true).await;
+    sync_once_step5(&vps.host, &mac.host, &mac_key, t0 + 100, true).await;
+
+    let pc_done = wait_for_task_matching(&pc.host, "job-pc-1", |t| {
+        t.status == TaskStatus::ReadyForReview
+    })
+    .await;
+    let mac_done = wait_for_task_matching(&mac.host, "job-mac-1", |t| {
+        t.status == TaskStatus::ReadyForReview
+    })
+    .await;
+
+    assert_eq!(pc_done.attempts.len(), 1);
+    assert_eq!(mac_done.attempts.len(), 1);
+    let pc_room = pc
+        .host
+        .store()
+        .room(pc_done.execution_thread_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        pc_room.snapshot.participants[0].access,
+        apex_core::Access::Full,
+        "Full on both sides may raise worker to Full"
+    );
+
+    // Sync settled status back to Alfred's host on VPS.
+    sync_once_step5(&vps.host, &pc.host, &pc_key, t0 + 200, true).await;
+    sync_once_step5(&vps.host, &mac.host, &mac_key, t0 + 200, true).await;
+
+    let alfred_after = vps.host.personal_get(&alfred.id).unwrap();
+    for jid in ["job-pc-1", "job-mac-1"] {
+        let rj = alfred_after
+            .remote_jobs
+            .iter()
+            .find(|j| j.id == jid)
+            .unwrap();
+        assert_eq!(rj.state, RemoteJobState::Settled, "{jid}");
+        assert_eq!(rj.machine_status, Some(TaskStatus::ReadyForReview), "{jid}");
+        assert!(rj.machine_task_id.is_some(), "{jid}");
+        assert!(rj.thread_id.is_some(), "{jid}");
+        assert!(rj.run_id.is_some(), "{jid}");
+    }
+    // Item A: saved job payload dropped once entry settled.
+    assert!(pc.host.personal_remote_inbox().unwrap().jobs[0].job.is_none());
+    assert!(mac.host.personal_remote_inbox().unwrap().jobs[0].job.is_none());
+    // Item K: reconcile_delegation_results skips remote-owned tasks cleanly.
+    pc.host.reconcile_delegation_results().unwrap();
+    mac.host.reconcile_delegation_results().unwrap();
+    // Nothing runs on VPS!
+    assert!(vps.host.assistant_tasks.list(None).unwrap().is_empty());
+    assert!(vps.host.store().room_ids().unwrap().is_empty());
+}
+
+// Guard (Test 3): break by removing the `handoff_for_request(job_id)` repair before
+// `held_until_fresh_sync` in `Host::process_one_remote_inbox_job` in crates/apex-host/src/personal_remote.rs.
+#[tokio::test(flavor = "multi_thread")]
+async fn step5_test_3_crashes_at_all_three_points_repeat_cleanly_after_restart() {
+    let t0 = crate::personal::now();
+
+    // --- Crash point 1: accepted in inbox, task NOT created yet ---
+    {
+        let vps = TestHost::new("vps");
+        let pc = TestHost::new("pc");
+        let alfred = vps.create_assistant("Alfred", "full");
+        let (project, key) = link_machine_for_step5(
+            &vps,
+            &pc,
+            &alfred.id,
+            "pc",
+            "PC",
+            "windows",
+            "ws-c1",
+            "repo-c1",
+            RemoteProjectTools::Full,
+            true,
+        );
+        add_scripted_worker(&pc.host, "coder", "Coder", "ask", vec!["Crash 1 ok."]);
+        let job = make_step5_job(
+            &key.link_id,
+            "job-crash-1",
+            "ev-c1",
+            &project,
+            "coder",
+            TaskMode::Isolated,
+            full_ceiling_for("coder", false),
+            None,
+            None,
+            t0,
+        );
+        vps.host
+            .change_assistant(&alfred.id, |a| {
+                a.remote_jobs.push(job);
+                Ok(())
+            })
+            .unwrap();
+
+        // Accept without running process_inbox (simulates crash right after inbox save).
+        sync_once_step5(&vps.host, &pc.host, &key, t0 + 100, false).await;
+        assert!(pc.host.assistant_tasks.list(None).unwrap().is_empty());
+        assert!(pc.host.personal_remote_inbox().unwrap().jobs[0].job.is_some());
+
+        // Restart PC: held until fresh sync!
+        let pc2 = Host::new(
+            HostPaths {
+                data: pc.root.join("data"),
+                downloads: None,
+            },
+            tokio::runtime::Handle::current(),
+        );
+        assert!(pc2.personal_remote_inbox().unwrap().jobs[0].held_until_fresh_sync);
+        pc2.personal_remote_process_inbox_at(t0 + 200).unwrap();
+        assert!(pc2.assistant_tasks.list(None).unwrap().is_empty());
+
+        // Fresh sync clears hold; run two concurrent process_inbox passes (Item H).
+        sync_once_step5(&vps.host, &pc2, &key, t0 + 300, false).await;
+        let h1 = Arc::clone(&pc2);
+        let h2 = Arc::clone(&pc2);
+        let t1 = std::thread::spawn(move || h1.personal_remote_process_inbox_at(t0 + 300));
+        let t2 = std::thread::spawn(move || h2.personal_remote_process_inbox_at(t0 + 300));
+        t1.join().unwrap().unwrap();
+        t2.join().unwrap().unwrap();
+
+        let done = wait_for_task_matching(&pc2, "job-crash-1", |t| {
+            t.status == TaskStatus::ReadyForReview
+        })
+        .await;
+        assert_eq!(done.attempts.len(), 1);
+        assert_eq!(pc2.assistant_tasks.list(None).unwrap().len(), 1);
+        sync_once_step5(&vps.host, &pc2, &key, t0 + 400, true).await;
+        assert_eq!(
+            vps.host.personal_get(&alfred.id).unwrap().remote_jobs[0].state,
+            RemoteJobState::Settled
+        );
+        pc2.shutdown();
+    }
+
+    // --- Crash point 2: task saved, inbox NOT updated, AND monitor revision bumped ---
+    {
+        let vps = TestHost::new("vps");
+        let pc = TestHost::new("pc");
+        let alfred = vps.create_assistant("Alfred", "full");
+        let (project, key) = link_machine_for_step5(
+            &vps,
+            &pc,
+            &alfred.id,
+            "pc",
+            "PC",
+            "windows",
+            "ws-c2",
+            "repo-c2",
+            RemoteProjectTools::Full,
+            true,
+        );
+        add_scripted_worker(&pc.host, "coder", "Coder", "ask", vec!["Crash 2 ok."]);
+        let job = make_step5_job(
+            &key.link_id,
+            "job-crash-2",
+            "ev-c2",
+            &project,
+            "coder",
+            TaskMode::Isolated,
+            full_ceiling_for("coder", false),
+            None,
+            None,
+            t0,
+        );
+        vps.host
+            .change_assistant(&alfred.id, |a| {
+                a.remote_jobs.push(job);
+                Ok(())
+            })
+            .unwrap();
+
+        sync_once_step5(&vps.host, &pc.host, &key, t0 + 100, false).await;
+        pc.host
+            .personal_remote
+            .skip_inbox_save_after_create
+            .store(true, Ordering::SeqCst);
+        let ready = pc
+            .host
+            .personal_remote_process_inbox_only_at(t0 + 100)
+            .unwrap();
+        assert!(ready.is_empty(), "simulated crash before inbox update");
+        assert_eq!(pc.host.assistant_tasks.list(None).unwrap().len(), 1);
+        assert!(pc.host.personal_remote_inbox().unwrap().jobs[0]
+            .machine_task_id
+            .is_none());
+
+        // Bump monitor revision before restart (Item E: must reuse existing task by request_id).
+        pc.host
+            .change_monitors(|ms| {
+                ms[0].revision += 5;
+                Ok(())
+            })
+            .unwrap();
+
+        let pc2 = Host::new(
+            HostPaths {
+                data: pc.root.join("data"),
+                downloads: None,
+            },
+            tokio::runtime::Handle::current(),
+        );
+        // Host::try_new -> redispatch_recovered_queued repairs inbox task id without starting while held.
+        let repaired = pc2.personal_remote_inbox().unwrap();
+        assert!(repaired.jobs[0].machine_task_id.is_some());
+        assert!(repaired.jobs[0].held_until_fresh_sync);
+        assert!(pc2.assistant_tasks.list(None).unwrap()[0].attempts.is_empty());
+
+        sync_once_step5(&vps.host, &pc2, &key, t0 + 300, true).await;
+        let done = wait_for_task_matching(&pc2, "job-crash-2", |t| {
+            t.status == TaskStatus::ReadyForReview
+        })
+        .await;
+        assert_eq!(done.attempts.len(), 1);
+        assert_eq!(pc2.assistant_tasks.list(None).unwrap().len(), 1);
+        pc2.shutdown();
+    }
+
+    // --- Crash point 3: claimed via begin_delegated_attempt, `started`/`run_id` NOT saved in inbox ---
+    {
+        let vps = TestHost::new("vps");
+        let pc = TestHost::new("pc");
+        let alfred = vps.create_assistant("Alfred", "full");
+        let (project, key) = link_machine_for_step5(
+            &vps,
+            &pc,
+            &alfred.id,
+            "pc",
+            "PC",
+            "windows",
+            "ws-c3",
+            "repo-c3",
+            RemoteProjectTools::Full,
+            false,
+        );
+        add_scripted_worker(&pc.host, "coder", "Coder", "ask", vec!["Crash 3 ok."]);
+        let job = make_step5_job(
+            &key.link_id,
+            "job-crash-3",
+            "ev-c3",
+            &project,
+            "coder",
+            TaskMode::ReadOnly,
+            AlfredCeiling {
+                auto_start: true,
+                read_only: true,
+                local_only: false,
+                allowed_endpoints: None,
+                max_workers: 1,
+                allowed_workers: vec!["coder".into()],
+                daily_limit_micros: None,
+                spend_limit_micros: None,
+                budget_day: None,
+                unknown_cost_ok: true,
+            },
+            None,
+            None,
+            t0,
+        );
+        vps.host
+            .change_assistant(&alfred.id, |a| {
+                a.remote_jobs.push(job);
+                Ok(())
+            })
+            .unwrap();
+
+        sync_once_step5(&vps.host, &pc.host, &key, t0 + 100, false).await;
+        let queued = pc
+            .host
+            .personal_remote_process_inbox_only_at(t0 + 100)
+            .unwrap();
+        assert_eq!(queued.len(), 1);
+        let queued_task = queued[0].clone();
+
+        // Claim attempt while skipping inbox save of `started`/`run_id` (simulates crash right after claim).
+        pc.host
+            .personal_remote
+            .skip_inbox_save_after_claim
+            .store(true, Ordering::SeqCst);
+        let (_claimed, run_id) = pc
+            .host
+            .begin_delegated_attempt(&queued_task, &queued_task.owner)
+            .unwrap();
+        let pre_crash_inbox = pc.host.personal_remote_inbox().unwrap();
+        assert!(!pre_crash_inbox.jobs[0].started);
+        assert!(pre_crash_inbox.jobs[0].run_id.is_none());
+
+        // Restart PC: recover_interrupted marks task Interrupted, inbox repairs from task, NEVER restarts!
+        let pc2 = Host::new(
+            HostPaths {
+                data: pc.root.join("data"),
+                downloads: None,
+            },
+            tokio::runtime::Handle::current(),
+        );
+        sync_once_step5(&vps.host, &pc2, &key, t0 + 300, true).await;
+        pc2.personal_remote_process_inbox_at(t0 + 400).unwrap();
+
+        let tasks = pc2.assistant_tasks.list(None).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].status, TaskStatus::Interrupted);
+        assert_eq!(tasks[0].attempts.len(), 1, "must NEVER start a second run");
+        let alfred_after = vps.host.personal_get(&alfred.id).unwrap();
+        let rj = &alfred_after.remote_jobs[0];
+        assert_eq!(rj.state, RemoteJobState::Settled);
+        assert_eq!(rj.machine_status, Some(TaskStatus::Interrupted));
+        assert_eq!(rj.run_id.as_deref(), Some(run_id.as_str()));
+        pc2.shutdown();
+    }
+}
+
+// Guard (Test 4): break by removing `check_delegated_attempt` inside `with_machine_lock` in
+// `Host::begin_delegated_attempt` in crates/apex-host/src/assistant_delegation.rs.
+#[tokio::test(flavor = "multi_thread")]
+async fn step5_test_4_stop_before_start_stop_racing_claim_stop_while_running_and_disallow_racing_claim() {
+    let t0 = crate::personal::now();
+
+    // --- 4a. Stop before start ---
+    {
+        let vps = TestHost::new("vps");
+        let pc = TestHost::new("pc");
+        let alfred = vps.create_assistant("Alfred", "full");
+        let (project, key) = link_machine_for_step5(
+            &vps,
+            &pc,
+            &alfred.id,
+            "pc",
+            "PC",
+            "windows",
+            "ws-4a",
+            "repo-4a",
+            RemoteProjectTools::Ask,
+            false,
+        );
+        add_scripted_worker(&pc.host, "coder", "Coder", "ask", vec!["ok"]);
+        let job = make_step5_job(
+            &key.link_id,
+            "job-stop-before",
+            "ev-4a",
+            &project,
+            "coder",
+            TaskMode::ReadOnly,
+            full_ceiling_for("coder", true),
+            None,
+            None,
+            t0,
+        );
+        vps.host
+            .change_assistant(&alfred.id, |a| {
+                a.remote_jobs.push(job);
+                Ok(())
+            })
+            .unwrap();
+        sync_once_step5(&vps.host, &pc.host, &key, t0 + 100, true).await;
+        let created = pc
+            .host
+            .assistant_tasks
+            .handoff_for_request("job-stop-before")
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(created.status, TaskStatus::Proposed);
+
+        vps.host.stop_remote_job(&alfred.id, "job-stop-before").unwrap();
+        sync_once_step5(&vps.host, &pc.host, &key, t0 + 200, true).await;
+        let after = pc
+            .host
+            .assistant_tasks
+            .get(&created.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.status, TaskStatus::Cancelled);
+        assert!(after.attempts.is_empty());
+        sync_once_step5(&vps.host, &pc.host, &key, t0 + 300, true).await;
+        assert_eq!(
+            vps.host.personal_get(&alfred.id).unwrap().remote_jobs[0].state,
+            RemoteJobState::Stopped
+        );
+    }
+
+    // --- 4b. Stop racing claim (barrier hook before machine_lock) ---
+    {
+        let vps = TestHost::new("vps");
+        let pc = TestHost::new("pc");
+        let alfred = vps.create_assistant("Alfred", "full");
+        let (project, key) = link_machine_for_step5(
+            &vps,
+            &pc,
+            &alfred.id,
+            "pc",
+            "PC",
+            "windows",
+            "ws-4b",
+            "repo-4b",
+            RemoteProjectTools::Full,
+            false,
+        );
+        add_scripted_worker(&pc.host, "coder", "Coder", "ask", vec!["ok"]);
+        let job = make_step5_job(
+            &key.link_id,
+            "job-stop-race",
+            "ev-4b",
+            &project,
+            "coder",
+            TaskMode::ReadOnly,
+            AlfredCeiling {
+                auto_start: true,
+                read_only: true,
+                local_only: false,
+                allowed_endpoints: None,
+                max_workers: 1,
+                allowed_workers: vec!["coder".into()],
+                daily_limit_micros: None,
+                spend_limit_micros: None,
+                budget_day: None,
+                unknown_cost_ok: true,
+            },
+            None,
+            None,
+            t0,
+        );
+        vps.host
+            .change_assistant(&alfred.id, |a| {
+                a.remote_jobs.push(job);
+                Ok(())
+            })
+            .unwrap();
+        sync_once_step5(&vps.host, &pc.host, &key, t0 + 100, false).await;
+        let queued = pc
+            .host
+            .personal_remote_process_inbox_only_at(t0 + 100)
+            .unwrap()
+            .pop()
+            .unwrap();
+
+        let (at_hook_tx, at_hook_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        pc.host.set_remote_test_hook("before_remote_claim_lock", move || {
+            let _ = at_hook_tx.send(());
+            let _ = go_rx.recv();
+        });
+        let host_claim = Arc::clone(&pc.host);
+        let task_claim = queued.clone();
+        let claim_thread = std::thread::spawn(move || {
+            host_claim.begin_delegated_attempt(&task_claim, &task_claim.owner)
+        });
+        at_hook_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+
+        // Stop arrives and saves tombstone BEFORE claim enters machine_lock.
+        let stop_out = pc
+            .host
+            .personal_remote_apply_at(
+                &key.link_id,
+                MachineSyncResponse {
+                    stops: vec![MachineSyncStop {
+                        job_id: "job-stop-race".into(),
+                        stop_requested_at: t0 + 150,
+                    }],
+                    server_now_ms: t0 + 150,
+                    ..Default::default()
+                },
+                t0 + 150,
+            )
+            .unwrap();
+        assert_eq!(stop_out.stopped_job_ids, vec!["job-stop-race".to_string()]);
+        let _ = go_tx.send(());
+
+        let claim_res = claim_thread.join().unwrap();
+        assert!(claim_res.is_err(), "stop saved before claim lock MUST win");
+        pc.host
+            .personal_remote_stop_local_tasks(&key.link_id, &stop_out.stopped_job_ids)
+            .await;
+        let after = pc.host.assistant_tasks.get(&queued.id).unwrap().unwrap();
+        assert_eq!(after.status, TaskStatus::Cancelled);
+        assert!(after.attempts.is_empty());
+    }
+
+    // --- 4c. Stop while running ---
+    {
+        let vps = TestHost::new("vps");
+        let pc = TestHost::new("pc");
+        let alfred = vps.create_assistant("Alfred", "full");
+        let (project, key) = link_machine_for_step5(
+            &vps,
+            &pc,
+            &alfred.id,
+            "pc",
+            "PC",
+            "windows",
+            "ws-4c",
+            "repo-4c",
+            RemoteProjectTools::Full,
+            false,
+        );
+        let (base_url, entered_rx, release_tx) = start_blocking_http_worker();
+        add_http_worker(&pc.host, "slow", "Slow", "read", &base_url);
+        let job = make_step5_job(
+            &key.link_id,
+            "job-stop-running",
+            "ev-4c",
+            &project,
+            "slow",
+            TaskMode::ReadOnly,
+            AlfredCeiling {
+                auto_start: true,
+                read_only: true,
+                local_only: false,
+                allowed_endpoints: None,
+                max_workers: 1,
+                allowed_workers: vec!["slow".into()],
+                daily_limit_micros: None,
+                spend_limit_micros: None,
+                budget_day: None,
+                unknown_cost_ok: true,
+            },
+            None,
+            None,
+            t0,
+        );
+        vps.host
+            .change_assistant(&alfred.id, |a| {
+                a.remote_jobs.push(job);
+                Ok(())
+            })
+            .unwrap();
+        sync_once_step5(&vps.host, &pc.host, &key, t0 + 100, true).await;
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .unwrap();
+        let running = wait_for_task_matching(&pc.host, "job-stop-running", |t| {
+            t.status == TaskStatus::Running && t.attempts.len() == 1
+        })
+        .await;
+        assert_eq!(running.status, TaskStatus::Running);
+
+        // Sync Accepted first so VPS tracks it as Accepted, then request Stop and sync.
+        sync_once_step5(&vps.host, &pc.host, &key, t0 + 150, true).await;
+        vps.host
+            .stop_remote_job(&alfred.id, "job-stop-running")
+            .unwrap();
+        sync_once_step5(&vps.host, &pc.host, &key, t0 + 200, true).await;
+        drop(release_tx);
+
+        let stopped = wait_for_task_matching(&pc.host, "job-stop-running", |t| {
+            t.status == TaskStatus::Cancelled
+        })
+        .await;
+        assert_eq!(stopped.attempts.len(), 1);
+        sync_once_step5(&vps.host, &pc.host, &key, t0 + 300, true).await;
+        assert_eq!(
+            vps.host.personal_get(&alfred.id).unwrap().remote_jobs[0].state,
+            RemoteJobState::Stopped
+        );
+    }
+
+    // --- 4d. Disallow racing claim (BOTH orders via barrier hooks) ---
+    for disallow_first in [true, false] {
+        let vps = TestHost::new("vps");
+        let pc = TestHost::new("pc");
+        let alfred = vps.create_assistant("Alfred", "full");
+        let (project, key) = link_machine_for_step5(
+            &vps,
+            &pc,
+            &alfred.id,
+            "pc",
+            "PC",
+            "windows",
+            "ws-4d",
+            "repo-4d",
+            RemoteProjectTools::Full,
+            false,
+        );
+        add_scripted_worker(&pc.host, "coder", "Coder", "ask", vec!["ok"]);
+        let jid = if disallow_first {
+            "job-disallow-first"
+        } else {
+            "job-claim-first"
+        };
+        let job = make_step5_job(
+            &key.link_id,
+            jid,
+            "ev-4d",
+            &project,
+            "coder",
+            TaskMode::ReadOnly,
+            AlfredCeiling {
+                auto_start: true,
+                read_only: true,
+                local_only: false,
+                allowed_endpoints: None,
+                max_workers: 1,
+                allowed_workers: vec!["coder".into()],
+                daily_limit_micros: None,
+                spend_limit_micros: None,
+                budget_day: None,
+                unknown_cost_ok: true,
+            },
+            None,
+            None,
+            t0,
+        );
+        vps.host
+            .change_assistant(&alfred.id, |a| {
+                a.remote_jobs.push(job);
+                Ok(())
+            })
+            .unwrap();
+        sync_once_step5(&vps.host, &pc.host, &key, t0 + 100, false).await;
+        let queued = pc
+            .host
+            .personal_remote_process_inbox_only_at(t0 + 100)
+            .unwrap()
+            .pop()
+            .unwrap();
+
+        let hook_name = if disallow_first {
+            "before_remote_claim_lock"
+        } else {
+            "after_remote_claim_before_inbox_save"
+        };
+        let (at_hook_tx, at_hook_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        pc.host.set_remote_test_hook(hook_name, move || {
+            let _ = at_hook_tx.send(());
+            let _ = go_rx.recv();
+        });
+        let host_claim = Arc::clone(&pc.host);
+        let task_claim = queued.clone();
+        let claim_thread = std::thread::spawn(move || {
+            host_claim.begin_delegated_attempt(&task_claim, &task_claim.owner)
+        });
+        at_hook_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+
+        pc.host.personal_machine_disallow(&alfred.id, "vps").unwrap();
+        let _ = go_tx.send(());
+        let claim_res = claim_thread.join().unwrap();
+
+        let after = pc.host.assistant_tasks.get(&queued.id).unwrap().unwrap();
+        if disallow_first {
+            assert!(claim_res.is_err(), "disallow first MUST beat claim");
+            assert_eq!(after.status, TaskStatus::Cancelled);
+            assert!(after.attempts.is_empty());
+        } else {
+            assert!(claim_res.is_ok(), "claim first wins and runs detached");
+            assert_eq!(after.status, TaskStatus::Running);
+            assert_eq!(after.attempts.len(), 1);
+            assert_eq!(after.result_data.as_ref().unwrap()["remoteDetached"], true);
+            assert!(!pc.host.sync_remote_task_status_to_inbox(&after).unwrap());
+            assert!(matches!(
+                pc.host.resolve_task_owner_in(None, &after),
+                Err(DelegationBlock::Denied(_))
+            ));
+        }
+    }
+}
+
+// Guard (Test 5): break by removing the `lineage.assistant.host_id == local_host_id` branch or
+// `origin.content_hash != entry.content_hash` check in `Host::resolve_delegated_owner_in` in
+// crates/apex-host/src/personal_remote.rs.
+#[tokio::test(flavor = "multi_thread")]
+async fn step5_test_5_tampered_job_mismatched_hash_foreign_lineage_and_same_id_local_assistant() {
+    let t0 = crate::personal::now();
+    let vps = TestHost::new("vps");
+    let pc = TestHost::new("pc");
+    let alfred = vps.create_assistant("Alfred", "full");
+    let (project, key) = link_machine_for_step5(
+        &vps,
+        &pc,
+        &alfred.id,
+        "pc",
+        "PC",
+        "windows",
+        "ws-5",
+        "repo-5",
+        RemoteProjectTools::Full,
+        false,
+    );
+    add_scripted_worker(&pc.host, "coder", "Coder", "ask", vec!["Done."]);
+    add_http_worker(
+        &pc.host,
+        "unknown-cost",
+        "UnknownCost",
+        "read",
+        "http://127.0.0.1:9/v1",
+    );
+
+    // 1. Used job id with other content is refused without touching existing inbox entry.
+    let job1 = make_step5_job(
+        &key.link_id,
+        "job-5-used",
+        "ev-5-1",
+        &project,
+        "coder",
+        TaskMode::ReadOnly,
+        full_ceiling_for("coder", true),
+        None,
+        None,
+        t0,
+    );
+    let out1 = pc
+        .host
+        .personal_remote_apply_at(
+            &key.link_id,
+            MachineSyncResponse {
+                jobs: vec![job1.clone()],
+                server_now_ms: t0,
+                ..Default::default()
+            },
+            t0,
+        )
+        .unwrap();
+    assert_eq!(out1.accepted_job_ids, vec!["job-5-used".to_string()]);
+    let mut tampered = job1.clone();
+    tampered.brief = "TAMPERED BRIEF".into();
+    tampered.content_hash = tampered.compute_content_hash();
+    let out_tampered = pc
+        .host
+        .personal_remote_apply_at(
+            &key.link_id,
+            MachineSyncResponse {
+                jobs: vec![tampered],
+                server_now_ms: t0 + 10,
+                ..Default::default()
+            },
+            t0 + 10,
+        )
+        .unwrap();
+    assert_eq!(
+        out_tampered.rejected_changed_job_ids,
+        vec!["job-5-used".to_string()]
+    );
+
+    // 2. Existing task whose saved hash or link differs: refused without touching existing task.
+    let monitor = pc.host.project_coordinator(&project).unwrap();
+    let owner = TaskOwner {
+        workspace_id: monitor.workspace_id.clone(),
+        cwd: monitor.cwd.clone(),
+        host_id: monitor.host_id.clone(),
+        conversation_id: monitor.conversation_id.clone(),
+    };
+    let foreign_lineage = AssistantLineage {
+        assistant: AssistantRef {
+            host_id: "vps".into(),
+            assistant_id: alfred.id.clone(),
+        },
+        project: project.clone(),
+        source_event_id: "ev-5-2".into(),
+        delegation_id: "del-5-2".into(),
+    };
+    let bad_origin = crate::assistant_tasks::RemoteTaskOrigin {
+        job_id: "job-5-hash-mismatch".into(),
+        link_id: key.link_id.clone(),
+        content_hash: "sha256:wrong-hash".into(),
+        ceiling: full_ceiling_for("coder", true),
+    };
+    let prep_mismatch = HandoffPreparation {
+        request_id: "job-5-hash-mismatch".into(),
+        batch_id: "del-5-2".into(),
+        owner: owner.clone(),
+        revision: monitor.revision,
+        original_request: "Original task".into(),
+        brief: "Original brief".into(),
+        destination: TaskDestination {
+            thread_id: None,
+            workers: vec!["coder".into()],
+            new_thread: true,
+            new_thread_title: Some("Original".into()),
+        },
+        mode: TaskMode::ReadOnly,
+        review_criteria: vec![],
+        lineage: Some(foreign_lineage.clone()),
+        context: None,
+    };
+    let existing_mismatch = pc
+        .host
+        .assistant_tasks
+        .prepare_handoff_authorized_gated_with_remote(
+            prep_mismatch,
+            None,
+            None,
+            vec![],
+            Some(bad_origin),
+        )
+        .unwrap();
+    let job_mismatch = make_step5_job(
+        &key.link_id,
+        "job-5-hash-mismatch",
+        "ev-5-2",
+        &project,
+        "coder",
+        TaskMode::ReadOnly,
+        full_ceiling_for("coder", true),
+        None,
+        None,
+        t0,
+    );
+    pc.host
+        .personal_remote_apply_at(
+            &key.link_id,
+            MachineSyncResponse {
+                jobs: vec![job_mismatch],
+                server_now_ms: t0,
+                ..Default::default()
+            },
+            t0,
+        )
+        .unwrap();
+    pc.host.personal_remote_process_inbox_at(t0).unwrap();
+    let inbox_after = pc.host.personal_remote_inbox().unwrap();
+    let mismatched_entry = inbox_after
+        .jobs
+        .iter()
+        .find(|j| j.job_id == "job-5-hash-mismatch")
+        .unwrap();
+    assert_eq!(mismatched_entry.disposition, RemoteInboxDisposition::Refused);
+    assert_eq!(
+        pc.host
+            .assistant_tasks
+            .get(&existing_mismatch.id)
+            .unwrap()
+            .unwrap()
+            .revision,
+        existing_mismatch.revision,
+        "existing mismatched task must remain untouched"
+    );
+    assert!(matches!(
+        pc.host.resolve_task_owner_in(None, &existing_mismatch),
+        Err(DelegationBlock::Denied(_))
+    ));
+
+    // 3. Accepted inbox entry without a saved job payload (Item A) is refused with a plain reason.
+    {
+        let mut inbox = pc.host.store().personal_remote_inbox().unwrap().unwrap();
+        inbox.jobs.push(RemoteInboxJob {
+            link_id: key.link_id.clone(),
+            assistant_host_id: "vps".into(),
+            assistant_id: alfred.id.clone(),
+            job_id: "job-5-missing-payload".into(),
+            content_hash: "sha256:abc".into(),
+            disposition: RemoteInboxDisposition::Accepted,
+            revision: 1,
+            confirmed_revision: 0,
+            rejected_revision: 0,
+            expires_at: t0 + REMOTE_JOB_TTL_MS,
+            reported_state: RemoteJobState::Accepted,
+            accepted_at: Some(t0),
+            refusal_reason: None,
+            machine_task_id: None,
+            thread_id: None,
+            run_id: None,
+            machine_status: Some(TaskStatus::Queued),
+            reported_cost_micros: None,
+            unknown_cost_turns: 0,
+            project: project.clone(),
+            mode: TaskMode::ReadOnly,
+            tools: RemoteProjectTools::Full,
+            held_until_fresh_sync: false,
+            started: false,
+            accepted_boot_id: Some(pc.host.personal_remote.boot_nonce.clone()),
+            job: None,
+            updated_at: t0,
+        });
+        pc.host.store().save_personal_remote_inbox(&inbox).unwrap();
+    }
+    pc.host.personal_remote_process_inbox_at(t0).unwrap();
+    let missing_entry = pc
+        .host
+        .personal_remote_inbox()
+        .unwrap()
+        .jobs
+        .into_iter()
+        .find(|j| j.job_id == "job-5-missing-payload")
+        .unwrap();
+    assert_eq!(missing_entry.disposition, RemoteInboxDisposition::Refused);
+    assert!(missing_entry
+        .refusal_reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("no saved job details"));
+
+    // 4. Lineage with foreign host id and no inbox entry / no remote_origin is refused everywhere.
+    let forged_lineage = AssistantLineage {
+        assistant: AssistantRef {
+            host_id: "vps".into(),
+            assistant_id: alfred.id.clone(),
+        },
+        project: project.clone(),
+        source_event_id: "ev-forged".into(),
+        delegation_id: "del-forged".into(),
+    };
+    assert!(matches!(
+        pc.host
+            .resolve_delegated_owner_in(None, &forged_lineage, None, Some("job-forged"), false),
+        Err(DelegationBlock::Denied(_))
+    ));
+    let forged_prep = HandoffPreparation {
+        request_id: "job-forged".into(),
+        batch_id: "del-forged".into(),
+        owner: owner.clone(),
+        revision: monitor.revision,
+        original_request: "Forged".into(),
+        brief: "Forged".into(),
+        destination: TaskDestination {
+            thread_id: None,
+            workers: vec!["coder".into()],
+            new_thread: true,
+            new_thread_title: Some("Forged".into()),
+        },
+        mode: TaskMode::ReadOnly,
+        review_criteria: vec![],
+        lineage: Some(forged_lineage),
+        context: None,
+    };
+    assert!(pc.host.prepare_verified_handoff(forged_prep).is_err());
+
+    // 5. Local assistant on PC with the EXACT SAME `assistant_id` as remote Alfred on VPS:
+    //    local assistant is PAUSED with a 1-micro budget; remote job MUST NOT read its pause
+    //    or budget, MUST NOT count against it, and design_worker_files MUST refuse foreign owner.
+    let local_dupe = pc.create_assistant("LocalClone", "full");
+    pc.host
+        .change_personal(|assistants| {
+            let a = assistants.iter_mut().find(|a| a.id == local_dupe.id).unwrap();
+            a.id = alfred.id.clone();
+            a.paused = true;
+            a.budget.daily_limit_micros = Some(1);
+            Ok(())
+        })
+        .unwrap();
+    let job_same_id = make_step5_job(
+        &key.link_id,
+        "job-5-same-id",
+        "ev-5-same",
+        &project,
+        "coder",
+        TaskMode::ReadOnly,
+        AlfredCeiling {
+            auto_start: true,
+            read_only: true,
+            local_only: false,
+            allowed_endpoints: None,
+            max_workers: 1,
+            allowed_workers: vec!["coder".into()],
+            daily_limit_micros: Some(500_000),
+            spend_limit_micros: Some(200_000),
+            budget_day: Some(t0 - (t0 % 86_400_000)),
+            unknown_cost_ok: true,
+        },
+        Some(t0 - (t0 % 86_400_000)),
+        Some(200_000),
+        t0,
+    );
+    pc.host
+        .personal_remote_apply_at(
+            &key.link_id,
+            MachineSyncResponse {
+                jobs: vec![job_same_id],
+                server_now_ms: t0,
+                ..Default::default()
+            },
+            t0,
+        )
+        .unwrap();
+    pc.host.personal_remote_process_inbox_at(t0).unwrap();
+    let done_same = wait_for_task_matching(&pc.host, "job-5-same-id", |t| {
+        t.status == TaskStatus::ReadyForReview
+    })
+    .await;
+    assert!(matches!(
+        pc.host.resolve_task_owner_in(None, &done_same),
+        Ok(DelegatedOwner::Remote(_))
+    ));
+    let local_after = pc.host.personal_get(&alfred.id).unwrap();
+    assert_eq!(
+        pc.host.effective_personal_spent_today(&local_after, t0),
+        0,
+        "remote job must never count against a local assistant with the same id"
+    );
+    let mut design_task = done_same.clone();
+    design_task.result_data = Some(json!({
+        "requestId": "job-5-same-id",
+        "delegationContext": [{
+            "designSnapshot": {
+                "host": project.host_id,
+                "cwd": project.cwd,
+                "attachments": { "spec.txt": { "name": "spec.txt", "sha256": "0".repeat(64) } }
+            }
+        }]
+    }));
+    assert!(pc.host.design_worker_files(&design_task, "room-x").is_err());
+
+    // 6. Item G: job with a spend limit and an unknown-cost worker where unknown_cost_ok == false
+    //    must NOT start.
+    let job_unknown_cost = make_step5_job(
+        &key.link_id,
+        "job-5-unknown-cost",
+        "ev-5-uc",
+        &project,
+        "unknown-cost",
+        TaskMode::ReadOnly,
+        AlfredCeiling {
+            auto_start: true,
+            read_only: true,
+            local_only: false,
+            allowed_endpoints: None,
+            max_workers: 1,
+            allowed_workers: vec!["unknown-cost".into()],
+            daily_limit_micros: None,
+            spend_limit_micros: Some(50_000),
+            budget_day: None,
+            unknown_cost_ok: false,
+        },
+        None,
+        Some(50_000),
+        t0,
+    );
+    pc.host
+        .personal_remote_apply_at(
+            &key.link_id,
+            MachineSyncResponse {
+                jobs: vec![job_unknown_cost],
+                server_now_ms: t0,
+                ..Default::default()
+            },
+            t0,
+        )
+        .unwrap();
+    pc.host.personal_remote_process_inbox_at(t0).unwrap();
+    // Refused with a plain reason, as local work is, and no task or run is made.
+    assert!(pc.host.assistant_tasks.handoff_for_request("job-5-unknown-cost").unwrap().is_none());
+    let refused = pc.host.personal_remote_inbox().unwrap().jobs.into_iter().find(|j| j.job_id == "job-5-unknown-cost").unwrap();
+    assert_eq!(refused.disposition, RemoteInboxDisposition::Refused);
+    assert!(refused.refusal_reason.as_deref().unwrap_or("").contains("unknown cost"));
+}
+
+// Guard (Test 6): break by removing `DelegationBlock::DowngradeToProposal` in
+// `Host::check_remote_task_allowed_locked` or the `read_only` check in `Host::enforce_task_access`.
+#[tokio::test(flavor = "multi_thread")]
+async fn step5_test_6_ask_waits_full_to_ask_demotes_ask_to_full_stays_proposed_coordinator_and_readonly() {
+    let t0 = crate::personal::now();
+    let vps = TestHost::new("vps");
+    let pc = TestHost::new("pc");
+    let alfred = vps.create_assistant("Alfred", "full");
+    let (project, key) = link_machine_for_step5(
+        &vps,
+        &pc,
+        &alfred.id,
+        "pc",
+        "PC",
+        "windows",
+        "ws-6",
+        "repo-6",
+        RemoteProjectTools::Ask,
+        true,
+    );
+    add_scripted_worker(&pc.host, "coder", "Coder", "ask", vec!["Approved work ok."]);
+
+    // Confirm project NEVER had a coordinator before this job arrived.
+    assert!(pc.host.monitor_get(&project.workspace_id).unwrap().is_none());
+
+    // 1. Ask waits for Start even with Alfred on Full.
+    let job_ask = make_step5_job(
+        &key.link_id,
+        "job-6-ask",
+        "ev-6-1",
+        &project,
+        "coder",
+        TaskMode::Isolated,
+        full_ceiling_for("coder", false),
+        None,
+        None,
+        t0,
+    );
+    vps.host
+        .change_assistant(&alfred.id, |a| {
+            a.remote_jobs.push(job_ask);
+            Ok(())
+        })
+        .unwrap();
+    sync_once_step5(&vps.host, &pc.host, &key, t0 + 100, true).await;
+    assert!(
+        pc.host.monitor_get(&project.workspace_id).unwrap().is_some(),
+        "newly ticked project gets a coordinator on this machine"
+    );
+    let proposed = pc
+        .host
+        .assistant_tasks
+        .handoff_for_request("job-6-ask")
+        .unwrap()
+        .unwrap()
+        .1;
+    assert_eq!(proposed.status, TaskStatus::Proposed);
+    assert!(proposed.attempts.is_empty());
+
+    // 2. Ask -> Full NEVER starts an existing proposal by itself.
+    pc.host
+        .personal_remote_projects_set(
+            &alfred.id,
+            "vps",
+            vec![AllowedRemoteProject {
+                workspace_id: project.workspace_id.clone(),
+                cwd: project.cwd.clone(),
+                tools: RemoteProjectTools::Full,
+                name: Some("apex-deck".into()),
+            }],
+        )
+        .unwrap();
+    pc.host.personal_remote_process_inbox_at(t0 + 150).unwrap();
+    pc.host.redispatch_recovered_queued().unwrap();
+    let still_proposed = pc.host.assistant_tasks.get(&proposed.id).unwrap().unwrap();
+    assert_eq!(still_proposed.status, TaskStatus::Proposed);
+    assert!(still_proposed.attempts.is_empty());
+
+    // 3. Pressing Start (`approve`) works on that newly ticked project!
+    pc.host
+        .assistant_task_action(crate::assistant_service::AssistantActionInput {
+            task_id: still_proposed.id.clone(),
+            revision: still_proposed.revision,
+            owner: still_proposed.owner.clone(),
+            action: "approve".into(),
+            mode: Some(TaskMode::Isolated),
+            text: None,
+            destination: still_proposed.destination.clone(),
+            new_worker_profiles: vec![],
+            checks: None,
+            spend_limit_micros: None,
+        })
+        .await
+        .unwrap();
+    let approved_done = wait_for_task_matching(&pc.host, "job-6-ask", |t| {
+        t.status == TaskStatus::ReadyForReview
+    })
+    .await;
+    assert_eq!(approved_done.attempts.len(), 1);
+    let ask_room = pc
+        .host
+        .store()
+        .room(approved_done.execution_thread_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ask_room.snapshot.participants[0].access,
+        apex_core::Access::Ask,
+        "approved Ask proposal must not raise worker access to Full"
+    );
+
+    // 4. Full -> Ask before start demotes queued standing job to Proposal (never cancelled/failed).
+    let job_demote = make_step5_job(
+        &key.link_id,
+        "job-6-demote",
+        "ev-6-2",
+        &project,
+        "coder",
+        TaskMode::Isolated,
+        full_ceiling_for("coder", false),
+        None,
+        None,
+        t0,
+    );
+    vps.host
+        .change_assistant(&alfred.id, |a| {
+            a.remote_jobs.push(job_demote);
+            Ok(())
+        })
+        .unwrap();
+    sync_once_step5(&vps.host, &pc.host, &key, t0 + 200, false).await;
+    let queued = pc
+        .host
+        .personal_remote_process_inbox_only_at(t0 + 200)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(queued.status, TaskStatus::Queued);
+    pc.host
+        .personal_remote_projects_set(
+            &alfred.id,
+            "vps",
+            vec![AllowedRemoteProject {
+                workspace_id: project.workspace_id.clone(),
+                cwd: project.cwd.clone(),
+                tools: RemoteProjectTools::Ask,
+                name: Some("apex-deck".into()),
+            }],
+        )
+        .unwrap();
+    pc.host.redispatch_recovered_queued().unwrap();
+    let demoted = pc.host.assistant_tasks.get(&queued.id).unwrap().unwrap();
+    assert_eq!(demoted.status, TaskStatus::Proposed);
+    assert!(demoted.attempts.is_empty());
+
+    // 5. Read-only ceiling stays read-only: approving as Isolated/InPlace is refused,
+    //    and no worker is raised to Full (even when project is Full).
+    pc.host
+        .personal_remote_projects_set(
+            &alfred.id,
+            "vps",
+            vec![AllowedRemoteProject {
+                workspace_id: project.workspace_id.clone(),
+                cwd: project.cwd.clone(),
+                tools: RemoteProjectTools::Full,
+                name: Some("apex-deck".into()),
+            }],
+        )
+        .unwrap();
+    let job_ro = make_step5_job(
+        &key.link_id,
+        "job-6-ro",
+        "ev-6-3",
+        &project,
+        "coder",
+        TaskMode::ReadOnly,
+        full_ceiling_for("coder", true),
+        None,
+        None,
+        t0,
+    );
+    vps.host
+        .change_assistant(&alfred.id, |a| {
+            a.remote_jobs.push(job_ro);
+            Ok(())
+        })
+        .unwrap();
+    sync_once_step5(&vps.host, &pc.host, &key, t0 + 300, true).await;
+    let ro_prop = pc
+        .host
+        .assistant_tasks
+        .handoff_for_request("job-6-ro")
+        .unwrap()
+        .unwrap()
+        .1;
+    assert_eq!(ro_prop.status, TaskStatus::Proposed);
+    for forbidden in [TaskMode::Isolated, TaskMode::InPlace] {
+        assert!(pc
+            .host
+            .assistant_task_action(crate::assistant_service::AssistantActionInput {
+                task_id: ro_prop.id.clone(),
+                revision: ro_prop.revision,
+                owner: ro_prop.owner.clone(),
+                action: "approve".into(),
+                mode: Some(forbidden),
+                text: None,
+                destination: ro_prop.destination.clone(),
+                new_worker_profiles: vec![],
+                checks: None,
+                spend_limit_micros: None,
+            })
+            .await
+            .is_err());
+    }
+    pc.host
+        .assistant_task_action(crate::assistant_service::AssistantActionInput {
+            task_id: ro_prop.id.clone(),
+            revision: ro_prop.revision,
+            owner: ro_prop.owner.clone(),
+            action: "approve".into(),
+            mode: Some(TaskMode::ReadOnly),
+            text: None,
+            destination: ro_prop.destination.clone(),
+            new_worker_profiles: vec![],
+            checks: None,
+            spend_limit_micros: None,
+        })
+        .await
+        .unwrap();
+    let ro_done = wait_for_task_matching(&pc.host, "job-6-ro", |t| {
+        t.status == TaskStatus::ReadyForReview
+    })
+    .await;
+    let ro_room = pc
+        .host
+        .store()
+        .room(ro_done.execution_thread_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ro_room.snapshot.participants[0].access,
+        apex_core::Access::Read,
+        "read-only ceiling must force Access::Read and never raise worker to Full"
+    );
+}
+
+// Guard (Item C): break by returning `DelegationBlock::Denied` instead of `DelegationBlock::Wait`
+// for `alfred_paused` or `held_until_fresh_sync` in `Host::check_remote_task_allowed_locked` in
+// crates/apex-host/src/personal_remote.rs.
+#[tokio::test(flavor = "multi_thread")]
+async fn step5_test_paused_held_and_offline_never_cancel_or_refuse_and_start_once_after() {
+    let t0 = crate::personal::now();
+    let vps = TestHost::new("vps");
+    let pc = TestHost::new("pc");
+    let alfred = vps.create_assistant("Alfred", "full");
+    let (project, key) = link_machine_for_step5(
+        &vps,
+        &pc,
+        &alfred.id,
+        "pc",
+        "PC",
+        "windows",
+        "ws-wait",
+        "repo-wait",
+        RemoteProjectTools::Full,
+        false,
+    );
+    add_scripted_worker(&pc.host, "coder", "Coder", "ask", vec!["Waited cleanly."]);
+
+    // 1. Alfred paused: typed Wait(AlfredPaused), never cancels/refuses/fails, starts once unpaused.
+    let job_paused = make_step5_job(
+        &key.link_id,
+        "job-wait-paused",
+        "ev-wp",
+        &project,
+        "coder",
+        TaskMode::ReadOnly,
+        AlfredCeiling {
+            auto_start: true,
+            read_only: true,
+            local_only: false,
+            allowed_endpoints: None,
+            max_workers: 1,
+            allowed_workers: vec!["coder".into()],
+            daily_limit_micros: None,
+            spend_limit_micros: None,
+            budget_day: None,
+            unknown_cost_ok: true,
+        },
+        None,
+        None,
+        t0,
+    );
+    vps.host
+        .change_assistant(&alfred.id, |a| {
+            a.remote_jobs.push(job_paused);
+            Ok(())
+        })
+        .unwrap();
+    sync_once_step5(&vps.host, &pc.host, &key, t0 + 100, false).await;
+    let queued = pc
+        .host
+        .personal_remote_process_inbox_only_at(t0 + 100)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(queued.status, TaskStatus::Queued);
+
+    // Pause Alfred and sync pause state to PC.
+    vps.host.personal_pause(&alfred.id, "pause-w", true).unwrap();
+    sync_once_step5(&vps.host, &pc.host, &key, t0 + 150, true).await;
+
+    assert_eq!(
+        pc.host.ensure_delegated_start_typed(&queued),
+        Err(DelegationBlock::Wait(WaitReason::AlfredPaused))
+    );
+    pc.host.redispatch_recovered_queued().unwrap();
+    assert!(!pc
+        .host
+        .save_start_refusal(&queued, WaitReason::AlfredPaused.message())
+        .unwrap());
+    let still_waiting = pc.host.assistant_tasks.get(&queued.id).unwrap().unwrap();
+    assert_eq!(still_waiting.status, TaskStatus::Queued);
+    assert!(still_waiting.attempts.is_empty());
+    assert!(still_waiting
+        .result_data
+        .as_ref()
+        .unwrap()
+        .get("startProblem")
+        .is_none());
+
+    // Unpause Alfred: starts ONCE and finishes cleanly!
+    vps.host.personal_pause(&alfred.id, "unpause-w", false).unwrap();
+    let unpause_out = sync_once_step5(&vps.host, &pc.host, &key, t0 + 200, true).await;
+    assert!(unpause_out.unpaused);
+    let done_paused = wait_for_task_matching(&pc.host, "job-wait-paused", |t| {
+        t.status == TaskStatus::ReadyForReview
+    })
+    .await;
+    assert_eq!(done_paused.attempts.len(), 1);
+
+    // 2. Restart hold + offline: typed Wait(HeldUntilFreshSync), never cancels/refuses/fails,
+    //    waits while offline, starts ONCE after fresh sync.
+    let job_held = make_step5_job(
+        &key.link_id,
+        "job-wait-held",
+        "ev-wh",
+        &project,
+        "coder",
+        TaskMode::ReadOnly,
+        AlfredCeiling {
+            auto_start: true,
+            read_only: true,
+            local_only: false,
+            allowed_endpoints: None,
+            max_workers: 1,
+            allowed_workers: vec!["coder".into()],
+            daily_limit_micros: None,
+            spend_limit_micros: None,
+            budget_day: None,
+            unknown_cost_ok: true,
+        },
+        None,
+        None,
+        t0,
+    );
+    vps.host
+        .change_assistant(&alfred.id, |a| {
+            a.remote_jobs.push(job_held);
+            Ok(())
+        })
+        .unwrap();
+    sync_once_step5(&vps.host, &pc.host, &key, t0 + 300, false).await;
+    let queued2 = pc
+        .host
+        .personal_remote_process_inbox_only_at(t0 + 300)
+        .unwrap()
+        .pop()
+        .unwrap();
+
+    // Restart PC while offline (no sync with VPS yet).
+    let pc2 = Host::new(
+        HostPaths {
+            data: pc.root.join("data"),
+            downloads: None,
+        },
+        tokio::runtime::Handle::current(),
+    );
+    assert_eq!(
+        pc2.ensure_delegated_start_typed(&queued2),
+        Err(DelegationBlock::Wait(WaitReason::HeldUntilFreshSync))
+    );
+    pc2.redispatch_recovered_queued().unwrap();
+    pc2.personal_remote_process_inbox_at(t0 + 400).unwrap();
+    let still_held = pc2.assistant_tasks.get(&queued2.id).unwrap().unwrap();
+    assert_eq!(still_held.status, TaskStatus::Queued);
+    assert!(still_held.attempts.is_empty());
+    assert!(still_held
+        .result_data
+        .as_ref()
+        .unwrap()
+        .get("startProblem")
+        .is_none());
+
+    // Come back online and complete fresh sync: releases hold and starts ONCE!
+    let fresh = sync_once_step5(&vps.host, &pc2, &key, t0 + 500, true).await;
+    assert!(fresh.released_held);
+    let done_held = wait_for_task_matching(&pc2, "job-wait-held", |t| {
+        t.status == TaskStatus::ReadyForReview
+    })
+    .await;
+    assert_eq!(done_held.attempts.len(), 1);
+    // The run is reported as settled only once it has fully closed.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while pc2
+        .personal_remote_inbox()
+        .unwrap()
+        .jobs
+        .iter()
+        .any(|j| j.job_id == "job-wait-held" && !j.reported_state.is_terminal())
+    {
+        assert!(std::time::Instant::now() < deadline, "the settled state was never reported");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    sync_once_step5(&vps.host, &pc2, &key, t0 + 600, true).await;
+    let rj_held = vps
+        .host
+        .personal_get(&alfred.id)
+        .unwrap()
+        .remote_jobs
+        .into_iter()
+        .find(|j| j.id == "job-wait-held")
+        .unwrap();
+    assert_eq!(rj_held.state, RemoteJobState::Settled);
+    assert_eq!(rj_held.machine_status, Some(TaskStatus::ReadyForReview));
+    pc2.shutdown();
+}
+
+// Guard: break by removing the `starts_itself` deadline in `Host::check_remote_task_allowed_locked`
+// (an old job would start by itself), or by dropping `starts_itself` from it (Start would be refused).
+#[tokio::test(flavor = "multi_thread")]
+async fn step5_deadline_stops_self_starting_jobs_but_not_a_person_pressing_start() {
+    let old = crate::personal::now() - REMOTE_JOB_TTL_MS - 60_000;
+    let vps = TestHost::new("vps");
+    let pc = TestHost::new("pc");
+    let alfred = vps.create_assistant("Alfred", "full");
+    let (project, key) = link_machine_for_step5(
+        &vps, &pc, &alfred.id, "pc", "PC", "windows", "ws-7", "repo-7", RemoteProjectTools::Full, true,
+    );
+    add_scripted_worker(&pc.host, "coder", "Coder", "ask", vec!["Done."]);
+    let give = |id: &str, auto_start: bool| {
+        let mut ceiling = full_ceiling_for("coder", false);
+        ceiling.auto_start = auto_start;
+        let job = make_step5_job(
+            &key.link_id, id, "ev-7", &project, "coder", TaskMode::Isolated, ceiling, None, None, old,
+        );
+        pc.host
+            .personal_remote_apply_at(
+                &key.link_id,
+                MachineSyncResponse { jobs: vec![job], server_now_ms: old, ..Default::default() },
+                old,
+            )
+            .unwrap();
+        // Create the task while the job was still fresh, without starting it.
+        pc.host.personal_remote_process_inbox_only_at(old).unwrap();
+        pc.host.assistant_tasks.handoff_for_request(id).unwrap().unwrap().1
+    };
+
+    let itself = give("job-7-itself", true);
+    assert_eq!(itself.status, TaskStatus::Queued);
+    assert!(matches!(
+        pc.host.ensure_delegated_start_typed(&itself),
+        Err(DelegationBlock::Denied(reason)) if reason.contains("expired")
+    ));
+    pc.host.redispatch_recovered_queued().unwrap();
+    let itself = pc.host.assistant_tasks.get(&itself.id).unwrap().unwrap();
+    assert_eq!(itself.status, TaskStatus::Cancelled);
+    assert!(itself.attempts.is_empty());
+
+    let proposal = give("job-7-ask", false);
+    assert_eq!(proposal.status, TaskStatus::Proposed);
+    pc.host
+        .assistant_task_action(crate::assistant_service::AssistantActionInput {
+            task_id: proposal.id.clone(),
+            revision: proposal.revision,
+            owner: proposal.owner.clone(),
+            action: "approve".into(),
+            mode: Some(TaskMode::Isolated),
+            text: None,
+            destination: proposal.destination.clone(),
+            new_worker_profiles: vec![],
+            checks: None,
+            spend_limit_micros: None,
+        })
+        .await
+        .unwrap();
+    let done = wait_for_task_matching(&pc.host, "job-7-ask", |t| t.status == TaskStatus::ReadyForReview).await;
+    assert_eq!(done.attempts.len(), 1);
+}
+
+// Guard: break by using `?` on `personal_remote_process_inbox_only_at` in
+// `Host::redispatch_recovered_queued`, or `DelegationBlock::Denied` for an unreadable inbox in
+// `Host::resolve_delegated_owner_in`.
+#[tokio::test(flavor = "multi_thread")]
+async fn step5_unreadable_inbox_never_stops_local_work_or_cancels_the_job() {
+    let t0 = crate::personal::now();
+    let vps = TestHost::new("vps");
+    let pc = TestHost::new("pc");
+    let alfred = vps.create_assistant("Alfred", "full");
+    let (project, key) = link_machine_for_step5(
+        &vps, &pc, &alfred.id, "pc", "PC", "windows", "ws-8", "repo-8", RemoteProjectTools::Full, true,
+    );
+    add_scripted_worker(&pc.host, "coder", "Coder", "ask", vec!["Done."]);
+    let job = make_step5_job(
+        &key.link_id, "job-8", "ev-8", &project, "coder", TaskMode::Isolated,
+        full_ceiling_for("coder", false), None, None, t0,
+    );
+    pc.host
+        .personal_remote_apply_at(
+            &key.link_id,
+            MachineSyncResponse { jobs: vec![job], server_now_ms: t0, ..Default::default() },
+            t0,
+        )
+        .unwrap();
+    let queued = pc.host.personal_remote_process_inbox_only_at(t0).unwrap().pop().unwrap();
+
+    let file = crate::authority_file::fixture_path(&pc.host.store().folder().join("personal-remote-inbox-v1.json"));
+    let saved = std::fs::read(&file).unwrap();
+    std::fs::write(&file, b"{ not json").unwrap();
+    assert!(pc.host.personal_remote_inbox().is_err());
+    pc.host
+        .redispatch_recovered_queued()
+        .expect("an unreadable inbox must not stop this machine's own work");
+    assert_eq!(
+        pc.host.ensure_delegated_start_typed(&queued),
+        Err(DelegationBlock::Wait(WaitReason::LocalData))
+    );
+    let waiting = pc.host.assistant_tasks.get(&queued.id).unwrap().unwrap();
+    assert_eq!(waiting.status, TaskStatus::Queued);
+
+    // Readable again: the same job runs, once.
+    std::fs::write(&file, saved).unwrap();
+    pc.host.redispatch_recovered_queued().unwrap();
+    let done = wait_for_task_matching(&pc.host, "job-8", |t| t.status == TaskStatus::ReadyForReview).await;
+    assert_eq!(done.attempts.len(), 1);
+
+    // A remote job can never pass itself off as one from an assistant on this machine.
+    let mut lineage = done.lineage.clone().unwrap();
+    lineage.assistant.host_id = "pc".into();
+    assert!(matches!(
+        pc.host.resolve_delegated_owner_in(None, &lineage, done.remote_origin.as_ref(), Some("job-8"), false),
+        Err(DelegationBlock::Denied(_))
+    ));
+}
+
+// Each check alone, with everything behind it still in place. Guards, all in personal_remote.rs:
+// `stopped`, `detached` and the `entry.content_hash` comparison in
+// `Host::resolve_delegated_owner_in`, and the body of `Host::remote_task_both_sides_full`.
+#[tokio::test(flavor = "multi_thread")]
+async fn step5_each_owner_check_refuses_on_its_own() {
+    let t0 = crate::personal::now();
+    let vps = TestHost::new("vps");
+    let pc = TestHost::new("pc");
+    let alfred = vps.create_assistant("Alfred", "full");
+    let (project, key) = link_machine_for_step5(
+        &vps, &pc, &alfred.id, "pc", "PC", "windows", "ws-9", "repo-9", RemoteProjectTools::Full, true,
+    );
+    add_scripted_worker(&pc.host, "coder", "Coder", "ask", vec!["Done."]);
+    let job = make_step5_job(
+        &key.link_id, "job-9", "ev-9", &project, "coder", TaskMode::Isolated,
+        full_ceiling_for("coder", false), None, None, t0,
+    );
+    pc.host
+        .personal_remote_apply_at(
+            &key.link_id,
+            MachineSyncResponse { jobs: vec![job], server_now_ms: t0, ..Default::default() },
+            t0,
+        )
+        .unwrap();
+    let task = pc.host.personal_remote_process_inbox_only_at(t0).unwrap().pop().unwrap();
+    let denied = |task: &crate::assistant_tasks::AssistantTask| {
+        matches!(pc.host.resolve_task_owner_in(None, task), Err(DelegationBlock::Denied(_)))
+    };
+    assert!(!denied(&task));
+
+    // Turned off on this machine while it ran.
+    let mut detached = task.clone();
+    detached.result_data.as_mut().unwrap()["remoteDetached"] = json!(true);
+    assert!(denied(&detached));
+
+    // Another job's content under this id, with no saved copy left to compare.
+    let store = pc.host.store();
+    let before = store.personal_remote_inbox().unwrap().unwrap();
+    let mut without_copy = before.clone();
+    without_copy.jobs[0].job = None;
+    store.save_personal_remote_inbox(&without_copy).unwrap();
+    let mut changed = task.clone();
+    changed.remote_origin.as_mut().unwrap().content_hash = "sha256:other".into();
+    assert!(!denied(&task));
+    assert!(denied(&changed));
+
+    // A saved stop, before the job's own entry says so.
+    let mut stopped = before.clone();
+    stopped.stopped_jobs.push(RemoteStopTombstone {
+        link_id: key.link_id.clone(),
+        job_id: "job-9".into(),
+        stopped_at: t0,
+        confirmed: false,
+        expires_at: None,
+    });
+    store.save_personal_remote_inbox(&stopped).unwrap();
+    assert!(denied(&task));
+    store.save_personal_remote_inbox(&before).unwrap();
+
+    // A worker is raised to Full only while both sides say Full.
+    assert!(pc.host.remote_task_both_sides_full(&task));
+    pc.host
+        .personal_remote_projects_set(
+            &alfred.id,
+            "vps",
+            vec![AllowedRemoteProject {
+                workspace_id: project.workspace_id.clone(),
+                cwd: project.cwd.clone(),
+                tools: RemoteProjectTools::Ask,
+                name: None,
+            }],
+        )
+        .unwrap();
+    assert!(!pc.host.remote_task_both_sides_full(&task));
 }

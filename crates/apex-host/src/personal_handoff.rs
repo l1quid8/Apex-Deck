@@ -1193,41 +1193,35 @@ impl crate::Host {
                 let answer = continue_answer(current).ok_or("Use the worker's actual question form; this is not a continue/stop question.")?;
                 let participant=current["id"].as_str().ok_or("Question participant is unavailable.")?;
                 if !task.workers.iter().any(|worker|worker==participant) {return Err("Question belongs to another worker.".into())}
-                self.validate_delegated_task(lineage,true)?;
+                self.validate_delegated_task(&task, true)?;
                 self.room_answer(room.clone(), q_id.to_owned(), Some(vec![vec![answer]]))?;
                 // The live room answer is the receipt. Never manufacture a task transition or control revision.
                 (task.clone(), ControlOutcome::Continued)
             }
-            HandoffControlAction::Stop | HandoffControlAction::Retry => {
-                use crate::assistant_tasks::TaskStatus;
-                if input.action == HandoffControlAction::Retry && !crate::assistant_tasks::stop_can_retry(&task) {
+            HandoffControlAction::Stop => {
+                let (controlled, outcome, observed_progress) = self.stop_delegated_task(&task.id).await?;
+                if observed_progress.is_some() {
+                    return Ok(HandoffControlReceipt {
+                        task_id: controlled.id,
+                        control_revision: controlled.control.control_revision,
+                        run_id,
+                        outcome,
+                        observed_progress,
+                    });
+                }
+                (controlled, outcome)
+            }
+            HandoffControlAction::Retry => {
+                if !crate::assistant_tasks::stop_can_retry(&task) {
                     return Err("Retry requires a settled stop.".into());
                 }
-                if input.action == HandoffControlAction::Stop && matches!(task.status, TaskStatus::Done | TaskStatus::ReadyForReview | TaskStatus::Applying | TaskStatus::Failed | TaskStatus::Interrupted | TaskStatus::Cancelled) {
-                    (task.clone(), if task.status == TaskStatus::Cancelled {ControlOutcome::Stopped} else {ControlOutcome::AlreadySettled})
-                } else {
-                    let action = crate::assistant_service::AssistantActionInput {
-                        task_id:task.id.clone(), revision:task.revision, owner:task.owner.clone(),
-                        action:if input.action == HandoffControlAction::Stop {"cancel"} else {"retry"}.into(),
-                        mode:None,text:None,destination:None,new_worker_profiles:vec![],checks:None,spend_limit_micros:None,
-                    };
-                    match self.assistant_task_action(action).await {
-                        Ok(updated) => {
-                            let outcome = if input.action == HandoffControlAction::Retry {ControlOutcome::Retried}
-                                else if updated.status == TaskStatus::Cancelled {ControlOutcome::Stopped}
-                                else {ControlOutcome::AlreadySettled};
-                            (updated,outcome)
-                        }
-                        Err(error) => {
-                            let latest = self.assistant_tasks.get(&task.id).map_err(|e|e.to_string())?.ok_or("Task disappeared while stopping.")?;
-                            if input.action == HandoffControlAction::Stop && latest.control.desired_state == crate::assistant_tasks::DesiredState::Cancelled {
-                                // The durable intent remains, but cleanup did not acknowledge settlement.
-                                return Ok(HandoffControlReceipt {task_id:latest.id,control_revision:latest.control.control_revision,run_id,outcome:ControlOutcome::Stopping,observed_progress:Some(error)});
-                            }
-                            return Err(error);
-                        }
-                    }
-                }
+                let action = crate::assistant_service::AssistantActionInput {
+                    task_id:task.id.clone(), revision:task.revision, owner:task.owner.clone(),
+                    action:"retry".into(),
+                    mode:None,text:None,destination:None,new_worker_profiles:vec![],checks:None,spend_limit_micros:None,
+                };
+                let updated = self.assistant_task_action(action).await?;
+                (updated, ControlOutcome::Retried)
             }
         };
         let receipt = HandoffControlReceipt {task_id:controlled.id.clone(),control_revision:controlled.control.control_revision,run_id,outcome,observed_progress:None};
@@ -1238,6 +1232,70 @@ impl crate::Host {
             Ok(())
         })?;
         Ok(receipt)
+    }
+
+    /// Stop a delegated task (local or remote) using the same cancellation path
+    /// as `personal_handoff_control_impl` Stop, without requiring a local assistant.
+    pub(crate) async fn stop_delegated_task(
+        self: &std::sync::Arc<Self>,
+        task_id: &str,
+    ) -> Result<(crate::assistant_tasks::AssistantTask, ControlOutcome, Option<String>), String> {
+        use crate::assistant_tasks::{DesiredState, TaskStatus};
+        let task = self
+            .assistant_tasks
+            .get(task_id)
+            .map_err(|e| e.to_string())?
+            .ok_or("Task not found.")?;
+        if matches!(
+            task.status,
+            TaskStatus::Done
+                | TaskStatus::ReadyForReview
+                | TaskStatus::Applying
+                | TaskStatus::Failed
+                | TaskStatus::Interrupted
+                | TaskStatus::Cancelled
+        ) {
+            let outcome = if task.status == TaskStatus::Cancelled {
+                ControlOutcome::Stopped
+            } else {
+                ControlOutcome::AlreadySettled
+            };
+            return Ok((task, outcome, None));
+        }
+        let action = crate::assistant_service::AssistantActionInput {
+            task_id: task.id.clone(),
+            revision: task.revision,
+            owner: task.owner.clone(),
+            action: "cancel".into(),
+            mode: None,
+            text: None,
+            destination: None,
+            new_worker_profiles: vec![],
+            checks: None,
+            spend_limit_micros: None,
+        };
+        match self.assistant_task_action(action).await {
+            Ok(updated) => {
+                let outcome = if updated.status == TaskStatus::Cancelled {
+                    ControlOutcome::Stopped
+                } else {
+                    ControlOutcome::AlreadySettled
+                };
+                Ok((updated, outcome, None))
+            }
+            Err(error) => {
+                let latest = self
+                    .assistant_tasks
+                    .get(&task.id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or("Task disappeared while stopping.")?;
+                if latest.control.desired_state == DesiredState::Cancelled {
+                    // The durable intent remains, but cleanup did not acknowledge settlement.
+                    return Ok((latest, ControlOutcome::Stopping, Some(error)));
+                }
+                Err(error)
+            }
+        }
     }
 
 

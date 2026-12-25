@@ -15,7 +15,7 @@ use apex_daemon::pairing::invites::HostInfo;
 use apex_daemon::pairing::{self, Invite, Transcript};
 use apex_daemon::protocol::{self, Daemon, PROTOCOL};
 use apex_daemon::remote::{self, close};
-use apex_host::assistant_tasks::TaskMode;
+use apex_host::assistant_tasks::{TaskMode, TaskStatus};
 use apex_host::events::HostEvent;
 use apex_host::lock::DataLock;
 use apex_host::personal::{OutsideSource, PersonalAssistant};
@@ -26,8 +26,8 @@ use apex_host::personal_remote::{
 use apex_host::personal_settings::{AllowedRemoteProject, RemoteProjectTools};
 use apex_host::personal_workspace::ProjectRef;
 use apex_host::test_support::{
-    host_id, isolated_host_assuming_verified_ui, protected_fixture_path, queue_remote_job,
-    room_count, room_read_count, save_test_room,
+    host_id, init_git_repo, isolated_host_assuming_verified_ui, list_assistant_tasks,
+    protected_fixture_path, queue_remote_job, room_count, room_read_count, save_test_room,
 };
 use apex_host::HostPaths;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine as _};
@@ -524,7 +524,7 @@ async fn test_13_window_closed_daemon_carries_projects_jobs_and_receipts() {
         &alfred.id,
         &pc,
         &project,
-        RemoteProjectTools::Full,
+        RemoteProjectTools::Ask,
     );
 
     // Start carrier with ZERO Deck windows attached to either daemon.
@@ -737,7 +737,7 @@ async fn test_17_cut_connection_offline_after_20s_and_reconnect_accepts_once() {
         &alfred.id,
         &pc,
         &project,
-        RemoteProjectTools::Full,
+        RemoteProjectTools::Ask,
     );
 
     let clock_ms = Arc::new(AtomicU64::new(
@@ -1491,4 +1491,480 @@ async fn test_fix_7_host_events_do_not_wake_links_while_inbox_change_wakes_immed
     carrier.shutdown().await;
     vps_accept.abort();
     vps_ep.close().await;
+}
+
+fn add_carrier_worker(host: &apex_host::Host, id: &str, name: &str, access: &str, backend: Value) {
+    let mut session = host
+        .session_load()
+        .unwrap()
+        .unwrap_or_else(|| json!({ "version": 1, "workspaces": [], "profiles": [] }));
+    session["profiles"].as_array_mut().unwrap().push(json!({
+        "id": id,
+        "display_name": name,
+        "persona": "",
+        "access": access,
+        "backend": backend,
+    }));
+    host.session_save(session).unwrap();
+}
+
+fn start_carrier_blocking_http_worker() -> (
+    String,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let release_rx = Arc::clone(&release_rx);
+            let entered_tx = Arc::clone(&entered_tx);
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut data = Vec::new();
+                let mut buf = [0u8; 4096];
+                let (end, len) = loop {
+                    let Ok(n) = stream.read(&mut buf) else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    data.extend_from_slice(&buf[..n]);
+                    if let Some(at) = data.windows(4).position(|s| s == b"\r\n\r\n") {
+                        let header = String::from_utf8_lossy(&data[..at]);
+                        let len = header
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|s| s.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        break (at + 4, len);
+                    }
+                };
+                while data.len() < end + len {
+                    let Ok(n) = stream.read(&mut buf) else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    data.extend_from_slice(&buf[..n]);
+                }
+                let is_get = data.starts_with(b"GET ");
+                if !is_get {
+                    if let Some(tx) = entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = release_rx.lock().unwrap().recv();
+                }
+                let body = if is_get {
+                    r#"{"data":[]}"#.to_owned()
+                } else {
+                    format!(
+                        "data: {}\n\ndata: [DONE]\n\n",
+                        json!({"choices":[{"delta":{"content":"Done"}}]})
+                    )
+                };
+                let ct = if is_get {
+                    "application/json"
+                } else {
+                    "text/event-stream"
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    (format!("http://127.0.0.1:{port}/v1"), entered_rx, release_tx)
+}
+
+// Guard (Test 13): break by removing the `host.personal_remote_process_inbox_at(apply_now)` call
+// in `run_single_connection` in crates/apex-daemon/src/machine_carrier.rs.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_13_step5_window_closed_daemon_runs_job_and_reports_status() {
+    let vps = TempHost::new("vps-13-s5");
+    let pc = TempHost::new("pc-13-s5");
+    let alfred = vps.create_assistant("Alfred", "full");
+    let project = pc.save_workspace_and_worker("ws-13-s5", "apex-deck", "apex-deck");
+    init_git_repo(std::path::Path::new(&project.cwd)).unwrap();
+    add_carrier_worker(
+        &pc.daemon.host,
+        "coder",
+        "Coder",
+        "ask",
+        json!({ "kind": "scripted", "lines": ["Fixed build from background daemon."] }),
+    );
+    let (vps_ep, vps_addr, vps_accept) = vps.start_remote().await;
+    let key = link_pc_to_vps(
+        &vps,
+        &vps_ep,
+        &vps_addr,
+        &alfred.id,
+        &pc,
+        &project,
+        RemoteProjectTools::Full,
+    );
+
+    // Zero Deck windows connected on either daemon.
+    let carrier = MachineCarrier::start(
+        Arc::clone(&pc.daemon),
+        CarrierConfig::direct_only(fast_timing(None)),
+    );
+    wait_until(Duration::from_secs(10), || {
+        vps.daemon
+            .host
+            .personal_get(&alfred.id)
+            .ok()
+            .and_then(|a| {
+                a.machines
+                    .into_iter()
+                    .find(|m| m.link_id.as_deref() == Some(key.link_id.as_str()))
+            })
+            .is_some_and(|m| m.projects.len() == 1)
+    })
+    .await;
+
+    let created_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let job = queue_remote_job(
+        &vps.daemon.host,
+        &alfred.id,
+        &key.link_id,
+        "job-13-s5-run",
+        &project,
+        "Fix build cleanly",
+        vec!["coder".into()],
+        TaskMode::Isolated,
+        created_at,
+    )
+    .unwrap();
+
+    // Daemon takes the job, creates task + thread, runs it, and reports Settled back to VPS!
+    wait_until(Duration::from_secs(60), || {
+        vps.daemon
+            .host
+            .personal_get(&alfred.id)
+            .ok()
+            .and_then(|a| a.remote_jobs.into_iter().find(|j| j.id == job.id))
+            .is_some_and(|j| {
+                j.state == RemoteJobState::Settled
+                    && j.machine_status == Some(TaskStatus::ReadyForReview)
+                    && j.machine_task_id.is_some()
+                    && j.thread_id.is_some()
+                    && j.run_id.is_some()
+            })
+    })
+    .await;
+
+    let pc_tasks = list_assistant_tasks(&pc.daemon.host).unwrap();
+    assert_eq!(pc_tasks.len(), 1);
+    assert_eq!(pc_tasks[0].status, TaskStatus::ReadyForReview);
+    assert_eq!(pc_tasks[0].attempts.len(), 1);
+    assert!(room_count(&pc.daemon.host).unwrap() >= 1);
+    assert!(pc.daemon.host.personal_remote_inbox().unwrap().jobs[0].job.is_none());
+    assert!(list_assistant_tasks(&vps.daemon.host).unwrap().is_empty());
+    assert_eq!(room_count(&vps.daemon.host).unwrap(), 0);
+
+    carrier.shutdown().await;
+    vps_accept.abort();
+    vps_ep.close().await;
+}
+
+// Guard (Test 16): break by removing `personal_remote_process_inbox_only_at` from
+// `Host::redispatch_recovered_queued` in crates/apex-host/src/assistant_service.rs.
+#[test]
+fn test_16_stop_daemon_mid_job_and_start_second_daemon_reports_interrupted() {
+    struct DirCleanup(PathBuf);
+    impl Drop for DirCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let n = SEQ.fetch_add(1, Ordering::SeqCst);
+    let pc_root = std::env::temp_dir().join(format!(
+        "apex-carrier-pc16-{}-{n}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _cleanup = DirCleanup(pc_root.clone());
+    let pc_data = pc_root.join("data");
+    std::fs::create_dir_all(&pc_data).unwrap();
+    std::fs::write(pc_data.join("host-id"), "pc-16").unwrap();
+
+    let (base_url, entered_rx, release_tx) = start_carrier_blocking_http_worker();
+
+    let rt_vps = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let vps = rt_vps.block_on(async { TempHost::new("vps-16") });
+    let alfred = vps.create_assistant("Alfred", "full");
+    let (vps_ep, vps_addr, vps_accept) = rt_vps.block_on(vps.start_remote());
+
+    // Start daemon 1 on its own Tokio runtime so shutting it down simulates a real daemon stop mid-job.
+    let rt1 = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let pc_paths = HostPaths {
+        data: pc_data.clone(),
+        downloads: None,
+    };
+    let pc_host_1 = isolated_host_assuming_verified_ui(pc_paths.clone(), rt1.handle().clone());
+    let pc_daemon_1 = Arc::new(Daemon::for_harness(pc_host_1, &pc_paths).unwrap());
+
+    let proj_dir = pc_root.join("apex-deck");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let proj_cwd = proj_dir.canonicalize().unwrap().to_string_lossy().into_owned();
+    let project = ProjectRef {
+        host_id: "pc-16".into(),
+        workspace_id: "ws-16".into(),
+        cwd: proj_cwd.clone(),
+    };
+    pc_daemon_1
+        .host
+        .session_save(json!({
+            "version": 1,
+            "workspaces": [{ "id": "ws-16", "hostId": "pc-16", "name": "apex-deck", "path": proj_cwd }],
+            "profiles": [
+                {
+                    "id": "slow",
+                    "display_name": "Slow",
+                    "persona": "",
+                    "access": "read",
+                    "backend": { "kind": "open_ai_compatible", "base_url": base_url, "model": "fixture" }
+                },
+                {
+                    "id": "fast",
+                    "display_name": "Fast",
+                    "persona": "",
+                    "access": "read",
+                    "backend": { "kind": "scripted", "lines": ["Fast job done."] }
+                }
+            ]
+        }))
+        .unwrap();
+
+    let vps_host_id = host_id(&vps.daemon.host).unwrap();
+    let key = pc_daemon_1
+        .host
+        .personal_link_key(&alfred.id, &vps_host_id)
+        .unwrap();
+    vps.daemon
+        .host
+        .personal_machine_link_with(
+            &alfred.id,
+            "pc-16",
+            "PC",
+            &project.cwd,
+            Some(&key.link_id),
+            Some(&key.public_id),
+            Some("windows"),
+        )
+        .unwrap();
+    let allow_dir = pc_root.join("allow");
+    std::fs::create_dir_all(&allow_dir).unwrap();
+    pc_daemon_1
+        .host
+        .personal_machine_allow_with_link(
+            &alfred.id,
+            &vps_host_id,
+            &allow_dir.to_string_lossy(),
+            Some(&key.link_id),
+            Some(&vps_ep.id().to_string()),
+            vec![vps_addr.clone()],
+        )
+        .unwrap();
+    pc_daemon_1
+        .host
+        .personal_remote_projects_set(
+            &alfred.id,
+            &vps_host_id,
+            vec![AllowedRemoteProject {
+                workspace_id: project.workspace_id.clone(),
+                cwd: project.cwd.clone(),
+                tools: RemoteProjectTools::Full,
+                name: Some("apex-deck".into()),
+            }],
+        )
+        .unwrap();
+
+    let carrier_1 = rt1.block_on(async {
+        MachineCarrier::start(
+            Arc::clone(&pc_daemon_1),
+            CarrierConfig::direct_only(fast_timing(None)),
+        )
+    });
+
+    // Queue job 1 (ReadOnly with blocking HTTP worker) and wait until daemon 1 is actively running it.
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let job_1 = queue_remote_job(
+        &vps.daemon.host,
+        &alfred.id,
+        &key.link_id,
+        "job-16-running",
+        &project,
+        "Long read-only inspection",
+        vec!["slow".into()],
+        TaskMode::ReadOnly,
+        now_ms,
+    )
+    .unwrap();
+    entered_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("worker HTTP request entered while daemon 1 is running");
+
+    rt1.block_on(wait_until(Duration::from_secs(10), || {
+        list_assistant_tasks(&pc_daemon_1.host)
+            .ok()
+            .is_some_and(|tasks| {
+                tasks.len() == 1
+                    && tasks[0].status == TaskStatus::Running
+                    && tasks[0].attempts.len() == 1
+                    && tasks[0].execution_thread_id.is_some()
+            })
+            && vps
+                .daemon
+                .host
+                .personal_get(&alfred.id)
+                .ok()
+                .and_then(|a| a.remote_jobs.into_iter().find(|j| j.id == job_1.id))
+                .is_some_and(|j| j.state == RemoteJobState::Accepted)
+    }));
+
+    // Stop carrier 1, then accept an unstarted job 2 into daemon 1's inbox (without starting it)
+    // right before daemon 1 stops mid-job.
+    rt1.block_on(carrier_1.shutdown());
+    let now_ms2 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let job_2 = queue_remote_job(
+        &vps.daemon.host,
+        &alfred.id,
+        &key.link_id,
+        "job-16-unstarted",
+        &project,
+        "Follow-up inspection",
+        vec!["fast".into()],
+        TaskMode::ReadOnly,
+        now_ms2,
+    )
+    .unwrap();
+    let pass = pc_daemon_1
+        .host
+        .personal_remote_outbox_at(&key.link_id, &[], None, now_ms2)
+        .unwrap();
+    let sync_resp = vps
+        .daemon
+        .host
+        .personal_machine_sync_verified_at(
+            &key.link_id,
+            &key.public_id,
+            None,
+            pass.request,
+            now_ms2,
+            |_| Ok(()),
+        )
+        .unwrap();
+    let apply_out = pc_daemon_1
+        .host
+        .personal_remote_apply_at(&key.link_id, sync_resp, now_ms2)
+        .unwrap();
+    assert_eq!(apply_out.accepted_job_ids, vec![job_2.id.clone()]);
+
+    // Abruptly stop daemon 1 mid-job without letting job 1 finish.
+    drop(pc_daemon_1);
+    rt1.shutdown_timeout(Duration::from_millis(100));
+    drop(release_tx);
+
+    // Start daemon 2 on the EXACT SAME data folder (<data>/saved-chats-v1).
+    let rt2 = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let pc_host_2 = isolated_host_assuming_verified_ui(pc_paths.clone(), rt2.handle().clone());
+    let pc_daemon_2 = Arc::new(Daemon::for_harness(pc_host_2, &pc_paths).unwrap());
+
+    // Immediately after startup (before fresh sync): job 1 is Interrupted (1 run), job 2 is held!
+    let recovered_tasks = list_assistant_tasks(&pc_daemon_2.host).unwrap();
+    assert_eq!(recovered_tasks.len(), 1);
+    assert_eq!(recovered_tasks[0].status, TaskStatus::Interrupted);
+    assert_eq!(recovered_tasks[0].attempts.len(), 1);
+    let inbox_boot2 = pc_daemon_2.host.personal_remote_inbox().unwrap();
+    let j2_entry = inbox_boot2
+        .jobs
+        .iter()
+        .find(|j| j.job_id == job_2.id)
+        .unwrap();
+    assert!(j2_entry.held_until_fresh_sync);
+
+    let carrier_2 = rt2.block_on(async {
+        MachineCarrier::start(
+            Arc::clone(&pc_daemon_2),
+            CarrierConfig::direct_only(fast_timing(None)),
+        )
+    });
+
+    // Daemon 2 reports job 1 as Interrupted (never re-runs it) and runs job 2 ONCE after fresh sync!
+    rt2.block_on(wait_until(Duration::from_secs(30), || {
+        let Ok(a) = vps.daemon.host.personal_get(&alfred.id) else {
+            return false;
+        };
+        let j1_ok = a.remote_jobs.iter().find(|j| j.id == job_1.id).is_some_and(|j| {
+            j.state == RemoteJobState::Settled
+                && j.machine_status == Some(TaskStatus::Interrupted)
+                && j.thread_id.is_some()
+                && j.run_id.is_some()
+        });
+        let j2_ok = a.remote_jobs.iter().find(|j| j.id == job_2.id).is_some_and(|j| {
+            j.state == RemoteJobState::Settled
+                && j.machine_status == Some(TaskStatus::ReadyForReview)
+                && j.thread_id.is_some()
+                && j.run_id.is_some()
+        });
+        j1_ok && j2_ok
+    }));
+
+    let final_tasks = list_assistant_tasks(&pc_daemon_2.host).unwrap();
+    assert_eq!(final_tasks.len(), 2);
+    let t1 = final_tasks
+        .iter()
+        .find(|t| t.result_data.as_ref().and_then(|d| d["requestId"].as_str()) == Some(&job_1.id))
+        .unwrap();
+    assert_eq!(t1.status, TaskStatus::Interrupted);
+    assert_eq!(t1.attempts.len(), 1, "interrupted job must have 1 thread and 1 run");
+    let t2 = final_tasks
+        .iter()
+        .find(|t| t.result_data.as_ref().and_then(|d| d["requestId"].as_str()) == Some(&job_2.id))
+        .unwrap();
+    assert_eq!(t2.status, TaskStatus::ReadyForReview);
+    assert_eq!(t2.attempts.len(), 1, "unstarted accepted job must start once after fresh sync");
+
+    rt2.block_on(carrier_2.shutdown());
+    pc_daemon_2.host.shutdown();
+    drop(pc_daemon_2);
+    rt2.shutdown_timeout(Duration::from_secs(2));
+
+    vps_accept.abort();
+    rt_vps.block_on(vps_ep.close());
+    drop(vps);
+    rt_vps.shutdown_timeout(Duration::from_secs(2));
 }
