@@ -126,8 +126,10 @@ test('typing leaves the finished messages of a long thread alone', { timeout: 20
         await run(async()=>{window.emit({type:'message_added',message:{seq:201,speaker:{kind:'bot',id:'bot'},text:'Done.',at:Date.now()}});window.emit({type:'next_steps',id:'bot',steps:[{label:'Measure',prompt:'Measure it again'}],pending:false});await window.settled();});
         await wait(()=>!!document.querySelector('.reply-next-step'));
         const filled=await run(async()=>{
-          const before=window.field().value,step=document.querySelector('.reply-next-step');
-          step.click();const left=document.querySelectorAll('.reply-next-step').length;step.click();await window.settled();
+          const before=window.field().value,step=()=>document.querySelector('.reply-next-step');
+          step().click();await window.settled();
+          const left=document.querySelectorAll('.reply-next-step').length;
+          step()?.click();await window.settled();
           return {added:window.field().value.slice(before.length),left};
         });
         assert.deepEqual(filled,{added:' Measure it again',left:0});
