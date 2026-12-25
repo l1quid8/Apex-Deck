@@ -1,0 +1,29 @@
+# Scratch branch only: measures the desktop window's CPU. Never merged.
+name: measure-cpu
+on:
+  push:
+    branches: ['measure/**']
+permissions:
+  contents: read
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: node -e "import('electron').then((m) => console.log(m.default))"
+      - run: node bench/run.mjs run 60
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cpu-${{ matrix.os }}
+          path: bench-out
