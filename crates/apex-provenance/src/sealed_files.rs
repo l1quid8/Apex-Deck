@@ -65,8 +65,8 @@ fn fingerprint(path: &Path, wall: SystemTime) -> Option<Print> {
     let mut hash = Sha256::new();
     let mut newest = (i64::MIN, 0);
     add(path, &mut hash, &mut newest).ok()?;
-    let changed = UNIX_EPOCH + Duration::new(newest.0.try_into().ok()?, newest.1.try_into().ok()?);
-    if wall.duration_since(changed).ok()? < SETTLED {
+    let changed = Duration::new(newest.0.try_into().ok()?, newest.1.try_into().ok()?);
+    if wall.duration_since(UNIX_EPOCH.checked_add(changed)?).ok()? < SETTLED {
         return None;
     }
     Some(Print(hash.finalize().into()))

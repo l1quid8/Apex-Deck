@@ -117,6 +117,15 @@ fn dispatch_lease_serializes_revocation_before_replacement_continuation() {
         "dispatch lease was revoked during its transaction"
     );
     assert!(!std::path::Path::new(&marker).exists());
+    // A request made while the replaced image waits for this lease is refused at
+    // once. It used to wait out its whole three seconds.
+    let asked = Instant::now();
+    assert!(guard.lease().is_err());
+    assert!(
+        asked.elapsed() < Duration::from_secs(1),
+        "refused only after {:?}",
+        asked.elapsed()
+    );
     drop(lease);
     let start = Instant::now();
     while guard.is_live() && start.elapsed() < Duration::from_secs(2) {

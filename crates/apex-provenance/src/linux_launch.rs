@@ -510,6 +510,11 @@ impl ExecGuard {
                         break;
                     }
                 }
+                // The app has quit or is being replaced. Refuse whoever still waits
+                // for an answer, and whoever asks from here on, before the work
+                // below: it waits for the current lease and for every process.
+                drop(admission_request);
+                drop(barriers);
                 let _serialized = monitor_serialization
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
@@ -568,7 +573,10 @@ impl ExecGuard {
             .map_err(|_| "Exec monitor is unavailable")?;
         if !receive
             .recv_timeout(std::time::Duration::from_secs(3))
-            .map_err(|_| "Exec monitor admission timed out")?
+            .map_err(|error| match error {
+                std::sync::mpsc::RecvTimeoutError::Timeout => "Exec monitor admission timed out",
+                std::sync::mpsc::RecvTimeoutError::Disconnected => "Launch role was revoked",
+            })?
         {
             return Err("Launch role was revoked".into());
         }
