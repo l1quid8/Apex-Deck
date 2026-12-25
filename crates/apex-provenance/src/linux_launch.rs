@@ -426,11 +426,16 @@ impl ExecGuard {
                 if ready.send(Ok((pid, start))).is_err() {
                     monitored.store(false, Ordering::SeqCst);
                 }
+                // A request stays here until an answer: a kernel event that arrives
+                // in the same turn is handled first and must not drop it.
+                let mut admission_request = None;
                 while monitored.load(Ordering::SeqCst) {
                     if stopped.try_recv().is_ok() {
                         break;
                     }
-                    let admission_request = barriers.try_recv().ok();
+                    if admission_request.is_none() {
+                        admission_request = barriers.try_recv().ok();
+                    }
                     let tid = unsafe {
                         libc::waitpid(
                             -1,
@@ -443,7 +448,7 @@ impl ExecGuard {
                         // acknowledgement linearizes dispatch before any later
                         // exec event; revocation then takes the same mutex before
                         // killing/continuing the replacement image.
-                        if let Some(reply) = admission_request {
+                        if let Some(reply) = admission_request.take() {
                             let _ = reply.send(monitored.load(Ordering::SeqCst));
                         }
                         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -505,6 +510,11 @@ impl ExecGuard {
                         break;
                     }
                 }
+                // The app has quit or is being replaced. Refuse whoever still waits
+                // for an answer, and whoever asks from here on, before the work
+                // below: it waits for the current lease and for every process.
+                drop(admission_request);
+                drop(barriers);
                 let _serialized = monitor_serialization
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
@@ -563,7 +573,10 @@ impl ExecGuard {
             .map_err(|_| "Exec monitor is unavailable")?;
         if !receive
             .recv_timeout(std::time::Duration::from_secs(3))
-            .map_err(|_| "Exec monitor admission timed out")?
+            .map_err(|error| match error {
+                std::sync::mpsc::RecvTimeoutError::Timeout => "Exec monitor admission timed out",
+                std::sync::mpsc::RecvTimeoutError::Disconnected => "Launch role was revoked",
+            })?
         {
             return Err("Launch role was revoked".into());
         }
