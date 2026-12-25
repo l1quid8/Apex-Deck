@@ -607,9 +607,10 @@ async fn noting_credits<E>(tool: AgentTool, read: impl std::future::Future<Outpu
     Ok(plan)
 }
 
-/// `account`'s reset credits from the last plan read for it, without reading.
-pub fn known_reset_credits(tool: AgentTool, account: &str) -> Option<apex_core::ResetCredits> {
-    Some(plan_cache::credits_of(tool, account)?.1)
+/// `account`'s reset credits from the last plan read for it, without reading,
+/// and how long ago that was.
+pub fn known_reset_credits(tool: AgentTool, account: &str) -> Option<(std::time::Duration, apex_core::ResetCredits)> {
+    plan_cache::credits_of(tool, account).map(|(at, credits)| (at.elapsed(), credits))
 }
 
 /// `account`'s reset credits read now, past the shared cache. `None` when they

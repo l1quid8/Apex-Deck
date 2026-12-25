@@ -16,7 +16,7 @@ struct Inner {
     /// Codex's credits as the account holds them.
     credits: Vec<(String, Option<u64>)>,
     /// What was last read for each account.
-    known: HashMap<String, ResetCredits>,
+    known: HashMap<String, (u64, ResetCredits)>,
     read_fails: bool,
     reads: u32,
     account: String,
@@ -51,7 +51,8 @@ impl Fake {
             .map(|(id, expires_at)| ResetCredit { id: id.clone(), title: None, description: None, granted_at: 0, expires_at: *expires_at }).collect();
         let credits = ResetCredits { available: credits.len() as u64, credits };
         let account = inner.account.clone();
-        inner.known.insert(account, credits.clone());
+        let now = inner.now;
+        inner.known.insert(account, (now, credits.clone()));
         Some(credits)
     }
     fn at(&self, now: u64) -> &Self {
@@ -73,7 +74,7 @@ impl Provider for Fake {
     fn now(&self) -> u64 {
         self.0.lock().unwrap().now
     }
-    fn known(&self, tool: AgentTool, account: &str) -> Option<ResetCredits> {
+    fn known(&self, tool: AgentTool, account: &str) -> Option<(u64, ResetCredits)> {
         (tool == CODEX).then(|| self.0.lock().unwrap().known.get(account).cloned()).flatten()
     }
     async fn fresh(&self, tool: AgentTool, account: &str) -> Option<ResetCredits> {
@@ -665,6 +666,97 @@ async fn after_a_restart_another_accounts_used_reset_hides_nothing() {
     let auto = on(&dir);
     assert!(auto.look_up_accounts(&fake).await);
     assert_eq!(auto.view().done.len(), 1);
+}
+
+#[tokio::test]
+async fn another_computers_use_finishes_the_rest_of_the_stack() {
+    let stack = [("a", Some(END)), ("b", Some(END + 60)), ("later", Some(END + 9000))];
+    // Its use is learned from the answer. A different answer means it had
+    // moved on to another key.
+    for answer in [ResetOutcome::AlreadyRedeemed, ResetOutcome::NoCredit] {
+        let (dir, fake) = (TestDataDir::new(), Fake::new(END - 300, &stack));
+        fake.answer([Ok(answer)]);
+        let auto = on(&dir);
+        run(&auto, &fake, END - 300, END + 90).await;
+        assert_eq!(fake.spends().iter().map(|s| s.1.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert!(auto.view().results.is_empty(), "{:?}", auto.view().results);
+    }
+    // Or from the list, read just before the try.
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 1000, &stack));
+    let auto = on(&dir);
+    auto.round(&fake).await;
+    fake.0.lock().unwrap().credits.remove(0);
+    run(&auto, &fake, END - 300, END + 90).await;
+    assert!(fake.spends().is_empty(), "{:?}", fake.spends());
+    assert!(auto.view().results.is_empty(), "{:?}", auto.view().results);
+    // One that expires much later still gets its turn.
+    run(&auto, &fake, END + 8600, END + 9100).await;
+    assert_eq!(fake.spends().len(), 1);
+}
+
+#[tokio::test]
+async fn one_gone_for_another_reason_does_not_skip_the_rest() {
+    // Used long ago, while this computer slept.
+    let day = 24 * 60 * 60;
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - day, &[("a", Some(END)), ("b", Some(END + 60))]));
+    let auto = on(&dir);
+    auto.round(&fake).await;
+    fake.0.lock().unwrap().credits.remove(0);
+    run(&auto, &fake, END - 300, END + 90).await;
+    assert_eq!(fake.spends().iter().map(|s| s.1.as_str()).collect::<Vec<_>>(), ["b"]);
+
+    // Its deadline moved, or the provider let go of it a little early.
+    for (now, moved) in [(END - 300, Some(("a", END + day))), (END - 10, None)] {
+        let (dir, fake) = (TestDataDir::new(), Fake::new(now - 100, &[("a", Some(END)), ("b", Some(END + 60))]));
+        fake.answer((0..40).map(|_| Ok(ResetOutcome::NothingToReset)));
+        let auto = on(&dir);
+        run(&auto, &fake, now - 100, now - 1).await;
+        fake.answer([]);
+        sign_in(&fake, "", &[("b", END + 60)].into_iter().chain(moved).collect::<Vec<_>>());
+        run(&auto, &fake, now, END + 90).await;
+        assert_eq!(fake.spends().last().unwrap().1, "b");
+        assert_eq!(kinds(&auto), [AutoResetKind::Used]);
+    }
+
+    // A list that was briefly empty says nothing about the rest.
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 1000, &[("a", Some(END)), ("b", Some(END + 60))]));
+    let auto = on(&dir);
+    auto.round(&fake).await;
+    sign_in(&fake, "", &[]);
+    auto.round(fake.at(END - 200)).await;
+    assert!(fake.spends().is_empty());
+    sign_in(&fake, "", &[("a", END), ("b", END + 60)]);
+    run(&auto, &fake, END - 180, END + 90).await;
+    assert_eq!(fake.spends().iter().map(|s| s.1.as_str()).collect::<Vec<_>>(), ["a"]);
+}
+
+#[tokio::test]
+async fn turning_it_off_after_a_refusal_ends_its_notices() {
+    let limited = || Err(ResetFailure { why: "too fast".into(), limited: true });
+    for (answer, left) in [(Ok(ResetOutcome::NothingToReset), vec![]), (limited(), vec![]), (failed("timeout"), vec![AutoResetKind::Failed])] {
+        let (dir, fake) = (TestDataDir::new(), Fake::new(END - 300, &[("a", Some(END))]));
+        fake.answer([answer]);
+        let auto = on(&dir);
+        auto.round(&fake).await;
+        auto.set(false, fake.now()).unwrap();
+        run(&auto, &fake, END - 290, END + 30).await;
+        // Only one that may have been spent is still worth saying.
+        assert_eq!(kinds(&auto), left);
+    }
+}
+
+#[tokio::test]
+async fn turning_it_on_reads_the_list_again_before_a_try() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 300, &[("a", Some(END))]));
+    fake.answer([Ok(ResetOutcome::NothingToReset)]);
+    let auto = on(&dir);
+    auto.round(&fake).await;
+    auto.set(false, fake.now()).unwrap();
+    // Used elsewhere, which only a new read can tell.
+    fake.0.lock().unwrap().credits.clear();
+    auto.set(true, fake.at(END - 280).now()).unwrap();
+    auto.round(&fake).await;
+    assert_eq!(fake.spends().len(), 1);
 }
 
 #[test]
