@@ -6687,7 +6687,7 @@ function ThreadView(props: {
         {gitAt === null && props.gitActions}
         {props.approvals.map((card) => (
           <div key={card.request} className="ph-approval">
-            <ApprovalCard action={card.action.kind === "tool" ? { ...card.action, title: toolLine(card.action.title) } : card.action} request={card.request} by={card.id} name={person(card.id).display_name} hostName={approvalWhere(props.machine, props.path, props.kind)} disabled={paused} onDecide={(approve, always) => props.onDecide(card.request, approve, always)} />
+            <ApprovalCard phoneLook={person(card.id).look} action={card.action.kind === "tool" ? { ...card.action, title: toolLine(card.action.title) } : card.action} request={card.request} by={card.id} name={person(card.id).display_name} hostName={approvalWhere(props.machine, props.path, props.kind)} disabled={paused} onDecide={(approve, always) => props.onDecide(card.request, approve, always)} />
           </div>
         ))}
         {Object.entries(props.holds?.participants ?? {}).map(([id, hold]) =>
