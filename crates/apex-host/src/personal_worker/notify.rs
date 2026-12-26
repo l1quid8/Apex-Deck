@@ -90,7 +90,7 @@ pub fn deliver_due(assistant: &mut PersonalAssistant, now: u64) -> Vec<Notice> {
         out.push(notice.clone());
     }
     // These already have their own line in the conversation.
-    let said = |n: &Notice| n.fingerprint.starts_with("watch") || n.fingerprint.starts_with("job-");
+    let said = |n: &Notice| ["watch", "job-", "remote-"].iter().any(|kind| n.fingerprint.starts_with(kind));
     let calm: Vec<&Notice> = out.iter().filter(|n| !n.urgent && !said(n)).collect();
     if calm.len() > 1 {
         let lines: Vec<String> = calm.iter().map(|n| format!("- {}", n.text)).collect();

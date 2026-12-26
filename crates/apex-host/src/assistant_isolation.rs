@@ -393,6 +393,10 @@ async fn run_owned(project_data: &std::path::Path,
     run_owned_with_path(project_data, program, args, cwd, limit, stop, registry, login_path.as_deref()).await
 }
 
+/// Starts a setup command, if the job may still run it. The check and the start happen together,
+/// so nothing starts after a permission was taken away.
+pub(crate) type SetupGate<'a> = &'a (dyn Fn(&mut dyn FnMut()) -> Result<(), String> + Send + Sync);
+
 async fn run_owned_with_path(project_data: &std::path::Path,
     program: &str,
     args: &[&str],
@@ -401,6 +405,20 @@ async fn run_owned_with_path(project_data: &std::path::Path,
     stop: &mut watch::Receiver<bool>,
     registry: &OwnedProcessRegistry,
     login_path: Option<&str>,
+) -> Result<Output, String> {
+    run_owned_gated(project_data, program, args, cwd, limit, stop, registry, login_path, &|start| { start(); Ok(()) }).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_owned_gated(project_data: &std::path::Path,
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    limit: Duration,
+    stop: &mut watch::Receiver<bool>,
+    registry: &OwnedProcessRegistry,
+    login_path: Option<&str>,
+    gate: SetupGate<'_>,
 ) -> Result<Output, String> {
     // On Windows npm is `npm.cmd`, which a bare name does not start.
     let found = apex_adapters::executable_program(program, login_path);
@@ -418,8 +436,15 @@ async fn run_owned_with_path(project_data: &std::path::Path,
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     command.prepare().await.map_err(|e| e.to_string())?;
-    let mut child = command
-        .spawn_owned(&registry)
+    let mut started = None;
+    let stopped = stop.clone();
+    gate(&mut || {
+        if !*stopped.borrow() {
+            started = Some(command.spawn_owned(&registry));
+        }
+    })?;
+    let mut child = started
+        .ok_or_else(|| format!("{program} setup was cancelled."))?
         .map_err(|e| format!("Could not start {program}: {e}"))?;
     let stdout = child
         .stdout
@@ -496,6 +521,7 @@ pub async fn prepare(
     data_dir: &Path,
     profiles: &[ParticipantConfig],
     stop: &mut watch::Receiver<bool>,
+    gate: SetupGate<'_>,
 ) -> Result<PreparedWorkspace, StartupNeedsYou> {
     let operation_dir = operation_process_dir(data_dir, task_id).map_err(StartupNeedsYou::new)?;
     let registry = OwnedProcessRegistry::new(Some(operation_dir));
@@ -517,7 +543,8 @@ pub async fn prepare(
     })?;
     let setup = dependency_setup(&path).map_err(StartupNeedsYou::new)?;
     let npm_installed = if setup == DependencySetup::NpmCi {
-        let output = run_owned(data_dir, "npm", &["ci"], &path, SETUP_TIMEOUT, stop, &registry)
+        let login_path = crate::agents::login_path();
+        let output = run_owned_gated(data_dir, "npm", &["ci"], &path, SETUP_TIMEOUT, stop, &registry, login_path.as_deref(), gate)
             .await
             .map_err(StartupNeedsYou::new)?;
         if !output.status.success() {

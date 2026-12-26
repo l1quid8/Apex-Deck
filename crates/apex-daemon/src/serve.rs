@@ -121,6 +121,12 @@ async fn serve(paths: HostPaths, socket: PathBuf, options: ServeOptions, _lock: 
     });
     let info_path = paths.data.join("daemon.json");
     files::write_private(&info_path, &info.to_string())?;
+    #[cfg(feature = "remote")]
+    let carrier = crate::machine_carrier::MachineCarrier::start_if_enabled(
+        Arc::clone(&daemon),
+        options.local_only,
+        crate::machine_carrier::CarrierConfig::production(),
+    );
     tracing::info!(socket = %socket.display(), port = ?port, "listening on {} (network port: {port:?})", socket.display());
     if !remote.is_null() {
         tracing::info!("remote access on as endpoint {} (UDP port {})", remote["endpoint_id"].as_str().unwrap_or_default(), remote["port"]);
@@ -167,6 +173,10 @@ async fn serve(paths: HostPaths, socket: PathBuf, options: ServeOptions, _lock: 
         }
     }
     tracing::info!("stopping");
+    #[cfg(feature = "remote")]
+    if let Some(carrier) = carrier {
+        carrier.shutdown().await;
+    }
     #[cfg(all(target_os = "macos", feature = "apexdriver-preview", not(feature = "dev-computer-use")))]
     drop(driver);
     crate::gateway_admin::stop(&daemon).await;

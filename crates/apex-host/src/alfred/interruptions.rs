@@ -158,13 +158,13 @@ pub(crate) fn kind_of(assistant: &PersonalAssistant, fingerprint: &str, urgent: 
         task.operation.as_ref().and_then(|op| op.plan.as_ref()).is_some_and(|plan| plan.every_ms.is_some())
     });
     match prefix {
-        "decision" | "worker-question" | "job-needs" | "thread-own" | "watch-ask" => Kind::OwnAsk,
+        "decision" | "worker-question" | "job-needs" | "thread-own" | "watch-ask" | "remote-question" | "remote-needs" => Kind::OwnAsk,
         "thread-need" => Kind::Need,
         "met" | "last" | "watch" => Kind::Watch,
         "todo-reminder" | "brief" => Kind::Reminder,
         "failed" if repeats() => Kind::Watch,
-        "deadline" | "blocked" | "failed" | "at-risk" | "watchdog" | "job-failed" => Kind::Trouble,
-        "job-done" | "consolidated" => Kind::Finished,
+        "deadline" | "blocked" | "failed" | "at-risk" | "watchdog" | "job-failed" | "remote-failed" | "remote-expired" => Kind::Trouble,
+        "job-done" | "remote-done" | "remote-stopped" | "consolidated" => Kind::Finished,
         "progress" => Kind::Progress,
         "result" if repeats() => Kind::Watch,
         "result" if task().is_some_and(|task| task.status == TaskStatus::Failed) => Kind::Trouble,
@@ -193,6 +193,20 @@ pub(crate) fn job_report(assistant: &mut PersonalAssistant, task: &AssistantTask
     };
     let asked: String = task.original_request.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
     notify::notify(assistant, format!("{words}: {asked}"), Some(task.id.clone()), urgent, format!("{prefix}:{}:{}", task.id, attempt.run_id), at);
+}
+
+/// The same news about a job on another machine. `receipt` names the run it is about.
+pub(crate) fn remote_job_report(assistant: &mut PersonalAssistant, job: &str, machine: &str, receipt: &str, outcome: Option<JobStatus>, at: u64) -> bool {
+    let Some(outcome) = outcome else { return false };
+    let Some((prefix, text, urgent)) = assistant
+        .remote_jobs
+        .iter()
+        .find(|saved| saved.id == job)
+        .and_then(|saved| crate::personal_remote::remote_job_notice_line(assistant, saved, machine, outcome))
+    else {
+        return false;
+    };
+    notify::notify(assistant, text, Some(job.to_owned()), urgent, format!("{prefix}:{job}:{receipt}"), at)
 }
 
 /// Whatever a watch wrote since `since` messages were counted is a hit.
@@ -244,6 +258,13 @@ impl crate::Host {
                     || (prefix == "job-needs" && job.status != JobStatus::NeedsYou)
                     || (prefix == "watchdog" && job.status == JobStatus::ReadyForReview)
                     || (prefix == "watchdog" && run == "restart" && job.status == JobStatus::Running)
+            }
+            // Another machine's job isn't in this machine's own list.
+            "remote-needs" | "remote-failed" | "remote-done" => {
+                let id = notice.task_id.as_deref().unwrap_or_default();
+                let Some(job) = assistant.remote_jobs.iter().find(|job| job.id == id) else { return true };
+                matches!(job.machine_status, Some(JobStatus::Done | JobStatus::Cancelled))
+                    || (prefix == "remote-needs" && job.machine_status.is_some_and(|status| status != JobStatus::NeedsYou))
             }
             "thread-need" | "thread-own" => thread_target(rest)
                 .is_some_and(|(thread, request)| !self.handle(thread).is_ok_and(|handle| handle.waits_for(request))

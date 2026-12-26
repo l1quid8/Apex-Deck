@@ -4,6 +4,7 @@ import { HomePagePhone, type HomePage } from './alfred/home/Pages';
 import { Pill } from './alfred/home/Pill';
 import AlfredToast from './alfred/parts/Toast';
 import { AlfredAvatarMenu, AlfredBrowserDialog, type AlfredAvatarActions } from './phone/AlfredAvatarMenu';
+import { isRemoteWorkerQuestion, remoteQuestionLine } from './phone/alfredQuestion.ts';
 import { AssistantWorkspaceAvatar, workspaceAvatarLook } from './AssistantWorkspaceAvatar';
 import { WorkingReplyActions } from './WorkingReplyActions';
 import { elapsed } from './composerStatus';
@@ -953,8 +954,10 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       return <article className={`assistant-chat-message assistant apex-agent-personal-notice${seen ? ' is-seen' : ' is-unseen'}`} key={`notice:${notice.id}`}>
         <small>{personal?.name ?? 'Assistant'} · {whenText(notice.at)}{notice.urgent ? ' · Urgent' : ''}</small>
         <p>{notice.text}</p>
-        {notice.question && onOpenQuestion && <button type="button" className="apex-agent-task-link"
-          onClick={() => onOpenQuestion(notice.question!)}>Open question in thread</button>}
+        {notice.question && (phone && isRemoteWorkerQuestion(notice.question, assistant?.hostId)
+          ? <small className="apex-agent-muted">{remoteQuestionLine(notice.question, assistant?.machines)}</small>
+          : onOpenQuestion && <button type="button" className="apex-agent-task-link"
+              onClick={() => onOpenQuestion(notice.question!)}>Open question in thread</button>)}
         {task && <button type="button" className="apex-agent-task-link" data-status={task.status} onClick={() => openTask(personalTaskKey(assistant!.hostId, task.id, personal?.ref?.assistantId))}>{taskLinkText(task)}</button>}
       </article>;
     })}

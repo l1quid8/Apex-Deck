@@ -1116,6 +1116,25 @@ fn a_handoff_queued_before_an_update_still_starts_and_takes_the_always_ask_list(
 }
 
 #[test]
+fn a_linked_machine_reporting_in_takes_nothing_from_a_job_queued_here() {
+    let f=fixture(Access::Full,ProjectTools::Full,Some(4));
+    let id=&f.input.assistant_id;
+    let machine=|value:serde_json::Value|f.host.change_assistant(id,|a|{a.machines=vec![serde_json::from_value(value).unwrap()];Ok(())}).unwrap();
+    let hash=||{let a=f.host.personal_get(id).unwrap();standing_policy_hash(&a,&f.input.project)};
+    machine(json!({"hostId":"pc","name":"PC","folder":"/w","linkId":"l","carrierId":"c","lastSeen":1,"threadsCapable":true}));
+    let linked=hash();
+    machine(json!({"hostId":"pc","name":"PC","folder":"/w","linkId":"l","carrierId":"c","lastSeen":90,"threadsCapable":true,
+        "projects":[{"workspaceId":"w","cwd":"/r","name":"R","tools":"full","agents":[],"threads":[]}]}));
+    assert_eq!(hash(),linked);
+    machine(json!({"hostId":"pc","name":"PC","folder":"/w","linkId":"l2","carrierId":"c2","lastSeen":90,"threadsCapable":true}));
+    assert_ne!(hash(),linked,"another link is another permission");
+    // A machine linked by an earlier Deck is hashed as that Deck wrote it.
+    machine(json!({"hostId":"pc","name":"PC","folder":"/w","lastSeen":7}));
+    let a=f.host.personal_get(id).unwrap();
+    assert_eq!(serde_json::to_string(&standing_machines(&a)).unwrap(),r#"[{"hostId":"pc","name":"PC","folder":"/w","lastSeen":7}]"#);
+}
+
+#[test]
 fn a_job_approved_by_hand_counts_toward_the_daily_limit() {
     let f=fixture(Access::Ask,ProjectTools::Full,Some(4));
     let receipt=f.host.prepare_personal_delegation(f.input.clone()).unwrap();

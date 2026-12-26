@@ -79,3 +79,28 @@ export function missingQuestionThread(message: string, roomId: string): boolean 
 }
 
 export const missingThreadNotice = "This thread is no longer available.";
+
+/** True when a worker question lives on another machine than Alfred's own host. */
+export function isRemoteWorkerQuestion(
+  target: Pick<AlfredQuestionTarget, "hostId">,
+  assistantHostId?: string | null,
+): boolean {
+  return Boolean(assistantHostId && target.hostId !== assistantHostId);
+}
+
+/** The saved display name of the machine holding a remote worker question. */
+export function remoteQuestionMachine(
+  target: Pick<AlfredQuestionTarget, "hostId">,
+  machines?: { hostId: string; name: string }[],
+): string {
+  const name = machines?.find(machine => machine.hostId === target.hostId)?.name?.trim();
+  return name || "that machine";
+}
+
+/** Plain guidance on the phone when a worker question lives on another machine. */
+export function remoteQuestionLine(
+  target: Pick<AlfredQuestionTarget, "hostId">,
+  machines?: { hostId: string; name: string }[],
+): string {
+  return `Open Deck on ${remoteQuestionMachine(target, machines)} to answer this question.`;
+}

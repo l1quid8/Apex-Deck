@@ -89,6 +89,10 @@ impl Host {
         let allows = self.personal_machine_allowed()?;
         let allow = allows.allows.iter().find(|a| a.assistant_id == assistant_id && a.assistant_host_id == assistant_host_id)
             .ok_or("This Mac hasn't been set up for that assistant. Choose “Let assistant use this Mac” first.")?;
+        // An earlier version could save a command folder inside a project whose threads need a yes.
+        if allow.projects.iter().any(|p| crate::personal_remote::folders_overlap(&allow.folder, &p.cwd)) {
+            return Err("The folder for commands overlaps a project this assistant can start threads in. Turn it off on this computer, then link it again.".into());
+        }
         if operation.cwd != allow.folder { return Err("That folder isn't the one you allowed the assistant to use here.".into()); }
         // This machine checks for itself: no reading private files outside the folder.
         if super::gateway::classify(&operation, std::slice::from_ref(&allow.folder)).1 {

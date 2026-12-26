@@ -204,4 +204,80 @@ mod device_access_updates {
         assert_eq!(successful.len(), 1, "{replies:?}");
         assert_eq!(saved_access(&daemon), successful[0]["ok"]["access"]);
     }
+
+    #[tokio::test]
+    async fn paired_device_and_token_cannot_manage_machine_thread_links_or_keys() {
+        let (mut daemon, data, _bot, folder) = fixture(false, Ok(()));
+        let host_id = crate::identity::host_id(&data.0).unwrap();
+        Arc::get_mut(&mut daemon).unwrap().host_id = host_id;
+        let alfred_ep = "a".repeat(64);
+
+        // Local host generates a per-link key and activates a thread link.
+        let key_info = daemon.host.personal_link_key("asst-linked", "vps").unwrap();
+        daemon
+            .host
+            .personal_machine_allow_with_link(
+                "asst-linked",
+                "vps",
+                &folder,
+                Some(&key_info.link_id),
+                Some(&alfred_ep),
+                vec![],
+            )
+            .unwrap();
+
+        // Verify ring Ed25519 key matches iroh::SecretKey byte-for-byte.
+        #[cfg(feature = "remote")]
+        {
+            let seed = daemon
+                .host
+                .personal_link_secret(&key_info.link_id)
+                .unwrap()
+                .expect("active secret key");
+            let iroh_pub = iroh::SecretKey::from_bytes(&seed).public().to_string();
+            assert_eq!(iroh_pub, key_info.public_id);
+        }
+
+        // 1. Paired device is refused for all 3 new commands, link fields on personal_machine_allow,
+        //    and personal_machine_allow targeting an assistant that already has a thread link.
+        let phone = add(&daemon, 81);
+        let (mut dev, _session) = connect_device(&daemon, &phone, 1 << 16);
+        assert!(dev.hello().await.get("ok").is_some());
+        for (idx, req) in [
+            json!({"id":1,"cmd":"personal_remote_projects_set","args":{"assistantId":"asst-linked","assistantHostId":"vps","expectedLinkId":"l1","expectedProjects":[],"projects":[]}}),
+            json!({"id":2,"cmd":"personal_machine_disallow","args":{"assistantId":"asst-linked","assistantHostId":"vps"}}),
+            json!({"id":3,"cmd":"personal_link_key","args":{"assistantId":"asst-linked","assistantHostId":"vps"}}),
+            json!({"id":4,"cmd":"personal_machine_allow","args":{"assistantId":"asst-new","assistantHostId":"vps","folder":folder,"linkId":"l1","alfredEndpointId":alfred_ep}}),
+            json!({"id":5,"cmd":"personal_machine_allow","args":{"assistantId":"asst-linked","assistantHostId":"vps","folder":folder}}),
+        ].into_iter().enumerate() {
+            let id = (idx + 1) as u64;
+            dev.send(req.clone()).await;
+            let reply = dev.until_reply(id).await.pop().unwrap();
+            assert!(reply.get("err").is_some(), "paired device must be refused for {req}: {reply}");
+        }
+
+        // 2. Legacy single-command personal_machine_allow from a paired device still works
+        //    for an assistant WITHOUT a thread link (isolated test fixture).
+        dev.send(json!({"id":6,"cmd":"personal_machine_allow","args":{"assistantId":"asst-cmd-only","assistantHostId":"vps","folder":folder}})).await;
+        let legacy = dev.until_reply(6).await.pop().unwrap();
+        assert!(legacy.get("ok").is_some(), "legacy single-command allow still works: {legacy}");
+        assert_eq!(legacy["ok"]["linkId"], Value::Null);
+        assert_eq!(legacy["ok"]["projects"], Value::Null);
+
+        // 3. Token connection (LAN phone) is refused for all 4 commands.
+        let mut token = connect_to(&daemon, Trust::Token);
+        token.send(json!({"id":0,"cmd":"hello","args":{"protocol":1,"token":"secret"}})).await;
+        assert!(token.next().await.unwrap().get("ok").is_some());
+        for (idx, req) in [
+            json!({"id":11,"cmd":"personal_remote_projects_set","args":{"assistantId":"asst-linked","assistantHostId":"vps","expectedLinkId":"l1","expectedProjects":[],"projects":[]}}),
+            json!({"id":12,"cmd":"personal_machine_disallow","args":{"assistantId":"asst-linked","assistantHostId":"vps"}}),
+            json!({"id":13,"cmd":"personal_link_key","args":{"assistantId":"asst-linked","assistantHostId":"vps"}}),
+            json!({"id":14,"cmd":"personal_machine_allow","args":{"assistantId":"asst-cmd-only","assistantHostId":"vps","folder":folder}}),
+        ].into_iter().enumerate() {
+            let id = (idx + 11) as u64;
+            token.send(req.clone()).await;
+            let reply = token.until_reply(id).await.pop().unwrap();
+            assert!(reply.get("err").is_some(), "token client must be refused for {req}: {reply}");
+        }
+    }
 }

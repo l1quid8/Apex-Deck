@@ -607,6 +607,7 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
       <>
         <h4>{LOCAL_HOST_NAME}</h4>
         <p className="personal-panels-muted">{mine ? `Linked. Folder: ${mine.folder}` : 'Not linked.'}</p>
+        {lane.machineThreadsProblem && <p className="personal-panels-muted" role="status">{lane.machineThreadsProblem}</p>}
         {!mine && lane.linkThisMac && (
           <form className="personal-panels-inline" onSubmit={(event) => {
             event.preventDefault();

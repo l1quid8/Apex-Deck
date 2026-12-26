@@ -15,6 +15,7 @@ impl Host {
                 if assistant.tasks.iter().any(|task|!task.status.settled()||task.receipts.iter().any(|receipt|receipt.finished_at.is_none())) {return Err("Cancel unfinished tasks first and wait for their final operation receipts.".into());}
                 if assistant.events.iter().any(|event|matches!(event.state,crate::personal::EventState::Received|crate::personal::EventState::Processing|crate::personal::EventState::Held)){return Err("Stop the pending reply or finish its request before removing this assistant.".into());}
                 if assistant.schedules.iter().any(|schedule|schedule.status!=crate::personal::ScheduleStatus::Cancelled){return Err("Cancel active and proposed schedules before removing this assistant.".into());}
+                if assistant.remote_jobs.iter().any(|job|!job.state.is_terminal()||job.outcome_unknown()) {return Err("Cancel unfinished remote jobs before removing this assistant.".into());}
                 let tasks=self.assistant_tasks.list(None).map_err(|error|error.to_string())?;
                 for task in tasks.iter().filter(|task|task.lineage.as_ref().is_some_and(|lineage|lineage.assistant.host_id==assistant.host_id&&lineage.assistant.assistant_id==assistant.id)) {
                     let settled=matches!(task.status,crate::assistant_tasks::TaskStatus::Done|crate::assistant_tasks::TaskStatus::Cancelled|crate::assistant_tasks::TaskStatus::Failed|crate::assistant_tasks::TaskStatus::Interrupted);

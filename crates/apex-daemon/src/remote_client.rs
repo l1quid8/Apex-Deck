@@ -6,7 +6,8 @@ use zeroize::Zeroizing;
 
 pub fn run() -> Result<(), String> {
     let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
-    let bridge = Bridge::new(runtime.handle().clone(), None, Arc::new(|event| {
+    let relay = Some(apex_pairing::RELAY.parse().expect("our relay URL parses"));
+    let bridge = Bridge::new(runtime.handle().clone(), relay, Arc::new(|event| {
         let mut out = std::io::stdout().lock();
         let _ = writeln!(out, "{event}");
         let _ = out.flush();

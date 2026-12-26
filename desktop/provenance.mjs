@@ -16,7 +16,7 @@ export const {root:ROOT,socket:SOCKET}=authorityPaths();
 const LIMIT=1024*1024;
 const triageCommands = new Set(['project_triage_feedback','project_triage_queue','project_triage_diff','project_triage_review',
   'project_triage_reviewers','project_triage_dispatch_review','project_triage_merge','project_triage_ready']);
-export const protectedCommands=new Set(['agent_profile_save','provider_setup_begin','backend_stop','computer_set_enabled','computer_set_app_prompts','computer_set_action_labels','computer_setup','assistant_message','assistant_task_action','personal_send','personal_admin_trust_set','personal_admin_execute','personal_admin_undo','personal_ship','personal_decide_always','personal_decide','room_post','room_post_to','room_turn','room_decide','room_answer','personal_create','personal_configure','personal_workspace_configure','personal_handoff_select','personal_handoff_control','personal_project_delegate','personal_project_delegate_ui','personal_project_propose_ui','personal_avatar_generate','personal_avatar_cancel','personal_permission_set','personal_rule_add','personal_rule_remove','personal_machine_link','personal_sendblue_configure','personal_sendblue_test','personal_sendblue_disconnect','personal_machine_unlink','personal_machine_claim','personal_machine_allow','personal_pause','personal_cancel','personal_task_lifecycle','project_task_lifecycle','personal_todo','personal_archive','personal_reply_cancel','personal_schedule_cancel','personal_watch_set','personal_proposal_decide','personal_browser_session','room_set_trashed','room_create','room_import','room_fork','sub_thread_create','linked_thread_query','chat_promote','room_update_participant','room_add_participant','room_remove_participant','room_set_options','room_forget_allowed','room_set_plan',...triageCommands,'room_thread_git_action','room_runner_start','room_runner_action','room_mount','personal_memory_add','personal_memory_correct','personal_memory_forget','project_memory_save','project_memory_forget','project_memory_stage','project_memory_promote','legacy_import_apply','devices_add','pair_approve','search_open','refresh_tool_servers']);
+export const protectedCommands=new Set(['agent_profile_save','provider_setup_begin','backend_stop','computer_set_enabled','computer_set_app_prompts','computer_set_action_labels','computer_setup','assistant_message','assistant_task_action','personal_send','personal_admin_trust_set','personal_admin_execute','personal_admin_undo','personal_ship','personal_decide_always','personal_decide','room_post','room_post_to','room_turn','room_decide','room_answer','personal_create','personal_configure','personal_workspace_configure','personal_handoff_select','personal_handoff_control','personal_project_delegate','personal_project_delegate_ui','personal_project_propose_ui','personal_avatar_generate','personal_avatar_cancel','personal_permission_set','personal_rule_add','personal_rule_remove','personal_machine_link','personal_sendblue_configure','personal_sendblue_test','personal_sendblue_disconnect','personal_machine_unlink','personal_machine_claim','personal_machine_allow','personal_pause','personal_cancel','personal_task_lifecycle','project_task_lifecycle','personal_todo','personal_archive','personal_reply_cancel','personal_schedule_cancel','personal_remote_projects_set','personal_machine_disallow','personal_watch_set','personal_proposal_decide','personal_browser_session','room_set_trashed','room_create','room_import','room_fork','sub_thread_create','linked_thread_query','chat_promote','room_update_participant','room_add_participant','room_remove_participant','room_set_options','room_forget_allowed','room_set_plan',...triageCommands,'room_thread_git_action','room_runner_start','room_runner_action','room_mount','personal_memory_add','personal_memory_correct','personal_memory_forget','project_memory_save','project_memory_forget','project_memory_stage','project_memory_promote','legacy_import_apply','devices_add','pair_approve','search_open','refresh_tool_servers']);
 
 export const printGrantMutations = new Set(['print_grant_create', 'print_grant_revoke']);
 for (const name of printGrantMutations) protectedCommands.add(name);
@@ -26,15 +26,94 @@ for (const name of printGrantMutations) protectedCommands.add(name);
 // receipt. Keep in step with apex-host `attested_on_linux`.
 export const linuxAttestedCommands=new Set(['session_save','settings_save','folder_accept','settings_code_mode_set','monitor_watch_save','skill_save','skill_delete','settings_skills_set']);
 
+export const ALFRED_NEEDS_PAIRING =
+  'Pair this machine to use Alfred on it. This connection cannot prove the Apex Deck app is asking.';
+export const ALFRED_NEEDS_FULL_ACCESS =
+  'Pair this machine with Full access to use Alfred on it.';
+export const REMOTE_PROTECTED_REFUSAL =
+  'This action can only be run from the Apex Deck app on that machine itself.';
+
+// Explicit allowlist of protected commands this desktop forwards to a saved
+// paired host whose local record has tier 'full'. Any command not listed here
+// stays refused on every remote host so new commands fail closed by default.
+// The receiving daemon no longer stores a Full/Chat tier for a device: this
+// tier check is Deck's own rule on this desktop, while the receiving host
+// independently checks that the device is paired and not revoked.
+export const pairedFullRemoteCommands = new Set([
+  'personal_send',
+  'personal_decide_always',
+  'personal_decide',
+  'personal_create',
+  'personal_configure',
+  'personal_workspace_configure',
+  'personal_handoff_select',
+  'personal_handoff_control',
+  'personal_project_delegate',
+  'personal_project_delegate_ui',
+  'personal_project_propose_ui',
+  'personal_avatar_generate',
+  'personal_avatar_cancel',
+  'personal_permission_set',
+  'personal_rule_add',
+  'personal_rule_remove',
+  'personal_machine_link',
+  'personal_machine_unlink',
+  'personal_machine_claim',
+  'personal_pause',
+  'personal_cancel',
+  'personal_task_lifecycle',
+  'personal_todo',
+  'personal_archive',
+  'personal_reply_cancel',
+  'personal_schedule_cancel',
+  'personal_memory_add',
+  'personal_memory_correct',
+  'personal_memory_forget',
+  'project_memory_save',
+  'project_memory_forget',
+  'project_memory_stage',
+  'project_memory_promote',
+]);
+
+const isRemoteUnattested = (cmd) =>
+  cmd.startsWith('room_')
+  || ['devices_add', 'pair_approve', 'personal_browser_session', 'search_open','refresh_tool_servers','sub_thread_create','linked_thread_query'].includes(cmd)
+  || triageCommands.has(cmd);
+
+const isAllowlistedPairedFullCommand = (cmd) =>
+  typeof cmd === 'string'
+  && protectedCommands.has(cmd)
+  && !isRemoteUnattested(cmd)
+  && pairedFullRemoteCommands.has(cmd);
+
+const isPairedHost = (host) =>
+  Boolean(host && typeof host === 'object' && Object.hasOwn(host, 'transport') && host.transport === 'paired');
+
+// Deck's own desktop-side rule over its saved host record (the receiving daemon
+// no longer stores a per-device Full/Chat tier).
+const isSavedPairedFullHost = (host) =>
+  isPairedHost(host) && Object.hasOwn(host, 'tier') && host.tier === 'full';
+
 // A remote host enforces its own grant boundary. Linux accepts its existing
 // local/SSH administration; a remote Mac still rejects unsigned grant changes.
 // Broker failure on this Mac never changes whether attestation is required.
-export function needsAttestation(cmd, remote = false) {
+// Allowlisted protected Alfred/project-memory commands go to a remote host only
+// when this desktop's saved host record has transport 'paired' and tier 'full'.
+export function needsAttestation(cmd, remote = false, host = null) {
   if (typeof cmd !== 'string') return false;
   // search_open: this Mac's receipt means nothing to another machine, which
   // checks the connection itself (a paired device, or it asks to be paired).
-  if (remote && (cmd.startsWith('room_') || ['devices_add', 'pair_approve', 'personal_browser_session', 'search_open','refresh_tool_servers','sub_thread_create','linked_thread_query'].includes(cmd) || triageCommands.has(cmd))) return false;
+  if (remote && isRemoteUnattested(cmd)) return false;
+  if (remote && isAllowlistedPairedFullCommand(cmd) && isSavedPairedFullHost(host)) return false;
   return protectedCommands.has(cmd);
+}
+
+/** Error returned when a protected command cannot be forwarded to `host`. */
+export function remoteProtectedError(cmd, host = null) {
+  if (isAllowlistedPairedFullCommand(cmd)) {
+    return isPairedHost(host) ? ALFRED_NEEDS_FULL_ACCESS : ALFRED_NEEDS_PAIRING;
+  }
+  return REMOTE_PROTECTED_REFUSAL;
 }
 
 export function assertTrustedStartup(packaged,argv,env,platform=process.platform){

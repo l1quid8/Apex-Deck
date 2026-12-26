@@ -11,6 +11,7 @@ pub(crate) fn factual(task: &AssistantTask, attempt: &TaskAttempt) -> String {
         JobStatus::Done => format!("{worker}'s result was accepted."),
         JobStatus::Cancelled => format!("{worker} stopped. Completed work is kept for review."),
         JobStatus::Interrupted if attempt.result.as_deref()==Some(crate::assistant_watchdog::RESTARTED_RESULT) => format!("{worker} went quiet, so I restarted the job."),
+        JobStatus::Interrupted if attempt.result.as_deref()==Some(crate::assistant_watchdog::QUIET_RESULT) => format!("{worker} went quiet, so the job was stopped. Open it on that computer to carry it on."),
         JobStatus::Interrupted if attempt.result.as_deref()==Some(crate::assistant_service::STEERED_RESULT) => format!("{worker} stopped partway to take a new message in the job's thread."),
         JobStatus::NeedsYou => format!("{worker} needs your help before continuing."),
         JobStatus::Interrupted => format!("{worker}'s run was interrupted. Check the saved work before retrying."),
@@ -23,7 +24,7 @@ pub(crate) fn factual(task: &AssistantTask, attempt: &TaskAttempt) -> String {
     // Team collection already bounds each of at most ten worker reports.
     // Preserve their labels/output instead of letting a long lead hide peers.
     let limit=if task.workers.len()>1 {24_000} else {2000};
-    if output.is_empty() || output==crate::assistant_watchdog::RESTARTED_RESULT || output==crate::assistant_git::SAVE_TOO_LONG || output==crate::assistant_service::STEERED_RESULT { state }
+    if output.is_empty() || output==crate::assistant_watchdog::RESTARTED_RESULT || output==crate::assistant_watchdog::QUIET_RESULT || output==crate::assistant_git::SAVE_TOO_LONG || output==crate::assistant_service::STEERED_RESULT { state }
     else {format!("{state}\n\nWorker report (claims are not host observations):\n{}",output.chars().take(limit).collect::<String>().lines().map(|line|format!("> {line}")).collect::<Vec<_>>().join("\n"))}
 }
 

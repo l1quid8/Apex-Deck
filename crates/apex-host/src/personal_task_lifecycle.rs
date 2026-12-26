@@ -37,8 +37,8 @@ impl Host {
         // Linked rows may be opened from Project tasks as well as Alfred. Use
         // the same personal lock and cleanup so task status lines disappear on
         // both surfaces. An orphaned lineage still permits exact owner cleanup.
-        if let Some(lineage) = &task.lineage {
-            if let Some(assistant) = self.personal_list()?.into_iter().find(|assistant| assistant.id == lineage.assistant.assistant_id && assistant.host_id == lineage.assistant.host_id) {
+        if task.lineage.is_some() {
+            if let Ok(crate::personal_remote::DelegatedOwner::Local(assistant)) = self.resolve_task_owner_in(None, &task) {
                 self.personal_task_lifecycle(LifecycleInput {
                     assistant_id: assistant.id, expected_revision: assistant.revision,
                     action: "purge".into(), task: None, expected_deleted: vec![],

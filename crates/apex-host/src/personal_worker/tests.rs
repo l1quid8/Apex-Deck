@@ -3346,7 +3346,7 @@ async fn restart_partial_delegation_batch_uses_saved_reply() {
     for index in 0..3 {
         let delegation_id=format!("{}:{index}",accepted.event_id);
         let reference=crate::personal_workspace::AssistantRef {host_id:f.get().host_id,assistant_id:f.id.clone()};
-        prepared.delegations.push(crate::personal::FrozenDelegation {request_id:crate::assistant_delegation::delegation_request_id(&reference,&delegation_id),delegation_id,brief:format!("Authorized ordinary brief {index}"),destination:TaskDestination {thread_id:Some(THREAD.into()),workers:vec!["jigga".into()],new_thread:false,new_thread_title:None},mode:TaskMode::ReadOnly,review_criteria:vec![],project:project.clone(),announcement_id:format!("partial-ann-{index}"),owner:owner.clone(),revision:monitor.revision,standing_allowed:false,human_confirmed:false});
+        prepared.delegations.push(crate::personal::FrozenDelegation {request_id:crate::assistant_delegation::delegation_request_id(&reference,&delegation_id),delegation_id,brief:format!("Authorized ordinary brief {index}"),destination:TaskDestination {thread_id:Some(THREAD.into()),workers:vec!["jigga".into()],new_thread:false,new_thread_title:None},mode:TaskMode::ReadOnly,review_criteria:vec![],project:project.clone(),announcement_id:format!("partial-ann-{index}"),owner:owner.clone(),revision:monitor.revision,standing_allowed:false,human_confirmed:false,remote:None});
     }
     prepared.helpers=vec!["PRIVATE_HELPER_SENTINEL".into()];prepared.remember=vec![serde_json::json!({"text":"PRIVATE_MEMORY_SENTINEL","explicit":true})];
     f.host.change_assistant(&f.id,|a|{let e=a.events.iter_mut().find(|e|e.id==accepted.event_id).unwrap();e.state=EventState::Processing;e.computer_started=true;e.saved_reply=Some(prepared.clone());Ok(())}).unwrap();
@@ -3460,7 +3460,7 @@ async fn partial_admission_failure_still_announces_the_successful_child() {
     for (index,worker) in ["jigga","missing-worker"].iter().enumerate() {
         let delegation_id=format!("{}:{index}",accepted.event_id);
         let reference=crate::personal_workspace::AssistantRef {host_id:f.get().host_id,assistant_id:f.id.clone()};
-        prepared.delegations.push(crate::personal::FrozenDelegation {request_id:crate::assistant_delegation::delegation_request_id(&reference,&delegation_id),delegation_id,brief:format!("Inspect item {index}"),destination:TaskDestination {thread_id:Some(THREAD.into()),workers:vec![(*worker).into()],new_thread:false,new_thread_title:None},mode:TaskMode::ReadOnly,review_criteria:vec![],project:project.clone(),announcement_id:format!("partial-failure-{index}"),owner:owner.clone(),revision:monitor.revision,standing_allowed:false,human_confirmed:false});
+        prepared.delegations.push(crate::personal::FrozenDelegation {request_id:crate::assistant_delegation::delegation_request_id(&reference,&delegation_id),delegation_id,brief:format!("Inspect item {index}"),destination:TaskDestination {thread_id:Some(THREAD.into()),workers:vec![(*worker).into()],new_thread:false,new_thread_title:None},mode:TaskMode::ReadOnly,review_criteria:vec![],project:project.clone(),announcement_id:format!("partial-failure-{index}"),owner:owner.clone(),revision:monitor.revision,standing_allowed:false,human_confirmed:false,remote:None});
     }
     f.host.change_assistant(&f.id,|a|{let e=a.events.iter_mut().find(|e|e.id==accepted.event_id).unwrap();e.saved_reply=Some(prepared.clone());Ok(())}).unwrap();
     f.host.personal_step(&Fake::new(true).tools()).await.unwrap();
@@ -3649,7 +3649,7 @@ async fn selection_left_unfinished_by_old_launch_panic_settles_on_admitted_task(
     stale.revision+=1;stale.selection_event_ids.push(input.request_id.clone());
     let leave_unfinished=|f:&Fixture|f.host.change_assistant(&f.id,|a|{
         a.pending_handoffs.retain(|d|d.id!=stale.id);a.pending_handoffs.push(stale.clone());a.extra.remove("lastHandoffDestination");
-        let unfinished=HandoffSelectReceipt{draft:Some(stale.clone()),task_id:None,task_revision:None,duplicate:false};
+        let unfinished=HandoffSelectReceipt{draft:Some(stale.clone()),task_id:None,task_revision:None,remote_job_id:None,outcome:None,duplicate:false};
         a.extra.get_mut("handoffSelectReceipts").unwrap().as_object_mut().unwrap().insert(format!("handoff-select:{}",input.request_id),serde_json::json!([input,unfinished]));Ok(())
     }).unwrap();
     // Replaying the unfinished request settles on the admitted job.

@@ -2,6 +2,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 
 import type { Backend, HostEntry, HostsApi } from "./backend";
 import { ipcWords as words } from "./electronShell";
+import { AllowedAssistants } from "./AllowedAssistants";
 import { ConfirmDialog, type Question } from "./ConfirmDialog";
 import { ConnectionDialog, type ConnectionMode } from "./ConnectionDialog";
 import { DOT_WORDS, hostLine } from "./hostFacts.ts";
@@ -57,6 +58,7 @@ export function HostsSettings({ backend, hosts }: { backend: Backend; hosts: Hos
         </div>
       )}
     </div>
+    <AllowedAssistants backend={backend} hosts={list} />
     {dialog && <ConnectionDialog mode={dialog} hosts={list} api={hosts} onClose={() => setDialog(null)} onSaved={(next) => { setList(next); setDialog(null); }} />}
     {asking && <ConfirmDialog question={asking} onCancel={() => setAsking(null)} />}
   </>);

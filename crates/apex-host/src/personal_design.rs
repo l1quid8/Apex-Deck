@@ -198,7 +198,12 @@ impl crate::host::Host {
             .lineage
             .as_ref()
             .ok_or("Missing design handoff owner.")?;
-        let assistant = self.personal_get(&lineage.assistant.assistant_id)?;
+        let assistant = match self.resolve_task_owner_in(None, task).map_err(|b| b.message())? {
+            crate::personal_remote::DelegatedOwner::Local(assistant) => assistant,
+            crate::personal_remote::DelegatedOwner::Remote(_) => {
+                return Err("Design attachments require the owning assistant on this machine.".into());
+            }
+        };
         let source = assistant
             .events
             .iter()

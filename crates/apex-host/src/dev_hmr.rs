@@ -235,6 +235,7 @@ mod inner {
                 | crate::command::Command::BackendStop { .. }
                 | crate::command::Command::PrintGrantCreate { .. }
                 | crate::command::Command::PrintGrantRevoke { .. }
+                | crate::command::Command::PersonalMachineSync { .. }
         )
     }
 

@@ -402,3 +402,306 @@ test('a journal that went missing on Windows is reported with its own advice, no
   for (const other of ['', undefined, 'apex-provenance: Authority request timed out\r\n'])
     assert.match(mod.windowsIdentityError(other).message, /Repair the Apex Deck installation/);
 });
+
+test('this desktop forwards only the pinned paired-Full command set under its own saved tier rule and refuses left-out, unknown, non-Full and SSH commands', () => {
+  // The receiving daemon no longer stores a Full/Chat tier per device; tier === 'full'
+  // is Deck's own rule over the host record saved on this desktop.
+  const pairedFull = { id: 'h-full', transport: 'paired', tier: 'full', name: 'VPS', hostEndpointId: 'a'.repeat(64), addrs: [], daemonHostId: 'vps-1' };
+  const pairedChat = { ...pairedFull, id: 'h-chat', tier: 'chat' };
+  const pairedReadOnly = { ...pairedFull, id: 'h-ro', tier: 'read_only' };
+  const pairedMissingTier = { id: 'h-notier', transport: 'paired', name: 'VPS', hostEndpointId: 'a'.repeat(64), addrs: [], daemonHostId: 'vps-1' };
+  const pairedUnknownTier = { ...pairedFull, id: 'h-unknown', tier: 'admin' };
+  const pairedWrongCase = { ...pairedFull, id: 'h-case', tier: 'FULL' };
+  const protoSpoof = Object.create(pairedFull);
+  const sshHost = { id: 'h-ssh', name: 'VPS', ssh: 'me@vps', command: 'apex-daemon' };
+
+  const pinnedPairedFullCommands = [
+    'personal_send',
+    'personal_decide_always',
+    'personal_decide',
+    'personal_create',
+    'personal_configure',
+    'personal_workspace_configure',
+    'personal_handoff_select',
+    'personal_handoff_control',
+    'personal_project_delegate',
+    'personal_project_delegate_ui',
+    'personal_project_propose_ui',
+    'personal_avatar_generate',
+    'personal_avatar_cancel',
+    'personal_permission_set',
+    'personal_rule_add',
+    'personal_rule_remove',
+    'personal_machine_link',
+    'personal_machine_unlink',
+    'personal_machine_claim',
+    'personal_pause',
+    'personal_cancel',
+    'personal_task_lifecycle',
+    'personal_todo',
+    'personal_archive',
+    'personal_reply_cancel',
+    'personal_schedule_cancel',
+    'personal_memory_add',
+    'personal_memory_correct',
+    'personal_memory_forget',
+    'project_memory_save',
+    'project_memory_forget',
+    'project_memory_stage',
+    'project_memory_promote',
+  ];
+  const leftOutPersonalCommands = [
+    'personal_admin_trust_set',
+    'personal_admin_execute',
+    'personal_admin_undo',
+    'personal_ship',
+    'personal_sendblue_configure',
+    'personal_sendblue_test',
+    'personal_sendblue_disconnect',
+    'personal_machine_allow',
+  ];
+
+  assert.deepEqual(
+    [...mod.pairedFullRemoteCommands].sort(),
+    [...pinnedPairedFullCommands].sort(),
+    'pairedFullRemoteCommands must stay pinned to the reviewed allowlist',
+  );
+  assert.doesNotMatch(mod.REMOTE_PROTECTED_REFUSAL, /pair this machine/i, 'refused-by-design message must not tell the user to pair');
+
+  for (const cmd of pinnedPairedFullCommands) {
+    assert.ok(mod.protectedCommands.has(cmd), `${cmd} is a protected command`);
+    assert.equal(mod.needsAttestation(cmd, true, pairedFull), false, `${cmd} passes for desktop saved paired Full host`);
+    assert.equal(mod.needsAttestation(cmd, false, pairedFull), true, `${cmd} still requires local attestation`);
+    for (const [label, host] of [
+      ['paired chat', pairedChat],
+      ['paired read_only', pairedReadOnly],
+      ['paired missing tier', pairedMissingTier],
+      ['paired unknown tier', pairedUnknownTier],
+      ['paired uppercase tier', pairedWrongCase],
+      ['prototype-inherited host', protoSpoof],
+      ['ssh', sshHost],
+      ['null host', null],
+      ['undefined host', undefined],
+    ]) {
+      assert.equal(mod.needsAttestation(cmd, true, host), true, `${cmd} must be refused for ${label}`);
+    }
+    assert.equal(mod.remoteProtectedError(cmd, sshHost), mod.ALFRED_NEEDS_PAIRING, `${cmd} SSH refusal`);
+    assert.ok(mod.ALFRED_NEEDS_PAIRING.startsWith('Pair this machine to use Alfred on it.'));
+    assert.match(mod.ALFRED_NEEDS_PAIRING, /cannot prove the Apex Deck app is asking/);
+    assert.equal(mod.remoteProtectedError(cmd, null), mod.ALFRED_NEEDS_PAIRING);
+    assert.equal(mod.remoteProtectedError(cmd, protoSpoof), mod.ALFRED_NEEDS_PAIRING);
+    for (const nonFull of [pairedChat, pairedReadOnly, pairedMissingTier, pairedUnknownTier, pairedWrongCase]) {
+      assert.equal(mod.remoteProtectedError(cmd, nonFull), mod.ALFRED_NEEDS_FULL_ACCESS, `${cmd} non-full paired refusal`);
+    }
+  }
+
+  for (const cmd of leftOutPersonalCommands) {
+    assert.equal(mod.pairedFullRemoteCommands.has(cmd), false, `${cmd} must stay out of pairedFullRemoteCommands`);
+    assert.equal(mod.needsAttestation(cmd, true, pairedFull), true, `${cmd} stays refused on paired Full`);
+    assert.equal(mod.needsAttestation(cmd, true, sshHost), true, `${cmd} stays refused on SSH`);
+    assert.equal(mod.needsAttestation(cmd, false), true, `${cmd} still requires local attestation`);
+    assert.equal(mod.remoteProtectedError(cmd, pairedFull), mod.REMOTE_PROTECTED_REFUSAL, `${cmd} refused-by-design message on paired Full`);
+    assert.equal(mod.remoteProtectedError(cmd, sshHost), mod.REMOTE_PROTECTED_REFUSAL, `${cmd} refused-by-design message on SSH`);
+    assert.doesNotMatch(mod.remoteProtectedError(cmd, sshHost), /pair this machine/i, `${cmd} must not say pair this machine`);
+  }
+
+  // A newly added protected personal_* command fails closed unless explicitly allowlisted.
+  mod.protectedCommands.add('personal_something_new');
+  try {
+    assert.equal(mod.needsAttestation('personal_something_new', false), true);
+    assert.equal(mod.needsAttestation('personal_something_new', true, pairedFull), true, 'invented personal_* command must stay refused on paired Full');
+    assert.equal(mod.needsAttestation('personal_something_new', true, sshHost), true, 'invented personal_* command must stay refused on SSH');
+    assert.equal(mod.remoteProtectedError('personal_something_new', pairedFull), mod.REMOTE_PROTECTED_REFUSAL);
+    assert.equal(mod.remoteProtectedError('personal_something_new', sshHost), mod.REMOTE_PROTECTED_REFUSAL);
+    assert.doesNotMatch(mod.remoteProtectedError('personal_something_new', sshHost), /pair this machine/i);
+  } finally {
+    mod.protectedCommands.delete('personal_something_new');
+  }
+
+  const otherRemoteProtected = [...mod.protectedCommands].filter(
+    (cmd) => mod.needsAttestation(cmd, true) && !mod.pairedFullRemoteCommands.has(cmd) && !leftOutPersonalCommands.includes(cmd),
+  );
+  for (const required of ['assistant_message', 'assistant_task_action', 'project_task_lifecycle', 'agent_profile_save', 'provider_setup_begin', 'backend_stop', 'computer_set_enabled', 'chat_promote', 'legacy_import_apply', 'print_grant_create', 'print_grant_revoke']) {
+    assert.ok(otherRemoteProtected.includes(required), `expected ${required} in other protected remote commands`);
+  }
+  for (const cmd of otherRemoteProtected) {
+    assert.equal(mod.needsAttestation(cmd, true, pairedFull), true, `${cmd} stays refused even on paired Full`);
+    assert.equal(mod.needsAttestation(cmd, true, sshHost), true, `${cmd} stays refused on SSH`);
+    assert.equal(mod.remoteProtectedError(cmd, pairedFull), mod.REMOTE_PROTECTED_REFUSAL, `${cmd} refused-by-design message`);
+    assert.doesNotMatch(mod.remoteProtectedError(cmd, sshHost), /pair this machine/i, `${cmd} must not say pair this machine`);
+  }
+});
+
+test('desktop main daemon:send enforces this desktop\'s own saved host and tier rule, never the window message, and keeps local/print/refused-by-design guards', async () => {
+  const source = readFileSync(new URL('../desktop/main.mjs', import.meta.url), 'utf8');
+  const start = "ipcMain.on('daemon:send', async (event, hostId, gen, line) => {";
+  const end = "\n});\nipcMain.on('daemon:close'";
+  const from = source.indexOf(start);
+  const to = source.indexOf(end, from);
+  assert.ok(from !== -1 && to !== -1, 'locate daemon:send handler in desktop/main.mjs');
+  const body = source.slice(from + start.length, to);
+
+  // Saved records on this desktop; tier === 'full' is checked locally by Deck itself.
+  const savedHosts = new Map([
+    ['h-full', { id: 'h-full', transport: 'paired', tier: 'full', name: 'VPS' }],
+    ['h-chat', { id: 'h-chat', transport: 'paired', tier: 'chat', name: 'VPS Chat' }],
+    ['h-ro', { id: 'h-ro', transport: 'paired', tier: 'read_only', name: 'VPS RO' }],
+    ['h-notier', { id: 'h-notier', transport: 'paired', name: 'VPS No Tier' }],
+    ['h-unknown', { id: 'h-unknown', transport: 'paired', tier: 'owner', name: 'VPS Unknown' }],
+    ['h-ssh', { id: 'h-ssh', name: 'VPS SSH', ssh: 'me@vps', command: 'apex-daemon' }],
+  ]);
+  const forwarded = [];
+  const replies = [];
+  let localAttested = 0;
+
+  const handler = new Function(
+    'fromUi', 'LOCAL', 'LOCAL_NAME', 'printGrantMutations', 'linuxSaves', 'remoteHost',
+    'needsAttestation', 'remoteProtectedError', 'plan', 'fs', 'dataFolder', 'bin', 'dataDir',
+    'devTest', 'app', 'repo', 'callDaemon', 'socketFile', 'deckWindow', 'path', 'dialog',
+    'printGrantConfirmation', 'attestFrame', 'links',
+    `return async (event, hostId, gen, line) => {${body}};`,
+  )(
+    () => true,
+    'local',
+    'This Mac',
+    mod.printGrantMutations,
+    null,
+    (id) => savedHosts.get(id) ?? null,
+    mod.needsAttestation,
+    mod.remoteProtectedError,
+    { protectedSubmissionError: null, scope: { role: 'app' }, dataDir: '/data' },
+    { realpathSync: (p) => p, promises: { realpath: async (p) => p } },
+    async () => '/data',
+    'apex-daemon',
+    '/data',
+    { hmrSelected: () => false, selected: () => false },
+    { isPackaged: true },
+    '/repo',
+    async () => ({}),
+    async () => '/sock',
+    () => ({ win: {} }),
+    { isAbsolute: () => true, toNamespacedPath: (p) => p },
+    { showMessageBox: async () => ({ response: 0 }) },
+    () => ({}),
+    async (frame) => { localAttested++; return { id: frame.id, cmd: 'provenance_execute', args: { cmd: frame.cmd } }; },
+    { send: (senderId, hostId, gen, line) => forwarded.push({ senderId, hostId, gen, frame: JSON.parse(line) }) },
+  );
+
+  const send = async (hostId, frame) => {
+    const event = {
+      sender: {
+        id: 42,
+        isDestroyed: () => false,
+        send: (channel, h, g, line) => replies.push({ channel, hostId: h, gen: g, frame: JSON.parse(line) }),
+      },
+    };
+    await handler(event, hostId, 1, JSON.stringify(frame));
+  };
+
+  // Desktop saved paired-Full host forwards allowlisted Alfred/project-memory commands unchanged.
+  for (const [i, cmd] of ['personal_send', 'personal_machine_link', 'personal_machine_claim', 'project_memory_save', 'project_memory_stage', 'project_memory_promote'].entries()) {
+    await send('h-full', { id: i + 1, cmd, args: { assistantId: 'asst-1' } });
+  }
+  assert.deepEqual(forwarded.map((x) => [x.hostId, x.frame.cmd]), [
+    ['h-full', 'personal_send'],
+    ['h-full', 'personal_machine_link'],
+    ['h-full', 'personal_machine_claim'],
+    ['h-full', 'project_memory_save'],
+    ['h-full', 'project_memory_stage'],
+    ['h-full', 'project_memory_promote'],
+  ]);
+  assert.equal(replies.length, 0);
+  assert.equal(localAttested, 0);
+
+  // Paired non-Full, SSH, and unknown hosts stay refused even if the window's frame tries to spoof transport/tier.
+  forwarded.length = 0;
+  for (const [hostId, expectedErr] of [
+    ['h-chat', mod.ALFRED_NEEDS_FULL_ACCESS],
+    ['h-ro', mod.ALFRED_NEEDS_FULL_ACCESS],
+    ['h-notier', mod.ALFRED_NEEDS_FULL_ACCESS],
+    ['h-unknown', mod.ALFRED_NEEDS_FULL_ACCESS],
+    ['h-ssh', mod.ALFRED_NEEDS_PAIRING],
+    ['h-missing', mod.ALFRED_NEEDS_PAIRING],
+  ]) {
+    replies.length = 0;
+    await send(hostId, {
+      id: 10,
+      cmd: 'personal_send',
+      transport: 'paired',
+      tier: 'full',
+      host: { transport: 'paired', tier: 'full' },
+      args: { assistantId: 'asst-1', transport: 'paired', tier: 'full' },
+    });
+    assert.equal(forwarded.length, 0, `${hostId} must not forward personal_send`);
+    assert.equal(replies.length, 1, `${hostId} must reply with refusal`);
+    assert.equal(replies[0].frame.err, expectedErr, `${hostId} refusal text`);
+  }
+
+  // Left-out personal_* commands stay refused on both paired Full and SSH without suggesting pairing.
+  for (const cmd of [
+    'personal_admin_trust_set',
+    'personal_admin_execute',
+    'personal_admin_undo',
+    'personal_ship',
+    'personal_sendblue_configure',
+    'personal_sendblue_test',
+    'personal_sendblue_disconnect',
+    'personal_machine_allow',
+    'personal_remote_projects_set',
+    'personal_machine_disallow',
+  ]) {
+    assert.equal(mod.protectedCommands.has(cmd), true, `${cmd} must be protected`);
+    assert.equal(mod.pairedFullRemoteCommands.has(cmd), false, `${cmd} must never be in pairedFullRemoteCommands`);
+    for (const hostId of ['h-full', 'h-ssh']) {
+      replies.length = 0;
+      await send(hostId, { id: 15, cmd, args: {} });
+      assert.equal(forwarded.length, 0, `${cmd} must not forward to ${hostId}`);
+      assert.equal(replies.length, 1);
+      assert.equal(replies[0].frame.err, mod.REMOTE_PROTECTED_REFUSAL, `${cmd} on ${hostId}`);
+      assert.doesNotMatch(replies[0].frame.err, /pair this machine/i);
+    }
+  }
+  assert.equal(mod.pairedFullRemoteCommands.has('personal_link_key'), false, 'personal_link_key must never be in pairedFullRemoteCommands');
+  // Guard (Fix 0b): break by adding 'personal_machine_sync' back to protectedCommands in desktop/provenance.mjs.
+  assert.equal(mod.protectedCommands.has('personal_machine_sync'), false, 'personal_machine_sync must never be signable by desktop provenance');
+  assert.equal(mod.needsAttestation('personal_machine_sync', false), false, 'personal_machine_sync must never enter desktop attestation');
+  assert.equal(mod.pairedFullRemoteCommands.has('personal_machine_sync'), false, 'personal_machine_sync must never be in pairedFullRemoteCommands');
+
+  // An invented protected personal_* command is refused on paired Full through daemon:send.
+  mod.protectedCommands.add('personal_something_new');
+  try {
+    replies.length = 0;
+    await send('h-full', { id: 16, cmd: 'personal_something_new', args: {} });
+    assert.equal(forwarded.length, 0, 'personal_something_new must not forward to paired Full');
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].frame.err, mod.REMOTE_PROTECTED_REFUSAL);
+  } finally {
+    mod.protectedCommands.delete('personal_something_new');
+  }
+
+  // Other protected commands, print grants, and local app preferences stay refused even on paired Full.
+  for (const [cmd, expectedPattern] of [
+    ['assistant_message', new RegExp(mod.REMOTE_PROTECTED_REFUSAL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))],
+    ['computer_set_enabled', new RegExp(mod.REMOTE_PROTECTED_REFUSAL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))],
+    ['project_task_lifecycle', new RegExp(mod.REMOTE_PROTECTED_REFUSAL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))],
+    ['legacy_import_apply', new RegExp(mod.REMOTE_PROTECTED_REFUSAL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))],
+    ['print_grant_create', /Print grants are managed on the local computer/],
+    ['print_grant_list', /Print grants are managed on the local computer/],
+    ['session_save', /App preferences are owned by/],
+    ['settings_save', /App preferences are owned by/],
+  ]) {
+    replies.length = 0;
+    await send('h-full', { id: 20, cmd, args: {} });
+    assert.equal(forwarded.length, 0, `${cmd} must not forward to paired Full`);
+    assert.equal(replies.length, 1);
+    assert.match(replies[0].frame.err, expectedPattern, `${cmd} refusal`);
+  }
+
+  // Local host still uses local attestation for personal_send.
+  replies.length = 0;
+  await send('local', { id: 30, cmd: 'personal_send', args: { assistantId: 'asst-1', requestId: 'r1', text: 'hi' } });
+  assert.equal(localAttested, 1);
+  assert.equal(forwarded.length, 1);
+  assert.equal(forwarded[0].hostId, 'local');
+  assert.equal(forwarded[0].frame.cmd, 'provenance_execute');
+});

@@ -191,6 +191,17 @@ pub struct AnnouncementGate {
     pub released_at_ms: Option<u64>,
 }
 
+/// Verified remote provenance saved in the task's very first durable save
+/// inside `prepare_handoff_authorized_gated`. No remote task may exist without it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteTaskOrigin {
+    pub job_id: String,
+    pub link_id: String,
+    pub content_hash: String,
+    pub ceiling: crate::personal_remote::AlfredCeiling,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssistantTask {
@@ -199,6 +210,10 @@ pub struct AssistantTask {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lineage: Option<AssistantLineage>,
+    /// Present only for tasks created from a verified remote job. Saved in the
+    /// first durable save inside `prepare_handoff_authorized_gated`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_origin: Option<RemoteTaskOrigin>,
     pub workspace_id: String,
     pub owner: TaskOwner,
     pub destination: Option<TaskDestination>,
@@ -585,6 +600,15 @@ impl AssistantTasks {
         Ok(task)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_status_for_test(&self, id: &str, status: TaskStatus) {
+        let mut document = self.inner.document.lock().unwrap();
+        let task = document.tasks.get_mut(id).unwrap();
+        task.status = status;
+        task.control.desired_state = DesiredState::Running;
+        task.revision += 1;
+    }
+
     pub(crate) fn handoff_for_request(&self, id: &str) -> Result<Option<(HandoffPreparation, AssistantTask)>, TaskError> {
         let document = self.inner.document.lock().unwrap();
         let Some(receipt) = document.handoffs.get(id) else { return Ok(None) };
@@ -611,6 +635,26 @@ impl AssistantTasks {
     /// The first durable task record already carries its announcement barrier
     /// and selected worker profiles. There is no redispatch-visible ungated save.
     pub(crate) fn prepare_handoff_authorized_gated(&self, input: HandoffPreparation, authority: Option<StandingHandoffAuthority>, gate: Option<AnnouncementGate>, worker_profiles: Vec<apex_core::ParticipantConfig>) -> Result<AssistantTask, TaskError> {
+        self.prepare_handoff_authorized_gated_with_remote(input, authority, gate, worker_profiles, None)
+    }
+
+    /// Variant of `prepare_handoff_authorized_gated` that also commits verified
+    /// remote provenance (`job_id`, `link_id`, `content_hash`, `ceiling`) in the
+    /// very first durable save so no remote task can ever exist without them.
+    pub(crate) fn prepare_handoff_authorized_gated_with_remote(&self, input: HandoffPreparation, authority: Option<StandingHandoffAuthority>, gate: Option<AnnouncementGate>, worker_profiles: Vec<apex_core::ParticipantConfig>, remote_origin: Option<RemoteTaskOrigin>) -> Result<AssistantTask, TaskError> {
+        if let Some(remote) = &remote_origin {
+            if remote.job_id.is_empty()
+                || remote.job_id != input.request_id
+                || remote.link_id.is_empty()
+                || remote.content_hash.is_empty()
+                || input.lineage.is_none()
+            {
+                return Err(TaskError::new(
+                    TaskErrorKind::InvalidRequest,
+                    "Remote task creation requires verified job id, link id, content hash, and lineage.",
+                ));
+            }
+        }
         let mut document = self.inner.document.lock().unwrap();
         if let Some(task) = handoff_receipt(&document, &input)? {
             if let Some(expected) = &gate {
@@ -618,12 +662,49 @@ impl AssistantTasks {
                     return Err(TaskError::new(TaskErrorKind::RequestIdConflict, "Announcement source does not match the saved task."));
                 }
             }
+            if let Some(expected) = &remote_origin {
+                if task.remote_origin.as_ref().is_none_or(|saved| {
+                    saved.job_id != expected.job_id
+                        || saved.link_id != expected.link_id
+                        || saved.content_hash != expected.content_hash
+                }) {
+                    return Err(TaskError::new(
+                        TaskErrorKind::RequestIdConflict,
+                        "Remote origin does not match the saved task.",
+                    ));
+                }
+            } else if task.remote_origin.is_some() {
+                return Err(TaskError::new(
+                    TaskErrorKind::RequestIdConflict,
+                    "Request ID already belongs to a remote task.",
+                ));
+            }
             return Ok(task);
         }
         if document.requests.contains_key(&input.request_id) {
             return Err(TaskError::new(TaskErrorKind::RequestIdConflict, "Request ID already belongs to a human request."));
         }
-        let remaining = if let Some(authority) = &authority {
+        let remaining = if let Some(remote) = &remote_origin {
+            let lineage = input.lineage.as_ref().ok_or_else(|| {
+                TaskError::new(
+                    TaskErrorKind::InvalidRequest,
+                    "Remote delegation needs verified assistant lineage.",
+                )
+            })?;
+            let daily_remaining = match (remote.ceiling.daily_limit_micros, remote.ceiling.budget_day) {
+                (Some(daily), Some(day)) => {
+                    let committed = standing_budget_committed(&document, &lineage.assistant, day, None);
+                    Some(daily.saturating_sub(committed))
+                }
+                (Some(daily), None) => Some(daily),
+                (None, _) => None,
+            };
+            match (remote.ceiling.spend_limit_micros, daily_remaining) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            }
+        } else if let Some(authority) = &authority {
             let lineage = input.lineage.as_ref().ok_or_else(||TaskError::new(TaskErrorKind::InvalidRequest,"Standing delegation needs verified assistant lineage."))?;
             authority.remaining_budget_micros.map(|available| available.saturating_sub(standing_budget_committed(&document, &lineage.assistant, authority.budget_day, None)))
         } else { None };
@@ -635,9 +716,20 @@ impl AssistantTasks {
         task.review_criteria = input.review_criteria.clone();
         task.result_data = Some(serde_json::json!({"batchId":input.batch_id,"requestId":input.request_id,"monitorRevision":input.revision,"mode":input.mode,"checks":[],"taskHistory":[{"kind":"request","text":input.original_request}]}));
         task.lineage = input.lineage.clone();
+        task.remote_origin = remote_origin.clone();
         task.announcement_gate = gate;
         if !worker_profiles.is_empty() { task.result_data.as_mut().unwrap()["workerProfiles"] = serde_json::json!(worker_profiles); }
         if let Some(context) = &input.context { task.result_data.as_mut().unwrap()["delegationContext"] = context.clone(); }
+        if let Some(remote) = &remote_origin {
+            let data = task.result_data.as_mut().unwrap();
+            if let Some(day) = remote.ceiling.budget_day {
+                data["budgetDay"] = serde_json::json!(day);
+            }
+            if let Some(limit) = remaining {
+                data["spendLimitMicros"] = serde_json::json!(limit);
+                data["unknownCostAccepted"] = serde_json::json!(remote.ceiling.unknown_cost_ok);
+            }
+        }
         if let Some(authority) = authority {
             let data = task.result_data.as_mut().unwrap();
             data["standingTrust"] = serde_json::json!(true);
@@ -648,11 +740,74 @@ impl AssistantTasks {
             data["spendLimitMicros"] = serde_json::json!(remaining);
             data["unknownCostAccepted"] = serde_json::json!(authority.unknown_cost_accepted);
             data["alwaysAsk"] = serde_json::json!(authority.always_ask);
+        } else if let Some(asks) = remote_origin.as_ref().and_then(|remote| remote.ceiling.always_ask.as_ref()) {
+            // A person here may start it, and its worker must still know what to ask about.
+            task.result_data.as_mut().unwrap()["alwaysAsk"] = serde_json::json!(asks);
         }
         document.tasks.insert(task.id.clone(), task.clone());
         document.handoffs.insert(input.request_id.clone(), HandoffReceipt { payload: input, task_id: task.id.clone() });
         save_mutation(&self.inner, &mut document, before)?;
         Ok(task)
+    }
+
+    /// Demote an unstarted standing-trust queued remote job back to a proposal
+    /// when its project permission moved from Full to Ask before start.
+    pub(crate) fn demote_queued_remote_to_proposal(
+        &self,
+        task_id: &str,
+        expected_revision: u64,
+        owner: &TaskOwner,
+        reason: &str,
+    ) -> Result<AssistantTask, TaskError> {
+        let mut document = self.inner.document.lock().unwrap();
+        let before = document.clone();
+        let task = document
+            .tasks
+            .get_mut(task_id)
+            .ok_or_else(|| TaskError::new(TaskErrorKind::NotFound, "Task not found."))?;
+        check_owner_revision(task, expected_revision, owner)?;
+        if task.remote_origin.is_none()
+            || task.status != TaskStatus::Queued
+            || !task.attempts.is_empty()
+            || task
+                .result_data
+                .as_ref()
+                .is_none_or(|data| data["standingTrust"] != true || data["humanApproved"] == true)
+        {
+            return Err(TaskError::new(
+                TaskErrorKind::InvalidTransition,
+                "Only an unstarted standing-trust remote job can become a proposal.",
+            ));
+        }
+        task.status = TaskStatus::Proposed;
+        let next_plan = plan_version(task) + 1;
+        let next_thread = thread_generation(task) + 1;
+        // A thread prepared for the start that no longer holds has that start's agents,
+        // folder and access. The next start makes its own.
+        let prepared = task.execution_thread_id.take();
+        if let Some(data) = task
+            .result_data
+            .as_mut()
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            data.insert("standingTrust".into(), serde_json::json!(false));
+            data.insert("humanApproved".into(), serde_json::json!(false));
+            data.insert("planVersion".into(), serde_json::json!(next_plan));
+            data.insert("threadGeneration".into(), serde_json::json!(next_thread));
+            data.insert("leaseHeld".into(), serde_json::json!(false));
+            for key in ["standingTrustPolicy", "standingWorkerHash", "startProblem", "startup", "isolatedSetup", "cargoTargetDir", "workerReadiness"] {
+                data.remove(key);
+            }
+        }
+        task.result = Some(reason.to_owned());
+        task.revision += 1;
+        task.updated_at_ms = now_ms();
+        let out = task.clone();
+        if let Some(prepared) = prepared {
+            document.executions.remove(&prepared);
+        }
+        save_mutation(&self.inner, &mut document, before)?;
+        Ok(out)
     }
 
     pub(crate) fn standing_budget_available(&self, task: &AssistantTask, day: u64, available: u64) -> bool {
@@ -661,6 +816,13 @@ impl AssistantTasks {
         let committed = standing_budget_committed(&document, &lineage.assistant, day, Some(&task.id));
         task.result_data.as_ref().and_then(|data|data["spendLimitMicros"].as_u64())
             .is_some_and(|limit|limit > 0 && limit <= available.saturating_sub(committed))
+    }
+
+    /// What is left of `daily` on `day` for `task`, beside this owner's other jobs.
+    pub(crate) fn left_of_day(&self, task: &AssistantTask, day: u64, daily: u64) -> u64 {
+        let Some(lineage) = &task.lineage else { return 0 };
+        let document = self.inner.document.lock().unwrap();
+        daily.saturating_sub(standing_budget_committed(&document, &lineage.assistant, day, Some(&task.id)))
     }
 
     pub(crate) fn standing_spent_or_reserved(&self, assistant: &crate::personal_workspace::AssistantRef, day: u64) -> u64 {
@@ -933,6 +1095,20 @@ impl AssistantTasks {
         destination: TaskDestination,
         brief: String,
     ) -> Result<AssistantTask, TaskError> {
+        self.set_destination_with(task_id, expected_revision, owner, destination, brief, |_| {})
+    }
+
+    /// `set_destination`, with the terms the person approved in the same save. A crash
+    /// can't leave an approved job that would start with its earlier access.
+    pub(crate) fn set_destination_with(
+        &self,
+        task_id: &str,
+        expected_revision: u64,
+        owner: &TaskOwner,
+        destination: TaskDestination,
+        brief: String,
+        terms: impl FnOnce(&mut serde_json::Value),
+    ) -> Result<AssistantTask, TaskError> {
         let mut document = self.inner.document.lock().unwrap();
         let before = document.clone();
         let current = document
@@ -958,7 +1134,12 @@ impl AssistantTasks {
         task.workers = destination.workers.clone();
         task.brief = brief;
         task.status = TaskStatus::Queued;
-        task.result_data.get_or_insert_with(||serde_json::json!({}))["humanApproved"] = serde_json::json!(true);
+        let next_plan = plan_version(task) + 1;
+        let data = task.result_data.get_or_insert_with(||serde_json::json!({}));
+        data["humanApproved"] = serde_json::json!(true);
+        terms(data);
+        data["planVersion"] = serde_json::json!(next_plan);
+        task.mode = serde_json::from_value(data["mode"].clone()).unwrap_or(task.mode);
         task.updated_at_ms = now_ms();
         task.revision += 1;
         let result = task.clone();
@@ -1396,6 +1577,86 @@ impl AssistantTasks {
         save_mutation(&self.inner,&mut document,before)?;Ok(count)
     }
 
+    /// When this machine turns off a remote assistant, cancel every unstarted
+    /// task owned by that remote assistant and mark any already-started task as
+    /// detached so it carries on as an ordinary thread without reporting back.
+    pub(crate) fn cancel_unstarted_for_remote_owner(
+        &self,
+        assistant: &crate::personal_workspace::AssistantRef,
+        reason: &str,
+    ) -> Result<(Vec<String>, Vec<String>, std::collections::BTreeSet<String>), TaskError> {
+        self.cancel_unstarted_remote(assistant, reason, None)
+    }
+
+    /// The same for one project turned off, by workspace and folder. Work that already
+    /// started there carries on and only tells the assistant when it has ended.
+    pub(crate) fn cancel_unstarted_outside_projects(
+        &self,
+        assistant: &crate::personal_workspace::AssistantRef,
+        allowed: &dyn Fn(&crate::personal_workspace::ProjectRef) -> bool,
+        reason: &str,
+    ) -> Result<(Vec<String>, std::collections::BTreeSet<String>), TaskError> {
+        let (cancelled, _, workspaces) = self.cancel_unstarted_remote(assistant, reason, Some(allowed))?;
+        Ok((cancelled, workspaces))
+    }
+
+    fn cancel_unstarted_remote(
+        &self,
+        assistant: &crate::personal_workspace::AssistantRef,
+        reason: &str,
+        still_allowed: Option<&dyn Fn(&crate::personal_workspace::ProjectRef) -> bool>,
+    ) -> Result<(Vec<String>, Vec<String>, std::collections::BTreeSet<String>), TaskError> {
+        let mut document = self.inner.document.lock().unwrap();
+        let before = document.clone();
+        let at = now_ms();
+        let mut cancelled = Vec::new();
+        let mut detached = Vec::new();
+        let mut workspaces = std::collections::BTreeSet::new();
+        for task in document.tasks.values_mut().filter(|task| {
+            task.lineage
+                .as_ref()
+                .is_some_and(|lineage| {
+                    lineage.assistant == *assistant
+                        && still_allowed.is_none_or(|allowed| !allowed(&lineage.project))
+                })
+        }) {
+            if matches!(
+                task.status,
+                TaskStatus::Done | TaskStatus::Cancelled | TaskStatus::Failed | TaskStatus::Interrupted
+            ) || (still_allowed.is_some() && !task.attempts.is_empty())
+            {
+                continue;
+            }
+            if task.attempts.is_empty() {
+                task.status = TaskStatus::Cancelled;
+                task.control.desired_state = DesiredState::Cancelled;
+                task.control.control_revision += 1;
+                task.revision += 1;
+                task.updated_at_ms = at;
+                task.result = Some(reason.to_owned());
+                cancelled.push(task.id.clone());
+                workspaces.insert(task.workspace_id.clone());
+            } else {
+                let data = task.result_data.get_or_insert_with(|| serde_json::json!({}));
+                if !data.is_object() {
+                    *data = serde_json::json!({});
+                }
+                if data["remoteDetached"].as_bool() != Some(true) {
+                    data["remoteDetached"] = serde_json::json!(true);
+                    data["remoteDetachedAtMs"] = serde_json::json!(at);
+                    task.revision += 1;
+                    task.updated_at_ms = at;
+                }
+                detached.push(task.id.clone());
+                workspaces.insert(task.workspace_id.clone());
+            }
+        }
+        if !cancelled.is_empty() || !detached.is_empty() {
+            save_mutation(&self.inner, &mut document, before)?;
+        }
+        Ok((cancelled, detached, workspaces))
+    }
+
 
 
     pub fn execution(&self, thread_id: &str) -> Result<Option<ExecutionEntry>, TaskError> {
@@ -1517,6 +1778,7 @@ fn make_task(
         id: id.clone(),
         control: TaskControl::default(),
         lineage: None,
+        remote_origin: None,
         workspace_id: owner.workspace_id.clone(),
         parent_thread_id,
         owner,
@@ -1570,6 +1832,25 @@ pub(crate) fn stop_can_retry(task: &AssistantTask) -> bool {
 }
 
 pub(crate) const DELETED_TASK: &str = "Restore this deleted task before acting.";
+
+/// Which saved plan a waiting job stands for: it moves each time the job goes back to being a
+/// proposal or is approved, so a start prepared for an earlier plan can be told apart.
+fn thread_generation(task: &AssistantTask) -> u64 {
+    task.result_data.as_ref().and_then(|data| data["threadGeneration"].as_u64()).unwrap_or(0)
+}
+
+/// The thread this job works in, or will. One prepared before the job went back to being a
+/// proposal is never used for the next start.
+pub(crate) fn execution_thread_for(task: &AssistantTask) -> String {
+    task.execution_thread_id.clone().unwrap_or_else(|| match thread_generation(task) {
+        0 => format!("assistant-{}", task.id),
+        n => format!("assistant-{}-{n}", task.id),
+    })
+}
+
+pub(crate) fn plan_version(task: &AssistantTask) -> u64 {
+    task.result_data.as_ref().and_then(|data| data["planVersion"].as_u64()).unwrap_or(0)
+}
 
 pub(crate) fn is_deleted(task: &AssistantTask) -> bool {
     task.result_data.as_ref().is_some_and(|data| data["deletedAtMs"].is_number())
@@ -1697,6 +1978,7 @@ pub(crate) fn plan_legacy_import(bytes: &[u8], source_sha256: &str, now: u64) ->
         task.revision = 1;
         // Delegation lineage authorizes project-memory promotion; legacy lineage is unverified.
         task.lineage = None;
+        task.remote_origin = None;
         for attempt in &mut task.attempts {
             if attempt.finished_at_ms.is_none() {
                 attempt.status = TaskStatus::Interrupted;
@@ -2231,6 +2513,22 @@ mod tests {
         let refused = store.transition(&queued.id, queued.revision, &owner(), TaskStatus::Cancelled, None).unwrap();
         assert!(!stop_can_retry(&refused));
         assert!(reopen(&refused, refused.revision).is_err());
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn an_approval_and_its_terms_are_one_save() {
+        let path = folder();
+        let store = AssistantTasks::open(ledger(&path)).unwrap();
+        let task = store.create_proposal(owner(), "Fix it".into(), "Fix it".into()).unwrap();
+        let queued = store.set_destination_with(&task.id, task.revision, &owner(), destination(), "Fix it".into(), |data| {
+            data["mode"] = serde_json::json!(TaskMode::ReadOnly);
+            data["checks"] = serde_json::json!([]);
+        }).unwrap();
+        assert_eq!(queued.revision, task.revision + 1, "nothing is saved between approving and its access");
+        assert_eq!((queued.status, queued.mode), (TaskStatus::Queued, TaskMode::ReadOnly));
+        assert_eq!(queued.result_data.as_ref().unwrap()["humanApproved"], true);
+        assert_eq!(AssistantTasks::open(ledger(&path)).unwrap().get(&task.id).unwrap().unwrap(), queued);
         std::fs::remove_dir_all(path).unwrap();
     }
 

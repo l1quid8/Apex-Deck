@@ -169,6 +169,7 @@ impl Store {
         row.revision = row.revision.checked_add(1).ok_or("Project revision exhausted.")?;
         let row = row.clone();
         self.write_held(&self.root.join("lifecycle-v1.json"), &state)?;
+        self.bump_remote_catalog();
         Ok((row, previous))
     }
     /// Overlay host metadata without replacing layout or another host's records.

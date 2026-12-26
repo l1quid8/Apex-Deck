@@ -172,15 +172,18 @@ impl Host {
 
     pub(crate) fn prepare_verified_handoff(&self, input: crate::assistant_tasks::HandoffPreparation) -> Result<Value, String> {
         if let Some(lineage) = &input.lineage {
-            self.validate_delegated_task(lineage, false)?;
+            self.validate_delegated_lineage(lineage, None, Some(&input.request_id), false)?;
             if lineage.project.workspace_id != input.owner.workspace_id || lineage.project.cwd != input.owner.cwd {
                 return Err("Delegation owner does not match its project.".into());
             }
-            let assistants = self.store().personal()?.unwrap_or_default().assistants;
-            let assistant = assistants.iter().find(|a|a.id == lineage.assistant.assistant_id && a.host_id == lineage.assistant.host_id).ok_or("Assistant unavailable.")?;
-            let event = assistant.events.iter().find(|e|e.id == lineage.source_event_id).ok_or("Source event unavailable.")?;
-            if !matches!(&event.source, crate::personal::EventSource::Human { text, .. } if text == &input.original_request) { return Err("Delegation human request does not match its source.".into()); }
-            if !assistant.messages.iter().any(|m| m.role == "human" && m.event_id.as_deref() == Some(event.id.as_str()) && m.legacy.is_none() && m.text == input.original_request) { return Err("New delegation requires its verified human message.".into()); }
+            match self.resolve_delegated_owner_in(None, lineage, None, Some(&input.request_id), false).map_err(|b| b.message())? {
+                crate::personal_remote::DelegatedOwner::Local(assistant) => {
+                    let event = assistant.events.iter().find(|e| e.id == lineage.source_event_id).ok_or("Source event unavailable.")?;
+                    if !matches!(&event.source, crate::personal::EventSource::Human { text, .. } if text == &input.original_request) { return Err("Delegation human request does not match its source.".into()); }
+                    if !assistant.messages.iter().any(|m| m.role == "human" && m.event_id.as_deref() == Some(event.id.as_str()) && m.legacy.is_none() && m.text == input.original_request) { return Err("New delegation requires its verified human message.".into()); }
+                }
+                crate::personal_remote::DelegatedOwner::Remote(_) => return Err("Only a verified remote job can prepare work for another machine's assistant.".into()),
+            }
         }
         let workspace = input.owner.workspace_id.clone();
         let response = self.prepare_project_handoff(input)?;
@@ -199,6 +202,16 @@ impl Host {
     }
 
     pub(crate) fn prepare_project_handoff_authorized_gated(&self, input: crate::assistant_tasks::HandoffPreparation, authority: Option<crate::assistant_tasks::StandingHandoffAuthority>, gate: Option<crate::assistant_tasks::AnnouncementGate>) -> Result<Value, String> {
+        self.prepare_project_handoff_authorized_gated_remote(input, authority, gate, None)
+    }
+
+    pub(crate) fn prepare_project_handoff_authorized_gated_remote(
+        &self,
+        input: crate::assistant_tasks::HandoffPreparation,
+        authority: Option<crate::assistant_tasks::StandingHandoffAuthority>,
+        gate: Option<crate::assistant_tasks::AnnouncementGate>,
+        remote_origin: Option<crate::assistant_tasks::RemoteTaskOrigin>,
+    ) -> Result<Value, String> {
         let response = self.change_monitors(|monitors| {
             let monitor = monitors.iter().find(|monitor| monitor.workspace_id == input.owner.workspace_id).ok_or("ApexAgent assignment is unavailable.")?;
             if monitor.cwd != input.owner.cwd || monitor.host_id != input.owner.host_id || monitor.conversation_id != input.owner.conversation_id {
@@ -207,7 +220,7 @@ impl Host {
             // Lost-reply recovery survives ordinary monitor revision changes, but
             // cannot move an existing receipt to a replacement owner.
             if self.assistant_tasks.prepared_handoff(&input).map_err(|e|e.to_string())?.is_some() {
-                let task = self.assistant_tasks.prepare_handoff_authorized_gated(input.clone(), authority, gate, vec![]).map_err(|e|e.to_string())?;
+                let task = self.assistant_tasks.prepare_handoff_authorized_gated_with_remote(input.clone(), authority, gate, vec![], remote_origin).map_err(|e|e.to_string())?;
                 return Ok(json!({"task":task}));
             }
             // A frozen private source record retains the preparation revision
@@ -219,9 +232,17 @@ impl Host {
             let destination = &input.destination;
             let workers = self.selected_handoff_profiles(destination, &input.owner)?;
             verify_task_workers(&workers)?;
-            if let Some(lineage) = &input.lineage { self.validate_delegated_worker_profiles(lineage, &workers)?; }
+            if let Some(lineage) = &input.lineage {
+                self.validate_delegated_worker_profiles_for(
+                    lineage,
+                    remote_origin.as_ref(),
+                    Some(&input.request_id),
+                    false,
+                    &workers,
+                )?;
+            }
             let new_profiles = if destination.new_thread { workers } else { vec![] };
-            let task = self.assistant_tasks.prepare_handoff_authorized_gated(input.clone(), authority, gate, new_profiles).map_err(|e|e.to_string())?;
+            let task = self.assistant_tasks.prepare_handoff_authorized_gated_with_remote(input.clone(), authority, gate, new_profiles, remote_origin).map_err(|e|e.to_string())?;
             Ok(json!({"task":task}))
         })?;
         Ok(response)
@@ -230,9 +251,15 @@ impl Host {
     pub(crate) fn ensure_task_read_access(&self, id: &str, participant: &ParticipantConfig) -> Result<(), String> {
         if participant.access == apex_core::Access::Read { return Ok(()); }
         if let Some(entry) = self.assistant_tasks.execution(id).map_err(|e| e.to_string())? {
-            if self.assistant_tasks.get(&entry.task_id).map_err(|e| e.to_string())?
-                .is_some_and(|task| task.mode == TaskMode::ReadOnly)
+            let task = self.assistant_tasks.get(&entry.task_id).map_err(|e| e.to_string())?;
+            if task.as_ref().is_some_and(|task| task.mode == TaskMode::ReadOnly)
             { return Err("Read-only assistant tasks cannot grant workers editing access.".into()); }
+            // A job from another machine keeps to the list it came with, unless it was let go of.
+            if let Some(task) = task.filter(|task| task.result_data.as_ref().is_none_or(|data| data["remoteDetached"] != true)) {
+                if task.remote_origin.as_ref().is_some_and(|origin| remote_worker_access(participant.access, origin.ceiling.always_ask.as_ref()) != participant.access) {
+                    return Err("This job came from Alfred on another computer, and his Always ask list doesn't allow more access than this.".into());
+                }
+            }
         }
         Ok(())
     }
@@ -697,15 +724,22 @@ impl Host {
     }
 
     fn ensure_delegated_start(&self, task: &AssistantTask) -> Result<(), String> {
-        let current = self.assistant_tasks.get(&task.id).map_err(|e|e.to_string())?.ok_or("Task unavailable.")?;
+        self.ensure_delegated_start_typed(task).map_err(|b| b.message())
+    }
+
+    pub(crate) fn ensure_delegated_start_typed(&self, task: &AssistantTask) -> Result<(), crate::personal_remote::DelegationBlock> {
+        use crate::personal_remote::DelegationBlock;
+        let current = self.assistant_tasks.get(&task.id).map_err(|e| DelegationBlock::Denied(e.to_string()))?.ok_or_else(|| DelegationBlock::Denied("Task unavailable.".into()))?;
         if current.announcement_gate.as_ref().is_some_and(|gate| gate.released_at_ms.is_none()) {
-            return Err("Waiting for the saved handoff announcement before execution setup.".into());
+            return Err(DelegationBlock::Denied("Waiting for the saved handoff announcement before execution setup.".into()));
         }
-        if current.control.desired_state != crate::assistant_tasks::DesiredState::Running { return Err("The task is paused or cancelled.".into()); }
-        self.validate_standing_delegation(&current)?;
+        if current.control.desired_state != crate::assistant_tasks::DesiredState::Running {
+            return Err(DelegationBlock::Denied("The task is paused or cancelled.".into()));
+        }
+        self.validate_standing_delegation_typed(&current)?;
         if current.lineage.is_some() {
             let profiles = self.delegated_worker_profiles(&current);
-            self.change_personal(|assistants| self.check_delegated_start(assistants, &current, profiles))?;
+            self.check_delegated_start_typed(&current, profiles)?;
         }
         Ok(())
     }
@@ -713,11 +747,38 @@ impl Host {
     /// The saved copy of a job that is still waiting to start. Its
     /// announcement, a note or a pause can be saved while a dispatch waits, so
     /// the copy the dispatch began with cannot be used to write.
-    fn fresh_queued_task(&self, id: &str) -> Result<AssistantTask, String> {
+    ///
+    /// `began_with` is the dispatch's own copy: once the job went back to being a proposal
+    /// or was approved again, the plan that dispatch carries is not the one to start.
+    /// Starts one of a project's own setup commands. For a job from another machine its
+    /// permission is checked again under the lock that every change to it takes.
+    pub(crate) fn start_setup_command(&self, task_id: &str, version: u64, start: &mut dyn FnMut()) -> Result<(), String> {
+        let task = self.assistant_tasks.get(task_id).map_err(|e| e.to_string())?.ok_or("Task unavailable.")?;
+        if !self.is_remote_owned_task(&task) {
+            start();
+            return Ok(());
+        }
+        let profiles = self.delegated_worker_profiles(&task)?;
+        self.with_machine_lock(|| {
+            let latest = self.assistant_tasks.get(task_id).map_err(|e| e.to_string())?.ok_or("Task unavailable.")?;
+            if latest.status != TaskStatus::Queued || crate::assistant_tasks::plan_version(&latest) != version {
+                return Err(TASK_CHANGED.into());
+            }
+            crate::assistant_delegation::check_delegated_attempt(self, None, &latest, &profiles).map_err(|block| block.message())?;
+            start();
+            Ok(())
+        })
+    }
+
+    fn fresh_queued_task(&self, began_with: &AssistantTask) -> Result<AssistantTask, String> {
+        let id = &began_with.id;
         // The check reads files and waits for locks, so the job can be saved
         // while it runs. Then it is judged again.
         for _ in 0..3 {
             let task = self.assistant_tasks.get(id).map_err(|e|e.to_string())?.ok_or("Task unavailable.")?;
+            if crate::assistant_tasks::plan_version(&task) != crate::assistant_tasks::plan_version(began_with) {
+                return Err(TASK_CHANGED.into());
+            }
             self.ensure_delegated_start(&task)?;
             #[cfg(test)]
             dispatch_step(self.data_dir(), "checked");
@@ -741,10 +802,7 @@ impl Host {
         workers: Vec<String>,
         profiles: Vec<ParticipantConfig>,
     ) -> String {
-        let child_id = task
-            .execution_thread_id
-            .clone()
-            .unwrap_or_else(|| format!("assistant-{}", task.id));
+        let child_id = crate::assistant_tasks::execution_thread_for(task);
         if self.assistant_runs.lock().unwrap().contains_key(&task.id) {
             return child_id;
         }
@@ -819,7 +877,7 @@ impl Host {
         child_id: String,
         run: Arc<AssistantRun>,
     ) -> Result<(), String> {
-        task = self.fresh_queued_task(&task.id)?;
+        task = self.fresh_queued_task(&task)?;
         // It may start now, so an earlier "can't start" no longer holds. A wait
         // for the checkout goes on, also after a restart, and was already told.
         let mut data = task.result_data.clone().filter(|data| data["startProblem"]["reason"] != CHECKOUT_BUSY);
@@ -892,15 +950,19 @@ impl Host {
             .await
             .map_err(|e| format!("Could not reserve checkout: {e:?}"))?) };
         self.assistant_tasks.end_checkout_wait(&task.id).map_err(|e| e.to_string())?;
-        task = self.fresh_queued_task(&task.id)?;
+        task = self.fresh_queued_task(&task)?;
         let baseline = if input.mode == TaskMode::ReadOnly { None } else {
             let baseline = assistant_git::capture(self.data_dir(), Path::new(&owner.cwd), &task.id, "baseline")?;
             // The capture runs many Git commands; keep what was saved meanwhile.
-            task = self.fresh_queued_task(&task.id)?;
+            task = self.fresh_queued_task(&task)?;
             Some(baseline)
         };
         let mut baseline_data = task.result_data.clone().unwrap_or_else(|| initial_task_data(input, &profiles));
         clear_start_problem(&mut baseline_data);
+        if let Some(data) = baseline_data.as_object_mut().filter(|_| input.mode == TaskMode::ReadOnly) {
+            // Left by a start that was to work in its own copy.
+            data.remove("baselineSnapshot");
+        }
         baseline_data["leaseHeld"] = json!(input.mode != TaskMode::ReadOnly);
         baseline_data["executionPath"] = json!(owner.cwd);
         if let Some(baseline) = baseline {
@@ -966,7 +1028,7 @@ impl Host {
             child_snapshot
                 .participants
                 .retain(|p| workers.contains(&p.id.to_string()));
-            enforce_task_access(&task, &mut child_snapshot.participants);
+            self.enforce_task_access(&task, &mut child_snapshot.participants);
             if child_snapshot.participants.is_empty() {
                 return Err("No selected worker is available in the saved thread.".into());
             }
@@ -1001,7 +1063,7 @@ impl Host {
         // Opening the rooms takes time; keep what was saved meanwhile.
         #[cfg(test)]
         dispatch_step(self.data_dir(), "bind");
-        task = self.fresh_queued_task(&task.id)?;
+        task = self.fresh_queued_task(&task)?;
         let baseline_data = task.result_data.clone().unwrap_or(baseline_data);
         #[cfg(test)]
         dispatch_step(self.data_dir(), "bound");
@@ -1017,7 +1079,7 @@ impl Host {
             )
             .map_err(|e| e.to_string())?;
         if let Some(mut snapshot) = child_snapshot {
-            enforce_task_access(&task, &mut snapshot.participants);
+            self.enforce_task_access(&task, &mut snapshot.participants);
             verify_read_only_workers(input.mode, &snapshot.participants)?;
             self.room_create(
                 child_id.clone(),
@@ -1027,7 +1089,7 @@ impl Host {
             )?;
         }
         if let Some((mut profiles, options)) = new_room {
-            enforce_task_access(&task, &mut profiles);
+            self.enforce_task_access(&task, &mut profiles);
             verify_read_only_workers(input.mode, &profiles)?;
             self.room_create(child_id.clone(), profiles, options, Some(owner.cwd.clone()))?;
             self.name_new_task_thread(&task, &child_id)?;
@@ -1036,7 +1098,7 @@ impl Host {
         #[cfg(test)]
         dispatch_step(self.data_dir(), "begin");
         // The last may-it-still-start check, on the copy the attempt claims.
-        let task = self.fresh_queued_task(&task.id)?;
+        let task = self.fresh_queued_task(&task)?;
         #[cfg(test)]
         dispatch_step(self.data_dir(), "beginning");
         let (task, run_id) = self
@@ -1094,7 +1156,7 @@ impl Host {
             .await
             .map_err(|e| format!("Could not capture the isolated task baseline: {e:?}"))?;
         self.assistant_tasks.end_checkout_wait(&task.id).map_err(|e| e.to_string())?;
-        task = self.fresh_queued_task(&task.id)?;
+        task = self.fresh_queued_task(&task)?;
         // A job held back after its worktree was made keeps that baseline: the
         // worktree can only be reused at the same commit.
         let saved = task.result_data.as_ref()
@@ -1106,7 +1168,7 @@ impl Host {
         };
         drop(lease);
         // The capture runs many Git commands; keep what was saved meanwhile.
-        task = self.fresh_queued_task(&task.id)?;
+        task = self.fresh_queued_task(&task)?;
         let mut startup_data = task.result_data.clone().unwrap_or_else(|| json!({}));
         clear_start_problem(&mut startup_data);
         startup_data["mode"] = json!(TaskMode::Isolated);
@@ -1125,7 +1187,7 @@ impl Host {
             .assistant_isolated_slots
             .acquire(Path::new(&owner.cwd).to_path_buf(), &mut stop)
             .await?;
-        task = self.fresh_queued_task(&task.id)?;
+        task = self.fresh_queued_task(&task)?;
         let mut selected_profiles = if parent.is_some() || profiles.is_empty() {
             let snapshot = parent
                 .as_ref()
@@ -1143,19 +1205,22 @@ impl Host {
         } else {
             profiles
         };
-        enforce_task_access(&task, &mut selected_profiles);
+        self.enforce_task_access(&task, &mut selected_profiles);
+        let gated = (task.id.clone(), crate::assistant_tasks::plan_version(&task));
+        let setup_gate = |start: &mut dyn FnMut()| self.start_setup_command(&gated.0, gated.1, start);
         let prepared = match crate::assistant_isolation::prepare(
             &baseline,
             &task.id,
             self.assistant_data_dir(),
             &selected_profiles,
             &mut stop,
+            &setup_gate,
         )
         .await
         {
             Ok(prepared) => prepared,
             Err(needs_you) => {
-                task = self.fresh_queued_task(&task.id)?;
+                task = self.fresh_queued_task(&task)?;
                 let mut data = task.result_data.clone().unwrap_or_else(|| json!({}));
                 data["startup"] = serde_json::to_value(&needs_you).map_err(|e| e.to_string())?;
                 data["baselineSnapshot"] =
@@ -1199,6 +1264,10 @@ impl Host {
         };
         let worktree = prepared.path.to_string_lossy().to_string();
         let latest = self.assistant_tasks.get(&task.id).map_err(|e| e.to_string())?.ok_or("Task unavailable.")?;
+        // The setup belongs to this plan only.
+        if crate::assistant_tasks::plan_version(&latest) != crate::assistant_tasks::plan_version(&task) {
+            return Err(TASK_CHANGED.into());
+        }
         let mut result_data = latest.result_data.clone().unwrap_or_else(|| json!({}));
         result_data["baselineSnapshot"] =
             serde_json::to_value(&baseline).map_err(|e| e.to_string())?;
@@ -1217,7 +1286,7 @@ impl Host {
                 .set_result_data(&latest.id, latest.revision, owner, Some(result_data.clone()))
                 .map_err(|e| e.to_string())?;
         }
-        task = self.fresh_queued_task(&task.id)?;
+        task = self.fresh_queued_task(&task)?;
         let parent_thread = parent
             .as_ref()
             .map(|room| room.checkpoint.lock().unwrap().snapshot.clone());
@@ -1225,7 +1294,7 @@ impl Host {
             let mut fork = brief_only_fork(&snapshot);
             fork.participants
                 .retain(|profile| workers.contains(&profile.id.to_string()));
-            enforce_task_access(&task, &mut fork.participants);
+            self.enforce_task_access(&task, &mut fork.participants);
             if fork.participants.is_empty() {
                 return Err("No selected worker is available in the destination chat.".into());
             }
@@ -1254,7 +1323,7 @@ impl Host {
         // Opening the rooms takes time; keep what was saved meanwhile.
         #[cfg(test)]
         dispatch_step(self.data_dir(), "bind");
-        task = self.fresh_queued_task(&task.id)?;
+        task = self.fresh_queued_task(&task)?;
         let result_data = task.result_data.clone().unwrap_or(result_data);
         #[cfg(test)]
         dispatch_step(self.data_dir(), "bound");
@@ -1278,7 +1347,7 @@ impl Host {
         #[cfg(test)]
         dispatch_step(self.data_dir(), "begin");
         // The last may-it-still-start check, on the copy the attempt claims.
-        let task = self.fresh_queued_task(&task.id)?;
+        let task = self.fresh_queued_task(&task)?;
         #[cfg(test)]
         dispatch_step(self.data_dir(), "beginning");
         let (task, run_id) = self
@@ -1317,6 +1386,10 @@ impl Host {
     /// Dispatch every task that was queued and never started when the service stopped.
     /// Call once at startup, before any new request arrives.
     pub(crate) fn redispatch_recovered_queued(self: &Arc<Self>) -> Result<(), String> {
+        // Jobs from a linked machine must never stop this machine's own work.
+        if let Err(error) = self.personal_remote_process_inbox_only_at(crate::personal::now()) {
+            eprintln!("Linked machine jobs: {error}");
+        }
         self.reconcile_delegation_results()?;
         let mut saved = false;
         for task in self.assistant_tasks.list(None).map_err(|e| e.to_string())? {
@@ -1406,17 +1479,37 @@ impl Host {
 
     /// Start one queued job, or deal with the refusal. Says whether it saved
     /// something the person should be told, and whether the job was refused.
-    fn redispatch_queued(self: &Arc<Self>, task: &AssistantTask) -> Result<(bool, bool), String> {
-        let Err(reason) = self.dispatch_queued(task) else { return Ok((false, false)) };
-        Ok((self.cancel_invalid_standing_queue(task, &reason)? || self.save_start_refusal(task, &reason)?, true))
+    pub(crate) fn redispatch_queued(self: &Arc<Self>, task: &AssistantTask) -> Result<(bool, bool), String> {
+        use crate::personal_remote::{DelegationBlock, WaitReason};
+        match self.dispatch_queued_typed(task) {
+            Ok(()) => Ok((false, false)),
+            Err(DelegationBlock::Wait(WaitReason::CostInFlight)) => {
+                let reason = WaitReason::CostInFlight.message();
+                Ok((self.cancel_invalid_standing_queue(task, reason)?, true))
+            }
+            Err(DelegationBlock::Wait(_)) => Ok((false, true)),
+            Err(DelegationBlock::DowngradeToProposal(reason)) => {
+                let demoted = self.demote_remote_task_to_proposal(task, &reason)?;
+                Ok((demoted, true))
+            }
+            Err(DelegationBlock::Denied(reason)) => {
+                Ok((self.cancel_invalid_standing_queue(task, &reason)? || self.save_start_refusal(task, &reason)?, true))
+            }
+        }
     }
 
     /// Start one queued job. Fails with the reason when the job cannot start
     /// yet, and leaves it as it was. An update's brief maintenance pause is not
     /// a reason: admission is refused quietly and a later pass starts the job.
     pub(crate) fn dispatch_queued(self: &Arc<Self>, task: &AssistantTask) -> Result<(), String> {
-        self.ensure_delegated_start(task)?;
-        let Some(destination) = task.destination.clone() else { return Err(NO_DESTINATION.into()) };
+        self.dispatch_queued_typed(task).map_err(|b| b.message())
+    }
+
+    fn dispatch_queued_typed(self: &Arc<Self>, task: &AssistantTask) -> Result<(), crate::personal_remote::DelegationBlock> {
+        self.ensure_delegated_start_typed(task)?;
+        let Some(destination) = task.destination.clone() else {
+            return Err(crate::personal_remote::DelegationBlock::Denied(NO_DESTINATION.into()));
+        };
         let owner = task.owner.clone();
         let data = task.result_data.clone().unwrap_or_else(|| json!({}));
         let profiles: Vec<ParticipantConfig> =
@@ -1457,8 +1550,9 @@ impl Host {
         // An attempt this dispatch did not begin belongs to whoever did.
         let began = run.began.load(Ordering::SeqCst);
         // Another save made this dispatch's copy old. Nothing has failed.
-        let moved = !began && error == TASK_CHANGED;
         let current = self.assistant_tasks.get(&queued.id).ok().flatten();
+        let replanned = |task: &AssistantTask| crate::assistant_tasks::plan_version(task) != crate::assistant_tasks::plan_version(queued);
+        let moved = !began && (error == TASK_CHANGED || current.as_ref().is_some_and(replanned));
         let started_elsewhere = current.as_ref().filter(|task| !began && !task.attempts.is_empty());
         // Their reservation has this task's name too, so leave it while in use.
         let reservation_in_use = started_elsewhere.is_some_and(|task| {
@@ -1466,8 +1560,19 @@ impl Host {
                 || task.result_data.as_ref().is_some_and(|data| data["leaseHeld"] == true)
         });
         if let Some(task) = current.as_ref().filter(|_| started_elsewhere.is_none()) {
-            if task.status == TaskStatus::Queued && !moved && self.ensure_delegated_start(&task).is_ok() {
-                self.fail_queued_task(&task.id, owner, &error);
+            if task.status == TaskStatus::Queued && !moved {
+                match self.ensure_delegated_start_typed(task) {
+                    Ok(()) => self.fail_queued_task(queued, owner, &error),
+                    Err(crate::personal_remote::DelegationBlock::DowngradeToProposal(reason)) => {
+                        let _ = self.demote_remote_task_to_proposal(task, &reason);
+                    }
+                    Err(crate::personal_remote::DelegationBlock::Wait(_)) => {}
+                    Err(crate::personal_remote::DelegationBlock::Denied(reason)) => {
+                        if self.is_remote_owned_task(task) {
+                            let _ = self.cancel_invalid_standing_queue(task, &reason);
+                        }
+                    }
+                }
             } else if task.status == TaskStatus::Running {
                 if let Some(attempt) = task.attempts.last() {
                     let _ = self.assistant_tasks.finish_attempt(
@@ -1510,15 +1615,36 @@ impl Host {
         run.finished.store(true, Ordering::SeqCst);
         run.done.notify_waiters();
         self.assistant_changed(&owner.workspace_id);
-        if moved && current.is_some_and(|task| task.status == TaskStatus::Queued && task.attempts.is_empty()) {
+        // An approval saved while this one was ending found its run still listed and
+        // started nothing, so look at the job as it is now that the run is gone.
+        let latest = self.assistant_tasks.get(&queued.id).ok().flatten();
+        let prepared = crate::assistant_tasks::execution_thread_for(queued);
+        if !began && latest.as_ref().is_some_and(|task| crate::assistant_tasks::execution_thread_for(task) != prepared) {
+            self.drop_prepared_thread(prepared);
+        }
+        if (moved || latest.as_ref().is_some_and(|task| !began && replanned(task)))
+            && latest.is_some_and(|task| task.status == TaskStatus::Queued && task.attempts.is_empty())
+        {
             self.retry_moved_start(queued.id.clone());
         }
     }
 
-    fn fail_queued_task(&self, id: &str, owner: &TaskOwner, error: &str) {
-        // Read again: the check before this takes long enough for a save.
+    /// Remove a thread made for a start that never happened. Nothing was said in it.
+    pub(crate) fn drop_prepared_thread(&self, id: String) {
+        if self.assistant_tasks.execution(&id).ok().flatten().is_none() && self.store().room(&id).ok().flatten().is_some() {
+            if let Err(error) = self.room_delete(id) {
+                eprintln!("Unused job thread: {error}");
+            }
+        }
+    }
+
+    fn fail_queued_task(&self, queued: &AssistantTask, owner: &TaskOwner, error: &str) {
+        let id = queued.id.as_str();
+        // Read again: the check before this takes long enough for a save. A newer approval
+        // saved meanwhile hasn't failed.
         let Ok(Some(task)) = self.assistant_tasks.get(id) else { return };
-        if task.status != TaskStatus::Queued || !task.attempts.is_empty() {
+        if task.status != TaskStatus::Queued || !task.attempts.is_empty()
+            || crate::assistant_tasks::plan_version(&task) != crate::assistant_tasks::plan_version(queued) {
             return;
         }
         let fail = |revision| {
@@ -1526,10 +1652,18 @@ impl Host {
                 .transition(id, revision, owner, TaskStatus::Failed, Some(error.to_owned()))
                 .map_err(|e| e.to_string())
         };
-        // A job no assistant handed out has no one to tell, and must not need
-        // the personal file.
+        // A job no local assistant handed out has no local assistant to tell,
+        // and must not need the personal file.
         if task.lineage.is_none() {
             let _ = fail(task.revision);
+            return;
+        }
+        if self.is_remote_owned_task(&task) {
+            // The reason goes to the assistant on the other machine with the job's report.
+            let marked = crate::personal_worker::delegation_reports::with_start_problem(task.result_data.clone(), error);
+            let revision = self.assistant_tasks.set_result_data(id, task.revision, owner, Some(marked)).map_or(task.revision, |t| t.revision);
+            let _ = fail(revision);
+            self.personal_wake.notify_one();
             return;
         }
         // Both saves under the personal lock, as for a blocked setup.
@@ -1758,7 +1892,7 @@ impl Host {
             Err(_) => {
                 let saved = self.store().room(id)?.ok_or("The task's saved execution chat is missing.")?;
                 let mut participants = saved.snapshot.participants;
-                enforce_task_access(&task, &mut participants);
+                self.enforce_task_access(&task, &mut participants);
                 verify_read_only_workers(task.mode, &participants)?;
                 self.room_create(id.to_string(), participants, saved.snapshot.options, saved.cwd)?;
                 self.handle(id)?
@@ -2118,9 +2252,9 @@ impl Host {
         }
         if crate::assistant_tasks::is_deleted(&task) { return Err(crate::assistant_tasks::DELETED_TASK.into()); }
         if matches!(input.action.as_str(), "approve" | "retry" | "continue" | "request_changes" | "resume" | "revise_startup") {
-            if let Some(lineage) = &task.lineage {
-                self.validate_delegated_task(lineage, true)?;
-                if input.action != "approve" && input.action != "revise_startup" { self.validate_delegated_worker_profiles(lineage, &self.delegated_worker_profiles(&task)?)?; }
+            if task.lineage.is_some() {
+                self.validate_delegated_task(&task, true)?;
+                if input.action != "approve" && input.action != "revise_startup" { self.validate_delegated_worker_profiles(&task, &self.delegated_worker_profiles(&task)?)?; }
             }
             let cancelled_retry = input.action == "retry" && task.status == TaskStatus::Cancelled
                 && task.control.desired_state == crate::assistant_tasks::DesiredState::Cancelled;
@@ -2140,7 +2274,7 @@ impl Host {
                 let selected:Vec<_>=saved.snapshot.participants.into_iter().filter(|profile|destination.workers.contains(&profile.id.to_string())).collect();
                 if selected.len()!=1 {return Err("Selected worker is not in that project chat.".into());}
                 verify_task_workers(&selected)?;
-                if let Some(lineage)=&task.lineage {self.validate_delegated_task(lineage,true)?;self.validate_delegated_worker_profiles(lineage,&selected)?;}
+                if task.lineage.is_some() {self.validate_delegated_task(&task,true)?;self.validate_delegated_worker_profiles(&task,&selected)?;}
                 let folder=Path::new(&input.owner.cwd).canonicalize().map_err(|error|format!("Project folder is unavailable: {error}"))?;
                 if !folder.is_dir(){return Err("Project folder is unavailable.".into());}
                 self.wait_for_run_to_settle(&task.id).await?;
@@ -2149,7 +2283,7 @@ impl Host {
                 let readiness=if task.mode==TaskMode::Isolated {serde_json::to_value(crate::assistant_isolation::verify_workers(self.data_dir(), &selected,&mut stop).await.map_err(|reason|reason.message)?).map_err(|error|error.to_string())?} else {json!({"configuration":"validated","startup":"rechecked when approved"})};
                 let monitor=self.monitor_get(&task.owner.workspace_id)?.ok_or("Project coordinator is unavailable.")?;
                 if monitor.cwd!=task.owner.cwd || monitor.host_id!=task.owner.host_id || monitor.conversation_id!=task.owner.conversation_id {return Err("Task belongs to a previous project assignment.".into());}
-                if let Some(lineage)=&task.lineage {self.validate_delegated_task(lineage,true)?;self.validate_delegated_worker_profiles(lineage,&selected)?;}
+                if task.lineage.is_some() {self.validate_delegated_task(&task,true)?;self.validate_delegated_worker_profiles(&task,&selected)?;}
                 let preflight=json!({"profiles":selected,"workers":readiness,"mode":task.mode,"cwd":input.owner.cwd,"checkedAtMs":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64});
                 let updated=self.assistant_tasks.revise_startup(&task.id,input.revision,&input.owner,destination,preflight,monitor.revision).map_err(|error|error.to_string())?;
                 self.assistant_changed(&task.owner.workspace_id);Ok(updated)
@@ -2177,6 +2311,9 @@ impl Host {
                 let latest = self.assistant_tasks.get(&task.id).map_err(|e| e.to_string())?.ok_or("Task not found.")?;
                 if latest.owner != input.owner || latest.revision != input.revision { return Err("Task ownership or revision is stale.".into()); }
                 if matches!(latest.status, TaskStatus::Done | TaskStatus::Cancelled | TaskStatus::Applying) { return Err("This task can no longer receive notes or a spend limit.".into()); }
+                // Held until the change is saved, so turning the project off can't slip in between.
+                let machine = latest.remote_origin.is_some()
+                    .then(|| self.personal_remote.machine_lock.lock().unwrap_or_else(|p| p.into_inner()));
                 let mut data = latest.result_data.clone().unwrap_or_else(|| json!({}));
                 if input.action == "note" {
                     let text = input.text.as_deref().filter(|text| !text.trim().is_empty()).ok_or("Write a note before sending.")?;
@@ -2185,10 +2322,35 @@ impl Host {
                     if !data["queuedNotes"].is_array() { data["queuedNotes"] = json!([text]); }
                 } else {
                     if input.spend_limit_micros == Some(0) { return Err("A spend limit must be greater than zero.".into()); }
+                    if let Some(origin) = &latest.remote_origin {
+                        let ceiling_limit = match (origin.ceiling.spend_limit_micros, origin.ceiling.daily_limit_micros) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (Some(a), None) | (None, Some(a)) => Some(a),
+                            (None, None) => None,
+                        };
+                        if let Some(cap) = ceiling_limit {
+                            if input.spend_limit_micros.is_none_or(|limit| limit > cap) {
+                                return Err("Cannot raise or remove a remote job's spend limit above Alfred's frozen limit.".into());
+                            }
+                        }
+                        // Less is always fine. More needs what starting the job would need now.
+                        let raises = data["spendLimitMicros"].as_u64()
+                            .is_some_and(|saved| input.spend_limit_micros.is_none_or(|limit| limit > saved));
+                        if raises {
+                            self.validate_remote_task_held(&latest)?;
+                            if let (Some(daily), Some(day)) = (origin.ceiling.daily_limit_micros, origin.ceiling.budget_day) {
+                                let left = self.assistant_tasks.left_of_day(&latest, day, daily);
+                                if input.spend_limit_micros.is_none_or(|limit| limit > left) {
+                                    return Err("That is more than this assistant's daily spending limit leaves for this job.".into());
+                                }
+                            }
+                        }
+                    }
                     data["spendLimitMicros"] = json!(input.spend_limit_micros);
                     append_history(&mut data, "spend_limit", &input.spend_limit_micros.map(|limit| format!("Spend limit set to ${:.2}.", limit as f64 / 1_000_000.0)).unwrap_or_else(|| "Spend limit removed.".into()));
                 }
                 let updated = self.assistant_tasks.set_result_data(&latest.id, latest.revision, &input.owner, Some(data)).map_err(|e| e.to_string())?;
+                drop(machine);
                 if budget_exceeded(&updated) {
                     if let Some(run) = self.assistant_runs.lock().unwrap().get(&updated.id) {
                         run.budget_pause.store(true, Ordering::SeqCst);
@@ -2201,6 +2363,12 @@ impl Host {
             "resume_budget" => {
                 if task.status != TaskStatus::NeedsYou || !task.result_data.as_ref().is_some_and(|data| data["budgetPaused"] == true) { return Err("This task is not paused at a spend limit.".into()); }
                 let id = task.execution_thread_id.as_deref().ok_or("Task has no execution chat to resume.")?;
+                if let Some(origin) = &task.remote_origin {
+                    self.validate_delegated_task(&task, true)?;
+                    if !origin.ceiling.unknown_cost_ok && task.usage.as_ref().is_some_and(|usage| usage.unknown_cost_turns > 0) {
+                        return Err("This job's cost isn't reported, and the assistant that sent it doesn't allow unknown costs. Change that in the assistant's settings, then ask for the job again.".into());
+                    }
+                }
                 // An unreported cost is accepted here, by the user, so the task can continue. A reported cost over the limit is not.
                 let mut revision = input.revision;
                 let over_reported = task.result_data.as_ref().and_then(|data| data["spendLimitMicros"].as_u64())
@@ -2724,7 +2892,7 @@ impl Host {
                         thread_labels: vec![],
                         mode,
                         checks,
-                     worker_profiles: vec![], spend_limit_micros: None, };
+                     worker_profiles: vec![], spend_limit_micros: task.remote_origin.as_ref().and_then(|_| data["spendLimitMicros"].as_u64()), };
                     self.schedule_dispatch(
                         &queued,
                         &input.owner,
@@ -2856,6 +3024,52 @@ impl Host {
             }
             "approve" | "clarify" => {
                 if task.result_data.as_ref().is_some_and(|data|data["startupPreflight"].is_object()) && (input.destination != task.destination || !input.new_worker_profiles.is_empty() || input.checks.as_ref().is_some_and(|checks|json!(checks)!=task.result_data.as_ref().unwrap()["checks"])) { return Err("Approve the exact preflighted worker, checks and project plan revision.".into()); }
+                let remote_plan = if self.is_remote_owned_task(&task) {
+                    let destination = input
+                        .destination
+                        .clone()
+                        .ok_or("Select a destination and worker before approving this task.")?;
+                    if destination.workers.is_empty() {
+                        return Err("Select at least one worker before approving this task.".into());
+                    }
+                    let selected = if destination.new_thread {
+                        self.selected_handoff_profiles(&destination, &task.owner)?
+                    } else {
+                        let thread_id = destination
+                            .thread_id
+                            .as_deref()
+                            .ok_or("Select a saved chat as the task destination.")?;
+                        let saved = self
+                            .store()
+                            .room(thread_id)?
+                            .ok_or("Selected destination chat was not found.")?;
+                        if !saved.cwd.as_deref().is_some_and(|cwd| same_project_folder(cwd, &input.owner.cwd)) {
+                            return Err("Selected destination chat is outside the assigned project.".into());
+                        }
+                        saved
+                            .snapshot
+                            .participants
+                            .into_iter()
+                            .filter(|profile| destination.workers.contains(&profile.id.to_string()))
+                            .collect()
+                    };
+                    if selected.len() != destination.workers.len() {
+                        return Err("Every selected worker must belong to the destination.".into());
+                    }
+                    let requested_mode = task.result_data.as_ref()
+                        .and_then(|data| serde_json::from_value(data["mode"].clone()).ok())
+                        .unwrap_or(task.mode);
+                    let mode = input.mode.unwrap_or(requested_mode);
+                    Some((mode, selected))
+                } else {
+                    None
+                };
+                // Turning the project off waits until the approval is saved, or comes first.
+                let machine = remote_plan.is_some()
+                    .then(|| self.personal_remote.machine_lock.lock().unwrap_or_else(|p| p.into_inner()));
+                if let Some((mode, selected)) = &remote_plan {
+                    self.check_remote_approval_allowed_held(&task, *mode, selected).map_err(|b| b.message())?;
+                }
                 let approved = self.change_monitors(|monitors| {
                 if task.result_data.as_ref().is_some_and(|data| data["batchId"].is_string()) {
                     let monitor = monitors.iter().find(|monitor| monitor.workspace_id == input.owner.workspace_id).ok_or("Handoff project assignment is unavailable.")?;
@@ -2880,7 +3094,7 @@ impl Host {
                         saved
                     } else { input.new_worker_profiles.clone() };
                     verify_task_workers(&profiles)?;
-                    if let Some(lineage) = &task.lineage { self.validate_delegated_worker_profiles(lineage, &profiles)?; }
+                    if task.lineage.is_some() { self.validate_delegated_worker_profiles(&task, &profiles)?; }
                     profiles
                 } else { vec![] };
                 if destination.new_thread
@@ -2926,7 +3140,7 @@ impl Host {
                     if let Some(preflight)=task.result_data.as_ref().and_then(|data|data.get("startupPreflight")) {
                         if preflight["profiles"] != json!(&selected) { return Err("Worker configuration changed since preflight. Check a revised plan again.".into()); }
                     }
-                    if let Some(lineage) = &task.lineage { self.validate_delegated_worker_profiles(lineage, &selected)?; }
+                    if task.lineage.is_some() { self.validate_delegated_worker_profiles(&task, &selected)?; }
                 }
                 let requested_mode = task.result_data.as_ref()
                     .and_then(|data| serde_json::from_value(data["mode"].clone()).ok()).unwrap_or(task.mode);
@@ -2937,35 +3151,34 @@ impl Host {
                 if mode == TaskMode::ReadOnly && !check_commands.is_empty() {
                     return Err("Read-only tasks cannot run verification commands.".into());
                 }
+                let worker_profiles = selected_new_profiles;
+                let saved_checks = serde_json::to_value(&check_commands).map_err(|e| e.to_string())?;
+                let saved_profiles = serde_json::to_value(&worker_profiles).map_err(|e| e.to_string())?;
                 let queued = self
                     .assistant_tasks
-                    .set_destination(
+                    .set_destination_with(
                         &task.id,
                         input.revision,
                         &input.owner,
                         destination.clone(),
                         task.brief.clone(),
+                        |data| {
+                            data["checks"] = saved_checks;
+                            data["executionPath"] = json!(input.owner.cwd);
+                            data["leaseHeld"] = json!(false);
+                            data["mode"] = json!(mode);
+                            data["workerProfiles"] = saved_profiles;
+                            if input.action == "clarify" {
+                                if let Some(text) = input.text.as_deref().filter(|text| !text.trim().is_empty()) {
+                                    data["routingClarification"] = json!(text);
+                                    append_history(data, "clarification", text);
+                                }
+                            }
+                        },
                     )
                     .map_err(|e| e.to_string())?;
-                let mut data = queued.result_data.clone().unwrap_or_else(|| json!({}));
-                data["checks"] = serde_json::to_value(&check_commands)
-                    .map_err(|e| e.to_string())?;
-                data["executionPath"] = json!(input.owner.cwd);
-                data["leaseHeld"] = json!(false);
-                data["mode"] = json!(mode);
-                let worker_profiles = selected_new_profiles;
-                data["workerProfiles"] =
-                    serde_json::to_value(&worker_profiles).map_err(|e| e.to_string())?;
-                if input.action == "clarify" {
-                    if let Some(text) = input.text.as_deref().filter(|text| !text.trim().is_empty()) {
-                        data["routingClarification"] = json!(text);
-                        append_history(&mut data, "clarification", text);
-                    }
-                }
-                let queued = self
-                    .assistant_tasks
-                    .set_result_data(&queued.id, queued.revision, &input.owner, Some(data))
-                    .map_err(|e| e.to_string())?;
+                let spend_limit_micros = task.remote_origin.as_ref()
+                    .and_then(|_| queued.result_data.as_ref()?["spendLimitMicros"].as_u64());
                 let action_owner = input.owner.clone();
                 let input = AssistantMessageInput {
                     workspace_id: action_owner.workspace_id.clone(),
@@ -2979,7 +3192,7 @@ impl Host {
                     thread_labels: vec![],
                     mode,
                     checks: check_commands,
-                 worker_profiles: vec![], spend_limit_micros: None, };
+                 worker_profiles: vec![], spend_limit_micros, };
                 self.schedule_dispatch(
                     &queued,
                     &action_owner,
@@ -2992,7 +3205,9 @@ impl Host {
                     .get(&queued.id)
                     .map_err(|e| e.to_string())?
                     .ok_or("Task not found after approval.".to_string())
-                })?;
+                });
+                drop(machine);
+                let approved = approved?;
                 // Delegation reconciliation takes PERSONAL; release MONITORS first.
                 // Proposal preparation takes those locks in the opposite direction.
                 self.assistant_changed(&input.owner.workspace_id);
@@ -3034,13 +3249,64 @@ impl Host {
             }
         }).map(|_| ())
     }
+    #[cfg(test)]
+    pub(crate) fn worker_access_for_test(&self, task: &AssistantTask, own: apex_core::Access) -> apex_core::Access {
+        let owner = self.selected_handoff_profiles(task.destination.as_ref().unwrap(), &task.owner).unwrap();
+        let mut profiles = vec![ParticipantConfig { access: own, ..owner[0].clone() }];
+        self.enforce_task_access(task, &mut profiles);
+        profiles[0].access
+    }
+    fn enforce_task_access(&self, task: &AssistantTask, profiles: &mut [ParticipantConfig]) {
+        let read_only = task.mode == TaskMode::ReadOnly
+            || task
+                .remote_origin
+                .as_ref()
+                .is_some_and(|origin| origin.ceiling.read_only);
+        if read_only {
+            enforce_read_only(TaskMode::ReadOnly, profiles);
+            return;
+        }
+        if task.lineage.is_some()
+            && task.legacy.is_none()
+            && task
+                .result_data
+                .as_ref()
+                .is_some_and(|data| data["standingTrust"] == true)
+        {
+            let held = if self.is_remote_owned_task(task) {
+                // Both machines must still allow Full, and the list is the one that came with the job.
+                self.remote_task_full_access(task).map(Some)
+            } else {
+                Some(standing_asks(task))
+            };
+            if let Some(held) = held {
+                for profile in profiles.iter_mut() {
+                    profile.access = standing_worker_access(profile.access, held.as_deref());
+                }
+            }
+        }
+        // However it was started, a job from another machine keeps to the list it came with.
+        if let Some(origin) = &task.remote_origin {
+            for profile in profiles {
+                profile.access = remote_worker_access(profile.access, origin.ceiling.always_ask.as_ref());
+            }
+        }
+    }
 }
 
-fn enforce_task_access(task: &AssistantTask, profiles: &mut [ParticipantConfig]) {
-    enforce_read_only(task.mode, profiles);
-    if task.mode != TaskMode::ReadOnly && task.lineage.is_some() && task.legacy.is_none() && task.result_data.as_ref().is_some_and(|data|data["standingTrust"]==true) {
-        let held = standing_asks(task);
-        for profile in profiles {profile.access=standing_worker_access(profile.access, held.as_deref());}
+/// The most a worker may have in a job from another machine: with anything on that assistant's
+/// Always ask list, even a worker with its own Full access asks before each command.
+fn remote_worker_access(own: apex_core::Access, held: Option<&std::collections::BTreeSet<crate::alfred::policy::Ask>>) -> apex_core::Access {
+    use apex_core::Access;
+    let most = match held {
+        Some(held) if held.is_empty() => Access::Full,
+        Some(held) if !held.contains(&crate::alfred::policy::Ask::Files) => Access::Edits,
+        _ => Access::Ask,
+    };
+    match (own, most) {
+        (Access::Full, most) => most,
+        (Access::Edits, Access::Ask) => Access::Ask,
+        (own, _) => own,
     }
 }
 
@@ -3503,8 +3769,13 @@ fn spawn_task_attempt(project_data: &std::path::Path,
             }
         };
         let result = if watchdog_stop && !run.manual_pause.load(Ordering::SeqCst) {
-            Some(crate::assistant_watchdog::RESTARTED_RESULT.into())
+            Some(if task_before.as_ref().is_some_and(|task| task.remote_origin.is_some()) {
+                crate::assistant_watchdog::QUIET_RESULT
+            } else {
+                crate::assistant_watchdog::RESTARTED_RESULT
+            }.into())
         } else if status == TaskStatus::Interrupted && !run.manual_pause.load(Ordering::SeqCst) {
+            host_for_task.personal_remote.steered_tasks.lock().unwrap_or_else(|p| p.into_inner()).insert(task_id.clone());
             Some(STEERED_RESULT.into())
         } else if status == TaskStatus::Interrupted {
             Some("Stopped safely for pause. This adapter cannot checkpoint; Resume then Retry starts a new attempt and retains the previous work.".into())
@@ -4831,7 +5102,7 @@ mod tests {
         let response = f.runtime.block_on(f.host.assistant_message_with(request, handoff)).unwrap();
         let initial: AssistantTask = serde_json::from_value(response["task"].clone()).unwrap();
         let task = wait_for(f, &initial.id);
-        assert_eq!(task.status, TaskStatus::ReadyForReview);
+        assert_eq!(task.status, TaskStatus::ReadyForReview, "{:?}", task.result);
         settled(f, &task);
         let child = task.execution_thread_id.clone().unwrap();
         (task, child)
@@ -6279,7 +6550,7 @@ mod tests {
     fn isolated_task_runs_in_task_worktree_and_accepts_through_integration() {
         let f = fixture();
         let task = isolated_task(&f, "req-isolated");
-        assert_eq!(task.status, TaskStatus::ReadyForReview);
+        assert_eq!(task.status, TaskStatus::ReadyForReview, "{:?}", task.result);
         assert_eq!(task.mode, TaskMode::Isolated);
         let execution_path = task.result_data.as_ref().unwrap()["executionPath"]
             .as_str()
@@ -7058,7 +7329,8 @@ mod tests {
                 if live && task.execution_thread_id.as_deref().and_then(|room|f.host.handle(room).ok()).is_some_and(|h|h.runtime.busy()) && f.host.assistant_runs.lock().unwrap().contains_key(id) {return task}
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            panic!("attempt {number} never started: {:?}",f.host.assistant_tasks.get(id).unwrap().unwrap().status);
+            let task=f.host.assistant_tasks.get(id).unwrap().unwrap();
+            panic!("attempt {number} never started: {:?} {:?}",task.status,task.result);
         })
     }
 

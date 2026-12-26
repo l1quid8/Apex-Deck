@@ -363,7 +363,7 @@ impl Host {
         Ok(profile)
     }
 
-    fn validate_project_identity(&self, project: ProjectRef) -> Result<ProjectRef, String> {
+    pub(crate) fn validate_project_identity(&self, project: ProjectRef) -> Result<ProjectRef, String> {
         self.validate_project_identity_in(project, &self.saved_projects()?)
     }
 

@@ -89,6 +89,16 @@ impl From<String> for ApproveError {
     }
 }
 
+/// Result of checking an endpoint ID against the paired device registry.
+/// Distinguishes live paired devices, revoked tombstones, and unknown IDs so
+/// a revoked device never falls through to machine-link lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceLookup {
+    Live(Device),
+    Revoked,
+    Unknown,
+}
+
 /// The registry, shared by every session.
 pub struct Devices {
     path: PathBuf,
@@ -183,6 +193,20 @@ impl Devices {
         registry.devices.iter().find(|d| d.endpoint_id == id).cloned()
     }
 
+    /// Look up `id` with full error and revocation visibility.
+    /// Returns `Err` if `devices.json` could not be read (fail closed).
+    pub fn lookup_status(&self, id: &str) -> Result<DeviceLookup, String> {
+        let state = self.state.lock().unwrap();
+        let registry = state.as_ref().map_err(|why| why.clone())?;
+        if registry.is_revoked(id) {
+            return Ok(DeviceLookup::Revoked);
+        }
+        if let Some(device) = registry.devices.iter().find(|d| d.endpoint_id == id) {
+            return Ok(DeviceLookup::Live(device.clone()));
+        }
+        Ok(DeviceLookup::Unknown)
+    }
+
     /// Everything, for `devices_list`.
     pub fn list(&self) -> Result<Registry, String> {
         self.state.lock().unwrap().clone()
@@ -269,9 +293,12 @@ impl Devices {
     }
 
     /// Add a device. A revoked ID is refused unless `restore`, which lifts
-    /// its tombstone.
+    /// its tombstone. Refuses any ID currently in use as a live machine carrier key.
     pub fn add(&self, id: &str, label: &str, restore: bool) -> Result<Device, String> {
         check_id(id)?;
+        if let Some(data) = self.path.parent() {
+            apex_host::personal_remote::check_id_not_live_carrier_in_dir(data, id)?;
+        }
         let confined_epoch = self.current_confined_epoch();
         self.change(|registry| {
             if registry.is_revoked(id) {
@@ -299,6 +326,9 @@ impl Devices {
     /// write whose folder sync failed but whose file landed is `Ok` too.
     pub fn approve_pairing(&self, id: &str, label: &str, expect_revision: u64) -> Result<Device, ApproveError> {
         check_id(id)?;
+        if let Some(data) = self.path.parent() {
+            apex_host::personal_remote::check_id_not_live_carrier_in_dir(data, id)?;
+        }
         let confined_epoch = self.current_confined_epoch();
         self.change_then(true, |registry| {
             if registry.revision(id) != expect_revision {
@@ -380,6 +410,7 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("apex-daemon-devices-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst)));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        apex_host::test_support::register_isolated(&dir);
         Folder(dir)
     }
 

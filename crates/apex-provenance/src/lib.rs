@@ -806,6 +806,9 @@ fn document_key(uid: u32, data_dir: &str, name: &str) -> Result<String, String> 
                 | "assistant-conversations-v1.json"
                 | "room-authority-v1.json"
                 | "personal-machine.json"
+                | "personal-remote-inbox-v1.json"
+                | "personal-link-keys-v1.json"
+                | "personal-revoked-links-v1.json"
                 | "project-memory-v1.json"
                 | "room-runners-v1.json"
                 | "thread-git-v1.json" | "triage-reviews-v1.json"
@@ -866,6 +869,8 @@ pub fn protected(name: &str) -> bool {
             | "personal_machine_unlink"
             | "personal_machine_claim"
             | "personal_machine_allow"
+            | "personal_remote_projects_set"
+            | "personal_machine_disallow"
             | "personal_pause"
             | "personal_cancel"
             | "personal_task_lifecycle"
@@ -2453,6 +2458,35 @@ mod write_cost_bench {
                 eprintln!("{label}: entries={} journal={:.1}MB  clone {clone:.0}ms  compact_if_due {compact:.0}ms  issue+change {issue:.0}ms  total {total:.0}ms", journal.entries.len(), bytes as f64/1e6);
             }
         }
+    }
+
+    #[test]
+    fn remote_machine_ledgers_and_commands_are_protected() {
+        assert!(document_key(501, "/data", "personal-remote-inbox-v1.json").is_ok());
+        assert!(document_key(501, "/data", "personal-link-keys-v1.json").is_ok());
+        assert!(document_key(501, "/data", "personal-revoked-links-v1.json").is_ok());
+        assert!(document_key(501, "/data", "personal-remote-inbox-v2.json").is_err());
+
+        assert!(protected("personal_remote_projects_set"));
+        assert!(protected("personal_machine_disallow"));
+        assert!(!protected("personal_link_key"));
+
+        let mut journal = Journal::new();
+        for cmd in ["personal_remote_projects_set", "personal_machine_disallow"] {
+            let payload = json!({
+                "cmd": cmd,
+                "args": { "assistantId": "asst-1", "assistantHostId": "vps" },
+                "provenanceRequestId": format!("req-{cmd}")
+            });
+            let receipt = journal.issue(501, "/data", payload, true).unwrap();
+            assert!(!receipt.key.is_empty());
+        }
+        assert!(command_key(
+            501,
+            "/data",
+            &json!({ "cmd": "personal_remote_projects_set", "args": {} })
+        )
+        .is_err());
     }
 }
 

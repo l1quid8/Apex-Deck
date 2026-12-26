@@ -12,7 +12,19 @@ import type { ProjectMemoryApi } from "./projectMemory.ts";
 export type PersonalLegacyMarker = { sourceSha256: string; importedAtMs: number; originalId?: string; originalStatus?: string; verified: false };
 export type PersonalMessage = { id: string; role: "human" | "assistant" | "system"; kind: "chat" | "approval" | "result" | "update" | "helper" | "notice" | "delegation_failed"; text: string; at: number; taskId?: string; eventId?: string; reactions?: string[]; legacy?: PersonalLegacyMarker; stepCount?: number; nextSteps?: string[]; /** Drawn as a card. Only the host sets it. */ card?: AlfredCard };
 /** Alfred's saved policy, home and cards, as the host sends them (crates/apex-host/src/alfred). */
-export type { AlfredAsk, AlfredAttention, AlfredPolicyPatch } from "./generated/protocol";
+export type { AlfredAsk, AlfredAttention, AlfredPolicyPatch, AllowedRemoteProject, RemoteProjectInfo, RemoteProjectTools } from "./generated/protocol";
+export type MachineAllow = {
+  hostId: string;
+  assistantId: string;
+  assistantHostId: string;
+  folder: string;
+  linkId?: string;
+  alfredEndpointId?: string | null;
+  alfredAddrs?: string[];
+  projects?: import("./generated/protocol").AllowedRemoteProject[];
+};
+export type MachineAllows = { allows: MachineAllow[] };
+export type DisallowReceipt = { removed: boolean; cancelledTasks: string[]; detachedTasks: string[] };
 type AlfredAskId = import("./generated/protocol").AlfredAsk;
 type AlfredAttentionId = import("./generated/protocol").AlfredAttention;
 export type AlfredPolicy = { alwaysAsk: AlfredAskId[]; preferences: { id: string; text: string; createdAt: number }[]; attention: AlfredAttentionId; urgentThroughQuiet: boolean; brief: { on: boolean; at: string }; lastBriefDay: number };
@@ -122,7 +134,7 @@ export type PersonalAssistantRecord = PersonalSettings & {
   events?: { id: string; requestId: string; state: 'received' | 'processing' | 'held' | 'done' | 'failed'; error?: string; source?: { kind: string; text?: string }; receivedAt?: number }[];
   permissions?: {revision:number;grants:CapabilityGrant[];audit?:{actor:string;thread:string;request:string;operationHash:string;capability:AssistantCapability;grantIds:string[];revision:number;at:number;result:string}[]};
   rules?: StandingRule[]; facts?: Fact[]; schedules?: Schedule[]; notices?: Notice[]; costs?: CostEntry[];
-  machines?: { hostId: string; name: string; folder: string; lastSeen?: number }[];
+  machines?: { hostId: string; name: string; folder: string; lastSeen?: number; linkId?: string; os?: string; projects?: import("./generated/protocol").RemoteProjectInfo[]; threadsCapable?: boolean }[];
 };
 
 /** Versioned transaction: callers retain the revision from their editor draft. */
@@ -205,9 +217,18 @@ export type PersonalLane = {
   seeNotices?(): Promise<void>;
   /** Let the assistant run commands on this Mac, in one folder, while Deck is open here. */
   linkThisMac?(folder: string): Promise<void>;
+  /** Link this machine for Alfred threads in the brief's order (key -> remote link -> local allow, with rollback). */
+  /** Resolves to the id of the link it made, so what follows only touches that one. */
+  linkThisMachineForThreads?(folder: string): Promise<string>;
+  /** Set when either this machine or the assistant's host lacks `personal_machine_threads_v1`. */
+  machineThreadsProblem?: string;
+  /** When each linked machine was last heard from, by host id. Newer than `assistant.machines`, which doesn't redraw for it. */
+  machinesSeen?: () => Record<string, number>;
   unlinkMachine?(hostId: string): Promise<void>;
   /** This Mac's host id, when known, to tell whether it's linked. */
   localHostId?: string;
+  /** This computer's own backend on desktop, so local machine permissions work while Alfred's host is offline. */
+  localBackend?: Backend;
   connectors?(): Promise<ConnectorState[]>;
   /** Sendblue (iMessage): a second way to reach this assistant, one owner per line. */
   sendblue?(): Promise<SendblueStatus>;
@@ -272,8 +293,23 @@ export const requestId = (device: string) => `${device}:${Date.now().toString(36
 export const ASSISTANT_PROFILE = { id: "personal-assistant", display_name: "Assistant", backend: { kind: "agent", tool: "claude_code" } } as const;
 export const ASSISTANT_FOLDER = "~/apex-assistant-slice";
 
+export const PERSONAL_MACHINE_THREADS_CAPABILITY = "personal_machine_threads_v1";
+
 type Allow = { hostId: string; assistantId: string; assistantHostId: string; folder: string };
+type LinkKeyInfo = { linkId: string; publicId: string; folder?: string };
 type CommandResult = { exitCode: number; output: string };
+
+/** Update prompt when either side explicitly lacks `personal_machine_threads_v1`. */
+export function machineThreadsUpdateLine(
+  local: Pick<Backend, "supports"> | undefined,
+  localName: string,
+  remote: Pick<Backend, "supports"> | undefined,
+  remoteName: string,
+): string | undefined {
+  if (remote && remote.supports?.(PERSONAL_MACHINE_THREADS_CAPABILITY) === false) return `Update Deck on ${remoteName}`;
+  if (local && local.supports?.(PERSONAL_MACHINE_THREADS_CAPABILITY) === false) return `Update Deck on ${localName}`;
+  return undefined;
+}
 
 /** Lets this Mac run the assistant's commands in one folder. The Mac allows it, then the assistant's host records the link. */
 export async function linkThisMacOn({ local, vps, assistantId, assistantHostId, folder, assertOwner = () => {} }: {
@@ -284,6 +320,85 @@ export async function linkThisMacOn({ local, vps, assistantId, assistantHostId, 
   assertOwner();
   const linked = await vps.call<{ assistant: PersonalAssistantRecord }>("personal_machine_link", { assistantId, hostId: allow.hostId, name: isWindows ? "PC" : "Mac", folder: allow.folder });
   return { hostId: allow.hostId, assistant: linked.assistant };
+}
+
+/** Link this machine for daemon-carried Alfred threads: key -> remote link -> local allow (undo remote link if local allow fails). */
+export function thisMachineOs(platform = typeof navigator === "undefined" ? "" : `${navigator.platform} ${navigator.userAgent}`): "macos" | "windows" | "linux" {
+  return isWindows ? "windows" : /linux|x11/i.test(platform) ? "linux" : "macos";
+}
+
+export async function linkThisMachineForThreadsOn({
+  local,
+  vps,
+  assistantId,
+  assistantHostId,
+  localHostId,
+  folder,
+  alfredEndpointId,
+  alfredAddrs = [],
+  localName = { windows: "PC", linux: "Linux PC", macos: "Mac" }[thisMachineOs()],
+  remoteName = "the assistant host",
+  os = thisMachineOs(),
+  assertOwner = () => {},
+  assertVpsOwner = () => {},
+}: {
+  local: Backend;
+  vps: Backend;
+  assistantId: string;
+  assistantHostId: string;
+  localHostId: string;
+  folder: string;
+  alfredEndpointId: string;
+  alfredAddrs?: string[];
+  localName?: string;
+  remoteName?: string;
+  os?: "macos" | "windows" | "linux";
+  assertOwner?: () => void;
+  assertVpsOwner?: () => void;
+}): Promise<{ hostId: string; linkId: string; carrierId: string; assistant: PersonalAssistantRecord }> {
+  assertOwner();
+  if (vps.supports?.(PERSONAL_MACHINE_THREADS_CAPABILITY) !== true) {
+    throw new Error(`Update Deck on ${remoteName}`);
+  }
+  if (local.supports?.(PERSONAL_MACHINE_THREADS_CAPABILITY) !== true) {
+    throw new Error(`Update Deck on ${localName}`);
+  }
+  if (!alfredEndpointId.trim()) {
+    throw new Error(`Pair with ${remoteName} before linking this machine for threads.`);
+  }
+  const key = await local.call<LinkKeyInfo>("personal_link_key", { assistantId, assistantHostId, folder });
+  // The host must save the folder the way this machine writes it, or every command is refused.
+  const at = key.folder ?? folder;
+  assertOwner();
+  const linked = await vps.call<{ assistant: PersonalAssistantRecord }>("personal_machine_link", {
+    assistantId,
+    hostId: localHostId,
+    name: localName,
+    folder: at,
+    linkId: key.linkId,
+    carrierId: key.publicId,
+    os,
+  });
+  try {
+    assertOwner();
+    await local.call<Allow>("personal_machine_allow", {
+      assistantId,
+      assistantHostId,
+      folder: at,
+      linkId: key.linkId,
+      alfredEndpointId,
+      alfredAddrs,
+    });
+  } catch (error) {
+    try {
+      assertVpsOwner();
+      await vps.call("personal_machine_unlink", { assistantId, hostId: localHostId, linkId: key.linkId });
+    } catch {
+      // Preserve the original local refusal or owner-change error.
+    }
+    throw error;
+  }
+  return { hostId: localHostId, linkId: key.linkId, carrierId: key.publicId, assistant: linked.assistant };
 }
 
 /** One pass: take the operations the host hands this Mac, run each here, and post each result once. */
