@@ -8,7 +8,7 @@ permissions:
 jobs:
   journal:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -18,8 +18,27 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked -p apex-provenance --lib --bins
-      - if: runner.os != 'Windows'
+      - if: always()
         shell: bash
         run: |
-          sed -i.bak 's/self.must_rewrite = true)?;/())?;/' crates/apex-provenance/src/main_unix.rs
-          if cargo test --locked -p apex-provenance --bins disk_error; then echo "PROBE old code passes"; else echo "PROBE old code fails"; fi
+          cd crates/apex-provenance
+          probe() {
+            git diff --quiet && { echo "PROBE $1: NOT CHANGED"; return; }
+            if cargo test --locked -p apex-provenance --lib --bins > out.txt 2>&1; then echo "PROBE $1: tests still pass"
+            else echo "PROBE $1: caught by"; grep -E "^test .*FAILED|^error" out.txt || true; fi
+            git checkout -q -- src
+          }
+          sed -i.bak 's/^    match std::fs::symlink_metadata(path) {/    match if path.exists() { Ok(()) } else { Err(std::io::Error::from(std::io::ErrorKind::NotFound)) } {/' src/journal_head.rs; rm -f src/*.bak
+          probe "any error counts as missing"
+          sed -i.bak 's/^    write_note()$/    Ok(())/' src/journal_head.rs; rm -f src/*.bak
+          probe "first Windows save without a note"
+          if [ "$RUNNER_OS" != Windows ]; then
+            sed -i.bak '/atomic_with(&self.note, &note/d' src/main_unix.rs; rm -f src/*.bak
+            probe "no note with a save"
+            sed -i.bak 's/head.logged.is_some_and(|logged| logged == digest(bytes))/false/' src/journal_head.rs; rm -f src/*.bak
+            probe "missing log ignored"
+            sed -i.bak 's/logged == digest(bytes))/true)/' src/journal_head.rs; rm -f src/*.bak
+            probe "missing log refused beside any journal"
+            sed -i.bak 's/Err(e) => eprintln!("apex-provenance: The protected journal can be read.*/Err(e) => return Err(e),/' src/main_unix.rs; rm -f src/*.bak
+            probe "full disk stops the start"
+          fi
