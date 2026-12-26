@@ -496,7 +496,8 @@ final class Input {
 
   /// `beforePost` (ApexDriver Live) runs immediately before the pointer move and before every wheel event; it throws
   /// to send nothing more. `willScroll` records only the wheel events.
-  func scroll(at point: CGPoint, direction: String, amount: Int, target: WindowTarget, id: String, mode: DeliveryMode,
+  /// `lines`: how far each of the `amount` turns of the wheel goes.
+  func scroll(at point: CGPoint, direction: String, amount: Int, lines: Int32 = 3, target: WindowTarget, id: String, mode: DeliveryMode,
     willScroll: () -> Void = {}, beforePost: () throws -> Void = {}) throws {
     try InputRequest.scroll(direction: direction, amount: amount)
     try validPoint(point, target)
@@ -507,10 +508,10 @@ final class Input {
     try beforePost()
     var dy: Int32 = 0, dx: Int32 = 0
     switch direction {
-    case "up": dy = 3
-    case "down": dy = -3
-    case "left": dx = 3
-    default: dx = -3
+    case "up": dy = lines
+    case "down": dy = -lines
+    case "left": dx = lines
+    default: dx = -lines
     }
     if mode == .background {
       let pid = target.app.processIdentifier

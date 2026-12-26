@@ -119,6 +119,9 @@ protocol LiveBackend: AnyObject {
   /// in the same place, and clear of the Island (`exempt`, global top-left points).
   func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws
   func revalidateClick(view: UInt64, ref: String, exempt: [CGRect]) throws
+  /// An element of this view that nothing is done to still reads exactly as it did, in the same place. Quick: asked
+  /// right before input.
+  func stillReads(view: UInt64, ref: String) -> Bool
   /// For a Return into the field the act before it filled.
   func revalidateReturn(view: UInt64, ref: String, exempt: [CGRect]) throws
   func revalidateQuery(view: UInt64, ref: String, exempt: [CGRect], check: () throws -> Void) throws
@@ -152,6 +155,7 @@ extension LiveBackend {
   func desktop(image: Bool) -> [String: Any] { ["windows": [Any](), "apps": [Any](), "image": NSNull()] }
   var boundIsFront: Bool { false }
   var playerNeedsReveal: Bool { false }
+  func stillReads(view: UInt64, ref: String) -> Bool { false }
   func observationTiming(for view: UInt64) -> [String: Any]? { nil }
   func observeTab(_ title: LiveTabTitle, view: UInt64, from: UInt64?, exempt: [CGRect]) -> String? { nil }
   func observeItem(_ item: LiveItemRequest, view: UInt64, from: UInt64?, exempt: [CGRect]) -> String? { nil }
@@ -294,6 +298,7 @@ final class LiveSession: @unchecked Sendable {
   private var latestFrame: Frame = (0, 0)
   private var observedFrame: Frame?
   private var observedCapture: LiveCapture.ReadStamp?
+  private var observedContinuity: UInt64?
   private var maxIntent: UInt64 = 0
   /// The host's exact intent revision when its `driver/fence` carries one (optional, additive to §3.3).
   private var fenceIntent: UInt64?
@@ -421,6 +426,7 @@ final class LiveSession: @unchecked Sendable {
   private var stopping = false
   /// When this session last saw a physical event, for `driver/idle`.
   private var lastHumanAt: TimeInterval?
+  private var lastEscapeAt: TimeInterval?
 
   init(session: String, backend: LiveBackend, capture: LiveCueCapturing, config: Config = Config(),
     actionQueue: DispatchQueue = DispatchQueue(label: "live-session.actions"),
@@ -754,6 +760,7 @@ final class LiveSession: @unchecked Sendable {
     // An observation can itself take long enough to span a repaint. Only a successful
     // projection can authorize an effect, and only against the frame it started on.
     var frame = latestFrame
+    let capturedFrom = backend.captureContinuity
     let serial = cueSerial, island = islandRevision, intent = fenceIntent
     observedFrame = nil
     // A fresh observation is how the host resumes after `continue`.
@@ -886,6 +893,7 @@ final class LiveSession: @unchecked Sendable {
       // A draft can only inform a proposal. No fence can turn it into input.
       observedCapture = captureStart
       observedFrame = edit?.refreshed == false ? nil : frame
+      observedContinuity = capturedFrom == backend.captureContinuity ? capturedFrom : nil
       lock.unlock()
       return .ok(result)
     } catch let e as Refusal { return .fail(e.code) } catch { return .fail("capture_unavailable") }
@@ -1059,6 +1067,19 @@ final class LiveSession: @unchecked Sendable {
       else { return fail("refused", "bad_proposal") }
     }
     let arm = p["arm"] as? Bool == true
+    // `repaints`: a routine step on a listed control, matched by the Host in a look taken just before. The control itself
+    // is checked again below, and so are these beside it, the words that say what it acts on. A video or a cursor
+    // elsewhere in the window doesn't void it.
+    if let raw = p["repaints"] {
+      let listed: Bool = {
+        switch proposal?.verb {
+        case .click, .scroll: return true
+        default: return false
+        }
+      }()
+      guard let refs = raw as? [String], refs.count <= 12, refs.allSatisfy(LiveProposal.isRef), listed, !arm, into == nil
+      else { return fail("refused", "bad_proposal") }
+    }
     if let into {
       // Return exactly as approved, modifiers included (Shift+Return is a new line, not Send: review of e3d9064b).
       guard let ref = into as? String, LiveProposal.isRef(ref), case .pressKey(let keys) = proposal?.verb,
@@ -1100,6 +1121,8 @@ final class LiveSession: @unchecked Sendable {
     let approved = (approvedAction == id && approvedGeneration == binding.planningGeneration
         && binding.planningGeneration == generation)
       || (autopilotFence && fenceOpen && !takeoverLatched && cueAction == nil)
+    // What a person approved is still exactly the picture they saw.
+    let beside = autopilotFence && approvedAction != id ? p["repaints"] as? [String] : nil
     if spends { approvedAction = nil; approvedGeneration = nil; autopilotFence = false }
     // The Host's Return spends the edit's arming; any other act voids it. Taken before any refusal below, so a
     // refused or failed Return can never be tried again.
@@ -1163,9 +1186,11 @@ final class LiveSession: @unchecked Sendable {
       }
       return backend.captureContinuity == native.continuity
     }
+    let continuity = observedContinuity
     func holds(_ expected: Frame, _ live: Frame) -> Bool {
       expected.generation == live.generation && continuous()
-        && (native?.rechecksNativeState == true || expected.revision == live.revision)
+        && (native?.rechecksNativeState == true || expected.revision == live.revision
+          || beside != nil && continuity != nil && backend.captureContinuity == continuity)
     }
     guard let decisionFrame = observedFrame, holds(decisionFrame,latestFrame) else {
       fenceOpen = false
@@ -1203,7 +1228,7 @@ final class LiveSession: @unchecked Sendable {
       act = .replace(ref: ref, text: typed)
     case .typeText(let ref, let typed):
       // Second, independent check; the multi-line rule applies to this verb only.
-      guard LivePolicy.typeTextOK(typed) else { return fail("refused", "bad_value") }
+      guard LivePolicy.typeTextOK(typed) || ref == nil && typed == LivePolicy.newLine else { return fail("refused", "bad_value") }
       act = .typeText(ref: ref, text: typed)
     case .typeTextAt(let at, let typed):
       guard LivePolicy.typeTextOK(typed) else { return fail("refused", "bad_value") }
@@ -1265,7 +1290,18 @@ final class LiveSession: @unchecked Sendable {
       let final = gate()
       guard final.open else { return fail("refused", "fence_closed") }
       guard holds(decisionFrame,final.frame) else { return fail("stale", "frame_changed") }
+      // The picture in which the words beside the control were last read: the look the step was chosen on, then again
+      // after each repaint. Once each, so that the last checks of the control itself are not left behind by slower reads.
+      var reread: UInt64? = decisionFrame.revision
       let changed = try backend.deliver(act, view: view, id: id) { sent in
+        // Read before the gate, so Stop or a takeover during these reads still counts.
+        if !sent, let beside {
+          let picture = gate().frame.revision
+          if reread != picture {
+            guard beside.allSatisfy({ backend.stillReads(view: view, ref: $0) }) else { throw LiveNotDelivered(code: "target_changed") }
+            reread = picture
+          }
+        }
         let current = gate()
         guard current.open else { throw LiveNotDelivered(code: "fence_closed") }
         // The capture producer advances before its notification reaches the session.
@@ -1490,15 +1526,15 @@ final class LiveSession: @unchecked Sendable {
   private func idle(_ p: [String: Any]) -> Reply {
     guard p.count == 1 else { return .end }
     lock.lock()
-    let last = lastHumanAt
+    let last = lastHumanAt, lastEscape = lastEscapeAt
     let isBound = bound
     let escaped = escapedWhileHeld
     lock.unlock()
-    let ms: Int
-    if config.held() { ms = 0 }
-    else if let last { ms = Int(min(max(config.uptime() - last, 0), 86_400) * 1000) }
-    else { ms = 86_400_000 }
-    return .ok(["idle_ms": ms, "front": isBound && backend.boundIsFront, "escaped": escaped])
+    let since = { [config] (at: TimeInterval?) -> Int in
+      at.map { Int(min(max(config.uptime() - $0, 0), 86_400) * 1000) } ?? 86_400_000
+    }
+    return .ok(["idle_ms": config.held() ? 0 : since(last), "front": isBound && backend.boundIsFront, "escaped": escaped,
+      "escape_ms": since(lastEscape)])
   }
 
   // MARK: driver/navigate
@@ -1688,6 +1724,7 @@ final class LiveSession: @unchecked Sendable {
     lock.lock()
     // Before every guard: `driver/idle` counts each physical event, whatever the session is doing.
     lastHumanAt = config.uptime()
+    if e.kind == .key, e.keyCode == 53, !e.isKeyUp { lastEscapeAt = lastHumanAt }
     // Escape while a task is held closes no fence, but it means "don't go on by yourself": `driver/idle` says so.
     if takeoverLatched, e.kind == .key, e.keyCode == 53, !e.isKeyUp { escapedWhileHeld = true }
     // An approved action not yet spent is live: real input between ⌘↵ and the act takes over and voids it

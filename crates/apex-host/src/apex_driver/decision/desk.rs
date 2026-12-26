@@ -62,6 +62,14 @@ impl Desk {
         self.windows.iter().find(|w| w.id == id)
     }
 
+    /// The window named after the item `name` that wasn't there in `was`.
+    pub(super) fn shows(&self, name: &str, was: &Desk) -> Option<Win> {
+        let stem = |s: &str| s.trim().rsplit_once('.').map_or(s.trim(), |(stem, _)| stem).to_lowercase();
+        let new = |w: &&Win| was.windows.iter().all(|x| (x.pid, x.window) != (w.pid, w.window));
+        let name = stem(name);
+        self.windows.iter().filter(new).find(|w| !name.is_empty() && (stem(&w.title) == name || w.title.to_lowercase().starts_with(&name))).cloned()
+    }
+
     /// The text list for the planner. No pid, bundle or window number: it can't name what it isn't given.
     pub(super) fn for_model(&self) -> Value {
         let windows: Vec<Value> = self

@@ -847,6 +847,8 @@ impl Goal {
 pub(super) struct Core {
     pub session: String,
     pub planning_generation: u64,
+    /// When this generation began.
+    pub begun: std::time::Instant,
     pub intent_revision: u64,
     pub next_view: u64,
     pub effects: u32,
@@ -916,6 +918,12 @@ impl Core {
 
     /// Something was seen to go in, or the person said to go on: automatic resume starts counting again.
     pub(super) fn resumes_reset(&mut self) { self.resumes = 0; }
+
+    /// The person asked for this, or said to go on. An Escape from before that no longer counts.
+    pub(super) fn asked_again(&mut self) {
+        self.resumes_reset();
+        self.begun = std::time::Instant::now();
+    }
 
     /// Every act this session sent, settled or not.
     pub(super) fn acts_sent(&self) -> u32 { self.effects.saturating_add(self.unresolved_effects) }
@@ -1002,6 +1010,7 @@ impl Core {
             submit: Submit::None,
             steps_done: 0,
             step_tried: false,
+            begun: std::time::Instant::now(),
             pending_step: false,
             unproven: false,
             blind_scroll: false,
@@ -1154,10 +1163,8 @@ impl Preview {
                 self.phase = Paused;
                 effect = Some(Effect::Interrupt);
             }
-            (Paused | Ready, "mute") => {
-                self.muted = true;
-                effect = Some(Effect::Interrupt);
-            }
+            // Only the microphone goes off: speech stops a running task by itself (`onset`).
+            (Paused | Ready, "mute") => self.muted = true,
             (Paused | Ready, "unmute") => self.muted = false,
             (Ready, "text" | "goal") => {
                 let app = match (request.app_pid, request.app_bundle) {

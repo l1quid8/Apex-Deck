@@ -402,6 +402,8 @@ mod live {
             "driver/cue" => json!({"pending":p["pending"]}),
             "driver/act" => json!({"action_id":p["binding"]["action_id"],"view":p["binding"]["view"],
                 "status":"verified","effects":1,"detail":"selection_changed","next_view":null}),
+            // Someone is busy at the Mac, so a task they took over stays held, but nobody has pressed Escape.
+            "driver/idle" => json!({"idle_ms":0,"front":false,"escaped":false,"escape_ms":86_400_000}),
             _ => json!({}),
         })
     }
@@ -1306,6 +1308,28 @@ mod live {
         assert_eq!(last_text(&done), "Opened TextEdit, but I couldn't work in its window");
         assert_eq!(r.decider.calls.load(Ordering::SeqCst), 0);
         assert_eq!(r.count("driver/act"), 0);
+    }
+
+    /// Independent review, 2026-12-22: Escape while the app was still opening was seen by nobody, and the rest went ahead.
+    #[tokio::test]
+    async fn escape_while_an_app_opens_stops_what_comes_after() {
+        for escapes in [false, true] {
+            let inner = launch_reply(json!({"app":"TextEdit","bundle_id":"com.apple.TextEdit"}), "com.apple.TextEdit");
+            let pressed: Arc<StdMutex<Option<std::time::Instant>>> = Default::default();
+            let reply: Arc<Reply> = Arc::new(move |m, p| {
+                if m == "driver/navigate" && escapes { *pressed.lock().unwrap() = Some(std::time::Instant::now()) }
+                match *pressed.lock().unwrap() {
+                    Some(at) if m == "driver/idle" => Some(json!({"idle_ms":0,"front":true,"escaped":false,"escape_ms":at.elapsed().as_millis() as u64})),
+                    _ => inner(m, p),
+                }
+            });
+            let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, "open TextEdit and click the blue adapter").await;
+            let done = r.app.goal_over().await;
+            assert_eq!((r.count("driver/navigate"), r.count("driver/act")), (1, usize::from(!escapes)), "{done:?}");
+            if escapes { assert_eq!(last_text(&done), "Stopped, because you pressed Escape") }
+        }
     }
 
     #[tokio::test]
@@ -6074,7 +6098,7 @@ mod live {
     }
 
     const UNCLEAR: &str = "I couldn't tell exactly what to do around Return, so I didn't do anything. Ask for one step and Return, like type “hi” and press enter";
-    const CLICK_RETURN: &str = "I can't press Return right after a click, because I can't confirm where it would go, so I didn't do anything. Type something and press enter instead, like type “hi” and press enter";
+    const CLICK_RETURN: &str = "I can't confirm where Return would go right after a click, so I didn't do anything. Try something like type “hi” and press enter";
 
     /// A request's shape, compactly: "free", "draft", "unclear", or its steps ("key:minus>return",
     /// "return>click:ok", "typed:v1>shift+return"; a click lists every reading of its name with "|").

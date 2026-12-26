@@ -6,6 +6,7 @@
 //! says, along with what they ruled out and the fields they fill in themselves. The planner is told why, and may ask them.
 //! Word lists here can only make a step need the person's word. A name nobody listed needs it too.
 use super::consent::{self, Asks, Kind, Name};
+use apex_core::computer_live::Cursor;
 use super::{fold_keys, is_neg, is_return, is_text_box, label_words, submits, Element, Observation, Verb};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,10 +31,10 @@ impl Risk {
     }
 }
 
-/// Where the keyboard is, as far as this task has proved. The helper confirms typing by reading the box back, and
-/// nothing else says where the cursor is: a click into a box, a selected row or an arrow key comes back unconfirmed.
-/// So only confirmed typing sets it. Any other act, a takeover and Continue make it `Unknown`, and an unknown cursor
-/// never types over anything, sends or steers by itself.
+/// Where the keyboard is. A task remembers what it proved: the helper confirms typing by reading the box back, while a
+/// click into a box, a selected row or an arrow key comes back unconfirmed, so only confirmed typing sets it, and any
+/// other act, a takeover and Continue make it `Unknown`. What the look a step is judged on shows comes first
+/// ([`Caret::now`]). An unknown cursor never types over anything, sends or steers by itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) enum Caret {
     #[default]
@@ -44,11 +45,37 @@ pub(super) enum Caret {
     Text(String),
     /// This task selected text, so typing would replace it.
     Selected,
+    /// The look shows it in this box (its ref) with nothing selected, so typing adds to what is there. This task didn't
+    /// put the text there.
+    In(String),
+    /// In a list, where the arrows pick.
+    List,
+    /// In a box only the person fills in.
+    Secret,
 }
 
 pub(super) fn box_key(e: &Element) -> String { format!("{}\u{1f}{}", e.role, e.label) }
 
+/// The element that has the keyboard on this look.
+pub(super) fn focused(obs: &Observation) -> Option<&Element> { obs.elements.iter().find(|e| e.focused) }
+
 impl Caret {
+    /// Where the keyboard is on this look. `self`: what this task proved, which counts where the look says nothing.
+    pub(super) fn now(&self, obs: &Observation) -> Caret {
+        let Some(e) = focused(obs) else {
+            // Another box of the same name would pass for the proved one.
+            let mine = |key: &String| obs.elements.iter().filter(|e| box_key(e) == *key).count() < 2;
+            return match self { Caret::Text(key) if !mine(key) => Caret::Unknown, known => known.clone() };
+        };
+        if secret_box(e) { return Caret::Secret }
+        if LISTS.contains(&e.role.as_str()) { return Caret::List }
+        if !is_text_box(e) { return Caret::Unknown }
+        let plain = e.value.as_deref().is_some_and(str::is_empty) || e.caret.is_some_and(Cursor::plain);
+        if *self == Caret::Selected && !plain { return Caret::Selected }
+        if lookup_box(e) { return Caret::Lookup }
+        let typed = *self == Caret::Text(box_key(e));
+        if typed && (plain || e.caret.is_none()) { self.clone() } else if plain { Caret::In(e.element_ref.clone()) } else { Caret::Unknown }
+    }
     /// Where a confirmed act leaves the keyboard. `self` is where it was before.
     pub(super) fn after(self, verb: &Verb, target: Option<&Element>) -> Caret {
         match (verb, target) {
@@ -65,7 +92,7 @@ impl Caret {
 }
 
 /// Keys that move a cursor or a selection. On a slider, a menu or a set of choices the same keys change it.
-fn moves(keys: &str) -> bool {
+pub(super) fn moves(keys: &str) -> bool {
     keys.split('+').all(|k| matches!(k, "shift" | "option" | "cmd" | "up" | "down" | "left" | "right" | "home" | "end"))
         && !matches!(keys, "shift" | "option" | "cmd")
 }
@@ -130,6 +157,8 @@ const DIALS: &[&str] = &["AXSlider", "AXIncrementor", "AXStepper", "AXColorWell"
 const CHOICES: &[&str] = &["AXRadioButton", "AXMenuItem", "AXSegmentedControl"];
 const OPENERS: &[&str] = &["AXPopUpButton", "AXMenuButton", "AXMenuBarItem", "AXDisclosureTriangle"];
 const SELECTS: &[&str] = &["AXRow", "AXCell", "AXOutlineRow", "AXTab"];
+/// Where the arrows move the selection from one item to the next.
+const LISTS: &[&str] = &["AXOutline", "AXTable", "AXBrowser"];
 const CONTENT: &[&str] = &["AXLink", "AXStaticText", "AXImage", "AXHeading"];
 /// Prohibited on words that carry no object of their own ("don't click Save" forbids Save, not clicking).
 const PLAIN_VERBS: &[&str] = &["press", "click", "type", "hit", "tap", "do", "anything", "something", "button", "key", "yet",
@@ -166,6 +195,25 @@ fn looks_only(words: &[String]) -> bool {
     }) || matches!(words, [one] if matches!(one.as_str(), "cancel" | "dismiss"))
 }
 
+/// Words before an app's name that make it an app and not a thing.
+const OPENS_IT: &[&str] = &["open", "opening", "launch", "start", "use", "using", "to"];
+const INSIDE: &[&str] = &["in", "inside", "within", "into", "from"];
+
+/// The word before the one at `at`, past "the".
+fn leads(list: &[String], at: usize) -> &str {
+    list[..at].iter().rev().map(String::as_str).find(|w| *w != "the").unwrap_or("")
+}
+
+/// A word split where a name may be written either way ("Text-Edit").
+fn pieces(word: &str) -> impl Iterator<Item = String> + '_ {
+    word.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string)
+}
+
+/// The window's own list of pages: picking one only shows it. A button that does something is neither.
+fn page_item(e: &Element, words: &[String]) -> bool {
+    e.sidebar && !words.is_empty() && !acts(words) && (matches!(e.role.as_str(), "AXButton" | "AXStaticText") || SELECTS.contains(&e.role.as_str()))
+}
+
 /// The name starts like something that happens, not something to look at.
 fn acts(words: &[String]) -> bool {
     words.first().is_some_and(|w| ACTS.contains(&w.as_str()) || ENDS.contains(&w.as_str()) && words.len() > 1)
@@ -190,17 +238,18 @@ fn file_name(label: &str) -> bool {
 fn heavy(role: &str, label: &str) -> bool {
     let words = label_words(label);
     let Some(first) = words.first().map(String::as_str) else { return false };
-    if HEAVY_FIRST.contains(&first) { return true }
+    let selects = SELECTS.contains(&role);
+    let file = selects && file_name(label);
+    if HEAVY_FIRST.contains(&first) && !file { return true }
     if ENDS.contains(&first) && words.len() > 1
         && !words[1..].iter().all(|w| PIECES.contains(&w.as_str()) || FILLER.contains(&w.as_str())) { return true }
-    let selects = SELECTS.contains(&role);
     let content = CONTENT.contains(&role) || selects;
     let long = words.len() > if selects { 3 } else { 6 };
-    let file = selects && file_name(label);
+    // "report.pdf" is one word.
+    let noun = |w: &str| NOUNS.contains(&w) || file && w.split_once('.').is_some_and(|(name, _)| NOUNS.contains(&name));
     words.iter().enumerate().any(|(i, w)| {
         let led = i > 0 && matches!(words[i - 1].as_str(), "to" | "and" | "please" | "now" | "then" | "&");
-        heavy_word(w) && (!content || !long && !NOUNS.contains(&w.as_str()) || i == 0 && !(file && NOUNS.contains(&w.as_str()))
-            || long && i == 1 && !NOUNS.contains(&w.as_str()) || led && !selects)
+        heavy_word(w) && (!content || !long && !noun(w) || i == 0 && !(file && noun(w)) || long && i == 1 && !noun(w) || led && !selects)
     })
 }
 
@@ -242,6 +291,9 @@ pub(super) struct Rules {
     /// The person wants to know something. Nothing they name is then a thing to change.
     question: bool,
     forbidden: Vec<String>,
+    /// What was turned down and what wasn't, word by word in order. An empty word parts one stretch from the next.
+    denied: Vec<String>,
+    wished: Vec<String>,
     no_send: bool,
     no_change: bool,
     /// This message answers a question ApexDriver showed.
@@ -570,6 +622,7 @@ impl Rules {
             // "Don't save/publish it", "don't check-in yet".
             let clause = clause.replace('/', " or ").replace('-', " ");
             let words: Vec<&str> = clause.split_whitespace().collect();
+            for list in [&mut rules.wished, &mut rules.denied] { list.push(String::new()) }
             // "if it isn't playing" is a condition for the planner to check, not a prohibition.
             let first = words.iter().find(|w| !matches!(**w, "and" | "but" | "then" | "so"));
             if first.is_some_and(|w| matches!(*w, "if" | "when" | "unless" | "while" | "where")) { continue }
@@ -579,6 +632,8 @@ impl Rules {
                 // "I don't need this any more so please delete it".
                 if matches!(*word, "but" | "then" | "so" | "please" | "because") { on = false; continue }
                 if *word == "unsent" { rules.no_send = true; continue }
+                if turns_down(&words, i).is_some() { for list in [&mut rules.wished, &mut rules.denied] { list.push(String::new()) } }
+                else if on { rules.denied.extend(pieces(word)) } else { rules.wished.extend(pieces(word)) }
                 if let Some(firm) = turns_down(&words, i) {
                     // "don't forget to send it" asks for it.
                     (on, act) = (firm && words.get(i + 1) != Some(&"forget"), false);
@@ -586,6 +641,17 @@ impl Rules {
                 }
                 let word = word.trim_matches(|c: char| !c.is_alphanumeric());
                 if !on || word.is_empty() || FILLER.contains(&word) || PLAIN_VERBS.contains(&word) || is_neg(word) { continue }
+                if let Some(name) = word.strip_prefix('v').and_then(|n| n.parse::<usize>().ok()).and_then(|n| quoted.get(n.checked_sub(1)?)) {
+                    // Quoted text in a prohibition is a name only where something is pressed or opened.
+                    let verb = words[..i].iter().rev().find(|w| !FILLER.contains(*w)).copied().unwrap_or("");
+                    if matches!(verb, "click" | "press" | "tap" | "hit" | "select" | "open" | "choose" | "pick" | "use" | "touch" | "launch" | "start") {
+                        let name: Vec<String> = label_words(name).iter().flat_map(|w| pieces(w)).filter(|w| !FILLER.contains(&w.as_str())).collect();
+                        rules.forbidden.extend(name.iter().map(|w| stem(w).to_string()));
+                        rules.denied.pop();
+                        rules.denied.extend(name);
+                    }
+                    continue;
+                }
                 let another = words[..i].iter().rev().find(|w| !FILLER.contains(*w) || matches!(**w, "and" | "or")).is_some_and(|w| matches!(*w, "and" | "or" | "nor"));
                 if act && !another { continue }
                 act |= consent::act(word);
@@ -614,6 +680,31 @@ impl Rules {
     pub(super) fn names(&self, app: &str) -> bool {
         let words = label_words(app);
         !words.is_empty() && words.iter().all(|w| self.spoken.contains(w))
+    }
+
+    /// The person asks to work in this app: "open Notes", "in Notes". Part of its name will do ("in Brave").
+    fn asks_for(&self, app: &str) -> bool {
+        let name: Vec<String> = label_words(app).iter().flat_map(|w| pieces(w)).collect();
+        (0..self.wished.len()).any(|at| (OPENS_IT.contains(&leads(&self.wished, at)) || INSIDE.contains(&leads(&self.wished, at)))
+            && (!name.is_empty() && self.wished[at..].starts_with(&name) || name.len() > 1 && name.contains(&self.wished[at])))
+    }
+
+    /// The person said not to work in this app. "Don't touch any settings" says nothing about System Settings, and "don't
+    /// move anything in Finder" nothing against looking there for someone who `asked` for Finder.
+    fn bars(&self, app: &str, asked: bool) -> bool {
+        let name: Vec<String> = label_words(app).iter().flat_map(|w| pieces(w)).collect();
+        let d = &self.denied;
+        let ruled = |w: &String| name.contains(w) && !FILLER.contains(&w.as_str()) && self.forbidden.iter().any(|f| f == stem(w));
+        (0..d.len()).any(|at| {
+            let whole = name.len() > 1 && d[at..].starts_with(&name);
+            if !(ruled(&d[at]) || whole && name.iter().any(ruled)) { return false }
+            match leads(d, at) {
+                w if OPENS_IT.contains(&w) => true,
+                w if INSIDE.contains(&w) => !asked,
+                "any" | "my" | "your" | "his" | "her" | "their" | "these" | "those" | "other" => whole,
+                w => whole || name.len() == 1 || !matches!(stem(w), "chang" | "modify" | "edit" | "alter" | "touch"),
+            }
+        })
     }
 
     fn says(&self, words: &[&str]) -> bool {
@@ -671,6 +762,8 @@ impl Rules {
 fn looks(rules: &[Rules], e: &Element, scene: &Scene<'_>) -> bool {
     let (role, words, name) = (e.role.as_str(), label_words(&e.label), Name::read(&e.label));
     if SWITCHES.contains(&role) || DIALS.contains(&role) { return false }
+    // In Finder a press on a row only selects it, whatever it is called.
+    if SELECTS.contains(&role) && scene.finder() { return true }
     if name.declines && !heavy_end(&words) { return true }
     // A mail's Forward, not a browser's.
     let forwards = words.len() == 1 && words[0] == "forward" && scene.obs.elements.iter().any(|e| Name::read(&e.label).answers() && !e.label.eq_ignore_ascii_case("forward"));
@@ -680,11 +773,13 @@ fn looks(rules: &[Rules], e: &Element, scene: &Scene<'_>) -> bool {
     let still = rules.iter().any(|r| r.no_change);
     if still {
         // Looking around only: no row that may be a setting, nothing that plays, hides or rearranges.
-        return OPENERS.contains(&role) || role == "AXTab" || role == "AXLink" && !acts(&words) && a_place(&e.label)
+        return OPENERS.contains(&role) || role == "AXTab" || page_item(e, &words)
+            || role == "AXLink" && !acts(&words) && a_place(&e.label)
             || !words.is_empty() && words.iter().all(|w| LOOK.contains(&w.as_str()) && !ADJUSTS.contains(&w.as_str()));
     }
     let mine = |look: bool| rules.iter().any(|r| r.named(&e.label, look));
     if CHOICES.contains(&role) { return !acts(&words) && mine(true) }
+    if page_item(e, &words) { return true }
     // With a message waiting to go, a short name nobody knows may be the button that sends it.
     let unsure = scene.typed && words.len() <= 3 && !looks_only(&words) && !mine(true);
     OPENERS.contains(&role) || SELECTS.contains(&role) || looks_only(&words) || !acts(&words) && mine(true)
@@ -845,7 +940,8 @@ fn key(rules: &[Rules], keys: &str, scene: &Scene<'_>) -> Verdict {
         };
     }
     let bare = keys.rsplit('+').next().unwrap_or(keys);
-    let typing = matches!(caret, Caret::Text(_) | Caret::Lookup);
+    let proved = matches!(caret, Caret::Text(_) | Caret::Lookup);
+    let typing = proved || matches!(caret, Caret::In(_));
     if matches!(bare, "delete" | "forwarddelete") {
         if rules.iter().any(|r| r.forbidden.iter().any(|w| matches!(w.as_str(), "delet" | "remov"))) { return Risk::Never("the person said not to change that").into() }
         // As the button would be: "Delete", or the ones that can't be undone.
@@ -865,12 +961,15 @@ fn key(rules: &[Rules], keys: &str, scene: &Scene<'_>) -> Verdict {
     if moves(keys) {
         // In Finder this opens what is selected.
         if finder && keys == "cmd+down" { return if tells(&["open"]) { Verdict::asked("open", true) } else { Risk::Never(NOT_ASKED).into() } }
+        // This only shows the folder around this one.
+        if finder && keys == "cmd+up" { return Risk::Routine.into() }
+        let picks = *caret == Caret::List && !keys.split('+').any(|k| matches!(k, "cmd" | "option"));
         // In a list it moves the selection. On a slider or a menu it changes something.
-        return if typing || finder && !no_change { Risk::Routine } else { Risk::Never("that could change a setting. Click what you need instead") }.into();
+        return if typing || picks || finder && !no_change { Risk::Routine } else { Risk::Never("that could change a setting. Click what you need instead") }.into();
     }
     // Tab right after typing can take a suggestion nobody asked for.
     if matches!(keys, "tab" | "shift+tab") {
-        return if typing { Risk::Never("that could take a suggestion the person didn't ask for. Click the next box instead") } else { Risk::Routine }.into();
+        return if proved { Risk::Never("that could take a suggestion the person didn't ask for. Click the next box instead") } else { Risk::Routine }.into();
     }
     if matches!(keys, "pageup" | "pagedown" | "escape") { return Risk::Routine.into() }
     // A question names a shortcut's effect without asking for it.
@@ -908,18 +1007,21 @@ fn key(rules: &[Rules], keys: &str, scene: &Scene<'_>) -> Verdict {
 }
 
 fn typing(rules: &[Rules], verb: &Verb, e: Option<&Element>, scene: &Scene<'_>) -> Verdict {
-    if e.is_some_and(secret_box) { return Risk::Never(SECRETS).into() }
+    if e.map_or(*scene.caret == Caret::Secret, secret_box) { return Risk::Never(SECRETS).into() }
     let caret = scene.caret;
     // Another box of the same name would pass for the one typed in.
-    let here = |e: &Element| *caret == Caret::Text(box_key(e)) && scene.obs.elements.iter().filter(|o| box_key(o) == box_key(e)).count() < 2;
+    let here = |e: &Element| *caret == Caret::Text(box_key(e)) && (e.focused || scene.obs.elements.iter().filter(|o| box_key(o) == box_key(e)).count() < 2);
+    // A plain cursor in text somebody else wrote: adding there loses nothing, but what is there would go along with a message.
+    let tells = |verbs: &[&str]| rules.iter().any(|r| r.asks.tells(verbs));
+    let beside = |e: &Element| *caret == Caret::In(e.element_ref.clone()) && (!holds_text(e) || !rules.iter().any(|r| r.asks.sends()));
     let looks = e.map_or(*caret == Caret::Lookup, lookup_box);
     if !looks && rules.iter().any(|r| r.no_change) { return Risk::Never(NO_CHANGE).into() }
     // Typing replaces whatever is selected, and focusing a box keeps its selection. So a box that already holds text, or
     // one that can't be read, is only added to after this task put a plain cursor in it, or when that is what was asked.
     let safe = looks || match e {
         Some(e) if e.value.as_deref().is_some_and(|v| v.trim().is_empty()) => true,
-        Some(e) => !matches!(verb, Verb::ReplaceField { .. }) && here(e),
-        None => matches!(caret, Caret::Text(_)),
+        Some(e) => !matches!(verb, Verb::ReplaceField { .. }) && (here(e) || beside(e)),
+        None => matches!(caret, Caret::Text(_)) || focused(scene.obs).is_some_and(beside),
     };
     if safe { return Risk::Routine.into() }
     // Which box may lose its text: the one they named, or the only one that has any.
@@ -930,7 +1032,6 @@ fn typing(rules: &[Rules], verb: &Verb, e: Option<&Element>, scene: &Scene<'_>) 
         _ => false,
     };
     if !mine { return Risk::Never(WOULD_OVERWRITE).into() }
-    let tells = |verbs: &[&str]| rules.iter().any(|r| r.asks.tells(verbs));
     // Someone else's draft in a message box is never added to by a request to send something. A one-line box often selects
     // all it holds when it takes the keyboard, so adding there could replace it.
     let line = e.is_some_and(|e| e.role != "AXTextArea");
@@ -943,6 +1044,7 @@ fn typing(rules: &[Rules], verb: &Verb, e: Option<&Element>, scene: &Scene<'_>) 
 pub(super) fn judge(rules: &[Rules], verb: &Verb, target: Option<&Element>, scene: &Scene<'_>, id: &str) -> Verdict {
     match (verb, target) {
         (Verb::Click { .. } | Verb::ClickAt { .. }, Some(e)) => press(rules, e, scene, id),
+        (Verb::OpenItem { .. }, Some(e)) => open_item(rules, e),
         (Verb::Scroll { .. } | Verb::ScrollAt { .. }, _) => Risk::Routine.into(),
         (Verb::PressKey { keys }, _) => {
             let verdict = key(rules, keys, scene);
@@ -951,6 +1053,35 @@ pub(super) fn judge(rules: &[Rules], verb: &Verb, target: Option<&Element>, scen
         (Verb::TypeText { .. } | Verb::TypeTextAt { .. } | Verb::ReplaceField { .. }, e) => typing(rules, verb, e, scene),
         _ => Risk::Never(NOT_ASKED).into(),
     }
+}
+
+/// Opening a listed item, by the name it shows. Showing a folder or a document changes nothing; anything else opening does
+/// (a program, an installer) needs their word.
+fn open_item(rules: &[Rules], e: &Element) -> Verdict {
+    if rules.iter().any(|r| r.rules_out(&e.label)) { return Risk::Never(RULED_OUT).into() }
+    if e.actions.iter().any(|a| matches!(a.as_str(), "open_folder" | "open_document")) { return Risk::Routine.into() }
+    let named = rules.iter().any(|r| r.asks.tells(&["open", "launch", "start", "run", "play", "view", "show", "read"]) && r.named(&e.label, false));
+    if named { Verdict::asked("open", true) } else { Risk::Never(NOT_ASKED).into() }
+}
+
+/// What a press on a list's row picks, when the row has no name of its own: `words` are what can be read in it. One with
+/// a line or two is a choice, so all of it says what the press may do. One with more shows a thing, such as a message,
+/// and only its title counts. Returns the words that decided it too.
+pub(super) fn row(rules: &[Rules], e: &Element, words: &[&str], scene: &Scene<'_>, id: &str) -> (Verdict, String) {
+    let named = |w: &str| Element { label: w.into(), value: None, ..e.clone() };
+    let title = words.first().copied().unwrap_or_default();
+    let (mut verdict, mut why) = (press(rules, &named(title), scene, id), title);
+    if scene.finder() { return (verdict, why.to_string()) }
+    for w in &words[1.min(words.len())..] {
+        let (few, short) = (words.len() <= 2, label_words(w).len() <= 3);
+        let does = few && (heavy(&e.role, w) || acts(&label_words(w))) || short && Name::read(w).pays && (till(scene.obs) || priced(scene.obs));
+        let one = if does { press(rules, &named(w), scene, id) }
+            else if few && rules.iter().any(|r| r.rules_out(w)) { Risk::Never(RULED_OUT).into() }
+            else { continue };
+        let worst = verdict.clone().worst(one);
+        if worst != verdict { (verdict, why) = (worst, w) }
+    }
+    (verdict, why.to_string())
 }
 
 /// Escape can throw a draft away: not while this task has unsaved typing, or any box that does more than look things up
@@ -967,18 +1098,29 @@ fn escape(rules: &[Rules], scene: &Scene<'_>) -> Verdict {
 /// happen twice (two in the cart, two copies).
 pub(super) fn harmless_twice(e: &Element) -> bool {
     let (role, words) = (e.role.as_str(), label_words(&e.label));
-    is_text_box(e) || OPENERS.contains(&role) || SELECTS.contains(&role) || CHOICES.contains(&role)
+    is_text_box(e) || page_item(e, &words) || OPENERS.contains(&role) || SELECTS.contains(&role) || CHOICES.contains(&role)
         || looks_only(&words) || CONTENT.contains(&role) && !acts(&words)
 }
 
 pub(super) const TWICE: Risk = Risk::Never(ENOUGH);
+
+/// The person ruled out working in this app: the newest message that speaks of the app decides.
+pub(super) fn app_out(rules: &[Rules], app: &str) -> bool {
+    let mut out = false;
+    let mut asked = false;
+    for r in rules {
+        asked |= r.asks_for(app);
+        if r.bars(app, asked) { out = true } else if r.asks_for(app) { out = false }
+    }
+    out
+}
 
 /// Opening an app, or bringing it forward, only shows it. The person may have ruled it out; and a shell or a tool that
 /// can undo the Mac opens only when they name it.
 pub(super) fn open_app(rules: &[Rules], name: &str) -> Risk {
     let named = rules.iter().any(|r| r.names(name));
     let words = label_words(name);
-    if rules.iter().any(|r| r.rules_out(name)) { return Risk::Never(RULED_OUT) }
+    if app_out(rules, name) { return Risk::Never(RULED_OUT) }
     let guarded = words.iter().any(|w| SHELLS.contains(&w.as_str())) || NAMED_ONLY.contains(&words.join(" ").as_str());
     if guarded && !named { Risk::Never("the person didn't name that app. Ask them first") } else { Risk::Routine }
 }
@@ -989,7 +1131,7 @@ mod tests {
 
     fn el(role: &str, label: &str, value: Option<&str>) -> Element {
         Element { element_ref: "e1".into(), role: role.into(), label: label.into(), enabled: true, frame: [0, 0, 9, 9],
-            value: value.map(str::to_string), actions: vec!["press".into()] }
+            value: value.map(str::to_string), actions: vec!["press".into()], sidebar: false, focused: false, selected: false, caret: None, lines: false }
     }
     fn look_at(app: &str, elements: Vec<Element>) -> Observation {
         Observation { view: 1, scene: 1, app: app.into(), window_title: app.into(), image_size: [9, 9], elements, image: None, withheld: None }

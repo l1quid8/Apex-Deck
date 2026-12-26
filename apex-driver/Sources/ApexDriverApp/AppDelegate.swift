@@ -94,18 +94,17 @@ enum DriverAgentMenu {
 public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     #if APEX_DRIVER_PRACTICE
     private let controller = PracticeRuntime.controller()
-    private var practiceDisplays: [PracticeDisplay] = []
-
-    private func displays() -> [PracticeDisplay] {
-        NSScreen.screens.map { screen in
-            let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
-            return PracticeDisplay(id: number?.uint32Value ?? 0, frame: screen.frame,
-                                   visible: screen.visibleFrame, scale: screen.backingScaleFactor)
-        }
-    }
     #else
     private let controller = IslandController()
     #endif
+    private var placed: [DisplayPlace] = []
+    private func displays() -> [DisplayPlace] {
+        NSScreen.screens.map { screen in
+            let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+            return DisplayPlace(id: number?.uint32Value ?? 0, frame: screen.frame,
+                                visible: screen.visibleFrame, scale: screen.backingScaleFactor)
+        }
+    }
     private let loginItem = LoginItemManager()
     private lazy var registrar = ShortcutRegistrar { [weak self] in self?.shortcutPressed() }
     private var panel: IslandPanel?
@@ -183,12 +182,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     public func applicationDidChangeScreenParameters(_ notification: Notification) {
-        #if APEX_DRIVER_PRACTICE
         let current = displays()
-        if PracticeDisplay.onlyDockInsetChanged(from: practiceDisplays, to: current) {
-            practiceDisplays = current
-            return
-        }
+        if DisplayPlace.sameButForTheDock(placed, current) { return }
+        #if APEX_DRIVER_PRACTICE
         if controller.model.isVisible { NSLog("[Driver Dev] Stopping because the display layout changed") }
         #endif
         if controller.model.isVisible { stop() }
@@ -245,9 +241,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             return
         }
         selectedScreen = nil
-        #if APEX_DRIVER_PRACTICE
-        practiceDisplays = displays()
-        #endif
+        placed = displays()
         controller.reveal()
     }
 

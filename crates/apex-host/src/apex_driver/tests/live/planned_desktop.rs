@@ -37,6 +37,19 @@ struct Mac {
     covers_once: bool,
     /// Bringing a window forward changes nothing: something stays on top.
     stays_covered: bool,
+    /// The person touches the mouse until the helper has been asked this many times.
+    busy: usize,
+    /// They touch it again in every pause: busy when a step is about to go, quiet right after.
+    bursts: bool,
+    /// This many looks catch the window still drawing.
+    unsettled: usize,
+    /// They pressed Escape.
+    escaped: bool,
+    /// They press Escape once, during this request to the helper.
+    escapes_during: Option<&'static str>,
+    escaped_at: Option<std::time::Instant>,
+    /// The helper only says when Escape was last pressed, as it does once something else has happened since.
+    forgets: bool,
 }
 
 impl Mac {
@@ -44,7 +57,7 @@ impl Mac {
         let shift = if self.drifts { self.looks % 5 * 3 } else { 0 };
         let mut list: Vec<Value> = WINDOWS[self.bound].5.iter().enumerate()
             .map(|(i, label)| json!({"ref":format!("e{}", i + 1),"role":"AXRow","label":label,"enabled":true,
-                "frame":[1, 1 + 12 * i as i64 + shift, 50, 8],"value":null,"actions":["press"]}))
+                "frame":[1, 1 + 12 * i as i64 + shift, 50, 8],"value":null,"actions":["press"],"sidebar":self.bound == SETTINGS}))
             .collect();
         for (i, (_, label)) in self.clicked.iter().filter(|(w, _)| *w == self.bound).enumerate() {
             list.push(json!({"ref":format!("e{}", 20 + i),"role":"AXStaticText","label":format!("Selected {label}"),
@@ -61,6 +74,7 @@ impl Mac {
         if self.opens && !self.clicked.is_empty() { format!("{title} details") } else { title.into() }
     }
     fn answer(&mut self, method: &str, p: &Value) -> Option<Value> {
+        if self.escapes_during == Some(method) { (self.escapes_during, self.escaped_at) = (None, Some(std::time::Instant::now())) }
         Some(match method {
             "driver/desktop" => {
                 let windows: Vec<Value> = WINDOWS.iter().enumerate()
@@ -69,7 +83,15 @@ impl Mac {
                     .collect();
                 json!({"windows":windows,"apps":["Finder","System Settings","Font Book"],"image":null})
             }
-            "driver/idle" => json!({"idle_ms":3000,"front":true}),
+            "driver/idle" if self.escaped_at.is_some() => {
+                let ms = self.escaped_at.unwrap().elapsed().as_millis() as u64;
+                json!({"idle_ms":if self.forgets { 3000 } else { ms },"front":true,"escaped":!self.forgets,"escape_ms":ms})
+            }
+            "driver/idle" => {
+                self.busy = if self.bursts { 1 - self.busy.min(1) } else { self.busy };
+                let ms = if self.bursts { if self.busy == 1 { 0 } else { 3000 } } else if self.busy > 0 { self.busy -= 1; 0 } else { 3000 };
+                json!({"idle_ms":ms,"front":true,"escaped":false,"escape_ms":if self.escaped { 0 } else { 86_400_000 }})
+            }
             "driver/target" => {
                 if let Some(i) = WINDOWS.iter().position(|w| p["window"] == w.3) { self.bound = i; self.nowhere = false }
                 if self.nowhere { return Some(json!({"__error":"target_gone"})) }
@@ -97,6 +119,11 @@ impl Mac {
                 let mut o = observation(p["view"].as_u64().unwrap());
                 o["app"] = json!(WINDOWS[self.bound].0);
                 o["window_title"] = json!(self.title());
+                if self.unsettled > 0 {
+                    self.unsettled -= 1;
+                    (o["withheld"], o["elements"]) = (json!("incoherent"), json!([]));
+                    return Some(o);
+                }
                 if self.covered == Some(self.bound) {
                     (o["withheld"], o["elements"]) = (json!("occluded"), json!([]));
                     return Some(o);
@@ -128,7 +155,7 @@ type Script = dyn Fn(usize, &DecisionRequest) -> Vec<Verb> + Send + Sync;
 struct Planner {
     script: Box<Script>,
     calls: AtomicUsize,
-    /// This call (from 0) doesn't answer until it is cancelled or two seconds pass.
+    /// This call (from 0) doesn't answer until it is cancelled or two seconds pass. `usize::MAX`: each takes a moment.
     slow: Option<usize>,
     /// Goal and step history of every request.
     seen: StdMutex<Vec<String>>,
@@ -139,6 +166,7 @@ impl Decider for Planner {
         Box::pin(async move {
             let n = self.calls.fetch_add(1, Ordering::SeqCst);
             self.seen.lock().unwrap().push(format!("{}\n{:?}", request.goal, request.planned));
+            if self.slow == Some(usize::MAX) { sleep(Duration::from_millis(40)).await }
             if self.slow == Some(n) {
                 tokio::select! {
                     _ = cancel.wait_for(|c| *c) => return Err(DecisionError::Cancelled),
@@ -183,6 +211,11 @@ fn switch(r: &DecisionRequest, app: &str) -> Verb {
     let found = list["windows"].as_array().unwrap().iter().find(|w| w["app"] == app).expect("listed");
     Verb::SwitchWindow { window: found["id"].as_str().unwrap().into() }
 }
+/// The next step towards picking two files, from what the model is shown: a look that was thrown away skips nothing.
+fn two_files(r: &DecisionRequest) -> Vec<Verb> {
+    let picked = |label: &str| r.observation.elements.iter().any(|e| e.label == format!("Selected {label}"));
+    vec![if !picked("report old.txt") { press(1) } else if !picked("notes.txt") { press(3) } else { done() }]
+}
 /// The sentence a finished task ends on.
 fn is_end(v: &Value) -> bool {
     v["event"] == "shelf" && v["message"]["spans"][0]["text"].as_str()
@@ -214,6 +247,24 @@ async fn a_task_switches_to_another_window_and_works_there() {
     assert_eq!(clicked(&mac), [hit(FINDER, "notes.txt")]);
 }
 
+/// Live on 2026-12-22: a wait left no trace, so the model asked for the same one until the task gave up.
+#[tokio::test]
+async fn a_wait_is_remembered_and_the_step_after_it_follows_by_itself() {
+    let (mut r, mac, planner) = start(|_| {}, None, |n, r| match n {
+        0 => vec![switch(r, "Finder")],
+        1 => vec![Verb::Wait { predicate: apex_core::computer_live::WaitPredicate::WindowChanged, target: None, seconds: 1 }, press(3)],
+        _ => vec![done()],
+    }).await;
+    let from = std::time::Instant::now();
+    goal(&mut r.app, "I want my notes.txt picked out over in Finder").await;
+    ends_once(&mut r).await;
+    assert!(from.elapsed() >= Duration::from_secs(1));
+    assert_eq!(clicked(&mac), [hit(FINDER, "notes.txt")]);
+    let seen = planner.seen.lock().unwrap();
+    assert_eq!(seen.len(), 3, "one answer for the wait and the click");
+    assert!(seen[2].contains("Waited 1 second on “Finder test”."), "{}", seen[2]);
+}
+
 #[tokio::test]
 async fn a_task_can_start_with_no_window_to_work_in() {
     let (mut r, mac, _) = start(|m| m.nowhere = true, None, |n, r| match n {
@@ -225,6 +276,106 @@ async fn a_task_can_start_with_no_window_to_work_in() {
     goal(&mut r.app, "I'd like to look at Menlo over in Font Book").await;
     ends_once(&mut r).await;
     assert_eq!(clicked(&mac), [hit(FONTS, "Menlo")]);
+}
+
+/// Live on 2026-12-22: a touch of the mouse while the model was thinking, with no window bound yet, paused the task for
+/// good.
+#[tokio::test]
+async fn a_touch_before_there_is_a_window_only_delays_the_task() {
+    let (mut r, mac, _) = start(|m| { m.nowhere = true; m.busy = 3 }, Some(0), |_, r| match r.observation.app.as_str() {
+        "Font Book" if r.observation.elements.iter().any(|e| e.label == "Selected Menlo") => vec![done()],
+        "Font Book" => vec![press(2)],
+        _ => vec![switch(r, "Font Book")],
+    }).await;
+    goal(&mut r.app, "I'd like to look at Menlo over in Font Book").await;
+    ends_once(&mut r).await;
+    assert_eq!(clicked(&mac), [hit(FONTS, "Menlo")]);
+}
+
+#[tokio::test]
+async fn escape_before_there_is_a_window_leaves_the_task_held() {
+    let (mut r, mac, planner) = start(|m| { m.nowhere = true; m.escaped = true; m.busy = 1 }, Some(0), |_, r| vec![switch(r, "Font Book")]).await;
+    goal(&mut r.app, "I'd like to look at Menlo over in Font Book").await;
+    r.app.until(|v| v["phase"] == "held").await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(planner.calls.load(Ordering::SeqCst), 1);
+    assert!(clicked(&mac).is_empty());
+}
+
+/// Live on 2026-12-22: one look caught System Settings changing pages, and that ended a task half done.
+#[tokio::test]
+async fn a_window_that_is_still_drawing_is_looked_at_again() {
+    let (mut r, mac, _) = start(|m| { m.bound = FINDER; m.unsettled = 2 }, None, |n, _| vec![if n == 0 { press(3) } else { done() }]).await;
+    goal(&mut r.app, "I want my notes.txt picked out over in Finder").await;
+    ends_once(&mut r).await;
+    assert_eq!(clicked(&mac), [hit(FINDER, "notes.txt")]);
+    // A window that never settles still ends the task, and says so.
+    let (mut r, mac, planner) = start(|m| { m.bound = FINDER; m.unsettled = usize::MAX }, None, |_, _| vec![press(3)]).await;
+    goal(&mut r.app, "I want my notes.txt picked out over in Finder").await;
+    let seen = r.app.goal_over().await;
+    assert!(last_shelf(&seen).contains("changed while I was looking"), "{seen:?}");
+    assert!(clicked(&mac).is_empty() && planner.calls.load(Ordering::SeqCst) == 0);
+}
+
+/// The same in the middle of a task, where the first step is already done.
+#[tokio::test]
+async fn a_window_still_drawing_after_a_step_is_looked_at_again() {
+    let (mut r, mac, _) = start(|m| m.bound = FINDER, None, |_, r| two_files(r)).await;
+    goal(&mut r.app, "I want report old.txt and then notes.txt picked out").await;
+    timeout(Duration::from_secs(3), async { while clicked(&mac).is_empty() { sleep(Duration::from_millis(2)).await } }).await.unwrap();
+    mac.lock().unwrap().unsettled = 2;
+    ends_once(&mut r).await;
+    assert_eq!(clicked(&mac), [hit(FINDER, "report old.txt"), hit(FINDER, "notes.txt")]);
+}
+
+/// One Escape counts whenever it came, even before the look the step was chosen from.
+#[tokio::test]
+async fn escape_while_the_windows_are_listed_still_holds_the_task() {
+    let (mut r, mac, _) = start(|m| { m.nowhere = true; m.escapes_during = Some("driver/desktop") }, Some(0), |_, r| vec![switch(r, "Font Book")]).await;
+    goal(&mut r.app, "I'd like to look at Menlo over in Font Book").await;
+    r.app.until(|v| v["phase"] == "held").await;
+    assert_eq!(mac.lock().unwrap().bound, SETTINGS, "no window was switched to");
+    assert!(clicked(&mac).is_empty());
+}
+
+/// The helper tells of a takeover only while it watches a window: not while one is opening, nor before planning began.
+#[tokio::test]
+async fn escape_while_no_window_is_watched_holds_the_task_before_its_next_step() {
+    for (during, calls) in [("driver/navigate", 1), ("driver/observe", 0)] {
+        let (mut r, mac, planner) = start(|m| m.escapes_during = Some(during), None, |n, r| match n {
+            0 => vec![switch(r, "Font Book")],
+            1 => vec![press(2)],
+            _ => vec![done()],
+        }).await;
+        goal(&mut r.app, "I'd like to look at Menlo over in Font Book").await;
+        r.app.until(|v| v["phase"] == "held").await;
+        assert!(clicked(&mac).is_empty(), "{during}");
+        assert_eq!(planner.calls.load(Ordering::SeqCst), calls, "{during}");
+    }
+}
+
+/// Someone working in short bursts is not asked to pay for a model call after each.
+#[tokio::test]
+async fn a_task_with_no_window_stops_waiting_after_five_interruptions() {
+    let (mut r, _, planner) = start(|m| { m.nowhere = true; m.bursts = true }, Some(usize::MAX), |_, r| vec![switch(r, "Font Book")]).await;
+    goal(&mut r.app, "I'd like to look at Menlo over in Font Book").await;
+    r.app.until(|v| v["phase"] == "held").await;
+    assert_eq!(planner.calls.load(Ordering::SeqCst), 6);
+}
+
+#[tokio::test]
+async fn a_request_that_rules_out_changes_still_opens_what_it_names() {
+    let (mut r, mac, _) = start(|m| m.bound = FINDER, None, |n, r| match n {
+        0 => vec![switch(r, "System Settings")],
+        1 => vec![press(2)],
+        2 => vec![switch(r, "Finder")],
+        3 => vec![press(3)],
+        _ => vec![done()],
+    }).await;
+    goal(&mut r.app, "Open System Settings and show the Storage page. Then go to Finder and select notes.txt in the Finder test window. Don't change any settings or files.").await;
+    ends_once(&mut r).await;
+    assert_eq!(clicked(&mac), [hit(SETTINGS, "Storage"), hit(FINDER, "notes.txt")]);
+    assert_eq!(r.count("driver/act"), 2);
 }
 
 /// Live on 2026-12-21: naming an app whose window was behind a full-size one ended the task at once with "Something is
@@ -420,4 +571,30 @@ async fn finishing_after_a_correction_ends_once() {
     ends_once(&mut r).await;
     assert_eq!(r.count("driver/act"), 1);
     assert!(r.core.lock().unwrap().goal.is_none());
+}
+
+/// Review on 2026-12-22: Pause and then Play left the Island blank, and the task came back with the next request.
+#[tokio::test]
+async fn play_after_pause_goes_on_with_the_task() {
+    let (mut r, mac, planner) = start(|m| m.bound = FINDER, Some(0), |_, r| two_files(r)).await;
+    goal(&mut r.app, "I want report old.txt and then notes.txt picked out").await;
+    until_calls(&planner, 1).await;
+    r.app.send("pause", json!({})).await;
+    r.app.until(|v| v["phase"] == "paused").await;
+    assert!(clicked(&mac).is_empty());
+    r.app.send("resume", json!({})).await;
+    ends_once(&mut r).await;
+    assert_eq!(clicked(&mac), [hit(FINDER, "report old.txt"), hit(FINDER, "notes.txt")]);
+}
+
+/// Review on 2026-12-22: Escape and then a touch of the mouse made the task forget the Escape and go on by itself.
+#[tokio::test]
+async fn escape_and_then_the_mouse_never_goes_on_alone() {
+    let (mut r, mac, planner) = start(|m| { m.bound = FINDER; m.escapes_during = Some("driver/act"); m.forgets = true }, None, |_, r| two_files(r)).await;
+    goal(&mut r.app, "I want report old.txt and then notes.txt picked out").await;
+    r.app.until(|v| v["phase"] == "held").await;
+    let calls = planner.calls.load(Ordering::SeqCst);
+    r.helper_says(json!({"jsonrpc":"2.0","method":"driver/takeover","params":{"session":r.app.session,"reason":"pointer"}}));
+    sleep(Duration::from_millis(1400)).await;
+    assert_eq!((planner.calls.load(Ordering::SeqCst), clicked(&mac).len()), (calls, 1), "it stays stopped");
 }

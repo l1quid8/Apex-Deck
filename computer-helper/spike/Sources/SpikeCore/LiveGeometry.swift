@@ -104,13 +104,14 @@ public struct LiveGeometry: Equatable {
                   width: Double(r.w) / scale, height: Double(r.h) / scale)
   }
 
-  /// Virtual (no image) geometry: 1 point = 1 pixel, long edge capped so `frame` stays valid
-  /// even when the model gets no picture.
-  public static func virtual(windowFrame: CGRect, generation: UInt64, longEdge: Double = 1280) throws -> LiveGeometry {
-    let long = Double(max(windowFrame.width, windowFrame.height))
-    let s = long > longEdge && long > 0 ? longEdge / long : 1
-    let size = IntSize(max(1, Int((Double(windowFrame.width) * s).rounded())),
-                       max(1, Int((Double(windowFrame.height) * s).rounded())))
-    return try LiveGeometry(windowFrame: windowFrame, scale: s, imageSize: size, generation: generation)
+  /// Virtual (no image) geometry, long edge capped so `frame` stays valid even when the model gets no picture.
+  /// `density`: pixels per point of the picture this window would have. With it a look without a picture puts every
+  /// control exactly where one with a picture does, so the two can be compared.
+  public static func virtual(windowFrame: CGRect, generation: UInt64, longEdge: Double = 1280, density: Double = 1) throws -> LiveGeometry {
+    let (w, h) = (Double(windowFrame.width), Double(windowFrame.height)), long = max(w, h)
+    let s = long * density > longEdge && long > 0 ? longEdge / long : density
+    let size = IntSize(max(1, Int((w * s).rounded())), max(1, Int((h * s).rounded())))
+    let fit = density == 1 || w <= 0 || h <= 0 ? s : min(Double(size.width) / w, Double(size.height) / h)
+    return try LiveGeometry(windowFrame: windowFrame, scale: fit, imageSize: size, generation: generation)
   }
 }

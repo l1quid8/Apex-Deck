@@ -394,10 +394,10 @@ async fn escape_another_app_or_no_idle_answer_never_resumes() {
     for (reason, idle) in [("escape", 0), ("tap_lost", 0), ("pointer", 1), ("pointer", 2), ("pointer", 3)] {
         let mac = Arc::new(Mac::default());
         mac.silent.store(true, Ordering::SeqCst);
-        mac.idle.store(idle, Ordering::SeqCst);
-        let mut r = start(|_| press("e13"), world(mac, trap)).await;
+        let mut r = start(|_| press("e13"), world(mac.clone(), trap)).await;
         goal(&mut r.app, VAGUE).await;
         acted(&r, 1).await;
+        mac.idle.store(idle, Ordering::SeqCst);
         takeover(&r, reason);
         late(&r);
         r.app.until(|v| v["phase"] == "held").await;
@@ -516,6 +516,61 @@ async fn opening_the_text_field_holds_a_running_task() {
     late(&r);
     sleep(Duration::from_millis(1600)).await;
     assert_eq!((calls(&r), r.count("driver/act")), (1, 1), "nothing goes on under the correction");
+}
+
+/// Live on 2026-12-22: Finder's rows have no name, and a press lands on the file's date. With "don't change any files" in
+/// the request, both were taken for something that might change one.
+#[tokio::test]
+async fn a_row_without_a_name_is_judged_by_the_words_in_it() {
+    const NO_CHANGE: &str = "please sort this mess out. Don't change any settings or files.";
+    fn row(icon: &str, name: &str, middle: &str, actions: serde_json::Value) -> serde_json::Value {
+        let at = |id: &str, role: &str, words: &str, x: u32| {
+            let mut e = el(id, role, "", 5);
+            (e["frame"], e["value"]) = (json!([x, 5, 15, 12]), json!(words));
+            e
+        };
+        let (mut outer, mut inner) = (el("e1", "AXRow", "", 1), at("e4", "AXStaticText", middle, 40));
+        (outer["frame"], inner["actions"]) = (json!([1, 1, 90, 20]), actions);
+        json!([outer, at("e2", "AXImage", icon, 2), at("e3", "AXTextField", name, 20), inner])
+    }
+    fn file() -> serde_json::Value { row("PDF", "Budget.pdf", "Yesterday at 2:55 PM", json!([])) }
+    fn setting() -> serde_json::Value { row("", "Wi-Fi", "Yesterday at 2:55 PM", json!([])) }
+    fn button() -> serde_json::Value { row("", "Budget.pdf", "Yesterday at 2:55 PM", json!(["press"])) }
+    fn middle() -> serde_json::Value { row("", "Budget.pdf", "Delete account", json!([])) }
+    fn icon() -> serde_json::Value { row("Profile", "Delete account", "Yesterday at 2:55 PM", json!([])) }
+    /// Nothing but an unnamed cell in the middle. The press is on `target`.
+    fn blank(target: &str, first: &str, second: &str) -> serde_json::Value {
+        let mut o = row("", first, second, json!([]));
+        let mut cell = el("e5", "AXCell", "", 5);
+        cell["frame"] = json!([38, 2, 20, 18]);
+        o[3]["frame"] = json!([70, 5, 15, 12]);
+        o.as_array_mut().unwrap().push(cell);
+        for e in o.as_array_mut().unwrap() { if e["ref"] == target { e["ref"] = json!("e1") } else if e["ref"] == "e1" { e["ref"] = json!("e9") } }
+        o
+    }
+    fn blank_cell() -> serde_json::Value { blank("e5", "Profile", "Delete account") }
+    fn blank_middle() -> serde_json::Value { blank("e1", "Profile", "Delete account") }
+    fn payroll() -> serde_json::Value { blank("e1", "Dana", "Payroll") }
+    fn blank_file() -> serde_json::Value { blank("e1", "Budget.pdf", "Yesterday at 2:55 PM") }
+    
+    let cases: [(&str, fn() -> serde_json::Value, &str, bool, bool); 14] = [
+        ("a blank cell beside an action", blank_cell, VAGUE, false, false), ("a row pressed where it is blank", blank_middle, VAGUE, false, false),
+        ("the action they asked for", blank_middle, "I'm finished with this place, delete my account here", false, true),
+        ("what the person ruled out", payroll, "please sort this mess out. Don't open Payroll.", false, false), ("a file's row pressed where it is blank", blank_file, NO_CHANGE, true, true),
+        ("a file", file, NO_CHANGE, true, true), ("a file's name elsewhere may pick a wallpaper", file, NO_CHANGE, false, false),
+        ("a setting", setting, NO_CHANGE, false, false), ("a folder", setting, NO_CHANGE, true, true), ("a button in it", button, NO_CHANGE, true, false),
+        ("an action in its middle", middle, VAGUE, false, false), ("an action beside an icon", icon, VAGUE, false, false),
+        ("any other", setting, VAGUE, false, true), ("any file", file, VAGUE, false, true)];
+    for (what, screen, request, finder, goes) in cases {
+        let safari = world(Default::default(), screen);
+        let reply: Arc<Reply> = Arc::new(move |m, p| safari(m, p).map(|v| if finder {
+            serde_json::from_str(&v.to_string().replace("com.apple.Safari", "com.apple.finder").replace("Safari", "Finder")).unwrap()
+        } else { v }));
+        let mut r = start(|n| if n == 0 { press("e1") } else { done() }, reply).await;
+        goal(&mut r.app, request).await;
+        assert!(!settled(&mut r).await.iter().any(is_confirm), "{what}");
+        assert_eq!(r.count("driver/act"), usize::from(goes), "{what}");
+    }
 }
 
 #[tokio::test]

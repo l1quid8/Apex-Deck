@@ -116,6 +116,9 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
     try beforeClickCheck?()
     try revalidate(view: view, ref: ref, exempt: exempt)
   }
+  var reads = true
+  var reread = [String]()
+  func stillReads(view: UInt64, ref: String) -> Bool { reread.append(ref); return reads }
   var atChecks = [[Int]]()
   var atRefs = [String]()
   func revalidateAt(view: UInt64, at: [Int], ref: String, exempt: [CGRect]) throws {
@@ -1049,6 +1052,38 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertEqual(act(click, id: action2)["detail"] as? String, "fence_closed")
   }
 
+  /// Live on 2026-12-22: a repaint elsewhere in the window (a blinking cursor, a video) voided every step.
+  func testARepaintDoesNotVoidARoutineStepOnAListedControl() {
+    func go(_ proposal: [String: Any], approved: Bool = false, flag: Any = [String](), reads: Bool = true, to frame: (UInt64, UInt64) = (1, 9)) -> [String: Any] {
+      setUp(); backend.reads = reads; backend.repaint?(1, 1); drain(); ready(); autoApprove = false
+      if approved { approve(action1) }
+      else { call("driver/fence", ["open": true, "planning_generation": 1, "autopilot": true]) }
+      backend.repaint?(frame.0, frame.1); drain()
+      return result(call("driver/act", ["binding": binding(), "proposal": proposal, "repaints": flag]))
+    }
+    let scroll: [String: Any] = ["verb": "scroll", "view": 1, "ref": "e1", "direction": "down", "steps": 2]
+    for step in [click, scroll] { XCTAssertEqual(go(step)["status"] as? String, "verified") }
+    expectFrameStale(go(click, to: (2, 1)))      // another window's pictures
+    expectFrameStale(go(click, approved: true))  // the person approved the picture they saw
+    for step: [String: Any] in [["verb": "press_key", "view": 1, "keys": "tab"], ["verb": "click", "view": 1, "at": [5, 5]]] {
+      XCTAssertEqual(go(step)["detail"] as? String, "bad_proposal")
+    }
+    for flag in [1, true, ["x"], ["e1", 2], (0..<13).map { "e\($0)" }] as [Any] {
+      XCTAssertEqual(go(click, flag: flag)["detail"] as? String, "bad_proposal")
+    }
+    // What the control acts on is read again right before the input.
+    XCTAssertEqual(go(click, flag: ["e2"])["status"] as? String, "verified"); XCTAssertEqual(Set(backend.reread), ["e2"])
+    let sent = go(click, flag: ["e2"], reads: false)
+    XCTAssertEqual(sent["detail"] as? String, "target_changed"); XCTAssertEqual(sent["effects"] as? Int, 0)
+    // With no pictures arriving, before or since, nothing says it was only a repaint.
+    for (then, now) in [(nil, nil), (9, nil), (9, 10)] as [(UInt64?, UInt64?)] {
+      setUp(); backend.captureContinuity = then; backend.repaint?(1, 1); drain(); ready(); autoApprove = false
+      call("driver/fence", ["open": true, "planning_generation": 1, "autopilot": true])
+      backend.captureContinuity = now; backend.repaint?(1, 9); drain()
+      expectFrameStale(result(call("driver/act", ["binding": binding(), "proposal": click, "repaints": [String]()])))
+    }
+  }
+
   func testAutopilotIsClearedByTakeover() {
     ready(); autoApprove = false
     call("driver/fence", ["open": true, "planning_generation": 1, "autopilot": true])
@@ -1275,6 +1310,17 @@ final class LiveSessionTests: XCTestCase {
   // real input between them was never a takeover.
 
   private let typing: [String: Any] = ["verb": "type_text", "view": 1, "value": "v1"]
+
+  func testALineBreakByItselfGoesOnlyWhereTheCursorIs() {
+    ready()
+    XCTAssertEqual(act(["verb": "type_text", "view": 1, "ref": "e2", "value": "v1"], value: "\n", id: action2)["detail"] as? String, "bad_value")
+    for hidden in ["a\n", "\n\n", "\r", "\t"] {
+      XCTAssertEqual(act(typing, value: hidden, id: action2)["detail"] as? String, "bad_value", hidden.debugDescription)
+    }
+    XCTAssertTrue(backend.delivered.isEmpty)
+    XCTAssertEqual(act(typing, value: "\n", id: action2)["status"] as? String, "verified")
+    XCTAssertEqual(backend.delivered, [.typeText(ref: nil, text: "\n")])
+  }
 
   func testATypingStepTheHostArmsBindsItsReturnAndListensForInput() {
     ready()
