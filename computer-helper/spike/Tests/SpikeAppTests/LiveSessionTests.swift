@@ -1115,6 +1115,24 @@ final class LiveSessionTests: XCTestCase {
     }
   }
 
+  /// The capture's picture can be ahead of its notice. For such a step that is one more repaint, so the words beside the
+  /// control are read again. Another stream's picture still stops it.
+  func testAPictureAheadOfItsNoticeIsOneMoreRepaintForARoutineStep() {
+    func go(reads: Bool = true, sameStream: Bool = true) -> [String: Any] {
+      setUp(); backend.reads = reads; ready(); autoApprove = false
+      call("driver/fence", ["open": true, "planning_generation": 1, "autopilot": true])
+      backend.beforeEffect = { [weak backend] in
+        guard let stamp = backend?.captureFrame else { return XCTFail("no picture") }
+        backend?.captureFrame = .init(stream: sameStream ? stamp.stream : UUID(), generation: stamp.generation,
+          revision: stamp.revision + 1, continuity: stamp.continuity)
+      }
+      return result(call("driver/act", ["binding": binding(), "proposal": click, "repaints": ["e2"]]))
+    }
+    XCTAssertEqual(go()["status"] as? String, "verified"); XCTAssertEqual(Set(backend.reread), ["e2"])
+    XCTAssertEqual(go(reads: false)["detail"] as? String, "target_changed")
+    expectFrameStale(go(sameStream: false))
+  }
+
   func testAutopilotIsClearedByTakeover() {
     ready(); autoApprove = false
     call("driver/fence", ["open": true, "planning_generation": 1, "autopilot": true])

@@ -1292,14 +1292,15 @@ final class LiveSession: @unchecked Sendable {
       guard holds(decisionFrame,final.frame) else { return fail("stale", "frame_changed") }
       // The picture in which the words beside the control were last read: the look the step was chosen on, then again
       // after each repaint. Once each, so that the last checks of the control itself are not left behind by slower reads.
-      var reread: UInt64? = decisionFrame.revision
+      // The capture's own picture counts as well, since it can be ahead of its notice.
+      var reread = decisionFrame.revision, rereadCapture = decisionCapture
       let changed = try backend.deliver(act, view: view, id: id) { sent in
         // Read before the gate, so Stop or a takeover during these reads still counts.
         if !sent, let beside {
-          let picture = gate().frame.revision
-          if reread != picture {
+          let picture = gate().frame.revision, capture = backend.captureFrame
+          if reread != picture || rereadCapture != capture {
             guard beside.allSatisfy({ backend.stillReads(view: view, ref: $0) }) else { throw LiveNotDelivered(code: "target_changed") }
-            reread = picture
+            reread = picture; rereadCapture = capture
           }
         }
         let current = gate()
@@ -1309,7 +1310,8 @@ final class LiveSession: @unchecked Sendable {
         if !sent, native == nil {
           switch act {
           case .click, .clickAt:
-            guard decisionCapture == backend.captureFrame else { throw LiveNotDelivered(code:"frame_changed") }
+            let capture = backend.captureFrame
+            guard decisionCapture == capture || beside != nil && decisionCapture?.sameStream(as: capture) == true else { throw LiveNotDelivered(code:"frame_changed") }
           default: break
           }
         }

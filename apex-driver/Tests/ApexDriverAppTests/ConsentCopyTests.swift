@@ -14,9 +14,16 @@ struct ConsentCopyTests {
     }
 
     @Test func autopilotIsNeverDescribedAsPerActionApproval() {
-        let on = ConsentCopy.text(voice: .off, provider: .openai, modelName: "Flash", decide: true, supervised: true, autopilot: true)
+        let on = ConsentCopy.text(voice: .off, provider: .openai, modelName: "Flash", decide: true, supervised: true, autopilot: true, onlyAsked: true)
         #expect(on.contains("without asking") && !on.contains("before each action"))
         #expect(on.contains("only what you ask for") && on.contains("always waits for ⌘↵ before paying"))
+        // An older Host asks before each of these. The sheet claims no more than it does.
+        let older = ConsentCopy.text(voice: .off, provider: .openai, modelName: "Flash", decide: true, supervised: true, autopilot: true)
+        #expect(older.contains("still waits for ⌘↵ before sending, deleting") && !older.contains("only what you ask for"))
+        #expect(RuntimeSession.parseOnlyAsked(Data(#"{"version":1,"state":"rules","only_asked":true}"#.utf8)))
+        for reply in ["", "{}", #"{"version":1,"state":"rules"}"#, #"{"version":1,"state":"profiles","only_asked":true}"#, #"{"version":2,"state":"rules","only_asked":true}"#] {
+            #expect(!RuntimeSession.parseOnlyAsked(Data(reply.utf8)))
+        }
         #expect(ConsentCopy.summary(voice: .off, modelName: "Flash", decide: true, supervised: true, autopilot: true)
             .contains("Autopilot: acts without asking"))
         let off = ConsentCopy.text(voice: .off, provider: .openai, modelName: "Flash", decide: true, supervised: true, autopilot: false)

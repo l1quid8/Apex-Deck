@@ -480,6 +480,8 @@ final class RuntimeSession: @unchecked Sendable {
         var decide = false, supervised = false, voiceLocal = false, voiceCloud = false
         /// Act without a per-action ⌘↵. Requires `supervised`; the host clears it with either.
         var autopilot = false
+        /// The Host said that it does only what the person asked for (`rules` op). Not one of its switches.
+        var onlyAsked = false
     }
 
     struct DriverSettings: Equatable, Sendable {
@@ -496,7 +498,9 @@ final class RuntimeSession: @unchecked Sendable {
             let socket = try client.connectService()
             try socket.sendLine(JSONSerialization.data(withJSONObject: ["version": 1, "op": "profiles"]) + [10])
             let data = try socket.nextLine(timeout: .seconds(5))
-            return try parseDriverSettings(data)
+            var settings = try parseDriverSettings(data)
+            if settings.capabilities?.supervised == true { settings.capabilities?.onlyAsked = onlyAsked(client) }
+            return settings
         }.value
     }
 
@@ -518,6 +522,21 @@ final class RuntimeSession: @unchecked Sendable {
             let data = try socket.nextLine(timeout: .seconds(5))
             return (try parseProfiles(data), try parseCapabilities(data))
         }.value
+    }
+
+    /// `rules` op, on a connection of its own. A Host from before it hangs up without a word, and then the app claims
+    /// only what that Host does.
+    private static func onlyAsked(_ client: RuntimeSession) -> Bool {
+        guard let socket = try? client.connectService(),
+              (try? socket.sendLine(Data(#"{"version":1,"op":"rules"}"#.utf8) + [10])) != nil,
+              let data = try? socket.nextLine(timeout: .seconds(2)) else { return false }
+        return parseOnlyAsked(data)
+    }
+
+    static func parseOnlyAsked(_ data: Data) -> Bool {
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              object["version"] as? Int == 1, object["state"] as? String == "rules" else { return false }
+        return object["only_asked"] as? Bool ?? false
     }
 
     static func parseCapabilities(_ data: Data) throws -> Capabilities? {

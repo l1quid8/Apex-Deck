@@ -276,7 +276,7 @@ final class IslandController {
         // The host is the authority; the mirror follows what it says.
         if let caps = settings.capabilities {
             capabilities = ["decide": caps.decide, "supervised": caps.supervised, "autopilot": caps.autopilot,
-                            "voice_local": caps.voiceLocal, "voice_cloud": caps.voiceCloud]
+                            "voice_local": caps.voiceLocal, "voice_cloud": caps.voiceCloud, "only_asked": caps.onlyAsked]
         } else {
             capabilities = [:]
         }
@@ -297,7 +297,7 @@ final class IslandController {
         let name = profiles.first { $0.id == selectedProfile }?.name
         return ConsentCopy.text(voice: effectiveVoice, provider: cloudProvider, modelName: name,
                                 decide: capabilities["decide"] == true, supervised: capabilities["supervised"] == true, screenshots: sharingScreenshots,
-                                autopilot: capabilities["autopilot"] == true)
+                                autopilot: capabilities["autopilot"] == true, onlyAsked: capabilities["only_asked"] == true)
     }
 
     var canBecomeKey: Bool { model.canBecomeKey }

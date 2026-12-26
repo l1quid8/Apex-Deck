@@ -73,7 +73,7 @@ impl Opening {
             return false;
         }
         match self.op.as_str() {
-            "enable" | "disable" | "emergency" | "reserve" | "profiles" => true,
+            "enable" | "disable" | "emergency" | "reserve" | "profiles" | "rules" => true,
             "capability" => self.name.is_some() && self.on.is_some(),
             "qualify" => self.target.as_deref().is_some_and(valid_qualify_target),
             _ => false,
@@ -342,6 +342,11 @@ pub(super) fn confirm_event(action_id: &str, text: &str) -> Value {
     )
 }
 
+/// Which rules this Host goes by, for the words the app shows before a session. A question of its own: an app from before
+/// it takes no reply with a field it doesn't know, and a Host from before it hangs up, which is an answer too.
+/// `only_asked`: what the person asked for goes at once, nothing else goes, and only paying waits for ⌘↵.
+pub(super) fn rules_reply() -> Value { json!({"version":1,"state":"rules","only_asked":true}) }
+
 /// Untrusted UI text may only appear in a sentence when it is short and
 /// plain: no digits, quotes or control characters (By Feel copy rule).
 pub(super) fn plain_label(label: &str) -> Option<String> {
@@ -479,6 +484,14 @@ mod tests {
         for bad in ["", "e", "e0", "e01", "e10000", "E1", "v1", "e1 ", "e-1"] {
             assert!(!valid_ref(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_rules_question_stands_alone() {
+        let opening = |v: Value| serde_json::from_value::<Opening>(v).is_ok_and(|o| o.shape_ok());
+        assert!(opening(json!({"version":1,"op":"rules"})) && opening(json!({"version":1,"op":"profiles"})));
+        assert!(!opening(json!({"version":1,"op":"rules","name":"decide","on":true})) && !opening(json!({"version":1,"op":"rules","extra":1})));
+        assert_eq!(rules_reply(), json!({"version":1,"state":"rules","only_asked":true}));
     }
 
     #[test]

@@ -229,6 +229,7 @@ impl LiveSessionCoordinator {
                     .ok()?;
                 return reply(&mut app, state, None, None).await;
             }
+            "rules" => return write_line(app.get_mut(), &protocol::rules_reply()).await,
             "profiles" => {
                 let path = self.data.join("driver-qualifications.json");
                 let saved_agents = self.deps.saved_agents.clone();
