@@ -25,6 +25,8 @@ export interface ThreadListProps {
   nameOf(botId: string): string;
   /** False until the saved threads have been read, so "No threads yet" doesn't flash. */
   loaded: boolean;
+  /** Whether a thread's pull request shows under its title, from Settings on this phone. */
+  showPulls: boolean;
   covered: boolean;
   /** Ages are measured from here. */
   now: number;
@@ -94,7 +96,7 @@ export function WithPull({ pull, children }: { pull?: ThreadPull; children: Reac
   );
 }
 
-export function ThreadList({ sections, workspaces, links, folded, draft, waiting, busy, nameOf, loaded, covered, now, machineIcon, onToggle, onOpen, onNew, onPick, onThreadMenu, onProjectMenu, onMachines, onRetry, archived, onArchived, chats, fromChats = [] }: ThreadListProps) {
+export function ThreadList({ sections, workspaces, links, folded, draft, waiting, busy, nameOf, loaded, showPulls, covered, now, machineIcon, onToggle, onOpen, onNew, onPick, onThreadMenu, onProjectMenu, onMachines, onRetry, archived, onArchived, chats, fromChats = [] }: ThreadListProps) {
   const press = useLongPress();
   const workspaceOf = (pane: Pane) => workspaces.find((item) => item.id === pane.workspaceId);
   const linkOf = (hostId: string) => links.find((link) => link.id === hostId) ?? null;
@@ -114,6 +116,7 @@ export function ThreadList({ sections, workspaces, links, folded, draft, waiting
   // Inside its project a row only adds what's happening; in Pinned and Recent it also says where.
   const threadRow = (pane: Pane, inside: boolean, sub?: { isChild?: boolean; childCount?: number; foldKey?: string; folded?: boolean }) => {
     const state = stateOf(pane);
+    const pull = showPulls ? pane.pr : undefined;
     const workspace = workspaceOf(pane);
     const hostId = workspace ? workspaceHost(workspace) : "local";
     const words = state.words && !(inside && state.tone === "paused") ? state.words : "";
@@ -130,7 +133,7 @@ export function ThreadList({ sections, workspaces, links, folded, draft, waiting
           <span className={`ph-tl-name${pane.unread ? " unread" : ""}`}>{flatChild && <SubMark className="ph-tl-sub-inline" />}{pane.title}</span>
           <span className="ph-tl-age">{pane.activeAt ? ageWords(now - pane.activeAt) : "New"}</span>
         </span>
-        {pane.pr && <PullMark pull={pane.pr} />}
+        {pull && <PullMark pull={pull} />}
         {inside ? words && <span className="ph-tl-l2"><span className={`ph-tl-${state.tone}`}>{words}</span></span> : (
           <span className="ph-tl-l2">
             {words && <><span className={`ph-tl-${state.tone}`}>{words}</span><span>in</span></>}
@@ -140,7 +143,7 @@ export function ThreadList({ sections, workspaces, links, folded, draft, waiting
         )}
       </button>
     );
-    const row = <WithPull key={pane.id} pull={pane.pr}>{rowBtn}</WithPull>;
+    const row = <WithPull key={pane.id} pull={pull}>{rowBtn}</WithPull>;
     if (!sub?.childCount || !sub.foldKey) return row;
     // The disclosure hangs in the margin before the dot, so the parent's title stays in line with its siblings.
     return (

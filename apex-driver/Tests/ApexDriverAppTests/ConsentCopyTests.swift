@@ -54,6 +54,8 @@ struct ConsentCopyTests {
             let t = ConsentCopy.text(voice: .off, provider: .openai, modelName: "Flash", decide: true, supervised: true, autopilot: autopilot)
             #expect(t.contains("mouse or keyboard pauses it, and it may carry on"))
             #expect(t.contains("Escape holds it") && t.contains("Stop ends it"))
+            // The Autopilot question says it with the same words.
+            #expect(t.contains(ConsentCopy.takingOver) && !t.contains("at once"))
             #expect(!t.contains("Move the mouse or press Stop to end it"))
         }
     }

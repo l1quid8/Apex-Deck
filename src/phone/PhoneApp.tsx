@@ -44,7 +44,7 @@ import { MachinePage } from "./MachinePage";
 import { PhoneCodeReview, ReviewAttentionWatch } from "./PhoneCodeReview";
 import { PhoneAppPermissionsScreen, PhoneComputerUseScreen, usePhoneComputerStatus } from "./ComputerUseSettings";
 import { defaultAppearanceSettings, type AppearanceSettings as AppearanceState } from "../themes";
-import { applyPhoneTheme, loadPhoneAppearance, savePhoneAppearance, loadPhoneChipStyle, savePhoneChipStyle, loadPhoneReplyNames, savePhoneReplyNames, loadPhoneThinkingIndicator, savePhoneThinkingIndicator } from "./appearance";
+import { applyPhoneTheme, loadPhoneAppearance, savePhoneAppearance, loadPhoneChipStyle, savePhoneChipStyle, loadPhoneReplyNames, savePhoneReplyNames, loadPhoneThreadPulls, savePhoneThreadPulls, loadPhoneThinkingIndicator, savePhoneThinkingIndicator } from "./appearance";
 import type { ThinkingIndicator } from "../thinkingMotion";
 import { ChipStylePicker } from "../ChipStylePicker";
 import { ThinkingIndicatorControls } from "../ThinkingIndicatorControls";
@@ -542,6 +542,16 @@ export function PhoneApp() {
     setReplyNames(next);
     try { setReplyNamesSaveError(!savePhoneReplyNames(localStorage, next)); }
     catch { setReplyNamesSaveError(true); }
+  };
+  // Whether the thread list shows pull requests, saved on this phone like the chip style.
+  const [threadPulls, setThreadPulls] = useState(() => {
+    try { return loadPhoneThreadPulls(localStorage); } catch { return true; }
+  });
+  const [threadPullsSaveError, setThreadPullsSaveError] = useState(false);
+  const changeThreadPulls = (shown: boolean) => {
+    setThreadPulls(shown);
+    try { setThreadPullsSaveError(!savePhoneThreadPulls(localStorage, shown)); }
+    catch { setThreadPullsSaveError(true); }
   };
   // The busy shape beside a working bot, saved on this phone like the chip style.
   const [thinkingIndicator, setThinkingIndicator] = useState<ThinkingIndicator>(() => {
@@ -4264,10 +4274,10 @@ export function PhoneApp() {
     rows: promotedWork(chatView, hostId)
       .filter(row => !panes.some(pane => pane.id === row.id && sessionHost(pane) === hostId))
       .map((row) => (
-      <WithPull key={row.id} pull={row.pr}><button type="button" className="ph-tl-thread" onClick={() => openChatRow(row)}
+      <WithPull key={row.id} pull={threadPulls ? row.pr : undefined}><button type="button" className="ph-tl-thread" onClick={() => openChatRow(row)}
         onContextMenu={(event) => { event.preventDefault(); setChatSheet({ kind: "work-menu", hostId: row.hostId, id: row.id }); }}>
         <span className="ph-tl-l1"><span className="ph-tl-name">{row.title}</span><span className="ph-tl-age">{row.updatedAt ? ageWords(Date.now() - row.updatedAt) : "New"}</span></span>
-        {row.pr && <PullMark pull={row.pr} />}
+        {threadPulls && row.pr && <PullMark pull={row.pr} />}
         <span className="ph-tl-l2"><span className="ph-tl-where">{row.promotedFrom ? "From a chat · " : "Work · "}{row.folderName ?? row.cwd}</span></span>
       </button></WithPull>
     )),
@@ -4710,6 +4720,7 @@ export function PhoneApp() {
             busy={busy}
             nameOf={(id) => rosterFor(openHostId)?.profiles.find((profile) => profile.id === id)?.display_name ?? id}
             loaded={session !== null}
+            showPulls={threadPulls}
             covered={covered}
             now={Date.now()}
             machineIcon={machineIcon}
@@ -4785,6 +4796,17 @@ export function PhoneApp() {
                     <AutoCompactSetting backend={host.backend} hostName={link.name} />
                   </div>;
               })}
+              <div className="ph-srow ph-preference ph-lock-row">
+                <span className="ph-grow">
+                  <strong>Pull requests under thread titles</strong>
+                  <small>{threadPulls ? "Tap the number to open it on GitHub." : "Hidden on this phone."}</small>
+                  {threadPullsSaveError && <small className="ph-lock-problem" role="alert">This is active, but couldn't be saved on this phone. Storage may be full or unavailable.</small>}
+                </span>
+                <button type="button" role="switch" aria-checked={threadPulls} aria-label="Pull requests under thread titles"
+                  className={`ph-composer-switch${threadPulls ? " on" : ""}`} onClick={() => changeThreadPulls(!threadPulls)}>
+                  <span />
+                </button>
+              </div>
               <LockRow />
               <button type="button" className="ph-srow ph-preference" onClick={() => setTab("log")}><span className="ph-grow"><strong>Connection log</strong><small>Leaving and coming back, and thread load times</small></span><ChevronRight size={15} /></button>
             </div>

@@ -966,8 +966,8 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
                 Err(error) => {
                     if let DecisionError::Proposal(code) = &error { eprintln!("[apex-driver] model answer unusable: {code}"); }
                     return match (error_sentence(&error, acted || resumed), &error) {
-                        // The model may answer the next time, so the task keeps its place.
-                        (Some(text), DecisionError::Timeout | DecisionError::Http(_) | DecisionError::Transport) =>
+                        // The model may answer the next time, or once the person has signed in, so the task keeps its place.
+                        (Some(text), DecisionError::SignIn | DecisionError::Timeout | DecisionError::Http(_) | DecisionError::Transport) =>
                             pause(run, gen, "model_error", &format!("{text} · Type to continue")),
                         (Some(text), _) => run.end(gen, "warn", "model_error", text),
                         (None, _) => run.end(gen, "warn", "decisions_off", "Model decisions are switched off"),

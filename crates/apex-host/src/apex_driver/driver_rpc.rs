@@ -258,10 +258,10 @@ impl DriverRpc {
         let params = if let Some((mut fields, rev)) = navigation {
             fields["planning_generation"] = json!(gen);
             fields["intent_revision"] = json!(rev);
-            json!({"action_id":id,"pending":true,"autopilot":autopilot,"navigation":fields})
+            json!({"action_id":id,"pending":true,"autopilot":autopilot,"navigation":fields,"await_shown":true})
         } else {
             if autopilot { return Err(NotQueued::Unavailable); }
-            json!({"action_id":id,"pending":true,"planning_generation":gen})
+            json!({"action_id":id,"pending":true,"planning_generation":gen,"await_shown":true})
         };
         let mut state = self.state.lock().unwrap();
         let reply = self.enqueue(&mut state, "driver/cue", params, Some(slot), None)?;
@@ -269,6 +269,12 @@ impl DriverRpc {
             state.unpublished_cue = Some(UnpublishedCue { id: id.to_owned(), interrupted: false });
         }
         Ok(reply)
+    }
+
+    /// The question is on the person's screen, whole: from now on ⌘↵ can approve it. Only for a helper that said it waits
+    /// for this, since an older one ends the session over it.
+    pub(super) fn cue_shown(&self, id: &str) {
+        drop(self.send("driver/cue", json!({"action_id":id,"shown":true}), None));
     }
 
     pub(super) fn cue_off_start(&self, slot: OwnedMutexGuard<()>, id: &str)

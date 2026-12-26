@@ -39,10 +39,15 @@ import Testing
         #expect(out == [.shelf(ShelfMessage(.steer, "make it warmer"))])
     }
 
-    @Test func partialWithCodeyTextFallsBack() {
-        let out = SteeringController.steerShelf("move to 12.5 and #ff00aa")
-        #expect(!out.hasCodeyText)
-        #expect(out.isValid)
+    /// The person checks these words. "Listening…" in their place hid what was heard, and was untrue once it was sent.
+    @Test func whatWasHeardIsShownWhateverNumbersAreInIt() {
+        let c = make()
+        let heard = ShelfMessage(.steer, "give them 12.5% off and text 5551234567")
+        #expect(c.handle(.partial(text: heard.words, epoch: 1, utterance: 1)) == [.shelf(heard)])
+        #expect(c.handle(.final(text: heard.words, epoch: 1, utterance: 1)).last == .shelf(heard))
+        #expect(SteeringController.steerShelf("  ") == ShelfMessage(.steer, "Listening…"))
+        let long = SteeringController.steerShelf(String(repeating: "word ", count: 60) + "20261222")
+        #expect(long.isValid && long.words.hasPrefix("…word") && long.words.hasSuffix(" 20261222"))
     }
 
     @Test func exactlyOneFinalPerUtterance() {

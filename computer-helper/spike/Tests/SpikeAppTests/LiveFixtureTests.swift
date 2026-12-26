@@ -213,9 +213,8 @@ final class LiveFixtureTests: XCTestCase {
     }
     // The scroll view shows fewer than ten rows. Offscreen rows can still
     // intersect the window frame and consume the deadline before Note.
-    let practice = LiveProjector(practiceTables: true)
     for _ in 0..<3 {
-      let sample = practice.read(window: window, windowID: number, frame: frame)
+      let sample = LiveProjector().read(window: window, windowID: number, frame: frame)
       XCTAssertFalse(sample.nodes.contains { $0.label == "Item 20" })
       for (role, label) in [("AXStaticText", "Blue cable"), ("AXCell", "Item 1"),
                             ("AXTextField", "Note"), ("AXSlider", "Warmth"), ("AXTextField", "Size")] {
