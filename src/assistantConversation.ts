@@ -1,7 +1,21 @@
 import type { AssistantTask } from './assistantTaskModel';
-import type { PersonalMessage, PersonalReceipt, PersonalTask } from './personalAssistant';
+import { reconcileDelegatedTasks } from './assistantStatus.ts';
+import { taskMessageDeleted } from './assistantTaskVisibility.ts';
+import type { PersonalAssistantRecord, PersonalMessage, PersonalReceipt, PersonalTask } from './personalAssistant';
 
 export type AssistantConversationMessage = PersonalMessage & { taskProblem?: boolean };
+
+export function retainedConversationMessages(assistant: PersonalAssistantRecord | null | undefined, clearedAt = 0, delegated: readonly AssistantTask[] = []): AssistantConversationMessage[] {
+  if (!assistant) return [];
+  const from = Math.max(clearedAt, assistant.conversationFrom ?? 0);
+  const owner = { hostId: assistant.hostId, assistantId: assistant.id };
+  const tasks = assistant.tasks ?? [];
+  const purged = assistant.purgedDelegatedTaskIds ?? [];
+  const jobs = reconcileDelegatedTasks(owner, delegated, assistant.deletedDelegatedTasks, purged);
+  const messages = (assistant.messages ?? []).filter(message => !taskMessageDeleted(message, tasks, jobs, purged));
+  return assistantConversationMessages(messages, tasks, from, jobs)
+    .filter(message => message.at > from && message.kind !== 'notice');
+}
 
 const firstLine = (text?: string) => text?.split('\n').find(line => line.trim())?.replace(/`/g, '').trim().slice(0, 500) ?? '';
 
