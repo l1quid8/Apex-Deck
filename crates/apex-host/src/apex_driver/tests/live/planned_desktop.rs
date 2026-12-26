@@ -24,6 +24,8 @@ struct Mac {
     keys: Vec<(String, String)>,
     /// The helper says which row is selected: whatever was clicked last, or this one whatever is clicked.
     tells: bool,
+    /// The helper sees a click change what was clicked.
+    proves: bool,
     stuck_on: Option<&'static str>,
     looks: i64,
     /// Every look shows a ticking clock.
@@ -153,7 +155,7 @@ impl Mac {
                         if std::mem::take(&mut self.covers_once) { self.covered = Some(self.bound) }
                     }
                 }
-                let (status, effects, detail) = if stale { ("stale", 0, "frame_changed") } else { ("not_checked", 1, "not_checked") };
+                let (status, effects, detail) = if stale { ("stale", 0, "frame_changed") } else if self.proves && p["proposal"]["ref"].is_string() { ("verified", 1, "verified") } else { ("not_checked", 1, "not_checked") };
                 json!({"action_id":p["binding"]["action_id"],"view":p["binding"]["view"],
                     "status":status,"effects":effects,"detail":detail,"next_view":null})
             }
@@ -281,15 +283,16 @@ async fn a_wait_is_remembered_and_the_step_after_it_follows_by_itself() {
 #[tokio::test]
 async fn a_file_is_selected_and_then_opened() {
     let open = |n: usize| Verb::OpenItem { target: format!("e{n}") };
-    for (tells, stuck_on, opened) in [(false, None, true), (true, None, true), (true, Some("notes.txt"), false)] {
-        let (mut r, mac, planner) = start(move |m| { m.bound = FINDER; m.tells = tells; m.stuck_on = stuck_on }, None,
+    // With nothing that says what is selected, only a click seen to change the row counts.
+    for (tells, proves, stuck_on, opened) in [(false, true, None, true), (false, false, None, false), (true, false, None, true), (true, true, Some("notes.txt"), false)] {
+        let (mut r, mac, planner) = start(move |m| { m.bound = FINDER; m.tells = tells; m.proves = proves; m.stuck_on = stuck_on }, None,
             move |n, _| if n == 0 { vec![open(2)] } else { vec![done()] }).await;
         goal(&mut r.app, "I need to see what's in the newer one of the two reports").await;
         ends_once(&mut r).await;
         let mac = mac.lock().unwrap();
         assert_eq!(mac.clicked, [hit(FINDER, "report new.txt")], "{tells} {stuck_on:?}");
         let want: Vec<(String, String)> = if opened { vec![("cmd+down".into(), "report new.txt".into())] } else { vec![] };
-        assert_eq!(mac.keys, want, "something else stays selected, so nothing is opened: {tells} {stuck_on:?}");
+        assert_eq!(mac.keys, want, "nothing is opened unless it is what is selected: {tells} {proves} {stuck_on:?}");
         if opened {
             assert_eq!(planner.calls.load(Ordering::SeqCst), 2);
             assert!(planner.seen.lock().unwrap()[1].contains("Opened “report new.txt”"), "{:?}", planner.seen.lock().unwrap());

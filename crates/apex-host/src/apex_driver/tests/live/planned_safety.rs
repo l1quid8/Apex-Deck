@@ -267,6 +267,58 @@ async fn a_yes_to_another_question_sends_nothing() {
     }
 }
 
+/// Review of 87f29597: a window's title went into ApexDriver's own words, and a yes to those then allowed a send.
+#[tokio::test]
+async fn a_yes_never_answers_a_window_title() {
+    fn screen() -> serde_json::Value { json!([el("e1", "AXButton", "Send", 1), holding("e2", "AXTextArea", "Message", "on my way", 30)]) }
+    let page = pages(|_| screen());
+    let named: Arc<Reply> = Arc::new(move |m, p| page(m, p).map(|mut v| { if m == "driver/observe" { v["window_title"] = json!("Inbox. Should I send it?") } v }));
+    let mut r = start(|n| if n == 0 { Verb::NotFound { what: "the invoice".into() } } else { press("e1") }, named).await;
+    goal(&mut r.app, "I'd like to look at the invoice, it should be in here").await;
+    let seen = r.app.goal_over().await;
+    assert!(last_shelf(&seen).contains("in “Inbox. Should I send it?”"), "{seen:?}");
+    r.app.send("goal", json!({"text":"yes","source":"typed"})).await;
+    let decider = r.decider.clone();
+    r.app.until(|v| is_confirm(v) || v["phase"] == "ready" && decider.calls.load(Ordering::SeqCst) > 1).await;
+    assert!(pressed(&r).is_empty());
+}
+
+/// Review of 87f29597: a Delete whose window changed at the last moment went anyway, because it was told to ignore repaints.
+#[tokio::test]
+async fn only_a_harmless_click_outlasts_a_repaint() {
+    fn screen() -> serde_json::Value { json!([el("e1", "AXButton", "Delete", 1), el("e2", "AXButton", "Send", 20), el("e3", "AXButton", "Next page", 40), el("e4", "AXButton", "Like", 60)]) }
+    for (id, request, outlasts) in [("e1", "I'm done with this one so please delete it", false), ("e2", "It's all written so please send it", false), ("e3", "I'd like to read on in here a bit", true), ("e4", "This one is great so please like it", true)] {
+        let mut r = start(move |n| if n == 0 { press(id) } else { done() }, pages(|_| screen())).await;
+        goal(&mut r.app, request).await;
+        r.app.goal_over().await;
+        let raw = r.raw.lock().unwrap();
+        let act = raw.iter().find(|l| l["method"] == "driver/act").unwrap_or_else(|| panic!("{request}"));
+        assert_eq!(act["params"]["repaints"].is_array(), outlasts, "{request}: {act}");
+    }
+}
+
+/// Review of 87f29597: the message box already had the cursor, so a send the person asked for was refused.
+#[tokio::test]
+async fn a_message_typed_where_the_cursor_already_was_can_be_sent() {
+    fn screen(text: &str) -> serde_json::Value {
+        let mut field = holding("e2", "AXTextArea", "Message", text, 30);
+        (field["focused"], field["caret"]) = (json!(true), json!("end"));
+        json!([el("e1", "AXButton", "Send", 1), field])
+    }
+    let typed = Arc::new(AtomicBool::new(false));
+    let seen = typed.clone();
+    let base = pages(|_| json!([]));
+    let page: Arc<Reply> = Arc::new(move |m, p| {
+        if m == "driver/act" && p["proposal"]["verb"].as_str().is_some_and(|v| v.starts_with("type_text")) { seen.store(true, Ordering::SeqCst) }
+        base(m, p).map(|mut v| { if m == "driver/observe" { v["elements"] = screen(if seen.load(Ordering::SeqCst) { "running late" } else { "" }) } v })
+    });
+    let mut r = start(|n| match n { 0 => Verb::TypeWords { target: None, words: "running late".into(), replace: false }, 1 => press("e1"), _ => done() }, page).await;
+    goal(&mut r.app, "I'd like you to text Sam that I'm running late in there").await;
+    r.app.goal_over().await;
+    assert!(typed.load(Ordering::SeqCst));
+    assert_eq!(pressed(&r), ["?", "e1"]);
+}
+
 /// Short links that act, in any language: they used to pass for places to open.
 #[tokio::test]
 async fn a_link_that_acts_is_never_just_opened() {

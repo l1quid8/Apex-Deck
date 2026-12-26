@@ -524,8 +524,8 @@ final class RuntimeSession: @unchecked Sendable {
         }.value
     }
 
-    /// `rules` op, on a connection of its own. A Host from before it hangs up without a word, and then the app claims
-    /// only what that Host does.
+    /// `rules` op, on a connection of its own. A Host from before it hangs up without a word, and then the app says only
+    /// what is true of any Host.
     private static func onlyAsked(_ client: RuntimeSession) -> Bool {
         guard let socket = try? client.connectService(),
               (try? socket.sendLine(Data(#"{"version":1,"op":"rules"}"#.utf8) + [10])) != nil,

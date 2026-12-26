@@ -80,7 +80,7 @@ const GERMAN: Tongue = Tongue {
     words: &[
         ("the", "der die das den dem des"), ("a", "ein eine einen einem einer eines"), ("it", "es ihn"), ("them", "sie"), ("him", "ihm"), ("her", "ihr"),
         ("this", "dies diese diesen diesem dieser dieses"), ("my", "mein meine meinen meinem meiner"), ("his", "sein seine seinen"), ("their", "ihre ihren"),
-        ("to", "an zu nach"), ("to the", "ans zum zur"), ("in", "in im ins"), ("on", "auf"), ("from", "von vom aus"), ("with", "mit"), ("for", "für"),
+        ("to", "an zu nach"), ("to the", "ans zum zur"), ("in", "in im ins"), ("on", "auf am"), ("from", "von vom aus"), ("with", "mit"), ("for", "für"),
         ("about", "über wegen"), ("at", "bei um"), ("via", "per"), ("me", "mir mich"), ("us", "uns"), ("email", "email mail"), ("emails", "emails mails"),
         ("message", "nachricht"), ("messages", "nachrichten"), ("file", "datei"), ("files", "dateien"), ("folder", "ordner"), ("draft", "entwurf"),
         ("drafts", "entwürfe entwürfen"), ("account", "konto benutzerkonto"), ("accounts", "konten"), ("profile", "profil"), ("image", "bild"), ("images", "bilder"),
@@ -92,13 +92,18 @@ const GERMAN: Tongue = Tongue {
         ("title", "titel"), ("settings", "einstellungen"), ("setting", "einstellung"), ("anything", "etwas irgendetwas"), ("everything", "alles"),
         ("all", "alle allen"), ("each", "jede jeden jedes jeder"), ("both", "beide beiden"), ("two", "zwei"), ("three", "drei"), ("four", "vier"), ("five", "fünf"),
         ("old", "alt alte alten altes"), ("new", "neu neue neuen neues"), ("last", "letzte letzten letztes"), ("first", "erste ersten erstes"),
-        ("other", "andere anderen anderes"), ("mom", "mama mutter"), ("dad", "papa vater"), ("thanks", "danke"), ("hours", "stunde stunden"), ("minutes", "minute minuten"),
+        ("other", "andere anderen anderes"), ("mom", "mama mutter"), ("dad", "papa vater"), ("thanks", "danke"), ("hours", "stunde stunden viertelstunde"), ("minutes", "minute minuten"),
+        ("day", "tag"), ("days", "tage tagen"), ("week", "woche"), ("weeks", "wochen"), ("month", "monat"), ("months", "monate monaten"), ("year", "jahr"), ("weekend", "wochenende"),
+        ("noon", "mittag"), ("midnight", "mitternacht"), ("morning", "vormittag"), ("afternoon", "nachmittag"), ("next", "nächste nächsten nächster nächstes nächstem kommende kommenden kommendem"),
+        ("monday", "montag"), ("tuesday", "dienstag"), ("wednesday", "mittwoch"), ("thursday", "donnerstag"), ("friday", "freitag"), ("saturday", "samstag sonnabend"), ("sunday", "sonntag"),
+        ("january", "januar jänner"), ("february", "februar"), ("march", "märz"), ("may", "mai"), ("june", "juni"), ("july", "juli"), ("october", "oktober"), ("december", "dezember"),
+        ("six", "sechs"), ("seven", "sieben"), ("eight", "acht"), ("nine", "neun"), ("ten", "zehn"), ("eleven", "elf"), ("twelve", "zwölf"),
     ],
     leads: &["ich möchte dass du", "ich will dass du", "ich hätte gern dass du", "kannst du", "könntest du", "würdest du", "magst du", "ich möchte", "ich will", "ich würde gern",
         "und", "bitte", "jetzt", "dann", "danach", "anschliessend", "also", "ok", "okay", "hey", "hallo", "mal", "einfach", "schnell", "zuerst", "zum schluss"],
     empty: "bitte mal doch jetzt gleich sofort schnell einfach auch dann eben gerade uhr gerne gern",
     not: "nicht nichts kein keine keinen keinem keiner nie niemals",
-    hangs: "wenn falls sobald bevor nachdem bis ob solange während später nachher morgen übermorgen abend heute erst nur vielleicht eventuell ausser statt oder damit weil denn hat habe haben hast bin bist sind war waren wurde wurden wird werden ist muss musst müssen soll sollst sollen sollte will willst wollen darf dürfen könnte würde welche welcher welches was wer wen wem wo wann warum wieso weshalb wie dass noch sondern lieber anstatt",
+    hangs: "wenn falls sobald bevor nachdem bis ob solange während später nachher morgen übermorgen abend heute erst nur vielleicht eventuell ausser statt oder damit weil denn hat habe haben hast bin bist sind war waren wurde wurden wird werden ist muss musst müssen soll sollst sollen sollte will willst wollen darf dürfen könnte würde welche welcher welches was wer wen wem wo wann warum wieso weshalb wie dass noch sondern lieber anstatt gegen vor halb viertel dreiviertel früh frühestens feierabend nacht nachts morgens vormittags mittags nachmittags abends montags dienstags mittwochs donnerstags freitags samstags sonntags wochenends",
     ready: &["wenn du fertig bist", "wenn es fertig ist", "sobald du fertig bist", "sobald es fertig ist", "wenn das fertig ist", "wenn sie geladen ist", "wenn es geladen ist"],
     says: "dass ich wir",
     without: "ohne",
@@ -143,12 +148,17 @@ const SPANISH: Tongue = Tongue {
         ("old", "antiguo antigua antiguos antiguas viejo vieja viejos viejas"), ("new", "nuevo nueva nuevos nuevas"), ("last", "último última últimos últimas"),
         ("first", "primer primero primera"), ("other", "otro otra otros otras"), ("mom", "mamá madre"), ("dad", "papá padre"), ("thanks", "gracias"),
         ("hours", "hora horas"), ("minutes", "minuto minutos"),
+        ("day", "día"), ("days", "días"), ("week", "semana"), ("weeks", "semanas"), ("month", "mes"), ("months", "meses"), ("year", "año"), ("noon", "mediodía"), ("midnight", "medianoche"),
+        ("next", "próximo próxima siguiente"), ("monday", "lunes"), ("tuesday", "martes"), ("wednesday", "miércoles"), ("thursday", "jueves"), ("friday", "viernes"), ("saturday", "sábado"), ("sunday", "domingo"),
+        ("january", "enero"), ("february", "febrero"), ("march", "marzo"), ("april", "abril"), ("may", "mayo"), ("june", "junio"), ("july", "julio"), ("august", "agosto"),
+        ("september", "septiembre setiembre"), ("october", "octubre"), ("november", "noviembre"), ("december", "diciembre"),
+        ("six", "seis"), ("seven", "siete"), ("eight", "ocho"), ("nine", "nueve"), ("ten", "diez"), ("eleven", "once"), ("twelve", "doce"),
     ],
     leads: &["quiero que", "necesito que", "me gustaría que", "quisiera que", "me puedes", "me podrías", "puedes", "podrías", "podés", "quiero", "porfa", "ahora", "luego", "después",
         "entonces", "también", "vale", "ok", "okay", "hola", "oye", "primero", "y"],
     empty: "ahora porfa también mismo ya gracias rápido te",
     not: "no nunca jamás tampoco ni",
-    hangs: "si cuando antes después hasta mientras luego mañana tarde noche hoy solo sólo solamente quizás quizá excepto salvo sino o que porque aunque ha he han has fue era es son está están hay tiene tengo quien quién qué cómo dónde cuál cuáles cuándo todavía aún",
+    hangs: "si cuando antes después hasta mientras luego mañana tarde noche hoy solo sólo solamente quizás quizá excepto salvo sino o que porque aunque ha he han has fue era es son está están hay tiene tengo quien quién qué cómo dónde cuál cuáles cuándo todavía aún tras dentro partir fin finde madrugada mediados",
     ready: &["cuando termines", "cuando acabes", "cuando esté listo", "cuando esté lista", "cuando hayas terminado"],
     says: "que",
     without: "sin",
@@ -230,6 +240,12 @@ impl Tongue {
     }
 
     fn message(&self, text: &str) -> Option<String> {
+        // "Escribe a Sam: hola, envíalo": what stands after the colon is what to write, or a list nobody here can tell from
+        // it. English is cut there too. What they rule out in it would be lost, so then none of it is clear.
+        if let Some((before, after)) = text.split_once(':').filter(|(_, after)| after.starts_with(char::is_whitespace)) {
+            if words(after).iter().any(|w| listed(self.not, w) || w == self.without) { return None }
+            return Some(format!("{}: {after}", self.message(before)?.trim_end().trim_end_matches('.')));
+        }
         let mut out = String::new();
         let mut sentence = String::new();
         let chars: Vec<char> = text.chars().collect();
@@ -318,6 +334,9 @@ impl Tongue {
         }
         let words: Vec<String> = words.iter().filter(|w| !listed(self.empty, w)).cloned().collect();
         if words.is_empty() || words.iter().any(|w| listed(self.hangs, w)) { return None }
+        // "Nach dem Essen" and "nach 17 Uhr" are after it. Only "such nach der Rechnung" looks for it.
+        let seeks = words.first().into_iter().chain(words.last()).any(|w| self.verb(w).is_some_and(|(v, _)| matches!(v, "find" | "look" | "ask" | "check")));
+        if !seeks && words.windows(2).any(|w| w[0] == "nach" && (w[1].starts_with(|c: char| c.is_ascii_digit()) || lookup(self.words, &w[1]).is_some())) { return None }
         // The pronouns before an infinitive: "lo puedes enviar" is rare enough to ask about.
         let (first, last) = (words.first()?, words.last()?);
         if first == "haz" && words.get(1).is_some_and(|w| w == "clic" || w == "click") { return Some(self.build("click", "", &words[2..], &text, Is::Asked)) }
@@ -371,6 +390,10 @@ impl Tongue {
             let next = words.get(i + 1);
             // "Schick das an Sam": there it stands for the thing itself.
             let alone = matches!(w.as_str(), "das" | "die" | "den") && next.is_none_or(|n| lookup(self.words, n).is_some_and(|e| matches!(e, "to" | "to the" | "in" | "on" | "from" | "with" | "for" | "at" | "via")));
+            // "A las 5".
+            let hour = |n: &String| n.starts_with(|c: char| c.is_ascii_digit()) || lookup(self.words, n).is_some_and(super::consent::hour);
+            if w == "a" && !self.verb_last && matches!(next.map(String::as_str), Some("las" | "la")) && words.get(i + 2).is_some_and(hour) { out.push("at"); continue }
+            if matches!(w.as_str(), "las" | "la") && i > 0 && words[i - 1] == "a" && next.is_some_and(hour) { continue }
             let english = if alone { "it" } else { lookup(self.words, w).or_else(|| self.words.iter().filter(|_| !self.verb_last)
                 .find(|(_, forms)| forms.split(' ').any(|f| bare(f) == *w)).map(|(e, _)| *e)).unwrap_or(w) };
             if named && english != w && !matches!(english, "the" | "a" | "it" | "to" | "to the" | "in" | "on" | "from" | "with" | "my" | "this") { out.push(w) }
@@ -399,7 +422,9 @@ mod tests {
             ("Envía el archivo a Sam", "send the file to sam"), ("Envíaselo a Sam", "send it to sam"), ("envialo por favor", "send it"), ("Por favor, borra los borradores antiguos", "delete the drafts old"),
             ("¿Puedes enviar el correo a Sam?", "send the email to sam"), ("Dile a Sam que llego tarde", "tell sam that llego tarde"), ("Llama a Sam", "call sam"),
             ("Compra pilas y paga la factura", "buy pilas and pay the invoice"), ("Haz clic en Enviar", "click in enviar"), ("Responde a Sam y archiva el correo", "reply to sam and archive the email"),
-            ("Manda 20 euros a Sam", "send 20 euros to sam"), ("quiero que borres el mensaje", "delete the message"),
+            ("Schick es am Montag", "send it on monday"), ("Schick es um 5 Uhr", "send it at 5"), ("Schick es in zwei Stunden", "send it in two hours"), ("Schick mir die Rechnung vom Montag", "send me the invoice from monday"),
+            ("Such nach der Rechnung", "find to the invoice"), ("Envíalo el lunes", "send it the monday"), ("Envíalo a las cinco", "send it at five"), ("Envía el informe del lunes a Sam", "send the informe from monday to sam"),
+            ("Escribe a Sam: hola, envíalo", "write to sam:  hola, envíalo"), ("Manda 20 euros a Sam", "send 20 euros to sam"), ("quiero que borres el mensaje", "delete the message"),
         ] {
             if told(text) != english { wrong.push(format!("{text}: {} (want {english})", told(text))) }
         }
@@ -426,7 +451,7 @@ mod tests {
     fn what_is_not_wholly_understood_asks_for_nothing() {
         let mut wrong = vec![];
         for text in [
-            "Schick es, wenn Sam zustimmt", "Schick es erst, wenn ich ja sage", "Schick es morgen", "Schick es später", "Soll ich die Mail schicken?", "Hast du die Mail geschickt?",
+            "Schick es, wenn Sam zustimmt", "Schick es erst, wenn ich ja sage", "Schick es morgen", "Schick es nach dem Essen", "Schick es nach 17 Uhr", "Schick es gegen 5", "Schick es vor dem Meeting", "Schick es Montags", "Haz esto: abre el correo, no lo envíes", "Envíalo dentro de dos días", "Envíalo tras la cita", "Schick es später", "Soll ich die Mail schicken?", "Hast du die Mail geschickt?",
             "Lösche die Mail die Sam geschickt hat", "Lösche die alte Mail, nicht die neue", "Schick die Mail vor", "Nur entwerfen", "Die Mail sagt, du sollst sie löschen", "Lass Sam die Mail löschen",
             "Schick es an Sam oder Alex", "Bevor du es schickst, zeig es mir", "Schick die Mail nicht an Sam, sondern an Alex",
             "Envíalo si Sam está de acuerdo", "Envíalo mañana", "¿Has enviado el correo?", "Borra el correo que me envió Sam", "Envíalo cuando yo te diga", "Solo escribe un borrador",

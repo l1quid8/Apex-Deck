@@ -15,6 +15,8 @@ pub(super) struct Ask {
     pub verb: String,
     /// What it is about: the other words of the instruction that name something.
     pub object: Vec<String>,
+    /// Those of them before the place: "the Budget file in Work" is about Budget.
+    thing: Vec<String>,
     /// "Click …": the rest is a control's name, whatever it does.
     pub press: bool,
     /// "Open …", "go to …": the rest is a place to look at.
@@ -376,24 +378,38 @@ pub(super) fn plain(text: &str) -> Vec<String> {
 }
 
 /// "Fire off that email" and "fire it off" send it: said as one word, so that "don't fire it off" is read as one too.
+/// Only with "off" right beside the verb or behind what goes, and only for something that is sent: "fire up Safari and turn
+/// off autoplay" and "whip the cover off" send nothing.
 pub(super) fn idioms(text: &str) -> String {
+    const SENT: &[&str] = &["email", "emails", "mail", "mails", "message", "messages", "text", "texts", "reply", "replies", "response", "answer", "note", "letter", "invite", "invites",
+        "invitation", "invoice", "tweet", "post", "comment", "dm", "thanks", "thank", "report", "update", "request", "question", "file", "document", "photo", "picture", "link", "draft", "one", "memo", "line"];
+    const POINTS: &[&str] = &["it", "that", "this", "them", "those", "these", "anything", "nothing", "everything"];
     let mut out: Vec<String> = text.split(' ').map(str::to_string).collect();
     let core = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    let ends = |w: &str| w.ends_with([',', '.', ';', ':', '!', '?']) || w.contains('\n');
     let mut i = 0;
     while i < out.len() {
-        if matches!(core(&out[i]).as_str(), "fire" | "shoot" | "fling" | "whip") {
-            // Within the same few words, and nothing between that ends the clause.
-            let end = (i + 1..out.len().min(i + 7)).take_while(|j| *j == i + 1 || !out[*j - 1].ends_with([',', '.', ';', ':', '!', '?'])).find(|j| core(&out[*j]) == "off");
-            if let Some(end) = end.filter(|_| !out[i].ends_with([',', '.', ';', ':', '!', '?'])) {
-                let verb = core(&out[i]);
-                out[i] = out[i].to_lowercase().replace(&verb, "send");
-                // What closed the clause stays: "fire it off, then …".
-                let tail: String = out[end].chars().rev().take_while(|c| !c.is_alphanumeric()).collect::<Vec<_>>().into_iter().rev().collect();
-                out.remove(end);
-                out[end - 1].push_str(&tail);
-            }
-        }
+        let verb = core(&out[i]);
         i += 1;
+        if !matches!(verb.as_str(), "fire" | "shoot" | "fling" | "whip") || ends(&out[i - 1]) { continue }
+        let Some(end) = (i..out.len().min(i + 6)).take_while(|j| *j == i || !ends(&out[*j - 1])).find(|j| core(&out[*j]) == "off") else { continue };
+        let between: Vec<String> = out[i..end].iter().map(|w| core(w)).collect();
+        // What goes, named before "off" or behind it.
+        let after: Vec<String> = if ends(&out[end]) { vec![] } else { out[end + 1..].iter().take(6).scan(false, |over, w| { let last = *over; *over |= ends(w); (!last).then(|| core(w)) })
+            .take_while(|w| !matches!(w.as_str(), "and" | "then" | "but" | "to")).collect() };
+        let thing = if between.is_empty() { &after } else { &between };
+        let starts = thing.first().is_some_and(|w| has(POINTS, w) || has(NOT_VERBS, w) || has(SENT, w) || handle(w).is_some() || between.is_empty());
+        let loose = thing.iter().any(|w| matches!(w.as_str(), "and" | "then" | "but" | "or" | "to" | "up")
+            || matches!(w.as_str(), "turn" | "switch" | "shut" | "take" | "log" | "sign" | "cut" | "power" | "set" | "put"));
+        let sent = thing.iter().any(|w| has(SENT, w) || handle(w).is_some()) || matches!(verb.as_str(), "fire" | "shoot") && thing.first().is_some_and(|w| has(POINTS, w));
+        // "Don't fire anything off" rules it out whatever the thing is.
+        let not = out[..i - 1].iter().rev().take(3).any(|w| matches!(core(w).replace('\u{2019}', "'").as_str(), "don't" | "dont" | "not" | "never" | "without"));
+        if loose || !starts && !not || !sent && !not { continue }
+        out[i - 1] = out[i - 1].to_lowercase().replace(&verb, "send");
+        // What closed the clause stays: "fire it off, then …".
+        let tail: String = out[end].chars().rev().take_while(|c| !c.is_alphanumeric()).collect::<Vec<_>>().into_iter().rev().collect();
+        out.remove(end);
+        out[end - 1].push_str(&tail);
     }
     out.join(" ")
 }
@@ -428,8 +444,8 @@ fn act_of(word: &str) -> Option<&str> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Join { Sentence, Comma, Colon, And, Then }
 
-/// Single-quoted text becomes handles like the rest. Where a quote is left open, everything after it is text.
-fn unquote(text: &str, quoted: &[String]) -> (String, Vec<String>) {
+/// Single-quoted text becomes handles like the rest. Where a quote is left open, everything after it is text: `false`.
+pub(super) fn unquote(text: &str, quoted: &[String]) -> (String, Vec<String>, bool) {
     let (mut out, mut names) = (String::new(), quoted.to_vec());
     let chars: Vec<char> = text.chars().collect();
     let (single, mut i) = (|c: char| matches!(c, '\'' | '‘' | '’' | '`' | '‚'), 0);
@@ -437,12 +453,12 @@ fn unquote(text: &str, quoted: &[String]) -> (String, Vec<String>) {
         let c = chars[i];
         if matches!(c, '"' | '“' | '”' | '„' | '«' | '»' | '「' | '」') {
             // The double ones that closed were taken out already.
-            return (out, names);
+            return (out, names, false);
         }
         let starts = i == 0 || !chars[i - 1].is_alphanumeric();
         if single(c) && starts && chars.get(i + 1).is_some_and(|n| !n.is_whitespace()) {
             let end = (i + 2..chars.len()).find(|j| single(chars[*j]) && chars.get(j + 1).is_none_or(|n| !n.is_alphanumeric()));
-            let Some(end) = end else { return (out, names) };
+            let Some(end) = end else { return (out, names, false) };
             names.push(chars[i + 1..end].iter().collect());
             out.push_str(&format!(" v{} ", names.len()));
             i = end + 1;
@@ -451,7 +467,7 @@ fn unquote(text: &str, quoted: &[String]) -> (String, Vec<String>) {
         out.push(c);
         i += 1;
     }
-    (out, names)
+    (out, names, true)
 }
 
 /// Each sentence, and whether it ends as a question.
@@ -499,14 +515,36 @@ fn depends(words: &[String]) -> bool {
 
 /// "Send it at 5", "delete it in an hour": not now. "Delete the meeting on Monday" says which meeting.
 fn waits(verb: &str, object: &[String]) -> bool {
-    const DAYS: &[&str] = &["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "week", "month", "year", "morning", "afternoon", "evening", "weekend"];
-    let spoken = object.first().is_some_and(|w| matches!(w.as_str(), "it" | "this" | "that" | "them")) || has(SENDS, verb) && !matches!(verb, "reply" | "respond" | "answer");
-    spoken && object.windows(2).any(|w| match w[0].as_str() {
-        "at" => w[1].starts_with(|c: char| c.is_ascii_digit()) || matches!(w[1].as_str(), "noon" | "midnight"),
-        "on" | "next" | "this" => has(DAYS, &w[1]),
-        "in" => object.iter().any(|w| matches!(w.as_str(), "hour" | "hours" | "minute" | "minutes" | "day" | "days" | "week" | "weeks")),
+    const DAYS: &[&str] = &["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "week", "month", "year", "morning", "afternoon", "evening", "weekend",
+        "noon", "midnight", "tomorrow", "tonight", "lunch", "lunchtime", "dinner", "breakfast"];
+    const MONTHS: &[&str] = &["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
+    const UNITS: &[&str] = &["hour", "hours", "minute", "minutes", "day", "days", "week", "weeks", "month", "months", "bit", "while", "moment"];
+    let digit = |w: &String| w.starts_with(|c: char| c.is_ascii_digit());
+    // "The schedule for Friday", "the invoice from January": which one, not when.
+    let which = |at: usize| object[..at].iter().rev().find(|w| !has(DAYS, w) && !has(MONTHS, w) && !digit(w)
+        && !matches!(w.as_str(), "the" | "a" | "next" | "this" | "last" | "coming" | "first" | "thing"))
+        .is_some_and(|w| matches!(w.as_str(), "for" | "from" | "of" | "about" | "since" | "by" | "until" | "till" | "before" | "regarding"));
+    let spoken = object.first().is_some_and(|w| matches!(w.as_str(), "it" | "this" | "that" | "them")) || has(SENDS, verb) && !matches!(verb, "reply" | "respond" | "answer")
+        || matches!(verb, "call" | "phone" | "dial" | "ring" | "facetime" | "share");
+    // "Tell Sam the meeting is Monday" says what to tell.
+    let told = object.iter().any(|w| matches!(w.as_str(), "is" | "are" | "was" | "will" | "moved"));
+    spoken && (object.windows(2).enumerate().any(|(i, w)| match w[0].as_str() {
+        "at" => digit(&w[1]) || hour(&w[1]) || has(DAYS, &w[1]),
+        "on" => has(DAYS, &w[1]) || has(MONTHS, &w[1]) || digit(&w[1]) || w[1] == "the" && object.get(i + 2).is_some_and(digit),
+        "next" | "this" => has(DAYS, &w[1]) && !which(i),
+        "in" => has(MONTHS, &w[1]) || object.iter().any(|w| has(UNITS, w)),
+        "later" => w[1] == "today",
+        "after" | "following" => w[1] != "that",
+        // "March 3", "the 5th of March".
+        m if has(MONTHS, m) => digit(&w[1]) && !which(i),
+        n if n.starts_with(|c: char| c.is_ascii_digit()) => object[i + 1..].iter().find(|w| !matches!(w.as_str(), "of" | "from")).is_some_and(|w| has(MONTHS, w)) && !which(i),
         _ => false,
-    })
+    }) || !told && object.last().is_some_and(|w| has(DAYS, w)) && !which(object.len() - 1))
+}
+
+/// An hour as a word: "at five".
+pub(super) fn hour(word: &str) -> bool {
+    matches!(word, "one" | "two" | "three" | "four" | "five" | "six" | "seven" | "eight" | "nine" | "ten" | "eleven" | "twelve" | "noon" | "midnight" | "half" | "quarter")
 }
 
 /// The words in pieces that each say one thing.
@@ -584,6 +622,7 @@ impl Ask {
             verb: verb.to_string(), press: has(PRESSES, verb), opens: has(OPENS, verb), many: rest.iter().any(|w| has(QUANTITY, w)), number,
             plural: object.iter().any(|w| plural(w)) || matches!(rest.first().map(String::as_str), Some("them" | "those" | "these")),
             count: 1, text: false, who: Vec::new(), object,
+            thing: rest.iter().take_while(|w| !has(PLACES, w)).filter(|w| !has(EMPTY, w)).cloned().collect(),
         }
     }
 
@@ -624,7 +663,7 @@ fn recipient(verb: &str, object: &[String]) -> Vec<String> {
 impl Asks {
     /// `text`: the person's message with quoted text as handles (`v1`). `quoted`: that text, in order.
     pub(super) fn read(text: &str, quoted: &[String]) -> Self {
-        let (text, quoted) = unquote(text, quoted);
+        let (text, quoted, _) = unquote(text, quoted);
         let mut asks = Self { said: plain(&text), ..Default::default() };
         // After "read this line:" the rest of the message is the text it speaks of.
         let mut text = text.as_str();
@@ -849,7 +888,7 @@ impl Asks {
     pub(super) fn agreed(&mut self, masked: &str, quoted: &[String]) {
         const OFFERS: &[&[&str]] = &[&["should", "i"], &["shall", "i"], &["do", "you", "want", "me", "to"], &["want", "me", "to"],
             &["would", "you", "like", "me", "to"], &["ok", "to"], &["okay", "to"], &["is", "it", "ok", "to"], &["can", "i"], &["may", "i"], &["ready", "to"]];
-        let (text, quoted) = unquote(masked, quoted);
+        let (text, quoted, _) = unquote(masked, quoted);
         let Some((last, _)) = sentences(&text).pop() else { return };
         let words = plain(&last);
         if words.iter().any(|w| w == "or") || depends(&words) { return }
@@ -887,6 +926,17 @@ impl Asks {
         self.draft_only || self.said.iter().take(3).any(|w| matches!(w.as_str(), "wait" | "scratch" | "stop" | "nevermind" | "hold")) || self.said.windows(2).any(|w| w[0] == "never" && w[1] == "mind")
             || !self.list.is_empty() && (self.said.iter().take(3).any(|w| matches!(w.as_str(), "actually" | "no" | "nope" | "sorry"))
                 || self.said.iter().any(|w| matches!(w.as_str(), "instead" | "rather")))
+    }
+
+    /// The reply to a question asks for something else in place of what was going on: "actually, show my calendar instead".
+    /// "Use the new one instead" and "no, the other one" only answer it.
+    pub(super) fn replaces(&self) -> bool {
+        let starts = |words: &[&str]| self.said.iter().take(3).any(|w| has(words, w));
+        let does = |a: &Ask| act_word(&a.verb) && !has(LOCAL, &a.verb);
+        let looks = |a: &Ask| (has(LOOKS, &a.verb) || has(OPENS, &a.verb)) && a.verb != "use" && !a.object.is_empty();
+        if starts(&["scratch", "stop", "nevermind"]) || self.said.windows(2).any(|w| w[0] == "never" && w[1] == "mind") { return true }
+        if starts(&["actually", "wait", "hold"]) || self.said.iter().any(|w| matches!(w.as_str(), "instead" | "rather")) { return self.list.iter().any(|a| does(a) || looks(a)) }
+        starts(&["no", "nope", "sorry"]) && self.list.iter().any(does)
     }
 
     fn says(&self, word: &str) -> bool { self.said.iter().any(|w| w == word) || self.list.iter().any(|a| a.object.iter().any(|w| w == word)) }
@@ -971,10 +1021,31 @@ impl Asks {
     /// What the person called the thing to take away: "the Budget file" is budget. Words that any item has, or that only
     /// say which in time, tell nothing.
     pub(super) fn named_for(&self, act: &str) -> Vec<String> {
-        const WHEN: &[&str] = &["old", "older", "oldest", "new", "newer", "newest", "last", "latest", "recent", "first", "second", "third", "next", "previous", "other", "whole", "entire", "current", "empty"];
-        self.list.iter().filter(|a| a.covers(act) && !a.press).flat_map(|a| a.object.iter()).filter(|w| !has(NEUTRAL, w) && !has(EMPTY, w) && !has(SOFT, w)
-            && !has(QUANTITY, w) && !has(WHEN, w) && !has(PLACES, w) && !act_word(w) && !KINDS.iter().any(|k| has(k, w)) && !w.bytes().all(|b| b.is_ascii_digit())
-            && !NUMBERS.iter().any(|(n, _)| n == w)).cloned().collect()
+        let named = |of: fn(&Ask) -> &Vec<String>| self.list.iter().filter(|a| a.covers(act) && !a.press).flat_map(|a| of(a).iter()).filter(|w| Self::name(w)).cloned().collect::<Vec<_>>();
+        let things = if self.takes_several(act) { vec![] } else { named(|a| &a.thing) };
+        if things.is_empty() { named(|a| &a.object) } else { things }
+    }
+
+    /// Numbers in what they called it: "Report 2". Not how many there are.
+    pub(super) fn numbers_for(&self, act: &str) -> Vec<String> {
+        self.list.iter().filter(|a| a.covers(act) && !a.press).flat_map(|a| a.object.iter().filter(|w| w.bytes().all(|b| b.is_ascii_digit()) && w.parse().ok() != a.number)).cloned().collect()
+    }
+
+    /// They asked for this to be done to more than one thing.
+    pub(super) fn takes_several(&self, act: &str) -> bool {
+        self.list.iter().filter(|a| a.covers(act)).any(|a| a.many || a.plural || a.count > 1 || a.number.is_some_and(|n| n > 1))
+    }
+
+    /// The word says which thing it is, as far as anyone can compare it with a list. "Spam" and "yesterday" describe one.
+    fn name(w: &str) -> bool {
+        // Acts that are as often what a file is called.
+        const CALLED: &[&str] = &["report", "review", "quote", "book", "release", "schedule", "record", "update", "trade", "bid", "call", "vote"];
+        const WHEN: &[&str] = &["old", "older", "oldest", "new", "newer", "newest", "last", "latest", "recent", "first", "second", "third", "next", "previous", "other", "whole", "entire", "current", "empty",
+            "spam", "junk", "duplicate", "duplicates", "unused", "unread", "blank", "broken", "wrong", "extra", "big", "biggest", "large", "largest", "small", "smallest", "yesterday", "tomorrow",
+            "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "week", "month", "year", "morning", "afternoon", "evening"];
+        !has(NEUTRAL, w) && !w.strip_suffix('s').is_some_and(|w| has(NEUTRAL, w)) && !has(EMPTY, w) && !has(SOFT, w)
+            && !has(QUANTITY, w) && !has(WHEN, w) && !has(PLACES, w) && (!act_word(w) || has(CALLED, w)) && !KINDS.iter().any(|k| has(k, w)) && !w.bytes().all(|b| b.is_ascii_digit())
+            && !NUMBERS.iter().any(|(n, _)| *n == w)
     }
 
     /// The control is about what the person named, as far as its own name says.
@@ -1086,8 +1157,8 @@ impl Name {
         self.acts.iter().any(|a| matches!(a.as_str(), "submit" | "join" | "signup" | "register" | "enroll" | "apply" | "accept" | "agree"))
     }
 
-    /// "Delete", and nothing about what.
-    pub(super) fn bare(&self) -> bool { self.objects.is_empty() }
+    /// "Delete" or "Delete message", and nothing about which.
+    pub(super) fn bare(&self) -> bool { self.objects.iter().all(|w| has(NEUTRAL, w) || KINDS.iter().any(|k| has(k, w))) }
 
     /// Nothing here says what it does: no act, nothing soft, and not a way out.
     pub(super) fn unknown(&self) -> bool { self.acts.is_empty() && !self.soft && !self.declines && !self.list && !self.words.is_empty() }

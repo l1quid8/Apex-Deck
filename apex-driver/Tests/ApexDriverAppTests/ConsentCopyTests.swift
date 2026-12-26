@@ -18,9 +18,10 @@ struct ConsentCopyTests {
         let on = ConsentCopy.text(voice: .off, provider: .openai, modelName: "Flash", decide: true, supervised: true, autopilot: true, onlyAsked: true)
         #expect(on.contains("without asking") && !on.contains("before each action"))
         #expect(on.contains("only what you ask for") && on.contains("always waits for ⌘↵ before paying"))
-        // An older Host asks before each of these. The sheet claims no more than it does.
+        // No answer: an older Host asks before each of these, a newer one that was slow doesn't. The sheet promises neither.
         let older = ConsentCopy.text(voice: .off, provider: .openai, modelName: "Flash", decide: true, supervised: true, autopilot: true)
-        #expect(older.contains("still waits for ⌘↵ before sending, deleting") && !older.contains("only what you ask for"))
+        #expect(older.contains("may send, post, delete or install without waiting for ⌘↵") && older.contains("always waits before paying"))
+        #expect(!older.contains("before sending") && !older.contains("only what you ask for"))
         #expect(RuntimeSession.parseOnlyAsked(Data(#"{"version":1,"state":"rules","only_asked":true}"#.utf8)))
         for reply in ["", "{}", #"{"version":1,"state":"rules"}"#, #"{"version":1,"state":"profiles","only_asked":true}"#, #"{"version":2,"state":"rules","only_asked":true}"#] {
             #expect(!RuntimeSession.parseOnlyAsked(Data(reply.utf8)))

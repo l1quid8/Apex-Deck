@@ -9,11 +9,12 @@ enum ConsentCopy {
     /// With Autopilot, what you ask for is the permission. Paying is the one thing that always shows a card.
     static let onlyWhatYouAsk = "It sends, posts, deletes or installs only what you ask for, and always waits for ⌘↵ before paying."
 
-    /// A Host from before that rule, which asks before anything with an effect of its own.
-    static let olderHost = "When it works out the steps itself, it still waits for ⌘↵ before \(eachAction)."
+    /// The Host didn't say which rule it goes by. An older one asks before anything with an effect of its own; a newer one
+    /// that didn't answer in time doesn't. This is true of both.
+    static let ruleUnknown = "Depending on your version of Apex Deck, it may send, post, delete or install without waiting for ⌘↵. It always waits before paying."
 
-    /// `onlyAsked`: the Host in use says it goes by the newer rule. One that says nothing doesn't.
-    static func autopilotRule(onlyAsked: Bool) -> String { onlyAsked ? onlyWhatYouAsk : olderHost }
+    /// `onlyAsked`: the Host in use says that it does only what the person asked for.
+    static func autopilotRule(onlyAsked: Bool) -> String { onlyAsked ? onlyWhatYouAsk : ruleUnknown }
 
     static func text(voice: VoiceMode, provider: CloudProvider, modelName: String?,
                      decide: Bool, supervised: Bool, screenshots: Bool = false, autopilot: Bool = false,

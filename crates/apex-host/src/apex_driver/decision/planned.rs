@@ -106,6 +106,8 @@ pub(in super::super) struct Plan {
     question: Option<String>,
     /// The words of the row this task clicked last, while nothing else went since.
     picked: Option<String>,
+    /// The helper saw that click change the row.
+    picked_seen: bool,
     /// This task typed something that may not be saved or sent yet.
     typed: bool,
     /// The window and the box that hold the words this task typed and hasn't sent.
@@ -444,7 +446,8 @@ enum Opening {
 }
 
 /// How to open `target`, shown in a Finder window: selected with a click, then opened with the key for it. Whatever is
-/// selected is what the key opens, so it goes only while the look, or the click right before, says that is this item.
+/// selected is what the key opens, so it goes only while the look says that is this item, or
+/// while it doesn't say and the helper saw the click change this very row (`picked`). A click by itself proves nothing.
 fn opening(obs: &Observation, target: &str, finder: bool, picked: Option<&str>) -> Result<(Opening, String), String> {
     let e = obs.elements.iter().find(|e| e.element_ref == target).ok_or("That ref isn't in the current list, so nothing was done.")?;
     if !finder { return Err("Only items in a Finder window can be opened this way, so nothing was done. Open it the way this app does.".into()) }
@@ -801,6 +804,8 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
     let mut opened: Option<(String, Desk)> = None;
     // The Finder item clicked to open it, until the key for that has gone.
     let mut selecting: Option<String> = None;
+    // One more look was taken for what that click selected.
+    let mut waited = false;
     let mut acted = false;
     // When the last step changed what is on the screen: a wait counts from there.
     let mut shown: Option<Instant> = None;
@@ -1136,14 +1141,23 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         if let Verb::OpenItem { target } = &verb {
             let (finder, picked) = {
                 let core = run.core.lock().unwrap();
-                (core.target_bundle.as_deref() == Some("com.apple.finder"), core.plan.picked.clone())
+                (core.target_bundle.as_deref() == Some("com.apple.finder"), core.plan.picked.clone().filter(|_| core.plan.picked_seen))
             };
+            let blank = !observation.elements.iter().any(|e| e.selected && !e.sidebar);
             match (opening(&observation, target, finder, picked.as_deref()), super::find_element(&observation, target)) {
+                // Finder can take a moment to show what the click selected.
+                (Ok((Opening::Select, name)), _) if blank && selecting.as_ref() == Some(&name) && !std::mem::replace(&mut waited, true) => {
+                    queue.clear();
+                    queue.push_front(Next { verb: wanted, seen: observation, frame: frame_before, tries: 0, extra: false });
+                    tokio::time::sleep(LOOK_AGAIN).await;
+                    continue;
+                }
                 // One click is enough to select it. A list that keeps something else selected isn't clicked again and again.
                 (Ok((Opening::Select, name)), _) if selecting.as_ref() == Some(&name) => {
                     (selecting, stuck) = (None, stuck + 1);
                     queue.clear();
-                    refuse(&format!("{} was clicked, but something else is still selected, so nothing was opened.", quoted(&name)), "not_selected");
+                    let why = if blank { "the window doesn't show what is selected" } else { "something else is still selected" };
+                    refuse(&format!("{} was clicked, but {why}, so nothing was opened.", quoted(&name)), "not_selected");
                     rejected += 1;
                     continue;
                 }
@@ -1170,7 +1184,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         let (id, name) = act_id(&step, &observation);
         let (typed_before, wrote, done, picked, follows) = {
             let plan = &run.core.lock().unwrap().plan;
-            (plan.typed, plan.wrote.clone(), plan.done.clone(), plan.picked.clone(), plan.sent_acts.last().zip(plan.done.last()).is_some_and(|((last, _), d)| *last == d.id))
+            (plan.typed, plan.wrote.clone(), plan.done.clone(), plan.picked.clone().filter(|_| plan.picked_seen || bundle.as_deref() != Some("com.apple.finder")), plan.sent_acts.last().zip(plan.done.last()).is_some_and(|((last, _), d)| *last == d.id))
         };
         let scene = Scene { obs: &observation, bundle: bundle.as_deref(), caret: &caret, typed: typed_before,
             wrote: wrote.as_ref().filter(|(w, _)| *w == window).map(|(_, b)| b.as_str()), done: &done, follows, picked: picked.as_deref() };
@@ -1290,7 +1304,10 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             core.pending_scroll = scroll;
             core.plan.pending = Some((Sent { id, name, screen, lost: true, asked }, step.done.clone()));
         }
-        let beside = step.target.as_ref().and_then(|e| outlasts_repaint(e, &observation));
+        // Only a step that does nothing by itself, or that is undone by the same press, goes although the window repaints. What
+        // the others act on, like a selection or a draft, may be the very thing that changed.
+        let lasts = risk == Risk::Routine || risk == Risk::Asked && verdict.key.as_deref().is_some_and(risk::undone_again);
+        let beside = step.target.as_ref().filter(|_| lasts).and_then(|e| outlasts_repaint(e, &observation));
         let receipt = confirm_and_act(run, gen, view, Dispatch::Planned(bound, risk == Risk::Ask, beside), &step.doing, &step.ask,
             step.literal.as_deref(), None, false, frame_before, None).await;
         let receipt = receipt?;
@@ -1303,6 +1320,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             core.settle_sent(scroll, confirmed, delivered);
             if delivered || confirmed { acted = true }
             if delivered && !scroll {
+                core.plan.picked_seen = confirmed;
                 let row = step.target.as_ref().filter(|e| matches!(step.verb, Verb::Click { .. } | Verb::ClickAt { .. }) && matches!(e.role.as_str(), "AXRow" | "AXCell" | "AXOutlineRow" | "AXImage" | "AXStaticText"));
                 core.plan.picked = row.map(|e| format!("{} {}", step.item, row_words(&observation, e).join(" ")));
             }
@@ -1310,8 +1328,13 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
                 && !step.target.as_ref().is_some_and(super::risk::lookup_box) { core.plan.typed = true }
             if delivered && verdict.key.as_deref().is_some_and(|k| matches!(k, "send" | "discard")) { (core.plan.typed, core.plan.wrote) = (false, None) }
             if confirmed && matches!(step.verb, Verb::TypeText { .. } | Verb::ReplaceField { .. }) {
-                let key = match (&step.target, &caret) { (Some(e), _) => Some(box_key(e)), (None, Caret::Text(key)) => Some(key.clone()), _ => None };
-                if let Some(key) = key.filter(|_| !step.target.as_ref().is_some_and(super::risk::lookup_box)) { core.plan.wrote = Some((window, key)) }
+                // The box typed in, by name or as the one that has the keyboard. Where it held other words before, they aren't only
+                // the person's now.
+                let into = step.target.as_ref().or_else(|| focused(&observation));
+                let key = match (into, &caret) { (Some(e), _) => Some(box_key(e)), (None, Caret::Text(key)) => Some(key.clone()), _ => None };
+                let mixed = matches!(step.verb, Verb::TypeText { .. }) && into.is_some_and(|e| e.value.as_deref().is_some_and(|v| !v.trim().is_empty()))
+                    && core.plan.wrote.as_ref().is_none_or(|(w, k)| *w != window || Some(k) != key.as_ref());
+                if let Some(key) = key.filter(|_| !mixed && !into.is_some_and(super::risk::lookup_box)).filter(|_| !step.target.as_ref().is_some_and(super::risk::lookup_box)) { core.plan.wrote = Some((window, key)) }
             }
             if confirmed {
                 core.resumes_reset();
@@ -1339,6 +1362,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             hands = hands.after(&step);
             // Selected: the same step again now opens it.
             selecting = opens.as_ref().filter(|(how, ..)| matches!(how, Opening::Select)).map(|(_, item, _)| item.label.clone());
+            waited = false;
             if selecting.is_some() {
                 queue.push_front(Next { verb: wanted.clone(), seen: observation.clone(), frame: frame_before, tries: 0, extra: false });
             }
