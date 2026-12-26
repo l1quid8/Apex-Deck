@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { createRoomRecovery, representedRoomEvent } from '../src/roomRecovery.ts';
 import { applyProgressEvent } from '../src/turnProgress.ts';
 import { applyQuestionEvent } from '../src/questions.ts';
+import { followHeldAccess } from '../src/accessChange.ts';
 import { applyCutEvent, applyTurnEvent, workingFrom } from '../src/phoneWorking.ts';
 
 const { transform } = createRequire(import.meta.url)('sucrase');
@@ -27,6 +28,7 @@ test('a phone replays a journal warning after loading without ending an active t
     setCuts: update => { cuts = update(cuts); },
     setRoom: update => { room = update(room); },
     applyQuestionEvent, applyCutEvent, applyTurnEvent, applyProgressEvent,
+    followHeldAccess, accessHeld: new Map(), keepAccessHeld() {}, openHostId: 'mac',
   };
   const applyEvent = new Function('env', `with(env) { ${code}; return applyEvent; }`)(env);
   const recovery = createRoomRecovery({

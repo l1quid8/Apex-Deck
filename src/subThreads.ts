@@ -133,9 +133,16 @@ export function parentThread(rows: readonly SubThreadRow[], hostId: string | und
   return { id: parent, ...(row ? { title: row.title } : {}), open: Boolean(row && !row.trashedAt) };
 }
 
-/** The message a stable `originSeq` names. Messages saved before it was kept go by their position. */
-export function messageAtOrigin<T extends Pick<Message, "seq" | "originSeq">>(messages: readonly T[], originSeq: number): T | undefined {
-  return messages.find((message) => (message.originSeq ?? message.seq) === originSeq);
+/**
+ * The message a stable `originSeq` names. Messages saved before it was kept go by their position. In a chat that
+ * took in history from another computer, a message from there can carry the same number as one said here. A
+ * sub-thread starts from an agent's reply, so that is the one meant, and of two the one said here.
+ */
+export function messageAtOrigin<T extends Pick<Message, "seq" | "originSeq" | "origin"> & Partial<Pick<Message, "speaker">>>(messages: readonly T[], originSeq: number): T | undefined {
+  const named = messages.filter((message) => (message.originSeq ?? message.seq) === originSeq);
+  const replies = named.filter((message) => message.speaker?.kind === "bot");
+  const meant = replies.length ? replies : named;
+  return meant.find((message) => !message.origin) ?? meant[0];
 }
 
 /** Where a sub-thread's link goes in its parent: `after` a message, by `seq`, or `first`, above them all. */
@@ -146,7 +153,7 @@ export interface PlacedSubThreads { first: SubThreadTarget[]; after: Map<number,
  * reverted away, goes after the last message that was there when it was started. With no time either, it
  * goes first. One its machine hasn't listed yet goes under its reply or waits. Several in one place are oldest first, so a link never moves when its thread is used.
  */
-export function placeSubThreads(messages: readonly Pick<Message, "seq" | "originSeq" | "speaker" | "at">[], targets: readonly SubThreadTarget[]): PlacedSubThreads {
+export function placeSubThreads(messages: readonly Pick<Message, "seq" | "originSeq" | "origin" | "speaker" | "at">[], targets: readonly SubThreadTarget[]): PlacedSubThreads {
   const placed: PlacedSubThreads = { first: [], after: new Map() };
   // One not listed yet was only just started.
   const when = (target: SubThreadTarget) => target.startedAt ?? (target.placeUnknown ? Infinity : 0);

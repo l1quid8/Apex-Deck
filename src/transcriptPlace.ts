@@ -98,7 +98,11 @@ export function seenMark(messages: SeenMessage[], saved: number | undefined): nu
 }
 
 /** Where you were reading a thread: the reply at the top of the screen and how far into it you were. */
-export type ReadingPlace = { seq: number; gap: number };
+export type ReadingPlace = {
+  seq: number; gap: number;
+  /** The reply's `originSeq`, which a revert never gives to another one. Its `seq` can be used again. */
+  origin?: number;
+};
 
 /**
  * Where a thread opens. Back at the reply you were reading when it is there; "wait" while the
@@ -110,6 +114,26 @@ export function placeToRestore(kept: ReadingPlace | undefined, seqs: readonly nu
   if (seqs.includes(kept.seq)) return kept;
   // A later reply is already here, so that one is gone (taken back, or no longer in the thread).
   return seqs.some((seq) => seq > kept.seq) ? "end" : "wait";
+}
+
+type Numbered = { seq: number; originSeq?: number | null };
+
+/** `place`, also naming its reply by the number that stays its own. */
+export function namedPlace(place: ReadingPlace, messages: readonly Numbered[]): ReadingPlace {
+  const reply = messages.find((message) => message.seq === place.seq);
+  return typeof reply?.originSeq === "number" ? { ...place, origin: reply.originSeq } : place;
+}
+
+/**
+ * Where a thread opens, as `placeToRestore`, once reverts are counted in: the reply may be gone with another one under
+ * its number now, or gone from a thread that is `complete`, where waiting for it would only bring the wrong one.
+ */
+export function placeInThread(kept: ReadingPlace | undefined, messages: readonly Numbered[], complete: boolean): ReadingPlace | "wait" | "end" {
+  const place = placeToRestore(kept, messages.map((message) => message.seq));
+  if (place === "wait") return complete ? "end" : "wait";
+  if (place === "end" || place.origin === undefined) return place;
+  const there = messages.find((message) => message.seq === place.seq)?.originSeq;
+  return typeof there !== "number" || there === place.origin ? place : "end";
 }
 
 /** A message element's vertical bounds, in the same coordinates as the scroller's top edge. */

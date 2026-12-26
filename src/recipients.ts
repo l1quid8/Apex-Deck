@@ -18,7 +18,8 @@ export function mentionSpans(text: string): { word: string; start: number; end: 
   const spans: { word: string; start: number; end: number }[] = [];
   for (const match of text.matchAll(/@([\p{L}\p{N}_.-]*)/gu)) {
     const at = match.index ?? 0;
-    if (at > 0 && LETTER_OR_DIGIT.test(text[at - 1])) continue;
+    // By whole characters: some letters take two places in a string.
+    if (at > 0 && LETTER_OR_DIGIT.test([...text.slice(Math.max(0, at - 2), at)].at(-1) ?? "")) continue;
     const written = match[1].replace(/\.+$/, "");
     if (written) spans.push({ word: written.toLowerCase(), start: at, end: at + 1 + written.length });
   }

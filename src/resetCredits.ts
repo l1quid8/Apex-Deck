@@ -68,15 +68,30 @@ export function resetAsk(windows: PlanWindow[], credit: ResetCredit | null, prov
   };
 }
 
+/** The keys of every reset asked for in this app, by machine, provider and credit: one list, so the Usage tab and an agent's sheet can't each spend one. */
+export const resetKeys = new Map<string, string>();
+
+/** Uses still waiting for their answer, by the `keys` they were asked with. */
+const asking = new WeakMap<Map<string, string>, Map<string, Promise<unknown>>>();
+
 /**
  * Use `credit` with the key of its last attempt, when that one was never
  * answered: asking again with the same key can't spend a second reset. `keys`
  * keeps it until an answer settles it. `where` names the machine and provider.
+ * Asking again before the answer comes waits for that same answer.
  */
 export function spendOnce<T>(keys: Map<string, string>, where: string, credit: ResetCredit | null, spend: (key: string) => Promise<T>): Promise<T> {
   // Not the account's mark: it can appear or change before the retry.
   const which = `${where}:${credit?.id ?? ""}`;
+  const waiting = asking.get(keys) ?? new Map<string, Promise<unknown>>();
+  asking.set(keys, waiting);
+  const already = waiting.get(which) as Promise<T> | undefined;
+  if (already) return already;
   const key = keys.get(which) ?? crypto.randomUUID();
   keys.set(which, key);
-  return spend(key).then((answer) => { keys.delete(which); return answer; });
+  const answered = spend(key)
+    .then((answer) => { keys.delete(which); return answer; })
+    .finally(() => { waiting.delete(which); });
+  waiting.set(which, answered);
+  return answered;
 }

@@ -1683,15 +1683,23 @@ impl Room {
         if entries.iter().any(|message| message.origin.as_ref().is_none_or(|origin| origin.machine.is_empty() || origin.room.is_empty())) { return Err("every merged entry requires its origin machine, room and seq".into()); }
         let mut origins: std::collections::HashSet<_> = self.transcript.iter().filter_map(|message| message.origin.clone()).collect();
         let before = self.transcript.len();
+        let previous_origin = self.next_origin_seq;
         for mut message in entries {
             if !origins.insert(message.origin.clone().unwrap()) { continue; }
             message.seq = self.transcript.len();
+            // Its number in the room it came from may already name another message here.
+            message.origin_seq = Some(self.next_origin_seq);
+            self.next_origin_seq = self.next_origin_seq.saturating_add(1);
             self.transcript.push(message);
         }
         if self.transcript.len() == before { return Ok(vec![]); }
         let mut snapshot = self.snapshot();
         snapshot.remember_history_ids();
-        if let Err(error) = commit(&snapshot) { self.transcript.truncate(before); return Err(error); }
+        if let Err(error) = commit(&snapshot) {
+            self.transcript.truncate(before);
+            self.next_origin_seq = previous_origin;
+            return Err(error);
+        }
         self.client_messages = snapshot.client_messages;
         Ok(self.transcript[before..].to_vec())
     }

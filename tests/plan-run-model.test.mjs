@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { planView, newestRun } from '../src/planRunModel.ts';
+import { planView, chipRun, newestRun } from '../src/planRunModel.ts';
 
 const run = (state, states = ['open', 'open', 'open', 'open', 'open'], extra = {}) => ({
   request: 'r', by: 'b', detail: '', version: 1, state, reporting: true, started_seq: 0,
@@ -72,4 +72,11 @@ test('plan with no steps can start and never says 0 of 0', () => {
   assert.doesNotMatch(v.chipLine, /0 of 0/);
   const stopped = planView(run('stopped', []), new Set());
   assert.doesNotMatch(stopped.note ?? '', /0 of 0/);
+});
+
+test('a plan that is over leaves the end of the chat; one still going keeps its chip', () => {
+  for (const over of ['done', 'stopped', 'expired']) assert.equal(chipRun([run(over)]), null, over);
+  for (const going of ['waiting', 'running', 'revising']) assert.equal(chipRun([run(going), run('done')])?.state, going, going);
+  assert.equal(chipRun([run('waiting'), run('running')]).state, 'waiting', 'one that needs you leads');
+  assert.equal(chipRun([]), null);
 });

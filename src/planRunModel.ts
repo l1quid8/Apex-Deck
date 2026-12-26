@@ -53,6 +53,11 @@ export function frontRun(runs: PlanRun[]): PlanRun | null {
   return [...runs].reverse().find((run) => run.state === "waiting") ?? newestRun(runs);
 }
 
+/** The run whose chip stands at the end of the chat, or null: only one still going. The Plan tab keeps the rest. */
+export function chipRun(runs: PlanRun[]): PlanRun | null {
+  return frontRun(runs.filter((run) => run.state === "waiting" || run.state === "running" || run.state === "revising"));
+}
+
 /** Add a run, or replace the one with the same request where it stands. */
 export function upsertRun(runs: PlanRun[], run: PlanRun): PlanRun[] {
   return runs.some((old) => old.request === run.request)
