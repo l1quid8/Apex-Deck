@@ -10,9 +10,9 @@ import { runElectronScenario } from './helpers/electron-test.mjs';
 test('phone assistant fits narrow and keyboard viewports with reachable message actions and one send', {timeout:120000}, async () => {
   const temp=fs.mkdtempSync(path.join(os.tmpdir(),'phone-assistant-layout-'));
   const html=`<html><meta name="viewport" content="width=device-width,initial-scale=1"><body><div id="root"></div><script type="module">
-    import React from 'react';import {createRoot} from 'react-dom/client';
+    import React from 'react';import {createRoot} from 'react-dom/client';import {flushSync} from 'react-dom';
     import {setAssistantComposerField} from '/src/assistantComposerDrafts.ts';import '/src/styles.css';import '/src/clay-theme.css';import '/src/thinkingGlyph.css';import '/src/assistant-workspace.css';import {ApexAgentAll} from '/src/ApexAgentAll.tsx';import '/src/phone/phone.css';
-    const f=window.fixture={sent:[],reactions:[],stopped:[],phone:true};f.setPlan=()=>setAssistantComposerField('layout-test','planOn',true);
+    const f=window.fixture={sent:[],reactions:[],stopped:[],phone:true,flushSync};f.setPlan=()=>setAssistantComposerField('layout-test','planOn',true);
     const personal={name:'Alfred',hostName:'MacBook Pro with a long destination name',offline:false,
       assistant:{id:'a',name:'Alfred',hostId:'mac',revision:1,allowedFolders:[],tasks:[],messages:[
         {id:'m1',role:'human',kind:'message',at:Date.now()-60000,text:'Check these changes for me.'},
@@ -525,6 +525,13 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
             list.dispatchEvent(new WheelEvent('wheel',{bubbles:true}));list.scrollTop=0;list.dispatchEvent(new Event('scroll'));
           };
           f.more=()=>document.querySelector('.al-retained-history button').click();
+          f.pageAndReopen=()=>{
+            f.flushSync(f.more);
+            const afterPaging=f.topOf(416);
+            f.focusTask=null;f.instance='reopen';
+            f.flushSync(f.render);
+            return {afterPaging,afterReopen:f.topOf(416)};
+          };
         });
         await wait(()=>!!document.querySelector('[data-message-id="page-49"]'));
         const countRows=()=>document.querySelectorAll('.assistant-entry-group').length;
@@ -546,6 +553,23 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         assert.equal(await run(countRows),100);
         const nextTop=await run(()=>window.fixture.topOf(450));
         assert.ok(Math.abs(nextTop-previousTop)<2,'prepending preserves the reading position '+JSON.stringify({previousTop,nextTop}));
+        await run(()=>{
+          const f=window.fixture;
+          f.personal.ref={hostId:'paged-1',assistantId:'a'};
+          f.cached=f.personal.assistant;
+          f.personal.assistant=null;f.personal.offline=true;f.personal.problem='Connecting';
+          f.instance='phone-reopen';f.render();
+        });
+        await wait(()=>!document.querySelector('[data-message-id="page-450"]'));
+        await run(()=>{
+          const f=window.fixture;
+          const list=document.querySelector('.apex-agent-tabpanel');
+          list.dispatchEvent(new Event('scroll'));
+          f.personal.assistant=f.cached;f.personal.offline=false;f.personal.problem=undefined;f.render();
+        });
+        await wait(()=>!!document.querySelector('[data-message-id="page-499"]'));
+        assert.equal(await run(countRows),100,'reconnecting the phone keeps its page');
+        assert.ok(Math.abs(await run(()=>window.fixture.topOf(450))-previousTop)<2,'the phone restores the saved position after loading its assistant');
         await run(()=>window.fixture.setTranscript(window.fixture.history.slice(1),[]));
         await wait(()=>!!document.querySelector('[data-message-id="page-500"]'));
         assert.equal(await run(countRows),101);
@@ -575,6 +599,13 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
           list.scrollTop=list.scrollHeight;list.dispatchEvent(new Event('scroll'));
         });
         await wait(()=>document.querySelectorAll('.assistant-entry-group').length===50);
+        const bottomGap=await run(()=>{
+          const f=window.fixture;
+          f.instance='at-bottom';f.flushSync(f.render);
+          const list=document.querySelector('.apex-agent-tabpanel');
+          return list.scrollHeight-list.clientHeight-list.scrollTop;
+        });
+        assert.ok(Math.abs(bottomGap)<2,'returning at the latest reply stays pinned');
         await run(()=>{
           const f=window.fixture;
           f.history[410]={...f.history[410],kind:'approval',role:'system',taskId:'closed'};
@@ -625,12 +656,13 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         });
         await wait(()=>!!document.querySelector('[data-message-id="page-416"] > article.is-highlighted'));
         const focusedTop=await run(()=>{const f=window.fixture;f.readEarlier();return f.topOf(416)});
-        await run(()=>window.fixture.more());
-        await wait(()=>!!document.querySelector('[data-message-id="page-366"]'));
-        assert.ok(Math.abs(await run(()=>window.fixture.topOf(416))-focusedTop)<2,'a handled focus does not block paging');
-        await run(()=>{const f=window.fixture;f.focusTask=null;f.instance='reopen';f.render()});
-        await wait(()=>!!document.querySelector('[data-message-id="page-366"]')&&!document.querySelector('article.is-highlighted'));
-        assert.ok(Math.abs(await run(()=>window.fixture.topOf(416))-focusedTop)<2,'the saved page and reading position restore together');
+        const restored=await run(()=>window.fixture.pageAndReopen());
+        const positions=JSON.stringify({focusedTop,...restored});
+        assert.ok(Math.abs(restored.afterPaging-focusedTop)<2,'a handled focus does not block paging '+positions);
+        assert.ok(Math.abs(restored.afterReopen-focusedTop)<2,'the saved page and reading position restore together '+positions);
+        assert.ok(await run(()=>!!document.querySelector('[data-message-id="page-366"]')&&!document.querySelector('article.is-highlighted')));
+        await run(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+        assert.ok(Math.abs(await run(()=>window.fixture.topOf(416))-focusedTop)<2,'the saved position remains stable after layout');
         await run(()=>{const f=window.fixture;f.clearedAt=480;f.render()});
         await wait(()=>document.querySelectorAll('.assistant-entry-group').length===21);
         assert.equal(await run(earlierLabel),undefined);

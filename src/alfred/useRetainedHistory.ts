@@ -21,13 +21,13 @@ function readingPosition(list: HTMLElement) {
 }
 
 export function useRetainedHistory<T extends Entry>(
-  entries: T[], scope: string | null, focus: { id: string; nonce: number } | null,
-  list: RefObject<HTMLDivElement | null>, pinned: { current: boolean }, saved?: Position
+  entries: T[], scope: string | null | undefined, focus: { id: string; nonce: number } | null,
+  list: RefObject<HTMLDivElement | null>, pinned: { current: boolean }, saved: Position
 ) {
-  const [cursor, setCursor] = useState<HistoryCursor | undefined>(saved?.chat != null ? saved.history : undefined);
+  const [cursor, setCursor] = useState<HistoryCursor | undefined>(saved.chat != null ? saved.history : undefined);
   const [handled, setHandled] = useState<number | undefined>(undefined);
   const reveal = focus && focus.nonce !== handled ? focus : null;
-  const previousScope = useRef(scope);
+  const previousScope = useRef(saved.history?.scope ?? scope);
   const anchors = useRef<ReturnType<typeof readingPosition>>([]);
   const active = scope && cursor?.scope === scope ? cursor : undefined;
   let start = scope ? Math.max(0, entries.length - PAGE) : 0;
@@ -42,7 +42,7 @@ export function useRetainedHistory<T extends Entry>(
   }
   const shown = start ? entries.slice(start) : entries;
   const save = (next?: HistoryCursor) => {
-    if (saved) saved.history = next;
+    saved.history = next;
     setCursor(next);
   };
   const remember = (index: number) => {
@@ -51,11 +51,15 @@ export function useRetainedHistory<T extends Entry>(
   };
 
   useLayoutEffect(() => {
+    if (scope === undefined) {
+      anchors.current = [];
+      return;
+    }
     if (previousScope.current !== scope) {
       previousScope.current = scope;
       anchors.current = [];
       pinned.current = true;
-      if (saved) saved.chat = null;
+      saved.chat = null;
       save();
     }
     if (reveal) {
@@ -68,8 +72,10 @@ export function useRetainedHistory<T extends Entry>(
     const el = list.current;
     if (!el || pinned.current || !anchors.current.length) return;
     const anchor = anchors.current.find(({ row }) => el.contains(row));
-    if (anchor) el.scrollTop += anchor.row.getBoundingClientRect().top - el.getBoundingClientRect().top - anchor.offset;
-    else anchors.current = [];
+    if (anchor) {
+      el.scrollTop += anchor.row.getBoundingClientRect().top - el.getBoundingClientRect().top - anchor.offset;
+      saved.chat = el.scrollTop;
+    } else anchors.current = [];
   }, [scope, shown[0]?.message.id, entries.length, entries.at(-1)?.message.id, reveal?.nonce, cursor]);
 
   const earlier = Math.min(PAGE, start);

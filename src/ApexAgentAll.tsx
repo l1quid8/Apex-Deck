@@ -325,6 +325,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   const conversationName = assistantDisplayName(personal?.name);
   const allEntries = useMemo(() => [...(embedded ? [] : mergeProjectConversations(monitors, names)), ...overviewEntries, ...personalEntries].sort((a, b) => a.message.at - b.message.at), [embedded, monitors, names, overviewEntries, personalEntries]);
   const entries = useMemo(() => allEntries.filter(entry => entry.message.at > conversationFrom && (!filterWorkspaceId || entry.workspaceId === filterWorkspaceId)), [allEntries, conversationFrom, filterWorkspaceId]);
+  const waitingForHistory = !assistant && !!personal?.ref && (embedded || phoneTab);
   const historyScope = assistant && (embedded || phoneTab) && !filterWorkspaceId && entries.every(entry => 'personal' in entry)
     ? JSON.stringify([assistant.hostId, assistant.id, conversationFrom]) : null;
   // Direct replies retain their original kind and timestamp in the transcript.
@@ -445,13 +446,15 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   const composerMenu = useRef<ComposerMenuHandle | null>(null);
   const composerTools = useRef<ApexAgentComposerToolsHandle | null>(null);
   const [caret, setCaret] = useState(0);
-  const scrollDraft = assistantComposerDraftFor(draftKey);
-  if (scrollDraft && !scrollDraft.fields.has('scroll')) scrollDraft.fields.set('scroll', { chat: null, tasks: 0, notifications: 0 });
-  const savedScroll = scrollDraft?.fields.get('scroll') as { chat: number | null; tasks: number; notifications: number; history?: HistoryCursor } | undefined;
-  const chatScroll = useRef<number | null>(savedScroll?.chat ?? null);
-  const restoringScroll = useRef(savedScroll?.chat ?? null);
-  const tasksScroll = useRef(savedScroll?.tasks ?? 0);
-  const notificationsScroll = useRef(savedScroll?.notifications ?? 0);
+  const savedScroll = useMemo(() => {
+    type ScrollPosition = { chat: number | null; tasks: number; notifications: number; history?: HistoryCursor };
+    const draft = assistantComposerDraftFor(draftKey);
+    const saved = draft?.fields.get('scroll') as ScrollPosition | undefined;
+    if (saved) return saved;
+    const initial: ScrollPosition = { chat: null, tasks: 0, notifications: 0 };
+    draft?.fields.set('scroll', initial);
+    return initial;
+  }, [draftKey]);
   const stateRef = useRef<{ view: 'chat' | 'tasks' | 'notifications'; selectedKey: string | null }>({ view: 'chat', selectedKey: null });
   stateRef.current = { view, selectedKey };
   const openPanel = (name: PanelName, event?: { currentTarget: EventTarget | null }) => {
@@ -540,14 +543,14 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     }
   };
   const bottom = useRef<HTMLDivElement | null>(null);
-  const isPinnedToBottom = useRef(restoringScroll.current === null);
+  const isPinnedToBottom = useRef(savedScroll.chat === null);
   const focusId = embedded && assistant && focusTask ? personalEntries.find(entry =>
     entry.message.id === focusTask.key || (entry.approvalId && (
       entry.approvalId === focusTask.key ||
       personalTaskKey(assistant.hostId, entry.approvalId, personal?.ref?.assistantId) === focusTask.key
     ))
   )?.message.id : undefined;
-  const history = useRetainedHistory(entries, historyScope, focusId && focusTask ? { id: focusId, nonce: focusTask.nonce } : null, scroller, isPinnedToBottom, savedScroll);
+  const history = useRetainedHistory(entries, waitingForHistory ? undefined : historyScope, focusId && focusTask ? { id: focusId, nonce: focusTask.nonce } : null, scroller, isPinnedToBottom, savedScroll);
   const phoneScrollGesture = useRef(false);
   const markPhoneScrollGesture = () => {
     if (stateRef.current.view === 'chat') phoneScrollGesture.current = true;
@@ -556,16 +559,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   const sending = useRef(false);
   useEffect(() => {
     if (stateRef.current.view !== 'chat') return;
-    if (restoringScroll.current !== null) {
-      if (scroller.current) {
-        scroller.current.scrollTop = restoringScroll.current;
-        if (phoneTab) {
-          const el = scroller.current;
-          isPinnedToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 40;
-        }
-      }
-      restoringScroll.current = null;
-    } else if (isPinnedToBottom.current) {
+    if (isPinnedToBottom.current) {
       if (scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
       if (!phoneTab) bottom.current?.scrollIntoView?.({ block: 'end' });
     }
@@ -581,19 +575,25 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     return () => observer.disconnect();
   }, [phoneTab]);
   // Returning to a view puts its list back where it was; a detail always starts at the top.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = scroller.current;
     if (!el) return;
-    if (view === 'chat') el.scrollTop = chatScroll.current ?? el.scrollHeight;
-    else if (view === 'tasks') el.scrollTop = selectedKey ? 0 : tasksScroll.current;
-    else el.scrollTop = notificationsScroll.current;
-  }, [view, selectedKey]);
+    if (view === 'chat') {
+      if (waitingForHistory) return;
+      el.scrollTop = savedScroll.chat ?? el.scrollHeight;
+      if (phoneTab) isPinnedToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 40;
+    } else if (view === 'tasks') el.scrollTop = selectedKey ? 0 : savedScroll.tasks;
+    else el.scrollTop = savedScroll.notifications;
+  }, [view, selectedKey, savedScroll, phoneTab, waitingForHistory]);
+  const rememberScroll = useCallback((top = scroller.current?.scrollTop ?? 0) => {
+    const current = stateRef.current;
+    if (current.view === 'chat' && !waitingForHistory) savedScroll.chat = isPinnedToBottom.current ? null : top;
+    else if (current.view === 'tasks' && !current.selectedKey) savedScroll.tasks = top;
+    else if (current.view === 'notifications') savedScroll.notifications = top;
+  }, [savedScroll, waitingForHistory]);
   const switchView = (next: 'chat' | 'tasks' | 'notifications') => {
     const current = stateRef.current;
-    const top = scroller.current?.scrollTop ?? 0;
-    if (current.view === 'chat') chatScroll.current = isPinnedToBottom.current ? null : top;
-    else if (current.view === 'tasks' && !current.selectedKey) tasksScroll.current = top;
-    else if (current.view === 'notifications') notificationsScroll.current = top;
+    rememberScroll();
     if (next === 'notifications' && current.view !== 'notifications' && !filterWorkspaceId && personal?.seeNotices && (assistant?.notices ?? []).some((notice) => notice.deliveredAt && !notice.seenAt)) {
       const cutoff = Date.now();
       void run(async () => { await personal.seeNotices!(); setNoticesSeenThrough(cutoff); });
@@ -603,13 +603,9 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   const [detailOrigin,setDetailOrigin]=useState<'chat'|'work'>('chat');
   const openTask = useCallback((key: string) => {
     if(onOpenProjectTask?.(key))return;setDetailOrigin('chat');
-    const current = stateRef.current;
-    const top = scroller.current?.scrollTop ?? 0;
-    if (current.view === 'chat') chatScroll.current = isPinnedToBottom.current ? null : top;
-    else if (current.view === 'tasks' && !current.selectedKey) tasksScroll.current = top;
-    else if (current.view === 'notifications') notificationsScroll.current = top;
+    rememberScroll();
     setView('tasks'); setSelectedKey(key);
-  }, [onOpenProjectTask]);
+  }, [onOpenProjectTask, rememberScroll]);
   useEffect(() => {
     if (!focusTask) return;
     if (focusId) {
@@ -1129,19 +1125,16 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       const el = event.currentTarget;
       const current = stateRef.current;
       if (current.view === 'tasks' && current.selectedKey) return;
-      if (savedScroll && current.view !== 'chat') savedScroll[current.view] = el.scrollTop;
       if (current.view === 'chat') {
+        if (waitingForHistory) return;
         const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 40;
         // WKWebView also scrolls when the composer resizes or the transcript grows.
         // Keep following the reply until a scroll gesture actually leaves the bottom.
         if (!phoneTab || phoneScrollGesture.current || nearBottom) isPinnedToBottom.current = nearBottom;
         if (nearBottom) phoneScrollGesture.current = false;
-        chatScroll.current = isPinnedToBottom.current ? null : el.scrollTop;
-        if (savedScroll) savedScroll.chat = chatScroll.current;
-        history.onScroll();
       }
-      else if (current.view === 'tasks') tasksScroll.current = el.scrollTop;
-      else notificationsScroll.current = el.scrollTop;
+      rememberScroll(el.scrollTop);
+      if (current.view === 'chat') history.onScroll();
     }}><div className="assistant-chat-transcript" data-view={phoneTab ? view : undefined} aria-live="polite">
       {embedded && view !== 'chat' && !selectedKey && <button type="button" className="assistant-chat-back" onClick={() => switchView('chat')}>‹ Chat</button>}
       {view === 'chat' ? <>
