@@ -272,8 +272,6 @@ pub struct Host {
     pub(crate) assistant_isolated_slots: crate::assistant_isolation::IsolatedSlots,
     write_gates: Mutex<HashMap<PathBuf, apex_core::CheckoutWriteGate>>,
     room_lifecycle: Mutex<()>,
-    /// Held while the host starts, so recovered work opens a thread only after that.
-    starting: Arc<Mutex<()>>,
     /// Task threads an archive is tearing down; see `mark_archiving`.
     pub(crate) archiving: Mutex<std::collections::HashSet<String>>,
     /// Runs once between a wake's first checks and it reopening the room.
@@ -549,8 +547,6 @@ impl Host {
                 .and_then(|s| s["apexCodeMode"].as_str())
                 != Some("off"),
         );
-        let starting = Arc::new(Mutex::new(()));
-        let _starting = starting.lock().unwrap();
         let host = Arc::new(Host {
             maintenance,
             triage: Default::default(),
@@ -624,7 +620,6 @@ impl Host {
             assistant_isolated_slots: crate::assistant_isolation::IsolatedSlots::new(),
             write_gates: Mutex::default(),
             room_lifecycle: Mutex::default(),
-            starting: Arc::clone(&starting),
             archiving: Mutex::default(),
             #[cfg(test)]
             wake_hook: Mutex::default(),
@@ -661,6 +656,11 @@ impl Host {
                     host.start_reconcile_turn(thread_id, bot_id, message_text).await
                 })
             }));
+        let host_for_notes = Arc::downgrade(&host);
+        host.fold_queue.set_closed_note(Arc::new(move |thread_id, note| {
+            let host = host_for_notes.upgrade().ok_or("host shut down")?;
+            host.save_note_in_closed_thread(thread_id, note)
+        }));
 
         for copy in crate::bot_copies::recover_unfolded_copies(&host.paths.data) {
             let thread_id = copy.thread.clone();
@@ -971,20 +971,35 @@ impl Host {
     }
 
     /// The thread's live transcript as it is when the fold queue posts a
-    /// note. A closed thread is opened for it, as for Deck's other notes; one
-    /// that is archived, in the trash or deleted has none.
+    /// note; None while the thread is closed.
     fn fold_room_lookup(self: &Arc<Self>, thread_id: String) -> crate::bot_copies::RoomLookup {
         let host = Arc::downgrade(self);
         Arc::new(move || {
             let host = host.upgrade()?;
-            if host.handle(&thread_id).is_err() {
-                drop(host.starting.lock().unwrap_or_else(|e| e.into_inner()));
-                host.refuse_archived_task_thread(&thread_id).ok()?;
-                host.require_not_trashed(&thread_id).ok()?;
-                host.room_open(thread_id.clone(), vec![], RoomOptions::default(), None, true).ok()?;
-            }
             host.handle(&thread_id).ok().map(|handle| Arc::clone(&handle.room))
         })
+    }
+
+    /// Add Deck's note to a closed thread's saved transcript. The thread stays
+    /// closed, so nothing can start working in it. `false` when the thread is
+    /// open after all, and its live transcript should get the note.
+    fn save_note_in_closed_thread(&self, id: &str, note: String) -> Result<bool, String> {
+        // Opening and closing a thread hold this too.
+        let _lifecycle = self.room_lifecycle.lock().unwrap();
+        if self.handle(id).is_ok() {
+            return Ok(false);
+        }
+        self.store.require_room_not_deleted(id)?;
+        self.refuse_archived_task_thread(id)?;
+        if self.store.chat_meta(id)?.is_some_and(|meta| meta.archived || meta.trashed_at.is_some()) {
+            return Err("the thread is archived or in the trash".into());
+        }
+        let mut saved = self.store.room(id)?.ok_or("the thread has no saved chat")?;
+        saved.snapshot.append_deck_note(note);
+        self.store.save_room(id, &saved)?;
+        let last = saved.snapshot.transcript.last().expect("the note was just added");
+        update_chat_message_meta(&self.store, id, saved.snapshot.kind.is_chat(), last);
+        Ok(true)
     }
 
     /// Async control operations keep their original handle across replacement.
@@ -16531,12 +16546,18 @@ done
         std::fs::write(root.join("seed.txt"), "seed").unwrap();
         git(&["add", "seed.txt"]);
         git(&["commit", "-m", "seed"]);
-        for id in ["closed", "trashed"] {
-            host.room_create(id.into(), vec![scripted("null", &[])], RoomOptions::default(), Some(root.to_string_lossy().into_owned())).unwrap();
+        for id in ["closed", "archived", "trashed"] {
+            host.room_create(id.into(), vec![scripted("null", &["working"]), scripted("other", &["working"])], RoomOptions::default(), Some(root.to_string_lossy().into_owned())).unwrap();
             let copy = crate::bot_copies::create_copy(&root, &data, id, "null").unwrap();
             // Its folder is still there but is no longer a checkout, so it can't be copied back.
             std::fs::remove_file(copy.work.join(".git")).unwrap();
         }
+        // The other agent's copy changed what main changed too, which an open thread's agent is asked to fix.
+        let clash = crate::bot_copies::create_copy(&root, &data, "closed", "other").unwrap();
+        std::fs::write(clash.work.join("seed.txt"), "theirs").unwrap();
+        std::fs::write(root.join("seed.txt"), "ours").unwrap();
+        git(&["commit", "-am", "ours"]);
+        host.store.update_chat_meta("archived", |meta| meta.archived = true).unwrap();
         host.room_set_trashed("trashed".into(), true).unwrap();
         host.shutdown();
         drop(host);
@@ -16549,9 +16570,18 @@ done
             tokio::time::timeout(std::time::Duration::from_secs(60), host.fold_queue.wait_idle()).await.unwrap()
         });
         let saved = host.store.room("closed").unwrap().unwrap().snapshot.transcript;
-        assert_eq!(saved.len(), 1, "{saved:?}");
-        assert!(saved[0].text.contains("couldn't be folded in"), "{}", saved[0].text);
-        assert!(host.store.room("trashed").unwrap().unwrap().snapshot.transcript.is_empty());
+        assert_eq!(saved.len(), 2, "{saved:?}");
+        for (seq, note) in saved.iter().enumerate() {
+            assert_eq!((note.seq, &note.speaker), (seq, &apex_core::Speaker::Bot(ParticipantId::new("deck"))), "only Deck wrote here: {saved:?}");
+            assert!(note.text.contains("couldn't be folded in"), "{}", note.text);
+        }
+        assert!(saved.iter().any(|note| note.text.contains("the thread is closed")), "{saved:?}");
+        for id in ["archived", "trashed"] {
+            assert!(host.store.room(id).unwrap().unwrap().snapshot.transcript.is_empty(), "{id}");
+        }
+        for id in ["closed", "archived", "trashed"] {
+            assert!(host.handle(id).is_err(), "{id} stays closed");
+        }
         host.shutdown();
         let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::remove_dir_all(&root);

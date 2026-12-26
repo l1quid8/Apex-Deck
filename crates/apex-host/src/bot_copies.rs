@@ -1250,8 +1250,12 @@ pub type ReconcileStarter = Arc<
 
 /// Finds the thread's live transcript at the moment a note is posted, so a
 /// thread opened after the task was queued (recovery at startup) still gets
-/// its note; None when the thread can't be opened.
+/// its note; None while the thread is not open.
 pub type RoomLookup = Arc<dyn Fn() -> Option<Arc<AsyncMutex<Room>>> + Send + Sync>;
+
+/// Adds a note to the saved chat of a thread that is not open. `false` when it
+/// has been opened meanwhile.
+pub type ClosedNote = Arc<dyn Fn(&str, String) -> Result<bool, String> + Send + Sync>;
 
 /// How long a new turn waits for the agent's previous copy to fold back.
 const FOLD_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
@@ -1321,7 +1325,7 @@ pub struct FoldTask {
     pub reconcile: Option<ReconcileStarter>,
     /// Reaches the thread's live transcript. A note about the fold is pushed
     /// into it, so it takes the next sequence number and is saved with the
-    /// rest. Without one (or when the thread can't be opened) it is only logged.
+    /// rest. Without one the note is only logged.
     pub room: Option<RoomLookup>,
 }
 
@@ -1331,6 +1335,7 @@ pub struct FoldQueue {
     data: PathBuf,
     quiet_duration: std::time::Duration,
     reconcile: Mutex<Option<ReconcileStarter>>,
+    closed_note: Mutex<Option<ClosedNote>>,
 }
 
 async fn wait_for_own_fold(
@@ -1358,6 +1363,7 @@ impl Default for FoldQueue {
             data: PathBuf::new(),
             quiet_duration: std::time::Duration::from_secs(2),
             reconcile: Mutex::default(),
+            closed_note: Mutex::default(),
         }
     }
 }
@@ -1374,11 +1380,16 @@ impl FoldQueue {
             data,
             quiet_duration: std::time::Duration::from_secs(2),
             reconcile: Mutex::default(),
+            closed_note: Mutex::default(),
         }
     }
 
     pub fn set_reconcile(&self, starter: ReconcileStarter) {
         *self.reconcile.lock().unwrap() = Some(starter);
+    }
+
+    pub fn set_closed_note(&self, save: ClosedNote) {
+        *self.closed_note.lock().unwrap() = Some(save);
     }
 
     pub fn with_quiet_duration(mut self, d: std::time::Duration) -> Self {
@@ -1438,23 +1449,39 @@ impl FoldQueue {
             eprintln!("bot copy {}/{}: could not save its Needs you state: {e}", copy.thread, copy.bot);
         }
         let note = human_note_line(copy.name.as_deref().unwrap_or(&copy.bot), files, reason);
-        Self::post_note(task, note).await;
+        self.post_note(task, note).await;
     }
 
     /// A line from Deck in the thread: a real message, numbered under the
     /// room's lock and saved by the event sink like a reply, so it survives a
-    /// reload. A thread that can't be opened has no transcript to number it
-    /// in, and a made-up number would collide with a real message, so the
-    /// line goes to the log instead; the copy's Needs you state is saved
-    /// either way and shows in the Worktrees tab.
-    async fn post_note(task: &FoldTask, note: String) {
-        match task.room.as_ref().and_then(|find| find()) {
-            Some(room) => {
+    /// reload. A closed thread stays closed: the note joins its saved chat.
+    /// Where that can't be done, as in the trash, the line goes to the log
+    /// instead; the copy's Needs you state is saved either way and shows in
+    /// the Worktrees tab.
+    async fn post_note(&self, task: &FoldTask, note: String) {
+        let Some(find) = task.room.as_ref() else {
+            eprintln!("[apex-deck] Deck's note for thread {} was not posted: {note}", task.thread);
+            return;
+        };
+        let closed = self.closed_note.lock().unwrap().clone();
+        // The thread can open or close between the two looks, so look again.
+        for _ in 0..3 {
+            if let Some(room) = find() {
                 let sink = |event| (task.event_sink)(event);
                 room.lock().await.append_deck_note(note, &sink);
+                return;
             }
-            None => eprintln!("[apex-deck] thread {} is not open; Deck's note was not posted: {note}", task.thread),
+            match closed.as_ref().map(|save| save(&task.thread, note.clone())) {
+                Some(Ok(true)) => return,
+                Some(Ok(false)) => {}
+                Some(Err(why)) => {
+                    eprintln!("[apex-deck] Deck's note for thread {} was not posted ({why}): {note}", task.thread);
+                    return;
+                }
+                None => break,
+            }
         }
+        eprintln!("[apex-deck] thread {} is not open; Deck's note was not posted: {note}", task.thread);
     }
 
     async fn send_back(
@@ -1616,7 +1643,7 @@ impl FoldQueue {
                             let outside = outside_thread_dir(&copy, &applied);
                             if !outside.is_empty() {
                                 let who = copy.name.as_deref().unwrap_or(&copy.bot);
-                                Self::post_note(&task, format!(
+                                self.post_note(&task, format!(
                                     "{who} also changed files outside this thread's folder: {}.",
                                     outside.join(", ")
                                 )).await;
@@ -1692,8 +1719,9 @@ impl FoldQueue {
     }
 
     pub fn is_idle(&self) -> bool {
-        let workers = self.workers.lock().unwrap();
+        // In the order the worker takes them when it stops.
         let queues = self.queues.lock().unwrap();
+        let workers = self.workers.lock().unwrap();
         workers.is_empty() && queues.values().all(|q| q.is_empty())
     }
 

@@ -9,6 +9,10 @@ import type { Backend } from "./backend";
 
 /** Orders not yet confirmed, by machine and PTY. Calling one drops it. */
 const waiting = new Map<string, () => void>();
+/** Orders on their way, answered or not. */
+const sending = new Map<string, Promise<void>>();
+/** Programs waiting to start until such an order is answered. Calling one drops the start. */
+const starting = new Map<string, () => void>();
 const leaving = new Set<string>();
 
 const keyOf = (backend: Backend, ptyId: string) => JSON.stringify([backend.host?.id ?? "local", ptyId]);
@@ -22,13 +26,20 @@ export function leaveRunning(paneId: string): void {
 export function endProgram(backend: Backend, ptyId: string): void {
   const key = keyOf(backend, ptyId);
   waiting.get(key)?.();
+  starting.get(key)?.();
   let off = () => {};
   const done = () => {
     off();
     if (waiting.get(key) === done) waiting.delete(key);
   };
   waiting.set(key, done);
-  const order = () => backend.ptyKill(ptyId).then(done, () => {});
+  const order = () => {
+    const sent = Promise.all([sending.get(key), backend.ptyKill(ptyId).then(done, () => {})]).then(() => {
+      if (sending.get(key) === sent) sending.delete(key);
+    });
+    sending.set(key, sent);
+    return sent;
+  };
   const recover = backend.host?.connection.recover;
   if (recover) off = recover(order, () => true);
   void order().then(() => { if (!recover) done(); });
@@ -37,9 +48,24 @@ export function endProgram(backend: Backend, ptyId: string): void {
 /** End a closed pane's program, unless the person was told it stays. */
 export function endPaneProgram(backend: Backend, paneId: string, ptyId: string): void {
   if (!leaving.delete(paneId)) endProgram(backend, ptyId);
+  else starting.get(keyOf(backend, ptyId))?.();
 }
 
-/** A program is starting under this id: an older order must not end it. */
-export function programStarting(backend: Backend, ptyId: string): void {
-  waiting.get(keyOf(backend, ptyId))?.();
+/**
+ * A program is starting under this id, so an older order must not end it. One
+ * already on its way could still arrive second: then this gives a promise to
+ * wait for, false when the program was ended meanwhile and must not start.
+ */
+export function programStarting(backend: Backend, ptyId: string): Promise<boolean> | null {
+  const key = keyOf(backend, ptyId);
+  waiting.get(key)?.();
+  const older = sending.get(key);
+  if (!older) return null;
+  let wanted = true;
+  const drop = () => { wanted = false; };
+  starting.set(key, drop);
+  return older.then(() => {
+    if (starting.get(key) === drop) starting.delete(key);
+    return wanted;
+  });
 }

@@ -660,6 +660,17 @@ fn shown_for(tool: AgentTool, shown: Option<&str>, signed_in: Option<&str>) -> R
     Ok(())
 }
 
+/// `plan` without the resets of any account but the one signed in to `tool` now.
+async fn for_signed_in(tool: AgentTool, plan: PlanUsage) -> PlanUsage {
+    if plan.reset_credits.is_none() {
+        return plan;
+    }
+    match reset_account(tool).await {
+        Some(account) => plan_cache::only_own_credits(tool, &account, plan),
+        None => plan,
+    }
+}
+
 /// `account`'s reset credits from the last plan read for it, without reading,
 /// and how long ago that was.
 pub fn known_reset_credits(tool: AgentTool, account: &str) -> Option<(std::time::Duration, apex_core::ResetCredits)> {
@@ -716,9 +727,13 @@ pub async fn use_plan_reset(tool: AgentTool, credit: Option<&str>, key: Option<&
         }
         AgentTool::ClaudeCode => {
             // Claude needs a grant named; without one, use the one it lists first.
+            let listed = match plan_cache::last(tool) {
+                Some(last) => for_signed_in(tool, last).await.reset_credits,
+                None => None,
+            };
             let grant = credit
                 .map(str::to_string)
-                .or_else(|| plan_cache::last(tool)?.reset_credits?.credits.first().map(|c| c.id.clone()))
+                .or_else(|| listed?.credits.first().map(|c| c.id.clone()))
                 .ok_or_else(|| ResetFailure::unspent("Claude has no usage reset to use"))?;
             let outcome = claude_usage::consume_reset(&grant, &key, signed_in.as_deref()).await?;
             let plan = if outcome == ResetOutcome::NothingToReset { None } else { claude_usage::read_plan().await.ok() };
@@ -770,8 +785,10 @@ pub async fn use_plan_reset(tool: AgentTool, credit: Option<&str>, key: Option<&
             });
         }
     }
-    if let Some(plan) = plan.as_ref() {
-        plan_cache::remember(plan);
+    if let Some(shown) = plan.take() {
+        let shown = for_signed_in(tool, shown).await;
+        plan_cache::remember(&shown);
+        plan = Some(shown);
     }
     Ok((outcome, plan, whose))
 }

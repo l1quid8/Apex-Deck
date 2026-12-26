@@ -133,7 +133,9 @@ impl PtyManager {
     ) -> Result<(), String> {
         let generation = self.generation.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         // From here the old program's output and exit no longer count for this id.
+        let mut replaced = false;
         if let Some(record) = self.records.lock().unwrap().get_mut(id) {
+            replaced = record.state == "running";
             record.generation = generation;
             record.state = "exited".into();
             record.exit_code = None;
@@ -141,39 +143,23 @@ impl PtyManager {
         }
         self.kill(id);
 
+        let (master, mut child, mut reader, writer) = match Self::start(&options) {
+            Ok(started) => started,
+            Err(why) => {
+                // Nothing runs under this id now, and the old program's own exit is not reported any more.
+                if replaced { on_exit(None); }
+                return Err(why);
+            }
+        };
+        let killer = child.clone_killer();
+
         let project = options.cwd.as_deref().filter(|c| !c.is_empty()).and_then(|c| {
             std::path::Path::new(c).file_name().map(|name| name.to_string_lossy().into_owned())
         });
-        let pair = native_pty_system()
-            .openpty(size(options.cols, options.rows))
-            .map_err(|e| format!("could not open a terminal: {e}"))?;
-
-        let mut command = CommandBuilder::new(&options.program);
-        command.args(&options.args);
-        command.env("TERM", "xterm-256color");
-        command.env("COLORTERM", "truecolor");
-        if let Some(cwd) = options.cwd.as_deref().filter(|c| !c.is_empty()) {
-            command.cwd(cwd);
-        }
-
-        let mut child = pair
-            .slave
-            .spawn_command(command)
-            .map_err(|e| format!("could not start `{}`: {e}", options.program))?;
-        // The child holds its own copy of the slave side. Dropping ours lets
-        // the reader see end-of-file when the child exits.
-        drop(pair.slave);
-
-        let mut reader =
-            pair.master.try_clone_reader().map_err(|e| format!("could not read the terminal: {e}"))?;
-        let writer =
-            pair.master.take_writer().map_err(|e| format!("could not write to the terminal: {e}"))?;
-        let killer = child.clone_killer();
-
         self.sessions
             .lock()
             .unwrap()
-            .insert(id.to_string(), Session { generation, writer, master: pair.master, killer });
+            .insert(id.to_string(), Session { generation, writer, master, killer });
 
         {
             let now = now_ms();
@@ -249,6 +235,36 @@ impl PtyManager {
         });
 
         Ok(())
+    }
+
+    /// Open a terminal and start the program in it.
+    #[allow(clippy::type_complexity)]
+    fn start(options: &SpawnOptions) -> Result<(Box<dyn MasterPty + Send>, Box<dyn portable_pty::Child + Send + Sync>, Box<dyn Read + Send>, Box<dyn Write + Send>), String> {
+        let pair = native_pty_system()
+            .openpty(size(options.cols, options.rows))
+            .map_err(|e| format!("could not open a terminal: {e}"))?;
+
+        let mut command = CommandBuilder::new(&options.program);
+        command.args(&options.args);
+        command.env("TERM", "xterm-256color");
+        command.env("COLORTERM", "truecolor");
+        if let Some(cwd) = options.cwd.as_deref().filter(|c| !c.is_empty()) {
+            command.cwd(cwd);
+        }
+
+        let child = pair
+            .slave
+            .spawn_command(command)
+            .map_err(|e| format!("could not start `{}`: {e}", options.program))?;
+        // The child holds its own copy of the slave side. Dropping ours lets
+        // the reader see end-of-file when the child exits.
+        drop(pair.slave);
+
+        let reader =
+            pair.master.try_clone_reader().map_err(|e| format!("could not read the terminal: {e}"))?;
+        let writer =
+            pair.master.take_writer().map_err(|e| format!("could not write to the terminal: {e}"))?;
+        Ok((pair.master, child, reader, writer))
     }
 
     /// Send keystrokes to a terminal.
@@ -506,6 +522,25 @@ mod tests {
         manager.kill("again");
         exit.recv_timeout(Duration::from_secs(10)).expect("ending the new one is reported");
         assert_eq!(manager.snapshot("again").unwrap().state, "exited");
+    }
+
+    #[test]
+    fn a_restart_that_fails_reports_the_replaced_program_as_ended() {
+        let manager = PtyManager::default();
+        let (_out, _replaced) = spawn_sh(&manager, "gone", "sleep 30");
+        let failing = |exit: mpsc::Sender<Option<u32>>| manager.spawn(
+            "gone",
+            SpawnOptions { name: None, program: "/no/such/program".into(), args: vec![], cwd: None, cols: 80, rows: 24 },
+            Box::new(|_, _| {}),
+            Box::new(move |code| { let _ = exit.send(code); }),
+        );
+        let (tx, exit) = mpsc::channel();
+        assert!(failing(tx).is_err());
+        assert_eq!(exit.recv_timeout(Duration::from_secs(5)), Ok(None), "other devices hear that it is over");
+        assert_eq!(manager.snapshot("gone").unwrap().state, "exited");
+        let (tx, exit) = mpsc::channel();
+        assert!(failing(tx).is_err());
+        assert_eq!(exit.recv_timeout(Duration::from_secs(5)), Err(mpsc::RecvTimeoutError::Disconnected), "nothing was running this time");
     }
 
     #[test]

@@ -70,3 +70,11 @@ test('reset credits stay with the figure that reported them', () => {
   assert.equal(state?.windows[0].used_percent, 0);
   assert.deepEqual(state?.credits, credits);
 });
+
+test("an empty list takes another account's resets off the card", () => {
+  recordPlan('claude_code', null, [win('five_hour', 65, 300)], false, 'switched', { available: 2, credits: [], account: 'first' });
+  // What the machine sends after a change of login while it knows of none for the new account.
+  const none = { available: 0, credits: [], account: 'second' };
+  recordPlan('claude_code', null, [win('five_hour', 65, 300)], false, 'switched', none);
+  assert.deepEqual(planOf(planSnapshot('switched'), 'claude_code')?.credits, none);
+});

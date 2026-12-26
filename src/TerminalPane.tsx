@@ -229,10 +229,9 @@ export function TerminalPane({ pane, cwd, backend, focused, startOnMount, instal
       if (again) term.write(startedAgainLine(next.at));
       report(next);
       if (hasSize()) fit.fit();
-      programStarting(backend, id);
-      backend
-        .ptySpawn({ id, agent: pane.agent, cwd: latest.current.cwd || undefined, name: latest.current.title, cols: term.cols, rows: term.rows })
-        .then(() => typeLeft(id))
+      const spawn = () => backend.ptySpawn({ id, agent: pane.agent, cwd: latest.current.cwd || undefined, name: latest.current.title, cols: term.cols, rows: term.rows });
+      const older = programStarting(backend, id);
+      (older ? older.then((wanted) => wanted ? spawn().then(() => typeLeft(id)) : undefined) : spawn().then(() => typeLeft(id)))
         .catch((error) => {
           if (current !== next) return;
           // No answer isn't a no: the program may have started before the connection

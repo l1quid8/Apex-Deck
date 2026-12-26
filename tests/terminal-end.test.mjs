@@ -78,3 +78,27 @@ test("Close anyway leaves the program running after the machine is back", async 
   await settle();
   assert.deepEqual(pc.ended, ["pane:1"], "only that close was excused");
 });
+
+test("a program with a reused id starts only after the order on its way is answered", async () => {
+  const pc = machine("e");
+  await settle();
+  let answer;
+  pc.backend.ptyKill = () => new Promise((resolve) => { answer = resolve; });
+  assert.equal(programStarting(pc.backend, "side:1"), null, "nothing to wait for");
+  endProgram(pc.backend, "side:1");
+  let started = null;
+  void programStarting(pc.backend, "side:1").then((wanted) => { started = wanted; });
+  await settle();
+  assert.equal(started, null, "the order could still arrive second");
+  answer();
+  await settle();
+  assert.equal(started, true);
+  assert.equal(programStarting(pc.backend, "side:1"), null);
+  // Closed again while it waits: it must not start after that.
+  endProgram(pc.backend, "side:1");
+  const first = answer;
+  const again = programStarting(pc.backend, "side:1");
+  endProgram(pc.backend, "side:1");
+  first(); answer();
+  assert.equal(await again, false);
+});

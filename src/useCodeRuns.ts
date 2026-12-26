@@ -180,7 +180,8 @@ export function useCodeRuns(backend: Backend, scope: string): CodeRunControls {
       try {
         // "" is a thread with no folder, not a directory: leave it unset so the
         // daemon picks the default, the same as TerminalPane does.
-        programStarting(backend, ptyId);
+        const older = programStarting(backend, ptyId);
+        if (older && !await older) return;
         await backend.ptySpawn({ id: ptyId, cwd: cwd || undefined, cols: RUN_PTY_COLS, rows: RUN_PTY_ROWS });
         // One line: print a hidden marker, run the command from base64, exit
         // with its code. Everything before the marker is rc noise.
