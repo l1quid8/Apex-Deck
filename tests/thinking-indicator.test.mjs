@@ -195,6 +195,16 @@ test("motion follows work with approval and writing taking precedence", () => {
   assert.equal(activity("Done", 1.5).opacity, 0);
 });
 
+test("phone phase labels and unlabeled tool runs use the same motion as desktop", () => {
+  assert.equal(stageFor(false, "Alfred is writing…"), "Writing");
+  assert.equal(stageFor(false, "Writing Coach is thinking…"), "Thinking");
+  assert.equal(stageFor(false, "Alfred is planning…"), "Thinking");
+  assert.equal(stageFor(false, "Alfred is working…"), "Tools");
+  assert.equal(stageFor(false, "Working"), "Tools");
+  assert.equal(stageFor(false, "Working", "Reading notes"), "Research");
+  assert.equal(stageFor(true, "Alfred is waiting for you…"), "Approval");
+});
+
 test("every activity renders finite particles for all shapes", () => {
   for (const shape of THINKING_SHAPES) for (const stage of STAGES) {
     const { canvas, arcs } = fakeCanvas();

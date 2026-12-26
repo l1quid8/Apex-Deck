@@ -6,11 +6,15 @@ export type MotionStyle = ReturnType<typeof activity>;
 
 export function stageFor(waiting: boolean, status: string, activity?: string | null): Stage {
   if (waiting) return "Approval";
-  if (/^writing\b/i.test(status)) return "Writing";
-  if (/^(planning|curating)\b/i.test(status)) return "Thinking";
-  const task = activity?.trim() || status;
+  // Phone chat includes the agent name in phase labels ("Alfred is writing…").
+  // Match only the whole phase suffix so names and tool descriptions stay intact.
+  const phase = / is (thinking|writing|working|planning)(?:…|\.\.\.)?$/i.exec(status)?.[1] ?? status;
+  if (/^writing\b/i.test(phase)) return "Writing";
+  if (/^(planning|curating)\b/i.test(phase)) return "Thinking";
+  const task = activity?.trim() || phase;
   if (/^(read|search|research|brows|look|inspect|fetch|explor|find|review|scann)/i.test(task)) return "Research";
-  return activity?.trim() || /^(run|execut|test|edit|build|install|apply|call|updat|us[ie])/i.test(status) ? "Tools" : "Thinking";
+  if (activity?.trim() || /^(working\b|run|execut|test|edit|build|install|apply|call|updat|us[ie])/i.test(phase)) return "Tools";
+  return "Thinking";
 }
 
 export function activity(stage: Stage,time:number){

@@ -96,8 +96,7 @@ export function inkAt(t: number): string {
 }
 
 /**
- * A bag of all seven shapes in random order. A reshuffle never repeats the
- * shape drawn just before it, so seven draws give every shape exactly once.
+ * Deal every shape once per bag. A reshuffle never repeats the previous draw.
  */
 export function createShapeBag(random: () => number = Math.random): () => ThinkingShape {
   let pool: ThinkingShape[] = [];
