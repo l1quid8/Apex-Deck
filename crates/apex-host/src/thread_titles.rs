@@ -386,7 +386,7 @@ fn is_candidate_eligible(config: &ParticipantConfig) -> bool {
     }
     match &config.backend {
         Backend::OpenAiCompatible { api_key_env, .. } => {
-            api_key_env.as_deref().is_none_or(|name| apex_adapters::keys::lookup(name).is_some())
+            api_key_env.as_deref().is_none_or(|name| apex_adapters::keys::present(name))
         }
         Backend::Agent { .. } => true,
         Backend::Cli { .. } | Backend::Scripted { .. } => false,

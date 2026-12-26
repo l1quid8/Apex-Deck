@@ -407,7 +407,7 @@ impl Participant for OpenAiCompatParticipant {
                 }
                 let dir = self.media_dir.as_deref().ok_or_else(|| ParticipantError::NotConfigured("this thread has no folder to save pictures and videos in".into()))?;
                 let key = match api_key_env.as_deref().filter(|n| !n.is_empty()) {
-                    Some(name) => Some(crate::keys::lookup(name).ok_or_else(|| ParticipantError::NotConfigured(no_key(name)))?),
+                    Some(name) => Some(crate::keys::lookup_for(name, base_url).ok_or_else(|| ParticipantError::NotConfigured(no_key(name)))?),
                     None => None,
                 };
                 let job = crate::media::Job { client: &self.client, base_url, key, model: &info, settings: self.config.media.as_ref(), dir, attachment_roots: &self.attachment_roots, poll: self.poll, approver, bot: &self.config };
@@ -416,7 +416,7 @@ impl Participant for OpenAiCompatParticipant {
         }
 
         let key = match api_key_env.as_deref().filter(|n| !n.is_empty()) {
-            Some(name) => Some(crate::keys::lookup(name).ok_or_else(|| ParticipantError::NotConfigured(no_key(name)))?),
+            Some(name) => Some(crate::keys::lookup_for(name, base_url).ok_or_else(|| ParticipantError::NotConfigured(no_key(name)))?),
             None => None,
         };
         let url = format!("{}/{}", base_url.trim().trim_end_matches('/'), if is_direct_openai(base_url) { "responses" } else { "chat/completions" });
@@ -757,7 +757,7 @@ impl Participant for OpenAiCompatParticipant {
             on_progress(Progress::RemotePlan { plan:&unknown, model:&bucket });
             let mut request = self.client.post(format!("{}/usage", base_url.trim_end_matches('/')))
                 .timeout(Duration::from_secs(10)).json(&json!({"model":model}));
-            if let Some(secret) = api_key_env.as_deref().and_then(crate::keys::lookup) { request = request.bearer_auth(secret); }
+            if let Some(secret) = api_key_env.as_deref().and_then(|name| crate::keys::lookup_for(name, base_url)) { request = request.bearer_auth(secret); }
             if let Ok(response) = request.send().await {
                 if response.status().is_success() {
                     if let Ok(value) = response.json::<Value>().await {

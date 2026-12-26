@@ -98,6 +98,7 @@ mod design_files;
 pub mod worktrees;
 pub mod bot_copies;
 pub mod chat_bots;
+pub mod provider_connections;
 pub mod project_check;
 pub mod phone;
 pub mod lock;

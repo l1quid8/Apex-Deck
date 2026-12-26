@@ -248,10 +248,10 @@ pub(crate) async fn run_qualification(
     let Some(seed) = random_seed() else {
         return error_reply("transport");
     };
-    let is_subscription = matches!(
-        resolve_qual_target(target_id, saved, |_| true),
-        Some((cfg, _)) if cfg.route == Route::Subscription
-    );
+    let target = resolve_qual_target(target_id, saved, |_| true).map(|(config, _)| config);
+    let is_subscription = target.as_ref().is_some_and(|config| config.route == Route::Subscription);
+    let address = target.map(|config| config.base_url).unwrap_or_default();
+    let key_for_target = |name: &str| apex_adapters::keys::lookup_for(name, &address);
     if is_subscription {
         let transport = SubscriptionTransport::new(crate::agents::login_path());
         return run_qualification_with(
@@ -259,7 +259,7 @@ pub(crate) async fn run_qualification(
             saved,
             qual_path,
             &transport,
-            apex_adapters::keys::lookup,
+            key_for_target,
             seed,
             now_secs(),
             cancel,
@@ -272,7 +272,7 @@ pub(crate) async fn run_qualification(
         saved,
         qual_path,
         &transport,
-        apex_adapters::keys::lookup,
+        key_for_target,
         seed,
         now_secs(),
         cancel,

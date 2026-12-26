@@ -680,6 +680,30 @@ impl Store {
         Ok(session)
     }
 
+    /// Point the saved agents that `uses` picks at another address and key name.
+    /// Gives the new session, or nothing when no agent was on it.
+    pub(crate) fn move_agents_to_provider(&self, uses: impl Fn(&apex_core::ParticipantConfig) -> bool, base_url: &str, key_name: Option<&str>) -> Result<Option<serde_json::Value>, String> {
+        let _profiles = self.profile_changes.write().map_err(|_| "Profile lock failed")?;
+        let _guard = self.writes.lock().unwrap();
+        let Some(mut session) = self.session()? else { return Ok(None) };
+        let mut moved = false;
+        for profile in session["profiles"].as_array_mut().into_iter().flatten() {
+            if serde_json::from_value(profile.clone()).is_ok_and(|config| uses(&config)) {
+                profile["backend"]["base_url"] = serde_json::json!(base_url);
+                profile["backend"]["api_key_env"] = serde_json::json!(key_name);
+                moved = true;
+            }
+        }
+        if !moved { return Ok(None); }
+        let current = session["profileRevision"].as_u64().unwrap_or(0);
+        session["profileRevision"] = serde_json::json!(current.checked_add(1).ok_or("Profile revision overflow")?);
+        // As in `update_agent_profile`: every client must apply these agents.
+        session["savedBy"] = serde_json::json!("agent-profile");
+        session["profileSavedBy"] = serde_json::json!("agent-profile");
+        self.write_held(&self.root.join("session.json"), &session)?;
+        Ok(Some(session))
+    }
+
     pub(crate) fn set_admin_thread_pin(&self, id:&str, pinned:bool, expected:Option<bool>) -> Result<(serde_json::Value,bool),String> {
         let _guard=self.writes.lock().unwrap();
         let mut session=self.session()?.ok_or("No saved session")?;
@@ -972,6 +996,19 @@ impl Store {
         }
         ids.sort();
         Ok(ids)
+    }
+
+    /// How many threads, open or not, have an agent whose key is filed under `name`.
+    pub(crate) fn threads_on_key(&self, name: &str) -> Result<usize, String> {
+        let mut found = 0;
+        for id in self.room_ids()? {
+            // Most threads never name the key, so only the ones that do are read in full.
+            let Ok(raw) = std::fs::read(self.room_path(&id)) else { continue; };
+            if !raw.windows(name.len()).any(|part| part == name.as_bytes()) || self.room_deleted(&id)? { continue; }
+            let Some(saved): Option<SavedRoom> = self.read(&self.room_path(&id))? else { continue; };
+            if saved.snapshot.participants.iter().any(|config| matches!(&config.backend, apex_core::Backend::OpenAiCompatible { api_key_env: Some(key), .. } if key == name)) { found += 1; }
+        }
+        Ok(found)
     }
 
     /// Provider processes never resume. Record interrupted deliveries and

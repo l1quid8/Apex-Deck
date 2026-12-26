@@ -324,7 +324,7 @@ impl Host {
             } => {
                 if api_key_env
                     .as_deref()
-                    .is_some_and(|name| apex_adapters::keys::lookup(name).is_none())
+                    .is_some_and(|name| !apex_adapters::keys::present(name))
                 {
                     return Err("The provider credential is missing on this host; the saved profile has been retained.".into());
                 }

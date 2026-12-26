@@ -170,6 +170,9 @@ pub fn command_needs(command: &Command) -> Need {
         DataFolder {} => Need::Never,
         EnvPresent { .. } => Need::Never,
         ApiKeyStatus { .. } | ApiKeySave { .. } | ApiKeyRemove { .. } => Need::Never,
+        // Keys by provider, not by name: a device can't name a key, read one back, or
+        // send one anywhere but the address it was made for (`provider_connections`).
+        ProviderList {} | ProviderSave { .. } | ProviderRemove { .. } | ProviderKeySet { .. } | ProviderKeyRemove { .. } | ProviderModels { .. } => Need::Paired,
         OpenTarget { .. } => Need::Never,
         QuitHeard { .. } | QuitApp {} => Need::Never,
         // Fetch arbitrary addresses.
@@ -204,7 +207,7 @@ pub fn event_needs(event: &HostEvent) -> Need {
         HostEvent::PtyData { .. } | HostEvent::PtyExit { .. } | HostEvent::PtyRenamed { .. } => Need::Paired,
         HostEvent::SessionChanged(_) => Need::Paired,
         HostEvent::SettingsChanged(_) => Need::Paired,
-        HostEvent::FinanceChanged {} | HostEvent::AutoResetsChanged {} => Need::Paired,
+        HostEvent::FinanceChanged {} | HostEvent::AutoResetsChanged {} | HostEvent::ProvidersChanged {} => Need::Paired,
         HostEvent::SkillsChanged {} => Need::Paired,
         HostEvent::QuitRequested(_) => Need::Never,
     }
@@ -446,6 +449,9 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         ApiKeyStatus { .. } => None,
         ApiKeySave { .. } => None,
         ApiKeyRemove { .. } => None,
+        // Moving a provider takes saved agents to another address, whatever access they have.
+        ProviderSave { id: Some(_), .. } => Raises,
+        ProviderList {} | ProviderSave { .. } | ProviderRemove { .. } | ProviderKeySet { .. } | ProviderKeyRemove { .. } | ProviderModels { .. } => None,
         RoomDelete { .. } => None,
         StartupFolders {} => None,
         AgentsDetect {} => None,
@@ -877,6 +883,12 @@ pub(crate) mod tests {
             ("api_key_status", false, json!({ "names": [] })),
             ("api_key_save", false, json!({ "name": "K", "key": "k" })),
             ("api_key_remove", false, json!({ "name": "K" })),
+            ("provider_list", true, json!({})),
+            ("provider_save", true, json!({ "name": "P", "baseUrl": "https://p.example/v1", "needsKey": true })),
+            ("provider_remove", true, json!({ "id": "p-1" })),
+            ("provider_key_set", true, json!({ "id": "p-1", "baseUrl": "https://p.example/v1", "key": "k" })),
+            ("provider_key_remove", true, json!({ "id": "p-1" })),
+            ("provider_models", true, json!({ "id": "p-1" })),
             ("open_target", false, json!({ "target": "x" })),
             ("quit_heard", false, json!({ "request": 1 })),
             ("quit_app", false, json!({})),
@@ -969,6 +981,7 @@ pub(crate) mod tests {
             (HostEvent::SettingsChanged(json!({})), true),
             (HostEvent::FinanceChanged {}, true),
             (HostEvent::AutoResetsChanged {}, true),
+            (HostEvent::ProvidersChanged {}, true),
             (HostEvent::SkillsChanged {}, true),
             (HostEvent::QuitRequested(1), false),
         ]

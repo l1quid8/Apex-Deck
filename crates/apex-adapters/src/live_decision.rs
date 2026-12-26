@@ -979,7 +979,7 @@ pub async fn decide_with_path(
         return decide_with(&SubscriptionCodec, &transport, config, request, cancel, None).await;
     }
     let key = match &config.key_name {
-        Some(name) => Some(crate::keys::lookup(name).ok_or(DecisionError::NoKey)?),
+        Some(name) => Some(crate::keys::lookup_for(name, &config.base_url).ok_or(DecisionError::NoKey)?),
         None => None,
     };
     let codec: Box<dyn DecisionCodec> = match config.route {

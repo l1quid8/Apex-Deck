@@ -138,7 +138,7 @@ fn capability(
             if api_key_env
                 .as_deref()
                 .filter(|name| !name.is_empty())
-                .is_some_and(|name| apex_adapters::keys::lookup(name).is_none())
+                .is_some_and(|name| !apex_adapters::keys::present(name))
             {
                 return Err("This agent needs an API key on this host.".into());
             }
