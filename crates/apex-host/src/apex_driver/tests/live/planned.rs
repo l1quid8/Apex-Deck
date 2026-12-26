@@ -413,6 +413,25 @@ async fn a_button_is_not_pressed_twice_alone() {
     }
 }
 
+/// The model's sign-in ran out mid-task. Signing in again is the person's to do, and the task goes on from there.
+#[tokio::test]
+async fn a_refused_sign_in_says_so_and_holds_the_task() {
+    let fake = decider(|n, r| match n {
+        0 => Err(DecisionError::SignIn),
+        1 => Ok(prop(view_of(r), press("e1"))),
+        _ => Ok(prop(view_of(r), done())),
+    }, false);
+    let mut r = rig(fake, Level::Supervised, true, world(library, ok), |p| { with_vision(true)(p); p.deps.general = true }).await;
+    r.autopilot.store(true, Ordering::SeqCst);
+    goal(&mut r.app, "I need to see the spring numbers that are somewhere in the statements").await;
+    let seen = r.app.until(|v| v["phase"] == "held").await;
+    assert_eq!(last_shelf(&seen), "This model's sign-in can't be used, so sign in to it again · Type to continue");
+    assert!(r.core.lock().unwrap().goal.is_some(), "the task is kept");
+    r.app.send("continue", json!({})).await;
+    r.app.goal_over().await;
+    assert_eq!(r.count("driver/act"), 1);
+}
+
 /// Nobody answered in time. Only that step is skipped: the task keeps its place, says so, and goes on when told to.
 #[tokio::test]
 async fn an_approval_nobody_answered_holds_the_task_instead_of_ending_it() {

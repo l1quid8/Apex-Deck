@@ -27,6 +27,7 @@ struct ModelTestResult {
     private var explanation: String {
         switch outcome.error {
         case "no_key": return "Check the API key in Deck."
+        case "sign_in": return "Sign in to this agent again, then test."
         case "unknown_target": return "Reopen the menu and check the saved model."
         case "http_error": return "The provider returned an error. Check the connection in Deck."
         case "busy": return "Another test is running."

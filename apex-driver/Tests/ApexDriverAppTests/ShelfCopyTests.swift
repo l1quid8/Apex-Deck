@@ -120,6 +120,59 @@ struct ShelfCopyTests {
         #expect(ShelfMessage.confirm("Click Export").spoken.hasSuffix(ShelfMessage.confirmCue))
     }
 
+    private static let mustBeSeen: [(ShelfKind, String?)] = [(.confirm, ShelfMessage.confirmCue), (.steer, nil), (.warn, nil)]
+
+    @Test func whatMustBeSeenIsCutBetweenWordsToFit() throws {
+        let limit = ShelfMessage.maxWords
+        for (kind, cue) in Self.mustBeSeen where kind != .confirm {
+            func shown(_ words: String) throws -> String {
+                let message = try #require(ShelfMessage(kind, words, cue: cue).shown)
+                #expect(message.isValid && message.kind == kind && message.cue == cue && message.shown == message)
+                return message.words
+            }
+            let words = String(repeating: "four ", count: 80)
+            #expect(try shown(String(words.prefix(limit - 1)) + "?") == String(words.prefix(limit - 1)) + "?", "it fits")
+            #expect(try shown(words) == String(repeating: "four ", count: 31) + "four…")
+            #expect(try shown("a " + words) == "a " + String(repeating: "four ", count: 30) + "four…", "never inside a word")
+            // One long address has no place to cut: what is asked must still show.
+            #expect(try shown("Open " + String(repeating: "x", count: 400)) == "Open " + String(repeating: "x", count: limit - 6) + "…")
+            #expect(try shown(String(repeating: "字", count: 400)).count == limit)
+            // Too many pieces for one row are one sentence.
+            let pieces = ShelfMessage(kind, (0..<13).map { ShelfSpan.text("\($0) ") }, cue: cue)
+            #expect(pieces.shown?.words == "0 1 2 3 4 5 6 7 8 9 10 11 12")
+        }
+    }
+
+    /// Approving covers all of it, so all of it shows, or none of it can be approved.
+    @Test func aStepToApproveIsNeverShortened() throws {
+        let long = "Replace “" + String(repeating: "four ", count: 40) + "” with “five” in “Plan”?"
+        #expect(long.count > ShelfMessage.maxWords)
+        let shown = try #require(ShelfMessage.confirm(long).shown)
+        #expect(shown.words == long && shown.approvable && shown.isValid)
+        let pieces = ShelfMessage(.confirm, (0..<13).map { ShelfSpan.text("\($0) ") }, cue: ShelfMessage.confirmCue)
+        #expect(pieces.shown?.words == "0 1 2 3 4 5 6 7 8 9 10 11 12" && pieces.shown?.approvable == true)
+        let tooLong = try #require(ShelfMessage.confirm(String(repeating: "x", count: ShelfMessage.maxConfirm + 1)).shown)
+        #expect(tooLong == .tooLong && !tooLong.approvable && tooLong.isValid && tooLong.shown == tooLong)
+        #expect(!tooLong.spoken.contains("⌘"))
+        #expect(!ShelfMessage(.confirm, "Send it?", cue: ShelfMessage.escCue).isValid, "only for that sentence")
+    }
+
+    @Test func aMalformedMessageIsRefusedHoweverMuchItMatters() {
+        for words in ["Click Export?", String(repeating: "four ", count: 80)] {
+            #expect(ShelfMessage(.confirm, words).shown == nil, "no cue")
+            #expect(ShelfMessage(.steer, words, cue: ShelfMessage.confirmCue).shown == nil)
+            #expect(ShelfMessage(.warn, words, cue: ShelfMessage.confirmCue).shown == nil)
+        }
+        for (kind, cue) in Self.mustBeSeen {
+            for blank in ["", "  \n", String(repeating: " ", count: 400)] { #expect(ShelfMessage(kind, blank, cue: cue).shown == nil) }
+        }
+        for kind in [ShelfKind.status, .text] {
+            #expect(ShelfMessage(kind, String(repeating: "four ", count: 80)).shown == nil)
+            #expect(ShelfMessage(kind, "Moved it to 0.4 opacity").shown == nil)
+            #expect(ShelfMessage(kind, "Listening").shown == ShelfMessage(kind, "Listening"))
+        }
+    }
+
     @Test func adjustableSpansReadAsTextForNow() {
         let message = ShelfMessage(.status, [.text("Made it "), .adjustable(id: "warmth", text: "a little warmer"), .text(".")])
         #expect(message.words == "Made it a little warmer.")

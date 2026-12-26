@@ -253,8 +253,8 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
       }
       let pixelScale = max(1, min(3, NSScreen.main?.backingScaleFactor ?? 2))
       let config = SCStreamConfiguration()
-      config.width = max(1, min(4096, Int(window.frame.width * pixelScale)))
-      config.height = max(1, min(4096, Int(window.frame.height * pixelScale)))
+      let size = Self.streamSize(window.frame.size, scale: pixelScale)
+      config.width = size.width; config.height = size.height
       config.showsCursor = false
       config.capturesAudio = false
       config.queueDepth = 3
@@ -435,6 +435,12 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
   /// truncated image came out a pixel short of its content and failed `bad_geometry` for many window sizes.
   static func pixelSize(_ size: CGSize, scale: CGFloat) -> (width: Int, height: Int) {
     (max(1, Int((size.width * scale).rounded())), max(1, Int((size.height * scale).rounded())))
+  }
+
+  /// Pixel size of the stream for a window of `size` points. Neither side goes over 4,096, and both shrink alike: words
+  /// are read off a frame only while it has the window's shape.
+  static func streamSize(_ size: CGSize, scale: CGFloat) -> (width: Int, height: Int) {
+    pixelSize(size, scale: min(scale, 4096 / max(size.width, size.height)))
   }
 
   /// Pixels to a point in this window's pictures.

@@ -8,17 +8,15 @@ import UniformTypeIdentifiers
 /// Reads the bound window's AX tree (read-only, bounded) and builds the §3.2 projection.
 /// The only SpikeApp piece of h4; every decision lives in SpikeCore and is tested there.
 final class LiveProjector {
-  static let maxDepth = 24, maxNodes = 8000, maxJPEGBytes = 1_500_000
+  /// One depth for every look, with a picture or without: a step is checked on a look without one.
+  static let maxDepth = Policy.maxAncestry, maxNodes = 8000, maxJPEGBytes = 1_500_000
   static let longEdge = 1280.0
+  /// Which of a list's own children is drawn at a point. Tests answer for it.
+  var drawn: (_ list: AXUIElement, _ point: CGPoint) -> AXUIElement? = LiveProjector.child
 
   static func deadline(now: Double, budget: Double, outer: Double?) -> Double {
     min(now + budget,outer ?? .infinity)
   }
-
-  // The two AppKit practice tables have no headers or non-row children.
-  // Other applications can expose extra controls, so retain the full tree there.
-  private let practiceTables: Bool
-  init(practiceTables: Bool = false) { self.practiceTables = practiceTables }
 
   /// Some web inputs expose their only name in AXPlaceholderValue.
   /// Use the same precedence for observation and every later proof.
@@ -127,7 +125,7 @@ final class LiveProjector {
     }
     // `area`: the nearest scroll area above `e` (`LiveArea`), carried down so a list records the one it sits in.
     func walk(_ e: AXUIElement, depth: Int, zone inherited: LiveZone, area: LiveArea<AXUIElement>, side: Side, page: Bool = false) {
-      guard depth <= (checkImage ? Policy.maxAncestry : Self.maxDepth), visited < Self.maxNodes,
+      guard depth <= Self.maxDepth, visited < Self.maxNodes,
         ProcessInfo.processInfo.systemUptime < deadline else { scan.incomplete(); return }
       visited += 1
       let seen = NodeRead(e)
@@ -160,12 +158,22 @@ final class LiveProjector {
         node.selected = Self.picked.contains(role) && seen.attr(kAXSelectedAttribute) as? Bool == true
         nodes.append(node)
       }
-      let children = practiceTables && role == "AXTable" ? kAXVisibleRowsAttribute : kAXChildrenAttribute
-      let raw = checkImage ? imageAttribute(seen, children, emptyIf: !page && Self.foldedAway(role, seen.rect)) : seen.attr(children)
+      let raw = checkImage ? imageAttribute(seen, kAXChildrenAttribute, emptyIf: !page && Self.foldedAway(role, seen.rect))
+        : seen.attr(kAXChildrenAttribute)
       if let raw, !(raw is [AXUIElement]) { scan.incomplete() }
       // Read exactly as every check before a wheel event reads it, so the two compare like for like.
       let inner = area.below(role: role, handle: e, read: { LiveHelperBackend.liveRead(e).exact })
-      let kids = (raw as? [AXUIElement]) ?? []
+      var kids = (raw as? [AXUIElement]) ?? []
+      // An edit's own proof counts every text box in the window, off screen or not.
+      if !forEdit, role == "AXTable" || role == "AXOutline" {
+        let top: (Set<AXUIElement>) -> Set<AXUIElement>? = { visible in
+          let points = Self.topEdge(seen.rect, scroll: element(e, kAXParentAttribute).flatMap { rect($0) }, window: frame)
+          return Self.pinned(at: points, visible: visible) { self.drawn(e, $0) }
+        }
+        kids = Self.onScreen(kids, rows: seen.attr(kAXRowsAttribute) as? [AXUIElement],
+          visible: seen.attr(kAXVisibleRowsAttribute) as? [AXUIElement],
+          drawn: checkImage ? top : nil)
+      }
       let below = Self.side(role: role, inherited: side, window: frame, frame: { seen.rect }) {
         kids.compactMap { kid in
           guard string(kid, kAXRoleAttribute) == "AXSplitter",
@@ -205,6 +213,59 @@ final class LiveProjector {
   /// say what (2026-12-22: one in System Settings' sidebar kept every picture of that window back).
   static func foldedAway(_ role: String, _ frame: CGRect?) -> Bool {
     ["AXCell", "AXRow"].contains(role) && frame?.height == 0
+  }
+
+  /// What a list holds without the rows it says are off screen, in its own order: several hundred of them use up the look
+  /// before the ones on screen and the rest of the window are read. AppKit counts a row as visible if any of its place
+  /// shows, so the one thing left out that can show is a section header pinned at the top after its place scrolled off.
+  /// For a picture `drawn` looks for one, and it is kept, since a picture shows whatever it holds.
+  /// Everything the list holds when its answers don't add up: none visible, a gap between two that are, one it doesn't
+  /// have, one inside another row, or nothing found where the list starts.
+  static func onScreen<H: Hashable>(_ children: [H], rows: [H]?, visible: [H]?, drawn: ((Set<H>) -> Set<H>?)? = nil) -> [H] {
+    guard let rows, let visible, let top = visible.first.flatMap({ rows.firstIndex(of: $0) }),
+      rows[top...].starts(with: visible), Set(visible).isSubset(of: children) else { return children }
+    var off = Set(rows).subtracting(visible)
+    if top > 0, let drawn {
+      guard let pinned = drawn(Set(visible)) else { return children }
+      off.subtract(pinned)
+    }
+    return children.filter { !off.contains($0) }
+  }
+
+  /// What is drawn over the top of a list, from its edge down to the first row it says is visible. nil: that row never
+  /// came, so it can't be told.
+  static func pinned<H: Hashable>(at points: [CGPoint], visible: Set<H>, drawn: (CGPoint) -> H?) -> Set<H>? {
+    var found = Set<H>()
+    for point in points {
+      guard let row = drawn(point) else { continue }
+      if visible.contains(row) { return found }
+      found.insert(row)
+    }
+    return nil
+  }
+
+  /// Points down the first part of what a list shows, close enough together that no header fits between two.
+  static func topEdge(_ list: CGRect?, scroll: CGRect?, window: CGRect) -> [CGPoint] {
+    guard let list else { return [] }
+    var shown = list.intersection(window)
+    if let scroll, scroll.intersects(shown) { shown = shown.intersection(scroll) }
+    guard !shown.isNull, shown.width > 0, shown.height > 0 else { return [] }
+    return stride(from: shown.minY + 3, to: min(shown.maxY, shown.minY + 100), by: 8).map { CGPoint(x: shown.midX, y: $0) }
+  }
+
+  private static func child(of list: AXUIElement, at point: CGPoint) -> AXUIElement? {
+    var owner: pid_t = 0
+    AXUIElementGetPid(list, &owner)
+    let app = AXUIElementCreateApplication(owner)
+    AXUIElementSetMessagingTimeout(app, 0.1)
+    var cursor: AXUIElement?
+    guard owner > 0, AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &cursor) == .success else { return nil }
+    for _ in 0..<12 {
+      guard let here = cursor, !CFEqual(here, list), let above = element(here, kAXParentAttribute) else { return nil }
+      if CFEqual(above, list) { return here }
+      cursor = above
+    }
+    return nil
   }
 
   /// What a list says is selected: its rows, or in a list of icons the icons.

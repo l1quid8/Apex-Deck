@@ -54,7 +54,7 @@ final class LiveDesktopSessionTests: XCTestCase {
     backend = DeskBackend(); capture = FakeCapture(); hands = Hands(); sent = []; ended = 0; nextID = 2
     let hands = hands
     var config = LiveSession.Config()
-    config.releaseTimeout = 0.05; config.releasePoll = 0.005
+    config.releaseTimeout = 0.05; config.releasePoll = 0.005; config.questionGap = 0
     config.keysUp = { true }
     config.held = { hands.held }
     config.uptime = { hands.time }

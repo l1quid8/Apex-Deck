@@ -111,9 +111,8 @@ extension RuntimeEvent {
     private static func shelfMessage(_ value: Any?) -> ShelfMessage? {
         guard let object = value as? [String: Any],
               let data = try? JSONSerialization.data(withJSONObject: object),
-              let message = try? JSONDecoder().decode(ShelfMessage.self, from: data),
-              message.isValid, !message.hasCodeyText else { return nil }
-        return message
+              let message = try? JSONDecoder().decode(ShelfMessage.self, from: data) else { return nil }
+        return message.shown
     }
 }
 
