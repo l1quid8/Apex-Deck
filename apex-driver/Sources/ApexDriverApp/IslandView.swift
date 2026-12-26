@@ -39,7 +39,7 @@ struct IslandView: View {
     }
 
     @ViewBuilder private var lowerRow: some View {
-        if controller.model.phase == .typing {
+        if controller.canBecomeKey {
             TextRow(controller: controller)
         } else if shelfOpen, let message = controller.shelf {
             ShelfRow(message: message, controller: controller, finish: controller.finish, stripHeight: layout.stripHeight)

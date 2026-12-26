@@ -143,6 +143,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         #endif
         controller.observe { [weak self] in self?.refresh() }
         controller.onNeedsConsent = { [weak self] in self?.askConsent() }
+        controller.boxHasKeys = { [weak self] in self?.panel?.isKeyWindow == true }
+        NotificationCenter.default.addObserver(self, selector: #selector(keysWentElsewhere(_:)),
+                                               name: NSWindow.didResignKeyNotification, object: nil)
         restoreShortcut()
         addStatusItem()
         controller.loadProfiles()
@@ -203,6 +206,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         stop()
         recorder?.close()
         recorder = nil
+    }
+
+    /// The person left a box whose session is over. They have the keyboard where they want it, so no app is brought
+    /// forward for them.
+    @objc private func keysWentElsewhere(_ notification: Notification) {
+        guard let panel, notification.object as? NSWindow === panel, controller.canBecomeKey, !controller.isLive else { return }
+        panel.canTakeKey = false
+        controller.dismissText()
     }
 
     private func shortcutPressed() {
@@ -647,7 +658,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                           "ApexDriver will click, scroll, fill fields, switch apps and restore minimized windows without waiting for ⌘↵. " +
                           "\(ConsentCopy.autopilotRule(onlyAsked: controller.capabilities["only_asked"] == true)) " +
                           "It never types passwords, codes or payment details. " +
-                          "Moving the mouse, typing, Esc or Stop takes control back at once.", button: "Turn on") {
+                          (controller.effectiveVoice == .live ? ConsentCopy.takingOverLive : ConsentCopy.takingOver), button: "Turn on") {
             controller.setCapability("autopilot", on: true)
         }
     }

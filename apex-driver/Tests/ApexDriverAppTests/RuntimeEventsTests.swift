@@ -94,6 +94,36 @@ struct RuntimeEventsTests {
         #expect(line(#"{"event":"shelf","message":\#(confirm)}"#) == .ignoredEvent)
     }
 
+    private func sent(_ kind: ShelfKind, _ words: String) -> RuntimeLine {
+        let cue = kind == .confirm ? #""⌘↵ · Esc""# : "null"
+        let body = #"{"kind":"\#(kind.rawValue)","spans":[{"text":"\#(words)"}],"cue":\#(cue)}"#
+        return line(kind == .confirm ? #"{"event":"confirm","action_id":"\#(action)","message":\#(body)}"#
+                                     : #"{"event":"shelf","message":\#(body)}"#)
+    }
+
+    /// The helper listens for ⌘↵ before the cue is sent, so a cue dropped here could be approved unseen.
+    @Test(arguments: ["Type “5551234567”?", "Click “Pay $19.99”?", "Which invoice, 20261222 or 20261223?",
+                      "Give them 15% off?", "Send 1,250 of them?", "Use #ff8800, 12 px wide?"])
+    func whatMustBeAnsweredOrKnownIsNeverDroppedForHowItReads(_ words: String) {
+        #expect(sent(.confirm, words) == .event(.confirm(actionID: action, message: .confirm(words))))
+        #expect(sent(.steer, words) == .event(.shelf(ShelfMessage(.steer, words))))
+        #expect(sent(.warn, words) == .event(.shelf(ShelfMessage(.warn, words))))
+        #expect(sent(.status, words) == .ignoredEvent)
+    }
+
+    @Test func whatMustBeSeenIsShortenedAndChatterThatLongIsDropped() throws {
+        let long = String(repeating: "word ", count: 60) + "end?"
+        for kind in [ShelfKind.confirm, .steer, .warn] {
+            let shown: ShelfMessage
+            switch sent(kind, long) {
+            case .event(.confirm(_, let message)), .event(.shelf(let message)): shown = message
+            default: Issue.record("\(kind) was dropped"); continue
+            }
+            #expect(shown.kind == kind && shown.isValid && shown.words.hasSuffix("word…"))
+        }
+        #expect(sent(.status, long) == .ignoredEvent)
+    }
+
     @Test func shelfJSONAdjustSpansBecomeDials() throws {
         let json = #"""
         {"kind":"status","spans":[{"text":"Making it "},
@@ -230,10 +260,27 @@ struct IslandEventModelTests {
 
     @Test func invalidConfirmIsRefused() {
         var m = live()
-        m.confirmRequested(actionID: action, message: ShelfMessage(.status, "Hi"))
-        #expect(m.phase == .ready)
-        m.confirmRequested(actionID: action, message: .confirm("Click at 128, 74"))
-        #expect(m.phase == .ready)
+        for bad in [ShelfMessage(.status, "Hi"), ShelfMessage(.confirm, "Press it"), .confirm("  ")] {
+            m.confirmRequested(actionID: action, message: bad)
+            #expect(m.phase == .ready && m.shelf == nil)
+        }
+    }
+
+    @Test func numbersInACueAQuestionOrAnEndingReachTheShelf() {
+        var m = live()
+        m.driverPhase(.acting)
+        m.hostShelf(ShelfMessage(.status, "Typing “5551234567”"))
+        #expect(m.shelf?.progress == .working, "chatter keeps the filter")
+        let cue = ShelfMessage.confirm("Type “5551234567”?")
+        m.confirmRequested(actionID: action, message: cue)
+        #expect(m.phase == .reviewing && m.shelf == cue && m.pendingConfirm == cue)
+        m.confirmCleared(actionID: action, outcome: .declined)
+        let question = ShelfMessage(.steer, "Which invoice, 20261222 or 20261223?")
+        m.hostShelf(question)
+        #expect(m.shelf == question && m.question == question)
+        let ending = ShelfMessage(.warn, "“$19.99” isn't in this window.")
+        m.hostShelf(ending)
+        #expect(m.shelf == ending)
     }
 
     @Test func confirmClosesTheTextField() {
@@ -303,6 +350,16 @@ struct IslandEventModelTests {
             #expect(m.isVisible == !hidden)
             #expect(m.shelf?.hasCodeyText != true)
         }
+    }
+
+    /// The Host ends a session as finished for one reason only: its limit on actions.
+    @Test func theSessionLimitIsNotCalledDone() {
+        var m = live()
+        m.driverPhase(.acting)
+        m.hostShelf(ShelfMessage(.status, "That's my limit for this session"))
+        m.hostEnded(.finished)
+        #expect(m.shelf == ShelfMessage(.warn, "That's my limit for this session. Open it again to go on."))
+        #expect(m.phase == .ended && m.shelf?.isValid == true)
     }
 
     @Test func hostShelfNeverOverwritesTextOrReview() {

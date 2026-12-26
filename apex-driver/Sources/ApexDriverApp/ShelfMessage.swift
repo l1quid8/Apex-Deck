@@ -79,6 +79,27 @@ struct ShelfMessage: Equatable, Sendable {
         return cue == nil
     }
 
+    /// What the shelf shows of this, or nil to refuse it. Something to answer or an ending to know about is never dropped
+    /// for how it reads or how long it is: the helper may already be listening for the ⌘↵ of a step nobody saw.
+    var shown: ShelfMessage? {
+        switch kind {
+        case .confirm, .steer, .warn:
+            let message = isValid ? self : ShelfMessage(kind, Self.shortened(words), cue: cue)
+            return message.isValid ? message : nil
+        case .status, .text: return isValid && !hasCodeyText ? self : nil
+        }
+    }
+
+    /// Cut between words. A word as long as a line is cut itself: "Open…" would hide what is asked.
+    private static func shortened(_ words: String) -> String {
+        let words = words.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard words.count > maxWords else { return words }
+        let head = words.prefix(maxWords - 1)
+        let end = words[head.endIndex].isWhitespace ? head.endIndex
+            : head.suffix(40).lastIndex(where: \.isWhitespace) ?? head.endIndex
+        return "\(head[..<end])…"
+    }
+
     /// Plain sentences only: no pixel values, coordinates or raw identifiers.
     var hasCodeyText: Bool {
         let text = words
