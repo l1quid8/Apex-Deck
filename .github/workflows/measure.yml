@@ -40,7 +40,7 @@ jobs:
         with: { node-version: 24, cache: npm }
       - run: npm ci
       - run: node --test tests/driver-dev.test.mjs tests/desktop-apex-driver.test.mjs tests/apex-driver-sidebar.test.mjs
-      - run: cargo test --locked -p apex-provenance --lib --features apexdriver-dev dev_driver_tests::
+      - run: cargo test --locked -p apex-provenance --lib --features apexdriver-dev dev_driver_tests
       - run: cargo build -p apex-daemon --features remote,apexdriver-dev --bin apex-daemon-dev
       - name: The whole dev launch, with a throwaway ad hoc signature
         run: node scripts/measure-live.mjs
