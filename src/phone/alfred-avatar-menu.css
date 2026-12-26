@@ -20,6 +20,9 @@
 
 .ph-app .alfred-avatar-trigger .alfred-dot-name {
   position: relative;
+  display: flex;
+  align-items: center;
+  gap: 7px;
   box-sizing: border-box;
   max-width: 100%;
   margin-top: 0;
@@ -34,6 +37,23 @@
   font-size: 16px;
   font-weight: 600;
   line-height: 20px;
+}
+
+.ph-app .alfred-dot-assistant,
+.ph-app .alfred-dot-host {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ph-app .alfred-dot-host {
+  flex: none;
+  box-sizing: border-box;
+  max-width: clamp(76px, 50%, 154px);
+  padding-left: 7px;
+  border-left: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
 }
 
 .ph-app .alfred-avatar-menu {

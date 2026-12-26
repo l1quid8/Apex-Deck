@@ -590,7 +590,8 @@ export function PhoneApp() {
   const [machines, setMachines] = useState<Machine[]>(() => loadMachines(typeof localStorage === "undefined" ? null : localStorage.getItem(machinesKey())));
   const [hosts, setHosts] = useState<PhoneHost[]>([]);
   const [pairedEndpoint, setPairedEndpoint] = useState<string | null>(null);
-  const pairedRoute = pairedEndpoint && machines.find(m => isPaired(m) && m.hostEndpointId === pairedEndpoint)?.id;
+  const pairedMachineFor = (endpoint: string) => machines.find(m => isPaired(m) && m.hostEndpointId === endpoint);
+  const pairedRoute = pairedEndpoint && pairedMachineFor(pairedEndpoint)?.id;
   const plugin = useMemo(() => remotePlugin(), []);
   /** One Automatic setup for this launch. The old Direct only key is deleted, not read. */
   const automaticReady = useRef<Promise<void> | null>(null);
@@ -5175,7 +5176,7 @@ export function PhoneApp() {
         {pairedRoute && <PairedAlfred collection={personalCollection} routeId={pairedRoute} onOpen={openAlfred} onClose={() => setPairedEndpoint(null)} />}
         {pairing && plugin && (
           <Sheet title={`Pair ${pairing.name}`} onClose={() => endLink("cancelled")}>
-            <PairSheet key={pairing.attempt} plugin={plugin} link={pairing.link} label={deviceLabel} ready={ready} onFailed={() => settle("failed", false)} onClose={(why) => endLink(why === "failed" ? "failed" : "cancelled")} onPaired={(paired) => {
+            <PairSheet key={pairing.attempt} plugin={plugin} link={pairing.link} label={deviceLabel} nameForEndpoint={endpoint => pairedMachineFor(endpoint)?.name} ready={ready} onFailed={() => settle("failed", false)} onClose={(why) => endLink(why === "failed" ? "failed" : "cancelled")} onPaired={(paired) => {
               const made: PairedMachine = { id: pairing.id, name: pairing.name, kind: pairing.kind, transport: "iroh", hostEndpointId: paired.hostEndpointId, addrs: paired.addrs, pairedAt: Date.now() };
               setMachines((list) => { try { return withPairedMachine(list, made); } catch (error) { setNotice(words(error)); return list; } });
               setPairedEndpoint(paired.hostEndpointId);

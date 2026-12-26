@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import { ALREADY_PAIRING, createPairingGate, openIncomingLinks, reserveLocal, settlePairing } from "../src/phone/incomingLinks.ts";
-import { RELAY, startPairing } from "../src/phone/pairing.ts";
+import { RELAY, identityFor, startPairing } from "../src/phone/pairing.ts";
 
 // PairSheet is mounted on a small host that runs its effects. One gate is shared
 // by the camera button, paste, and incoming links, and a failure releases that
@@ -188,6 +188,7 @@ function mount(plugin, app, scan, { ready = automaticSet, failures = { count: 0 
       ),
       createElement("p", { role: "status" }, notice),
       pairing && createElement(PairSheet, {
+        nameForEndpoint: () => undefined,
         key: pairing.attempt,
         plugin,
         link: pairing.link,
@@ -322,7 +323,7 @@ test("a failed Automatic setup fails the sheet once, never dials, and frees the 
   }
 });
 
-test("when pairing finishes the done text is exactly Paired with {name}.", async () => {
+test("pairing confirms the saved name for the matched endpoint when machines share a name", async () => {
   let listener = null;
   const plugin = {
     pair: async () => 1,
@@ -331,9 +332,11 @@ test("when pairing finishes the done text is exactly Paired with {name}.", async
   };
   const host = createHost();
   const paired = [];
+  let saved;
   function View() {
     return createElement(PairSheet, {
       plugin,
+      nameForEndpoint: endpoint => endpoint === HOST ? saved : undefined,
       link: LINK_A,
       label: "iPhone",
       ready: automaticSet,
@@ -345,11 +348,19 @@ test("when pairing finishes the done text is exactly Paired with {name}.", async
   try {
     host.draw(View);
     await flush();
+    listener({ type: "pairCode", handle: 1, code: "123 456", hostName: "Tyler's Mac Studio" });
+    assert.match(text(host.draw(View)), /Check that Tyler's Mac Studio shows this code/);
     listener({ type: "pairDone", handle: 1, hostEndpointId: HOST, addrs: ["192.168.1.20:41641"], name: "Mac", hostName: "Tyler's Mac Studio" });
     listener({ type: "closed", handle: 1, code: 0, reason: "bye" });
-    const tree = host.draw(View);
-    const doneParagraph = find(tree, (node) => node.type === "p" && node.props.className === "ph-sheet-text");
-    assert.equal(text(doneParagraph), "Paired with Tyler's Mac Studio.");
+    const missing = host.draw(View);
+    assert.match(text(find(missing, node => node.props.role === "alert")), /missing from your saved list/);
+    assert.doesNotMatch(text(missing), /Paired with/);
+    const remote = { host: HOST, name: "Tyler's Mac Studio", os: "macos" };
+    saved = identityFor([], remote).name;
+    assert.equal(text(find(host.draw(View), node => node.type === "p")), "Paired with Tyler's Mac Studio.");
+    saved = identityFor([{ id: "local", kind: "mac", name: remote.name, url: "ws://fixture", token: "" }], remote).name;
+    const updated = find(host.draw(View), node => node.type === "p" && node.props.className === "ph-sheet-text");
+    assert.equal(text(updated), "Paired with Tyler's Mac Studio 2.");
     assert.deepEqual(paired, [{ hostEndpointId: HOST, addrs: ["192.168.1.20:41641"], name: "Tyler's Mac Studio" }]);
   } finally {
     host.unmount();
