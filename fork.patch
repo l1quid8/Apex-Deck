@@ -1,0 +1,60 @@
+diff --git a/crates/apex-adapters/src/lib.rs b/crates/apex-adapters/src/lib.rs
+index 68c27a70..679f84e6 100644
+--- a/crates/apex-adapters/src/lib.rs
++++ b/crates/apex-adapters/src/lib.rs
+@@ -71,6 +71,8 @@ pub use openai::{cost_micros as api_cost_micros, list_models, OpenAiCompatPartic
+ pub use phone_env::{DeckEnv, DAEMON_SOCKET, PHONE_HINT};
+ pub use presets::{agent_command, allow_reading, resolve_gemini_program};
+ pub use owned_process::{OwnedChild as OwnedProcessChild, Registry as OwnedProcessRegistry};
++#[cfg(target_os = "macos")]
++pub use owned_process::ready_to_fork;
+ pub use executable::program as executable_program;
+ #[cfg(windows)]
+ pub use executable::on_path as executable_on_path;
+diff --git a/crates/apex-adapters/src/owned_process.rs b/crates/apex-adapters/src/owned_process.rs
+index 57a809a0..443c7df2 100644
+--- a/crates/apex-adapters/src/owned_process.rs
++++ b/crates/apex-adapters/src/owned_process.rs
+@@ -104,6 +104,8 @@ impl Registry {
+             Some(gate)
+         } else { None };
+ 
++        #[cfg(target_os = "macos")]
++        ready_to_fork();
+         #[cfg(windows)]
+         let (child, job) = crate::windows_job::Job::spawn(command)?;
+         #[cfg(not(windows))]
+@@ -511,6 +513,20 @@ fn clear_inherited(command: &mut Command) {
+     command.env_clear().envs(own);
+ }
+ 
++/// Call before starting a program that has to be forked. macOS sets up its
++/// notification library the first time any thread uses it, which looking up a
++/// host or reading the time zone does. A child forked while another thread is
++/// halfway through that finds it half done, and macOS kills it before it can
++/// run anything. Using the library once here finishes the setup first, or
++/// waits for the thread that is doing it.
++#[cfg(target_os = "macos")]
++pub fn ready_to_fork() {
++    unsafe extern "C" { fn notify_is_valid_token(token: libc::c_int) -> bool; }
++    static READY: std::sync::Once = std::sync::Once::new();
++    // SAFETY: only looks a number up in the library's own table.
++    READY.call_once(|| { let _ = unsafe { notify_is_valid_token(0) }; });
++}
++
+ #[cfg(unix)]
+ struct StartGate { read: i32, write: i32 }
+ 
+diff --git a/crates/apex-host/src/pty.rs b/crates/apex-host/src/pty.rs
+index bbf461cd..3cc7dadf 100644
+--- a/crates/apex-host/src/pty.rs
++++ b/crates/apex-host/src/pty.rs
+@@ -135,6 +135,8 @@ impl PtyManager {
+         let project = options.cwd.as_deref().filter(|c| !c.is_empty()).and_then(|c| {
+             std::path::Path::new(c).file_name().map(|name| name.to_string_lossy().into_owned())
+         });
++        #[cfg(target_os = "macos")]
++        apex_adapters::ready_to_fork();
+         let pair = native_pty_system()
+             .openpty(size(options.cols, options.rows))
+             .map_err(|e| format!("could not open a terminal: {e}"))?;

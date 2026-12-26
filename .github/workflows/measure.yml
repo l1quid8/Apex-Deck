@@ -1,34 +1,22 @@
-name: measure-guard
+name: measure-first-start
 on: { push: { branches: ["measure/**"] } }
 permissions: { contents: read }
 jobs:
-  whole:
-    strategy: { fail-fast: false, matrix: { os: [macos-latest], threads: [14] } }
-    runs-on: ${{ matrix.os }}
+  mac:
+    runs-on: macos-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: |
-          cargo test --locked -p apex-adapters --test mac_start_gate 2>&1 | tail -15 || true
-          echo "ABOVE: BEFORE THE FIX"
-          cargo test --locked -p apex-adapters --test adapters --no-run --message-format=json > /tmp/o.json
-          bin=$(grep -o '"executable":"[^"]*adapters-[^"]*"' /tmp/o.json | tail -1 | cut -d'"' -f4); echo "BIN $bin"
-          cd crates/apex-adapters
-          "$bin" --exact gate_measure::a_guarded_three --nocapture 2>&1 | tail -20
-          for i in $(seq 1 25); do "$bin" --test-threads 14 --nocapture a_ api_ --skip a_guarded_three 2>&1 | grep -E "SCAN|FAILED|SIGKILL"; done
-          sleep 4
-          for r in $(ls -t ~/Library/Logs/DiagnosticReports/*.ips 2>/dev/null | head -3); do
-            python3 - "$r" <<'P'
-          import json,sys
-          t=open(sys.argv[1]).read().split('\n',1)[1]; d=json.loads(t)
-          print('REPORT',{k:d.get(k) for k in('procName','procPath','exception','termination','parentProc')})
-          for th in d.get('threads',[]):
-              if th.get('triggered'): print('FRAMES',[f.get('symbol') for f in th['frames'][:14]])
-          P
-          done
-          cd ../..; git apply gate.patch
-          cargo test --locked -p apex-adapters --test mac_start_gate 2>&1 | tail -15 || true
-          echo "ABOVE: AFTER THE FIX"
-          cargo test --locked -p apex-adapters --test adapters --lib 2>&1 | tail -12
+          many() {
+            cargo test --locked -p apex-adapters --test adapters --no-run --message-format=json > /tmp/o.json
+            bin=$(grep -o '"executable":"[^"]*adapters-[^"]*"' /tmp/o.json | tail -1 | cut -d'"' -f4); bad=0
+            for i in $(seq 1 250); do (cd crates/apex-adapters; "$bin" --test-threads 14 a_ an_ api_missing api_reported api_reply > /tmp/out 2>&1) || { bad=$((bad+1)); grep -E "FAILED|SIGKILL|Broken" /tmp/out | head -4; }; done
+            echo "RESULT whole file: $bad of 250 failed"
+          }
+          first() { cargo test --locked -p apex-adapters --test mac_first_start 2>&1 | grep -E "test result|first programs|error" | cut -c1-600; }
+          echo "RESULT before"; first; many
+          git apply fork.patch
+          echo "RESULT after"; first; first; first; many
