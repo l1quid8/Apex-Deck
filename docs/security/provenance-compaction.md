@@ -103,9 +103,15 @@ beyond the archive cap needs a separate storage/retention design, not silent
 claim eviction. Whole-file root rollback protection needs an external monotonic
 anchor and remains outside the same-UID worker threat boundary.
 
-The preexisting atomic writer can rename successfully and then fail directory
-fsync, leaving disk and running memory inconsistent. This patch does not claim
-to resolve that native activation/recovery concern. Native installation,
+When a save fails after the new file is already in place, the Mac and Linux
+broker replaces the file again before it accepts anything else. It holds
+`broker.lock` while it runs, taken before anything is read or changed, so a
+second broker cannot rewrite the journal. `journal-head` notes that a journal
+exists. If `journal.json` is then missing, or its log is there without it, the
+broker refuses to start instead of beginning with an empty one. On Mac and Linux
+an older copy than at the last start loads with a line in the service's log. It
+is not refused, because a failed update restores the journal from its backup.
+Native installation,
 positive trusted-client acceptance, crash/reboot testing, project-memory ledger
 protection and legacy migration remain outstanding.
 
