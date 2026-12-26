@@ -724,7 +724,7 @@
   overflow: auto;
   overflow-wrap: anywhere;
 }
-.ph-feedback > button { flex: none; width: 44px; min-height: 44px; padding: 0; }
+.ph-feedback:not(.ph-undo) > button { flex: none; width: 44px; min-height: 44px; padding: 0; }
 
 
 /* Sheets slide up from the bottom. */
@@ -1235,25 +1235,6 @@
 .ph-arch-row strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px; font-weight: 500; }
 .ph-arch-row small { display: block; margin-top: 2px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
 
-/* Undo bar after a project is removed. */
-.ph-undo {
-  position: absolute;
-  left: 14px;
-  right: 14px;
-  bottom: calc(76px + env(safe-area-inset-bottom));
-  z-index: 10;
-  background: var(--panel-2);
-  box-shadow: 0 7px 24px #0008;
-  border: 1px solid var(--line);
-  border-radius: 14px;
-  padding: 6px 6px 6px 14px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  line-height: 1.45;
-}
-.ph-undo > span { flex: 1; min-width: 0; }
 /* What Deck did, or will do, with an expiring reset. It stays until answered, so it keeps off open threads. */
 .ph-auto-resets { position: absolute; left: max(calc(14px + env(safe-area-inset-left)), calc(50% - 260px)); right: max(calc(14px + env(safe-area-inset-right)), calc(50% - 260px)); bottom: calc(76px + env(safe-area-inset-bottom)); z-index: 10; display: grid; gap: 8px; }
 .ph-auto-reset { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0 8px; padding: 12px 14px 4px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 7px 24px #0008; font-size: 13px; line-height: 1.45; }
@@ -1914,10 +1895,6 @@
   .ph-sheet:not(.ph-agent-pull-sheet) { border-left: 1px solid var(--line); border-right: 1px solid var(--line); }
 }
 .ph-wt-pane { width: min(86%, calc(420px + env(safe-area-inset-right))); padding-right: env(safe-area-inset-right); }
-.ph-undo {
-  left: max(calc(14px + env(safe-area-inset-left)), calc(50% - 260px));
-  right: max(calc(14px + env(safe-area-inset-right)), calc(50% - 260px));
-}
 .ph-app .ph-jump { right: calc(14px + env(safe-area-inset-right)); }
 .ph-pins { padding-left: calc(16px + env(safe-area-inset-left)); padding-right: calc(16px + env(safe-area-inset-right)); }
 .ph-viewer-bar { padding-left: calc(16px + env(safe-area-inset-left)); padding-right: calc(16px + env(safe-area-inset-right)); }

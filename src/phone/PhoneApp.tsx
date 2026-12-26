@@ -4402,11 +4402,27 @@ export function PhoneApp() {
     delivery.send(chatId, messageId).catch((error) => setNotice(words(error)));
   }
   // Give feedback space in the active view so it never floats over messages or Send.
-  const feedback = notice && (
-    <div className="ph-feedback">
-      <span role="status">{notice}</span>
-      <button type="button" className="ph-icon" aria-label="Dismiss" onClick={() => setNotice("")}><X size={16} /></button>
-    </div>
+  const feedback = (
+    <>
+      {shareUndo && !shared && (
+        <div className="ph-feedback ph-undo" role="status">
+          <span>Shared note removed.</span>
+          <button type="button" onClick={undoDropShared}>Undo</button>
+        </div>
+      )}
+      {projectUndo && (
+        <div className="ph-feedback ph-undo" role="status">
+          <span>{projectUndo.name} removed.</span>
+          <button type="button" onClick={() => undoRemoveProject()}>Undo</button>
+        </div>
+      )}
+      {notice && (
+        <div className="ph-feedback">
+          <span role="status">{notice}</span>
+          <button type="button" className="ph-icon" aria-label="Dismiss" onClick={() => setNotice("")}><X size={16} /></button>
+        </div>
+      )}
+    </>
   );
   return (
     <div className="ph-app" data-rev={tick} data-chip-style={chipStyle}>
@@ -5119,18 +5135,6 @@ export function PhoneApp() {
             </Sheet>
           );
         })()}
-        {shareUndo && !shared && (
-          <div className="ph-undo" role="status">
-            <span>Shared note removed.</span>
-            <button type="button" onClick={undoDropShared}>Undo</button>
-          </div>
-        )}
-        {projectUndo && (
-          <div className="ph-undo" role="status">
-            <span>{projectUndo.name} removed.</span>
-            <button type="button" onClick={() => undoRemoveProject()}>Undo</button>
-          </div>
-        )}
         {showAlfredConversation && handoffDetail && <Sheet title={handoffDetail.title} onClose={() => setHandoffDetailKey(null)}>
           <WorkspaceTaskDetails row={handoffDetail} backend={taskBackend(handoffDetail)} profiles={rosterFor(handoffDetail.routeHostId)?.profiles ?? []} panes={panes} onOpenThread={id => { setOpenHost(handoffDetail.routeHostId); setOpenId(id); setTab("threads"); setHandoffDetailKey(null); }} />
         </Sheet>}
