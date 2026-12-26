@@ -87,10 +87,23 @@ pub fn transaction(
     {
         return Err("Signed response exceeds framing limit".into());
     }
-    if serde_json::to_vec(&next).map_err(|e| e.to_string())?.len() > JOURNAL_BYTES {
-        return Err("Protected journal is full".into());
+    // A read saves nothing, so the journal's size is no reason to refuse it.
+    if request["op"] != "read" {
+        fit(&mut next, key, JOURNAL_BYTES)?;
     }
     Ok((next, signed))
+}
+/// Compact below the usual number of entries when the file would be too large,
+/// as the Mac and Linux broker does.
+fn fit(next: &mut Journal, key: &Ed25519KeyPair, limit: usize) -> Result<(), String> {
+    let size = |journal: &Journal| serde_json::to_vec(journal).map(|bytes| bytes.len()).map_err(|e| e.to_string());
+    if size(next)? > limit {
+        next.compact(key)?;
+        if size(next)? > limit {
+            return Err("Protected journal is full".into());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -120,6 +133,36 @@ mod tests {
         let other_domain = sign(&key, &payload).unwrap();
         assert_eq!(claim(&other_domain).unwrap_err(), "Not a submission receipt");
         assert!(claim(&issued).is_ok());
+    }
+
+    #[test]
+    fn a_journal_that_is_too_large_compacts_with_few_entries() {
+        let key = new_key().unwrap();
+        let nonce = "ab".repeat(16);
+        let mut journal = Journal::new();
+        let mut used = Vec::new();
+        for i in 0..20 {
+            let command = json!({"cmd":"room_post","args":{"id":"r","text":"x".repeat(2000)},"provenanceRequestId":format!("p{i}")});
+            let receipt = journal.issue(0, FOLDER, command, true).unwrap();
+            // The last one still waits, and stays.
+            if i < 19 {
+                journal.claim(0, FOLDER, &receipt, &nonce).unwrap();
+                journal.finish(0, FOLDER, &receipt.key, json!({"status":"succeeded"}), true).unwrap();
+            }
+            used.push(receipt);
+        }
+        let full = serde_json::to_vec(&journal).unwrap().len();
+        let mut roomy = journal.clone();
+        fit(&mut roomy, &key, full).unwrap();
+        assert_eq!(serde_json::to_vec(&roomy).unwrap().len(), full, "left alone while it fits");
+        fit(&mut journal, &key, full - 1).unwrap();
+        assert!(serde_json::to_vec(&journal).unwrap().len() < full / 4);
+        let waiting = used.pop().unwrap();
+        for receipt in &used {
+            assert!(journal.claim(0, FOLDER, receipt, &nonce).unwrap_err().contains("already consumed"));
+        }
+        journal.claim(0, FOLDER, &waiting, &nonce).unwrap();
+        assert_eq!(fit(&mut journal, &key, 100).unwrap_err(), "Protected journal is full");
     }
 
     #[test]
