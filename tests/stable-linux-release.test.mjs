@@ -22,6 +22,8 @@ test('plans only a green main commit of the requested version that lists its own
   assert.deepEqual(planLinuxStable(good), { commit, version: '1.2.0', date: '20261225' });
   for (const [change, pattern] of [
     [{ packageVersion: '1.1.0' }, /is version 1\.1\.0, not 1\.2\.0/],
+    [{ version: '1.2.65536', packageVersion: '1.2.65536' }, /no number above 65535/],
+    [{ version: '1.02.0', packageVersion: '1.02.0' }, /must be X\.Y\.Z/],
     [{ version: '1.2' }, /X\.Y\.Z/],
     [{ commit: 'abc' }, /full lowercase SHA/],
     [{ keys: { stable: [], nightly: ['N'] } }, /no Stable publisher key/],

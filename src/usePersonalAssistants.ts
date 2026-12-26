@@ -27,7 +27,7 @@ type AssistantMutation =
   | "personal_machine_unlink" | "personal_memory_add" | "personal_memory_correct"
   | "personal_memory_forget" | "personal_notices_seen" | "personal_pause"
   | "personal_permission_set" | "personal_react" | "personal_reply_cancel"
-  | "personal_rule_add" | "personal_rule_remove" | "personal_schedule_cancel"
+  | "personal_rule_add" | "personal_rule_remove" | "personal_schedule_cancel" | "personal_watch_set" | "personal_proposal_decide"
   | "personal_send" | "personal_task_lifecycle" | "personal_workspace_configure";
 
 export type PersonalAssistantsOptions = {
@@ -350,6 +350,28 @@ export class PersonalAssistantsCollection {
       correctFact: (factId, text) => after("personal_memory_correct", { factId, text, ...memoryRevision() }),
       forgetFact: factId => after("personal_memory_forget", { factId, ...memoryRevision() }),
       projectMemory, projectMemoryProblem: projectMemory ? undefined : "Update this machine's service to inspect and edit shared project memory.",
+      home: route.supports?.("alfred_home_v1") !== true ? undefined : () => call<import("./personalAssistant").AlfredHome>("personal_home", {assistantId: need()}),
+      setWatch: route.supports?.("alfred_home_v1") !== true ? undefined : (watchId, on) => after("personal_watch_set", { requestId: request(), watchId, on }),
+      decideProposal: route.supports?.("alfred_home_v1") !== true ? undefined : (messageId, accept) => after("personal_proposal_decide", { messageId, accept }),
+      answerNeed: route.supports?.("alfred_home_v1") !== true ? undefined : async (item, answer) => {
+        if (item.from === "alfred") {
+          if (!("approve" in answer)) throw new Error("This one only takes yes or no.");
+          return after("personal_decide", { requestId: request(), decisionId: item.decisionId, paramsHash: item.paramsHash, approve: answer.approve });
+        }
+        if (item.from === "waiting") throw new Error("Open the thread to answer this one.");
+        const thread = item.threadId, ask = item.need;
+        if (!thread) throw new Error("Open the thread to answer this one.");
+        if (ask.kind === "approval") {
+          if (!("approve" in answer)) throw new Error("Open the thread to answer this one.");
+          need(); await route.roomDecide(thread, ask.request, answer.approve);
+          return;
+        }
+        // No to a question is the thread's own Skip.
+        if ("approve" in answer && answer.approve) throw new Error("Open the thread to answer this one.");
+        const questions = (ask.payload as { questions?: unknown[] } | null)?.questions;
+        if ("text" in answer && questions?.length !== 1) throw new Error("Open the thread to answer this one.");
+        need(); await route.roomAnswer(thread, ask.request, "text" in answer ? [[answer.text]] : null);
+      },
       cancelSchedule: scheduleId => after("personal_schedule_cancel", { requestId: request(), scheduleId }),
       seeNotices: () => after("personal_notices_seen", { upTo: Date.now() }),
       localHostId: this.localHostId,

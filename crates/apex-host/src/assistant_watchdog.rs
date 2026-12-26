@@ -199,7 +199,9 @@ impl crate::host::Host {
         match self.resolve_task_owner_in(None, task) {
             Ok(crate::personal_remote::DelegatedOwner::Local(local)) => {
                 self.change_assistant(&local.id, |assistant| {
-                    if crate::personal_worker::notify::notify(assistant, text.clone(), Some(task.id.clone()), true, fingerprint.to_owned(), at) {
+                    use crate::alfred::interruptions::{kind_of, policy_of, speaks};
+                    let wanted = speaks(policy_of(assistant).attention, kind_of(assistant, fingerprint, true));
+                    if crate::personal_worker::notify::notify(assistant, text.clone(), Some(task.id.clone()), true, fingerprint.to_owned(), at) && wanted {
                         assistant.post("assistant", "result", text, Some(task.id.clone()), Some(lineage.source_event_id.clone()), at);
                     }
                     Ok(())

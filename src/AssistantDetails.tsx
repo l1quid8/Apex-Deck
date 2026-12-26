@@ -179,7 +179,7 @@ export function AssistantDetails({ lane, backend, profiles = [], tasks = [], out
       <header className="assistant-details-head">
         <div className="assistant-details-portrait">
           <Avatar seed={look.seed} color={look.color} image={look.kind === 'image' ? look.image : undefined} assistant={ref} avatarApi={avatarApi} size="lg" />
-          <button
+          {!lane.home && <button
             type="button"
             className="assistant-details-pencil"
             aria-label={`Change ${lane.name}’s avatar`}
@@ -189,7 +189,7 @@ export function AssistantDetails({ lane, backend, profiles = [], tasks = [], out
             onClick={() => setAvatarOpen((open) => !open)}
           >
             <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4Z" /></svg>
-          </button>
+          </button>}
         </div>
         <div className="assistant-details-id">
           <h2 className="assistant-details-name" title={lane.name}>{lane.name}</h2>
@@ -198,7 +198,7 @@ export function AssistantDetails({ lane, backend, profiles = [], tasks = [], out
         <button type="button" className="assistant-details-close" aria-label="Close details" onClick={onClose}>×</button>
       </header>
 
-      {avatarOpen ? (
+      {!lane.home && avatarOpen ? (
         <div id="assistant-details-avatar" className="assistant-details-avatar-editor">
           <AssistantAvatarEditor
             owner={{ kind: 'assistant', assistant: ref }}
@@ -244,7 +244,7 @@ export function AssistantDetails({ lane, backend, profiles = [], tasks = [], out
               {onOpenBrowserTab || onOpenBrowser ? <button type="button" className="assistant-details-action" onClick={() => (onOpenBrowserTab ?? onOpenBrowser)?.()}>Open browser</button> : null}
             </section>
 
-            <section className="assistant-details-fold">
+            {!lane.home && <section className="assistant-details-fold">
               <button type="button" className="assistant-details-fold-head" aria-expanded={!folded.model} aria-controls="assistant-model" onClick={() => toggle('model')}>
                 <span className="assistant-details-fold-name">Model &amp; access</span>
                 <span className="assistant-details-fold-count" title={runtimeReady ? `${modelName} · ${accessSummary(record?.profile?.access, record?.projects?.length)}` : undefined}>
@@ -259,7 +259,7 @@ export function AssistantDetails({ lane, backend, profiles = [], tasks = [], out
                   <p className="assistant-details-note">{backend ? 'Open Settings to choose a compatible text provider.' : 'Reconnect this machine to configure the runtime.'}</p>
                 )}
               </div>
-            </section>
+            </section>}
 
             {needs.length > 0 ? (
               <section className="assistant-details-fold">
@@ -376,7 +376,7 @@ export function AssistantDetails({ lane, backend, profiles = [], tasks = [], out
 
       <footer className="assistant-details-links">
         <button type="button" onClick={() => onNavigate('memory')}>Memory</button>
-        <button type="button" onClick={() => onNavigate('projects')}>Projects &amp; access</button>
+        {!lane.home && <button type="button" onClick={() => onNavigate('projects')}>Projects &amp; access</button>}
         <button type="button" onClick={() => onNavigate('settings')}>Settings</button>
       </footer>
     </div>

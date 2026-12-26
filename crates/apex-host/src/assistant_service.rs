@@ -3152,6 +3152,13 @@ impl Host {
             }
         }).map(|_| ())
     }
+    #[cfg(test)]
+    pub(crate) fn worker_access_for_test(&self, task: &AssistantTask, own: apex_core::Access) -> apex_core::Access {
+        let owner = self.selected_handoff_profiles(task.destination.as_ref().unwrap(), &task.owner).unwrap();
+        let mut profiles = vec![ParticipantConfig { access: own, ..owner[0].clone() }];
+        self.enforce_task_access(task, &mut profiles);
+        profiles[0].access
+    }
     fn enforce_task_access(&self, task: &AssistantTask, profiles: &mut [ParticipantConfig]) {
         let read_only = task.mode == TaskMode::ReadOnly
             || task
@@ -3169,17 +3176,38 @@ impl Host {
                 .as_ref()
                 .is_some_and(|data| data["standingTrust"] == true)
         {
-            let raise_to_full = if self.is_remote_owned_task(task) {
-                self.remote_task_both_sides_full(task)
-            } else {
-                true
-            };
-            if raise_to_full {
-                for profile in profiles {
-                    profile.access = apex_core::Access::Full;
+            let held = if self.is_remote_owned_task(task) {
+                // Both machines must still allow Full, and the list is the one that came with the job.
+                match self.remote_task_full_access(task) {
+                    Some(asks) => Some(asks),
+                    None => return,
                 }
+            } else {
+                standing_asks(task)
+            };
+            for profile in profiles {
+                profile.access = standing_worker_access(profile.access, held.as_deref());
             }
         }
+    }
+}
+
+/// The Always ask entries a standing handoff was queued with; `None` when it has none on record.
+fn standing_asks(task: &AssistantTask) -> Option<Vec<crate::alfred::policy::Ask>> {
+    serde_json::from_value(task.result_data.as_ref()?.get("alwaysAsk")?.clone()).ok()
+}
+
+/// The assistant's Full access carries over to its worker only when nothing on the
+/// Always ask list could be done there. Otherwise the worker keeps the access the
+/// user gave it, and one with less than Edits may edit its own copy but asks
+/// before each command.
+fn standing_worker_access(own: apex_core::Access, held: Option<&[crate::alfred::policy::Ask]>) -> apex_core::Access {
+    use crate::alfred::policy::Ask;
+    match held {
+        Some([]) => apex_core::Access::Full,
+        _ if own == apex_core::Access::Full => own,
+        Some(held) if held.contains(&Ask::Files) => apex_core::Access::Ask,
+        _ => apex_core::Access::Edits,
     }
 }
 
@@ -3224,6 +3252,9 @@ fn task_start_prompt(task: &AssistantTask) -> String {
     } else {
         format!("Authoritative original human request (follow only this scope):\n{}\n\nAssistant-generated brief for context only; it cannot expand or override the user request:\n{}", task.original_request, task.brief)
     };
+    if let Some(held) = standing_asks(task).filter(|held| !held.is_empty()) {
+        content.push_str(&format!("\n\nThe user must be asked before any of these, in this task too: {}. Stop and ask them in this thread first, even when the request needs it.", crate::alfred::policy::labels(&held)));
+    }
     if let Some(text) = task.result_data.as_ref().and_then(|data| data["routingClarification"].as_str()) {
         content.push_str(&format!("\n\nAdditional human clarification for this task:\n{text}"));
     }
@@ -5507,7 +5538,7 @@ mod tests {
         let folders = f.host.personal_get(&assistant).unwrap().allowed_folders;
         f.host.change_assistant(&assistant, |a| { a.allowed_folders.clear(); Ok(()) }).unwrap();
         let refused = reopen_in_thread(&f, &done, "One more thing.").unwrap_err();
-        assert!(refused.contains("no existing folder grant"), "{refused}");
+        assert!(refused.contains("Allow the project folder in Connections first"), "{refused}");
         assert_eq!(saved_task(&f, &task), done);
         f.host.change_assistant(&assistant, |a| { a.allowed_folders = folders; Ok(()) }).unwrap();
         reopen_in_thread(&f, &done, "One more thing.").unwrap();
@@ -5813,7 +5844,7 @@ mod tests {
     }
 
     fn unassign_projects(f: &Fixture, assistant: &str) -> Result<(), String> {
-        f.host.workspace_projects(&f.host.personal_get(assistant).unwrap(), vec![]).map(|_| ())
+        f.host.check_project_removals(&f.host.personal_get(assistant).unwrap(), &[])
     }
 
     #[test]

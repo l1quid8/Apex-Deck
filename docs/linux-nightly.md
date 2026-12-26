@@ -37,7 +37,7 @@ sudo apex-deck-nightly-install status
 
 The update command uses Python 3, curl, and the native architecture's installer from the Linux Nightly feed. For an offline update, pass the path to an extracted installer bundle as the only argument to `update`. The installed manager verifies the publisher signature, payload and tree before switching services. Open Apex Deck Nightly again after the command finishes. Updates run on demand.
 
-Run `sudo apex-deck-nightly-install rollback` to restore the previous healthy desktop and engine with their existing enrollment and journal. An interrupted update can be retried with `sudo apex-deck-nightly-install repair`, or abandoned with `rollback` when a healthy predecessor exists. Repair also refreshes the launcher after an interrupted switch. Update refuses builds below the highest accepted signed build, including after rollback. It can reapply that exact highest release or install a newer build. Release trees and signed inputs stay on disk. Allow space for the download, staged files, and retained releases.
+Run `sudo apex-deck-nightly-install rollback` to restore the previous healthy desktop and engine with their existing enrollment and journal. An interrupted update can be retried with `sudo apex-deck-nightly-install repair`, or abandoned with `rollback` when a healthy predecessor exists. Repair also refreshes the launcher after an interrupted switch. When repairing the current release fails, `rollback` goes to the release before it, and a newer update can replace it. Rollback and repair need Python 3. Update refuses builds below the highest accepted signed build, including after rollback. It can reapply that exact highest release or install a newer build. Release trees and signed inputs stay on disk. Allow space for the download, staged files, and retained releases.
 
 #### First upgrade from an installer without an update command
 
@@ -73,6 +73,8 @@ Signing runs in its own `sign` job in the `linux-nightly-signing` GitHub environ
 To rotate the key, add the new public key to the list, ship a release signed with the old key so installs pick up a broker that trusts both, switch the secret, and remove the old key once installs have moved. A leaked key means a new key and a reinstall: there is no revocation list.
 
 Stable has its own publisher key since December 25, 2026, listed under `stable`. The two channels never share a key: a Stable broker refuses a Nightly signature, and a Nightly broker refuses a Stable one. No signed Stable installer has been published yet.
+
+An installed Stable release updates, rolls back and repairs like Nightly, with `sudo apex-deck-install`. Stable has no Linux feed, so `update` needs the path to the newer release's extracted installer bundle. Stable orders releases by their `X.Y.Z` version instead of a build number: it refuses an older version, and a different build of a version it already accepted.
 
 For evaluation, CI's `linux-installed` workflow builds a separate evaluation broker with a throwaway key (`--features linux-evaluation-verifier`) and signs evaluation manifests, which a production broker refuses.
 

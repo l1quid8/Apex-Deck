@@ -118,7 +118,7 @@ fn personal_new_thread_full_runs_in_one_isolated_execution() {
     let execution = f.host.store().room(finished.execution_thread_id.as_deref().unwrap()).unwrap().unwrap();
     assert_ne!(execution.cwd.as_deref(), Some(input.project.cwd.as_str()));
     assert_eq!(execution.snapshot.participants.iter().map(|p|p.id.to_string()).collect::<Vec<_>>(), vec!["lead", "first"]);
-    assert!(execution.snapshot.participants.iter().all(|p|p.access == Access::Full));
+    assert!(execution.snapshot.participants.iter().all(|p|p.access == Access::Edits), "the Always ask list keeps them below Full access");
     assert_eq!(finished.attempts.len(), 1);
     f.host.prepare_personal_delegation(input).unwrap();
     f.host.redispatch_recovered_queued().unwrap();

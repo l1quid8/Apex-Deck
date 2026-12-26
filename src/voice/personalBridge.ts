@@ -19,37 +19,55 @@ export function createPersonalVoiceBridge(deps: {
   const emit = (requestId: string, type: BridgeEvent['type'], text?: string) => {
     for (const fn of listeners) fn({ requestId, scope: deps.scope, type, text });
   };
-  const idle = () => { if ([...requests.values()].every(r => r.done)) { unschedule?.(); unschedule = undefined; } };
+  // A canceled request never speaks again, so it needs no polling either.
+  const pending = () => [...requests.values()].filter(r => !r.done && !r.canceled);
+  const idle = () => { if (!pending().length) { unschedule?.(); unschedule = undefined; } };
+  // Without pushed records: check soon, then back off; slower while only waiting on an approval.
+  let delay = 100, timer: ReturnType<typeof setTimeout> | undefined;
+  const arm = () => {
+    clearTimeout(timer);
+    const held = pending().every(r => r.seen.has('held'));
+    timer = setTimeout(async () => { await poll(); if (unschedule) arm(); }, held ? 1000 : delay);
+    delay = Math.min(delay * 1.5, 400);
+  };
+  const hasten = () => { delay = 100; if (unschedule && !deps.schedule) arm(); };
   const update = (record: PersonalAssistantRecord) => {
     if (record.id !== deps.scope.participantId || record.hostId !== (deps.recordHostId ?? deps.scope.hostId)) throw Error('Assistant voice identity changed');
+    let progressed = false;
     for (const [id, r] of requests) {
       if (r.done || r.canceled || !r.eventId) continue;
       for (const m of record.messages) {
         if (m.eventId !== r.eventId || r.seen.has(m.id)) continue;
         r.seen.add(m.id);
+        progressed = true;
         if (m.kind === 'approval') emit(id, 'approval');
         else if (m.role === 'assistant' && ['chat', 'result', 'helper'].includes(m.kind)) emit(id, 'text', m.text);
       }
       const event = record.events?.find(e => e.id === r.eventId);
       if (event?.state === 'held') { if (!r.seen.has('held')) { r.seen.add('held'); emit(id, 'approval'); } }
-      else if (event?.state === 'done' || event?.state === 'failed') {
+      else if (r.seen.delete('held')) progressed = true;
+      if (event?.state === 'done' || event?.state === 'failed') {
         r.done = true;
         if (event.state === 'failed') emit(id, 'failed', event.error ?? 'Assistant reply failed');
         emit(id, 'done');
       }
     }
     idle();
+    if (progressed) hasten();
   };
   const poll = async () => {
     if (reading || disposed) return;
     reading = true;
     try { update(await deps.read()); }
-    catch (error) { for (const [id, r] of requests) if (!r.done) { r.done = true; emit(id, 'failed', String(error)); } idle(); }
+    catch (error) { for (const [id, r] of requests) if (!r.done && !r.canceled) { r.done = true; emit(id, 'failed', String(error)); } idle(); }
     finally { reading = false; }
   };
   const watch = () => {
-    if (disposed || unschedule) return;
-    unschedule = deps.schedule ? deps.schedule(poll) : (() => { const timer = setInterval(() => void poll(), 500); return () => clearInterval(timer); })();
+    if (disposed) return;
+    if (unschedule) return hasten();
+    delay = 100;
+    if (deps.schedule) unschedule = deps.schedule(poll);
+    else { unschedule = () => clearTimeout(timer); arm(); }
   };
   return {
     async submit(turn: VoiceTurn) {

@@ -412,6 +412,10 @@ pub struct AlfredCeiling {
     /// Whether unknown-cost models are allowed under Alfred's budget settings.
     #[serde(default)]
     pub unknown_cost_ok: bool,
+    /// What a worker may not do without the user, from Alfred's Always ask
+    /// list. A job without it never starts by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub always_ask: Option<BTreeSet<crate::alfred::policy::Ask>>,
 }
 
 fn min_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
@@ -455,7 +459,9 @@ impl AlfredCeiling {
         let auto_start = standing_allowed
             && crate::personal::permissions::full_access(assistant)
             && !assistant.paused
-            && assistant.archived_at.is_none();
+            && assistant.archived_at.is_none()
+            // Starting work on the Always ask list stays a proposal, here as on Alfred's own machine.
+            && !crate::alfred::policy::holds(assistant, crate::alfred::policy::Ask::Work);
         let allowed_endpoints = if assistant.privacy.allowed_endpoints.is_empty() {
             None
         } else {
@@ -481,6 +487,7 @@ impl AlfredCeiling {
             spend_limit_micros,
             budget_day,
             unknown_cost_ok: assistant.budget.unknown_cost_ok,
+            always_ask: Some(crate::alfred::policy::worker_asks(assistant).into_iter().collect()),
         }
     }
 
@@ -516,13 +523,20 @@ impl AlfredCeiling {
             spend_limit_micros: min_opt(self.spend_limit_micros, other.spend_limit_micros),
             budget_day: self.budget_day.or(other.budget_day),
             unknown_cost_ok: self.unknown_cost_ok && other.unknown_cost_ok,
+            always_ask: match (&self.always_ask, &other.always_ask) {
+                (Some(a), Some(b)) => Some(a | b),
+                _ => None,
+            },
         }
     }
 
     /// Automatic start on the remote machine requires BOTH Alfred's frozen
     /// ceiling AND Full on the remote machine's project, with Alfred not paused.
     pub fn may_auto_start(&self, machine_tools: RemoteProjectTools, alfred_paused: bool) -> bool {
-        self.auto_start && machine_tools == RemoteProjectTools::Full && !alfred_paused
+        self.auto_start
+            && self.always_ask.is_some()
+            && machine_tools == RemoteProjectTools::Full
+            && !alfred_paused
     }
 
     pub fn check_mode(&self, mode: TaskMode) -> Result<(), String> {
@@ -776,6 +790,26 @@ impl RemoteJob {
         };
         job.content_hash = job.compute_content_hash();
         job
+    }
+
+    /// Hold a job that is about to be handed over to what Alfred's settings allow
+    /// now. It may only get stricter. `Ok(false)`: an earlier copy already went
+    /// out with wider limits, and a saved id never carries a changed job.
+    pub(crate) fn take_current_limits(&mut self, assistant: &PersonalAssistant) -> Result<bool, String> {
+        // A pause only holds a job back; it takes no permission away.
+        let resumed = PersonalAssistant { paused: false, ..assistant.clone() };
+        let live = AlfredCeiling::from_assistant(&resumed, self.mode, &self.destination.workers, true, None, None);
+        let limits = self.ceiling.tighten(&live);
+        if limits == self.ceiling {
+            return Ok(true);
+        }
+        if self.state != RemoteJobState::Waiting {
+            return Ok(false);
+        }
+        limits.check_mode(self.mode)?;
+        self.ceiling = limits;
+        self.content_hash = self.compute_content_hash();
+        Ok(true)
     }
 
     /// Check that this single job can fit inside one sync answer frame.
@@ -1285,6 +1319,26 @@ pub(crate) fn expire_remote_jobs(assistant: &mut PersonalAssistant, at: u64) -> 
     next_due
 }
 
+/// Say in the conversation that a job won't run, and why. The reason may come
+/// from the other machine, so it is outside text. True when a notice was saved.
+fn tell_refused(assistant: &mut PersonalAssistant, job_id: &str, machine: &str, at: u64) -> bool {
+    let Some(job) = assistant.remote_jobs.iter().find(|j| j.id == job_id) else {
+        return false;
+    };
+    let reason = job.refusal_reason.clone().unwrap_or_else(|| "The machine gave no reason.".into());
+    let source = job.source_event_id.clone();
+    crate::personal_worker::delegation_reports::post(
+        assistant,
+        format!("From {machine}:\nThis job didn't start. {reason}"),
+        job_id.to_owned(),
+        source,
+        at,
+    );
+    crate::alfred::interruptions::remote_job_report(
+        assistant, job_id, machine, "refused", Some(TaskStatus::Failed), at,
+    )
+}
+
 /// Stop/cancel remote jobs created for a stopped reply event (`personal_voice.rs`
 /// and `reconcile_personal_handoff_announcements`).
 pub(crate) fn cancel_unstarted_remote_jobs_for_event(
@@ -1534,6 +1588,9 @@ pub enum MachineSyncReport {
         run_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         accepted_at: Option<u64>,
+        /// How that run ended; none when the job couldn't start.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<TaskStatus>,
         text: String,
     },
     Question {
@@ -2799,8 +2856,15 @@ impl Host {
                             reported_cost_micros,
                             unknown_cost_turns,
                         };
+                        let was_refused = job.state == RemoteJobState::Refused;
                         match job.apply_status_update(update) {
-                            Ok(_) => confirmed_report_ids.push(report_id),
+                            Ok(_) => {
+                                confirmed_report_ids.push(report_id);
+                                if !was_refused && job.state == RemoteJobState::Refused && job.stop_requested_at.is_none() {
+                                    let id = job.id.clone();
+                                    wake_personal |= tell_refused(assistant, &id, &link_name, now_ms);
+                                }
+                            }
                             Err(_) => rejected_report_ids.push(report_id),
                         }
                     }
@@ -2810,6 +2874,7 @@ impl Host {
                         receipt_id,
                         run_id: _,
                         accepted_at,
+                        outcome,
                         text,
                     } => {
                         let Some(job_idx) = assistant.remote_jobs.iter().position(|j| {
@@ -2841,10 +2906,15 @@ impl Host {
                                     crate::personal_worker::delegation_reports::post(
                                         assistant,
                                         attributed,
-                                        jid,
+                                        jid.clone(),
                                         source_event_id,
                                         now_ms,
                                     );
+                                    if crate::alfred::interruptions::remote_job_report(
+                                        assistant, &jid, &link_name, &receipt_id, outcome, now_ms,
+                                    ) {
+                                        wake_personal = true;
+                                    }
                                 }
                                 confirmed_report_ids.push(report_id);
                             }
@@ -3014,7 +3084,9 @@ impl Host {
             let mut outbound_jobs: Vec<RemoteJob> = Vec::new();
             let mut more_jobs = false;
             if !more_stops {
-                for job in &mut assistant.remote_jobs {
+                let mut refused: Vec<String> = Vec::new();
+                let mut waiting = std::mem::take(&mut assistant.remote_jobs);
+                for job in &mut waiting {
                     if job.link_id != link_id
                         || job.host_id != link_host_id
                         || job.state.is_terminal()
@@ -3025,6 +3097,18 @@ impl Host {
                     }
                     if job.state == RemoteJobState::Waiting && alfred_paused {
                         continue;
+                    }
+                    match job.take_current_limits(assistant) {
+                        Ok(true) => {}
+                        // The machine may hold the earlier copy already. If it does it
+                        // reports it by itself; if it doesn't, it must not get it now.
+                        Ok(false) => continue,
+                        Err(reason) => {
+                            job.state = RemoteJobState::Refused;
+                            job.refusal_reason = Some(reason);
+                            refused.push(job.id.clone());
+                            continue;
+                        }
                     }
                     if outbound_jobs.len() >= MAX_SYNC_JOBS_PER_RESPONSE {
                         more_jobs = true;
@@ -3048,6 +3132,7 @@ impl Host {
                                 "This remote job is too large to send to the linked machine."
                                     .into(),
                             );
+                            refused.push(job.id.clone());
                             continue;
                         }
                         more_jobs = true;
@@ -3056,6 +3141,10 @@ impl Host {
                     job.mark_sent(now_ms).expect("candidate already validated");
                     used_bytes = used_bytes.saturating_add(candidate_bytes);
                     outbound_jobs.push(job.clone());
+                }
+                assistant.remote_jobs = waiting;
+                for id in refused {
+                    wake_personal |= tell_refused(assistant, &id, &link_name, now_ms);
                 }
             }
 
@@ -4267,21 +4356,23 @@ impl Host {
             .is_some_and(|local| lineage.assistant.host_id != local)
     }
 
-    /// True ONLY when a remote task has BOTH Alfred's frozen ceiling Full AND this
-    /// machine's current project permission Full, and is not read-only.
-    pub(crate) fn remote_task_both_sides_full(
+    /// Alfred's Always ask list for a remote task, ONLY when BOTH Alfred's frozen
+    /// ceiling AND this machine's current project permission are Full and the
+    /// task is not read-only. `None`: Full access doesn't reach its workers.
+    pub(crate) fn remote_task_full_access(
         &self,
         task: &crate::assistant_tasks::AssistantTask,
-    ) -> bool {
+    ) -> Option<Vec<crate::alfred::policy::Ask>> {
         if task.mode == TaskMode::ReadOnly {
-            return false;
+            return None;
         }
         let Ok(DelegatedOwner::Remote(remote)) = self.resolve_task_owner_in(None, task) else {
-            return false;
+            return None;
         };
-        !remote.ceiling.read_only
-            && remote.ceiling.auto_start
-            && remote.project.tools == RemoteProjectTools::Full
+        if remote.ceiling.read_only || !remote.ceiling.may_auto_start(remote.project.tools, false) {
+            return None;
+        }
+        remote.ceiling.always_ask.map(|asks| asks.into_iter().collect())
     }
 
     /// Core Item D authority check for a remote-owned task. Callers performing a
@@ -4397,7 +4488,7 @@ impl Host {
                         .into(),
                 ));
             }
-            if !remote.ceiling.auto_start {
+            if !remote.ceiling.auto_start || remote.ceiling.always_ask.is_none() {
                 return Err(DelegationBlock::Denied(
                     "Alfred's frozen ceiling does not allow automatic start.".into(),
                 ));
@@ -5204,6 +5295,7 @@ impl Host {
                     .unwrap_or(0),
                 remaining_budget_micros: effective_spend_limit,
                 unknown_cost_accepted: effective_ceiling.unknown_cost_ok,
+                always_ask: effective_ceiling.always_ask.iter().flatten().copied().collect(),
             })
         } else {
             None
@@ -5368,6 +5460,7 @@ impl Host {
                             receipt_id,
                             run_id: Some(attempt.run_id.clone()),
                             accepted_at,
+                            outcome: Some(attempt.status),
                             text,
                         },
                         rejected: false,
@@ -5414,6 +5507,7 @@ impl Host {
                                 receipt_id,
                                 run_id: None,
                                 accepted_at,
+                                outcome: None,
                                 text,
                             },
                             rejected: false,

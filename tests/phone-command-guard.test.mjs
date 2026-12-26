@@ -34,7 +34,7 @@ async function connected(t) {
   t.after(() => host.close());
   const starting = host.start();
   await tick();
-  hear(JSON.stringify({ id: sent[0].id, ok: { host_id: machine.id, boot_id: 'boot', protocol: 1, last_seq: 0, resumed: false, capabilities: ['monitor_watch_v1'] } }));
+  hear(JSON.stringify({ id: sent[0].id, ok: { host_id: machine.id, boot_id: 'boot', protocol: 1, last_seq: 0, resumed: false, capabilities: ['monitor_watch_v1', 'assistant_workspace_v4'] } }));
   await starting;
   sent.length = 0;
   return { backend: host.backend, sent, native };
@@ -107,11 +107,15 @@ test('every daemon access_effect Raises arm reaches the real phone wire intact',
   const source = readFileSync(new URL('../crates/apex-daemon/src/authority.rs', import.meta.url), 'utf8');
   const body = source.split('pub fn access_effect(')[1].split('match command {')[1].split('\n}\n')[0]
     .replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
-  const arms = [...body.matchAll(/((?:\w+\s*\{[^}]*\}\s*\|?\s*)+)=>\s*Raises\b/g)];
+  // Keep multiline Rust guards out of the command capture and stop at the first arm arrow.
+  const arms = [...body.matchAll(/((?:\w+\s*\{[^}]*\}\s*\|?\s*)+)(?:if\b(?:(?!=>)[^{}])*)?=>\s*Raises\b/g)];
   assert.equal(arms.length, [...body.matchAll(/=>\s*Raises\b/g)].length, 'every Raises arm must be understood by drift coverage');
   const commands = arms.flatMap(arm => [...arm[1].matchAll(/(\w+)\s*\{/g)])
     .map(match => match[1].replace(/[A-Z]/g, (letter, at) => (at ? '_' : '') + letter.toLowerCase()));
   assert.ok(commands.includes('folder_accept') && commands.includes('monitor_watch_save'), 'must discover daemon raising arms');
+  for (const command of ['personal_workspace_configure', 'personal_configure']) {
+    assert.ok(commands.includes(command), 'must discover guarded raising arm for ' + command);
+  }
   const { backend, sent, native } = await connected(t);
   for (const command of commands) assert.equal(await backend.call(command, { marker: command }), 'done', `${command} must reach the machine`);
   assert.deepEqual(sent.map(frame => frame.cmd), commands);

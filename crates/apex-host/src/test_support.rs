@@ -249,6 +249,7 @@ pub fn queue_remote_job(
             spend_limit_micros: None,
             budget_day: None,
             unknown_cost_ok: true,
+            always_ask: Some(Default::default()),
         },
         budget_day: None,
         spend_limit_micros: None,

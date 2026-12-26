@@ -106,7 +106,16 @@ pub(crate) fn human_requests_work(text: &str) -> bool {
         .iter().any(|prefix|action.starts_with(prefix))
 }
 
-fn standing_policy_hash(assistant: &PersonalAssistant) -> String {
+fn standing_policy_hash(assistant: &PersonalAssistant, project: &ProjectRef) -> String {
+    format!("{:x}",Sha256::digest(serde_json::to_vec(&(
+        assistant.workspace_config_version,&assistant.profile,crate::alfred::projects::bindings_at(assistant,&project.host_id,&project.cwd),
+        &assistant.allowed_folders,&assistant.machines,&assistant.privacy,assistant.policy.as_ref().map(|p| &p.always_ask),
+        assistant.utc_offset_minutes,
+    )).expect("serializable assistant policy")))
+}
+
+/// What `standing_policy_hash` covered before the Always ask list.
+fn earlier_standing_policy_hash(assistant: &PersonalAssistant) -> String {
     format!("{:x}",Sha256::digest(serde_json::to_vec(&(
         assistant.workspace_config_version,&assistant.profile,&assistant.projects,
         &assistant.allowed_folders,&assistant.machines,&assistant.privacy,&assistant.budget,
@@ -121,11 +130,14 @@ pub(crate) fn standing_worker_hash(profiles: &[apex_core::ParticipantConfig], mo
     format!("{:x}",Sha256::digest(serde_json::to_vec(&effective).expect("serializable worker profiles")))
 }
 
+/// A model call whose cost isn't in the ledger yet.
 fn personal_cost_inflight(assistant: &PersonalAssistant, returned_event: Option<&str>) -> bool {
     assistant.events.iter().any(|event|event.state==crate::personal::EventState::Processing&&Some(event.id.as_str())!=returned_event)
         || assistant.tasks.iter().any(|task|task.kind==crate::personal::TaskKind::Helper&&task.status==crate::personal::TaskStatus::Running)
 }
 
+/// A saved daily limit is judged here from the live record, not from the policy
+/// hash, so changing it doesn't cancel queued work that still fits.
 fn standing_authority(assistant: &PersonalAssistant, project: &ProjectRef, profiles: &[apex_core::ParticipantConfig], mode: TaskMode, returned_event: Option<&str>) -> Result<Option<crate::assistant_tasks::StandingHandoffAuthority>,String> {
     standing_authority_typed(assistant, project, profiles, mode, returned_event).map_err(|block| block.message())
 }
@@ -133,27 +145,30 @@ fn standing_authority(assistant: &PersonalAssistant, project: &ProjectRef, profi
 fn standing_authority_typed(assistant: &PersonalAssistant, project: &ProjectRef, profiles: &[apex_core::ParticipantConfig], mode: TaskMode, returned_event: Option<&str>) -> Result<Option<crate::assistant_tasks::StandingHandoffAuthority>,DelegationBlock> {
     if !crate::personal::permissions::full_access(assistant)
         || !assistant.projects.iter().any(|binding|binding.project==*project&&binding.tools==ProjectTools::Full) {return Ok(None)}
+    // Starting work on the Always ask list stays a proposal for the user to start.
+    if crate::alfred::policy::holds(assistant,crate::alfred::policy::Ask::Work) {return Ok(None)}
     if assistant.archived_at.is_some() {return Err(DelegationBlock::Denied("The owning assistant is archived.".into()))}
     if assistant.paused {return Err(DelegationBlock::Wait(WaitReason::AssistantPaused))}
-    if assistant.budget.daily_limit_micros.is_some() && personal_cost_inflight(assistant,returned_event) {
+    let limited=assistant.budget.daily_limit_micros.is_some();
+    if limited && personal_cost_inflight(assistant,returned_event) {
         return Err(DelegationBlock::Wait(WaitReason::CostInFlight))
     }
     for profile in profiles {
         if let Some(reason)=crate::personal_worker::endpoint_refusal(assistant,profile) {return Err(DelegationBlock::Denied(reason))}
-        if assistant.budget.daily_limit_micros.is_some() && !assistant.budget.unknown_cost_ok
-            && matches!(profile.backend,apex_core::Backend::OpenAiCompatible{..}) {
-            return Err(DelegationBlock::Denied("This worker may not report cost. Allow unknown cost in Settings before delegating within a daily budget.".into()))
+        if limited && !assistant.budget.unknown_cost_ok && matches!(profile.backend,apex_core::Backend::OpenAiCompatible{..}) {
+            return Err(DelegationBlock::Denied("This worker may not report its cost, so it can't keep to the daily spending limit. Allow unknown costs in Settings, Advanced first.".into()))
         }
     }
     let now=crate::personal::now();
     let day=assistant.local_day_start(now);
     let used=assistant.spent_today(now).saturating_add(crate::personal_remote::remote_budget_committed(assistant,day,None));
     let remaining=assistant.budget.daily_limit_micros.map(|limit|limit.saturating_sub(used));
-    if remaining==Some(0) {return Err(DelegationBlock::Denied("Today's daily budget is exhausted. Change the budget before delegating.".into()))}
+    if remaining==Some(0) {return Err(DelegationBlock::Denied("Today's daily spending limit is used up. Change it in Settings, Advanced before starting more work.".into()))}
     Ok(Some(crate::assistant_tasks::StandingHandoffAuthority {
-        policy_hash:standing_policy_hash(assistant),worker_hash:standing_worker_hash(profiles,mode),
+        policy_hash:standing_policy_hash(assistant,project),worker_hash:standing_worker_hash(profiles,mode),
         budget_day:day,remaining_budget_micros:remaining,
         unknown_cost_accepted:assistant.budget.unknown_cost_ok,
+        always_ask:crate::alfred::policy::worker_asks(assistant),
     }))
 }
 
@@ -196,6 +211,7 @@ fn check_delegated_attempt(host: &crate::host::Host, assistants: Option<&[Person
             if !assistant.projects.iter().any(|b|b.project == lineage.project && b.tools != ProjectTools::Off) {
                 return Err(DelegationBlock::Denied("Project tools are disabled for this assistant.".into()));
             }
+            crate::alfred::projects::may_work_in(&assistant, &lineage.project).map_err(DelegationBlock::Denied)?;
             for profile in profiles {
                 if let Some(reason) = crate::personal_worker::endpoint_refusal(&assistant, profile) {
                     return Err(DelegationBlock::Denied(reason));
@@ -288,6 +304,7 @@ fn plan_delegation_internal(assistant:&PersonalAssistant,input:&DelegationInput,
     if binding.tools == ProjectTools::Off {
         return Err("Project tools are off for this assistant, so it cannot propose work there.".into());
     }
+    crate::alfred::projects::may_work_in(assistant, &input.project)?;
 
     if input.assistant_id != assistant.id || !assistant.events.iter().any(|own| own == event) {
         return Err("That source event belongs to another assistant.".into());
@@ -380,6 +397,22 @@ impl crate::host::Host {
         assistant.spent_today(at)
             .saturating_add(self.assistant_tasks.standing_spent_or_reserved(&reference,day))
             .saturating_add(crate::personal_remote::remote_budget_committed(assistant,day,None))
+    }
+
+    /// Queued handoffs that an older Deck started under the same Full access keep
+    /// it after the update, and take the Always ask list with them.
+    pub(crate) fn carry_standing_handoffs(&self, before: &PersonalAssistant, now: &PersonalAssistant) -> Result<(),String> {
+        if !crate::personal::permissions::full_access(now) {return Ok(())}
+        let reference=AssistantRef {host_id:now.host_id.clone(),assistant_id:now.id.clone()};
+        self.assistant_tasks.carry_standing(&reference,&earlier_standing_policy_hash(before),|project|standing_policy_hash(now,project),&crate::alfred::policy::worker_asks(now))
+            .map_err(|e|e.to_string())
+    }
+
+    /// Queued handoffs don't keep a permission for unknown costs that was taken back.
+    pub(crate) fn withdraw_unknown_costs(&self, assistant: &PersonalAssistant) {
+        if assistant.budget.unknown_cost_ok {return}
+        let reference=AssistantRef {host_id:assistant.host_id.clone(),assistant_id:assistant.id.clone()};
+        if let Err(why)=self.assistant_tasks.withdraw_unknown_cost(&reference) {eprintln!("Personal assistant handoffs: {why}");}
     }
 
     pub(crate) fn validate_standing_delegation(&self, task: &crate::assistant_tasks::AssistantTask) -> Result<(),String> {
@@ -693,6 +726,7 @@ impl crate::host::Host {
                     .ok_or_else(|| DelegationBlock::Denied("Project delegation is no longer enabled.".into()))?;
                 let checked = self.validate_project_binding(assistant, binding.clone()).map_err(DelegationBlock::Denied)?;
                 if checked.project != lineage.project { return Err(DelegationBlock::Denied("Project identity changed.".into())); }
+                if require_running { crate::alfred::projects::may_work_in(assistant, &lineage.project).map_err(DelegationBlock::Denied)?; }
                 Ok(())
             }
             DelegatedOwner::Remote(remote) => {
@@ -1102,22 +1136,25 @@ impl crate::host::Host {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn fixture() -> (PersonalAssistant, DelegationInput, TaskOwner) {
+    fn fixture() -> (tempfile::TempDir, PersonalAssistant, DelegationInput, TaskOwner) {
+        // Project admission checks the real directory and its explicit grant.
+        let project = tempfile::tempdir().unwrap();
+        let cwd = project.path().canonicalize().unwrap().to_string_lossy().into_owned();
         let mut assistant: PersonalAssistant = serde_json::from_value(json!({
             "id":"a", "name":"Ada", "style":"", "hostId":"h", "profile":null,
-            "projects":[{"project":{"hostId":"h","workspaceId":"w","cwd":"/repo"},"tools":"full"}],
-            "allowedFolders":["/repo"], "paused":false, "revision":4,"createdAt":1,
+            "projects":[{"project":{"hostId":"h","workspaceId":"w","cwd":cwd},"tools":"full"}],
+            "allowedFolders":[cwd], "paused":false, "revision":4,"createdAt":1,
             "counters":{"message":0,"event":0,"task":0,"decision":0},"messages":[],"events":[],"tasks":[]
         })).unwrap();
         assistant.events.push(serde_json::from_value(json!({"id":"e","requestId":"human-request","source":{"kind":"human","text":"Please fix login"},"receivedAt":1,"state":"done"})).unwrap());
         assistant.post("human", "chat", "Please fix login".into(), None, Some("e".into()), 1);
-        let input = DelegationInput { assistant_id:"a".into(), project:ProjectRef {host_id:"h".into(),workspace_id:"w".into(),cwd:"/repo".into()},source_event_id:"e".into(), delegation_id:"d".into(),brief:"Fix login".into(),destination:TaskDestination {thread_id:Some("chat".into()),workers:vec!["coder".into()],new_thread: false, new_thread_title: None},mode:TaskMode::Isolated,review_criteria:vec![],expected_revision:4 };
-        let owner = TaskOwner {workspace_id:"w".into(),cwd:"/repo".into(),host_id:"h".into(),conversation_id:"monitor".into()};
-        (assistant,input,owner)
+        let input = DelegationInput { assistant_id:"a".into(), project:assistant.projects[0].project.clone(),source_event_id:"e".into(), delegation_id:"d".into(),brief:"Fix login".into(),destination:TaskDestination {thread_id:Some("chat".into()),workers:vec!["coder".into()],new_thread: false, new_thread_title: None},mode:TaskMode::Isolated,review_criteria:vec![],expected_revision:4 };
+        let owner = TaskOwner {workspace_id:"w".into(),cwd,host_id:"h".into(),conversation_id:"monitor".into()};
+        (project,assistant,input,owner)
     }
     #[test]
     fn verified_read_only_request_caps_direct_admission_and_preserves_editing_default() {
-        let (mut assistant,input,owner)=fixture();
+        let (_project,mut assistant,input,owner)=fixture();
         let text="Delegate a read-only task to inspect README.md. Do not edit files.";
         assistant.events[0].source=EventSource::Human{text:text.into(),view_context:None};
         assistant.messages.iter_mut().find(|m|m.role=="human").unwrap().text=text.into();
@@ -1149,13 +1186,13 @@ mod tests {
 
     #[test]
     fn archived_assistant_cannot_prepare_a_new_project_task() {
-        let (mut assistant,input,owner)=fixture();assistant.archived_at=Some(10);
+        let (_project,mut assistant,input,owner)=fixture();assistant.archived_at=Some(10);
         assert!(plan_delegation(&assistant,&input,&assistant.events[0],owner,9).is_err());
     }
     #[test]
     fn model_delegation_cannot_turn_a_status_question_into_work() {
         for text in ["What is the worker doing?", "Please explain the previous result", "Can you tell me whether the build passed?", "Please give me a status update", "Please update me on progress", "Please show me the current status", "\"Please fix login\"", "If I asked you to fix login, what would happen?"] {
-            let (mut assistant,input,owner)=fixture();
+            let (_project,mut assistant,input,owner)=fixture();
             assistant.events[0].source=EventSource::Human {text:text.into(),view_context:None};
             assistant.messages[0].text=text.into();
             assert!(plan_delegation(&assistant,&input,&assistant.events[0],owner,9).is_err(), "{text}");
@@ -1163,14 +1200,14 @@ mod tests {
     }
     #[test]
     fn a_human_event_without_verified_personal_message_cannot_delegate() {
-        let (mut assistant,input,owner)=fixture();
+        let (_project,mut assistant,input,owner)=fixture();
         assistant.messages.clear();
         assert!(plan_delegation(&assistant,&input,&assistant.events[0],owner,9).is_err());
     }
 
     #[test]
     fn personal_human_origin_and_exact_assistant_are_required() {
-        let (assistant, mut input, owner) = fixture();
+        let (_project, assistant, mut input, owner) = fixture();
         let plan = plan_delegation(&assistant,&input,&assistant.events[0],owner.clone(),9).unwrap();
         assert_eq!(plan.preparation.original_request,"Please fix login");
         assert_eq!(plan.preparation.revision,9);
@@ -1179,10 +1216,13 @@ mod tests {
     }
     #[test]
     fn internal_source_stale_revision_off_and_wrong_project_are_rejected() {
-        let (mut assistant, input, owner) = fixture();
+        let (_project, mut assistant, input, owner) = fixture();
         assistant.events[0].source=EventSource::Internal {what:"model text".into()};
         assert!(plan_delegation(&assistant,&input,&assistant.events[0],owner.clone(),9).is_err());
-        let (mut assistant, input, owner) = fixture();
+        let (_project, mut assistant, input, owner) = fixture();
+        let mut wrong_owner = owner.clone();
+        wrong_owner.workspace_id = "another-workspace".into();
+        assert!(plan_delegation(&assistant,&input,&assistant.events[0],wrong_owner,9).is_err());
         assistant.revision+=1;
         assert!(plan_delegation(&assistant,&input,&assistant.events[0],owner.clone(),9).is_err());
         assistant.revision=4;
@@ -1190,12 +1230,17 @@ mod tests {
         assert!(plan_delegation(&assistant,&input,&assistant.events[0],owner,9).is_err());
     }
     #[test]
+    fn a_project_binding_without_a_folder_grant_cannot_delegate() {
+        let (_project, mut assistant, input, owner) = fixture();
+        assert!(plan_delegation(&assistant, &input, &assistant.events[0], owner.clone(), 9).is_ok());
+        assistant.allowed_folders.clear();
+        assert!(plan_delegation(&assistant, &input, &assistant.events[0], owner, 9).is_err());
+    }
+    #[test]
     fn proposal_receipt_survives_restart_and_binds_lineage() {
-        let (assistant, input, owner)=fixture();
+        let (project, assistant, input, owner)=fixture();
         let plan=plan_delegation(&assistant,&input,&assistant.events[0],owner,9).unwrap();
-        let path=std::env::temp_dir().join(format!("delegation-test-{}",std::process::id()));
-        std::fs::create_dir_all(&path).unwrap();
-        let ledger=path.join("tasks.json");
+        let ledger=project.path().join("tasks.json");
         let store=crate::assistant_tasks::AssistantTasks::open(&ledger).unwrap();
         let task=store.prepare_handoff(plan.preparation.clone()).unwrap();
         assert_eq!(task.status,crate::assistant_tasks::TaskStatus::Proposed);
@@ -1205,7 +1250,6 @@ mod tests {
         changed.lineage.as_mut().unwrap().assistant.assistant_id="other".into();
         assert!(reopened.prepare_handoff(changed).is_err());
         assert!(reopened.begin_attempt(&task.id,task.revision,&task.owner).is_err());
-        std::fs::remove_dir_all(path).unwrap();
     }
 }
 

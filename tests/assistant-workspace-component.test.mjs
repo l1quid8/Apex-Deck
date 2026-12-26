@@ -20,6 +20,7 @@ const all=(n,p)=>!n||typeof n!=='object'?[]:[...(p(n)?[n]:[]),...[...(n.children
 const VoiceSampleButton=()=>null;
 const AssistantCapabilities=()=>null,CALL_ENGINES=[{id:'local',label:'Local'},{id:'realtime',label:'GPT-Live'}],REALTIME_MODELS=[],REALTIME_VOICES=[],DEFAULT_REALTIME_MODEL='',DEFAULT_REALTIME_VOICE='',readRealtimeModel=()=>undefined,readRealtimeVoice=()=>undefined,realtimeVoiceLabel=id=>id;
 const Avatar=()=>null, HexColorPicker=()=>null,PersonalPanels=()=>null,PersonalBrowser=()=>null,AssistantAvatarEditor=()=>null;
+const AlfredSettings=()=>null, AlfredProvider=()=>null, HomePageDesktop=()=>null;
 const profile={id:'legacy',display_name:'Legacy',persona:'Legacy metadata retained',backend:{kind:'agent',tool:'claude_code',model:'old'},effort:'high',access:'ask',legacyLabel:'old custom label'};
 const record={id:'a',hostId:'mac',revision:7,name:'Null',style:'Saved legacy style',look:{seed:'saved-seed',color:'#aabbcc',shape:'legacy-shape'},profile,messages:[],tasks:[],projects:[]};
 function mount(overrides={}){
@@ -33,8 +34,14 @@ function mount(overrides={}){
  const voiceController={subscribe:()=>()=>{},getState:()=>({status:'off',muted:false})};
  const Clock=()=>null;
  const bindings={isWindows:false,AssistantCapabilities,CALL_ENGINES,REALTIME_MODELS,REALTIME_VOICES,DEFAULT_REALTIME_MODEL,DEFAULT_REALTIME_VOICE,readRealtimeModel,readRealtimeVoice,realtimeVoiceLabel,assistantTextProvider,assistantRuntimeModels,loadAssistantRuntimeProviders,VoiceSampleButton,CALL_VOICES,defaultVoiceOf,readVoiceSettings,CALL_LOOKS,voiceLabel,React,...hooks,Avatar,HexColorPicker,PersonalPanels,PersonalBrowser,AssistantAvatarEditor,assistantAppearance,createAssistantAppearance,projectIdentityKey,tryProjectIdentityKey,runtimeProfile,textModels,reconcileEffort,validateAssistantDraft,dirtyFields,providerEnabled,providerForConfig,AGENT_COLORS,createAssistantAvatarApi:()=>undefined,assistantStatus,accessLabel,voiceController,Clock,useSyncExternalStore:hooks.useSyncExternalStore};
- const components=new Function(...Object.keys(bindings),`${compiled}\nreturn {AssistantEditor,AssistantWorkspace};`)(...Object.values(bindings));
- return{props,calls,unmount(){cleanups.forEach(fn=>fn?.());},render(){cursor=0;const tree=components.AssistantEditor(props);queued.splice(0).forEach(fn=>fn());return tree;},workspace(p){return components.AssistantWorkspace(p);},async ready(){for(let i=0;i<4;i++){this.render();await new Promise(r=>setImmediate(r));}return this.render();}};
+ const components=new Function(...Object.keys(bindings),'AlfredSettings','AlfredProvider','HomePageDesktop',`${compiled}\nreturn {AssistantEditor,AssistantCreator,AssistantWorkspace};`)(...Object.values(bindings),AlfredSettings,AlfredProvider,HomePageDesktop);
+ return{props,calls,unmount(){cleanups.forEach(fn=>fn?.());},render(){
+  cursor=0;
+  const editor=components.AssistantEditor(props);
+  // Follow the wrapper into the creation and legacy settings form, keeping its hooks mounted.
+  const tree=editor.type===components.AssistantCreator?editor.type(editor.props):editor;
+  queued.splice(0).forEach(fn=>fn());return tree;
+ },workspace(p){return components.AssistantWorkspace(p);},async ready(){for(let i=0;i<4;i++){this.render();await new Promise(r=>setImmediate(r));}return this.render();}};
 }
 const input=(tree,name)=>find(tree,n=>n.props?.['aria-label']===name);
 const chooseFull=h=>{input(h.render(),'Assistant access').props.onChange({target:{value:'full'}});find(h.render(),n=>n.type==='button'&&text(n)==='Use Full access').props.onClick();};
@@ -234,6 +241,37 @@ test('status counts work that needs you and failed work',()=>{
 });
 test('menu holds Projects & access, Browser, Memory, Settings and Pause, with no runtime popover left',()=>{
  assert.deepEqual(all(header(headerLane()),n=>n.props?.role==='menuitem').map(text),['Apex AssistantReady','Projects & access','Browser','Memory','Settings','Pause']);
+});
+test('Alfred Home hosts open the new sections and retain the chat underneath',()=>{
+ const lane={...headerLane(),home:async()=>({})}, backend={}, opened=[];
+ const tree=header(lane,{backend,onNavigate:s=>opened.push(s)});
+ const items=all(tree,n=>n.props?.role==='menuitem');
+ assert.deepEqual(items.map(text),['Apex AssistantReady','Notifications','Watches and schedules','Recent actions','Browser','Memory','Settings','Pause']);
+ for(const item of items.slice(1,4))item.props.onClick({currentTarget:{closest:()=>null}});
+ assert.deepEqual(opened,['notices','scheduled','actions']);
+ for(const section of opened){
+  const page=header(lane,{backend,section,previousSection:'settings'});
+  const chat=find(page,n=>n.props?.className==='assistant-workspace-content');
+  assert.equal(chat.props.hidden,true);
+  assert.equal(text(chat),'chat');
+  assert.ok(find(page,n=>n.type==='button'&&text(n)==='‹ Settings'));
+  if(section==='notices'){
+   assert.equal(find(page,n=>n.type===PersonalPanels).props.initial,'notices');
+  }else{
+   const provider=find(page,n=>n.type===AlfredProvider);
+   assert.equal(provider.props.lane,lane);
+   assert.equal(provider.props.backend,backend);
+   assert.equal(find(provider,n=>n.type===HomePageDesktop).props.page,section==='scheduled'?'watches':'actions');
+  }
+ }
+});
+test('Alfred settings routes memory, shared calls and thread links to the owning app',()=>{
+ const places=[], threads=[];
+ const editor=mount({lane:{home:async()=>({})},onOpenPlace:place=>places.push(place),onOpenThread:id=>threads.push(id)}).render();
+ assert.equal(editor.type,AlfredSettings);
+ editor.props.open('memory');editor.props.open('calls');editor.props.openThread('closed');
+ assert.deepEqual(places,['memory','calls']);
+ assert.deepEqual(threads,['closed']);
 });
 test('the avatar is the Details toggle and reports whether Details is open',()=>{
  const opened=[];const tree=header(headerLane(),{detailsOpen:false,onToggleDetails:()=>opened.push('toggle')});

@@ -161,6 +161,8 @@ pub(crate) struct StandingHandoffAuthority {
     pub budget_day: u64,
     pub remaining_budget_micros: Option<u64>,
     pub unknown_cost_accepted: bool,
+    /// What the worker may not do without the user, from the Always ask list.
+    pub always_ask: Vec<crate::alfred::policy::Ask>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -406,6 +408,18 @@ impl AssistantTasks {
                 }),
             }),
         }
+    }
+
+    /// Copy only summary fields. A status request must not clone execution logs or output.
+    pub(crate) fn alfred_jobs(&self, assistant: &crate::personal::PersonalAssistant, at: u64, needs: &[crate::alfred::home::HomeNeed]) -> Vec<crate::alfred::home::Job> {
+        let document = self.inner.document.lock().unwrap();
+        let mut jobs: Vec<_> = document.tasks.values().filter(|t| !is_deleted(t)
+            && t.result_data.as_ref().is_none_or(|data| data["archivedAtMs"].is_null())
+            && t.lineage.as_ref().is_some_and(|l| l.assistant.assistant_id == assistant.id && l.assistant.host_id == assistant.host_id)
+            && t.announcement_gate.as_ref().is_none_or(|gate| gate.released_at_ms.is_some()))
+            .filter_map(|t| crate::alfred::home::Job::from_task(t, at, needs)).collect();
+        jobs.sort_by_key(|j| (!j.needs_you, std::cmp::Reverse(j.at)));
+        jobs
     }
 
     pub fn list(&self, workspace_id: Option<&str>) -> Result<Vec<AssistantTask>, TaskError> {
@@ -716,6 +730,7 @@ impl AssistantTasks {
             data["budgetDay"] = serde_json::json!(authority.budget_day);
             data["spendLimitMicros"] = serde_json::json!(remaining);
             data["unknownCostAccepted"] = serde_json::json!(authority.unknown_cost_accepted);
+            data["alwaysAsk"] = serde_json::json!(authority.always_ask);
         }
         document.tasks.insert(task.id.clone(), task.clone());
         document.handoffs.insert(input.request_id.clone(), HandoffReceipt { payload: input, task_id: task.id.clone() });
@@ -782,6 +797,38 @@ impl AssistantTasks {
 
     pub(crate) fn standing_spent_or_reserved(&self, assistant: &crate::personal_workspace::AssistantRef, day: u64) -> u64 {
         standing_budget_committed(&self.inner.document.lock().unwrap(), assistant, day, None)
+    }
+
+    /// Change the saved terms of this assistant's standing handoffs that haven't started.
+    fn change_queued_standing(&self, assistant: &crate::personal_workspace::AssistantRef, change: impl Fn(&crate::personal_workspace::ProjectRef, &mut serde_json::Value) -> bool) -> Result<(), TaskError> {
+        let mut document = self.inner.document.lock().unwrap();
+        let before = document.clone();
+        let mut changed = false;
+        for task in document.tasks.values_mut().filter(|task| task.status == TaskStatus::Queued && task.attempts.is_empty()) {
+            let Some(lineage) = task.lineage.as_ref().filter(|lineage| &lineage.assistant == assistant) else { continue };
+            let Some(data) = task.result_data.as_mut().filter(|data| data["standingTrust"] == true) else { continue };
+            changed |= change(&lineage.project, data);
+        }
+        if changed { save_mutation(&self.inner, &mut document, before)?; }
+        Ok(())
+    }
+
+    /// Handoffs saved under `earlier` move to the policy hash that means the same now.
+    pub(crate) fn carry_standing(&self, assistant: &crate::personal_workspace::AssistantRef, earlier: &str, now: impl Fn(&crate::personal_workspace::ProjectRef) -> String, always_ask: &[crate::alfred::policy::Ask]) -> Result<(), TaskError> {
+        self.change_queued_standing(assistant, |project, data| {
+            if data["standingTrustPolicy"].as_str() != Some(earlier) { return false; }
+            data["standingTrustPolicy"] = serde_json::json!(now(project));
+            data["alwaysAsk"] = serde_json::json!(always_ask);
+            true
+        })
+    }
+
+    pub(crate) fn withdraw_unknown_cost(&self, assistant: &crate::personal_workspace::AssistantRef) -> Result<(), TaskError> {
+        self.change_queued_standing(assistant, |_, data| {
+            let accepted = data["unknownCostAccepted"] == true;
+            if accepted { data["unknownCostAccepted"] = serde_json::json!(false); }
+            accepted
+        })
     }
 
     pub(crate) fn hold_standing_queue(&self, current: &AssistantTask, reason: &str) -> Result<AssistantTask, TaskError> {
@@ -1610,10 +1657,19 @@ impl AssistantTasks {
     }
 }
 
+/// What this assistant's handed-off jobs cost today or may still cost. A job the
+/// user approved by hand reserves nothing, so it counts what it has reported.
 fn standing_budget_committed(document: &Document, assistant: &crate::personal_workspace::AssistantRef, day: u64, exclude: Option<&str>) -> u64 {
-    document.tasks.values().filter(|task| {
+    const DAY_MS: u64 = 86_400_000;
+    let standing = |task: &AssistantTask| task.result_data.as_ref().is_some_and(|data| data["standingTrust"] == true);
+    let jobs: Vec<&AssistantTask> = document.tasks.values().filter(|task| {
         exclude != Some(task.id.as_str()) && task.lineage.as_ref().is_some_and(|lineage|&lineage.assistant==assistant)
-            && task.result_data.as_ref().is_some_and(|data|data["standingTrust"]==true && data["budgetDay"].as_u64()==Some(day))
+    }).collect();
+    let by_hand = jobs.iter().copied().filter(|task| !standing(task)).flat_map(|task| &task.attempts)
+        .filter(|attempt| (day..day.saturating_add(DAY_MS)).contains(&attempt.started_at_ms))
+        .filter_map(|attempt| attempt.usage.as_ref()?.cost_micros).fold(0u64, u64::saturating_add);
+    jobs.into_iter().filter(|task| {
+        standing(task) && task.result_data.as_ref().is_some_and(|data|data["budgetDay"].as_u64()==Some(day))
     }).map(|task| {
         if matches!(task.status,TaskStatus::Done|TaskStatus::Cancelled|TaskStatus::Failed) && task.attempts.is_empty() {return 0}
         let settled=task.attempts.last().is_some_and(|attempt|attempt.finished_at_ms.is_some());
@@ -1623,7 +1679,7 @@ fn standing_budget_committed(document: &Document, assistant: &crate::personal_wo
             }
         }
         task.result_data.as_ref().and_then(|data|data["spendLimitMicros"].as_u64()).unwrap_or(0)
-    }).fold(0u64,u64::saturating_add)
+    }).fold(by_hand,u64::saturating_add)
 }
 
 fn make_task(
@@ -2073,6 +2129,59 @@ fn now_ms() -> u64 {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn alfred_job_snapshot_tracks_pending_reviews_only_for_the_owning_assistant() {
+        let path = folder();
+        let store = AssistantTasks::open(ledger(&path)).unwrap();
+        let task = store.submit_human_request(request("brief-test", "Inspect"), "Inspect".into(), Some(destination())).unwrap();
+        let mut assistant: crate::personal::PersonalAssistant = serde_json::from_value(serde_json::json!({
+            "id":"a","hostId":"h","name":"A","style":"","profile":null,"allowedFolders":[],"paused":false,
+            "revision":1,"createdAt":0,"counters":{"message":0,"event":0,"task":0,"decision":0},
+            "messages":[],"events":[],"tasks":[]
+        })).unwrap();
+        assert!(store.alfred_jobs(&assistant, now_ms(), &[]).is_empty());
+        {
+            let mut doc = store.inner.document.lock().unwrap();
+            let job = doc.tasks.get_mut(&task.id).unwrap();
+            job.lineage = Some(AssistantLineage {
+                assistant: crate::personal_workspace::AssistantRef { host_id: "h".into(), assistant_id: "a".into() },
+                project: crate::personal_workspace::ProjectRef { host_id: "h".into(), workspace_id: owner().workspace_id, cwd: owner().cwd },
+                source_event_id: "e".into(), delegation_id: "d".into(),
+            });
+            job.status = TaskStatus::ReadyForReview;
+        }
+        let jobs = store.alfred_jobs(&assistant, now_ms(), &[]);
+        assert_eq!(jobs.len(), 1);
+        assert!(jobs[0].needs_you);
+        assert_eq!(jobs[0].status, "Ready for review");
+        let mut worker = store.inner.document.lock().unwrap().tasks[&task.id].clone();
+        worker.execution_thread_id = Some("thread".into());
+        worker.result_data = Some(serde_json::json!({"pendingQuestions":[{"request":"q1"}]}));
+        use crate::alfred::{board::Need, home::{HomeNeed, Job, NeedKind}};
+        let mut question = HomeNeed {
+            id: "thread:q1".into(), thread_id: Some("thread".into()), thread_title: String::new(),
+            project_name: String::new(), why: String::new(), since: 1,
+            need: NeedKind::Thread { need: Need::Question { request: "q1".into(), participant: "w".into(),
+                who: "Worker".into(), title: "Question".into(), payload: serde_json::Value::Null } },
+        };
+        let listed = |t: &AssistantTask, q: &HomeNeed| Job::from_task(t, now_ms(), std::slice::from_ref(q)).unwrap().listed_in_needs;
+        assert!(!listed(&worker, &question), "a review is separate from a question");
+        worker.status = TaskStatus::NeedsYou;
+        assert!(listed(&worker, &question));
+        question.thread_id = Some("other".into());
+        assert!(!listed(&worker, &question));
+        question.thread_id = Some("thread".into());
+        worker.result_data = Some(serde_json::json!({"pendingQuestions":[{"request":"q2"}]}));
+        assert!(!listed(&worker, &question));
+        assistant.host_id = "different".into();
+        assert!(store.alfred_jobs(&assistant, now_ms(), &[]).is_empty());
+        assistant.host_id = "h".into();
+        store.inner.document.lock().unwrap().tasks.get_mut(&task.id).unwrap().result_data = Some(serde_json::json!({"archivedAtMs":1}));
+        assert!(store.alfred_jobs(&assistant, now_ms(), &[]).is_empty());
+        store.inner.document.lock().unwrap().tasks.get_mut(&task.id).unwrap().result_data = Some(serde_json::json!({"deletedAtMs":1}));
+        assert!(store.alfred_jobs(&assistant, now_ms(), &[]).is_empty());
+    }
 
     #[test]
     fn deleted_task_authority_cannot_start_an_attempt() {

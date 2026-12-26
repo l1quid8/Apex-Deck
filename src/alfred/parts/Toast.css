@@ -1,0 +1,17 @@
+/* No left or right: a fixed child of a flex column then centres on the settings area, not the window. */
+.al-toast{position:fixed;bottom:24px;align-self:center;z-index:55;width:max-content;max-width:min(440px,calc(100vw - 32px));pointer-events:none}
+.al-toast-box{display:flex;align-items:center;gap:10px;padding:8px 8px 8px 14px;background:var(--panel-2);border:1px solid var(--line);border-radius:10px;box-shadow:0 14px 34px rgba(0,0,0,.45);color:var(--text);pointer-events:auto;animation:al-toast-in .16s ease-out}
+.al-toast-box[data-problem]{border-color:color-mix(in srgb,var(--warn) 55%,var(--line))}
+.al-toast-box>svg{flex:none;color:var(--warn)}
+.al-toast-text{flex:1;min-width:0;overflow-wrap:anywhere}
+.al-toast-box>button{flex:none}
+.al-toast-undo{font-size:12.5px;font-weight:600}
+.al-toast-close{display:grid;place-items:center;width:30px;height:30px;padding:0;border:0;background:none;color:var(--muted)}
+@keyframes al-toast-in{from{opacity:0}}
+.ph-app .al-toast{bottom:max(16px,calc(env(safe-area-inset-bottom) + 8px));left:16px;right:16px;width:auto;max-width:440px;margin-inline:auto}
+.ph-app .al-toast-box{box-sizing:border-box;min-height:56px;padding:5px 2px 5px 12px;gap:4px}
+.ph-app .al-toast-undo{min-height:44px;min-width:44px;padding-inline:10px;font-size:15px}
+.ph-app .al-toast-close{width:44px;height:44px}
+@media (prefers-reduced-motion:reduce){.al-toast-box{animation:none}}
+.ph-app .al-toast-box{flex-wrap:wrap;justify-content:flex-end}
+.ph-app .al-toast-text{flex:1 1 8em}

@@ -16,7 +16,7 @@ struct ConsentCopyTests {
     @Test func autopilotIsNeverDescribedAsPerActionApproval() {
         let on = ConsentCopy.text(voice: .off, provider: .openai, modelName: "Flash", decide: true, supervised: true, autopilot: true)
         #expect(on.contains("without asking") && !on.contains("before each action"))
-        #expect(on.contains("still waits for ⌘↵ before \(ConsentCopy.alwaysAsks)"))
+        #expect(on.contains("only what you ask for") && on.contains("always waits for ⌘↵ before paying"))
         #expect(ConsentCopy.summary(voice: .off, modelName: "Flash", decide: true, supervised: true, autopilot: true)
             .contains("Autopilot: acts without asking"))
         let off = ConsentCopy.text(voice: .off, provider: .openai, modelName: "Flash", decide: true, supervised: true, autopilot: false)

@@ -3,7 +3,7 @@ import { useBackLayer } from '../backLayers.ts';
 import { PersonalBrowser } from '../PersonalBrowser';
 import type { PersonalLane } from '../personalAssistant';
 import type { LinkView } from '../phoneRules';
-import { Check, ChevronRight, Files, Laptop } from './icons';
+import { Check, ChevronRight, Files, Laptop, Settings } from './icons';
 import './alfred-avatar-menu.css';
 
 export type AlfredMenuComputer = Pick<LinkView, 'id' | 'name' | 'status'> & { folders?: string[] };
@@ -11,6 +11,7 @@ export type AlfredMenuComputer = Pick<LinkView, 'id' | 'name' | 'status'> & { fo
 export type AlfredAvatarActions = {
   computers: AlfredMenuComputer[];
   homeRouteId?: string;
+  modern?: boolean;
   startsOnAlfred: boolean;
   onToggleStartScreen: () => void;
   onEdit?: () => void;
@@ -28,7 +29,7 @@ type Props = AlfredAvatarActions & {
 
 const reachability = { online: 'Online', connecting: 'Connecting', offline: 'Offline' } as const;
 
-export function AlfredAvatarMenu({ name, avatar, computers, homeRouteId, startsOnAlfred, paused,
+export function AlfredAvatarMenu({ name, avatar, computers, homeRouteId, modern, startsOnAlfred, paused,
   onToggleStartScreen, onEdit, onTogglePause, onOpenBrowser, onOpenMemory, onOpen }: Props) {
   const [open, setOpen] = useState(false);
   const [computersOpen, setComputersOpen] = useState(false);
@@ -93,11 +94,11 @@ export function AlfredAvatarMenu({ name, avatar, computers, homeRouteId, startsO
           <small data-reachability={computer.status}>{reachability[computer.status]}</small>
           {computer.folders?.length ? <ul aria-label="Allowed folders">{[...new Set(computer.folders)].map(folder =>
             <li key={folder}>{folder}</li>)}</ul> : null}
-          {computer === home && onEdit && <button type="button" onClick={() => choose(onEdit)}>Edit project access</button>}
+          {!modern && computer === home && onEdit && <button type="button" onClick={() => choose(onEdit)}>Edit project access</button>}
         </li>)}</ul> : <small>No paired computers</small>}
       </div>
       <button type="button" disabled={!onEdit} onClick={() => onEdit && choose(onEdit)}>
-        <MenuIcon><path d="m4 20 4-1L19 8l-3-3L5 16z"/></MenuIcon><span>Edit {name}</span>
+        {modern ? <><Settings size={22}/><span>Settings</span></> : <><MenuIcon><path d="m4 20 4-1L19 8l-3-3L5 16z"/></MenuIcon><span>Edit {name}</span></>}
       </button>
       <button type="button" onClick={() => choose(onOpenMemory)}>
         <Files size={22}/><span>{name}'s memory</span>

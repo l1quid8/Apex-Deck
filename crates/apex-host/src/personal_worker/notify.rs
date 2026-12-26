@@ -1,16 +1,17 @@
 //! When the assistant brings something to the user. Checked in code, in
-//! order: is it new (fingerprint), is it urgent (needs a decision or a
-//! deadline is close), quiet hours, and grouping of the rest into a digest.
+//! order: is it new (fingerprint), then `alfred::interruptions` (the user's
+//! interruption setting, urgency, quiet hours and the digest).
 //! Permission to notify is never permission to do anything else.
 
+use crate::alfred::interruptions::{self, Delivery, Quiet};
 use crate::personal::{Notice, PersonalAssistant, MAX_NOTICES};
 
 /// Non-urgent notices wait this long so they can go out together.
 pub const DIGEST_MS: u64 = 20 * 60 * 1000;
 /// The user was just here: a notice about what they're looking at is noise.
-const ACTIVE_MS: u64 = 2 * 60 * 1000;
+pub(crate) const ACTIVE_MS: u64 = 2 * 60 * 1000;
 
-fn minutes(hhmm: &str) -> Option<u32> {
+pub(crate) fn minutes(hhmm: &str) -> Option<u32> {
     let (h, m) = hhmm.trim().split_once(':')?;
     let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
     (h < 24 && m < 60).then_some(h * 60 + m)
@@ -18,18 +19,7 @@ fn minutes(hhmm: &str) -> Option<u32> {
 
 /// When quiet hours end, if `at` falls inside them.
 pub fn quiet_until(assistant: &PersonalAssistant, at: u64) -> Option<u64> {
-    let quiet = assistant.quiet_hours.as_ref()?;
-    let (start, end) = (minutes(&quiet.start)?, minutes(&quiet.end)?);
-    if start == end {
-        return None;
-    }
-    let now = assistant.local_minutes(at);
-    let inside = if start < end { now >= start && now < end } else { now >= start || now < end };
-    if !inside {
-        return None;
-    }
-    let wait = (end + 24 * 60 - now) % (24 * 60);
-    Some(at - at % 60_000 + u64::from(wait) * 60_000)
+    Quiet::of(assistant).until(at)
 }
 
 /// Queue a notice unless it says nothing new. Returns whether it was queued.
@@ -42,15 +32,19 @@ pub(crate) fn save_notice(assistant: &mut PersonalAssistant, text: String, task_
         return false;
     }
     let human_here = assistant.messages.iter().rev().find(|m| m.role == "human").is_some_and(|m| now.saturating_sub(m.at) < ACTIVE_MS);
-    let mut deliver_at = if urgent { now } else { now + DIGEST_MS };
-    if let Some(end) = quiet_until(assistant, deliver_at) {
-        deliver_at = end;
-    }
+    let kind = interruptions::kind_of(assistant, &fingerprint, urgent);
+    let decided = interruptions::decide(&interruptions::policy_of(assistant), &Quiet::of(assistant), kind, urgent, now);
+    let deliver_at = match decided {
+        Delivery::Now | Delivery::Drop => now,
+        Delivery::Digest(at) | Delivery::Hold(at) => at,
+    };
+    // Already on screen, or not wanted: record it so it isn't repeated, but don't ping.
+    // A thread's request is only delayed, since the user may not have seen it.
+    let silent = decided == Delivery::Drop || (question.is_none() && human_here && !fingerprint.starts_with("thread-"));
     let id = assistant.next_notice_id();
     assistant.notices.push(Notice {
         id, text, task_id, urgent, at: now, deliver_at,
-        // Already on screen: record it so it isn't repeated, but don't ping.
-        delivered_at: (question.is_none() && human_here).then_some(now), seen_at: (question.is_none() && human_here).then_some(now),
+        delivered_at: silent.then_some(now), seen_at: silent.then_some(now),
         question,
         fingerprint,
     });
@@ -72,12 +66,32 @@ pub fn deliver_due(assistant: &mut PersonalAssistant, now: u64) -> Vec<Notice> {
     }
     // A non-urgent notice that's due pulls the other pending ones forward,
     // unless quiet hours hold them.
+    let (policy, quiet) = (interruptions::policy_of(assistant), Quiet::of(assistant));
     let mut out = Vec::new();
     for i in due {
-        assistant.notices[i].delivered_at = Some(now);
-        out.push(assistant.notices[i].clone());
+        // Settings may have changed since it was queued, so ask again.
+        let notice = &assistant.notices[i];
+        let kind = interruptions::kind_of(assistant, &notice.fingerprint, notice.urgent);
+        if !interruptions::speaks(policy.attention, kind) {
+            assistant.notices[i].delivered_at = Some(now);
+            assistant.notices[i].seen_at = Some(now);
+            continue;
+        }
+        if let Some(end) = interruptions::held_until(&policy, &quiet, kind, notice.urgent, now) {
+            assistant.notices[i].deliver_at = end;
+            continue;
+        }
+        let notice = &mut assistant.notices[i];
+        notice.delivered_at = Some(now);
+        // The thread's own card is its notice in Deck; only the text is Alfred's.
+        if notice.fingerprint.starts_with("thread-") {
+            notice.seen_at = Some(now);
+        }
+        out.push(notice.clone());
     }
-    let calm: Vec<&Notice> = out.iter().filter(|n| !n.urgent).collect();
+    // These already have their own line in the conversation.
+    let said = |n: &Notice| ["watch", "job-", "remote-"].iter().any(|kind| n.fingerprint.starts_with(kind));
+    let calm: Vec<&Notice> = out.iter().filter(|n| !n.urgent && !said(n)).collect();
     if calm.len() > 1 {
         let lines: Vec<String> = calm.iter().map(|n| format!("- {}", n.text)).collect();
         assistant.post("assistant", "notice", format!("While you were away:\n{}", lines.join("\n")), None, None, now);

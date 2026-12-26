@@ -452,6 +452,8 @@ pub struct Store {
     remote_catalog_version: std::sync::atomic::AtomicU64,
     /// Counts actual room-file disk reads (`room_file`), used to verify catalog caching.
     room_file_reads: std::sync::atomic::AtomicU64,
+    /// Counts saves that can change which projects this machine knows.
+    catalog_generation: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     fail_room_save: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -510,6 +512,7 @@ impl Store {
             profile_changes: RwLock::new(()),
             remote_catalog_version: std::sync::atomic::AtomicU64::new(1),
             room_file_reads: std::sync::atomic::AtomicU64::new(0),
+            catalog_generation: Default::default(),
             #[cfg(test)]
             fail_room_save: Default::default(),
             #[cfg(test)]
@@ -623,7 +626,18 @@ impl Store {
             sync_directory(parent)?;
             Ok(())
         })();
+        if matches!(path.file_name().and_then(|n| n.to_str()), Some("session.json" | "lifecycle-v1.json" | "monitor.json")) {
+            self.catalog_changed();
+        }
         result.map_err(|e| format!("Could not save data: {e}"))
+    }
+
+    pub(crate) fn catalog_generation(&self) -> u64 {
+        self.catalog_generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn catalog_changed(&self) {
+        self.catalog_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn session(&self) -> Result<Option<serde_json::Value>, String> {
@@ -937,12 +951,15 @@ impl Store {
 
     /// Personal assistants: their conversations, events, tasks and receipts.
     pub fn personal(&self) -> Result<Option<crate::personal::PersonalDocument>, String> {
-        crate::personal::PersonalDocument::read_optional(&self.root.join("personal-assistants.json"))
-            .map_err(|e| e.to_string())
+        let mut document = crate::personal::PersonalDocument::read_optional(&self.root.join("personal-assistants.json"))
+            .map_err(|e| e.to_string())?;
+        if let Some(document) = &mut document { crate::alfred::update::give_back(document); }
+        Ok(document)
     }
 
     pub fn save_personal(&self, document: &crate::personal::PersonalDocument) -> Result<(), String> {
-        document.write_to(&self.root.join("personal-assistants.json")).map_err(|e| e.to_string())
+        let kept = crate::alfred::update::with_kept(document);
+        kept.as_ref().unwrap_or(document).write_to(&self.root.join("personal-assistants.json")).map_err(|e| e.to_string())
     }
 
     /// Which remote assistants may run commands on this machine, and where.
@@ -1102,8 +1119,10 @@ impl Store {
     }
 
     fn write_room_authorities(&self, entries: serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
-        RoomAuthorityDocument(entries).write_to(&self.root.join(crate::legacy_import::ROOMS))
-            .map_err(|error| error.to_string())
+        let written = RoomAuthorityDocument(entries).write_to(&self.root.join(crate::legacy_import::ROOMS))
+            .map_err(|error| error.to_string());
+        self.catalog_changed();
+        written
     }
 
     fn save_room_authority(&self,id:&str,room:&SavedRoom)->Result<(),String>{
@@ -1172,6 +1191,7 @@ impl Store {
             Ok(())
         }).map_err(|error| error.to_string())?;
         self.bump_remote_catalog();
+        self.catalog_changed();
         Ok(outcome)
     }
 
@@ -2267,6 +2287,14 @@ impl RoomReader<'_> {
     }
 
     pub(crate) fn meta(&self, id: &str) -> Option<&ChatRoomMeta> { self.metas.get(id) }
+
+    /// The room file alone, for a caller that keeps it and applies `settled` on each use.
+    pub(crate) fn file_room(&self, id: &str) -> Result<Option<SavedRoom>, String> { self.store.room_file(id) }
+
+    /// `room` as this read's manifest has it, as `room` would return it.
+    pub(crate) fn settled(&self, id: &str, room: SavedRoom) -> Result<Option<SavedRoom>, String> {
+        self.store.settled_room(id, room, self.authority.get(id)?)
+    }
 
     /// The saved thread file for `id`, for a reader that keeps its own cache.
     pub(crate) fn file(&self, id: &str) -> PathBuf { self.store.room_path(id) }

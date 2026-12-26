@@ -1,0 +1,6 @@
+.al-google{display:flex;flex-direction:column;gap:12px;min-width:0;overflow-wrap:anywhere}
+.al-google-action{display:flex}
+.al-google-help{align-self:flex-start;cursor:pointer}
+.al-google-wait{display:flex;flex-wrap:wrap;align-items:center;gap:12px;color:var(--muted)}
+.al-google-error{margin:0;font-size:12.5px;color:var(--danger)}
+.ph-app .al-google-error{font-size:14px}

@@ -2,6 +2,7 @@
 mod projects;
 mod settings;
 mod threads;
+mod undo_check;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -74,6 +75,30 @@ impl AdminTrustTier {
             Self::FullAdmin => true,
         }
     }
+}
+
+/// Versioned profiles have one access setting. Older assistants still use
+/// their saved admin tier until they adopt a versioned profile.
+pub(crate) fn effective_trust(a: &crate::personal::PersonalAssistant) -> AdminTrustTier {
+    use apex_core::Access;
+    if a.workspace_config_version != Some(4) {
+        return a.admin_trust;
+    }
+    match a.profile.as_ref().map(|profile| profile.access) {
+        Some(Access::Full) => AdminTrustTier::FullAdmin,
+        Some(Access::Ask | Access::Edits) => AdminTrustTier::Copilot,
+        Some(Access::Read) | None => AdminTrustTier::ReadOnly,
+    }
+}
+
+pub(crate) fn ask_admin(a: &crate::personal::PersonalAssistant) -> bool {
+    a.workspace_config_version == Some(4) && effective_trust(a) == AdminTrustTier::Copilot
+}
+
+/// Eligibility to *request* an action. Ask still requires a native room
+/// decision or a one-time approval for the exact admin operation.
+pub(crate) fn may_request_admin(a: &crate::personal::PersonalAssistant, risk: AdminToolRisk) -> bool {
+    effective_trust(a).allows(risk) || ask_admin(a)
 }
 
 #[derive(JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -259,6 +284,34 @@ use crate::Host;
 use serde_json::json;
 use std::sync::Arc;
 
+fn check_admin_approval(
+    assistant: &crate::personal::PersonalAssistant,
+    task_id: &str,
+    op_id: &str,
+    event_id: Option<&str>,
+    call: &AdminToolCall,
+) -> Result<(), String> {
+    use crate::personal::{permissions, DecisionKind, DecisionStatus, OpPhase, TaskStatus};
+    let invalid = "This admin action no longer matches the approved request.";
+    let task = assistant.tasks.iter().find(|task| task.id == task_id).ok_or(invalid)?;
+    let operation = task.operation.as_ref().ok_or(invalid)?;
+    let decision = task.decision.as_ref().ok_or(invalid)?;
+    let marker = decision.decided_by_event.as_deref().ok_or(invalid)?;
+    let args = serde_json::to_string(&call.args).map_err(|e| e.to_string())?;
+    if task.status != TaskStatus::Running || task.deleted_at.is_some()
+        || Some(task.from_event.as_str()) != event_id
+        || operation.host != assistant.host_id || operation.tool != call.tool
+        || !operation.cwd.is_empty() || operation.plan.is_some() || operation.argv != [args]
+        || decision.kind != DecisionKind::Approve || decision.status != DecisionStatus::Approved
+        || decision.params_hash != operation.hash() || !permissions::authorization_is_human_once(marker)
+        || !task.receipts.last().is_some_and(|r| r.op_id == op_id
+            && r.phase == OpPhase::Attempted && r.params_hash == decision.params_hash)
+    {
+        return Err(invalid.into());
+    }
+    permissions::validate_marker(assistant, task, marker)
+}
+
 impl Host {
     pub(crate) fn admin_assignment_offer(
         &self,
@@ -305,6 +358,10 @@ impl Host {
         let _guard = self.personal_admin.admission.lock().await;
         self.change_assistant(id, |assistant| {
             assistant.admin_trust = trust;
+            // The access level decides here, so an older app's Read only becomes exceptions to it.
+            if assistant.workspace_config_version == Some(4) && trust == AdminTrustTier::ReadOnly {
+                crate::alfred::policy::hold_deck(assistant, now())?;
+            }
             Ok(())
         })?;
         Ok(PersonalAssistantView::from(&self.personal_get(id)?))
@@ -316,15 +373,33 @@ impl Host {
         event_id: Option<String>,
         call: AdminToolCall,
     ) -> Result<AdminToolResult, String> {
+        self.execute_admin_call(id, event_id, call, None).await
+    }
+
+    /// Only the worker can supply a claimed task. An event id from the
+    /// public command is for display and never counts as permission.
+    pub(crate) async fn execute_admin_call(
+        self: &Arc<Self>,
+        id: &str,
+        event_id: Option<String>,
+        call: AdminToolCall,
+        claim: Option<(&str, &str)>,
+    ) -> Result<AdminToolResult, String> {
         let _guard = self.personal_admin.admission.lock().await;
         // Persist the attempt before any side effect. A crash leaves an uncertain
         // receipt, so recovery does not silently claim success or replay a mutation.
-        let (trust, mut receipt) = self.change_assistant(id, |a| {
+        let mut receipt = self.change_assistant(id, |a| {
+            if let Some((task_id, op_id)) = claim {
+                check_admin_approval(a, task_id, op_id, event_id.as_deref(), &call)?;
+                if a.admin_receipts.iter().any(|r| r.task_id.as_deref() == Some(task_id)) {
+                    return Err("This approval has already been used.".into());
+                }
+            }
             let receipt = AdminReceipt {
                 id: a.next_admin_receipt_id()?,
                 tool: call.tool.clone(),
                 event_id: event_id.clone(),
-                task_id: None,
+                task_id: claim.map(|(task_id, _)| task_id.to_owned()),
                 summary: "Action started; outcome unconfirmed".into(),
                 ok: false,
                 at: now(),
@@ -336,7 +411,7 @@ impl Host {
             a.admin_receipts.push(receipt.clone());
             let excess = a.admin_receipts.len().saturating_sub(MAX_ADMIN_RECEIPTS);
             a.admin_receipts.drain(..excess);
-            Ok((a.admin_trust, receipt))
+            Ok(receipt)
         })?;
         let assistant = self.personal_get(id)?;
         let inactive = assistant.paused || assistant.archived_at.is_some();
@@ -344,18 +419,13 @@ impl Host {
             Some(risk) if inactive && risk != AdminToolRisk::Read => {
                 Err("This assistant is paused or archived".into())
             }
-            Some(risk)
-                if assistant.workspace_config_version == Some(4)
-                    && risk != AdminToolRisk::Read
-                    && assistant
-                        .profile
-                        .as_ref()
-                        .is_none_or(|p| p.access == apex_core::Access::Read) =>
-            {
-                Err("The assistant runtime only permits reading".into())
+            Some(risk) if !may_request_admin(&assistant, risk) => {
+                Err("The assistant's current access does not allow this action.".into())
             }
-            Some(risk) if trust.allows(risk) => self.run_admin_tool(id, &receipt.id, &call).await,
-            Some(_) => Err("The assistant's trust tier does not allow this action".into()),
+            Some(_) if claim.is_none() && call.approval_reason(&assistant).is_some() => {
+                Err("This action needs your approval in the assistant conversation.".into())
+            }
+            Some(_) => self.run_admin_tool(id, &receipt.id, &call).await,
             None => Err("Unknown admin tool".into()),
         };
         let data = match outcome {
@@ -447,14 +517,22 @@ impl Host {
         match call.tool.as_str() {
             "app.agent.list" => simple(self.agent_profile_list()?, "Listed saved agents"),
             "app.thread.list" => {
-                let rows = self.personal_rooms(&self.personal_get(owner)?)?.into_iter()
-                    .map(|target| json!({"id":target.thread,"title":target.title,"project":target.project})).collect();
-                simple(Value::Array(rows), "Listed assigned threads")
+                let assistant = self.personal_get(owner)?;
+                let rows = self.personal_visible_rooms(&assistant)?.into_iter()
+                    .map(|target| json!({"id":target.thread,"title":target.title,"project":target.bound_project(),"readOnly":target.read_only(&assistant)})).collect();
+                simple(Value::Array(rows), "Listed active threads")
             }
             "app.project.list" => simple(self.project_list()?, "Listed projects"),
             "app.thread.read" => {
+                use crate::personal_worker::rooms::{can_auto_read_context, READ, STATUS};
                 let id = string(args, "id")?;
-                self.require_admin_thread(owner, &id)?;
+                let assistant = self.personal_get(owner)?;
+                let target = self.personal_room_operation_target(&assistant, &id, READ)?;
+                // This direct adapter returns live status and the transcript.
+                // Only the task-based adapter can request an approval.
+                if ![READ, STATUS].into_iter().all(|tool| can_auto_read_context(&assistant, &target, tool, "")) {
+                    return Err("Reading this thread requires permission.".into());
+                }
                 simple(self.room_state(id)?, "Read thread")
             }
             "app.settings.update" => self.admin_settings(&args["patch"]),
@@ -606,9 +684,8 @@ impl Host {
         if receipt.undone_at.is_some() {
             return Ok(receipt.for_client());
         }
-        if !receipt.ok || assistant.admin_trust == AdminTrustTier::ReadOnly
-            || assistant.paused || assistant.archived_at.is_some()
-            || (assistant.workspace_config_version == Some(4) && assistant.profile.as_ref().is_none_or(|p| p.access == apex_core::Access::Read)) {
+        if !receipt.ok || effective_trust(&assistant) == AdminTrustTier::ReadOnly
+            || assistant.paused || assistant.archived_at.is_some() {
             return Err("Cannot undo this action at the current trust tier".into());
         }
         if receipt.tool.starts_with("app.thread.") {
@@ -733,6 +810,8 @@ mod tests {
     #[tokio::test]
     async fn trust_tiers_gate_read_write_and_destructive_tools() {
         let (host, root) = fixture("profiles");
+        // Isolate the legacy tier from Alfred's separate default Delete hold.
+        host.change_assistant("a", |a| { a.policy = Some(Default::default()); Ok(()) }).unwrap();
         let run = |tool: &str, args: Value| {
             host.personal_admin_execute(
                 "a",
@@ -777,6 +856,85 @@ mod tests {
         assert_eq!(host.personal_get("a").unwrap().admin_receipts.len(), 4);
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    fn approve_and_claim(host: &Arc<Host>) -> crate::personal::PersonalTask {
+        host.change_assistant("a", |a| {
+            let decision = a.tasks.last().unwrap().decision.clone().unwrap();
+            crate::personal_worker::decide(a, &decision.id, &decision.params_hash, true, "pe-2", "h", now())?;
+            let task = a.tasks.last_mut().unwrap();
+            task.status = crate::personal::TaskStatus::Running;
+            task.receipts.push(serde_json::from_value(json!({
+                "opId":"op", "paramsHash":decision.params_hash, "phase":"attempted", "startedAt":now()
+            })).unwrap());
+            Ok(task.clone())
+        }).unwrap()
+    }
+
+    #[tokio::test]
+    async fn versioned_admin_access_respects_exceptions_and_checks_one_exact_claim() {
+        use crate::alfred::policy::{Ask, Policy};
+        use crate::personal::{OpPhase, TaskStatus};
+        let (host, root) = fixture("versioned-admin");
+        host.change_assistant("a", |a| {
+            a.workspace_config_version = Some(4);
+            a.profile = Some(serde_json::from_value(json!({
+                "id":"helper","display_name":"Helper","backend":{"kind":"scripted"},"access":"full"
+            })).unwrap());
+            a.admin_trust = AdminTrustTier::ReadOnly;
+            a.policy = Some(Policy { always_ask: vec![Ask::Delete], ..Default::default() });
+            Ok(())
+        }).unwrap();
+        let profile = json!({"profile":{"id":"alpha","display_name":"Alpha","backend":{"kind":"scripted"}}});
+        assert!(call(&host, "app.agent.create", profile).await.ok);
+        let delete = AdminToolCall { tool: "app.agent.delete".into(), args: json!({"id":"alpha"}) };
+        assert!(!call(&host, &delete.tool, delete.args.clone()).await.ok);
+        assert!(host.hold_admin_call("a", "pe-1", &delete).unwrap().is_some());
+        let task = approve_and_claim(&host);
+        assert!(task.decision.as_ref().unwrap().prompt.contains("Always ask"));
+        let claim = Some((task.id.as_str(), "op"));
+        let wrong = AdminToolCall { args: json!({"id":"other"}), ..delete.clone() };
+        assert!(host.execute_admin_call("a", Some("pe-1".into()), wrong, claim).await.is_err());
+        assert!(!call(&host, &delete.tool, delete.args.clone()).await.ok);
+        assert_eq!(host.agent_profile_list().unwrap()["profiles"][0]["id"], "alpha");
+        host.run_held_admin("a", &task.id, "op", task.operation.as_ref().unwrap()).await.unwrap();
+        let settled = host.personal_get("a").unwrap();
+        assert_eq!(settled.tasks[0].status, TaskStatus::Done);
+        assert_eq!(settled.tasks[0].receipts[0].phase, OpPhase::Verified);
+        assert!(host.agent_profile_list().unwrap()["profiles"].as_array().unwrap().is_empty());
+        assert!(host.execute_admin_call("a", Some("pe-1".into()), delete, claim).await.is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ask_admin_holds_writes_and_read_only_rejects_them_even_with_old_full_trust() {
+        let (host, root) = fixture("ask-admin");
+        host.change_assistant("a", |a| {
+            a.workspace_config_version = Some(4);
+            a.profile = Some(serde_json::from_value(json!({
+                "id":"helper","display_name":"Helper","backend":{"kind":"scripted"},"access":"ask"
+            })).unwrap());
+            a.admin_trust = AdminTrustTier::FullAdmin;
+            a.policy = Some(Default::default());
+            Ok(())
+        }).unwrap();
+        let write = AdminToolCall { tool: "app.settings.update".into(), args: json!({"patch":{"terminal":{"fontSize":18}}}) };
+        assert!(call(&host, "app.settings.get", json!({})).await.ok);
+        assert!(!call(&host, &write.tool, write.args.clone()).await.ok);
+        assert!(host.hold_admin_call("a", "pe-1", &write).unwrap().unwrap().contains("Ask first"));
+        let task = approve_and_claim(&host);
+        let before = host.settings_load().unwrap();
+        host.change_assistant("a", |a| {
+            a.profile.as_mut().unwrap().access = apex_core::Access::Read;
+            Ok(())
+        }).unwrap();
+        assert!(host.hold_admin_call("a", "pe-1", &write).is_err());
+        assert!(!call(&host, &write.tool, write.args).await.ok);
+        host.run_held_admin("a", &task.id, "op", task.operation.as_ref().unwrap()).await.unwrap();
+        assert_eq!(host.personal_get("a").unwrap().tasks[0].status, crate::personal::TaskStatus::Failed);
+        assert_eq!(host.settings_load().unwrap(), before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     async fn call(host: &Arc<Host>, tool: &str, args: Value) -> AdminToolResult {
         host.personal_admin_execute(
             "a",
@@ -803,6 +961,9 @@ mod tests {
         assert!(host.personal_admin_undo("a", &add.receipt.id).await.is_err());
         host.personal_admin_undo("a", &rename.receipt.id).await.unwrap();
         assert_eq!(host.store().project_list().unwrap()[0].name, "Original");
+        assert!(!call(&host, "app.project.remove", json!({"path":path})).await.ok, "removing waits for the user under the default list");
+        assert!(!host.store().project_list().unwrap()[0].removed);
+        host.change_assistant("a", |a| { a.policy = Some(crate::alfred::policy::Policy { always_ask: vec![], ..Default::default() }); Ok(()) }).unwrap();
         let removed = call(&host, "app.project.remove", json!({"path":path})).await;
         let restored = call(&host, "app.project.add", json!({"path":path,"name":"New name"})).await;
         assert!(removed.ok && restored.ok);
@@ -916,18 +1077,33 @@ mod tests {
         assert!(saved.snapshot.kind.is_chat());
         assert!(saved.cwd.is_none());
         assert!(call(&host, "app.thread.read", json!({"id":"chat"})).await.ok);
-        // A pane's workspace ID cannot grant access to an unrelated native chat.
+        // Native chats can be read. A pane's workspace ID cannot grant write authority.
         host.chat_create("unbound".into(), None, vec![], Default::default()).unwrap();
         host.store().save_session(&json!({"workspaces":[{"id":"w","path":project},{"id":"alias","path":project}],"panes":[{"kind":"chat","id":"unbound","workspaceId":"w"}]})).unwrap();
-        assert!(!call(&host, "app.thread.read", json!({"id":"unbound"})).await.ok);
+        assert!(call(&host, "app.thread.read", json!({"id":"unbound"})).await.ok);
+        assert!(!call(&host, "app.thread.rename", json!({"id":"unbound","title":"Denied"})).await.ok);
         // Matching folder text under a different exact project is insufficient.
         host.change_assistant("a", |a| { a.projects[0].project.workspace_id = "alias".into(); Ok(()) }).unwrap();
         assert!(!call(&host, "app.thread.read", json!({"id":"chat"})).await.ok);
         host.change_assistant("a", |a| { a.projects[0].project.workspace_id = "w".into(); Ok(()) }).unwrap();
         let listed = call(&host, "app.thread.list", json!({})).await;
-        assert!(listed.data.as_array().unwrap().iter().any(|row| row["id"] == "chat"));
+        assert!(listed.data.as_array().unwrap().iter().any(|row| row["id"] == "chat" && row["readOnly"] == false));
+        assert!(listed.data.as_array().unwrap().iter().any(|row| row["id"] == "unbound" && row["readOnly"] == true && row["project"].is_null()));
         let renamed = call(&host, "app.thread.rename", json!({"id":"chat","title":"Renamed"})).await;
         assert!(renamed.ok, "{:?}", renamed.receipt.error);
+        let mut preview = host.personal_get("a").unwrap();
+        // The client receipt only advertises availability. Recent Actions checks the stored patch.
+        let receipt = preview.admin_receipts.iter().find(|r| r.id == renamed.receipt.id).unwrap().clone();
+        preview.workspace_config_version = Some(4);
+        preview.profile = Some(serde_json::from_value(json!({
+            "id":"helper","display_name":"Helper","backend":{"kind":"scripted"},"access":"ask"
+        })).unwrap());
+        preview.projects[0].tools = crate::personal_workspace::ProjectTools::Ask;
+        assert_eq!(host.admin_undo_refusal(&preview, &receipt), None);
+        preview.profile.as_mut().unwrap().access = apex_core::Access::Full;
+        preview.projects[0].tools = crate::personal_workspace::ProjectTools::Full;
+        preview.allowed_folders.clear();
+        assert!(host.admin_undo_refusal(&preview, &receipt).is_some());
         host.personal_admin_undo("a", &renamed.receipt.id).await.unwrap();
         assert!(host.personal_admin_undo("a", &created.receipt.id).await.is_err(), "a later metadata revision invalidates the original undo");
         let unused = call(&host, "app.thread.create", json!({"id":"unused-chat","kind":"chat"})).await;
@@ -943,19 +1119,24 @@ mod tests {
         assert!(!failed.ok);
         assert!(host.store().room("interrupted").unwrap().is_none());
         host.chat_create("interrupted".into(), None, vec![], Default::default()).unwrap();
-        assert!(!call(&host, "app.thread.read", json!({"id":"interrupted"})).await.ok);
+        assert!(call(&host, "app.thread.read", json!({"id":"interrupted"})).await.ok);
+        assert!(!call(&host, "app.thread.rename", json!({"id":"interrupted","title":"Denied"})).await.ok);
         // Editable catalog metadata cannot opt a native chat into scope.
         let path = host.store().root().join("chat-meta-v1.json");
         let mut metadata: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         metadata["unbound"] = json!({"assistantProject":{"hostId":"h","workspaceId":"w","cwd":project}});
         std::fs::write(path, serde_json::to_vec(&metadata).unwrap()).unwrap();
-        assert!(!call(&host, "app.thread.read", json!({"id":"unbound"})).await.ok);
+        assert!(!call(&host, "app.thread.rename", json!({"id":"unbound","title":"Denied"})).await.ok);
         let scoped = call(&host, "app.thread.create", json!({"id":"scoped","kind":"chat"})).await;
         assert!(scoped.ok, "{:?}", scoped.receipt.error);
         host.change_assistant("a", |a| { a.projects[0].tools = crate::personal_workspace::ProjectTools::Ask; Ok(()) }).unwrap();
         assert!(!call(&host, "app.thread.rename", json!({"id":"scoped","title":"Denied"})).await.ok);
         host.change_assistant("a", |a| { a.allowed_folders.clear(); Ok(()) }).unwrap();
-        assert!(!call(&host, "app.thread.read", json!({"id":"scoped"})).await.ok);
+        assert!(call(&host, "app.thread.read", json!({"id":"scoped"})).await.ok);
+        let listed = call(&host, "app.thread.list", json!({})).await;
+        assert!(listed.data.as_array().unwrap().iter().any(|row| {
+            row["id"] == "chat" && row["project"]["workspaceId"] == "w" && row["readOnly"] == true
+        }), "revoking the folder keeps the thread visible and removes write access");
         host.change_assistant("a", |a| { a.projects.clear(); Ok(()) }).unwrap();
         assert!(!call(&host, "app.thread.read", json!({"id":"scoped"})).await.ok);
         assert!(!call(&host, "app.thread.create", json!({"id":"unassigned","kind":"chat"})).await.ok);

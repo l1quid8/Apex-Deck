@@ -254,7 +254,8 @@ impl Host {
 
     async fn ship_find_now(self: &Arc<Self>, assistant: &PersonalAssistant, pr: u64, full_only: bool) -> Lookup {
         let data = self.data_dir().to_path_buf();
-        let folders: Vec<_> = assistant.projects.iter().map(|binding| (PathBuf::from(&binding.project.cwd), binding.tools == ProjectTools::Full)).collect();
+        let folders: Vec<_> = assistant.projects.iter().filter(|binding| crate::alfred::projects::may_work_in(assistant, &binding.project).is_ok())
+            .map(|binding| (PathBuf::from(&binding.project.cwd), binding.tools == ProjectTools::Full)).collect();
         if folders.is_empty() || (full_only && !folders.iter().any(|(_, full)| *full)) {
             return Lookup::No(if full_only { format!("none of {}'s projects has saved Full access", assistant.name) } else { format!("{} has no project on this Mac", assistant.name) });
         }
@@ -262,8 +263,13 @@ impl Host {
         let repos = tokio::task::spawn_blocking(move || {
             let mut repos: Vec<(String, PathBuf, bool)> = Vec::new();
             for (cwd, full) in folders {
-                let named = crate::git_changes::git(&data, &cwd, None, &["remote", "get-url", "--push", "origin"]).ok().and_then(|url| crate::thread_git::repository(url.trim()).ok());
-                let Some(repo) = named else { return Err("A bound project could not be identified.".to_owned()); };
+                // Every folder is a project now: one with no GitHub home can't hold the pull request.
+                let url = match crate::git_changes::git(&data, &cwd, None, &["remote", "get-url", "--push", "origin"]) {
+                    Ok(url) => url,
+                    Err(why) if why.contains("not a git repository") || why.contains("No such remote") => continue,
+                    Err(_) => return Err("A project could not be identified.".to_owned()),
+                };
+                let Ok(repo) = crate::thread_git::repository(url.trim()) else { continue };
                 if let Some((_, _, authorized)) = repos.iter_mut().find(|(seen, _, _)| *seen == repo) {
                     *authorized |= full;
                 } else {
@@ -365,6 +371,9 @@ impl Host {
             Lookup::Merged(detail) => return Ok(detail),
             Lookup::No(why) => return Err(format!("{why}. Nothing was merged.")),
         };
+        if by_words && crate::alfred::policy::holds(&assistant, crate::alfred::policy::Ask::Send) {
+            return Err("\"Sending or publishing\" is on your Always ask list. Tap Merge on the card instead. Nothing was merged.".into());
+        }
         if shown.is_some_and(|(repo, _)| repo != workflow.repo) { return Err("The repository changed. Refresh the card.".into()); }
         if shown.is_some_and(|(_, head)| head != workflow.head) {
             return Err("it has a new commit since this card was shown. Nothing was merged.".into());

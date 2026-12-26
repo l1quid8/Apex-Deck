@@ -105,6 +105,8 @@ pub(crate) struct EventReader {
     /// Edits that have been proposed but not yet reported as done, by the
     /// id the tool gave them.
     edits: HashMap<String, Vec<FileChange>>,
+    /// How many files an announced Codex edit deletes, by its item.
+    deletions: HashMap<String, usize>,
     failure: Option<String>,
     claude_error_status: Option<u64>,
     /// The last error event. Tools also report retries this way, so it only
@@ -172,6 +174,7 @@ impl EventReader {
             current_item: None,
             turn_over: false,
             edits: HashMap::new(),
+            deletions: HashMap::new(),
             failure: None,
             claude_error_status: None,
             last_error: None,
@@ -1150,6 +1153,10 @@ impl EventReader {
                     if let Some(id) = item["id"].as_str() {
                         self.edits
                             .insert(id.to_string(), self.changes_in(&item["changes"]));
+                        // The kind is a word, or an object that holds it.
+                        let gone = item["changes"].as_array().into_iter().flatten()
+                            .filter(|c| c["kind"] == "delete" || c["kind"]["type"] == "delete").count();
+                        self.deletions.insert(id.to_string(), gone);
                     }
                 }
                 Some("webSearch") => {
@@ -1220,6 +1227,7 @@ impl EventReader {
                     self.editing(&item["changes"], steps);
                     if let Some(id) = item["id"].as_str() {
                         self.edits.remove(id);
+                        self.deletions.remove(id);
                     }
                     // A declined or failed edit changed nothing.
                     if item["status"] == "completed" {
@@ -1369,8 +1377,12 @@ impl EventReader {
     /// file in it. `None` if that item was never announced.
     pub(crate) fn pending_edit(&self, item: &str) -> Option<(String, String)> {
         let changes = self.edits.get(item)?;
+        let gone = self.deletions.get(item).copied().unwrap_or(0);
         let title = match changes.as_slice() {
+            [one] if gone > 0 => format!("Delete {}", one.path),
             [one] => format!("Edit {}", one.path),
+            many if gone >= many.len() => format!("Delete {} files", many.len()),
+            many if gone > 0 => format!("Delete {gone} and edit {} files", many.len() - gone),
             many => format!("Edit {} files", many.len()),
         };
         let detail = changes
@@ -2322,6 +2334,16 @@ mod tests {
             ))
         );
         assert_eq!(reader.pending_edit("nope"), None);
+        // A deletion says so, in either form Codex sends it, also among other changes.
+        for kind in [serde_json::json!("delete"), serde_json::json!({"type":"delete"})] {
+            for (others, title) in [(0, "Delete old.rs"), (2, "Delete 1 and edit 2 files")] {
+                let mut files = vec![serde_json::json!({"path":"/work/project/old.rs","kind":kind,"diff":"-x\n"})];
+                files.extend((0..others).map(|n| serde_json::json!({"path":format!("/work/project/{n}.rs"),"kind":"update","diff":"+x\n"})));
+                let event = serde_json::json!({"method":"item/started","params":{"item":{"type":"fileChange","id":"gone","changes":files,"status":"inProgress"}}});
+                reader.push(&format!("{event}\n"));
+                assert_eq!(reader.pending_edit("gone").unwrap().0, title);
+            }
+        }
 
         let declined = r#"{"method":"item/completed","params":{"item":{"type":"fileChange","id":"i4","changes":[{"path":"/work/project/src/lib.rs","kind":"update","diff":"@@ -1 +1 @@\n-old\n+new\n"}],"status":"declined"}}}
 "#;
