@@ -202,6 +202,31 @@ const scenario = `
         await restart(); await open('First thread');
         assert.equal((await box()).text, 'First share');
       },
+      async 'a dismissed share can be brought back while another one waits'() {
+        await start([{ name: 'one', text: 'First share' }, { name: 'two', text: 'Second share' }]);
+        assert.equal(await asked(), 'First share');
+        const close = () => run(() => [...document.querySelectorAll('.ph-sheet-title button')].at(-1).click());
+        await close();
+        await wait(() => document.querySelector('.ph-share-note p')?.textContent === 'Second share');
+        assert.equal(await run(() => {
+          const undo = document.querySelector('.ph-share-undo button'), at = undo.getBoundingClientRect();
+          return document.elementFromPoint(at.x + at.width / 2, at.y + at.height / 2) === undo && document.querySelectorAll('.ph-undo').length === 0;
+        }), true, 'Undo is on the sheet, not behind it');
+        await run(() => document.querySelector('.ph-share-undo button').click());
+        await wait(() => document.querySelector('.ph-share-note p')?.textContent === 'First share');
+        assert.deepEqual(await inbox(), ['one', 'two']);
+      },
+      async 'words too long for Alfred go to a thread instead, and a box that got too long says so'() {
+        await start([{ name: 'long', text: 'a'.repeat(20481) }, { name: 'half', text: 'b'.repeat(12000) }, { name: 'rest', text: 'c'.repeat(12000) }]);
+        await wait(() => document.querySelector('.ph-share > .ph-srow small')?.textContent.startsWith('Too long for Alfred'));
+        assert.equal(await run(() => document.querySelector('.ph-share > .ph-srow').disabled), true);
+        await pick('First thread');
+        for (const said of [false, true]) {
+          await pickRow(0);
+          assert.equal(await run(() => document.querySelector('.ph-toast')?.textContent.includes('too long to send to Alfred') ?? false), said);
+        }
+        assert.equal((await box()).text.length, 24002, 'nothing was cut');
+      },
       async 'a shared command is sent as words and never run'() {
         await start([{ name: 'clear', text: '/clear' }]);
         await pick('First thread');

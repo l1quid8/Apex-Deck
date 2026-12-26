@@ -7,6 +7,7 @@ import type { AnswerSaveResult } from "./interactiveAnswers/contract.ts";
 
 import type { Backend, KeyState, LibraryItem } from "./backend";
 import { apiModelList } from "./models.ts";
+import { mentionedWords } from "./recipients.ts";
 import type { AgentInfo, AppSession, CurationUndo, CurateReply, FilePreview, FileSearchResult, FolderListing, ModelChoice, ModelMetrics, PersonaDraftResult, PhoneStatus, PhoneView, PreviewProbe, RevertPlan, RoomEvent, RoomSnapshot, ThreadDiff, ToolInventorySnapshot, ToolServer, WorktreeList, Worktree } from "./types";
 
 /** How commands reach the host and its events come back. */
@@ -165,7 +166,8 @@ export function commandBackend(transport: Transport, shell: Shell): Backend {
     worktreeForget: (path, worktree, force) => call("worktree_forget", { path, worktree, force }),
     worktreePrune: (path) => call("worktree_prune", { path }),
     roomPost: (id, text, interactiveAnswers, skills) => call("room_post", { id, text, ...(interactiveAnswers === undefined ? {} : { interactive_answers: interactiveAnswers }), ...(skills?.length ? { skills } : {}) }),
-    roomTargets: (id, text) => call<string[]>("room_targets", { id, text }),
+    // Only the @names decide who answers, so only they are sent: a draft stays here until Send.
+    roomTargets: (id, text) => call<string[]>("room_targets", { id, text: mentionedWords(text).map((word) => `@${word}`).join(" ") }),
     roomRefreshPlans: (id) => call<void>("room_refresh_plans", { id }),
     roomApplyAccess: (id, participant) => call<void>("room_apply_access", { id, participant }),
     roomPostTo: (id, text, targets, interactiveAnswers, voice, keepDefault, respectParticipantHolds, skills, reopenAfterAttempts) => call("room_post_to", { id, text, targets, ...voice, ...(respectParticipantHolds ? { respectParticipantHolds } : {}), ...(interactiveAnswers === undefined ? {} : { interactive_answers: interactiveAnswers }), ...(keepDefault ? {keep_default: true} : {}), ...(skills?.length ? { skills } : {}), ...(reopenAfterAttempts ? { reopenAfterAttempts } : {}) }),

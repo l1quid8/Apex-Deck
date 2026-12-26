@@ -103,12 +103,14 @@ async function inThreads(name, body, measure, checks) {
       const run=code=>win.webContents.executeJavaScript(code);
       try {
         await win.loadURL(${JSON.stringify(url)});
-        for(let i=0;i<200;i++){ if(await run("!!window.ready")) break; await new Promise(r=>setTimeout(r,20)); }
+        for(let i=0;i<750;i++){ if(await run("!!window.ready")) break; await new Promise(r=>setTimeout(r,20)); }
         assert.equal(await run("!!window.ready"),true,'fixture must render');
+        // A font that lands later changes widths halfway through the measuring.
+        await run('document.fonts.ready.then(()=>true)');
         for(const theme of ${JSON.stringify(THEMES)}){
           await run('(()=>{const r=document.documentElement; if('+JSON.stringify(theme)+') r.dataset.deckTheme='+JSON.stringify(theme)+'; else delete r.dataset.deckTheme; return new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));})()');
           for(const width of ${JSON.stringify(WIDTHS)}){
-            const s=await run('(()=>{document.querySelector(".chat-body").style.width="'+width+'px"; return {...('+${JSON.stringify(contentBox.toString())}+')(),...('+${JSON.stringify(measure.toString())}+')()};})()');
+            const s=await run('(()=>{document.querySelector(".chat-body").style.width="'+width+'px"; return new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))).then(()=>({...('+${JSON.stringify(contentBox.toString())}+')(),...('+${JSON.stringify(measure.toString())}+')()}));})()');
             const where=(theme||'classic')+' at '+width+'px (thread '+s.offsetWidth+' wide, '+s.clientWidth+' inside, content '+JSON.stringify(s.content)+', '+s.scrollHeight+' tall in '+s.clientHeight+')';
             assert.ok(s.scrollWidth<=s.clientWidth,where+': the thread must not scroll sideways ('+s.scrollWidth+' > '+s.clientWidth+')');
             const inside=(r)=>r.left>=s.content[0]-0.5 && r.right<=s.content[1]+0.5;

@@ -953,6 +953,10 @@
   border-bottom: 1px solid var(--line);
   background: var(--bg);
   transition: max-height .2s ease, opacity .2s ease, border-color .2s ease;
+  /* A long press opens the bot's menu, so it must not start selecting its name. */
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
 }
 .ph-crew.shut { max-height: 0; opacity: 0; border-bottom-color: transparent; }
 .ph-crew-row { flex: 1; min-width: 0; display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; padding: 0 0 0 10px; }
@@ -1084,6 +1088,8 @@
 /* Sheet chrome remains reachable while its content scrolls. */
 .ph-sheet-body { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-bottom: calc(24px + env(safe-area-inset-bottom)); }
 .ph-sheet-title, .ph-handle { flex-shrink: 0; }
+/* The press that opened a sheet can still be down when it appears, and must not select its headings. */
+.ph-sheet :is(.ph-sheet-title, .ph-section) { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
 .ph-sheet-title .ph-icon { width: 44px; height: 44px; min-width: 44px; }
 .ph-bots-menu { width: 100%; text-align: left; }
 .ph-bots-menu .ph-grow { display: flex; flex-direction: column; gap: 3px; }

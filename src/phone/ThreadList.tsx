@@ -30,12 +30,13 @@ export interface ThreadListProps {
   now: number;
   machineIcon(hostId: string, size?: number): ReactNode;
   onToggle(id: string): void;
-  onOpen(id: string): void;
+  /** `hostId` is the row's machine: two can each have a thread with this id. The draft's row gives none. */
+  onOpen(id: string, hostId?: string): void;
   /** Absent when this phone may not start threads. */
   onNew?(workspace: Workspace): void;
   /** "New thread" when there are none yet: opens the project picker. Absent when this phone may not start threads. */
   onPick?(): void;
-  onThreadMenu(id: string): void;
+  onThreadMenu(pane: Pane): void;
   onProjectMenu(id: string): void;
   onMachines(): void;
   onRetry(hostId: string): void;
@@ -122,7 +123,7 @@ export function ThreadList({ sections, workspaces, links, folded, draft, waiting
     const rowBtn = (
       <button type="button" className={sub?.isChild ? "ph-tl-thread ph-tl-sub" : "ph-tl-thread"}
         data-sub-thread={sub?.isChild || flatChild ? "true" : undefined}
-        {...press.bind(() => onThreadMenu(pane.id))} onClick={() => { if (!press.held.current) onOpen(pane.id); }}>
+        {...press.bind(() => onThreadMenu(pane))} onClick={() => { if (!press.held.current) onOpen(pane.id, hostId); }}>
         {sub?.isChild && <SubMark className="ph-tl-sub-mark" />}
         <Dot state={state.dot} said={Boolean(words)} />
         <span className="ph-tl-l1">

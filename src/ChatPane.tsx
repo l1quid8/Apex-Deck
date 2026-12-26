@@ -145,7 +145,7 @@ import { RichText } from "./RichText";
 import { Markdown } from "./Markdown";
 import { StillWhileTyping, useTyping } from "./StillWhileTyping";
 import { PlanChip } from "./PlanChip";
-import { frontRun, planShowsChip, upsertRun } from "./planRunModel";
+import { chipRun, planShowsChip, upsertRun } from "./planRunModel";
 import { PreparingCard } from "./interactiveAnswers/AnswerCard.tsx";
 import { createAnswerStore, discardAnswerSettingsAfter, flushAnswerStores, retainAnswerStore } from "./interactiveAnswers/answerStore.ts";
 import { CARD_LANGUAGE, type AnswerStore } from "./interactiveAnswers/contract.ts";
@@ -808,7 +808,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
       stop: (who) => current.current.roomStop(pane.id, who),
     });
   }, [planRuns, planTab, onPlanRuns, pane.id]);
-  const planChipRun = planTab ? frontRun(planRuns) : null;
+  const planChipRun = planTab ? chipRun(planRuns) : null;
   /** Files the bots have changed since this chat was opened. */
   const [changes, setChanges] = useState<MadeChange[]>([]);
   /** Files written this turn, by path, with who wrote them; see collectWritten. */

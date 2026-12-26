@@ -396,6 +396,17 @@ async function scenario(url) {
       const bounds = document.querySelector('.alfred-avatar-menu').getBoundingClientRect();
       return bounds.width >= 230 && bounds.left >= 0 && bounds.right <= innerWidth && bounds.top >= name.bottom + 4;
     }), 'the glass dropdown fits a narrow phone below the name pill');
+    // On its side a phone is too short for six rows in one column: Pause, the last, was cut off.
+    const upright = win.getContentSize();
+    win.setContentSize(852, 393);
+    await wait(() => innerWidth === 852 && innerHeight === 393);
+    assert.deepEqual(await run(() => {
+      const menu = document.querySelector('.alfred-avatar-menu'), box = menu.getBoundingClientRect();
+      return { scrolls: menu.scrollHeight > menu.clientHeight, onScreen: box.left >= 0 && box.right <= innerWidth && box.bottom <= innerHeight,
+        cut: [...menu.children].filter(row => row.tagName === 'BUTTON' && row.getBoundingClientRect().bottom > box.bottom).map(row => row.textContent.trim()) };
+    }), { scrolls: false, onScreen: true, cut: [] }, 'every row of the menu shows on a phone on its side');
+    win.setContentSize(...upright);
+    while (await run(() => innerWidth) !== upright[0]) await new Promise(resolve => setTimeout(resolve, 20));
     await selectOption('Computers');
     assert.match(await run(() => document.querySelector('.alfred-avatar-menu').textContent), /Alfred runs on\s*Test Mac\s*Online/);
     assert.match(await run(() => document.querySelector('.alfred-avatar-menu').textContent), /Backup Server\s*(?:Offline|Connecting)/);
