@@ -2332,6 +2332,8 @@ export type Command = {
   args: {
     assistantHostId: string;
     assistantId: string;
+    /** Where the assistant's own commands will run; comes back as this machine writes it. */
+    folder?: string | null;
   };
   cmd: "personal_link_key";
 } | {
@@ -5101,6 +5103,8 @@ export interface Commands {
   personal_link_key: {
     assistantHostId: string;
     assistantId: string;
+    /** Where the assistant's own commands will run; comes back as this machine writes it. */
+    folder?: string | null;
   };
   personal_list: Record<string, never>;
   personal_machine_allow: {

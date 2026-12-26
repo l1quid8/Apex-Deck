@@ -834,17 +834,23 @@ impl crate::Host {
                 Some(match receipt.outcome {ControlOutcome::Stopped=>"The task has stopped.",ControlOutcome::Stopping=>"The task is stopping; cleanup has not finished.",ControlOutcome::Continued=>"Your answer reached the waiting worker.",_=>"The task had already settled."}.into())
             } else {
                 let remote=&remote_jobs[0];
-                let (_,settled)=self.stop_remote_job(&assistant.id,&remote.id)?;
+                let (updated,settled)=self.stop_remote_job(&assistant.id,&remote.id)?;
                 let machine=crate::personal_remote::remote_machine_name(assistant,&remote.host_id);
-                Some(if settled {format!("The remote job on {machine} has stopped.")} else {format!("Stopping the remote job on {machine}.")})
+                Some(if settled && updated.state==crate::personal_remote::RemoteJobState::Cancelled {
+                    crate::personal_remote::remote_job_cancelled_line()
+                } else if settled {
+                    crate::personal_remote::remote_job_stopped_line(&machine)
+                } else {
+                    crate::personal_remote::remote_job_stopping_line(&machine)
+                })
             }
         } else if kind==PlainReply::Stop && active_count==0 && !pending && !stopping_remote_jobs.is_empty() {
             if stopping_remote_jobs.len()==1 {
                 let machine=crate::personal_remote::remote_machine_name(assistant,&stopping_remote_jobs[0].host_id);
-                Some(format!("Stopping the remote job on {machine}."))
+                Some(crate::personal_remote::remote_job_stopping_line(&machine))
             } else {
-                let machines=stopping_remote_jobs.iter().map(|j|crate::personal_remote::remote_machine_name(assistant,&j.host_id)).collect::<Vec<_>>().join(", ");
-                Some(format!("Stopping the remote jobs on {machines}."))
+                let machines=stopping_remote_jobs.iter().map(|j|crate::personal_remote::remote_machine_name(assistant,&j.host_id)).collect::<Vec<_>>();
+                Some(crate::personal_remote::remote_jobs_stopping_line(&machines))
             }
         } else if pending {
             let draft=&assistant.pending_handoffs[0];

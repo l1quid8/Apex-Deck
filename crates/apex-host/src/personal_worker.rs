@@ -1659,11 +1659,18 @@ impl Host {
             // Admit remote jobs in the SAME atomic save as Alfred's reply,
             // never storing them in `AssistantTasks` on Alfred's host.
             let mut all_admitted = admitted.clone();
+            let mut admitted_remote_lines: Vec<String> = Vec::new();
             let mut all_failures = failures.clone();
             for frozen in &pending_remote {
                 let project_label = self.delegation_project_for(a, &frozen.project);
-                if let Some(existing) = a.remote_jobs.iter().find(|j| j.id == frozen.request_id) {
+                if let Some(existing) = a.remote_jobs.iter().find(|j| j.id == frozen.request_id).cloned() {
                     if existing.matches_handoff(&frozen.project, event_id, &frozen.brief, &frozen.destination, frozen.mode) {
+                        let online = a
+                            .machines
+                            .iter()
+                            .find(|m| m.host_id == existing.host_id && m.link_id.as_deref() == Some(existing.link_id.as_str()))
+                            .is_some_and(|link| self.is_link_online_in(link, at));
+                        admitted_remote_lines.push(crate::personal_remote::remote_job_start_line(a, &existing, online));
                         all_admitted.push((frozen.clone(), existing.id.clone(), existing.ceiling.auto_start));
                     } else {
                         all_failures.push(format!("I couldn't start the job in {project_label}: A changed remote job cannot reuse an existing job id."));
@@ -1736,7 +1743,14 @@ impl Host {
                     Ok(job) => {
                         let auto_start = job.ceiling.auto_start;
                         let job_id = job.id.clone();
+                        let online = a
+                            .machines
+                            .iter()
+                            .find(|m| m.host_id == job.host_id && m.link_id.as_deref() == Some(job.link_id.as_str()))
+                            .is_some_and(|link| self.is_link_online_in(link, at));
+                        let line = crate::personal_remote::remote_job_start_line(a, &job, online);
                         a.remote_jobs.push(job);
+                        admitted_remote_lines.push(line);
                         all_admitted.push((frozen.clone(), job_id, auto_start));
                     }
                     Err(error) => {
@@ -1746,7 +1760,14 @@ impl Host {
             }
             // A host line in place of the reply keeps what was left out of it.
             let noted=|line:String|if prepared.dropped_notice.is_empty() {line} else {format!("{}\n\n{line}",prepared.dropped_notice)};
-            let text=if all_failures.is_empty() {prepared.reply.clone()} else if all_admitted.is_empty() {noted(all_failures.join("\n"))} else {format!("{}\n{}",prepared.reply,all_failures.join("\n"))};
+            let admitted_reply=if !admitted_remote_lines.is_empty() && admitted.is_empty() {
+                noted(admitted_remote_lines.join("\n"))
+            } else if !admitted_remote_lines.is_empty() {
+                format!("{}\n{}",prepared.reply,admitted_remote_lines.join("\n"))
+            } else {
+                prepared.reply.clone()
+            };
+            let text=if all_failures.is_empty() {admitted_reply} else if all_admitted.is_empty() {noted(all_failures.join("\n"))} else {format!("{}\n{}",admitted_reply,all_failures.join("\n"))};
             // The publication referenced by gates always has a real message id.
             let text=if text.trim().is_empty() {"The project work is ready.".into()} else {text};
             // The model wrote its reply expecting the task to start. If the app

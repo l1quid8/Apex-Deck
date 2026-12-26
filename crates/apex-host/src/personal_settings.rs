@@ -139,7 +139,7 @@ fn clean_alfred_addrs(addrs: Vec<String>) -> Result<Vec<String>, String> {
     Ok(cleaned)
 }
 
-fn expand_local_folder(folder: &str) -> Result<String, String> {
+pub(crate) fn expand_local_folder(folder: &str) -> Result<String, String> {
     let folder = match folder.trim().strip_prefix("~/") {
         Some(rest) => {
             let home = std::env::var_os("HOME")

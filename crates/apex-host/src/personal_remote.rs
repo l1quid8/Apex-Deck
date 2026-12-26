@@ -257,6 +257,10 @@ pub(crate) enum DelegatedOwner {
 pub struct LinkKeyInfo {
     pub link_id: String,
     pub public_id: String,
+    /// The asked-for command folder as this machine writes it. Alfred's host must
+    /// save exactly this, or this machine refuses every command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
 }
 
 /// Receipt returned by `personal_machine_disallow`.
@@ -806,7 +810,9 @@ impl RemoteJob {
         if self.state != RemoteJobState::Waiting {
             return Ok(false);
         }
-        limits.check_mode(self.mode)?;
+        if limits.check_mode(self.mode).is_err() {
+            return Err("Alfred can only read now, and this job makes changes.".into());
+        }
         self.ceiling = limits;
         self.content_hash = self.compute_content_hash();
         Ok(true)
@@ -1260,11 +1266,293 @@ pub fn remote_budget_committed(
         .fold(0u64, u64::saturating_add)
 }
 
+// Alfred's lines for remote machine jobs — one place for every message and notice.
+
+/// Format a saved machine link name for prose ("on your PC", "on Studio Mac", "on the PC").
+/// Adds "your " only for bare generic machine nouns (PC, Mac, MacBook, laptop)
+/// that do not already begin with "the ", "my ", or "your ".
+pub fn machine_phrase(name: &str) -> String {
+    let cleaned = clean_inline_label(name, MAX_SYNC_NAME_LEN);
+    if cleaned.is_empty() {
+        return "that machine".into();
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.starts_with("the ") || lower.starts_with("my ") || lower.starts_with("your ") {
+        return cleaned;
+    }
+    if matches!(lower.as_str(), "pc" | "mac" | "macbook" | "laptop") {
+        return format!("your {cleaned}");
+    }
+    cleaned
+}
+
+/// Sentence-start version of `machine_phrase` ("Your PC", "Your MacBook", "Studio Mac", "The PC").
+pub fn machine_subject(name: &str) -> String {
+    let phrase = machine_phrase(name);
+    for prefix in ["your ", "the ", "my "] {
+        if let Some(rest) = phrase.strip_prefix(prefix) {
+            let mut chars = prefix.chars();
+            let cap = chars.next().unwrap().to_uppercase();
+            return format!("{cap}{}{rest}", chars.as_str());
+        }
+    }
+    phrase
+}
+
+/// Flatten a label to one bounded line and neutralize quoted-evidence markers.
+fn clean_inline_label(raw: &str, max_chars: usize) -> String {
+    let single: String = raw
+        .chars()
+        .map(|c| if c.is_control() || matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
+        .collect();
+    let mut collapsed = single.split_whitespace().collect::<Vec<_>>().join(" ");
+    while collapsed.contains("<<<") {
+        collapsed = collapsed.replace("<<<", "< < <");
+    }
+    while collapsed.contains(">>>") {
+        collapsed = collapsed.replace(">>>", "> > >");
+    }
+    if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        format!(
+            "{}…",
+            collapsed
+                .chars()
+                .take(max_chars.saturating_sub(1))
+                .collect::<String>()
+                .trim_end()
+        )
+    }
+}
+
+/// Shorten and strip markdown and line breaks from a job title before placing it in bold.
+pub fn clean_job_title(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter_map(|c| {
+            if c.is_control() || matches!(c, '\r' | '\n' | '\t' | '_') {
+                Some(' ')
+            } else if matches!(c, '*' | '`' | '~' | '[' | ']' | '<' | '>' | '\\') {
+                None
+            } else {
+                Some(c)
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_start_matches('#');
+    let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return "this job".into();
+    }
+    const MAX_TITLE_CHARS: usize = 80;
+    if collapsed.chars().count() <= MAX_TITLE_CHARS {
+        collapsed
+    } else {
+        format!(
+            "{}…",
+            collapsed
+                .chars()
+                .take(MAX_TITLE_CHARS - 1)
+                .collect::<String>()
+                .trim_end()
+        )
+    }
+}
+
+fn clean_outside_reason(raw: &str, max_chars: usize) -> String {
+    let cleaned = clean_inline_label(raw, max_chars);
+    if cleaned.is_empty() {
+        "The machine gave no reason.".into()
+    } else {
+        cleaned
+    }
+}
+
+fn join_list_names(names: &[String], last: &str) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., end] => format!("{} {last} {end}", rest.join(", ")),
+    }
+}
+
+/// Clean title for a remote job: explicit thread title when present, else original request/brief.
+pub(crate) fn remote_job_title(assistant: &PersonalAssistant, job: &RemoteJob) -> String {
+    let explicit = if job.destination.new_thread {
+        job.destination
+            .new_thread_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    } else {
+        job.destination.thread_id.as_deref().and_then(|tid| {
+            find_remote_project(assistant, &job.project)
+                .and_then(|(_, rp)| rp.threads.iter().find(|t| t.id == tid))
+                .map(|t| t.title.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+    };
+    let raw = explicit
+        .as_deref()
+        .or_else(|| {
+            let req = job.original_request.trim();
+            (!req.is_empty()).then_some(req)
+        })
+        .unwrap_or(job.brief.as_str());
+    clean_job_title(raw)
+}
+
+fn remote_worker_names(assistant: &PersonalAssistant, job: &RemoteJob) -> String {
+    let rp = find_remote_project(assistant, &job.project).map(|(_, rp)| rp);
+    let names: Vec<String> = job
+        .destination
+        .workers
+        .iter()
+        .map(|id| {
+            let resolved = rp
+                .and_then(|proj| {
+                    proj.agents
+                        .iter()
+                        .find(|a| a.id == *id)
+                        .map(|a| a.name.as_str())
+                        .or_else(|| {
+                            proj.threads
+                                .iter()
+                                .flat_map(|t| t.workers.iter())
+                                .find(|w| w.id == *id)
+                                .map(|w| w.name.as_str())
+                        })
+                })
+                .unwrap_or(id.as_str());
+            clean_inline_label(resolved, 60)
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    if names.is_empty() {
+        "an agent".into()
+    } else {
+        join_list_names(&names, "and")
+    }
+}
+
+/// One line per saved remote job. Never claims a job started when the project
+/// is on Ask first (or Always ask holds work) or the machine is offline.
+pub(crate) fn remote_job_start_line(
+    assistant: &PersonalAssistant,
+    job: &RemoteJob,
+    online: bool,
+) -> String {
+    let title = remote_job_title(assistant, job);
+    let project = clean_inline_label(&remote_project_label(assistant, &job.project), MAX_SYNC_NAME_LEN);
+    let machine_raw = remote_machine_name(assistant, &job.host_id);
+    let place = machine_phrase(&machine_raw);
+    let subject = machine_subject(&machine_raw);
+    let workers = remote_worker_names(assistant, job);
+    let will_auto_start = find_remote_project(assistant, &job.project)
+        .is_some_and(|(_, rp)| job.ceiling.may_auto_start(rp.tools, assistant.paused));
+    match (online, will_auto_start) {
+        (true, true) => {
+            format!("Starting **{title}** in {project} on {place} with {workers}.")
+        }
+        (true, false) => {
+            format!("**{title}** in {project} is waiting on {place}. Open Deck there and press Start.")
+        }
+        (false, true) => {
+            format!(
+                "**{title}** in {project} with {workers}. {subject} is offline. This starts when it's back. If that takes more than 24 hours, I'll ask you again."
+            )
+        }
+        (false, false) => {
+            format!(
+                "**{title}** in {project} is waiting on {place}. {subject} is offline. Open Deck there and press Start when it's back. If that takes more than 24 hours, I'll ask you again."
+            )
+        }
+    }
+}
+
+/// Stopping on a remote machine while waiting for confirmation.
+pub(crate) fn remote_job_stopping_line(machine_name: &str) -> String {
+    format!("Stopping on {}.", machine_phrase(machine_name))
+}
+
+/// Stopping on multiple remote machines while waiting for confirmation.
+pub(crate) fn remote_jobs_stopping_line(machine_names: &[String]) -> String {
+    let places: Vec<String> = machine_names.iter().map(|m| machine_phrase(m)).collect();
+    format!("Stopping on {}.", join_list_names(&places, "and"))
+}
+
+/// Posted once when the remote machine confirms a requested stop.
+pub(crate) fn remote_job_stopped_line(machine_name: &str) -> String {
+    format!("Stopped on {}.", machine_phrase(machine_name))
+}
+
+/// A remote job cancelled before it was ever sent to the machine.
+pub(crate) fn remote_job_cancelled_line() -> String {
+    "Cancelled. It never started.".into()
+}
+
+/// Refused by the remote machine (or blocked by stricter limits).
+/// The refusal reason is outside text: cleaned, bounded, and posted via the outside-text path.
+pub(crate) fn remote_job_refused_line(
+    assistant: &PersonalAssistant,
+    job: &RemoteJob,
+    machine_name: &str,
+) -> String {
+    let subject = machine_subject(machine_name);
+    let title = remote_job_title(assistant, job);
+    let reason = clean_outside_reason(job.refusal_reason.as_deref().unwrap_or(""), 400);
+    format!("{subject} didn't start **{title}**: {reason}")
+}
+
+/// Expired after 24 hours without acceptance.
+pub(crate) fn remote_job_expired_line(
+    assistant: &PersonalAssistant,
+    job: &RemoteJob,
+    machine_name: &str,
+) -> String {
+    let title = remote_job_title(assistant, job);
+    let place = machine_phrase(machine_name);
+    format!("**{title}** waited 24 hours for {place}, so I didn't start it. Want me to try again?")
+}
+
+/// Notice wording for `alfred::interruptions::remote_job_report`.
+pub(crate) fn remote_job_notice_line(
+    assistant: &PersonalAssistant,
+    job: &RemoteJob,
+    machine_name: &str,
+    outcome: TaskStatus,
+) -> Option<(&'static str, String, bool)> {
+    let (prefix, words, urgent) = match outcome {
+        TaskStatus::NeedsYou => ("remote-needs", "needs you", true),
+        TaskStatus::Failed | TaskStatus::Interrupted => ("remote-failed", "didn't finish", true),
+        TaskStatus::ReadyForReview | TaskStatus::Done => ("remote-done", "is done", false),
+        _ => return None,
+    };
+    let project = clean_inline_label(&remote_project_label(assistant, &job.project), MAX_SYNC_NAME_LEN);
+    let place = machine_phrase(machine_name);
+    let asked = clean_job_title(&job.original_request);
+    Some((prefix, format!("A job in {project} on {place} {words}: {asked}"), urgent))
+}
+
+/// Notice wording for a worker question on another machine.
+pub(crate) fn remote_job_question_notice_line(
+    assistant: &PersonalAssistant,
+    job: &RemoteJob,
+    machine_name: &str,
+) -> String {
+    let project = clean_inline_label(&remote_project_label(assistant, &job.project), MAX_SYNC_NAME_LEN);
+    let place = machine_phrase(machine_name);
+    format!("A worker in {project} on {place} has a question for you. Open Deck on {place}.")
+}
+
 /// Expire every unaccepted remote job (`Waiting` AND `Sent`) past `expires_at`.
 /// Posts Alfred's follow-up question once per job and returns the earliest
 /// upcoming `expires_at` among remaining unaccepted jobs.
 pub(crate) fn expire_remote_jobs(assistant: &mut PersonalAssistant, at: u64) -> Option<u64> {
-    let mut expired_notes: Vec<(String, String, String, String)> = Vec::new();
+    let mut expired_ids: Vec<(String, String)> = Vec::new();
     let mut next_due: Option<u64> = None;
     for job in &mut assistant.remote_jobs {
         if !job.state.is_unaccepted() {
@@ -1272,33 +1560,27 @@ pub(crate) fn expire_remote_jobs(assistant: &mut PersonalAssistant, at: u64) -> 
         }
         if at >= job.expires_at {
             job.state = RemoteJobState::Expired;
-            let project_name = assistant
-                .machines
-                .iter()
-                .find(|m| m.host_id == job.host_id)
-                .and_then(|m| {
-                    m.projects
-                        .iter()
-                        .find(|p| p.workspace_id == job.project.workspace_id && p.cwd == job.project.cwd)
-                })
-                .map(|p| p.name.clone())
-                .filter(|n| !n.trim().is_empty())
-                .unwrap_or_else(|| job.project.workspace_id.clone());
-            let machine = assistant
-                .machines
-                .iter()
-                .find(|m| m.host_id == job.host_id)
-                .map(|m| m.name.clone())
-                .unwrap_or_else(|| job.host_id.clone());
-            expired_notes.push((job.id.clone(), job.source_event_id.clone(), project_name, machine));
+            expired_ids.push((job.id.clone(), job.source_event_id.clone()));
         } else {
             next_due = Some(next_due.map_or(job.expires_at, |cur| cur.min(job.expires_at)));
         }
     }
-    for (job_id, source_event_id, project_name, machine) in expired_notes {
-        let text = format!(
-            "The job for {project_name} on {machine} wasn't accepted within 24 hours, so I didn't start it. Do you still want me to run it?"
-        );
+    for (job_id, source_event_id) in expired_ids {
+        let ledger_key = format!("remote-expired:{job_id}");
+        if !assistant.delegated_result_receipts.insert(ledger_key) {
+            continue;
+        }
+        let Some(text) = assistant
+            .remote_jobs
+            .iter()
+            .find(|j| j.id == job_id)
+            .map(|job| {
+                let machine = remote_machine_name(assistant, &job.host_id);
+                remote_job_expired_line(assistant, job, &machine)
+            })
+        else {
+            continue;
+        };
         assistant.post(
             "assistant",
             "update",
@@ -1322,20 +1604,63 @@ pub(crate) fn expire_remote_jobs(assistant: &mut PersonalAssistant, at: u64) -> 
 /// Say in the conversation that a job won't run, and why. The reason may come
 /// from the other machine, so it is outside text. True when a notice was saved.
 fn tell_refused(assistant: &mut PersonalAssistant, job_id: &str, machine: &str, at: u64) -> bool {
-    let Some(job) = assistant.remote_jobs.iter().find(|j| j.id == job_id) else {
+    let Some((text, source)) = assistant
+        .remote_jobs
+        .iter()
+        .find(|j| j.id == job_id)
+        .map(|job| (remote_job_refused_line(assistant, job, machine), job.source_event_id.clone()))
+    else {
         return false;
     };
-    let reason = job.refusal_reason.clone().unwrap_or_else(|| "The machine gave no reason.".into());
-    let source = job.source_event_id.clone();
     crate::personal_worker::delegation_reports::post(
         assistant,
-        format!("From {machine}:\nThis job didn't start. {reason}"),
+        text,
         job_id.to_owned(),
         source,
         at,
     );
     crate::alfred::interruptions::remote_job_report(
         assistant, job_id, machine, "refused", Some(TaskStatus::Failed), at,
+    )
+}
+
+/// Confirm once in the conversation that a requested stop completed on the remote machine.
+/// Guarded by `delegated_result_receipts` so repeated syncs and restarts never repost it.
+fn tell_stopped(
+    assistant: &mut PersonalAssistant,
+    link_id: &str,
+    job_id: &str,
+    machine: &str,
+    at: u64,
+) -> bool {
+    let Some(source) = assistant
+        .remote_jobs
+        .iter()
+        .find(|j| j.id == job_id)
+        .map(|job| job.source_event_id.clone())
+    else {
+        return false;
+    };
+    let ledger_key = format!("remote-stopped:{link_id}:{job_id}");
+    if !assistant.delegated_result_receipts.insert(ledger_key) {
+        return false;
+    }
+    let text = remote_job_stopped_line(machine);
+    assistant.post(
+        "assistant",
+        "update",
+        text.clone(),
+        Some(job_id.to_owned()),
+        Some(source),
+        at,
+    );
+    crate::personal_worker::notify::notify(
+        assistant,
+        text,
+        Some(job_id.to_owned()),
+        false,
+        format!("remote-stopped:{job_id}"),
+        at,
     )
 }
 
@@ -2645,6 +2970,21 @@ impl Host {
             .is_some_and(|seen| now_ms.saturating_sub(seen) < MACHINE_ONLINE_WINDOW_MS)
     }
 
+    /// True when `link` synced within `MACHINE_ONLINE_WINDOW_MS`, checking live in-memory
+    /// timestamps first without touching disk.
+    pub(crate) fn is_link_online_in(&self, link: &MachineLink, now_ms: u64) -> bool {
+        let live = link.link_id.as_deref().and_then(|lid| {
+            self.personal_remote
+                .last_seen
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(lid)
+                .copied()
+        });
+        live.or(link.last_seen)
+            .is_some_and(|seen| now_ms.saturating_sub(seen) < MACHINE_ONLINE_WINDOW_MS)
+    }
+
     /// All saved thread-capable links on this project machine (for the local daemon carrier).
     pub fn thread_link_allows(&self) -> Result<Vec<MachineAllow>, String> {
         let _guard = self
@@ -2770,6 +3110,7 @@ impl Host {
             // that is unknown or belongs elsewhere without failing the sync or leaking ownership.
             let mut acked_stop_ids: Vec<String> = Vec::new();
             let mut seen_acked_stops: BTreeSet<String> = BTreeSet::new();
+            let mut stopped_to_tell: Vec<String> = Vec::new();
             for stop_id in &request.confirmed_stop_ids {
                 if seen_acked_stops.insert(stop_id.clone()) {
                     acked_stop_ids.push(stop_id.clone());
@@ -2781,9 +3122,13 @@ impl Host {
                         job.stop_confirmed_at.get_or_insert(now_ms);
                         if job.state == RemoteJobState::Sent {
                             job.state = RemoteJobState::Stopped;
+                            stopped_to_tell.push(job.id.clone());
                         }
                     }
                 }
+            }
+            for id in stopped_to_tell {
+                wake_personal |= tell_stopped(assistant, link_id, &id, &link_name, now_ms);
             }
 
             // Apply reports one by one, processing Status snapshots ahead of Result/Question
@@ -2857,12 +3202,17 @@ impl Host {
                             unknown_cost_turns,
                         };
                         let was_refused = job.state == RemoteJobState::Refused;
+                        let was_stopped = job.state == RemoteJobState::Stopped;
                         match job.apply_status_update(update) {
                             Ok(_) => {
                                 confirmed_report_ids.push(report_id);
                                 if !was_refused && job.state == RemoteJobState::Refused && job.stop_requested_at.is_none() {
                                     let id = job.id.clone();
                                     wake_personal |= tell_refused(assistant, &id, &link_name, now_ms);
+                                } else if !was_stopped && job.state == RemoteJobState::Stopped && job.stop_requested_at.is_some() {
+                                    job.stop_confirmed_at.get_or_insert(now_ms);
+                                    let id = job.id.clone();
+                                    wake_personal |= tell_stopped(assistant, link_id, &id, &link_name, now_ms);
                                 }
                             }
                             Err(_) => rejected_report_ids.push(report_id),
@@ -2976,6 +3326,11 @@ impl Host {
                                 {
                                     job_mut.open_question_requests.insert(q_req.clone());
                                 }
+                                let notice_text = remote_job_question_notice_line(
+                                    assistant,
+                                    &assistant.remote_jobs[job_idx],
+                                    &link_name,
+                                );
                                 // Save question receipt and outside-text update/notice together!
                                 let attributed = format!("From {link_name}:\n{text}");
                                 assistant.post_outside(
@@ -2997,7 +3352,7 @@ impl Host {
                                 });
                                 if crate::personal_worker::notify::save_notice(
                                     assistant,
-                                    format!("A worker on {link_name} has a question for you."),
+                                    notice_text,
                                     Some(jid),
                                     true,
                                     format!("remote-question:{job_id}:{receipt_id}"),
@@ -5715,7 +6070,22 @@ impl Host {
             created_at: now(),
         });
         self.store().save_personal_link_keys(&ledger)?;
-        Ok(LinkKeyInfo { link_id, public_id })
+        Ok(LinkKeyInfo { link_id, public_id, folder: None })
+    }
+
+    /// `personal_link_key`, with the folder for Alfred's own commands made ready here.
+    pub(crate) fn personal_link_key_for(
+        &self,
+        assistant_id: &str,
+        assistant_host_id: &str,
+        folder: Option<&str>,
+    ) -> Result<LinkKeyInfo, String> {
+        let folder = folder
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+            .map(crate::personal_settings::expand_local_folder)
+            .transpose()?;
+        Ok(LinkKeyInfo { folder, ..self.personal_link_key(assistant_id, assistant_host_id)? })
     }
 
     /// Daemon-internal helper (never a command): read the 32-byte Ed25519 seed

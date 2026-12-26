@@ -71,7 +71,7 @@ test('linking for threads runs key -> remote link -> local allow and passes carr
   const log = [];
   const caps = [PERSONAL_MACHINE_THREADS_CAPABILITY];
   const local = fakeBackend('local', log, {
-    personal_link_key: () => ({ linkId: 'link-1', publicId: 'a'.repeat(64) }),
+    personal_link_key: (args) => ({ linkId: 'link-1', publicId: 'a'.repeat(64), folder: args.folder.replace('~', '/Users/me') }),
     personal_machine_allow: (args) => ({ hostId: 'pc-1', assistantId: args.assistantId, assistantHostId: args.assistantHostId, folder: args.folder }),
   }, caps);
   const vps = fakeBackend('vps', log, {
@@ -83,7 +83,7 @@ test('linking for threads runs key -> remote link -> local allow and passes carr
     assistantId: 'a1',
     assistantHostId: 'vps',
     localHostId: 'pc-1',
-    folder: '/Users/me/apex-deck',
+    folder: '~/apex-assistant',
     alfredEndpointId: 'b'.repeat(64),
     alfredAddrs: ['127.0.0.1:41641'],
     localName: 'PC',
@@ -99,7 +99,7 @@ test('linking for threads runs key -> remote link -> local allow and passes carr
     assistantId: 'a1',
     hostId: 'pc-1',
     name: 'PC',
-    folder: '/Users/me/apex-deck',
+    folder: '/Users/me/apex-assistant',
     linkId: 'link-1',
     carrierId: 'a'.repeat(64),
     os: 'windows',
@@ -107,7 +107,7 @@ test('linking for threads runs key -> remote link -> local allow and passes carr
   assert.deepEqual(log[2][2], {
     assistantId: 'a1',
     assistantHostId: 'vps',
-    folder: '/Users/me/apex-deck',
+    folder: '/Users/me/apex-assistant',
     linkId: 'link-1',
     alfredEndpointId: 'b'.repeat(64),
     alfredAddrs: ['127.0.0.1:41641'],

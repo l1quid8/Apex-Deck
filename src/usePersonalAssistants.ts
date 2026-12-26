@@ -276,6 +276,9 @@ export class PersonalAssistantsCollection {
     const localRoute = localHost && !this.options.offlineHost(localHost.id)
       ? (() => { try { return this.options.hostBackend(localHost.id); } catch { return undefined; } })()
       : undefined;
+    const localBackend = localRoute && !localRoute.demo && (typeof window === "undefined" || Boolean(window.apexDeck))
+      ? localRoute
+      : undefined;
     const remoteHostEntry = this.options.hosts.find(h => h.id === row.routeHostId);
     const machineThreadsProblem = remoteHostEntry?.remote
       ? machineThreadsUpdateLine(localRoute, localHost?.name ?? LOCAL_HOST_NAME, route, hostName)
@@ -375,6 +378,7 @@ export class PersonalAssistantsCollection {
       cancelSchedule: scheduleId => after("personal_schedule_cancel", { requestId: request(), scheduleId }),
       seeNotices: () => after("personal_notices_seen", { upTo: Date.now() }),
       localHostId: this.localHostId,
+      localBackend,
       machineThreadsProblem,
       linkThisMac: async folder => {
         need(); const mac = this.options.hosts.find(h => !h.remote); if (!mac || this.options.offlineHost(mac.id)) throw new Error(`${LOCAL_HOST_NAME}'s Deck isn't running.`);

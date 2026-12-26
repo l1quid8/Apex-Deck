@@ -12,7 +12,19 @@ import type { ProjectMemoryApi } from "./projectMemory.ts";
 export type PersonalLegacyMarker = { sourceSha256: string; importedAtMs: number; originalId?: string; originalStatus?: string; verified: false };
 export type PersonalMessage = { id: string; role: "human" | "assistant" | "system"; kind: "chat" | "approval" | "result" | "update" | "helper" | "notice" | "delegation_failed"; text: string; at: number; taskId?: string; eventId?: string; reactions?: string[]; legacy?: PersonalLegacyMarker; stepCount?: number; nextSteps?: string[]; /** Drawn as a card. Only the host sets it. */ card?: AlfredCard };
 /** Alfred's saved policy, home and cards, as the host sends them (crates/apex-host/src/alfred). */
-export type { AlfredAsk, AlfredAttention, AlfredPolicyPatch } from "./generated/protocol";
+export type { AlfredAsk, AlfredAttention, AlfredPolicyPatch, AllowedRemoteProject, RemoteProjectInfo, RemoteProjectTools } from "./generated/protocol";
+export type MachineAllow = {
+  hostId: string;
+  assistantId: string;
+  assistantHostId: string;
+  folder: string;
+  linkId?: string;
+  alfredEndpointId?: string | null;
+  alfredAddrs?: string[];
+  projects?: import("./generated/protocol").AllowedRemoteProject[];
+};
+export type MachineAllows = { allows: MachineAllow[] };
+export type DisallowReceipt = { removed: boolean; cancelledTasks: string[]; detachedTasks: string[] };
 type AlfredAskId = import("./generated/protocol").AlfredAsk;
 type AlfredAttentionId = import("./generated/protocol").AlfredAttention;
 export type AlfredPolicy = { alwaysAsk: AlfredAskId[]; preferences: { id: string; text: string; createdAt: number }[]; attention: AlfredAttentionId; urgentThroughQuiet: boolean; brief: { on: boolean; at: string }; lastBriefDay: number };
@@ -122,7 +134,7 @@ export type PersonalAssistantRecord = PersonalSettings & {
   events?: { id: string; requestId: string; state: 'received' | 'processing' | 'held' | 'done' | 'failed'; error?: string; source?: { kind: string; text?: string }; receivedAt?: number }[];
   permissions?: {revision:number;grants:CapabilityGrant[];audit?:{actor:string;thread:string;request:string;operationHash:string;capability:AssistantCapability;grantIds:string[];revision:number;at:number;result:string}[]};
   rules?: StandingRule[]; facts?: Fact[]; schedules?: Schedule[]; notices?: Notice[]; costs?: CostEntry[];
-  machines?: { hostId: string; name: string; folder: string; lastSeen?: number; linkId?: string; threadsCapable?: boolean }[];
+  machines?: { hostId: string; name: string; folder: string; lastSeen?: number; linkId?: string; os?: string; projects?: import("./generated/protocol").RemoteProjectInfo[]; threadsCapable?: boolean }[];
 };
 
 /** Versioned transaction: callers retain the revision from their editor draft. */
@@ -212,6 +224,8 @@ export type PersonalLane = {
   unlinkMachine?(hostId: string): Promise<void>;
   /** This Mac's host id, when known, to tell whether it's linked. */
   localHostId?: string;
+  /** This computer's own backend on desktop, so local machine permissions work while Alfred's host is offline. */
+  localBackend?: Backend;
   connectors?(): Promise<ConnectorState[]>;
   /** Sendblue (iMessage): a second way to reach this assistant, one owner per line. */
   sendblue?(): Promise<SendblueStatus>;
@@ -279,7 +293,7 @@ export const ASSISTANT_FOLDER = "~/apex-assistant-slice";
 export const PERSONAL_MACHINE_THREADS_CAPABILITY = "personal_machine_threads_v1";
 
 type Allow = { hostId: string; assistantId: string; assistantHostId: string; folder: string };
-type LinkKeyInfo = { linkId: string; publicId: string };
+type LinkKeyInfo = { linkId: string; publicId: string; folder?: string };
 type CommandResult = { exitCode: number; output: string };
 
 /** Update prompt when either side explicitly lacks `personal_machine_threads_v1`. */
@@ -345,13 +359,15 @@ export async function linkThisMachineForThreadsOn({
   if (!alfredEndpointId.trim()) {
     throw new Error(`Pair with ${remoteName} before linking this machine for threads.`);
   }
-  const key = await local.call<LinkKeyInfo>("personal_link_key", { assistantId, assistantHostId });
+  const key = await local.call<LinkKeyInfo>("personal_link_key", { assistantId, assistantHostId, folder });
+  // The host must save the folder the way this machine writes it, or every command is refused.
+  const at = key.folder ?? folder;
   assertOwner();
   const linked = await vps.call<{ assistant: PersonalAssistantRecord }>("personal_machine_link", {
     assistantId,
     hostId: localHostId,
     name: localName,
-    folder,
+    folder: at,
     linkId: key.linkId,
     carrierId: key.publicId,
     os,
@@ -361,7 +377,7 @@ export async function linkThisMachineForThreadsOn({
     await local.call<Allow>("personal_machine_allow", {
       assistantId,
       assistantHostId,
-      folder,
+      folder: at,
       linkId: key.linkId,
       alfredEndpointId,
       alfredAddrs,

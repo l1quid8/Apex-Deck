@@ -431,6 +431,9 @@ pub enum Command {
     PersonalLinkKey {
         assistant_id: String,
         assistant_host_id: String,
+        /// Where the assistant's own commands will run; comes back as this machine writes it.
+        #[serde(default)]
+        folder: Option<String>,
     },
     /// Machine-carrier sync; accepted ONLY on an authenticated `Trust::Machine` connection.
     PersonalMachineSync {
@@ -2879,13 +2882,14 @@ impl Host {
             PersonalLinkKey {
                 assistant_id,
                 assistant_host_id,
+                folder,
             } => {
                 if from_device {
                     return Err("Machine link keys can only be read on this machine itself.".into());
                 }
                 let host = Arc::clone(self);
                 reply(
-                    blocking(move || host.personal_link_key(&assistant_id, &assistant_host_id))
+                    blocking(move || host.personal_link_key_for(&assistant_id, &assistant_host_id, folder.as_deref()))
                         .await?,
                 )
             }

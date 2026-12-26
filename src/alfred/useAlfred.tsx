@@ -2,6 +2,7 @@
  * Every change saves at once on the host and offers Undo. Nothing here keeps its own copy of a setting. */
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Backend } from "../backend.ts";
+import { LOCAL_HOST_NAME } from "../hostFacts.ts";
 import type { AlfredAsk, AlfredAttention, AlfredPolicy, AlfredPolicyPatch, PersonalAssistantRecord, PersonalLane, PersonalWorkspaceConfigure } from "../personalAssistant.ts";
 import type { AvatarSelection } from "../assistantAvatar.ts";
 import type { ParticipantConfig } from "../types.ts";
@@ -28,7 +29,7 @@ export const DEFAULT_POLICY: AlfredPolicy = { alwaysAsk: ["send", "delete"], pre
 
 export type PageId = "main" | "photo" | "exceptions" | "interruptions" | "connections" | "github" | "google" | "imessage" | "mac" | "advanced";
 export const PARENT: Record<PageId, PageId | null> = { main: null, photo: "main", exceptions: "main", interruptions: "main", connections: "main", github: "connections", google: "connections", imessage: "connections", mac: "connections", advanced: "main" };
-export const TITLE: Record<PageId, string> = { main: "Settings", photo: "Photo", exceptions: "Exceptions", interruptions: "Quiet hours and daily brief", connections: "Connections", github: "GitHub", google: "Google", imessage: "iMessage", mac: "This Mac", advanced: "Advanced" };
+export const TITLE: Record<PageId, string> = { main: "Settings", photo: "Photo", exceptions: "Exceptions", interruptions: "Quiet hours and daily brief", connections: "Connections", github: "GitHub", google: "Google", imessage: "iMessage", mac: LOCAL_HOST_NAME ?? "This Mac", advanced: "Advanced" };
 /** Where the chat home's own links go. "calls" is the app's shared voice settings. */
 export type Place = "settings" | "memory" | "watches" | "actions" | "notices" | "calls";
 /** The small message after a change. `undo` puts back exactly what that change replaced. */

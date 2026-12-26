@@ -801,17 +801,22 @@ impl crate::Host {
         let project = draft.project.as_ref().map(|p| {
             let label = choices.project_label(p);
             if choices.is_remote(p) {
-                format!("{label} on {}", choices.machine_name(&p.host_id))
+                format!("{label} on {}", crate::personal_remote::machine_phrase(&choices.machine_name(&p.host_id)))
             } else {
                 label
             }
         }).unwrap_or_default();
-        let title = match destination {
+        let raw_title = match destination {
             Some(d) if d.new_thread => d.new_thread_title.clone().unwrap_or_default(),
             Some(d) => d.thread_id.as_deref().and_then(|id| {
                 draft.project.as_ref().and_then(|p| choices.thread_in(p, id)).or_else(|| choices.thread(id))
             }).map(|t| t.2.clone()).unwrap_or_default(),
             None => String::new(),
+        };
+        let title = if draft.project.as_ref().is_some_and(|p| choices.is_remote(p)) {
+            crate::personal_remote::clean_job_title(&raw_title)
+        } else {
+            raw_title
         };
         let place = if starting { format!("**{title}**") } else { title };
         let access = if draft.mode == TaskMode::ReadOnly { "read-only" } else { "can edit files" };

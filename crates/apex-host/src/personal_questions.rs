@@ -160,9 +160,13 @@ impl Host {
                     && j.run_id.as_deref() == Some(target.run_id.as_str())
                     && j.open_question_requests.contains(&target.request)
             })?;
+            let machine = crate::personal_remote::remote_machine_name(asst, &job.host_id);
+            let place = crate::personal_remote::machine_phrase(&machine);
             return Some(serde_json::json!({
                 "remote": true,
                 "hostId": job.host_id,
+                "machine": machine,
+                "machinePhrase": place,
                 "roomId": target.room_id,
                 "request": target.request,
             }));

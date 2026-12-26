@@ -164,7 +164,7 @@ pub(crate) fn kind_of(assistant: &PersonalAssistant, fingerprint: &str, urgent: 
         "todo-reminder" | "brief" => Kind::Reminder,
         "failed" if repeats() => Kind::Watch,
         "deadline" | "blocked" | "failed" | "at-risk" | "watchdog" | "job-failed" | "remote-failed" | "remote-expired" => Kind::Trouble,
-        "job-done" | "remote-done" | "consolidated" => Kind::Finished,
+        "job-done" | "remote-done" | "remote-stopped" | "consolidated" => Kind::Finished,
         "progress" => Kind::Progress,
         "result" if repeats() => Kind::Watch,
         "result" if task().is_some_and(|task| task.status == TaskStatus::Failed) => Kind::Trouble,
@@ -197,15 +197,16 @@ pub(crate) fn job_report(assistant: &mut PersonalAssistant, task: &AssistantTask
 
 /// The same news about a job on another machine. `receipt` names the run it is about.
 pub(crate) fn remote_job_report(assistant: &mut PersonalAssistant, job: &str, machine: &str, receipt: &str, outcome: Option<JobStatus>, at: u64) -> bool {
-    let (prefix, words, urgent) = match outcome {
-        Some(JobStatus::NeedsYou) => ("remote-needs", "needs you", true),
-        Some(JobStatus::Failed | JobStatus::Interrupted) => ("remote-failed", "didn't finish", true),
-        Some(JobStatus::ReadyForReview | JobStatus::Done) => ("remote-done", "is done", false),
-        _ => return false,
+    let Some(outcome) = outcome else { return false };
+    let Some((prefix, text, urgent)) = assistant
+        .remote_jobs
+        .iter()
+        .find(|saved| saved.id == job)
+        .and_then(|saved| crate::personal_remote::remote_job_notice_line(assistant, saved, machine, outcome))
+    else {
+        return false;
     };
-    let Some(saved) = assistant.remote_jobs.iter().find(|saved| saved.id == job) else { return false };
-    let asked: String = saved.original_request.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
-    notify::notify(assistant, format!("A job on {machine} {words}: {asked}"), Some(job.to_owned()), urgent, format!("{prefix}:{job}:{receipt}"), at)
+    notify::notify(assistant, text, Some(job.to_owned()), urgent, format!("{prefix}:{job}:{receipt}"), at)
 }
 
 /// Whatever a watch wrote since `since` messages were counted is a hit.

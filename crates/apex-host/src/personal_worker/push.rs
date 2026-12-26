@@ -109,10 +109,31 @@ fn grouped_payloads(host: &str, assistant: &str, name: &str, local_only: bool, n
     for notice in notices.iter().filter(|notice| !notice.fingerprint.starts_with("thread-")) {
         if let Some(question) = &notice.question {
             let Some(live) = pending(question) else { continue };
-            let mut payload = notice_payload(host, assistant, name, "A worker has a question for you.");
+            let is_remote = live.get("remote").and_then(|v| v.as_bool()) == Some(true);
+            let body = if is_remote && !local_only {
+                if let Some(place) = live
+                    .get("machinePhrase")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    format!("A worker on {place} has a question for you. Open Deck on {place}.")
+                } else if let Some(machine) = live
+                    .get("machine")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    let place = crate::personal_remote::machine_phrase(machine);
+                    format!("A worker on {place} has a question for you. Open Deck on {place}.")
+                } else {
+                    "A worker on another machine has a question for you. Open Deck there.".to_owned()
+                }
+            } else {
+                "A worker has a question for you.".to_owned()
+            };
+            let mut payload = notice_payload(host, assistant, name, &body);
             payload["question"] = json!(question);
             payload["aps"]["category"] = json!("apex.question.open");
-            if !local_only {
+            if !local_only && !is_remote {
                 add_question_actions(&mut payload, &live);
             }
             payloads.push(payload);
@@ -267,5 +288,37 @@ mod tests {
         let vpstest = crate::personal::PushDevice { token: "e".repeat(64), added_at: 5, topic: Some("dev.apexdeck.phone.vpstest".into()) };
         assert_eq!(super::device_topic(&vpstest, &config), None);
         assert!(!super::supported_topic("dev.apexdeck.phone.vpstest"));
+    }
+
+    // Remove `&& !is_remote` or the `is_remote && !local_only` body branch in `grouped_payloads` in push.rs to make this fail.
+    #[test]
+    fn remote_worker_question_has_no_quick_answers_and_names_machine() {
+        let target = crate::personal_questions::WorkerQuestionNotice {
+            host_id: "pc".into(), room_id: "room-1".into(), task_id: "job-1".into(),
+            run_id: "run-1".into(), request: "req-1".into(),
+        };
+        let notice: crate::personal::Notice = serde_json::from_value(serde_json::json!({
+            "id": "n-1", "text": "A worker in apex-deck on your PC has a question for you.", "urgent": true,
+            "at": 1, "deliverAt": 1, "fingerprint": "remote-question:job-1:r1", "question": target,
+        })).unwrap();
+        // Even if questions were attached, a remote worker question must never emit quick-answer buttons.
+        let remote_live = serde_json::json!({
+            "remote": true,
+            "hostId": "pc",
+            "machine": "PC",
+            "machinePhrase": "your PC",
+            "questions": [{"question": "Deploy?", "options": [{"label": "Yes"}, {"label": "No"}]}],
+        });
+        let payloads = super::grouped_payloads("vps", "alfred", "Alfred", false, &[notice.clone()], |_| Some(remote_live.clone()));
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["aps"]["category"], "apex.question.open");
+        assert!(payloads[0].get("choiceLabels").is_none());
+        let body = payloads[0]["aps"]["alert"]["body"].as_str().unwrap();
+        assert!(body.contains("your PC") && body.contains("Open Deck on your PC"), "{body}");
+
+        let private_payloads = super::grouped_payloads("vps", "alfred", "Alfred", true, &[notice], |_| Some(remote_live.clone()));
+        assert_eq!(private_payloads[0]["aps"]["category"], "apex.question.open");
+        assert!(private_payloads[0].get("choiceLabels").is_none());
+        assert_eq!(private_payloads[0]["aps"]["alert"]["body"], "A worker has a question for you.");
     }
 }

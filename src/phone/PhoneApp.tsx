@@ -53,7 +53,7 @@ import { ApprovalCard } from "../ApprovalCard";
 import { Avatar } from "../Avatar";
 import { createAssistantAvatarApi } from "../assistantAvatar";
 import { AlfredQuestionSheet } from "./AlfredQuestionSheet";
-import { linkedQuestionForm, missingQuestionThread, missingThreadNotice, notificationDecision, sameNotificationChoice, taskQuestionLinks, type AlfredQuestionLink } from "./alfredQuestion";
+import { isRemoteWorkerQuestion, linkedQuestionForm, missingQuestionThread, missingThreadNotice, notificationDecision, remoteQuestionLine, sameNotificationChoice, taskQuestionLinks, type AlfredQuestionLink } from "./alfredQuestion";
 import { assistantIdentityKey } from "../assistantIdentity";
 import { assistantDisplayName } from "../assistantName";
 import { ApexAgentSources } from "../ApexAgentSources";
@@ -1530,7 +1530,14 @@ export function PhoneApp() {
   const waitingTaskCount = taskRows.filter(row => row.group === "waiting").length;
   const handoffTasks = phoneHandoffTasks(taskRows, visibleAssistantRegistry, personal?.assistant ? {hostId:personal.assistant.hostId,assistantId:personal.assistant.id} : null);
   const handoffDetail = tab === "alfred" ? taskRows.find(row => row.key === handoffDetailKey) : undefined;
-  const linkedWorkerHost = questionLink && personal?.assistant && !personal.offline && personalRef
+  const remoteQuestionLink = questionLink && personal?.assistant && isRemoteWorkerQuestion(questionLink, personal.assistant.hostId)
+    && (personal.assistant.machines?.some(machine => machine.hostId === questionLink.hostId)
+      || !hosts.some(candidate => {
+        const status = candidate.connection.get().status;
+        return status.kind === "connected" && status.hostId === questionLink.hostId;
+      }))
+    ? questionLink : null;
+  const linkedWorkerHost = questionLink && !remoteQuestionLink && personal?.assistant && !personal.offline && personalRef
     && assistantIdentityKey(questionLink.assistant) === assistantIdentityKey(personalRef)
     ? hosts.find(candidate => {
       const status = candidate.connection.get().status;
@@ -4413,7 +4420,7 @@ export function PhoneApp() {
         {tab === "alfred" ? (
           <main className="ph-alfred" inert={covered}>
             {questionLink && !linkedWorkerHost && <div className="ph-question-route" role="status">
-              Connecting to the worker thread… <button type="button" onClick={() => setQuestionLink(null)}>Dismiss</button>
+              {remoteQuestionLink ? remoteQuestionLine(remoteQuestionLink, personal?.assistant?.machines) : "Connecting to the worker thread…"} <button type="button" onClick={() => setQuestionLink(null)}>Dismiss</button>
             </div>}
             {showAlfredConversation ? <ApexAgentAll
               thinkingIndicator={thinkingIndicator}

@@ -10,6 +10,7 @@ import type { PersonalLane } from "../../personalAssistant.ts";
 import { pathPrompt } from "../../typedPath.ts";
 import { Button, Confirm, Group, Note, Row, Status, Switch } from "../kit.tsx";
 import { short, useAlfred } from "../useAlfred.tsx";
+import Machines from "./Machines.tsx";
 import "./Mac.css";
 
 const DEFAULT_FOLDER = "~/apex-assistant";
@@ -55,6 +56,7 @@ export default function Mac() {
   const livesHere = !!lane.localHostId && (lane.ref?.hostId ?? record.hostId) === lane.localHostId;
   // Only the computer itself can let an assistant in, and one that already runs here needs no link.
   const linkable = !phone && !livesHere && !!lane.linkThisMac;
+  const threadLinked = !!mine?.linkId;
   const granted = record.allowedFolders ?? [];
   const [path, setPath] = useState("");
   const available = (record.projects ?? []).map(b => b.project).filter(project =>
@@ -110,10 +112,14 @@ export default function Mac() {
   const readOnly = access === "read" ? "Read only is on, so it can't run or change anything." : undefined;
 
   return <>
-    {linkable ? <Group note={`Commands for ${here} run here. Nothing moves to another computer.`}>
+    {!linkable && <Group note={phone ? "To let it work on another computer, open Deck on that computer." : undefined}>
+      <Row label={`${name} runs on ${phone ? machineName : here}`} note={readOnly} />
+    </Group>}
+    <Machines />
+    {linkable && !threadLinked && <Group note={`Single commands for ${here} run in this folder. Nothing moves to another computer.`}>
       <div ref={top}>
-        <Row label={`Let ${name} work on ${here}`} note={readOnly}>
-          <Switch label={`Let ${name} work on ${here}`} on={!!mine} disabled={!!mine && !lane.unlinkMachine} onChange={(on) => { if (!on) setAsking(!asking); else if (value.trim()) { void link(value.trim()).then((ok) => { if (ok) setDraft(null); }); } }} />
+        <Row label={`Single commands on ${here}`} note={readOnly}>
+          <Switch label={`Single commands on ${here}`} on={!!mine} disabled={!!mine && !lane.unlinkMachine} onChange={(on) => { if (!on) setAsking(!asking); else if (value.trim()) { void link(value.trim()).then((ok) => { if (ok) setDraft(null); }); } }} />
         </Row>
       </div>
       {asking && mine && <div ref={confirm} className="al-mac-confirm" onKeyDown={escape(closeAsk)}>
@@ -125,8 +131,6 @@ export default function Mac() {
       {!mine ? <Row label="Folder" htmlFor="al-mac-folder" stacked>{box((e) => e.preventDefault())}</Row>
         : editing ? <Row label="Its own folder" htmlFor="al-mac-folder" stacked>{box((e) => { e.preventDefault(); done(true); })}</Row>
         : <Row label="Its own folder" note={<span className="al-mac-path">{short(draft ?? mine.folder)}</span>}><div ref={change}><Button label="Change folder" onClick={() => setEditing(true)}>Change…</Button></div></Row>}
-    </Group> : <Group note={phone ? "To let it work on another computer, open Deck on that computer." : undefined}>
-      <Row label={`${name} runs on ${phone ? machineName : here}`} note={readOnly} />
     </Group>}
     <Group note="These limit which folders it can work in, even with Full access. Seeing a thread, or starting a new project thread, doesn't add one.">
       <Row label={`Folders you've allowed${linkable ? ` on ${machineName}` : ""}`} note={granted.length
@@ -152,7 +156,7 @@ export default function Mac() {
         <Button onClick={() => setBrowsing(true)}>Open browser / Take over</Button>
       </Row>}
     </Group>
-    {linkable && !mine && <Note>Turn the switch on to use the folder above.</Note>}
+    {linkable && !mine && !threadLinked && <Note>Turn the switch on for single commands in the folder above.</Note>}
     {browsing && <BrowserDialog lane={lane} onClose={() => setBrowsing(false)} />}
   </>;
 }
