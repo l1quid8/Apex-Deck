@@ -590,6 +590,7 @@ async fn test_13_window_closed_daemon_carries_projects_jobs_and_receipts() {
                 receipt_id: "run-13:done".into(),
                 run_id: Some("run-13".into()),
                 accepted_at,
+                outcome: None,
                 text: "Finished fixing build on PC.".into(),
             },
         )
@@ -1481,6 +1482,7 @@ async fn test_fix_7_host_events_do_not_wake_links_while_inbox_change_wakes_immed
                 receipt_id: "rc-wake-7".into(),
                 run_id: None,
                 accepted_at: None,
+                outcome: None,
                 text: "Immediate wake".into(),
             },
         )

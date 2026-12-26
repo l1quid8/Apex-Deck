@@ -2319,6 +2319,9 @@ export type Command = {
   args: {
     assistantHostId: string;
     assistantId: string;
+    /** The link and projects this window last read; a change made since is never overwritten. */
+    expectedLinkId: string;
+    expectedProjects: Array<AllowedRemoteProject>;
     projects: Array<AllowedRemoteProject>;
   };
   cmd: "personal_remote_projects_set";
@@ -5238,6 +5241,9 @@ export interface Commands {
   personal_remote_projects_set: {
     assistantHostId: string;
     assistantId: string;
+    /** The link and projects this window last read; a change made since is never overwritten. */
+    expectedLinkId: string;
+    expectedProjects: Array<AllowedRemoteProject>;
     projects: Array<AllowedRemoteProject>;
   };
   personal_reply_cancel: {
