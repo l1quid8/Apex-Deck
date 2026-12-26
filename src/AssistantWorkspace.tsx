@@ -25,6 +25,7 @@ export function AssistantWorkspace({lane,backend,section,onNavigate,onOpenPlace,
  const [settingsVisited,setSettingsVisited]=useState(section==='settings');
  useEffect(()=>{if(section==='settings')setSettingsVisited(true);},[section]);
  const status=assistantStatus({offline:!!lane.offline,paused:!!record?.paused,personalTasks:record?.tasks??[],delegatedTasks});
+ const offlineInHeader=section==='chat'&&status.state==='offline';
  const voiceState=(typeof useSyncExternalStore==='function'&&typeof voiceController!=='undefined')?useSyncExternalStore(voiceController.subscribe,voiceController.getState):{status:'off' as const,muted:false,startedAt:undefined,scope:undefined};
  const inCall=!!(voiceState.scope&&voiceState.scope.hostId===ref.hostId&&voiceState.scope.roomId===`assistant:${ref.assistantId}`&&!['off','error','setup'].includes(voiceState.status));
  const backLabel=({chat:'Chat',projects:'Projects & access',settings:'Settings',memory:'Memory',notices:'Notifications',scheduled:'Watches and schedules',actions:'Recent actions'} as const)[previousSection];
@@ -32,6 +33,7 @@ export function AssistantWorkspace({lane,backend,section,onNavigate,onOpenPlace,
  const pause=async()=>{if(!lane.pause||pending)return;setPending(true);setError('');try{await lane.pause(!record?.paused);}catch(cause){setError(String(cause instanceof Error?cause.message:cause));}finally{setPending(false);}};
  return <section className="assistant-workspace" aria-label={`${lane.name} workspace`}>
   <header className="assistant-workspace-head">
+   {offlineInHeader&&<span className="assistant-context-label" role="status" title={lane.hostName}>{status.label} · <bdi>{lane.hostName}</bdi></span>}
    {lane.currentThread&&<span className="assistant-context-label" role="status" title={lane.currentThread.title}>Context: {lane.currentThread.title}</span>}
    <div className="assistant-strip-right">
     {callControls}
@@ -48,7 +50,7 @@ export function AssistantWorkspace({lane,backend,section,onNavigate,onOpenPlace,
         <Clock since={voiceState.startedAt}/>
         <span className="sr-only" role="status">{voiceState.muted?`Muted · ${lane.name} can still talk`:`Listening · ${lane.name}`}</span>
        </span>
-      ) : (
+      ) : !offlineInHeader && (
        <span className="assistant-session-status" data-state={status.state}>{status.label}</span>
       )}
      </span>

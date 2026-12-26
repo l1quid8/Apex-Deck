@@ -1016,15 +1016,18 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   // The Host handles one personal reply at a time and accepts the next message immediately.
   const personalReplyInProgress = phoneTab && !personal?.offline && assistant?.events?.some(event =>
     event.state === 'processing' && (event.source?.kind === 'human' || event.source?.kind === 'internal'));
-  const queueCopy = personalReplyInProgress && composerDestination === PERSONAL && !selectedTaskContext && !globalReply
-    && !('command' in parseComposer(text.trim())) ? phoneQueueCopy(conversationName) : null;
+  const personalDraft = !selectedTaskContext && !globalReply && composerLane === PERSONAL;
+  const phoneMessage = phoneTab && personalDraft && !('command' in parseComposer(text.trim()));
+  const queueCopy = personalReplyInProgress && phoneMessage && composerDestination === PERSONAL
+    ? phoneQueueCopy(conversationName) : null;
+  const canQueueOffline = phoneMessage && personal?.queueMessage && !attachmentState.held && !attachmentState.pending && !attachmentState.hasErrors;
   const composerPlaceholder = firstRun ? `Give ${personal!.name} its first brief`
     : selectedTaskContext ? 'Reply to this task…'
     : queueCopy?.placeholder ?? (composerDestination === PERSONAL ? `Message ${personal!.name}…` : 'Ask about any project…');
 
   const sendDisabled = busy || (!text.trim() && !hasFiles) || attachmentState.pending || attachmentState.hasErrors || (!selectedTaskContext && !target && !globalReply);
   const hasDraftContent = !!text.trim() || hasFiles || attachmentState.pending || attachmentState.hasErrors;
-  const phoneMic = phone && !phoneTab && !embedded && !!personal && !!assistant && !selectedTaskContext && !globalReply && composerLane === PERSONAL && !hasDraftContent;
+  const phoneMic = phone && !phoneTab && !embedded && !!personal && !!assistant && personalDraft && !hasDraftContent;
   const showDictateMic = phoneTab && !embedded && !!speech?.canListen && !calling && (!phoneCall?.live || !hasDraftContent);
   const showPhoneSend = phoneTab ? (!dictating && (hasDraftContent || (!showDictateMic && !phoneCall?.live))) : !phoneMic;
   useLayoutEffect(() => {
@@ -1388,7 +1391,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       {embedded&&<VoiceCallBar settings={voice.settings} candidates={voice.candidates} who={voice.who}/>}
       {selectedTaskContext && <div className="assistant-composer-heading"><strong>{selectedTaskContext.project} · {selectedTaskContext.label}</strong><button type="button" onClick={() => { setDraftTaskContext(null); setFocus(null); setDraftFallback(null); onClearTaskContext?.(); }}>New message</button></div>}
       <ApexAgentReplyQuote quotes={replyQuotes} onClear={() => setReplyQuotes([])} onRemove={(index) => setReplyQuotes((list) => list.filter((_, i) => i !== index))} />
-      {!selectedTaskContext && !globalReply && composerLane === PERSONAL && (availableDesign || attachedDesign) && <div className="assistant-composer-heading">
+      {personalDraft && (availableDesign || attachedDesign) && <div className="assistant-composer-heading">
         {attachedDesign ? <><span title={attachedDesign.cwd}>Attached · {attachedDesign.designPath}</span><button type="button" disabled={busy} onClick={() => setAttachedDesign(null)}>Remove</button></> :
           <button type="button" disabled={busy} title={`Share ${availableDesign?.cwd}/${availableDesign?.path} with Alfred and workers on this request`} onClick={() => {
             if (!personal?.designRoute || !personal.ref || !availableDesign) return;
@@ -1397,7 +1400,9 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
           }}>Attach design · {availableDesign?.path}</button>}
       </div>}
       {phone && planOn && <ComposerPlanControl onPlan={()=>setPlanOn(false)}/>}
-      {homeEnabled && phone && <Pill phone />}
+      {phoneTab && personalDraft && personal?.offline
+        ? <div className="alfred-offline" role="status">{canQueueOffline ? 'Offline · Messages queue here' : 'Offline'}</div>
+        : homeEnabled && phone && <Pill phone />}
       {composerToolsView}
       {homeEnabled && !phone && <Pill />}
       <div className="apex-agent-all-compose-row" hidden={embedded || (phone && !!assistant && composerLane === PERSONAL && !globalReply && lanes.length <= 1 && !selectedTaskContext && !attachmentLane && !replyQuotes.length)}><small className="apex-agent-muted apex-agent-all-destination">{selectedTaskContext ? `Reply to ${selectedTaskContext.project} · ${selectedTaskContext.label}` : globalReply ? 'About all projects' : (attachmentLane ?? replyQuotes[0]?.laneId ?? target) === PERSONAL ? `To ${personalTag}` : attachmentLane || replyQuotes.length ? `About ${laneNames[attachmentLane ?? replyQuotes[0]!.laneId] ?? 'Project'} · fixed for this reply` : target ? `About ${laneNames[target]}` : ''}{!selectedTaskContext && lanes.length > 1 && !replyQuotes.length && !attachmentLane ? ' · name a project to switch' : ''}{attachmentState.paths.length ? ` · ${attachmentState.paths.length} attachment${attachmentState.paths.length === 1 ? '' : 's'}` : ''}</small>{!phone && <button className="primary apex-agent-all-send" disabled={sendDisabled}>{embedded?<><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-6 6 6-6 6 6"/></svg><span className="sr-only">{busy?'Sending…':'Send'}</span></>:busy ? 'Sending…' : 'Send'}</button>}</div>

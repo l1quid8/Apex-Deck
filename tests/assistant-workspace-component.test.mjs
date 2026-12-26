@@ -230,6 +230,15 @@ test('the session strip shows the name and the status word, not a runtime line',
  assert.equal(text(find(tree,n=>n.props?.className==='assistant-session-status')),'Ready');
  assert.doesNotMatch(text(tree),/deepseek-v4\.1-flash|projects/);
 });
+test('offline chat identifies its machine outside the closed workspace menu and keeps the thread context',()=>{
+ const lane={...headerLane(),hostName:'VPS 2',offline:true,currentThread:{title:'Notes'}};
+ const tree=header(lane);
+ const strip=find(tree,n=>n.type==='header');
+ const labels=strip.children.filter(n=>n?.props?.role==='status').map(text);
+ assert.deepEqual(labels,['Offline · VPS 2','Context: Notes']);
+ assert.equal(text(strip).match(/Offline/g)?.length,1);
+ assert.doesNotMatch(text(header({...lane,offline:false})),/Offline/);
+});
 test('there is no Chat/Work tab strip at all',()=>{
  assert.equal(find(header(headerLane()),n=>n.props?.role==='tablist'),null);
  assert.equal(find(header(headerLane()),n=>n.props?.role==='tab'),null);

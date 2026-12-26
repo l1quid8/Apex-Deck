@@ -288,7 +288,8 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
             states.push({stage,stable:panel.isConnected&&active===input&&active.form===form,
               focused:document.activeElement===active,value:active.value,caret:active.selectionStart,
               gap:box.top-last.getBoundingClientRect().bottom,height:box.height,top:panel.scrollTop,
-              field:active.offsetHeight,scrollHeight:panel.scrollHeight});
+              field:active.offsetHeight,scrollHeight:panel.scrollHeight,
+              status:form.querySelector('[role="status"].alfred-offline')?.innerText});
           };
           const route=async(online,home=true)=>{
             f.online=online;
@@ -302,6 +303,7 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
           input.focus();
           f.type('Short draft');
           await frame();
+          measure('legacy');
           input.setSelectionRange(3,3);
           await route(true);
           measure('connected');
@@ -311,8 +313,10 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
           f.type(input.value+'x');
           await frame();
           measure('continued');
+          f.personal.queueMessage=f.personal.send;
           await route(false);
           measure('disconnected');
+          delete f.personal.queueMessage;
           await route(true,false);
           measure('checking host');
           panel.dispatchEvent(new WheelEvent('wheel',{bubbles:true}));
@@ -335,7 +339,8 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         for(const state of reconnect) {
           assert.ok(state.stable&&state.focused,'reconnect preserves focus and the chat nodes '+JSON.stringify(state));
           const long='Follow up on the previous reply. '.repeat(6);
-          assert.equal(state.value,state.stage==='connected'?'Short draft':state.stage==='expanded'?long:long+'x');
+          assert.equal(state.value,['legacy','connected'].includes(state.stage)?'Short draft':state.stage==='expanded'?long:long+'x');
+          assert.equal(state.status,state.stage==='legacy'?'Offline':state.stage==='disconnected'?'Offline · Messages queue here':undefined,'show current delivery state in the open chat at '+state.stage);
           if(!['reading','resumed'].includes(state.stage)) assert.ok(state.gap>=-1&&state.gap<30,'latest reply above composer '+JSON.stringify(state));
         }
         const {connected,expanded,continued,reading,resumed}=Object.fromEntries(reconnect.map(row=>[row.stage,row]));
