@@ -86,7 +86,7 @@ import { useMySkills } from "./useMySkills";
 export const INSERT_COMPOSER_EVENT = "deck:insert-composer";
 import { createPortal } from "react-dom";
 import { ThreadDetails, type DetailsHost } from "./ThreadDetails";
-import type { Backend, KeyState } from "./backend";
+import type { Backend, KeyState, ProviderConnection } from "./backend";
 import { DEFAULT_LANDING_TEXTURE, keyNameFor, type LandingTextureSettings } from "./settings";
 import { LandingTexture } from "./landing/LandingTexture";
 import { DEEPSEEK_BASE_URL, providerEnabled, providerForConfig } from "./providers";
@@ -98,6 +98,9 @@ import { ModelSearchList, ProviderGrid, Segmented, versionBadge } from "./AgentP
 import { PersonaDraft } from "./PersonaDraft.tsx";
 import { personaWriters } from "./personaDraft";
 import { ProviderLogo } from "./providerLogos";
+import { ProviderDialog } from "./ProviderDialog";
+import { lacksKey, providerHost, providerLogoFor, providerOf } from "./providerList.ts";
+import { keepsProviders, useProviders } from "./useProviders";
 import { DeckIcon } from "./DeckIcon";
 import { ReadAloudAction } from "./ReadAloudAction.tsx";
 import { Avatar, type Refills } from "./Avatar";
@@ -193,7 +196,7 @@ import type {
   ThreadDiff,
   TokenTotals,
 } from "./types";
-import { SPEED_OPTIONS, supportsSpeed, speedHint } from "./speed";
+import { SPEED_OPTIONS, supportsSpeed } from "./speed";
 
 /** What the Plan tab needs from a thread. */
 export interface PlanFeed {
@@ -425,7 +428,7 @@ interface Preset {
   /** Every effort level the backend understands. Empty means it has no such setting. */
   efforts: string[];
   /** Set for presets that run a known coding agent. Its models are listed in models.ts. */
-  agent?: { tool: AgentTool; detectKey: string; modelNote: string; enforcesAccess: boolean; asksFirst: boolean };
+  agent?: { tool: AgentTool; detectKey: string; enforcesAccess: boolean; asksFirst: boolean };
   /** Set for presets that call an HTTP API. `key` shows the API key box. */
   api?: { baseUrl: string; autoLoad: boolean; key?: boolean };
 }
@@ -437,31 +440,31 @@ export const PRESETS: Preset[] = [
     key: "claude_code",
     label: "Claude Code",
     efforts: AGENT_EFFORTS.claude_code,
-    agent: { tool: "claude_code", detectKey: "claude", modelNote: "A short name such as opus follows the newest version. Pick a full name to stay on one version.", enforcesAccess: true, asksFirst: true },
+    agent: { tool: "claude_code", detectKey: "claude", enforcesAccess: true, asksFirst: true },
   },
   {
     key: "codex",
     label: "Codex",
     efforts: AGENT_EFFORTS.codex,
-    agent: { tool: "codex", detectKey: "codex", modelNote: "Your account may not offer every model; Codex says so in the chat if not.", enforcesAccess: true, asksFirst: true },
+    agent: { tool: "codex", detectKey: "codex", enforcesAccess: true, asksFirst: true },
   },
   {
     key: "gemini",
     label: "Antigravity / Gemini",
     efforts: AGENT_EFFORTS.gemini,
-    agent: { tool: "gemini", detectKey: "gemini", modelNote: "Names are from Google's model list. Antigravity says so in the chat if your account cannot use one.", enforcesAccess: true, asksFirst: true },
+    agent: { tool: "gemini", detectKey: "gemini", enforcesAccess: true, asksFirst: true },
   },
   {
     key: "grok",
     label: "Grok",
     efforts: AGENT_EFFORTS.grok,
-    agent: { tool: "grok", detectKey: "grok", modelNote: "The list follows the models Grok offers your account.", enforcesAccess: true, asksFirst: false },
+    agent: { tool: "grok", detectKey: "grok", enforcesAccess: true, asksFirst: false },
   },
   {
     key: "muse",
     label: "Muse Code (Meta)",
     efforts: AGENT_EFFORTS.muse,
-    agent: { tool: "muse", detectKey: "muse", modelNote: "Runs on your Muse Code subscription, never a Meta API key. Each message also sends about 24k tokens of Muse's built-in instructions, so an Everyday plan's 5-hour allowance can run out after a few busy chats. The list follows the models Muse offers your account.", enforcesAccess: true, asksFirst: false },
+    agent: { tool: "muse", detectKey: "muse", enforcesAccess: true, asksFirst: false },
   },
   { key: "deepseek", label: "DeepSeek", efforts: API_EFFORTS, api: { baseUrl: DEEPSEEK_BASE_URL, autoLoad: true, key: true } },
   { key: "ollama", label: "Ollama (local models)", efforts: API_EFFORTS, api: { baseUrl: "http://localhost:11434/v1", autoLoad: true } },
@@ -940,8 +943,9 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   const [quickPersonaId, setQuickPersonaId] = useState(0);
   useEffect(() => {
     if (!quickAdd) return;
-    const away = (event: MouseEvent) => { if (!(event.target as Element).closest?.(".quick-add-wrap, .quick-add")) setQuickAdd(null); };
-    const key = (event: KeyboardEvent) => { if (event.key === "Escape") { event.stopPropagation(); setQuickAdd(null); } };
+    const away = (event: MouseEvent) => { if (!(event.target as Element).closest?.(".quick-add-wrap, .quick-add, .confirm-backdrop")) setQuickAdd(null); };
+    // Adding a provider opens over this menu, and Escape closes only that.
+    const key = (event: KeyboardEvent) => { if (event.key === "Escape" && !document.querySelector(".provider-dialog")) { event.stopPropagation(); setQuickAdd(null); } };
     window.addEventListener("mousedown", away);
     window.addEventListener("keydown", key, true);
     return () => { window.removeEventListener("mousedown", away); window.removeEventListener("keydown", key, true); };
@@ -971,7 +975,11 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   }, [botMenu]);
   const installed = (preset: Preset) => !preset.agent || agents.some((a) => a.key === preset.agent!.detectKey && a.found);
   // Start on the first agent that is installed, or on local models.
-  const availablePresets = PRESETS.filter((p) => providerEnabled(p.key, disabledProviders));
+  // A machine that keeps API providers offers those by name in place of an address and a key.
+  const byProvider = keepsProviders(backend);
+  const presetOn = (key: PresetKey) => (byProvider && !!PRESETS.find((p) => p.key === key)?.api) || providerEnabled(key, disabledProviders);
+  const availablePresets = PRESETS.filter((p) => !(byProvider && p.api) && providerEnabled(p.key, disabledProviders));
+  const canAdd = byProvider || availablePresets.length > 0;
   const firstPreset = (availablePresets.find((p) => p.agent && installed(p)) ?? availablePresets[0] ?? PRESETS[0]).key;
   const [draft, setDraft] = useState<Draft>(() => emptyDraft(firstPreset, newBotAccess));
   const [apiModels, setApiModels] = useState<ApiModel[]>([]);
@@ -1266,7 +1274,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
         (p) => providerEnabled(providerForConfig(p), disabledProviders),
         (p) => !originalAgent(pane, p.id) && !teammateBlock(pane, p),
       );
-  const noAddChoices = !remoteWorker && availablePresets.length === 0 && availableProfiles.length === 0;
+  const noAddChoices = !remoteWorker && !canAdd && availableProfiles.length === 0;
 
   // Retry and mention targets must never include former speakers.
   const liveNames = useMemo(() => threadNames({ participants }), [participants]);
@@ -1935,7 +1943,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
 
   const closeForm = (preset: PresetKey) => {
     listing.current++;
-    setDraft(emptyDraft(preset, defaults.current.newBotAccess));
+    setDraft(emptyDraft(byProvider && PRESETS.find((p) => p.key === preset)?.api ? firstPreset : preset, defaults.current.newBotAccess));
     setFormError("");
     setAdding(false);
     setEditing(null);
@@ -1947,7 +1955,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   const listing = useRef(0);
   /** Save a typed key to this machine and point the draft at it. A draft with no key named picks up one already saved for its provider. */
   const withKey = async (draft: Draft): Promise<Draft> => {
-    if (!takesKey(draft.preset)) return draft;
+    if (byProvider || !takesKey(draft.preset)) return draft;
     const name = keyOf(draft);
     if (draft.apiKey?.trim()) {
       if (!name) throw new Error("Give the agent a name first, so its key can be saved.");
@@ -1960,7 +1968,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   };
 
   const saveParticipant = async () => {
-    if (!editing && !providerEnabled(draft.preset, disabledProviders)) return setFormError("This provider is disabled. Enable it in Providers to add an agent.");
+    if (!editing && !presetOn(draft.preset)) return setFormError("This provider is disabled. Enable it in Providers to add an agent.");
     let ready: Draft;
     try { ready = await withKey(draft); } catch (error) { return setFormError(error instanceof Error ? error.message : String(error)); }
     const built = draftToConfig(ready);
@@ -3541,7 +3549,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     if (providerAt(baseUrl) !== providerAt(draft.baseUrl)) { listing.current++; setApiModels([]); setModelNote(""); }
     setDraft((d) => atAddress(d, baseUrl));
   };
-  const keyName = (adding || quickAdd) && takesKey(draft.preset) && (!remoteWorker || adding || editorOpen) ? keyOf(draft) : "";
+  const keyName = (adding || quickAdd) && !byProvider && takesKey(draft.preset) && (!remoteWorker || adding || editorOpen) ? keyOf(draft) : "";
   useEffect(() => {
     setKeyState(null);
     if (!keyName || backend.demo) return;
@@ -3574,6 +3582,36 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     // `reported` is read only to skip tools already asked.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [adding, tool]);
+
+  // Another machine's thread asks for its providers only once a new agent is being set up.
+  const settingUp = adding || (!!quickAdd && (!remoteWorker || editorOpen || queuedBots.length > 0));
+  const apiProviders = useProviders(backend, settingUp);
+  const providerFor = (d: Pick<Draft, "baseUrl" | "keyEnv">) =>
+    providerOf(apiProviders.list ?? [], { kind: "open_ai_compatible", base_url: d.baseUrl, model: "", api_key_env: d.keyEnv || null });
+  const draftProvider = byProvider && preset.api ? providerFor(draft) : undefined;
+  /** The provider being added or given its key, over the form. */
+  const [providerDialog, setProviderDialog] = useState<ProviderConnection | "new" | null>(null);
+  const pickProvider = (item: ProviderConnection) => {
+    if (lacksKey(item)) return setProviderDialog(item);
+    setDraft((d) => ({ ...emptyDraft("api"), appearance: d.appearance, name: d.name, persona: d.persona, voice: d.voice, access: d.access, baseUrl: item.baseUrl, keyEnv: item.keyName ?? "" }));
+    setFormError("");
+  };
+  // A provider's models load by themselves, for a new agent and for one being changed.
+  const modelSource = byProvider && settingUp && preset.api && draft.baseUrl && apiProviders.list
+    ? draftProvider ? `provider:${draftProvider.id}:${draftProvider.baseUrl}:${draftProvider.key}` : `address:${draft.baseUrl}:${draft.keyEnv}` : "";
+  useEffect(() => {
+    if (!modelSource) return;
+    let current = true;
+    setApiModels([]);
+    setModelNote("Loading models…");
+    (draftProvider ? backend.providerModels!(draftProvider.id) : backend.apiModels(draft.baseUrl.trim(), draft.keyEnv.trim() || null)).then(
+      (found) => { if (current) { setApiModels(found); setModelNote(""); } },
+      (error: unknown) => { if (current) setModelNote(`Could not list models. ${error instanceof Error ? error.message : String(error)}`); },
+    );
+    return () => { current = false; };
+    // The source names everything the list depends on.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [backend, modelSource]);
 
   /** List what the draft's provider offers, with the draft's own key and no other. */
   const loadModels = async (from: Draft) => {
@@ -3878,18 +3916,15 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     );
   };
 
-  const accessNote = preset.agent?.enforcesAccess
-    ? "Enforced with the tool's own permission settings."
-    : enforcesAccess(preset)
-      ? "Enforced by Apex Deck, which runs this agent's tools: files, commands, web pages and your MCP servers."
-      : "Stated to the model as an instruction. Not enforced.";
+  // Said only where the choice isn't enforced, which changes what picking it means.
+  const accessNote = enforcesAccess(preset) ? "" : "Stated to the model as an instruction. Not enforced.";
 
   /** Open the full form for a new bot or agent. */
   function openNewForm() {
     details?.show("form");
-    if (preset.api?.autoLoad && apiModels.length === 0) loadModels(draft);
+    if (!byProvider && preset.api?.autoLoad && apiModels.length === 0) loadModels(draft);
     setDraft((d) => {
-      const base = providerEnabled(d.preset, disabledProviders) ? d : emptyDraft(firstPreset, defaults.current.newBotAccess);
+      const base = presetOn(d.preset) ? d : emptyDraft(firstPreset, defaults.current.newBotAccess);
       // A new agent picks its pattern and colour as soon as the form opens, so
       // the preview is the look Save will keep rather than a second draw at save.
       return base.appearance ? base : { ...base, appearance: createAppearance([...identities.current.values()]) };
@@ -3908,7 +3943,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
               if (adding) return closeForm(draft.preset);
               openNewForm();
             }}
-            disabled={!ready || chatReadOnly || (talkOnly ? !onChatAddBot : availablePresets.length === 0)}
+            disabled={!ready || chatReadOnly || (talkOnly ? !onChatAddBot : !canAdd)}
           >
             {adding ? "Cancel" : profileMode ? "+ New agent" : "+ Add model"}
           </button>);
@@ -3943,11 +3978,16 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
             <button type="button" className="ghost" onClick={() => set("appearance", { ...createAppearance([...identities.current.values()]), color: formAppearance.color })}>New pattern</button>
           </div>}
           <div className="wide provider-field">
-            <span className="field-title" id={`provider-title-${pane.id}`}>Connect through</span>
+            <span className="field-title" id={`provider-title-${pane.id}`}>Provider</span>
             <ProviderGrid
-              value={draft.preset}
-              onPick={(key) => choosePreset(key as PresetKey)}
-              options={PRESETS.filter((p) => providerEnabled(p.key, disabledProviders) || (editing && p.key === draft.preset)).map((p) => ({
+              value={byProvider && preset.api ? draftProvider ? `provider:${draftProvider.id}` : draft.baseUrl ? "own" : "" : draft.preset}
+              onPick={(key) => { const item = apiProviders.list?.find((p) => key === `provider:${p.id}`); if (item) pickProvider(item); else if (key !== "own") choosePreset(key as PresetKey); }}
+              onAdd={byProvider ? () => setProviderDialog("new") : undefined}
+              others={byProvider ? [
+                ...(apiProviders.list ?? []).map((item) => ({ key: `provider:${item.id}`, label: item.name, logo: providerLogoFor(item.baseUrl) ?? "api", hint: lacksKey(item) ? "Needs a key" : providerHost(item.baseUrl), warn: lacksKey(item), installed: true, enabled: true })),
+                ...(preset.api && draft.baseUrl && apiProviders.list && !draftProvider ? [{ key: "own", label: providerHost(draft.baseUrl) || draft.baseUrl, logo: providerLogoFor(draft.baseUrl) ?? "api", hint: "Only this agent", installed: true, enabled: true }] : []),
+              ] : undefined}
+              options={PRESETS.filter((p) => !(byProvider && p.api) && (providerEnabled(p.key, disabledProviders) || (editing && p.key === draft.preset))).map((p) => ({
                 key: p.key,
                 label: p.label.replace(/ \(.*\)$/, ""),
                 hint: p.agent ? { claude_code: "Anthropic", codex: "OpenAI", gemini: "Google" }[p.agent.tool as "claude_code" | "codex" | "gemini"] ?? "xAI" : p.key === "deepseek" ? "DeepSeek API" : p.key === "ollama" ? "Runs on this machine" : p.key === "api" ? "Any OpenAI-style server" : p.key === "command" ? "Your own script" : "Canned replies for testing",
@@ -3965,11 +4005,24 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
                 onChange={setAgentModel}
                 groups={modelChoices}
                 emptyLabel={`Default (whatever ${preset.label} is set to)`}
-                modelNote={`${preset.agent.modelNote}${chosenModel?.note ? ` ${chosenModel.note}` : ""}`}
+                modelNote={chosenModel?.note || undefined}
               />
             </div>
           )}
-          {preset.api && (
+          {byProvider && apiProviders.error && <p className="wide form-error" role="alert">Could not read the API providers. {apiProviders.error} <button type="button" className="ghost sm" onClick={apiProviders.reload}>Retry</button></p>}
+          {byProvider && preset.api && draft.baseUrl && (
+            <div className="wide model-field">
+              <span className="field-title">Model</span>
+              <ModelSearchList
+                key={`model:${modelSource}:${editing ?? "new"}`}
+                value={draft.model}
+                onChange={setApiModel}
+                groups={apiGroups.map((g) => ({ label: g.label, options: g.models.map((m) => ({ value: m.id, text: m.label && m.label !== m.id ? `${m.id}  ·  ${m.label}` : m.id })) }))}
+                modelNote={modelNote || undefined}
+              />
+            </div>
+          )}
+          {!byProvider && preset.api && (
             <>
               <label>
                 Base URL
@@ -4027,15 +4080,8 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
                   options={[{ value: "", text: chosenApiModel?.default_effort ? `Default (${effortLabel(chosenApiModel.default_effort)})` : "Default" }, ...efforts.map((level) => ({ value: level, text: effortLabel(level) }))]}
                 />
               ) : (
-                <span className="hint">Not available for this model — the provider picks its own effort.</span>
+                <span className="hint">Not available for this model</span>
               )}
-              <span className="hint">
-                {efforts.length > 0
-                  ? chosenModel
-                    ? "These are the levels this model accepts. Higher levels think longer and cost more."
-                    : "Higher levels think longer and cost more. Not every model accepts every level."
-                  : "This model has no effort setting."}
-              </span>
             </div>
           )}
           {speedAvailable && (
@@ -4048,7 +4094,6 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
                 onChange={(speed) => set("speed", speed)}
                 options={SPEED_OPTIONS}
               />
-              <span className="hint">{speedHint(tool)}</span>
             </div>
           )}
           {talkOnly ? <div className="wide access-field">Access · Talk only</div> : draft.preset !== "scripted" && (
@@ -4066,7 +4111,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
                   { value: "full", text: "Full access" },
                 ]}
               />
-              <span className="hint">{accessNote}</span>
+              {accessNote && <span className="hint">{accessNote}</span>}
             </div>
           )}
           <label className="voice-field">
@@ -4080,7 +4125,6 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
               </select>
               <VoiceSampleButton voice={draft.voice || defaultVoiceOf(voiceConfig)} />
             </span>
-            <span className="hint">How it sounds on calls. Default follows Settings. Picking a voice during a call changes only that chat.</span>
           </label>
           <PersonaDraft
             key={`persona:${editing ?? "new"}`}
@@ -4128,7 +4172,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     if (editorOpen && !(await freezeDraft())) return;
     setQuickPersonaId((id) => id + 1);
     nameTouched.current = false;
-    setDraft((d) => emptyDraft(d.preset, d.access));
+    setDraft((d) => ({ ...emptyDraft(d.preset, d.access), ...(byProvider ? { baseUrl: d.baseUrl, keyEnv: d.keyEnv } : {}) }));
     setEditorOpen(true);
   };
 
@@ -4160,13 +4204,13 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   const submitBatch = async (): Promise<boolean> => {
     setFormError("");
     if (remoteWorker && (!workerPicker?.current(backend, pane) || membersBlocked || ownerProfiles === undefined)) return false;
-    if (editorOpen && !providerEnabled(draft.preset, disabledProviders)) {
+    if (editorOpen && !presetOn(draft.preset)) {
       setFormError("This provider is disabled. Enable it in Providers to add an agent.");
       return false;
     }
     const saved = savedToAdd;
     let rows = queuedBots;
-    const offRow = rows.find((d) => !providerEnabled(d.preset, disabledProviders));
+    const offRow = rows.find((d) => !presetOn(d.preset));
     if (offRow) {
       setFormError(`${offRow.name.trim() || "New agent"}: this provider is disabled. Enable it in Providers or remove the agent.`);
       return false;
@@ -4257,14 +4301,14 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     setEditing(null);
     setAdding(false);
     setFormError("");
-    const start = providerEnabled(draft.preset, disabledProviders) && installed(preset) ? draft.preset : firstPreset;
+    const start = providerEnabled(draft.preset, disabledProviders) && installed(preset) && !(byProvider && preset.api) ? draft.preset : firstPreset;
     setDraft({ ...emptyDraft(start), access: pane.assistantTaskMode === "read_only" ? "read" : draft.access });
     const startPreset = PRESETS.find((p) => p.key === start);
     if (!picker && startPreset?.api?.autoLoad) loadModels({ ...emptyDraft(start), keyEnv: startPreset.api.key ? keyNameFor(startPreset.api.baseUrl) : "" });
     setQuickAdd(where);
   };
-  /** Up to three tools for the quick menu: installed coding agents, then local models. */
-  const quickTools = availablePresets.filter((p) => (p.agent && installed(p)) || p.key === "ollama").slice(0, 3);
+  /** The quick menu's tools: every installed coding agent beside the machine's providers, or three with local models last. */
+  const quickTools = availablePresets.filter((p) => (p.agent && installed(p)) || p.key === "ollama").slice(0, byProvider ? undefined : 3);
   const quickAddMenu = (
     <form ref={quickAddForm} className="quick-add" role="dialog" aria-label="Add an agent" onSubmit={async (e) => {
       e.preventDefault();
@@ -4301,7 +4345,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
         <div className="quick-add-row" key={`${d.name}-${i}`}>
           <button type="button" className="quick-add-row-open" title="Edit this agent" onClick={() => openRow(i)}>
             <span className="quick-add-face" aria-hidden="true">{(d.name.trim()[0] ?? "?").toUpperCase()}</span>
-            <span className="quick-add-row-text">{PRESETS.find((p) => p.key === d.preset)?.label.replace(/\s*\(.*\)$/, "") ?? d.preset} · {d.name} · {d.effort ? effortLabel(d.effort) : "Default"} · {accessLabel(d.access)}</span>
+            <span className="quick-add-row-text">{(byProvider && d.baseUrl ? providerFor(d)?.name : undefined) ?? PRESETS.find((p) => p.key === d.preset)?.label.replace(/\s*\(.*\)$/, "") ?? d.preset} · {d.name} · {d.effort ? effortLabel(d.effort) : "Default"} · {accessLabel(d.access)}</span>
           </button>
           <button type="button" className="quick-add-row-x" aria-label={`Remove ${d.name}`} onClick={() => removeRow(i)}>×</button>
         </div>
@@ -4315,6 +4359,15 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
             <span>{p.label.replace(/\s*\(.*\)$/, "")}</span>
           </button>
         ))}
+        {byProvider && apiProviders.list?.map((item) => {
+          const on = draftProvider?.id === item.id;
+          return (
+            <button type="button" role="radio" aria-checked={on} key={item.id} className={on ? "qa-tool on" : "qa-tool"} title={lacksKey(item) ? `${item.name} needs a key` : item.name} onClick={() => pickProvider(item)}>
+              <ProviderLogo preset={providerLogoFor(item.baseUrl) ?? "api"} label={`${item.name} logo`} />
+              <span>{item.name}</span>
+            </button>
+          );
+        })}
         <button type="button" className="qa-more" title="Open the full new-agent form" onClick={() => { setQuickAdd(null); openNewForm(); }}>More…</button>
       </div>
       <div className="quick-add-grid">
@@ -4371,7 +4424,8 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
           {draft.name && <span className="hint">{mentionable(draft.name) ? `Mention as @${slug(draft.name)}` : "A name needs a letter or a number."}</span>}
         </label>
       </div>
-      {preset.api && (
+      {byProvider && preset.api && modelNote && <span className="hint" role="status">{modelNote}</span>}
+      {!byProvider && preset.api && (
         <>
           <label>Base URL
             <input name="quick-base-url" value={draft.baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="e.g. https://api.example.com/v1" />
@@ -4675,6 +4729,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   ];
   return (
     <div ref={root} data-bot-chip-style={chipParts.style ?? "classic"} className={`chat ${profileMode ? "" : `thread-chat${landing ? " thread-landing" : ""}`}`}>
+      {providerDialog && <ProviderDialog backend={backend} provider={providerDialog === "new" ? undefined : providerDialog} onSaved={(item) => { if (!lacksKey(item)) pickProvider(item); }} onClose={() => { setProviderDialog(null); apiProviders.reload(); }} />}
       {!profileMode && <ConnectionBanner backend={backend} />}
       {!profileMode && <LegacyImportPanel backend={backend} />}
       {!profileMode && legacy && <div className="legacy-room-marker"><LegacyBadge scope="room" /></div>}
@@ -4704,7 +4759,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
           <p>Build one from scratch — give it a name, a model, and a brief.</p>
           <div className="starters-foot">
             <span className="muted">Or save an agent from a thread with Save to Agents.</span>
-            <button className="primary" onClick={openNewForm} disabled={availablePresets.length === 0}>+ New agent</button>
+            <button className="primary" onClick={openNewForm} disabled={!canAdd}>+ New agent</button>
           </div>
         </div>}
         {participants.map((p) => <article className="agent-card" key={p.id}>

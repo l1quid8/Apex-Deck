@@ -1,0 +1,12 @@
+.confirm.provider-dialog { width: min(500px, calc(100% - 32px)); gap: 10px; }
+.provider-picks { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 6px 0; }
+.provider-pick { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 9px 10px; text-align: left; }
+.provider-pick span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.provider-key { display: flex; gap: 8px; }
+.provider-key input { flex: 1; min-width: 0; }
+.connection-dialog > label.provider-check { flex-direction: row; align-items: center; gap: 8px; }
+.connection-dialog > label.provider-check input { padding: 0; }
+.provider-row-state { display: inline-flex; align-items: center; gap: 12px; margin-left: auto; color: var(--muted); font-size: 12px; }
+.provider-row-name { display: flex; flex: 1; align-items: center; gap: 12px; min-width: 0; }
+@media (max-width: 520px) { .provider-picks { grid-template-columns: repeat(2, 1fr); } }
+.agent-provider-add { justify-content: center; gap: 6px; border-style: dashed; color: var(--muted); }

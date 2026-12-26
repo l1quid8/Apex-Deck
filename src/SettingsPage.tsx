@@ -12,8 +12,12 @@ import { useSystemDark } from "./useAppearance";
 import { WorktreeSettings } from "./WorktreeSettings";
 import { CATALOG_PAGES, CATALOG_SECTIONS, CATALOG_ENTRIES, groupSections, searchSettings as catalogSearch, resolvePlace, type SettingsPageId, type SettingsSectionId, type CatalogEntry } from "./settingsCatalog";
 import { Glyph, type GlyphName } from "./SidebarIcons";
+import { ProviderDialog } from "./ProviderDialog";
+import { ProviderLogo } from "./providerLogos";
+import { agentsLine, providerLogoFor } from "./providerList.ts";
+import { useProviders } from "./useProviders";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import type { Backend, HostEntry, KeyState } from "./backend";
+import type { Backend, HostEntry, ProviderConnection, KeyState } from "./backend";
 import { forgetModels, rememberedModels } from "./modelMemory";
 import { isWindows, showInFileManagerLabel } from "./paths";
 import { LOCAL_HOST_NAME, LOCAL_HOST_REFERENCE } from "./hostFacts.ts";
@@ -626,7 +630,7 @@ function KeyPill({ state }: { state: KeyState }) {
   return <span className={state==="missing" ? "key-state missing" : "key-state found"}><span className="dot" aria-hidden="true"/>{KEY_STATE_LABEL[state]}</span>;
 }
 
-function KeyRow({ name, status, backend, onChanged, onRetry }: { name: string; status: CredentialStatus; backend: Backend; onChanged: ()=>void; onRetry: ()=>void }) {
+function KeyRow({ name, label = name, status, backend, onChanged, onRetry }: { name: string; label?: string; status: CredentialStatus; backend: Backend; onChanged: ()=>void; onRetry: ()=>void }) {
   const [editing,setEditing]=useState(false);
   const [draft,setDraft]=useState("");
   const [busy,setBusy]=useState(false);
@@ -643,7 +647,7 @@ function KeyRow({ name, status, backend, onChanged, onRetry }: { name: string; s
   };
   const state = status.phase === "ready" ? status.state : undefined;
   return <>
-    <Row label={name} note={error || credentialNote(status, () => "") || undefined}>
+    <Row label={label} note={error || credentialNote(status, () => "") || undefined}>
       {!backend.demo && status.phase === "ready" && <KeyPill state={status.state} />}
       {!editing && canOfferAddKey(status) && <button className="ghost" disabled={busy} aria-label={`${state==="saved" || state==="environment" ? "Replace" : "Add"} ${name} key`} onClick={()=>{ setError(""); setEditing(true); }}>{state==="saved" || state==="environment" ? "Replace" : "Add key"}</button>}
       {!editing && status.phase === "error" && <button className="ghost" disabled={busy} onClick={onRetry}>Retry</button>}
@@ -664,12 +668,24 @@ const EXTRAS = [
   { key: "command", label: "Custom command" },
   { key: "scripted", label: "Scripted" },
 ];
+/** The ways that a machine with API providers lists by provider instead. */
+const API_EXTRAS = ["deepseek", "ollama", "api"];
+
+/** What the shared keys are for, on machines where they aren't an API provider's own. */
+const SHARED_LABEL: Record<string, string> = { OPENAI_API_KEY: "OpenAI", META_API_KEY: "Meta", XAI_API_KEY: "xAI", VENICE_API_KEY: "Venice" };
 
 function ProvidersSection({ settings, onChange, agents, profiles, backend, highlightId }: { settings: AppSettings; onChange: (s:AppSettings)=>void; agents: AgentInfo[]; profiles: ParticipantConfig[]; backend: Backend; highlightId: string | null }) {
   const disabled=settings.disabledProviders;
   const setDisabled=(next:string[])=>onChange({ ...settings, disabledProviders: next });
-  const rows: { key: string; label: string; missing?: boolean }[]=[...agents.map(a=>({ key:a.key, label:a.label, missing: !a.found })), ...EXTRAS];
-  const names=useMemo(()=>[...new Set([...keyNamesIn(profiles).map(k=>k.name), ...SHARED_KEYS])].sort((a,b)=>a.localeCompare(b)),[profiles]);
+  const providers=useProviders(backend);
+  const [editing,setEditing]=useState<ProviderConnection | "new" | null>(null);
+  const shown=(key:string,label:string,note?:string,logo=key)=><div key={key} className="settings-row">
+    <div className="provider-row-name"><ProviderLogo preset={logo} label="" /><div className="settings-label"><strong>{label}</strong>{note && <small>{note}</small>}</div></div>
+    <SettingsSwitch label={label} on={providerEnabled(key, disabled)} onChange={on=>setDisabled(on ? disabled.filter(id=>id!==key) : [...disabled, key])} />
+  </div>;
+  // A provider's own key is changed on its row, so only the others are listed by name.
+  const own=new Set((providers.list ?? []).flatMap(item=>item.keyName ? [item.keyName] : []));
+  const names=useMemo(()=>[...new Set([...(providers.supported ? [] : keyNamesIn(profiles).map(k=>k.name)), ...SHARED_KEYS])].sort((a,b)=>a.localeCompare(b)),[profiles,providers.supported]);
   const [statuses,setStatuses]=useState<Record<string,CredentialStatus>>({});
   const refresh=useCallback(()=>{
     if(names.length===0){ setStatuses({}); return; }
@@ -677,22 +693,40 @@ function ProvidersSection({ settings, onChange, agents, profiles, backend, highl
     void statusesFromLookup(names, ()=>backend.apiKeyStatus(names)).then(setStatuses);
   },[backend,names]);
   useEffect(()=>{ refresh(); },[refresh]);
+  const listed=names.filter(name=>!own.has(name));
   return <>
-    <div className="settings-subhead"><h3>Shown when adding agents</h3></div>
-    <div className={`settings-card ${highlightId?.includes('provider') ? 'search-highlight' : ''}`} id="provider-list">
-      {rows.map(row=><Row key={row.key} label={row.label} note={row.missing ? "Not installed" : undefined}>
-        <SettingsSwitch label={row.label} on={providerEnabled(row.key, disabled)} onChange={on=>setDisabled(on ? disabled.filter(id=>id!==row.key) : [...disabled, row.key])} />
-      </Row>)}
+    <div className="settings-subhead"><h3>Subscriptions</h3></div>
+    <div className={`settings-card ${highlightId==='provider-list' ? 'search-highlight' : ''}`} id="provider-list">
+      {agents.map(agent=>shown(agent.key, agent.label, agent.found ? undefined : "Not installed", agent.key==="claude" ? "claude_code" : agent.key))}
     </div>
-    <div className="settings-actions">
-      <button className="ghost" onClick={()=>setDisabled([])}>Enable all</button>
-      <button className="ghost" onClick={()=>setDisabled([...new Set([...disabled, ...agents.filter(a=>!a.found).map(a=>a.key)])])}>Hide uninstalled tools</button>
-    </div>
-    <div className="settings-subhead"><h3>API keys</h3></div>
-    <div className={`settings-card ${highlightId==='api-key' ? 'search-highlight' : ''}`} id="api-key">
-      {names.map(name=><KeyRow key={name} name={name} status={statuses[name] ?? CREDENTIAL_LOADING} backend={backend} onChanged={refresh} onRetry={refresh} />)}
-    </div>
+    {providers.supported && <>
+      <div className="settings-subhead settings-subhead-row"><h3>API providers</h3><button type="button" className="sm" disabled={!providers.list} onClick={()=>setEditing("new")}>+ Add provider</button></div>
+      <div className={`settings-card ${highlightId==='api-providers' ? 'search-highlight' : ''}`} id="api-providers">
+        {providers.list?.map(item=><button type="button" key={item.id} className="settings-row settings-page-row" onClick={()=>setEditing(item)}>
+          <span className="provider-row-name"><ProviderLogo preset={providerLogoFor(item.baseUrl) ?? "api"} label="" /><span className="settings-label"><strong>{item.name}</strong></span></span>
+          <span className="provider-row-state">
+            {item.agents.length>0 && <span>{agentsLine(item.agents.length)}</span>}
+            {item.key && <KeyPill state={item.key} />}
+          </span>
+          <Glyph name="chevRight" size={15} />
+        </button>)}
+        {providers.list?.length===0 && <Row label="No API providers yet" />}
+        {!providers.list && !providers.error && <Row label="Loading…" />}
+        {providers.error && <Row label="Could not read the providers" note={<span role="alert">{providers.error}</span>}><button onClick={providers.reload}>Retry</button></Row>}
+      </div>
+    </>}
+    {listed.length>0 && <>
+      <div className="settings-subhead"><h3>{providers.supported ? "Keys for calls and pictures" : "API keys"}</h3></div>
+      <div className={`settings-card ${highlightId==='api-key' ? 'search-highlight' : ''}`} id="api-key">
+        {listed.map(name=><KeyRow key={name} name={name} label={providers.supported ? SHARED_LABEL[name] : undefined} status={statuses[name] ?? CREDENTIAL_LOADING} backend={backend} onChanged={refresh} onRetry={refresh} />)}
+      </div>
+    </>}
     {!backend.demo && typeof backend.financeSnapshot === "function" && <PlaidSettingsCard backend={backend} highlight={highlightId==='plaid-keys'} />}
+    <div className="settings-subhead"><h3>Other ways to run an agent</h3></div>
+    <div className="settings-card" id="provider-others">
+      {(providers.supported ? EXTRAS.filter(extra=>!API_EXTRAS.includes(extra.key)) : EXTRAS).map(extra=>shown(extra.key, extra.label))}
+    </div>
+    {editing && <ProviderDialog backend={backend} provider={editing==="new" ? undefined : editing} onClose={()=>{ setEditing(null); providers.reload(); refresh(); }} />}
   </>;
 }
 
