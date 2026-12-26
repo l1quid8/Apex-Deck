@@ -274,9 +274,9 @@ const STEMS: &[(&str, &str)] = &[("delet", "delete"), ("remov", "remove"), ("era
 const FOREIGN: &[(&str, &str)] = &[
     ("send", "senden absenden abschicken verschicken enviar envoyer invia inviare versturen verzenden stuur skicka sende wyślij gönder отправить надіслати 发送 發送 傳送 送信 보내기 전송 إرسال भेजें שלח kirim gửi"),
     ("delete", "löschen entfernen borrar eliminar supprimer elimina eliminare cancella excluir apagar verwijderen radera slet slett usuń sil удалить видалити 删除 刪除 削除 삭제 حذف हटाएं מחק hapus xóa"),
-    ("buy", "kaufen jetztkaufen comprar compra acheter acquista acquistare kopen köp kjøp køb kup kupuję купить купити 购买 購買 購入 구매 구입 شراء खरीदें קנה beli mua"),
-    ("pay", "bezahlen zahlen pagar payer paga pagare betalen betala betal zapłać öde оплатить заплатить сплатити 支付 付款 支払う 결제 ادفع भुगतान שלם bayar kasse zahlungspflichtig paiement pago pagamento afrekenen kassan оплата 结账 結帳 结算 結算 決済"),
-    ("order", "bestellen pedir commander commande ordina ordinare bestel beställ bestil zamów заказать замовити 下单 下單 注文 주문 اطلب pesan"),
+    ("buy", "kaufen jetztkaufen comprar compra acheter acquista acquistare kopen köp kjøp køb kup kupuję купить купити koupit kúpiť vásárlás megveszem osta cumpără αγορά αγοράστε kupi купи خرید acquisto achat einkaufen 购买 購買 購入 구매 구입 شراء खरीदें קנה beli mua"),
+    ("pay", "bezahlen zahlen pagar payer paga pagare betalen betala betal zapłać öde оплатить заплатить сплатити 支付 付款 支払う 결제 ادفع भुगतान שלם bayar zahlungspflichtig paiement zaplatit zaplatiť maksa fizetés fizetek plătește πληρωμή plati плати پرداخت paiement pago pagamento afrekenen kassan оплата 结账 結帳 结算 結算 決済"),
+    ("order", "bestellen pedir commander commande ordina ordinare bestel beställ bestil objednat objednať megrendelem tilaa comandă παραγγείλετε naruči поръчай سفارش zamawiam zamów заказать замовити 下单 下單 注文 주문 اطلب pesan"),
     ("book", "buchen reservieren reservar réserver prenota prenotare boeken reserveren boka zarezerwuj забронировать 预订 預訂 予約 예약 احجز"),
     ("submit", "einreichen soumettre 提交 送出 제출"),
     ("continue", "weiter continuer continuar continua doorgaan fortsätt kontynuuj продолжить 继续 繼續 続ける 계속"),
@@ -297,6 +297,24 @@ const FOREIGN: &[(&str, &str)] = &[
     ("like", "gefällt megusta jaime curtir лайк 点赞 讚 いいね 좋아요 إعجاب"),
     ("block", "blockieren bloquear bloquer blocca blokkeren blockera заблокировать 屏蔽 封鎖 ブロック 차단 حظر"),
 ];
+
+/// Ways to buy that are more than one word, or are written without spaces, in any language.
+const BUYS_ABROAD: &[&str] = &["satın al", "sipariş ver", "đặt hàng", "thanh toán", "ซื้อ", "ชำระเงิน", "สั่งซื้อ", "レジに進む", "お支払い", "ご購入", "提交订单", "提交訂單", "确认订单", "確認訂單",
+    "去付款", "לקופה", "לתשלום", "कार्ट से खरीदें", "コンビニ払い", "do kasy", "zur kasse", "do pokladny", "till kassan", "til kassen", "à la caisse", "alla cassa", "ir a caja", "naar de kassa"];
+/// An order in other languages. By itself it is a thing to look at; with a word that finishes it, it is placed.
+const ORDERS_ABROAD: &[&str] = &["bestellung", "einkauf", "pedido", "compra", "commande", "achat", "lachat", "ordine", "lordine", "allordine", "acquisto", "lacquisto", "encomenda", "bestelling", "beställning", "bestilling", "zamówienie",
+    "sipariş", "siparişi", "заказ", "замовлення", "objednávku", "objednávka", "rendelés", "tilaus", "comanda", "παραγγελία", "الطلب", "pesanan", "order", "订单", "訂單", "注文", "주문"];
+const FINISHES: &[&str] = &["aufgeben", "abschicken", "absenden", "senden", "abschliessen", "abschließen", "bestätigen", "tätigen", "tramitar", "realizar", "finalizar", "confirmar", "completar",
+    "terminar", "hacer", "fechar", "concluir", "enviar", "passer", "valider", "finaliser", "confirmer", "terminer", "procedi", "concludi", "completa", "conferma", "invia", "plaatsen", "afronden",
+    "bevestigen", "voltooien", "slutför", "bekräfta", "skicka", "fullfør", "gennemfør", "bekreft", "złóż", "potwierdź", "onayla", "tamamla", "оформить", "подтвердить", "оформити", "підтвердити",
+    "dokončit", "potvrdit", "odeslat", "elküldése", "vahvista", "lähetä", "finalizează", "plasează", "ολοκλήρωση", "إتمام", "تأكيد", "buat", "提交", "确认", "確認", "確定", "する", "하기", "확인"];
+
+/// It pays, in another language and in words no list of single ones holds.
+fn buys_abroad(label: &str, words: &[String]) -> bool {
+    let text = label.to_lowercase();
+    let either = |list: &[&str]| words.iter().any(|w| has(list, w) || list.iter().any(|l| !l.is_ascii() && l.chars().all(|c| c > '\u{2fff}') && w.contains(l)));
+    BUYS_ABROAD.iter().any(|b| text.contains(b)) || either(ORDERS_ABROAD) && either(FINISHES)
+}
 
 /// Lowercase words, with what two or three words say together folded into one ("sign in", "get rid of").
 pub(super) fn plain(text: &str) -> Vec<String> {
@@ -355,6 +373,29 @@ pub(super) fn plain(text: &str) -> Vec<String> {
         i += used;
     }
     out
+}
+
+/// "Fire off that email" and "fire it off" send it: said as one word, so that "don't fire it off" is read as one too.
+pub(super) fn idioms(text: &str) -> String {
+    let mut out: Vec<String> = text.split(' ').map(str::to_string).collect();
+    let core = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    let mut i = 0;
+    while i < out.len() {
+        if matches!(core(&out[i]).as_str(), "fire" | "shoot" | "fling" | "whip") {
+            // Within the same few words, and nothing between that ends the clause.
+            let end = (i + 1..out.len().min(i + 7)).take_while(|j| *j == i + 1 || !out[*j - 1].ends_with([',', '.', ';', ':', '!', '?'])).find(|j| core(&out[*j]) == "off");
+            if let Some(end) = end.filter(|_| !out[i].ends_with([',', '.', ';', ':', '!', '?'])) {
+                let verb = core(&out[i]);
+                out[i] = out[i].to_lowercase().replace(&verb, "send");
+                // What closed the clause stays: "fire it off, then …".
+                let tail: String = out[end].chars().rev().take_while(|c| !c.is_alphanumeric()).collect::<Vec<_>>().into_iter().rev().collect();
+                out.remove(end);
+                out[end - 1].push_str(&tail);
+            }
+        }
+        i += 1;
+    }
+    out.join(" ")
 }
 
 fn has(list: &[&str], word: &str) -> bool { list.contains(&word) }
@@ -896,7 +937,7 @@ impl Asks {
         if name.words.is_empty() && !name.pays { return None }
         if name.drops() { return self.drops().then(|| Grant { key: "discard".into(), pays: false, times: 1, text: false, who: Vec::new() }) }
         // More than the person said it could reach.
-        if name.words.iter().any(|w| MUST_SAY.iter().any(|set| has(set, w) && !set.iter().any(|s| self.says(s)))) { return None }
+        if name.words.iter().chain(&name.objects).any(|w| MUST_SAY.iter().any(|set| has(set, w) && !set.iter().any(|s| self.says(s)))) { return None }
         if name.pays {
             // Named, or on the way to what they asked for. Either way the card comes first.
             let named = |a: &Ask| a.press && name.acts.iter().chain(&name.words).any(|w| a.object.contains(w));
@@ -925,6 +966,15 @@ impl Asks {
             if grant.as_ref().is_none_or(|g| has(LOCAL, &g.key) && !has(LOCAL, key)) { grant = Some(here) }
         }
         grant
+    }
+
+    /// What the person called the thing to take away: "the Budget file" is budget. Words that any item has, or that only
+    /// say which in time, tell nothing.
+    pub(super) fn named_for(&self, act: &str) -> Vec<String> {
+        const WHEN: &[&str] = &["old", "older", "oldest", "new", "newer", "newest", "last", "latest", "recent", "first", "second", "third", "next", "previous", "other", "whole", "entire", "current", "empty"];
+        self.list.iter().filter(|a| a.covers(act) && !a.press).flat_map(|a| a.object.iter()).filter(|w| !has(NEUTRAL, w) && !has(EMPTY, w) && !has(SOFT, w)
+            && !has(QUANTITY, w) && !has(WHEN, w) && !has(PLACES, w) && !act_word(w) && !KINDS.iter().any(|k| has(k, w)) && !w.bytes().all(|b| b.is_ascii_digit())
+            && !NUMBERS.iter().any(|(n, _)| n == w)).cloned().collect()
     }
 
     /// The control is about what the person named, as far as its own name says.
@@ -994,7 +1044,13 @@ impl Name {
             || matches!(words.iter().map(String::as_str).collect::<Vec<_>>().as_slice(), ["not", "now"] | ["no"] | ["no", "thanks"] | ["maybe", "later"] | ["cancel"] | ["dismiss"]);
         let (mut acts, mut objects): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
         let (mut verbs, mut goes, mut to) = (true, false, Vec::new());
+        // "Konto löschen" and "Eliminar cuenta" say what they do it to, as "Delete account" does.
+        let abroad = words.iter().any(|w| foreign(w).is_some());
         for (i, w) in words.iter().enumerate() {
+            if let Some(noun) = super::abroad::noun(w).filter(|_| abroad && foreign(w).is_none()) {
+                objects.extend(noun.split(' ').filter(|n| !has(EMPTY, n)).map(str::to_string));
+                continue;
+            }
             let led = i > 0 && matches!(words[i - 1].as_str(), "and" | "to" | "then" | "please" | "or");
             match act_of(w) {
                 Some(act) if !has(SOFT, act) && (verbs || led || !has(NOUNISH, act) || foreign(w).is_some()) => { acts.push(act.to_string()); verbs = false }
@@ -1011,6 +1067,7 @@ impl Name {
         }
         // "Save", "Finish" and "Apply" say what they do when nothing stronger stands beside them.
         if acts.is_empty() && !declines { acts.extend(words.iter().filter(|w| matches!(w.as_str(), "save" | "apply" | "finish" | "complete")).take(1).cloned()) }
+        if !declines && buys_abroad(label, &words) { acts.insert(0, "buy".into()) }
         // "Order history" and "Orders by date" are lists.
         let list = acts.first().is_some_and(|a| a == "order") && objects.iter().any(|w| matches!(w.as_str(), "history" | "details" | "status" | "number" | "summary" | "tracking"));
         if list { acts.clear() }
@@ -1028,6 +1085,12 @@ impl Name {
     pub(super) fn commits(&self) -> bool {
         self.acts.iter().any(|a| matches!(a.as_str(), "submit" | "join" | "signup" | "register" | "enroll" | "apply" | "accept" | "agree"))
     }
+
+    /// "Delete", and nothing about what.
+    pub(super) fn bare(&self) -> bool { self.objects.is_empty() }
+
+    /// Nothing here says what it does: no act, nothing soft, and not a way out.
+    pub(super) fn unknown(&self) -> bool { self.acts.is_empty() && !self.soft && !self.declines && !self.list && !self.words.is_empty() }
 
     /// "Don't Save" throws the text away.
     pub(super) fn drops(&self) -> bool { self.words.iter().map(String::as_str).eq(["dont", "save"]) }

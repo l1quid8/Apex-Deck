@@ -2,6 +2,7 @@
 //! (supervised) cue → approval → one act → receipt → next observation.
 //! Every await is followed by a planning-generation re-check; the session
 //! loop also aborts this task on any interrupt, so a stale task does nothing.
+mod abroad;
 mod admission;
 mod carry;
 mod consent;
@@ -3028,7 +3029,7 @@ async fn launch_app(run: &Run, gen: u64, cancel: watch::Receiver<bool>, plan: su
     run.deps.activity.log("resolve_app", json!({"rpc":match &resolved { Ok(_) => "ok".to_string(), Err(e) => rpc_code(e) },
         "bundle_id":resolved.as_ref().ok().and_then(|v| v["bundle_id"].as_str()).map(code)}));
     let (bundle, name) = match &resolved {
-        Ok(v) => match (v["bundle_id"].as_str(), v["app"].as_str().and_then(plain_label)) {
+        Ok(v) => match (v["bundle_id"].as_str(), v["app"].as_str().and_then(super::protocol::app_label)) {
             (Some(b), Some(n)) if !b.is_empty() && b.len() <= 255 => (b.to_string(), n),
             _ => return run.end(gen, "warn", "launch_unverified", "I couldn't verify that app"),
         },

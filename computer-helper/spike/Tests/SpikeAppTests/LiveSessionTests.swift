@@ -472,6 +472,37 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertEqual(AppDirectory.choose("brave", apps: twins)?.bundle, "com.brave.Browser")
   }
 
+  func testAnAppIsFoundWithANumberInItsName() {
+    let apps = [
+      AppDirectory.App(name: "1Password", bundle: "com.1password.1password"),
+      AppDirectory.App(name: "Things3", bundle: "com.culturedcode.ThingsMac"),
+      AppDirectory.App(name: "Adobe Photoshop 2026", bundle: "com.adobe.Photoshop"),
+      AppDirectory.App(name: "Blender 4.2", bundle: "org.blenderfoundation.blender"),
+      AppDirectory.App(name: "Affinity Photo 2", bundle: "com.seriflabs.affinityphoto2"),
+      AppDirectory.App(name: "Affinity Designer 2", bundle: "com.seriflabs.affinitydesigner2"),
+    ]
+    for (said, bundle) in [("1Password", "com.1password.1password"), ("one password", "com.1password.1password"), ("1 password", "com.1password.1password"),
+      ("things", "com.culturedcode.ThingsMac"), ("things 3", "com.culturedcode.ThingsMac"), ("photoshop", "com.adobe.Photoshop"),
+      ("adobe photoshop", "com.adobe.Photoshop"), ("blender", "org.blenderfoundation.blender"), ("affinity photo", "com.seriflabs.affinityphoto2")] {
+      XCTAssertEqual(AppDirectory.choose(said, apps: apps)?.bundle, bundle, said)
+    }
+    XCTAssertEqual(refusal(AppDirectory.pick("affinity", apps: apps)), "app_ambiguous")
+    XCTAssertEqual(refusal(AppDirectory.pick("thing", apps: apps)), "app_not_found")
+    XCTAssertEqual(refusal(AppDirectory.pick("2026", apps: apps)), "app_not_found")
+  }
+
+  func testAppsOneFolderDownAreFoundAndUninstallersAreNot() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? fm.removeItem(at: root) }
+    for path in ["Notes.app", "Adobe Photoshop 2026/Adobe Photoshop 2026.app", "Adobe Photoshop 2026/Uninstall Adobe Photoshop 2026.app",
+      "Suite/Deep/Hidden Tool.app", "Notes.app/Contents/Helper.app"] {
+      try fm.createDirectory(at: root.appendingPathComponent(path), withIntermediateDirectories: true)
+    }
+    try fm.createSymbolicLink(at: root.appendingPathComponent("Elsewhere"), withDestinationURL: root.appendingPathComponent("Suite/Deep"))
+    XCTAssertEqual(Set(AppDirectory.apps(in: root).map(\.lastPathComponent)), ["Notes.app", "Adobe Photoshop 2026.app"])
+  }
+
   func testResolveAppIsAllowedOnTheWire() {
     backend.resolved = .success(AppDirectory.App(name: "Brave Browser", bundle: "com.brave.Browser"))
     let reply = result(call("driver/resolve_app", ["name": "brave"]))

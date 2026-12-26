@@ -16,6 +16,7 @@
 use super::carry::{around, called, carry, row_words, same_hands, same_place, says};
 use super::desk::Desk;
 use super::risk::{self, box_key, focused, Caret, Done, Risk, Rules, Scene, Verdict};
+use super::super::protocol::app_label;
 use super::*;
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
@@ -103,6 +104,8 @@ pub(in super::super) struct Plan {
     told: Vec<(String, Option<String>)>,
     /// The question the person is being asked. The task waits for the answer.
     question: Option<String>,
+    /// The words of the row this task clicked last, while nothing else went since.
+    picked: Option<String>,
     /// This task typed something that may not be saved or sent yet.
     typed: bool,
     /// The window and the box that hold the words this task typed and hasn't sent.
@@ -158,7 +161,7 @@ impl Plan {
         });
         self.told.push((text, answer));
         // The person has had the keyboard, and the window may be another one now.
-        self.caret = Caret::Unknown;
+        (self.caret, self.picked) = (Caret::Unknown, None);
         self.stage = Stage::Queued;
     }
 
@@ -558,7 +561,7 @@ async fn open_app(run: &Run, gen: u64, said: &Said, asked: &str) -> Option<Resul
     let resolved = run.rpc.resolve_app(&name.to_ascii_lowercase()).await;
     run.alive(gen)?;
     let (bundle, app) = match &resolved {
-        Ok(v) => match (v["bundle_id"].as_str(), v["app"].as_str().and_then(plain_label)) {
+        Ok(v) => match (v["bundle_id"].as_str(), v["app"].as_str().and_then(app_label)) {
             (Some(b), Some(n)) if !b.is_empty() && b.len() <= 255 => (b.to_string(), n),
             _ => return Some(Err("That app couldn't be verified, so it wasn't opened.".into())),
         },
@@ -589,7 +592,7 @@ async fn switch_window(run: &Run, gen: u64, said: &Said, desk: Option<&Desk>, id
         return Some(Err("That window isn't in the list, so nothing was done.".into()));
     };
     if shown.bound && !shown.minimized { return Some(Err("That is already the window you are shown.".into())) }
-    let Some(app) = plain_label(&shown.app) else { return Some(Err("That window's app has no usable name, so nothing was done.".into())) };
+    let Some(app) = app_label(&shown.app) else { return Some(Err("That window's app has no usable name, so nothing was done.".into())) };
     if let Risk::Never(why) = risk::open_app(&said.rules, &app) { return Some(Err(format!("Not allowed: {why}. Nothing was done."))) }
     let now = run.rpc.desktop(false).await;
     run.alive(gen)?;
@@ -621,7 +624,7 @@ async fn uncover(run: &Run, gen: u64, said: &Said, app: &str) -> Option<bool> {
         let core = run.core.lock().unwrap();
         (core.target_bundle.clone(), core.target_pid, core.target_window)
     };
-    let (Some(bundle), Some(pid), Some(window), Some(app)) = (bundle, pid, window, plain_label(app)) else { return Some(false) };
+    let (Some(bundle), Some(pid), Some(window), Some(app)) = (bundle, pid, window, app_label(app)) else { return Some(false) };
     if let Risk::Never(_) = risk::open_app(&said.rules, &app) { return Some(false) }
     Some(bring(run, gen, &bundle, &app, pid, window).await?.is_ok())
 }
@@ -769,7 +772,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         // An act from before a takeover whose receipt never came stays unproven.
         core.fold_sent();
         // The person may have moved the cursor anywhere since.
-        core.plan.caret = Caret::Unknown;
+        (core.plan.caret, core.plan.picked) = (Caret::Unknown, None);
         // Kept while the task runs, so Continue after a takeover comes back here.
         core.goal = Some(core.plan.goal());
         // A question nobody answered: Continue looks again, and the planner may ask again.
@@ -1022,7 +1025,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             Verb::Ask { reason, .. } => return ask_person(run, gen, ask_sentence(*reason)),
             Verb::AskPerson { question } => return ask_person(run, gen, question),
             Verb::NotFound { what } => {
-                let place = plain_label(&observation.window_title).or_else(|| plain_label(&observation.app)).unwrap_or_else(|| "that window".into());
+                let place = plain_label(&observation.window_title).or_else(|| app_label(&observation.app)).unwrap_or_else(|| "that window".into());
                 return wait_for_words(run, gen, "not_found", &question::missing(&said.messages.join(" "), what, &place));
             }
             Verb::Stop { reason } => return run.end(gen, "status", "stop", stop_sentence(*reason)),
@@ -1128,12 +1131,12 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         };
         let caret = proved.now(&observation);
         let (id, name) = act_id(&step, &observation);
-        let (typed_before, wrote, done, follows) = {
+        let (typed_before, wrote, done, picked, follows) = {
             let plan = &run.core.lock().unwrap().plan;
-            (plan.typed, plan.wrote.clone(), plan.done.clone(), plan.sent_acts.last().zip(plan.done.last()).is_some_and(|((last, _), d)| *last == d.id))
+            (plan.typed, plan.wrote.clone(), plan.done.clone(), plan.picked.clone(), plan.sent_acts.last().zip(plan.done.last()).is_some_and(|((last, _), d)| *last == d.id))
         };
         let scene = Scene { obs: &observation, bundle: bundle.as_deref(), caret: &caret, typed: typed_before,
-            wrote: wrote.as_ref().filter(|(w, _)| *w == window).map(|(_, b)| b.as_str()), done: &done, follows };
+            wrote: wrote.as_ref().filter(|(w, _)| *w == window).map(|(_, b)| b.as_str()), done: &done, follows, picked: picked.as_deref() };
         // An item is opened by the name it shows, which may be written beside it.
         let titled = step.target.as_ref().filter(|_| matches!(step.verb, Verb::OpenItem { .. })).map(|e| Element { label: step.item.clone(), ..e.clone() });
         // A list's row often has no name of its own: the words in it say what a press picks.
@@ -1254,6 +1257,10 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             if core.planning_generation != gen { return None }
             core.settle_sent(scroll, confirmed, delivered);
             if delivered || confirmed { acted = true }
+            if delivered && !scroll {
+                let row = step.target.as_ref().filter(|e| matches!(step.verb, Verb::Click { .. } | Verb::ClickAt { .. }) && matches!(e.role.as_str(), "AXRow" | "AXCell" | "AXOutlineRow" | "AXImage" | "AXStaticText"));
+                core.plan.picked = row.map(|e| format!("{} {}", step.item, row_words(&observation, e).join(" ")));
+            }
             if delivered && matches!(step.verb, Verb::TypeText { .. } | Verb::ReplaceField { .. })
                 && !step.target.as_ref().is_some_and(super::risk::lookup_box) { core.plan.typed = true }
             if delivered && verdict.key.as_deref().is_some_and(|k| matches!(k, "send" | "discard")) { (core.plan.typed, core.plan.wrote) = (false, None) }

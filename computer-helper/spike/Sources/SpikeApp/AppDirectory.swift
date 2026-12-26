@@ -16,15 +16,32 @@ enum AppDirectory {
     "chrome": "google chrome", "edge": "microsoft edge", "vs code": "visual studio code", "vscode": "visual studio code",
     "code": "visual studio code", "word": "microsoft word", "excel": "microsoft excel", "powerpoint": "microsoft powerpoint",
     "outlook": "microsoft outlook", "teams": "microsoft teams", "app store": "app store", "itunes": "music",
-    "brave": "brave browser", "text edit": "textedit", "quicktime": "quicktime player", "activity": "activity monitor",
+    "one password": "1password", "brave": "brave browser", "text edit": "textedit", "quicktime": "quicktime player", "activity": "activity monitor",
   ]
 
   static func normalize(_ s: String) -> String {
     s.lowercased().split(whereSeparator: { $0 == " " || $0 == "-" }).joined(separator: " ")
   }
 
-  /// Exact name (after alias), then the name plus " browser", then a single app whose name has the
-  /// spoken words as a whole-word prefix or suffix. Two different apps behind the chosen name are
+  /// "Things3" is said "things" or "things 3".
+  static func spaced(_ key: String) -> String {
+    var out = ""
+    for c in key {
+      if c.isNumber, out.last?.isLetter == true { out.append(" ") }
+      out.append(c)
+    }
+    return out
+  }
+
+  /// Without the version a name ends in ("adobe photoshop 2026", "blender 4.2").
+  static func unversioned(_ key: String) -> String {
+    var words = key.split(separator: " ")
+    while words.count > 1, let last = words.last, last.first?.isNumber == true, last.allSatisfy({ $0.isNumber || $0 == "." }) { words.removeLast() }
+    return words.joined(separator: " ")
+  }
+
+  /// Exact name (after alias), then the name plus " browser", then the same name written with other spaces, then a
+  /// single app whose name has the spoken words as a whole-word prefix or suffix, with or without its version. Two different apps behind the chosen name are
   /// `app_ambiguous`, so a second copy or a look-alike never wins by list order and the request stops.
   static func pick(_ spoken: String, apps: [App]) -> Result<App, Refusal> {
     let said = normalize(spoken)
@@ -39,7 +56,13 @@ enum AppDirectory {
     for key in [wanted, said, said + " browser"] {
       if let list = byName[key] { return one(list) }
     }
-    return one(byName.filter { key, _ in key.hasPrefix(said + " ") || key.hasSuffix(" " + said) }.values.flatMap { $0 })
+    let closed = { (s: String) in s.filter { $0 != " " } }
+    let alike = byName.filter { key, _ in closed(key) == closed(said) }.values.flatMap { $0 }
+    if !alike.isEmpty { return one(alike) }
+    return one(byName.filter { key, _ in
+      let key = spaced(key), said = spaced(said), bare = unversioned(key)
+      return key.hasPrefix(said + " ") || key.hasSuffix(" " + said) || bare.hasSuffix(" " + said)
+    }.values.flatMap { $0 })
   }
 
   static func choose(_ spoken: String, apps: [App]) -> App? { try? pick(spoken, apps: apps).get() }
@@ -52,16 +75,30 @@ enum AppDirectory {
     return dirs
   }()
 
-  /// Running regular apps plus every .app one level inside the usual folders.
+  /// The .app items of a folder, and of the folders right inside it, where some makers keep theirs ("Adobe Photoshop
+  /// 2026"). An uninstaller kept beside its app is left out there: it carries the app's name.
+  static func apps(in dir: URL) -> [URL] {
+    let fm = FileManager.default
+    let list = { (at: URL) in
+      (try? fm.contentsOfDirectory(at: at, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isPackageKey], options: [.skipsHiddenFiles])) ?? []
+    }
+    let items = list(dir)
+    let folders = items.filter { url in
+      guard url.pathExtension != "app", let v = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isPackageKey]) else { return false }
+      return v.isDirectory == true && v.isSymbolicLink != true && v.isPackage != true
+    }
+    return items.filter { $0.pathExtension == "app" }
+      + folders.prefix(100).flatMap(list).filter { $0.pathExtension == "app" && !$0.lastPathComponent.lowercased().contains("uninstall") }
+  }
+
+  /// Running regular apps plus every .app in the usual folders and one folder down.
   static func installed() -> [App] {
     var out = NSWorkspace.shared.runningApplications.compactMap { app -> App? in
       guard app.activationPolicy == .regular, let b = app.bundleIdentifier, let n = app.localizedName else { return nil }
       return App(name: n, bundle: b)
     }
-    let fm = FileManager.default
     for dir in folders {
-      guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { continue }
-      for url in items where url.pathExtension == "app" {
+      for url in apps(in: dir) {
         guard let bundle = Bundle(url: url)?.bundleIdentifier else { continue }
         out.append(App(name: url.deletingPathExtension().lastPathComponent, bundle: bundle))
       }
