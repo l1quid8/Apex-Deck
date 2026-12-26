@@ -59,6 +59,8 @@ enum AppDirectory {
     let closed = { (s: String) in s.filter { $0 != " " } }
     let alike = byName.filter { key, _ in closed(key) == closed(said) }.values.flatMap { $0 }
     if !alike.isEmpty { return one(alike) }
+    // A version alone ("2026") names no app.
+    guard said.contains(where: \.isLetter) else { return .failure(Refusal("app_not_found")) }
     return one(byName.filter { key, _ in
       let key = spaced(key), said = spaced(said), bare = unversioned(key)
       return key.hasPrefix(said + " ") || key.hasSuffix(" " + said) || bare.hasSuffix(" " + said)
