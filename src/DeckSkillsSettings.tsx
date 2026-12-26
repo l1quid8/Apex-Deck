@@ -203,7 +203,7 @@ function Creator({ studio, state, messages, writers, writer, onWriter, loading, 
       </ul>}
       {writers.length > 0
         ? <WriterSelect label="Written by" writers={writers} value={writer?.key ?? ""} onChange={onWriter} disabled={busy} />
-        : <p className="muted">{loading ? "Looking for your AIs…" : "Install or turn on an AI in Models & providers to have a draft written. You can still write one yourself."}</p>}
+        : <p className="muted">{loading ? "Looking for your AIs…" : "Install or turn on an AI in Settings → Providers to have a draft written. You can still write one yourself."}</p>}
       {state.draft?.dirty && <p className="muted">This replaces your current draft, “{state.draft.title || "Untitled"}”.</p>}
       <div className="dsk-foot">
         {state.busy === "draft"

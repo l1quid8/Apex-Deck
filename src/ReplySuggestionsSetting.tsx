@@ -20,16 +20,16 @@ export function ReplySuggestionsSetting({ backend, hostName }: { backend: Backen
     finally { setSaving(false); }
   }
   return <>
-    <div className="settings-label ph-grow"><strong>Suggestions after a reply</strong>
+    <div className="settings-label ph-grow"><strong>Suggested next steps</strong>
       {hostName && <small>{hostName}</small>}
     </div>
     <div className="suggestion-controls">
       {mode && mode !== "off" && <span className="usage-credit-chip">Usage credits</span>}
-      <select aria-label="Suggestions after a reply" disabled={saving || mode === null} value={mode ?? ""} onChange={e => void save(e.target.value as SuggestionsMode)}>
+      <select aria-label="Suggested next steps" disabled={saving || mode === null} value={mode ?? ""} onChange={e => void save(e.target.value as SuggestionsMode)}>
         {mode === null && <option value="">Loading…</option>}
         <option value="off">Off</option>
-        <option value="decision_card">One suggestion</option>
-        <option value="next_steps">Up to three next steps</option>
+        <option value="decision_card">One</option>
+        <option value="next_steps">Up to three</option>
       </select>
     </div>
     {error && <span role="alert">{error} <button onClick={() => { setSaveError(""); refresh(); }}>Refresh</button></span>}

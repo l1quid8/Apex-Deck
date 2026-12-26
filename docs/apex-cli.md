@@ -27,13 +27,13 @@ On iPhone, **Add a machine → Remote SSH** checks the host and sets up the
 daemon when a matching release is available. Linux can finish pairing over
 SSH on a standalone host. Administrator-managed Linux installations, macOS,
 and Windows require a pairing invitation from the installed Deck app. Open
-**Settings → Phones → Pair phone** on the host and scan the QR code. Installing
+**Settings → Machines → Phones → Pair phone** on the host and scan the QR code. Installing
 the daemon alone on a clean Mac or PC does not issue a phone invitation.
 
 ### Run a prompt with a signed grant
 
 A plain `apex -p "Review this folder"` runs at Read. To authorize recurring work,
-open **Settings → Terminal → Print grants** on the computer that runs the agent.
+open **Settings → Machines → Command line grants** on the computer that runs the agent.
 Select the folder and saved agent, enter the allowed actions, and confirm the
 grant. On macOS the signed CLI also supports `apex grants create`,
 `apex grants list`, and `apex grants revoke <id>` from an interactive terminal. The Mac shows a native confirmation before signing a change.

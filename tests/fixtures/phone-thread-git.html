@@ -230,7 +230,7 @@ async function runSuggestions() {
   async function selectMode(next) {
     await leave();
     document.querySelector('button[aria-label="Settings"]').click();
-    const select = () => document.querySelector('select[aria-label="Suggestions after a reply"]');
+    const select = () => document.querySelector('select[aria-label="Suggested next steps"]');
     await wait(() => select() && !select().disabled);
     select().value = next; select().dispatchEvent(new Event('change',{bubbles:true}));
     await wait(() => mode === next && !select().disabled);

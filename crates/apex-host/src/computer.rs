@@ -763,7 +763,7 @@ impl Host {
     pub(crate) fn validate_computer_request(&self, names: &[String]) -> Result<(), String> {
         if names.iter().any(|name| apex_core::server_request::unified_computer_use_server().matches(name)) {
             if !self.computer.enabled.load(Ordering::SeqCst) {
-                return Err("Enable Settings → Unified Computer Use before requesting !unified-computer-use.".into());
+                return Err("Enable Settings → Machines → Computer use before requesting !unified-computer-use.".into());
             }
         }
         Ok(())

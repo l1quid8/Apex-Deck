@@ -1,25 +1,30 @@
 // Shared catalog for grouped navigation, search, scope, anchors
-import { LOCAL_HOST_NAME, LOCAL_HOST_REFERENCE } from './hostFacts.ts';
+import { LOCAL_HOST_NAME } from './hostFacts.ts';
 
 export type SettingsScope = 'app' | 'host' | 'new-thread' | 'all';
 export type Platform = 'mac' | 'windows' | 'linux';
-export type SettingsSectionId = 
-  | 'general' | 'appearance' | 'calls' | 'threads' | 'git' | 'worktrees' | 'terminal'
-  | 'models' | 'computers' | 'phones' | 'computer' | 'extensions' | 'gateway' | 'data' | 'about' | 'shortcuts';
+export type SettingsSectionId =
+  | 'general' | 'appearance' | 'voice' | 'providers' | 'agents' | 'skills' | 'code' | 'machines' | 'about';
+/** Pages opened from a row on one of the sections, with a way back to it. */
+export type SettingsPageId = 'gateway' | 'worktrees' | 'shortcuts' | 'computer' | 'phones' | 'print-grants';
 
 export interface CatalogSection {
   id: SettingsSectionId;
   label: string;
-  aliases?: string[]; // old names: Hosts -> Computers, Mods -> Extensions
-  group: 'everyday' | 'work' | 'connections' | 'capabilities' | 'maintenance';
-  purpose: string;
-  scope: SettingsScope;
-  scopeLabel: string;
+  group: 'you' | 'work' | 'machines';
+}
+
+export interface CatalogPage {
+  id: SettingsPageId;
+  section: SettingsSectionId;
+  label: string;
 }
 
 export interface CatalogEntry {
   id: string; // anchor
   section: SettingsSectionId;
+  /** The page inside the section that holds it, when it isn't on the section itself. */
+  page?: SettingsPageId;
   label: string;
   keywords: string[];
   scope: SettingsScope;
@@ -32,22 +37,24 @@ export interface CatalogEntry {
 }
 
 export const CATALOG_SECTIONS: CatalogSection[] = [
-  { id: 'general', label: 'General', group: 'everyday', purpose: 'Daily behavior', scope: 'all', scopeLabel: 'All chats' },
-  { id: 'appearance', label: 'Appearance', group: 'everyday', purpose: 'Look and feel, Light/Dark/System', scope: 'all', scopeLabel: 'All chats' },
-  { id: 'calls', label: 'Calls', group: 'everyday', purpose: 'Voice and call behavior', scope: 'host', scopeLabel: LOCAL_HOST_NAME },
-  { id: 'threads', label: 'New threads', group: 'work', purpose: 'Creation defaults and work preferences', scope: 'new-thread', scopeLabel: 'New threads only' },
-  { id: 'git', label: 'Git', group: 'work', purpose: 'Branch and pull request defaults', scope: 'host', scopeLabel: LOCAL_HOST_NAME },
-  { id: 'worktrees', label: 'Worktrees', group: 'work', purpose: 'Manage separate working copies of your projects', scope: 'host', scopeLabel: LOCAL_HOST_NAME },
-  { id: 'terminal', label: 'Terminal', group: 'work', purpose: 'Make the terminal comfortable', scope: 'all', scopeLabel: 'All terminals' },
-  { id: 'shortcuts', label: 'Shortcuts', group: 'work', purpose: 'Keep the things you use close at hand', scope: 'host', scopeLabel: LOCAL_HOST_NAME },
-  { id: 'models', label: 'Models & providers', aliases: ['providers'], group: 'connections', purpose: 'Provider configuration and connected models', scope: 'host', scopeLabel: LOCAL_HOST_NAME },
-  { id: 'computers', label: 'Computers', aliases: ['hosts'], group: 'connections', purpose: 'The machines where your work happens', scope: 'host', scopeLabel: LOCAL_HOST_NAME },
-  { id: 'phones', label: 'Phones', group: 'connections', purpose: 'Your paired devices', scope: 'host', scopeLabel: LOCAL_HOST_NAME },
-  { id: 'computer', label: 'Unified Computer Use', group: 'capabilities', purpose: `Let agents work with apps on ${LOCAL_HOST_REFERENCE}`, scope: 'host', scopeLabel: LOCAL_HOST_NAME },
-  { id: 'extensions', label: 'Extensions', aliases: ['mods'], group: 'capabilities', purpose: 'Add capabilities', scope: 'host', scopeLabel: LOCAL_HOST_NAME },
-  { id: 'gateway', label: 'Model gateway', group: 'capabilities', purpose: 'Use your model stack from other apps', scope: 'host', scopeLabel: LOCAL_HOST_NAME },
-  { id: 'data', label: 'Data & storage', group: 'maintenance', purpose: 'Migration, locations, maintenance', scope: 'host', scopeLabel: LOCAL_HOST_NAME },
-  { id: 'about', label: 'About & updates', group: 'maintenance', purpose: 'Version and diagnostics', scope: 'host', scopeLabel: LOCAL_HOST_NAME },
+  { id: 'general', label: 'General', group: 'you' },
+  { id: 'appearance', label: 'Appearance', group: 'you' },
+  { id: 'voice', label: 'Voice', group: 'you' },
+  { id: 'providers', label: 'Providers', group: 'work' },
+  { id: 'agents', label: 'Agents', group: 'work' },
+  { id: 'skills', label: 'Skills & extensions', group: 'work' },
+  { id: 'code', label: 'Code', group: 'work' },
+  { id: 'machines', label: 'Machines', group: 'machines' },
+  { id: 'about', label: 'About', group: 'machines' },
+];
+
+export const CATALOG_PAGES: CatalogPage[] = [
+  { id: 'gateway', section: 'providers', label: 'Model gateway' },
+  { id: 'worktrees', section: 'code', label: 'Worktrees' },
+  { id: 'shortcuts', section: 'code', label: 'Keyboard shortcuts' },
+  { id: 'computer', section: 'machines', label: 'Computer use' },
+  { id: 'phones', section: 'machines', label: 'Phones' },
+  { id: 'print-grants', section: 'machines', label: 'Command line grants' },
 ];
 
 const SCOPE_LABEL: Record<SettingsScope, string> = {
@@ -59,8 +66,9 @@ const SCOPE_LABEL: Record<SettingsScope, string> = {
 
 // Full control coverage — every existing feature mapped to location + keywords
 export const CATALOG_ENTRIES: CatalogEntry[] = [
-  { id: 'apex-code-mode', section: 'general', label: 'Apex Code Mode', keywords: ['batch','tools','context','auto','off','claude','codex'], scope: 'host', scopeLabel: LOCAL_HOST_NAME, anchorId: 'apex-code-mode' },
-  { id: 'agent-copies', section: 'general', label: 'Agent copies', keywords: ['copy','copies','subagent','parallel','instances','delegate'], scope: 'host', scopeLabel: LOCAL_HOST_NAME, anchorId: 'agent-copies' },
+  { id: 'apex-code-mode', section: 'agents', label: 'Apex Code Mode', keywords: ['batch','tools','context','auto','off','claude','codex'], scope: 'host', scopeLabel: LOCAL_HOST_NAME, anchorId: 'apex-code-mode' },
+  { id: 'agent-copies', section: 'agents', label: 'Copies of one agent', keywords: ['copy','copies','subagent','parallel','instances','delegate'], scope: 'host', scopeLabel: LOCAL_HOST_NAME, anchorId: 'agent-copies' },
+  { id: 'auto-compact', section: 'agents', label: 'Compact long chats', keywords: ['auto-compact','compact','context','full','summarize','memory'], scope: 'host', scopeLabel: LOCAL_HOST_NAME, anchorId: 'auto-compact' },
   // Appearance - full coverage from mockup README
   { id: 'mode', section: 'appearance', label: 'Appearance mode - Light, Dark, System', keywords: ['dark','light','theme','mode','system','appearance'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'mode' },
   { id: 'skin', section: 'appearance', label: 'Current preset', keywords: ['skin','preset','theme','classic','gallery'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'skin' },
@@ -94,97 +102,88 @@ export const CATALOG_ENTRIES: CatalogEntry[] = [
 
   // General
   { id: 'user-name', section: 'general', label: 'Name', keywords: ['name','profile','you','me'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'user-name' },
-  { id: 'user-nickname', section: 'general', label: 'What agents should call you', keywords: ['nickname','name','profile','call','address'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'user-nickname' },
-  { id: 'artifacts', section: 'general', label: 'New artifacts Open pane / Just notify', keywords: ['artifacts','files','pane','open','notify','new'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'artifacts' },
-  { id: 'reply-suggestions', section: 'general', label: 'Suggestions after a reply', keywords: ['decision','card','next','steps','off','merge'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'reply-suggestions' },
-  { id: 'telemetry-layer', section: 'general', label: 'Emoji Telemetry & Simplification', keywords: ['emoji','telemetry','simplification','concise','persona','minimal','full','off'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'telemetry-layer' },
-  { id: 'worktree-creation', section: 'worktrees', label: 'Worktrees', keywords: ['worktree','root','fetch','cleanup','delete','keep','environments','git'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'worktree-creation' },
-  { id: 'agents-open-pull-requests', section: 'git', label: 'Let Full-access agents open pull requests', keywords: ['git','pr','pull','request','merge','branch','push','agents','full'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'agents-open-pull-requests' },
-  { id: 'run-buttons', section: 'general', label: 'Run buttons on code blocks', keywords: ['run','code','blocks','shell'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'run-buttons' },
-  { id: 'reply-names', section: 'general', label: 'Name on replies', keywords: ['reply','name','model','agent','subtitle','heading','conversation'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'reply-names' },
+  { id: 'user-nickname', section: 'general', label: 'Nickname', keywords: ['nickname','name','profile','call','address','agents','you'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'user-nickname' },
+  { id: 'artifacts', section: 'general', label: 'Open new files beside the chat', keywords: ['artifacts','files','pane','open','notify','new'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'artifacts' },
+  { id: 'reply-suggestions', section: 'general', label: 'Suggested next steps', keywords: ['suggestions','reply','decision','card','next','steps','off','merge'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'reply-suggestions' },
+  { id: 'telemetry-layer', section: 'general', label: 'Emoji', keywords: ['emoji','telemetry','simplification','concise','persona','minimal','full','off','status'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'telemetry-layer' },
+  { id: 'worktree-creation', section: 'code', page: 'worktrees', label: 'Worktrees', keywords: ['worktree','root','fetch','cleanup','delete','keep','environments','git'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'worktree-creation' },
+  { id: 'agents-open-pull-requests', section: 'agents', label: 'Open pull requests with Full access', keywords: ['git','pr','pull','request','merge','branch','push','agents','full-access'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'agents-open-pull-requests' },
+  { id: 'run-buttons', section: 'general', label: 'Run buttons on code', keywords: ['run','code','blocks','shell'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'run-buttons' },
+  { id: 'reply-names', section: 'general', label: 'Name above replies', keywords: ['reply','name','model','agent','subtitle','heading','conversation'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'reply-names' },
   { id: 'thread-pulls', section: 'general', label: 'Pull requests under thread titles', keywords: ['pr','pull','request','github','number','icon','sidebar','thread','title','hide'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'thread-pulls' },
-  // General no longer holds storage, remembered models, import or version: those
-  // rows live on Data & storage and About, so the entries point at their real homes.
-  { id: 'storage', section: 'data', label: 'Saved work location', keywords: ['saved','folder','location','finder','storage','data','show'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'storage' },
-  { id: 'remembered', section: 'data', label: 'Remembered models', keywords: ['remembered','models','clear','suggestions'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'remembered', advanced: true },
-  { id: 'import', section: 'data', label: 'Older records / Review import', keywords: ['import','legacy','older','records','migration'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'older-records' },
-  { id: 'version', section: 'about', label: 'Version, check updates', keywords: ['version','updates','check','about'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'updates' },
+  { id: 'storage', section: 'machines', label: 'Saved work', keywords: ['saved','folder','location','finder','storage','data','show'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'storage' },
+  { id: 'remembered', section: 'about', label: 'Remembered models', keywords: ['data','remembered','models','clear','suggestions','maintenance'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'remembered', advanced: true },
+  { id: 'import', section: 'about', label: 'Older records', keywords: ['data','import','legacy','older','records','migration'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'older-records' },
+  { id: 'version', section: 'about', label: 'Version and updates', keywords: ['version','updates','check','about','release','restart','app'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'updates' },
   { id: 'theme-shortcut', section: 'appearance', label: 'Theme / Appearance shortcut', keywords: ['theme','appearance','skin'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'mode' },
 
   // Calls
-  { id: 'engine', section: 'calls', label: 'Call engine Local / GPT-Live', keywords: ['calls','engine','local','realtime','gpt-live','voice','microphone'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'engine' },
-  { id: 'voice', section: 'calls', label: 'Voice for calls', keywords: ['voice','default','speaking','audio'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'voice' },
-  { id: 'pause', section: 'calls', label: 'Pause before reply', keywords: ['pause','silence','reply'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'pause' },
-  { id: 'call-controls', section: 'calls', label: 'Call controls Bar / Pill / Top bar', keywords: ['call','controls','bar','pill','layout'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'call-controls' },
-  { id: 'live-voice', section: 'calls', label: 'GPT-Live voice and model', keywords: ['live','realtime','voice','model','openai'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'live-voice' },
+  { id: 'engine', section: 'voice', label: 'Call engine', keywords: ['calls','engine','local','realtime','gpt-live','voice','microphone','gpt-live-1.2','meta'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'engine' },
+  { id: 'voice', section: 'voice', label: 'Voice for calls', keywords: ['voice','default','speaking','audio'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'voice' },
+  { id: 'pause', section: 'voice', label: 'Pause before reply', keywords: ['calls','pause','silence','reply'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'pause' },
+  { id: 'call-controls', section: 'voice', label: 'Call controls', keywords: ['calls','controls','bar','pill','layout'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'call-controls' },
+  { id: 'live-voice', section: 'voice', label: 'GPT-Live voice and model', keywords: ['calls','live','realtime','voice','model','openai'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'live-voice' },
 
   // Threads
-  { id: 'answers', section: 'threads', label: 'Who answers', keywords: ['answers','who','addressed','turn','policy','mention','everyone','round robin'], scope: 'new-thread', scopeLabel: SCOPE_LABEL['new-thread'], anchorId: 'answers' },
-  { id: 'rounds', section: 'threads', label: 'Model-to-model rounds', keywords: ['rounds','model','unlimited','hops','agent'], scope: 'new-thread', scopeLabel: SCOPE_LABEL['new-thread'], anchorId: 'rounds' },
-  { id: 'access', section: 'threads', label: 'Access for new agents Read/Ask/Edits/Full', keywords: ['access','read','ask','edits','full','permissions'], scope: 'new-thread', scopeLabel: SCOPE_LABEL['new-thread'], anchorId: 'access' },
-  { id: 'steer', section: 'threads', label: 'Confirm before steering', keywords: ['steer','confirm','interrupting'], scope: 'new-thread', scopeLabel: SCOPE_LABEL['new-thread'], anchorId: 'steer' },
-  { id: 'status-emojis', section: 'threads', label: 'Status emojis in replies', keywords: ['emoji','status','formatting','prettier','readable'], scope: 'new-thread', scopeLabel: SCOPE_LABEL['new-thread'], anchorId: 'status-emojis' },
+  { id: 'answers', section: 'agents', label: 'Who answers', keywords: ['threads','answers','who','addressed','turn','policy','mention','everyone','round robin'], scope: 'new-thread', scopeLabel: SCOPE_LABEL['new-thread'], anchorId: 'answers' },
+  { id: 'rounds', section: 'agents', label: 'Agent-to-agent rounds', keywords: ['threads','rounds','model-to-model','unlimited','hops','agent'], scope: 'new-thread', scopeLabel: SCOPE_LABEL['new-thread'], anchorId: 'rounds' },
+  { id: 'access', section: 'agents', label: 'Access for new agents Read/Ask/Edits/Full', keywords: ['threads','access','read','ask','edits','full','permissions'], scope: 'new-thread', scopeLabel: SCOPE_LABEL['new-thread'], anchorId: 'access' },
+  { id: 'steer', section: 'agents', label: 'Ask before interrupting', keywords: ['threads','steer','confirm','interrupting','steering'], scope: 'new-thread', scopeLabel: SCOPE_LABEL['new-thread'], anchorId: 'steer' },
+  { id: 'status-emojis', section: 'agents', label: 'Status emoji', keywords: ['threads','emojis','status','formatting','prettier','readable'], scope: 'new-thread', scopeLabel: SCOPE_LABEL['new-thread'], anchorId: 'status-emojis' },
 
   // Terminal
-  { id: 'print-grants', section: 'terminal', label: 'Command line grants', keywords: ['cli','print','grants','apex -p','permissions','expiry','unlimited','revoke'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'print-grants' },
-  { id: 'terminal-font', section: 'terminal', label: 'Terminal font size', keywords: ['terminal','font','size','text','monospace'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'terminal-font' },
-  { id: 'scrollback', section: 'terminal', label: 'Scrollback lines', keywords: ['scrollback','terminal','lines'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'scrollback' },
+  { id: 'print-grants', section: 'machines', page: 'print-grants', label: 'Command line grants', keywords: ['cli','terminal','print','grants','apex -p','permissions','expiry','unlimited','revoke'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'print-grants' },
+  { id: 'terminal-font', section: 'code', label: 'Terminal font size', keywords: ['terminal','font','size','text','monospace'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'terminal-font' },
+  { id: 'scrollback', section: 'code', label: 'Scrollback lines', keywords: ['scrollback','terminal','lines'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'scrollback' },
 
-  // Providers / Models & providers
-  { id: 'provider-list', section: 'models', label: 'Provider connections', keywords: ['providers','api','models','claude','codex','deepseek','ollama','configured','installed','hidden','visibility','show','hide','tools'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'provider-list' },
-  { id: 'api-key', section: 'models', label: 'API keys and status', keywords: ['api','key','credentials','keychain','openai','deepseek','xai','venice','image','usage'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'api-key' },
-  { id: 'plaid-keys', section: 'models', label: 'Finance (Plaid Trial keys)', keywords: ['plaid','finance','bank','cards','trial','byok','keychain'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'plaid-keys' },
+  // Providers
+  { id: 'provider-list', section: 'providers', label: 'Shown when adding agents', keywords: ['providers','api','models','claude','codex','deepseek','ollama','configured','installed','hidden','visibility','show','hide','tools'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'provider-list' },
+  { id: 'api-key', section: 'providers', label: 'API keys', keywords: ['api','keys','models','status','credentials','keychain','openai','deepseek','xai','venice','image','usage'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'api-key' },
+  { id: 'plaid-keys', section: 'providers', label: 'Finance (Plaid)', keywords: ['plaid','finance','keys','api','bank','cards','trial','byok','keychain'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'plaid-keys' },
 
   // Computers (Hosts)
-  { id: 'connections', section: 'computers', label: 'SSH connections', keywords: ['hosts','computers','remote','ssh','key','disconnected','connected','status'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'connections' },
-  { id: 'computer-add', section: 'computers', label: 'Add computer', keywords: ['add','host','computer','ssh'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'connections' },
-  { id: 'computer-edit', section: 'computers', label: 'Edit / Remove computer', keywords: ['edit','remove','ssh','diagnostic'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'connections' },
+  { id: 'connections', section: 'machines', label: 'SSH connections', keywords: ['hosts','computers','remote','ssh','key','disconnected','connected','status'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'connections' },
+  { id: 'computer-add', section: 'machines', label: 'Add computer', keywords: ['add','host','computers','ssh'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'connections' },
+  { id: 'computer-edit', section: 'machines', label: 'Edit / Remove computer', keywords: ['edit','remove','computers','ssh','diagnostic'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'connections' },
 
   // Phones
-  { id: 'paired', section: 'phones', label: 'Paired phones', keywords: ['phones','paired','devices','rename','access','full','chat'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'paired' },
-  { id: 'phone-remote', section: 'phones', label: 'Remote connections and network', keywords: ['remote','network','addresses','port','udp','endpoint','advertised'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'paired' },
-  { id: 'phone-tier', section: 'phones', label: 'Phone access tier and revoke', keywords: ['access','tier','revoke','phone','chat','full'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'paired' },
+  { id: 'paired', section: 'machines', page: 'phones', label: 'Paired phones', keywords: ['phones','paired','devices','rename','access','full','chat'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'paired' },
+  { id: 'phone-remote', section: 'machines', page: 'phones', label: 'Remote connections and network', keywords: ['remote','network','addresses','port','udp','endpoint','advertised'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'paired' },
+  { id: 'phone-tier', section: 'machines', page: 'phones', label: 'Phone access tier and revoke', keywords: ['access','tier','revoke','phone','chat','full'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'paired' },
 
   // Unified Computer Use
-  { id: 'ucu-enable', section: 'computer', label: 'Enable Unified Computer Use', keywords: ['computer','use','enable','desktop','tools'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'ucu-enable' },
-  { id: 'ucu-app-prompts', section: 'computer', label: 'App permissions: ask for each app or skip prompts', keywords: ['app','permissions','ask','skip','prompts','full','access','approval'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'ucu-app-prompts' },
-  { id: 'ucu-status', section: 'computer', label: 'Mac permissions and setup', keywords: ['setup','permissions','accessibility','screen','recording','input','monitoring'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'ucu-status', platforms: ['mac'] },
-  { id: 'ucu-away', section: 'computer', label: "Keep working while I'm away", keywords: ['away','lock','locked','idle','sleep','awake','shield','unattended','prompts'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'ucu-away' },
-  { id: 'thread-grants', section: 'computer', label: 'Approval per Work thread', keywords: ['thread','grants','approval','allow','apps','permissions'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'ucu-enable' },
-  { id: 'cursor', section: 'computer', label: 'Cursor indicator and labels', keywords: ['cursor','pointer','mouse','labels','bubble','duration','indicator'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'cursor' },
-  { id: 'cursor-style', section: 'computer', label: 'Cursor style presets', keywords: ['cursor','style','preset','default','simple','ring','pointer','custom'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'cursor' },
-  { id: 'cursor-colors', section: 'computer', label: 'Cursor colors fill accent outline', keywords: ['cursor','colors','fill','accent','outline','rim','hex'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'cursor' },
-  { id: 'cursor-size', section: 'computer', label: 'Cursor size', keywords: ['cursor','size','scale','large','small'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'cursor' },
-  { id: 'cursor-effects', section: 'computer', label: 'Cursor ripple highlight', keywords: ['cursor','ripple','highlight','target','effect','click'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'cursor' },
-  { id: 'cursor-image', section: 'computer', label: 'Custom cursor PNG image', keywords: ['cursor','image','png','custom','upload','reset'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'cursor' },
-  { id: 'cursor-motion', section: 'computer', label: 'Cursor motion travel dwell timing', keywords: ['cursor','motion','travel','dwell','linger','bow','overshoot','tremor','speed'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'cursor-customize' },
-  { id: 'cursor-labels', section: 'computer', label: 'Cursor action labels', keywords: ['cursor','labels','action','description'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'cursor' },
+  { id: 'ucu-enable', section: 'machines', page: 'computer', label: 'Computer use', keywords: ['unified computer use','computer','use','enable','desktop','tools'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'ucu-enable' },
+  { id: 'ucu-app-prompts', section: 'machines', page: 'computer', label: 'App permissions: ask for each app or skip prompts', keywords: ['app','permissions','ask','skip','prompts','full','access','approval'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'ucu-app-prompts' },
+  { id: 'ucu-status', section: 'machines', page: 'computer', label: 'Mac permissions and setup', keywords: ['setup','permissions','accessibility','screen','recording','input','monitoring'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'ucu-status', platforms: ['mac'] },
+  { id: 'ucu-away', section: 'machines', page: 'computer', label: "Keep working while I'm away", keywords: ['away','lock','locked','idle','sleep','awake','shield','unattended','prompts'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'ucu-away' },
+  { id: 'thread-grants', section: 'machines', page: 'computer', label: 'Approval per Work thread', keywords: ['thread','grants','approval','allow','apps','permissions'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'ucu-enable' },
+  { id: 'cursor', section: 'machines', page: 'computer', label: 'Cursor indicator and labels', keywords: ['cursor','pointer','mouse','labels','bubble','duration','indicator'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'cursor' },
+  { id: 'cursor-style', section: 'machines', page: 'computer', label: 'Cursor style presets', keywords: ['cursor','style','preset','default','simple','ring','pointer','custom'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'cursor' },
+  { id: 'cursor-colors', section: 'machines', page: 'computer', label: 'Cursor colors fill accent outline', keywords: ['cursor','colors','fill','accent','outline','rim','hex'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'cursor' },
+  { id: 'cursor-size', section: 'machines', page: 'computer', label: 'Cursor size', keywords: ['cursor','size','scale','large','small'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'cursor' },
+  { id: 'cursor-effects', section: 'machines', page: 'computer', label: 'Cursor ripple highlight', keywords: ['cursor','ripple','highlight','target','effect','click'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'cursor' },
+  { id: 'cursor-image', section: 'machines', page: 'computer', label: 'Custom cursor PNG image', keywords: ['cursor','image','png','custom','upload','reset'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'cursor' },
+  { id: 'cursor-motion', section: 'machines', page: 'computer', label: 'Cursor motion travel dwell timing', keywords: ['cursor','motion','travel','dwell','linger','bow','overshoot','tremor','speed'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'cursor-customize' },
+  { id: 'cursor-labels', section: 'machines', page: 'computer', label: 'Cursor action labels', keywords: ['cursor','labels','action','description'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'cursor' },
 
   // Gateway
-  { id: 'gateway-endpoint', section: 'gateway', label: 'Gateway endpoint and URL', keywords: ['gateway','endpoint','url','network','localhost','port','save'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'gateway-endpoint' },
-  { id: 'gateway-network', section: 'gateway', label: 'Network configuration', keywords: ['listen','address','port','http','https','advanced'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'gateway-endpoint' },
-  { id: 'gateway-keys', section: 'gateway', label: 'Gateway API keys and providers', keywords: ['gateway','keys','providers','access','key','creation','revoke','usage','spend','scope','daily'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'gateway-endpoint' },
+  { id: 'gateway-endpoint', section: 'providers', page: 'gateway', label: 'Gateway endpoint and URL', keywords: ['gateway','endpoint','url','network','localhost','port','save'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'gateway-endpoint' },
+  { id: 'gateway-network', section: 'providers', page: 'gateway', label: 'Network configuration', keywords: ['listen','address','port','http','https','advanced'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'gateway-endpoint' },
+  { id: 'gateway-keys', section: 'providers', page: 'gateway', label: 'Gateway API keys and providers', keywords: ['gateway','keys','providers','access','key','creation','revoke','usage','spend','scope','daily'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'gateway-endpoint' },
 
   // Extensions (Mods)
-  { id: 'extension-list', section: 'extensions', label: 'Installed extensions', keywords: ['extensions','mods','plugin','status','purpose','commands','capabilities','permissions'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'extension-list' },
-  { id: 'extension-manage', section: 'extensions', label: 'Manage extension & permissions', keywords: ['add','reload','reinstall','remove','enable','options','file','folder','picker'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'extension-list' },
-  { id: 'extension-mcp', section: 'extensions', label: 'MCP servers add or remove', keywords: ['mcp','server','add','remove','tools','claude','codex','url','command','http','sse','by hand','manual'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'extension-mcp' },
-  { id: 'extension-skills', section: 'extensions', label: 'Deck skills library', keywords: ['skill','skills','library','create','creator','import','export','instructions','prompts','tools','SKILL.md','design','engineering','quality'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'extension-skills' },
+  { id: 'extension-list', section: 'skills', label: 'Installed extensions', keywords: ['extensions','mods','plugin','status','purpose','commands','capabilities','permissions'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'extension-list' },
+  { id: 'extension-manage', section: 'skills', label: 'Manage extension & permissions', keywords: ['add','reload','reinstall','remove','enable','options','file','folder','picker'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'extension-list' },
+  { id: 'extension-mcp', section: 'skills', label: 'MCP servers add or remove', keywords: ['mcp','server','add','remove','tools','claude','codex','url','command','http','sse','by hand','manual'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'extension-mcp' },
+  { id: 'extension-skills', section: 'skills', label: 'Deck skills library', keywords: ['skill','skills','library','create','creator','import','export','instructions','prompts','tools','SKILL.md','design','engineering','quality'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'extension-skills' },
 
-  // Data & storage
-  { id: 'storage-location', section: 'data', label: 'Saved work location', keywords: ['storage','saved','work','location','folder','data'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'storage-location' },
-  { id: 'older-records', section: 'data', label: 'Older records / Import', keywords: ['older','records','import','migration','legacy'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'older-records' },
-  { id: 'maintenance', section: 'data', label: 'Maintenance remembered models', keywords: ['maintenance','remembered','models','clear','suggestions'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'maintenance', advanced: true },
 
   // Shortcuts
-  { id: 'shortcut-list', section: 'shortcuts', label: 'Keyboard shortcuts', keywords: ['shortcuts','hotkeys','keyboard','navigation','threads','panes','composer'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'shortcut-list' },
+  { id: 'shortcut-list', section: 'code', page: 'shortcuts', label: 'Keyboard shortcuts', keywords: ['shortcuts','hotkeys','keyboard','navigation','threads','panes','composer'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'shortcut-list' },
 
-  // About
-  { id: 'updates', section: 'about', label: 'App updates', keywords: ['version','updates','release','check','restart','about'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'updates' },
-  { id: 'build-details', section: 'about', label: 'Build details and diagnostics', keywords: ['build','diagnostics','channel','test','local'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'build-details', advanced: true },
 ];
 
-export function searchSettings(query: string, entries: CatalogEntry[], visibleSectionIds?: Set<SettingsSectionId>, platform?: Platform): CatalogEntry[] {
+export function searchSettings(query: string, entries: CatalogEntry[], visible?: Set<SettingsSectionId | SettingsPageId>, platform?: Platform): CatalogEntry[] {
   const q = query.trim().toLowerCase();
   if (!q) return [];
   const tokens = q.split(/\s+/).filter(Boolean);
@@ -192,11 +191,13 @@ export function searchSettings(query: string, entries: CatalogEntry[], visibleSe
   if (platform) {
     filtered = filtered.filter(e => !e.platforms || e.platforms.includes(platform));
   }
-  if (visibleSectionIds) {
-    filtered = filtered.filter(e => visibleSectionIds.has(e.section));
+  if (visible) {
+    filtered = filtered.filter(e => visible.has(e.section) && (!e.page || visible.has(e.page)));
   }
   const scored = filtered.map(e => {
-    const hay = `${e.label} ${e.keywords.join(' ')} ${e.section}`.toLowerCase();
+    const section = CATALOG_SECTIONS.find(s => s.id === e.section)?.label ?? e.section;
+    const page = CATALOG_PAGES.find(p => p.id === e.page)?.label ?? '';
+    const hay = `${e.label} ${e.keywords.join(' ')} ${section} ${page}`.toLowerCase();
     const aliasHay = (e.aliases||[]).join(' ').toLowerCase();
     let score = 0;
     // exact label match highest
@@ -213,29 +214,35 @@ export function searchSettings(query: string, entries: CatalogEntry[], visibleSe
   return scored.map(s=>s.entry);
 }
 
-export function groupSections(): { title: string; sections: CatalogSection[] }[] {
-  return [
-    { title: 'Everyday', sections: CATALOG_SECTIONS.filter(s=>s.group==='everyday') },
-    { title: 'Work', sections: CATALOG_SECTIONS.filter(s=>s.group==='work') },
-    { title: 'Connections', sections: CATALOG_SECTIONS.filter(s=>s.group==='connections') },
-    { title: 'Capabilities', sections: CATALOG_SECTIONS.filter(s=>s.group==='capabilities') },
-    { title: 'Maintenance', sections: CATALOG_SECTIONS.filter(s=>s.group==='maintenance') },
-  ];
+export function groupSections(): CatalogSection[][] {
+  return (['you', 'work', 'machines'] as const).map((group) => CATALOG_SECTIONS.filter((section) => section.group === group));
 }
 
-// Back-compat: old section ids
-export function resolveSectionId(input: string): SettingsSectionId | null {
+/** What older versions, menus and links called a section, and where it is now. */
+const MOVED: Record<string, SettingsSectionId | SettingsPageId> = {
+  calls: 'voice', threads: 'agents', git: 'agents', terminal: 'code', models: 'providers',
+  computers: 'machines', hosts: 'machines', extensions: 'skills', mods: 'skills', data: 'about',
+};
+
+/** The section, and the page inside it, that a name leads to. */
+export function resolvePlace(input: string): { section: SettingsSectionId; page: SettingsPageId | null } | null {
   const lower = input.toLowerCase();
-  const exact = CATALOG_SECTIONS.find(s=>s.id===lower);
-  if (exact) return exact.id;
-  const alias = CATALOG_SECTIONS.find(s=>s.aliases?.includes(lower));
-  if (alias) return alias.id;
-  // legacy: providers -> models, hosts -> computers, mods -> extensions
-  if (lower==='providers') return 'models';
-  if (lower==='hosts') return 'computers';
-  if (lower==='mods') return 'extensions';
-  if (lower==='gateway') return 'gateway';
-  return null;
+  const id = MOVED[lower] ?? lower;
+  const page = CATALOG_PAGES.find((item) => item.id === id);
+  if (page) return { section: page.section, page: page.id };
+  const section = CATALOG_SECTIONS.find((item) => item.id === id);
+  return section ? { section: section.id, page: null } : null;
+}
+
+/** Entries that older versions kept in Search Deck's recents under another name. */
+const MOVED_ENTRIES: Record<string, string> = {
+  'storage-location': 'storage', 'older-records': 'import', maintenance: 'remembered', updates: 'version', 'build-details': 'version',
+};
+
+/** The entry a saved or searched id names, and the place that opens it. */
+export function entryPlace(id: string): { id: string; place: SettingsSectionId | SettingsPageId } | null {
+  const entry = CATALOG_ENTRIES.find((item) => item.id === (MOVED_ENTRIES[id] ?? id));
+  return entry ? { id: entry.id, place: entry.page ?? entry.section } : null;
 }
 
 export type StudioTab = "customize" | "material" | "details" | "share";

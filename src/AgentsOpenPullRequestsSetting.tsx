@@ -6,7 +6,7 @@ import { SettingsSwitch } from "./SettingsSwitch";
 
 import "./reply-suggestions-setting.css";
 
-const LABEL = "Let Full-access agents open pull requests";
+const LABEL = "Open pull requests with Full access";
 
 /** Read the selected Host's setting and keep it current across devices. */
 function useAgentsOpenPullRequests(backend: Backend) {

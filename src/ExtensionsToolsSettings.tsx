@@ -5,7 +5,7 @@ import { ConfirmDialog, type Question } from "./ConfirmDialog";
 import { CLAUDE_CONFIG, CODEX_CONFIG, EMPTY_DRAFT, claudeServers, codexServers, withClaudeServer, withCodexServer, withoutClaudeServer, withoutCodexServer, type ListedServer, type ServerDraft } from "./extensionsConfig";
 import "./extensions-tools.css";
 
-// Settings → Extensions, by hand: the MCP servers the agent CLIs on this
+// Settings → Skills & extensions, by hand: the MCP servers the agent CLIs on this
 // machine read from their own config files. Deck shows what is there and
 // edits those files, so the same servers work in every app that reads them.
 

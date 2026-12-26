@@ -7,7 +7,7 @@ import { devicesApi, lastSeenText, shortId, type PairedDevice } from "./pairedDe
 import { pairingApi, parseAddresses, phonesStatus, type RemoteInfo } from "./pairing";
 import { TrustHostSettings } from "./TrustHostSettings";
 
-// Settings → Phones: Pair phone, whether phones can connect at all, each
+// Settings → Machines → Phones: Pair phone, whether phones can connect at all, each
 // paired phone with Revoke, and under Advanced the endpoint ID, UDP port and
 // advertised addresses. Turning connections on or off is live in the daemon;
 // nothing restarts.
