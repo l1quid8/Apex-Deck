@@ -91,6 +91,29 @@ struct IslandModelTests {
         }
     }
 
+    /// Live on 2026-12-22: a correction could only be typed after the mouse had stopped the task.
+    @Test func aCorrectionCanBeTypedWhileATaskRuns() {
+        for working in [DriverPhase.thinking, .acting] {
+            var model = live()
+            model.driverPhase(working)
+            #expect(model.canOpenText)
+            _ = model.openText()
+            #expect(model.canBecomeKey)
+            // The Host holds the task while the box is open. Esc leaves it held; Return sends the new words.
+            model.driverPhase(.held)
+            #expect(model.canBecomeKey, "the box stays open")
+            model.updateDraft("skip the rest")
+            var closed = model
+            #expect(closed.dismissText().isEmpty && closed.phase == .held && closed.canOpenText)
+            #expect(closed.shelf == ShelfMessage(.status, "Paused · Type to continue"), "nothing went wrong, and nothing was sent")
+            #expect(model.submitDraft() == [.text("skip the rest")])
+        }
+        var asked = live()
+        asked.driverPhase(.acting)
+        _ = asked.stop()
+        #expect(!asked.canOpenText)
+    }
+
     @Test func aQuestionStaysUntilAnsweredOrNewWorkStarts() {
         let question = ShelfMessage(.steer, "Which report should I open: the draft or the final one?")
         var model = live()

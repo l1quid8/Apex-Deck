@@ -43,6 +43,14 @@ type Reply = Result<Value, RpcError>;
 pub(super) struct Idle { pub ms: u64, pub front: bool,
     /// Escape was pressed since the takeover.
     pub escaped: bool,
+    /// How long ago Escape was last pressed, whether or not anything was bound or held.
+    pub escape_ms: Option<u64>,
+}
+
+impl Idle {
+    pub(super) fn escaped_since(&self, from: std::time::Instant) -> bool {
+        self.escape_ms.map_or(self.escaped, |ms| u128::from(ms) <= from.elapsed().as_millis())
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -292,7 +300,8 @@ impl DriverRpc {
     /// stays held.
     pub(super) async fn idle(&self) -> Option<Idle> {
         let reply = self.call("driver/idle", json!({})).await.ok()?;
-        Some(Idle { ms: reply["idle_ms"].as_u64()?, front: reply["front"].as_bool()?, escaped: reply["escaped"] == true })
+        Some(Idle { ms: reply["idle_ms"].as_u64()?, front: reply["front"].as_bool()?, escaped: reply["escaped"] == true,
+            escape_ms: reply["escape_ms"].as_u64() })
     }
 
     /// Read-only: which installed app a spoken name means. Refused `app_not_found` / `target_refused`.
@@ -322,12 +331,16 @@ impl DriverRpc {
     /// under the same lock used to record repaint notices from the helper.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn act_start(&self, slot: OwnedMutexGuard<()>, frame: (u64, u64),
-        binding: Value, proposal: Value, value: Option<&str>, into: Option<&str>, arm: bool,
+        binding: Value, proposal: Value, value: Option<&str>, into: Option<&str>, arm: bool, repaints: Option<&[String]>,
         charge: ActCharge,
     ) -> Result<oneshot::Receiver<Reply>, NotQueued> {
         let mut params = json!({"binding":binding,"proposal":proposal});
         if arm {
             params["arm"] = json!(true);
+        }
+        // The helper checks the control and these beside it; only another window or a lost picture still voids the step.
+        if let Some(beside) = repaints {
+            params["repaints"] = json!(beside);
         }
         if let Some(value) = value {
             params["value"] = json!(value);
@@ -336,7 +349,7 @@ impl DriverRpc {
             params["into"] = json!(into);
         }
         let mut state = self.state.lock().unwrap();
-        if frame != state.frame { return Err(NotQueued::FrameChanged); }
+        if frame.0 != state.frame.0 || repaints.is_none() && frame.1 != state.frame.1 { return Err(NotQueued::FrameChanged); }
         self.enqueue(&mut state, "driver/act", params, Some(slot), Some(charge))
     }
 
@@ -647,12 +660,33 @@ mod tests {
         let too_large = "x".repeat(65536);
         let owner = Arc::new(Mutex::new(crate::apex_driver::session::Core::new("s".into())));
         assert_eq!(rpc.act_start(rpc.act_slot().await, rpc.frame(), json!({}), json!({}),
-            Some(&too_large), None, false, ActCharge::new(&owner, "a", 1)).unwrap_err(), NotQueued::Unavailable);
+            Some(&too_large), None, false, None, ActCharge::new(&owner, "a", 1)).unwrap_err(), NotQueued::Unavailable);
         let _pending = rpc.fence_start(false, 1, 1, None);
         assert_eq!(line(&mut helper).await["id"], 2);
         rpc.shutdown();
         assert_eq!(rpc.act_start(rpc.act_slot().await, rpc.frame(), json!({}), json!({}),
-            None, None, false, ActCharge::new(&owner, "b", 2)).unwrap_err(), NotQueued::Unavailable);
+            None, None, false, None, ActCharge::new(&owner, "b", 2)).unwrap_err(), NotQueued::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn a_routine_step_outlives_a_repaint_but_not_another_window() {
+        let (host, helper) = UnixStream::pair().unwrap();
+        let mut helper = BufReader::new(helper);
+        let (rpc, mut notes) = DriverRpc::start(host, "s");
+        let owner = Arc::new(Mutex::new(crate::apex_driver::session::Core::new("s".into())));
+        let at = |g: u64, r: u64| json!({"jsonrpc":"2.0","method":"driver/frame","params":{"session":"s","generation":g,"revision":r}});
+        send(&mut helper, at(7, 2)).await;
+        notes.recv().await;
+        for (seen, repaints, goes) in [((7, 2), false, true), ((7, 1), false, false), ((7, 1), true, true), ((6, 2), true, false)] {
+            let beside = ["e4".to_string()];
+            let sent = rpc.act_start(rpc.act_slot().await, seen, json!({}), json!({}), None, None, false, repaints.then_some(&beside[..]), ActCharge::new(&owner, "a", 1));
+            assert_eq!(sent.is_ok(), goes, "{seen:?} {repaints}");
+            if !goes { continue }
+            let act = line(&mut helper).await;
+            assert_eq!(act["params"]["repaints"], if repaints { json!(["e4"]) } else { Value::Null });
+            send(&mut helper, json!({"jsonrpc":"2.0","id":act["id"],"result":{}})).await;
+            let _ = DriverRpc::wait(sent.unwrap()).await;
+        }
     }
 
     #[tokio::test]
@@ -707,7 +741,7 @@ mod tests {
             send(&mut helper, json!({"jsonrpc":"2.0","id":q["id"],"result":{"idle_ms":1234,"front":true}})).await;
         };
         let (idle, ()) = tokio::join!(rpc.idle(), answer);
-        assert_eq!(idle, Some(Idle { ms: 1234, front: true, escaped: false }));
+        assert_eq!(idle, Some(Idle { ms: 1234, front: true, escaped: false, escape_ms: None }));
     }
 
     #[tokio::test]
@@ -752,7 +786,7 @@ mod tests {
         let rpc = Arc::new(rpc);
         let owner = Arc::new(Mutex::new(crate::apex_driver::session::Core::new("s".into())));
         let _act = rpc.act_start(rpc.act_slot().await, rpc.frame(), json!({}), json!({}),
-            None, None, false, ActCharge::new(&owner, "a", 1)).unwrap();
+            None, None, false, None, ActCharge::new(&owner, "a", 1)).unwrap();
         let act = line(&mut helper).await;
         assert_eq!(act["method"], "driver/act");
         let desktop = tokio::spawn({ let r = rpc.clone(); async move { r.desktop(false).await } });
@@ -765,7 +799,7 @@ mod tests {
             send(&mut helper, json!({"jsonrpc":"2.0","id":q["id"],"result":{"idle_ms":1,"front":false}})).await;
         }
         assert!(desktop.await.unwrap().is_ok());
-        assert_eq!(idle.await.unwrap(), Some(Idle { ms: 1, front: false, escaped: false }));
+        assert_eq!(idle.await.unwrap(), Some(Idle { ms: 1, front: false, escaped: false, escape_ms: None }));
     }
 
     #[tokio::test]

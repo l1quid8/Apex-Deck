@@ -84,4 +84,16 @@ final class LiveGeometryTests: XCTestCase {
     let small = try LiveGeometry.virtual(windowFrame: CGRect(x: 0, y: 0, width: 400, height: 300), generation: 1)
     XCTAssertEqual(small.imageSize, IntSize(400, 300))
   }
+
+  /// Live on 2026-12-22: a look with a picture and one without put the same file in two places, so no click went.
+  func testAWindowHasOneScaleWithAndWithoutAPicture() throws {
+    for (w, h) in [(920.0, 436.0), (740, 760), (301, 219), (1512, 944), (2560, 1291)] {
+      let window = CGRect(x: 296, y: 140, width: w, height: h), scale = min(2, 1280 / max(w, h))
+      let (pw, ph) = (Int((w * scale).rounded()), Int((h * scale).rounded()))
+      let pictured = try LiveGeometry(windowFrame: window, scale: min(Double(pw) / w, Double(ph) / h),
+        imageSize: IntSize(pw, ph), generation: 1)
+      let plain = try LiveGeometry.virtual(windowFrame: window, generation: 1, density: 2)
+      XCTAssertEqual(plain, pictured, "\(w)×\(h)")
+    }
+  }
 }

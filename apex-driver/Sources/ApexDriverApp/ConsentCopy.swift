@@ -9,8 +9,16 @@ enum ConsentCopy {
     /// With Autopilot, what you ask for is the permission. Paying is the one thing that always shows a card.
     static let onlyWhatYouAsk = "It sends, posts, deletes or installs only what you ask for, and always waits for ⌘↵ before paying."
 
+    /// The Host didn't say which rule it goes by. An older one asks before anything with an effect of its own; a newer one
+    /// that didn't answer in time doesn't. This is true of both.
+    static let ruleUnknown = "Depending on your version of Apex Deck, it may send, post, delete or install without waiting for ⌘↵. It always waits before paying."
+
+    /// `onlyAsked`: the Host in use says that it does only what the person asked for.
+    static func autopilotRule(onlyAsked: Bool) -> String { onlyAsked ? onlyWhatYouAsk : ruleUnknown }
+
     static func text(voice: VoiceMode, provider: CloudProvider, modelName: String?,
-                     decide: Bool, supervised: Bool, screenshots: Bool = false, autopilot: Bool = false) -> String {
+                     decide: Bool, supervised: Bool, screenshots: Bool = false, autopilot: Bool = false,
+                     onlyAsked: Bool = false) -> String {
         var lines = ["This preview reserves the desktop for up to \(sessionMinutes) minutes."]
         switch voice {
         case .off: lines.append("The microphone stays off.")
@@ -35,7 +43,7 @@ enum ConsentCopy {
             lines.append("It cannot click or type; it can only point.")
         } else {
             lines.append(autopilot
-                ? "Autopilot is on: it clicks, types, switches apps and restores minimized windows without asking. \(onlyWhatYouAsk)"
+                ? "Autopilot is on: it clicks, types, switches apps and restores minimized windows without asking. \(autopilotRule(onlyAsked: onlyAsked))"
                 : "It can click, type, switch apps and restore minimized windows. You press ⌘↵ before each action, including \(eachAction).")
             lines.append("It never types passwords, codes or payment details.")
             if voice != .live { lines.append("Using the mouse or keyboard pauses it, and it may carry on a few seconds after you stop. Escape holds it until you tell it to go on. Stop ends it.") }

@@ -149,6 +149,32 @@ final class LiveHelperBackendTests: XCTestCase {
     }
   }
 
+  /// A native field selects all it holds when it takes the keyboard. "Type urgent into Title" must not lose "Dentist".
+  func testTypingIntoABoxThatSelectsEverythingKeepsWhatItHeld() throws {
+    func run(_ selection: @escaping (Double, Bool) -> Int??, moves: Bool = true, stops: Bool = false) -> (moved: Int, code: String?, time: Double) {
+      var time = 0.0, moved = 0
+      do {
+        try LiveHelperBackend.keepText(stillOpen: { if stops { throw LiveNotDelivered(code: "fence_closed") } },
+          selected: { selection(time, moved > 0) }, toEnd: { moved += 1; return moves }, now: { time }, sleep: { time += $0 })
+        return (moved, nil, time)
+      } catch { return (moved, (error as? LiveNotDelivered)?.code, time) }
+    }
+    // Focus lands late with everything selected; the cursor moves once and is seen there before anything is typed.
+    var r = run { time, moved in time < 0.06 ? .none : .some(moved && time >= 0.1 ? 0 : 7) }
+    XCTAssertEqual(r.moved, 1); XCTAssertNil(r.code); XCTAssertGreaterThanOrEqual(r.time, 0.1)
+    // Nothing selected, or a box that doesn't say: typed at its cursor, as before.
+    for length in [0, nil] as [Int?] { r = run { _, _ in .some(length) }; XCTAssertEqual(r.moved, 0); XCTAssertNil(r.code) }
+    // It won't move, or never shows that it did: nothing is typed.
+    r = run({ _, _ in .some(7) }, moves: false); XCTAssertEqual(r.code, "selection_failed")
+    r = run { _, _ in .some(7) }; XCTAssertEqual(r.code, "selection_unverified"); XCTAssertEqual(r.moved, 1)
+    // Stop wins, and a keyboard that never arrives is left to the check before the first key.
+    r = run({ _, _ in .some(7) }, stops: true); XCTAssertEqual(r.code, "fence_closed"); XCTAssertEqual(r.moved, 0)
+    r = run { _, _ in .none }; XCTAssertNil(r.code); XCTAssertEqual(r.moved, 0); XCTAssertLessThanOrEqual(r.time, 0.55)
+    XCTAssertTrue(LiveHelperBackend.startsOver(role: "AXTextField", subrole: "", label: "Address and search bar"))
+    XCTAssertTrue(LiveHelperBackend.startsOver(role: "AXTextField", subrole: "AXSearchField", label: "Search"))
+    XCTAssertFalse(LiveHelperBackend.startsOver(role: "AXTextField", subrole: "", label: "Address line 1"))
+  }
+
   func testReplacementRefusesSelectionOrTextChangedDuringPreflight() {
     for changeSelection in [true, false] {
       var ready = false, posted = 0
@@ -279,6 +305,68 @@ final class LiveHelperBackendTests: XCTestCase {
     XCTAssertFalse(decisions.advance(frame))
     frame[0] = 149
     XCTAssertTrue(decisions.advance(frame), "Jumped by 16 levels from the previous picture")
+  }
+
+  /// Live on 2026-12-22: a blinking text cursor voided every step in TextEdit.
+  func testABlinkingCursorStopsBeingNewsAndNothingElseDoes() {
+    let off = [UInt8](repeating: 128, count: 96 * 64)
+    var on = off, fading = off
+    for cell in [4000, 4096] { on[cell] = 20; fading[cell] = 70 }
+    func blinking(until end: Double) -> (LiveCapture.DecisionFrames, news: [Double]) {
+      var decisions = LiveCapture.DecisionFrames(), news = [Double]()
+      for tick in 0..<Int(end * 10) {
+        let now = Double(tick) / 10, phase = tick % 10
+        if decisions.advance(phase < 5 ? off : phase == 5 ? fading : on, at: now) { news.append(now) }
+      }
+      return (decisions, news)
+    }
+    XCTAssertLessThanOrEqual(blinking(until: 6).news.last ?? 0, 1.5, "known after a blink or two")
+    // Typing, a dialog or a control anywhere else is still news, whichever way the cursor is.
+    for cell in [100, 4001] {
+      var (decisions, _) = blinking(until: 6), typed = on
+      typed[cell] = 20
+      XCTAssertTrue(decisions.advance(typed, at: 6.1), "\(cell)")
+    }
+    // Something the cursor never looked like, right where it blinks, is news too, but only the first time.
+    var (known, _) = blinking(until: 6), other = off
+    other[4000] = 220
+    XCTAssertTrue(known.advance(other, at: 6.1)); XCTAssertFalse(known.advance(on, at: 6.4)); XCTAssertFalse(known.advance(other, at: 6.7))
+    // A control that changes once and stays, or comes back later, was never a cursor.
+    var decisions = LiveCapture.DecisionFrames()
+    XCTAssertTrue(decisions.advance(off, at: 0)); XCTAssertTrue(decisions.advance(on, at: 1))
+    XCTAssertTrue(decisions.advance(off, at: 4)); XCTAssertTrue(decisions.advance(on, at: 8))
+    // A bigger area that flashes, such as a banner, never becomes one.
+    var banner = off; for cell in 0..<40 { banner[cell] = 20 }
+    decisions = .init()
+    for tick in 0..<20 { XCTAssertTrue(decisions.advance(tick % 2 == 0 ? off : banner, at: Double(tick) * 0.5)) }
+    // Once the blinking stopped, the same cells count again.
+    (decisions, _) = blinking(until: 6)
+    XCTAssertFalse(decisions.advance(off, at: 6.2)); XCTAssertTrue(decisions.advance(on, at: 9))
+  }
+
+  /// Live on 2026-12-22: TextEdit's cursor fades, so ten looks a second almost never see the same shade twice, and the
+  /// window counted as changed four times a second for as long as a task lasted.
+  func testAFadingCursorIsKnownAfterOneBlinkWhateverShadeEachLookCatches() {
+    let paper = [UInt8](repeating: 245, count: 96 * 64)
+    func shade(_ now: Double) -> UInt8 {
+      let phase = now.truncatingRemainder(dividingBy: 1.07)
+      let ink = phase < 0.45 ? 1 : phase < 0.62 ? 1 - (phase - 0.45) / 0.17 : phase < 0.9 ? 0 : (phase - 0.9) / 0.17
+      return UInt8(245 - 190 * ink)
+    }
+    var decisions = LiveCapture.DecisionFrames(), news = [Double]()
+    for tick in 0..<80 {
+      let now = Double(tick) * 0.101
+      var frame = paper
+      frame[3000] = shade(now); frame[3001] = UInt8(245 - (245 - Int(shade(now))) / 3)
+      if decisions.advance(frame, at: now) { news.append(now) }
+    }
+    XCTAssertLessThanOrEqual(news.last ?? 0, 2.2, "\(news)")
+    // Words appearing beside it, or anywhere else, are news at once.
+    for cell in [3002, 10] {
+      var known = decisions, frame = paper
+      frame[cell] = 90
+      XCTAssertTrue(known.advance(frame, at: 8.1), "\(cell)")
+    }
   }
 
   func testPlannerRejectsAmbiguousEvidenceAndBroadLowContrastChanges() {
@@ -872,6 +960,125 @@ final class LiveHelperBackendTests: XCTestCase {
   }
 
   /// Live on 2026-12-21: an address bar was refused as "stale" on every try, because only boxes in a page counted.
+  func testASidebarIsTheListBeforeTheFirstDividerAtTheLeftEdge() {
+    let window = CGRect(x: 100, y: 50, width: 1000, height: 700)
+    func side(_ role: String, _ from: LiveProjector.Side, _ frame: CGRect = .zero, _ dividers: [CGFloat] = []) -> LiveProjector.Side {
+      LiveProjector.side(role: role, inherited: from, window: window, frame: { frame }, dividers: { dividers })
+    }
+    XCTAssertEqual(side("AXSplitGroup", .none, .zero, [350, 900]), .pane(350))
+    for none in [[], [900], [110]] as [[CGFloat]] { XCTAssertEqual(side("AXSplitGroup", .none, .zero, none), .none, "\(none)") }
+    let list = CGRect(x: 100, y: 90, width: 240, height: 600)
+    XCTAssertEqual(side("AXOutline", .pane(350), list), .list)
+    XCTAssertEqual(side("AXScrollArea", .pane(350), list), .pane(350))
+    let row = CGRect(x: 100, y: 120, width: 240, height: 32)
+    XCTAssertEqual(side("AXRow", .list, row), .row(row))
+    XCTAssertEqual(side("AXCell", .row(row), list), .row(row))
+    func picks(_ role: String, _ x: CGFloat, _ from: LiveProjector.Side) -> Bool {
+      LiveProjector.picksPage(role: role, frame: CGRect(x: x, y: 124, width: 60, height: 24), side: from)
+    }
+    XCTAssertTrue(picks("AXRow", 100, .list)); XCTAssertTrue(picks("AXButton", 117, .row(row))); XCTAssertTrue(picks("AXStaticText", 140, .row(row)))
+    XCTAssertFalse(picks("AXButton", 270, .row(row)), "an eject button in the row"); XCTAssertFalse(picks("AXButton", 117, .pane(350)))
+    // A file list, a list in the middle, one wider than its pane, a table of messages, and anything in a page.
+    XCTAssertEqual(side("AXOutline", .none, list), .none)
+    XCTAssertEqual(side("AXOutline", .pane(350), list.offsetBy(dx: 60, dy: 0)), .pane(350))
+    XCTAssertEqual(side("AXOutline", .pane(350), CGRect(x: 100, y: 90, width: 700, height: 600)), .pane(350))
+    XCTAssertEqual(side("AXTable", .pane(350), list), .pane(350))
+    XCTAssertEqual(side("AXWebArea", .list), .none); XCTAssertEqual(side("AXWebArea", .row(row)), .none)
+    XCTAssertEqual(side("AXSplitGroup", .pane(350)), .none)
+  }
+
+  func testAMissingSubroleOnlyPassesOnAControlThatHoldsNoText() {
+    for role in ["AXGroup", "AXToolbar", "AXButton", "AXRow", "AXStaticText"] { XCTAssertTrue(LiveProjector.holdsNoText(role), role) }
+    for role in ["", "AXUnknown", "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXSecureTextField", "AXWebArea", "AXDateField"] {
+      XCTAssertFalse(LiveProjector.holdsNoText(role), role)
+    }
+  }
+
+  func testALongScrollTakesFewBigTurnsOfTheWheel() throws {
+    for steps in 1...100 {
+      let wheel = LiveHelperBackend.wheel(steps: steps), asked = steps * 3
+      XCTAssertNoThrow(try InputRequest.scroll(direction: "down", amount: wheel.turns))
+      XCTAssertTrue((asked..<asked + 15).contains(wheel.turns * Int(wheel.lines)), "\(steps)")
+    }
+    XCTAssertEqual(LiveHelperBackend.wheel(steps: 5).lines, 3, "a small scroll is as it was")
+  }
+
+  /// Opt-in: reads two real apps already open, and clicks nothing. Prints no names.
+  func testRealSidebarsAreRecognized() throws {
+    guard ProcessInfo.processInfo.environment["APEX_DRIVER_TEST_SIDEBARS"] == "1" else { throw XCTSkip("opt-in") }
+    func nodes(_ bundle: String) throws -> [LiveNode<AXUIElement>] {
+      let app = try XCTUnwrap(NSRunningApplication.runningApplications(withBundleIdentifier: bundle).first, bundle)
+      let windows = attr(AXUIElementCreateApplication(app.processIdentifier), kAXWindowsAttribute) as? [AXUIElement] ?? []
+      let window = try XCTUnwrap(windows.first { string($0, kAXSubroleAttribute) == kAXStandardWindowSubrole as String }, bundle)
+      return LiveProjector().read(window: window, windowID: 0, frame: try XCTUnwrap(rect(window))).nodes
+    }
+    let settings = try nodes("com.apple.systempreferences")
+    for page in ["General", "Displays", "Desktop & Dock"] {
+      XCTAssertTrue(settings.contains { $0.role == "AXButton" && $0.label == page && $0.sidebar }, page)
+    }
+    XCTAssertTrue(settings.contains { !$0.sidebar && $0.role != "AXScrollArea" }, "the page itself is not a sidebar")
+    let finder = try nodes("com.apple.finder")
+    XCTAssertTrue(finder.contains { $0.role == "AXRow" && $0.sidebar })
+    let files = finder.filter { ($0.value ?? "").hasSuffix(".pdf") || $0.label.hasSuffix(".pdf") }
+    XCTAssertFalse(files.isEmpty); XCTAssertFalse(files.contains { $0.sidebar })
+    // The picture is sent only once the whole window was read in time and nothing secret is in it.
+    let app = try XCTUnwrap(NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first)
+    let window = try XCTUnwrap((attr(AXUIElementCreateApplication(app.processIdentifier), kAXWindowsAttribute) as? [AXUIElement])?
+      .first { string($0, kAXSubroleAttribute) == kAXStandardWindowSubrole as String })
+    for _ in 0..<5 {
+      let from = ProcessInfo.processInfo.systemUptime
+      let read = LiveProjector().read(window: window, windowID: 0, frame: try XCTUnwrap(rect(window)), checkImage: true)
+      let seconds = ProcessInfo.processInfo.systemUptime - from
+      XCTAssertTrue(read.imageSafe || seconds >= 1.5, "refused after \(seconds) s, before its time ran out")
+      print("SIDEBARS finder image_safe=\(read.imageSafe) ms=\(Int((ProcessInfo.processInfo.systemUptime - from) * 1000)) nodes=\(read.nodes.count)")
+    }
+  }
+
+  /// One message for all of a control's attributes must answer exactly as one message each does, errors included: the
+  /// picture is withheld on the kind of error. Opt-in like the check above, on the same two real windows.
+  func testReadingAControlAtOnceAnswersAsReadingItPieceByPiece() throws {
+    guard ProcessInfo.processInfo.environment["APEX_DRIVER_TEST_SIDEBARS"] == "1" else { throw XCTSkip("opt-in") }
+    func kind(_ e: AXError) -> String {
+      switch e { case .success: return "answer"; case .attributeUnsupported, .noValue: return "none"; default: return "failed \(e.rawValue)" }
+    }
+    for bundle in ["com.apple.systempreferences", "com.apple.finder"] {
+      let app = try XCTUnwrap(NSRunningApplication.runningApplications(withBundleIdentifier: bundle).first, bundle)
+      let windows = attr(AXUIElementCreateApplication(app.processIdentifier), kAXWindowsAttribute) as? [AXUIElement] ?? []
+      var queue = Array(windows.prefix(1)), seen = 0, differ = [String](), once = 0.0, apart = 0.0
+      while let e = queue.popLast(), seen < 400 {
+        seen += 1
+        let t0 = ProcessInfo.processInfo.systemUptime
+        let all = LiveProjector.NodeRead(e)
+        let t1 = ProcessInfo.processInfo.systemUptime
+        for key in LiveProjector.NodeRead.keys {
+          func difference(_ all: LiveProjector.NodeRead) -> String? {
+            var alone: CFTypeRef?
+            let error = AXUIElementCopyAttributeValue(e, key as CFString, &alone)
+            let (batched, value) = all.copy(key)
+            if kind(batched) != kind(error) { return "\(key): \(kind(batched)) / \(kind(error))" }
+            if error == .success, let value, let alone, !CFEqual(value, alone) { return "\(key): other value" }
+            return nil
+          }
+          // A control that moved between the two reads is read again.
+          if difference(all) != nil, difference(.init(e)) != nil, let why = difference(.init(e)) { differ.append(why) }
+        }
+        once += t1 - t0; apart += ProcessInfo.processInfo.systemUptime - t1
+        queue += all.attr(kAXChildrenAttribute) as? [AXUIElement] ?? []
+      }
+      XCTAssertGreaterThan(seen, 50, bundle)
+      XCTAssertEqual(differ, [], bundle)
+      print("ATONCE \(bundle) controls=\(seen) once_ms=\(Int(once * 1000)) apart_ms=\(Int(apart * 1000))")
+    }
+  }
+
+  func testOnlyAFoldedAwayListRowMayRefuseToListItsChildren() {
+    let flat = CGRect(x: 183, y: 283, width: 195, height: 0), open = CGRect(x: 183, y: 283, width: 195, height: 28)
+    XCTAssertTrue(LiveProjector.foldedAway("AXCell", flat)); XCTAssertTrue(LiveProjector.foldedAway("AXRow", flat))
+    XCTAssertFalse(LiveProjector.foldedAway("AXCell", open), "it shows something")
+    XCTAssertFalse(LiveProjector.foldedAway("AXCell", nil), "its place can't be read")
+    XCTAssertFalse(LiveProjector.foldedAway("AXGroup", flat), "a flat group can still show what overflows it")
+  }
+
   func testABrowsersOwnBoxIsNeverOneInAPage() {
     // 0 window, 1 toolbar, 2 address bar, 3 page, 4 box in the page, 5 unreadable group, 6 box in it, 7 button, 8 loose box
     let roles: [Int: String] = [0: "AXWindow", 1: "AXToolbar", 2: "AXTextField", 3: "AXWebArea", 4: "AXTextField", 6: "AXTextField", 7: "AXButton", 8: "AXTextField"]
@@ -1162,6 +1369,25 @@ final class LiveHelperBackendTests: XCTestCase {
     XCTAssertEqual(pinned([2, 2], refuses: [2]), "field_focus_changed")  // the field stopped taking text
   }
 
+  /// Typing replaces what is selected, so a box says so, and one that can't be read says nothing.
+  func testABoxSaysWhereItsCursorIsAndWhetherItTakesALineAsText() {
+    func caret(_ role: String = "AXTextArea", _ value: String? = "Agenda", _ selection: [Int]? = [6, 0], editable: Bool = true,
+      enabled: Bool? = nil, places: Int? = nil, insertable: Bool = true) -> String? {
+      LiveHelperBackend.caret(role: role, state: .init(exact: LiveExact(role: role, subrole: "", label: "", value: value, enabled: enabled,
+        title: nil, description: nil), selection: selection, editable: editable), places: places, insertable: { insertable })
+        .map { $0.at.rawValue + ($0.lines ? " lines" : "") }
+    }
+    XCTAssertEqual([caret(), caret("AXTextArea", "Agenda", [0, 0]), caret("AXTextArea", "Agenda", [3, 0]), caret("AXTextArea", "", [0, 0])],
+      ["end lines", "start lines", "middle lines", "end lines"])
+    XCTAssertEqual([caret("AXTextArea", "Agenda", [0, 6]), caret("AXTextArea", "Agenda", [0, 3]), caret(places: 1), caret(places: 2)],
+      ["all", "selection", "end lines", "selection"], "typing goes into each of several cursors")
+    XCTAssertEqual(caret(insertable: false), "end", "a web page's box takes no line as text")
+    XCTAssertEqual(caret("AXTextField"), "end")
+    for unknown in [caret("AXTextArea", nil), caret("AXTextArea", "Agenda", nil), caret(editable: false), caret(enabled: false),
+      caret("AXTextArea", "ab", [2, 5]), caret("AXTextArea", "ab", [3, 0]), caret("AXTextArea", "ab", [-1, 0]),
+      caret("AXTextArea", "ab", [0, Int.max])] { XCTAssertNil(unknown) }
+  }
+
   /// Primitive review of the 0a262acf candidate: the drift check compared the signature, whose value is cleaned and
   /// cut at 120 characters, so a draft whose end changed or whose line break moved still matched, and a value that
   /// couldn't be read counted as empty. The whole value is compared, UTF-16 unit by unit.
@@ -1375,13 +1601,31 @@ final class LiveHelperBackendTests: XCTestCase {
       for blocker in ["AXScrollArea", "AXList", "AXTable", "AXOutline", "AXScrollBar", "AXTextArea",
                       "AXButton", "AXSlider", "AXSecureTextField", "AXWebArea", "AXWindow", ""] {
         roles[1] = blocker
-        XCTAssertThrowsError(try check(0), blocker)
+        // The text directly inside a scroll area is its document: the area scrolls it.
+        if blocker == "AXTextArea", role == "AXScrollArea" { XCTAssertNoThrow(try check(0)); XCTAssertNoThrow(try check(1)) }
+        else { XCTAssertThrowsError(try check(0), blocker) }
       }
       roles[1] = nil
       XCTAssertThrowsError(try check(0))
       roles[2] = "AXGroup"
       XCTAssertThrowsError(try check(2))
     }
+  }
+
+  /// Live on 2026-12-22: TextEdit's text sits directly inside its scroll area, and the note never scrolled.
+  func testADocumentScrollsWithItsOwnScrollAreaAndAnEditorInsideAPageDoesNot() {
+    func holds(_ roles: [String], container: Bool = true) -> Bool {   // from the element under the pointer up to the owner
+      LiveHelperBackend.wheelOwnerHolds(owner: roles.count - 1, ownerRole: roles.last!, container: container, hit: 0,
+        role: { roles[$0] }, parent: { $0 + 1 < roles.count ? $0 + 1 : nil }, same: ==)
+    }
+    XCTAssertTrue(holds(["AXTextArea", "AXScrollArea"]))
+    XCTAssertTrue(holds(["AXStaticText", "AXTextArea", "AXScrollArea"]))
+    for nested in [["AXTextArea", "AXGroup", "AXScrollArea"], ["AXTextArea", "AXWebArea", "AXScrollArea"],
+      ["AXTextArea", "AXScrollArea", "AXScrollArea"], ["AXTextArea", "AXList"], ["AXTextArea", "AXTextArea", "AXScrollArea"],
+      ["AXSecureTextField", "AXScrollArea"], ["AXList", "AXScrollArea"]] {
+      XCTAssertFalse(holds(nested), "\(nested)")
+    }
+    XCTAssertFalse(holds(["AXTextArea", "AXScrollArea"], container: false), "not on the path that was approved")
   }
 
   func testScrollStopsOnChangedOwnerOrTakeoverBetweenWheelEvents() throws {
