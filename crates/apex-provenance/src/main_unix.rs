@@ -123,47 +123,90 @@ fn atomic_with(path: &Path, bytes: &[u8], mode: u32, sync_folder: fn(&Path) -> R
     sync_folder(path.parent().unwrap())
 }
 fn append(path: &Path, line: &[u8]) -> Result<(), String> {
-    let created = !path.exists();
+    // A rewrite made this file. If it is gone, the next save has to be a rewrite.
     let mut file = std::fs::OpenOptions::new()
-        .create(true)
         .append(true)
-        .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .map_err(|e| e.to_string())?;
     file.write_all(line)
         .and_then(|_| file.sync_all())
-        .map_err(|e| e.to_string())?;
-    if created {
-        std::fs::File::open(path.parent().unwrap())
-            .and_then(|f| f.sync_all())
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+        .map_err(|e| e.to_string())
 }
-fn truncate(path: &Path) -> Result<(), String> {
+fn empty_file(path: &Path, sync_folder: fn(&Path) -> Result<(), String>) -> Result<(), String> {
     std::fs::OpenOptions::new()
+        .create(true)
         .write(true)
         .truncate(true)
+        .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .and_then(|f| f.sync_all())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    sync_folder(path.parent().unwrap())
 }
 /// Small mutations append one line to the log; compaction, a full log or a
 /// failed append fall back to rewriting journal.json under a new generation.
 struct Store {
     journal: std::path::PathBuf,
     log: std::path::PathBuf,
+    note: std::path::PathBuf,
     journal_len: usize,
     log_len: usize,
-    // After a failed append or truncate the log may end in a torn line;
-    // never append after it until a rewrite has retired that generation.
+    // Until a rewrite has finished: the log may end in a torn line or belong
+    // to an older journal.json, or the note may not name this one yet.
     must_rewrite: bool,
     // Replaced in a test, for a disk that fails after the file is in place.
     sync_folder: fn(&Path) -> Result<(), String>,
 }
 impl Store {
+    /// The journal as it was saved. Each file is looked for once: only a real
+    /// "not found" counts as missing, and `check` decides what that means.
+    fn open(
+        root: &Path,
+        key: &Ed25519KeyPair,
+        read: fn(&Path, usize) -> Result<Vec<u8>, String>,
+        sync_folder: fn(&Path) -> Result<(), String>,
+    ) -> Result<(Self, Journal), String> {
+        let file = |name: &str, limit: usize| {
+            let path = root.join(name);
+            journal_head::present(&path)?.then(|| read(&path, limit)).transpose()
+        };
+        let note = file(journal_head::FILE, MAX_BYTES)?;
+        let saved = file("journal.json", JOURNAL_BYTES)?;
+        let log = file("journal.log", LOG_BYTES)?;
+        let public = key.public_key().as_ref();
+        let mut journal = match &saved {
+            Some(bytes) => Journal::open_with_log(bytes, log.as_deref().unwrap_or_default(), public)?,
+            None => Journal::new(),
+        };
+        journal.validate(public)?;
+        let found = saved.as_deref().map(|bytes| (journal.generation(), bytes));
+        // Said before anything is saved: the save makes the older copy count.
+        if let Some(notice) = journal_head::check(note.as_deref(), found, log.is_some())? {
+            eprintln!("apex-provenance: {notice}");
+        }
+        let saved = saved.map(|bytes| bytes.len());
+        let mut store = Self {
+            journal: root.join("journal.json"),
+            log: root.join("journal.log"),
+            note: root.join(journal_head::FILE),
+            journal_len: saved.unwrap_or(0),
+            log_len: 0,
+            must_rewrite: true,
+            sync_folder,
+        };
+        // Fold any replayed log into one snapshot so appends start on a clean
+        // file (a torn tail from a crash must never prefix an acknowledged line).
+        // A full disk stops changes, not reading: the next change tries again.
+        if saved.is_some() {
+            match store.rewrite(&mut journal, key) {
+                Ok(()) => journal.committed(),
+                Err(e) => eprintln!("apex-provenance: The protected journal can be read but not saved yet: {e}"),
+            }
+        }
+        Ok((store, journal))
+    }
     fn commit(&mut self, next: &mut Journal, key: &Ed25519KeyPair) -> Result<(), String> {
         let change = next.change()?;
         if let Change::Append(line) = &change {
@@ -200,19 +243,22 @@ impl Store {
         if bytes.len() > JOURNAL_BYTES {
             return Err("Protected journal is full; transaction was not committed".into());
         }
-        // The new file can be in place even so. It retires the log's lines, so
-        // appending more would lose them at the next start: replace it first.
-        atomic_with(&self.journal, &bytes, 0o600, self.sync_folder)
-            .inspect_err(|_| self.must_rewrite = true)?;
+        // Any step can fail with the new journal.json already in place. It
+        // retires the log's lines, so appending more would lose them at the
+        // next start: nothing is appended until all three are saved. The note
+        // comes last, when what it says is true.
+        self.must_rewrite = true;
+        atomic_with(&self.journal, &bytes, 0o600, self.sync_folder)?;
+        empty_file(&self.log, self.sync_folder)?;
+        let note = journal_head::note(generation, Some(&bytes))?;
+        atomic_with(&self.note, &note, 0o600, self.sync_folder)?;
         if let Some(copy) = compacted {
             *next = copy;
         }
         next.adopt_generation(generation);
         self.journal_len = bytes.len();
-        // The new generation already ignores every old line; emptying the
-        // log only reclaims space and makes appending safe again.
-        self.must_rewrite = self.log.exists() && truncate(&self.log).is_err();
         self.log_len = 0;
+        self.must_rewrite = false;
         Ok(())
     }
 }
@@ -263,10 +309,12 @@ fn run() -> Result<(), String> {
         std::fs::remove_file(SOCKET).map_err(|e| e.to_string())?;
     }
     let key_path = root.join("private-key");
-    if !key_path.exists() {
+    if !journal_head::present(&key_path)? {
         // Never rotate authority or silently bless old receipts after key loss.
-        if root.join("public-key").exists() || root.join("journal.json").exists() {
-            return Err("Missing established signing key; refusing authority reset".into());
+        for name in ["public-key", "journal.json", "journal.log", journal_head::FILE] {
+            if journal_head::present(&root.join(name))? {
+                return Err("Missing established signing key; refusing authority reset".into());
+            }
         }
         let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
             .map_err(|_| "Could not generate authority key")?;
@@ -283,7 +331,7 @@ fn run() -> Result<(), String> {
     let key =
         Ed25519KeyPair::from_pkcs8(&root_file(&key_path)?).map_err(|_| "Invalid authority key")?;
     let public_path = root.join("public-key");
-    if public_path.exists() {
+    if journal_head::present(&public_path)? {
         if root_file(&public_path)? != key.public_key().as_ref() {
             return Err("Authority key mismatch".into());
         }
@@ -295,55 +343,7 @@ fn run() -> Result<(), String> {
     } else {
         atomic(&public_path, key.public_key().as_ref(), 0o644)?;
     }
-    let journal_path = root.join("journal.json");
-    let log_path = root.join("journal.log");
-    let head_path = root.join(journal_head::FILE);
-    let head = match std::fs::symlink_metadata(&head_path) {
-        Ok(_) => Some(root_file(&head_path)?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.to_string()),
-    };
-    if !journal_path.exists() {
-        journal_head::check(head.as_deref(), None, log_path.exists())?;
-    }
-    let mut journal: Journal = if journal_path.exists() {
-        let log = if log_path.exists() {
-            root_file_limit(&log_path, LOG_BYTES)?
-        } else {
-            Vec::new()
-        };
-        Journal::open_with_log(
-            &root_file_limit(&journal_path, JOURNAL_BYTES)?,
-            &log,
-            key.public_key().as_ref(),
-        )?
-    } else {
-        Journal::new()
-    };
-    journal.validate(key.public_key().as_ref())?;
-    let mut store = Store {
-        journal_len: std::fs::metadata(&journal_path).map_or(0, |m| m.len() as usize),
-        journal: journal_path,
-        log: log_path,
-        log_len: 0,
-        must_rewrite: false,
-        sync_folder,
-    };
-    let found = store.journal.exists().then(|| journal.generation());
-    // Fold any replayed log into one snapshot so appends start on a clean
-    // file (a torn tail from a crash must never prefix an acknowledged line).
-    if store.log.exists() {
-        store.rewrite(&mut journal, &key)?;
-        journal.committed();
-    }
-    if let Some(found) = found {
-        if let Some(notice) = journal_head::check(head.as_deref(), Some(found), false)?.notice {
-            eprintln!("apex-provenance: {notice}");
-        }
-        if let Some(note) = journal_head::check(head.as_deref(), Some(journal.generation()), false)?.save {
-            atomic(&head_path, &note, 0o600)?;
-        }
-    }
+    let (mut store, mut journal) = Store::open(root, &key, root_file_limit, sync_folder)?;
     let listener = provenance_listener(Path::new(SOCKET))?;
     std::fs::set_permissions(SOCKET, std::fs::Permissions::from_mode(0o666))
         .map_err(|e| e.to_string())?;
@@ -723,6 +723,7 @@ mod tests {
         Store {
             journal: dir.join("journal.json"),
             log: dir.join("journal.log"),
+            note: dir.join(journal_head::FILE),
             journal_len: 0,
             log_len: 0,
             must_rewrite: false,
@@ -749,7 +750,8 @@ mod tests {
         journal.issue(501, "/data", message(0, "a"), true).unwrap();
         store.commit(&mut journal, &key).unwrap();
         journal.committed();
-        assert!(store.journal.exists() && !store.log.exists());
+        assert!(store.journal.exists());
+        assert_eq!(std::fs::metadata(&store.log).unwrap().len(), 0, "an empty log from the first save on");
         let base = std::fs::read(&store.journal).unwrap();
         for i in 1..20 {
             let receipt = journal.issue(501, "/data", message(i, "b"), true).unwrap();
@@ -816,6 +818,161 @@ mod tests {
         journal.committed();
         assert!(store.log_len > 0);
         assert_eq!(serde_json::to_value(reopen(&store, &key)).unwrap(), serde_json::to_value(&journal).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn folder(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("apex-prov-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    // The real one also wants every folder owned by root.
+    fn read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        if bytes.len() > limit { return Err("Protected file exceeds limit".into()); }
+        Ok(bytes)
+    }
+    fn start(dir: &Path, key: &Ed25519KeyPair) -> Result<(Store, Journal), String> {
+        Store::open(dir, key, read, sync_folder)
+    }
+    fn refusal(dir: &Path, key: &Ed25519KeyPair) -> String {
+        start(dir, key).err().expect("it started")
+    }
+    /// A new installation that has used one submission, with the claim in the log.
+    fn used_once(dir: &Path, key: &Ed25519KeyPair) -> Receipt {
+        let (mut store, mut journal) = start(dir, key).unwrap();
+        let receipt = journal.issue(501, "/data", message(0, "a"), true).unwrap();
+        store.commit(&mut journal, key).unwrap();
+        journal.committed();
+        journal.claim(501, "/data", &receipt, NONCE).unwrap();
+        store.commit(&mut journal, key).unwrap();
+        journal.committed();
+        assert!(store.log_len > 0);
+        receipt
+    }
+
+    #[test]
+    fn a_new_installation_never_forgets_a_used_submission_when_a_file_goes_missing() {
+        let dir = folder("missing");
+        let key = apex_provenance::new_key().unwrap();
+        let receipt = used_once(&dir, &key);
+        let (journal, log) = (dir.join("journal.json"), dir.join("journal.log"));
+        let saved = (std::fs::read(&journal).unwrap(), std::fs::read(&log).unwrap());
+
+        // Only the log: the journal alone still has the submission as unused.
+        std::fs::remove_file(&log).unwrap();
+        assert!(refusal(&dir, &key).contains("log is missing"));
+        // Both, right after the first save and without a restart in between.
+        std::fs::remove_file(&journal).unwrap();
+        assert!(refusal(&dir, &key).contains("journal is missing"));
+        assert!(!journal.exists() && !log.exists(), "a refusal changes nothing");
+
+        std::fs::write(&journal, &saved.0).unwrap();
+        std::fs::write(&log, &saved.1).unwrap();
+        for _ in 0..2 {
+            let (_, mut journal) = start(&dir, &key).unwrap();
+            assert!(journal.claim(501, "/data", &receipt, NONCE).unwrap_err().contains("already consumed"));
+        }
+        std::fs::remove_file(&log).unwrap();
+        assert!(refusal(&dir, &key).contains("log is missing"), "after a restart too");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_taken_for_a_missing_one() {
+        let dir = folder("unreadable");
+        let key = apex_provenance::new_key().unwrap();
+        used_once(&dir, &key);
+        // Looked up, then the disk fails: no file may count as never written.
+        for name in ["journal.json", "journal.log", journal_head::FILE] {
+            let before = std::fs::read(dir.join(name)).unwrap();
+            std::fs::remove_file(dir.join(name)).unwrap();
+            std::fs::create_dir(dir.join(name)).unwrap();
+            let error = refusal(&dir, &key);
+            assert!(!error.contains("missing"), "{name}: {error}");
+            std::fs::remove_dir(dir.join(name)).unwrap();
+            std::fs::write(dir.join(name), before).unwrap();
+        }
+        // The lookup itself fails: here a file stands where the folder was.
+        let file = dir.join("broken");
+        std::fs::write(&file, b"").unwrap();
+        assert!(!file.join("journal.json").exists(), "what the check used before");
+        assert!(refusal(&file, &key).contains("could not be read"));
+        start(&dir, &key).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_full_disk_stops_changes_but_not_reading() {
+        let dir = folder("full-disk");
+        let key = apex_provenance::new_key().unwrap();
+        let receipt = used_once(&dir, &key);
+        // Every save fails, from the start on, and with the new file in place.
+        let (mut store, mut journal) = Store::open(&dir, &key, read, |_| Err("disk full".into())).unwrap();
+        assert!(journal.claim(501, "/data", &receipt, NONCE).unwrap_err().contains("already consumed"));
+        journal.issue(501, "/data", message(1, "b"), true).unwrap();
+        assert_eq!(store.commit(&mut journal, &key).unwrap_err(), "disk full");
+        journal.rollback().unwrap();
+        // It recovers without a restart.
+        store.sync_folder = sync_folder;
+        journal.issue(501, "/data", message(2, "c"), true).unwrap();
+        store.commit(&mut journal, &key).unwrap();
+        journal.committed();
+        let (_, reopened) = start(&dir, &key).unwrap();
+        assert_eq!(serde_json::to_value(&reopened).unwrap()["entries"], serde_json::to_value(&journal).unwrap()["entries"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // A power cut can come between any two steps of a save.
+    #[test]
+    fn a_save_that_stops_halfway_always_starts_again() {
+        let key = apex_provenance::new_key().unwrap();
+        for first in [true, false] {
+            for blocked in ["journal.pending", "journal.log", "journal-head.pending"] {
+                let dir = folder("halfway");
+                let receipt = (!first).then(|| used_once(&dir, &key));
+                let (mut store, mut journal) = start(&dir, &key).unwrap();
+                // This step and those after it fail.
+                let path = dir.join(blocked);
+                let _ = std::fs::remove_file(&path);
+                std::fs::create_dir(&path).unwrap();
+                journal.issue(501, "/data", message(9, "z"), true).unwrap();
+                assert!(store.rewrite(&mut journal, &key).is_err(), "{blocked}");
+                assert!(store.must_rewrite);
+                std::fs::remove_dir(&path).unwrap();
+                if blocked == "journal.log" && !first {
+                    // The step empties it; a cut before that leaves the old lines.
+                    std::fs::write(&path, b"{\"g\":1}\n").unwrap();
+                }
+                let (_, mut reopened) = start(&dir, &key).unwrap_or_else(|e| panic!("{blocked}, first save {first}: {e}"));
+                if let Some(receipt) = receipt {
+                    assert!(reopened.claim(501, "/data", &receipt, NONCE).unwrap_err().contains("already consumed"));
+                }
+                std::fs::remove_dir_all(&dir).unwrap();
+            }
+        }
+    }
+
+    // scripts/upgrade.py puts back the journal and the log, or that there was no
+    // log, and leaves the note. The older broker then runs beside it.
+    #[test]
+    fn a_failed_update_can_put_back_a_journal_without_a_log() {
+        let dir = folder("rollback");
+        let key = apex_provenance::new_key().unwrap();
+        let mut before = Journal::new();
+        before.issue(501, "/data", message(0, "a"), true).unwrap();
+        let (old, _) = before.snapshot().unwrap();
+        std::fs::write(dir.join("journal.json"), &old).unwrap();
+        let (mut store, mut journal) = start(&dir, &key).unwrap();
+        journal.issue(501, "/data", message(1, "b"), true).unwrap();
+        store.commit(&mut journal, &key).unwrap();
+        std::fs::write(dir.join("journal.json"), &old).unwrap();
+        std::fs::remove_file(dir.join("journal.log")).unwrap();
+        start(&dir, &key).unwrap();
+        // From then on this one has a log.
+        std::fs::remove_file(dir.join("journal.log")).unwrap();
+        assert!(refusal(&dir, &key).contains("log is missing"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
