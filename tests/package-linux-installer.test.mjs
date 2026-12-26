@@ -108,7 +108,7 @@ test('an unsigned production bundle seals with a committed key into the shape th
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('Stable updates from a bundle like Nightly; only Nightly downloads', { skip: process.platform !== 'linux' }, () => {
+test('an update comes from a bundle, or is downloaded for its channel', { skip: process.platform !== 'linux' }, () => {
   const root = mkdtempSync(path.join(tmpdir(), 'apex-installer-update-'));
   try {
     // Runs the real cmd_update with the root-only steps replaced by a log.
@@ -121,7 +121,7 @@ CHANNEL=${channel} PRODUCT='Apex Deck' ARCH=x64 INSTALLER=${root}/link TREE=${ro
 mkdir -p "$TREE/resources/linux"; touch "$TREE/resources/linux/fetch-nightly.py"; ln -sfn "$TREE" "$INSTALLER"
 say() { :; }; die() { echo "$*" >&2; exit 1; }; usage() { exit 2; }; require_host() { :; }
 manager_tree() { echo /manager; }; work_dir() { mktemp -d ${root}/work.XXXXXX; }
-copy_release() { echo "copy $1"; }; python3() { echo download; }; stage() { echo "$TREE"; }
+copy_release() { echo "copy $1"; }; python3() { echo "download $5"; }; stage() { echo "$TREE"; }
 broker() { echo "$2"; }; pin_manager() { echo pin; }; install_launcher() { echo launcher; }
 ${body}cmd_update "$@"`;
       return execFileSync('bash', ['-c', script, 'apex-deck-install', ...args], { encoding: 'utf8', stdio: 'pipe' }).trim().split('\n');
@@ -129,12 +129,8 @@ ${body}cmd_update "$@"`;
     const done = ['activate-linux-release', 'pin', 'launcher'];
     assert.deepEqual(update('stable', '/new'), ['copy /new', ...done]);
     assert.deepEqual(update('nightly', '/new'), ['copy /new', ...done]);
-    assert.deepEqual(update('nightly'), ['download', ...done]);
-    assert.throws(() => update('stable'), (error) => {
-      assert.match(error.stderr, /download and extract the newer Apex Deck installer, then run: sudo apex-deck-install update EXTRACTED_BUNDLE/);
-      assert.equal(error.stdout, '', 'nothing runs before the refusal');
-      return true;
-    });
+    assert.deepEqual(update('nightly'), ['download nightly', ...done]);
+    assert.deepEqual(update('stable'), ['download stable', ...done]);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

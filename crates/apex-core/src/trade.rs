@@ -116,7 +116,7 @@ fn names_a_trade(words: &[String]) -> bool {
 
 /// Lowercase words of a tool name: `placeOrder`, `place_order`, `PLACE_ORDER`
 /// and `placeOrder2` all start with `place` and `order`.
-fn words(name: &str) -> Vec<String> {
+pub(crate) fn words(name: &str) -> Vec<String> {
     let mut words = vec![String::new()];
     let chars: Vec<char> = name.chars().collect();
     for (i, &c) in chars.iter().enumerate() {

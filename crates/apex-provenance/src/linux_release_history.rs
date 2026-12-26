@@ -111,6 +111,11 @@ impl History {
         })
     }
 
+    /// The releases a rollback or repair can go to.
+    pub(super) fn kept(&self) -> impl Iterator<Item = &Descriptor> {
+        [&self.current, &self.previous].into_iter().flatten().map(|release| &release.descriptor)
+    }
+
     pub(super) fn target(&self, action: Action) -> Result<&Descriptor, String> {
         let release = match action {
             // Undo an update that never became healthy.

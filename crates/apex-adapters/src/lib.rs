@@ -71,6 +71,8 @@ pub use openai::{cost_micros as api_cost_micros, list_models, OpenAiCompatPartic
 pub use phone_env::{DeckEnv, DAEMON_SOCKET, PHONE_HINT};
 pub use presets::{agent_command, allow_reading, resolve_gemini_program};
 pub use owned_process::{OwnedChild as OwnedProcessChild, Registry as OwnedProcessRegistry};
+#[cfg(target_os = "macos")]
+pub use owned_process::ready_to_fork;
 pub use executable::program as executable_program;
 #[cfg(windows)]
 pub use executable::on_path as executable_on_path;
