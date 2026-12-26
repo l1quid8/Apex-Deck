@@ -359,6 +359,25 @@ fn metadata(
     Ok(())
 }
 
+/// An older installer kept a release without the key that signed it. Note the
+/// key while this build still lists it: the next build may not. A release that
+/// can't be checked now stays as it is, and never holds up the change at hand.
+#[cfg(target_os = "linux")]
+fn record_signers(root: &Path, history: &History) {
+    for kept in history.kept() {
+        let dir = root.join("releases").join(&kept.manifest_sha256);
+        let signer = dir.join(crate::linux_activation::SIGNER);
+        if signer.try_exists().unwrap_or(true) {
+            continue;
+        }
+        let recorded = crate::linux_activation::VerifiedCandidate::verify_retained(&kept.tree, &dir)
+            .and_then(|release| write_protected(&signer, release.signer(), 0o600));
+        if let Err(error) = recorded {
+            eprintln!("Could not note which key signed release {}: {error}", kept.manifest_sha256);
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub fn signed_request(request: serde_json::Value) -> Result<serde_json::Value, String> {
     use std::{io::Write, os::unix::net::UnixStream, time::Duration};
@@ -537,6 +556,7 @@ fn orchestration(
         }
         return Ok(());
     }
+    record_signers(root, &history);
     history.authorize(candidate, action)?;
     metadata(candidate, manifest, signature, archive)?;
     save_history(&history)?;

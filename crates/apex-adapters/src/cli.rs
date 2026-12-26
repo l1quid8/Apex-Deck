@@ -155,6 +155,17 @@ struct Hooked {
     unloaded: Unloaded,
 }
 
+/// Points `agy` at another settings folder, the one that holds Deck's hook.
+const GEMINI_FOLDER_FLAG: &str = "gemini_dir";
+
+/// The program stopped because it doesn't know `flag`.
+fn refuses_flag(errors: &str, flag: &str) -> bool {
+    const UNKNOWN: [&str; 6] = ["not defined", "unknown", "unrecognized", "unrecognised", "unexpected argument", "invalid option"];
+    errors.to_lowercase().lines().any(|line| {
+        line.contains(&format!("-{flag}")) && UNKNOWN.iter().any(|word| line.contains(word))
+    })
+}
+
 /// What to do with a program that hasn't said the hook is loaded.
 #[derive(Clone, Copy, PartialEq)]
 enum Unloaded {
@@ -913,7 +924,7 @@ fn random_token() -> String {
             AgentTool::Gemini if program != "gemini" => {
                 let home = self.home.clone().or_else(|| std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from))?;
                 let (hook, folder) = codex_hook::Hook::bind_gemini(&self.bridge_helper()?, &home.join(".gemini")).map_err(unavailable).ok()?;
-                let mut asking = vec!["--gemini_dir".to_string(), folder.to_string_lossy().into_owned()];
+                let mut asking = vec![format!("--{GEMINI_FOLDER_FLAG}"), folder.to_string_lossy().into_owned()];
                 asking.extend(args.iter().cloned());
                 Some(Hooked { hook, args: asking, unloaded: Unloaded::CarryOn })
             }
@@ -1011,11 +1022,11 @@ fn random_token() -> String {
         child.terminate_tree().await.map_err(ParticipantError::CleanupIncomplete)?;
         let _ = writer.await;
         let stderr_text = errors.await.unwrap_or_default();
-        // It may not know the flags the hook came with, or not find its
-        // sign-in. Without them it runs as it always has.
+        // An older version stops at the flag the hook came with, and runs as it
+        // always has without it. Any other failure is the turn's own: starting
+        // again would leave out the check on trades, and use the limit twice.
         if unloaded == Some(Unloaded::CarryOn) {
-            if !status.success() && !began {
-                eprintln!("[apex-deck] `{program}` stopped before it began: {}", failure_summary(&AnsiStripper::default().push(stderr_text.trim()), ""));
+            if !status.success() && !loaded && !began && refuses_flag(&stderr_text, GEMINI_FOLDER_FLAG) {
                 return Ok(None);
             }
             if !loaded {

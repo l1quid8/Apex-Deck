@@ -2659,6 +2659,7 @@ const FAKE_AGY: &str = r#"#!/usr/bin/python3
 import sys, json, subprocess, os, re
 args = sys.argv[1:]
 open('agy-runs', 'a').write(json.dumps(args) + '\n')
+if 'MODE' == 'signed out': sys.exit('could not read --gemini_dir: sign in first')
 if 'MODE' == 'old' and '--gemini_dir' in args: sys.exit('flags provided but not defined: -gemini_dir')
 home = args[args.index('--gemini_dir') + 1] if '--gemini_dir' in args else 'home/.gemini'
 assert open(home + '/oauth_creds.json').read() == 'signed in'
@@ -2674,6 +2675,7 @@ assert json.loads(sys.stdin.readline())['event'] == 'user'
 send({'event': 'init', 'init': {'conversation_id': 'c'}})
 for named in hooks.values():
     for hook in named.get('PreInvocation', []): run(hook, {'hookEventName': 'PreInvocation'})
+if 'MODE' == 'late': sys.exit('the model is overloaded')
 said = []
 for at, (name, given) in enumerate(json.load(open('calls.json'))):
     ok = True
@@ -2689,7 +2691,7 @@ send({'event': 'step_update', 'step_update': {'step_index': 1, 'state': 'DONE', 
 /// Runs it with a home folder that holds a sign-in and one hook of the
 /// person's own, and checks that nothing there changed.
 #[cfg(unix)]
-async fn agy_turn(mode: &str, access: Access, answer: Decision) -> (String, Vec<apex_core::ProposedAction>, usize) {
+async fn agy_turn(mode: &str, access: Access, answer: Decision) -> (Result<String, ParticipantError>, Vec<apex_core::ProposedAction>, usize) {
     let dir = fake_tool(&format!("agy-{mode}-{access:?}-{answer:?}"), "agy", &FAKE_AGY.replace("MODE", mode));
     trading_script(&dir);
     let settings = dir.join("home/.gemini");
@@ -2722,7 +2724,7 @@ async fn agy_turn(mode: &str, access: Access, answer: Decision) -> (String, Vec<
     }
     std::fs::remove_dir_all(dir).unwrap();
     let asked = std::mem::take(&mut *person.asked.lock().unwrap());
-    (result.unwrap().text, asked, runs.lines().count())
+    (result.map(|reply| reply.text), asked, runs.lines().count())
 }
 
 #[cfg(unix)]
@@ -2730,7 +2732,7 @@ async fn agy_turn(mode: &str, access: Access, answer: Decision) -> (String, Vec<
 async fn gemini_at_full_asks_before_each_trade_and_nothing_else() {
     for (answer, expected) in [(Decision::Reject, "ran no no ran no ran no"), (Decision::Approve, "ran ran ran ran ran ran no")] {
         let (text, asked, starts) = agy_turn("new", Access::Full, answer).await;
-        assert_eq!((text.as_str(), starts), (expected, 1));
+        assert_eq!((text.unwrap().as_str(), starts), (expected, 1));
         assert_eq!(asked.iter().map(|a| a.title.as_str()).collect::<Vec<_>>(), ["probe: place_order", "probe: route", "Run a command · This may place a trade"]);
         assert!(asked.iter().all(|a| a.every_time && a.risky && a.expires_at.is_some()));
     }
@@ -2743,8 +2745,22 @@ async fn gemini_that_does_not_load_the_hook_runs_as_before() {
     for (mode, starts) in [("old", 2), ("deaf", 1)] {
         let (text, asked, runs) = agy_turn(mode, Access::Full, Decision::Reject).await;
         assert!(asked.is_empty(), "{mode}");
+        let text = text.unwrap();
         assert!(text.starts_with("ran ran ran ran ran ran"), "{mode}: {text}");
         assert_eq!(runs, starts, "{mode}");
+    }
+}
+
+/// A second start would have no check on trades, so only an unknown flag gets
+/// one: not a failure once the hook has loaded, nor any other before that.
+#[cfg(unix)]
+#[tokio::test]
+async fn gemini_that_fails_is_not_started_again_without_the_hook() {
+    for (mode, why) in [("late", "overloaded"), ("signed out", "sign in first")] {
+        let (result, asked, starts) = agy_turn(mode, Access::Full, Decision::Approve).await;
+        assert!(asked.is_empty(), "{mode}");
+        assert!(matches!(&result, Err(ParticipantError::Failed(said)) if said.contains(why)), "{mode}: {result:?}");
+        assert_eq!(starts, 1, "{mode}");
     }
 }
 
