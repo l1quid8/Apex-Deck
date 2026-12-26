@@ -25,7 +25,7 @@ pub fn build_assistant(config: ParticipantConfig, context: &BuildContext) -> Res
 
 /// Models whose adapters can carry a host-issued computer server.
 pub fn computer_backend_supported(backend: &Backend) -> bool {
-    matches!(backend, Backend::OpenAiCompatible { .. } | Backend::Agent { tool: apex_core::AgentTool::ClaudeCode | apex_core::AgentTool::Codex | apex_core::AgentTool::Muse, .. })
+    matches!(backend, Backend::OpenAiCompatible { .. } | Backend::Agent { .. })
 }
 
 /// `build_assistant`, plus the computer server from `TurnRequest::computer`
@@ -42,6 +42,22 @@ pub fn build_computer_assistant(config: ParticipantConfig, context: &BuildContex
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn computer_support_is_independent_of_model_vision_and_provider_login() {
+        for tool in ["claude_code", "codex", "gemini", "grok", "muse"] {
+            let config: ParticipantConfig = serde_json::from_value(serde_json::json!({
+                "id":"p", "display_name":"P", "backend":{"kind":"agent","tool":tool}
+            })).unwrap();
+            assert!(!config.can_read_images);
+            assert!(build_computer_assistant(config, &BuildContext::default()).is_ok(), "{tool}");
+        }
+        assert!(computer_backend_supported(&Backend::OpenAiCompatible {
+            base_url: "http://localhost".into(), api_key_env: None, model: "text-only".into()
+        }));
+        assert!(!computer_backend_supported(&Backend::Scripted { lines: vec![] }));
+        assert!(!computer_backend_supported(&Backend::Cli { program: "custom".into(), args: vec![] }));
+    }
 
     #[tokio::test]
     async fn assistant_api_sends_only_authorized_attachment_bytes_without_tools() {

@@ -191,13 +191,18 @@ fn work_voice_turn_ids_still_deduplicate_and_reject_mismatched_message_ids() {
 #[test]
 fn computer_bang_is_discoverable_and_disabled_requests_explain_setup() {
     let f = Fixture::new("computer-bang", false);
-    f.host.handle("r").unwrap().checkpoint.lock().unwrap().snapshot.participants[0].backend = apex_core::Backend::OpenAiCompatible {
-        base_url: "http://127.0.0.1:9/v1".into(), api_key_env: None, model: "fixture".into(),
-    };
     f.runtime.block_on(async {
-        let servers = f.host.list_tool_servers("r".into(), "bot".into()).await.unwrap();
-        if cfg!(any(target_os = "macos", windows)) {
-            assert!(servers.iter().any(|s| s.token == "unified-computer-use"));
+        use apex_core::{AgentTool, Backend};
+        let handle = f.host.handle("r").unwrap();
+        let api = Backend::OpenAiCompatible {
+            base_url: "http://127.0.0.1:9/v1".into(), api_key_env: None, model: "fixture".into(),
+        };
+        let agents = [AgentTool::ClaudeCode, AgentTool::Codex, AgentTool::Gemini, AgentTool::Grok, AgentTool::Muse];
+        for backend in agents.map(|tool| Backend::Agent { tool, model: None }).into_iter().chain([api]) {
+            handle.checkpoint.lock().unwrap().snapshot.participants[0].backend = backend.clone();
+            let servers = f.host.list_tool_servers("r".into(), "bot".into()).await.unwrap();
+            let count = servers.iter().filter(|s| s.token == "unified-computer-use").count();
+            assert_eq!(count, usize::from(cfg!(any(target_os = "macos", windows))), "{backend:?}");
         }
         let error = f.call("room_post", "!unified-computer-use open TextEdit", None).await.unwrap_err();
         assert!(error.contains("Settings → Unified Computer Use"), "{error}");
