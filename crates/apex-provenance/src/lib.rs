@@ -41,6 +41,7 @@ pub mod windows;
 #[cfg(windows)]
 #[path="ownership_windows.rs"]
 mod ownership;
+mod claim_archive;
 mod phone;
 pub use phone::phone_command;
 #[cfg(unix)]
@@ -73,6 +74,9 @@ pub const COMPACT_AT: usize = 75_000;
 // Signatures use the same bounded verifier as receipts. This conservative cap
 // keeps a checkpoint below MAX_BYTES; capacity always fails closed, never evicts.
 pub const MAX_CHECKPOINT_CLAIMS: usize = 200_000;
+// Claims beyond that move to sealed archive segments of 16 bytes a claim, about
+// 64 MiB of journal.json at this limit. Reaching it fails closed as well.
+pub const MAX_ARCHIVED_CLAIMS: u64 = 3_000_000;
 pub const ORPHAN_GRACE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub const UNCLAIMED_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
@@ -121,7 +125,21 @@ pub struct CheckpointPayload {
     pub folded: u64,
     pub resolved: u64,
     pub orphaned: u64,
+    /// Retired without keeping a claim: never claimed in time, or a read.
     pub expired: u64,
+    /// Seals of the journal's archive segments, whose claims count above. Absent
+    /// until one is needed; a broker that does not know it refuses the journal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub archive: Vec<claim_archive::Seal>,
+}
+impl CheckpointPayload {
+    /// None if the counts cannot be right.
+    fn archived(&self) -> Option<u64> {
+        self.archive
+            .iter()
+            .try_fold(0u64, |sum, seal| sum.checked_add(seal.claims))
+            .filter(|sum| *sum <= MAX_ARCHIVED_CLAIMS)
+    }
 }
 // Deliberately no Deserialize on Journal: all persisted loads must pass open().
 #[derive(Debug, Clone, Serialize)]
@@ -130,6 +148,8 @@ pub struct Journal {
     entries: BTreeMap<String, Entry>,
     documents: BTreeMap<String, ProtectedDocument>,
     checkpoint: Option<Signed>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    archive: Vec<claim_archive::Segment>,
     // Log lines from any other generation predate this snapshot.
     #[serde(rename = "logGeneration")]
     log_generation: u64,
@@ -151,6 +171,7 @@ enum Fold {
     Resolved,
     Orphaned,
     Expired,
+    Read,
 }
 /// What the broker must persist for the mutations since the last commit.
 pub enum Change {
@@ -177,6 +198,8 @@ struct StoredJournal {
     documents: BTreeMap<String, ProtectedDocument>,
     #[serde(default)]
     checkpoint: Option<Signed>,
+    #[serde(default)]
+    archive: Vec<String>,
     #[serde(default, rename = "logGeneration")]
     log_generation: u64,
 }
@@ -215,6 +238,7 @@ impl Journal {
             entries: BTreeMap::new(),
             documents: BTreeMap::new(),
             checkpoint: None,
+            archive: Vec::new(),
             log_generation: 0,
             claims: BTreeMap::new(),
             changed: Changed::default(),
@@ -236,6 +260,11 @@ impl Journal {
             entries: stored.entries,
             documents: stored.documents,
             checkpoint: stored.checkpoint,
+            archive: stored
+                .archive
+                .iter()
+                .map(|text| claim_archive::Segment::open(text))
+                .collect::<Result<_, _>>()?,
             log_generation: stored.log_generation,
             claims: BTreeMap::new(),
             changed: Changed::default(),
@@ -351,7 +380,9 @@ impl Journal {
                         .and_then(|n| n.checked_add(payload.expired))
                         != Some(payload.folded)
                     || payload.resolved.checked_add(payload.orphaned)
-                        != Some(payload.claims.len() as u64)
+                        != payload
+                            .archived()
+                            .and_then(|n| n.checked_add(payload.claims.len() as u64))
                 {
                     return Err("Invalid protected checkpoint".into());
                 }
@@ -360,15 +391,20 @@ impl Journal {
             .transpose()
     }
 
+    /// Whether this submission was used, however long ago.
+    fn consumed(&self, key: &str) -> bool {
+        self.claims.contains_key(key) || self.archive.iter().any(|segment| segment.contains(key))
+    }
     /// Why one live entry may leave the journal at the next compaction.
     fn fold(entry: &Entry, now: u64) -> Option<Fold> {
+        let read = only_reads(&entry.receipt.command);
         if entry.claimed && entry.outcome.is_some() {
-            Some(Fold::Resolved)
+            Some(if read { Fold::Read } else { Fold::Resolved })
         } else if entry.claimed
             && entry.claimed_at != 0
             && now.saturating_sub(entry.claimed_at) > ORPHAN_GRACE_MS
         {
-            Some(Fold::Orphaned)
+            Some(if read { Fold::Read } else { Fold::Orphaned })
         } else if !entry.claimed
             && entry.issued_at != 0
             && now.saturating_sub(entry.issued_at) > UNCLAIMED_TTL_MS
@@ -412,6 +448,7 @@ impl Journal {
             resolved: 0,
             orphaned: 0,
             expired: 0,
+            archive: Vec::new(),
         });
         let now = now_ms();
         let mut removed = Vec::new();
@@ -425,7 +462,7 @@ impl Journal {
                     payload.claims.insert(id.clone(), entry.claimed_at);
                     &mut payload.orphaned
                 }
-                Some(Fold::Expired) => &mut payload.expired,
+                Some(Fold::Expired | Fold::Read) => &mut payload.expired,
                 None => continue,
             };
             *counter = counter
@@ -440,8 +477,15 @@ impl Journal {
         if removed.is_empty() {
             return Ok(());
         }
+        let mut archive = self.archive.clone();
         if payload.claims.len() > MAX_CHECKPOINT_CLAIMS {
-            return Err("Protected checkpoint capacity reached; no claims were evicted".into());
+            let segment = claim_archive::Segment::new(payload.claims.keys())?;
+            payload.archive.push(segment.seal());
+            if payload.archived().is_none() {
+                return Err("Protected checkpoint capacity reached; no claims were evicted".into());
+            }
+            payload.claims.clear();
+            archive.push(segment);
         }
         payload.generation = payload
             .generation
@@ -461,6 +505,7 @@ impl Journal {
         }
         self.changed.rewrite = true;
         self.claims = payload.claims;
+        self.archive = archive;
         self.checkpoint = Some(signed);
         Ok(())
     }
@@ -529,7 +574,7 @@ impl Journal {
         {
             return Err("Invalid execution outcome".into());
         }
-        if self.claims.contains_key(key) {
+        if self.consumed(key) {
             return Err(
                 "Submission was archived after its execution window; outcome not recorded".into(),
             );
@@ -554,12 +599,16 @@ impl Journal {
         if self.version != 1 {
             return Err("Unsupported protected journal version".into());
         }
-        let claims = self
+        let (claims, archive) = self
             .checkpoint_payload(public_key)?
-            .map(|p| p.claims)
+            .map(|p| (p.claims, p.archive))
             .unwrap_or_default();
+        if !self.archive.iter().map(claim_archive::Segment::seal).eq(archive) {
+            return Err("Claim archive does not match its signed checkpoint".into());
+        }
+        self.claims = claims;
         for (key, entry) in &self.entries {
-            if claims.contains_key(key) || (!entry.claimed && entry.outcome.is_some()) {
+            if self.consumed(key) || (!entry.claimed && entry.outcome.is_some()) {
                 return Err("Invalid live/checkpoint state".into());
             }
             if *key
@@ -573,7 +622,6 @@ impl Journal {
                 return Err("Invalid protected journal entry".into());
             }
         }
-        self.claims = claims;
         Ok(())
     }
     pub fn issue(
@@ -601,7 +649,7 @@ impl Journal {
             let mut legacy = command.clone();
             legacy.as_object_mut().unwrap().remove("provenanceRequestId");
             let legacy_key = command_key(uid, data_dir, &legacy)?;
-            if self.claims.contains_key(&legacy_key) {
+            if self.consumed(&legacy_key) {
                 return Err("Historical task submission was consumed and its action is unavailable; reconcile the task before resubmitting.".into());
             }
             if self.entries.get(&legacy_key).is_some_and(|entry| entry.receipt.command["args"]["action"] == command["args"]["action"] && (!content_preflight || entry.claimed)) {
@@ -611,7 +659,7 @@ impl Journal {
                 let mut qualified = command.clone();
                 qualified["provenanceRequestId"] = json!("task-action:revise_startup");
                 let previous_key = command_key(uid, data_dir, &qualified)?;
-                if self.claims.contains_key(&previous_key) || self.entries.get(&previous_key).is_some_and(|entry| entry.claimed) {
+                if self.consumed(&previous_key) || self.entries.get(&previous_key).is_some_and(|entry| entry.claimed) {
                     return Err("This startup check has a consumed protected submission; reconcile the task before checking another plan.".into());
                 }
                 // Only unclaimed startup checks may migrate to content-bound
@@ -628,13 +676,13 @@ impl Journal {
                 let mut qualified = command.clone();
                 qualified["provenanceRequestId"] = json!(format!("task-action:{action}"));
                 let qualified_key = command_key(uid, data_dir, &qualified)?;
-                if self.claims.contains_key(&qualified_key) || self.entries.contains_key(&qualified_key) {
+                if self.consumed(&qualified_key) || self.entries.contains_key(&qualified_key) {
                     return Err("This task action already has a protected action-qualified submission; do not resubmit automatically.".into());
                 }
             }
         }
         let key = command_key(uid, data_dir, &command)?;
-        if self.claims.contains_key(&key) {
+        if self.consumed(&key) {
             return Err("Submission ID was already consumed; retry with a new request ID".into());
         }
         let now = now_ms();
@@ -696,7 +744,7 @@ impl Journal {
         if nonce.len() != 32 || !nonce.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Err("Invalid claim challenge".into());
         }
-        if self.claims.contains_key(&receipt.key) {
+        if self.consumed(&receipt.key) {
             return Err("Submission already consumed; execution outcome may be uncertain. Do not retry automatically.".into());
         }
         if self.entries.contains_key(&receipt.key) {
@@ -855,6 +903,16 @@ pub fn protected(name: &str) -> bool {
             // `attested_on_linux`). Keyed by a fresh delivery id like rooms.
             | "session_save" | "settings_save" | "folder_accept"
             | "settings_code_mode_set" | "settings_agent_copies_set" | "settings_skills_set" | "skill_save" | "skill_delete" | "monitor_watch_save"
+    )
+}
+/// Commands that only read. Code Review sends the first one every few seconds to
+/// minutes, for each project on screen, and doing one twice changes nothing. So
+/// compaction keeps no claim for them. Their old receipts stay unusable: a claim
+/// needs the live entry, and issuing the same ID again signs another receipt.
+fn only_reads(command: &Value) -> bool {
+    matches!(
+        command["cmd"].as_str(),
+        Some("project_triage_queue" | "project_triage_diff" | "project_triage_reviewers")
     )
 }
 fn content_bound_startup_preflight(command: &Value) -> bool {
@@ -1448,6 +1506,174 @@ mod tests {
             .claim(501, "/data", &first, NONCE)
             .unwrap_err()
             .contains("already consumed"));
+    }
+
+    const FOLDER: &str = "C:/Users/test/AppData/Roaming/Apex Deck";
+    fn post(id: &str) -> Value {
+        json!({"cmd":"room_post","args":{"id":"room","text":"hi"},"provenanceRequestId":id})
+    }
+    /// A signed checkpoint of these claims, with `archive` as its segments.
+    fn checkpoint(key: &Ed25519KeyPair, claims: BTreeMap<String, u64>, archive: &[claim_archive::Segment]) -> Signed {
+        let archive: Vec<_> = archive.iter().map(claim_archive::Segment::seal).collect();
+        let count = claims.len() as u64 + archive.iter().map(|seal| seal.claims).sum::<u64>();
+        let payload = CheckpointPayload {
+            domain: DOMAIN.into(), kind: "checkpoint".into(), generation: 1, claims,
+            folded: count, resolved: count, orphaned: 0, expired: 0, archive,
+        };
+        sign(key, &serde_json::to_value(payload).unwrap()).unwrap()
+    }
+
+    // A long-used computer: every place in the checkpoint is taken, and there
+    // are enough finished submissions to compact. Every write used to be refused
+    // with "Protected checkpoint capacity reached", for good.
+    #[test]
+    fn a_full_checkpoint_takes_writes_again_and_forgets_no_claim() {
+        let key = new_key().unwrap();
+        let public = key.public_key().as_ref().to_vec();
+        let mut journal = Journal::new();
+        let old = journal.issue(0, FOLDER, post("old"), true).unwrap();
+        let signed_old = sign(&key, &json!({"domain":DOMAIN,"kind":"submission","receipt":old})).unwrap();
+        journal.entries.clear();
+        let now = now_ms();
+        let mut claims = BTreeMap::from([(old.key.clone(), now)]);
+        for i in 1..MAX_CHECKPOINT_CLAIMS {
+            claims.insert(format!("{:x}", Sha256::digest(i.to_le_bytes())), now);
+        }
+        journal.checkpoint = Some(checkpoint(&key, claims.clone(), &[]));
+        for i in 0..COMPACT_AT {
+            let command = post(&format!("live-{i}"));
+            let id = command_key(0, FOLDER, &command).unwrap();
+            journal.entries.insert(id.clone(), Entry {
+                receipt: Receipt { uid: 0, data_dir: FOLDER.into(), command, key: id, issuance_id: Some("a".into()), installation_epoch: None },
+                claimed: true, outcome: Some(json!({"status":"succeeded"})), issued_at: now, claimed_at: now,
+            });
+        }
+        let mut every: Vec<_> = claims.into_keys().collect();
+        every.extend(journal.entries.keys().cloned());
+        journal.write_document(0, FOLDER, "devices.json", 0, json!({"version":1}), true).unwrap();
+        journal.committed();
+        // What the update finds on disk, written by the version before it.
+        let before = serde_json::to_vec(&journal).unwrap();
+        let journal = Journal::open(&before, &public).unwrap();
+
+        let send = |journal: &Journal, request: Value, ui: bool| broker::transaction(journal, &key, FOLDER, &request, ui, !ui);
+        let (journal, issued) = send(&journal, json!({"op":"issue","command":post("new")}), true).unwrap();
+        assert_eq!((journal.entries.len(), journal.claims.len(), journal.archive.len()), (1, 0, 1));
+        let after = serde_json::to_vec(&journal).unwrap();
+        assert!(after.len() < before.len() / 4, "{} of {}", after.len(), before.len());
+
+        // The same after a restart, and for every other kind of write.
+        let journal = Journal::open(&after, &public).unwrap();
+        let (journal, _) = send(&journal, json!({"op":"claim","submission":issued,"nonce":NONCE}), false).unwrap();
+        let id = command_key(0, FOLDER, &post("new")).unwrap();
+        let (journal, _) = send(&journal, json!({"op":"finish","key":id,"nonce":NONCE,"outcome":{"status":"succeeded"}}), false).unwrap();
+        let (journal, _) = send(&journal, json!({"op":"write","name":"devices.json","expectedRevision":1,"value":{"version":1,"devices":[]},"nonce":NONCE}), false).unwrap();
+        assert_eq!(journal.read_document(0, FOLDER, "devices.json", true).unwrap().revision, 2);
+
+        assert!(every.iter().all(|key| journal.consumed(key)));
+        for (request, ui, refusal) in [
+            (json!({"op":"claim","submission":signed_old,"nonce":NONCE}), false, "already consumed"),
+            (json!({"op":"issue","command":post("old")}), true, "already consumed"),
+            (json!({"op":"issue","command":post("live-7")}), true, "already consumed"),
+            (json!({"op":"finish","key":old.key,"nonce":NONCE,"outcome":{"status":"succeeded"}}), false, "archived"),
+        ] {
+            let error = send(&journal, request, ui).unwrap_err();
+            assert!(error.contains(refusal), "{error}");
+        }
+        // And in the compactions that follow.
+        let mut journal = journal;
+        journal.compact(&key).unwrap();
+        assert_eq!((journal.entries.len(), journal.claims.len(), journal.archive.len()), (0, 1, 1));
+        let journal = Journal::open(&serde_json::to_vec(&journal).unwrap(), &public).unwrap();
+        assert!(every.iter().all(|key| journal.consumed(key)) && journal.consumed(&id));
+    }
+
+    #[test]
+    fn a_journal_whose_archive_was_changed_does_not_open() {
+        let key = new_key().unwrap();
+        let public = key.public_key().as_ref().to_vec();
+        let segment = |from: u32| {
+            let keys: Vec<_> = (from..from + 9).map(|i| format!("{:x}", Sha256::digest(i.to_le_bytes()))).collect();
+            claim_archive::Segment::new(keys.iter()).unwrap()
+        };
+        let mut journal = Journal::new();
+        journal.archive = vec![segment(0), segment(100)];
+        journal.checkpoint = Some(checkpoint(&key, BTreeMap::new(), &journal.archive));
+        let good = serde_json::to_value(&journal).unwrap();
+        let open = |value: &Value| Journal::open(&serde_json::to_vec(value).unwrap(), &public);
+        assert!(open(&good).is_ok());
+        let texts = good["archive"].as_array().unwrap().clone();
+        for archive in [
+            json!([]),
+            json!([texts[0]]),
+            json!([texts[1], texts[0]]),
+            json!([texts[0], texts[1], texts[1]]),
+            json!([texts[0], segment(200)]),
+        ] {
+            let mut changed = good.clone();
+            changed["archive"] = archive;
+            assert!(open(&changed).is_err());
+        }
+        let mut missing = good.clone();
+        missing.as_object_mut().unwrap().remove("archive");
+        assert!(open(&missing).is_err());
+        let mut unsigned = good;
+        unsigned["checkpoint"] = Value::Null;
+        assert!(open(&unsigned).is_err());
+    }
+
+    #[test]
+    fn the_archive_is_bounded_and_absent_until_it_is_needed() {
+        let key = new_key().unwrap();
+        let signed = checkpoint(&key, BTreeMap::new(), &[]);
+        // Brokers from before the archive refuse a checkpoint that names one.
+        assert!(!signed.payload.contains("archive"));
+        let mut payload: CheckpointPayload = serde_json::from_str(&signed.payload).unwrap();
+        let seal = |claims| claim_archive::Seal { claims, sha256: String::new() };
+        payload.archive = vec![seal(MAX_ARCHIVED_CLAIMS - 1), seal(1)];
+        assert_eq!(payload.archived(), Some(MAX_ARCHIVED_CLAIMS));
+        for more in [1, u64::MAX] {
+            let mut payload = payload.clone();
+            payload.archive.push(seal(more));
+            assert_eq!(payload.archived(), None);
+        }
+    }
+
+    // Code Review asks for its list on a timer, and each time used one of the
+    // checkpoint's places for good.
+    #[test]
+    fn reads_take_no_place_in_the_checkpoint_and_their_receipts_stay_used() {
+        let key = new_key().unwrap();
+        let mut journal = Journal::new();
+        let mut receipts = Vec::new();
+        for (i, name) in ["project_triage_queue", "project_triage_diff", "project_triage_reviewers", "project_triage_merge"].into_iter().enumerate() {
+            let command = json!({"cmd":name,"args":{"root":"/project"},"provenanceRequestId":format!("t{i}")});
+            let receipt = journal.issue(501, "/data", command, true).unwrap();
+            journal.claim(501, "/data", &receipt, NONCE).unwrap();
+            // Still finishable, so nothing folds yet.
+            journal.compact(&key).unwrap();
+            assert!(journal.entries.contains_key(&receipt.key));
+            // One that never reported its end folds after the usual week.
+            if i == 1 {
+                journal.entries.get_mut(&receipt.key).unwrap().claimed_at = 1;
+            } else {
+                journal.finish(501, "/data", &receipt.key, json!({"status":"succeeded"}), true).unwrap();
+            }
+            journal.compact(&key).unwrap();
+            assert!(journal.entries.is_empty());
+            receipts.push(receipt);
+        }
+        let merge = receipts.pop().unwrap();
+        assert_eq!(journal.claims.keys().collect::<Vec<_>>(), [&merge.key]);
+        let bytes = serde_json::to_vec(&journal).unwrap();
+        let mut journal = Journal::open(&bytes, key.public_key().as_ref()).unwrap();
+        for old in receipts {
+            assert!(journal.claim(501, "/data", &old, NONCE).is_err());
+            let fresh = journal.issue(501, "/data", old.command.clone(), true).unwrap();
+            assert!(journal.claim(501, "/data", &old, NONCE).is_err(), "revived by a new one");
+            journal.claim(501, "/data", &fresh, NONCE).unwrap();
+        }
+        assert!(journal.issue(501, "/data", merge.command.clone(), true).unwrap_err().contains("already consumed"));
     }
 
     #[test]
@@ -2119,7 +2345,7 @@ mod write_cost_bench {
         }
         let mut map = BTreeMap::new();
         for i in 0..claims { map.insert(format!("{:064x}", i), now); }
-        let payload = CheckpointPayload { domain: DOMAIN.into(), kind: "checkpoint".into(), generation: 1, claims: map.clone(), folded: claims as u64, resolved: claims as u64, orphaned: 0, expired: 0 };
+        let payload = CheckpointPayload { domain: DOMAIN.into(), kind: "checkpoint".into(), generation: 1, claims: map.clone(), folded: claims as u64, resolved: claims as u64, orphaned: 0, expired: 0, archive: Vec::new() };
         journal.checkpoint = Some(sign(key, &serde_json::to_value(&payload).unwrap()).unwrap());
         journal.claims = map;
     }
@@ -2137,6 +2363,24 @@ mod write_cost_bench {
         drop(backup); journal.committed();
         let _ = line;
         (t1.duration_since(t0).as_secs_f64()*1e3, t2.duration_since(t1).as_secs_f64()*1e3, t3.duration_since(t2).as_secs_f64()*1e3, t3.duration_since(t0).as_secs_f64()*1e3)
+    }
+    /// Each write at a full checkpoint, which was refused and tried again.
+    #[test]
+    #[ignore]
+    fn write_cost_with_a_full_checkpoint() {
+        let key = new_key().unwrap();
+        let mut journal = Journal::new();
+        fill(&mut journal, COMPACT_AT, MAX_CHECKPOINT_CLAIMS, &key);
+        for entry in journal.entries.values_mut() { entry.outcome = Some(json!({"status":"succeeded"})); }
+        for i in 0..4 {
+            let start = std::time::Instant::now();
+            let backup = journal.compaction_would_fold(COMPACT_AT).then(|| journal.clone());
+            let result = journal.compact_if_due(&key, COMPACT_AT);
+            let refused = result.is_err();
+            if let (true, Some(backup)) = (refused, backup) { journal = backup; }
+            journal.committed();
+            eprintln!("full checkpoint, write {i}: {:.0} ms, {}", start.elapsed().as_secs_f64()*1e3, if refused { "refused" } else { "accepted" });
+        }
     }
     #[test]
     #[ignore]
