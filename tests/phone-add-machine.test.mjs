@@ -154,6 +154,9 @@ test("machines sharing a name both pair, because the name can't be typed any mor
   const one = identityFor([mac], preview("ubuntu", "b"));
   assert.equal(one.name, "ubuntu 2");
   const two = paired(one.id, one.name, one.kind, "b");
+  const repeated = identityFor([mac, two], preview("Ubuntu", "b"));
+  assert.equal(repeated.name, two.name);
+  assert.equal(identityFor([mac, two], preview("Renamed", "b")).name, two.name);
   const next = identityFor([mac, two], preview("Ubuntu", "c"));
   assert.equal(next.name, "Ubuntu 3");
   const list = withPairedMachine([mac, two], paired(next.id, next.name, next.kind, "c"));
@@ -166,6 +169,9 @@ test("the same machine again keeps its one entry", () => {
   const again = identityFor([mac, server], preview("Apex-Terminal", "b"));
   assert.equal(again.name, "Apex-Terminal");
   assert.equal(withPairedMachine([mac, server], paired(again.id, again.name, again.kind, "b")).length, 2);
+  const rescanned = identityFor([mac, server], preview("Apex-Terminal", "a"));
+  assert.equal(rescanned.name, mac.name);
+  assert.deepEqual(withPairedMachine([mac, server], paired(rescanned.id, rescanned.name, rescanned.kind, "a")), [mac, server]);
 });
 
 test("a code with the same name as an address entry never takes its place", () => {
