@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { linkThisMacOn, linkThisMachineForThreadsOn, machineThreadsUpdateLine, PERSONAL_MACHINE_THREADS_CAPABILITY, runMachineBridge } from '../src/personalAssistant.ts';
+import { linkThisMacOn, linkThisMachineForThreadsOn, machineThreadsUpdateLine, PERSONAL_MACHINE_THREADS_CAPABILITY, runMachineBridge, thisMachineOs } from '../src/personalAssistant.ts';
 
 /** A backend that logs each call and answers from `handlers`; a handler that throws makes the call fail. */
 const fakeBackend = (name, log, handlers, capabilities) => ({
@@ -199,4 +199,9 @@ test('runMachineBridge stays single-command only and never calls personal_machin
   });
   await runMachineBridge({ local, vps, assistantId: 'a1', assistantHostId: 'vps', localHostId: 'mac-1' });
   assert.equal(log.some(([, cmd]) => cmd === 'personal_machine_sync'), false);
+});
+
+test('a Linux computer is not recorded as a Mac', () => {
+  assert.equal(thisMachineOs('Linux x86_64 Mozilla/5.0 (X11; Linux x86_64)'), 'linux');
+  assert.equal(thisMachineOs('MacIntel Mozilla/5.0 (Macintosh)'), 'macos');
 });

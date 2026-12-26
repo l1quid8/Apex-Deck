@@ -155,7 +155,7 @@ function loadMachines(alfredRef, renderer) {
     Status: 'status',
     Note: 'note',
   };
-  return new Function(...Object.keys(scope), `${code};return { Machines, MACHINE_ONLINE_WINDOW_MS, RESTART_LINE, machineStatus, applyProjectPatch };`)(...Object.values(scope));
+  return new Function(...Object.keys(scope), `${code};return { Machines, MACHINE_ONLINE_WINDOW_MS, RESTART_LINE, machineStatus, applyProjectPatch, sameProject };`)(...Object.values(scope));
 }
 
 function makeHarness({
@@ -633,4 +633,88 @@ test('the restart line, Always ask note, accessibility names, role="status", and
     remoteQuestionLine({ hostId: 'pc' }, [{ hostId: 'pc', name: 'Studio PC' }]),
     'Open Deck on Studio PC to answer this question.',
   );
+});
+
+const SAVED = '\\\\?\\C:\\Users\\Tcald\\apex-deck';
+
+test('a project saved the way Windows writes its folder is the ticked one, not a second row', async () => {
+  const h = makeHarness({ savedAllow: linkedAllow([{ workspaceId: 'ws-1', cwd: SAVED, tools: 'full', name: 'apex-deck' }]) });
+  try {
+    let tree = await h.mount();
+    const boxes = () => nodes(tree).filter((n) => n.type === 'input' && n.props['aria-label'] === 'Allow apex-deck');
+    assert.deepEqual(boxes().map((n) => n.props.checked), [true]);
+    boxes()[0].props.onChange({ target: { checked: false } });
+    await tick();
+    tree = h.render();
+    const sent = h.localCalls.find(([cmd]) => cmd === 'personal_remote_projects_set')[1];
+    assert.deepEqual(sent.projects, [], 'unticking removes the saved one');
+    assert.equal(sent.expectedLinkId, 'link-pc-1');
+    assert.equal(sent.expectedProjects[0].cwd, SAVED);
+    assert.equal(h.mod.sameProject({ workspaceId: 'w', cwd: '/srv/App' }, { workspaceId: 'w', cwd: '/srv/app' }), false, 'case counts elsewhere');
+  } finally { h.unmount(); }
+});
+
+test('a change made in another window is shown instead of being written over', async () => {
+  const h = makeHarness({
+    savedAllow: linkedAllow([{ workspaceId: 'ws-1', cwd: 'C:\\Users\\tcald\\apex-deck', tools: 'full', name: 'apex-deck' }]),
+    onProjectsSet: async () => { throw new Error('These settings changed in another window. Check them and try again.'); },
+  });
+  try {
+    let tree = await h.mount();
+    h.setCurrentAllow(linkedAllow([{ workspaceId: 'ws-1', cwd: 'C:\\Users\\tcald\\apex-deck', tools: 'ask', name: 'apex-deck' }]));
+    nodes(tree).find((n) => n.type === 'input' && n.props['aria-label'] === 'Allow web-app').props.onChange({ target: { checked: true } });
+    await tick(); await tick();
+    tree = h.render();
+    assert.match(h.said.at(-1).text, /changed in another window/);
+    assert.equal(nodes(tree).find((n) => n.type === 'select' && n.props['aria-label'] === 'Access for apex-deck').props.value, 'ask');
+    assert.equal(nodes(tree).find((n) => n.type === 'input' && n.props['aria-label'] === 'Allow web-app').props.checked, false);
+  } finally { h.unmount(); }
+});
+
+test('a link saved for another computer is not shown as linked, and can still be turned off', async () => {
+  const h = makeHarness({ savedAllow: { ...linkedAllow([]), hostId: 'pc-old' } });
+  try {
+    const txt = textOf(await h.mount());
+    assert.match(txt, /Not linked for threads on this PC/);
+    assert.match(txt, /Turn Alfred off on this PC/);
+  } finally { h.unmount(); }
+});
+
+test('a linked computer that keeps reporting in stays Online', async () => {
+  const h = makeHarness({ recordMachines: [{ hostId: 'mac', name: 'Studio Mac', folder: '/w', lastSeen: Date.now() - 300_000 }] });
+  h.alfredRef.current.lane.machinesSeen = () => ({ mac: Date.now() });
+  try {
+    assert.match(textOf(await h.mount()), /Studio Mac.*Online/s);
+  } finally { h.unmount(); }
+});
+
+test('Settings can turn an assistant off on this computer while its own computer is offline', async () => {
+  const renderer = createRenderer();
+  const runtime = require('react/jsx-runtime');
+  const code = transform(fs.readFileSync(new URL('../src/AllowedAssistants.tsx', import.meta.url), 'utf8'), { transforms: ['typescript', 'jsx', 'imports'], jsxRuntime: 'automatic', production: true }).code;
+  const modules = {
+    react: renderer.hooks, 'react/jsx-runtime': runtime, './ConfirmDialog': { ConfirmDialog: 'confirm' },
+    './electronShell': { ipcWords: (e) => e.message }, './hostFacts.ts': { LOCAL_HOST_REFERENCE: 'this PC' },
+  };
+  const exported = {};
+  new Function('require', 'exports', code)((name) => modules[name], exported);
+  const calls = [];
+  let allows = [{ ...linkedAllow([{ workspaceId: 'ws-1', cwd: 'C:\\r', tools: 'full', name: 'apex-deck' }]), alfredEndpointId: 'e1' }];
+  // Only this computer's own service is there to answer.
+  const backend = { call: async (cmd, args) => { calls.push([cmd, args]); if (cmd === 'personal_machine_disallow') { allows = []; return {}; } return { allows }; } };
+  const props = { backend, hosts: [{ id: 'v', name: 'Studio VPS', remote: true, hostEndpointId: 'e1' }] };
+  const show = () => renderer.render(exported.AllowedAssistants, props);
+  try {
+    assert.equal(textOf(show()), '');
+    await tick();
+    let tree = show();
+    assert.match(textOf(tree), /The assistant on Studio VPS.*Can start threads in apex-deck/s);
+    nodes(tree).find((n) => n.type === 'button').props.onClick();
+    tree = show();
+    assert.equal(calls.length, 1, 'asks before turning it off');
+    nodes(tree).find((n) => n.type === 'confirm').props.question.onConfirm();
+    await tick(); await tick();
+    assert.deepEqual(calls[1], ['personal_machine_disallow', { assistantId: 'alfred-1', assistantHostId: 'vps-host' }]);
+    assert.equal(textOf(show()), '');
+  } finally { renderer.unmount(); }
 });

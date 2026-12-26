@@ -361,3 +361,10 @@ test('test 12: machineThreadsProblem names the older machine and thread linking 
   'a:personal_machine_unlink',
  ]);
 });
+test('a linked machine reporting in updates its time without redrawing the desktop',async()=>{
+ const f=fixture(),with_=at=>[{...record('alpha'),name:at===1?'A':'ignored',machines:[{hostId:'pc',name:'PC',folder:'/w',linkId:'l',lastSeen:at}]}];
+ f.lists.a=with_(1);await f.collection.refresh();let drawn=0;f.collection.subscribe(()=>drawn++);
+ f.lists.a=with_(50);await f.collection.refresh();
+ const lane=f.collection.lane(ref('alpha'));assert.deepEqual(lane.machinesSeen(),{pc:50});assert.equal(lane.assistant.name,'A','nothing else is taken at the same revision');assert.equal(drawn,0);
+ f.lists.a=with_(9);await f.collection.refresh();assert.deepEqual(lane.machinesSeen(),{pc:50});
+});

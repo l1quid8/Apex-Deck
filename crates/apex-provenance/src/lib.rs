@@ -750,6 +750,7 @@ fn document_key(uid: u32, data_dir: &str, name: &str) -> Result<String, String> 
                 | "personal-machine.json"
                 | "personal-remote-inbox-v1.json"
                 | "personal-link-keys-v1.json"
+                | "personal-revoked-links-v1.json"
                 | "project-memory-v1.json"
                 | "room-runners-v1.json"
                 | "thread-git-v1.json" | "triage-reviews-v1.json"
@@ -2161,6 +2162,7 @@ mod write_cost_bench {
     fn remote_machine_ledgers_and_commands_are_protected() {
         assert!(document_key(501, "/data", "personal-remote-inbox-v1.json").is_ok());
         assert!(document_key(501, "/data", "personal-link-keys-v1.json").is_ok());
+        assert!(document_key(501, "/data", "personal-revoked-links-v1.json").is_ok());
         assert!(document_key(501, "/data", "personal-remote-inbox-v2.json").is_err());
 
         assert!(protected("personal_remote_projects_set"));

@@ -40,11 +40,17 @@ export type ProjectPatch =
   | { kind: "untick"; workspaceId: string; cwd: string }
   | { kind: "tools"; workspaceId: string; cwd: string; tools: RemoteProjectTools };
 
+/** One spelling per folder: Windows adds `\\\\?\\` to saved paths and ignores case. */
+function folderKey(path: string): string {
+  if (!/^(\\\\\?\\|[a-z]:[\\/]|\\\\)/i.test(path)) return path;
+  return path.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "").replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+}
+
 export function sameProject(
   a: Pick<AllowedRemoteProject, "workspaceId" | "cwd">,
   b: Pick<AllowedRemoteProject, "workspaceId" | "cwd">,
 ): boolean {
-  return a.workspaceId === b.workspaceId && a.cwd === b.cwd;
+  return a.workspaceId === b.workspaceId && folderKey(a.cwd) === folderKey(b.cwd);
 }
 
 /** Apply one user edit to the latest saved project list. A new tick always starts on Ask first. */
@@ -171,7 +177,8 @@ export default function Machines() {
     return () => { live = false; };
   }, [showLocalSection, localBackend, owner, record.id, record.hostId, localHostId, here]);
 
-  const isThreadLinked = Boolean(savedAllow?.linkId && savedAllow.linkId.trim());
+  // A link saved under another machine id (settings copied from another computer) carries nothing.
+  const isThreadLinked = Boolean(savedAllow?.linkId?.trim() && (!localHostId || savedAllow.hostId === localHostId));
   const mineOnHost = (record.machines ?? []).find((m) => !!localHostId && m.hostId === localHostId);
   const hasAnyAllow = Boolean(savedAllow || mineOnHost || loadProblem);
   const commandFolder = savedAllow?.folder || mineOnHost?.folder || COMMAND_FOLDER;
@@ -201,6 +208,14 @@ export default function Machines() {
     offButtonRef.current?.focus({ preventScroll: true });
   };
 
+  const readAllow = async (): Promise<MachineAllow | null> => {
+    const fresh = await localBackend!.call<MachineAllows>("personal_machine_allowed", {});
+    return (fresh?.allows ?? []).find(
+      (entry) => entry.assistantId === recordNow.current.id && entry.assistantHostId === recordNow.current.hostId,
+    ) ?? null;
+  };
+  const showAllow = (allow: MachineAllow | null) => { savedAllowRef.current = allow; setSavedAllow(allow); };
+
   /** Save one project edit on THIS machine's local backend, strictly in order from the latest saved list. */
   const savePatch = (patch: ProjectPatch): Promise<boolean> => {
     if (!localBackend) return Promise.resolve(false);
@@ -215,16 +230,21 @@ export default function Machines() {
         const updated = await localBackend.call<MachineAllow>("personal_remote_projects_set", {
           assistantId: recordNow.current.id,
           assistantHostId: recordNow.current.hostId,
+          expectedLinkId: savedAllowRef.current?.linkId ?? "",
+          expectedProjects: base,
           projects: next,
         });
         if (ownerNow.current !== mine) return false;
-        const nextAllow: MachineAllow = updated ?? { ...(savedAllowRef.current!), projects: next };
-        savedAllowRef.current = nextAllow;
-        setSavedAllow(nextAllow);
+        showAllow(updated ?? { ...(savedAllowRef.current!), projects: next });
         return true;
       } catch (cause) {
         if (ownerNow.current === mine) {
           say(`Couldn't save. ${plain(cause)}`, { problem: true });
+          // Another window may have changed it: show what is saved now.
+          try {
+            const saved = await readAllow();
+            if (ownerNow.current === mine) showAllow(saved);
+          } catch { /* Keep what was shown. */ }
         }
         return false;
       } finally {
@@ -278,27 +298,24 @@ export default function Machines() {
       try {
         await laneNow.current.linkThisMachineForThreads!(folder);
         if (ownerNow.current !== mine) return;
+        const linked = await readAllow();
+        if (ownerNow.current !== mine) return;
         const updated = await localBackend.call<MachineAllow>("personal_remote_projects_set", {
           assistantId: recordNow.current.id,
           assistantHostId: recordNow.current.hostId,
+          expectedLinkId: linked?.linkId ?? "",
+          expectedProjects: [],
           projects: picked,
         });
         if (ownerNow.current !== mine) return;
-        savedAllowRef.current = updated;
-        setSavedAllow(updated);
+        showAllow(updated);
         setDraftProjects([]);
         say(`${name} can start threads on ${here}`);
       } catch (cause) {
         if (ownerNow.current !== mine) return;
         try {
-          const fresh = await localBackend.call<MachineAllows>("personal_machine_allowed", {});
-          if (ownerNow.current === mine) {
-            const found = (fresh?.allows ?? []).find(
-              (entry) => entry.assistantId === recordNow.current.id && entry.assistantHostId === recordNow.current.hostId,
-            ) ?? null;
-            savedAllowRef.current = found;
-            setSavedAllow(found);
-          }
+          const saved = await readAllow();
+          if (ownerNow.current === mine) showAllow(saved);
         } catch {
           // Preserve the original link failure message.
         }
@@ -370,10 +387,12 @@ export default function Machines() {
   // Other machines (Section B): everything linked except this machine when Section A shows it.
   const others = (record.machines ?? []).filter((machine) => !showLocalSection || machine.hostId !== localHostId);
   const [now, setNow] = useState(() => Date.now());
+  const [seen, setSeen] = useState<Record<string, number>>({});
   useEffect(() => {
     if (!others.length) return;
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), STATUS_TICK_MS);
+    const tick = () => { setNow(Date.now()); setSeen(laneNow.current.machinesSeen?.() ?? {}); };
+    tick();
+    const timer = setInterval(tick, STATUS_TICK_MS);
     return () => clearInterval(timer);
   }, [others.length]);
 
@@ -463,7 +482,7 @@ export default function Machines() {
     {showLocalSection && !problem && workAlwaysAsks && <Note>Starting work is on {name}&apos;s Always ask list, so you&apos;ll press Start for each job.</Note>}
     {showLocalSection && <Note>{RESTART_LINE}</Note>}
     {others.length > 0 && <Group title="Other computers" note="Change these on that machine.">
-      {others.map((machine) => <OtherMachine key={machine.hostId} machine={machine} name={name} now={now} />)}
+      {others.map((machine) => <OtherMachine key={machine.hostId} machine={{ ...machine, lastSeen: Math.max(machine.lastSeen ?? 0, seen[machine.hostId] ?? 0) || undefined }} name={name} now={now} />)}
     </Group>}
   </>;
 }

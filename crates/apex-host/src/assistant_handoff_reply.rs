@@ -85,9 +85,48 @@ pub fn classify_plain_reply(text: &str) -> PlainReply {
     PlainReply::Other
 }
 
+/// What a whole message like "stop the job in Helius" or "cancel Helius on Studio Mac" wants
+/// stopped. The caller must match all of it to one running job; anything else is ordinary talk.
+pub(crate) fn named_stop(text: &str) -> Option<String> {
+    let text = normalize(text);
+    let rest = ["stop ", "cancel "].iter().find_map(|verb| text.strip_prefix(verb))?;
+    let rest = rest.strip_prefix("the ").unwrap_or(rest);
+    let rest = ["job in ", "job on ", "task in ", "task on ", "one in ", "one on "]
+        .iter()
+        .find_map(|lead| rest.strip_prefix(lead))
+        .unwrap_or(rest)
+        .trim();
+    (!rest.is_empty()).then(|| rest.to_owned())
+}
+
+/// Whether `named` is this project, this machine, or "project on machine".
+pub(crate) fn names_job(named: &str, project: &str, machine: &str) -> bool {
+    let (project, machine) = (normalize(project), normalize(machine));
+    let named = named.strip_prefix("your ").unwrap_or(named);
+    [project.clone(), machine.clone(), format!("{project} on {machine}")]
+        .iter()
+        .any(|label| !label.is_empty() && label == named)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{classify_plain_reply, normalize, PlainReply};
+
+    #[test]
+    fn a_named_stop_matches_only_a_whole_job_name() {
+        use super::{named_stop, names_job};
+        for text in ["Stop Helius on Studio Mac", "cancel the job in Helius.", "stop the one on Studio Mac", "Stop Helius!"] {
+            let named = named_stop(text).unwrap();
+            assert!(names_job(&named, "Helius", "Studio Mac"), "{text}");
+            assert!(!names_job(&named, "Atlas", "PC"), "{text}");
+        }
+        for text in ["stop", "Helius", "don't stop Helius", "stopping Helius"] {
+            assert_eq!(named_stop(text), None, "{text}");
+        }
+        for text in ["stop making typos in Helius", "stop Helius from failing"] {
+            assert!(!names_job(&named_stop(text).unwrap(), "Helius", "Studio Mac"), "{text}");
+        }
+    }
 
     /// One table, two languages. If this test fails, the host and the client disagree about what
     /// a sentence means, which is the bug class this whole module exists to end.

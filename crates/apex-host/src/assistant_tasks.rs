@@ -731,6 +731,9 @@ impl AssistantTasks {
             data["spendLimitMicros"] = serde_json::json!(remaining);
             data["unknownCostAccepted"] = serde_json::json!(authority.unknown_cost_accepted);
             data["alwaysAsk"] = serde_json::json!(authority.always_ask);
+        } else if let Some(asks) = remote_origin.as_ref().and_then(|remote| remote.ceiling.always_ask.as_ref()) {
+            // A person here may start it, and its worker must still know what to ask about.
+            task.result_data.as_mut().unwrap()["alwaysAsk"] = serde_json::json!(asks);
         }
         document.tasks.insert(task.id.clone(), task.clone());
         document.handoffs.insert(input.request_id.clone(), HandoffReceipt { payload: input, task_id: task.id.clone() });
@@ -793,6 +796,13 @@ impl AssistantTasks {
         let committed = standing_budget_committed(&document, &lineage.assistant, day, Some(&task.id));
         task.result_data.as_ref().and_then(|data|data["spendLimitMicros"].as_u64())
             .is_some_and(|limit|limit > 0 && limit <= available.saturating_sub(committed))
+    }
+
+    /// What is left of `daily` on `day` for `task`, beside this owner's other jobs.
+    pub(crate) fn left_of_day(&self, task: &AssistantTask, day: u64, daily: u64) -> u64 {
+        let Some(lineage) = &task.lineage else { return 0 };
+        let document = self.inner.document.lock().unwrap();
+        daily.saturating_sub(standing_budget_committed(&document, &lineage.assistant, day, Some(&task.id)))
     }
 
     pub(crate) fn standing_spent_or_reserved(&self, assistant: &crate::personal_workspace::AssistantRef, day: u64) -> u64 {
@@ -1065,6 +1075,20 @@ impl AssistantTasks {
         destination: TaskDestination,
         brief: String,
     ) -> Result<AssistantTask, TaskError> {
+        self.set_destination_with(task_id, expected_revision, owner, destination, brief, |_| {})
+    }
+
+    /// `set_destination`, with the terms the person approved in the same save. A crash
+    /// can't leave an approved job that would start with its earlier access.
+    pub(crate) fn set_destination_with(
+        &self,
+        task_id: &str,
+        expected_revision: u64,
+        owner: &TaskOwner,
+        destination: TaskDestination,
+        brief: String,
+        terms: impl FnOnce(&mut serde_json::Value),
+    ) -> Result<AssistantTask, TaskError> {
         let mut document = self.inner.document.lock().unwrap();
         let before = document.clone();
         let current = document
@@ -1090,7 +1114,10 @@ impl AssistantTasks {
         task.workers = destination.workers.clone();
         task.brief = brief;
         task.status = TaskStatus::Queued;
-        task.result_data.get_or_insert_with(||serde_json::json!({}))["humanApproved"] = serde_json::json!(true);
+        let data = task.result_data.get_or_insert_with(||serde_json::json!({}));
+        data["humanApproved"] = serde_json::json!(true);
+        terms(data);
+        task.mode = serde_json::from_value(data["mode"].clone()).unwrap_or(task.mode);
         task.updated_at_ms = now_ms();
         task.revision += 1;
         let result = task.clone();
@@ -2420,6 +2447,22 @@ mod tests {
         let refused = store.transition(&queued.id, queued.revision, &owner(), TaskStatus::Cancelled, None).unwrap();
         assert!(!stop_can_retry(&refused));
         assert!(reopen(&refused, refused.revision).is_err());
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn an_approval_and_its_terms_are_one_save() {
+        let path = folder();
+        let store = AssistantTasks::open(ledger(&path)).unwrap();
+        let task = store.create_proposal(owner(), "Fix it".into(), "Fix it".into()).unwrap();
+        let queued = store.set_destination_with(&task.id, task.revision, &owner(), destination(), "Fix it".into(), |data| {
+            data["mode"] = serde_json::json!(TaskMode::ReadOnly);
+            data["checks"] = serde_json::json!([]);
+        }).unwrap();
+        assert_eq!(queued.revision, task.revision + 1, "nothing is saved between approving and its access");
+        assert_eq!((queued.status, queued.mode), (TaskStatus::Queued, TaskMode::ReadOnly));
+        assert_eq!(queued.result_data.as_ref().unwrap()["humanApproved"], true);
+        assert_eq!(AssistantTasks::open(ledger(&path)).unwrap().get(&task.id).unwrap().unwrap(), queued);
         std::fs::remove_dir_all(path).unwrap();
     }
 

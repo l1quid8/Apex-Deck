@@ -244,7 +244,7 @@ mod device_access_updates {
         let (mut dev, _session) = connect_device(&daemon, &phone, 1 << 16);
         assert!(dev.hello().await.get("ok").is_some());
         for (idx, req) in [
-            json!({"id":1,"cmd":"personal_remote_projects_set","args":{"assistantId":"asst-linked","assistantHostId":"vps","projects":[]}}),
+            json!({"id":1,"cmd":"personal_remote_projects_set","args":{"assistantId":"asst-linked","assistantHostId":"vps","expectedLinkId":"l1","expectedProjects":[],"projects":[]}}),
             json!({"id":2,"cmd":"personal_machine_disallow","args":{"assistantId":"asst-linked","assistantHostId":"vps"}}),
             json!({"id":3,"cmd":"personal_link_key","args":{"assistantId":"asst-linked","assistantHostId":"vps"}}),
             json!({"id":4,"cmd":"personal_machine_allow","args":{"assistantId":"asst-new","assistantHostId":"vps","folder":folder,"linkId":"l1","alfredEndpointId":alfred_ep}}),
@@ -269,7 +269,7 @@ mod device_access_updates {
         token.send(json!({"id":0,"cmd":"hello","args":{"protocol":1,"token":"secret"}})).await;
         assert!(token.next().await.unwrap().get("ok").is_some());
         for (idx, req) in [
-            json!({"id":11,"cmd":"personal_remote_projects_set","args":{"assistantId":"asst-linked","assistantHostId":"vps","projects":[]}}),
+            json!({"id":11,"cmd":"personal_remote_projects_set","args":{"assistantId":"asst-linked","assistantHostId":"vps","expectedLinkId":"l1","expectedProjects":[],"projects":[]}}),
             json!({"id":12,"cmd":"personal_machine_disallow","args":{"assistantId":"asst-linked","assistantHostId":"vps"}}),
             json!({"id":13,"cmd":"personal_link_key","args":{"assistantId":"asst-linked","assistantHostId":"vps"}}),
             json!({"id":14,"cmd":"personal_machine_allow","args":{"assistantId":"asst-cmd-only","assistantHostId":"vps","folder":folder}}),

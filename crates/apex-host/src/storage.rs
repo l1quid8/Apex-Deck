@@ -44,6 +44,15 @@ struct PersonalLinkKeysDocument {
 impl VersionedDocument for PersonalLinkKeysDocument {}
 
 #[derive(Serialize, Deserialize)]
+struct RevokedLinksDocument {
+    version: u32,
+    #[serde(default)]
+    links: std::collections::BTreeSet<String>,
+}
+
+impl VersionedDocument for RevokedLinksDocument {}
+
+#[derive(Serialize, Deserialize)]
 struct PersonalRemoteInboxDocument {
     version: u32,
     #[serde(flatten)]
@@ -964,8 +973,30 @@ impl Store {
 
     /// Which remote assistants may run commands on this machine, and where.
     pub fn personal_machine(&self) -> Result<Option<crate::personal_settings::MachineAllows>, String> {
-        MachineGrantsDocument::read_optional(&self.root.join("personal-machine.json"))
-            .map(|doc| doc.map(|d| d.grants)).map_err(|e| e.to_string())
+        let Some(document) = MachineGrantsDocument::read_optional(&self.root.join("personal-machine.json"))
+            .map_err(|e| e.to_string())? else { return Ok(None) };
+        let mut grants = document.grants;
+        if grants.allows.iter().any(|allow| !allow.link_id.is_empty()) {
+            let revoked = self.revoked_links()?;
+            grants.allows.retain(|allow| !revoked.contains(&allow.link_id));
+        }
+        Ok(Some(grants))
+    }
+
+    /// Links turned off on this machine. Kept apart from the permissions and keys, so an
+    /// older copy of those can't bring a link back.
+    pub fn revoked_links(&self) -> Result<std::collections::BTreeSet<String>, String> {
+        RevokedLinksDocument::read_optional(&self.root.join("personal-revoked-links-v1.json"))
+            .map(|doc| doc.map(|d| d.links).unwrap_or_default()).map_err(|e| e.to_string())
+    }
+
+    pub fn revoke_links(&self, ids: &[String]) -> Result<(), String> {
+        let mut links = self.revoked_links()?;
+        let before = links.len();
+        links.extend(ids.iter().filter(|id| !id.is_empty()).cloned());
+        if links.len() == before { return Ok(()); }
+        RevokedLinksDocument { version: 1, links }
+            .write_to(&self.root.join("personal-revoked-links-v1.json")).map_err(|e| e.to_string())
     }
 
     pub fn save_personal_machine(&self, allows: &crate::personal_settings::MachineAllows) -> Result<(), String> {

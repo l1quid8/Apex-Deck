@@ -135,7 +135,8 @@ struct LinkSpec {
     link_id: String,
     alfred_endpoint_id: String,
     alfred_addrs: Vec<String>,
-    host_label: String,
+    /// The assistant's saved host id: checked against the welcome, and shown when it needs an update.
+    alfred_host_id: String,
 }
 
 struct RunningLink {
@@ -153,6 +154,8 @@ pub struct LinkStatus {
     pub sync_passes: u64,
     pub last_close_code: Option<u32>,
     pub update_required: Option<String>,
+    /// The machine answering is not the one this link was made with.
+    pub relink_required: bool,
 }
 
 struct CarrierInner {
@@ -422,7 +425,7 @@ fn spec_from_allow(allow: MachineAllow) -> Option<(LinkKey, (LinkSpec, Vec<Allow
         link_id: allow.link_id,
         alfred_endpoint_id: endpoint,
         alfred_addrs: allow.alfred_addrs,
-        host_label: allow.assistant_host_id,
+        alfred_host_id: allow.assistant_host_id,
     };
     Some((key, (spec, allow.projects)))
 }
@@ -669,13 +672,22 @@ async fn run_single_connection(
         };
     };
 
+    // The key proves the endpoint. A restored or copied installation can answer there under
+    // another identity, and nothing saved for the first one belongs to it.
+    let same_host = ok.get("host_id").and_then(Value::as_str) == Some(spec.alfred_host_id.as_str());
+    inner.update_status(&spec.link_id, |s| s.relink_required = !same_host);
+    if !same_host {
+        tracing::warn!(link_id = %spec.link_id, "the linked assistant's machine has a new identity; link it again");
+        return ConnEnd::OlderPeer;
+    }
+
     // Capability gate: without `personal_machine_threads_v1`, change NOTHING and record update line.
     let has_cap = ok
         .get("capabilities")
         .and_then(Value::as_array)
         .is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some(CAPABILITY)));
     if !has_cap {
-        let line = format!("Update Deck on {}", spec.host_label);
+        let line = format!("Update Deck on {}", spec.alfred_host_id);
         tracing::warn!(link_id = %spec.link_id, "{line}");
         inner.update_status(&spec.link_id, |s| {
             s.update_required = Some(line);

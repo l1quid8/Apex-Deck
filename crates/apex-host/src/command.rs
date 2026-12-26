@@ -422,6 +422,9 @@ pub enum Command {
     PersonalRemoteProjectsSet {
         assistant_id: String,
         assistant_host_id: String,
+        /// The link and projects this window last read; a change made since is never overwritten.
+        expected_link_id: String,
+        expected_projects: Vec<crate::personal_settings::AllowedRemoteProject>,
         projects: Vec<crate::personal_settings::AllowedRemoteProject>,
     },
     PersonalMachineDisallow {
@@ -2847,6 +2850,8 @@ impl Host {
             PersonalRemoteProjectsSet {
                 assistant_id,
                 assistant_host_id,
+                expected_link_id,
+                expected_projects,
                 projects,
             } => {
                 if from_device {
@@ -2858,6 +2863,8 @@ impl Host {
                         host.personal_remote_projects_set(
                             &assistant_id,
                             &assistant_host_id,
+                            &expected_link_id,
+                            &expected_projects,
                             projects,
                         )
                     })

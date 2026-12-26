@@ -106,10 +106,38 @@ pub(crate) fn human_requests_work(text: &str) -> bool {
         .iter().any(|prefix|action.starts_with(prefix))
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StandingMachine<'a> {
+    host_id: &'a str,
+    name: &'a str,
+    folder: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_seen: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    link_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    carrier_id: Option<&'a str>,
+}
+
+/// The linked machines as the standing hash sees them. A machine linked for commands only is
+/// written exactly as before, so jobs queued by an earlier Deck keep their start. One linked for
+/// threads reports in all the time, and what it reports takes nothing away from a job here.
+fn standing_machines(assistant: &PersonalAssistant) -> Vec<StandingMachine<'_>> {
+    assistant.machines.iter().map(|m| StandingMachine {
+        host_id: &m.host_id,
+        name: &m.name,
+        folder: &m.folder,
+        last_seen: m.last_seen.filter(|_| m.link_id.is_none()),
+        link_id: m.link_id.as_deref(),
+        carrier_id: m.carrier_id.as_deref(),
+    }).collect()
+}
+
 fn standing_policy_hash(assistant: &PersonalAssistant, project: &ProjectRef) -> String {
     format!("{:x}",Sha256::digest(serde_json::to_vec(&(
         assistant.workspace_config_version,&assistant.profile,crate::alfred::projects::bindings_at(assistant,&project.host_id,&project.cwd),
-        &assistant.allowed_folders,&assistant.machines,&assistant.privacy,assistant.policy.as_ref().map(|p| &p.always_ask),
+        &assistant.allowed_folders,standing_machines(assistant),&assistant.privacy,assistant.policy.as_ref().map(|p| &p.always_ask),
         assistant.utc_offset_minutes,
     )).expect("serializable assistant policy")))
 }
@@ -118,7 +146,7 @@ fn standing_policy_hash(assistant: &PersonalAssistant, project: &ProjectRef) -> 
 fn earlier_standing_policy_hash(assistant: &PersonalAssistant) -> String {
     format!("{:x}",Sha256::digest(serde_json::to_vec(&(
         assistant.workspace_config_version,&assistant.profile,&assistant.projects,
-        &assistant.allowed_folders,&assistant.machines,&assistant.privacy,&assistant.budget,
+        &assistant.allowed_folders,standing_machines(assistant),&assistant.privacy,&assistant.budget,
         assistant.utc_offset_minutes,
     )).expect("serializable assistant policy")))
 }

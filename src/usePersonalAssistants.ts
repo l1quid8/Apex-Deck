@@ -7,7 +7,7 @@ import { browserCaller } from "./browserTabs.ts";
 import { subscribeToImports } from "./legacyImportRefresh.ts";
 import type { Backend, HostEntry } from "./backend";
 import { assistantIdentityKey, projectIdentityKey, type AssistantRef, type AssistantLook } from "./assistantIdentity.ts";
-import { ASSISTANT_FOLDER, ASSISTANT_PROFILE, linkThisMacOn, linkThisMachineForThreadsOn, machineThreadsUpdateLine, requestId, runMachineBridge } from "./personalAssistant.ts";
+import { ASSISTANT_FOLDER, ASSISTANT_PROFILE, linkThisMacOn, linkThisMachineForThreadsOn, machineThreadsUpdateLine, requestId, runMachineBridge, thisMachineOs } from "./personalAssistant.ts";
 import type { AssistantProjectBinding } from "./assistantIdentity.ts";
 import type { PersonalTask, PersonalTodo } from "./personalAssistant.ts";
 import type { PersonalAssistantRecord, PersonalLane, PersonalSettings, ConnectorState, BrowserView, BrowserInput, SendblueStatus, SendblueTestReceipt } from "./personalAssistant.ts";
@@ -54,9 +54,21 @@ const message = (error: unknown) => error instanceof Error ? error.message : Str
 
 /** Task tombstones live in a separate protected ledger. Adopt newer derived
  * lifecycle data without letting an equal-revision list replace editor settings. */
+/** A machine reporting in changes only its time, never the revision. */
+function seenMachines(previous: PersonalAssistantRecord, next: PersonalAssistantRecord): PersonalAssistantRecord {
+  let changed = false;
+  const machines = previous.machines?.map(machine => {
+    const seen = next.machines?.find(other => other.hostId === machine.hostId && other.linkId === machine.linkId)?.lastSeen;
+    if (typeof seen !== "number" || seen <= (machine.lastSeen ?? 0)) return machine;
+    changed = true;
+    return { ...machine, lastSeen: seen };
+  });
+  return changed ? { ...previous, machines } : previous;
+}
 function newerAssistant(previous: PersonalAssistantRecord | undefined, next: PersonalAssistantRecord): PersonalAssistantRecord {
   if (!previous) return next;
   if (next.revision < previous.revision) return previous;
+  if (next.revision === previous.revision) previous = seenMachines(previous, next);
   const oldLifecycle = previous.taskLifecycleSnapshotRevision ?? 0, newLifecycle = next.taskLifecycleSnapshotRevision ?? 0;
   if (next.revision === previous.revision && newLifecycle <= oldLifecycle) return previous;
   const base = next.revision > previous.revision ? next : previous;
@@ -287,6 +299,7 @@ export class PersonalAssistantsCollection {
       ref: { ...row.ref }, routeHostId: row.routeHostId, draftKey: key, attachmentKey: key,
       currentThread: permittedThread && currentThread ? {...currentThread,project:currentThread.project && {...currentThread.project}} : undefined,
       name: row.assistant.name, assistant: row.assistant, hostName, offline: this.offline(row), problem: this.hosts.get(row.routeHostId)?.problem,
+      machinesSeen: () => Object.fromEntries((this.rows.get(key)?.assistant.machines ?? []).flatMap(m => typeof m.lastSeen === "number" ? [[m.hostId, m.lastSeen]] : [])),
       designRoute: route.supports?.("design_context_v1") && route.supports?.("assistant_live_context_v1") ? row.routeHostId : undefined,
       send: async (text, design) => after("personal_send", { requestId: request(), text, ...await sendContext(design) }),
       readSteps: async eventId => {
@@ -415,7 +428,7 @@ export class PersonalAssistantsCollection {
           folder,
           alfredEndpointId: remoteEntry?.hostEndpointId ?? "",
           alfredAddrs: remoteEntry?.addrs ?? [],
-          localName: mac.name || LOCAL_HOST_NAME,
+          localName: thisMachineOs() === "linux" ? "Linux PC" : mac.name || LOCAL_HOST_NAME,
           remoteName: hostName,
           assertOwner,
           assertVpsOwner,

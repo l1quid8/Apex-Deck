@@ -689,7 +689,7 @@ pub(crate) mod tests {
             ("personal_machine_result", true, json!({ "assistantId": "asst-1", "hostId": "mac", "taskId": "pt-1", "opId": "o" })),
             ("personal_machine_allow", true, json!({ "assistantId": "asst-1", "assistantHostId": "vps", "folder": "/x" })),
             ("personal_machine_allowed", true, json!({})),
-            ("personal_remote_projects_set", false, json!({ "assistantId": "asst-1", "assistantHostId": "vps", "projects": [] })),
+            ("personal_remote_projects_set", false, json!({ "assistantId": "asst-1", "assistantHostId": "vps", "expectedLinkId": "l1", "expectedProjects": [], "projects": [] })),
             ("personal_machine_disallow", false, json!({ "assistantId": "asst-1", "assistantHostId": "vps" })),
             ("personal_link_key", false, json!({ "assistantId": "asst-1", "assistantHostId": "vps" })),
             ("personal_machine_sync", false, json!({})),

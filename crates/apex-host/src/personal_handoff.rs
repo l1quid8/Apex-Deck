@@ -782,11 +782,23 @@ impl crate::Host {
         if event.saved_reply.is_some() { return Ok(false); }
         if !matches!(&event.source,EventSource::Human{text:human,..} if human==text)
             || !assistant.messages.iter().any(|m|m.role=="human" && m.event_id.as_deref()==Some(&event.id) && m.text==text && m.legacy.is_none()) {return Ok(false)}
-        let kind=classify_plain_reply(text);
-        let tasks=self.assistant_tasks.list(None).map_err(|e|e.to_string())?.into_iter().filter(|t|t.lineage.as_ref().is_some_and(|l|l.assistant.assistant_id==assistant.id&&l.assistant.host_id==assistant.host_id)
+        let mut kind=classify_plain_reply(text);
+        let mut tasks=self.assistant_tasks.list(None).map_err(|e|e.to_string())?.into_iter().filter(|t|t.lineage.as_ref().is_some_and(|l|l.assistant.assistant_id==assistant.id&&l.assistant.host_id==assistant.host_id)
             && !matches!(t.status,crate::assistant_tasks::TaskStatus::Done|crate::assistant_tasks::TaskStatus::Cancelled|crate::assistant_tasks::TaskStatus::Failed|crate::assistant_tasks::TaskStatus::Interrupted|crate::assistant_tasks::TaskStatus::ReadyForReview|crate::assistant_tasks::TaskStatus::Applying)).collect::<Vec<_>>();
-        let remote_jobs=assistant.remote_jobs.iter().filter(|j|!j.state.is_terminal() && j.stop_requested_at.is_none()).cloned().collect::<Vec<_>>();
+        let mut remote_jobs=assistant.remote_jobs.iter().filter(|j|!j.state.is_terminal() && j.stop_requested_at.is_none()).cloned().collect::<Vec<_>>();
         let stopping_remote_jobs=assistant.remote_jobs.iter().filter(|j|!j.state.is_terminal() && j.stop_requested_at.is_some()).cloned().collect::<Vec<_>>();
+        let task_project=|task:&crate::assistant_tasks::AssistantTask|task.lineage.as_ref().map(|l|self.delegation_project(&l.project)).unwrap_or_else(||task.owner.workspace_id.clone());
+        // "Stop Helius on Studio Mac" picks one of several running jobs.
+        if let Some(named)=(kind==PlainReply::Other).then(||crate::assistant_handoff_reply::named_stop(text)).flatten() {
+            use crate::assistant_handoff_reply::names_job;
+            let here=tasks.iter().filter(|t|names_job(&named,&task_project(t),"this machine")).cloned().collect::<Vec<_>>();
+            let there=remote_jobs.iter().filter(|j|names_job(&named,&crate::personal_remote::remote_project_label(assistant,&j.project),&crate::personal_remote::remote_machine_name(assistant,&j.host_id))).cloned().collect::<Vec<_>>();
+            if !there.is_empty() || (!here.is_empty() && !remote_jobs.is_empty()) {
+                kind=PlainReply::Stop;
+                tasks=here;
+                remote_jobs=there;
+            }
+        }
         let active_count=tasks.len()+remote_jobs.len();
         // A handoff still being set up is the open question, so a cancel goes to
         // it first. Cancelling a draft starts and stops nothing.
@@ -813,15 +825,14 @@ impl crate::Host {
                 } else {
                     let mut labels=Vec::with_capacity(active_count);
                     for task in &tasks {
-                        let proj=task.lineage.as_ref().map(|l|self.delegation_project(&l.project)).unwrap_or_else(||task.owner.workspace_id.clone());
-                        labels.push(format!("{proj} on this machine"));
+                        labels.push(format!("{} on this machine",task_project(task)));
                     }
                     for job in &remote_jobs {
                         let proj=crate::personal_remote::remote_project_label(assistant,&job.project);
                         let machine=crate::personal_remote::remote_machine_name(assistant,&job.host_id);
                         labels.push(format!("{proj} on {machine}"));
                     }
-                    Some(format!("Choose which task you mean before stopping or continuing it ({}).",labels.join(", ")))
+                    Some(format!("Choose which task you mean before stopping or continuing it ({}). To stop one, say \"stop\" and its name, like \"stop {}\".",labels.join(", "),labels.last().map(String::as_str).unwrap_or_default()))
                 }
             }
             else if let Some(task)=tasks.first() {

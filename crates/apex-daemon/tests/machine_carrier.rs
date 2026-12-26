@@ -225,6 +225,8 @@ fn link_pc_to_vps(
         .personal_remote_projects_set(
             alfred_id,
             &vps_host_id,
+            &key.link_id,
+            &[],
             vec![AllowedRemoteProject {
                 workspace_id: project.workspace_id.clone(),
                 cwd: project.cwd.clone(),
@@ -467,6 +469,8 @@ async fn test_12_older_server_without_capability_changes_nothing_and_records_upd
         .personal_remote_projects_set(
             "asst-old",
             "old-vps",
+            &key.link_id,
+            &[],
             vec![AllowedRemoteProject {
                 workspace_id: project.workspace_id.clone(),
                 cwd: project.cwd.clone(),
@@ -1794,6 +1798,8 @@ fn test_16_stop_daemon_mid_job_and_start_second_daemon_reports_interrupted() {
         .personal_remote_projects_set(
             &alfred.id,
             &vps_host_id,
+            &key.link_id,
+            &[],
             vec![AllowedRemoteProject {
                 workspace_id: project.workspace_id.clone(),
                 cwd: project.cwd.clone(),

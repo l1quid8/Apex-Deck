@@ -2259,6 +2259,18 @@ impl Host {
                                 return Err("Cannot raise or remove a remote job's spend limit above Alfred's frozen limit.".into());
                             }
                         }
+                        // Less is always fine. More needs what starting the job would need now.
+                        let raises = data["spendLimitMicros"].as_u64()
+                            .is_some_and(|saved| input.spend_limit_micros.is_none_or(|limit| limit > saved));
+                        if raises {
+                            self.validate_delegated_task(&latest, true)?;
+                            if let (Some(daily), Some(day)) = (origin.ceiling.daily_limit_micros, origin.ceiling.budget_day) {
+                                let left = self.assistant_tasks.left_of_day(&latest, day, daily);
+                                if input.spend_limit_micros.is_none_or(|limit| limit > left) {
+                                    return Err("That is more than this assistant's daily spending limit leaves for this job.".into());
+                                }
+                            }
+                        }
                     }
                     data["spendLimitMicros"] = json!(input.spend_limit_micros);
                     append_history(&mut data, "spend_limit", &input.spend_limit_micros.map(|limit| format!("Spend limit set to ${:.2}.", limit as f64 / 1_000_000.0)).unwrap_or_else(|| "Spend limit removed.".into()));
@@ -2276,6 +2288,12 @@ impl Host {
             "resume_budget" => {
                 if task.status != TaskStatus::NeedsYou || !task.result_data.as_ref().is_some_and(|data| data["budgetPaused"] == true) { return Err("This task is not paused at a spend limit.".into()); }
                 let id = task.execution_thread_id.as_deref().ok_or("Task has no execution chat to resume.")?;
+                if let Some(origin) = &task.remote_origin {
+                    self.validate_delegated_task(&task, true)?;
+                    if !origin.ceiling.unknown_cost_ok && task.usage.as_ref().is_some_and(|usage| usage.unknown_cost_turns > 0) {
+                        return Err("This job's cost isn't reported, and the assistant that sent it doesn't allow unknown costs. Change that in the assistant's settings, then ask for the job again.".into());
+                    }
+                }
                 // An unreported cost is accepted here, by the user, so the task can continue. A reported cost over the limit is not.
                 let mut revision = input.revision;
                 let over_reported = task.result_data.as_ref().and_then(|data| data["spendLimitMicros"].as_u64())
@@ -3051,39 +3069,34 @@ impl Host {
                 if mode == TaskMode::ReadOnly && !check_commands.is_empty() {
                     return Err("Read-only tasks cannot run verification commands.".into());
                 }
+                let worker_profiles = selected_new_profiles;
+                let saved_checks = serde_json::to_value(&check_commands).map_err(|e| e.to_string())?;
+                let saved_profiles = serde_json::to_value(&worker_profiles).map_err(|e| e.to_string())?;
                 let queued = self
                     .assistant_tasks
-                    .set_destination(
+                    .set_destination_with(
                         &task.id,
                         input.revision,
                         &input.owner,
                         destination.clone(),
                         task.brief.clone(),
+                        |data| {
+                            data["checks"] = saved_checks;
+                            data["executionPath"] = json!(input.owner.cwd);
+                            data["leaseHeld"] = json!(false);
+                            data["mode"] = json!(mode);
+                            data["workerProfiles"] = saved_profiles;
+                            if input.action == "clarify" {
+                                if let Some(text) = input.text.as_deref().filter(|text| !text.trim().is_empty()) {
+                                    data["routingClarification"] = json!(text);
+                                    append_history(data, "clarification", text);
+                                }
+                            }
+                        },
                     )
                     .map_err(|e| e.to_string())?;
-                let mut data = queued.result_data.clone().unwrap_or_else(|| json!({}));
-                data["checks"] = serde_json::to_value(&check_commands)
-                    .map_err(|e| e.to_string())?;
-                data["executionPath"] = json!(input.owner.cwd);
-                data["leaseHeld"] = json!(false);
-                data["mode"] = json!(mode);
-                if task.remote_origin.is_some() {
-                    data["humanApproved"] = json!(true);
-                }
-                let worker_profiles = selected_new_profiles;
-                data["workerProfiles"] =
-                    serde_json::to_value(&worker_profiles).map_err(|e| e.to_string())?;
-                if input.action == "clarify" {
-                    if let Some(text) = input.text.as_deref().filter(|text| !text.trim().is_empty()) {
-                        data["routingClarification"] = json!(text);
-                        append_history(&mut data, "clarification", text);
-                    }
-                }
-                let spend_limit_micros = task.remote_origin.as_ref().and_then(|_| data["spendLimitMicros"].as_u64());
-                let queued = self
-                    .assistant_tasks
-                    .set_result_data(&queued.id, queued.revision, &input.owner, Some(data))
-                    .map_err(|e| e.to_string())?;
+                let spend_limit_micros = task.remote_origin.as_ref()
+                    .and_then(|_| queued.result_data.as_ref()?["spendLimitMicros"].as_u64());
                 let action_owner = input.owner.clone();
                 let input = AssistantMessageInput {
                     workspace_id: action_owner.workspace_id.clone(),
@@ -3178,17 +3191,38 @@ impl Host {
         {
             let held = if self.is_remote_owned_task(task) {
                 // Both machines must still allow Full, and the list is the one that came with the job.
-                match self.remote_task_full_access(task) {
-                    Some(asks) => Some(asks),
-                    None => return,
-                }
+                self.remote_task_full_access(task).map(Some)
             } else {
-                standing_asks(task)
+                Some(standing_asks(task))
             };
-            for profile in profiles {
-                profile.access = standing_worker_access(profile.access, held.as_deref());
+            if let Some(held) = held {
+                for profile in profiles.iter_mut() {
+                    profile.access = standing_worker_access(profile.access, held.as_deref());
+                }
             }
         }
+        // However it was started, a job from another machine keeps to the list it came with.
+        if let Some(origin) = &task.remote_origin {
+            for profile in profiles {
+                profile.access = remote_worker_access(profile.access, origin.ceiling.always_ask.as_ref());
+            }
+        }
+    }
+}
+
+/// The most a worker may have in a job from another machine: with anything on that assistant's
+/// Always ask list, even a worker with its own Full access asks before each command.
+fn remote_worker_access(own: apex_core::Access, held: Option<&std::collections::BTreeSet<crate::alfred::policy::Ask>>) -> apex_core::Access {
+    use apex_core::Access;
+    let most = match held {
+        Some(held) if held.is_empty() => Access::Full,
+        Some(held) if !held.contains(&crate::alfred::policy::Ask::Files) => Access::Edits,
+        _ => Access::Ask,
+    };
+    match (own, most) {
+        (Access::Full, most) => most,
+        (Access::Edits, Access::Ask) => Access::Ask,
+        (own, _) => own,
     }
 }
 

@@ -461,6 +461,13 @@ impl crate::Host {
                 let before = assistant.clone();
                 for old in assistant.machines.iter().filter(|m| m.host_id == host_id) {
                     if let Some(old_lid) = old.link_id.as_ref() {
+                        // Jobs waiting under a link belong to the key that link was made with.
+                        if link_id.as_deref() == Some(old_lid.as_str())
+                            && old.carrier_id.is_some()
+                            && old.carrier_id != carrier_id
+                        {
+                            return Err("That link was made with another key. Link the machine again to get a new one.".into());
+                        }
                         if link_id.as_deref() != Some(old_lid.as_str())
                             || old.carrier_id != carrier_id
                             || old.confined_epoch != confined_epoch
@@ -472,7 +479,8 @@ impl crate::Host {
                 crate::personal_remote::settle_remote_jobs_for_unlinked_host(
                     assistant,
                     host_id,
-                    link_id.as_deref(),
+                    // A link made again starts clean, even under the same id.
+                    link_id.as_deref().filter(|_| replaced.is_empty()),
                     now(),
                 );
                 assistant.machines.retain(|m| m.host_id != host_id);
@@ -587,6 +595,11 @@ impl crate::Host {
         let has_link_fields = link_id.is_some() || alfred_endpoint_id.is_some() || !alfred_addrs.is_empty();
         let allow = {
             let mut lock_state = self.personal_remote.machine_lock.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(id) = link_id {
+                if self.store().revoked_links()?.contains(id) {
+                    return Err("That link was turned off on this machine. Link it again to get a new one.".into());
+                }
+            }
             let (final_link_id, final_endpoint, final_addrs) = if has_link_fields {
                 let endpoint = alfred_endpoint_id
                     .filter(|id| crate::personal_remote::is_valid_endpoint_id(id))
@@ -610,6 +623,14 @@ impl crate::Host {
                 projects: Vec::new(),
             };
             let mut allows = self.machine_allows()?;
+            let ended: Vec<String> = allows
+                .allows
+                .iter()
+                .filter(|a| a.assistant_id == allow.assistant_id && a.assistant_host_id == allow.assistant_host_id)
+                .filter(|a| !a.link_id.is_empty() && a.link_id != allow.link_id)
+                .map(|a| a.link_id.clone())
+                .collect();
+            self.store().revoke_links(&ended)?;
             for old in allows.allows.iter().filter(|a| a.assistant_id == allow.assistant_id && a.assistant_host_id == allow.assistant_host_id) {
                 if !old.link_id.is_empty() && old.link_id != allow.link_id {
                     lock_state.projects_cache.remove(&old.link_id);

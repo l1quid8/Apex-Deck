@@ -221,6 +221,8 @@ export type PersonalLane = {
   linkThisMachineForThreads?(folder: string): Promise<void>;
   /** Set when either this machine or the assistant's host lacks `personal_machine_threads_v1`. */
   machineThreadsProblem?: string;
+  /** When each linked machine was last heard from, by host id. Newer than `assistant.machines`, which doesn't redraw for it. */
+  machinesSeen?: () => Record<string, number>;
   unlinkMachine?(hostId: string): Promise<void>;
   /** This Mac's host id, when known, to tell whether it's linked. */
   localHostId?: string;
@@ -320,6 +322,10 @@ export async function linkThisMacOn({ local, vps, assistantId, assistantHostId, 
 }
 
 /** Link this machine for daemon-carried Alfred threads: key -> remote link -> local allow (undo remote link if local allow fails). */
+export function thisMachineOs(platform = typeof navigator === "undefined" ? "" : `${navigator.platform} ${navigator.userAgent}`): "macos" | "windows" | "linux" {
+  return isWindows ? "windows" : /linux|x11/i.test(platform) ? "linux" : "macos";
+}
+
 export async function linkThisMachineForThreadsOn({
   local,
   vps,
@@ -329,9 +335,9 @@ export async function linkThisMachineForThreadsOn({
   folder,
   alfredEndpointId,
   alfredAddrs = [],
-  localName = isWindows ? "PC" : "Mac",
+  localName = { windows: "PC", linux: "Linux PC", macos: "Mac" }[thisMachineOs()],
   remoteName = "the assistant host",
-  os = isWindows ? "windows" : "macos",
+  os = thisMachineOs(),
   assertOwner = () => {},
   assertVpsOwner = () => {},
 }: {
