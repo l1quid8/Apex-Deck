@@ -792,6 +792,24 @@ pub enum Command {
     ProviderModels {
         id: String,
     },
+    /// The coding tools here and whether each is signed in to a subscription. Never the login.
+    ProviderLoginList {},
+    /// Start signing a tool in. The answer has the page to open.
+    ProviderLoginStart {
+        tool: AgentTool,
+        store: apex_adapters::provider_login::LoginStore,
+    },
+    ProviderLoginStatus {
+        id: String,
+    },
+    /// Hand over the code that the tool's page showed.
+    ProviderLoginSubmit {
+        id: String,
+        code: crate::provider_logins::CodeText,
+    },
+    ProviderLoginCancel {
+        id: String,
+    },
     RoomDelete {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2004,6 +2022,11 @@ impl Command {
             | ProviderKeySet { .. }
             | ProviderKeyRemove { .. }
             | ProviderModels { .. }
+            | ProviderLoginList { .. }
+            | ProviderLoginStart { .. }
+            | ProviderLoginStatus { .. }
+            | ProviderLoginSubmit { .. }
+            | ProviderLoginCancel { .. }
             | ApiModels { .. }
             | ApiBalance { .. }
             | ApiQuote { .. } => Policy::OPEN,
@@ -3326,6 +3349,14 @@ impl Host {
                 reply(blocking(move || host.provider_key_remove(id)).await?)
             }
             ProviderModels { id } => reply(self.provider_models(id).await?),
+            ProviderLoginList {} => reply(self.provider_login_list().await),
+            ProviderLoginStart { tool, store } => reply(self.provider_login_start(tool, store).await?),
+            ProviderLoginStatus { id } => reply(self.provider_login_status(&id)?),
+            ProviderLoginSubmit { id, code } => reply(self.provider_login_submit(&id, code)?),
+            ProviderLoginCancel { id } => {
+                self.provider_login_cancel(&id);
+                Ok(Value::Null)
+            }
             RoomDelete { id, confirmation_token } => {
                 reply(self.room_delete_owned_confirmed(id, confirmation_token).await?)
             }
@@ -4680,7 +4711,7 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 346);
+        assert_eq!(names.len(), 351);
         for name in [
             "personal_push_info",
             "alfred_selection",
@@ -4719,6 +4750,11 @@ mod tests {
             "provider_key_set",
             "provider_key_remove",
             "provider_models",
+            "provider_login_list",
+            "provider_login_start",
+            "provider_login_status",
+            "provider_login_submit",
+            "provider_login_cancel",
             "finance_snapshot",
             "finance_keys_save",
             "finance_keys_remove",

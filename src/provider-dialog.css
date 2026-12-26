@@ -10,3 +10,8 @@
 .provider-row-name { display: flex; flex: 1; align-items: center; gap: 12px; min-width: 0; }
 @media (max-width: 520px) { .provider-picks { grid-template-columns: repeat(2, 1fr); } }
 .agent-provider-add { justify-content: center; gap: 6px; border-style: dashed; color: var(--muted); }
+.sign-in-dialog form { display: flex; flex-direction: column; gap: 10px; }
+.sign-in-dialog form > label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+.sign-in-dialog form > label input { color: var(--text); padding: 7px 10px; line-height: 1.5; }
+.sign-in-code { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); }
+.sign-in-code output { font: 600 22px/1.2 var(--mono, ui-monospace, monospace); letter-spacing: .06em; user-select: all; overflow-wrap: anywhere; }

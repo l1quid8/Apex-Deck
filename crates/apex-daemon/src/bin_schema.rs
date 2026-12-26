@@ -17,6 +17,8 @@ fn main() {
             "DevicesRequest": schemars::schema_for!(apex_daemon::protocol::DevicesRequest),
             "FinanceSnapshot": schemars::schema_for!(apex_host::finance::FinanceSnapshot),
             "ProviderConnection": schemars::schema_for!(apex_host::provider_connections::ProviderConnection),
+            "ProviderLogin": schemars::schema_for!(apex_host::provider_logins::ProviderLogin),
+            "ProviderLoginProgress": schemars::schema_for!(apex_host::provider_logins::ProviderLoginProgress),
             "AutoResetsState": schemars::schema_for!(apex_host::auto_resets::AutoResetsState),
             "GatewayAdminRequest": schemars::schema_for!(apex_daemon::gateway_admin::Request),
             "KeysRequest": schemars::schema_for!(apex_daemon::gateway_cli::KeysRequest),
