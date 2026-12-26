@@ -1,4 +1,4 @@
-#if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+#if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
 import AppKit
 import ApplicationServices
 import SpikeCore
@@ -35,7 +35,7 @@ enum LiveTargetChoice {
     return isOwnBundle(b)
   }
 
-  /// Every build of ApexDriver (`dev.apexdeck.driver`, `.practice`...) and of the UCU helper: their Stop,
+  /// Every build of ApexDriver (`dev.apexdeck.driver`, `.dev`...) and of the UCU helper: their Stop,
   /// consent and Autopilot switches are never targets.
   static func isOwnBundle(_ bundle: String) -> Bool {
     let b = bundle.lowercased()
@@ -273,13 +273,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     if Self.readsText { LiveTextRecognizer.warmUp() }
   }
 
-  /// Words read off the frame become items (docs/apexdriver/visible-text-targets.md). Practice keeps its
-  /// exact accessibility projection.
-  #if APEX_DRIVER_PRACTICE
-  static let readsText = false
-  #else
+  /// Words read off the frame become items (docs/apexdriver/visible-text-targets.md).
   static let readsText = true
-  #endif
 
   /// The app has an accessibility window with this number that holds something (a strip holds nothing).
   /// `seconds` is what is left of the bind's shared probe budget.
@@ -442,11 +437,6 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private func bindTarget(hint: LiveTargetHint?, previous: WindowTarget?) throws -> LiveTargetInfo {
     releaseTarget()
     guard ax.trusted() else { throw Refusal("target_unavailable") }
-    #if APEX_DRIVER_PRACTICE
-    let row = try PracticeHelper.readyWindow()
-    guard let app = NSRunningApplication(processIdentifier: row.pid), PracticeHelper.matches(app)
-    else { throw Refusal("target_unavailable") }
-    #else
     let ownPID = ProcessInfo.processInfo.processIdentifier
     let bundleOf: (Int32) -> String? = { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
     let rows = Self.windowRows()
@@ -472,7 +462,6 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     else { throw Refusal("target_unavailable") }
     // Before the first read, so an Electron app or a browser page shows its contents, not just its frame.
     pages?.hold(app)
-    #endif
     let root = AXUIElementCreateApplication(row.pid)
     let window = ax.withDeadline(1) { BackgroundSupport.allWindows(root: root).first { windowNumber($0) == CGWindowID(row.windowID) } }
     guard let window, let frame = rect(window) else { throw Refusal("target_unavailable") }
@@ -821,9 +810,6 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     nativeItem = nil
     webView = nil
     matchedTitle = nil
-    #if APEX_DRIVER_PRACTICE
-    return nil
-    #else
     let previous = nativeEdit
     let priorPlayer = nativePlayer
     if kind != "document" || from == nil || documentMenu?.view != from { documentMenu = nil }
@@ -870,7 +856,6 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     searchBinding = LiveSearchBinding(observation)
     nativeEdit = (view,scene,kind,exempt)
     return (field.ref,projection)
-    #endif
   }
 
   private func revalidateEditor(view: UInt64, window t: WindowTarget, exempt: [CGRect]) throws {
@@ -896,9 +881,6 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     webView = nil
     matchedTitle = nil
     guard var t = target, let capture else { throw Refusal("target_unavailable") }
-    #if APEX_DRIVER_PRACTICE
-    try PracticeHelper.check(t)
-    #endif
     self.frozen = nil
     let wantImage = detail == "ax+safe-image-v1"
     let state = windowState(t.windowID)
@@ -1932,14 +1914,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     }
     // A screenshot pixel: window z-order must hand the point to the bound window before every press.
     let pixel: CGPoint? = act.at == nil ? nil : point
-    #if APEX_DRIVER_PRACTICE
-    try PracticeHelper.check(t)
-    guard t.app.isActive else { throw LiveNotDelivered(code: "target_changed") }
-    // Stamp pointer events for the fixture even if focus changes during dispatch.
-    let delivery = DeliveryMode.background
-    #else
     let delivery = DeliveryMode.foreground
-    #endif
     let input = Input(ax: ax, latch: latch, fullAccess: false)
     input.route = { try self.keyRoute(t) }
     var watch: AXChangeWatch?
@@ -2439,10 +2414,6 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           acting = true
           watch = AXChangeWatch(pid: t.app.processIdentifier)
           try guardOpen()
-          #if APEX_DRIVER_PRACTICE
-          try PracticeHelper.check(t)
-          guard t.app.isActive else { throw LiveNotDelivered(code: "target_changed") }
-          #endif
           switch act {
           case .document, .tab, .item, .reveal: throw LiveNotDelivered(code:"bad_proposal")
           case .click, .clickAt:
@@ -3613,12 +3584,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         // Only now, after the last inspect and validateDispatch. Recheck
         // foreground, latch and frame fence before marking the first post.
         try goingOut()
-        #if APEX_DRIVER_PRACTICE
-        try PracticeHelper.check(t)
-        try input.postPracticeText(units, pid: t.app.processIdentifier)
-        #else
         try input.postForegroundText(units, pid: t.app.processIdentifier)
-        #endif
       })
   }
 
@@ -3710,12 +3676,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   // MARK: dial (By Feel)
 
   func dial(view: UInt64, ref: String, op: String, value: Double?) throws -> (value: Double, min: Double, max: Double) {
-    #if APEX_DRIVER_PRACTICE
-    guard let target else { throw Refusal("not_allowed") }
-    try PracticeHelper.check(target)
-    #else
     guard target != nil else { throw Refusal("not_allowed") }
-    #endif
     let entry = try table.resolve(ref: ref, view: view)
     // A word read off the frame is backed by whatever is under it, never a dial.
     guard entry.recognized == nil else { throw Refusal("not_allowed") }
@@ -3937,9 +3898,6 @@ extension LiveHelperBackend {
     frozen = nil
     observedFocus = nil
     table = ViewTable<AXUIElement>()
-    #if APEX_DRIVER_PRACTICE
-    return nil
-    #else
     guard let t = target, captureStarted, (1...5).contains(position),
       BrowserNavigation.verifiedBrowser(t.app) != nil else { return nil }
     let submission = from == nil ? pending : previous?.submission
@@ -3955,7 +3913,6 @@ extension LiveHelperBackend {
     table = next.table
     observedWindowFrame = t.frame
     return (next.pin.ref,obj)
-    #endif
   }
 
   func revalidateResult(view: UInt64, ref: String, position: UInt64, exempt: [CGRect]) throws {
@@ -4540,9 +4497,6 @@ extension LiveHelperBackend {
     searchBinding = nil
     matchedTitle = nil
     table = ViewTable<AXUIElement>()
-    #if APEX_DRIVER_PRACTICE
-    return nil
-    #else
     if let op = title.address, let t = target {
       return observeAddress(op,in:t,view:view,from:from,prior:prior,staged:staged,exempt:exempt)
     }
@@ -4557,7 +4511,6 @@ extension LiveHelperBackend {
     observedWindowFrame = t.frame
     // A view-scoped identifier only. The position is never used to act.
     return "e" + String(next.chrome.strip.target + 1)
-    #endif
   }
 
   private func tabLink(_ title: LiveTabTitle, in t: WindowTarget, document: LiveWebView.Document,
@@ -4764,9 +4717,6 @@ extension LiveHelperBackend {
     nativeResult = nil
     nativeQuery = nil
     submittedResults = nil
-    #if APEX_DRIVER_PRACTICE
-    return nil
-    #else
     let state = latch.state()
     guard !state.1, state.2, let t = target, let stamp = captureFrame,
       let list = itemList(t) else { return nil }
@@ -4812,7 +4762,6 @@ extension LiveHelperBackend {
       directory:directory,directoryHit:directoryHit,field:field,editor:editor,refreshed:from != nil,exempt:exempt)
     observedWindowFrame = t.frame
     return "e" + String(index+1)
-    #endif
   }
 
   private func applyItem(_ request: LiveItemRequest, view: UInt64, id: String,
@@ -4954,9 +4903,6 @@ extension LiveHelperBackend {
   }
 
   func locateDocument(_ operation: LiveDocumentOperation, view: UInt64, from: UInt64?, exempt: [CGRect]) -> Bool? {
-    #if APEX_DRIVER_PRACTICE
-    return nil
-    #else
     let previous = namedWindow
     namedWindow = nil
     clearForDocumentWindow()
@@ -4971,7 +4917,6 @@ extension LiveHelperBackend {
     observedWindowFrame = t.frame
     namedWindow = NamedWindow(view:view,proof:proof,ready:focused,refreshed:from != nil)
     return focused
-    #endif
   }
 
   private func raiseDocument(_ operation: LiveDocumentOperation, view: UInt64, id: String,

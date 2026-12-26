@@ -42,7 +42,7 @@ enum IslandEffect: Equatable, Sendable {
 /// A pure state machine so the UI rules can be tested without AppKit.
 /// Fail closed: every intent that cannot be honoured is ignored, never guessed.
 struct IslandModel: Sendable {
-    static let recovery = "Install Apex Deck with Preview support."
+    static let recovery = DriverBuild.dev ? "Open the dev build of Apex Deck first." : "Install Apex Deck with Preview support."
     static let maxDraft = 1024
     static let audioLocal = "On Mac"
     static let audioCloud = "Cloud"

@@ -1,4 +1,4 @@
-#if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+#if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
 import AppKit
 import CoreImage
 import CoreMedia

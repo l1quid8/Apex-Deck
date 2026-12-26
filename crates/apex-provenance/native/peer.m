@@ -131,6 +131,21 @@ static int check_peer(int fd, const char *requirement, uint32_t *uid, NSString *
     }
 }
 
+#if APEXDRIVER_DEV
+// Debug builds only (build.rs). The dev pair in place of the installed one, never beside it:
+// ApexDriver Dev from this daemon's own checkout, and the dev helper. Both still need the
+// Developer ID signature; only the folders differ, and Rust passes the exact file.
+int apex_driver_dev_peer(int fd, int helper, const char *executable) {
+    struct stat console;
+    uint32_t uid = UINT32_MAX;
+    if (stat("/dev/console", &console) || console.st_uid != geteuid() || !geteuid()) return 0;
+    const char *rule = helper
+        ? "anchor apple generic and identifier \"dev.apexdeck.unified-computer-use.dev\" and certificate leaf[subject.OU] = \"75N5HW62JH\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+        : "anchor apple generic and identifier \"dev.apexdeck.driver.dev\" and certificate leaf[subject.OU] = \"75N5HW62JH\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and info[ApexDriverPreview] = \"1\"";
+    NSString *path = executable ? [NSString stringWithUTF8String:executable] : nil;
+    return path.length > 0 && check_peer(fd, rule, &uid, path) && uid == geteuid();
+}
+#else
 int apex_driver_preview_peer(int fd, int helper) {
     struct stat console;
     uint32_t uid = UINT32_MAX;
@@ -141,4 +156,5 @@ int apex_driver_preview_peer(int fd, int helper) {
     return check_peer(fd, rule, &uid, helper ? nil : @"/Applications/ApexDriver.app/Contents/MacOS/ApexDriverApp")
         && uid == geteuid();
 }
+#endif
 #endif

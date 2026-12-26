@@ -22,7 +22,8 @@ struct TargetMemory: Sendable {
     /// Pure so it is testable. `rows` are front to back. The Driver's own process and bundle are never
     /// remembered (the person's app is behind the Island), and an app with no bundle id cannot be named.
     static func snapshot(frontPID: Int32?, bundle: String?, ownPID: Int32, rows: [WindowRow]) -> Snapshot? {
-        guard let frontPID, frontPID != ownPID, let bundle, !bundle.isEmpty, bundle.lowercased() != "dev.apexdeck.driver"
+        guard let frontPID, frontPID != ownPID, let bundle, !bundle.isEmpty,
+              bundle.lowercased() != "dev.apexdeck.driver", !bundle.lowercased().hasPrefix("dev.apexdeck.driver.")
         else { return nil }
         let window = rows.first { $0.pid == frontPID && $0.layer == 0 }?.number
         return Snapshot(pid: frontPID, bundle: bundle, window: window)

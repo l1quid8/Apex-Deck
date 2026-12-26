@@ -4,7 +4,7 @@ import SpikeCore
 @testable import SpikeApp
 
 final class ForegroundShortcutTests: XCTestCase {
-  #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+  #if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
   func testDraftTextPairRechecksAfterAuthenticationAndOnlyReleasesToTheSameProcess() throws {
     let source = try XCTUnwrap(CGEventSource(stateID:.privateState))
     let text = Array("draft 🥾".utf16)

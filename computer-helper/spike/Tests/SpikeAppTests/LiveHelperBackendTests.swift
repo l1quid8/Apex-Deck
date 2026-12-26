@@ -1,4 +1,4 @@
-#if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+#if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
 import AppKit
 import CoreMedia
 import os
@@ -914,16 +914,16 @@ final class LiveHelperBackendTests: XCTestCase {
     XCTAssertEqual(given[1], 0.4, accuracy: 1e-9)
   }
 
-  /// Review of d135ef84: the practice build of the Driver (dev.apexdeck.driver.practice) passed `allowed`,
+  /// Review of d135ef84: the dev build of the Driver (dev.apexdeck.driver.dev) passed `allowed`,
   /// so a request could open or click that build's own Stop and Autopilot switches.
   func testEveryBuildOfTheDriverAndTheHelperIsItsOwnSurface() {
-    for bundle in ["dev.apexdeck.driver", "dev.apexdeck.driver.practice", "DEV.APEXDECK.DRIVER.PRACTICE", "dev.apexdeck.driver.nightly",
+    for bundle in ["dev.apexdeck.driver", "dev.apexdeck.driver.dev", "DEV.APEXDECK.DRIVER.DEV", "dev.apexdeck.driver.nightly",
       "dev.apexdeck.unified-computer-use", "dev.apexdeck.unified-computer-use.nightly", "dev.apexdeck.unified-computer-use.dev"] {
       XCTAssertFalse(LiveTargetChoice.allowed(bundle), bundle)
       XCTAssertTrue(LiveTargetChoice.isOwnSurface(bundle, pid: 9, ownPID: 1), bundle)
       XCTAssertNil(BrowserNavigation(launch: bundle), bundle)
     }
-    XCTAssertEqual(choose([row(2), row(3)], [2: "dev.apexdeck.driver.practice", 3: "com.apple.notes"])?.pid, 3)
+    XCTAssertEqual(choose([row(2), row(3)], [2: "dev.apexdeck.driver.dev", 3: "com.apple.notes"])?.pid, 3)
     XCTAssertTrue(LiveTargetChoice.allowed("dev.apexdeck.app"))
     XCTAssertTrue(LiveTargetChoice.allowed("dev.apexdeck.app.nightly"))
   }

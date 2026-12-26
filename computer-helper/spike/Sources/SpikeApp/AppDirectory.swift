@@ -1,4 +1,4 @@
-#if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+#if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
 import AppKit
 import SpikeCore
 
@@ -111,9 +111,6 @@ enum AppDirectory {
   /// `app_not_found` when nothing matches; `app_ambiguous` for two different apps; `target_refused`
   /// for any build of ApexDriver or the UCU helper, or a security surface.
   static func resolve(_ spoken: String) -> Result<App, Refusal> {
-    #if APEX_DRIVER_PRACTICE
-    return .failure(Refusal("app_not_found"))
-    #else
     guard spoken.utf8.count <= 64 else { return .failure(Refusal("app_not_found")) }
     let app: App
     switch pick(spoken, apps: installed()) {
@@ -124,7 +121,6 @@ enum AppDirectory {
       !LiveTargetChoice.isOwnSurface(app.bundle, pid: -1, ownPID: ProcessInfo.processInfo.processIdentifier)
     else { return .failure(Refusal("target_refused")) }
     return .success(app)
-    #endif
   }
 }
 #endif

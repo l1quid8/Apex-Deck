@@ -1,11 +1,12 @@
 import AppKit
 import Carbon.HIToolbox
 
-/// One global shortcut. Option+Space by default; the user can pick another.
+/// One global shortcut. Option+Space by default (Control+Option+Space in a dev build, so one
+/// press never opens both apps); the user can pick another.
 /// Nothing here changes a system shortcut, it only reports what is taken.
 struct IslandShortcut: Equatable, Sendable {
     static let standard = IslandShortcut(keyCode: UInt32(kVK_Space),
-                                         modifiers: UInt32(optionKey))
+                                         modifiers: UInt32(DriverBuild.dev ? controlKey | optionKey : optionKey))
 
     let keyCode: UInt32
     let modifiers: UInt32

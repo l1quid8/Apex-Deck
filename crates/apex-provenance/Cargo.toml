@@ -7,6 +7,9 @@ license.workspace = true
 [features]
 # Local, signed macOS Preview only. Off by default.
 apexdriver-preview = []
+# `npm run desktop:dev` on macOS only: this build answers ApexDriver Dev and the dev
+# helper instead of the installed ones. build.rs refuses it in a release build.
+apexdriver-dev = ["apexdriver-preview"]
 linux-evaluation-verifier = []
 
 [dependencies]

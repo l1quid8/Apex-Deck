@@ -1,4 +1,4 @@
-#if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+#if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
 import AppKit
 import Security
 import SpikeCore
@@ -119,6 +119,18 @@ final class DriverRegistry {
     shutdown(current.channel, SHUT_RDWR)
   }
 
+  // The dev helper belongs to the dev app alone, and the installed one to the installed app.
+  #if APEX_DEV_HMR
+  static let appIdentifier = "dev.apexdeck.driver.dev"
+  /// Built inside a checkout, so its folder isn't known here. Its signature is still required.
+  static func appPath(_ path: String) -> Bool {
+    path.hasSuffix("/target/driver-dev/ApexDriver Dev.app/Contents/MacOS/ApexDriverApp")
+  }
+  #else
+  static let appIdentifier = "dev.apexdeck.driver"
+  static func appPath(_ path: String) -> Bool { path == "/Applications/ApexDriver.app/Contents/MacOS/ApexDriverApp" }
+  #endif
+
   /// The Driver app may only end a reservation. It never qualifies as the daemon.
   static func authenticApp(_ socket: Int32) -> Bool {
     var token = audit_token_t()
@@ -127,7 +139,7 @@ final class DriverRegistry {
       size == MemoryLayout.size(ofValue: token), token.val.1 == geteuid() else { return false }
     let attributes = [kSecGuestAttributeAudit: withUnsafeBytes(of: token) { Data($0) }]
     let rule = """
-    anchor apple generic and identifier "dev.apexdeck.driver" and certificate leaf[subject.OU] = "75N5HW62JH" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and info[ApexDriverPreview] = "1"
+    anchor apple generic and identifier "\(appIdentifier)" and certificate leaf[subject.OU] = "75N5HW62JH" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and info[ApexDriverPreview] = "1"
     """
     var requirement: SecRequirement?
     var code: SecCode?
@@ -142,7 +154,7 @@ final class DriverRegistry {
       let info = raw as? [String: Any], let flags = info[kSecCodeInfoFlags as String] as? UInt32,
       flags & 0x10004 == 0x10000,
       let url = info[kSecCodeInfoMainExecutable as String] as? URL,
-      url.path == "/Applications/ApexDriver.app/Contents/MacOS/ApexDriverApp" else { return false }
+      appPath(url.path) else { return false }
     let rights = info[kSecCodeInfoEntitlementsDict as String] as? [String: Any] ?? [:]
     return !["get-task-allow", "cs.disable-library-validation", "cs.allow-dyld-environment-variables",
              "cs.allow-unsigned-executable-memory"].contains { rights["com.apple.security." + $0] as? Bool == true }

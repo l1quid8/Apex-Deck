@@ -49,16 +49,7 @@ struct TextRow: View {
         .frame(height: IslandLayout.shelfHeight)
         .background(controller.finish == .glass ? Color.clear : IslandView.ink)
         .overlay(alignment: .top) { Rectangle().fill(.white.opacity(controller.finish.shelfDividerOpacity)).frame(height: 1) }
-        #if APEX_DRIVER_PRACTICE
-        .task {
-            // Reopening over an existing shelf can mount the field before
-            // the nonactivating panel is key. Let AppKit finish that handoff.
-            await Task.yield()
-            if !Task.isCancelled && controller.canBecomeKey { focused = true }
-        }
-        #else
         .onAppear { focused = true }
-        #endif
         .onChange(of: controller.canBecomeKey) { _, open in focused = open }
         // Once the session is over the field only holds the keys, behind the sentence that says so.
         .opacity(controller.isLive ? 1 : 0)
