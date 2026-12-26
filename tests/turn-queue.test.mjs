@@ -618,8 +618,28 @@ async function jobQueue() {
   return f;
 }
 
+test('a message written right after Stop reopens the job, even before the thread shows it as stopped', async () => {
+  const f = await jobQueue();
+  let attempts = 2;
+  f.q.attempts = () => attempts;
+  f.q.started('a');
+  await f.q.send('queued before');
+  await f.q.halt();
+  await f.q.send('never mind, do this');
+  f.q.idle('a'); await tick();
+  assert.deepEqual(f.sent, [['never mind, do this', 2]], 'what was queued before Stop still waits');
+  // It runs again: that Stop is spent, and says nothing about the new attempt.
+  attempts = 3;
+  assert.equal(f.q.written(), null);
+  f.over = 3;
+  assert.equal(f.q.written(), 3);
+  // An ordinary thread has no job to reopen.
+  f.q.job = () => undefined;
+  assert.equal(f.q.written(), undefined);
+});
+
 test('a message still uploading when its job is stopped does not reopen it', async () => {
-  // The phone reads what `job()` says as Send is pressed, uploads, and only then queues the message.
+  // The phone reads what `written()` says as Send is pressed, uploads, and only then queues the message.
   const f = await jobQueue();
   const pressed = f.q.job();
   f.over = 1;

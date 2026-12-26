@@ -540,7 +540,13 @@ async fn plan_usage_within(tool: AgentTool, model: Option<&str>, context: &Build
         }
     });
     let cache_model = plan_cache_model(tool, model);
-    let answer = match fresh {
+    let account = match tool {
+        AgentTool::ClaudeCode | AgentTool::Codex => reset_account(tool).await,
+        _ => None,
+    };
+    // The last answer is another account's after a change of login.
+    let changed = account.as_deref().is_some_and(|account| plan_cache::login_changed(tool, account));
+    let answer = match fresh.or(changed.then_some(std::time::Duration::ZERO)) {
         Some(fresh) => plan_cache::get_within(tool, cache_model, fresh, read).await,
         None => plan_cache::get(tool, cache_model, read).await,
     };
@@ -551,6 +557,10 @@ async fn plan_usage_within(tool: AgentTool, model: Option<&str>, context: &Build
         })
         .ok()
         .flatten()
+        .map(|plan| match &account {
+            Some(account) => plan_cache::only_own_credits(tool, account, plan),
+            None => plan,
+        })
 }
 
 pub use codex_server::ResetOutcome;

@@ -9,6 +9,7 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
 import type { Backend } from "./backend";
 import { EMPTY_OUTPUT, appendOutput, shellLine, type RunOutput } from "./codeRun.ts";
+import { endProgram, programStarting } from "./terminalEnd.ts";
 
 /** The size of the hidden shell. Wide enough not to wrap `ls` output. */
 export const RUN_PTY_COLS = 120;
@@ -157,7 +158,7 @@ export function useCodeRuns(backend: Backend, scope: string): CodeRunControls {
   // A thread switch or a pane going away kills what is still running.
   useEffect(() => () => {
     for (const current of Object.values(latest.current)) {
-      if (current.state === "running") backend.ptyKill(current.ptyId).catch(() => {});
+      if (current.state === "running") endProgram(backend, current.ptyId);
     }
     dispatch({ type: "clear" });
   }, [backend, scope]);
@@ -166,7 +167,7 @@ export function useCodeRuns(backend: Backend, scope: string): CodeRunControls {
     const previous = latest.current[key];
     // Running the block again while it is still going starts over, and the
     // shell it replaces is killed rather than left behind.
-    if (previous?.state === "running") backend.ptyKill(previous.ptyId).catch(() => {});
+    if (previous?.state === "running") endProgram(backend, previous.ptyId);
     counter.current += 1;
     const ptyId = runPtyId(scopeNow.current, key, counter.current);
     dispatch({ type: "start", key, ptyId, command });
@@ -179,12 +180,15 @@ export function useCodeRuns(backend: Backend, scope: string): CodeRunControls {
       try {
         // "" is a thread with no folder, not a directory: leave it unset so the
         // daemon picks the default, the same as TerminalPane does.
+        programStarting(backend, ptyId);
         await backend.ptySpawn({ id: ptyId, cwd: cwd || undefined, cols: RUN_PTY_COLS, rows: RUN_PTY_ROWS });
         // One line: print a hidden marker, run the command from base64, exit
         // with its code. Everything before the marker is rc noise.
         await backend.ptyWrite(ptyId, shellLine(command));
       } catch (error) {
         dispatch({ type: "fail", ptyId, message: messageOf(error) });
+        // Its shell may have started before the connection dropped.
+        endProgram(backend, ptyId);
       }
     })();
   }, [backend]);
@@ -200,7 +204,7 @@ export function useCodeRuns(backend: Backend, scope: string): CodeRunControls {
 
   const dismiss = useCallback((key: string) => {
     const current = latest.current[key];
-    if (current?.state === "running") backend.ptyKill(current.ptyId).catch(() => {});
+    if (current?.state === "running") endProgram(backend, current.ptyId);
     dispatch({ type: "dismiss", key });
   }, [backend]);
 

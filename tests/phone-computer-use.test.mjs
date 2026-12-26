@@ -301,8 +301,7 @@ test('phone Machine page, Unified Computer Use, and App permissions work end-to-
         await wait(() => document.querySelector('[role=dialog]'), 'Skip confirmation sheet');
         const dialogText = await run(() => document.querySelector('[role=dialog]').innerText);
         assert.match(dialogText, /Skip app prompts on MacBook Pro\\?/);
-        assert.match(dialogText, /Protected apps/);
-        assert.match(dialogText, /password fields/);
+        assert.match(dialogText, /Password fields it recognizes stay off limits, but System Settings, Keychain, Passwords and sign-in windows don.t/);
         assert.match(dialogText, /Stopping an agent.s output stops its computer use/);
         assert.match(dialogText, /model provider/);
         assert.equal(await run(() => getComputedStyle(document.querySelector('[role=dialog] h3')).whiteSpace), 'normal', 'confirmation title wraps to show the Mac name');

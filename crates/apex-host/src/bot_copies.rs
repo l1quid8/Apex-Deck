@@ -1250,7 +1250,7 @@ pub type ReconcileStarter = Arc<
 
 /// Finds the thread's live transcript at the moment a note is posted, so a
 /// thread opened after the task was queued (recovery at startup) still gets
-/// its note; None while the thread is not open.
+/// its note; None when the thread can't be opened.
 pub type RoomLookup = Arc<dyn Fn() -> Option<Arc<AsyncMutex<Room>>> + Send + Sync>;
 
 /// How long a new turn waits for the agent's previous copy to fold back.
@@ -1321,8 +1321,7 @@ pub struct FoldTask {
     pub reconcile: Option<ReconcileStarter>,
     /// Reaches the thread's live transcript. A note about the fold is pushed
     /// into it, so it takes the next sequence number and is saved with the
-    /// rest. Without one (or while the thread is not open) the note is only
-    /// shown.
+    /// rest. Without one (or when the thread can't be opened) it is only logged.
     pub room: Option<RoomLookup>,
 }
 
@@ -1444,7 +1443,7 @@ impl FoldQueue {
 
     /// A line from Deck in the thread: a real message, numbered under the
     /// room's lock and saved by the event sink like a reply, so it survives a
-    /// reload. With the thread not open there is no transcript to number it
+    /// reload. A thread that can't be opened has no transcript to number it
     /// in, and a made-up number would collide with a real message, so the
     /// line goes to the log instead; the copy's Needs you state is saved
     /// either way and shows in the Worktrees tab.
@@ -1489,7 +1488,7 @@ impl FoldQueue {
         if let Some(starter) = reconcile {
             let bot_id = ParticipantId::new(&copy.bot);
             if let Err(e) = (starter)(task.thread.clone(), bot_id, msg).await {
-                self.mark_needs_you(copy, task, &format!("could not start reconcile turn: {e}"), files).await;
+                self.mark_needs_you(copy, task, &format!("{reason}; its agent couldn't be asked to fix it: {e}"), files).await;
             }
         } else {
             self.mark_needs_you(copy, task, reason, files).await;

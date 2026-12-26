@@ -289,7 +289,7 @@ export function ComputerUseSettings({ backend }: { backend: Backend }) {
         </div>
         {confirmSkip && !skip && !promptsLocked && <div className="settings-confirm" role="group" aria-label="Confirm skipping app prompts">
           <strong>Skip app prompts for all Full-access agents on this {windows ? 'PC' : 'Mac'}?</strong>
-          <p>Any agent with Full access can open and control {windows ? 'Windows' : 'Mac'} apps without asking first, including typing, shortcuts and clicks. {windows ? 'Sign-in windows and password fields still apply.' : 'Protected apps (System Settings, Keychain, Passwords, sign-in windows) and password fields still apply.'} Stopping an agent&rsquo;s output stops its computer use. App content goes to that agent&rsquo;s model provider.</p>
+          <p>Any agent with Full access can open and control {windows ? 'Windows' : 'Mac'} apps without asking first, including typing, shortcuts and clicks. Password fields it recognizes stay off limits, but {windows ? 'sign-in windows and security apps don’t' : 'System Settings, Keychain, Passwords and sign-in windows don’t'}. Stopping an agent&rsquo;s output stops its computer use. App content goes to that agent&rsquo;s model provider.</p>
           <div className="settings-confirm-actions">
             <button type="button" onClick={() => setConfirmSkip(false)}>Cancel</button>
             <button type="button" className="danger" onClick={() => { void setAppPrompts(true); }}>Skip prompts</button>

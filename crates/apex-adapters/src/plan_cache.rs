@@ -121,11 +121,13 @@ struct Provider {
     /// slot's answer can outlive a change of login, so its credits can't say
     /// whose they are.
     credits: Mutex<HashMap<String, (Instant, ResetCredits)>>,
+    /// Who was signed in when the plan was last asked for.
+    account: Mutex<Option<String>>,
 }
 
 impl Provider {
     fn new() -> Self {
-        Self { gate: tokio::sync::Mutex::const_new(()), slots: Mutex::new(HashMap::new()), credits: Mutex::new(HashMap::new()) }
+        Self { gate: tokio::sync::Mutex::const_new(()), slots: Mutex::new(HashMap::new()), credits: Mutex::new(HashMap::new()), account: Mutex::new(None) }
     }
 
     fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<String, Slot>> {
@@ -169,6 +171,24 @@ impl Provider {
             known.available = known.available.saturating_sub(1);
             known.credits.retain(|c| credit.is_some_and(|used| c.id != used));
         }
+    }
+
+    /// Note who is signed in. True when that is someone else than last time.
+    fn login_changed(&self, account: &str) -> bool {
+        let was = self.account.lock().unwrap_or_else(|e| e.into_inner()).replace(account.to_string());
+        was.is_some_and(|was| was != account)
+    }
+
+    /// `shown` as `account` may see it: a cached plan can outlive a change of
+    /// login, and another account's resets aren't this one's.
+    fn credits_shown_to(&self, account: &str, shown: ResetCredits) -> Option<ResetCredits> {
+        let known = self.credits();
+        let of = |(_, credits): &(Instant, ResetCredits)| credits.account.is_some() && credits.account == shown.account;
+        let mine = known.get(account);
+        if mine.is_some_and(of) || !known.values().any(of) {
+            return Some(shown);
+        }
+        mine.map(|(_, credits)| credits.clone())
     }
 
     /// The last plan noted for a tool whose answer is not per model.
@@ -243,6 +263,19 @@ pub(crate) fn credits_of(tool: AgentTool, account: &str) -> Option<(Instant, Res
     provider(tool)?.credits().get(account).cloned()
 }
 
+/// Whether `account` signed in to `tool` since the last time this was asked.
+pub(crate) fn login_changed(tool: AgentTool, account: &str) -> bool {
+    provider(tool).is_some_and(|provider| provider.login_changed(account))
+}
+
+/// Take another account's resets out of a plan shown while `account` is signed in.
+pub(crate) fn only_own_credits(tool: AgentTool, account: &str, mut plan: PlanUsage) -> PlanUsage {
+    if let (Some(provider), Some(credits)) = (provider(tool), plan.reset_credits.take()) {
+        plan.reset_credits = provider.credits_shown_to(account, credits);
+    }
+    plan
+}
+
 /// `account` used `credit`, or one the provider picked, and what is left
 /// couldn't be read.
 pub(crate) fn credit_spent(tool: AgentTool, account: &str, credit: Option<&str>) {
@@ -293,6 +326,24 @@ mod tests {
         assert!(provider.get(key, Duration::ZERO, || async { Err(Failure::new("401", Failure::SHORT)) }).await.is_err());
         let during_backoff = provider.get(key, Duration::ZERO, || async { panic!("must respect failure backoff") }).await.unwrap();
         assert_eq!(during_backoff, None);
+    }
+
+    #[test]
+    fn a_plan_read_before_a_login_change_does_not_lend_its_resets_to_the_new_account() {
+        let provider = Provider::new();
+        let credits = |account: &str, available| ResetCredits { available, credits: vec![], account: Some(format!("mark of {account}")) };
+        assert!(!provider.login_changed("first"), "nothing was known before");
+        provider.credits().insert("first".into(), (Instant::now(), credits("first", 2)));
+        assert_eq!(provider.credits_shown_to("first", credits("first", 2)), Some(credits("first", 2)));
+
+        assert!(provider.login_changed("second") && !provider.login_changed("second"), "it is new only once");
+        assert_eq!(provider.credits_shown_to("second", credits("first", 2)), None);
+        provider.credits().insert("second".into(), (Instant::now(), credits("second", 1)));
+        assert_eq!(provider.credits_shown_to("second", credits("first", 2)), Some(credits("second", 1)));
+        assert_eq!(provider.credits_shown_to("second", credits("second", 1)), Some(credits("second", 1)));
+        // Nothing says whose these are, so they are shown as they came.
+        let unmarked = ResetCredits { account: None, ..credits("", 3) };
+        assert_eq!(provider.credits_shown_to("second", unmarked.clone()), Some(unmarked));
     }
 
     #[test]

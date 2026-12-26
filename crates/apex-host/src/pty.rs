@@ -9,7 +9,8 @@ use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, Pt
 
 /// Called with terminal output as it arrives.
 pub type OutputSink = Box<dyn Fn(u64, &str) + Send>;
-/// Called once when the program in the terminal exits.
+/// Called once when the program in the terminal exits, unless another program
+/// has started under its id: that exit isn't the new one's.
 pub type ExitSink = Box<dyn FnOnce(Option<u32>) + Send>;
 
 struct Session {
@@ -130,6 +131,14 @@ impl PtyManager {
         on_output: OutputSink,
         on_exit: ExitSink,
     ) -> Result<(), String> {
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        // From here the old program's output and exit no longer count for this id.
+        if let Some(record) = self.records.lock().unwrap().get_mut(id) {
+            record.generation = generation;
+            record.state = "exited".into();
+            record.exit_code = None;
+            record.exited_at = Some(now_ms());
+        }
         self.kill(id);
 
         let project = options.cwd.as_deref().filter(|c| !c.is_empty()).and_then(|c| {
@@ -161,7 +170,6 @@ impl PtyManager {
             pair.master.take_writer().map_err(|e| format!("could not write to the terminal: {e}"))?;
         let killer = child.clone_killer();
 
-        let generation = self.generation.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         self.sessions
             .lock()
             .unwrap()
@@ -228,12 +236,15 @@ impl PtyManager {
                 sessions.remove(&id);
             }
             drop(sessions);
-            if let Some(record) = records.lock().unwrap().get_mut(&id).filter(|r| r.generation == exit_generation) {
+            let mut records = records.lock().unwrap();
+            if records.get(&id).is_some_and(|record| record.generation != exit_generation) { return; }
+            if let Some(record) = records.get_mut(&id) {
                 record.state = "exited".into();
                 record.exit_code = code;
                 record.last_activity = now_ms();
                 record.exited_at = Some(record.last_activity);
             }
+            drop(records);
             on_exit(code);
         });
 
@@ -481,6 +492,20 @@ mod tests {
         // run's output to be drained, which also proves the counter advanced.
         let after = wait_for_snapshot(&manager, "again", Duration::from_secs(5), |snapshot| snapshot.cursor > before);
         assert!(after.output.contains("second") && !after.output.contains("first"));
+    }
+
+    #[test]
+    fn the_program_a_restart_replaced_does_not_report_the_new_one_as_ended() {
+        let manager = PtyManager::default();
+        let (_out, replaced) = spawn_sh(&manager, "again", "sleep 30");
+        let (_out, exit) = spawn_sh(&manager, "again", "sleep 30");
+        // Its exit is told to nobody: the sender is dropped without an answer.
+        assert_eq!(replaced.recv_timeout(Duration::from_secs(10)), Err(mpsc::RecvTimeoutError::Disconnected));
+        assert!(manager.is_open("again"));
+        assert_eq!(manager.snapshot("again").unwrap().state, "running");
+        manager.kill("again");
+        exit.recv_timeout(Duration::from_secs(10)).expect("ending the new one is reported");
+        assert_eq!(manager.snapshot("again").unwrap().state, "exited");
     }
 
     #[test]
