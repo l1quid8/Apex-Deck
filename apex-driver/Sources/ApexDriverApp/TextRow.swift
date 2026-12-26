@@ -59,8 +59,11 @@ struct TextRow: View {
         #else
         .onAppear { focused = true }
         #endif
-        .onChange(of: controller.model.phase) { _, phase in
-            focused = phase == .typing
+        .onChange(of: controller.canBecomeKey) { _, open in focused = open }
+        // Once the session is over the field only holds the keys, behind the sentence that says so.
+        .opacity(controller.isLive ? 1 : 0)
+        .overlay {
+            if !controller.isLive, let message = controller.shelf { ShelfRow(message: message, finish: controller.finish) }
         }
     }
 }

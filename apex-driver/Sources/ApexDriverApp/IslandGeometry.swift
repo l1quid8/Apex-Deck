@@ -45,12 +45,22 @@ struct IslandLayout: Equatable, Sendable {
     let placement: Placement
     let screen: CGRect
     let fitsMenu: Bool
+    /// Added to the shelf for a step to approve that takes more than two lines.
+    private(set) var extra: CGFloat = 0
+    var openHeight: CGFloat { Self.shelfHeight + extra }
+
+    /// The same Island with room for that. nil when the screen has none.
+    func growing(by extra: CGFloat) -> IslandLayout? {
+        var layout = self
+        layout.extra = max(0, extra)
+        return layout.shelf.minY >= screen.minY + Self.shelfHeight || layout.extra == 0 ? layout : nil
+    }
 
     var stripHeight: CGFloat { placement.wings.first?.height ?? Self.barHeight }
 
     func panelFrame(shelfOpen: Bool) -> CGRect {
         let area = exclusion
-        let height = stripHeight + (shelfOpen ? Self.shelfHeight : 0)
+        let height = stripHeight + (shelfOpen ? openHeight : 0)
         return CGRect(x: area.minX, y: area.maxY - height, width: area.width, height: height)
     }
 
@@ -111,8 +121,8 @@ struct IslandLayout: Equatable, Sendable {
         guard let first = placement.wings.first, let last = placement.wings.last else { return .zero }
         let low = min(first.minX, last.minX)
         let high = max(first.maxX, last.maxX)
-        return CGRect(x: low, y: first.minY - IslandLayout.shelfHeight,
-                      width: high - low, height: IslandLayout.shelfHeight)
+        return CGRect(x: low, y: first.minY - openHeight,
+                      width: high - low, height: openHeight)
     }
 
     /// The whole Island is off-limits to synthetic clicks, shelf or not.

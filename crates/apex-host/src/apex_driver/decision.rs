@@ -504,6 +504,7 @@ fn error_sentence(error: &DecisionError, acted: bool) -> Option<&'static str> {
         DecisionError::Proposal(_) if acted => "I couldn't use the model's next answer, so I stopped",
         DecisionError::Proposal(_) => "The model gave an answer I can't use, so nothing changed — try again",
         DecisionError::NoKey => "No key is saved for this model yet",
+        DecisionError::SignIn => "This model's sign-in can't be used, so sign in to it again",
         DecisionError::Timeout => "The model took too long to answer",
         DecisionError::Http(_) | DecisionError::Transport => "I couldn't reach the model",
     })
@@ -1234,6 +1235,7 @@ fn outcome_code(result: &Result<Decision, DecisionError>) -> String {
         Ok(_) => "ok".into(),
         Err(DecisionError::Proposal(p)) => format!("parse_error:{}", p.code()),
         Err(DecisionError::NoKey) => "no_key".into(),
+        Err(DecisionError::SignIn) => "sign_in".into(),
         Err(DecisionError::Timeout) => "timeout".into(),
         Err(DecisionError::Http(n)) => format!("http_{n}"),
         Err(DecisionError::Transport) => "transport".into(),
@@ -3074,6 +3076,10 @@ async fn launch_app(run: &Run, gen: u64, cancel: watch::Receiver<bool>, plan: su
     drive(run, gen, cancel).await
 }
 
+/// What an app that doesn't say when a question is on screen shows of one, and how long it gets to draw it.
+const SHELF_CHARS: usize = 160;
+const DRAWN_BY: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 1000 });
+
 /// `must_ask`: a step that may cost money (`risk`) waits for ⌘↵ under Autopilot too.
 /// `typed`: this is the Return after a verified edit, so a declined or expired cue says the text stayed typed.
 async fn confirm_action(
@@ -3117,6 +3123,7 @@ async fn confirm_action(
                 core.cue = Some(Cue {
                     action_id: action_id.clone(),
                     published: false,
+                    fits_unseen: ask.chars().count() <= SHELF_CHARS,
                     deadline: deadline.into_std(),
                     answer: Some(answer),
                 });
@@ -3143,6 +3150,7 @@ async fn confirm_action(
             let shown = {
                 let mut core = run.core.lock().unwrap();
                 if core.planning_generation != gen { return None; }
+                core.cue_waits = matches!(&on, Ok(v) if v["waits"] == true);
                 let shown = if let Some(cue) = core.cue.as_mut().filter(|c| c.action_id == action_id) {
                     // A takeover already read by the RPC task owns the next
                     // transition. Preserve the goal for the session loop.
@@ -3167,6 +3175,20 @@ async fn confirm_action(
                 let (rpc, core) = (run.rpc.clone(), run.core.clone());
                 tokio::spawn(async move { ensure_cue_clear(&rpc, &core).await });
                 return None;
+            }
+            // An app from before this says nothing about its screen. Once it has had time to draw the question, it counts
+            // as shown, unless it is longer than that app shows.
+            let unseen = {
+                let core = run.core.lock().unwrap();
+                core.cue_waits && !core.shows_cues && core.cue.as_ref().is_some_and(|c| c.fits_unseen)
+            };
+            if unseen {
+                let (rpc, core, id) = (run.rpc.clone(), run.core.clone(), action_id.clone());
+                tokio::spawn(async move {
+                    tokio::time::sleep(DRAWN_BY).await;
+                    let core = core.lock().unwrap();
+                    if !core.shows_cues && core.cue.as_ref().is_some_and(|c| c.published && c.action_id == id) { rpc.cue_shown(&id) }
+                });
             }
             await_published_cue(run, gen, &action_id, typed, deadline, approval).await?;
         }

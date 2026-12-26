@@ -460,6 +460,27 @@ async fn escape_another_app_or_no_idle_answer_never_resumes() {
     }
 }
 
+/// Touching the mouse as a question appears must not make the task go on without the answer.
+#[tokio::test]
+async fn a_waiting_question_is_never_cleared_by_going_on_alone() {
+    let mut r = start(|n| if n == 0 { Verb::AskPerson { question: "Which one, the red or the blue?".into() } } else { done() },
+        world(Default::default(), trap)).await;
+    goal(&mut r.app, VAGUE).await;
+    r.app.until(|v| v.to_string().contains("the red or the blue")).await;
+    r.app.quiet().await;
+    for _ in 0..2 {
+        takeover(&r, "pointer");
+        sleep(Duration::from_millis(1600)).await;
+        assert_eq!(calls(&r), 1);
+        // The moment it appears its own task is still finishing, and only this keeps a takeover from arming a resume then.
+        let core = r.core.lock().unwrap();
+        assert!(core.plan.waiting() && core.plan.unfinished() && !core.goes_on_alone(), "it still waits");
+    }
+    r.app.send("goal", json!({"text":"the blue one","source":"typed"})).await;
+    let decider = r.decider.clone();
+    r.app.until(|_| decider.calls.load(Ordering::SeqCst) > 1).await;
+}
+
 #[tokio::test]
 async fn stop_during_the_resume_wait_sends_nothing_more() {
     // "typing": they opened the text field to write a correction.
