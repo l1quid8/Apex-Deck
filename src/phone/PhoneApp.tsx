@@ -1584,7 +1584,7 @@ export function PhoneApp() {
         return;
       }
       await host.backend.roomAnswer(target.roomId, target.request, decision.answers);
-      if (notificationTarget.current === target) { setQuestionLink(null); setNotice("Answer sent."); }
+      if (notificationTarget.current === target) setQuestionLink(null);
     })().catch(error => {
       if (notificationTarget.current !== target) return;
       if (missingQuestionThread(words(error), target.roomId)) setQuestionLink({ ...target, choice: undefined });
@@ -4408,6 +4408,29 @@ export function PhoneApp() {
     }
     delivery.send(chatId, messageId).catch((error) => setNotice(words(error)));
   }
+  // Give feedback space in the active view so it never floats over messages or Send.
+  const feedback = (
+    <>
+      {shareUndo && !shared && (
+        <div className="ph-feedback ph-undo" role="status">
+          <span>Shared note removed.</span>
+          <button type="button" onClick={undoDropShared}>Undo</button>
+        </div>
+      )}
+      {projectUndo && (
+        <div className="ph-feedback ph-undo" role="status">
+          <span>{projectUndo.name} removed.</span>
+          <button type="button" onClick={() => undoRemoveProject()}>Undo</button>
+        </div>
+      )}
+      {notice && (
+        <div className="ph-feedback">
+          <span role="status">{notice}</span>
+          <button type="button" className="ph-icon" aria-label="Dismiss" onClick={() => setNotice("")}><X size={16} /></button>
+        </div>
+      )}
+    </>
+  );
   return (
     <div className="ph-app" data-rev={tick} data-chip-style={chipStyle}>
       <div className="phone-frame">
@@ -4515,6 +4538,7 @@ export function PhoneApp() {
           <ThreadView
             call={!openChat && openPane && phoneVoice.canCall(openHostId) && phoneHost(openHostId) ? (button: boolean) => <VoiceCall voice={phoneVoice} hostId={openHostId} roomId={openPane.id} who={callWho} button={button} addressed={answerers?.paneId===openPane.id?answerers.ids:null} machine={openLink.name} link={phoneHost(openHostId)!.voice} canSetUp={true} disabled={openLink.status!=='online'} Sheet={Sheet} /> : undefined}
             suggestionHost={supportsSuggestions && !viewingPending ? suggestionHost : null}
+            feedback={!worktreesOpen && feedback}
             onDecisionResult={setNotice}
             gitActions={!supportsSuggestions && gitHost && openPane && openLink.status === "online" && gitHost.supports("phone_thread_git_v1") &&
               <PhoneThreadGit key={queueKey(openHostId, openPane.id)} cacheKey={queueKey(openHostId, openPane.id)} backend={gitHost.backend} room={openPane.id} onReceipt={seq => { const key = queueKey(openHostId, openPane.id); setGitReceipt(old => old?.key === key && old.seq === seq ? old : seq === null ? null : {key, seq}); }} />}
@@ -5039,6 +5063,7 @@ export function PhoneApp() {
             setTab("threads"); setOpenHost(host); setOpenId(room);
           }} />
         <ReviewAttentionWatch hosts={hosts.filter(host => linkOf(host.machine.id)?.status === "online")} workspaces={workspaces} onAttention={setReviewAttention} />
+        {!inChat && feedback}
         {!inChat && tab !== "review" && <nav className="ph-tabs" aria-label="Sections" inert={covered}>
           {([["alfred", "Alfred"], ["threads", "Threads"], ["more", "More"]] as const).map(([item, label]) => {
             const selected = item === "more" ? inMore : litTab === item;
@@ -5117,24 +5142,6 @@ export function PhoneApp() {
             </Sheet>
           );
         })()}
-        {shareUndo && !shared && (
-          <div className={`ph-undo${notice ? " ph-undo-up" : ""}`} role="status">
-            <span>Shared note removed.</span>
-            <button type="button" onClick={undoDropShared}>Undo</button>
-          </div>
-        )}
-        {projectUndo && (
-          <div className={`ph-undo${notice ? " ph-undo-up" : ""}`} role="status">
-            <span>{projectUndo.name} removed.</span>
-            <button type="button" onClick={() => undoRemoveProject()}>Undo</button>
-          </div>
-        )}
-        {notice && (
-          <div className="ph-toast" role="status">
-            <span>{notice}</span>
-            <button type="button" aria-label="Dismiss" onClick={() => setNotice("")}><X size={16} /></button>
-          </div>
-        )}
         {showAlfredConversation && handoffDetail && <Sheet title={handoffDetail.title} onClose={() => setHandoffDetailKey(null)}>
           <WorkspaceTaskDetails row={handoffDetail} backend={taskBackend(handoffDetail)} profiles={rosterFor(handoffDetail.routeHostId)?.profiles ?? []} panes={panes} onOpenThread={id => { setOpenHost(handoffDetail.routeHostId); setOpenId(id); setTab("threads"); setHandoffDetailKey(null); }} />
         </Sheet>}
@@ -5196,7 +5203,7 @@ export function PhoneApp() {
         {worktreesOpen && worktreesShown && worktreeHost && openPane && openWorkspace && openLink && (
           <WorktreesPane backend={worktreeHost.backend} root={openWorkspace.path} thread={openPane.id} threadTitle={openPane.title} project={openWorkspace.name} machine={openLink.name}
             state={threadTrees} busyTurn={Object.keys(openRoom?.working ?? {}).length > 0} options={NEW_THREAD}
-            onClose={() => setWorktreesOpen(false)} onNotice={setNotice} />
+            feedback={feedback} onClose={() => setWorktreesOpen(false)} onNotice={setNotice} />
         )}
         {agentSheet && agentSheet.owner === agentOwner && (() => {
           // The agent this sheet changes. Gone from the list while the sheet was open means nothing to change.
@@ -6158,6 +6165,7 @@ function ThreadView(props: {
   /** The reply whose receipt the host accepted: the Git actions sit under it when it's shown. */
   gitReceiptSeq?: number | null;
   suggestionHost: PhoneHost | null;
+  feedback: ReactNode;
   onDecisionResult(message: string): void;
   /** The mic beside Send and the call's sheet; `button` is false while the box shows Send in its place. */
   call?: (button: boolean) => ReactNode;
@@ -6694,6 +6702,7 @@ function ThreadView(props: {
           ? <span className="ph-nav-spacer" />
           : <button type="button" className="ph-icon ph-menu-btn" aria-label={`Thread actions${props.worktreesNeedYou ? ". An agent copy needs you" : ""}`} onClick={props.onMenu}><More size={20} />{props.worktreesNeedYou && <i className="ph-wt-badge" />}</button>}
       </header>
+      {props.feedback}
       {/* The thread's bots, pinned under the title: tap to @tag, hold or pull down for details. Folds into the title bar, and while the keyboard is up. */}
       {(props.participants.length > 0 || props.draftThread) && (
         <div className={`ph-crew${crew ? "" : " shut"}`} data-chip-style={props.chipStyle ?? "classic"} inert={props.covered || !crew} aria-hidden={!crew}>
