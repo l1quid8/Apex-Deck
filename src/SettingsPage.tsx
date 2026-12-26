@@ -407,7 +407,7 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
             {resolvedSection==='gateway' && <GatewaySection backend={backend} highlightId={highlightId} />}
             {resolvedSection==='models' && <ProvidersSection settings={settings} onChange={onChange} agents={agents} profiles={profiles} backend={backend} highlightId={highlightId} />}
             {resolvedSection==='calls' && <CallsSection settings={settings} onChange={onChange} backend={backend} highlightId={highlightId} />}
-            {resolvedSection==='threads' && <ThreadsSection settings={settings} onChange={onChange} highlightId={highlightId} />}
+            {resolvedSection==='threads' && <ThreadsSection settings={settings} profiles={profiles} onChange={onChange} highlightId={highlightId} />}
             {resolvedSection==='worktrees' && <WorktreeSettings backend={backend} settings={settings} onChange={onChange} />}
             {resolvedSection==='git' && <div className="settings-card">
               {backend.supports && !backend.supports("git_settings_v1")
@@ -846,7 +846,7 @@ export function PlaidSettingsCard({ backend, highlight }: { backend: Backend; hi
   </>;
 }
 
-function ThreadsSection({ settings, onChange, highlightId }: { settings: AppSettings; onChange: (s:AppSettings)=>void; highlightId: string | null }) {
+function ThreadsSection({ settings, profiles, onChange, highlightId }: { settings: AppSettings; profiles: ParticipantConfig[]; onChange: (s:AppSettings)=>void; highlightId: string | null }) {
   const thread=settings.newThread;
   // Keep the saved default and the per-thread copy in step. New threads take
   // the copy; threads already open keep what they were made with.
@@ -874,7 +874,7 @@ function ThreadsSection({ settings, onChange, highlightId }: { settings: AppSett
         <option value="full">Full access</option>
       </select>
     </Row>
-    {isWindows && settings.newBotAccess==='full' && <p className="settings-note" role="note">⚠ On Windows, an agent with Full access could approve its own commands. Use it only with agents you trust.</p>}
+    {isWindows && (settings.newBotAccess==='full' || profiles.some(agent=>agent.access==='full')) && <p className="settings-note" role="note">⚠ On Windows, an agent with Full access could approve its own commands. Use it only with agents you trust.</p>}
     <Row id="steer" label="Confirm before steering" highlight={highlightId==='steer'}>
       <SettingsSwitch label="Confirm before steering" on={settings.confirmSteer} onChange={on=>onChange({ ...settings, confirmSteer: on })} />
     </Row>

@@ -277,7 +277,7 @@ export function ComputerUseSettings({ backend }: { backend: Backend }) {
       </div>
       <div className="settings-row stacked" id="ucu-app-prompts">
         <div className="settings-row-top">
-          <div className="settings-label"><strong>App permissions</strong></div>
+          <div className="settings-label"><strong>App permissions</strong>{!status?.enabled && status?.available && <small role="status">Unified Computer Use is off</small>}</div>
           <div className="inline-options" role="group" aria-label="App permissions">
             <button type="button" aria-pressed={!skip} disabled={promptsLocked} onClick={() => { if (skip) void setAppPrompts(false); else setConfirmSkip(false); }}>Ask for each app</button>
             <button type="button" aria-pressed={skip} disabled={promptsLocked} onClick={() => { if (!skip) setConfirmSkip(true); }}>Skip prompts for Full-access agents</button>
@@ -360,7 +360,7 @@ export function ComputerUseSettings({ backend }: { backend: Backend }) {
 
     {status?.available && status.awayMode && <div className="settings-card">
       <div className="settings-row" id="ucu-away" tabIndex={-1}><div className="settings-label"><strong>Keep working while I&rsquo;m away</strong></div>
-        <span className="mono small">{status.awayMode.enabled ? 'On' : 'Off'}</span>
+        <span className="mono small">{!status.awayMode.enabled ? 'Off' : status.awayMode.shielded ? 'On · Shield is up' : status.awayMode.holding ? 'On · Keeping this Mac awake' : 'On'}</span>
         <button disabled={busy} onClick={() => { void act('computer_setup'); }}>Change…</button>
       </div>
     </div>}
