@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { collectWorkspaceTasks, filterWorkspaceTasks, workspaceTaskRoute, workspaceTaskKey, reconcileWorkspaceTaskSources, personalTaskForRow, workspaceTaskHostMatches, guardWorkspaceTaskBackend, workspaceTaskStatusWords } from '../src/workspaceTasks.ts';
+import { actOnDecision } from '../src/replyDecision.ts';
+import { collectWorkspaceTasks, filterWorkspaceTasks, workspaceTaskRoute, workspaceTaskKey, reconcileWorkspaceTaskSources, personalTaskForRow, workspaceTaskHostMatches, guardWorkspaceTaskBackend, delegatedDecisionRow, workspaceTaskStatusWords } from '../src/workspaceTasks.ts';
 
 const assistant = (hostId='h1', assistantId='asst-1') => ({hostId,assistantId});
 const project = (workspaceId='p1', hostId='h1') => ({hostId,workspaceId,cwd:`/projects/${workspaceId}`});
@@ -218,4 +219,42 @@ test('cancelled schedules remain locked while their generated task has an unfini
 });
 test('task search includes authoritative reported results',()=>{
  const p=project();const rows=collectWorkspaceTasks([],[source(p,[task('result',p,{status:'done',result:'Unique result excerpt'})])]);assert.equal(filterWorkspaceTasks(rows,{query:'unique result'}).length,1);
+});
+
+
+test('delegated PR decisions resolve only the exact assistant, task owner and authenticated project', () => {
+  const a=assistant(), p=project(), other=project('p1','h2');
+  const t=task('task-1',p,{status:'ready_for_review',executionThreadId:'worker',lineage:{assistant:a,project:p,sourceEventId:'event-1',delegationId:'d1'}});
+  const lookalike=task('task-1',other,{status:'ready_for_review',executionThreadId:'worker',lineage:{assistant:a,project:other,sourceEventId:'event-1',delegationId:'d2'}});
+  const rows=collectWorkspaceTasks([],[source(other,[lookalike],{authenticatedHostId:other.hostId}),source(p,[t],{authenticatedHostId:p.hostId})]);
+  const row=delegatedDecisionRow(rows,t,a);
+  assert.equal(row.verifiedHostId,'h1');
+  assert.equal(row.owner.cwd,p.cwd);
+  assert.equal(delegatedDecisionRow(rows,t,assistant('h2')),null);
+  assert.equal(delegatedDecisionRow(rows,t,assistant('h1','asst-other')),null);
+  assert.equal(delegatedDecisionRow(rows.filter(candidate=>candidate.verifiedHostId==='h2'),t,a),null);
+  assert.equal(delegatedDecisionRow([{...row,offline:true}],t,a),null);
+  assert.equal(delegatedDecisionRow([{...row,verifiedHostId:'h2'}],t,a),null);
+  assert.equal(delegatedDecisionRow([{...row,revision:t.revision-1}],t,a),null);
+  assert.equal(delegatedDecisionRow(rows,{...t,desiredState:'cancelled'},a),null);
+  assert.equal(delegatedDecisionRow([{...row,owner:{...row.owner,conversationId:'other'}}],t,a),null);
+  assert.equal(delegatedDecisionRow(rows,{...t,executionThreadId:null},a),null);
+  assert.equal(delegatedDecisionRow(rows,{...t,status:'cancelled'},a),null);
+  assert.equal(delegatedDecisionRow(rows,{...t,resultData:{archivedAtMs:20}},a),null);
+});
+
+
+test('delegated PR card uses existing exact-checkout action and refuses stale offers or host changes', async () => {
+  const head='a'.repeat(40), checkout={repo:'fixture/deck',root:'/fixture',branch:'fix/one',generation:1};
+  const shown={mode:'decision_card',replySeq:1,checkout,decision:{key:'k',kind:'pull_request',context:'Prepared',question:'Open PR?',head,turns:0,dismissible:true,cancellable:false}};
+  let live=shown, hostId='h1';const calls=[];
+  const raw={host:{connection:{get:()=>({status:{kind:'connected',hostId}})}},call:async(cmd,args)=>{calls.push({cmd,args});return cmd==='room_reply_decision'?live:{message:'Opened.'};}};
+  const backend=guardWorkspaceTaskBackend({verifiedHostId:'h1'},raw);
+  live={...shown,decision:{...shown.decision,key:'newer'}};
+  await assert.rejects(actOnDecision(backend,'worker',shown,false),/changed/);
+  assert.equal(calls.filter(c=>c.cmd==='room_thread_git_action').length,0);
+  live=shown;hostId='h2';await assert.rejects(actOnDecision(backend,'worker',shown,false),/Reconnect/);
+  assert.equal(calls.filter(c=>c.cmd==='room_thread_git_action').length,0);
+  hostId='h1';assert.equal(await actOnDecision(backend,'worker',shown,false),'Opened.');
+  assert.deepEqual(calls.filter(c=>c.cmd==='room_thread_git_action'),[{cmd:'room_thread_git_action',args:{id:'worker',action:{kind:'open_pull_request',expected:{...checkout,head}}}}]);
 });

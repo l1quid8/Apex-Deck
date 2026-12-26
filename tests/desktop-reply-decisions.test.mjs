@@ -361,3 +361,47 @@ test('the pull request card in the assistant conversation ships, cancels and rep
     await shot('assistant-ship-refused');
   `, { plugins: [fixture] });
 });
+
+const delegatedPrFixture = {
+  name: 'delegated-pr-decision', enforce: 'pre',
+  transform(_code, id) {
+    if (!id.endsWith('/src/App.tsx')) return;
+    return `import React from 'react';
+import { HandoffPullRequestDecision } from './HandoffPullRequestDecision';
+const head='a'.repeat(40);
+const checkout={repo:'example/deck',branch:'fix/relay',root:'/fixture',generation:1};
+const task={id:'task-1',revision:1,executionThreadId:'worker-room',lineage:{project:{hostId:'project-host'}}};
+let identity='project-host', key='offer-a', kind='pull_request', visible=true;
+const calls=[]; const backend={host:{connection:{get:()=>({status:{kind:'connected',hostId:identity}})}},call:async(cmd,args)=>{
+ calls.push({cmd,args});
+ if(cmd==='room_reply_decision')return {mode:'decision_card',replySeq:1,checkout,decision:visible?{key,head,kind,context:'Prepared work',question:'Open a pull request?',primary:'Open pull request',turns:0,dismissible:true,cancellable:false}:null};
+ if(cmd==='room_thread_git_action'){visible=false;return {message:'Pull request opened.'};}
+ if(cmd==='room_reply_decision_dismiss')return {};
+ throw new Error('unexpected call');
+}};
+window.prFixture={calls,stale:()=>{key='offer-b';},wrongHost:()=>{identity='other-host';},restore:()=>{identity='project-host';},mergeOnly:()=>{kind='merge';},hide:()=>{visible=false;}};
+export function App(){const [rev,setRev]=React.useState(1);React.useEffect(()=>{window.prFixture.refresh=()=>setRev(r=>r+1);},[]);return <main className="rail"><HandoffPullRequestDecision task={{...task,revision:rev}} backend={backend}/></main>;}`;
+  },
+};
+
+test('delegated Open PR card appears without a numbered PR; explicit click uses the exact worker and current checkout', async () => {
+  await withAppearanceApp('delegated-pr-decision', String.raw`
+    await until("!!document.querySelector('.assistant-handoff-pr .reply-decision')");
+    const writes=()=>run("window.prFixture.calls.filter(c=>c.cmd==='room_thread_git_action')");
+    assert.equal((await writes()).length,0,'display never opens a PR');
+    await run("window.prFixture.stale(); document.querySelector('.assistant-handoff-pr .primary').click()");
+    await until("document.querySelector('.assistant-handoff-pr [role=alert]')?.textContent.includes('changed')");
+    assert.equal((await writes()).length,0,'stale card cannot open a PR');
+    await until("!!document.querySelector('.assistant-handoff-pr .primary') && !document.querySelector('.assistant-handoff-pr .primary').disabled");
+    await run("window.prFixture.wrongHost(); document.querySelector('.assistant-handoff-pr .primary').click()");
+    await until("document.body.textContent.includes('Reconnect the owning machine') || !document.querySelector('.assistant-handoff-pr .primary')");
+    assert.equal((await writes()).length,0,'changed host cannot open a PR');
+    await run("window.prFixture.restore(); window.prFixture.refresh()");
+    await until("!!document.querySelector('.assistant-handoff-pr .primary')");
+    await run("document.querySelector('.assistant-handoff-pr .primary').click()");
+    await until("document.body.textContent.includes('Pull request opened.')");
+    const actions=await writes(); assert.equal(actions.length,1);
+    assert.equal(actions[0].args.id,'worker-room');
+    assert.deepEqual(actions[0].args.action,{kind:'open_pull_request',expected:{repo:'example/deck',branch:'fix/relay',root:'/fixture',generation:1,head:'a'.repeat(40)}});
+  `,{plugins:[delegatedPrFixture]});
+});

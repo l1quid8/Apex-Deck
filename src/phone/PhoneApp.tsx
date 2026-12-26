@@ -58,6 +58,7 @@ import { assistantIdentityKey } from "../assistantIdentity";
 import { assistantDisplayName } from "../assistantName";
 import { ApexAgentSources } from "../ApexAgentSources";
 import { ApexAgentAll } from "../ApexAgentAll";
+import { delegatedDecisionRow } from "../workspaceTasks";
 import "../apex-agent-dock.css";
 import { PhoneAssistantEditor, PhoneAssistantRoster, type EditorTarget } from "./PhoneAssistantRoster";
 import { usePersonalAssistants } from "../usePersonalAssistants.ts";
@@ -4460,7 +4461,7 @@ export function PhoneApp() {
                 render: (button, disabled, header, banner) => <VoiceCall voice={phoneVoice} hostId={alfredHostRoute} roomId={alfredRoomId} who={alfredCallWho}
                   machine={alfredHost.machine.name} link={alfredHost.voice} canSetUp disabled={disabled} Sheet={Sheet} button={button} header={header} banner={banner} inHeaderBanner/>,
               } : undefined}
-              workspaces={workspaces} delegatedTasks={handoffTasks} onOpenProjectTask={openHandoffTask}
+              workspaces={workspaces} delegatedTasks={handoffTasks} decisionBackendForTask={task => { const row = delegatedDecisionRow(taskRows, task, personalRef); return row && phoneHost(row.routeHostId)?.supports("phone_thread_git_v1") ? taskBackend(row) : null; }} onOpenProjectTask={openHandoffTask}
               phoneTasks={{ count: waitingTaskCount, onOpen: () => { tasksReturn.current = "alfred"; setOpenId(null); setTab("tasks"); } }}
               onOpenQuestion={personalRef ? target => setQuestionLink({ ...target, assistant: personalRef }) : undefined}
               offlineWorkspaceIds={assistantProjects.filter(project => project.link?.status !== 'online' || !project.allowed || !!assistantRegistryErrors[project.workspace.id]).map(project => project.workspace.id)}
