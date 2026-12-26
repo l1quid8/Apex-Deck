@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 jobs:
-  capacity:
+  journal:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
@@ -18,12 +18,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked -p apex-provenance --lib --bins
-      - shell: bash
+      - if: runner.os != 'Windows'
+        shell: bash
         run: |
-          cp crates/apex-provenance/src/lib.rs new.rs
-          export SHARED=$(mktemp -d); [ "$RUNNER_OS" = Windows ] && export SHARED=$(cygpath -m "$SHARED")
-          for v in new old; do
-            [ $v = old ] && src=bench/old_lib.rs || src=new.rs
-            cat $src bench/limit.rs > crates/apex-provenance/src/lib.rs
-            echo "BENCH == $v"; MODE=$v cargo test --release --locked -p apex-provenance --lib limit_probe -- --nocapture
-          done
+          sed -i.bak 's/self.must_rewrite = true)?;/())?;/' crates/apex-provenance/src/main_unix.rs
+          if cargo test --locked -p apex-provenance --bins disk_error; then echo "PROBE old code passes"; else echo "PROBE old code fails"; fi
