@@ -292,9 +292,6 @@ manager_tree() {
 cmd_update() {
   (( $# <= 1 )) || usage
   require_host
-  # Only Nightly has a Linux feed to download from.
-  [[ $CHANNEL == nightly || $# == 1 ]] ||
-    die "download and extract the newer $PRODUCT installer, then run: sudo $0 update EXTRACTED_BUNDLE"
   local manager tree
   manager=$(manager_tree)
   WORK=$(work_dir)
@@ -302,7 +299,7 @@ cmd_update() {
   if (( $# )); then
     copy_release "$1" "$WORK"
   else
-    python3 -I "$manager/resources/linux/fetch-nightly.py" "$WORK" "$ARCH"
+    python3 -I "$manager/resources/linux/fetch-nightly.py" "$WORK" "$ARCH" "$CHANNEL"
   fi
   tree=$(stage "$manager" "$WORK")
   [[ -f $tree/resources/linux/fetch-nightly.py ]] || die "candidate predates the protected updater."

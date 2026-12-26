@@ -347,12 +347,12 @@ fn metadata(
                 .map_err(|e| e.to_string())?;
         }
     }
-    let copied = crate::linux_activation::VerifiedCandidate::verify(
-        &candidate.descriptor().tree,
-        &root.join("manifest.json"),
-        &root.join("manifest.sig"),
-        &root.join("payload.tar"),
-    )?;
+    // Going back to it later must not depend on the keys listed by then.
+    let signer = root.join(crate::linux_activation::SIGNER);
+    if !signer.try_exists().map_err(|e| e.to_string())? {
+        write_protected(&signer, candidate.signer(), 0o600)?;
+    }
+    let copied = crate::linux_activation::VerifiedCandidate::verify_retained(&candidate.descriptor().tree, &root)?;
     if copied.descriptor() != candidate.descriptor() {
         return Err("Persisted service metadata differs from verified candidate".into());
     }
@@ -470,7 +470,7 @@ pub fn restore_recorded(rollback: bool) -> Result<(), String> {
     let selected = history.target(action)?;
     let dir = root.join("releases").join(&selected.manifest_sha256);
     let (manifest, signature, archive) = (dir.join("manifest.json"), dir.join("manifest.sig"), dir.join("payload.tar"));
-    let candidate = crate::linux_activation::VerifiedCandidate::verify(&selected.tree, &manifest, &signature, &archive)?;
+    let candidate = crate::linux_activation::VerifiedCandidate::verify_retained(&selected.tree, &dir)?;
     // Authorization is repeated after taking the service transaction lock.
     orchestration(&candidate, &manifest, &signature, &archive, action)
 }

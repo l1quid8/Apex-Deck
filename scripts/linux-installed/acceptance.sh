@@ -199,13 +199,17 @@ PY
   kept_approvals() {
     [[ -z "$(comm -23 "$WORK/approvals" <(approvals))" ]] || fail "$1 lost earlier approvals"
   }
+  # Two builds, not one app under two numbers.
+  app_hash() { tar -xOf "$1/release/payload.tar" resources/app.asar | sha256sum | cut -d' ' -f1; }
+  daemon_hash() { tar -xOf "$1/release/payload.tar" resources/bin/apex-daemon | sha256sum | cut -d' ' -f1; }
+  [[ "$(app_hash "$FIRST")" != "$(app_hash "$NEXT")" && "$(daemon_hash "$FIRST")" != "$(daemon_hash "$NEXT")" ]] || fail "the update is the same build"
   first_id=$(sha256sum "$FIRST/release/manifest.json" | cut -d' ' -f1)
   next_id=$(sha256sum "$NEXT/release/manifest.json" | cut -d' ' -f1)
   [[ $first_id != "$next_id" && $(selected_release) == "$first_id" ]] || fail "unexpected initial release"
   if [[ $SLUG == apex-deck ]]; then
-    # Stable has no feed: it says how to update and changes nothing.
-    if "$ADMIN" update >/tmp/apex-acceptance-no-bundle.log 2>&1; then fail "Stable updated without a bundle"; fi
-    grep -q 'update EXTRACTED_BUNDLE' /tmp/apex-acceptance-no-bundle.log || fail "wrong Stable update instructions"
+    # The latest published release is no update for this one: it has no
+    # installer, or one this broker's throwaway key never signed.
+    if "$ADMIN" update >/tmp/apex-acceptance-no-bundle.log 2>&1; then fail "Stable accepted a release that isn't an update for it"; fi
     [[ $(selected_release) == "$first_id" ]] || fail "refused update changed the selected release"
   fi
   "$ADMIN" update "$NEXT"
@@ -214,7 +218,10 @@ PY
   if "$ADMIN" update "$FIRST" > /tmp/apex-acceptance-downgrade.log 2>&1; then
     fail "update accepted an older build"
   fi
-  grep -q 'highest accepted release' /tmp/apex-acceptance-downgrade.log || fail "wrong downgrade refusal"
+  # Stable's update changed the signing key and no longer lists the old one.
+  refusal='highest accepted release'
+  [[ $SLUG != apex-deck ]] || refusal='Invalid release signature'
+  grep -q "$refusal" /tmp/apex-acceptance-downgrade.log || fail "wrong downgrade refusal"
   [[ $(selected_release) == "$next_id" ]] || fail "downgrade refusal changed the selected release"
   "$ADMIN" rollback
   [[ $(selected_release) == "$first_id" ]] || fail "rollback did not restore the first release"

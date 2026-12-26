@@ -46,9 +46,13 @@ impl Descriptor {
 
 /// A candidate can only be constructed by independently authenticated manifest
 /// verification and a complete immutable-tree check. Caller JSON is not proof.
+/// Where a kept release says which public key signed it, in 32 bytes.
+pub(crate) const SIGNER: &str = "publisher.key";
+
 pub struct VerifiedCandidate {
     descriptor: Descriptor,
     manifest: crate::linux_install::LinuxReleaseManifest,
+    signer: Vec<u8>,
 }
 impl VerifiedCandidate {
     pub fn verify(
@@ -56,6 +60,28 @@ impl VerifiedCandidate {
         manifest_path: &Path,
         signature_path: &Path,
         archive_path: &Path,
+    ) -> Result<Self, String> {
+        Self::verify_signed(tree, manifest_path, signature_path, archive_path, None)
+    }
+
+    /// A release this computer installed before, from what it kept in `dir`:
+    /// also when this build no longer lists the key that signed it then.
+    pub(crate) fn verify_retained(tree: &Path, dir: &Path) -> Result<Self, String> {
+        let file = dir.join(SIGNER);
+        let recorded = match file.try_exists().map_err(|e| e.to_string())? {
+            true => Some(crate::io::root_file_limit(&file, 32)?),
+            // Kept by a version that didn't record it.
+            false => None,
+        };
+        Self::verify_signed(tree, &dir.join("manifest.json"), &dir.join("manifest.sig"), &dir.join("payload.tar"), recorded.as_deref())
+    }
+
+    fn verify_signed(
+        tree: &Path,
+        manifest_path: &Path,
+        signature_path: &Path,
+        archive_path: &Path,
+        recorded: Option<&[u8]>,
     ) -> Result<Self, String> {
         use sha2::{Digest, Sha256};
         for path in [tree, manifest_path, signature_path, archive_path] {
@@ -72,7 +98,7 @@ impl VerifiedCandidate {
         if !archive.metadata().map_err(|e| e.to_string())?.is_file() {
             return Err("Expected a protected regular archive".into());
         }
-        let manifest = crate::linux_install::verify_release(&bytes, &signature, &mut archive)?;
+        let (manifest, signer) = crate::linux_install::release_signer(&bytes, &signature, &mut archive, recorded)?;
         crate::linux_install::validate_tree(tree, &manifest)?;
         let descriptor = Descriptor {
             tree: tree.into(),
@@ -84,10 +110,15 @@ impl VerifiedCandidate {
         Ok(Self {
             descriptor,
             manifest,
+            signer,
         })
     }
     pub fn descriptor(&self) -> &Descriptor {
         &self.descriptor
+    }
+    /// The public key that signed it.
+    pub(crate) fn signer(&self) -> &[u8] {
+        &self.signer
     }
     pub fn manifest(&self) -> &crate::linux_install::LinuxReleaseManifest {
         &self.manifest
