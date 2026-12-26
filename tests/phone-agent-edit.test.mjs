@@ -6,7 +6,7 @@ import fs from 'node:fs';
 // writes the fields the sheet shows and keeps the rest, a name another agent answers to is refused, and
 // the agent list ends up exactly as the sheet left it.
 const mod = await import(new URL('../src/phone/agentEdit.ts', import.meta.url).href);
-const { agentAccessChoices, agentDraft, agentFromDraft, agentModels, agentProblem, agentReasoning, agentTemplateDraft, agentTool, mergeAgentDraft, removeAgent, saveAgentDraft, upsertAgent } = mod;
+const { agentAccessChoices, agentDraft, agentFromDraft, agentModels, agentProblem, agentReasoning, agentSources, agentStart, agentTemplateDraft, agentTool, mergeAgentDraft, removeAgent, saveAgentDraft, upsertAgent } = mod;
 const { accessOptions } = await import(new URL('../src/accessChange.ts', import.meta.url).href);
 
 const agent = (over = {}) => ({
@@ -279,4 +279,58 @@ test('merging without a starting draft writes everything, which is what a new ag
   assert.match(built.id, /^agent-[0-9a-f-]{36}$/);
   const recreated = agentFromDraft(template, { ...agentTemplateDraft(template), name: 'Scout' }, { editing: null, others: [], appearance: null });
   assert.notEqual(recreated.id, built.id);
+});
+
+test('a new API agent keeps the key and picture settings of the saved agent it starts from', () => {
+  const saved = agent({ id: 'venice', display_name: 'Venice', access: 'full', effort: null, media: { aspect_ratio: '16:9' },
+    backend: { kind: 'open_ai_compatible', base_url: 'https://api.venice.ai/api/v1', model: 'flux', api_key_env: 'VENICE_API_KEY' } });
+  // What the machine lists for talk-only chats: no key name, no picture settings, always Read only.
+  const listed = { ...saved, access: 'read', media: null, backend: { ...saved.backend, api_key_env: null } };
+  const start = agentStart(listed, [saved]);
+  const change = { id: null, template: start.template, initial: start.initial, draft: { ...start.draft, name: 'Painter' }, appearance: null };
+  const made = saveAgentDraft([saved], change).at(-1);
+  assert.equal(made.display_name, 'Painter');
+  assert.equal(made.backend.api_key_env, 'VENICE_API_KEY');
+  assert.deepEqual(made.media, { aspect_ratio: '16:9' });
+  // The sheet opened on Read only, so that is what it saves, not the Full access it was copied from.
+  assert.equal(start.draft.access, 'read');
+  assert.equal(made.access, 'read');
+  assert.equal(saveAgentDraft([saved], { ...change, draft: { ...change.draft, access: 'full' } }).at(-1).access, 'full');
+  // An agent the machine lists but the saved list lacks still works, from the row itself.
+  assert.equal(agentStart(listed, []).template, listed);
+});
+
+const venice = (edit = {}) => agent({ id: 'venice', display_name: 'Venice', access: 'full', effort: null, media: { aspect_ratio: '16:9' },
+  backend: { kind: 'open_ai_compatible', base_url: 'https://api.venice.ai/api/v1', model: 'flux', api_key_env: 'MY_API_KEY' }, ...edit });
+
+test('a new agent can start from any saved agent, picture agents included', () => {
+  const found = { profile: agent({ id: 'codex' }), ok: true, reason: null };
+  const refused = { profile: agent({ id: 'gone' }), ok: false, reason: 'Not installed' };
+  const rows = agentSources([venice(), agent()], [found]);
+  assert.deepEqual(rows.map((row) => row.id), ['venice', 'claude'], 'the saved agents, not the talk-only list');
+  assert.deepEqual(rows.map((row) => row.access), ['read', 'read'], 'each opens at Read only');
+  assert.deepEqual(agentSources([], [found, refused]).map((row) => row.id), ['codex'], 'a machine with none offers the tools it found');
+  assert.deepEqual(agentSources([], null), []);
+});
+
+test('a copy is refused once the agent it came from sends its key somewhere else', () => {
+  const start = agentStart({ ...venice(), access: 'read' }, [venice()]);
+  const change = { id: null, template: start.template, initial: start.initial, draft: { ...start.draft, name: 'Painter' }, appearance: null };
+  const at = (backend) => venice({ backend: { ...venice().backend, ...backend } });
+  // The desktop moved Venice to another provider and saved that provider's key under the same name.
+  assert.match(saveAgentDraft([at({ base_url: 'https://api.example.com/v1' })], change), /another provider or key/);
+  assert.match(saveAgentDraft([at({ api_key_env: 'OTHER_API_KEY' })], change), /another provider or key/);
+  assert.match(saveAgentDraft([], change), /was deleted/, 'deleted, so nothing says whose key that is');
+  // Its model, name or a slash at the end say nothing about the key.
+  for (const same of [at({ model: 'sora' }), at({ base_url: 'https://api.venice.ai/api/v1/' }), venice({ display_name: 'Renamed' })])
+    assert.equal(typeof saveAgentDraft([same], change), 'object');
+  // A coding agent has no key to mix up.
+  const codex = agentStart(agent(), []);
+  assert.equal(typeof saveAgentDraft([], { id: null, template: codex.template, initial: codex.initial, draft: { ...codex.draft, name: 'Scout' }, appearance: null }), 'object');
+});
+
+test('Standard speed is saved as Standard, not as Default', () => {
+  const saved = agent();
+  const built = agentFromDraft(saved, { ...agentDraft(saved), speed: 'standard' }, { editing: saved.id, others: [] });
+  assert.equal(built.speed, 'standard');
 });

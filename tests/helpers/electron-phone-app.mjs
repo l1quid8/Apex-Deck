@@ -38,9 +38,9 @@ function machineInPage(address, welcome, saved, extra) {
       close() {},
       send(line) {
         const { id, cmd, args } = JSON.parse(line);
-        setTimeout(() => {
+        setTimeout(async () => {
           if (!commands[cmd]) host.unknown.push(cmd);
-          try { host.hear({ id, ok: commands[cmd](args ?? {}) ?? null }); } catch (error) { host.hear({ id, err: String(error) }); }
+          try { const answer = commands[cmd](args ?? {}); host.hear({ id, ok: (answer instanceof Promise ? await answer : answer) ?? null }); } catch (error) { host.hear({ id, err: String(error) }); }
         });
       },
     });
@@ -53,7 +53,8 @@ function machineInPage(address, welcome, saved, extra) {
 /**
  * Run `scenario` (source text for the body of an async function) against the real phone app in
  * Electron, paired with one machine. `machine` is what that machine holds: `session`, `rooms` by id
- * and `capabilities`; `commands(host)` answers daemon commands of the test's own.
+ * and `capabilities`; `commands(host)` answers daemon commands of the test's own,
+ * at once or with a promise.
  * Inside the scenario: win, run(code), until(code), sleep(ms), shot(name), box, open(title),
  * type(text), send(), press(scope, label), calls() for what the machine was asked, and assert.
  */
