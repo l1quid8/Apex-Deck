@@ -646,7 +646,19 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         await wait(()=>!!document.querySelector('[data-message-id="page-427"] > article.is-highlighted'));
         assert.equal(await run(()=>getComputedStyle(document.querySelector('[data-message-id="page-427"] > article')).animationName),'msg-highlight');
         await run(()=>{window.fixture.focusTask=null;window.fixture.render()});
+        await run(()=>{
+          const f=window.fixture;
+          const messages=f.personal.assistant.messages.map(m=>m.id==='page-500'?{...m,text:'Expanded last reply. '.repeat(24)}:m);
+          f.setTranscript(messages,[]);
+        });
+        await wait(()=>document.querySelector('[data-message-id="page-500"]')?.textContent.includes('Expanded last reply.'));
+        await run(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
         assert.equal(await run(countRows),74);
+        assert.ok(await run(()=>{
+          const row=document.querySelector('[data-message-id="page-427"] > article').getBoundingClientRect();
+          const panel=document.querySelector('.apex-agent-tabpanel').getBoundingClientRect();
+          return row.bottom>panel.top && row.top<panel.bottom;
+        }),'the older reply is visible after opening it from Work');
         await run(()=>{
           const f=window.fixture;
           f.personal.ref={hostId:'paged-2',assistantId:'b'};

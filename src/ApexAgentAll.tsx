@@ -441,8 +441,25 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   const [reported, setReported] = useState<Record<string, TaskSummary[]>>({});
   const [noticesSeenThrough, setNoticesSeenThrough] = useState(0);
   const scroller = useRef<HTMLDivElement | null>(null);
-  const composerShell=useRef<HTMLFormElement|null>(null);
-  useEffect(()=>{const el=composerShell.current;if(!el||!embedded||typeof ResizeObserver==='undefined')return;const place=()=>{const workspace=el.closest<HTMLElement>('.assistant-workspace');if(workspace)workspace.style.setProperty('--assistant-browser-bottom',`${el.getBoundingClientRect().height+12}px`);};place();const watch=new ResizeObserver(place);watch.observe(el);return()=>watch.disconnect();},[embedded]);
+  const hasComposer = watched.length > 0 || !!selectedTaskContext || !!assistant;
+  const composerShell = useRef<HTMLFormElement | null>(null);
+  useLayoutEffect(() => {
+    const form = composerShell.current;
+    if (!embedded || !hasComposer || !form) return;
+    const workspace = form.closest<HTMLElement>('.assistant-workspace');
+    if (!workspace) return;
+    const place = () => {
+      const height = form.getBoundingClientRect().height;
+      if (height) workspace.style.setProperty('--assistant-browser-bottom', `${height + 12}px`);
+    };
+    place();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(place);
+    observer?.observe(form);
+    return () => {
+      observer?.disconnect();
+      workspace.style.removeProperty('--assistant-browser-bottom');
+    };
+  }, [embedded, hasComposer]);
   const composerInput = useRef<HTMLTextAreaElement | null>(null);
   const composerMenu = useRef<ComposerMenuHandle | null>(null);
   const composerTools = useRef<ApexAgentComposerToolsHandle | null>(null);
@@ -543,6 +560,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       }
     }
   };
+  const panelOwnsScroll = embedded || phoneTab;
   const bottom = useRef<HTMLDivElement | null>(null);
   const isPinnedToBottom = useRef(savedScroll.chat === null);
   const focusId = embedded && assistant && focusTask ? personalEntries.find(entry =>
@@ -562,19 +580,19 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     if (stateRef.current.view !== 'chat') return;
     if (isPinnedToBottom.current) {
       if (scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
-      if (!phoneTab) bottom.current?.scrollIntoView?.({ block: 'end' });
+      if (!panelOwnsScroll) bottom.current?.scrollIntoView?.({ block: 'end' });
     }
-  }, [historyScope, entries.length, entries.at(-1)?.message.id, findings.length, assistant?.messages?.length, assistant?.tasks?.length, pendingReply?.id, pendingReplies.length, pendingCount, seenMessageId, phoneTab, streaming]);
+  }, [historyScope, entries.length, entries.at(-1)?.message.id, findings.length, assistant?.messages?.length, assistant?.tasks?.length, pendingReply?.id, pendingReplies.length, pendingCount, seenMessageId, panelOwnsScroll, streaming]);
   useEffect(() => {
     const el = scroller.current;
-    if (!phoneTab || !el || typeof ResizeObserver === 'undefined') return;
+    if (!panelOwnsScroll || waitingForHistory || !el || typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => {
-      if (stateRef.current.view === 'chat' && isPinnedToBottom.current) el.scrollTop = el.scrollHeight;
+      if (stateRef.current.view === 'chat' && isPinnedToBottom.current && el.clientHeight) el.scrollTop = el.scrollHeight;
     });
     observer.observe(el);
     if (el.firstElementChild) observer.observe(el.firstElementChild);
     return () => observer.disconnect();
-  }, [phoneTab]);
+  }, [panelOwnsScroll, waitingForHistory]);
   // Returning to a view puts its list back where it was; a detail always starts at the top.
   useLayoutEffect(() => {
     const el = scroller.current;
@@ -612,7 +630,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     if (focusId) {
       const el = scroller.current?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(focusId)}"] > article`);
       if (el) {
-        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        el.scrollIntoView({ block: 'center' });
         el.classList.add('is-highlighted');
         setTimeout(() => el.classList.remove('is-highlighted'), 1500);
         onFocusHandled?.();
@@ -1129,7 +1147,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       const current = stateRef.current;
       if (current.view === 'tasks' && current.selectedKey) return;
       if (current.view === 'chat') {
-        if (waitingForHistory) return;
+        if (waitingForHistory || el.clientHeight === 0) return;
         const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 40;
         // WKWebView also scrolls when the composer resizes or the transcript grows.
         // Keep following the reply until a scroll gesture actually leaves the bottom.
@@ -1351,7 +1369,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       {!!monitors.length && !!unwatched.length && entries.length === 0 && <p className="apex-agent-muted">Not watching yet: {unwatched.map((workspace) => workspace.name).join(', ')}.</p>}
       </> : view === 'tasks' ? tasksSlot : notificationsSlot}
       {shownTasks}
-      <div ref={bottom} />
+      {!panelOwnsScroll && <div ref={bottom} />}
     </div></div>
     {/* Over the whole popup, not inside the scrolling transcript. */}
     {panelOpen && personal && (phoneTab
@@ -1362,7 +1380,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       : <div className="apex-agent-panels-sheet">
       <PersonalPanels onOpenBrowser={onOpenBrowser ? () => { setPanelOpen(null); onOpenBrowser(); } : undefined} key={panelOpen} lane={personal} initial={panelOpen} onClose={() => setPanelOpen(null)} />
     </div>)}
-    {(!!watched.length || !!selectedTaskContext || !!assistant) && <form ref={composerShell} className={embedded?`composer assistant-thread-composer${tldr?' tldr':''}${planOn?' plan':''}`:`apex-agent-all-composer${phone ? ` ph-composer${tldr?' tldr':''}${planOn?' plan':''}` : ''}`} onSubmit={send} hidden={!embedded && view !== 'chat'}>
+    {hasComposer && <form ref={composerShell} className={embedded?`composer assistant-thread-composer${tldr?' tldr':''}${planOn?' plan':''}`:`apex-agent-all-composer${phone ? ` ph-composer${tldr?' tldr':''}${planOn?' plan':''}` : ''}`} onSubmit={send} hidden={!embedded && view !== 'chat'}>
       {embedded&&<VoiceCallBar settings={voice.settings} candidates={voice.candidates} who={voice.who}/>}
       {selectedTaskContext && <div className="assistant-composer-heading"><strong>{selectedTaskContext.project} · {selectedTaskContext.label}</strong><button type="button" onClick={() => { setDraftTaskContext(null); setFocus(null); setDraftFallback(null); onClearTaskContext?.(); }}>New message</button></div>}
       <ApexAgentReplyQuote quotes={replyQuotes} onClear={() => setReplyQuotes([])} onRemove={(index) => setReplyQuotes((list) => list.filter((_, i) => i !== index))} />
