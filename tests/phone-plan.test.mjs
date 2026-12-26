@@ -1,0 +1,52 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { actionMessage, localMinute, planFor, resultOf, titleChoices } from "../src/phone/phonePlan.ts";
+
+test("phone review binds a local wall-clock minute to one future instant, including DST transitions", () => {
+  const original = process.env.TZ;
+  try {
+    process.env.TZ = "America/Los_Angeles";
+    const now = Date.parse("2030-01-01T00:00:00Z");
+    const spring = planFor("calendar", "  Project check-in  ", "2030-03-10T03:10", now);
+    assert.deepEqual(spring, {
+      title: "Project check-in", kind: "calendar", timestamp: Date.parse("2030-03-10T10:10:00Z"), utcOffsetMinutes: -420,
+    });
+    assert.equal(localMinute(new Date(spring.timestamp)), "2030-03-10T03:10");
+    assert.match(planFor("reminder", "Morning", "2030-03-10T02:10", now), /exists/);
+    assert.match(planFor("alarm", "Morning", "2030-11-03T01:50", now), /twice/);
+    assert.match(planFor("alarm", "Past", "2029-01-01T00:00", now), /future/);
+    for (const title of ["", "a".repeat(121), "Bad\ntitle"]) {
+      assert.equal(typeof planFor("calendar", title, "2030-03-10T03:10", now), "string");
+    }
+    process.env.TZ = "Asia/Kolkata";
+    assert.equal(planFor("calendar","Meeting","2030-03-10T03:10",now).utcOffsetMinutes,330);
+  } finally {
+    if (original === undefined) delete process.env.TZ;
+    else process.env.TZ = original;
+  }
+});
+
+test("only an explicit chat text choice can prefill the review title", () => {
+  const choices = titleChoices([
+    {id:"system",role:"system",kind:"chat",text:"machine note"},
+    {id:"ok",role:"assistant",kind:"approval",text:"Approve something"},
+    {id:"recent",role:"human",kind:"chat",text:"Project planning\n\nAttached file: /local/only"},
+    {id:"file",role:"human",kind:"chat",text:"Attached file: /local/only"},
+    {id:"reply",role:"assistant",kind:"chat",text:"Draft headline\nMore context"},
+  ]);
+  assert.deepEqual(choices,[{id:"reply",title:"Draft headline"},{id:"recent",title:"Project planning"}]);
+});
+
+test("a denial, locked phone or ambiguous native response cannot claim success", () => {
+  for (const value of [true, undefined, null, {success:true}, {state:"scheduled"}, {status:"saved"}]) {
+    assert.equal(resultOf(value), "unknown");
+  }
+  for (const state of ["denied", "waiting", "busy", "unsupported", "invalid", "noDestination", "cancelled", "unknown"]) {
+    assert.equal(resultOf({state}),state);
+    assert.doesNotMatch(actionMessage(state, "alarm"),/Alarm scheduled/);
+  }
+  assert.match(actionMessage("waiting","calendar"), /Unlock/);
+  assert.match(actionMessage("denied","reminder"), /Settings/);
+  assert.match(actionMessage("unknown","calendar"), /verify/);
+  assert.match(actionMessage(resultOf({state:"saved"}),"alarm"),/Alarm scheduled/);
+});

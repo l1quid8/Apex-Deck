@@ -53,6 +53,8 @@ function fixture(storage = new Map(), options = {}) {
     participants: () => [{ id: "null", display_name: "Null" }],
     roomTitle: options.roomTitle,
     personalAssistant: options.personalAssistant,
+    callAvailable: options.callAvailable,
+    restoreCapture: options.restoreCapture,
     onScreen: () => screen,
     storage: {
       getItem: (k) => storage.get(k) ?? null,
@@ -60,16 +62,17 @@ function fixture(storage = new Map(), options = {}) {
     },
     keepAwake: (on) => awake.push(on),
     now: () => now,
-    openAudio: async () => ({
+    openAudio: options.openAudio ?? (async () => ({
       mute() {},
       play() {},
       segmentEnd() {},
       flush() {},
       close() {},
       echoCancellation: true,
-    }),
+    })),
     playSample: options.playSample,
-    connect: async (_l, _r, cb, audio) => {
+    connect: async (_l, _r, cb, audio, error) => {
+      options.capture?.({ cb, audio, error });
       event = cb;
       audioIn = audio;
       return {
@@ -301,4 +304,171 @@ test("Read aloud refuses during a call instead of talking over it", async () => 
   const f = fixture();
   await f.voice.controller.start(f.scope);
   assert.throws(() => f.voice.readAloud("h", "r", "Hi"), /End the voice call/);
+});
+
+test("backgrounding keeps the connected call muted and only a fresh resume can restore capture", async () => {
+  const media = [], muted = [];
+  let captures = 0;
+  const f = fixture(new Map(), {
+    restoreCapture: async () => { captures++; return true; },
+    openAudio: async () => ({
+      mute: on => muted.push(on), play() {}, flush() {}, segmentEnd() {}, close: () => media.push("closed"),
+      echoCancellation: true,
+    }),
+  });
+  await f.voice.controller.start(f.scope);
+  f.event({ type: "ready", voices: ["am_adam", "am_michael"] });
+  const initial = f.voice.controller.getState().startedAt;
+  f.voice.signal("background");
+  assert.equal(f.voice.view().hold.ready, false);
+  assert.equal(muted.at(-1), true);
+  assert.equal(f.awake.at(-1), false);
+  assert.deepEqual(media, []);
+  f.event({ type: "transcript", utteranceId: "late", text: "late frame" });
+  await tick();
+  assert.deepEqual(f.posts, []);
+  await f.voice.resume();
+  assert.equal(captures, 0);
+  f.voice.signal("foreground");
+  assert.equal(f.voice.view().hold.ready, true);
+  assert.equal(f.voice.controller.getState().muted, true);
+  await Promise.all([f.voice.resume(), f.voice.resume()]);
+  assert.equal(captures, 1);
+  assert.equal(f.voice.view().hold, undefined);
+  assert.equal(muted.at(-1), false);
+  assert.equal(f.voice.controller.getState().startedAt, initial);
+  assert.equal(f.sent.filter(e => e.type === "start").length, 1);
+  await f.voice.controller.end();
+  assert.deepEqual(media, ["closed"]);
+});
+
+test("lock, interruption and an audio device change stop input and reject late callbacks from the old session", async () => {
+  for (const signal of ["locked", "interrupt", "deviceChanged"]) {
+    const peers = [];
+    let input = 0, closed = 0;
+    const f = fixture(new Map(), {
+      capture: peer => peers.push(peer),
+      openAudio: async () => {
+        input++;
+        return {mute() {},play() {},flush() {},segmentEnd() {},close: () => closed++,echoCancellation:true};
+      },
+    });
+    await f.voice.controller.start(f.scope);
+    f.event({ type: "ready", voices: ["am_adam", "am_michael"] });
+    const first = f.sent.find(e => e.type === "start");
+    f.voice.signal(signal);
+    assert.equal(closed, 1);
+    assert.deepEqual(f.voice.controller.getState().scope, f.scope);
+    assert.equal(f.voice.controller.getState().muted, true);
+    if (signal !== "deviceChanged") {
+      await f.voice.resume();
+      assert.equal(input, 1);
+      f.voice.signal(signal === "interrupt" ? "interruptionEnded" : "foreground");
+    }
+    assert.equal(input, 1);
+    await f.voice.resume();
+    assert.equal(input, 2);
+    const next = f.sent.filter(e => e.type === "start").at(-1);
+    assert.notEqual(next.callId, first.callId);
+    peers[0].cb({...first,type:"transcript",utteranceId:"old",text:"should not send"});
+    peers[0].error(Error("old disconnect"));
+    peers[1].cb({...next,type:"ready",voices:["am_adam","am_michael"]});
+    await tick();
+    assert.equal(f.voice.controller.getState().status, "listening");
+    assert.deepEqual(f.posts, []);
+    await f.voice.controller.end();
+    f.voice.signal("foreground");
+    await f.voice.resume();
+    assert.equal(input, 2);
+    assert.equal(f.voice.controller.getState().status, "off");
+  }
+});
+
+test("an offline Alfred call waits for the same owner and never resumes on an unrelated host", async () => {
+  let owner = "server";
+  const f = fixture(new Map(), {
+    personalAssistant: () => ({
+      name: "Alfred", offline: !owner,
+      assistant: { id:"alfred", hostId:owner, profile:{voice:"am_adam"}, messages:[], events:[] },
+      sendRequest: async () => { throw Error("unexpected send"); },
+      cancelReply: async () => {},
+    }),
+  });
+  f.host.connectedOwner = () => owner;
+  const [candidate] = f.voice.candidates("h","assistant:alfred");
+  await f.voice.controller.start(candidate);
+  owner = undefined;
+  f.voice.checkPersonalScope();
+  assert.equal(f.voice.view().hold.ready,false);
+  await f.voice.resume();
+  assert.equal(f.sent.filter(e=>e.type==="start").length,1);
+  owner = "server";
+  f.voice.checkPersonalScope();
+  assert.equal(f.voice.view().hold.ready,true);
+  await f.voice.resume();
+  assert.equal(f.sent.filter(e=>e.type==="start").length,2);
+  owner = undefined;
+  f.voice.checkPersonalScope();
+  owner = "other-server";
+  f.voice.checkPersonalScope();
+  await tick();
+  assert.equal(f.voice.controller.getState().status,"off");
+  await f.voice.resume();
+  assert.equal(f.sent.filter(e=>e.type==="start").length,2);
+});
+
+test("Stop wins over both an in-flight permission check and a late foreground capture callback", async () => {
+  let resolve;
+  const permission = new Promise(done => { resolve = done; });
+  const f = fixture(new Map(), { callAvailable: () => permission });
+  const pending = f.voice.controller.start(f.scope);
+  await f.voice.controller.end();
+  resolve(true);
+  await pending;
+  assert.equal(f.sent.length,0);
+  let release;
+  const restore = new Promise(done => { release = done; });
+  const g = fixture(new Map(), { restoreCapture: () => restore });
+  await g.voice.controller.start(g.scope);
+  g.event({type:"ready",voices:["am_adam","am_michael"]});
+  g.voice.signal("background");
+  g.voice.signal("foreground");
+  const resume = g.voice.resume();
+  await g.voice.controller.end();
+  release(true);
+  await resume;
+  assert.equal(g.voice.controller.getState().status, "off");
+  assert.equal(g.sent.filter(e=>e.type==="start").length,1);
+});
+
+test("an expired foreground capture closes the old session before a replacement starts", async () => {
+  const sequence = [];
+  const f = fixture(new Map(), {
+    restoreCapture: async () => false,
+    openAudio: async () => {
+      sequence.push("open");
+      return { mute() {}, play() {}, flush() {}, segmentEnd() {}, echoCancellation:true, close:()=>sequence.push("closed") };
+    },
+  });
+  await f.voice.controller.start(f.scope);
+  f.event({ type:"ready", voices:["am_adam","am_michael"] });
+  f.voice.signal("background");
+  f.voice.signal("foreground");
+  await f.voice.resume();
+  assert.deepEqual(sequence,["open","closed","open"]);
+  await f.voice.controller.end();
+});
+
+test("a different authenticated owner during startup cannot acquire the mic or a voice transport",async () => {
+  let owner = "first";
+  const f = fixture(new Map(), { openAudio: async () => assert.fail("must not open microphone") });
+  f.host.connectedOwner = () => owner;
+  f.host.whenConnected = async () => { owner="second"; };
+  let opens=0;
+  f.host.voice.open = async () => { opens++; throw Error("unexpected"); };
+  await f.voice.controller.start(f.scope);
+  await tick();
+  assert.equal(opens,0);
+  assert.deepEqual(f.sent,[]);
+  await f.voice.controller.end();
 });

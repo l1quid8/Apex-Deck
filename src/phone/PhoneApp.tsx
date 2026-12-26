@@ -32,7 +32,7 @@ import { setMachineReader } from '../voice/coordinator.ts';
 import { PhoneInterruptedWorkReply, PhoneParticipantHold, type PhoneHoldAction } from "./PhoneParticipantHold";
 import { interruptedWorkReplies } from "../workParticipantHolds";
 import { postFromPhone } from './phonePost.ts';
-import { keepAwake } from './callScreen.ts';
+import { keepAwake, observeCalls, callAvailable, restoreCapture } from './callScreen.ts';
 import { VoiceCall, PhoneCallBar, usePhoneCallSlot, type PhoneVoiceWho } from './VoiceCall.tsx';
 import { composerButton } from '../voice/callView.ts';
 import { Capacitor } from "@capacitor/core";
@@ -53,6 +53,8 @@ import type { ChipStyle } from "../botChip";
 import { ApprovalCard } from "../ApprovalCard";
 import { Avatar } from "../Avatar";
 import { createAssistantAvatarApi } from "../assistantAvatar";
+import { hasPhoneActions, observeShortcuts, PhoneActions } from "./PhoneActions";
+import type { PhoneLaunch } from "./phonePlan";
 import { AlfredQuestionSheet } from "./AlfredQuestionSheet";
 import { linkedQuestionForm, missingQuestionThread, missingThreadNotice, notificationDecision, sameNotificationChoice, taskQuestionLinks, type AlfredQuestionLink } from "./alfredQuestion";
 import { assistantIdentityKey } from "../assistantIdentity";
@@ -691,6 +693,9 @@ export function PhoneApp() {
   };
   const [alfredEditor, setAlfredEditor] = useState<EditorTarget | null>(null);
   const [chooseAlfredHome, setChooseAlfredHome] = useState(false);
+  const [phoneActionsOpen, setPhoneActionsOpen] = useState(false);
+  const [phoneLaunch, setPhoneLaunch] = useState<PhoneLaunch | null>(null);
+  useEffect(() => observeShortcuts(setPhoneLaunch), []);
   const [alfredCallVisible, setAlfredCallVisible] = useState(false);
   const [alfredCallReturn, setAlfredCallReturn] = useState<string | null>(null);
   const alfredReturn = useRef<Tab>("threads");
@@ -819,6 +824,7 @@ export function PhoneApp() {
       invalid: (message) => setNotice(message),
       broken: (message) => setNotice(message),
       onShare: () => { void syncShareInboxRef.current(); },
+      onAlfred: hasPhoneActions() ? setPhoneLaunch : undefined,
     }, gateRef.current!);
     let live = true;
     void opened.launch.then((url) => {
@@ -1010,7 +1016,10 @@ export function PhoneApp() {
       },
     ));
     setHosts(opened);
-    const offs = opened.map((host) => host.connection.subscribe(() => setTick((value) => value + 1)));
+    const offs = opened.map((host) => host.connection.subscribe(() => {
+      phoneVoiceRef.current?.checkPersonalScope();
+      setTick((value) => value + 1);
+    }));
     // Connection log: each change of a machine's connection, with why it dropped.
     opened.forEach((host) => {
       let was = "";
@@ -2042,7 +2051,8 @@ export function PhoneApp() {
   if (room) rostersRef.current.set(queueKey(room.hostId, room.id), { participants: room.participants, policy: room.policy });
   const phoneVoiceRef = useRef<PhoneVoice | null>(null);
   if (!phoneVoiceRef.current) phoneVoiceRef.current=createPhoneVoice({
-    host:id=> {const h=hostsRef.current.find(h=>h.machine.id===id); if(!h)return null;return {name:h.machine.name,backend:h.backend,voice:h.voice,canCall:()=>h.supports('voice_server_v1'),whenConnected:ms=>new Promise<void>((resolve,reject)=>{if(h.connection.get().status.kind==='connected'){resolve();return;}const timer=setTimeout(()=>{off();reject(Error(`Can't reach ${h.machine.name} right now.`));},ms);const off=h.connection.subscribe(()=>{if(h.connection.get().status.kind==='connected'){clearTimeout(timer);off();resolve();}});})};},
+    callAvailable, restoreCapture,
+    host:id=> {const h=hostsRef.current.find(h=>h.machine.id===id); if(!h)return null;return {name:h.machine.name,backend:h.backend,voice:h.voice,connectedOwner:()=>{const status=h.connection.get().status;return status.kind==="connected"?status.hostId:undefined;},canCall:()=>h.supports('voice_server_v1'),whenConnected:ms=>new Promise<void>((resolve,reject)=>{if(h.connection.get().status.kind==='connected'){resolve();return;}const timer=setTimeout(()=>{off();reject(Error(`Can't reach ${h.machine.name} right now.`));},ms);const off=h.connection.subscribe(()=>{if(h.connection.get().status.kind==='connected'){clearTimeout(timer);off();resolve();}});})};},
     queue:(host,room)=>queueFor(room,host),participants:(host,room)=>participantsRef.current.get(JSON.stringify([host,room]))??[],onScreen:(host,room)=>screenRef.current.shown&&screenRef.current.hostId===host&&screenRef.current.roomId===room,storage:localStorage,keepAwake,
     personalAssistant: (host, room) => personalVoiceRoute.current(host, room),
     roomTitle:(host,room)=>{
@@ -2058,7 +2068,10 @@ export function PhoneApp() {
     if (tab === "alfred" && alfredCallVisible && alfredHostRoute && alfredRoomId && phoneVoice.canCall(alfredHostRoute))
       phoneVoice.threadOpened(alfredHostRoute, alfredRoomId);
   }, [tab, alfredCallVisible, alfredHostRoute, alfredRoomId, phoneVoice]);
-  useEffect(()=>{const left=()=>{if(document.hidden)phoneVoice.leftScreen();};document.addEventListener('visibilitychange',left);return()=>{document.removeEventListener('visibilitychange',left);phoneVoice.leftScreen();};},[phoneVoice]);
+  useEffect(() => {
+    const off = observeCalls(phoneVoice.signal);
+    return () => { off(); phoneVoice.leftScreen(); };
+  }, [phoneVoice]);
   useEffect(()=>{if(openPane&&openHostId)phoneVoice.threadOpened(openHostId,openPane.id);},[openPane?.id,openHostId]);
   // Read aloud speaks with the Kokoro voice of the machine behind the chat on screen.
   const readAloudTarget = useRef<{ hostId: string; roomId: string } | null>(null);
@@ -4200,7 +4213,14 @@ export function PhoneApp() {
     ? linkedQuestionForm(openRoom.asks, openRoom.runId, linkedQuestion) : { kind: "none" as const };
   const showAlfredConversation = tab === "alfred" && Boolean(personal?.assistant || personal?.problem);
   const showQuestionSheet = tab === "alfred" && !!questionLink && !questionLink.choice && !!linkedWorkerHost && !linkedWorkerPane;
-  const covered = shared !== null || showQuestionSheet || chatSheet !== null || composerOpen || sheet !== null || menu !== null || ask !== null || browse !== null || botSheet !== null || pairing !== null || assistantWorkspaceId !== null || Boolean(handoffDetail) || agentSheet !== null || worktreesOpen || subThreadPick !== null;
+  const covered = phoneActionsOpen || shared !== null || showQuestionSheet || chatSheet !== null || composerOpen || sheet !== null || menu !== null || ask !== null || browse !== null || botSheet !== null || pairing !== null || assistantWorkspaceId !== null || Boolean(handoffDetail) || agentSheet !== null || worktreesOpen || subThreadPick !== null;
+  useEffect(() => {
+    if (!phoneLaunch) return;
+    setPhoneLaunch(null);
+    if (covered || alfredEditor) return;
+    openAlfred();
+    if (phoneLaunch === "actions") setPhoneActionsOpen(true);
+  }, [phoneLaunch, covered, alfredEditor]);
   // These two aren't Sheets, so they join Back's layers here.
   useBackLayer(() => setRunnerDiff(null), runnerDiff !== null);
   useBackLayer(() => setAssistantWorkspaceId(null), Boolean(assistantWorkspace && assistantWorkspaceHost));
@@ -4486,7 +4506,7 @@ export function PhoneApp() {
               thinkingIndicator={thinkingIndicator}
               onAlfredThread={openAlfredThread} onAlfredSettings={openAlfredEditor}
               phone phoneTab phoneCovered={covered} phoneVoiceBusy={Boolean(activeCall)} key={personal?.draftKey ?? 'legacy'} draftKey={personal?.draftKey} assistantAvatar={alfredAvatar}
-              alfredAvatarActions={{ modern: !!personal?.home, computers: links.map(link => {
+              alfredAvatarActions={{ onPhoneActions: hasPhoneActions() ? () => setPhoneActionsOpen(true) : undefined, modern: !!personal?.home, computers: links.map(link => {
                 const assistant = personal?.assistant;
                 const status = phoneHost(link.id)?.connection.get().status;
                 const folders = link.id === alfredHostRoute ? assistant?.allowedFolders
@@ -5054,6 +5074,9 @@ export function PhoneApp() {
           <Sheet title="Worker question" onClose={() => setQuestionLink(null)}>
             <AlfredQuestionSheet host={linkedWorkerHost} target={questionLink} onBack={() => setQuestionLink(null)} />
           </Sheet>}
+        {phoneActionsOpen && <Sheet title="iPhone actions" onClose={() => setPhoneActionsOpen(false)}>
+          <PhoneActions messages={personal?.assistant?.messages ?? []} close={() => setPhoneActionsOpen(false)}/>
+        </Sheet>}
         {tab === "alfred" && alfredEditor && <PhoneAssistantEditor target={alfredEditor} collection={personalCollection} hosts={hosts}
           onThread={id => openAlfredThread(id, alfredEditor)}
           onOpen={ref => { personalCollection.select(ref); openAlfred(); }} onClose={() => setAlfredEditor(null)} />}

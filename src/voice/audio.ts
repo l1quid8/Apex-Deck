@@ -15,6 +15,7 @@ export async function openVoiceAudio(
   onError: (error: Error) => void,
   onConsumed: (bytes: number) => void = () => {},
   onLevel: (level: number) => void = () => {},
+  onInputChange?: () => void,
 ): Promise<VoiceAudio> {
   const constraints: MediaStreamConstraints = {
     audio: {
@@ -97,6 +98,7 @@ export async function openVoiceAudio(
     let recovering = false;
     const recoverInput = async () => {
       if (closed || recovering) return;
+      if (onInputChange) return onInputChange();
       recovering = true;
       note("micRecoverStart");
       try {
@@ -138,7 +140,11 @@ export async function openVoiceAudio(
     return {
       echoCancellation:
         stream.getAudioTracks()[0].getSettings().echoCancellation === true,
-      mute: (value) => { note("mute", { muted: value }); input.port.postMessage({ muted: value }); },
+      mute: (value) => {
+        note("mute", { muted: value });
+        if (onInputChange) for (const track of stream.getAudioTracks()) track.enabled = !value;
+        input.port.postMessage({ muted: value });
+      },
       hold: (value) => {
         note("playbackHold", { held: value });
         output.port.postMessage({ type: "hold", held: value });

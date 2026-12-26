@@ -1,3 +1,4 @@
+import { phoneCallContinuity, type PhoneCallEvent } from "./callContinuity.ts";
 import type { Backend } from "../backend.ts";
 import type { PersonalAssistantRecord, PersonalLane } from "../personalAssistant.ts";
 import type { ParticipantQueues } from "../turnQueue.ts";
@@ -29,6 +30,7 @@ export const PHONE_VOICE_KEY = "apex-deck.phone.voice.v1",
   PHONE_VOICE_TOUCHED_KEY = "apex-deck.phone.voice.touched.v1";
 export interface PhoneVoiceHost {
   name: string;
+  connectedOwner?(): string | undefined;
   backend: Backend;
   voice: ServerVoiceLink;
   canCall(): boolean;
@@ -45,7 +47,9 @@ export interface PhoneVoiceDeps {
   personalAssistant?(hostId: string, roomId: string): PersonalLane | null;
   onScreen(hostId: string, roomId: string): boolean;
   storage: Pick<Storage, "getItem" | "setItem">;
-  keepAwake(on: boolean): void;
+  keepAwake(on: boolean, calling?: boolean): void;
+  callAvailable?(): Promise<boolean>;
+  restoreCapture?(): Promise<boolean>;
   openAudio?: VoiceDependencies["openAudio"];
   playSample?: VoiceDependencies["playSample"];
   connect?: typeof connectServerVoice;
@@ -68,7 +72,7 @@ export interface PhoneVoice {
   refreshSettings(hostId: string): Promise<void>;
   /** Call before a wait that leads to `start`; the check turns false once the call is ended or another starts. */
   startWanted(): () => boolean;
-  view(): { weak: boolean; attention: boolean };
+  view(): { weak: boolean; attention: boolean; hold?: { label: string; ready: boolean } };
   subscribe(fn: () => void): () => void;
   failed(
     hostId: string,
@@ -79,6 +83,8 @@ export interface PhoneVoice {
   ): void;
   threadOpened(hostId: string, roomId: string): void;
   checkPersonalScope(): void;
+  signal(event: PhoneCallEvent): void;
+  resume(): Promise<void>;
   leftScreen(): void;
   /**
    * Read one reply with the machine's Kokoro voice, outside a call. Null when the machine
@@ -145,11 +151,11 @@ export function createPhoneVoice(deps: PhoneVoiceDeps): PhoneVoice {
   const warm = new Map<string, number>(),
     bridges = new Map<string, ReturnType<typeof createThreadVoiceBridge>>();
   let personalBridge: { scope: CallScope; bridge: ReturnType<typeof createPersonalVoiceBridge> } | undefined;
-  let personalSession: { scope: CallScope; owner: string | undefined } | undefined;
   const listeners = new Set<() => void>();
   let weak = false,
     attention = false,
-    awake = false;
+    awake = false,
+    calling = false;
   const active = new Map<ServerVoiceRuntime, ServerVoiceLink>();
   const changed = () => listeners.forEach((fn) => fn());
   const host = (id: string) => {
@@ -248,9 +254,15 @@ export function createPhoneVoice(deps: PhoneVoiceDeps): PhoneVoice {
         status: () => host(runtimeScope().hostId).voice.status(),
         start: async () => {
           const s = runtimeScope();
+          const call = local.getState().scope;
           const h = host(s.hostId);
           await h.whenConnected(10000);
+          if (call && !continuity.owns(call)) throw Error("The call owner changed.");
           const runtime = await h.voice.open(s.roomId);
+          if (call && !continuity.owns(call)) {
+            await h.voice.close(runtime.channel, "call owner changed");
+            throw Error("The call owner changed.");
+          }
           active.set(runtime, h.voice);
           return runtime;
         },
@@ -271,6 +283,7 @@ export function createPhoneVoice(deps: PhoneVoiceDeps): PhoneVoice {
           audio,
           error,
           (value) => {
+            if (active.get(runtime) !== link) return;
             weak = value;
             changed();
           },
@@ -283,7 +296,7 @@ export function createPhoneVoice(deps: PhoneVoiceDeps): PhoneVoice {
           },
         };
       },
-      openAudio: deps.openAudio ?? openVoiceAudio,
+      openAudio: deps.openAudio ?? ((...args) => openVoiceAudio(...args, undefined, () => continuity.signal("deviceChanged"))),
       playSample: deps.playSample ?? ((pcm, rate) => playVoiceSample(pcm, rate, readAudio)),
       candidates: () => {
         const s = local.getState().scope;
@@ -323,6 +336,7 @@ export function createPhoneVoice(deps: PhoneVoiceDeps): PhoneVoice {
       if (!s) throw Error("The call ended");
       const h = host(s.hostId);
       await h.whenConnected(10000);
+      if (!continuity.owns(s)) throw Error("The call owner changed.");
       try {
         return await h.backend.call("voice_realtime_session", args);
       } catch (error) {
@@ -338,25 +352,35 @@ export function createPhoneVoice(deps: PhoneVoiceDeps): PhoneVoice {
     (s) => settingsFor(s.hostId).engine,
     (s) => refreshSettings(s.hostId),
   );
-  const controller: VoiceController<ServerVoiceRuntime> = engines.controller;
+  const continuity = phoneCallContinuity(engines.controller, {
+    owner: scope => {
+      const h = deps.host(scope.hostId);
+      if (!h) return null;
+      const connected = h.connectedOwner ? h.connectedOwner() : scope.hostId;
+      if (!connected) return undefined;
+      if (!deps.personalAssistant || !scope.roomId.startsWith("assistant:")) return connected;
+      const lane = deps.personalAssistant(scope.hostId, scope.roomId);
+      if (lane?.offline) return undefined;
+      const record = lane?.assistant;
+      if (!record || record.id !== scope.participantId || (h.connectedOwner && record.hostId !== connected)) return null;
+      return record.hostId;
+    },
+    available: deps.callAvailable,
+    restoreCapture: deps.restoreCapture,
+  });
+  const { controller } = continuity;
   controller.subscribe(() => {
     const s = controller.getState(),
       on = !["off", "error", "setup"].includes(s.status);
-    if (personalBridge && (!on || !sameScope(personalBridge.scope, s.scope))) {
+    if (personalBridge && (!on || engines.controller.getState().status === "off" || !sameScope(personalBridge.scope, s.scope))) {
       personalBridge.bridge.dispose();
       personalBridge = undefined;
     }
-    if (deps.personalAssistant && on && s.scope?.roomId.startsWith("assistant:")) {
-      if (!personalSession || !sameScope(personalSession.scope, s.scope)) {
-        const owner = deps.personalAssistant(s.scope.hostId, s.scope.roomId)?.assistant?.hostId;
-        personalSession = { scope: s.scope, owner };
-      }
-    } else {
-      personalSession = undefined;
-    }
-    if (on !== awake) {
-      awake = on;
-      deps.keepAwake(on);
+    const keep = on && !continuity.waiting();
+    if (keep !== awake || calling !== !!on) {
+      awake = !!keep;
+      calling = !!on;
+      deps.keepAwake(awake, calling);
     }
     if (s.status === "listening" && s.scope && !used.has(s.scope.hostId)) {
       used.add(s.scope.hostId);
@@ -378,7 +402,11 @@ export function createPhoneVoice(deps: PhoneVoiceDeps): PhoneVoice {
     settingsFor,
     look: (hostId) => settingsFor(hostId).look,
     engine: engines.engine,
-    startWanted: engines.startWanted,
+    startWanted: () => {
+      const revision = continuity.revision();
+      const wanted = engines.startWanted();
+      return () => wanted() && revision === continuity.revision();
+    },
     refreshSettings,
     save: (value, hostId) => {
       const before = hostId ? settingsFor(hostId) : settings;
@@ -395,7 +423,7 @@ export function createPhoneVoice(deps: PhoneVoiceDeps): PhoneVoice {
       } catch {}
       changed();
     },
-    view: () => ({ weak, attention }),
+    view: () => ({ weak, attention, hold: continuity.waiting() }),
     subscribe: (fn) => {
       listeners.add(fn);
       return () => {
@@ -404,13 +432,9 @@ export function createPhoneVoice(deps: PhoneVoiceDeps): PhoneVoice {
     },
     failed: (hostId, roomId, participantId, id, error) =>
       threadBridge({ hostId, roomId, participantId }).fail(id, error),
-    checkPersonalScope: () => {
-      if (!personalSession) return;
-      const { scope, owner } = personalSession;
-      const record = deps.personalAssistant?.(scope.hostId, scope.roomId)?.assistant;
-      if (!record || record.id !== scope.participantId || record.hostId !== owner)
-        void controller.end("assistant unavailable");
-    },
+    checkPersonalScope: continuity.check,
+    signal: continuity.signal,
+    resume: continuity.resume,
     threadOpened: (id, room) => {
       const s = controller.getState().scope;
       if (s?.hostId === id && s.roomId === room) {

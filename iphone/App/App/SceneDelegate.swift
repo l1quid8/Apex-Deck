@@ -137,7 +137,7 @@ final class ApexFrameGuardUIDelegate: NSObject, WKUIDelegate {
         type: WKMediaCaptureType,
         decisionHandler: @escaping (WKPermissionDecision) -> Void
     ) {
-        guard frame.isMainFrame else {
+        guard frame.isMainFrame, PhoneAvailability.active else {
             decisionHandler(.deny)
             return
         }
@@ -205,6 +205,7 @@ class AppBridgeViewController: MainViewController {
         bridge?.registerPluginInstance(ApexAppearancePlugin())
         bridge?.registerPluginInstance(ApexAppInfoPlugin())
         bridge?.registerPluginInstance(AppLockPlugin())
+        bridge?.registerPluginInstance(PhoneActionsPlugin())
         bridge?.registerPluginInstance(ApexShareInboxPlugin())
         bridge?.registerPluginInstance(ApexGeneratedCardsPlugin())
         bridge?.registerPluginInstance(ApexBankSignInPlugin())

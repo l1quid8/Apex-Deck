@@ -15,6 +15,7 @@ export type AlfredAvatarActions = {
   startsOnAlfred: boolean;
   onToggleStartScreen: () => void;
   onEdit?: () => void;
+  onPhoneActions?: () => void;
 };
 
 type Props = AlfredAvatarActions & {
@@ -30,7 +31,7 @@ type Props = AlfredAvatarActions & {
 const reachability = { online: 'Online', connecting: 'Connecting', offline: 'Offline' } as const;
 
 export function AlfredAvatarMenu({ name, avatar, computers, homeRouteId, modern, startsOnAlfred, paused,
-  onToggleStartScreen, onEdit, onTogglePause, onOpenBrowser, onOpenMemory, onOpen }: Props) {
+  onToggleStartScreen, onEdit, onPhoneActions, onTogglePause, onOpenBrowser, onOpenMemory, onOpen }: Props) {
   const [open, setOpen] = useState(false);
   const [computersOpen, setComputersOpen] = useState(false);
   const identity = useRef<HTMLDivElement>(null);
@@ -106,6 +107,10 @@ export function AlfredAvatarMenu({ name, avatar, computers, homeRouteId, modern,
       <button type="button" disabled={!onEdit} onClick={() => onEdit && choose(onEdit)}>
         {modern ? <><Settings size={22}/><span>Settings</span></> : <><MenuIcon><path d="m4 20 4-1L19 8l-3-3L5 16z"/></MenuIcon><span>Edit {name}</span></>}
       </button>
+      {onPhoneActions && <button type="button" onClick={() => choose(onPhoneActions)}>
+        <MenuIcon><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18m-9 3v5m-2.5-2.5h5"/></MenuIcon>
+        <span>iPhone actions</span>
+      </button>}
       <button type="button" onClick={() => choose(onOpenMemory)}>
         <Files size={22}/><span>{name}'s memory</span>
       </button>

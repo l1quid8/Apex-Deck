@@ -3,6 +3,7 @@
 // is still starting is not lost. iOS may also hand that same link back from
 // getLaunchUrl; a link is only in flight once.
 
+import { actionRoute, type PhoneLaunch } from "./phonePlan.ts";
 import { parsePairingLink, scansAtLaunch } from "./pairing.ts";
 
 export const ALREADY_PAIRING = "Already pairing; finish or cancel that first.";
@@ -147,7 +148,7 @@ export function isShareLink(raw: string): boolean {
 export function openIncomingLinks(
   app: IncomingApp,
   deliver: (url: string) => Promise<LinkOutcome>,
-  hooks: { refuse(message: string): void; invalid(message: string): void; broken?(message: string): void; onShare?(url: string): void },
+  hooks: { refuse(message: string): void; invalid(message: string): void; broken?(message: string): void; onShare?(url: string): void; onAlfred?(route: PhoneLaunch): void },
   gate: PairingGate = createPairingGate((message) => hooks.refuse(message)),
 ): { launch: Promise<string | null>; close(): void } {
   let closed = false;
@@ -176,6 +177,12 @@ export function openIncomingLinks(
     if (closed) return;
     const url = raw.trim();
     if (!url) return;
+    const shortcut = actionRoute(url);
+    if (shortcut && hooks.onAlfred) {
+      if (!seenPairing) seenPairing = url;
+      hooks.onAlfred(shortcut);
+      return;
+    }
     if (isShareLink(url)) {
       if (!seenPairing) seenPairing = url;
       if (seenShareUrls.has(url)) return;
@@ -231,7 +238,7 @@ export function openIncomingLinks(
     pendingLaunch = Promise.resolve(undefined);
   }
   void pendingLaunch.then((result) => {
-    if (!closed && result?.url) take(result.url);
+    if (!closed && result?.url && !(result.url === seenPairing && actionRoute(result.url))) take(result.url);
     settle(seenPairing);
   }, () => settle(seenPairing));
 

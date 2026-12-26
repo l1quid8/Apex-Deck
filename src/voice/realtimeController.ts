@@ -120,7 +120,11 @@ export function createRealtimeVoiceController(deps: RealtimeControllerDeps) {
             if (gen !== callGen) return;
             if (state.status !== "off") {
               const failed = scope;
-              void end("error: " + error.message).finally(() => set({ status: "error", scope: failed, error: error.message }));
+              const stopping = end("error: " + error.message);
+              const failedGeneration = callGen;
+              void stopping.finally(() => {
+                if (failedGeneration === callGen) set({ status: "error", scope: failed, error: error.message });
+              });
             }
           },
           onClose: () => {
@@ -177,7 +181,10 @@ export function createRealtimeVoiceController(deps: RealtimeControllerDeps) {
       if (micStream) {
         for (const t of micStream.getTracks()) try { t.stop(); } catch {}
       }
-      await end("start failed");
+      const stopped = end("start failed");
+      const failed = callGen;
+      await stopped;
+      if (callGen !== failed) return;
       const msg = e instanceof Error ? e.message : String(e);
       set({ status: "error", scope: nextScope, error: msg });
     }
@@ -203,8 +210,10 @@ export function createRealtimeVoiceController(deps: RealtimeControllerDeps) {
       }
       return;
     }
-    await end("switch");
-    await start(next);
+    const stopping = end("switch");
+    const switching = callGen;
+    await stopping;
+    if (callGen === switching) await start(next);
   };
 
   return {

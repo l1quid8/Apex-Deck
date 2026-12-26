@@ -293,3 +293,28 @@ test("an apexdeck-nightly:// cold-start and warm link starts pairing cleanly", a
   assert.deepEqual(run.started, [nightlyUrl]);
   assert.deepEqual(run.invalid, []);
 });
+
+test("Alfred launcher links open only local review or chat, deduplicate cold launch and allow another tap", async () => {
+  const app = fakeApp();
+  const launch = app.holdLaunch();
+  const seen = [];
+  const rejected = [];
+  const opened = openIncomingLinks(app, () => assert.fail("unexpected pairing"), {
+    refuse: assert.fail, invalid: message => rejected.push(message), onAlfred: route => seen.push(route),
+  });
+  const url = "apexdeck-dev://alfred/actions";
+  app.emit(url);
+  launch({ url });
+  assert.equal(await opened.launch, url);
+  assert.equal(shouldAutoScan(url, 0, true), false);
+  assert.deepEqual(seen, ["actions"]);
+  app.emit(url);
+  app.emit("apexdeck-nightly://alfred");
+  app.emit("apexdeck://alfred");
+  for (const invalid of ["apexdeck://alfred/actions?title=external", "apexdeck://alfred/save", "other://alfred/actions", "apexdeck://user@alfred"]) app.emit(invalid);
+  assert.deepEqual(seen, ["actions", "actions", "alfred", "alfred"]);
+  assert.equal(rejected.length, 4);
+  opened.close();
+  app.emit(url);
+  assert.equal(seen.length, 4);
+});
