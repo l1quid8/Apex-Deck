@@ -1,3 +1,6 @@
+#[path = "publisher_keys.rs"]
+mod publisher_keys;
+
 fn main() {
     println!("cargo:rerun-if-env-changed=APEX_CHANNEL");
     let channel = std::env::var_os("APEX_CHANNEL").unwrap_or_else(|| "stable".into());
@@ -32,23 +35,16 @@ fn main() {
     // The production Linux trust roots are reviewed source, never build input.
     println!("cargo:rerun-if-changed=linux-publisher-keys.json");
     let keys: serde_json::Value = serde_json::from_str(include_str!("linux-publisher-keys.json")).unwrap();
-    let keys: Vec<&str> = keys[channel]
-        .as_array()
-        .expect("linux-publisher-keys.json needs a list per channel")
-        .iter()
-        .map(|key| key.as_str().expect("publisher keys are strings"))
-        .collect();
-    for key in &keys {
-        // 32 bytes in base64: 43 data characters then exactly one '='.
-        let (data, pad) = key.split_at(key.len().min(43));
-        assert!(data.len() == 43 && pad == "=" && data.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/'), "Invalid Linux publisher key encoding: {key}");
-    }
+    publisher_keys::check(&keys).unwrap_or_else(|error| panic!("linux-publisher-keys.json: {error}"));
+    println!("cargo:rerun-if-changed=publisher_keys.rs");
+    let keys: Vec<&str> = keys[channel].as_array().unwrap().iter().map(|key| key.as_str().unwrap()).collect();
     println!("cargo:rustc-env=APEX_LINUX_PUBLISHER_TRUST_ROOTS={}", keys.join(","));
     println!("cargo:rerun-if-env-changed=APEX_LINUX_EVALUATION_PUBLIC_KEY");
     if std::env::var_os("CARGO_FEATURE_LINUX_EVALUATION_VERIFIER").is_some() {
         let key = std::env::var("APEX_LINUX_EVALUATION_PUBLIC_KEY")
             .expect("Evaluation verifier requires an independently provisioned build-time public key");
-        assert!(key.len() == 44 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)), "Invalid evaluation public key encoding");
+        // More than one, with commas, to test a change of keys.
+        assert!(key.split(',').all(publisher_keys::is_public_key), "Invalid evaluation public key encoding");
         println!("cargo:rustc-env=APEX_LINUX_EVALUATION_TRUST_ROOT={key}");
     }
     println!("cargo:rerun-if-changed=native/peer.m");

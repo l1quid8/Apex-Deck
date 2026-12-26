@@ -30,8 +30,36 @@ mkdir -p "$EVIDENCE"
 step() { printf '\n=== %s\n' "$*"; }
 fail() { echo "ACCEPTANCE FAILED: $*" >&2; exit 1; }
 
+# Answers as github.com on this machine, until mirror_stop.
+MIRROR_CA=/usr/local/share/ca-certificates/apex-acceptance.crt
+mirror_start() {
+  local dir=${2%/*}
+  mkdir "$dir"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=github.com -addext subjectAltName=DNS:github.com \
+    -keyout "$dir/key.pem" -out "$dir/cert.pem" 2>/dev/null
+  cp "$dir/cert.pem" "$MIRROR_CA"
+  update-ca-certificates >/dev/null
+  python3 -I "$HERE/release-mirror.py" "$dir/cert.pem" "$dir/key.pem" "$1" "$2" >/tmp/apex-acceptance-mirror.log 2>&1 &
+  MIRROR_PID=$!
+  echo '127.0.0.1 github.com # apex-acceptance' >>/etc/hosts
+  for _ in $(seq 50); do
+    curl --disable --fail --silent --head --output /dev/null "https://github.com/l1quid8/Apex-Deck/releases/tag/v$1" && return
+    sleep 0.2
+  done
+  fail "the stand-in for the download site did not answer"
+}
+mirror_stop() {
+  [[ -n ${MIRROR_PID:-} ]] || return 0
+  kill "$MIRROR_PID" 2>/dev/null || true
+  MIRROR_PID=
+  sed -i '/# apex-acceptance$/d' /etc/hosts
+  rm -f "$MIRROR_CA"
+  update-ca-certificates --fresh >/dev/null
+}
+
 collect() {
   set +e
+  mirror_stop
   journalctl --no-pager -b -u "$SERVICE" -u "$SLUG-daemon@*" >"$EVIDENCE/journal.txt" 2>&1
   [[ -n ${UID_T:-} ]] && journalctl --no-pager -b "_UID=$UID_T" >"$EVIDENCE/user-journal.txt" 2>&1
   journalctl -k -b --no-pager --grep=apparmor >"$EVIDENCE/apparmor.txt" 2>&1
@@ -199,22 +227,44 @@ PY
   kept_approvals() {
     [[ -z "$(comm -23 "$WORK/approvals" <(approvals))" ]] || fail "$1 lost earlier approvals"
   }
+  # Two builds, not one app under two numbers.
+  app_hash() { tar -xOf "$1/release/payload.tar" resources/app.asar | sha256sum | cut -d' ' -f1; }
+  daemon_hash() { tar -xOf "$1/release/payload.tar" resources/bin/apex-daemon | sha256sum | cut -d' ' -f1; }
+  [[ "$(app_hash "$FIRST")" != "$(app_hash "$NEXT")" && "$(daemon_hash "$FIRST")" != "$(daemon_hash "$NEXT")" ]] || fail "the update is the same build"
   first_id=$(sha256sum "$FIRST/release/manifest.json" | cut -d' ' -f1)
   next_id=$(sha256sum "$NEXT/release/manifest.json" | cut -d' ' -f1)
   [[ $first_id != "$next_id" && $(selected_release) == "$first_id" ]] || fail "unexpected initial release"
+  # As an older installer left it, without the key that signed the first build.
+  # The update has to note it, since the next build may not list that key.
+  first_signer=/var/lib/$SLUG-provenance/releases/$first_id/publisher.key
+  [[ $(stat -c %s "$first_signer") == 32 ]] || fail "the install did not keep the key that signed it"
+  cp "$first_signer" "$WORK/first-signer"
+  rm "$first_signer"
   if [[ $SLUG == apex-deck ]]; then
-    # Stable has no feed: it says how to update and changes nothing.
-    if "$ADMIN" update >/tmp/apex-acceptance-no-bundle.log 2>&1; then fail "Stable updated without a bundle"; fi
-    grep -q 'update EXTRACTED_BUNDLE' /tmp/apex-acceptance-no-bundle.log || fail "wrong Stable update instructions"
+    # The plain command, with nothing but the download site replaced: it asks
+    # github.com for the latest release and downloads its installer from there.
+    NEXT_VERSION=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$NEXT/release/manifest.json")
+    mirror_start "$NEXT_VERSION" "$WORK/mirror/$(basename "$3")"
+    if "$ADMIN" update >/tmp/apex-acceptance-no-bundle.log 2>&1; then fail "Stable updated from a release without an installer"; fi
+    grep -qF "could not download the Linux installer of Apex Deck $NEXT_VERSION. Nothing was changed." /tmp/apex-acceptance-no-bundle.log ||
+      fail "wrong refusal of a release without an installer"
     [[ $(selected_release) == "$first_id" ]] || fail "refused update changed the selected release"
+    cp "$3" "$WORK/mirror/"
+    "$ADMIN" update
+    mirror_stop
+  else
+    "$ADMIN" update "$NEXT"
   fi
-  "$ADMIN" update "$NEXT"
   [[ $(selected_release) == "$next_id" ]] || fail "new build was not selected"
+  cmp "$first_signer" "$WORK/first-signer" || fail "the update did not note which key signed the first build"
   kept_approvals "the update"
   if "$ADMIN" update "$FIRST" > /tmp/apex-acceptance-downgrade.log 2>&1; then
     fail "update accepted an older build"
   fi
-  grep -q 'highest accepted release' /tmp/apex-acceptance-downgrade.log || fail "wrong downgrade refusal"
+  # Stable's update changed the signing key and no longer lists the old one.
+  refusal='highest accepted release'
+  [[ $SLUG != apex-deck ]] || refusal='Invalid release signature'
+  grep -q "$refusal" /tmp/apex-acceptance-downgrade.log || fail "wrong downgrade refusal"
   [[ $(selected_release) == "$next_id" ]] || fail "downgrade refusal changed the selected release"
   "$ADMIN" rollback
   [[ $(selected_release) == "$first_id" ]] || fail "rollback did not restore the first release"

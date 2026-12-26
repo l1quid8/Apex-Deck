@@ -240,6 +240,8 @@ impl PtyManager {
     /// Open a terminal and start the program in it.
     #[allow(clippy::type_complexity)]
     fn start(options: &SpawnOptions) -> Result<(Box<dyn MasterPty + Send>, Box<dyn portable_pty::Child + Send + Sync>, Box<dyn Read + Send>, Box<dyn Write + Send>), String> {
+        #[cfg(target_os = "macos")]
+        apex_adapters::ready_to_fork();
         let pair = native_pty_system()
             .openpty(size(options.cols, options.rows))
             .map_err(|e| format!("could not open a terminal: {e}"))?;

@@ -104,6 +104,8 @@ impl Registry {
             Some(gate)
         } else { None };
 
+        #[cfg(target_os = "macos")]
+        ready_to_fork();
         #[cfg(windows)]
         let (child, job) = crate::windows_job::Job::spawn(command)?;
         #[cfg(not(windows))]
@@ -509,6 +511,20 @@ fn clear_inherited(command: &mut Command) {
         .filter_map(|(key, value)| Some((key.to_os_string(), value?.to_os_string())))
         .collect();
     command.env_clear().envs(own);
+}
+
+/// Call before starting a program that has to be forked. macOS sets up its
+/// notification library the first time any thread uses it, which looking up a
+/// host or reading the time zone does. A child forked while another thread is
+/// halfway through that finds it half done, and macOS kills it before it can
+/// run anything. Using the library once here finishes the setup first, or
+/// waits for the thread that is doing it.
+#[cfg(target_os = "macos")]
+pub fn ready_to_fork() {
+    unsafe extern "C" { fn notify_is_valid_token(token: libc::c_int) -> bool; }
+    static READY: std::sync::Once = std::sync::Once::new();
+    // SAFETY: only looks a number up in the library's own table.
+    READY.call_once(|| { let _ = unsafe { notify_is_valid_token(0) }; });
 }
 
 #[cfg(unix)]

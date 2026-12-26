@@ -273,28 +273,52 @@ pub fn verify_release<R: Read + Seek>(
     signature: &[u8],
     archive: &mut R,
 ) -> Result<LinuxReleaseManifest, String> {
+    release_signer(bytes, signature, archive, None).map(|(manifest, _)| manifest)
+}
+
+/// `verify_release`, and the key that signed it. `recorded` is the key that
+/// signed a release when this computer installed it. It counts for that
+/// release alone, so going back still works once a build no longer lists it.
+pub(crate) fn release_signer<R: Read + Seek>(
+    bytes: &[u8],
+    signature: &[u8],
+    archive: &mut R,
+    recorded: Option<&[u8]>,
+) -> Result<(LinuxReleaseManifest, Vec<u8>), String> {
     let evaluation = cfg!(feature = "linux-evaluation-verifier");
     let roots = if evaluation {
         option_env!("APEX_LINUX_EVALUATION_TRUST_ROOT").unwrap_or("")
     } else {
         env!("APEX_LINUX_PUBLISHER_TRUST_ROOTS")
     };
-    let keys = trust_roots(roots)?;
-    if keys.is_empty() {
-        return Err(NOT_PROVISIONED.into());
-    }
     let arch = match std::env::consts::ARCH {
         "aarch64" => "arm64",
         "x86_64" => "x64",
         _ => return Err("Unsupported architecture".into()),
     };
+    verify_with_roots(bytes, signature, trust_roots(roots)?, recorded, arch, evaluation, archive)
+}
+
+fn verify_with_roots<R: Read + Seek>(
+    bytes: &[u8],
+    signature: &[u8],
+    mut keys: Vec<Vec<u8>>,
+    recorded: Option<&[u8]>,
+    arch: &str,
+    evaluation: bool,
+    archive: &mut R,
+) -> Result<(LinuxReleaseManifest, Vec<u8>), String> {
+    if keys.is_empty() {
+        return Err(NOT_PROVISIONED.into());
+    }
+    keys.extend(recorded.map(<[u8]>::to_vec));
     // Try the next key only when this one didn't sign it; once a key's
     // signature holds, that key's verdict on the release is final.
-    for key in &keys {
+    for key in keys {
         archive.seek(std::io::SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-        match verify_with_key(bytes, signature, key, arch, evaluation, archive) {
+        match verify_with_key(bytes, signature, &key, arch, evaluation, archive) {
             Err(error) if error == BAD_SIGNATURE => continue,
-            verdict => return verdict,
+            verdict => return verdict.map(|manifest| (manifest, key)),
         }
     }
     Err(BAD_SIGNATURE.into())
@@ -773,16 +797,31 @@ mod tests {
         )
         .is_err());
     }
+    /// Whatever keys this build lists: one without any installs nothing, not
+    /// even a release signed by a key it recorded earlier.
     #[test]
     fn a_channel_without_publisher_keys_refuses_every_release() {
-        if cfg!(feature = "linux-evaluation-verifier") || !env!("APEX_LINUX_PUBLISHER_TRUST_ROOTS").is_empty() {
-            return;
+        let (signed, key, archive) = fixture();
+        use base64::Engine;
+        let signature = base64::engine::general_purpose::STANDARD.decode(&signed.signature).unwrap();
+        for recorded in [None, Some(key.as_slice())] {
+            assert_eq!(
+                verify_with_roots(signed.payload.as_bytes(), &signature, trust_roots("").unwrap(), recorded, "arm64", true, &mut Cursor::new(&archive)).unwrap_err(),
+                NOT_PROVISIONED
+            );
         }
-        let (signed, _, archive) = fixture();
-        assert_eq!(
-            verify_release(signed.payload.as_bytes(), b"sig", &mut Cursor::new(archive)).unwrap_err(),
-            NOT_PROVISIONED
-        );
+    }
+    #[test]
+    fn a_recorded_key_verifies_what_it_signed_after_the_list_changed() {
+        let (signed, key, archive) = fixture();
+        use base64::Engine;
+        let signature = base64::engine::general_purpose::STANDARD.decode(&signed.signature).unwrap();
+        let newer = vec![vec![3u8; 32]];
+        let check = |payload: &str, recorded: Option<&[u8]>| verify_with_roots(payload.as_bytes(), &signature, newer.clone(), recorded, "arm64", true, &mut Cursor::new(&archive));
+        assert_eq!(check(&signed.payload, None).unwrap_err(), BAD_SIGNATURE);
+        assert_eq!(check(&signed.payload, Some(&[4u8; 32])).unwrap_err(), BAD_SIGNATURE);
+        assert_eq!(check(&signed.payload, Some(&key)).unwrap().1, key);
+        assert!(check(&signed.payload.replace("arm64", "arm65"), Some(&key)).is_err(), "the signature still counts");
     }
     #[test]
     fn the_compiled_publisher_keys_decode() {

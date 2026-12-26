@@ -1010,7 +1010,7 @@ impl CodexLive {
                 }
                 call = next_call(listening) => {
                     match call {
-                        Ok(stream) => { serve(stream, &mut gates, approver, on_progress).await; }
+                        Ok(caller) => { serve(caller, &mut gates, approver, on_progress).await; }
                         Err(e) => {
                             eprintln!("[apex-deck] Codex approval hook stopped listening: {e}");
                             listening = None;

@@ -49,6 +49,44 @@ class NativeFeed(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "identity differs"):
                     reader.fetch(other, "arm64")
 
+    def test_stable_takes_the_installer_beside_the_latest_release(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            name = "Apex-Deck_1.2.0_x86_64.linux-installer"
+            asked = []
+
+            def mirror(version):
+                raw = io.BytesIO()
+                inputs = {"manifest.json": json.dumps(dict(channel="stable", version=version)).encode(), "payload.tar": b"payload", "manifest.sig": bytes(64)}
+                with tarfile.open(fileobj=raw, mode="w") as archive:
+                    for filename, data in inputs.items():
+                        info = tarfile.TarInfo(name + "/release/" + filename)
+                        info.size = len(data)
+                        archive.addfile(info, io.BytesIO(data))
+
+                def download(url, path, limit):
+                    asked.append(url)
+                    path.write_bytes(raw.getvalue())
+                return inputs, download
+
+            with patch.object(reader, "latest_version", lambda: "1.2.0"):
+                inputs, download = mirror("1.2.0")
+                work = root / "work"
+                work.mkdir()
+                with patch.object(reader, "download", download):
+                    reader.fetch_stable(work, "x86_64")
+                self.assertEqual(asked, [f"{reader.BASE}/v1.2.0/{name}.tar"])
+                self.assertEqual({path.name: path.read_bytes() for path in work.iterdir()}, inputs)
+                other = root / "other"
+                other.mkdir()
+                with patch.object(reader, "download", mirror("1.1.0")[1]), self.assertRaisesRegex(ValueError, "identity differs"):
+                    reader.fetch_stable(other, "x86_64")
+
+                def missing(url, path, limit):
+                    raise reader.subprocess.CalledProcessError(22, "curl")
+                with patch.object(reader, "download", missing), self.assertRaisesRegex(SystemExit, "Nothing was changed"):
+                    reader.fetch_stable(other, "x86_64")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,16 +5,19 @@
 //! command, and the script it runs when that can be opened, for the same
 //! signs `trade` looks for in tool calls. Like `trade`, it only adds a card.
 //!
-//! It is a reader, not a shell. It can't see what a script loads in turn, a
-//! program whose name says nothing, or a command that hides what it does.
+//! It is a reader, not a shell. `trade_script` follows a script into the
+//! files beside it. What neither can see: a program whose name says nothing,
+//! a script fetched from the web as it runs, and words typed into a program
+//! that is already running.
 
 use crate::trade::{is_trade, places_a_trade};
+use crate::trade_script::{self, Language};
 
 /// Reads the script a command runs, if it can be opened.
 pub type ReadScript<'a> = &'a dyn Fn(&str) -> Option<String>;
 
 /// Commands inside commands are followed this far: `bash -c "sh x.sh"`.
-const DEPTH: usize = 4;
+const DEPTH: usize = 6;
 
 /// Programs that only read, build or move files here. Their arguments name
 /// files and branches, so `git switch trade-card` isn't a trade.
@@ -45,21 +48,108 @@ pub fn is_trade_command(command: &str, read: ReadScript<'_>) -> bool {
     shell(command, read, DEPTH)
 }
 
-fn shell(text: &str, read: ReadScript<'_>, depth: usize) -> bool {
+pub(crate) fn shell(text: &str, read: ReadScript<'_>, depth: usize) -> bool {
     if depth == 0 {
         return false;
     }
     // `cd bot && python x.py` runs `bot/x.py`.
     let mut folder = String::new();
-    split(text).iter().any(|part| {
+    let parts = split(text);
+    parts.iter().enumerate().any(|(at, part)| {
         if part.words[0] == "cd" {
             if let Some(to) = part.words[1..].iter().find(|word| !word.starts_with('-')) {
                 folder = inside(&folder, to);
             }
             return false;
         }
-        runs_a_trade(part, &|file| read(&inside(&folder, file)), depth)
+        let read = |file: &str| read(&inside(&folder, file));
+        runs_a_trade(part, &read, depth) || (part.piped && piped_trades(&parts[..=at], &read, depth))
     })
+}
+
+/// Whether a shell or interpreter at the end of a pipe is given a trade to
+/// run: `echo ... | base64 -d | sh`.
+fn piped_trades(parts: &[Part], read: ReadScript<'_>, depth: usize) -> bool {
+    let Some((last, front)) = parts.split_last() else { return false };
+    let words = unwrapped(&last.words);
+    let Some(first) = words.first() else { return false };
+    let name = program(first);
+    // With a file or code of its own, it reads what it is given as data.
+    if words[1..].iter().any(|word| !word.starts_with('-') || matches!(word.as_str(), "-c" | "-e" | "-m")) {
+        return false;
+    }
+    let shells = SHELLS.contains(&name.as_str());
+    let language = Language::of(&name, "");
+    if !shells && !is_interpreter(&name) {
+        return false;
+    }
+    let from = front.iter().rposition(|part| !part.piped).unwrap_or(0);
+    match printed(&front[from..], read) {
+        Printed::Text(text) if shells => shell(&text, read, depth - 1),
+        Printed::Text(text) => trade_script::runs_a_trade(&text, "", language, read, depth - 1),
+        Printed::Hidden => true,
+        Printed::Unknown => false,
+    }
+}
+
+/// What a pipe hands on, as far as it can be read without running it.
+enum Printed {
+    Text(String),
+    /// Decoded from something that can't be read here.
+    Hidden,
+    Unknown,
+}
+
+fn printed(parts: &[Part], read: ReadScript<'_>) -> Printed {
+    let mut out = Printed::Unknown;
+    for part in parts {
+        let words = unwrapped(&part.words);
+        let Some(first) = words.first() else { return Printed::Unknown };
+        let args = &words[1..];
+        let given = |out: Printed| if part.given.is_empty() { out } else { Printed::Text(part.given.clone()) };
+        let has = |flags: &[&str]| args.iter().any(|arg| flags.contains(&arg.as_str()));
+        out = match program(first).as_str() {
+            "echo" => Printed::Text(args.iter().filter(|arg| !matches!(arg.as_str(), "-n" | "-e" | "-ne" | "-en")).cloned().collect::<Vec<_>>().join(" ")),
+            "printf" => Printed::Text(args.join("\n").trim_start_matches("%s\n").replace("\\n", "\n")),
+            "cat" => match args.iter().find(|arg| !arg.starts_with('-')) {
+                Some(file) => read(file).map_or(Printed::Unknown, Printed::Text),
+                None => given(out),
+            },
+            name @ ("base64" | "gbase64" | "openssl" | "xxd") => {
+                let decodes = match name { "openssl" => has(&["-d"]) && has(&["base64", "enc"]), "xxd" => args.iter().any(|arg| arg.starts_with("-r")), _ => has(&["-d", "-D", "--decode", "-di"]) };
+                if !decodes {
+                    return Printed::Unknown;
+                }
+                let file = args.iter().find(|arg| !arg.starts_with('-') && !matches!(arg.as_str(), "base64" | "enc")).and_then(|file| read(file));
+                let text = match given(out) { Printed::Text(text) => Some(text), _ => file };
+                match text.and_then(|text| if name == "xxd" { trade_script::hex(&text) } else { trade_script::base64(&text) }) {
+                    Some(text) => Printed::Text(text),
+                    None => Printed::Hidden,
+                }
+            }
+            "tr" | "tee" | "rev" => out,
+            _ => Printed::Unknown,
+        };
+    }
+    out
+}
+
+/// What the substitutions in a text to be run would put there, if one of
+/// them decodes something: `bash -c "$(echo ... | base64 -d)"`.
+fn substituted(text: &str, read: ReadScript<'_>, depth: usize) -> bool {
+    substitutions(text).iter().any(|inner| {
+        let parts = split(inner);
+        parts.iter().any(|part| part.words.iter().any(|word| matches!(program(word).as_str(), "base64" | "gbase64" | "openssl" | "xxd")))
+            && match printed(&parts, read) {
+                Printed::Text(text) => shell(&text, read, depth - 1),
+                Printed::Hidden => true,
+                Printed::Unknown => false,
+            }
+    })
+}
+
+fn is_interpreter(name: &str) -> bool {
+    INTERPRETERS.iter().any(|entry| entry.eq_ignore_ascii_case(name)) || INTERPRETERS.contains(&name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.'))
 }
 
 /// `file` as seen from `folder`, both as written in the command.
@@ -73,28 +163,35 @@ fn inside(folder: &str, file: &str) -> String {
 struct Part {
     words: Vec<String>,
     given: String,
+    /// It reads what the one before it prints.
+    piped: bool,
 }
 
-fn runs_a_trade(part: &Part, read: ReadScript<'_>, depth: usize) -> bool {
-    let mut words = part.words.as_slice();
-    // What a command substitutes runs too: `x=$(curl ...)`.
-    if words.iter().any(|word| substitutions(word).iter().any(|inner| shell(inner, read, depth - 1))) {
-        return true;
-    }
+/// The program a command runs, without `sudo`, `X=1` and the like in front.
+fn unwrapped(mut words: &[String]) -> &[String] {
     loop {
-        let Some(first) = words.first() else { return false };
+        let Some(first) = words.first() else { return words };
         let name = program(first);
         let assigns = first.split_once('=').is_some_and(|(key, _)| !key.is_empty() && key.chars().all(|c| c.is_alphanumeric() || c == '_'));
         // `sudo -u name` and `xargs -n 1` take a value.
         if matches!(first.as_str(), "-u" | "-g" | "-n" | "-k" | "-s" | "-I" | "-P" | "-L") {
             words = &words[2.min(words.len())..];
-            continue;
-        }
-        if assigns || WRAPPERS.contains(&name.as_str()) || first.starts_with('-') || first.starts_with(|c: char| c.is_ascii_digit()) {
+        } else if assigns || WRAPPERS.contains(&name.as_str()) || first.starts_with('-') || first.starts_with(|c: char| c.is_ascii_digit()) {
             words = &words[1..];
-            continue;
+        } else {
+            return words;
         }
-        break;
+    }
+}
+
+fn runs_a_trade(part: &Part, read: ReadScript<'_>, depth: usize) -> bool {
+    // What a command substitutes runs too: `x=$(curl ...)`.
+    if part.words.iter().any(|word| substitutions(word).iter().any(|inner| shell(inner, read, depth - 1))) {
+        return true;
+    }
+    let words = unwrapped(&part.words);
+    if words.is_empty() {
+        return false;
     }
     let name = program(&words[0]);
     let args = &words[1..];
@@ -102,7 +199,7 @@ fn runs_a_trade(part: &Part, read: ReadScript<'_>, depth: usize) -> bool {
     if is(ORDINARY) {
         // `find -exec` is the one that runs something else.
         return name == "find" && args.iter().position(|arg| arg.starts_with("-exec")).is_some_and(|at| {
-            runs_a_trade(&Part { words: args[at + 1..].to_vec(), given: String::new() }, read, depth - 1)
+            depth > 1 && runs_a_trade(&Part { words: args[at + 1..].to_vec(), ..Part::default() }, read, depth - 1)
         });
     }
     if is(HTTP) {
@@ -110,27 +207,40 @@ fn runs_a_trade(part: &Part, read: ReadScript<'_>, depth: usize) -> bool {
     }
     if is(SHELLS) {
         let inline = args.iter().position(|arg| matches!(arg.to_ascii_lowercase().as_str(), "/c" | "/k" | "-command") || (arg.starts_with('-') && !arg.starts_with("--") && arg.ends_with('c')));
+        // PowerShell takes any start of `-EncodedCommand`.
+        if let Some(pair) = args.windows(2).find(|pair| matches!(name.as_str(), "powershell" | "pwsh") && pair[0].len() > 1 && (pair[0].eq_ignore_ascii_case("-ec") || "-encodedcommand".starts_with(&pair[0].to_ascii_lowercase()))) {
+            return trade_script::powershell(&pair[1]).is_none_or(|text| shell(&text, read, depth - 1));
+        }
         if let Some(at) = inline {
-            return shell(&args[at + 1..].join(" "), read, depth - 1);
+            let text = args[at + 1..].join(" ");
+            return shell(&text, read, depth - 1) || substituted(&text, read, depth);
         }
         if name == "eval" {
-            return shell(&args.join(" "), read, depth - 1);
+            let text = args.join(" ");
+            return shell(&text, read, depth - 1) || substituted(&text, read, depth);
         }
         return shell(&part.given, read, depth - 1) || args.iter().find(|arg| !arg.starts_with('-')).is_some_and(|file| {
             names_it(file) || read(file).is_some_and(|text| shell(&text, read, depth - 1))
         });
     }
-    let version = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-    if is(INTERPRETERS) || INTERPRETERS.contains(&version) {
-        return interprets(args, &part.given, read);
+    // `bun run go` is a named task, `bun x.js` a script.
+    let tasks = matches!(name.as_str(), "bun" | "deno") && args.first().is_some_and(|verb| verb == "run" || verb == "task");
+    if tasks && task_trades(&name, args, read, depth) {
+        return true;
+    }
+    if is_interpreter(&name) {
+        return interprets(&name, args, &part.given, read, depth);
     }
     if is(RUNNERS) {
+        if task_trades(&name, args, read, depth) {
+            return true;
+        }
         // `uv run python x.py` and `go run ./x` carry a program of their own.
         let rest: Vec<String> = args.iter().skip_while(|arg| arg.starts_with('-')).cloned().collect();
         let Some(verb) = rest.first() else { return false };
         if matches!(verb.as_str(), "run" | "exec" | "run-script" | "x" | "dlx") {
-            let inner = Part { words: rest[1..].iter().filter(|arg| !matches!(arg.as_str(), "--bin" | "--example" | "-p" | "--package" | "--" | "--release" | "-q")).cloned().collect(), given: part.given.clone() };
-            return runs_a_trade(&inner, read, depth - 1);
+            let inner = Part { words: rest[1..].iter().filter(|arg| !matches!(arg.as_str(), "--bin" | "--example" | "-p" | "--package" | "--" | "--release" | "-q")).cloned().collect(), given: part.given.clone(), piped: false };
+            return depth > 1 && runs_a_trade(&inner, read, depth - 1);
         }
         return matches!(name.as_str(), "make" | "just" | "task" | "yarn" | "pnpm" | "rake" | "invoke") && names_it(verb);
     }
@@ -141,7 +251,9 @@ fn runs_a_trade(part: &Part, read: ReadScript<'_>, depth: usize) -> bool {
         }
         if let Some(text) = read(&words[0]).filter(|text| text.starts_with("#!")) {
             let line = text.lines().next().unwrap_or_default();
-            let trades = if SHELLS.iter().any(|shell| line.ends_with(shell) && shell.len() > 1) { shell(&text, read, depth - 1) } else { code_trades(&text) };
+            let trades = if SHELLS.iter().any(|shell| line.ends_with(shell) && shell.len() > 1) { shell(&text, read, depth - 1) } else {
+                trade_script::runs_a_trade(&text, &words[0], Language::of(&program(line.split_whitespace().last().unwrap_or_default().trim_start_matches("#!")), &words[0]), read, depth - 1)
+            };
             if trades {
                 return true;
             }
@@ -172,37 +284,114 @@ fn names_it(word: &str) -> bool {
     };
     // A test of trading code doesn't trade.
     let tests = stem.split(['_', '-', '.']).any(|part| matches!(part, "test" | "tests" | "spec" | "mock"));
-    !tests && is_trade(stem, &serde_json::Value::Null)
+    // `_baseOrderBy.js` sorts.
+    !tests && !ordered(stem) && is_trade(stem, &serde_json::Value::Null)
 }
 
 /// `python -c "..."`, `python - <<EOF`, `python -m bot.buy`, `node x.js`.
-fn interprets(args: &[String], given: &str, read: ReadScript<'_>) -> bool {
-    if code_trades(given) {
+fn interprets(name: &str, args: &[String], given: &str, read: ReadScript<'_>, depth: usize) -> bool {
+    let trades = |text: &str, file: &str| trade_script::runs_a_trade(text, file, Language::of(name, file), read, depth - 1);
+    if trades(given, "") {
         return true;
     }
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "-c" | "-e" | "-p" | "-pe" | "-r" | "--eval" | "--print" | "eval" => return args.next().is_some_and(|code| code_trades(code)),
+            "-c" | "-e" | "-p" | "-pe" | "-r" | "--eval" | "--print" | "eval" => return args.next().is_some_and(|code| trades(code, "")),
             "-m" => return args.next().is_some_and(|module| {
                 let last = module.rsplit('.').next().unwrap_or(module);
-                !matches!(module.as_str(), "pytest" | "unittest" | "pip" | "venv") && (names_it(last) || read(&format!("{}.py", module.replace('.', "/"))).is_some_and(|text| code_trades(&text)))
+                !matches!(module.as_str(), "pytest" | "unittest" | "pip" | "venv") && (names_it(last) || [format!("{}.py", module.replace('.', "/")), format!("{}/__main__.py", module.replace('.', "/"))].iter().any(|file| read(file).is_some_and(|text| trades(&text, file))))
             }),
             "-" => return false,
             "run" => {}
             flag if flag.starts_with('-') => {}
             file => {
                 let rest: Vec<String> = args.cloned().collect();
-                return names_it(file) || read(file).is_some_and(|text| code_trades(&text)) || subcommand_trades("", &rest);
+                return names_it(file) || read(file).is_some_and(|text| trades(&text, file)) || subcommand_trades("", &rest);
             }
         }
     }
     false
 }
 
+/// A task by name, read where it is written: `npm run go`, `make`, `just go`.
+/// A test of trading code doesn't trade, so `test` isn't opened.
+fn task_trades(name: &str, args: &[String], read: ReadScript<'_>, depth: usize) -> bool {
+    let mut plain = args.iter().filter(|arg| !arg.starts_with('-') && !arg.contains('='));
+    let first = plain.next().map(String::as_str);
+    let run = |text: &str| shell(text, read, depth - 1);
+    match name {
+        "npm" | "pnpm" | "yarn" | "bun" | "deno" => {
+            let task = match first {
+                Some("run" | "run-script" | "task") => plain.next().map(String::as_str),
+                Some("start" | "restart" | "stop") => first,
+                // `yarn go` runs a script, and `npm go` doesn't.
+                _ if matches!(name, "pnpm" | "yarn") => first,
+                _ => None,
+            };
+            let Some(task) = task.filter(|task| !task.split([':', '-', '_']).any(|part| part == "test" || part == "tests")) else { return false };
+            let Some(scripts) = read("package.json").and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()).map(|package| package["scripts"].clone()) else { return false };
+            [format!("pre{task}"), task.to_string(), format!("post{task}")].iter().any(|name| scripts[name.as_str()].as_str().is_some_and(run))
+        }
+        "make" | "just" => {
+            let files: &[&str] = if name == "make" { &["GNUmakefile", "makefile", "Makefile"] } else { &["justfile", "Justfile", ".justfile"] };
+            let Some(text) = files.iter().find_map(|file| read(file)) else { return false };
+            recipe(&text, first).iter().any(|line| run(line))
+        }
+        _ => false,
+    }
+}
+
+/// The lines `make` or `just` runs for a target and what it needs first. With
+/// no target, the first one.
+fn recipe(text: &str, target: Option<&str>) -> Vec<String> {
+    let mut targets: Vec<(Vec<&str>, Vec<&str>, Vec<String>)> = Vec::new();
+    let mut reading = false;
+    for line in text.lines() {
+        if line.starts_with([' ', '\t']) {
+            if reading {
+                let line = line.trim_start().trim_start_matches(['@', '-', '+']);
+                targets.last_mut().expect("reading one").2.push(line.to_string());
+            }
+        } else if let Some((names, needs)) = line.split_once(':').filter(|(names, needs)| !names.is_empty() && !names.starts_with(['#', '.']) && !needs.starts_with('=') && !needs.starts_with(":=")) {
+            targets.push((names.split_whitespace().collect(), needs.split_whitespace().collect(), Vec::new()));
+            reading = true;
+        } else if !line.trim().is_empty() {
+            reading = false;
+        }
+    }
+    let mut wanted: Vec<&str> = target.or_else(|| targets.first().and_then(|(names, _, _)| names.first().copied())).into_iter().collect();
+    let mut lines = Vec::new();
+    let mut at = 0;
+    while let Some(name) = wanted.get(at).copied() {
+        at += 1;
+        for (_, needs, recipe) in targets.iter().filter(|(names, _, _)| names.contains(&name)) {
+            lines.extend(recipe.iter().cloned());
+            let more: Vec<&str> = needs.iter().copied().filter(|need| !wanted.contains(need)).collect();
+            wanted.extend(more);
+        }
+    }
+    lines
+}
+
+/// Whether a function's name is about the order of things: `setOrder`,
+/// `placeInOrder`, `baseOrderBy`. An order for the market says what is done
+/// with it: `submit_order`, `createMarketOrder`, `order_target`.
+fn arranges(name: &str) -> bool {
+    const DONE: &[&str] = &["place", "submit", "create", "cancel", "modify", "execute", "amend", "replace", "close", "send", "post", "new", "market", "limit", "stop", "bracket", "buy", "sell",
+        "target", "value", "percent", "shares", "trade", "trades"];
+    let words = crate::trade::words(name);
+    words.iter().any(|word| word == "order") && (ordered(name) || !words.iter().any(|word| DONE.contains(&word.as_str()) || (word != "order" && is_trade(word, &serde_json::Value::Null))))
+}
+
+/// `orderBy` and `inOrder`.
+fn ordered(name: &str) -> bool {
+    crate::trade::words(name).windows(2).any(|pair| (pair[0] == "order" && pair[1] == "by") || (pair[0] == "in" && pair[1] == "order"))
+}
+
 /// Whether code calls something that trades. A definition isn't a call, and
 /// neither is a comment.
-fn code_trades(code: &str) -> bool {
+pub(crate) fn code_trades(code: &str) -> bool {
     if code.is_empty() {
         return false;
     }
@@ -222,7 +411,7 @@ fn code_trades(code: &str) -> bool {
             let defines = ["def", "function", "fn", "func", "class"].iter().any(|word| before.ends_with(word));
             let method = before.ends_with('.');
             // `order(...)` alone also sorts, so a bare word needs a client.
-            if !defines && name.len() > 2 && (name.contains('_') || name.chars().any(char::is_uppercase) || method) && !matches!(name.as_str(), "order" | "orders" | "order_by" | "orderBy") && is_trade(&name, &serde_json::Value::Null) {
+            if !defines && name.len() > 2 && (name.contains('_') || name.chars().any(char::is_uppercase) || method) && !matches!(name.as_str(), "order" | "orders") && is_trade(&name, &serde_json::Value::Null) && !arranges(&name) {
                 return true;
             }
             if method && name == "order" && ["exchange", "client", "broker", "api"].iter().any(|owner| before.trim_end_matches('.').to_lowercase().ends_with(owner)) {
@@ -332,6 +521,7 @@ fn split(text: &str) -> Vec<Part> {
     let mut part = Part::default();
     let mut word = String::new();
     let mut in_word = false;
+    let mut or = false;
     let mut waiting: Vec<String> = Vec::new();
     let mut chars = text.chars().peekable();
     macro_rules! end_word {
@@ -414,7 +604,14 @@ fn split(text: &str) -> Vec<Part> {
                 if c == '&' && (word.ends_with('>') || chars.peek() == Some(&'>')) { word.push(c); continue; }
                 end_word!();
                 // The text for a `<<` can come after a pipe on its line.
-                if waiting.is_empty() { parts.push(std::mem::take(&mut part)); } else { part.words.push(";".into()); }
+                if waiting.is_empty() {
+                    parts.push(std::mem::take(&mut part));
+                    // `|`, and neither half of `||`.
+                    part.piped = c == '|' && chars.peek() != Some(&'|') && !or;
+                    or = c == '|' && !or && chars.peek() == Some(&'|');
+                } else {
+                    part.words.push(";".into());
+                }
             }
             c if c.is_whitespace() => end_word!(),
             c => { in_word = true; word.push(c); }
@@ -507,6 +704,7 @@ mod tests {
             "python <<EOF\nimport requests\nrequests.post('https://api.example.com/v2/orders', json=body)\nEOF",
             "node -e \"fetch('https://api.example.com/v2/orders', {method: 'POST'})\"",
             "python - <<'EOF'\nexchange.order('BTC', True, 0.1, 100)\nEOF",
+            "node -e \"client.createLimitOrder('A'); \"", "python -c 'order_target_percent(1, 2)'", "python -c 'c.replace_order(1)'", "python -c 'ex.market_open(1, order_type=2)\nex.close_position(1)'",
         ] {
             assert!(trades(command), "{command}");
         }
@@ -515,6 +713,7 @@ mod tests {
             "python - <<'EOF'\n# client.submit_order(1)\nprint(client.get_orders())\nEOF",
             "python - <<'EOF'\nimport requests\nrequests.get('https://api.example.com/v2/orders')\nEOF",
             "python - <<'EOF'\nquery.order(1); items.order_by('id'); reorder(items)\nEOF",
+            "node -e \"setOrder([1]); placeInOrder(1); baseOrderBy(a); groupOrder(); invalidXRangeOrder(1)\"",
         ] {
             assert!(!trades(command), "{command}");
         }
