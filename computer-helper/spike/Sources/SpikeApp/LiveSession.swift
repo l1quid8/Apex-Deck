@@ -1655,8 +1655,10 @@ final class LiveSession: @unchecked Sendable {
   /// Runs on the tap thread: only flips state and enqueues. No AX, no IO.
   private func captured(_ key: LiveCueKey, serial: Int) -> Bool {
     lock.lock()
-    guard !ended, cueSerial == serial, let action = cueAction else { lock.unlock(); return false }
-    if !cueReady, key != .tapLost { retireCueLocked(); lock.unlock(); return false }
+    // ⌘↵ that meets a question already closed, or not up yet, decides nothing but is still swallowed: the app in
+    // front could take it as Send.
+    guard !ended, cueSerial == serial, let action = cueAction else { lock.unlock(); return key == .approve }
+    if !cueReady, key != .tapLost { retireCueLocked(); lock.unlock(); return key == .approve }
     switch key {
     case .tapLost:
       retireCueLocked()

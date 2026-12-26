@@ -156,6 +156,7 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
 final class FakeCapture: LiveCueCapturing, @unchecked Sendable {
   var handler: (@Sendable (LiveCueKey) -> Bool)?
   var beforeInstall: (() -> Void)?
+  var afterInstall: (() -> Void)?
   var starts = 0, stops = 0
   var canStart = true
   func start(serial: Int, _ handler: @escaping @Sendable (LiveCueKey) -> Bool) -> Bool {
@@ -163,6 +164,7 @@ final class FakeCapture: LiveCueCapturing, @unchecked Sendable {
     guard canStart else { return false }
     beforeInstall?()
     self.handler = handler
+    afterInstall?()
     return true
   }
   func stop(through serial: Int) { stops += 1; handler = nil }
@@ -2710,7 +2712,7 @@ final class LiveSessionTests: XCTestCase {
     call("driver/fence", ["open":false,"planning_generation":2,"intent_revision":1])
     XCTAssertFalse(live.isCuePending)
     XCTAssertNil(capture.handler)
-    XCTAssertEqual(late?(.approve), false); drain()
+    XCTAssertEqual(late?(.approve), true, "swallowed: the app in front could take it as Send"); drain()
     XCTAssertFalse(sent.contains { $0["method"] as? String == "driver/confirmed" })
     XCTAssertTrue(backend.navigated.isEmpty)
   }
@@ -2787,6 +2789,19 @@ final class LiveSessionTests: XCTestCase {
     }
   }
 
+  func testCueRetirementByAKeyBeforeTheQuestionIsUpDecidesNothing() {
+    for key: LiveCueKey in [.approve, .decline] {
+      setUp(); ready()
+      var swallowed: Bool?
+      capture.afterInstall = { [unowned self] in swallowed = capture.handler?(key) }
+      XCTAssertEqual(error(call("driver/cue", ["action_id": action1, "pending": true])), "not_allowed")
+      XCTAssertEqual(swallowed, key == .approve)
+      XCTAssertFalse(live.isCuePending)
+      XCTAssertNil(capture.handler)
+      XCTAssertFalse(sent.contains { $0["method"] as? String == "driver/confirmed" })
+    }
+  }
+
   func testCueRetirementDuringReleaseCannotDisarmTheNextListener() {
     ready(); autoApprove = false
     call("driver/cue", ["action_id": action1, "pending": true])
@@ -2809,7 +2824,8 @@ final class LiveSessionTests: XCTestCase {
     call("driver/cue", ["action_id": action1, "pending": true])
     let old = capture.handler
     call("driver/target")
-    XCTAssertEqual(old?(.approve), false); drain()
+    XCTAssertEqual(old?(.decline), false, "Escape always reaches the app in front")
+    XCTAssertEqual(old?(.approve), true, "swallowed: the app in front could take it as Send"); drain()
     XCTAssertFalse(live.isCuePending)
     XCTAssertNil(capture.handler)
     XCTAssertFalse(sent.contains { $0["method"] as? String == "driver/confirmed" })
@@ -2920,11 +2936,14 @@ final class LiveSessionTests: XCTestCase {
       XCTAssertTrue(p.key(code))
       if code != 53 { p.tap.stop(through: 1) }
       XCTAssertTrue(p.removed.isEmpty)
-      XCTAssertFalse(p.key(code == 53 ? 36 : 53))
+      XCTAssertFalse(p.key(code == 53 ? 23 : 53))
       XCTAssertFalse(p.key(23, up: true))
       XCTAssertTrue(p.key(code, repeating: true))
       XCTAssertTrue(p.key(code, up: true))
       XCTAssertFalse(p.key(code, up: true))
+      XCTAssertTrue(p.removed.isEmpty, "it still has a late ⌘↵ to swallow")
+      p.now += 1.1
+      XCTAssertFalse(p.key(code))
       XCTAssertEqual(p.removed, [1])
       XCTAssertEqual(p.events, [code == 53 ? .decline : .approve])
     }
@@ -2937,11 +2956,13 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertFalse(p.key(36, up: true))
     XCTAssertFalse(p.key(36))
     XCTAssertFalse(p.key(36, up: true))
-    XCTAssertEqual(p.removed, [1])
     p.arm(2, retireImmediately: true)
+    XCTAssertEqual(p.removed, [1])
     XCTAssertTrue(p.key(53, 2))
     XCTAssertFalse(p.key(53, 2)) // fresh Escape must reach the global hard-stop handler
     XCTAssertFalse(p.key(53, 2, up: true))
+    p.now += 1.1
+    XCTAssertFalse(p.key(53, 2))
     XCTAssertEqual(p.events, [.approve, .decline])
     XCTAssertEqual(p.removed, [1, 2])
   }
@@ -3017,8 +3038,116 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertTrue(endpoints[1].receive(down))
     XCTAssertTrue(endpoints[1].receive(up))
     tap.stop(through: 2)
+    XCTAssertFalse(endpoints[1].receive(.lost))
     XCTAssertFalse(endpoints[1].receive(down))
     XCTAssertEqual(removals, 2)
+  }
+
+  func testLateCommandReturnIsSwallowedForASecondAndDecidesNothing() {
+    for code: Int64 in [36, 76] {
+      let p = TestPorts()
+      p.arm(1)
+      p.tap.stop(through: 1)
+      for _ in 0..<2 {
+        p.now += 0.45
+        XCTAssertTrue(p.key(code))
+        XCTAssertTrue(p.key(code, repeating: true))
+        XCTAssertTrue(p.key(code, up: true))
+      }
+      XCTAssertTrue(p.removed.isEmpty)
+      p.now += 0.2
+      XCTAssertFalse(p.key(code), "a second later ⌘↵ belongs to the app in front again")
+      XCTAssertFalse(p.key(code, up: true))
+      XCTAssertEqual(p.removed, [1])
+      XCTAssertTrue(p.events.isEmpty)
+    }
+  }
+
+  func testLateTapPassesEverythingButCommandReturn() {
+    let p = TestPorts()
+    p.arm(1)
+    p.tap.stop(through: 1)
+    let others: [(Int64, CGEventFlags)] = [(53, []), (53, .maskCommand), (36, []), (36, [.maskCommand, .maskShift]), (0, .maskCommand)]
+    for (code, flags) in others {
+      for (up, repeating) in [(false, false), (false, true), (true, false)] {
+        XCTAssertFalse(p.endpoints[0].receive(.key(code, flags, up: up, autorepeat: repeating)), "\(code) \(flags)")
+      }
+    }
+    XCTAssertFalse(p.key(36, repeating: true), "the app has this press already, so it keeps the repeats")
+    XCTAssertFalse(p.key(36, up: true), "and the release")
+    XCTAssertTrue(p.events.isEmpty)
+  }
+
+  func testLatePressStillHeldAfterTheSecondIsFinishedAsAPair() {
+    let p = TestPorts()
+    p.arm(1)
+    p.tap.stop(through: 1)
+    p.now += 0.9
+    XCTAssertTrue(p.key(36))
+    p.now += 1.5
+    XCTAssertFalse(p.key(76), "the second is over")
+    XCTAssertFalse(p.key(76, up: true))
+    XCTAssertTrue(p.key(36, repeating: true))
+    XCTAssertTrue(p.removed.isEmpty)
+    XCTAssertTrue(p.key(36, up: true))
+    XCTAssertEqual(p.removed, [1])
+    XCTAssertTrue(p.events.isEmpty)
+  }
+
+  func testLateTapGivesCommandReturnToANewQuestionAtOnce() {
+    for held in [false, true] {
+      for oldFirst in [false, true] {
+        let p = TestPorts()
+        p.arm(1)
+        p.tap.stop(through: 1)
+        if held { XCTAssertTrue(p.key(36)) }
+        p.arm(2)
+        if held {
+          XCTAssertFalse(p.key(36, 2, repeating: true), "a press from before this question can't approve it")
+          XCTAssertTrue(p.key(36, 1, repeating: true))
+          XCTAssertFalse(p.key(36, 2, up: true))
+          XCTAssertTrue(p.key(36, 1, up: true))
+        }
+        XCTAssertEqual(p.removed, [1])
+        XCTAssertTrue(p.events.isEmpty)
+        if oldFirst { XCTAssertFalse(p.key(36, 1)) }
+        XCTAssertTrue(p.key(36, 2))
+        XCTAssertTrue(p.key(36, 2, up: true))
+        XCTAssertEqual(p.events, [.approve])
+      }
+    }
+  }
+
+  func testLateTapStaysWhenTheNextQuestionCannotListen() {
+    var endpoints: [LiveKeyCapture.Endpoint] = []
+    let tap = LiveKeyCapture(makePort: { endpoint in
+      endpoints.append(endpoint)
+      return .init(install: { endpoints.count == 1 }, remove: {})
+    })
+    XCTAssertTrue(tap.start(serial: 1) { _ in XCTFail("no question waits"); return true })
+    tap.stop(through: 1)
+    XCTAssertFalse(tap.start(serial: 2) { _ in XCTFail("no question waits"); return true })
+    XCTAssertTrue(endpoints[0].receive(.key(36, .maskCommand, up: false, autorepeat: false)))
+    XCTAssertTrue(endpoints[0].receive(.key(36, [], up: true, autorepeat: false)))
+  }
+
+  func testLateTapOutlivesTheSessionAndIsAlwaysRemoved() {
+    for (sessionEnds, held) in [(true, false), (false, false), (true, true), (false, true)] {
+      let gone = expectation(description: "removed, session ends \(sessionEnds), held \(held)")
+      var endpoint: LiveKeyCapture.Endpoint?
+      var tap: LiveKeyCapture? = LiveKeyCapture(makePort: { e in
+        endpoint = e
+        return .init(install: { true }, remove: { gone.fulfill() })
+      })
+      XCTAssertEqual(tap?.start(serial: 1) { _ in XCTFail("no question waits"); return true }, true)
+      tap?.stop(through: 1)
+      if sessionEnds { tap = nil }
+      XCTAssertEqual(endpoint?.receive(.key(36, .maskCommand, up: false, autorepeat: false)), true)
+      if !held { XCTAssertEqual(endpoint?.receive(.key(36, [], up: true, autorepeat: false)), true) }
+      wait(for: [gone], timeout: 5)
+      XCTAssertEqual(endpoint?.receive(.key(36, .maskCommand, up: false, autorepeat: false)), false)
+      withExtendedLifetime(tap) {}
+    }
   }
 
   func testTapOwnershipFailedInstallOrInactiveSessionPassesThrough() {

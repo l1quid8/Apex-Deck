@@ -106,8 +106,9 @@ impl Operation<'_> {
 
     fn question(&self) -> String {
         match self {
-            Self::Guarded(GuardedEdit::LineAfter { text, .. }) =>
-                format!("Add “{text}” on a new line below the matching first line?"),
+            // These say what the helper does: `LiveDocumentOperation.resolve` and `LiveDocumentHeading.fits`.
+            Self::Guarded(GuardedEdit::LineAfter { expected, text }) =>
+                format!("Add “{text}” on a new line at the end, if “{expected}” is all this document says?"),
             Self::Guarded(GuardedEdit::InsertAfter { text, .. }) =>
                 format!("Insert “{text}” at the verified cursor without sending?"),
             Self::Guarded(GuardedEdit::FillBlank { text }) =>
@@ -115,9 +116,9 @@ impl Operation<'_> {
             Self::Guarded(GuardedEdit::ReplaceSelection { unit, text }) =>
                 format!("Replace the selected {} with “{text}”?", unit.name()),
             Self::Guarded(GuardedEdit::ReplaceLine { heading, named:true, find, text }) =>
-                format!("Replace the line “{find}” with “{text}” in the file named and headed “{heading}”?"),
+                format!("Replace “{find}” with “{text}” in the open document whose name or first line is “{heading}”?"),
             Self::Guarded(GuardedEdit::ReplaceLine { heading, named:false, find, text }) =>
-                format!("Replace the line “{find}” with “{text}” in the document headed “{heading}”?"),
+                format!("Replace “{find}” with “{text}” in the open document whose first line is “{heading}”?"),
             Self::NewLine(text) => format!("Add “{text}” on a new line at the end of this document?"),
             Self::Focus(name,None) => format!("Bring the open document “{name}” to the front?"),
             Self::Focus(name,Some(n)) =>
@@ -598,6 +599,28 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the card asks is what the helper then does: it finds the document and the words, not a whole matching line.
+    #[test]
+    fn a_document_edit_is_asked_about_as_it_will_be_done() {
+        for (text, asked) in [
+            ("In the schedule, replace “Monday” with “Friday”.",
+                "Replace “Monday” with “Friday” in the open document whose name or first line is “schedule”?"),
+            ("In the document headed “Plan”, replace “Monday” with “Friday”.",
+                "Replace “Monday” with “Friday” in the open document whose first line is “plan”?"),
+            ("With “Notes” on the first line, add “Next” on a new line below.",
+                "Add “Next” on a new line at the end, if “Notes” is all this document says?"),
+            ("Replace the selected sentence with “We are ready.”", "Replace the selected sentence with “We are ready.”?"),
+            ("With a word selected, replace the selection with “tea”.", "Replace the selected word with “tea”?"),
+        ] {
+            let goal = Goal::parse(text).unwrap();
+            assert_eq!(parse(&goal).ok().flatten().map(|o| o.question()).as_deref(), Some(asked), "{text}");
+        }
+        for text in ["Replace the selected sentence with “a” and “b”.", "Replace the selected paragraph with “a”.",
+                     "Replace the selected sentence with “a” then send it.", "Replace the selected sentence with “”."] {
+            assert!(Goal::parse(text).is_none_or(|g| !matches!(parse(&g), Ok(Some(Operation::Guarded(_))))), "{text}");
+        }
+    }
 
     #[test]
     fn only_one_named_link_and_explicit_active_destination() {

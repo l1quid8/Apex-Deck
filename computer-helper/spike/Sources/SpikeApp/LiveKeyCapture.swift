@@ -2,7 +2,8 @@
 import AppKit
 
 /// The approval handler exists only while a confirm cue is pending. It consumes ⌘↵ / ⌘-keypad-Enter
-/// and a bare Esc. A retired tap may finish a consumed key pair for at most two seconds. The callback
+/// and a bare Esc. A retired tap decides nothing: for a second it still swallows ⌘↵, which the app in front could
+/// take as Send, and it may finish a consumed key pair for at most two seconds. The callback
 /// does no AX and no IO: it classifies and hands the result to `handler`.
 final class LiveKeyCapture: LiveCueCapturing, @unchecked Sendable {
   enum Decision: Equatable { case approve, decline, consumeSilently, pass }
@@ -85,11 +86,12 @@ final class LiveKeyCapture: LiveCueCapturing, @unchecked Sendable {
   private var handler: (@Sendable (LiveCueKey) -> Bool)?
   private var consumedDown = Set<Int64>()
 
-  /// A retired listener has no approval handler. It can only finish
-  /// key pairs it already consumed. A fresh press supersedes that pair.
+  /// A retired listener has no approval handler. Until `late` it swallows a ⌘↵ meant for the question that just
+  /// closed. Otherwise it can only finish key pairs it already consumed. A fresh press supersedes that pair.
   private struct ReleaseOnly {
     let port: Port
-    let deadline: TimeInterval
+    var late: TimeInterval
+    var deadline: TimeInterval = 0
     var codes: Set<Int64>
   }
   private var releases: [Int: ReleaseOnly] = [:]
@@ -116,7 +118,14 @@ final class LiveKeyCapture: LiveCueCapturing, @unchecked Sendable {
     }
     self.port = port
     self.handler = handler
+    // ⌘↵ is this question's from now on, whichever tap sees the press first.
+    var obsolete: [Port] = []
+    for owner in Array(releases.keys) {
+      releases[owner]?.late = 0
+      if releases[owner]?.codes.isEmpty == true, let old = finishLocked(owner) { obsolete.append(old) }
+    }
     lock.unlock()
+    for old in obsolete { old.remove() }
     return true
   }
 
@@ -124,18 +133,39 @@ final class LiveKeyCapture: LiveCueCapturing, @unchecked Sendable {
   private func finishLocked(_ serial: Int, code: Int64? = nil) -> Port? {
     if let code {
       releases[serial]?.codes.remove(code)
-      guard releases[serial]?.codes.isEmpty == true else { return nil }
+      guard let release = releases[serial], release.codes.isEmpty else { return nil }
+      if uptime() < release.late { keepLocked(serial, until: release.late); return nil }
     }
     return releases.removeValue(forKey: serial)?.port
+  }
+
+  /// Caller holds the lock. The timer's strong self keeps the endpoint alive through early session shutdown, so a
+  /// retired tap always goes, at the latest deadline it was given.
+  private func keepLocked(_ serial: Int, until deadline: TimeInterval) {
+    releases[serial]?.deadline = deadline
+    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + (deadline - uptime())) { [self] in
+      lock.lock()
+      let old = releases[serial]?.deadline == deadline ? finishLocked(serial) : nil
+      lock.unlock()
+      old?.remove()
+    }
   }
 
   private func callback(_ input: Input, serial: Int) -> Bool {
     lock.lock()
     if let release = releases[serial] {
-      guard uptime() < release.deadline, case let .key(code, _, up, repeated) = input else {
+      let now = uptime()
+      guard now < release.deadline, case let .key(code, flags, up, repeated) = input else {
         let old = finishLocked(serial)
         lock.unlock(); old?.remove()
         return false
+      }
+      if now < release.late, Self.classify(keyCode: code, flags: flags, isKeyUp: up, autorepeat: repeated,
+        consumedDown: []) == .approve {
+        releases[serial]?.codes.insert(code)
+        keepLocked(serial, until: now + 2)
+        lock.unlock()
+        return true
       }
       guard release.codes.contains(code) else { lock.unlock(); return false }
       let old = up || !repeated ? finishLocked(serial, code: code) : nil
@@ -193,22 +223,13 @@ final class LiveKeyCapture: LiveCueCapturing, @unchecked Sendable {
     lock.lock()
     guard serial >= latest else { lock.unlock(); return }
     retiredThrough = max(retiredThrough, serial)
-    let owner = latest
-    var remove = port
-    if let port, !consumedDown.isEmpty {
-      releases[owner] = ReleaseOnly(port: port, deadline: uptime() + 2, codes: consumedDown)
-      remove = nil
-      // Keep the release endpoint alive through early session shutdown.
-      DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 2) { [self] in
-        lock.lock()
-        let old = finishLocked(owner)
-        lock.unlock()
-        old?.remove()
-      }
+    if let port {
+      let now = uptime()
+      releases[latest] = ReleaseOnly(port: port, late: now + 1, codes: consumedDown)
+      keepLocked(latest, until: now + (consumedDown.isEmpty ? 1 : 2))
     }
-    self.port = nil; handler = nil; consumedDown = []
+    port = nil; handler = nil; consumedDown = []
     lock.unlock()
-    remove?.remove()
   }
 }
 #endif
