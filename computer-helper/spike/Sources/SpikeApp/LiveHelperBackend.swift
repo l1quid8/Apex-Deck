@@ -1941,6 +1941,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     let delivery = DeliveryMode.foreground
     #endif
     let input = Input(ax: ax, latch: latch, fullAccess: false)
+    input.route = { try self.keyRoute(t) }
     var watch: AXChangeWatch?
     defer { watch?.stop(); CursorOverlayIntegration.hideAfterAction() }
     var acting = false
@@ -2839,16 +2840,20 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// Typed text and plain keys are posted to the whole system. A panel of another app can take the keyboard while the
   /// bound app stays in front, and they would go there. `owner` is the process macOS names for the keyboard, which is
   /// the one that owns the focused element: for a web page or a system panel in the app's own window that can be a
-  /// helper, and then the app's own focused element is in the same process. No answer proves nothing.
-  static func holdsKeyboard(_ app: pid_t, owner: pid_t?, focused: () -> pid_t?) -> Bool {
-    guard let owner, owner > 0, owner != app else { return true }
-    return focused() == owner
+  /// helper, and then the app's own focused element is in the same process. When macOS names nobody, the key goes to
+  /// the bound app itself, which no other app can take it from. nil: another app has the keyboard.
+  static func keyRoute(_ app: pid_t, owner: pid_t?, focused: () -> pid_t?) -> Input.KeyRoute? {
+    guard let owner, owner > 0 else { return .app }
+    return owner == app || focused() == owner ? .system : nil
   }
 
-  private func hasKeyboard(_ t: WindowTarget) -> Bool {
-    Self.holdsKeyboard(t.app.processIdentifier, owner: element(ax.system, kAXFocusedApplicationAttribute).map(pid),
-      focused: { focusedElement(t).map(pid) })
+  private func keyRoute(_ t: WindowTarget) throws -> Input.KeyRoute {
+    guard let route = Self.keyRoute(t.app.processIdentifier, owner: element(ax.system, kAXFocusedApplicationAttribute).map(pid),
+      focused: { focusedElement(t).map(pid) }) else { throw Refusal("field_focus_changed") }
+    return route
   }
+
+  private func hasKeyboard(_ t: WindowTarget) -> Bool { (try? keyRoute(t)) != nil }
 
   static func finalRecipient(_ permit: LiveNativePointer.Permit, id: String, latch: Latch, epoch: UInt64,
     open: () throws -> Void, front: () -> Bool, source: () -> Bool = { true },
@@ -3612,7 +3617,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         try PracticeHelper.check(t)
         try input.postPracticeText(units, pid: t.app.processIdentifier)
         #else
-        try input.postForegroundText(units)
+        try input.postForegroundText(units, pid: t.app.processIdentifier)
         #endif
       })
   }

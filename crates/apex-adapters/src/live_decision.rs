@@ -834,7 +834,7 @@ impl Transport for SubscriptionTransport {
             })
             .await
             .map_err(|_| DecisionError::Transport)?
-            .map_err(|_| DecisionError::SignIn)?;
+            .map_err(|e| if crate::gateway_sandbox::Isolation::blames_sign_in(&e) { DecisionError::SignIn } else { DecisionError::Transport })?;
             let verified_isolation = std::sync::Arc::new(isolation);
 
             // Every subscription CLI takes both pictures (each `Attached image:` line, in order).

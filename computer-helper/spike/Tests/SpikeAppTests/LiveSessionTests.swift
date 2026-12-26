@@ -185,10 +185,10 @@ final class LiveSessionTests: XCTestCase {
 
   override func setUp() { resetSession(nil) }
 
-  private func resetSession(_ clock: PaintClock?) {
+  private func resetSession(_ clock: PaintClock?, gap: TimeInterval = 0) {
     backend = FakeBackend(); capture = FakeCapture(); sent = []; ended = 0; escapes = 0; keysUp = true; nextID = 2; autoApprove = true
     var config = LiveSession.Config()
-    config.releaseTimeout = 0.05; config.releasePoll = 0.005
+    config.releaseTimeout = 0.05; config.releasePoll = 0.005; config.questionGap = gap
     if let clock {
       config.uptime = { clock.time }
       config.sleep = { clock.advance($0) }
@@ -1819,11 +1819,11 @@ final class LiveSessionTests: XCTestCase {
   }
 
   func testHeadingMustMatchAcrossApprovalAndCannotBeRemoved() {
-    let edit = ["kind":"replace_line","scope":"named","heading":"tasks","find":"A","text":"B"]
-    checkDocumentAct(edit,other:["kind":"replace_line","scope":"heading","heading":"tasks","find":"A","text":"B"])
-    checkDocumentAct(edit,other:["kind":"replace_line","scope":"named","heading":"notes","find":"A","text":"B"])
+    let edit = ["kind":"replace_words","scope":"named","heading":"tasks","find":"A","text":"B"]
+    checkDocumentAct(edit,other:["kind":"replace_words","scope":"heading","heading":"tasks","find":"A","text":"B"])
+    checkDocumentAct(edit,other:["kind":"replace_words","scope":"named","heading":"notes","find":"A","text":"B"])
     checkDocumentAct(edit,other:["kind":"replace","find":"A","text":"B"])
-    checkDocumentAct(edit,other:["kind":"replace_line","scope":"named","heading":"tasks","find":"A","text":"C"])
+    checkDocumentAct(edit,other:["kind":"replace_words","scope":"named","heading":"tasks","find":"A","text":"C"])
   }
 
   func testGuardedSelectionBindsItsUnitAndValueToBothReads() {
@@ -2647,6 +2647,54 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertFalse(live.isCuePending); XCTAssertGreaterThanOrEqual(capture.stops, 1)
   }
 
+  /// The Host raises a question before the app has drawn it. A ⌘↵ in between was for something else.
+  func testAQuestionIsApprovedOnlyOnceItIsOnScreen() {
+    ready()
+    let up = result(call("driver/cue", ["action_id": action1, "pending": true, "await_shown": true]))
+    XCTAssertEqual(up["pending"] as? Bool, true); XCTAssertEqual(up["waits"] as? Bool, true)
+    func confirmed() -> Int { sink.lock(); defer { sink.unlock() }; return sent.filter { $0["method"] as? String == "driver/confirmed" }.count }
+    XCTAssertEqual(capture.handler?(.approve), true, "swallowed, so no app takes it as Send"); drain()
+    XCTAssertEqual(confirmed(), 0)
+    XCTAssertEqual(result(call("driver/cue", ["action_id": action2, "shown": true]))["pending"] as? Bool, false, "another question")
+    XCTAssertEqual(capture.handler?(.approve), true); drain()
+    XCTAssertEqual(confirmed(), 0)
+    XCTAssertTrue(live.isCuePending, "the question stays up")
+    XCTAssertEqual(result(call("driver/cue", ["action_id": action1, "shown": true]))["pending"] as? Bool, true)
+    _ = capture.handler?(.approve); drain()
+    XCTAssertEqual(confirmed(), 1)
+    // Escape never waits.
+    call("driver/cue", ["action_id": action2, "pending": true, "await_shown": true])
+    _ = capture.handler?(.decline); drain()
+    XCTAssertEqual(confirmed(), 2)
+    XCTAssertFalse(live.isCuePending)
+  }
+
+  /// A press meant for a question that just closed can't approve the one that follows it.
+  func testALatePressNeverApprovesTheNextQuestion() {
+    for closed in ["approved", "declined", "taken down"] {
+      let clock = PaintClock()
+      resetSession(clock, gap: 1)
+      ready()
+      call("driver/cue", ["action_id": action1, "pending": true])
+      switch closed {
+      case "approved": _ = capture.handler?(.approve); drain()
+      case "declined": _ = capture.handler?(.decline); drain()
+      default: call("driver/cue", ["action_id": action1, "pending": false])
+      }
+      XCTAssertFalse(live.isCuePending)
+      XCTAssertNotNil(call("driver/cue", ["action_id": action2, "pending": true])?["result"], closed)
+      clock.advance(0.9)
+      XCTAssertEqual(capture.handler?(.approve), true, closed); drain()
+      XCTAssertTrue(live.isCuePending, closed)
+      clock.advance(0.2)
+      _ = capture.handler?(.approve); drain()
+      XCTAssertFalse(live.isCuePending, closed)
+      sink.lock(); let last = sent.last?["params"] as? [String: Any]; sink.unlock()
+      XCTAssertEqual(last?["action_id"] as? String, action2, closed)
+      XCTAssertEqual(last?["approved"] as? Bool, true, closed)
+    }
+  }
+
   func testApprovalWithKeysStillDownIsNotApproved() {
     ready(); keysUp = false
     call("driver/cue", ["action_id": action1, "pending": true])
@@ -2967,14 +3015,14 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertEqual(p.removed, [1, 2])
   }
 
-  func testTapPairingDoesNotOutliveLossOrTheOriginalDeadline() {
+  func testTapPairingDoesNotOutliveLossOrTwoSecondsWithoutASign() {
     for lost in [true, false] {
       let p = TestPorts()
       p.arm(1, retireImmediately: true)
       XCTAssertTrue(p.key(36))
       p.now += 1.9
       XCTAssertTrue(p.key(36, repeating: true))
-      if lost { XCTAssertFalse(p.endpoints[0].receive(.lost)) } else { p.now += 0.2 }
+      if lost { XCTAssertFalse(p.endpoints[0].receive(.lost)) } else { p.now += 2.1 }
       XCTAssertFalse(p.key(36, up: true))
       XCTAssertEqual(p.events, [.approve])
       XCTAssertEqual(p.removed, [1])
@@ -3063,11 +3111,46 @@ final class LiveSessionTests: XCTestCase {
     }
   }
 
-  func testLateTapPassesEverythingButCommandReturn() {
+  func testAReturnHeldForLongNeverReachesTheAppInFront() {
+    for code: Int64 in [36, 76] {
+      let p = TestPorts()
+      p.arm(1, retireImmediately: true)
+      XCTAssertTrue(p.key(code))
+      for _ in 0..<100 {
+        p.now += 0.1
+        XCTAssertTrue(p.key(code, repeating: true))
+        // ⌘ went up first.
+        XCTAssertTrue(p.endpoints[0].receive(.key(code, [], up: false, autorepeat: true)))
+      }
+      XCTAssertTrue(p.removed.isEmpty)
+      XCTAssertFalse(p.key(53), "Escape still gets through")
+      let other: Int64 = code == 36 ? 76 : 36
+      XCTAssertTrue(p.endpoints[0].receive(.key(other, [], up: false, autorepeat: false)), "nor the other one")
+      XCTAssertTrue(p.key(other, up: true))
+      XCTAssertTrue(p.key(code, up: true))
+      XCTAssertEqual(p.removed, [1])
+      XCTAssertEqual(p.events, [.approve])
+    }
+  }
+
+  func testLatePlainReturnIsSwallowedForTheSameSecond() {
     let p = TestPorts()
     p.arm(1)
     p.tap.stop(through: 1)
-    let others: [(Int64, CGEventFlags)] = [(53, []), (53, .maskCommand), (36, []), (36, [.maskCommand, .maskShift]), (0, .maskCommand)]
+    for code: Int64 in [36, 76] {
+      XCTAssertTrue(p.endpoints[0].receive(.key(code, [], up: false, autorepeat: false)))
+      XCTAssertTrue(p.key(code, up: true))
+    }
+    p.now += 1.1
+    XCTAssertFalse(p.endpoints[0].receive(.key(36, [], up: false, autorepeat: false)))
+    XCTAssertTrue(p.events.isEmpty)
+  }
+
+  func testLateTapPassesEverythingButReturn() {
+    let p = TestPorts()
+    p.arm(1)
+    p.tap.stop(through: 1)
+    let others: [(Int64, CGEventFlags)] = [(53, []), (53, .maskCommand), (36, .maskShift), (36, [.maskCommand, .maskShift]), (0, .maskCommand)]
     for (code, flags) in others {
       for (up, repeating) in [(false, false), (false, true), (true, false)] {
         XCTAssertFalse(p.endpoints[0].receive(.key(code, flags, up: up, autorepeat: repeating)), "\(code) \(flags)")
@@ -3085,8 +3168,7 @@ final class LiveSessionTests: XCTestCase {
     p.now += 0.9
     XCTAssertTrue(p.key(36))
     p.now += 1.5
-    XCTAssertFalse(p.key(76), "the second is over")
-    XCTAssertFalse(p.key(76, up: true))
+    XCTAssertFalse(p.key(0), "only Return")
     XCTAssertTrue(p.key(36, repeating: true))
     XCTAssertTrue(p.removed.isEmpty)
     XCTAssertTrue(p.key(36, up: true))
@@ -3251,8 +3333,8 @@ final class LiveSessionTests: XCTestCase {
     for line in requests {
       live.receive(Data(line.utf8)); drain()
       let request = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
-      if request["method"] as? String == "driver/cue", (request["params"] as? [String: Any])?["pending"] as? Bool == true {
-        _ = capture.handler?(.approve); drain()   // the person's ⌘↵
+      if request["method"] as? String == "driver/cue", (request["params"] as? [String: Any])?["shown"] as? Bool == true {
+        _ = capture.handler?(.approve); drain()   // the person's ⌘↵, once the question is on screen
       }
     }
     XCTAssertEqual(backend.delivered, [.click(ref: "e1")])

@@ -6,10 +6,44 @@ import SpikeCore
 
 final class HeadingLineTests: XCTestCase {
   private func request(_ heading: String = "schedule",_ find: String = "Monday",_ text: String = "Friday") -> [String:Any] {
-    ["kind":"replace_line","scope":"heading","heading":heading,"find":find,"text":text]
+    ["kind":"replace_words","scope":"heading","heading":heading,"find":find,"text":text]
   }
 
   private func address(_ path: String) -> [UInt8] { Array(URL(fileURLWithPath:path).absoluteString.utf8) }
+
+  /// An older Host asked the person about a whole line, in a document whose file and first line both have the name.
+  func testAnOlderHostsWholeLineIsRefusedRatherThanReadAsWords() {
+    XCTAssertNotNil(LiveDocumentOperation(request()))
+    for scope in ["heading","named"] {
+      XCTAssertNil(LiveDocumentOperation(request().merging(["kind":"replace_line","scope":scope]) { $1 }))
+    }
+  }
+
+  /// Everything was read once, and then another window is saved under the name or its first line is changed to it.
+  func testAnotherDocumentThatTakesTheNameAtTheLastMomentStopsTheWrite() throws {
+    let caret = NSRange(location:0,length:0)
+    for scope in ["heading","named"] {
+      let heading = try XCTUnwrap(LiveDocumentOperation(request().merging(["scope":scope]) { $1 })?.heading)
+      let name = try XCTUnwrap(heading.focusedName(address("/tmp/Notes.txt"),text:"Schedule\nMonday"))
+      let files = [URL(fileURLWithPath:"/tmp/Notes.txt"),URL(fileURLWithPath:"/tmp/Work.txt")]
+      func write(_ file: URL?, _ text: String?) -> Bool {
+        var wrote = false
+        do {
+          try LiveDocumentWindow.confirmEditor(value:"Schedule\nMonday",range:caret,gate:{},members:{
+            LiveDocumentWindow.stillAlone(name,at:0,count:2,address:{ $0 == 0 ? files[0] : file },
+              text:{ XCTAssertEqual($0,1); return text })
+          },focused:{ .init(value:"Schedule\nMonday",selection:caret) })
+          wrote = true
+        } catch {}
+        return wrote
+      }
+      XCTAssertTrue(write(files[1],"Groceries\nMonday"),scope)
+      XCTAssertFalse(write(files[1],"Schedule\nMonday"),scope)
+      XCTAssertEqual(write(URL(fileURLWithPath:"/tmp/Schedule.txt"),"Groceries"),scope == "heading",scope)
+      XCTAssertFalse(write(files[1],nil),"its text no longer reads")
+      XCTAssertFalse(write(nil,"Groceries"),"it is no longer a file")
+    }
+  }
 
   func testANameInWordsIsTheFileOrTheFirstLineOfTheDocument() throws {
     let ordinary = request()

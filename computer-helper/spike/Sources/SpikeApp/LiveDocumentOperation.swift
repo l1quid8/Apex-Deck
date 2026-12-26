@@ -44,7 +44,9 @@ struct LiveDocumentOperation: Equatable {
     case newLine = "new_line", focus, append, replace, select, undo, save
     case lineAfter = "line_after", insertAfter = "insert_after", fillBlank = "fill_blank"
     case replaceSelection = "replace_selection"
-    case replaceLine = "replace_line"
+    /// Named for what it does now. A Host that still sends "replace_line" means a whole line in a document whose file and
+    /// first line both have the name, and asked the person about that, so it is refused.
+    case replaceLine = "replace_words"
   }
   var menu: LiveDocumentMenu.Command? {
     switch kind {
@@ -241,9 +243,8 @@ struct LiveDocumentOperation: Equatable {
     } else {
       guard units.count >= find.count else { return nil }
       // The same letters inside a longer word are not the words that were asked for.
-      let edges = heading.map { _ in
-        Set(Self.wordEdge.matches(in:value,range:NSRange(location:0,length:units.count)).map(\.range.location))
-      }
+      let edges = kind == .select ? nil
+        : Set(Self.wordEdge.matches(in:value,range:NSRange(location:0,length:units.count)).map(\.range.location))
       var ranges = [NSRange]()
       for start in 0...(units.count - find.count) where units[start] == find[0] {
         let candidate = NSRange(location:start,length:find.count)

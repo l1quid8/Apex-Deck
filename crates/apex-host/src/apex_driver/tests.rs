@@ -2758,11 +2758,11 @@ mod live {
     async fn document_commands_require_two_equivalent_reads_and_one_native_act() {
         for (request, operation) in [
             ("In the schedule, replace “Monday” with “Friday”.",
-                json!({"kind":"replace_line","scope":"named","heading":"schedule","find":"Monday","text":"Friday"})),
+                json!({"kind":"replace_words","scope":"named","heading":"schedule","find":"Monday","text":"Friday"})),
             ("In the Meeting Notes, replace “June 1” with “June 2”.",
-                json!({"kind":"replace_line","scope":"named","heading":"meeting notes","find":"June 1","text":"June 2"})),
+                json!({"kind":"replace_words","scope":"named","heading":"meeting notes","find":"June 1","text":"June 2"})),
             ("In the document headed “Notes”, replace “Dawn” with “Dusk”.",
-                json!({"kind":"replace_line","scope":"heading","heading":"notes","find":"Dawn","text":"Dusk"})),
+                json!({"kind":"replace_words","scope":"heading","heading":"notes","find":"Dawn","text":"Dusk"})),
             ("With a sentence selected, replace the selection with “All set.”",
                 json!({"kind":"replace_selection","unit":"sentence","text":"All set."})),
             ("With a word selected, replace the selected text with “ready”.",
@@ -7424,6 +7424,13 @@ mod live {
         r.app.next().await;
         goal(&mut r.app, "press the blue adapter").await;
         let confirm = r.app.until(is_confirm).await.pop().unwrap();
+        // The app draws the question and says so, and only then may the helper take ⌘↵ for it.
+        r.app.send("island_rects", json!({"rects":[[10,20,300,40]],"panel_id":confirm["action_id"]})).await;
+        r.app.until(|v| v["state"].is_string()).await;
+        for _ in 0..100 {
+            if r.raw.lock().unwrap().iter().any(|v| v["params"]["shown"] == true) { break; }
+            sleep(Duration::from_millis(10)).await;
+        }
         let note = confirmed.unwrap_or_else(|| json!({"jsonrpc":"2.0","method":"driver/confirmed",
             "params":{"session":"a".repeat(64),"action_id":"b".repeat(32),"approved":true}}));
         // The helper's own notification line, with the placeholder session and action filled in.
@@ -7468,7 +7475,11 @@ mod live {
     #[tokio::test]
     async fn c2_host_requests_match_the_committed_fixture_the_helper_replays() {
         const FIXTURE: &str = include_str!("../../../../docs/apexdriver/fixtures/c2-host-requests.jsonl");
-        let reply: Arc<Reply> = Arc::new(|m, p| if m == "driver/dial" { Some(json!({"value":0.4,"min":0,"max":1})) } else { default_reply(m, p) });
+        let reply: Arc<Reply> = Arc::new(|m, p| match m {
+            "driver/dial" => Some(json!({"value":0.4,"min":0,"max":1})),
+            "driver/cue" if p["await_shown"] == true => Some(json!({"pending":true,"waits":true})),
+            _ => default_reply(m, p),
+        });
         let (lines, _) = c2_flow(reply, None).await;
         let produced: String = lines.iter().map(|v| format!("{v}\n")).collect();
         if std::env::var_os("APEX_WRITE_FIXTURES").is_some() {

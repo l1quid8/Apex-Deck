@@ -2,17 +2,19 @@
 import AppKit
 
 /// The approval handler exists only while a confirm cue is pending. It consumes ⌘↵ / ⌘-keypad-Enter
-/// and a bare Esc. A retired tap decides nothing: for a second it still swallows ⌘↵, which the app in front could
-/// take as Send, and it may finish a consumed key pair for at most two seconds. The callback
+/// and a bare Esc. A retired tap decides nothing: for a second, and for as long as a Return it consumed is held, it still
+/// swallows both Returns, which the app in front could take as Send. It goes at the latest two seconds after the last
+/// sign of that key. The callback
 /// does no AX and no IO: it classifies and hands the result to `handler`.
 final class LiveKeyCapture: LiveCueCapturing, @unchecked Sendable {
+  static let returns: Set<Int64> = [36, 76]
   enum Decision: Equatable { case approve, decline, consumeSilently, pass }
 
   /// Pure classification. `flags` ignore caps lock, numeric pad and fn; any other modifier disqualifies.
   static func classify(keyCode: Int64, flags: CGEventFlags, isKeyUp: Bool, autorepeat: Bool,
     consumedDown: Set<Int64>) -> Decision {
     let mods = flags.intersection([.maskCommand, .maskShift, .maskControl, .maskAlternate])
-    let isReturn = keyCode == 36 || keyCode == 76
+    let isReturn = returns.contains(keyCode)
     if isKeyUp {
       // Consume only the up of a down we consumed, so the target never sees an unpaired key-up.
       return consumedDown.contains(keyCode) ? .consumeSilently : .pass
@@ -86,8 +88,9 @@ final class LiveKeyCapture: LiveCueCapturing, @unchecked Sendable {
   private var handler: (@Sendable (LiveCueKey) -> Bool)?
   private var consumedDown = Set<Int64>()
 
-  /// A retired listener has no approval handler. Until `late` it swallows a ⌘↵ meant for the question that just
-  /// closed. Otherwise it can only finish key pairs it already consumed. A fresh press supersedes that pair.
+  /// A retired listener has no approval handler. Until `late`, or while a Return it consumed is held, it swallows a
+  /// Return meant for the question that just closed, with ⌘ or without: ⌘ often goes up first. Otherwise it can only
+  /// finish key pairs it already consumed. A fresh press supersedes that pair. A new question sets `late` to 0.
   private struct ReleaseOnly {
     let port: Port
     var late: TimeInterval
@@ -160,14 +163,17 @@ final class LiveKeyCapture: LiveCueCapturing, @unchecked Sendable {
         lock.unlock(); old?.remove()
         return false
       }
-      if now < release.late, Self.classify(keyCode: code, flags: flags, isKeyUp: up, autorepeat: repeated,
-        consumedDown: []) == .approve {
+      let bare = flags.isDisjoint(with: [.maskShift, .maskControl, .maskAlternate])
+      if !up, !repeated, bare, Self.returns.contains(code), now < release.late
+        || release.late > 0 && !release.codes.contains(code) && !release.codes.isDisjoint(with: Self.returns) {
         releases[serial]?.codes.insert(code)
         keepLocked(serial, until: now + 2)
         lock.unlock()
         return true
       }
       guard release.codes.contains(code) else { lock.unlock(); return false }
+      // Still held, so it stays consumed until it goes up.
+      if repeated, !up, release.deadline - now < 1 { keepLocked(serial, until: now + 2) }
       let old = up || !repeated ? finishLocked(serial, code: code) : nil
       lock.unlock(); old?.remove()
       return up || repeated

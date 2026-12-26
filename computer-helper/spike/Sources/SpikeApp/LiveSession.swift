@@ -272,6 +272,8 @@ final class LiveSession: @unchecked Sendable {
     /// The helper's own limit on a pending cue (the host's is 30 s): a lost or late host message
     /// must not leave the ⌘↵/Esc tap installed.
     var cueWindow: TimeInterval = 32
+    /// How long after one question closes a ⌘↵ can't approve the next: a late press was meant for the first.
+    var questionGap: TimeInterval = 1
   }
 
   let session: String
@@ -393,6 +395,10 @@ final class LiveSession: @unchecked Sendable {
   private var cueAction: String?
   private var cueSerial = 0
   private var cueReady = false
+  /// The person can see this question, whole. The Host says so once the app has drawn it. An older Host never does, and
+  /// its question counts as shown from the start.
+  private var cueShown = false
+  private var cueClosedAt: TimeInterval?
   private var releasing = false
   private let ledger = LiveActionLedger()
   /// The one action ⌘↵ approved and no act has spent yet. Set only by the key capture.
@@ -1588,11 +1594,19 @@ final class LiveSession: @unchecked Sendable {
     cueAction = nil; cueReady = false; cueSerial += 1; releasing = false
     approvedAction = nil; approvedGeneration = nil; autopilotFence = false
     navigation = nil; browserCue = false
-    if installed { capture.stop(through: serial) }
+    if installed { cueClosedAt = config.uptime(); capture.stop(through: serial) }
   }
 
   private func cue(_ p: [String: Any], receivedSerial: Int) -> Reply {
-    guard let id = p["action_id"] as? String, Self.isHex(id, 32), let pending = p["pending"] as? Bool else { return .end }
+    guard let id = p["action_id"] as? String, Self.isHex(id, 32) else { return .end }
+    if p["shown"] as? Bool == true {
+      lock.lock(); defer { lock.unlock() }
+      let up = cueAction == id
+      if up { cueShown = true }
+      return .ok(["pending": up])
+    }
+    guard let pending = p["pending"] as? Bool else { return .end }
+    let waits = p["await_shown"] as? Bool == true
     lock.lock()
     guard !stopping else { lock.unlock(); return .fail("not_allowed") }
     if !pending {
@@ -1621,7 +1635,7 @@ final class LiveSession: @unchecked Sendable {
       return .ok(["pending": false, "prepared": true])
     }
     browserCue = navigation != nil
-    cueAction = id; cueReady = false; cueSerial += 1; releasing = false; approvedAction = nil; autopilotFence = false
+    cueAction = id; cueReady = false; cueShown = !waits; cueSerial += 1; releasing = false; approvedAction = nil; autopilotFence = false
     cueGeneration = generation
     let serial = cueSerial
     lock.unlock()
@@ -1640,7 +1654,7 @@ final class LiveSession: @unchecked Sendable {
     DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + config.cueWindow) { [weak self] in
       self?.expireCue(serial: serial)
     }
-    return .ok(["pending": true])
+    return .ok(waits ? ["pending": true, "waits": true] : ["pending": true])
   }
 
   /// Independent review timeout: a cue still pending (and not mid-approval) after the window is dropped,
@@ -1673,7 +1687,9 @@ final class LiveSession: @unchecked Sendable {
       onEscape()
       notify("driver/confirmed", ["action_id": action, "approved": false])
     case .approve:
-      if releasing { lock.unlock(); return true }
+      // Too early to be an answer to this question. It is swallowed, and the question stays.
+      guard cueShown, !releasing, cueClosedAt.map({ config.uptime() - $0 >= config.questionGap }) ?? true
+      else { lock.unlock(); return true }
       releasing = true
       lock.unlock()
       notifyQueue.async { [self] in finishApproval(action: action, serial: serial) }
@@ -1689,7 +1705,7 @@ final class LiveSession: @unchecked Sendable {
     lock.lock()
     guard !ended, cueSerial == serial, cueAction == action else { lock.unlock(); return }
     let approved = released && !takeoverLatched && (!browserCue || navigation?.id == action)
-    cueAction = nil; cueReady = false; cueSerial += 1; releasing = false
+    cueAction = nil; cueReady = false; cueSerial += 1; releasing = false; cueClosedAt = config.uptime()
     // The only place an approval is minted: the helper's own key capture, after both keys are up.
     if browserCue {
       if approved { navigation?.approved = true } else { navigation = nil }

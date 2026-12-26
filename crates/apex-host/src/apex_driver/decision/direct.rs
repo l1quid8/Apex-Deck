@@ -74,7 +74,8 @@ impl Operation<'_> {
             Self::Guarded(GuardedEdit::ReplaceSelection { unit, text }) =>
                 json!({"kind":"replace_selection","unit":unit.name(),"text":text}),
             Self::Guarded(GuardedEdit::ReplaceLine { heading, named, find, text }) =>
-                json!({"kind":"replace_line","scope":if *named { "named" } else { "heading" },
+                // Not "replace_line": that one changed a whole line, and only where file and first line both had the name.
+                json!({"kind":"replace_words","scope":if *named { "named" } else { "heading" },
                     "heading":heading,"find":find,"text":text}),
             Self::NewLine(text) => json!({"kind":"new_line","text":text}),
             Self::Focus(name,_) => json!({"kind":"focus","name":name}),
@@ -489,6 +490,9 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
         }
         if matches!(op,Operation::Guarded(GuardedEdit::InsertAfter { .. })) {
             return run.end(gen,"steer","cursor_unavailable","I couldn't verify that exact text and cursor in the focused editor");
+        }
+        if matches!(op,Operation::Guarded(GuardedEdit::ReplaceLine { .. })) {
+            return run.end(gen,"steer","document_unavailable","I need those words once in the document in front, and no other open one with that name. Nothing was changed");
         }
         return run.end(gen,"steer","document_unavailable","I couldn't identify the requested range in a focused local document");
     }

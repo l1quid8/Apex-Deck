@@ -1097,10 +1097,21 @@ final class LiveHelperBackendTests: XCTestCase {
   }
   /// Until this has run, a process answers no accessibility question, not even its own.
   private static let app: NSApplication = { NSApplication.shared.finishLaunching(); return .shared }()
-  private func look(at kids: [NSAccessibilityElement], picture: Bool, edit: Bool = false) -> LiveProjector.Read {
+  /// `drawn`: which of a list's children, by place, is drawn at each point down from its top.
+  private func look(at kids: [NSAccessibilityElement], picture: Bool, edit: Bool = false, drawn: [Int]? = nil) -> LiveProjector.Read {
     Self.app.setAccessibilityChildren(kids)
     defer { Self.app.setAccessibilityChildren(nil) }
-    return LiveProjector().read(window: AXUIElementCreateApplication(getpid()), windowID: 0,
+    let projector = LiveProjector()
+    var asked = 0
+    if let drawn {
+      projector.drawn = { list, _ in
+        defer { asked += 1 }
+        guard let kids = attr(list, kAXChildrenAttribute) as? [AXUIElement], let at = drawn.dropFirst(asked).first ?? drawn.last
+        else { return nil }
+        return at < kids.count ? kids[at] : nil
+      }
+    }
+    return projector.read(window: AXUIElementCreateApplication(getpid()), windowID: 0,
       frame: CGRect(x: -1e5, y: -1e5, width: 2e5, height: 2e5), checkImage: picture, forEdit: edit)
   }
 
@@ -1120,6 +1131,7 @@ final class LiveHelperBackendTests: XCTestCase {
   private func list(_ role: NSAccessibility.Role, _ rows: [NSAccessibilityElement], shows: ArraySlice<NSAccessibilityElement>)
     -> NSAccessibilityElement {
     let list = part(role, "Files", rows + [part(.button, "Name")])
+    list.setAccessibilityFrame(NSRect(x: 0, y: 0, width: 10, height: 40))
     list.setAccessibilityRows(rows); list.setAccessibilityVisibleRows(Array(shows))
     return list
   }
@@ -1128,7 +1140,7 @@ final class LiveHelperBackendTests: XCTestCase {
     let rows = (0..<1_000).map { row in part(.row, "Row \(row)", (0..<9).map { part(.cell, "\(row).\($0)") }) }
     for role in [NSAccessibility.Role.table, .outline] {
       for picture in [true, false] {
-        let read = look(at: [list(role, rows, shows: rows[600...601]), part(.button, "After")], picture: picture)
+        let read = look(at: [list(role, rows, shows: rows[600...601]), part(.button, "After")], picture: picture, drawn: [600])
         XCTAssertEqual(read.nodes.map(\.label),
           ["Files", "Row 600"] + (0..<9).map { "600.\($0)" } + ["Row 601"] + (0..<9).map { "601.\($0)" } + ["Name", "After"],
           "\(role.rawValue), picture \(picture)")
@@ -1164,7 +1176,48 @@ final class LiveHelperBackendTests: XCTestCase {
       XCTAssertFalse(look(at: [list(role, rows, shows: rows[2...3])], picture: true).imageSafe)
       XCTAssertFalse(look(at: [list(role, rows, shows: [])], picture: true).imageSafe, "it doesn't say what it shows")
       XCTAssertFalse(look(at: [part(role, "Files", rows)], picture: true).imageSafe, "nor here")
+      // Scrolled past it, so the picture is safe only if it isn't pinned over the top.
+      let past = [list(role, rows, shows: rows[4...5])]
+      XCTAssertTrue(look(at: past, picture: true, drawn: [4]).imageSafe)
+      XCTAssertFalse(look(at: past, picture: true, drawn: [3, 4]).imageSafe, "still drawn at the top")
+      XCTAssertFalse(look(at: past, picture: true, drawn: [99]).imageSafe, "what is drawn there can't be told")
     }
+  }
+
+  func testAHeaderPinnedOverAScrolledListIsReadForAPicture() {
+    let rows = (0..<6).map { part(.row, "Row \($0)", [part(.cell, "Cell \($0)")]) }
+    func labels(_ drawn: [Int]) -> [String] {
+      let read = look(at: [list(.outline, rows, shows: rows[4...5])], picture: true, drawn: drawn)
+      XCTAssertTrue(read.imageSafe)
+      return read.nodes.map(\.label)
+    }
+    XCTAssertEqual(labels([4]), ["Files", "Row 4", "Cell 4", "Row 5", "Cell 5", "Name"])
+    XCTAssertEqual(labels([6, 0, 0, 4]), ["Files", "Row 0", "Cell 0", "Row 4", "Cell 4", "Row 5", "Cell 5", "Name"])
+    XCTAssertEqual(labels([0]).count, 14, "the first row never came, so all of it is read")
+  }
+
+  func testWhatIsPinnedIsFoundBetweenTheEdgeAndTheFirstRow() {
+    func pinned(_ drawn: [Int?], visible: Set<Int> = [5, 6]) -> Set<Int>? {
+      var asked = 0
+      return LiveProjector.pinned(at: drawn.map { _ in .zero }, visible: visible) { _ in defer { asked += 1 }; return drawn[asked] }
+    }
+    XCTAssertEqual(pinned([5]), [])
+    XCTAssertEqual(pinned([nil, 9, 1, 1, 5, 2]), [9, 1], "column titles, a header, then the first row")
+    XCTAssertNil(pinned([1, 1]), "the first row never came")
+    XCTAssertNil(pinned([nil, nil]))
+    XCTAssertNil(pinned([]))
+    // What can't be told is read in full, and a list at its start has nothing above.
+    let kids = [1, 2, 3, 4, 9]
+    XCTAssertEqual(LiveProjector.onScreen(kids, rows: [1, 2, 3, 4], visible: [3, 4], drawn: { _ in [1] }), [1, 3, 4, 9])
+    XCTAssertEqual(LiveProjector.onScreen(kids, rows: [1, 2, 3, 4], visible: [3, 4], drawn: { _ in nil }), kids)
+    XCTAssertEqual(LiveProjector.onScreen(kids, rows: [1, 2, 3, 4], visible: [1, 2], drawn: { _ in XCTFail("nothing above"); return nil }), [1, 2, 9])
+    let window = CGRect(x: 0, y: 0, width: 400, height: 300), list = CGRect(x: 100, y: -900, width: 200, height: 5_000)
+    let points = LiveProjector.topEdge(list, scroll: CGRect(x: 100, y: 50, width: 200, height: 200), window: window)
+    XCTAssertEqual(points.first, CGPoint(x: 200, y: 53))
+    XCTAssertEqual(points.count, 13)
+    XCTAssertEqual(LiveProjector.topEdge(list, scroll: nil, window: window).first, CGPoint(x: 200, y: 3))
+    XCTAssertEqual(LiveProjector.topEdge(list, scroll: nil, window: CGRect(x: 0, y: 5_000, width: 9, height: 9)), [])
+    XCTAssertEqual(LiveProjector.topEdge(nil, scroll: nil, window: window), [])
   }
 
   /// An edit is allowed only in a window with exactly the text boxes it knows, and one of them can have scrolled off.
@@ -1484,21 +1537,22 @@ final class LiveHelperBackendTests: XCTestCase {
   /// Typed text and plain keys are posted to the whole system. A panel of another app can take the keyboard while the
   /// bound app stays in front and keeps its own focus.
   func testKeysGoOutOnlyWhileTheBoundAppHasTheKeyboard() {
+    typealias Route = Input.KeyRoute
     let app: pid_t = 7, page: pid_t = 8, panel: pid_t = 9
-    func holds(_ owner: pid_t?, focused: pid_t?) -> Bool {
-      LiveHelperBackend.holdsKeyboard(app, owner: owner, focused: { focused })
+    func route(_ owner: pid_t?, focused: pid_t?) -> Route? {
+      LiveHelperBackend.keyRoute(app, owner: owner, focused: { focused })
     }
-    XCTAssertTrue(holds(app, focused: app))
-    XCTAssertFalse(holds(panel, focused: app))
-    XCTAssertFalse(holds(panel, focused: nil))
+    XCTAssertEqual(route(app, focused: app), Route.system)
+    XCTAssertNil(route(panel, focused: app))
+    XCTAssertNil(route(panel, focused: nil))
     // A web page, or a system panel in the app's own window, answers with its own process. The app names the same one.
-    XCTAssertTrue(holds(page, focused: page))
-    XCTAssertFalse(holds(panel, focused: page))
-    // No answer proves nothing, so the app in front decides as before.
-    XCTAssertTrue(holds(nil, focused: nil))
-    XCTAssertTrue(holds(0, focused: nil))
+    XCTAssertEqual(route(page, focused: page), Route.system)
+    XCTAssertNil(route(panel, focused: page))
+    // macOS names nobody, so the key goes to the app itself, never to whatever is listening.
+    XCTAssertEqual(route(nil, focused: nil), Route.app)
+    XCTAssertEqual(route(0, focused: page), Route.app)
     // The usual answer costs no second question.
-    XCTAssertTrue(LiveHelperBackend.holdsKeyboard(app, owner: app, focused: { XCTFail("not needed"); return nil }))
+    XCTAssertEqual(LiveHelperBackend.keyRoute(app, owner: app, focused: { XCTFail("not needed"); return nil }), Route.system)
   }
 
   /// Typing replaces what is selected, so a box says so, and one that can't be read says nothing.

@@ -450,7 +450,8 @@ impl Ctx {
         self.cancel_resume();
         let (gen, begun) = {
             let core = self.core.lock().unwrap();
-            if !core.plan.unfinished() || core.resumes >= MAX_RESUMES {
+            // A question waits for the person's words. Going on would take it off the shelf unanswered.
+            if !core.plan.unfinished() || core.plan.waiting() || core.resumes >= MAX_RESUMES {
                 return;
             }
             (core.planning_generation, core.begun)
@@ -859,6 +860,10 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                     Some(Effect::PanelReadback { id, rects }) => {
                         // An echo never installs exemptions or approves input.
                         let mut core = ctx.core.lock().unwrap();
+                        if !rects.is_empty() && core.cue.as_ref().is_some_and(|c| c.published && c.action_id == id) {
+                            core.shows_cues = true;
+                            if core.cue_waits { rpc.cue_shown(&id) }
+                        }
                         if core.acting && !rects.is_empty() && core.rects == rects {
                             let (gen, rev) = (core.planning_generation, core.intent_revision);
                             core.panel.accept(&id, gen, rev);
@@ -929,7 +934,7 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                 let due = {
                     let mut core = ctx.core.lock().unwrap();
                     let due = state.phase == Phase::Ready && ctx.resume_id == id && core.planning_generation == gen && core.cue.is_none()
-                        && core.plan.unfinished();
+                        && core.plan.unfinished() && !core.plan.waiting();
                     core.resumes += u32::from(due);
                     due
                 };

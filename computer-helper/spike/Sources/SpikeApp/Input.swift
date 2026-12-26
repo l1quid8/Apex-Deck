@@ -157,6 +157,11 @@ final class Input {
   let latch: Latch
   let fullAccess: Bool
   let trace: ActionTrace?
+  /// ApexDriver Live: asked right before each plain foreground key, with nothing slow after it. It throws when another
+  /// app has the keyboard. Without it, keys go to the whole system as before.
+  var route: (() throws -> KeyRoute)?
+  /// `app` puts the key in the app's own queue, so it can't land in another one.
+  enum KeyRoute { case system, app }
   private let source = CGEventSource(stateID: .privateState)
   init(ax: Accessibility, latch: Latch, fullAccess: Bool, trace: ActionTrace? = nil) {
     self.ax = ax
@@ -196,6 +201,15 @@ final class Input {
     #else
     event.post(tap: .cghidEventTap)
     #endif
+  }
+  /// One plain foreground key. Whatever the route, the release follows the press.
+  private func postForeground(_ down: CGEvent, _ up: CGEvent, pid: pid_t, hold: TimeInterval = 0) throws {
+    #if !APEX_DRIVER_PRACTICE
+    if try route?() == .app { return try SkyLight.postKeyPair(pid, down: down, up: up) {} }
+    #endif
+    try postGlobal(down)
+    if hold > 0 { pause(hold) }
+    try postGlobal(up)
   }
   private func postBackground(_ event: CGEvent?, pid: pid_t, attachAuth: Bool) throws {
     guard let event = event else { throw Refusal("event_creation_failed") }
@@ -603,9 +617,8 @@ final class Input {
       #endif
     }
     try beforePost()
-    try postGlobal(down)
-    pause(0.03) // Chromium can drop a key whose up arrives with its down.
-    try postGlobal(up)
+    // Chromium can drop a key whose up arrives with its down.
+    try postForeground(down, up, pid: pid, hold: 0.03)
   }
 
   /// Route once. Focus recovery is allowed only before selection or typing.
@@ -748,8 +761,7 @@ final class Input {
         pause(0.008)
         try postBackground(up, pid: pid, attachAuth: true)
       } else {
-        try postGlobal(down)
-        try postGlobal(up)
+        try postForeground(down, up, pid: pid)
       }
       chunk.removeAll(keepingCapacity: true)
       pause(0.008)
@@ -846,10 +858,10 @@ final class Input {
     },pair:pair)
   }
 
-  /// Live replace_field only (foreground). Posts one Unicode key event pair with the real keyboard;
-  /// callers keep `units` ≤ 16 UTF-16 units. Additive: no existing signature or behaviour changed.
-  func postForegroundText(_ units: [UInt16]) throws {
-    try postTextPair(units) { try postGlobal($0) }
+  /// Live replace_field only (foreground). Posts one Unicode key event pair; callers keep `units` ≤ 16 UTF-16 units.
+  func postForegroundText(_ units: [UInt16], pid: pid_t) throws {
+    let (down,up) = try Self.textPair(units,source:source)
+    try postForeground(down, up, pid: pid)
   }
   #if APEX_DRIVER_PRACTICE
   func postPracticeText(_ units: [UInt16], pid: pid_t) throws {

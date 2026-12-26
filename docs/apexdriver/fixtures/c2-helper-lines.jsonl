@@ -5,14 +5,15 @@
 {"id":6,"jsonrpc":"2.0","result":{"app":"Calculator","bound":true,"preserved":true,"window_title":"Calculator"}}
 {"id":7,"jsonrpc":"2.0","result":{"app":"Calculator","elements":[{"actions":["press"],"enabled":true,"frame":[10,10,40,20],"label":"Blue adapter","ref":"e1","role":"AXButton","value":null}],"image":null,"image_size":[200,100],"scene":4,"view":1,"window_title":"Calculator","withheld":null}}
 {"id":8,"jsonrpc":"2.0","result":{"escape_ms":86400000,"escaped":false,"front":false,"idle_ms":86400000}}
-{"id":9,"jsonrpc":"2.0","result":{"pending":true}}
+{"id":9,"jsonrpc":"2.0","result":{"pending":true,"waits":true}}
+{"id":10,"jsonrpc":"2.0","result":{"pending":true}}
 {"jsonrpc":"2.0","method":"driver\/confirmed","params":{"action_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","approved":true,"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
-{"id":10,"jsonrpc":"2.0","result":{"open":true,"planning_generation":2}}
-{"id":11,"jsonrpc":"2.0","result":{"action_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","detail":"changed","effects":1,"next_view":null,"status":"verified","view":1}}
-{"id":12,"jsonrpc":"2.0","result":{"app":"Calculator","elements":[{"actions":["press"],"enabled":true,"frame":[10,10,40,20],"label":"Blue adapter","ref":"e1","role":"AXButton","value":null}],"image":null,"image_size":[200,100],"scene":4,"view":2,"window_title":"Calculator","withheld":null}}
-{"id":13,"jsonrpc":"2.0","result":{"open":false,"planning_generation":2}}
-{"id":14,"jsonrpc":"2.0","result":{"open":false,"planning_generation":3}}
-{"id":15,"jsonrpc":"2.0","result":{"app":"Calculator","bound":true,"preserved":true,"window_title":"Calculator"}}
-{"id":16,"jsonrpc":"2.0","result":{"app":"Calculator","elements":[{"actions":["press"],"enabled":true,"frame":[10,10,40,20],"label":"Blue adapter","ref":"e1","role":"AXButton","value":null}],"image":null,"image_size":[200,100],"scene":4,"view":3,"window_title":"Calculator","withheld":null}}
-{"id":17,"jsonrpc":"2.0","result":{"max":1,"min":0,"value":0.5}}
-{"id":18,"jsonrpc":"2.0","result":{"open":false,"planning_generation":3}}
+{"id":11,"jsonrpc":"2.0","result":{"open":true,"planning_generation":2}}
+{"id":12,"jsonrpc":"2.0","result":{"action_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","detail":"changed","effects":1,"next_view":null,"status":"verified","view":1}}
+{"id":13,"jsonrpc":"2.0","result":{"app":"Calculator","elements":[{"actions":["press"],"enabled":true,"frame":[10,10,40,20],"label":"Blue adapter","ref":"e1","role":"AXButton","value":null}],"image":null,"image_size":[200,100],"scene":4,"view":2,"window_title":"Calculator","withheld":null}}
+{"id":14,"jsonrpc":"2.0","result":{"open":false,"planning_generation":2}}
+{"id":15,"jsonrpc":"2.0","result":{"open":false,"planning_generation":3}}
+{"id":16,"jsonrpc":"2.0","result":{"app":"Calculator","bound":true,"preserved":true,"window_title":"Calculator"}}
+{"id":17,"jsonrpc":"2.0","result":{"app":"Calculator","elements":[{"actions":["press"],"enabled":true,"frame":[10,10,40,20],"label":"Blue adapter","ref":"e1","role":"AXButton","value":null}],"image":null,"image_size":[200,100],"scene":4,"view":3,"window_title":"Calculator","withheld":null}}
+{"id":18,"jsonrpc":"2.0","result":{"max":1,"min":0,"value":0.5}}
+{"id":19,"jsonrpc":"2.0","result":{"open":false,"planning_generation":3}}

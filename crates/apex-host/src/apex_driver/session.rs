@@ -75,6 +75,8 @@ pub(super) struct TargetHint {
 pub(super) struct Cue {
     pub action_id: String,
     pub published: bool,
+    /// The whole question fits the shelf of an app that never says when a question is on screen.
+    pub fits_unseen: bool,
     pub deadline: Instant,
     pub answer: Option<oneshot::Sender<bool>>,
 }
@@ -874,6 +876,10 @@ pub(super) struct Core {
     pub resumes: u32,
     pub rects: Vec<[i64; 4]>,
     pub panel: super::panel::Panel,
+    /// The helper takes no ⌘↵ until it hears that the question is on screen.
+    pub cue_waits: bool,
+    /// This app says when a question is on screen.
+    pub shows_cues: bool,
     pub profile: Option<String>,
     pub voice: String,
     /// Why the last target bind failed (a code), so the goal can say what went wrong.
@@ -930,7 +936,10 @@ impl Core {
 
     /// Passes a request no exact command can finish to the planned path. Never once this goal has sent anything the
     /// Host didn't verify itself, so nothing is done twice.
+    /// Nor one that says which document, words or place it means: the planner can't prove any of them, and could change
+    /// another.
     pub(super) fn hand_over(&mut self, why: &str) -> bool {
+        if self.goal.as_ref().is_some_and(|g| g.guarded.is_some()) { return false }
         let clean = self.submit == Submit::None && self.steps_done == 0 && !self.step_tried && !self.unproven && self.sent.is_none();
         let sent = self.acts_sent();
         if !clean || !self.plan.takes_over(why, sent) { return false }
@@ -1003,6 +1012,8 @@ impl Core {
             resumes: 0,
             rects: Vec::new(),
             panel: Default::default(),
+            cue_waits: false,
+            shows_cues: false,
             profile: None,
             voice: "off".into(),
             target_failure: None,
@@ -1674,7 +1685,7 @@ mod tests {
         let g = core.planning_generation;
         assert_eq!(core.interrupt(), None);
         assert_eq!(core.planning_generation, g + 1);
-        core.cue = Some(Cue { action_id: "a".into(), published: true, deadline: Instant::now(), answer: None });
+        core.cue = Some(Cue { action_id: "a".into(), published: true, fits_unseen: true, deadline: Instant::now(), answer: None });
         assert_eq!(core.interrupt(), Some("a".into()));
         assert!(core.cue.is_none());
         assert_eq!(core.cue_off, Some("a".into()));

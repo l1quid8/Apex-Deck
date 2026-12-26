@@ -369,6 +369,15 @@ final class LiveDocumentTests: XCTestCase {
     XCTAssertNil(plan(["kind":"replace","find":"oo","text":"x"],"ooo"))
   }
 
+  func testAPlainEditChangesWholeWordsOnly() {
+    let replace = ["kind":"replace","find":"Monday","text":"Friday"]
+    XCTAssertNil(plan(replace,"Mondays are busy"))
+    XCTAssertNil(plan(replace,"CyberMonday"))
+    XCTAssertEqual(plan(replace,"Mondays start on Monday.")?.result,"Mondays start on Friday.")
+    XCTAssertEqual(plan(["kind":"replace","find":"$5","text":"$6"],"It costs $5, not $50.")?.result,"It costs $6, not $50.")
+    XCTAssertEqual(plan(["kind":"select","find":"Monday","ordinal":1],"Mondays")?.range,NSRange(location:0,length:6))
+  }
+
   func testNoKeyControlOrCoercionCanBeSmuggledInsideARequest() {
     for raw in [["kind":"select","find":"k","ordinal":false] as [String:Any],
         ["kind":"select","find":"a","ordinal":1.0],["kind":"select","find":"b","ordinal":"1"],

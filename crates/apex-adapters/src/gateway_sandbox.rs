@@ -149,6 +149,15 @@ impl Isolation {
         Self::new_with_path_for_agy(backend, path, false)
     }
 
+    /// Whether an error from making or checking a private home is about the sign-in, and not about the folder, the sandbox or
+    /// this computer: signing in again would not help with those.
+    pub(crate) fn blames_sign_in(error: &ParticipantError) -> bool {
+        let ParticipantError::Failed(why) = error else { return false };
+        let why = why.strip_prefix("Gateway isolation: ").unwrap_or(why);
+        why != BWRAP_REQUIRED_MESSAGE && !why.starts_with("this backend requires")
+            && (!why.starts_with("cannot ") || why.starts_with("cannot read"))
+    }
+
     pub fn new_with_path_for_agy(
         backend: &Backend,
         path: Option<&str>,
@@ -1387,6 +1396,20 @@ printf 'DIRECTORIES_OK_PRIVATE_MCP_AND_KEYCHAIN_BLOCKED'
     }
 
     #[cfg(unix)]
+    #[test]
+    fn only_a_sign_in_that_cannot_be_used_is_blamed_on_the_sign_in() {
+        for why in [BWRAP_REQUIRED_MESSAGE, "cannot create private config home", "cannot stage model sign-in", "cannot verify credential lifetime",
+            "this backend requires the macOS or Linux process sandbox on this host"] {
+            assert!(!Isolation::blames_sign_in(&failed(why)), "{why}");
+        }
+        for why in ["subscription sign-in is missing or unreadable", "cannot read model sign-in file", "invalid provider sign-in document",
+            "ApexDriver subscription route requires a fresh Claude OAuth subscription login"] {
+            assert!(Isolation::blames_sign_in(&failed(why)), "{why}");
+        }
+        let iso = subscription_auth_fixture();
+        assert!(Isolation::blames_sign_in(&iso.verify_subscription_auth(AgentTool::Codex).unwrap_err()));
+    }
+
     #[test]
     fn verify_subscription_auth_muse_rejects_inactive_and_unverified_base_url() {
         let write = |iso: &Isolation, doc: serde_json::Value| {
