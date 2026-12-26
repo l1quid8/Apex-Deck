@@ -94,6 +94,7 @@ const fixture = `<meta name="viewport" content="width=device-width,initial-scale
   if (params.has('setup')) replies.personal_list = [];
   if (params.has('shared')) {
     replies.hello.capabilities.push('alfred_home_v1');
+    if (params.has('readOnly')) replies.hello.access = { tier: 'read_only' };
     if (params.has('away')) second.url = 'ws://unreachable';
   }
   window.WebSocket = class extends EventTarget {
@@ -504,12 +505,19 @@ async function scenario(url) {
     await wait(() => [...document.querySelectorAll('button')].some(button => button.textContent === 'Pair a machine'));
     await run(() => [...document.querySelectorAll('button')].find(button => button.textContent === 'Pair a machine').click());
     await wait(() => document.querySelector('[aria-label="Back to Alfred"]'));
-    await win.loadURL(url + '?shared&multi');
-    await wait(() => document.querySelector('.ph-tabs [aria-label="Alfred"]'));
-    await openFromMore('Agents');
-    await wait(() => document.querySelector('[aria-label="Alfred settings on Studio Mac"]'));
-    await run(() => document.querySelector('[aria-label="Alfred settings on Studio Mac"]').click());
-    await wait(() => document.querySelector('.al-shared-choice button'));
+    async function sharedSettings(query) {
+      await win.loadURL(url + '?shared&multi' + query);
+      await wait(() => document.querySelector('.ph-tabs [aria-label="Alfred"]'));
+      await openFromMore('Agents');
+      await wait(() => document.querySelector('[aria-label="Alfred settings on Studio Mac"]'));
+      await run(() => document.querySelector('[aria-label="Alfred settings on Studio Mac"]').click());
+      await wait(() => document.querySelector('.al-shared-choice'));
+    }
+    await sharedSettings('&readOnly');
+    assert.match(await run(() => document.querySelector('.al-shared-choice').innerText), /read-only access/);
+    assert.equal(await run(() => !!document.querySelector('.al-shared-choice button')), false);
+    await sharedSettings('');
+    assert.match(await run(() => document.querySelector('.al-shared-choice').innerText), /queue messages offline/);
     assert.deepEqual(await run(() => [...document.querySelectorAll('.al-shared-choice code')].map(el => el.textContent)), ['studio-host','alfred']);
     await run(() => document.querySelector('.al-shared-choice button').click());
     await wait(() => document.querySelector('.al-shared-choice button')?.textContent === 'Stop using as default');

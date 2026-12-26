@@ -23,15 +23,16 @@ function SharedChoice({ lane, onChosen }: { lane: PersonalLane; onChosen?: (ref:
   if (!shared || !ref) return null;
   return <div className="al-shared-choice">
     <strong>{onChosen ? lane.name : shared.enabled ? "Default conversation" : "Shared conversation"} · {lane.hostName}</strong>
-    <span>{shared.enabled ? "This device opens this conversation by default." : "Choose the same assistant on each device to share its chat."}</span>
+    <span>{shared.blockedReason ?? (shared.enabled ? "This device opens this conversation by default." : "Choose the same assistant on each device to share its chat.")}</span>
+    {!shared.blockedReason && !lane.queueMessage && !lane.offline && <span>Update Deck on this machine to queue messages offline.</span>}
     <Identity owner={ref} />
-    <button type="button" disabled={lane.offline && !shared.enabled} onClick={() => {
+    {(shared.enabled || !shared.blockedReason) && <button type="button" disabled={lane.offline && !shared.enabled} onClick={() => {
       setError("");
       try {
         shared.set(!shared.enabled);
         if (!shared.enabled) onChosen?.(ref);
       } catch (cause) { setError(cause instanceof Error ? cause.message : "Couldn’t change the default."); }
-    }}>{shared.enabled ? "Stop using as default" : "Use this Alfred on my devices"}</button>
+    }}>{shared.enabled ? "Stop using as default" : "Use this Alfred on my devices"}</button>}
     {error && <span role="alert">{error}</span>}
   </div>;
 }

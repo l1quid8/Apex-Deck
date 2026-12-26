@@ -5171,7 +5171,7 @@ export function PhoneApp() {
             onBack={() => setAssistantWorkspaceId(null)}
             onClose={() => setAssistantWorkspaceId(null)}
           /></div>)}
-        {pairedRoute && <PairedAlfred collection={personalCollection} routeId={pairedRoute} onOpen={openAlfred} onClose={() => setPairedEndpoint(null)} />}
+        {!pairing && pairedRoute && <PairedAlfred collection={personalCollection} routeId={pairedRoute} onOpen={openAlfred} onClose={() => setPairedEndpoint(null)} />}
         {pairing && plugin && (
           <Sheet title={`Pair ${pairing.name}`} onClose={() => endLink("cancelled")}>
             <PairSheet key={pairing.attempt} plugin={plugin} link={pairing.link} label={deviceLabel} nameForEndpoint={endpoint => pairedMachineFor(endpoint)?.name} ready={ready} onFailed={() => settle("failed", false)} onClose={(why) => endLink(why === "failed" ? "failed" : "cancelled")} onPaired={(paired) => {

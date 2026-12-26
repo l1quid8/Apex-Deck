@@ -113,7 +113,7 @@ export class PersonalAssistantsCollection {
     const key = JSON.stringify([
       this.selected, this.shared, this.pendingNotification, this.localHostId, this.outbox.revision,
       [...this.hosts.values()].map(h => [h.routeHostId, h.hostId, h.name, h.state, h.problem]),
-      [...this.rows.values()].map(row => [row.epoch, row.assistant.revision,
+      [...this.rows.values()].map(row => [row.epoch, row.delivery, row.assistant.revision,
         row.assistant.taskLifecycleSnapshotRevision, this.offline(row)]),
     ]);
     if (poll && key === this.published) return;
@@ -358,17 +358,25 @@ export class PersonalAssistantsCollection {
       discard: id => change(id, "discard"),
     };
   }
-  private sendProblem(routeId: string) {
-    const host = this.options.hosts.find(entry => entry.id === routeId);
+  private accessProblem(host: PersonalAssistantsOptions["hosts"][number] | undefined) {
     if (!host) return "This machine is no longer available.";
     if (host.tier === "read_only") return "This paired device has read-only access. Sending requires chat access.";
     if (host.remote && host.transport !== "paired" && host.ssh)
       return "Pair this machine to send Alfred messages. An SSH connection only supports reading this chat.";
   }
+  private sendProblem(row: Row) {
+    const host = this.options.hosts.find(entry => entry.id === row.routeHostId);
+    const access = this.accessProblem(host);
+    if (access) return access;
+    if (host?.remote && host.transport === "paired" && this.options.device !== "phone" &&
+        (!row.delivery || !row.assistant.counters || (!this.offline(row) && !row.route.supports?.(DELIVERY_CAPABILITY))))
+      return "Update Deck on the paired machine to send Alfred messages from this computer.";
+  }
   private deliver(ref: AssistantRef) {
     void this.outbox.deliver(ref, () => {
       const bound = this.captured(ref);
-      if (this.stopped || !bound || this.offline(bound.row) || this.sendProblem(bound.row.routeHostId)) return;
+      if (this.stopped || !bound || this.offline(bound.row)) return;
+      if (this.accessProblem(this.options.hosts.find(host => host.id === bound.row.routeHostId))) return;
       return {
         afterEvent: bound.row.assistant.counters?.event,
         supported: bound.route.supports?.(DELIVERY_CAPABILITY) === true,
@@ -411,7 +419,7 @@ export class PersonalAssistantsCollection {
     const bound = this.captured(ref); if (!bound) return null;
     const { key, row, route, need, after, afterResult, epoch } = bound;
     const request = () => requestId(this.options.device ?? "mac");
-    const sendProblem = this.sendProblem(row.routeHostId);
+    const sendProblem = this.sendProblem(row);
     const call = <T,>(...request: HostCommandArgs): Promise<T> => { need(); return route.call<T>(...request); };
     const attachment = async (work: () => Promise<string>) => { need(); const result = await work(); if (this.rows.get(key)?.epoch !== epoch) throw new Error("The attachment's assistant was removed while saving."); return result; };
     const expectedMemoryRevision = row.assistant.revision;
@@ -460,11 +468,14 @@ export class PersonalAssistantsCollection {
       currentThread: permittedThread && currentThread ? {...currentThread,project:currentThread.project && {...currentThread.project}} : undefined,
       shared: route.supports?.("alfred_home_v1") ? {
         enabled: sameAssistant(row.ref, this.shared?.ref),
+        blockedReason: sendProblem,
         set: enabled => {
           if (!enabled) return this.unshare(row.ref);
           need();
           if (!route.supports?.("alfred_home_v1")) throw new Error("Update Deck on this machine first.");
           const current = this.rows.get(key)!;
+          const problem = this.sendProblem(current);
+          if (problem) throw new Error(problem);
           const shared = { ref: { ...current.ref }, name: current.assistant.name, routeId: current.routeHostId,
             hostName: this.hosts.get(current.routeHostId)?.name ?? current.routeHostId };
           saveSharedOwner(shared, this.options.deviceStorage);
@@ -482,7 +493,7 @@ export class PersonalAssistantsCollection {
         const current = this.rows.get(key);
         if (this.stopped) throw new Error("Reopen this conversation before sending.");
         if (current?.epoch !== epoch || current.assistant.archivedAt != null || current.route !== route
-          || !current.delivery || this.sendProblem(row.routeHostId)
+          || !current.delivery || this.sendProblem(current)
           || this.options.hostBackend(row.routeHostId) !== route) {
           throw new Error("This assistant changed. Reopen the original conversation before sending.");
         }
@@ -494,7 +505,7 @@ export class PersonalAssistantsCollection {
         this.deliver(row.ref);
       },
       send: async (text, design) => {
-        const problem = this.sendProblem(row.routeHostId);
+        const problem = this.sendProblem(this.rows.get(key) ?? row);
         if (problem) throw new Error(problem);
         await after("personal_send", { requestId: request(), text, ...await sendContext(design) });
       },

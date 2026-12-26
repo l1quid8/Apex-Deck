@@ -241,6 +241,58 @@ test('paired link replacement waits for confirmation and an SSH lane keeps its d
   assert.deepEqual(f.calls[0],f.calls[1]);
 });
 
+test('a pending message waits for chat access and never falls back on a paired Mac',async()=>{
+  const f = await setup();
+  const host = f.options.hosts[0];
+  f.options.device = 'mac';
+  host.transport = 'paired';
+  f.a.host.connection.setStatus({kind:'reconnecting'});
+  await f.lane().queueMessage('Wait for chat access');
+  host.tier = 'read_only';
+  f.a.host.connection.setStatus({kind:'connected',hostId:'one'});
+  await f.collection.refresh();
+  assert.equal(f.lane().delivery.pending[0].state,'queued');
+  f.a.checked = false;
+  await f.collection.refresh();
+  assert.equal(f.lane().delivery.pending[0].state,'queued');
+  host.tier = 'chat';
+  await f.collection.refresh();
+  assert.equal(f.lane().delivery.pending[0].state,'review');
+  assert.deepEqual(f.calls,[]);
+});
+
+test('choosing a default checks the current sending route and always allows removing a pin',async()=>{
+  const f = await setup();
+  const host = f.options.hosts[0];
+  const original = f.lane().shared;
+  host.tier = 'read_only';
+  assert.match(f.lane().shared.blockedReason,/chat access/i);
+  assert.throws(()=>original.set(true),/chat access/i);
+  assert.equal(f.reopen().snapshot().shared,null);
+  host.tier = 'chat';
+  f.options.device = 'mac';
+  host.ssh = 'server';
+  assert.match(f.lane().shared.blockedReason,/SSH/);
+  assert.throws(()=>original.set(true),/SSH/);
+  delete host.ssh;
+  host.transport = 'paired';
+  f.a.checked = false;
+  assert.throws(()=>original.set(true),/update/i,'a new welcome supersedes the old list');
+  await f.collection.refresh();
+  assert.match(f.lane().shared.blockedReason,/update/i);
+  assert.throws(()=>original.set(true),/update/i);
+  await assert.rejects(f.lane().send('Not accepted'),/update/i);
+  assert.equal(f.calls.length,0);
+  f.options.device = 'phone';
+  assert.equal(f.lane().shared.blockedReason,undefined);
+  f.lane().shared.set(true);
+  host.tier = 'read_only';
+  assert.equal(f.lane().shared.enabled,true);
+  f.lane().shared.set(false);
+  assert.equal(f.reopen().snapshot().shared,null);
+  assert.equal(f.calls.length,0);
+});
+
 test('wrong context for the same text and request id cannot confirm a lost reply',async()=>{
   const f = await setup();
   f.a.fail = 'after';
