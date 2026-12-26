@@ -1,0 +1,28 @@
+# Scratch branch only. Never merged.
+name: measure-provenance
+on:
+  push:
+    branches: ['measure/provenance']
+permissions:
+  contents: read
+jobs:
+  capacity:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p apex-provenance --lib --bins
+      - shell: bash
+        run: |
+          cp crates/apex-provenance/src/lib.rs new.rs
+          for v in old new; do
+            [ $v = old ] && src=bench/old_lib.rs || src=new.rs
+            cat $src bench/limit.rs > crates/apex-provenance/src/lib.rs
+            echo "BENCH == $v"; cargo test --release --locked -p apex-provenance --lib limit_probe -- --nocapture
+          done
