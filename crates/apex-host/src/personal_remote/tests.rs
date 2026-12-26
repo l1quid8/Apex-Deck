@@ -8741,10 +8741,12 @@ async fn a_new_key_never_takes_over_jobs_waiting_under_the_old_one() {
 #[tokio::test]
 async fn putting_back_older_files_never_turns_a_link_on_again() {
     let f = step5_pair("restore", RemoteProjectTools::Full);
-    let files = ["personal-machine.json", "personal-link-keys-v1.json"].map(|name| f.pc.host.data_dir().join("saved-chats-v1").join(name));
-    let saved = files.clone().map(|path| std::fs::read(path).unwrap());
+    let store = f.pc.host.store();
+    let (allows, keys) = (store.personal_machine().unwrap().unwrap(), store.personal_link_keys().unwrap().unwrap());
+    assert!(f.pc.host.personal_link_active_secret(&f.key.link_id).unwrap().is_some());
     f.pc.host.personal_machine_disallow(&f.alfred.id, "vps").unwrap();
-    for (path, bytes) in files.iter().zip(&saved) { std::fs::write(path, bytes).unwrap(); }
+    store.save_personal_machine(&allows).unwrap();
+    store.save_personal_link_keys(&keys).unwrap();
     assert_eq!(f.pc.host.personal_link_active_secret(&f.key.link_id).unwrap(), None);
     assert!(f.pc.host.thread_link_allows().unwrap().is_empty());
     assert!(f.pc.host.personal_machine_allowed().unwrap().allows.is_empty());
