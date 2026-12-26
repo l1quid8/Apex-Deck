@@ -787,6 +787,8 @@ impl crate::Host {
             && !matches!(t.status,crate::assistant_tasks::TaskStatus::Done|crate::assistant_tasks::TaskStatus::Cancelled|crate::assistant_tasks::TaskStatus::Failed|crate::assistant_tasks::TaskStatus::Interrupted|crate::assistant_tasks::TaskStatus::ReadyForReview|crate::assistant_tasks::TaskStatus::Applying)).collect::<Vec<_>>();
         let mut remote_jobs=assistant.remote_jobs.iter().filter(|j|!j.state.is_terminal() && j.stop_requested_at.is_none()).cloned().collect::<Vec<_>>();
         let stopping_remote_jobs=assistant.remote_jobs.iter().filter(|j|!j.state.is_terminal() && j.stop_requested_at.is_some()).cloned().collect::<Vec<_>>();
+        // Nobody has said whether these started, so they can still be called off.
+        let unheard_jobs=assistant.remote_jobs.iter().filter(|j|j.outcome_unknown() && j.stop_requested_at.is_none()).cloned().collect::<Vec<_>>();
         let task_project=|task:&crate::assistant_tasks::AssistantTask|task.lineage.as_ref().map(|l|self.delegation_project(&l.project)).unwrap_or_else(||task.owner.workspace_id.clone());
         let task_title=|task:&crate::assistant_tasks::AssistantTask|task.destination.as_ref().filter(|d|d.new_thread).and_then(|d|d.new_thread_title.clone())
             .filter(|t|!t.trim().is_empty()).unwrap_or_else(||crate::personal_remote::clean_job_title(&task.original_request));
@@ -795,13 +797,14 @@ impl crate::Host {
             use crate::assistant_handoff_reply::names_job;
             use crate::assistant_handoff_reply::is_label;
             let here=tasks.iter().filter(|t|names_job(&named,&task_project(t),"this machine")||is_label(&named,&task_title(t))).cloned().collect::<Vec<_>>();
-            let there=remote_jobs.iter().filter(|j|names_job(&named,&crate::personal_remote::remote_project_label(assistant,&j.project),&crate::personal_remote::remote_machine_name(assistant,&j.host_id))||is_label(&named,&crate::personal_remote::remote_job_title(assistant,j))).cloned().collect::<Vec<_>>();
-            if !there.is_empty() || (!here.is_empty() && !remote_jobs.is_empty()) {
+            let there=remote_jobs.iter().chain(&unheard_jobs).filter(|j|names_job(&named,&crate::personal_remote::remote_project_label(assistant,&j.project),&crate::personal_remote::remote_machine_name(assistant,&j.host_id))||is_label(&named,&crate::personal_remote::remote_job_title(assistant,j))).cloned().collect::<Vec<_>>();
+            if !there.is_empty() || (!here.is_empty() && !(remote_jobs.is_empty() && unheard_jobs.is_empty())) {
                 kind=PlainReply::Stop;
                 tasks=here;
                 remote_jobs=there;
             }
         }
+        if kind==PlainReply::Stop && tasks.is_empty() && remote_jobs.is_empty() && stopping_remote_jobs.is_empty() {remote_jobs=unheard_jobs;}
         let active_count=tasks.len()+remote_jobs.len();
         // A handoff still being set up is the open question, so a cancel goes to
         // it first. Cancelling a draft starts and stops nothing.

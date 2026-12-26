@@ -1097,9 +1097,44 @@ impl crate::Host {
         }
         let mut next = draft.clone();
         let mut changed = false;
-        let follow_machine = intent::machine_pick(text, &choices.machines);
+        let mut follow_machine = intent::machine_pick(text, &choices.machines);
         let wants_local = !choices.machines.is_empty()
             && intent::picks_local_machine(text, draft.missing == HandoffSlot::Project);
+        // The project named in the answer decides here too, as in the first message. A loose
+        // word about the work ("the Windows build") picks a computer only when it is all
+        // there is to the answer.
+        let mut named = intent::project_picks(text, &choices.project_names());
+        if named.is_empty() && draft.missing == HandoffSlot::Project {
+            named = intent::projects_mentioned(text, &choices.project_names());
+        }
+        let named: Vec<ProjectRef> = named
+            .iter()
+            .filter_map(|key| choices.project_by_key(key))
+            .collect();
+        if !wants_local && intent::machine_cue_is_loose(text, &choices.machines) {
+            let keep = match &follow_machine {
+                MachineChoice::One(host) => {
+                    named.iter().any(|p| &p.host_id == host) || (named.is_empty() && text.split_whitespace().count() <= 3)
+                }
+                _ => named.len() != 1,
+            };
+            if !keep {
+                follow_machine = MachineChoice::None;
+            }
+        }
+        let said = match (&follow_machine, wants_local) {
+            (MachineChoice::One(host), false) => Some(host.as_str()),
+            (MachineChoice::None, true) => Some(choices.host_id.as_str()),
+            _ => None,
+        };
+        if let (Some(host), Some(project)) = (said.filter(|host| !named.iter().any(|p| p.host_id == *host)), named.first()) {
+            return Ok(Some(format!(
+                "I didn't start anything: {} is on {}, not {}. Tell me which project and computer you want.",
+                choices.project_label(project),
+                choices.machine_name(&project.host_id),
+                choices.machine_name(host),
+            )));
+        }
         let follow_host = match (&follow_machine, wants_local) {
             (MachineChoice::One(host_id), false) => Some(host_id.as_str()),
             (MachineChoice::None, true) => Some(choices.host_id.as_str()),
@@ -1123,11 +1158,12 @@ impl crate::Host {
         let follow_project = intent::project_pick(text, &choices.project_names_for(follow_host))
             .or_else(|| (draft.missing == HandoffSlot::Project).then(|| intent::bare_choice(text, &choices.project_names_for(follow_host))).flatten())
             .and_then(|key| choices.project_by_key(&key))
+            .or_else(|| (named.len() == 1).then(|| named[0].clone()))
             .or_else(|| {
                 // Answering "On the PC or the MacBook?" / "On this machine or the MacBook?"
                 // with "MacBook", "the PC", or "this machine": combine the chosen machine
                 // with the original request's project name.
-                let host_id = follow_host?;
+                let host_id = follow_host.filter(|_| named.is_empty())?;
                 let orig_picks = intent::project_picks(&draft.original_request, &choices.project_names_for(Some(host_id)));
                 if orig_picks.len() == 1 {
                     return choices.project_by_key(&orig_picks[0]);

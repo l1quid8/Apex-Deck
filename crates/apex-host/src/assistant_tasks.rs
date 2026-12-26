@@ -772,6 +772,10 @@ impl AssistantTasks {
         }
         task.status = TaskStatus::Proposed;
         let next_plan = plan_version(task) + 1;
+        let next_thread = thread_generation(task) + 1;
+        // A thread prepared for the start that no longer holds has that start's agents,
+        // folder and access. The next start makes its own.
+        let prepared = task.execution_thread_id.take();
         if let Some(data) = task
             .result_data
             .as_mut()
@@ -780,14 +784,19 @@ impl AssistantTasks {
             data.insert("standingTrust".into(), serde_json::json!(false));
             data.insert("humanApproved".into(), serde_json::json!(false));
             data.insert("planVersion".into(), serde_json::json!(next_plan));
-            data.remove("standingTrustPolicy");
-            data.remove("standingWorkerHash");
-            data.remove("startProblem");
+            data.insert("threadGeneration".into(), serde_json::json!(next_thread));
+            data.insert("leaseHeld".into(), serde_json::json!(false));
+            for key in ["standingTrustPolicy", "standingWorkerHash", "startProblem", "startup", "isolatedSetup", "cargoTargetDir", "workerReadiness"] {
+                data.remove(key);
+            }
         }
         task.result = Some(reason.to_owned());
         task.revision += 1;
         task.updated_at_ms = now_ms();
         let out = task.clone();
+        if let Some(prepared) = prepared {
+            document.executions.remove(&prepared);
+        }
         save_mutation(&self.inner, &mut document, before)?;
         Ok(out)
     }
@@ -1567,6 +1576,26 @@ impl AssistantTasks {
         assistant: &crate::personal_workspace::AssistantRef,
         reason: &str,
     ) -> Result<(Vec<String>, Vec<String>, std::collections::BTreeSet<String>), TaskError> {
+        self.cancel_unstarted_remote(assistant, reason, None)
+    }
+
+    /// The same for one project turned off, by workspace and folder. Work that already
+    /// started there carries on and only tells the assistant when it has ended.
+    pub(crate) fn cancel_unstarted_outside_projects(
+        &self,
+        assistant: &crate::personal_workspace::AssistantRef,
+        allowed: &dyn Fn(&crate::personal_workspace::ProjectRef) -> bool,
+        reason: &str,
+    ) -> Result<std::collections::BTreeSet<String>, TaskError> {
+        Ok(self.cancel_unstarted_remote(assistant, reason, Some(allowed))?.2)
+    }
+
+    fn cancel_unstarted_remote(
+        &self,
+        assistant: &crate::personal_workspace::AssistantRef,
+        reason: &str,
+        still_allowed: Option<&dyn Fn(&crate::personal_workspace::ProjectRef) -> bool>,
+    ) -> Result<(Vec<String>, Vec<String>, std::collections::BTreeSet<String>), TaskError> {
         let mut document = self.inner.document.lock().unwrap();
         let before = document.clone();
         let at = now_ms();
@@ -1576,12 +1605,16 @@ impl AssistantTasks {
         for task in document.tasks.values_mut().filter(|task| {
             task.lineage
                 .as_ref()
-                .is_some_and(|lineage| lineage.assistant == *assistant)
+                .is_some_and(|lineage| {
+                    lineage.assistant == *assistant
+                        && still_allowed.is_none_or(|allowed| !allowed(&lineage.project))
+                })
         }) {
             if matches!(
                 task.status,
                 TaskStatus::Done | TaskStatus::Cancelled | TaskStatus::Failed | TaskStatus::Interrupted
-            ) {
+            ) || (still_allowed.is_some() && !task.attempts.is_empty())
+            {
                 continue;
             }
             if task.attempts.is_empty() {
@@ -1792,6 +1825,19 @@ pub(crate) const DELETED_TASK: &str = "Restore this deleted task before acting."
 
 /// Which saved plan a waiting job stands for: it moves each time the job goes back to being a
 /// proposal or is approved, so a start prepared for an earlier plan can be told apart.
+fn thread_generation(task: &AssistantTask) -> u64 {
+    task.result_data.as_ref().and_then(|data| data["threadGeneration"].as_u64()).unwrap_or(0)
+}
+
+/// The thread this job works in, or will. One prepared before the job went back to being a
+/// proposal is never used for the next start.
+pub(crate) fn execution_thread_for(task: &AssistantTask) -> String {
+    task.execution_thread_id.clone().unwrap_or_else(|| match thread_generation(task) {
+        0 => format!("assistant-{}", task.id),
+        n => format!("assistant-{}-{n}", task.id),
+    })
+}
+
 pub(crate) fn plan_version(task: &AssistantTask) -> u64 {
     task.result_data.as_ref().and_then(|data| data["planVersion"].as_u64()).unwrap_or(0)
 }

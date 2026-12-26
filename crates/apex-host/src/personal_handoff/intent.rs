@@ -577,6 +577,17 @@ pub fn project_picks(text: &str, projects: &[Named]) -> Vec<String> {
     ids
 }
 
+/// Projects whose name appears anywhere in `text`. Only for the answer to "which project?":
+/// elsewhere a name can be an ordinary word.
+pub fn projects_mentioned(text: &str, projects: &[Named]) -> Vec<String> {
+    let folded = fold(text);
+    projects
+        .iter()
+        .filter(|p| !fold(&p.name).is_empty() && phrase_occurs(&folded, &fold(&p.name)))
+        .map(|p| p.id.clone())
+        .collect()
+}
+
 /// "in apex-deck", "for hem", "on tiles": a project the human named.
 pub fn project_pick(text: &str, projects: &[Named]) -> Option<String> {
     let found = project_picks(text, projects);

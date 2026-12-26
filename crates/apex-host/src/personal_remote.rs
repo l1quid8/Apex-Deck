@@ -31,9 +31,6 @@ pub const REMOTE_JOB_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 /// Beyond this bound neither end trusts the other's clock for first-time acceptance
 /// or post-expiry acceptance claims.
 pub const MAX_CLOCK_SKEW_MS: u64 = 5 * 60 * 1000;
-/// How long a job that was handed over and never heard of again keeps its share of the daily
-/// limit. A machine that comes back sooner settles it.
-const UNKNOWN_OUTCOME_HOLD_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 /// A linked machine counts as online if it synced within the last 20 seconds.
 pub const MACHINE_ONLINE_WINDOW_MS: u64 = 20_000;
@@ -138,6 +135,9 @@ type MachineChangeListener = std::sync::Arc<dyn Fn(&MachineChange) + Send + Sync
 pub(crate) struct PersonalRemoteState {
     /// Serializes machine permission, key, disallow, unlink, generation and sync changes on this host.
     pub(crate) machine_lock: Mutex<MachineLockState>,
+    /// Counts changes to what this machine allows. Held only to compare it and hand a frame to
+    /// the connection, so nothing prepared before a change leaves after it.
+    pub(crate) allow_version: Mutex<u64>,
     /// In-memory `last_seen` times per link id; always taken last and never held while calling anything else.
     pub(crate) last_seen: Mutex<HashMap<String, u64>>,
     /// Fresh per-boot nonce so accepted unstarted remote jobs stay held after a restart
@@ -169,6 +169,7 @@ impl Default for PersonalRemoteState {
         let (changes, _) = tokio::sync::broadcast::channel(128);
         Self {
             machine_lock: Mutex::new(MachineLockState::default()),
+            allow_version: Mutex::new(0),
             last_seen: Mutex::new(HashMap::new()),
             boot_nonce: hex_encode(&bytes),
             stopping_tasks: Mutex::new(BTreeSet::new()),
@@ -929,10 +930,7 @@ impl RemoteJob {
         if self.settled_day.unwrap_or(reserved) == day {
             return true;
         }
-        reserved < day
-            && (!self.state.is_terminal()
-                || (self.outcome_unknown()
-                    && day < self.expires_at.saturating_add(UNKNOWN_OUTCOME_HOLD_MS)))
+        reserved < day && (!self.state.is_terminal() || self.outcome_unknown())
     }
 
     /// Whether a transition from `self.state` to `next` is valid.
@@ -983,6 +981,11 @@ impl RemoteJob {
                 Ok(true)
             }
             RemoteJobState::Sent | RemoteJobState::Accepted => {
+                self.stop_requested_at.get_or_insert(at);
+                Ok(false)
+            }
+            // It may have started there, so the machine has to answer.
+            RemoteJobState::Expired if self.outcome_unknown() => {
                 self.stop_requested_at.get_or_insert(at);
                 Ok(false)
             }
@@ -1932,6 +1935,10 @@ pub struct RemoteInboxJob {
     /// cleared only after a fresh sync on this boot confirms there is no stop for it.
     #[serde(default)]
     pub held_until_fresh_sync: bool,
+    /// Its project was turned off here after it was accepted. What it writes stays on this
+    /// machine, also if the project is turned on again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detached: bool,
     /// Step 5 seam: true once Step 5 has created the thread / started execution.
     #[serde(default)]
     pub started: bool,
@@ -1987,6 +1994,14 @@ impl RemoteInboxJob {
             self.updated_at.saturating_add(REMOTE_JOB_TTL_MS)
         };
         base.saturating_add(MAX_CLOCK_SKEW_MS)
+    }
+
+    /// It failed before its first try, so a person here can still try it again.
+    fn may_retry_start(&self) -> bool {
+        self.reported_state == RemoteJobState::Settled
+            && self.machine_status == Some(TaskStatus::Failed)
+            && !self.started
+            && self.run_id.is_none()
     }
 
     pub(crate) fn is_finished(&self) -> bool {
@@ -2474,6 +2489,8 @@ pub struct RemoteOutboxPass {
     /// True when reports or confirmed stop ids were deferred for count or size budget
     /// and the carrier should run an immediate next pass.
     pub has_more: bool,
+    /// What this machine allowed when the pass was made, for `personal_remote_send_current`.
+    pub allow_version: u64,
 }
 
 /// Output of `Host::personal_remote_apply`.
@@ -3342,9 +3359,11 @@ impl Host {
                         let was_refused = job.state == RemoteJobState::Refused;
                         let was_stopped = job.state == RemoteJobState::Stopped;
                         let was_ended = job.state.is_terminal();
+                        // An expired job hadn't ended for the money: it may still have run.
+                        let was_open = !was_ended || job.outcome_unknown();
                         match job.apply_status_update(update) {
                             Ok(_) => {
-                                if !was_ended && job.state.is_terminal() && job.budget_day.is_some_and(|day| day < today) {
+                                if was_open && job.state.is_terminal() && job.budget_day.is_some_and(|day| day < today) {
                                     job.settled_day = Some(today);
                                 }
                                 confirmed_report_ids.push(report_id);
@@ -3465,6 +3484,10 @@ impl Host {
                         let source_event_id = job_ref.source_event_id.clone();
                         let jid = job_ref.id.clone();
                         match assistant.remote_jobs[job_idx].record_question_receipt(&receipt_id, accepted_at) {
+                            // It ended before the question got here, so there is nothing to answer.
+                            Ok(true) if assistant.remote_jobs[job_idx].state.is_terminal() => {
+                                confirmed_report_ids.push(report_id);
+                            }
                             Ok(true) => {
                                 let job_mut = &mut assistant.remote_jobs[job_idx];
                                 if job_mut.state == RemoteJobState::Accepted
@@ -3557,7 +3580,7 @@ impl Host {
                 }
                 // Once the machine has nothing left to report, a job it never mentioned can
                 // be called off for good. Its answer settles what became of it.
-                let unheard = caught_up && job.outcome_unknown();
+                let unheard = job.outcome_unknown() && (caught_up || job.stop_requested_at.is_some());
                 let Some(stop_at) = job.stop_requested_at.or(unheard.then_some(job.expires_at)) else {
                     continue;
                 };
@@ -3759,6 +3782,7 @@ impl Host {
             })
             .cloned()
             .ok_or("No saved link permission for this link id.")?;
+        let allow_version = *self.personal_remote.allow_version.lock().unwrap_or_else(|p| p.into_inner());
 
         let mut inbox = self.store().personal_remote_inbox()?.unwrap_or_default();
         let mut inbox_changed = false;
@@ -3978,6 +4002,7 @@ impl Host {
         Ok(RemoteOutboxPass {
             request,
             projects_hash,
+            allow_version,
             has_more,
         })
     }
@@ -4387,6 +4412,7 @@ impl Host {
                                 mode: job.mode,
                                 tools: RemoteProjectTools::Ask,
                                 held_until_fresh_sync: false,
+                                detached: false,
                                 started: false,
                                 accepted_boot_id: None,
                                 job: None,
@@ -4469,6 +4495,7 @@ impl Host {
                                 mode,
                                 tools,
                                 held_until_fresh_sync: false,
+                                detached: false,
                                 started: false,
                                 accepted_boot_id: Some(self.personal_remote.boot_nonce.clone()),
                                 job: Some(job),
@@ -4511,6 +4538,7 @@ impl Host {
                                 mode: job.mode,
                                 tools: RemoteProjectTools::Ask,
                                 held_until_fresh_sync: false,
+                                detached: false,
                                 started: false,
                                 accepted_boot_id: None,
                                 job: None,
@@ -5065,6 +5093,11 @@ impl Host {
                     "Alfred's frozen ceiling does not allow automatic start.".into(),
                 ));
             }
+            if remote.project.tools == RemoteProjectTools::Full && !remote.ceiling.may_auto_start(remote.project.tools, false) {
+                return Err(DelegationBlock::DowngradeToProposal(
+                    "Alfred must ask before reading files, so press Start to run it.".into(),
+                ));
+            }
             if remote.project.tools != RemoteProjectTools::Full {
                 return Err(DelegationBlock::DowngradeToProposal(
                     "This project changed from Full to Ask before the job started; press Start to run it."
@@ -5311,6 +5344,10 @@ impl Host {
             }
         };
         let _ = self.sync_remote_task_status_to_inbox(&demoted);
+        // A start still ending removes its own thread when it is done.
+        if !self.assistant_runs.lock().unwrap().contains_key(&demoted.id) {
+            self.drop_prepared_thread(crate::assistant_tasks::execution_thread_for(task));
+        }
         self.assistant_changed(&demoted.owner.workspace_id);
         Ok(true)
     }
@@ -6061,6 +6098,7 @@ impl Host {
                 };
                 let entry = &inbox.jobs[entry_idx];
                 if entry.disposition == RemoteInboxDisposition::Refused
+                    || entry.detached
                     // A job that finished before the stop reached it still tells its result.
                     || (stopped && entry.reported_state != RemoteJobState::Settled)
                 {
@@ -6227,7 +6265,7 @@ impl Host {
                 .iter_mut()
                 .find(|j| j.link_id == link_id && j.job_id == job_id)
             {
-                if !entry.queued_receipt_ids.contains(&receipt_id) && !already_pending {
+                if !entry.detached && !entry.queued_receipt_ids.contains(&receipt_id) && !already_pending {
                     entry.queued_receipt_ids.insert(receipt_id);
                     inbox.pending_receipts.push(RemotePendingReceipt {
                         link_id: link_id.to_owned(),
@@ -6311,7 +6349,7 @@ impl Host {
                 if reported_state == RemoteJobState::Stopped {
                     entry.disposition = RemoteInboxDisposition::Stopped;
                 }
-                if reported_state.is_terminal() {
+                if reported_state.is_terminal() && !entry.may_retry_start() {
                     entry.job = None;
                 }
                 entry.revision = entry.revision.saturating_add(1);
@@ -6525,6 +6563,7 @@ impl Host {
             return Err("Too many allowed projects.".into());
         }
         let local = self.local_host_id()?;
+        let mut affected = BTreeSet::new();
         let out = {
             let _guard = self.personal_remote.machine_lock.lock().unwrap_or_else(|p| p.into_inner());
             let mut allows = self.store().personal_machine()?.unwrap_or_default();
@@ -6594,17 +6633,65 @@ impl Host {
             updated.projects = validated;
             let out = updated.clone();
             self.store().save_personal_machine(&allows)?;
-            // Reports still waiting from a project just turned off never leave this machine.
-            if let Some(mut inbox) = self.store().personal_remote_inbox()? {
-                if drop_receipts_outside_projects(&mut inbox, &out.link_id, &out.projects) {
-                    self.store().save_personal_remote_inbox(&inbox)?;
-                }
-            }
+            self.bump_allow_version();
+            affected = self.close_removed_projects_locked(&out)?;
             out
         };
+        for workspace_id in affected {
+            self.assistant_changed(&workspace_id);
+        }
         self.notify_machine_change(MachineChange::LocalAllowChanged);
         self.personal_wake.notify_one();
         Ok(out)
+    }
+
+    pub(crate) fn bump_allow_version(&self) {
+        *self.personal_remote.allow_version.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+    }
+
+    /// Hand over what a pass prepared, unless this machine's permissions changed since. `send`
+    /// must not block: a change waits for it. `None` means prepare the pass again.
+    pub fn personal_remote_send_current<T>(&self, pass: &RemoteOutboxPass, send: impl FnOnce() -> T) -> Option<T> {
+        let version = self.personal_remote.allow_version.lock().unwrap_or_else(|p| p.into_inner());
+        (*version == pass.allow_version).then(send)
+    }
+
+    /// After projects were turned off: what hasn't started there is called off, and what has
+    /// carries on as this machine's own, telling Alfred only when it ended. Holds `machine_lock`.
+    /// Returns the workspaces whose jobs changed.
+    fn close_removed_projects_locked(&self, allow: &MachineAllow) -> Result<BTreeSet<String>, String> {
+        let allowed = |project: &ProjectRef| {
+            allow.projects.iter().any(|p| p.workspace_id == project.workspace_id && p.cwd == project.cwd)
+        };
+        let owner = AssistantRef {
+            host_id: allow.assistant_host_id.clone(),
+            assistant_id: allow.assistant_id.clone(),
+        };
+        let affected = self
+            .assistant_tasks
+            .cancel_unstarted_outside_projects(&owner, &allowed, "Cancelled because this project was turned off for the assistant.")
+            .map_err(|e| e.to_string())?;
+        let Some(mut inbox) = self.store().personal_remote_inbox()? else { return Ok(affected) };
+        let mut changed = drop_receipts_outside_projects(&mut inbox, &allow.link_id, &allow.projects);
+        let ts = now();
+        for job in inbox.jobs.iter_mut().filter(|j| j.link_id == allow.link_id && !j.detached && !allowed(&j.project)) {
+            job.detached = true;
+            changed = true;
+            let started = job.started
+                || job.run_id.is_some()
+                || self
+                    .assistant_tasks
+                    .handoff_for_request(&job.job_id)
+                    .map_err(|e| e.to_string())?
+                    .is_some_and(|(_, task)| !task.attempts.is_empty());
+            if !started && !job.reported_state.is_terminal() && job.disposition == RemoteInboxDisposition::Accepted {
+                refuse_inbox_entry_in(job, "The project was turned off there.", ts);
+            }
+        }
+        if changed {
+            self.store().save_personal_remote_inbox(&inbox)?;
+        }
+        Ok(affected)
     }
 
     /// Protected local-only command: turn a remote assistant off on THIS machine.
@@ -6650,6 +6737,7 @@ impl Host {
             if removed {
                 self.store().save_personal_machine(&allows)?;
             }
+            self.bump_allow_version();
             self.remove_link_keys_locked(assistant_id, assistant_host_id)?;
             for lid in &removed_link_ids {
                 lock_state.projects_cache.remove(lid);
@@ -6738,7 +6826,7 @@ fn drop_receipts_outside_projects(
                 .iter()
                 .find(|j| j.link_id == link_id && j.job_id == pending.report.job_id())
                 .is_some_and(|j| {
-                    projects
+                    !j.detached && projects
                         .iter()
                         .any(|p| p.workspace_id == j.project.workspace_id && p.cwd == j.project.cwd)
                 })
@@ -6875,7 +6963,7 @@ fn prune_remote_inbox(inbox: &mut PersonalRemoteInbox, now_ms: u64) -> bool {
     }
 
     for j in &mut inbox.jobs {
-        if j.is_finished() && j.job.is_some() {
+        if j.is_finished() && j.job.is_some() && !j.may_retry_start() {
             j.job = None;
             changed = true;
         }

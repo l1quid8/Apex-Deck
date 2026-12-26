@@ -776,10 +776,7 @@ impl Host {
         workers: Vec<String>,
         profiles: Vec<ParticipantConfig>,
     ) -> String {
-        let child_id = task
-            .execution_thread_id
-            .clone()
-            .unwrap_or_else(|| format!("assistant-{}", task.id));
+        let child_id = crate::assistant_tasks::execution_thread_for(task);
         if self.assistant_runs.lock().unwrap().contains_key(&task.id) {
             return child_id;
         }
@@ -936,6 +933,10 @@ impl Host {
         };
         let mut baseline_data = task.result_data.clone().unwrap_or_else(|| initial_task_data(input, &profiles));
         clear_start_problem(&mut baseline_data);
+        if let Some(data) = baseline_data.as_object_mut().filter(|_| input.mode == TaskMode::ReadOnly) {
+            // Left by a start that was to work in its own copy.
+            data.remove("baselineSnapshot");
+        }
         baseline_data["leaseHeld"] = json!(input.mode != TaskMode::ReadOnly);
         baseline_data["executionPath"] = json!(owner.cwd);
         if let Some(baseline) = baseline {
@@ -1234,6 +1235,10 @@ impl Host {
         };
         let worktree = prepared.path.to_string_lossy().to_string();
         let latest = self.assistant_tasks.get(&task.id).map_err(|e| e.to_string())?.ok_or("Task unavailable.")?;
+        // The setup belongs to this plan only.
+        if crate::assistant_tasks::plan_version(&latest) != crate::assistant_tasks::plan_version(&task) {
+            return Err(TASK_CHANGED.into());
+        }
         let mut result_data = latest.result_data.clone().unwrap_or_else(|| json!({}));
         result_data["baselineSnapshot"] =
             serde_json::to_value(&baseline).map_err(|e| e.to_string())?;
@@ -1584,10 +1589,23 @@ impl Host {
         // An approval saved while this one was ending found its run still listed and
         // started nothing, so look at the job as it is now that the run is gone.
         let latest = self.assistant_tasks.get(&queued.id).ok().flatten();
+        let prepared = crate::assistant_tasks::execution_thread_for(queued);
+        if !began && latest.as_ref().is_some_and(|task| crate::assistant_tasks::execution_thread_for(task) != prepared) {
+            self.drop_prepared_thread(prepared);
+        }
         if (moved || latest.as_ref().is_some_and(|task| !began && replanned(task)))
             && latest.is_some_and(|task| task.status == TaskStatus::Queued && task.attempts.is_empty())
         {
             self.retry_moved_start(queued.id.clone());
+        }
+    }
+
+    /// Remove a thread made for a start that never happened. Nothing was said in it.
+    pub(crate) fn drop_prepared_thread(&self, id: String) {
+        if self.assistant_tasks.execution(&id).ok().flatten().is_none() && self.store().room(&id).ok().flatten().is_some() {
+            if let Err(error) = self.room_delete(id) {
+                eprintln!("Unused job thread: {error}");
+            }
         }
     }
 
@@ -1604,8 +1622,16 @@ impl Host {
         };
         // A job no local assistant handed out has no local assistant to tell,
         // and must not need the personal file.
-        if task.lineage.is_none() || self.is_remote_owned_task(&task) {
+        if task.lineage.is_none() {
             let _ = fail(task.revision);
+            return;
+        }
+        if self.is_remote_owned_task(&task) {
+            // The reason goes to the assistant on the other machine with the job's report.
+            let marked = crate::personal_worker::delegation_reports::with_start_problem(task.result_data.clone(), error);
+            let revision = self.assistant_tasks.set_result_data(id, task.revision, owner, Some(marked)).map_or(task.revision, |t| t.revision);
+            let _ = fail(revision);
+            self.personal_wake.notify_one();
             return;
         }
         // Both saves under the personal lock, as for a blocked setup.
@@ -5039,7 +5065,7 @@ mod tests {
         let response = f.runtime.block_on(f.host.assistant_message_with(request, handoff)).unwrap();
         let initial: AssistantTask = serde_json::from_value(response["task"].clone()).unwrap();
         let task = wait_for(f, &initial.id);
-        assert_eq!(task.status, TaskStatus::ReadyForReview);
+        assert_eq!(task.status, TaskStatus::ReadyForReview, "{:?}", task.result);
         settled(f, &task);
         let child = task.execution_thread_id.clone().unwrap();
         (task, child)
@@ -6487,7 +6513,7 @@ mod tests {
     fn isolated_task_runs_in_task_worktree_and_accepts_through_integration() {
         let f = fixture();
         let task = isolated_task(&f, "req-isolated");
-        assert_eq!(task.status, TaskStatus::ReadyForReview);
+        assert_eq!(task.status, TaskStatus::ReadyForReview, "{:?}", task.result);
         assert_eq!(task.mode, TaskMode::Isolated);
         let execution_path = task.result_data.as_ref().unwrap()["executionPath"]
             .as_str()

@@ -648,6 +648,7 @@ impl crate::Host {
             allows.allows.retain(|a| !(a.assistant_id == allow.assistant_id && a.assistant_host_id == allow.assistant_host_id));
             allows.allows.push(allow.clone());
             self.store().save_personal_machine(&allows)?;
+            self.bump_allow_version();
             allow
         };
         self.notify_machine_change(crate::personal_remote::MachineChange::LocalAllowChanged);
@@ -715,6 +716,7 @@ impl crate::Host {
         allows.allows.retain(|a| !(a.assistant_id == allow.assistant_id && a.assistant_host_id == allow.assistant_host_id));
         allows.allows.push(allow.clone());
         self.store().save_personal_machine(&allows)?;
+        self.bump_allow_version();
         Ok(allow)
     }
 

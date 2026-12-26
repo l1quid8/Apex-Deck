@@ -767,7 +767,12 @@ async fn run_single_connection(
                 "cmd": "personal_machine_sync",
                 "args": pass.request,
             });
-            if bridge.send(handle, frame.to_string()).is_err() {
+            let text = frame.to_string();
+            let Some(sent) = inner.daemon.host.personal_remote_send_current(&pass, || bridge.send(handle, text)) else {
+                // A project or the link was turned off meanwhile: prepare it again.
+                continue;
+            };
+            if sent.is_err() {
                 return ConnEnd::Disconnected {
                     code: None,
                     synced_ok,
