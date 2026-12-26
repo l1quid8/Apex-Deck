@@ -679,6 +679,104 @@ struct IslandControllerTests {
         #expect(!daemon.server.hasPendingInput())
     }
 
+    /// The real field in a window that is never shown. What is typed on must not reach the app behind, and nothing is sent.
+    @Test func theFieldKeepsTheKeysWhenTheSessionEndsUnderIt() async throws {
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let layout = try #require(IslandLayout(screen: screen, visibleFrame: screen, left: nil, right: nil))
+        _ = NSApplication.shared
+        for leave in [#selector(NSResponder.insertNewline(_:)), #selector(NSResponder.cancelOperation(_:))] {
+            let (ui, daemon, helper) = try await reserve()
+            defer { ui.stop(); _ = helper }
+            ui.consentGiven()
+            try await waitUntil { daemon.server.hasPendingInput() }
+            _ = try daemon.request()
+            try daemon.answer("ready")
+            try await waitUntil { !ui.busy }
+            ui.openText()
+
+            let window = NSWindow(contentRect: layout.panelFrame(shelfOpen: true), styleMask: .borderless, backing: .buffered, defer: true)
+            window.isReleasedWhenClosed = false
+            let island = NSHostingView(rootView: IslandView(controller: ui, layout: layout, shelfOpen: true))
+            window.contentView = island
+            func draw() async throws {
+                island.rootView = IslandView(controller: ui, layout: layout, shelfOpen: ui.shelf != nil)
+                island.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            func field(in view: NSView) -> NSTextField? {
+                (view as? NSTextField).flatMap { $0.isEditable ? $0 : nil } ?? view.subviews.lazy.compactMap { field(in: $0) }.first
+            }
+            try await draw()
+            let box = try #require(field(in: island))
+            try #require(window.makeFirstResponder(box))
+            let keys = try #require(window.firstResponder as? NSTextView)
+            let end = NSRange(location: NSNotFound, length: 0)
+            keys.insertText("tell her", replacementRange: end)
+            #expect(ui.draft == "tell her")
+
+            ui.handle(.ended(.timeout))
+            try await draw()
+            #expect(window.firstResponder === keys && ui.canBecomeKey)
+            keys.insertText(" I'll be late", replacementRange: end)
+            try await draw()
+            #expect(ui.draft == "tell her I'll be late" && ui.shelf?.words == "The session timed out. Open it again.")
+            keys.doCommand(by: leave)
+            #expect(!ui.canBecomeKey && ui.draft == "tell her I'll be late" && ui.shelf?.kind == .warn)
+            try await draw()
+            #expect(field(in: island) == nil)
+            #expect(throws: Failure.disconnected) { try daemon.request() }
+        }
+    }
+
+    @Test func aBoxThePersonLeftDoesNotOutliveItsSession() async throws {
+        for keys in [true, false] {
+            let (ui, daemon, helper) = try await reserve()
+            defer { ui.stop() }
+            ui.consentGiven()
+            try await waitUntil { daemon.server.hasPendingInput() }
+            _ = try daemon.request()
+            try daemon.answer("ready")
+            try await waitUntil { !ui.busy }
+            ui.boxHasKeys = { keys }
+            ui.openText()
+            ui.updateDraft("tell her")
+            helper.server.interrupt()
+            try await waitUntil { ui.model.phase == .ended }
+            #expect(ui.canBecomeKey == keys && ui.draft == "tell her" && ui.shelf?.kind == .warn)
+            guard keys else { continue }
+            // Hiding the sentence would give the keyboard back in the middle of theirs.
+            ui.showShortcutNote("ApexDriver will open at login.", kind: .status)
+            try await Task.sleep(for: .milliseconds(3400))
+            #expect(ui.canBecomeKey && ui.shelf != nil)
+        }
+    }
+
+    /// A goal from the terminal is tied to one attempt: every request of its session, and nothing of the next.
+    @Test func anAttemptLastsOneSession() async throws {
+        for end: (IslandController) -> Void in [{ $0.stop() }, { $0.handle(.ended(.timeout)) }] {
+            let (ui, daemon, helper) = try await reserve()
+            defer { ui.stop(); _ = helper }
+            let attempt = ui.attempt
+            ui.consentGiven()
+            for request in ["consent", "text", "text"] {
+                if request == "text" {
+                    ui.openText()
+                    ui.updateDraft("select Blue cable")
+                    ui.submitDraft()
+                }
+                try await waitUntil { daemon.server.hasPendingInput() }
+                #expect(try daemon.request()["op"] as? String == request)
+                try daemon.answer("ready")
+                try await waitUntil { !ui.busy }
+                #expect(ui.isLive && ui.attempt == attempt)
+            }
+            end(ui)
+            let ended = ui.attempt
+            ui.reveal()
+            #expect(ended != attempt && ui.attempt != attempt && ui.attempt != ended)
+        }
+    }
+
     #if DEBUG
     @Test func practiceWaitsForActivationAndCancelsDelayedKeyboard() async throws {
         let (ui, daemon, helper) = try await reserve()

@@ -16,13 +16,15 @@ final class IslandController {
     @ObservationIgnored private var settingsWork: Task<Void, Never>?
     private let connections: InstalledRuntime.Connections
     @ObservationIgnored private var runtime: RuntimeSession?
-    @ObservationIgnored private var attempt = UUID()
+    @ObservationIgnored private(set) var attempt = UUID()
     @ObservationIgnored private var observedEvents: UInt64 = 0
     @ObservationIgnored private var work: Task<Void, Never>?
     @ObservationIgnored private var retract: Task<Void, Never>?
     @ObservationIgnored private var lastEscape: ContinuousClock.Instant?
     @ObservationIgnored private var changed: (() -> Void)?
     @ObservationIgnored var onNeedsConsent: (() -> Void)?
+    /// Whether what the person types now goes into the box. Only the window knows.
+    @ObservationIgnored var boxHasKeys: (() -> Bool)?
 
     /// The capability flags as the host last reported them (`profiles` reply) or acknowledged.
     /// A mirror, never the authority.
@@ -563,6 +565,8 @@ final class IslandController {
         model.updateDraft(value)
     }
     func submitDraft() {
+        // The session ended while they typed. This Return sends nothing and gives the keyboard back.
+        guard model.isLive else { dismissText(); return }
         guard !busy, model.canSubmitDraft else { return }
         #if DEBUG
         pendingSubmit?.cancel()
@@ -732,9 +736,12 @@ final class IslandController {
             pendingSubmit = nil
         }
         #endif
+        // A box the person has already left takes nothing more once its session is over.
+        if model.canBecomeKey, !model.isLive, boxHasKeys?() == false { _ = model.dismissText() }
         retract?.cancel()
         changed?()
-        guard let shelf, model.phase == .ready || model.phase == .ended || model.phase == .paused else { return }
+        // While the box has the keyboard its sentence stays: hiding it would send the rest of their typing elsewhere.
+        guard let shelf, !model.canBecomeKey, model.phase == .ready || model.phase == .ended || model.phase == .paused else { return }
         // A draggable word stays until Esc, a new goal, takeover, pause or Stop clears it.
         // Auto-hiding it would also revert a drag in progress (the word's onDisappear cancels).
         // A question waits for its answer.

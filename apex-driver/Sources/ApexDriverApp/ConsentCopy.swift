@@ -5,6 +5,7 @@ import Foundation
 enum ConsentCopy {
     static let sessionMinutes = 10
     static let alwaysAsks = "sending, deleting, paying, installing, signing in or out, granting access, pasting or anything unclear"
+    static let takingOver = "Using the mouse or keyboard pauses it, and it may carry on a few seconds after you stop. Escape holds it until you tell it to go on. Stop ends it."
 
     static func text(voice: VoiceMode, provider: CloudProvider, modelName: String?,
                      decide: Bool, supervised: Bool, screenshots: Bool = false, autopilot: Bool = false) -> String {
@@ -32,7 +33,7 @@ enum ConsentCopy {
                 ? "Autopilot is on: it clicks, types, switches apps and restores minimized windows without asking. When it works out the steps itself, it still waits for ⌘↵ before \(alwaysAsks)."
                 : "It can click, type, switch apps and restore minimized windows. You press ⌘↵ before each action, including \(alwaysAsks).")
             lines.append("It never types passwords, codes or payment details.")
-            lines.append("Using the mouse or keyboard pauses it, and it may carry on a few seconds after you stop. Escape holds it until you tell it to go on. Stop ends it.")
+            lines.append(takingOver)
         }
         return lines.joined(separator: " ")
     }

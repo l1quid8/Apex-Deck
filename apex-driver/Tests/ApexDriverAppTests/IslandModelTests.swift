@@ -91,6 +91,79 @@ struct IslandModelTests {
         }
     }
 
+    private static let endsByItself: [@Sendable (inout IslandModel) -> Void] = [
+        { $0.hostEnded(.finished) }, { $0.hostEnded(.timeout) }, { $0.hostEnded(.revoked) }, { $0.hostEnded(.error) },
+        { _ = $0.lost("Preview disconnected. Open it again to retry.") }
+    ]
+
+    @Test func unsentWordsWaitForTheNextSessionWhenThisOneEndsByItself() {
+        for end in Self.endsByItself {
+            for closedFirst in [false, true] {
+                var model = live()
+                _ = model.openText()
+                model.updateDraft("tell her I'll be late")
+                if closedFirst { _ = model.dismissText() }
+                end(&model)
+                #expect(model.phase == .ended && model.shelf?.kind == .warn && model.draft == "tell her I'll be late")
+                #expect(model.submitDraft().isEmpty)
+                // A try that fails, and dismissing the last line, are not the person throwing the words away.
+                _ = model.reveal()
+                _ = model.unavailable("Desktop busy. Try again when it’s free.")
+                #expect(model.stop().isEmpty && !model.isVisible)
+                #expect(model.reveal() == [.reserve])
+                _ = model.reserved()
+                #expect(model.consentGiven() == [.consent])
+                model.consentAccepted()
+                #expect(model.phase == .ready && !model.canBecomeKey, "nothing is sent for the person")
+                _ = model.openText()
+                #expect(model.submitDraft() == [.text("tell her I'll be late")])
+                model.acknowledged(.text("tell her I'll be late"))
+                end(&model)
+                #expect(model.draft.isEmpty, "the Host has these words")
+            }
+        }
+    }
+
+    /// The rest of the sentence, and its Return, must not land in the app behind.
+    @Test func theBoxKeepsTheKeyboardWhenTheSessionEndsUnderIt() {
+        for end in Self.endsByItself {
+            var model = live()
+            _ = model.openText()
+            model.updateDraft("tell her")
+            end(&model)
+            let ending = model.shelf
+            #expect(ending?.kind == .warn && model.canBecomeKey && model.isVisible && !model.isLive)
+            model.updateDraft("tell her I'll be late")
+            #expect(model.draft == "tell her I'll be late" && model.shelf == ending, "why it ended stays on the shelf")
+            #expect(!model.canSubmitDraft && model.submitDraft().isEmpty)
+            for leave: (inout IslandModel) -> Void in [{ _ = $0.dismissText() }, { _ = $0.escape() }, { _ = $0.stop() }, { _ = $0.reveal() }] {
+                var left = model
+                leave(&left)
+                #expect(!left.canBecomeKey && left.draft == "tell her I'll be late")
+            }
+            _ = model.dismissText()
+            #expect(model.phase == .ended && model.shelf == ending)
+            model.updateDraft("something else")
+            #expect(model.draft == "tell her I'll be late", "the box is closed")
+
+            var closed = live()
+            _ = closed.openText()
+            _ = closed.dismissText()
+            end(&closed)
+            #expect(!closed.canBecomeKey, "a box that was closed takes nothing")
+        }
+    }
+
+    @Test func thePersonsOwnStopThrowsTheWordsAway() {
+        for stop: (inout IslandModel) -> Void in [{ _ = $0.stop() }, { $0.hostEnded(.stop) }] {
+            var model = live()
+            _ = model.openText()
+            model.updateDraft("never mind")
+            stop(&model)
+            #expect(model.phase == .ended && model.draft.isEmpty && !model.canBecomeKey && !model.isVisible)
+        }
+    }
+
     /// Live on 2026-12-22: a correction could only be typed after the mouse had stopped the task.
     @Test func aCorrectionCanBeTypedWhileATaskRuns() {
         for working in [DriverPhase.thinking, .acting] {

@@ -150,6 +150,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         #endif
         controller.observe { [weak self] in self?.refresh() }
         controller.onNeedsConsent = { [weak self] in self?.askConsent() }
+        controller.boxHasKeys = { [weak self] in self?.panel?.isKeyWindow == true }
+        NotificationCenter.default.addObserver(self, selector: #selector(keysWentElsewhere(_:)),
+                                               name: NSWindow.didResignKeyNotification, object: nil)
         restoreShortcut()
         addStatusItem()
         controller.loadProfiles()
@@ -187,19 +190,23 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         case .escape: controller.dismissText()
         case .type(let words, let send):
             if !controller.model.isVisible || controller.model.phase == .ended { invoke() }
+            // The words are for this session. If it ends before they are typed, they must not go into the next one.
+            let attempt = controller.attempt
             Task { @MainActor in
                 let until = ContinuousClock.now + .seconds(20)
                 while !controller.model.canOpenText || controller.busy {
-                    guard ContinuousClock.now < until else { NSLog("[Driver Dev] not ready for text"); return }
+                    guard controller.attempt == attempt, ContinuousClock.now < until else { NSLog("[Driver Dev] not ready for text"); return }
                     try? await Task.sleep(for: .milliseconds(30))
                 }
+                guard controller.attempt == attempt else { NSLog("[Driver Dev] not ready for text"); return }
                 controller.openText()
                 while !controller.canBecomeKey || controller.busy {
-                    guard ContinuousClock.now < until else { NSLog("[Driver Dev] the box did not open"); return }
+                    guard controller.attempt == attempt, ContinuousClock.now < until else { NSLog("[Driver Dev] the box did not open"); return }
                     try? await Task.sleep(for: .milliseconds(30))
                 }
                 // Nobody types faster than the Host can say it holds the task for them.
                 try? await Task.sleep(for: .milliseconds(400))
+                guard controller.attempt == attempt else { NSLog("[Driver Dev] the session ended before this was typed"); return }
                 controller.updateDraft(words)
                 refresh()
                 NSLog("[Driver Dev] typed")
@@ -243,6 +250,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         stop()
         recorder?.close()
         recorder = nil
+    }
+
+    /// The person left a box whose session is over. They have the keyboard where they want it, so no app is brought
+    /// forward for them.
+    @objc private func keysWentElsewhere(_ notification: Notification) {
+        guard let panel, notification.object as? NSWindow === panel, controller.canBecomeKey, !controller.isLive else { return }
+        panel.canTakeKey = false
+        controller.dismissText()
     }
 
     private func shortcutPressed() {
@@ -685,7 +700,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                           "ApexDriver will click, scroll, fill fields, switch apps and restore minimized windows without waiting for ⌘↵. " +
                           "When it works out the steps itself, it still waits for ⌘↵ before \(ConsentCopy.alwaysAsks). " +
                           "It never types passwords, codes or payment details. " +
-                          "Moving the mouse, typing, Esc or Stop takes control back at once.", button: "Turn on") {
+                          ConsentCopy.takingOver, button: "Turn on") {
             controller.setCapability("autopilot", on: true)
         }
     }

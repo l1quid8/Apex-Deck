@@ -199,7 +199,7 @@ final class SteeringController {
         return trimmed
     }
 
-    /// Provisional transcript as a steer sentence; falls back when the text would break the copy rules.
+    /// Provisional transcript as a steer sentence. The person checks what was heard here, so it is shown however it reads.
     static func steerShelf(_ text: String) -> ShelfMessage {
         var words = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if words.count > maxShelfCharacters {
@@ -208,9 +208,6 @@ final class SteeringController {
             words = "…" + tail
         }
         let message = ShelfMessage(.steer, words)
-        if words.isEmpty || message.hasCodeyText || !message.isValid {
-            return ShelfMessage(.steer, "Listening…")
-        }
-        return message
+        return message.isValid ? message : ShelfMessage(.steer, "Listening…")
     }
 }

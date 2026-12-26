@@ -120,6 +120,45 @@ struct ShelfCopyTests {
         #expect(ShelfMessage.confirm("Click Export").spoken.hasSuffix(ShelfMessage.confirmCue))
     }
 
+    private static let mustBeSeen: [(ShelfKind, String?)] = [(.confirm, ShelfMessage.confirmCue), (.steer, nil), (.warn, nil)]
+
+    @Test func whatMustBeSeenIsCutBetweenWordsToFit() throws {
+        let limit = ShelfMessage.maxWords
+        for (kind, cue) in Self.mustBeSeen {
+            func shown(_ words: String) throws -> String {
+                let message = try #require(ShelfMessage(kind, words, cue: cue).shown)
+                #expect(message.isValid && message.kind == kind && message.cue == cue && message.shown == message)
+                return message.words
+            }
+            let words = String(repeating: "four ", count: 80)
+            #expect(try shown(String(words.prefix(limit - 1)) + "?") == String(words.prefix(limit - 1)) + "?", "it fits")
+            #expect(try shown(words) == String(repeating: "four ", count: 31) + "four…")
+            #expect(try shown("a " + words) == "a " + String(repeating: "four ", count: 30) + "four…", "never inside a word")
+            // One long address has no place to cut: what is asked must still show.
+            #expect(try shown("Open " + String(repeating: "x", count: 400)) == "Open " + String(repeating: "x", count: limit - 6) + "…")
+            #expect(try shown(String(repeating: "字", count: 400)).count == limit)
+            // Too many pieces for one row are one sentence.
+            let pieces = ShelfMessage(kind, (0..<13).map { ShelfSpan.text("\($0) ") }, cue: cue)
+            #expect(pieces.shown?.words == "0 1 2 3 4 5 6 7 8 9 10 11 12")
+        }
+    }
+
+    @Test func aMalformedMessageIsRefusedHoweverMuchItMatters() {
+        for words in ["Click Export?", String(repeating: "four ", count: 80)] {
+            #expect(ShelfMessage(.confirm, words).shown == nil, "no cue")
+            #expect(ShelfMessage(.steer, words, cue: ShelfMessage.confirmCue).shown == nil)
+            #expect(ShelfMessage(.warn, words, cue: ShelfMessage.confirmCue).shown == nil)
+        }
+        for (kind, cue) in Self.mustBeSeen {
+            for blank in ["", "  \n", String(repeating: " ", count: 400)] { #expect(ShelfMessage(kind, blank, cue: cue).shown == nil) }
+        }
+        for kind in [ShelfKind.status, .text] {
+            #expect(ShelfMessage(kind, String(repeating: "four ", count: 80)).shown == nil)
+            #expect(ShelfMessage(kind, "Moved it to 0.4 opacity").shown == nil)
+            #expect(ShelfMessage(kind, "Listening").shown == ShelfMessage(kind, "Listening"))
+        }
+    }
+
     @Test func adjustableSpansReadAsTextForNow() {
         let message = ShelfMessage(.status, [.text("Made it "), .adjustable(id: "warmth", text: "a little warmer"), .text(".")])
         #expect(message.words == "Made it a little warmer.")
