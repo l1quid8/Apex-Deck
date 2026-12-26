@@ -11,7 +11,7 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
   const temp=fs.mkdtempSync(path.join(os.tmpdir(),'phone-assistant-layout-'));
   const html=`<html><meta name="viewport" content="width=device-width,initial-scale=1"><body><div id="root"></div><script type="module">
     import React from 'react';import {createRoot} from 'react-dom/client';
-    import {setAssistantComposerField} from '/src/assistantComposerDrafts.ts';import '/src/styles.css';import '/src/thinkingGlyph.css';import '/src/assistant-workspace.css';import {ApexAgentAll} from '/src/ApexAgentAll.tsx';import '/src/phone/phone.css';
+    import {setAssistantComposerField} from '/src/assistantComposerDrafts.ts';import '/src/styles.css';import '/src/clay-theme.css';import '/src/thinkingGlyph.css';import '/src/assistant-workspace.css';import {ApexAgentAll} from '/src/ApexAgentAll.tsx';import '/src/phone/phone.css';
     const f=window.fixture={sent:[],reactions:[],stopped:[],phone:true};f.setPlan=()=>setAssistantComposerField('layout-test','planOn',true);
     const personal={name:'Alfred',hostName:'MacBook Pro with a long destination name',offline:false,
       assistant:{id:'a',name:'Alfred',hostId:'mac',revision:1,allowedFolders:[],tasks:[],messages:[
@@ -444,12 +444,20 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         assert.equal(await run(()=>document.querySelectorAll('.assistant-phone-send').length),0);
         assert.equal(await run(()=>document.querySelectorAll('.compact-actions').length),0);
         assert.ok(await run(()=>document.querySelectorAll('.message-primary-actions .copy').length)>0);
-        await run(()=>{window.fixture.personal.assistant.events=[{id:'desktop-active',source:{kind:'human'},state:'processing'}];window.fixture.render()});
+        await run(()=>{window.fixture.personal.assistant.look={color:'#12835c'};window.fixture.personal.assistant.events=[
+          {id:'desktop-active',source:{kind:'human'},state:'processing',receivedAt:Date.now()-12000},
+          {id:'desktop-next',source:{kind:'human'},state:'received'}];window.fixture.render()});
         await wait(()=>!!document.querySelector('.working-line .bubble-stop'));
         assert.equal(await run(()=>document.querySelectorAll('.ph-live').length),0);
         await run(()=>{window.fixture.embedded=true;window.fixture.personal.home={};window.fixture.render()});
         await wait(()=>!!document.querySelector('.bubble.writing .thinking-glyph + .lc-phrase[aria-hidden=true]'));
         assert.equal(await run(()=>document.querySelectorAll('form .bubble-stop, .assistant-reply-progress').length),0);
+        assert.equal(await run(()=>document.querySelector('.bot-row > .identicon-md.working').getBoundingClientRect().width),36);
+        await run(()=>{document.documentElement.dataset.deckTheme='clay'});
+        assert.equal(await run(()=>Math.round(document.querySelector('.bot-row > .identicon-md.working').getBoundingClientRect().width)),21);
+        assert.equal(await run(()=>getComputedStyle(document.querySelector('.bubble.writing')).getPropertyValue('--agent-color').trim()),'#12835c');
+        assert.match(await run(()=>document.querySelector('.working-right .working-time').textContent),/^1 queued · [0-9]+s$/);
+
         await run(()=>{window.fixture.stopButton=document.querySelector('.working-right .bubble-stop');window.fixture.stream('Partial reply')});
         await wait(()=>document.querySelector('.bubble.writing .draft-text')?.textContent==='Partial reply');
         assert.equal(await run(()=>document.querySelector('.working-right .bubble-stop')===window.fixture.stopButton),true);
@@ -459,6 +467,16 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         await run(()=>document.querySelector('textarea').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true})));
         assert.deepEqual(await run(()=>window.fixture.stopped.slice(-2)),['desktop-active','desktop-active']);
         assert.equal(await run(()=>document.querySelector('textarea').value),'Keep this draft');
+        await run(()=>{window.fixture.personal.assistant.events[0].state='received';window.fixture.render()});
+        await wait(()=>document.querySelector('.working-line.quiet .working-status')?.textContent==='Queued');
+        assert.equal(await run(()=>document.querySelectorAll('.working-line-companion, .bot-row > .identicon.working').length),0);
+        assert.equal(await run(()=>document.querySelectorAll('.working-line.quiet .working-dots i').length),3);
+        assert.equal(await run(()=>document.querySelector('.working-right .bubble-stop').disabled),false);
+        await run(()=>{window.fixture.personal.assistant.events[0].state='processing';window.fixture.personal.offline=true;window.fixture.render()});
+        await wait(()=>document.querySelector('.working-line.quiet .working-status')?.textContent==='Waiting for connection');
+        assert.equal(await run(()=>document.querySelectorAll('.working-line-companion, .bot-row > .identicon.working').length),0);
+        assert.equal(await run(()=>document.querySelector('.working-right .working-time').textContent),'1 queued');
+        assert.equal(await run(()=>document.querySelector('.working-right .bubble-stop').disabled),true);
         await run(()=>{window.fixture.personal.assistant.events=[];window.fixture.render()});
         await wait(()=>!document.querySelector('.working-line .bubble-stop'));
         win.destroy();app.exit(0);

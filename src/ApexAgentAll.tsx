@@ -4,6 +4,7 @@ import { HomePagePhone, type HomePage } from './alfred/home/Pages';
 import { Pill } from './alfred/home/Pill';
 import AlfredToast from './alfred/parts/Toast';
 import { AlfredAvatarMenu, AlfredBrowserDialog, type AlfredAvatarActions } from './phone/AlfredAvatarMenu';
+import { AssistantWorkspaceAvatar, workspaceAvatarLook } from './AssistantWorkspaceAvatar';
 import { WorkingReplyActions } from './WorkingReplyActions';
 import { elapsed } from './composerStatus';
 import { ParticleActivity } from './ParticleActivity';
@@ -39,7 +40,7 @@ import { phoneQueueCopy } from './composerStatus';
 import { ThreadComposerBox, ComposerModeControls, PhoneComposerRow, ComposerPlanControl } from './ThreadComposer';
 import { withTldr } from './tldr';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { ReactNode } from 'react';
+import type { CSSProperties, ReactNode } from 'react';
 import { Markdown } from './Markdown';
 import { attachedImages } from './attachments';
 import { PhonePictures } from './phone/PhonePictures';
@@ -276,6 +277,9 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
 
   const pendingReplies=(assistant?.events??[]).filter(e=>e.source?.kind==='human'&&['received','processing'].includes(e.state));
   const pendingReply=pendingReplies.find(e=>e.state==='processing')??pendingReplies[0];
+  const replyWorking = pendingReply?.state === 'processing' && !personal?.offline;
+  const queuedCount = Math.max(0, pendingReplies.length - 1);
+  const replyTime = !personal?.offline && pendingReply?.receivedAt != null ? <ReplyElapsed receivedAt={pendingReply.receivedAt} /> : null;
   const alfredBackend = phone ? phoneAssistantBackend : voiceBackend;
   const homeEnabled = !!(assistant && personal?.home && alfredBackend);
   const [homePage, setHomePage] = useState<HomePage | null>(null);
@@ -1295,18 +1299,21 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       </article>}
       {!phone && pendingReply && personal && (
         <article className="bot-row" key={pendingReply.id}>
-          {assistantAvatar}
-          <div className="bubble bot writing" aria-busy="true" data-activity={pendingReply.state === 'processing' && !personal.offline ? 'working' : 'waiting'}>
+          <AssistantWorkspaceAvatar lane={personal} backend={voiceBackend} size="md" working={replyWorking} />
+          <div className="bubble bot writing" aria-busy="true" data-activity={replyWorking ? 'working' : 'waiting'}
+            style={{ '--agent-color': workspaceAvatarLook(personal).look.color } as CSSProperties}>
             <span className="speaker">{personal.name}</span>
             {streaming && <div className="draft-text al-text">{streaming}</div>}
-            <div className="working-line working-line-companion">
-              {pendingReply.state === 'processing' && !personal.offline ? (
+            <div className={replyWorking ? 'working-line working-line-companion' : 'working-line quiet'} role={replyWorking ? undefined : 'status'}>
+              {replyWorking ? (
                 <ParticleActivity runKey={`assistant:${personalLaneId}:${pendingReply.id}`} prefs={thinkingIndicator} status="Thinking"
                   activity={activeDesktopWork?.eventId === pendingReply.id ? activeDesktopWork.label : null} />
-              ) : <span className="working-status" role="status">{personal.offline ? 'Waiting for connection' : 'Queued'}</span>}
-              {pendingReplies.length > 1 && <span className="working-time">{pendingReplies.length - 1} queued</span>}
+              ) : <>
+                <span className="working-dots" aria-hidden="true"><i /><i /><i /></span>
+                <span className="working-status">{personal.offline ? 'Waiting for connection' : 'Queued'}</span>
+              </>}
               <WorkingReplyActions name={personal.name} disabled={busy || personal.offline}
-                time={!personal.offline && pendingReply.receivedAt != null ? <ReplyElapsed receivedAt={pendingReply.receivedAt} /> : undefined}
+                time={queuedCount ? <>{queuedCount} queued{replyTime && <> · {replyTime}</>}</> : replyTime}
                 onStop={stopReply} />
             </div>
           </div>
