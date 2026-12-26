@@ -200,11 +200,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private let latch = Latch()
   private weak var activity: ActivityTap?
   private var listener: UUID?
-  #if APEX_DRIVER_PRACTICE
-  private let projector = LiveProjector(practiceTables: true)
-  #else
   private let projector = LiveProjector()
-  #endif
   private var table = ViewTable<AXUIElement>()
   private var target: WindowTarget?
   private var signedEditor: NSRunningApplication?
@@ -315,7 +311,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   var boundIsFront: Bool {
     guard let t = target, !t.app.isTerminated else { return false }
-    return NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier
+    return NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier && hasKeyboard(t)
   }
 
   /// The bound window's first web area (breadth-first, so the page before any frame inside it): its address's
@@ -2822,6 +2818,20 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     try stillOpen()
   }
 
+  /// Typed text and plain keys are posted to the whole system. A panel of another app can take the keyboard while the
+  /// bound app stays in front, and they would go there. `owner` is the process macOS names for the keyboard, which is
+  /// the one that owns the focused element: for a web page or a system panel in the app's own window that can be a
+  /// helper, and then the app's own focused element is in the same process. No answer proves nothing.
+  static func holdsKeyboard(_ app: pid_t, owner: pid_t?, focused: () -> pid_t?) -> Bool {
+    guard let owner, owner > 0, owner != app else { return true }
+    return focused() == owner
+  }
+
+  private func hasKeyboard(_ t: WindowTarget) -> Bool {
+    Self.holdsKeyboard(t.app.processIdentifier, owner: element(ax.system, kAXFocusedApplicationAttribute).map(pid),
+      focused: { focusedElement(t).map(pid) })
+  }
+
   static func finalRecipient(_ permit: LiveNativePointer.Permit, id: String, latch: Latch, epoch: UInt64,
     open: () throws -> Void, front: () -> Bool, source: () -> Bool = { true },
     idle: () -> Bool = { true }) throws {
@@ -3145,17 +3155,19 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       frontmost: { mode == .background || NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier },
       go: { pinned in
         try batch(pinned, first)
-        try Self.pinnedAfter(pinned, focused: { self.focusedElement(t) }, same: { CFEqual($0, $1) }, refuses: refuses)
+        try Self.pinnedAfter(pinned, hasKeyboard: { mode == .background || self.hasKeyboard(t) },
+          focused: { self.focusedElement(t) }, same: { CFEqual($0, $1) }, refuses: refuses)
         try finalRead(pinned)
         try goingOut(mode)
       }, same: { CFEqual($0, $1) }, within: within, protected: refuses,
       now: { ProcessInfo.processInfo.systemUptime }, sleep: { Thread.sleep(forTimeInterval: $0) })
   }
 
-  /// After slow reads, before keys: focus is still exactly `pinned`, which still takes text and isn't protected, and
-  /// focus is read once more after those role reads.
-  static func pinnedAfter<E>(_ pinned: E, focused: () -> E?, same: (E, E) -> Bool, refuses: (E) -> Bool) throws {
-    guard let now = focused(), same(now, pinned), !refuses(now), let again = focused(), same(again, pinned)
+  /// After slow reads, before keys: the app still has the keyboard, focus is still exactly `pinned`, which still takes
+  /// text and isn't protected, and focus is read once more after those role reads.
+  static func pinnedAfter<E>(_ pinned: E, hasKeyboard: () -> Bool, focused: () -> E?, same: (E, E) -> Bool,
+    refuses: (E) -> Bool) throws {
+    guard hasKeyboard(), let now = focused(), same(now, pinned), !refuses(now), let again = focused(), same(again, pinned)
     else { throw LiveNotDelivered(code: "field_focus_changed") }
   }
 
@@ -3316,7 +3328,14 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private func pressKey(_ keys: String, window t: WindowTarget, id: String, input: Input, mode: DeliveryMode,
     finalCheck: () throws -> Void, goingOut: () throws -> Void) throws {
     guard let name = LiveKeys.ucuName(keys) else { throw LiveNotDelivered(code: "unsupported_key") }
-    do { try input.key(name, target: t, id: id, mode: mode, finalCheck:finalCheck, beforePost: goingOut) }
+    // A shortcut is posted to the app itself, wherever the keyboard is.
+    let toTheSystem = mode == .foreground && Policy.key(name)?.1 == 0
+    do {
+      try input.key(name, target: t, id: id, mode: mode, finalCheck:finalCheck, beforePost: {
+        guard !toTheSystem || hasKeyboard(t) else { throw LiveNotDelivered(code: "field_focus_changed") }
+        try goingOut()
+      })
+    }
     catch let e as Refusal where e.code.hasPrefix("unsupported_key") || e.code.hasPrefix("shortcut_blocked")
       || e.code == "foreground_keyboard_busy" || e.code == "background_keyboard_auth_unavailable" {
       throw LiveNotDelivered(code: Self.shortCode(e))
@@ -3563,7 +3582,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           else { throw Refusal("selection_unverified") }
           firstBatch = false
         }
-        guard same(element(root, kAXFocusedWindowAttribute), t.window), same(element(root, kAXFocusedUIElementAttribute), field),
+        guard hasKeyboard(t),
+          same(element(root, kAXFocusedWindowAttribute), t.window), same(element(root, kAXFocusedUIElementAttribute), field),
           NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier
         else { throw Refusal("field_focus_changed") }
       }, post: { units in

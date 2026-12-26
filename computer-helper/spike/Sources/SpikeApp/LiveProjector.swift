@@ -8,17 +8,13 @@ import UniformTypeIdentifiers
 /// Reads the bound window's AX tree (read-only, bounded) and builds the §3.2 projection.
 /// The only SpikeApp piece of h4; every decision lives in SpikeCore and is tested there.
 final class LiveProjector {
-  static let maxDepth = 24, maxNodes = 8000, maxJPEGBytes = 1_500_000
+  /// One depth for every look, with a picture or without: a step is checked on a look without one.
+  static let maxDepth = Policy.maxAncestry, maxNodes = 8000, maxJPEGBytes = 1_500_000
   static let longEdge = 1280.0
 
   static func deadline(now: Double, budget: Double, outer: Double?) -> Double {
     min(now + budget,outer ?? .infinity)
   }
-
-  // The two AppKit practice tables have no headers or non-row children.
-  // Other applications can expose extra controls, so retain the full tree there.
-  private let practiceTables: Bool
-  init(practiceTables: Bool = false) { self.practiceTables = practiceTables }
 
   /// Some web inputs expose their only name in AXPlaceholderValue.
   /// Use the same precedence for observation and every later proof.
@@ -127,7 +123,7 @@ final class LiveProjector {
     }
     // `area`: the nearest scroll area above `e` (`LiveArea`), carried down so a list records the one it sits in.
     func walk(_ e: AXUIElement, depth: Int, zone inherited: LiveZone, area: LiveArea<AXUIElement>, side: Side, page: Bool = false) {
-      guard depth <= (checkImage ? Policy.maxAncestry : Self.maxDepth), visited < Self.maxNodes,
+      guard depth <= Self.maxDepth, visited < Self.maxNodes,
         ProcessInfo.processInfo.systemUptime < deadline else { scan.incomplete(); return }
       visited += 1
       let seen = NodeRead(e)
@@ -160,12 +156,17 @@ final class LiveProjector {
         node.selected = Self.picked.contains(role) && seen.attr(kAXSelectedAttribute) as? Bool == true
         nodes.append(node)
       }
-      let children = practiceTables && role == "AXTable" ? kAXVisibleRowsAttribute : kAXChildrenAttribute
-      let raw = checkImage ? imageAttribute(seen, children, emptyIf: !page && Self.foldedAway(role, seen.rect)) : seen.attr(children)
+      let raw = checkImage ? imageAttribute(seen, kAXChildrenAttribute, emptyIf: !page && Self.foldedAway(role, seen.rect))
+        : seen.attr(kAXChildrenAttribute)
       if let raw, !(raw is [AXUIElement]) { scan.incomplete() }
       // Read exactly as every check before a wheel event reads it, so the two compare like for like.
       let inner = area.below(role: role, handle: e, read: { LiveHelperBackend.liveRead(e).exact })
-      let kids = (raw as? [AXUIElement]) ?? []
+      var kids = (raw as? [AXUIElement]) ?? []
+      // An edit's own proof counts every text box in the window, off screen or not.
+      if !forEdit, role == "AXTable" || role == "AXOutline" {
+        kids = Self.onScreen(kids, rows: seen.attr(kAXRowsAttribute) as? [AXUIElement],
+          visible: seen.attr(kAXVisibleRowsAttribute) as? [AXUIElement])
+      }
       let below = Self.side(role: role, inherited: side, window: frame, frame: { seen.rect }) {
         kids.compactMap { kid in
           guard string(kid, kAXRoleAttribute) == "AXSplitter",
@@ -205,6 +206,18 @@ final class LiveProjector {
   /// say what (2026-12-22: one in System Settings' sidebar kept every picture of that window back).
   static func foldedAway(_ role: String, _ frame: CGRect?) -> Bool {
     ["AXCell", "AXRow"].contains(role) && frame?.height == 0
+  }
+
+  /// What a list holds without the rows it says are off screen, in its own order: several hundred of them use up the look
+  /// before the ones on screen and the rest of the window are read. AppKit counts a row as visible if any of its place
+  /// shows, so the one thing left out that can show is a section header pinned at the top after its place scrolled off.
+  /// Everything the list holds when its answers don't add up: none visible, a gap between two that are, one it doesn't
+  /// have, or one inside another row.
+  static func onScreen<H: Hashable>(_ children: [H], rows: [H]?, visible: [H]?) -> [H] {
+    guard let rows, let visible, let top = visible.first.flatMap({ rows.firstIndex(of: $0) }),
+      rows[top...].starts(with: visible), Set(visible).isSubset(of: children) else { return children }
+    let off = Set(rows).subtracting(visible)
+    return children.filter { !off.contains($0) }
   }
 
   /// What a list says is selected: its rows, or in a list of icons the icons.
