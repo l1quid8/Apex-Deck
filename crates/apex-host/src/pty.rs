@@ -135,6 +135,8 @@ impl PtyManager {
         let project = options.cwd.as_deref().filter(|c| !c.is_empty()).and_then(|c| {
             std::path::Path::new(c).file_name().map(|name| name.to_string_lossy().into_owned())
         });
+        #[cfg(target_os = "macos")]
+        apex_adapters::ready_to_fork();
         let pair = native_pty_system()
             .openpty(size(options.cols, options.rows))
             .map_err(|e| format!("could not open a terminal: {e}"))?;
