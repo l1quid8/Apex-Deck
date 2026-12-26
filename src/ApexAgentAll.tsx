@@ -12,6 +12,9 @@ import { ArrowLeft, ArrowUp, Bell, Clock, CompactMenu, PhoneHandset, Plan } from
 import './phone/voice-call.css';
 import './phone/alfred-dot.css';
 import { ShipOfferCard, useShipOffers } from './ShipOfferCard';
+import { HandoffPullRequestDecision } from './HandoffPullRequestDecision';
+import { delegatedShipKey } from './delegatedCardModel';
+import type { ReplyOffer } from './replyDecision';
 import { observeDesignContext, captureDesignContext, type CapturedDesign } from './designContext';
 import { useComposerHistory } from "./useComposerHistory";
 import { LOCAL_HOST_REFERENCE } from "./hostFacts.ts";
@@ -123,7 +126,7 @@ function AlfredSingleStep({ load, offline }: { load: () => Promise<ReplySteps | 
 }
 
 /** One conversation across every watched project. Replies go to the project they name, or the last one discussed. */
-export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp, onClose, onHide, onCustomize, clearedAt = 0, onClear, fullScreen = false, onFullScreen, offlineWorkspaceIds = [], onOpenEvidence, onOverview, overviewEntries = [], tasks, taskNodes, filterWorkspaceId = null, onClearFilter, taskContext = null, onClearTaskContext, personal = null, personalLaneId = 'personal', onNavigatePanel, embedded = false, phone = false, phoneTab = false, phoneCovered = false, phoneVoiceBusy = false, assistantAvatar, alfredAvatarActions, subscribeToAssistantSteps, phoneAssistantBackend, draftKey, onReact, saveAttachment, pickAttachmentFolder, pickFolderUnavailableReason, serversByLane = {}, serverStatusByLane = {}, onCommand, landingTexture, thinkingIndicator = DEFAULT_THINKING_INDICATOR, focusTask = null, onFocusHandled, voiceBackend, voiceSettings, onVoiceSettings, voiceHeader, phoneCall, onOpenBrowser, onVoiceFocus, onOpenProjectTask, onOpenQuestion, onAdminTarget, delegatedTasks=[], phoneTasks, onAlfredThread, onAlfredSettings }: {
+export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp, onClose, onHide, onCustomize, clearedAt = 0, onClear, fullScreen = false, onFullScreen, offlineWorkspaceIds = [], onOpenEvidence, onOverview, overviewEntries = [], tasks, taskNodes, filterWorkspaceId = null, onClearFilter, taskContext = null, onClearTaskContext, personal = null, personalLaneId = 'personal', onNavigatePanel, embedded = false, phone = false, phoneTab = false, phoneCovered = false, phoneVoiceBusy = false, assistantAvatar, alfredAvatarActions, subscribeToAssistantSteps, phoneAssistantBackend, draftKey, onReact, saveAttachment, pickAttachmentFolder, pickFolderUnavailableReason, serversByLane = {}, serverStatusByLane = {}, onCommand, landingTexture, thinkingIndicator = DEFAULT_THINKING_INDICATOR, focusTask = null, onFocusHandled, voiceBackend, voiceSettings, onVoiceSettings, voiceHeader, phoneCall, onOpenBrowser, onVoiceFocus, onOpenProjectTask, onOpenQuestion, decisionBackendForTask, onAdminTarget, delegatedTasks=[], phoneTasks, onAlfredThread, onAlfredSettings }: {
   onAlfredThread?: (id: string) => void;
   onAlfredSettings?: () => void;
   /** The phone's one Tasks list across every assistant: ☰ → Tasks opens it and shows its count. */
@@ -132,6 +135,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   delegatedTasks?: AssistantTask[];
   onVoiceFocus?: () => void;
   onOpenProjectTask?: (key: string) => boolean;
+  decisionBackendForTask?: (task: AssistantTask) => Backend | null;
   onOpenQuestion?: (target: import("./phone/alfredQuestion").AlfredQuestionTarget) => void;
   voiceBackend?: Backend;
   voiceSettings?: VoiceSettings;
@@ -383,6 +387,19 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   const [tldr,setTldr]=useAssistantComposerDraftState(draftKey,'tldr',false);
   const [planOn,setPlanOn]=useAssistantComposerDraftState(draftKey,'planOn',false);
   const shipOffers = useShipOffers(personal);
+  const [nativeShipKeys, setNativeShipKeys] = useState<Record<string,string>>({});
+  const onWorkerOffer = useCallback((task: AssistantTask, offer: ReplyOffer | null) => {
+    const lineage = task.lineage;
+    if (!lineage || !task.executionThreadId) return;
+    const id = JSON.stringify([lineage.assistant.hostId,lineage.assistant.assistantId,lineage.project.hostId,task.id,task.executionThreadId]);
+    const key = offer?.decision?.pr && offer.checkout && lineage.assistant.hostId === lineage.project.hostId
+      ? delegatedShipKey(lineage.project.hostId,lineage.assistant.assistantId,task.executionThreadId,offer.checkout.repo,offer.decision.pr) : undefined;
+    setNativeShipKeys(old => {
+      if (old[id] === key) return old;
+      const next = {...old}; if (key) next[id] = key; else delete next[id]; return next;
+    });
+  }, []);
+  const nativeShipVisible = (offer: import('./replyDecision').ShipOffer) => offer.state !== 'merged' && !!assistant?.hostId && !!offer.room && !!offer.checkout && Object.values(nativeShipKeys).includes(delegatedShipKey(assistant.hostId,assistant.id,offer.room,offer.checkout.repo,offer.pr));
   const voice=useAssistantVoice({lane:personal,backend:voiceBackend,settings:voiceSettings,onSettings:onVoiceSettings,onFocus:onVoiceFocus});
   // One conversation, plus a Tasks view. Each project's task components report their rows here by store.
   const [savedView, setSavedView] = useAssistantComposerDraftState<'chat' | 'tasks' | 'notifications'>(draftKey, 'view', 'chat');
@@ -634,6 +651,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     const announcement = assistant?.messages.filter(message => message.role === 'assistant' && message.kind === 'chat' && message.eventId === task.lineage?.sourceEventId).at(-1);
     return announcement ? [[task.id, announcement.id] as const] : [];
   }));
+  const handoffPrDecision = (task: AssistantTask) => decisionBackendForTask ? <HandoffPullRequestDecision key={JSON.stringify([task.owner.hostId, task.owner.workspaceId, task.id, task.executionThreadId])} task={task} backend={decisionBackendForTask(task)} phone={phone} onOffer={onWorkerOffer} /> : null;
   const handoffPill = (task: AssistantTask, sentence?: string) => <HandoffPillView offline={!!personal?.offline || offlineWorkspaceIds.includes(task.workspaceId)} task={task} sentence={sentence} progress={task.conversationProgress} events={task.conversationEvents} threadLabel={workspaces.find(w => w.id === task.workspaceId)?.name ?? task.workspaceId} onOpen={taskId => onOpenProjectTask?.(projectTaskKey(task.owner.hostId, task.owner.workspaceId, taskId))} onStop={(taskId, expectedTaskRevision) => void run(async () => { await personal!.handoffControl!({taskId, expectedTaskRevision, action:'stop'}); })} onRetry={(taskId, expectedTaskRevision) => void run(async () => { await personal!.handoffControl!({taskId, expectedTaskRevision, action:'retry'}); })} />;
 
   const localPlan = embedded || phone;
@@ -1192,7 +1210,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
             <small className={`apex-agent-message-meta${phoneTab && lanes.length <= 1 && !item.legacy && item.kind !== 'helper' && item.role !== 'system' ? ' alfred-dot-redundant-author' : ''}`}>{embedded&&item.role==='assistant'&&assistantAvatar}{item.role === 'human' ? 'You' : item.role === 'system' ? 'App' : personal!.name}{lanes.length > 1 && <> · <button type="button" className="apex-agent-project-tag" onClick={() => { setFocus(PERSONAL); setDraftFallback(PERSONAL); }} title={`Reply to ${personal!.name}`}>{personal!.hostName}</button></>}{item.legacy && <LegacyBadge />}{item.kind === 'helper' && <span className="apex-agent-helper-label">Helper</span>}{embedded&&item.role==='assistant'&&<time>{clock(item.at)}</time>}</small>
             {item.role === 'human' ? <><p>{message.text}</p>{phone && phoneAssistantBackend && <PhonePictures paths={attachedImages(message.text)} read={phoneAssistantBackend.readAttachment} blocked={personal!.offline ? `${personal!.hostName} is offline.` : null} />}</> : rich ? <Rich message={item} newest={item.id === newestBrief} /> : <>
               {(!attachedHandoffs.length || Boolean(message.text?.trim())) && <div className={`apex-agent-message-body${phone ? " ph-md" : ""}`}><Markdown text={message.text} onOpen={openMessageLink} /></div>}
-              {attachedHandoffs.map((job, index) => <div className="assistant-handoff-attached" key={job.id}>{handoffPill(job, message.text?.trim() ? '' : index === 0 ? undefined : '')}<HandoffTaskQuestion task={job} lane={personal!} onOpenQuestion={onOpenQuestion} /></div>)}
+              {attachedHandoffs.map((job, index) => <div className="assistant-handoff-attached" key={job.id}>{handoffPill(job, message.text?.trim() ? '' : index === 0 ? undefined : '')}<HandoffTaskQuestion task={job} lane={personal!} onOpenQuestion={onOpenQuestion} />{handoffPrDecision(job)}</div>)}
             </>}
             {item.taskProblem && task && <button type="button" className="apex-agent-task-link plain dot-link" onClick={() => openTask(personalTaskKey(assistant!.hostId, task.id, personal?.ref?.assistantId))}>Review task</button>}
             {plannedJob && <button type="button" className="assistant-chat-action" onClick={() => onOpenProjectTask?.(projectTaskKey(plannedJob.owner.hostId, plannedJob.owner.workspaceId, plannedJob.id))}>{plannedJob.status === 'proposed' ? 'Review plan' : 'Open task'}</button>}
@@ -1208,7 +1226,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
             {adminNotes && item.role !== 'human' && !(phone && item.role === 'assistant' && eventId && (item.stepCount ?? 0) > 0 && personal?.readSteps) && <div className="dot-actions admin-notes">
               <span>{adminNotes.label}</span>{adminNotes.buttons}
             </div>}
-            {item.role !== 'human' && shipOffers.offers.filter(offer => offer.messageId === item.id).map(offer => <ShipOfferCard key={offer.pr} offer={offer} lane={personal!} refresh={shipOffers.refresh} />)}
+            {item.role !== 'human' && shipOffers.offers.filter(offer => offer.messageId === item.id && !nativeShipVisible(offer)).map(offer => <ShipOfferCard key={offer.pr} offer={offer} lane={personal!} refresh={shipOffers.refresh} />)}
             {phone && item.role === 'assistant' && eventId && item.stepCount !== undefined && item.stepCount > 0 && personal?.readSteps &&
               (adminNotes
                 ? <div className="dot-actions admin-notes"><SavedSteps count={item.stepCount} label={adminNotes.label} unavailableText="Steps are no longer available." load={() => personal.readSteps!(eventId)} />{adminNotes.buttons}</div>
@@ -1252,7 +1270,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
         </div> : row;
       })}
       {/* A missing announcement is shown as a task brief, never an invented execution claim. */}
-      {handoffTasks.filter(task => !handoffMessageIds.has(task.id)).map(dt => <article className="assistant-chat-message assistant apex-agent-personal apex-agent-handoff" key={`handoff:${dt.id}`}>{handoffPill(dt, dt.brief)}<HandoffTaskQuestion task={dt} lane={personal!} /></article>)}
+      {handoffTasks.filter(task => !handoffMessageIds.has(task.id)).map(dt => <article className="assistant-chat-message assistant apex-agent-personal apex-agent-handoff" key={`handoff:${dt.id}`}>{handoffPill(dt, dt.brief)}<HandoffTaskQuestion task={dt} lane={personal!} />{handoffPrDecision(dt)}</article>)}
       {personal?.handoffControl && personal.assistant?.handoffControlConfirmations?.map(pending => <HandoffControlConfirmationView key={`${pending.eventId}:${pending.binding.runId}`} pending={pending} lane={personal} />)}
       {personal?.handoffSelect && personal.assistant?.pendingHandoffs?.map(draft => <HandoffDraftView key={draft.id} draft={draft} lane={personal} />)}
       {embedded && visibleSchedules.map((schedule) => {
