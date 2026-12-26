@@ -21,6 +21,16 @@ test('the floating assistant handles gestures, the picker and draft delivery acr
  await run('forcePresentation("minimized")');await frame();await run('document.querySelector(".assistant-float-avatar").focus()');win.webContents.sendInputEvent({type:'keyDown',keyCode:'Enter'});win.webContents.sendInputEvent({type:'char',keyCode:'Enter'});win.webContents.sendInputEvent({type:'keyUp',keyCode:'Enter'});await frame();assert.equal(await run('document.querySelector(".assistant-float").dataset.presentation'),'pill','keyboard Enter restores minimized avatar');
  await run('setTranscript(0)');await frame();await run('document.querySelector(".assistant-float-avatar").click()');await frame();const atBottom=()=>run('(()=>{const e=document.querySelector(".assistant-float-log");return e.scrollHeight>e.clientHeight&&Math.abs(e.scrollHeight-e.clientHeight-e.scrollTop)<=1})()');assert.ok(await atBottom(),'opening capped history shows the newest message');await run('document.querySelector(".assistant-float-log").scrollTop=0;document.querySelector(".assistant-float-chat header button").click()');await frame();await run('document.querySelector(".assistant-float-avatar").click()');await frame();assert.ok(await atBottom(),'reopening chat returns to latest');await run('setTranscript(1)');await frame();assert.ok(await atBottom(),'new message follows latest at the 60-message cap');await run('extendLastLine()');await frame();assert.ok(await atBottom(),'streaming final message follows new content without changing its ID or count');assert.equal(await run('!!document.querySelector(".assistant-float-log strong")'),true,'owner transcript renders rich text');assert.equal(await run('events.filter(e=>e.type==="assistant-call").length'),0,'visibility and drag never start a second microphone');
  const patch=async fields=>{await run('patchFloat('+JSON.stringify(fields)+')');await frame()};
+ const hostName='Downstairs Development Computer 2';
+ await patch({name:'A very long same-name shared assistant conversation',hostName,paused:false,offline:false,call:null});
+ assert.deepEqual(await run('Array.from(document.querySelectorAll(".assistant-float-host")).map(el=>{const end=document.createRange();const n=el.querySelector("bdi").firstChild;end.setStart(n,n.length-1);end.setEnd(n,n.length);const b=el.getBoundingClientRect(),r=end.getBoundingClientRect();return [el.textContent,r.left>=b.left-1&&r.right<=b.right+1]})'),[[hostName,true],[hostName,true]]);
+ assert.equal(await run('(()=>{const e=document.querySelector(".assistant-float-chat header");return e.scrollWidth<=e.clientWidth})()'),true);
+ await patch({offline:true});
+ assert.equal(await run('document.querySelector(".assistant-float-identity [role=status]").innerText.includes("Offline")'),true);
+ assert.equal(await run('document.querySelector(".assistant-float-identity .assistant-float-host").textContent'),hostName);
+ await patch({name:'Alfred',hostName:null,offline:false});
+ assert.equal(await run('document.querySelectorAll(".assistant-float-host").length'),0);
+ assert.equal(await run('document.querySelector(".assistant-float-identity [role=status]").textContent'),'Here with you');
  const readDraft=()=>run('document.querySelector(".assistant-float-composer textarea").value');
  const edit=async text=>{
    await run('document.querySelector(".assistant-float-composer textarea").select()');

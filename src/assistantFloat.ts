@@ -27,6 +27,7 @@ export function createAssistantFloatDragGuard(now = () => performance.now()) {
 export type AssistantFloatLine = { id: string; role: string; text: string; approval: boolean; problem?: boolean };
 export type AssistantFloatState = {
   name: string;
+  hostName?: string;
   ref: AssistantRef;
   look?: { seed: string; color: string };
   offline: boolean;
@@ -85,7 +86,7 @@ export function assistantFloatState(input: { lane: PersonalLane | null; ref: Ass
   const pending = lane.delivery?.pending[0];
   const look=assistantAppearance(ref,lane.assistant?.look);
   return {
-    name: lane.name, ref, look: {seed:look.seed,color:look.color},
+    name: lane.name, ...(lane.routeHostId && lane.routeHostId !== "local" ? {hostName: lane.hostName?.trim() || "Paired machine"} : {}), ref, look: {seed:look.seed,color:look.color},
     canQueue: !!lane.queueMessage, pendingLabel: pending && deliveryLabels[pending.state],
     offline: lane.offline, paused: !!lane.assistant?.paused, lines: assistantFloatLines(lane), draft, error, alwaysOnTop,
     call,
