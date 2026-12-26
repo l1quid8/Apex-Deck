@@ -47,7 +47,7 @@ function find(node, match) {
 }
 
 const ref = {hostId:'vps', assistantId:'alfred'};
-async function fixture(checked = true) {
+async function fixture(checked = true, device = 'mac') {
   const calls = [], saved = new Map();
   const storage = {
     getItem: key => saved.get(key) ?? null,
@@ -68,7 +68,7 @@ async function fixture(checked = true) {
     },
   };
   const collection = new PersonalAssistantsCollection({
-    deviceStorage: storage, hosts:[{id:'paired', name:'Server', remote:true, transport:'paired'}],
+    device, deviceStorage: storage, hosts:[{id:'paired', name:'Server', remote:true, transport:'paired'}],
     hostBackend:() => backend, offlineHost:() => connection.get().status.kind !== 'connected',
   });
   await collection.refresh();
@@ -109,14 +109,23 @@ for (const [name, act, text] of actions) {
     assert.deepEqual(f.collection.lane(ref).delivery.pending, []);
   });
 
-  test(name + ' keeps the existing send path on older hosts', async () => {
-    const f = await fixture(false);
+  test(name + ' keeps the existing phone send path on older hosts', async () => {
+    const f = await fixture(false, 'phone');
     await act(f);
     assert.equal(f.calls.length, 1);
     assert.equal(f.calls[0][0], 'personal_send');
     assert.equal(f.calls[0][1].text, text);
   });
 }
+
+test('the paired desktop keeps Ask text and rejects Retry when the remote host needs an update',async()=>{
+  const f = await fixture(false);
+  await assert.rejects(f.retry(),/Update Deck/);
+  f.input().onChange({target:{value:'Keep my question'}});
+  await f.submit();
+  assert.equal(f.input().value,'Keep my question');
+  assert.deepEqual(f.calls,[]);
+});
 
 test('Ask retains its typed question when saving fails and clears it after successful enqueue', async () => {
   const {storage, input, submit, handoff, calls} = await fixture();

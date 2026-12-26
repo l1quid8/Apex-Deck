@@ -15,6 +15,11 @@ export function AssistantFloat({token}:{token:string}){
   const bridge=window.apexDeck?.popout;
   const [state,setState]=useState<AssistantFloatState|null>(null);
   const [appearance,setAppearance]=useState<AppearanceValues|AppearanceSettings>(DEFAULT_APPEARANCE);
+  const submission=useRef<{requestId:string;text:string;edited:boolean}|null>(null);
+  const localEdit=useRef<string|null>(null);
+  const retry=useRef<{requestId:string;text:string}|null>(null);
+  const [saving,setSaving]=useState(false);
+  const [sendError,setSendError]=useState('');
   const [draft,setDraft]=useState(''),[query,setQuery]=useState(''),[more,setMore]=useState(false);
   const [localPresentation,setLocalPresentation]=useState<AssistantFloatPresentation|null>(null);
   const box=useRef<HTMLTextAreaElement>(null),log=useRef<HTMLDivElement>(null),avatar=useRef<HTMLButtonElement>(null),contextButton=useRef<HTMLButtonElement>(null),moreButton=useRef<HTMLButtonElement>(null),search=useRef<HTMLInputElement>(null),menu=useRef<HTMLDivElement>(null);
@@ -28,19 +33,58 @@ export function AssistantFloat({token}:{token:string}){
       if(patch.appearance)setAppearance(patch.appearance);
       if(!patch.float?.ref||!Array.isArray(patch.float.lines))return;
       const next=patch.float;setState(next);setLocalPresentation(current=>next.presentation===current?null:current);
-      if(document.activeElement!==box.current||!next.draft)setDraft(next.draft);
+      const pending=submission.current;
+      const waiting=pending??retry.current;
+      if(waiting&&next.receipt?.requestId===waiting.requestId){
+        if(!pending?.edited&&next.receipt.saved){
+          localEdit.current=null;
+          retry.current=null;
+          setDraft(next.draft);
+        }else if(!pending?.edited)retry.current=waiting;
+        submission.current=null;
+        setSaving(false);
+        setSendError('');
+      }else if(!pending&&(localEdit.current===null||localEdit.current===next.draft)){
+        if(next.draft.trim()!==retry.current?.text)retry.current=null;
+        localEdit.current=null;
+        setDraft(next.draft);
+      }
     };
     const off=bridge.onUpdate(apply as any);void bridge.snapshot(token).then(s=>apply(s as any)).catch(()=>{});return off;
   },[bridge,token]);
   const presentation=localPresentation??state?.presentation??'pill';
-  const act=(action:AssistantFloatAction)=>{void bridge?.sendAction(token,action as any)};
+  const act=(action:AssistantFloatAction)=>{void bridge?.sendAction(token,action)};
   const present=(next:AssistantFloatPresentation)=>{setMore(false);setLocalPresentation(next);act({type:'assistant-present',presentation:next})};
   useLayoutEffect(()=>{void bridge?.assistantLayout?.(token,more&&presentation==='pill'?'menu':presentation)},[bridge,token,presentation,more]);
   useEffect(()=>{if(presentation==='threads')search.current?.focus();else if(presentation==='chat')box.current?.focus();else avatar.current?.focus()},[presentation]);
   const latestLine=state?.lines.at(-1);
   useEffect(()=>{log.current?.scrollTo({top:log.current.scrollHeight})},[presentation,state?.lines.length,latestLine?.id,latestLine?.text,latestLine?.approval]);
   useEffect(()=>{if(!more)return;menu.current?.querySelector<HTMLButtonElement>('button')?.focus();const outside=(e:PointerEvent)=>{if(!menu.current?.contains(e.target as Node)&&!moreButton.current?.contains(e.target as Node))setMore(false)};document.addEventListener('pointerdown',outside);return()=>document.removeEventListener('pointerdown',outside)},[more]);
-  const send=()=>{const text=draft.trim();if(!text)return;setDraft('');act({type:'assistant-send',text,requestId:crypto.randomUUID()})};
+  const unconfirmed=(requestId:string)=>{
+    const pending=submission.current;
+    if(pending?.requestId!==requestId)return;
+    if(!pending.edited)retry.current=pending;
+    submission.current=null;
+    setSaving(false);
+    setSendError('Couldn’t confirm delivery. Check the conversation in Deck.');
+  };
+  useEffect(()=>{
+    if(!saving||!submission.current)return;
+    const {requestId}=submission.current;
+    const timer=setTimeout(()=>unconfirmed(requestId),30_000);
+    return ()=>clearTimeout(timer);
+  },[saving]);
+  const sendDisabled=!draft.trim()||draft.length>100_000||!state||(state.offline&&!state.canQueue)||saving;
+  const send=()=>{
+    if(sendDisabled||!bridge)return;
+    const text=draft.trim();
+    const requestId=retry.current?.text===text?retry.current.requestId:'mac:float-'+crypto.randomUUID();
+    submission.current={requestId,text,edited:false};
+    setSaving(true);
+    setSendError('');
+    box.current?.focus({preventScroll:true});
+    void bridge.sendAction(token,{type:'assistant-send',text,requestId}).catch(()=>unconfirmed(requestId));
+  };
   const onDragStart=(e:ReactPointerEvent)=>{
     const target=e.target as Element;
     if(e.button!==0||!target.closest('.assistant-float-bar'))return;
@@ -57,6 +101,9 @@ export function AssistantFloat({token}:{token:string}){
   const followed=context?.followedThreadIds??[];
   const look=state?.look??{seed:state?.ref.assistantId??'assistant',color:'#b4a0ff'};
   const minimized=presentation==='minimized';
+  const status=!state?'Connecting…':state.offline?'Offline'
+    :state.call?(state.call.muted?'Mic paused':'Listening')
+    :state.paused?'Work paused':'Here with you';
   return <div className={`assistant-float${minimized?' is-minimized':''}`} data-presentation={presentation} onPointerMove={onDragMove} onPointerUp={onDragEnd} onPointerCancel={onDragEnd} onKeyDown={e=>{if(e.key==='Escape'){e.preventDefault();closeExpanded()}}}>
     <div className="assistant-float-stack">
       {!minimized&&presentation==='chat'&&<section className="assistant-float-chat" aria-label={`${state?.name??'Assistant'} conversation`}>
@@ -65,8 +112,9 @@ export function AssistantFloat({token}:{token:string}){
           {!state?.lines.length&&<p className="assistant-float-empty">Talk it through with {state?.name??'your assistant'}.</p>}
           {state?.lines.map(line=><div key={line.id} className="assistant-float-message" data-role={line.role}>{line.approval?<p>{line.text||'Your approval is needed.'}</p>:<Markdown text={line.text} onOpen={()=>act({type:'assistant-details'})}/>}{(line.approval||line.problem)&&<button type="button" onClick={()=>act({type:'assistant-details'})}>Review in Deck</button>}</div>)}
         </div>
-        {(state?.error||state?.offline)&&<p className="assistant-float-problem" role="alert">{state.error||`${state.name}'s machine is offline.`}</p>}
-        <form className="assistant-float-composer" onSubmit={e=>{e.preventDefault();send()}}><textarea ref={box} rows={2} aria-label={`Message ${state?.name??'assistant'}`} value={draft} placeholder={`Message ${state?.name??'assistant'}…`} onChange={e=>{setDraft(e.target.value);act({type:'assistant-draft',text:e.target.value})}} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}}}/><button type="submit" aria-label="Send message" disabled={!draft.trim()||state?.offline}><FloatIcon name="up"/></button></form>
+        {state?.pendingLabel&&<button type="button" className="assistant-float-pending" onClick={()=>act({type:'assistant-details'})}>{state.pendingLabel} · Review in Deck</button>}
+        {(sendError||state?.error)&&<p className="assistant-float-problem" role="alert">{sendError||state?.error}</p>}
+        <form className="assistant-float-composer" onSubmit={e=>{e.preventDefault();send()}}><textarea ref={box} rows={2} aria-label={`Message ${state?.name??'assistant'}`} value={draft} placeholder={`Message ${state?.name??'assistant'}…`} maxLength={100_000} onChange={e=>{if(submission.current)submission.current.edited=true;retry.current=null;localEdit.current=e.target.value;setDraft(e.target.value);act({type:'assistant-draft',text:e.target.value})}} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}}}/><button type="submit" aria-label="Send message" disabled={sendDisabled}><FloatIcon name="up"/></button></form>
       </section>}
       {!minimized&&<div className="assistant-float-context" role="status">
         <span>Following {followed.length}</span><span className="separator">|</span><span className="assistant-float-context-title">{title?`Here: ${title}`:'Choose context'}</span>
@@ -82,7 +130,7 @@ export function AssistantFloat({token}:{token:string}){
         <button type="button" ref={avatar} className="assistant-float-avatar" aria-label={minimized?'Restore assistant pill':`Open ${state?.name??'assistant'} conversation`} title="Drag to move; click to open" onClick={e=>{if(guard.current.consumeClick(e.detail))return;present(minimized?'pill':'chat')}} onKeyDown={e=>{if(e.altKey&&['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)){e.preventDefault();void bridge?.moveAssistant?.(token,{dx:e.key==='ArrowLeft'?-12:e.key==='ArrowRight'?12:0,dy:e.key==='ArrowUp'?-12:e.key==='ArrowDown'?12:0})}}}>
           {state?.avatarImageUrl?<img src={state.avatarImageUrl} alt=""/>:<Avatar seed={look.seed} color={look.color} size="sm"/>}
         </button>
-        {!minimized&&<><div className="assistant-float-identity"><strong>{state?.name??'Assistant'}</strong><small>{!state?'Connecting…':state.call?(state.call.muted?'Mic paused':'Listening'):state.paused?'Work paused':'Here with you'}</small></div><button type="button" className="assistant-float-action" disabled={!state||state.offline} aria-label={state?.call?(state.call.muted?'Resume microphone':'Pause microphone'):`Call ${state?.name??'assistant'}`} aria-pressed={!!state?.call&&!state.call.muted} onClick={()=>state?.call?act({type:'assistant-mute',muted:!state.call.muted}):act({type:'assistant-call'})}><FloatIcon name="mic"/></button><button type="button" className="assistant-float-action" aria-label="Open conversation" onClick={()=>present(presentation==='chat'?'pill':'chat')}><FloatIcon name="chat"/></button><button type="button" ref={moreButton} className="assistant-float-action assistant-float-more" aria-label="More assistant controls" aria-haspopup="menu" aria-expanded={more} onClick={()=>setMore(!more)}><FloatIcon name="more"/></button></>}
+        {!minimized&&<><div className="assistant-float-identity"><strong>{state?.name??'Assistant'}</strong><small role="status">{status}</small></div><button type="button" className="assistant-float-action" disabled={!state||(state.offline&&!state.call)} aria-label={state?.call?(state.call.muted?'Resume microphone':'Pause microphone'):`Call ${state?.name??'assistant'}`} aria-pressed={!!state?.call&&!state.call.muted} onClick={()=>state?.call?act({type:'assistant-mute',muted:!state.call.muted}):act({type:'assistant-call'})}><FloatIcon name="mic"/></button><button type="button" className="assistant-float-action" aria-label="Open conversation" onClick={()=>present(presentation==='chat'?'pill':'chat')}><FloatIcon name="chat"/></button><button type="button" ref={moreButton} className="assistant-float-action assistant-float-more" aria-label="More assistant controls" aria-haspopup="menu" aria-expanded={more} onClick={()=>setMore(!more)}><FloatIcon name="more"/></button></>}
       </div>
       {!minimized&&<button type="button" ref={contextButton} className="assistant-float-thread-toggle" aria-label={presentation==='threads'?'Collapse followed threads':'Expand followed threads'} aria-expanded={presentation==='threads'} aria-controls="assistant-float-threads" onClick={()=>present(presentation==='threads'?'pill':'threads')}>{presentation==='threads'?'⌄':'⌃'}</button>}
       {!minimized&&more&&<div className="assistant-float-menu" ref={menu} role="menu" onKeyDown={e=>{const keys=['ArrowDown','ArrowUp','Home','End'];if(keys.includes(e.key)){e.preventDefault();const items=[...e.currentTarget.querySelectorAll<HTMLButtonElement>('button')],i=items.indexOf(document.activeElement as HTMLButtonElement);items[e.key==='Home'?0:e.key==='End'?items.length-1:(i+(e.key==='ArrowDown'?1:-1)+items.length)%items.length]?.focus()}if(e.key==='Tab')setMore(false)}}>

@@ -25,6 +25,13 @@ export type PendingMessage = {
   shareOnRemove?: ShareOutcome;
   problem?: string;
 };
+export const deliveryLabels: Record<PendingMessage["state"], string> = {
+  queued: "Queued on this device",
+  sending: "Sending…",
+  unconfirmed: "Delivery unconfirmed",
+  review: "Needs review",
+};
+
 export type DeliveryControls = {
   pending: PendingMessage[];
   retry(id: string): void;
@@ -143,9 +150,20 @@ export class AlfredOutbox {
     } catch { throw new Error("Couldn’t save this message on this device. Check available storage and try again."); }
   }
   add(routeId: string, envelope: Envelope, batchIds?: string[]) {
+    const key = storageKey(envelope);
+    this.sync(key);
+    const previous = this.items.get(key);
+    if (previous) {
+      if (previous.envelope.text !== envelope.text ||
+          JSON.stringify(previous.envelope.viewContext?.design) !== JSON.stringify(envelope.viewContext?.design) ||
+          JSON.stringify(previous.batchIds ?? []) !== JSON.stringify(batchIds ?? []))
+        throw new Error("This request ID belongs to a different message. Review the conversation.");
+      return false;
+    }
     const rows = this.rows(owner(envelope));
     const createdAt = Math.max(Date.now(), (rows.at(-1)?.createdAt ?? 0) + 1);
     this.save({routeId, createdAt, envelope, state:"queued", batchIds: batchIds?.length ? batchIds : undefined});
+    return true;
   }
   private current(item: Item) {
     const key = storageKey(item.envelope);

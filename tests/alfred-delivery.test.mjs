@@ -65,6 +65,27 @@ async function setup() {
   return {storage, calls, a, b, options, routes, reopen, collection, lane:()=>collection.lane(ref('one'))};
 }
 
+test('the float keeps its original request identity and cannot replace an unconfirmed message',async()=>{
+  const f = await setup();
+  f.a.fail = 'before';
+  const send = text => f.lane().queueMessage(text,undefined,undefined,'mac:float-1');
+  await send('One');
+  await tick();
+  const [item] = f.storage.queued();
+  assert.equal(item.envelope.requestId,'mac:float-1');
+  assert.equal(item.state,'unconfirmed');
+  f.a.record.revision++;
+  f.a.record.counters.event++;
+  f.a.host.connection.setStatus({kind:'reconnecting'});
+  await send('One');
+  assert.deepEqual(f.storage.queued(),[item]);
+  await assert.rejects(send('Another'),/different message/);
+  f.options.viewContext = hostId => ({hostId,focusedThreadId:'new',openThreadIds:['new']});
+  await send('One');
+  assert.deepEqual(f.storage.queued(),[item]);
+  assert.equal(f.calls.length,1);
+});
+
 test('the outbox reconciles a lost acknowledgment across a cold restart without resubmitting',async()=>{
   const f = await setup();
   f.a.fail = 'after';

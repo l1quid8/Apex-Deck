@@ -486,8 +486,7 @@ export class PersonalAssistantsCollection {
       name: row.assistant.name, assistant: row.assistant, hostName: this.hosts.get(row.routeHostId)?.name ?? row.routeHostId, offline: this.offline(row), problem: this.hosts.get(row.routeHostId)?.problem,
       designRoute: route.supports?.("design_context_v1") && route.supports?.("assistant_live_context_v1") ? row.routeHostId : undefined,
       delivery: this.deliveryControls(row.ref),
-      queueMessage: sendProblem || !row.delivery || !row.assistant.counters ? undefined : async (text, design, batchIds) => {
-        const requestId = request();
+      queueMessage: sendProblem || !row.delivery || !row.assistant.counters ? undefined : async (text, design, batchIds, requestId = request()) => {
         const afterEvent = row.assistant.counters!.event;
         const context = await sendContext(design);
         const current = this.rows.get(key);
@@ -499,10 +498,10 @@ export class PersonalAssistantsCollection {
         }
         const status = route.host?.connection.get().status;
         if (status?.kind === "connected" && status.hostId !== row.ref.hostId) throw new Error("Reconnect to the original machine before sending.");
-        this.outbox.add(row.routeHostId, { expectedHostId: row.ref.hostId, assistantId: row.ref.assistantId,
+        const added = this.outbox.add(row.routeHostId, { expectedHostId: row.ref.hostId, assistantId: row.ref.assistantId,
           afterEvent, requestId, text, ...context }, batchIds);
         this.emit();
-        this.deliver(row.ref);
+        if (added) this.deliver(row.ref);
       },
       send: async (text, design) => {
         const problem = this.sendProblem(this.rows.get(key) ?? row);

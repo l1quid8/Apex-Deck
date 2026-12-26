@@ -155,7 +155,7 @@ export type PersonalLane = {
   setUp?: () => Promise<void>;
   designRoute?: string;
   delivery?: import("./alfred/delivery").DeliveryControls;
-  queueMessage?(text: string, design?: import("./designContext").CapturedDesign, batchIds?: string[]): Promise<void>;
+  queueMessage?(text: string, design?: import("./designContext").CapturedDesign, batchIds?: string[], requestId?: string): Promise<void>;
   send(text: string, design?: import("./designContext").CapturedDesign): Promise<void>;
   readSteps?(eventId: string): Promise<import("./types").ReplySteps | null>;
   answerResponsibility?(messageId: string, text: string): Promise<void>;

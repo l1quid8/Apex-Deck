@@ -1,14 +1,7 @@
 import { useState } from "react";
 import { copyText } from "../copyText.ts";
-import type { DeliveryControls } from "./delivery.ts";
+import { deliveryLabels, type DeliveryControls } from "./delivery.ts";
 import "./pendingMessages.css";
-
-const labels = {
-  queued: "Queued on this device",
-  sending: "Sending…",
-  unconfirmed: "Delivery unconfirmed",
-  review: "Needs review",
-};
 
 const shareRemoval = {
   return: "The shared items will return to Deck’s inbox.",
@@ -34,7 +27,7 @@ export function PendingMessages({ delivery, offline }: { delivery: DeliveryContr
     {delivery.pending.map(({id, text, state, problem, shareOnRemove}, index) =>
       <article key={id}>
         <p>{text}</p>
-        <strong role="status">{labels[state]}</strong>
+        <strong role="status">{deliveryLabels[state]}</strong>
         {problem && <span>{problem}</span>}
         {state === "queued" && <span>{offline ? "Open Deck when this machine is back online to send." : index > 0 ? "Waiting for the earlier message." : "Waiting for the machine."}</span>}
         {state !== "sending" && (confirm === id ?

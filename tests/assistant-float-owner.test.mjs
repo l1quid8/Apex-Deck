@@ -1,6 +1,62 @@
 import test from'node:test';import assert from'node:assert/strict';import fs from'node:fs';import{transform}from'sucrase';import{assistantFloatState,validFloatAction,assistantCallCandidate}from'../src/assistantFloat.ts';import{assistantIdentityKey,assistantAppearance}from'../src/assistantIdentity.ts';
 const source=fs.readFileSync(new URL('../src/useAssistantFloat.ts',import.meta.url),'utf8').replace(/^import .*;\n/gm,'').replace(/^export /gm,'');const compiled=transform(source,{transforms:['typescript']}).code;
-function owner(savedPin=false){let cursor=0;const slots=[],effects=[],actions=[],calls=[];let action,closed;const setters=[],pinCalls=[],updates=[];let nativePin=savedPin;const bridge={alwaysOnTop:async(token,on)=>{pinCalls.push([token,on]);if(on!==undefined)nativePin=on;return nativePin},onAction:fn=>(action=fn,()=>{}),onClosed:fn=>(closed=fn,()=>{}),update:async(_token,patch)=>updates.push(patch),assistantVisibility:async(...a)=>calls.push(['visibility',...a]),assistantLayout:async(...a)=>calls.push(['layout',...a]),close:async()=>calls.push(['close'])};const voiceController={getState:()=>({status:'listening',muted:false,scope:{hostId:'local',roomId:'assistant:a'}}),subscribe:()=>()=>{},start:async()=>calls.push(['voice-start']),mute:()=>calls.push(['voice-mute']),end:async()=>calls.push(['voice-end'])};const ReactHooks={useState:initial=>{const i=cursor++;if(!(i in slots))slots[i]=initial;return[slots[i],value=>slots[i]=typeof value==='function'?value(slots[i]):value]},useRef:initial=>{const i=cursor++;return slots[i]??=( {current:initial})},useEffect:fn=>effects.push(fn),useCallback:fn=>fn,useSyncExternalStore:(_s,get)=>get()};const hook=new Function(...Object.keys(ReactHooks),'window','assistantIdentityKey','assistantAppearance','assistantFloatState','validFloatAction','assistantCallCandidate','assistantComposerDraftFor','setAssistantComposerField','voiceController','createAssistantAvatarApi',compiled+';return useAssistantFloat;')(...Object.values(ReactHooks),{apexDeck:{popout:bridge}},assistantIdentityKey,assistantAppearance,assistantFloatState,validFloatAction,assistantCallCandidate,()=>undefined,()=>{},voiceController,()=>undefined);const ref={hostId:'local',assistantId:'a'},float={token:'owner-token',ref},lane={name:'Alfred',ref,offline:false,assistant:{id:'a',messages:[]},sendRequest:async()=>calls.push(['send'])};const props={float,setFloat:v=>setters.push(v),lane,appearance:{},threadContext:{threads:[{id:'allowed',title:'Allowed'}],followedThreadIds:[],activeThreadId:null,canCreateThread:true},onDetails(){},onFollowThreads:ids=>actions.push(['follow',ids]),onActiveThread:id=>actions.push(['active',id]),onNewThread:async()=>actions.push(['new'])};const render=()=>{cursor=0;effects.length=0;return hook(props)};render();for(const effect of [...effects])effect();return{send:(a,token='owner-token')=>action(token,a),closed:()=>closed('owner-token'),render,calls,actions,setters,pinCalls,updates,publish:()=>{render();for(const effect of [...effects])effect()}}}
+import {assistantComposerDraftFor,setAssistantComposerField} from '../src/assistantComposerDrafts.ts';
+function owner(savedPin=false){let cursor=0;const draftKey=crypto.randomUUID(),record=assistantComposerDraftFor(draftKey);const slots=[],effects=[],actions=[],calls=[];let action,closed;const setters=[],pinCalls=[],updates=[];let nativePin=savedPin;const bridge={alwaysOnTop:async(token,on)=>{pinCalls.push([token,on]);if(on!==undefined)nativePin=on;return nativePin},onAction:fn=>(action=fn,()=>{}),onClosed:fn=>(closed=fn,()=>{}),update:async(_token,patch)=>updates.push(patch),assistantVisibility:async(...a)=>calls.push(['visibility',...a]),assistantLayout:async(...a)=>calls.push(['layout',...a]),close:async()=>calls.push(['close'])};const voiceController={getState:()=>({status:'listening',muted:false,scope:{hostId:'local',roomId:'assistant:a'}}),subscribe:()=>()=>{},start:async()=>calls.push(['voice-start']),mute:()=>calls.push(['voice-mute']),end:async()=>calls.push(['voice-end'])};const ReactHooks={useState:initial=>{const i=cursor++;if(!(i in slots))slots[i]=initial;return[slots[i],value=>slots[i]=typeof value==='function'?value(slots[i]):value]},useRef:initial=>{const i=cursor++;return slots[i]??=( {current:initial})},useEffect:fn=>effects.push(fn),useCallback:fn=>fn,useSyncExternalStore:(_s,get)=>get()};const hook=new Function(...Object.keys(ReactHooks),'window','assistantIdentityKey','assistantAppearance','assistantFloatState','validFloatAction','assistantCallCandidate','assistantComposerDraftFor','setAssistantComposerField','voiceController','createAssistantAvatarApi',compiled+';return useAssistantFloat;')(...Object.values(ReactHooks),{apexDeck:{popout:bridge}},assistantIdentityKey,assistantAppearance,assistantFloatState,validFloatAction,assistantCallCandidate,assistantComposerDraftFor,setAssistantComposerField,voiceController,()=>undefined);const ref={hostId:'local',assistantId:'a'},float={token:'owner-token',ref},lane={name:'Alfred',draftKey,ref,offline:false,assistant:{id:'a',messages:[]},sendRequest:async()=>calls.push(['send'])};const props={float,setFloat:v=>setters.push(v),lane,appearance:{},threadContext:{threads:[{id:'allowed',title:'Allowed'}],followedThreadIds:[],activeThreadId:null,canCreateThread:true},onDetails(){},onFollowThreads:ids=>actions.push(['follow',ids]),onActiveThread:id=>actions.push(['active',id]),onNewThread:async()=>actions.push(['new'])};const render=()=>{cursor=0;effects.length=0;return hook(props)};render();for(const effect of [...effects])effect();return{props,record,send:(a,token='owner-token')=>action(token,a),closed:()=>closed('owner-token'),render,calls,actions,setters,pinCalls,updates,publish:()=>{render();for(const effect of [...effects])effect()}}}
+test('a float submits through the owner outbox and keeps edits across late receipts',async()=>{
+  const o=owner();
+  const saved=Promise.withResolvers();
+  const lane=o.props.lane;
+  lane.offline=true;
+  lane.queueMessage=(text,design,shares,requestId)=>{o.calls.push([text,design,shares,requestId]);return saved.promise};
+  lane.delivery={pending:[{state:'queued',text:'Pending',id:'first'}]};
+  o.publish();
+  assert.equal(o.updates.at(-1).float.canQueue,true);
+  assert.equal(o.updates.at(-1).float.pendingLabel,'Queued on this device');
+  const draft=text=>o.send({type:'assistant-draft',text});
+  const send=(text,requestId)=>o.send({type:'assistant-send',text,requestId});
+  draft('Once');
+  send('Once','mac:float-1');
+  assert.deepEqual(o.calls,[['Once',undefined,undefined,'mac:float-1']]);
+  draft('Keep this edit');
+  saved.resolve();
+  await new Promise(resolve=>setImmediate(resolve));
+  o.publish();
+  assert.deepEqual(o.updates.at(-1).float.receipt,{requestId:'mac:float-1',saved:true});
+  assert.equal(o.record.fields.get('text'),'Keep this edit');
+  lane.queueMessage=async()=>{throw Error('Storage unavailable')};
+  send('Keep this edit','mac:float-2');
+  await new Promise(resolve=>setImmediate(resolve));
+  o.publish();
+  assert.equal(o.record.fields.get('text'),'Keep this edit');
+  assert.deepEqual(o.updates.at(-1).float.receipt,{requestId:'mac:float-2',saved:false});
+  assert.match(o.updates.at(-1).float.error,/Storage unavailable/);
+  lane.queueMessage=async()=>{};
+  send('Keep this edit','mac:float-3');
+  await new Promise(resolve=>setImmediate(resolve));
+  o.publish();
+  assert.equal(o.record.fields.get('text'),'');
+  const late=Promise.withResolvers();
+  lane.queueMessage=()=>late.promise;
+  draft('Again');
+  send('Again','mac:float-4');
+  draft('');
+  draft('Again');
+  late.resolve();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(o.record.fields.get('text'),'Again','retyping the same text is a new edit');
+  o.props.lane=null;
+  o.publish();
+  assert.equal(o.updates.at(-1).float.offline,true);
+  assert.ok(!o.updates.at(-1).float.canQueue);
+  assert.equal(o.updates.at(-1).float.lines.length,0);
+  assert.equal(o.updates.at(-1).float.call.muted,false);
+  send('Unavailable','mac:float-5');
+  o.publish();
+  assert.deepEqual(o.updates.at(-1).float.receipt,{requestId:'mac:float-5',saved:false});
+  o.send({type:'assistant-end'});
+  assert.deepEqual(o.calls.at(-1),['voice-end']);
+});
+
 test('Hide retains owner/lane and active voice rather than closing the float',()=>{const o=owner();o.send({type:'assistant-hide'});assert.equal(o.render().visible,false);assert.deepEqual(o.calls,[['visibility','owner-token',false]]);assert.deepEqual(o.setters,[]);assert.ok(!o.calls.some(c=>c[0]==='voice-end'||c[0]==='close'))});
 test('only eligible IDs and this float token can alter parent thread context',()=>{const o=owner();o.send({type:'assistant-follow',threadIds:['forbidden']});o.send({type:'assistant-active-thread',threadId:'forbidden'});o.send({type:'assistant-active-thread',threadId:'allowed'},'another-token');assert.deepEqual(o.actions,[]);o.send({type:'assistant-follow',threadIds:['allowed']});o.send({type:'assistant-active-thread',threadId:'allowed'});o.send({type:'assistant-active-thread',threadId:null});assert.deepEqual(o.actions,[['follow',['allowed']],['active','allowed'],['active',null]])});
 
