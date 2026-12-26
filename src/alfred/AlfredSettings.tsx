@@ -5,6 +5,7 @@ import { ArrowLeft } from "../phone/icons";
 import { AlfredProvider, PARENT, TITLE, clock, useAlfred, type AlfredEnv, type PageId } from "./useAlfred.tsx";
 import { Group, LinkRow } from "./kit.tsx";
 import { limited } from "./parts/Limits.tsx";
+import WorkerHealth from "./WorkerHealth.tsx";
 import { neverAsk } from "./neverAsk.ts";
 
 const Banner = lazy(() => import("./parts/Banner.tsx"));
@@ -31,7 +32,10 @@ function Main() {
   const always = policy.alwaysAsk.length, never = access === "ask" ? neverAsk(record).length : 0, own = limited(record, access).length;
   const exceptions = [always && `${always} always ask`, never && `${never} never ask`, policy.preferences.length && `${policy.preferences.length} preferences`, own && `${own} project${own === 1 ? "" : "s"} with a limit`].filter(Boolean).join(", ");
   return <div className="al-page">
-    <Group><Part name="Identity"><Identity /></Part></Group>
+    <Group>
+      <Part name="Identity"><Identity /></Part>
+      <Part name="Background worker"><WorkerHealth /></Part>
+    </Group>
     <Group><Part name="Model"><Model /></Part></Group>
     <Group title="Access">
       <Part name="Access"><Access /></Part>

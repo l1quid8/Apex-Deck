@@ -11,6 +11,7 @@ fn main() {
         "schemas": {
             "Command": schemars::schema_for!(apex_host::Command),
             "RoomEvent": schemars::schema_for!(apex_core::RoomEvent),
+            "PersonalWorkerHealth": schemars::schema_for!(apex_host::personal_worker::health::PersonalWorkerHealth),
             "HostEvent": schemars::schema_for!(apex_host::events::HostEvent),
             "DevicesRequest": schemars::schema_for!(apex_daemon::protocol::DevicesRequest),
             "FinanceSnapshot": schemars::schema_for!(apex_host::finance::FinanceSnapshot),

@@ -323,3 +323,26 @@ test('unchanged assistant polls stay quiet while revisions and connection change
  await f.collection.refresh();
  assert.equal(updates,4);
 });
+
+test('worker health requires the host capability and the same authenticated owner through the response', async () => {
+ const f = fixture();
+ f.routes.a.supports = name => name === 'alfred_worker_health_v1';
+ await f.collection.refresh();
+ const lane = f.collection.lane(ref('alpha','asst-2'));
+ assert.equal(f.collection.lane(ref('beta')).workerHealth, undefined);
+ const ready = {worker:'ready', provider:'unverified', lastTickAt:1234, blockedReason:null};
+ f.handlers['a:personal_worker_health'] = () => ready;
+ assert.deepEqual(await lane.workerHealth(), ready);
+ assert.deepEqual(f.calls.at(-1), ['a','personal_worker_health',{assistantId:'asst-2'}]);
+ const held = defer();
+ f.handlers['a:personal_worker_health'] = () => held.promise;
+ const response = lane.workerHealth();
+ f.routes.a = {...f.routes.a};
+ held.resolve(ready);
+ await assert.rejects(response, /offline|identity/i);
+ await f.collection.refresh();
+ const reconnected = f.collection.lane(ref('alpha','asst-2'));
+ assert.deepEqual(await reconnected.workerHealth(), ready);
+ f.offline.add('a');
+ await assert.rejects(reconnected.workerHealth(), /offline/i);
+});

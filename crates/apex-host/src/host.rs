@@ -290,6 +290,7 @@ pub struct Host {
     pub(crate) personal_wake: Arc<tokio::sync::Notify>,
     pub(crate) responsibility_clock: Mutex<crate::personal_responsibilities::ResponsibilityClock>,
     pub(crate) personal_worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    pub(crate) personal_health: Mutex<crate::personal_worker::health::Monitor>,
     /// One stop signal per running personal-assistant operation, keyed `<assistant>:<task>`.
     pub(crate) personal_stops: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     /// Each bot's work steps during its turn, saved beside the thread with its reply.
@@ -631,6 +632,7 @@ impl Host {
             monitor_clock: Mutex::new(None),
             personal_wake: Arc::new(tokio::sync::Notify::new()),
             personal_worker: Mutex::new(None),
+            personal_health: Mutex::default(),
             responsibility_clock: Mutex::default(),
             personal_stops: Mutex::default(),
             steps: Default::default(),
