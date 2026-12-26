@@ -43,6 +43,20 @@ final class LiveProposalTests: XCTestCase {
       .wait(predicate: "window_changed", ref: nil, seconds: 3))
   }
 
+  /// The Host's own step for what a double-click does. It names one listed item and nothing else.
+  func testOpenItemTakesARefAndNothingElse() throws {
+    let p = try decode(#"{"verb":"open_item","view":4,"ref":"e12","note":"Opening it."}"#)
+    XCTAssertEqual(p.verb, .openItem(ref: "e12"))
+    XCTAssertEqual(p.view, 4); XCTAssertEqual(p.note, "Opening it.")
+    XCTAssertEqual(try decode(#"{"verb":"open_item","ref":"e12","view":4}"#).verb, .openItem(ref: "e12"))
+    for (json, code) in [(#"{"verb":"open_item","view":4}"#, "missing_key"), (#"{"verb":"open_item","ref":"e12"}"#, "missing_key"),
+      (#"{"verb":"open_item","view":4,"at":[5,6]}"#, "unknown_key"), (#"{"verb":"open_item","view":4,"ref":"e12","at":[5,6]}"#, "unknown_key"),
+      (#"{"verb":"open_item","view":4,"ref":"e12","value":"v1"}"#, "unknown_key"), (#"{"verb":"open_item","view":4,"ref":"e12","keys":"return"}"#, "unknown_key"),
+      (#"{"verb":"open_item","view":4,"ref":"Report"}"#, "bad_value"), (#"{"verb":"open_item","view":4,"ref":12}"#, "bad_value")] {
+      XCTAssertThrowsError(try decode(json), json) { XCTAssertEqual(($0 as? LiveProposalError)?.code, code, json) }
+    }
+  }
+
   func testNoteKeptWhenPlainDroppedWhenCodey() throws {
     XCTAssertEqual(try decode(#"{"verb":"stop","view":1,"reason":"other","note":"All done here."}"#).note, "All done here.")
     for codey in ["Clicking at 12.5", "It is 40%", "color #ff00aa", "x=3", "at 12, 34", "10px wide", "0123456789abcdef"] {

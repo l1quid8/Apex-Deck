@@ -70,6 +70,20 @@ final class LivePolicyTests: XCTestCase {
       .allow(.replaceField(ref: "e3", text: "Hello")))
   }
 
+  /// Opening an item is judged as a click is: the same view, fence, takeover, level and one use of an id.
+  func testOpenItemIsAnEffectUnderEveryRuleOfAClick() {
+    let open = #"{"verb":"open_item","view":21,"ref":"e3"}"#, ledger = LiveActionLedger()
+    XCTAssertEqual(admit(open, ledger: ledger), .allow(.openItem(ref: "e3")))
+    XCTAssertEqual(admit(open, ledger: ledger), .refuse("replayed"))
+    XCTAssertEqual(admit(open, value: "x"), .refuse("unexpected_value"))
+    XCTAssertEqual(admit(open, level: .preview), .refuse("not_supervised"))
+    XCTAssertEqual(admit(open, s: state(takeover: true)), .refuse("takeover"))
+    XCTAssertEqual(admit(open, s: state(fence: false)), .refuse("fence_closed"))
+    XCTAssertEqual(admit(open, b: binding(gen: 6)), .refuse("stale"))
+    XCTAssertEqual(admit(#"{"verb":"open_item","view":20,"ref":"e3"}"#), .refuse("stale"))
+    XCTAssertEqual(admit(open, b: binding(owner: .threadTurn(turnToken: "t"))), .refuse("wrong_owner"))
+  }
+
   func testPreviewLevelRefusesEveryEffect() {
     for p in [click, #"{"verb":"scroll","view":21,"ref":"e3","direction":"down","steps":2}"#] {
       XCTAssertEqual(admit(p, level: .preview), .refuse("not_supervised"))

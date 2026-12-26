@@ -41,6 +41,8 @@ enum LiveAct: Equatable {
   case click(ref: String)
   /// A pixel of the screenshot the model was shown; resolved by `revalidateAt`, not by a ref.
   case clickAt(at: [Int])
+  /// The item's own open action, which is what a double-click does. No pointer or key input.
+  case openItem(ref: String)
   case scroll(ref: String, direction: String, steps: Int)
   case scrollAt(at: [Int], direction: String, steps: Int)
   case replace(ref: String, text: String)
@@ -57,7 +59,7 @@ enum LiveAct: Equatable {
   /// The element this act names, if any. Keyboard acts may name none.
   var ref: String? {
     switch self {
-    case .click(let r), .reveal(let r), .scroll(let r, _, _), .replace(let r, _): return r
+    case .click(let r), .openItem(let r), .reveal(let r), .scroll(let r, _, _), .replace(let r, _): return r
     case .typeText(let r, _): return r
     case .pressKeyIn(let r, _): return r
     case .clickAt, .scrollAt, .typeTextAt, .pressKey, .document, .tab, .item: return nil
@@ -968,8 +970,8 @@ final class LiveSession: @unchecked Sendable {
 
   /// Verbs `driver/act` accepts. point/inspect post nothing; the rest of the proposal verbs are
   /// host-side only (wait/ask/finish/stop never reach the helper).
-  private static let effectVerbs: Set<String> = ["click", "scroll", "replace_field", "type_text", "press_key"]
-  private static let actVerbs: Set<String> = ["click", "scroll", "replace_field", "type_text", "press_key", "point", "inspect"]
+  private static let effectVerbs: Set<String> = ["click", "open_item", "scroll", "replace_field", "type_text", "press_key"]
+  private static let actVerbs: Set<String> = ["click", "open_item", "scroll", "replace_field", "type_text", "press_key", "point", "inspect"]
 
   private func act(_ p: [String: Any]) -> Reply {
     guard let rawBinding = p["binding"] as? [String: Any], var rawProposal = p["proposal"] as? [String: Any],
@@ -1070,7 +1072,7 @@ final class LiveSession: @unchecked Sendable {
     if let raw = p["repaints"] {
       let listed: Bool = {
         switch proposal?.verb {
-        case .click, .scroll: return true
+        case .click, .openItem, .scroll: return true
         default: return false
         }
       }()
@@ -1217,6 +1219,7 @@ final class LiveSession: @unchecked Sendable {
     case .reveal(let ref): act = .reveal(ref:ref)
     case .click(let ref): act = .click(ref: ref)
     case .clickAt(let at): act = .clickAt(at: at)
+    case .openItem(let ref): act = .openItem(ref: ref)
     case .scroll(let ref, let direction, let steps): act = .scroll(ref: ref, direction: direction, steps: steps)
     case .scrollAt(let at, let direction, let steps): act = .scrollAt(at: at, direction: direction, steps: steps)
     case .replaceField(let ref, let typed):
@@ -1260,6 +1263,7 @@ final class LiveSession: @unchecked Sendable {
         try backend.revalidateSearch(view:view,ref:ref,exempt:exempt)
       }
       else if case .click(let ref) = act { try backend.revalidateClick(view: view, ref: ref, exempt: exempt) }
+      else if case .openItem(let ref) = act { try backend.revalidateClick(view: view, ref: ref, exempt: exempt) }
       else if case .reveal(let ref) = act { try backend.revalidateClick(view:view,ref:ref,exempt:exempt) }
       else if native?.kind == "newline" {
         guard case .pressKey("return") = act else { return fail("refused","bad_proposal") }

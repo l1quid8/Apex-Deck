@@ -60,6 +60,56 @@ final class LiveObservationTests: XCTestCase {
     XCTAssertEqual(hidden.elements[0].focused, true); XCTAssertNil(hidden.elements[0].caret)
   }
 
+  /// An item that can be opened says so with exactly one more word, for what it is. Its address is kept for the check
+  /// before it opens and never leaves the helper.
+  func testAnItemThatCanBeOpenedSaysWhatItIs() throws {
+    func item(_ address: String?, _ actions: [String]) -> LiveNode<Int> {
+      var item = node("AXTextField", "Reports"); item.address = address; item.actions = actions
+      return item
+    }
+    var word = node("AXStaticText", "Reports")
+    word.recognized = LiveRecognized(point: .zero, box: .zero, text: "Reports", backingRole: "AXTextField", backingFrame: .zero, backingSignature: "")
+    let (obs, table) = LiveObservationBuilder.build(view: 1, scene: 1, app: "A", windowTitle: "T", geometry: try geo(), nodes: [
+      item("file:///Users/me/Reports/", ["AXOpen", "AXWeird"]), item("file:///Users/me/plan.pdf", ["AXPress", "AXOpen", "AXShowMenu"]),
+      item("file:///Applications/Tool.app/", ["AXOpen"]), item(nil, ["AXOpen"]), item(nil, ["AXPress"]), word], image: nil)
+    XCTAssertEqual(obs.elements.map(\.actions),
+      [["open_folder"], ["press", "show_menu", "open_document"], ["open"], ["open"], ["press"], ["press"]])
+    XCTAssertEqual((1...6).map { table["e\($0)"]?.address }, ["file:///Users/me/Reports/", "file:///Users/me/plan.pdf",
+      "file:///Applications/Tool.app/", nil, nil, nil])
+    let wire = String(decoding: try JSONEncoder().encode(obs), as: UTF8.self)
+    for part in ["file:", "Users", "plan.pdf", "Tool.app"] { XCTAssertFalse(wire.contains(part), part) }
+  }
+
+  /// What an item is comes from its address as text and the system's own types. Only a plain folder and something to
+  /// read, look at or listen to are named. Whatever could run, install, unpack, mount or join another app is "open".
+  func testWhatAnItemOpensAsIsReadFromItsAddress() {
+    func check(_ kind: String, _ addresses: [String?]) {
+      for address in addresses { XCTAssertEqual(LiveObservationBuilder.opening(address), kind, address ?? "no address") }
+    }
+    func files(_ names: [String]) -> [String] { names.map { "file:///Users/me/" + $0 } }
+    check("open_folder", files(["Reports/", "Q3%20Reports/", "%C3%89t%C3%A9/", ".hidden/", "v1.2/", "photos.jpg/", "backup.zip/", "a.pdf/b/"])
+      + ["file:///", "file:///Volumes/Backup/", "file://localhost/Users/me/Reports/", "FILE:///Users/me/Reports/"])
+    check("open_document", files(["txt", "rtf", "html", "csv", "json", "xml", "log", "pdf", "png", "jpg", "jpeg", "heic", "gif", "tiff",
+      "svg", "mp3", "m4a", "wav", "mov", "mp4", "docx", "xlsx", "pptx", "xls", "ppt", "epub", "webarchive"].map { "plan." + $0 }))
+    check("open_document", files(["PLAN.PDF", "Q3%20plan.pdf", "plan.2026.pdf", "tool.command.pdf", "a%23b.pdf", "Tool.app/notes.txt"]))
+    // Runs: scripts, source code, programs. ".ts" is a film and a script.
+    check("open", files(["sh", "command", "tool", "py", "js", "scpt", "applescript", "swift", "c", "jar", "exe", "app", "ts"].map { "plan." + $0 }))
+    // Installs or changes settings, unpacks, mounts.
+    check("open", files(["pkg", "mpkg", "mobileconfig", "terminal", "plist", "zip", "gz", "tar", "7z", "dmg", "iso", "DMG"].map { "plan." + $0 }))
+    // Joins another app or leads elsewhere.
+    check("open", files(["ics", "vcf", "webloc", "url", "inetloc", "fileloc", "m3u", "jnlp"].map { "plan." + $0 }))
+    // A folder that is one thing: an app, a bundle, a library, a document kept as a package.
+    check("open", files(["Tool.app/", "Tool.APP/", "Tool.framework/", "Tool.bundle/", "Tool.kext/", "Tool.prefPane/", "Tool.pkg/",
+      "Tool.workflow/", "Tool.scptd/", "Disk.sparsebundle/", "Photos.photoslibrary/", "plan.rtfd/"]))
+    // The last extension is the one that counts, and only a whole one.
+    check("open", files(["plan.pdf.command", "plan.pdf.app/", "plan.tar.gz", "plan.pdf%20", "plan.pdf%0A", "plan.command%2F", "plan.", "plan"]))
+    check("open", files(["README", ".bashrc", ".pdf", "plan.qzxqzx"]))
+    // No address, no file, another machine, or a reference that says nothing about what it is.
+    check("open", [nil, "", "plan.pdf", "Reports/", "/Users/me/Reports/", "https://example.com/plan.pdf", "https://example.com/reports/",
+      "smb://server/share/", "file://server/share/", "file://server/share/plan.pdf", "file:///.file/id=6571367.4295391",
+      "file:///.file/id=6571367.4295391/"])
+  }
+
   func testAllowListAndRefsAreSequential() throws {
     let nodes = [node("AXGroup", "g"), node("AXButton", "a", handle: 1), node("AXWindow", "w"), node("AXLink", "b", handle: 2)]
     let (obs, table) = LiveObservationBuilder.build(view: 1, scene: 1, app: "A", windowTitle: "T", geometry: try geo(), nodes: nodes, image: nil)

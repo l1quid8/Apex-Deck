@@ -24,6 +24,8 @@ public struct LiveProposal: Equatable {
     case click(ref: String)
     /// A click on a pixel of the screenshot the model was shown (x, y in image pixels).
     case clickAt([Int])
+    /// What a double-click on a listed item does. The Host's own step.
+    case openItem(ref: String)
     case scroll(ref: String, direction: String, steps: Int)
     case scrollAt([Int], direction: String, steps: Int)
     case replaceField(ref: String, value: String)
@@ -79,6 +81,7 @@ public struct LiveProposal: Equatable {
     case "inspect": (required, optional) = ([], ["ref", "crop"])
     case "point": (required, optional) = ([], ["ref", "at"])
     case "click": (required, optional) = ([], ["ref", "at"])
+    case "open_item": (required, optional) = (["ref"], [])
     case "scroll": (required, optional) = (["direction", "steps"], ["ref", "at"])
     case "replace_field": (required, optional) = (["ref", "value"], [])
     case "type_text": (required, optional) = (["value"], ["ref", "at"])
@@ -147,6 +150,7 @@ public struct LiveProposal: Equatable {
       case .at(let a): v = .clickAt(a)
       case .crop: throw LiveProposalError("bad_value")
       }
+    case "open_item": v = .openItem(ref: try ref("ref"))
     case "scroll":
       let spot = try target("at")
       let direction = try oneOf("direction", ["up", "down"]), steps = try bounded("steps", 1...100)

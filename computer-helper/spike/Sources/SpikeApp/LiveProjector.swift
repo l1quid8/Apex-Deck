@@ -55,13 +55,15 @@ final class LiveProjector {
     let element: AXUIElement
     private var answers: [String: (AXError, CFTypeRef?)] = [:]
 
-    init(_ e: AXUIElement) {
+    /// An item's address comes along too, but not in a `page`: a picture there can have all of its data as its address.
+    init(_ e: AXUIElement, page: Bool = false) {
       element = e
       AXUIElementSetMessagingTimeout(e, 0.1)
+      let keys = page ? Self.keys : Self.keys + [kAXURLAttribute]
       var raw: CFArray?
-      guard AXUIElementCopyMultipleAttributeValues(e, Self.keys as CFArray, [], &raw) == .success,
-        let values = raw as? [AnyObject], values.count == Self.keys.count else { return }
-      for (key, value) in zip(Self.keys, values) {
+      guard AXUIElementCopyMultipleAttributeValues(e, keys as CFArray, [], &raw) == .success,
+        let values = raw as? [AnyObject], values.count == keys.count else { return }
+      for (key, value) in zip(keys, values) {
         var error = AXError.success
         let v = value as CFTypeRef
         if CFGetTypeID(v) == CFNullGetTypeID() { error = .noValue }
@@ -87,6 +89,12 @@ final class LiveProjector {
       guard AXValueGetValue(p as! AXValue, .cgPoint, &point), AXValueGetValue(s as! AXValue, .cgSize, &size) else { return nil }
       return CGRect(origin: point, size: size)
     }
+  }
+
+  /// An address as the app gave it. Never as a `URL`: turning a file reference into one asks the disk where the file is.
+  static func address(_ value: CFTypeRef?) -> String? {
+    guard let value, CFGetTypeID(value) == CFURLGetTypeID() else { return nil }
+    return CFURLGetString((value as! CFURL)) as String?
   }
 
   /// Depth-first read of `window`. Elements appear only if on-screen within the window frame.
@@ -126,7 +134,7 @@ final class LiveProjector {
       guard depth <= Self.maxDepth, visited < Self.maxNodes,
         ProcessInfo.processInfo.systemUptime < deadline else { scan.incomplete(); return }
       visited += 1
-      let seen = NodeRead(e)
+      let seen = NodeRead(e, page: page)
       let role = seen.string(kAXRoleAttribute) ?? ""
       let subrole = checkImage ? imageAttribute(seen, kAXSubroleAttribute, emptyIf: !page && Self.holdsNoText(role)) as? String : nil
       if checkImage { scan.visit(role, subrole ?? "") }
@@ -151,6 +159,7 @@ final class LiveProjector {
                             zone: zone, focused: focusedElement.map { CFEqual($0, e) } ?? false)
         node.enabledRead = enabledRead
         node.titleRead = title; node.descriptionRead = description
+        if node.actions.contains("AXOpen") { node.address = Self.address(seen.attr(kAXURLAttribute)) }
         if LiveArea<AXUIElement>.recorded.contains(role) { node.area = area }
         node.sidebar = Self.picksPage(role: role, frame: f, side: side)
         node.selected = Self.picked.contains(role) && seen.attr(kAXSelectedAttribute) as? Bool == true

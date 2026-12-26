@@ -1416,10 +1416,27 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// What kind of effect an act's verification must find (`ActionCheck.confirmed`).
   static func effectKind(_ act: LiveAct) -> ActionCheck.EffectKind {
     switch act {
-    case .click, .clickAt, .tab, .item, .reveal: return .click
+    case .click, .clickAt, .openItem, .tab, .item, .reveal: return .click
     case .scroll, .scrollAt: return .scroll
     case .replace, .typeText, .typeTextAt, .document: return .text
     case .pressKey, .pressKeyIn: return .key
+    }
+  }
+
+  /// Why an item can't be opened after all, or nil: it must still offer to be opened, and still lead where it did when
+  /// it was shown. A list can give the same row to another file with the same name.
+  static func openRefusal<E>(_ entry: LiveEntry<E>, actions: [String], address: String?) -> String? {
+    guard entry.recognized == nil, actions.contains("AXOpen") else { return "action_missing" }
+    return address == entry.address ? nil : "target_changed"
+  }
+
+  /// The code when the app's answer proves an open did nothing. Anything else may have opened it: Finder can answer
+  /// `attributeUnsupported` after the folder opened (`LiveItemList.confirmEffect`), and a slow app may still be at it.
+  static func notOpened(_ answer: AXError) -> String? {
+    switch answer {
+    case .actionUnsupported: return "action_missing"
+    case .invalidUIElement: return "target_changed"
+    default: return nil
     }
   }
 
@@ -2168,7 +2185,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           web.holds(entry.handle,proof:proof) else { throw LiveNotDelivered(code:"target_changed") }
         try stillOpen()
       }
-      if case .click = act, entry.role == "AXLink", entry.recognized == nil {
+      if Self.effectKind(act) == .click, act.at == nil, entry.role == "AXLink", entry.recognized == nil {
         guard let window = rect(t.window), Self.near(window, observedWindowFrame),
           rect(entry.handle) == entry.frame, self.linkHit(entry.handle, at: point, in: t) == .exact
         else { throw LiveNotDelivered(code: "target_changed") }
@@ -2468,6 +2485,19 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             } catch let e as Refusal where Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) {
               throw LiveNotDelivered(code: Self.shortCode(e))
             }
+          case .openItem:
+            guard let entry else { throw LiveNotDelivered(code: "stale") }
+            do {
+              let answer = try input.openItem(entry.handle, at: point, target: t, id: id, mode: delivery) {
+                try goingPress(delivery, at: point, aim: aimClick, hold: {
+                  if let code = Self.openRefusal(entry, actions: actions(entry.handle),
+                    address: LiveProjector.address(attr(entry.handle, kAXURLAttribute))) { throw LiveNotDelivered(code: code) }
+                  try landed()
+                })
+                markDispatch()
+              }
+              if let code = Self.notOpened(answer) { sent = false; throw LiveNotDelivered(code: code) }
+            } catch let e as Refusal where !sent { throw LiveNotDelivered(code: Self.shortCode(e)) }
           case .scroll(_, let direction, let steps), .scrollAt(_, let direction, let steps):
             // `Input.scroll` calls this before the pointer moves, then before each wheel event. The bound bar is read
             // once in the second call, after the move and its pause and before the first wheel event's last checks:
@@ -2696,6 +2726,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         // control's own attributes, and a field whose label, role or state changed is not known to be the field that
         // was approved: the one proof that the click worked is the one that it is unsafe to submit into.
         lastEdit = .unproven(view)
+        // Nothing on the item says what it opened, or where. Only a new look does.
+        if case .openItem = act { return nil }
         // Never issue another click to test an uncertain result. The
         // delivered act owns this proof, which expires before the reply.
         if let proof {

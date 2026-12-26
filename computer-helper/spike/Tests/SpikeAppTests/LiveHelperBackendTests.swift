@@ -716,6 +716,65 @@ final class LiveHelperBackendTests: XCTestCase {
     XCTAssertThrowsError(try LiveHelperBackend.spot(for: .pressKey(keys: "cmd+t"), view: 4, resolved: resolved, lookup: none))
   }
 
+  /// Opening an item uses the very item that was just checked, in that view, and is judged as a click is: never a
+  /// Return's destination, and nothing it did arms one.
+  func testAnOpenUsesOnlyTheItemThatWasJustChecked() throws {
+    let act = LiveAct.openItem(ref: "e3"), point = CGPoint(x: 7, y: 8)
+    let entry = LiveEntry(handle: AXUIElementCreateSystemWide(), role: "AXTextField", frame: CGRect(x: 0, y: 0, width: 50, height: 20))
+    XCTAssertEqual(LiveHelperBackend.effectKind(act), .click)
+    XCTAssertNil(act.at); XCTAssertFalse(act.isTyping); XCTAssertFalse(LiveSession.armable(act))
+    let spot = try LiveHelperBackend.spot(for: act, view: 4, resolved: (4, "e3", point, nil)) { ref in
+      XCTAssertEqual(ref, "e3")
+      return entry
+    }
+    XCTAssertEqual(spot.point, point); XCTAssertEqual(spot.entry?.role, "AXTextField")
+    for resolved: (view: UInt64, ref: String, point: CGPoint, entry: LiveEntry<AXUIElement>?)? in
+      [(4, "e2", point, nil), (5, "e3", point, nil), (4, LiveClickAt.pseudoRef([30, 40]), point, entry), nil] {
+      XCTAssertThrowsError(try LiveHelperBackend.spot(for: act, view: 4, resolved: resolved) { _ in entry }) {
+        XCTAssertEqual(($0 as? LiveNotDelivered)?.code, "stale")
+      }
+    }
+  }
+
+  /// Right before it opens, the item must still offer to be opened and still be the file or folder it was shown as: a
+  /// list can give the same row to another one with the same name.
+  func testAnItemOpensOnlyWhileItOffersToAndIsStillTheSameOne() {
+    func refusal(_ actions: [String], _ address: String?, was: String? = "file:///Users/me/a/plan.pdf", word: Bool = false) -> String? {
+      var entry = LiveEntry(handle: 1, role: "AXTextField", frame: .zero, recognized: word ? LiveRecognized(point: .zero, box: .zero,
+        text: "plan", backingRole: "AXTextField", backingFrame: .zero, backingSignature: "") : nil)
+      entry.address = was
+      return LiveHelperBackend.openRefusal(entry, actions: actions, address: address)
+    }
+    let shown = "file:///Users/me/a/plan.pdf"
+    XCTAssertNil(refusal(["AXShowMenu", "AXOpen"], shown))
+    XCTAssertNil(refusal(["AXOpen"], nil, was: nil), "an item with no address, then or now")
+    XCTAssertEqual(refusal(["AXPress", "AXShowMenu"], shown), "action_missing")
+    XCTAssertEqual(refusal([], shown), "action_missing")
+    XCTAssertEqual(refusal(["AXOpen"], shown, word: true), "action_missing", "a word read off the picture is no item")
+    XCTAssertEqual(refusal(["AXOpen"], "file:///Users/me/b/plan.pdf"), "target_changed")
+    XCTAssertEqual(refusal(["AXOpen"], nil), "target_changed")
+    XCTAssertEqual(refusal(["AXOpen"], shown, was: nil), "target_changed")
+  }
+
+  /// Finder can answer that it has no such attribute although the folder opened, and a slow app may still be opening the
+  /// file. Only an app that no longer knows the item or the action has surely done nothing.
+  func testOnlyAnAnswerThatNothingWasDoneTakesAnOpenBack() {
+    XCTAssertEqual(LiveHelperBackend.notOpened(.actionUnsupported), "action_missing")
+    XCTAssertEqual(LiveHelperBackend.notOpened(.invalidUIElement), "target_changed")
+    for answer in [AXError.success, .attributeUnsupported, .cannotComplete, .failure, .illegalArgument, .notImplemented] {
+      XCTAssertNil(LiveHelperBackend.notOpened(answer), "\(answer.rawValue)")
+    }
+  }
+
+  /// A file reference names a file by number. Kept as text it stays one; as a `URL` it would be looked up on the disk.
+  func testAnItemsAddressIsKeptAsTheTextTheAppGave() {
+    for text in ["file:///Users/me/Reports/", "file:///Users/me/Q3%20plan.pdf", "file:///.file/id=6571367.4295391", "https://example.com/a"] {
+      XCTAssertEqual(LiveProjector.address(CFURLCreateWithString(nil, text as CFString, nil)), text)
+    }
+    XCTAssertNil(LiveProjector.address(nil))
+    XCTAssertNil(LiveProjector.address("file:///Users/me/plan.pdf" as CFString), "not an address")
+  }
+
   /// typeTextAt clicks first and types only when focus went into an editable field that holds the click.
   func testTypeTextAtRefusesWhenTheClickDidNotLandInAnEditableField() {
     let spot = CGPoint(x: 100, y: 100), field = CGRect(x: 80, y: 90, width: 120, height: 24)
@@ -1064,7 +1123,7 @@ final class LiveHelperBackendTests: XCTestCase {
         let t0 = ProcessInfo.processInfo.systemUptime
         let all = LiveProjector.NodeRead(e)
         let t1 = ProcessInfo.processInfo.systemUptime
-        for key in LiveProjector.NodeRead.keys {
+        for key in LiveProjector.NodeRead.keys + [kAXURLAttribute] {
           func difference(_ all: LiveProjector.NodeRead) -> String? {
             var alone: CFTypeRef?
             let error = AXUIElementCopyAttributeValue(e, key as CFString, &alone)
@@ -1216,7 +1275,11 @@ final class LiveHelperBackendTests: XCTestCase {
     let backend = LiveHelperBackend(activity: nil)
     XCTAssertThrowsError(try backend.observe(view: 1, detail: "ax", crop: nil, exempt: []))
     XCTAssertThrowsError(try backend.dial(view: 1, ref: "e1", op: "begin", value: nil))
-    XCTAssertThrowsError(try backend.deliver(.click(ref: "e1"), view: 1, id: String(repeating: "1", count: 32), checkDelivery: { _ in }))
+    for act in [LiveAct.click(ref: "e1"), .openItem(ref: "e1")] {
+      XCTAssertThrowsError(try backend.deliver(act, view: 1, id: String(repeating: "1", count: 32), checkDelivery: { _ in })) {
+        XCTAssertEqual(($0 as? LiveNotDelivered)?.code, "stale")
+      }
+    }
     backend.abortDial(); backend.close(); backend.close()
   }
 

@@ -332,6 +332,20 @@ final class Input {
     trace?.mark(.move)
     pause(0.02)
   }
+
+  /// The item's own open action, asked for once, and what the app answered. The window is made ready as for a click at
+  /// `point`, but no pointer or key event is posted. `beforeOpen` runs right before it and throws to ask for nothing.
+  func openItem(_ item: AXUIElement, at point: CGPoint, target: WindowTarget, id: String, mode: DeliveryMode,
+    beforeOpen: () throws -> Void) throws -> AXError {
+    try validPoint(point, target)
+    try prepare(target, id: id, points: [point], mode: mode)
+    CursorOverlayIntegration.show(at: point, pid: target.app.processIdentifier, label: "Open", action: .point)
+    latch.beginAction(id)
+    defer { latch.endAction(id) }
+    try beforeOpen()
+    AXUIElementSetMessagingTimeout(item, 1)
+    return AXUIElementPerformAction(item, "AXOpen" as CFString)
+  }
   #endif
 
   /// `beforePost` (ApexDriver Live) runs after the window is prepared and immediately before the first event, and

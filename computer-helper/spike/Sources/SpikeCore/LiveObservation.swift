@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import UniformTypeIdentifiers
 
 /// §3.2 model-visible projection. Keys are frozen; nil optionals encode as explicit `null`.
 public enum LiveWithheld: String, Codable, Equatable {
@@ -191,6 +192,8 @@ public struct LiveNode<H> {
   public var sidebar = false
   /// Selected in its list (rows and icons only).
   public var selected = false
+  /// For an item that can be opened: the address of what it opens, as the app gave it. Never on the wire.
+  public var address: String?
   /// Set by `LiveObservationBuilder.placed`, for the box that has the keyboard.
   public var caret: LiveCaret?
   public var lines = false
@@ -223,6 +226,8 @@ public struct LiveEntry<H> {
   /// For a list, table or outline: the scroll area it sat in when the view read it (`LiveArea`). nil for anything
   /// else, and for a line of text read off the frame; a named scroll of a container with none never goes.
   public let area: LiveArea<H>?
+  /// `LiveNode.address`: the same item may only be opened while it still leads there.
+  public var address: String?
   public init(handle: H, role: String, frame: CGRect, signature: String = "", recognized: LiveRecognized? = nil,
               value: [UInt16]? = nil, exact: LiveExact? = nil, area: LiveArea<H>? = nil) {
     self.handle = handle; self.role = role; self.frame = frame; self.signature = signature; self.recognized = recognized
@@ -300,6 +305,26 @@ public enum LiveObservationBuilder {
     "AXShowMenu": "show_menu", "AXPick": "pick", "AXConfirm": "confirm", "AXCancel": "cancel",
   ]
 
+  /// What opening an item would open, told from its address as text and the system's own types: a folder, or a document
+  /// to read, look at or listen to. Anything unknown, and anything that could run, install, unpack, mount or join another
+  /// app, is only "open". Never asks the disk, which could put a permission question in front of the person.
+  public static func opening(_ address: String?) -> String {
+    guard let url = address.flatMap({ URLComponents(string: $0) }), url.scheme?.lowercased() == "file",
+      ["", "localhost"].contains(url.host ?? ""), !url.path.hasPrefix("/.file/") else { return "open" }
+    let ext = (url.path as NSString).pathExtension
+    // Every type with that extension counts: ".ts" is a film and also a script.
+    let types = UTType.types(tag: ext, tagClass: .filenameExtension, conformingTo: nil)
+    func any(_ kinds: [UTType]) -> Bool { types.contains { type in kinds.contains { type.conforms(to: $0) } } }
+    if url.percentEncodedPath.hasSuffix("/") { return any([.package, .bundle]) ? "open" : "open_folder" }
+    guard let type = UTType(filenameExtension: ext),
+      !any([.sourceCode, .executable, .archive, .calendarEvent, .toDoItem, .contact, .internetLocation, .internetShortcut,
+        .resolvable, .playlist]),
+      [.text, .pdf, .image, .audiovisualContent, .spreadsheet, .presentation, .compositeContent].contains(where: { type.conforms(to: $0) }),
+      // An app's own kind of text, such as a configuration profile, tells that app what to do.
+      !type.conforms(to: .text) || type.isPublic || type.conforms(to: .plainText) else { return "open" }
+    return "open_document"
+  }
+
   /// `nodes` with the keyboard where it is now: what a key sent on this look is held to, never where it was when the read
   /// began. `caret` and `lines` are read from `focus` itself. Words read off the picture share the element under them and
   /// never count.
@@ -333,7 +358,7 @@ public enum LiveObservationBuilder {
       guard allowedRoles.contains(role), let f = n.frame,
         let r = try? geometry.imageRect(f, currentGeneration: geometry.generation) else { continue }
       let ref = "e\(out.count + 1)"
-      let actions = n.actions.compactMap { actionNames[$0] }
+      let actions = n.actions.compactMap { actionNames[$0] } + (n.actions.contains("AXOpen") ? [opening(n.address)] : [])
       out.append(LiveElement(ref: ref, role: role, label: secure ? "secure field" : LiveText.clean(n.label),
                              enabled: n.enabled, frame: [r.x, r.y, r.w, r.h],
                              value: secure ? nil : n.value.map { LiveText.clean($0) }, actions: actions,
@@ -348,6 +373,7 @@ public enum LiveObservationBuilder {
                      exact: LiveExact(role: n.role, subrole: n.subrole, label: n.label, value: n.value, enabled: n.enabledRead,
                                        title: n.titleRead, description: n.descriptionRead),
                      area: n.area)
+      table[ref]?.address = n.address
     }
     return (LiveObservation(view: view, scene: scene, app: app, windowTitle: title, imageSize: size,
                             elements: out, image: image, withheld: nil), table)

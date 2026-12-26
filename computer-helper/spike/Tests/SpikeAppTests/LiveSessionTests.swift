@@ -232,7 +232,7 @@ final class LiveSessionTests: XCTestCase {
   var autoApprove = true
   private func act(_ proposal: [String: Any], value: String? = nil, gen: Int = 1, intent: Int = 1, view: Int = 1, id: String? = nil,
     into: String? = nil, arm: Bool = false) -> [String: Any] {
-    if autoApprove, ["click", "scroll", "replace_field", "type_text", "press_key"].contains(proposal["verb"] as? String) { approve(id ?? action1) }
+    if autoApprove, ["click", "open_item", "scroll", "replace_field", "type_text", "press_key"].contains(proposal["verb"] as? String) { approve(id ?? action1) }
     var p: [String: Any] = ["binding": binding(gen: gen, intent: intent, view: view, id: id), "proposal": proposal]
     if let value { p["value"] = value }
     if let into { p["into"] = into }
@@ -856,6 +856,81 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertEqual(r["effects"] as? Int, 0); XCTAssertTrue(backend.delivered.isEmpty)
   }
 
+  // MARK: opening a listed item, which is what a double-click does
+
+  private let open: [String: Any] = ["verb": "open_item", "view": 1, "ref": "e1"]
+
+  /// The same control check as a click, then sent once. Nothing in the window proves what opened, so it says no more
+  /// than that it was sent, and the next step needs a new look.
+  func testOpeningAnItemPassesAClicksChecksAndIsSentOnce() {
+    ready(); backend.result = nil
+    var clickChecks = 0
+    backend.beforeClickCheck = { clickChecks += 1 }
+    let r = act(open)
+    XCTAssertEqual(r["status"] as? String, "not_checked"); XCTAssertEqual(r["detail"] as? String, "not_checked")
+    XCTAssertEqual(r["effects"] as? Int, 1)
+    XCTAssertEqual(backend.delivered, [.openItem(ref: "e1")])
+    XCTAssertEqual(clickChecks, 1); XCTAssertEqual(backend.refChecks, 1); XCTAssertEqual(backend.windowChecks, 0)
+    XCTAssertFalse(live.isFenceOpen)
+    XCTAssertEqual(act(open, id: action2)["detail"] as? String, "fence_closed")
+    XCTAssertEqual(backend.delivered.count, 1)
+  }
+
+  func testAnOpenThatWasNotSentHasNoEffect() {
+    for code in ["action_missing", "target_changed", "window_covered"] {
+      setUp(); ready(); backend.deliverError = LiveNotDelivered(code: code)
+      let r = act(open)
+      XCTAssertEqual(r["status"] as? String, "refused"); XCTAssertEqual(r["detail"] as? String, code); XCTAssertEqual(r["effects"] as? Int, 0)
+    }
+    setUp(); ready(); backend.revalidateError = Refusal("element_changed")
+    let gone = act(open)
+    XCTAssertEqual(gone["status"] as? String, "stale"); XCTAssertEqual(gone["detail"] as? String, "ax_element_changed")
+    XCTAssertEqual(gone["effects"] as? Int, 0); XCTAssertTrue(backend.delivered.isEmpty)
+    setUp(); ready(); backend.deliverError = Refusal("boom")
+    let unsure = act(open)
+    XCTAssertEqual(unsure["status"] as? String, "uncertain"); XCTAssertEqual(unsure["effects"] as? Int, 1)
+  }
+
+  func testAnOpenNeedsApprovalAndAnOpenFence() {
+    ready(); autoApprove = false
+    XCTAssertEqual(act(open)["detail"] as? String, "not_approved")
+    for stop in ["fence", "takeover", "takeover during the checks"] {
+      setUp(); ready(); approve(action1); autoApprove = false
+      let human = { [unowned self] in live.human(LiveHumanEvent(kind: .pointerButton, location: CGPoint(x: 900, y: 900))) }
+      switch stop {
+      case "fence": call("driver/fence", ["open": false, "planning_generation": 1])
+      case "takeover": human()
+      default: backend.duringRevalidation = human
+      }
+      let r = act(open)
+      XCTAssertEqual(r["detail"] as? String, "fence_closed", stop); XCTAssertEqual(r["effects"] as? Int, 0, stop)
+      XCTAssertTrue(backend.delivered.isEmpty, stop)
+    }
+    setUp(); ready(); autoApprove = false
+    call("driver/fence", ["open": true, "planning_generation": 1, "autopilot": true])
+    XCTAssertEqual(act(open)["effects"] as? Int, 1)
+    XCTAssertEqual(act(open, id: action2)["detail"] as? String, "fence_closed")
+  }
+
+  /// Never a pixel, a value or a Return's business, and never in place of the one step a native view was made for.
+  func testAnOpenTakesAListedItemAndNothingElse() {
+    ready()
+    XCTAssertEqual(act(open, value: "x")["detail"] as? String, "bad_proposal")
+    XCTAssertEqual(act(open, id: action2, arm: true)["detail"] as? String, "bad_proposal")
+    XCTAssertEqual(act(open, id: action2, into: "e2")["detail"] as? String, "bad_proposal")
+    for extra: [String: Any] in [["at": [5, 5]], ["at": [5, 5], "at_ref": "e1"], ["at_ref": "e1"], ["keys": "return"]] {
+      XCTAssertEqual(act(open.merging(extra) { $1 }, id: action2)["detail"] as? String, "bad_proposal", "\(extra)")
+      XCTAssertEqual(act(open.merging(extra) { $1 }.filter { $0.key != "ref" }, id: action2)["detail"] as? String, "bad_proposal", "\(extra)")
+    }
+    XCTAssertEqual(act(["verb": "open_item", "view": 1], id: action2)["detail"] as? String, "bad_proposal")
+    XCTAssertTrue(backend.delivered.isEmpty)
+    setUp(); beginEdit("pause")
+    XCTAssertNotNil(readEdit(2, "pause", from: 1)?["result"])
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    XCTAssertEqual(act(["verb": "open_item", "view": 2, "ref": "e2"], view: 2)["detail"] as? String, "bad_proposal")
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
   // MARK: screenshot pixels bound to a projected recipient
   func testPixelWithoutHostRefCannotDispatch() {
     ready()
@@ -1053,7 +1128,7 @@ final class LiveSessionTests: XCTestCase {
       return result(call("driver/act", ["binding": binding(), "proposal": proposal, "repaints": flag]))
     }
     let scroll: [String: Any] = ["verb": "scroll", "view": 1, "ref": "e1", "direction": "down", "steps": 2]
-    for step in [click, scroll] { XCTAssertEqual(go(step)["status"] as? String, "verified") }
+    for step in [click, scroll, open] { XCTAssertEqual(go(step)["status"] as? String, "verified") }
     expectFrameStale(go(click, to: (2, 1)))      // another window's pictures
     expectFrameStale(go(click, approved: true))  // the person approved the picture they saw
     for step: [String: Any] in [["verb": "press_key", "view": 1, "keys": "tab"], ["verb": "click", "view": 1, "at": [5, 5]]] {

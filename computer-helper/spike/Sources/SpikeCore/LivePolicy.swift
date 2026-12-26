@@ -32,6 +32,7 @@ public enum LiveEffect: Equatable {
   case click(ref: String)
   /// A pixel of the screenshot the model was shown (image space).
   case clickAt([Int])
+  case openItem(ref: String)
   case scroll(ref: String, direction: String, steps: Int)
   case scrollAt([Int], direction: String, steps: Int)
   /// `text` is the real value the host resolved from the handle; it has passed the field rules.
@@ -151,6 +152,9 @@ public enum LivePolicy {
     case .clickAt(let at):
       guard value == nil else { return .refuse("unexpected_value") }
       effect = .clickAt(at)
+    case .openItem(let ref):
+      guard value == nil else { return .refuse("unexpected_value") }
+      effect = .openItem(ref: ref)
     case .scroll(let ref, let direction, let steps):
       guard value == nil else { return .refuse("unexpected_value") }
       effect = .scroll(ref: ref, direction: direction, steps: steps)
