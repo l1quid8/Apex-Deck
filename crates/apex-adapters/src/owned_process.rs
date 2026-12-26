@@ -154,6 +154,12 @@ impl Registry {
         if groups.is_empty() { return Ok(false); }
         terminate_groups(&groups).await?;
         self.remove_manifests(&groups)?;
+        // A worker can be dropped before cleanup (e.g. an MCP handshake
+        // failed). Its Drop had to retain the pending ownership record.
+        // Leave any workers started during termination alone.
+        self.active.lock().unwrap().retain(|group| {
+            !group.terminated.load(Ordering::SeqCst) || group.manifest_pending.load(Ordering::SeqCst)
+        });
         Ok(true)
     }
 
@@ -371,7 +377,8 @@ impl Drop for OwnedChild {
     fn drop(&mut self) {
         self.signal_tree_kill();
         if !self.group.manifest_pending.load(Ordering::SeqCst) {
-            self.registry.active.lock().unwrap().retain(|group| group.id != self.group.id);
+            // A verified group may already have been retired and its PID reused.
+            self.registry.active.lock().unwrap().retain(|group| !Arc::ptr_eq(&group.terminated, &self.group.terminated));
         }
     }
 }

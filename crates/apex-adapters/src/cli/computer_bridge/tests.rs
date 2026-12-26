@@ -16,6 +16,8 @@ fn only_a_single_current_whole_request_can_call_the_helper() {
     ] {
         assert!(parse(&invalid, marker).is_err());
     }
+    let request = format!(" \n\t{request}");
+    assert!(parse(&request, marker).unwrap().is_some());
     for split in 0..request.len() {
         let mut stream = Stream::default();
         stream.push(&request[..split], &|_| panic!("published a partial call"));
@@ -24,6 +26,23 @@ fn only_a_single_current_whole_request_can_call_the_helper() {
         });
         assert!(stream.private);
     }
+}
+
+#[test]
+fn ordinary_text_keeps_its_whitespace_around_a_partial_prefix() {
+    let mut stream = Stream::default();
+    let text = Mutex::new(String::new());
+    let collect = |event: Progress<'_>| {
+        if let Progress::Text(delta) = event {
+            text.lock().unwrap().push_str(delta);
+        }
+    };
+    stream.push(" \n", &collect);
+    stream.push("DECK_", &collect);
+    assert!(text.lock().unwrap().is_empty());
+    stream.push("tools", &collect);
+    stream.push(" ", &collect);
+    assert_eq!(text.into_inner().unwrap(), " \nDECK_tools ");
 }
 
 #[cfg(unix)]
@@ -105,6 +124,7 @@ esac
         let bot = CliParticipant::new(config).with_context(&BuildContext {
             path: Some(format!("{}:/bin:/usr/bin", dir.dir.display())),
             cwd: Some(dir.dir.clone()),
+            process_registry: Some(dir.dir.join("workers/room")),
             ..Default::default()
         });
         let grant = apex_core::ComputerTurn {
@@ -119,6 +139,18 @@ esac
             ..Default::default()
         };
         (dir, bot, request)
+    }
+
+    async fn assert_workers_gone(dir: &Staged, bot: &CliParticipant) {
+        let mut files = std::fs::read_dir(dir.dir.join("workers/room")).unwrap();
+        assert!(
+            files.next().is_none(),
+            "worker ownership record left on disk"
+        );
+        assert!(
+            !bot.processes.terminate_all().await.unwrap(),
+            "worker still registered"
+        );
     }
 
     // Opt in with the named subscription. Only a solid red test raster and
@@ -175,6 +207,10 @@ esac
             let shown = Mutex::new(String::new());
             let delta = Mutex::new(String::new());
             let progress = |event: Progress<'_>| {
+                assert!(
+                    !matches!(event, Progress::ToolServers(_)),
+                    "bridge replaced {name} inventory"
+                );
                 shown.lock().unwrap().push_str(&format!("{event:?}"));
                 if let Progress::Text(text) = event {
                     delta.lock().unwrap().push_str(text);
@@ -182,12 +218,14 @@ esac
             };
             let reply = bot.respond_with_progress(request, &progress).await.unwrap();
             assert_eq!(reply.text, "done", "{name}");
+            assert_workers_gone(&dir, &bot).await;
             if name != "gemini" {
                 assert_eq!(reply.input_tokens, Some(3));
             }
             assert_eq!(delta.into_inner().unwrap().trim_end(), "done");
             let shown = shown.into_inner().unwrap();
             assert!(shown.contains("Read app state"));
+            assert!(shown.contains("computer-0") && shown.contains("computer-1"));
             for secret in [
                 "private-result",
                 "private-field",
@@ -237,6 +275,39 @@ esac
             "called\n"
         );
         assert!(!dir.dir.join("agy.staged").exists());
+        assert_workers_gone(&dir, &bot).await;
+    }
+
+    #[tokio::test]
+    async fn failed_relay_start_clears_ownership_even_if_connection_was_never_pooled() {
+        let (dir, bot, request) = fixture("grok", "inspect this app");
+        executable(
+            &dir.dir.join("relay"),
+            "#!/bin/sh\nIFS= read -r line\necho started > \"$0.calls\"\nexit 1\n",
+        );
+        let error = bot.respond(request, &|_| {}).await.unwrap_err();
+        assert!(error.to_string().contains("repeated computer calls"));
+        assert!(dir.dir.join("relay.calls").exists());
+        assert_workers_gone(&dir, &bot).await;
+    }
+
+    #[tokio::test]
+    async fn relay_cleanup_failure_cannot_be_reported_as_a_successful_reply() {
+        let (dir, bot, request) = fixture("grok", "inspect this app");
+        // Make just the test relay's record impossible to unlink as a file.
+        executable(
+            &dir.dir.join("relay"),
+            &RELAY.replace(
+                "set -eu",
+                r#"set -eu
+record="$(dirname "$0")/workers/room/$$.json"
+mv "$record" "$record.saved"
+mkdir "$record""#,
+            ),
+        );
+        let error = bot.respond(request, &|_| {}).await.unwrap_err();
+        assert!(matches!(error, ParticipantError::CleanupIncomplete(_)));
+        assert!(dir.dir.join("grok.staged").exists());
     }
 
     #[tokio::test]
@@ -257,13 +328,24 @@ esac
     #[tokio::test]
     async fn a_private_sign_in_failure_shows_only_the_local_hint() {
         let (dir, bot, request) = fixture("grok", "login");
-        executable(
-            &dir.dir.join("grok"),
+        for script in [
             "#!/bin/sh\necho 'run grok login, PRIVATE_DETAIL' >&2\nexit 1\n",
-        );
-        let error = bot.respond(request, &|_| {}).await.unwrap_err().to_string();
-        assert!(error.contains("grok login"));
-        assert!(!error.contains("PRIVATE_DETAIL"));
+            r#"#!/bin/sh
+echo '{"type":"result","is_error":true,"api_error_status":403,"result":"run grok login, PRIVATE_DETAIL"}'
+"#,
+        ] {
+            executable(&dir.dir.join("grok"), script);
+            let error = bot
+                .respond(request.clone(), &|_| {})
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("grok login"));
+            assert!(!error.contains("PRIVATE_DETAIL"));
+            if script.contains("api_error_status") {
+                assert!(error.contains("Grok API returned HTTP 403"));
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -308,6 +390,7 @@ esac
             let (dir, bot, request) = fixture(name, "reject-picture");
             let error = bot.respond(request, &|_| {}).await.unwrap_err();
             assert!(error.to_string().contains("screenshots"));
+            assert_workers_gone(&dir, &bot).await;
             assert_eq!(
                 std::fs::read_to_string(dir.dir.join("relay.calls")).unwrap(),
                 "called\n"

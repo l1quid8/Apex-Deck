@@ -1141,7 +1141,11 @@ fn random_token() -> String {
             // Private errors can still give sign-in guidance. Only the
             // fixed local hint is displayed, never provider diagnostics.
             let hint = self.sign_in_hint(program, &summary)
-                .or_else(|| self.bridges_computer().then(|| self.sign_in_hint(program, stderr_text)).flatten())
+                .or_else(|| {
+                    if !self.bridges_computer() { return None; }
+                    outcome.error.as_deref().and_then(|error| self.sign_in_hint(program, error))
+                        .or_else(|| self.sign_in_hint(program, stderr_text))
+                })
                 .map(|h| format!(" {h}")).unwrap_or_default();
             let how = if success { "reported an error".to_string() } else { format!("exited with {status}") };
             return Err(ParticipantError::Failed(format!("`{program}` {how}: {summary}{hint}")));

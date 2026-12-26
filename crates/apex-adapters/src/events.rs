@@ -232,10 +232,11 @@ impl EventReader {
 
     /// Only the structured HTTP status may leave a private failed turn.
     pub(crate) fn private_failure_summary(&self) -> String {
+        let provider = if self.format == OutputFormat::GrokStream { "Grok" } else { "Claude" };
         match self.claude_error_status {
-            Some(401) => "Claude API returned HTTP 401 Unauthorized.".into(),
-            Some(429) => "Claude API returned HTTP 429 (rate limit). Try again later.".into(),
-            Some(status) => format!("Claude API returned HTTP {status}."),
+            Some(401) => format!("{provider} API returned HTTP 401 Unauthorized."),
+            Some(429) => format!("{provider} API returned HTTP 429 (rate limit). Try again later."),
+            Some(status) => format!("{provider} API returned HTTP {status}."),
             None => "The provider did not return a reply. Private error details are hidden.".into(),
         }
     }

@@ -94,7 +94,12 @@ impl Stream {
         let end = self.pending.len() - hold;
         if end > 0 {
             let ready = &self.pending[..end];
-            self.ordinary |= !ready.trim().is_empty();
+            // parse accepts whitespace before a request. Don't publish it
+            // until we know this is an ordinary reply.
+            if !self.ordinary && ready.trim().is_empty() {
+                return;
+            }
+            self.ordinary = true;
             progress(Progress::Text(ready));
             self.pending.drain(..end);
         }
@@ -121,7 +126,7 @@ impl CliParticipant {
         args: &[String],
         format: OutputFormat,
         prompt: String,
-        mut images: Vec<Image>,
+        images: Vec<Image>,
         progress: ProgressSink<'_>,
         approver: &dyn Approver,
     ) -> Result<Reply, ParticipantError> {
@@ -135,20 +140,54 @@ impl CliParticipant {
         );
         tools.computer_only = true;
         tools.mcp = api_tools::mcp_client::Pool::with_registry(self.processes.clone());
+        // This private server is not the CLI's inventory. Let the CLI's
+        // own discovery events through on the original progress sink.
+        let tool_progress = |event: Progress<'_>| {
+            if !matches!(event, Progress::ToolServers(_)) {
+                progress(event);
+            }
+        };
         // agy stream-json accepts only text blocks. In a Work room agy
         // can read a staged image. An isolated assistant must never be
         // given file tools to work around that transport limitation.
         let agy = format == OutputFormat::AntigravityStream;
-        let mut turn = Turn::new(
+        let turn = Turn::new(
             &tools,
             self.config.access,
             self.plan.is_some(),
             self.plan.unwrap_or(self.config.access),
             approver,
-            progress,
+            &tool_progress,
         )
         .with_computer(self.computer.as_ref())
         .with_can_read_images(!(agy && self.tools_disabled));
+        let result = self
+            .computer_rounds(
+                program, args, format, prompt, images, progress, approver, turn,
+            )
+            .await;
+        // The round's CLI has finished or been cancelled. Verify the relay
+        // is gone and clear its ownership record even on an early error.
+        tools
+            .mcp
+            .terminate_all()
+            .await
+            .map_err(ParticipantError::CleanupIncomplete)?;
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn computer_rounds(
+        &self,
+        program: &str,
+        args: &[String],
+        format: OutputFormat,
+        prompt: String,
+        mut images: Vec<Image>,
+        progress: ProgressSink<'_>,
+        approver: &dyn Approver,
+        mut turn: Turn<'_>,
+    ) -> Result<Reply, ParticipantError> {
         if !turn.has_computer_server() {
             return Err(invalid());
         }
@@ -174,7 +213,7 @@ For one call replace list_tools with the exact tool name and supply its JSON arg
                     input.push_str(entry);
                 }
             }
-            if agy && round > 0 && !images.is_empty() {
+            if format == OutputFormat::AntigravityStream && round > 0 && !images.is_empty() {
                 input.push_str("\nUse your read_file tool on the supplied image path below to view the screenshot. Do not infer its contents from its filename.\n");
             }
             let mut flags = args.to_vec();
@@ -214,7 +253,8 @@ For one call replace list_tools with the exact tool name and supply its JSON arg
             }
             let listing = request.tool == "list_tools";
             let call = ToolCall {
-                id: format!("computer-{nonce:016x}"),
+                // The work-step key is public. Keep the marker out of it.
+                id: format!("computer-{round}"),
                 name: if listing { "mcp_list_tools" } else { "mcp_call" }.into(),
                 arguments: json!({"server":crate::computer::SERVER, "tool":request.tool, "arguments":request.arguments}).to_string(),
                 extra: None,
