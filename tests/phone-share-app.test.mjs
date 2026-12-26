@@ -223,8 +223,23 @@ const scenario = `
         await pick('First thread');
         for (const said of [false, true]) {
           await pickRow(0);
-          assert.equal(await run(() => document.querySelector('.ph-toast')?.textContent.includes('too long to send to Alfred') ?? false), said);
+          assert.equal(await run(() => document.querySelector('.ph-feedback')?.textContent.includes('too long to send to Alfred') ?? false), said);
         }
+        for (const width of [320, 390]) {
+          assert.equal(await run(size => {
+            const frame = document.querySelector('.phone-frame');
+            frame.style.width = size + 'px';
+            const feedback = document.querySelector('.ph-feedback');
+            const input = document.querySelector('.apex-agent-all-input').getBoundingClientRect();
+            const row = feedback.getBoundingClientRect();
+            const dismiss = feedback.querySelector('button').getBoundingClientRect();
+            return getComputedStyle(feedback).position === 'static' && row.top >= input.bottom &&
+              row.bottom <= frame.getBoundingClientRect().bottom && feedback.scrollWidth <= feedback.clientWidth &&
+              dismiss.width >= 44 && dismiss.height >= 44;
+          }, width), true, 'feedback stays clear of the input at ' + width);
+        }
+        await run(() => document.querySelector('.ph-feedback button').click());
+        await wait(() => !document.querySelector('.ph-feedback'));
         assert.equal((await box()).text.length, 24002, 'nothing was cut');
       },
       async 'a shared command is sent as words and never run'() {
