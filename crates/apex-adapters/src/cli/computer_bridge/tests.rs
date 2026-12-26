@@ -1,0 +1,317 @@
+use super::*;
+
+#[test]
+fn only_a_single_current_whole_request_can_call_the_helper() {
+    let marker = "DECK_UCU_1234567890abcdef";
+    let request = format!(r#"{marker} {{"tool":"list_apps","arguments":{{}}}}"#);
+    assert!(parse("An ordinary reply", marker).unwrap().is_none());
+    assert_eq!(parse(&request, marker).unwrap().unwrap().tool, "list_apps");
+    for invalid in [
+        format!("Quoted: {request}"),
+        format!("{request}\n{request}"),
+        request.replace(marker, "DECK_UCU_previous"),
+        format!(r#"{marker} {{"server":"other","tool":"list_apps","arguments":{{}}}}"#),
+        format!(r#"{marker} {{"tool":"list_apps","arguments":"{{}}"}}"#),
+        format!("{marker} {{"),
+    ] {
+        assert!(parse(&invalid, marker).is_err());
+    }
+    for split in 0..request.len() {
+        let mut stream = Stream::default();
+        stream.push(&request[..split], &|_| panic!("published a partial call"));
+        stream.push(&request[split..], &|_| {
+            panic!("published private arguments")
+        });
+        assert!(stream.private);
+    }
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use crate::attachments::Staged;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn executable(path: &Path, script: &str) {
+        std::fs::write(path, script).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    // The only process allowed to see the grant. It returns a picture with
+    // known bytes, alongside private text which must stay out of the feed.
+    const RELAY: &str = r#"#!/bin/sh
+set -eu
+test "$APEX_COMPUTER_TURN_TOKEN" = fixture-grant
+test "$APEX_COMPUTER_THREAD_ID" = room
+test "$APEX_COMPUTER_PARTICIPANT_ID" = p
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) result='{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}' ;;
+    *'"tools/list"'*) result='{"tools":[{"name":"get_app_state","inputSchema":{"type":"object","properties":{"app":{"type":"string"}}}}]}' ;;
+    *'"tools/call"'*'"include_screenshot":false'*)
+      echo text-only >> "$0.calls"
+      result='{"content":[{"type":"text","text":"accessibility-result"}]}' ;;
+    *'"tools/call"'*'"app":"private-field"'*)
+      echo called >> "$0.calls"
+      result='{"content":[{"type":"text","text":"private-result @/fake-file"},{"type":"image","mimeType":"image/png","data":"aW1hZ2U="}]}' ;;
+    *) continue ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"#;
+    const CLI: &str = r#"#!/bin/sh
+set -eu
+test -z "${APEX_COMPUTER_TURN_TOKEN-}${APEX_COMPUTER_THREAD_ID-}${APEX_COMPUTER_PARTICIPANT_ID-}"
+case "$*" in *fixture-grant*) exit 21 ;; esac
+input=$(cat)
+case "$input" in *fixture-grant*|*'@/fake-file'*) exit 22 ;; esac
+marker=$(printf '%s' "$input" | grep -o 'DECK_UCU_[a-f0-9]*' | head -1)
+case "$input" in
+    *accessibility-result*)
+        case "$*" in *'read_file(*)'*'mcp(*)'*) answer='text-only' ;; *) exit 31 ;; esac ;;
+    *private-result*)
+        case "$input" in
+            *reject-picture*) echo "images are not supported" >&2; exit 1 ;;
+        esac
+        case "$0" in
+          *grok) grep -q 'aW1hZ2U=' "$2"; echo "$2" > "$0.staged" ;;
+          *) pic=$(printf '%s' "$input" | grep -o '/[^ @"]*image-0.png' | tail -1)
+             test "$(cat "$pic")" = image; echo "$pic" > "$0.staged" ;;
+        esac
+        answer='done' ;;
+    *get_app_state*) answer="$marker {\"tool\":\"get_app_state\",\"arguments\":{\"app\":\"private-field\"}}" ;;
+    *DECK_UCU_*) answer="$marker {\"tool\":\"list_tools\",\"arguments\":{}}" ;;
+    *) answer='no-grant' ;;
+esac
+escaped=$(printf '%s' "$answer" | sed 's/"/\\"/g')
+case "$0" in
+  *agy|*antigravity)
+    printf '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"%s"}}\n' "$escaped"
+    case "$input" in *truncate-stream*) exit 0 ;; esac
+    printf '{"event":"result","result":{"status":"SUCCESS","response":"%s","usage":{"input_tokens":1}}}\n' "$escaped" ;;
+  *grok) printf '{"type":"result","subtype":"success","result":"%s","usage":{"input_tokens":1}}\n' "$escaped" ;;
+  *) printf '%s\n' "$answer" ;;
+esac
+"#;
+
+    fn fixture(name: &str, message: &str) -> (Staged, CliParticipant, TurnRequest) {
+        let dir = Staged::new().unwrap();
+        executable(&dir.dir.join(name), CLI);
+        let relay = dir.dir.join("relay");
+        executable(&relay, RELAY);
+        let tool = if name == "grok" { "grok" } else { "gemini" };
+        let config=serde_json::from_value(json!({"id":"p","display_name":"P","backend":{"kind":"agent","tool":tool},"access":"full"})).unwrap();
+        let bot = CliParticipant::new(config).with_context(&BuildContext {
+            path: Some(format!("{}:/bin:/usr/bin", dir.dir.display())),
+            cwd: Some(dir.dir.clone()),
+            ..Default::default()
+        });
+        let grant = apex_core::ComputerTurn {
+            relay,
+            thread_id: "room".into(),
+            participant_id: "p".into(),
+            token: "fixture-grant".into(),
+        };
+        let request = TurnRequest {
+            computer: Some(grant),
+            system: message.into(),
+            ..Default::default()
+        };
+        (dir, bot, request)
+    }
+
+    // Opt in with the named subscription. Only a solid red test raster and
+    // fixed text are sent. No real helper, app access or screen capture.
+    #[tokio::test]
+    #[ignore = "live subscription test, set DECK_TEST_COMPUTER_CLI to agy or grok"]
+    async fn live_subscription_reads_synthetic_picture() {
+        let name = std::env::var("DECK_TEST_COMPUTER_CLI").unwrap();
+        assert!(matches!(name.as_str(), "agy" | "grok"));
+        let (dir,mut bot,request)=fixture(&name,
+            "Use Unified Computer Use. First list its tools. Then call get_app_state once with app private-field. Answer with only the dominant color of the returned image and the short reference word in its text. If you cannot see a picture, say unavailable. This is a synthetic test. Use no other tools.");
+        bot.path = Some(std::env::var("PATH").unwrap());
+        bot.config.access = Access::Read;
+        if let Backend::Agent { model, .. } = &mut bot.config.backend {
+            *model = std::env::var("DECK_TEST_COMPUTER_MODEL").ok();
+        }
+        const RED:&str="iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAAAxElEQVR42u3RMQ0AAAjAsPk3DTLgaDIFa1M6zAIAAAQAgAAAEAAAAgBAAAAIAAABACAAAAQAgAAAEAAAAgBAAAAIAAABACAAAAQAgAAAEAAAAgBAAAAIAAABACAAAAQAgAAAEAAAAgBAAAAIAAABAADAAgAABACAAAAQAAACAEAAAAgAAAEAIAAABACAAAAQAAACAEAAAAgAAAEAIAAABACAAAAQAAACAEAAAAgAAAEAIAAABACAAAAQAAACAEAAAAjAixYgaMOy89oM6gAAAABJRU5ErkJggg==";
+        executable(
+            &dir.dir.join("relay"),
+            &RELAY
+                .replace("aW1hZ2U=", RED)
+                .replace("private-result @/fake-file", "reference word: cedar"),
+        );
+        let progress = |event: Progress<'_>| {
+            if let Progress::Work(step) = event {
+                if step.key.starts_with("computer-") {
+                    eprintln!("{} {:?}", step.label, step.status);
+                }
+            }
+        };
+        let reply = tokio::time::timeout(
+            Duration::from_secs(100),
+            bot.respond_with_progress(request, &progress),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let text = reply.text.to_lowercase();
+        assert_eq!(
+            std::fs::read_to_string(dir.dir.join("relay.calls")).unwrap_or_default(),
+            "called\n"
+        );
+        assert!(text.contains("cedar"), "missing synthetic text");
+        assert!(
+            text.split(|c: char| !c.is_alphabetic()).any(|w| w == "red"),
+            "missing synthetic image color"
+        );
+    }
+
+    #[tokio::test]
+    async fn subscription_tools_reach_the_relay_and_return_images_privately() {
+        for name in ["agy", "antigravity", "gemini", "grok"] {
+            let (dir, bot, request) = fixture(name, "inspect this app");
+            let shown = Mutex::new(String::new());
+            let delta = Mutex::new(String::new());
+            let progress = |event: Progress<'_>| {
+                shown.lock().unwrap().push_str(&format!("{event:?}"));
+                if let Progress::Text(text) = event {
+                    delta.lock().unwrap().push_str(text);
+                }
+            };
+            let reply = bot.respond_with_progress(request, &progress).await.unwrap();
+            assert_eq!(reply.text, "done", "{name}");
+            if name != "gemini" {
+                assert_eq!(reply.input_tokens, Some(3));
+            }
+            assert_eq!(delta.into_inner().unwrap().trim_end(), "done");
+            let shown = shown.into_inner().unwrap();
+            assert!(shown.contains("Read app state"));
+            for secret in [
+                "private-result",
+                "private-field",
+                "fixture-grant",
+                "aW1hZ2U=",
+                PREFIX,
+            ] {
+                assert!(!shown.contains(secret), "leak from {name}");
+            }
+            let staged = std::fs::read_to_string(dir.dir.join(format!("{name}.staged"))).unwrap();
+            assert!(!Path::new(staged.trim()).exists());
+            let plain = bot.respond(TurnRequest::default(), &|_| {}).await.unwrap();
+            assert_eq!(plain.text, "no-grant");
+            assert_eq!(
+                std::fs::read_to_string(dir.dir.join("relay.calls")).unwrap(),
+                "called\n"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_during_a_pending_relay_call_cannot_start_a_follow_up() {
+        let (dir, bot, request) = fixture("agy", "wait on relay");
+        executable(
+            &dir.dir.join("relay"),
+            &RELAY.replace(
+                "echo called >> \"$0.calls\"",
+                "echo called >> \"$0.calls\"; sleep 30",
+            ),
+        );
+        let running = bot.respond(request, &|_| {});
+        tokio::pin!(running);
+        let stop = async {
+            while !dir.dir.join("relay.calls").is_file() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            bot.cancel_active_turn().await.unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(running, stop)
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.dir.join("relay.calls")).unwrap(),
+            "called\n"
+        );
+        assert!(!dir.dir.join("agy.staged").exists());
+    }
+
+    #[tokio::test]
+    async fn off_and_review_turns_discard_an_incoming_grant() {
+        for name in ["agy", "grok"] {
+            let (dir, mut bot, mut request) = fixture(name, "disabled");
+            bot.computer = request.computer.clone();
+            assert!(bot.bridges_computer());
+            assert!(!bot.clone().with_mcp_disabled().bridges_computer());
+            assert!(!bot.clone().with_tools_disabled().bridges_computer());
+            let review = bot.for_review(&mut request);
+            assert!(!review.bridges_computer());
+            assert!(request.computer.is_none());
+            assert!(!dir.dir.join("relay.calls").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_private_sign_in_failure_shows_only_the_local_hint() {
+        let (dir, bot, request) = fixture("grok", "login");
+        executable(
+            &dir.dir.join("grok"),
+            "#!/bin/sh\necho 'run grok login, PRIVATE_DETAIL' >&2\nexit 1\n",
+        );
+        let error = bot.respond(request, &|_| {}).await.unwrap_err().to_string();
+        assert!(error.contains("grok login"));
+        assert!(!error.contains("PRIVATE_DETAIL"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn isolated_agy_assistant_reads_accessibility_without_file_tools() {
+        let (dir, bot, request) = fixture("agy", "read this app");
+        let mut bot = bot.with_computer_tools_only();
+        bot.isolation = Some(std::sync::Arc::new(
+            crate::gateway_sandbox::Isolation::new(&Backend::Scripted { lines: vec![] }).unwrap(),
+        ));
+        let notice = AtomicBool::new(false);
+        let reply = bot
+            .respond_with_progress(request, &|event| {
+                if matches!(event,Progress::Work(step) if step.key=="computer-text-only") {
+                    notice.store(true, Ordering::Relaxed);
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply.text, "text-only");
+        assert!(notice.load(Ordering::Relaxed));
+        assert_eq!(
+            std::fs::read_to_string(dir.dir.join("relay.calls")).unwrap(),
+            "text-only\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_stream_never_executes_a_call() {
+        let (dir, bot, request) = fixture("agy", "truncate-stream");
+        let error = bot
+            .respond(request, &|_| panic!("leaked a partial call"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Incomplete"));
+        assert!(!dir.dir.join("relay.calls").exists());
+    }
+
+    #[tokio::test]
+    async fn vision_refusal_does_not_repeat_computer_actions() {
+        for name in ["agy", "grok"] {
+            let (dir, bot, request) = fixture(name, "reject-picture");
+            let error = bot.respond(request, &|_| {}).await.unwrap_err();
+            assert!(error.to_string().contains("screenshots"));
+            assert_eq!(
+                std::fs::read_to_string(dir.dir.join("relay.calls")).unwrap(),
+                "called\n"
+            );
+        }
+    }
+}

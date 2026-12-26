@@ -332,6 +332,12 @@ impl EventReader {
     pub(crate) fn has_computer_content(&self)->bool {self.computer_content}
     pub(crate) fn has_native_action(&self)->bool {self.native_action}
 
+    /// Streaming deltas alone never authorize a computer call. Plain Gemini
+    /// prints its final answer directly and is checked at successful exit.
+    pub(crate) fn complete_response(&self) -> bool {
+        self.format == OutputFormat::Text || (self.turn_over && self.final_text.as_deref().is_some_and(|s| !s.trim().is_empty()))
+    }
+
     pub(crate) fn streamed(&self) -> &str {
         &self.streamed
     }
