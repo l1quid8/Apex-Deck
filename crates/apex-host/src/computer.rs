@@ -1613,12 +1613,12 @@ mod tests {
 
     #[test]
     fn helper_identity_and_socket_follow_active_channel() {
-        #[cfg(feature = "dev-computer-use")]
+        #[cfg(any(feature = "dev-computer-use", feature = "apexdriver-dev"))]
         let (expected_id, expected_folder) = (
             "dev.apexdeck.unified-computer-use.dev",
             "Apex Unified Computer Use Dev",
         );
-        #[cfg(not(feature = "dev-computer-use"))]
+        #[cfg(not(any(feature = "dev-computer-use", feature = "apexdriver-dev")))]
         let (expected_id, expected_folder) = (
             apex_provenance::channel::HELPER_ID,
             apex_provenance::channel::HELPER_FOLDER,

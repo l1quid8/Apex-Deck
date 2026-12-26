@@ -142,7 +142,10 @@ function ApexDriverLauncher({ onError }: { onError?: (message: string) => void }
     try {
       if (!await window.apexDeck?.apexDriver?.reveal()) throw new Error();
     } catch {
-      onError?.("Couldn’t open ApexDriver. Check that the signed Preview is installed in Applications.");
+      // The dev build's page comes from the Vite server, the installed one's from app://deck.
+      onError?.(window.location.protocol === "http:"
+        ? "Couldn’t open ApexDriver Dev. It may still be building. Check the terminal running desktop:dev."
+        : "Couldn’t open ApexDriver. Check that the signed Preview is installed in Applications.");
     } finally {
       setOpening(false);
     }

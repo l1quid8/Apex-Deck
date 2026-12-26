@@ -9,6 +9,7 @@ import * as devTest from './dev-test/profile.mjs';
 import { createServer } from 'vite';
 import { developmentDataDir, developmentHostDataDir } from './sidecar.mjs';
 import { electronApp, ensureVerifiableSignature } from './devElectronSignature.mjs';
+import { startDriverDev, usesDevDriver } from './driverDev.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 if (process.platform === 'win32') {
@@ -48,12 +49,9 @@ if (['darwin', 'win32'].includes(process.platform) && fs.existsSync(hmrBin) && u
   env.APEX_DAEMON_BIN = devTest.daemon;
 }
 ensureVerifiableSignature(electronApp(electron));
+// The sidebar's ApexDriver icon opens the app built from this checkout (driverDev.mjs).
 let stopDriver;
-if (env.APEX_DRIVER_HMR === '1') {
-  const { allowCompanion, startDriverDev } = await import('../scripts/driver-dev.mjs');
-  if (!allowCompanion(env, repo)) throw new Error('Driver Dev needs the isolated macOS Dev-HMR profile.');
-  stopDriver = startDriverDev();
-}
+if (usesDevDriver({ dataDir: env.APEX_DECK_DATA_DIR, binary: env.APEX_DAEMON_BIN, repo })) stopDriver = startDriverDev(repo);
 const app = spawn(electron, ['.'], { stdio: 'inherit', env });
 if (stopDriver) {
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {

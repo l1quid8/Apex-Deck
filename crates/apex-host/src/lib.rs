@@ -119,6 +119,10 @@ pub const TEST_SUPPORT_COMPILED: bool = cfg!(feature = "test-support");
 /// Production builds, and `cargo test -p apex-host-production-check`, must see false.
 pub const DEV_HMR_COMPILED: bool = cfg!(feature = "dev-hmr");
 
+/// True only when this build answers ApexDriver Dev instead of the installed ApexDriver.
+/// Production builds, and `cargo test -p apex-host-production-check`, must see false.
+pub const APEXDRIVER_DEV_COMPILED: bool = cfg!(feature = "apexdriver-dev");
+
 /// Held by any test that saves keys. `apex_adapters::keys` keeps one store for
 /// the whole process, and tests run in parallel inside it.
 #[cfg(test)]
@@ -147,6 +151,3 @@ pub fn read_device_registry(data: &std::path::Path) -> std::io::Result<Vec<u8>> 
 pub fn write_device_registry(data: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     authority_file::write(&data.join("devices.json"), bytes)
 }
-
-#[cfg(all(target_os = "macos", debug_assertions, feature = "driver-practice", not(feature = "dev-computer-use")))]
-pub use apex_driver::practice::serve_practice;

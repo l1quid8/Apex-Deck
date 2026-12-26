@@ -1,4 +1,4 @@
-#if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+#if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
 import AppKit
 import SpikeCore
 
@@ -54,9 +54,6 @@ enum LiveItemOpening {
   static func perform(_ transfer: Transfer, editor: LiveItemEditor, request: LiveItemRequest,
     source t: WindowTarget, list: LiveItemReader.List, exempt: [CGRect], ax: Accessibility,
     latch: Latch, id: String, epoch: UInt64, check: () throws -> Void) throws -> Bool {
-    #if APEX_DRIVER_PRACTICE
-    throw Refusal("target_changed")
-    #else
     let owner = t.app.processIdentifier
     let transition = LiveItemTransition(source:owner,target:editor.pid)
     let workspace = NSWorkspace.shared
@@ -135,7 +132,6 @@ enum LiveItemOpening {
     try live()
     guard done, state() == .arrived else { throw Refusal("target_changed") }
     return true
-    #endif
   }
 }
 #endif

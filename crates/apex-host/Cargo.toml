@@ -49,10 +49,7 @@ dev-computer-use = []
 # Debug-only local Dev HMR backend for the dedicated unprivileged Dev-HMR store.
 # Never enabled in default, release, or packaged builds.
 dev-hmr = []
-driver-practice = ["dev-hmr", "apexdriver-preview"]
-
-# Separate native practice process. No daemon listener or installed transport.
-[[bin]]
-name = "apexdriver-practice"
-path = "src/driver_practice.rs"
-required-features = ["driver-practice"]
+# ApexDriver Dev for `npm run desktop:dev` on macOS: the real coordinator with the dev
+# app and the dev helper as its only peers. It includes what dev-computer-use does; that
+# feature alone has no ApexDriver. Debug-only, through dev-hmr and apex-provenance.
+apexdriver-dev = ["apexdriver-preview", "dev-hmr", "apex-provenance/apexdriver-dev"]

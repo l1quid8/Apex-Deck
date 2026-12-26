@@ -92,6 +92,24 @@ test('missing, redirected, and incorrectly signed apps fail closed', async () =>
   assert.match(command[1].join(' '), /--strict .*dev\.apexdeck\.driver.*75N5HW62JH.*ApexDriverPreview/);
 });
 
+test('a checkout opens its own app from its own page, and asks before switching backends', async () => {
+  let ready = true;
+  const f = fixture({ page: 'http://localhost:5173/', bundle: '/r/target/driver-dev/ApexDriver Dev.app',
+    present: async () => true, verify: async () => true, prepare: async entry => { f.calls.push(entry.host); return ready; } });
+  assert.equal(await f.available(f.event), false, 'the packaged page is not the dev page');
+  assert.equal(await f.reveal(f.event), false);
+  f.event.senderFrame.url = 'http://localhost:5173/';
+  assert.equal(await f.available(f.event), true);
+  assert.equal(await f.reveal(f.event), true);
+  assert.deepEqual(f.calls, ['local', ['/usr/bin/open', '-g', '/r/target/driver-dev/ApexDriver Dev.app']]);
+  for (const [answer, result] of [['cancelled', true], [false, false]]) {
+    f.calls.length = 0;
+    ready = answer;
+    assert.equal(await f.reveal(f.event), result);
+    assert.deepEqual(f.calls, ['local'], 'nothing opens');
+  }
+});
+
 test('preload offers only argument-free reveal and availability on Mac main frames', async () => {
   const source = readFileSync(new URL('../desktop/preload.cjs', import.meta.url), 'utf8');
   const calls = [];

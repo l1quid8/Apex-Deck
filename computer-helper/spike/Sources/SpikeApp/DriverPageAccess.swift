@@ -1,4 +1,4 @@
-#if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+#if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
 import AppKit
 
 /// One ApexDriver session's hold on UCU's `ElectronAccess`: Electron apps (Deck, Slack, VS Code) and

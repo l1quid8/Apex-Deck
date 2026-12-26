@@ -309,11 +309,7 @@ final class IslandController {
     var paused: Bool { model.phase == .paused }
     var liveMedia: Bool { voiceMode == .live }
     var audioLabel: String { liveMedia ? "Screen and microphone to Gemini Live" : model.audioLabel }
-    #if APEX_DRIVER_PRACTICE
-    var target: String { "Dev" }
-    #else
     var target: String { model.target ?? "Preview" }
-    #endif
     var isLive: Bool { model.isLive }
 
     func observe(_ handler: @escaping () -> Void) { changed = handler }
@@ -340,16 +336,6 @@ final class IslandController {
 
     /// A host event (C3). Order is preserved by the main actor hop.
     func handle(_ event: RuntimeEvent) {
-        #if APEX_DRIVER_PRACTICE
-        switch event {
-        case .phase(let phase): NSLog("[Driver Dev] phase %@", String(describing: phase))
-        case .shelf(let message): NSLog("[Driver Dev] shelf %@", String(describing: message.kind))
-        case .confirm: NSLog("[Driver Dev] cue")
-        case .confirmCleared(_, let outcome): NSLog("[Driver Dev] cue %@", String(describing: outcome))
-        case .takeover(let reason): NSLog("[Driver Dev] takeover %@", String(describing: reason))
-        case .ended(let reason): NSLog("[Driver Dev] ended %@", String(describing: reason))
-        }
-        #endif
         let wasTyping = model.canBecomeKey
         // Only the cleared cue immediately followed by its acting phase
         // may request a readback. An echo has no approval semantics.
@@ -563,90 +549,19 @@ final class IslandController {
     }
     func openText() {
         guard !liveMedia, !busy, model.canOpenText else { return }
-        #if DEBUG
-        // An explicit tap on the Dev keyboard can bring back its practice
-        // window. Never reclaim focus on submission or replay a blocked draft.
-        pendingKeyboard?.cancel()
-        if let focusPractice, let front = practiceIsFront, !front() {
-            focusPractice()
-            // AppKit can finish activating the child after makeKeyAndOrderFront
-            // and take the keyboard back. Only open once activation has settled.
-            if !front() {
-                pendingKeyboard = Task { [weak self] in
-                    let deadline = ContinuousClock.now + .milliseconds(500)
-                    while !front(), ContinuousClock.now < deadline {
-                        do { try await Task.sleep(for: .milliseconds(15)) } catch { return }
-                    }
-                    guard !Task.isCancelled, let self, !busy, model.canOpenText else { return }
-                    if front() {
-                        beginTyping()
-                    } else {
-                        model.showNotice("Click the practice window, then the keyboard.")
-                        refresh()
-                    }
-                }
-                return
-            }
-        }
-        #endif
-        beginTyping()
-    }
-    private func beginTyping() {
         speechGeneration &+= 1
         voice.textBegan()
         if [.held, .thinking, .acting].contains(model.phase) { auxiliary(.typing) }
         apply(model.openText())
     }
-    #if DEBUG
-    // Only the offline runtime sets these. A local plan can arm a cue before
-    // the key-up for the Return that sent the goal. Keep the editor until
-    // release, rather than exempting any input from the helper's takeover rule.
-    @ObservationIgnored var practiceIsFront: (() -> Bool)?
-    @ObservationIgnored var focusPractice: (() -> Void)?
-    @ObservationIgnored private var pendingKeyboard: Task<Void, Never>?
-    @ObservationIgnored var practiceReturnDown: (() -> Bool)?
-    @ObservationIgnored private var pendingSubmit: Task<Void, Never>?
-    #endif
 
     func updateDraft(_ value: String) {
-        #if DEBUG
-        if draft != value { pendingSubmit?.cancel() }
-        #endif
         model.updateDraft(value)
     }
     func submitDraft() {
         // The session ended while they typed. This Return sends nothing and gives the keyboard back.
         guard model.isLive else { dismissText(); return }
         guard !busy, model.canSubmitDraft else { return }
-        #if DEBUG
-        pendingSubmit?.cancel()
-        if let down = practiceReturnDown, down() {
-            pendingSubmit = Task { [weak self] in
-                let deadline = ContinuousClock.now + .seconds(2)
-                while down() {
-                    guard ContinuousClock.now < deadline else { return }
-                    do { try await Task.sleep(for: .milliseconds(10)) } catch { return }
-                }
-                guard !Task.isCancelled else { return }
-                self?.sendDraft()
-            }
-            return
-        }
-        #endif
-        sendDraft()
-    }
-
-    private func sendDraft() {
-        guard !busy, model.canSubmitDraft else { return }
-        #if DEBUG
-        if practiceIsFront?() == false {
-            voice.textEnded()
-            _ = model.dismissText()
-            model.showNotice("Draft saved · Reopen the keyboard.")
-            refresh()
-            return
-        }
-        #endif
         voice.textEnded()
         apply(model.submitDraft())
     }
@@ -742,16 +657,13 @@ final class IslandController {
     }
 
     private func fail(_ error: Error) {
-        #if APEX_DRIVER_PRACTICE
-        NSLog("[Driver Dev] Session failed in %@ (%@)", String(describing: model.phase), String(describing: error))
-        #endif
         let message: String
         switch error as? InstalledRuntime.Failure {
         case .disabled:
             previewDisabled = true
             message = "Turn on Preview in the menu bar."
         case .busy: message = "Desktop busy. Try again when it’s free."
-        case .untrusted: message = "Couldn’t verify Apex Deck. Reinstall it."
+        case .untrusted: message = DriverBuild.dev ? "Couldn’t verify the dev backend. Restart desktop:dev." : "Couldn’t verify Apex Deck. Reinstall it."
         case .unavailable: message = IslandModel.recovery
         case .invalidReply: message = "Unexpected reply. Check for an Apex Deck update."
         default: message = "Preview disconnected. Open it again to retry."
@@ -765,9 +677,6 @@ final class IslandController {
     /// by this Preview protocol. Only text entry consumes a local Escape.
     @discardableResult
     func escapePressed(at now: ContinuousClock.Instant = .now) -> Bool {
-        #if DEBUG
-        pendingKeyboard?.cancel()
-        #endif
         guard model.doubleEscapeStops else { return false }
         let typing = model.canBecomeKey
         if let lastEscape, now - lastEscape < .milliseconds(400) {
@@ -780,15 +689,6 @@ final class IslandController {
     }
 
     private func refresh() {
-        #if DEBUG
-        // A phase change (including takeover or Stop) supersedes activation.
-        pendingKeyboard?.cancel()
-        pendingKeyboard = nil
-        if !model.canBecomeKey {
-            pendingSubmit?.cancel()
-            pendingSubmit = nil
-        }
-        #endif
         // A box the person has already left takes nothing more once its session is over.
         if model.canBecomeKey, !model.isLive, boxHasKeys?() == false { _ = model.dismissText() }
         retract?.cancel()

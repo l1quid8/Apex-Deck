@@ -1,4 +1,4 @@
-#if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+#if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
 import AppKit
 import Security
 
@@ -24,9 +24,6 @@ struct LiveItemEditor: Equatable {
   }
 
   static func resolve(_ request: LiveItemRequest, selection: LiveItemLocation) -> Self? {
-    #if APEX_DRIVER_PRACTICE
-    return nil
-    #else
     guard request.action == .openDocument, let name = request.application,
       let file = LiveItemFile(selection), selection.parts.last == request.name,
       let exact = try? AppDirectory.resolve(name).get(),
@@ -50,7 +47,6 @@ struct LiveItemEditor: Equatable {
     let editor = Self(application:app,bundle:exact.bundle,installed:url,pid:app.processIdentifier,
       launch:launch,file:file)
     return editor.valid && editor.empty ? editor : nil
-    #endif
   }
 
   var live: Bool {

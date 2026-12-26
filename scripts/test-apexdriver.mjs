@@ -33,10 +33,11 @@ const suites = [
     /testValueOnlyWithReplaceFieldAndRulesAreEnforced.*passed/],
 ]
 if (full) {
-  suites.push(['Dev build', [process.execPath, 'scripts/driver-dev.mjs', '--build-only']])
-  suites.push(['Dev reload', [process.execPath, '--test', 'tests/driver-dev.test.mjs']])
-  suites.push(['Practice', [...cargo, 'apex-host', '--features', 'driver-practice', '--lib', 'apex_driver::practice::'],
-    /practice_is_exact_and_only_proposes_one_effect .* ok/, /owner_loss_cancels_a_stalled_practice_reservation .* ok/])
+  suites.push(['Dev app', ['swift', 'test', '--package-path', 'apex-driver', '--scratch-path', 'target/driver-dev/test',
+    '-Xswiftc', '-DAPEXDRIVER_PREVIEW', '-Xswiftc', '-DAPEX_DRIVER_DEV', '--filter', 'DriverBuildTests'],
+    /devNamesOnlyDevPeersAndData.*passed/])
+  suites.push(['Dev launcher', [process.execPath, '--test', 'tests/driver-dev.test.mjs']])
+  suites.push(['Release trust', ['bash', 'scripts/check-driver-release.sh'], /PASS: release builds/])
   suites.push(['Planner', [...cargo, 'apex-adapters', '--test', 'live_decision'],
     /oracle_model_qualifies_as_supervised .* ok/])
 }

@@ -442,6 +442,18 @@ const windows = new Map();
 installApexDriver({
   ipcMain, deckWindow, windows,
   enabled: process.platform === 'darwin' && app.isPackaged && channel.name === 'stable' && !devUrl && !dataDir,
+  // `npm run desktop:dev` opens the ApexDriver built from this checkout. The file isn't in a packaged app.
+  ...(process.platform === 'darwin' && !app.isPackaged && devUrl ? (await import('./driverDev.mjs')).devLauncher({
+    repo, page: devUrl, dataDir, binary: bin,
+    ask: async entry => (await dialog.showMessageBox(entry.win, {
+      type: 'question',
+      message: 'Restart the dev backend?',
+      detail: 'ApexDriver Dev needs the backend built from your newest code. Agents working in this dev build stop. The installed Apex Deck keeps running.',
+      buttons: ['Restart and Open', 'Not Now'], defaultId: 0, cancelId: 1,
+    })).response === 0,
+    // A window that reconnected first may have started one while the old backend still held the data.
+    restart: () => ensureLocal().catch(() => ensureLocal()),
+  }) : {}),
 });
 
 // Generated code lives in a dedicated host/session, never in the chat renderer.
