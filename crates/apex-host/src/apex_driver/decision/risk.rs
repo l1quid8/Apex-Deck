@@ -1112,7 +1112,6 @@ fn typing(rules: &[Rules], verb: &Verb, e: Option<&Element>, scene: &Scene<'_>) 
 pub(super) fn judge(rules: &[Rules], verb: &Verb, target: Option<&Element>, scene: &Scene<'_>, id: &str) -> Verdict {
     match (verb, target) {
         (Verb::Click { .. } | Verb::ClickAt { .. }, Some(e)) => press(rules, e, scene, id),
-        (Verb::OpenItem { .. }, Some(e)) => open_item(rules, e),
         (Verb::Scroll { .. } | Verb::ScrollAt { .. }, _) => Risk::Routine.into(),
         (Verb::PressKey { keys }, _) => {
             let verdict = key(rules, keys, scene);
@@ -1123,11 +1122,19 @@ pub(super) fn judge(rules: &[Rules], verb: &Verb, target: Option<&Element>, scen
     }
 }
 
-/// Opening a listed item, by the name it shows. Showing a folder or a document changes nothing; anything else opening does
-/// (a program, an installer) needs their word.
-fn open_item(rules: &[Rules], e: &Element) -> Verdict {
+/// Files that are only shown when they open. Never one that runs, installs, mounts or unpacks something.
+const SHOWN: &[&str] = &["pdf", "txt", "md", "rtf", "rtfd", "doc", "docx", "xls", "xlsx", "csv", "ppt", "pptx", "pages", "numbers", "key", "odt", "ods", "epub", "png", "jpg", "jpeg",
+    "gif", "heic", "webp", "tiff", "tif", "bmp", "svg", "mp3", "m4a", "wav", "aiff", "flac", "mp4", "mov", "m4v", "json", "log", "eml", "ics", "vcf"];
+/// What a list's Kind column calls a folder.
+const FOLDERS: &[&str] = &["folder", "ordner", "carpeta", "dossier", "cartella", "pasta", "map", "mappe", "mapp"];
+
+/// Opening a listed file by the name it shows; `words`: what else its row says. Showing a folder or a document changes
+/// nothing. Anything else (a program, an installer, a name that doesn't say) needs their word.
+pub(super) fn open_item(rules: &[Rules], e: &Element, words: &[String]) -> Verdict {
     if rules.iter().any(|r| r.rules_out(&e.label)) { return Risk::Never(RULED_OUT).into() }
-    if e.actions.iter().any(|a| matches!(a.as_str(), "open_folder" | "open_document")) { return Risk::Routine.into() }
+    let kind = e.label.rsplit_once('.').map(|(_, end)| end.trim().to_lowercase());
+    let folder = kind.is_none() && words.iter().any(|w| w.trim() != e.label && FOLDERS.contains(&w.trim().to_lowercase().as_str()));
+    if folder || kind.is_some_and(|k| SHOWN.contains(&k.as_str())) { return Risk::Routine.into() }
     let named = rules.iter().any(|r| r.asks.tells(&["open", "launch", "start", "run", "play", "view", "show", "read"]) && r.named(&e.label, false));
     if named { Verdict::asked("open", true) } else { Risk::Never(NOT_ASKED).into() }
 }
@@ -1281,15 +1288,14 @@ mod tests {
             ("tab", None, Caret::In("e1".into()), true), ("tab", None, note(), false), ("end", None, Caret::In("e1".into()), true)] {
             assert_eq!(!never(key("tidy my files", keys, bundle, caret.clone())), goes, "{keys} {caret:?}");
         }
-        let item = |request: &str, name: &str, how: &str| {
-            let e = Element { actions: vec![how.into()], ..el("AXImage", name, None) };
-            at(&[request], &Verb::OpenItem { target: "e1".into() }, Some(&e), None, Caret::Unknown, vec![], false)
-        };
-        assert_eq!(item("find the receipt in there", "Receipts", "open_folder"), Risk::Routine);
-        assert_eq!(item("find the receipt in there", "April.pdf", "open_document"), Risk::Routine);
-        assert!(never(item("find the receipt in there", "Installer", "open")), "a program nobody named");
-        assert_eq!(item("open the Installer", "Installer", "open"), Risk::Asked);
-        assert!(never(item("find the receipt but don't open April", "April", "open_folder")));
+        let item = |request: &str, name: &str, kind: &str| open_item(&heard(&[request]), &el("AXRow", name, None), &[name.into(), "Yesterday".into(), kind.into()]).risk;
+        assert_eq!(item("find the receipt in there", "Receipts", "Folder"), Risk::Routine);
+        assert_eq!(item("find the receipt in there", "April.pdf", "PDF document"), Risk::Routine);
+        for (name, kind) in [("Installer", "Application"), ("Setup.pkg", "Installer package"), ("run.command", "Terminal shell script"), ("Folder", ""), ("Tool.app", "Folder"), ("Archive.zip", "ZIP archive")] {
+            assert!(never(item("find the receipt in there", name, kind)), "{name}");
+        }
+        assert_eq!(item("open the Installer", "Installer", "Application"), Risk::Asked);
+        assert!(never(item("find the receipt but don't open April", "April", "Folder")));
     }
 
     #[test]

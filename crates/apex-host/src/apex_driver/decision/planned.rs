@@ -332,22 +332,8 @@ fn resolve(verb: Verb, obs: &Observation, said: &Said) -> Result<Step, String> {
     let mut literal = None;
     let (verb, target) = match verb {
         Verb::Click { target } => { let e = listed(&target)?; (Verb::Click { target }, Some(e)) }
-        Verb::OpenItem { target } => {
-            let e = listed(&target)?;
-            let opens = |x: &Element| x.actions.iter().any(|a| matches!(a.as_str(), "open" | "open_folder" | "open_document"));
-            let [left, top, w, h] = e.frame;
-            // A row is opened through the one thing in it that opens.
-            let mut within = obs.elements.iter().filter(|x| x.enabled && opens(x) && {
-                let (cx, cy) = (x.frame[0].saturating_add(x.frame[2] / 2), x.frame[1].saturating_add(x.frame[3] / 2));
-                left <= cx && cx < left.saturating_add(w) && top <= cy && cy < top.saturating_add(h)
-            });
-            let e = match (opens(&e), within.next(), within.next()) {
-                (true, ..) => e,
-                (false, Some(one), None) => one.clone(),
-                _ => return Err("That can't be opened this way, so nothing was done. Click it, or open it the way the app does.".into()),
-            };
-            (Verb::OpenItem { target: e.element_ref.clone() }, Some(e))
-        }
+        // Checked here, done as a click and a key ([`opening`]).
+        Verb::OpenItem { target } => { let e = listed(&target)?; (Verb::Click { target }, Some(e)) }
         Verb::NewLine => {
             if !focused(obs).is_some_and(|e| e.lines) {
                 return Err("The cursor isn't in text that takes a new line, so nothing was done. Click in the text first.".into());
@@ -422,11 +408,6 @@ fn resolve(verb: Verb, obs: &Observation, said: &Said) -> Result<Step, String> {
                 None => format!("Click {kind} whose name I can't show?"),
             }, format!("Clicked {} {seen}", role.trim_start_matches("AX")))
         }
-        Verb::OpenItem { .. } => {
-            let name = Some(&item).filter(|n| !n.is_empty()).map(|n| quoted(n));
-            ("Opening it".into(), name.as_ref().map_or("Open something whose name I can't read?".into(), |n| format!("Open {n}?")),
-             format!("Opened {}", name.unwrap_or_else(|| "an item with no name".into())))
-        }
         Verb::TypeText { .. } if literal.as_deref() == Some("\n") =>
             ("Starting a new line".into(), format!("Start a new line{}?", lands(obs)), "Started a new line".into()),
         Verb::Scroll { direction, .. } => {
@@ -454,12 +435,38 @@ fn resolve(verb: Verb, obs: &Observation, said: &Said) -> Result<Step, String> {
     Ok(Step { verb, target, item, literal, doing, ask, done })
 }
 
+/// How far opening a Finder item has come.
+enum Opening {
+    /// It is the one thing selected: ⌘↓ opens it, as the person would.
+    Open,
+    /// It has to be selected first.
+    Select,
+}
+
+/// How to open `target`, shown in a Finder window: selected with a click, then opened with the key for it. Whatever is
+/// selected is what the key opens, so it goes only while the look, or the click right before, says that is this item.
+fn opening(obs: &Observation, target: &str, finder: bool, picked: Option<&str>) -> Result<(Opening, String), String> {
+    let e = obs.elements.iter().find(|e| e.element_ref == target).ok_or("That ref isn't in the current list, so nothing was done.")?;
+    if !finder { return Err("Only items in a Finder window can be opened this way, so nothing was done. Open it the way this app does.".into()) }
+    let name = called(obs, e).to_string();
+    if name.is_empty() || e.sidebar { return Err("That isn't an item with a name in this folder, so nothing was done. Click it instead.".into()) }
+    let chosen: Vec<&str> = obs.elements.iter().filter(|x| x.selected && !x.sidebar).map(|x| called(obs, x)).collect();
+    // A row and its cell both say they are selected.
+    let mine = |n: &&str| *n == name;
+    let ready = if chosen.is_empty() { picked.is_some_and(|p| p.starts_with(&name)) } else { chosen.iter().all(mine) };
+    // Two items of one name: only the one on this row counts.
+    let twins = obs.elements.iter().filter(|x| x.selected && !x.sidebar && called(obs, x) == name).any(|x| {
+        let (top, bottom) = (e.frame[1], e.frame[1] + e.frame[3]);
+        x.frame[1] >= bottom || x.frame[1] + x.frame[3] <= top
+    });
+    Ok((if ready && !twins { Opening::Open } else { Opening::Select }, name))
+}
+
 /// The same act on the same thing, however it was aimed: in the same place, and by name alone. A key or typing at the
 /// cursor acts on whatever has the keyboard, so the Return that ends a name is not the one that began it.
 fn act_id(step: &Step, obs: &Observation) -> (String, String) {
     let on = step.target.as_ref().or_else(|| focused(obs).filter(|_| hands_on(&step.verb)));
     let what = match &step.verb {
-        Verb::OpenItem { .. } => "open".to_string(),
         Verb::Click { .. } | Verb::ClickAt { .. } => "click".to_string(),
         Verb::Scroll { direction, .. } => format!("scroll {direction:?}"),
         Verb::PressKey { keys } => format!("key {keys}"),
@@ -792,6 +799,8 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
     let mut hands = Hands::Kept;
     // The document this task just opened, and the windows there were before it.
     let mut opened: Option<(String, Desk)> = None;
+    // The Finder item clicked to open it, until the key for that has gone.
+    let mut selecting: Option<String> = None;
     let mut acted = false;
     // When the last step changed what is on the screen: a wait counts from there.
     let mut shown: Option<Instant> = None;
@@ -1121,6 +1130,34 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         }
         let screen = fingerprint(&observation);
         let wanted = verb.clone();
+        // "Open this" is a click that selects it and then the key that opens what is selected, each judged and looked at
+        // by itself. The name decides whether it may be opened at all, before anything is touched.
+        let mut opens: Option<(Opening, Element, Vec<String>)> = None;
+        if let Verb::OpenItem { target } = &verb {
+            let (finder, picked) = {
+                let core = run.core.lock().unwrap();
+                (core.target_bundle.as_deref() == Some("com.apple.finder"), core.plan.picked.clone())
+            };
+            match (opening(&observation, target, finder, picked.as_deref()), super::find_element(&observation, target)) {
+                // One click is enough to select it. A list that keeps something else selected isn't clicked again and again.
+                (Ok((Opening::Select, name)), _) if selecting.as_ref() == Some(&name) => {
+                    (selecting, stuck) = (None, stuck + 1);
+                    queue.clear();
+                    refuse(&format!("{} was clicked, but something else is still selected, so nothing was opened.", quoted(&name)), "not_selected");
+                    rejected += 1;
+                    continue;
+                }
+                (Ok((how, name)), Some(e)) => {
+                    let words = row_words(&observation, e).iter().map(|w| w.to_string()).collect();
+                    let item = Element { label: name, value: None, ..e.clone() };
+                    let next = match how { Opening::Open => Verb::PressKey { keys: "cmd+down".into() }, Opening::Select => Verb::Click { target: target.clone() } };
+                    opens = Some((how, item, words));
+                    verb = next;
+                }
+                (Err(why), _) => { queue.clear(); refuse(&why, "step_unusable"); rejected += 1; continue }
+                _ => { queue.clear(); refuse("That ref isn't in the current list, so nothing was done.", "step_unusable"); rejected += 1; continue }
+            }
+        }
         let mut step = match resolve(verb, &observation, &said) {
             Ok(step) => step,
             Err(why) => { queue.clear(); refuse(&why, "step_unusable"); rejected += 1; continue }
@@ -1137,15 +1174,23 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         };
         let scene = Scene { obs: &observation, bundle: bundle.as_deref(), caret: &caret, typed: typed_before,
             wrote: wrote.as_ref().filter(|(w, _)| *w == window).map(|(_, b)| b.as_str()), done: &done, follows, picked: picked.as_deref() };
-        // An item is opened by the name it shows, which may be written beside it.
-        let titled = step.target.as_ref().filter(|_| matches!(step.verb, Verb::OpenItem { .. })).map(|e| Element { label: step.item.clone(), ..e.clone() });
         // A list's row often has no name of its own: the words in it say what a press picks.
         let words = step.target.as_ref().filter(|_| matches!(step.verb, Verb::Click { .. } | Verb::ClickAt { .. }))
             .map(|e| row_words(&observation, e)).unwrap_or_default();
         let (mut verdict, mut pressed) = match &step.target {
             Some(e) if !words.is_empty() => { let (verdict, why) = risk::row(&said.rules, e, &words, &scene, &id); (verdict, Some(why)) }
-            target => (risk::judge(&said.rules, &step.verb, titled.as_ref().or(target.as_ref()), &scene, &id), None),
+            target => (risk::judge(&said.rules, &step.verb, target.as_ref(), &scene, &id), None),
         };
+        if let Some((how, item, words)) = &opens {
+            let open = risk::open_item(&said.rules, item, words);
+            // Selecting it is harmless, and useless when it may not be opened.
+            if matches!(how, Opening::Open) || matches!(open.risk, Risk::Never(_)) { (verdict, pressed) = (open, None) }
+            if matches!(how, Opening::Open) {
+                step.doing = "Opening it".into();
+                step.done = format!("Opened {}", quoted(&item.label));
+                step.item = item.label.clone();
+            }
+        }
         if risk::app_out(&said.rules, &observation.app) { verdict = Verdict::from(Risk::Never("the person said not to use that app")) }
         // A row or group is pressed at its middle, where a control of its own may sit: that one counts too.
         if let (Verb::Click { .. }, Some(e)) = (&step.verb, &step.target) {
@@ -1232,7 +1277,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         if let Some(name) = pressed.filter(|_| risk == Risk::Ask) {
             let holder = step.target.as_ref().map_or("", |e| e.label.trim());
             if !name.is_empty() {
-                step.ask = format!("{} {}?", if matches!(step.verb, Verb::OpenItem { .. }) { "Open" } else { "Click" }, quoted(&name));
+                step.ask = format!("{} {}?", "Click", quoted(&name));
             } else if !holder.is_empty() {
                 step.ask = format!("Click the control in {}?", quoted(holder));
             }
@@ -1292,7 +1337,12 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         }
         if delivered {
             hands = hands.after(&step);
-            if let (Verb::OpenItem { .. }, Some(desk)) = (&step.verb, desk.clone()) {
+            // Selected: the same step again now opens it.
+            selecting = opens.as_ref().filter(|(how, ..)| matches!(how, Opening::Select)).map(|(_, item, _)| item.label.clone());
+            if selecting.is_some() {
+                queue.push_front(Next { verb: wanted.clone(), seen: observation.clone(), frame: frame_before, tries: 0, extra: false });
+            }
+            if let (Some((Opening::Open, ..)), Some(desk)) = (&opens, desk.clone()) {
                 opened = Some((step.item.clone(), Desk { image: None, ..desk }));
                 show_display = true;
             } else {

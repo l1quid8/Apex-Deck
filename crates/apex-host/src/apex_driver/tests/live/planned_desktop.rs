@@ -20,6 +20,11 @@ struct Mac {
     /// The window the last cue named, brought forward by `driver/navigate`.
     cued: Option<usize>,
     clicked: Vec<(usize, String)>,
+    /// Keys pressed, and what had been clicked last by then.
+    keys: Vec<(String, String)>,
+    /// The helper says which row is selected: whatever was clicked last, or this one whatever is clicked.
+    tells: bool,
+    stuck_on: Option<&'static str>,
     looks: i64,
     /// Every look shows a ticking clock.
     repaints: bool,
@@ -59,6 +64,10 @@ impl Mac {
             .map(|(i, label)| json!({"ref":format!("e{}", i + 1),"role":"AXRow","label":label,"enabled":true,
                 "frame":[1, 1 + 12 * i as i64 + shift, 50, 8],"value":null,"actions":["press"],"sidebar":self.bound == SETTINGS}))
             .collect();
+        if self.tells {
+            let last = self.stuck_on.map(str::to_string).or_else(|| self.clicked.last().map(|(_, l)| l.clone()));
+            for row in &mut list { if last.as_deref() == row["label"].as_str() { row["selected"] = json!(true) } }
+        }
         for (i, (_, label)) in self.clicked.iter().filter(|(w, _)| *w == self.bound).enumerate() {
             list.push(json!({"ref":format!("e{}", 20 + i),"role":"AXStaticText","label":format!("Selected {label}"),
                 "enabled":true,"frame":[1,70,50,8],"value":null,"actions":[]}));
@@ -135,6 +144,9 @@ impl Mac {
             "driver/act" => {
                 let stale = std::mem::take(&mut self.stale_once);
                 if !stale {
+                    if let Some(keys) = p["proposal"]["keys"].as_str() {
+                        self.keys.push((keys.into(), self.clicked.last().map(|(_, l)| l.clone()).unwrap_or_default()));
+                    }
                     let at = p["proposal"]["ref"].as_str().and_then(|r| r.strip_prefix('e')).and_then(|n| n.parse::<usize>().ok());
                     if let Some(label) = at.and_then(|n| WINDOWS[self.bound].5.get(n.wrapping_sub(1))) {
                         self.clicked.push((self.bound, label.to_string()));
@@ -263,6 +275,33 @@ async fn a_wait_is_remembered_and_the_step_after_it_follows_by_itself() {
     let seen = planner.seen.lock().unwrap();
     assert_eq!(seen.len(), 3, "one answer for the wait and the click");
     assert!(seen[2].contains("Waited 1 second on “Finder test”."), "{}", seen[2]);
+}
+
+/// "Open the report" in Finder is a click that selects it and the key that opens it, from one answer of the model.
+#[tokio::test]
+async fn a_file_is_selected_and_then_opened() {
+    let open = |n: usize| Verb::OpenItem { target: format!("e{n}") };
+    for (tells, stuck_on, opened) in [(false, None, true), (true, None, true), (true, Some("notes.txt"), false)] {
+        let (mut r, mac, planner) = start(move |m| { m.bound = FINDER; m.tells = tells; m.stuck_on = stuck_on }, None,
+            move |n, _| if n == 0 { vec![open(2)] } else { vec![done()] }).await;
+        goal(&mut r.app, "I need to see what's in the newer one of the two reports").await;
+        ends_once(&mut r).await;
+        let mac = mac.lock().unwrap();
+        assert_eq!(mac.clicked, [hit(FINDER, "report new.txt")], "{tells} {stuck_on:?}");
+        let want: Vec<(String, String)> = if opened { vec![("cmd+down".into(), "report new.txt".into())] } else { vec![] };
+        assert_eq!(mac.keys, want, "something else stays selected, so nothing is opened: {tells} {stuck_on:?}");
+        if opened {
+            assert_eq!(planner.calls.load(Ordering::SeqCst), 2);
+            assert!(planner.seen.lock().unwrap()[1].contains("Opened “report new.txt”"), "{:?}", planner.seen.lock().unwrap());
+        }
+    }
+    // Ruled out, or not in Finder: nothing is touched.
+    for (bound, text) in [(FINDER, "Look around in here but don't open the report"), (FONTS, "I'd like a closer look at Menlo please")] {
+        let (mut r, mac, _) = start(move |m| m.bound = bound, None, move |n, _| if n == 0 { vec![open(2)] } else { vec![done()] }).await;
+        goal(&mut r.app, text).await;
+        r.app.goal_over().await;
+        assert!(clicked(&mac).is_empty() && mac.lock().unwrap().keys.is_empty(), "{text}");
+    }
 }
 
 #[tokio::test]
