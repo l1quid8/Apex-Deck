@@ -1405,7 +1405,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     {homeEnabled && (homePage ? <HomePagePhone page={homePage} onClose={() => setHomePage(null)} />
       : <div className="al-home-toast"><AlfredToast /></div>)}
   </section></TaskViewContext.Provider>;
-  if (!homeEnabled || !personal || !alfredBackend) return conversation;
+  if (!homeEnabled || !personal || !alfredBackend) return <AlfredProvider disabled>{conversation}</AlfredProvider>;
   return <AlfredProvider lane={personal} backend={alfredBackend} phone={phone} machineName={personal.hostName}
     openThread={id => onAlfredThread?.(id)}
     openJob={(workspace, id) => openTask(projectTaskKey(assistant!.hostId, workspace, id))}

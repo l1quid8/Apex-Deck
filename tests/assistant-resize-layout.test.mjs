@@ -67,10 +67,12 @@ test('desktop assistant actions fit narrow screens and the latest reply stays ab
       const messages = Array.from({length:29}, (_,i) => ({
         id:'m'+i, role:i%2?'human':'assistant', kind:'chat', at:1700000000000+i, text:'Message '+i,
       }));
+      const backend = { onAssistantStream: async () => () => {} };
+      let online = false;
       const render = (ready, section = 'chat') => {
-        const personal = {name:'Alfred',hostName:'VPS',draftKey,ref,offline:!ready,
+        const personal = {name:'Alfred',hostName:'VPS',draftKey,ref,offline:!ready||!online,home:async()=>({}),
           assistant:ready ? {id:draftKey,hostId:'vps',name:'Alfred',tasks:[],events:[],messages:[...messages]} : undefined};
-        const chat = h(ApexAgentAll,{embedded:true,personal,personalLaneId:draftKey,draftKey,workspaces:[],monitors:[]});
+        const chat = h(ApexAgentAll,{embedded:true,personal,voiceBackend:online?backend:undefined,personalLaneId:draftKey,draftKey,workspaces:[],monitors:[]});
         flushSync(() => root.render(h(AssistantWorkspace,{key:draftKey,lane:personal,section,chat})));
       };
       if (delayed) { render(false); await settle(); }
@@ -84,6 +86,13 @@ test('desktop assistant actions fit narrow screens and the latest reply stays ab
           composer:form.height,reply:last.height,viewport:panel.clientHeight};
       };
       const initial = measure();
+      const input = document.querySelector('.assistant-thread-composer textarea');
+      input.focus();
+      online = true;
+      render(true);
+      await settle();
+      const connected = measure();
+      const keptFocus = panel.isConnected && document.activeElement === input;
       setAssistantComposerField(draftKey,'text','New line\\n'.repeat(10));
       await settle();
       const expanded = measure();
@@ -104,6 +113,10 @@ test('desktop assistant actions fit narrow screens and the latest reply stays ab
       panel.scrollTop -= 400;
       await settle();
       const reading = panel.scrollTop;
+      online = false;
+      render(true);
+      await settle();
+      const disconnected = panel.scrollTop;
       render(true, 'projects');
       await settle();
       render(true);
@@ -121,7 +134,7 @@ test('desktop assistant actions fit narrow screens and the latest reply stays ab
       const cleared = !workspace.style.getPropertyValue('--assistant-browser-bottom');
       render(true);
       await settle();
-      return {initial,expanded,updated,resized,returned,reading,reopened,after,cleared,draft:workspace.querySelector('textarea').value};
+      return {initial,connected,keptFocus,expanded,updated,resized,returned,reading,disconnected,reopened,after,cleared,draft:workspace.querySelector('textarea').value};
     };
   </script>`;
   const server = await createServer({cacheDir:path.join(temp,'vite'),server:{port:0}, logLevel:'error',
@@ -147,13 +160,15 @@ test('desktop assistant actions fit narrow screens and the latest reply stays ab
             menuClickable:true,shortened:true,alertsFit:true,transcriptFits:true,scrolled:true});
         }
         for (const delayed of [true,false]) {
-          const {initial,expanded,updated,resized,returned,reading,reopened,after,cleared,draft} = await run('checkPin('+delayed+')');
-          assert.ok(expanded.composer > initial.composer + 80);
+          const {initial,connected,keptFocus,expanded,updated,resized,returned,reading,disconnected,reopened,after,cleared,draft} = await run('checkPin('+delayed+')');
+          assert.equal(keptFocus,true,'connecting a cached desktop chat preserves keyboard focus');
+          assert.ok(expanded.composer > connected.composer + 80);
           assert.ok(updated.reply > expanded.reply + 80);
           assert.ok(resized.viewport < updated.viewport);
-          for (const sample of [initial,expanded,updated,resized,returned]) {
+          for (const sample of [initial,connected,expanded,updated,resized,returned]) {
             assert.ok(Math.abs(sample.gap) <= 1 && sample.overlap <= 1, JSON.stringify({delayed,sample}));
           }
+          assert.ok(Math.abs(disconnected-reading) <= 1,'losing the backend keeps the same message in view');
           assert.ok(reading > 0 && Math.abs(reopened-reading) <= 1, 'returning from Projects preserves the reader’s position');
           assert.ok(Math.abs(after-reading) <= 1, 'resizing and a new reply preserve the reader’s position');
           assert.equal(cleared,true);

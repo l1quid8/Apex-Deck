@@ -34,7 +34,7 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
       f.render();
     };
     const root=createRoot(document.getElementById('root'));
-    f.render=()=>root.render(React.createElement('div',{className:f.phone?'ph-app':f.embedded?'assistant-workspace':''},React.createElement('div',{className:'apex-agent-backdrop'},React.createElement(ApexAgentAll,{voiceBackend:f.embedded?f.backend:undefined,embedded:f.embedded,phone:f.phone,phoneTab:f.phoneTab,focusTask:f.focusTask,key:f.instance,clearedAt:f.clearedAt,draftKey:'layout-test',taskContext:f.taskContext,workspaces:[],monitors:[],personal,onReply:async()=>{},onMutate:async()=>{},onSetUp(){},onClose(){},onReact:async(...args)=>f.reactions.push(args),saveAttachment:async(_lane,name)=>'/attachments/'+name}))));
+    f.render=()=>root.render(React.createElement('div',{className:f.phone?'ph-app':f.embedded?'assistant-workspace':''},React.createElement('div',{className:'apex-agent-backdrop'},React.createElement(ApexAgentAll,{phoneAssistantBackend:f.online?f.backend:undefined,voiceBackend:f.embedded?f.backend:undefined,embedded:f.embedded,phone:f.phone,phoneTab:f.phoneTab,focusTask:f.focusTask,key:f.instance,clearedAt:f.clearedAt,draftKey:'layout-test',taskContext:f.taskContext,workspaces:[],monitors:[],personal,onReply:async()=>{},onMutate:async()=>{},onSetUp(){},onClose(){},onReact:async(...args)=>f.reactions.push(args),saveAttachment:async(_lane,name)=>'/attachments/'+name}))));
     f.render();
   </script></body></html>`;
   const server=await createServer({cacheDir:path.join(temp,'cache'),logLevel:'error',server:{port:0},plugins:[{name:'assistant-layout-fixture',configureServer(server){server.middlewares.use('/assistant-layout',async(_req,res)=>{res.setHeader('Content-Type','text/html');res.end(await server.transformIndexHtml('/assistant-layout',html));});}}]});
@@ -274,6 +274,108 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         });
         await wait(()=>!!document.querySelector('[data-message-id="newest-reply"]'));
         assert.ok(await run(()=>{const list=document.querySelector('.apex-agent-tabpanel');return list.scrollHeight-list.clientHeight-list.scrollTop<=2;}),'a new send returns to the newest reply');
+
+        await resize(402,554);
+        const reconnect=await run(async()=>{
+          const f=window.fixture, panel=document.querySelector('.apex-agent-tabpanel');
+          const input=document.querySelector('textarea'), form=input.form;
+          const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+          const states=[];
+          const measure=stage=>{
+            const last=document.querySelector('[data-message-id="newest-reply"] article');
+            const box=document.querySelector('.apex-agent-all-composer').getBoundingClientRect();
+            const active=document.querySelector('textarea');
+            states.push({stage,stable:panel.isConnected&&active===input&&active.form===form,
+              focused:document.activeElement===active,value:active.value,caret:active.selectionStart,
+              gap:box.top-last.getBoundingClientRect().bottom,height:box.height,top:panel.scrollTop});
+          };
+          const route=async(online,home=true)=>{
+            f.online=online;
+            f.personal.offline=!online;
+            f.personal.home=home?async()=>({}):undefined;
+            f.flushSync(f.render);
+            await frame();
+          };
+          document.documentElement.setAttribute('data-keyboard','');
+          await route(false);
+          input.focus();
+          f.type('Short draft');
+          await frame();
+          input.setSelectionRange(3,3);
+          await route(true);
+          measure('connected');
+          f.type('Follow up on the previous reply. '.repeat(6));
+          await frame();
+          measure('expanded');
+          await route(false);
+          measure('disconnected');
+          await route(true,false);
+          measure('checking host');
+          panel.dispatchEvent(new WheelEvent('wheel',{bubbles:true}));
+          panel.scrollTop=360;
+          panel.dispatchEvent(new Event('scroll'));
+          await frame();
+          measure('reading');
+          await route(true);
+          measure('resumed');
+          await route(false,false);
+          f.personal.offline=false;
+          f.type('');
+          f.render();
+          document.documentElement.removeAttribute('data-keyboard');
+          await frame();
+          panel.scrollTop=panel.scrollHeight;
+          await frame();
+          return states;
+        });
+        for(const state of reconnect) {
+          assert.ok(state.stable&&state.focused,'reconnect preserves focus and the chat nodes '+JSON.stringify(state));
+          assert.equal(state.value,state.stage==='connected'?'Short draft':'Follow up on the previous reply. '.repeat(6));
+          if(!['reading','resumed'].includes(state.stage)) assert.ok(state.gap>=-1&&state.gap<30,'latest reply above composer '+JSON.stringify(state));
+        }
+        assert.equal(reconnect[0].caret,3);
+        assert.ok(reconnect[1].height>reconnect[0].height+40,'typing expands the composer');
+        assert.ok(Math.abs(reconnect[4].top-360)<2&&Math.abs(reconnect[5].top-360)<2,'reading position survives a capability change');
+
+        const saving=await run(async()=>{
+          const f=window.fixture, saved=f.personal.assistant, writes=[];
+          const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+          let release;
+          const gate=new Promise(resolve=>{release=resolve});
+          f.personal.configureWorkspace=async ({profile})=>{
+            writes.push(profile.access);
+            await gate;
+            f.personal.assistant={...saved,profile,revision:saved.revision+1};
+            return f.personal.assistant;
+          };
+          f.personal.assistant={...saved,profile:{access:'ask',backend:{kind:'agent',tool:'codex',model:'fixture'}}};
+          f.personal.home=async()=>({});
+          f.online=true;
+          f.flushSync(f.render);
+          document.querySelector('.al-pill').click();
+          await frame();
+          const pick=label=>Array.from(document.querySelectorAll('.al-access [role=radio]')).find(e=>e.textContent===label).click();
+          pick('Read only');
+          await frame();
+          pick('Ask first');
+          await frame();
+          f.online=false;
+          f.flushSync(f.render);
+          release();
+          await frame();
+          f.online=true;
+          f.flushSync(f.render);
+          await frame();
+          const notice=document.querySelector('.al-home-toast .al-toast-box[data-problem]');
+          const status={writes,notice:!!notice,undo:!!notice?.querySelector('.al-toast-undo'),
+            saved:f.personal.assistant.profile.access,shown:document.querySelector('.al-pill span:last-of-type').textContent};
+          Object.assign(f.personal,{assistant:saved,home:undefined,configureWorkspace:undefined});
+          f.online=false;
+          f.flushSync(f.render);
+          await frame();
+          return status;
+        });
+        assert.deepEqual(saving,{writes:['read'],notice:true,undo:false,saved:'read',shown:'Read only'},'an interrupted setting prompts a check and never replays the queued change');
 
         // Landscape Alfred + menu stays inside the viewport, clear of the header, and does not raise the keyboard on tap.
         await resize(874,402);
