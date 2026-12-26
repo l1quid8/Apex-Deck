@@ -9,8 +9,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [fix/apexdriver-leftovers]
-        suite: [SpikeAppTests]
+        ref: [fix/apexdriver-mac-pieces]
+        suite: [SpikeAppTests, SpikeCoreTests]
     steps:
       - uses: actions/checkout@v4
         with: { ref: "${{ matrix.ref }}", persist-credentials: false }
