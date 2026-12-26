@@ -71,6 +71,7 @@ pub mod personal_sendblue;
 mod personal_sendblue_media;
 mod personal_sendblue_presence;
 pub mod personal_workspace;
+pub mod remote_projects;
 pub mod assistant_avatar;
 pub mod project_memory;
 mod memory_lifecycle;

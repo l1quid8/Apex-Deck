@@ -147,11 +147,17 @@ async fn only_authenticated_peer_can_take_one_live_file_step_and_reconcile_one_r
     assert_eq!(f.file_task().status, TaskStatus::Done);
     assert_eq!(f.file_task().receipts.len(), 1);
     assert_eq!(f.file_task().receipts[0].output_excerpt, "Invoice 501: $120");
-    assert_eq!(f.lines("assistant", "result"), 1);
+    assert_eq!(f.lines("assistant", "result"), 0);
+    let parent = f.file_task().parent.unwrap();
+    assert_eq!(f.get().tasks.iter().find(|t| t.id == parent).unwrap().status, TaskStatus::Waiting);
     assert!(!f.get().messages.iter().any(|message| message.text.contains("Invoice 501:")));
     fake.say(r#"{"reply":"Draft: The invoice and quote match at $120."}"#);
     f.drain(&fake.tools()).await;
-    assert_eq!(f.get().messages.iter().filter(|m| m.text.starts_with("Draft:")).count(), 1);
+    let a = f.get();
+    let drafts: Vec<_> = a.messages.iter().filter(|m| m.text.starts_with("Draft:")).collect();
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(drafts[0].task_id.as_ref(), Some(&parent));
+    assert_eq!(a.tasks.iter().find(|t| t.id == parent).unwrap().status, TaskStatus::Done);
     assert!(fake.prompts.lock().unwrap().last().unwrap().contains("Invoice 501"));
     assert_eq!(fake.runs(), 0);
 }

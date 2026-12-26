@@ -405,6 +405,8 @@ pub struct PersonalAssistant {
     /// Other machines this assistant may run things on, and where.
     #[serde(default)]
     pub machines: Vec<MachineLink>,
+    #[serde(default, skip_serializing_if = "crate::remote_projects::Book::is_empty")]
+    pub remote_projects: crate::remote_projects::Book,
     /// Phones that get its notices as pushes.
     #[serde(default)]
     pub push_devices: Vec<PushDevice>,
@@ -1201,6 +1203,8 @@ pub struct PersonalAssistantView {
     pub costs: Vec<CostEntry>,
     #[serde(default)]
     pub machines: Vec<MachineLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_projects: Option<crate::remote_projects::View>,
     #[serde(default)]
     pub push_devices: Vec<PushDevice>,
     #[serde(default)]
@@ -1252,6 +1256,7 @@ impl From<&PersonalAssistant> for PersonalAssistantView {
             notices: a.notices.clone(),
             costs: a.costs.clone(),
             machines: a.machines.clone(),
+            remote_projects: a.remote_projects.view(a),
             push_devices: a.push_devices.clone(),
             announcement_receipts: a.announcement_receipts.clone(),
             pending_handoffs: a.pending_handoffs.clone(),
@@ -1507,6 +1512,7 @@ impl crate::Host {
                 look: None, timezone: utc(), utc_offset_minutes: 0, quiet_hours: None,
                 modes: ActionModes::default(), permissions: permissions::PermissionPolicy::default(), conversation_from: 0, rules: vec![], budget: Budget::default(), privacy: Privacy::default(),
                 context_budget_chars: default_context_budget(), facts: vec![], schedules: vec![], notices: vec![], costs: vec![],
+                remote_projects: Default::default(),
                 machines: vec![], push_devices: vec![], announcement_receipts: Default::default(),
                 pending_handoffs: vec![],
                 policy: None,

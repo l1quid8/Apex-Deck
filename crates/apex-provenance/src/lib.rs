@@ -859,6 +859,8 @@ pub fn protected(name: &str) -> bool {
             | "personal_rule_add"
             | "personal_permission_set"
             | "personal_rule_remove"
+            | "personal_project_request"
+            | "personal_project_bridge"
             | "personal_machine_link"
             | "personal_machine_service"
             | "personal_machine_copy"

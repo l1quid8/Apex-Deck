@@ -22,6 +22,7 @@ import { observeDesignContext, captureDesignContext, type CapturedDesign } from 
 import { useComposerHistory } from "./useComposerHistory";
 import { LOCAL_HOST_REFERENCE } from "./hostFacts.ts";
 import { assistantHistoryTexts } from "./composerHistory";
+import { RemoteProjects } from './alfred/RemoteProjects';
 import { PersonalAlwaysPermission } from './PersonalApprovalActions';
 import { MachineWaiting } from './alfred/MachineWaiting';
 import { PersonalTaskTiming } from './PersonalTaskTiming';
@@ -1374,6 +1375,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
           </article>
         );
       })}
+      {!filterWorkspaceId && personal?.requestProject && assistant && <RemoteProjects key={JSON.stringify([personal.routeHostId, assistant.hostId, assistant.id])} lane={personal} assistant={assistant} phone={!!phone} />}
       {phone && streaming && <article className="apex-agent-message-row assistant" aria-busy="true">
         <div className="assistant-chat-message assistant apex-agent-personal al-text">{streaming}</div>
       </article>}

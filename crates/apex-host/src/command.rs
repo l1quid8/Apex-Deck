@@ -416,6 +416,22 @@ pub enum Command {
         #[serde(skip)]
         endpoint: Option<String>,
     },
+    PersonalProjectBridge {
+        assistant_id: String,
+        expected_host_id: String,
+        grant_id: String,
+        request: crate::remote_projects::Bridge,
+        #[serde(skip)]
+        endpoint: Option<String>,
+    },
+    PersonalProjectRequest {
+        assistant_id: String,
+        expected_host_id: String,
+        grant_id: String,
+        request: crate::remote_projects::Action,
+        #[serde(skip)]
+        endpoint: Option<String>,
+    },
     PersonalMachineLink {
         assistant_id: String,
         host_id: String,
@@ -1615,7 +1631,8 @@ impl Policy {
 impl Command {
     fn from_device_json(intent: Value, peer: &str) -> Result<Self, String> {
         let mut command = Self::from_json(intent)?;
-        if let Self::PersonalMachineService { endpoint, .. } | Self::PersonalMachineCopy { endpoint, .. } = &mut command {
+        if let Self::PersonalMachineService { endpoint, .. } | Self::PersonalMachineCopy { endpoint, .. }
+            | Self::PersonalProjectBridge { endpoint, .. } | Self::PersonalProjectRequest { endpoint, .. } = &mut command {
             *endpoint = Some(peer.to_owned());
         }
         Ok(command)
@@ -1696,6 +1713,8 @@ impl Command {
             | PersonalMemoryForget { .. }
             | PersonalMachineService { .. }
             | PersonalMachineCopy { .. }
+            | PersonalProjectBridge { .. }
+            | PersonalProjectRequest { .. }
             | PersonalMachineLink { .. }
             | PersonalMachineUnlink { .. }
             | PersonalMachineClaim { .. }
@@ -2748,6 +2767,14 @@ impl Host {
             PersonalMachineService { assistant_id, host_id, grant_id, request, endpoint } => {
                 let endpoint = endpoint.ok_or("Use a verified paired computer for folder requests.")?;
                 reply(self.personal_machine_service(&assistant_id, &host_id, &endpoint, &grant_id, request)?)
+            }
+            PersonalProjectBridge { assistant_id, expected_host_id, grant_id, request, endpoint } => {
+                let peer = endpoint.ok_or("Link projects only from a paired computer.")?;
+                reply(self.remote_project_bridge(&assistant_id, &expected_host_id, &peer, &grant_id, request)?)
+            }
+            PersonalProjectRequest { assistant_id, expected_host_id, grant_id, request, endpoint } => {
+                if endpoint.is_none() { return Err("Request project work from a paired device.".into()); }
+                reply(self.remote_project_request(&assistant_id, &expected_host_id, &grant_id, request)?)
             }
             PersonalMachineLink {
                 assistant_id,
@@ -4490,9 +4517,17 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 326);
+        assert_eq!(names.len(), 333);
         for name in [
             "personal_worker_health",
+            "personal_send_checked",
+            "personal_machine_service",
+            "personal_machine_copy",
+            "personal_project_request",
+            "personal_project_bridge",
+            "personal_decide_checked",
+            "personal_cancel_checked",
+            "personal_transfer",
             "personal_home",
             "personal_watch_set",
             "personal_proposal_decide",

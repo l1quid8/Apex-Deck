@@ -1,0 +1,208 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { installProjectService } from '../desktop/projectDesktop.mjs';
+import { candidates, checkBinding, createPreparation } from '../desktop/projectBinding.mjs';
+import { createProjectBridge, taskStatus } from '../desktop/projectBridge.mjs';
+import { projectSources, projectResponse, projectLinkLabel } from '../src/alfred/projectLinks.ts';
+import { createHostLinks } from '../desktop/hostLinks.mjs';
+import { verifiedLink, checkWelcome } from '../desktop/hostIdentity.mjs';
+
+const grantId = '78bb4876-82f8-4040-8504-ac9b43ae38fc';
+const capability = 'alfred_remote_projects_v1';
+const ref = { ownerId:'owner', routeId:'vps', assistantId:'asst-1' };
+const route = { id:'vps', name:'Server', daemonHostId:'owner', transport:'paired', hostEndpointId:'paired-server', tier:'full' };
+function fixture(t) {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'deck-project-link-')));
+  t.after(() => fs.rmSync(dir, { recursive:true, force:true }));
+  const cwd = path.join(dir, 'project');
+  fs.mkdirSync(cwd);
+  const work = { id:'w', path:cwd, name:'Work' };
+  const worker = { id:'primary', display_name:'Maya', access:'ask' };
+  const pane = { id:'r', workspaceId:'w', kind:'chat', title:'Saved thread' };
+  const owner = { workspaceId:'w', hostId:'local', conversationId:'m', cwd };
+  const monitor = { ...owner, revision:7, decisions:['Retain the first quote'] };
+  const snapshot = { workspaceId:'w', project:{ hostId:'pc', workspaceId:'w', cwd }, tasks:[], executions:[],
+    routingThreads:[{ id:'r', title:pane.title, workers:[worker] }] };
+  const local = { hostId:'pc', async call(cmd) {
+    if (cmd === 'session_load') return { workspaces:[work], panes:[pane] };
+    if (cmd === 'monitor_list') return [monitor];
+    if (cmd === 'assistant_tasks_list') return snapshot;
+    throw new Error(cmd);
+  } };
+  return { dir, cwd, work, owner, worker, monitor, pane, snapshot, local };
+}
+const job = () => ({ id:'job:' + grantId + ':e', grantId, revision:1, messageId:'m1', eventId:'e', mode:'readOnly',
+  request:'Read it\nAttached image: /tmp/quote.png', snapshot:{state:'waiting'},
+  context:[{ role:'assistant', messageId:'m2', text:'Ask first\nAttached file: C:\\Users\\Test\\note.txt' }] });
+
+test('project and profile identity fail closed when the same name, folder, worker or assignment is reused', async t => {
+  const f = fixture(t);
+  const [{ binding }] = await candidates(f.local);
+  const link = { ...ref, binding, grantId, useNotes:true };
+  const proposal = createPreparation(link, job(), f.monitor);
+  assert.equal(proposal.owner.conversationId, 'm');
+  assert.equal(proposal.mode, 'read_only');
+  const limit = 'Attached image: x\n';
+  const atLimit = { ...job(), request:limit + 'x'.repeat(16000 - limit.length), context:[] };
+  assert.ok(Buffer.byteLength(createPreparation(link, atLimit, f.monitor).brief) <= 16000);
+  assert.doesNotMatch(JSON.stringify([proposal.originalRequest, proposal.context]), /\/tmp\/quote|C:|Attached image:/);
+  assert.deepEqual(proposal.context.filter(v => v.source === 'ownerAttachmentReference').map(v => v.name).sort(), ['note.txt','quote.png']);
+  assert.deepEqual(proposal.context.filter(v => v.source === 'localProject').map(v => v.text), f.monitor.decisions);
+  assert.throws(() => createPreparation(link, { ...job(), mode:'isolated' }, f.monitor));
+  await assert.rejects(checkBinding({ ...f.local, hostId:'other' }, binding));
+  for (const [item, key, value] of [[f.pane,'archived',true],[f.worker,'access','full'],[f.monitor,'conversationId','other'],[f.work,'hidden',true]]) {
+    const before = item[key]; item[key] = value;
+    await assert.rejects(checkBinding(f.local, binding));
+    item[key] = before;
+    await checkBinding(f.local, binding);
+  }
+  fs.renameSync(f.cwd, f.cwd + '-old'); fs.mkdirSync(f.cwd);
+  await assert.rejects(checkBinding(f.local, binding));
+});
+
+test('a project link has a matching short label on its computer and phone even when worker names repeat', () => {
+  const first = projectLinkLabel('Mac', grantId);
+  assert.equal(first, 'Mac · Link 78BB4876');
+  assert.notEqual(first, projectLinkLabel('Mac', '12344567-82f8-4040-8504-ac9b43ae38fc'));
+  assert.notEqual(first, projectLinkLabel('PC', grantId));
+});
+
+test('phone choices include only completed human turns in the current conversation', () => {
+  const message = { id:'m', eventId:'e', role:'human', kind:'chat', text:'Read the report', at:30 };
+  const data = { messages:[message, { ...message, text:'a changed request' }, { ...message, at:5 }, { ...message, legacy:{} }, { ...message, role:'assistant' }],
+    events:[{ id:'e', state:'done', source:{kind:'human', text:message.text} }], conversationFrom:20 };
+  assert.deepEqual(projectSources(data).requests,[message]);
+  data.events[0].state = 'processing';
+  assert.deepEqual(projectSources(data).requests,[]);
+  assert.equal(projectResponse({state:'review'}).kind,'requestChanges');
+  assert.equal(projectResponse({state:'question'}).kind,'answer');
+  assert.equal(projectResponse({state:'done'}),undefined);
+});
+
+test('pending answers are reviewed against the same task, run, revision and question before one protected write', async t => {
+  const f = fixture(t);
+  const [{ binding }] = await candidates(f.local);
+  const item = job();
+  let row = { ...ref, grantId, binding };
+  const input = createPreparation(row, item, f.monitor);
+  row.receipt = { source: Object.fromEntries(Object.entries(item).filter(([key])=>!['revision','snapshot'].includes(key))), input, taskId:'task', threadId:'execution' };
+  const task = { id:'task', revision:4, workspaceId:'w', owner:f.owner, mode:input.mode, destination:input.destination,
+    status:'needs_you', executionThreadId:'execution', originalRequest:input.originalRequest, attempts:[{ runId:'run' }],
+    resultData:{ pendingQuestions:[{ request:'ask', questions:[{ question:'Which file?', options:[] }] }] } };
+  f.snapshot.tasks = [task];
+  f.snapshot.executions = [{ taskId:'task', workspaceId:'w', mode:input.mode, threadId:'execution' }];
+  item.snapshot = taskStatus(task, binding);
+  item.pending = { id:'p', control:{kind:'answer', text:'The summary'} };
+  let mode = 'changed', writes = 0, authorized = 0;
+  const sessions = { ...f.local, async call(cmd, args, prepare, guard) {
+    if (cmd !== 'room_answer') return f.local.call(cmd,args);
+    assert.deepEqual(args,{ id:'execution', request:'ask', answers:[['The summary']] });
+    await prepare({cmd,args}); guard(); ++writes; throw new Error('dropped response');
+  } };
+  const bridge = createProjectBridge({ local:async()=>sessions, connected:()=>true, read:()=>row, save:updated=>{ row=updated; },
+    remote:async (_, request) => {
+      if (request.kind === 'poll') return { kind:'work', job:structuredClone(item) };
+      assert.equal(request.kind,'report');
+      item.snapshot=request.snapshot;
+      if (request.resolvedControl) { assert.equal(request.resolvedControl,'p'); delete item.pending; }
+      item.revision++; return {kind:'accepted'};
+    },
+    authorize:async frame=>{ ++authorized; return frame; },
+    confirm:async()=>{ if (mode === 'changed') task.attempts[0].runId='new'; return 'accept'; },
+  });
+  assert.equal((await bridge.sync(row)).review,'Send answer');
+  await assert.rejects(bridge.sync(row,true), /changed/);
+  assert.equal(authorized,0);
+  task.attempts[0].runId='run'; mode='current';
+  await assert.rejects(bridge.sync(row,true), /dropped/);
+  for(let i=0; i<4; ++i) await bridge.sync(row,true);
+  assert.equal(item.snapshot.state,'uncertain');
+  assert.equal(writes,1); assert.equal(authorized,1);
+  task.status='running'; task.revision++;
+  await bridge.sync(row,true);
+  assert.equal(item.snapshot.state,'running'); assert.equal(writes,1);
+});
+
+test('only the current full paired route forwards a project request, never the background service command', async () => {
+  let hello;
+  const sent = [];
+  const pool = createHostLinks({ emit(){}, open:(_, handlers) => verifiedLink({ remote:route, handlers,
+    accept:ok=>checkWelcome('owner',ok), open:async callbacks=>{
+      hello = tier=>callbacks.onLine(JSON.stringify({id:1,ok:{host_id:'owner',protocol:1,capabilities:[capability],access:{tier}}}));
+      return { close(){}, send(line){ if (JSON.parse(line).cmd !== 'hello') sent.push(line); } };
+    } }) });
+  const send=(gen, host=route, cmd='personal_project_request')=>pool.sendPairedAlfred(1,'vps',gen,{id:3,cmd,args:{expectedHostId:'owner'}},host);
+  const start=async tier=>{ const gen=await pool.connect(1,'vps'); pool.send(1,'vps',gen,JSON.stringify({id:1,cmd:'hello'})); hello(tier);return gen; };
+  const old = await start('chat'); assert.equal(send(old),false);
+  const gen = await start('full');
+  assert.equal(send(gen,route,'personal_project_bridge'),false);
+  assert.equal(send(old),false); assert.equal(send(gen,{...route,hostEndpointId:'replacement'}),false);
+  assert.equal(send(gen),true); assert.equal(sent.length,1);
+  pool.removeHost('vps'); assert.equal(send(gen),false);
+});
+test('project consent is local, encrypted and opt-in, lock ends both sockets and offline revocation retires the grant', async t => {
+  const f = fixture(t);
+  const app = Object.assign(new EventEmitter(), { getPath:()=>f.dir, hasSingleInstanceLock:()=>true });
+  const powerMonitor = Object.assign(new EventEmitter(), { getSystemIdleState:()=> 'active' });
+  const safeStorage = {
+    isEncryptionAvailable:()=>true,
+    encryptString:value=>Buffer.from(Buffer.from(value).toString('base64')),
+    decryptString:data=>Buffer.from(String(data),'base64').toString(),
+  };
+  const calls = new Map(), rpc = [], sockets = new Set();
+  let response = 0, host = route;
+  function wire(paired) {
+    return async handlers => {
+      const connection = {
+        close:() => { sockets.delete(connection); },
+        send: async line => {
+          const {id,cmd,args} = JSON.parse(line);
+          if (paired && cmd !== 'hello') rpc.push({cmd,args});
+          const ok = cmd === 'hello' ? {protocol:1, host_id: paired?'owner':'pc', access:{tier:'full'}, capabilities:[capability]}
+            : !paired ? await f.local.call(cmd, args)
+            : cmd === 'personal_list' ? [{ hostId:'owner',id:'asst-1',name:'Alfred' }]
+            : { kind: ({register:'accepted',poll:'idle',revoke:'revoked'})[args.request.kind] };
+          handlers.onLine(JSON.stringify({id,ok}));
+        },
+      };
+      sockets.add(connection);
+      return connection;
+    };
+  }
+  const service = installProjectService({ app, safeStorage, powerMonitor, platform:'win32', route:()=>host,
+    dialog:{showMessageBox:async (_win, details)=>{assert.equal(details.defaultId,0); return {response};}},
+    handle:(name,run)=>calls.set(name,run), openLocal:wire(false), openPaired:(_,handlers)=>wire(true)(handlers) });
+  t.after(service.shutdown);
+  const win = {isDestroyed:()=>false,isFocused:()=>true};
+  const invoke=(action,...args)=>calls.get('projects:'+action)({win},ref,...args);
+  assert.deepEqual(await invoke('status'),[]);
+  assert.equal(sockets.size,0);
+  const [choice] = await invoke('choices');
+  assert.equal(await invoke('link',choice,{isolated:true}),false);
+  assert.equal(sockets.size,0);
+  assert.equal(rpc.some(r=>r.cmd==='personal_project_bridge'),false);
+  response=1;
+  assert.equal(await invoke('link',choice,{isolated:true}),true);
+  const [stored]=await invoke('status');
+  assert.equal(stored.state,'idle');assert.equal(stored.computer,'PC');
+  assert.equal(rpc.filter(r=>r.args.request?.kind==='register').length,1);
+  assert.ok(!JSON.stringify(rpc).includes(f.cwd));
+  assert.ok(!fs.readFileSync(path.join(f.dir,'alfred-projects.v1'),'utf8').includes(f.cwd));
+  powerMonitor.emit('lock-screen');
+  assert.equal(sockets.size,0);
+  assert.throws(() => invoke('choices'),/unlock/i);
+  host = { ...route, hostEndpointId:'other' };
+  powerMonitor.emit('unlock-screen');
+  await invoke('remove',stored.grantId);
+  assert.equal((await invoke('status'))[0].state,'removing');
+  assert.equal(rpc.some(r=>r.args.request?.kind==='revoke'),false);
+  host = route;
+  await invoke('remove',stored.grantId);
+  assert.equal(rpc.filter(r=>r.args.request?.kind==='revoke').length,1);
+  assert.deepEqual(await invoke('status'),[]);
+  assert.equal(sockets.size,0);
+});

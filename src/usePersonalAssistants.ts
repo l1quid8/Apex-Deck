@@ -503,6 +503,8 @@ export class PersonalAssistantsCollection {
     const machineFolder = this.options.bridge
       ? machineTarget(savedHost, this.localHostId, row.assistant, route.supports?.("alfred_machine_v2") === true)
       : undefined;
+    const projectAccess = savedHost?.remote && route.supports?.("alfred_remote_projects_v1") === true
+      && (this.options.device === "phone" || (savedHost.transport === "paired" && savedHost.tier === "full" && savedHost.daemonHostId === row.ref.hostId));
     const request = () => requestId(this.options.device ?? "mac");
     const sendProblem = this.sendProblem(row);
     const call = <T,>(...request: HostCommandArgs): Promise<T> => { need(); return route.call<T>(...request); };
@@ -606,6 +608,12 @@ export class PersonalAssistantsCollection {
         const problem = this.sendProblem(this.rows.get(key) ?? row);
         if (problem) throw new Error(problem);
         await after("personal_send", { requestId: request(), text, ...await sendContext(design) });
+      },
+      requestProject: !projectAccess ? undefined : async (grantId, request) => {
+        const assistantId = need();
+        const receipt = await call<{ kind: string }>("personal_project_request", { assistantId, expectedHostId: row.ref.hostId, grantId, request });
+        if (receipt?.kind !== "accepted") throw new Error("Check the status on the original computer before trying again.");
+        need(); await this.refresh();
       },
       readSteps: async eventId => {
         const reply = await call("personal_steps", { assistantId: need(), eventId });

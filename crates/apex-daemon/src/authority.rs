@@ -35,6 +35,7 @@ pub fn command_needs(command: &Command) -> Need {
         | PersonalMemoryAdd { .. } | PersonalMemoryCorrect { .. } | PersonalMemoryForget { .. } | PersonalNoticesSeen { .. }
         | PersonalPushRegister { .. } | PersonalSendblueStatus { .. } | PersonalSendblueConfigure { .. } | PersonalSendblueTest { .. } | PersonalSendblueDisconnect { .. }
         | PersonalMachineCopy { .. } | PersonalMachineService { .. } | PersonalMachineLink { .. } | PersonalMachineUnlink { .. } | PersonalMachineClaim { .. }
+        | PersonalProjectBridge { .. } | PersonalProjectRequest { .. }
         | PersonalMachineResult { .. } | PersonalMachineAllow { .. } | PersonalMachineAllowed {} | PersonalExecuteLocal { .. }
         | PersonalConnectors {} | PersonalBrowserSession {} | PersonalBrowserView { .. } | PersonalBrowserTakeOver { .. } | PersonalBrowserInput { .. }
         | BrowserTabs { .. } | BrowserTabOpen { .. } | BrowserTabClose { .. } | BrowserTabControl { .. } | BrowserTabShare { .. } | BrowserTabFrame { .. }
@@ -390,6 +391,7 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         PersonalSendblueTest { .. } => None,
         PersonalSendblueDisconnect { .. } => None,
         PersonalMachineService { .. } | PersonalMachineCopy { .. } => Raises,
+        PersonalProjectBridge { .. } | PersonalProjectRequest { .. } => Raises,
         PersonalMachineLink { .. } => None,
         PersonalMachineUnlink { .. } => None,
         PersonalMachineClaim { .. } => None,
@@ -683,6 +685,8 @@ pub(crate) mod tests {
             ("project_memory_stage", true, json!({"assistant":{"hostId":"owner","assistantId":"asst-1"},"project":{"hostId":"owner","workspaceId":"w","cwd":"/p"},"taskId":"task-1","attempt":1,"runId":"run-1","expectedTaskRevision":1,"text":"x","kind":"fact"})),
             ("project_memory_promote", true, json!({"assistant":{"hostId":"owner","assistantId":"asst-1"},"project":{"hostId":"owner","workspaceId":"w","cwd":"/p"},"taskId":"task-1","attempt":1,"runId":"run-1","expectedTaskRevision":1,"scratchId":"scratch-1","promotionId":"delivery-1"})),
             ("personal_push_register", true, json!({ "assistantId": "asst-1", "token": "ab", "topic": "dev.apexdeck.phone.nightly" })),
+            ("personal_project_bridge", true, json!({"assistantId":"a","expectedHostId":"vps","grantId":"test-project-grant","request":{"kind":"poll"}})),
+            ("personal_project_request", true, json!({"assistantId":"a","expectedHostId":"vps","grantId":"test-project-grant","request":{"kind":"queue","eventId":"pe-1","messageId":"pm-1","mode":"readOnly"}})),
             ("personal_machine_link", true, json!({ "assistantId": "asst-1", "hostId": "mac", "name": "Mac", "folder": "/x" })),
             ("personal_machine_unlink", true, json!({ "assistantId": "asst-1", "hostId": "mac" })),
             ("personal_machine_result", true, json!({ "assistantId": "asst-1", "hostId": "mac", "taskId": "pt-1", "opId": "o" })),

@@ -3,6 +3,9 @@ use crate::{Host, personal_settings::Changed};
 
 impl Host {
     pub(crate) fn require_personal_drain(&self, assistant: &crate::personal::PersonalAssistant) -> Result<(), String> {
+        if assistant.remote_projects.has_active() {
+            return Err("Finish remote project work or disconnect its link before continuing.".into());
+        }
         if assistant.tasks.iter().any(|task|!task.status.settled()||task.receipts.iter().any(|receipt|receipt.finished_at.is_none())) {return Err("Cancel unfinished tasks first and wait for their final operation receipts.".into());}
         if assistant.events.iter().any(|event|matches!(event.state,crate::personal::EventState::Received|crate::personal::EventState::Processing|crate::personal::EventState::Held)){return Err("Stop the pending reply or finish its request before removing this assistant.".into());}
         let tasks=self.assistant_tasks.list(None).map_err(|error|error.to_string())?;

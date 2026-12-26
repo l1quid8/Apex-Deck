@@ -1,4 +1,5 @@
 import { channel } from './channel.mjs';
+import { installProjectService } from './projectDesktop.mjs';
 import { installApexDriver } from './apexDriver.mjs';
 // Apex Deck's Electron main process: the windows, the app:// protocol that
 // serves the built UI, and a byte pipe between each window and apex-daemon.
@@ -370,6 +371,20 @@ ipcMain.handle('daemon:connect', async (event, hostId = LOCAL) => {
   }
   return links.connect(contents.id, hostId);
 });
+async function localSubmission(frame) {
+  if (plan.protectedSubmissionError) throw new Error(plan.protectedSubmissionError);
+  const folder = plan.scope?.role === 'app' ? plan.dataDir : fs.realpathSync(await dataFolder(bin, dataDir));
+  const profile = { platform: process.platform, packaged: app.isPackaged, dataDir: folder, binary: bin, repo };
+  if (devTest.hmrSelected(profile)) {
+    if (!devTest.hmrAllowed(frame)) throw new Error('Protected actions are disabled in unprivileged Dev HMR mode.');
+    return { folder, hmr: true, ordinary: true };
+  }
+  const testProfile = devTest.selected(profile);
+  const ordinary = testProfile && await devTest.ordinaryPost(frame, async id => callDaemon(await socketFile(), 'room_state', { id }));
+  if (testProfile && !ordinary) throw new Error('Protected Dev Test actions are disabled.');
+  return { folder, hmr: false, ordinary };
+}
+
 ipcMain.on('daemon:send', async (event, hostId, gen, line) => {
   if (!fromUi(event) || typeof line !== 'string') return;
   let frame; try { frame = JSON.parse(line); } catch { return; }
@@ -377,7 +392,7 @@ ipcMain.on('daemon:send', async (event, hostId, gen, line) => {
     event.sender.send('daemon:line', hostId, gen, JSON.stringify({ id: frame.id, err: 'Use the folder service on this computer.' }));
     return;
   }
-  if (usesPairedAlfred(frame.cmd) && (hostId !== LOCAL || frame.cmd === 'personal_machine_copy')) {
+  if (usesPairedAlfred(frame.cmd) && (hostId !== LOCAL || frame.cmd === 'personal_machine_copy' || frame.cmd === 'personal_project_request')) {
     links.sendPairedAlfred(event.sender.id, hostId, gen, frame, remoteHost(hostId));
     return;
   }
@@ -389,22 +404,19 @@ ipcMain.on('daemon:send', async (event, hostId, gen, line) => {
     event.sender.send('daemon:line', hostId, gen, JSON.stringify({ id: frame.id, err: `App preferences are owned by ${LOCAL_NAME}.` }));
     return;
   }
+  if (frame.cmd === 'personal_project_bridge') {
+    event.sender.send('daemon:line', hostId, gen, JSON.stringify({ id: frame.id, err: 'Link projects on the computer that owns them.' }));
+    return;
+  }
   if (hostId === LOCAL && linuxSaves?.outgoing(event.sender.id, gen, frame)) return;
   if (needsAttestation(frame.cmd, hostId !== LOCAL)) {
     try {
-      if (hostId === LOCAL && plan.protectedSubmissionError) throw new Error(plan.protectedSubmissionError);
       if (hostId !== LOCAL) throw new Error('Protected assistant submissions currently require the installed UI on the same Mac as the project host.');
-      const folder = plan.scope?.role==='app' ? plan.dataDir : fs.realpathSync(await dataFolder(bin, dataDir));
-      const hmrProfile = devTest.hmrSelected({platform: process.platform, packaged: app.isPackaged, dataDir: folder, binary: bin, repo});
+      const { folder, hmr: hmrProfile, ordinary } = await localSubmission(frame);
       if (hmrProfile) {
-        if (!devTest.hmrAllowed(frame)) throw new Error('Protected actions are disabled in unprivileged Dev HMR mode.');
         if (event.sender.isDestroyed() || !fromUi(event)) return;
         line = JSON.stringify(frame);
       } else {
-        const testProfile = devTest.selected({platform: process.platform, packaged: app.isPackaged, dataDir: folder, binary: bin});
-        const ordinary = testProfile && await devTest.ordinaryPost(frame, async id =>
-          callDaemon(await socketFile(), 'room_state', { id }));
-        if (testProfile && !ordinary) throw new Error('Protected Dev Test actions are disabled.');
         if (printGrantMutations.has(frame.cmd)) {
           const entry = deckWindow(event);
           if (!entry) return;
@@ -820,9 +832,11 @@ handle('connection:remove', async (entry, id) => {
   try { session = JSON.parse(await fs.promises.readFile(file, 'utf8')); }
   catch (error) { if (error.code === 'ENOENT') session = { workspaces: [] }; else throw new Error('Could not read the saved workspace list; the server was kept.'); }
   assertHostUnused(id, session, entry.references);
+  projects?.checkRemoval(id);
   const next = { ...hosts, hosts: hosts.hosts.filter(h => h.id !== id), last: LOCAL, windows: [LOCAL] };
   saveHosts(hostsFile(), next); hosts = next; links.removeHost(id);
   folders?.forgetRoute(id);
+  projects?.removed(id);
   Menu.setApplicationMenu(menu());
   return hostList();
 });
@@ -852,10 +866,12 @@ handle('shell:startupFolders', async () => startupFolders(process.argv, app.isPa
 let finishing = false;
 
 /** Quit now: the person chose to, nothing was running, the window never answered, or the system is logging out. */
+let projects;
 async function finishQuit() {
   if (finishing) return;
   finishing = true;
   folders?.shutdown();
+  projects?.shutdown();
   gate.confirm();
   // app.exit() skips will-quit; stop the voice helper on this path too.
   await localVoice.shutdown();
@@ -1447,6 +1463,15 @@ app.whenReady().then(async () => {
   }
   const { state, warnings } = loadHosts(hostsFile());
   hosts = state;
+  projects = installProjectService({
+    app, dialog, safeStorage, powerMonitor, handle, route: remoteHost,
+    openLocal: async handlers => socketLink((await ensureLocal()).socket, handlers),
+    openPaired: (host, handlers, signal) => pairedLink(bin, remoteKey(), host, handlers, signal),
+    authorize: async frame => {
+      const { folder, ordinary } = await localSubmission(frame);
+      return ordinary ? frame : attestFrame(frame, { dataDir: folder });
+    },
+  });
   warnings.forEach((warning) => console.warn(`hosts: ${warning}`));
   await folders?.boot();
   Menu.setApplicationMenu(menu());
@@ -1490,5 +1515,6 @@ let systemQuitting = false;
 app.whenReady().then(() => powerMonitor.on('shutdown', () => {
   systemQuitting = true;
   folders?.shutdown();
+  projects?.shutdown();
   gate.confirm();
 }));

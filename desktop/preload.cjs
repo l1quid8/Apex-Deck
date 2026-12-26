@@ -57,6 +57,15 @@ contextBridge.exposeInMainWorld('apexDeck', {
       reveal: (...args) => args.length ? Promise.resolve(false) : ipcRenderer.invoke('apex-driver:reveal'),
     },
   } : {}),
+  ...(['darwin', 'win32'].includes(process.platform) && process.isMainFrame ? {
+    projects: {
+      status: ref => ipcRenderer.invoke('projects:status', ref),
+      choices: ref => ipcRenderer.invoke('projects:choices', ref),
+      link: (ref, choice, options) => ipcRenderer.invoke('projects:link', ref, choice, options),
+      review: (ref, id) => ipcRenderer.invoke('projects:review', ref, id),
+      remove: (ref, id) => ipcRenderer.invoke('projects:remove', ref, id),
+    },
+  } : {}),
   clipboard: { writeText: (text) => ipcRenderer.invoke('clipboard:write', text) },
   voice: {
     status: () => ipcRenderer.invoke('voice:status'),

@@ -9,10 +9,11 @@ test('the direct exit path awaits voice shutdown without relying on will-quit', 
   const source = readFileSync(new URL('../desktop/main.mjs', import.meta.url), 'utf8');
   const quit = source.match(/async function finishQuit\(\) \{[\s\S]*?\n\}/)?.[0];
   assert.ok(quit);
-  let foldersStopped = false, voiceStopped = false, daemonStopped = false;
+  let foldersStopped = false, projectsStopped = false, voiceStopped = false, daemonStopped = false;
   const context = {
     finishing: false,
     folders: { shutdown() { foldersStopped = true; } },
+    projects: { shutdown() { projectsStopped = true; } },
     gate: { confirm() {} },
     localVoice: { async shutdown() { await Promise.resolve(); voiceStopped = true; } },
     flushProfile: async () => {},
@@ -21,6 +22,7 @@ test('the direct exit path awaits voice shutdown without relying on will-quit', 
   };
   await runInNewContext(`${quit}\nfinishQuit()`, context);
   assert.ok(foldersStopped);
+  assert.ok(projectsStopped);
   assert.ok(voiceStopped);
 });
 
