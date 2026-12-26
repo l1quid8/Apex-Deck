@@ -105,7 +105,8 @@ fn grouped_payloads(host: &str, assistant: &str, name: &str, local_only: bool, n
 ) -> Vec<serde_json::Value> {
     let mut payloads = Vec::new();
     let mut updates = Vec::new();
-    for notice in notices {
+    // A thread's own request is texted only; Alfred adds no phone alert for it.
+    for notice in notices.iter().filter(|notice| !notice.fingerprint.starts_with("thread-")) {
         if let Some(question) = &notice.question {
             let Some(live) = pending(question) else { continue };
             let mut payload = notice_payload(host, assistant, name, "A worker has a question for you.");

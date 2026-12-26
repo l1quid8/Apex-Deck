@@ -7,7 +7,7 @@ import electron from 'electron';
 import { createServer } from 'vite';
 import { runElectronScenario } from './helpers/electron-test.mjs';
 
-test('phone Alfred ☰ has four items, the shared Tasks count and dot, and phone screens instead of the desktop panel', {timeout:120000}, async () => {
+test('phone Alfred ☰ has three legacy items, the shared Tasks count and dot, and phone screens instead of the desktop panel', {timeout:120000}, async () => {
   const temp=fs.mkdtempSync(path.join(os.tmpdir(),'phone-alfred-menu-'));
   const html=`<html><meta name="viewport" content="width=device-width,initial-scale=1"><body><div id="root"></div><script type="module">
     import React from 'react';import {createRoot} from 'react-dom/client';
@@ -43,7 +43,7 @@ test('phone Alfred ☰ has four items, the shared Tasks count and dot, and phone
         assert.match(await run(()=>document.querySelector('.alfred-dot-header summary').getAttribute('aria-label')),/2 tasks waiting for you/);
         await run(()=>document.querySelector('.alfred-dot-header summary').click());
         const items=await run(()=>[...document.querySelectorAll('.alfred-dot-header [role="menuitem"]')].map(b=>b.querySelector('span').textContent));
-        assert.deepEqual(items,['Tasks','Notifications','Scheduled','Costs']);
+        assert.deepEqual(items,['Tasks','Notifications','Scheduled']);
         assert.equal(await run(()=>document.querySelector('.alfred-dot-header [role="menuitem"] small.is-attention').textContent),'2 waiting for you');
         assert.equal(await run(()=>[...document.querySelectorAll('.alfred-dot-header [role="menuitem"]')].find(b=>b.textContent.startsWith('Scheduled')).querySelector('small').textContent),'1');
         await run(()=>document.querySelector('.alfred-dot-header [role="menuitem"]').click());
@@ -60,16 +60,8 @@ test('phone Alfred ☰ has four items, the shared Tasks count and dot, and phone
         await run(()=>document.querySelector('.alfred-panel-screen .alfred-memory-back').click());
         await wait(()=>!document.querySelector('.alfred-panel-screen'));
 
-        await run(()=>document.querySelector('.alfred-dot-header summary').click());
-        await run(()=>[...document.querySelectorAll('.alfred-dot-header [role="menuitem"]')].find(b=>b.textContent.startsWith('Costs')).click());
-        await wait(()=>!!document.querySelector('.alfred-panel-screen[data-section="costs"]'));
-        const costs=await run(()=>document.querySelector('.alfred-panel-screen').textContent);
-        assert.match(costs,/Anthropic/);
-        assert.match(costs,/2 replies, cost not reported/);
-        assert.doesNotMatch(costs,/api\\.anthropic\\.com|unknown/);
         assert.ok(await run(()=>document.documentElement.scrollWidth<=innerWidth));
-        await run(()=>document.querySelector('.alfred-panel-screen .alfred-memory-back').click());
-        await wait(()=>!document.querySelector('.alfred-panel-screen'));
+        assert.ok(!items.includes('Costs'), 'cost history stays hidden even with saved costs');
 
         await run(()=>{window.fixture.count=0;window.fixture.render()});
         await wait(()=>!document.querySelector('.alfred-dot-menu-dot'));
@@ -78,7 +70,8 @@ test('phone Alfred ☰ has four items, the shared Tasks count and dot, and phone
         await win.setContentSize(1100,850);
         await wait(()=>!!document.querySelector('.apex-agent-head .apex-agent-more'));
         const desktop=await run(()=>[...document.querySelectorAll('.apex-agent-head .apex-agent-more [role="menuitem"]')].map(b=>b.textContent));
-        for(const label of ['Activity','Scheduled','Memory','Rules','Assistant settings','Costs','Connections','Watch Proj…'])assert.ok(desktop.includes(label),label+' stays on the desktop menu: '+JSON.stringify(desktop));
+        assert.ok(!desktop.includes('Costs'));
+        for(const label of ['Activity','Scheduled','Memory','Rules','Assistant settings','Connections','Watch Proj…'])assert.ok(desktop.includes(label),label+' stays on the desktop menu: '+JSON.stringify(desktop));
         win.destroy();app.exit(0);
       }catch(error){console.error(error.stack);app.exit(1);}});
     `);

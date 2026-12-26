@@ -1,0 +1,5 @@
+.al-access .al-segments{display:flex;width:100%;box-sizing:border-box}
+.al-access .al-segments .seg{flex:1;min-width:0}
+.al-access .al-note{margin:0}
+.ph-app .al-access .al-segments{flex-wrap:wrap}
+.ph-app .al-access .al-segments .seg{flex:1 1 0;min-width:min-content}

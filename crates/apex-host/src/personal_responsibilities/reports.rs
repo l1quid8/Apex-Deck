@@ -152,6 +152,7 @@ impl Responsibility {
         a: &mut PersonalAssistant,
         mut changed: Vec<String>,
         at: u64,
+        can_ask: bool,
     ) {
         if let Some(d) = &self.decision {
             let Some(worker) = self.workers.get(&d.worker_id) else {
@@ -219,11 +220,21 @@ impl Responsibility {
             } else {
                 format!("{} flagged a risk: “{}”", worker.name, report.excerpt)
             };
+            report.question_posted = true;
+            if !can_ask {
+                // A read-only watch can report a risk, but cannot offer a follow-up message.
+                a.post_outside(
+                    OutsideSource::Report,
+                    format!("{prefix}{summary}"),
+                    Some(self.source_event_id.clone()),
+                    at,
+                );
+                return;
+            }
             let text = format!(
                 "{prefix}{summary} Should I ask {} for an update, or wait?",
                 worker.name
             );
-            report.question_posted = true;
             a.post_outside(
                 OutsideSource::Report,
                 text,

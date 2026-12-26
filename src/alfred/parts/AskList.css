@@ -1,0 +1,18 @@
+.al-asklist{display:flex;flex-direction:column;gap:12px;min-width:0}
+.al-asklist-chips{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.al-asklist-add .al-button{display:inline-flex;align-items:center;gap:4px}
+.al-asklist-chooser{display:flex;flex-direction:column;gap:12px;padding-top:12px;border-top:1px solid var(--line)}
+.al-asklist-chooser h4{margin:0 0 2px;font-size:12px;font-weight:600;color:var(--muted)}
+.al-asklist-option{display:flex;align-items:center;gap:10px;box-sizing:border-box;width:calc(100% + 12px);min-height:32px;margin:0 -6px;padding:4px 6px;border:0;border-radius:6px;background:none;color:var(--text);font:inherit;text-align:left}
+.al-asklist-option:hover:not(:disabled){background:color-mix(in srgb,var(--text) 6%,transparent)}
+.al-asklist-option>svg{flex:none;color:var(--muted)}
+.al-asklist-option>span{min-width:0;overflow-wrap:anywhere}
+.al-asklist-own{display:flex;flex-wrap:wrap;align-items:flex-end;gap:8px;margin:0}
+.al-asklist-own>.al-field{flex:1 1 180px}
+.al-asklist-chooser>[role=status]:empty{margin-top:-12px}
+.al-asklist-done{display:flex;justify-content:flex-end}
+.ph-app .al-asklist-option{width:100%;min-height:44px;margin:0;padding-inline:0}
+.ph-app .al-asklist-chooser h4{font-size:13px}
+.ph-app .al-asklist-chips .al-chip{padding-block:0}
+
+.al-asklist-soft{display:flex;flex-direction:column;gap:10px;margin-top:8px;padding-top:14px;border-top:1px solid var(--line)}

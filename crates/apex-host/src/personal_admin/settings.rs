@@ -9,6 +9,12 @@ pub struct SettingChange {
     applied: Value,
 }
 
+impl SettingChange {
+    pub(super) fn still_applied(&self, settings: &Value) -> bool {
+        self.path.iter().try_fold(settings, |at, key| at.get(key)) == Some(&self.applied)
+    }
+}
+
 fn merge(
     into: &mut Map<String, Value>,
     patch: &Map<String, Value>,

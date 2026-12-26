@@ -1,7 +1,7 @@
 //! Conversation-originated admin calls. Existing room operations enter the same
 //! native task gateway as a handoff, including approval and revocation checks.
 use super::*;
-use crate::personal_admin::{tool_risk, AdminToolCall, AdminToolRisk};
+use crate::personal_admin::{ask_admin, may_request_admin, tool_risk, AdminToolCall, AdminToolRisk};
 use apex_core::work_steps::{cut_detail, cut_output, StepKind, StepStatus, WorkStep};
 use serde_json::{json, Value};
 
@@ -212,9 +212,11 @@ impl Host {
                 .ok_or_else(|| format!("Missing {key}"))
         };
         let thread = field("id")?;
-        let room = self
-            .personal_room_target(&assistant, &thread)
-            .map_err(|_| crate::personal_admin::ASSIGN_PROJECT.to_owned())?;
+        let room = if call.tool == "app.thread.read" {
+            self.personal_room_operation_target(&assistant, &thread, rooms::READ)
+        } else {
+            self.personal_room_target(&assistant, &thread)
+        }.map_err(|_| crate::personal_admin::ASSIGN_PROJECT.to_owned())?;
         let read_summary = if !room.title.trim().is_empty() && room.title != room.thread {
             cap_label(&format!("Read {}", room.title.trim()))
         } else {
@@ -298,7 +300,7 @@ impl Host {
             {
                 return Err("Conversation no longer active".into());
             }
-            if !tool_risk(&call.tool).is_some_and(|risk| a.admin_trust.allows(risk)) {
+            if !tool_risk(&call.tool).is_some_and(|risk| may_request_admin(a, risk)) {
                 return Err("This action exceeds the current trust tier".into());
             }
             let before = a.tasks.len();
@@ -558,6 +560,11 @@ impl Host {
         // A change in this reply that went through.
         let mut changed = false;
         for step in 0..8 {
+            // Threads move while a turn runs, so each later call gets today's board.
+            if step > 0 && self.refresh_thread_board(&self.personal_get(owner)?, asked, &mut request.system) {
+                seen_outside = true;
+                turn.read_outside = true;
+            }
             let response =
                 (tools.reason)(profile.clone(), request.clone(), roots.clone()).await?;
             let Some(call) = next_action(&response.text).or_else(|| (step < 7).then(|| queued_read_call(&response.text)).flatten()) else {
@@ -597,7 +604,7 @@ impl Host {
             if let Err(error) = crate::personal_admin::validate_call(&call) {
                 return action_reply!(ReasonOut::text(format!("Invalid {} request: {error}", call.tool)));
             }
-            if !a.admin_trust.allows(risk) {
+            if !may_request_admin(&a, risk) {
                 return action_reply!(ReasonOut::text(
                     "The assistant’s current trust tier does not allow that action.",
                 ));
@@ -714,7 +721,7 @@ impl Host {
                 }
             }
             if risk != AdminToolRisk::Read {
-                if !crate::personal::permissions::full_access(&a) {
+                if !crate::personal::permissions::full_access(&a) && !ask_admin(&a) {
                     return action_reply!(ReasonOut::text(
                         "This action needs the assistant’s saved Full runtime access.",
                     ));
@@ -736,6 +743,9 @@ impl Host {
                 return action_reply!(ReasonOut::text(
                     "Use the native settings control to change that preference.",
                 ));
+            }
+            if let Some(line) = self.hold_admin_call(owner, event_id, &call)? {
+                return action_reply!(ReasonOut::text(line));
             }
             let started = std::time::Instant::now();
             let result = self

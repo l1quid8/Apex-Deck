@@ -676,20 +676,20 @@ impl Host {
                     if known.is_some_and(|ids| ids.len() >= 10000) {
                         return Err("Avatar cost reservation ledger is full.".into());
                     }
-                    let today = crate::personal::now().saturating_sub(86_400_000);
-                    let spent: u64 = a
-                        .costs
-                        .iter()
-                        .filter(|c| c.at >= today)
-                        .filter_map(|c| c.micros)
-                        .sum();
+                    let spent = self.effective_personal_spent_today(a, crate::personal::now());
                     if let Some(limit) = a.budget.daily_limit_micros {
                         match job.cost.as_ref().and_then(|c| c.micros) {
                             Some(c) if spent.saturating_add(c) <= limit => {}
-                            None if a.budget.unknown_cost_ok => {}
+                            None if spent < limit && a.budget.unknown_cost_ok => {}
+                            None if spent < limit => {
+                                return Err(
+                                    "This picture's cost isn't known, so it can't keep to the daily spending limit. Allow unknown costs in Settings, Advanced to make it."
+                                        .into(),
+                                )
+                            }
                             _ => {
                                 return Err(
-                                    "Avatar generation exceeds the assistant's spend policy."
+                                    "This picture would go over the daily spending limit. Change it in Settings, Advanced."
                                         .into(),
                                 )
                             }
@@ -1307,7 +1307,12 @@ mod tests {
         .unwrap();
         let mut next = job;
         next.generation_id = "over-budget".into();
-        assert!(host.avatar_reserve(next, &profile).is_err());
+        assert!(host.avatar_reserve(next.clone(), &profile).unwrap_err().contains("daily spending limit"));
+        assert_eq!(host.personal_get(&a.id).unwrap().costs.len(), 1);
+        // No saved limit holds nothing.
+        host.change_assistant(&a.id, |a| { a.budget.daily_limit_micros = None; Ok(()) }).unwrap();
+        next.generation_id = "no-limit".into();
+        assert!(host.avatar_reserve(next, &profile).unwrap().1);
         let _ = std::fs::remove_dir_all(root);
     }
     #[tokio::test]
