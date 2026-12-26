@@ -218,3 +218,11 @@
 .assistant-workspace-menu .assistant-session-name,.assistant-workspace-menu .assistant-session-status{display:block}
 
 .assistant-team-subtitle > span { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.assistant-transfer{display:grid;gap:14px;padding:20px;overflow:auto;overflow-wrap:anywhere;line-height:1.45}
+.assistant-transfer :is(p,ul,h3){margin:0}
+.assistant-transfer fieldset{display:grid;gap:10px;border:1px solid var(--line);border-radius:8px;min-width:0}
+.assistant-transfer textarea{display:block;box-sizing:border-box;width:100%;background:var(--panel-2);color:inherit;border:1px solid var(--line);padding:8px}
+.assistant-transfer div{display:flex;gap:8px;flex-wrap:wrap}
+.assistant-transfer button,.assistant-transfer-open{padding:8px 12px;background:var(--panel-2);color:inherit;border:1px solid var(--line);border-radius:8px;cursor:pointer}
+.assistant-transfer button:disabled{opacity:.55;cursor:default}
+.assistant-transfer-open{margin:10px 0}

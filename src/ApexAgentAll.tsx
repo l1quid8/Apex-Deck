@@ -360,6 +360,9 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   const shownTasks = taskNodes ? (filterWorkspaceId ? taskNodes.filter((item) => item.workspaceId === filterWorkspaceId) : taskNodes).map((item) => item.node) : tasks;
   const filterName = filterWorkspaceId ? names[filterWorkspaceId] ?? 'Project' : '';
   const phoneDraft = phone && draftKey ? alfredTextDraftFor(draftKey) : null;
+  const [dismissedOwner, dismissPriorDraft] = useAssistantComposerDraftState(draftKey, 'dismissedOwner', '');
+  const priorKey = personal?.previousDraftKey;
+  const priorDraft = priorKey && (assistantComposerDraftFor(priorKey)?.fields.get('text') ?? (phone ? alfredTextDraftFor(priorKey).text : undefined));
   const [text, writeDraftText] = useAssistantComposerDraftState(draftKey, 'text', phoneDraft?.text ?? '');
   const writeText: typeof writeDraftText = (next) => {
     if (!phoneDraft) { writeDraftText(next); return; }
@@ -1150,6 +1153,12 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     {phoneTab && assistant && personal && view === 'chat' && phoneCall && <div className="alfred-dot-call-banner-slot" ref={setPhoneCallBanner} />}
     {filterWorkspaceId && <div className="apex-agent-filter-bar" role="status"><span>Showing {filterName} only</span><button type="button" onClick={() => onClearFilter?.()}>Show all</button></div>}
     {error && <div className="apex-agent-error" role="alert">{error}</div>}
+    {priorKey && dismissedOwner !== priorKey && typeof priorDraft === 'string' && priorDraft.trim() && <details className="assistant-prior-draft">
+      <summary>Review unsent text from the previous machine</summary>
+      <p>Copy anything you still want to send. Attach files again here.</p>
+      <textarea readOnly aria-label="Unsent draft on the previous machine" value={priorDraft}/>
+      <button type="button" onClick={() => dismissPriorDraft(priorKey)}>Dismiss for this session</button>
+    </details>}
     <div className="apex-agent-tabpanel" ref={scroller} onTouchMove={phoneTab ? markPhoneScrollGesture : undefined} onWheel={phoneTab ? markPhoneScrollGesture : undefined} onScroll={(event) => {
       const el = event.currentTarget;
       const current = stateRef.current;

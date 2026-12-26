@@ -19,7 +19,7 @@ mod tests;
 pub enum Ask { Send, Browser, Commands, Files, Apps, Reading, Delete, Tidy, Work, Approve, Deck }
 
 /// Every exception, most telling first: the first one on the list is the reason given.
-const EVERY: [Ask; 11] = [Ask::Send, Ask::Delete, Ask::Approve, Ask::Deck, Ask::Browser, Ask::Apps, Ask::Tidy, Ask::Work, Ask::Files, Ask::Reading, Ask::Commands];
+pub(crate) const EVERY: [Ask; 11] = [Ask::Send, Ask::Delete, Ask::Approve, Ask::Deck, Ask::Browser, Ask::Apps, Ask::Tidy, Ask::Work, Ask::Files, Ask::Reading, Ask::Commands];
 const DEFAULT_ASKS: [Ask; 2] = [Ask::Send, Ask::Delete];
 const MAX_PREFERENCES: usize = 40;
 const MAX_PREFERENCE_CHARS: usize = 300;

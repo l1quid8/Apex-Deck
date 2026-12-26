@@ -35,6 +35,8 @@ pub mod protocol;
 #[cfg(feature = "remote")]
 pub mod remote;
 #[cfg(feature = "remote")]
+mod owner_transfer;
+#[cfg(feature = "remote")]
 pub mod remote_control;
 pub mod remote_config;
 pub mod remote_settings;

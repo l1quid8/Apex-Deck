@@ -30,7 +30,7 @@ pub fn command_needs(command: &Command) -> Need {
         MonitorList {} | MonitorGet { .. } => Need::Paired,
         AssistantTasksList { .. } => Need::Paired,
         ProjectMemoryList { .. } | ProjectMemorySave { .. } | ProjectMemoryForget { .. } | ProjectMemoryStage { .. } | ProjectMemoryPromote { .. }
-        | PersonalAvatarOptions { .. } | PersonalAvatarGenerate { .. } | PersonalAvatarStatus { .. } | PersonalAvatarCancel { .. } | PersonalAvatarAsset { .. } | PersonalList {} | PersonalGet { .. } | PersonalWorkerHealth { .. } | PersonalCreate { .. } | PersonalSend { .. } | PersonalSendChecked { .. } | PersonalReact { .. } | PersonalApprovalOptions { .. } | PersonalDecideAlways { .. } | PersonalDecide { .. } | PersonalCancel { .. } | PersonalTaskLifecycle { .. } | PersonalTodo { .. } | PersonalArchive { .. } | PersonalReplyCancel { .. } | PersonalPause { .. } | PersonalConversationNew { .. }
+        | PersonalAvatarOptions { .. } | PersonalAvatarGenerate { .. } | PersonalAvatarStatus { .. } | PersonalAvatarCancel { .. } | PersonalAvatarAsset { .. } | PersonalList {} | PersonalTransfer { .. } | PersonalGet { .. } | PersonalWorkerHealth { .. } | PersonalCreate { .. } | PersonalSend { .. } | PersonalSendChecked { .. } | PersonalReact { .. } | PersonalApprovalOptions { .. } | PersonalDecideAlways { .. } | PersonalDecide { .. } | PersonalCancel { .. } | PersonalTaskLifecycle { .. } | PersonalTodo { .. } | PersonalArchive { .. } | PersonalReplyCancel { .. } | PersonalPause { .. } | PersonalConversationNew { .. }
         | PersonalHandoffOptions { .. } | PersonalHandoffQuestion { .. } | PersonalHandoffSelect { .. } | PersonalHandoffControl { .. } | PersonalProjectDelegate { .. } | PersonalProjectDelegateUi { .. } | PersonalProjectProposeUi { .. } | PersonalScheduleCancel { .. } | PersonalWorkspaceConfigure { .. } | PersonalConfigure { .. } | PersonalPermissionSet { .. } | PersonalRuleAdd { .. } | PersonalRuleRemove { .. }
         | PersonalMemoryAdd { .. } | PersonalMemoryCorrect { .. } | PersonalMemoryForget { .. } | PersonalNoticesSeen { .. }
         | PersonalPushRegister { .. } | PersonalSendblueStatus { .. } | PersonalSendblueConfigure { .. } | PersonalSendblueTest { .. } | PersonalSendblueDisconnect { .. }
@@ -348,6 +348,7 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         PersonalApprovalOptions { .. } => None,
         PersonalDecideAlways { .. } => Raises,
         PersonalDecide { .. } => None,
+        PersonalTransfer { .. } => Raises,
         PersonalArchive { .. } => None,
         PersonalTaskLifecycle { .. } => None,
         PersonalTodo { .. } => None,
@@ -647,6 +648,7 @@ pub(crate) mod tests {
             ("personal_todo", true, json!({"assistantId":"a","expectedRevision":1,"action":"add","text":"To do"})),
             ("project_task_lifecycle", true, json!({"taskId":"t","revision":1,"owner":{"workspaceId":"w","cwd":"/p","hostId":"local","conversationId":"c"},"action":"purge"})),
             ("personal_task_lifecycle", true, json!({ "assistantId": "asst-1", "expectedRevision": 1, "action": "delete", "task": { "source": "personal", "taskId": "pt-1" } })),
+            ("personal_transfer", true, json!({"request":{"step":"inspect"}})),
             ("personal_archive", true, json!({ "assistantId": "asst-1", "expectedRevision": 1, "archived": true })),
             ("personal_reply_cancel", true, json!({ "assistantId": "asst-1", "requestId": "r5", "eventId": "ev-1" })),
             ("personal_pause", true, json!({ "assistantId": "asst-1", "requestId": "r4", "paused": true })),

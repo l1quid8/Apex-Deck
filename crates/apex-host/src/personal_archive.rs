@@ -2,6 +2,18 @@
 use crate::{Host, personal_settings::Changed};
 
 impl Host {
+    pub(crate) fn require_personal_drain(&self, assistant: &crate::personal::PersonalAssistant) -> Result<(), String> {
+        if assistant.tasks.iter().any(|task|!task.status.settled()||task.receipts.iter().any(|receipt|receipt.finished_at.is_none())) {return Err("Cancel unfinished tasks first and wait for their final operation receipts.".into());}
+        if assistant.events.iter().any(|event|matches!(event.state,crate::personal::EventState::Received|crate::personal::EventState::Processing|crate::personal::EventState::Held)){return Err("Stop the pending reply or finish its request before removing this assistant.".into());}
+        let tasks=self.assistant_tasks.list(None).map_err(|error|error.to_string())?;
+        for task in tasks.iter().filter(|task|task.lineage.as_ref().is_some_and(|lineage|lineage.assistant.host_id==assistant.host_id&&lineage.assistant.assistant_id==assistant.id)) {
+            let settled=matches!(task.status,crate::assistant_tasks::TaskStatus::Done|crate::assistant_tasks::TaskStatus::Cancelled|crate::assistant_tasks::TaskStatus::Failed|crate::assistant_tasks::TaskStatus::Interrupted);
+            if !settled||crate::assistant_service::has_pending_integration(task)||task.result_data.as_ref().is_some_and(|data|data["leaseHeld"]==true) {return Err("Cancel unfinished project tasks and reconcile pending project integration before removing this assistant.".into());}
+            if self.assistant_runs.lock().unwrap().get(&task.id).is_some_and(|run|!run.finished.load(std::sync::atomic::Ordering::Acquire)){return Err("Wait for the cancelled project task to stop before removing this assistant.".into());}
+        }
+        Ok(())
+    }
+
     pub(crate) fn personal_archive(&self, id: &str, expected_revision: u64, archived: bool) -> Result<Changed, String> {
         let host_id=self.local_host_id()?;
         // The document lock also guards personal claims and delegated attempt
@@ -12,15 +24,8 @@ impl Host {
             if assistant.revision!=expected_revision {return Err("The assistant changed. Refresh before removing or restoring it.".into());}
             if archived {
                 if assistant.archived_at.is_some(){return Ok(());}
-                if assistant.tasks.iter().any(|task|!task.status.settled()||task.receipts.iter().any(|receipt|receipt.finished_at.is_none())) {return Err("Cancel unfinished tasks first and wait for their final operation receipts.".into());}
-                if assistant.events.iter().any(|event|matches!(event.state,crate::personal::EventState::Received|crate::personal::EventState::Processing|crate::personal::EventState::Held)){return Err("Stop the pending reply or finish its request before removing this assistant.".into());}
+                self.require_personal_drain(assistant)?;
                 if assistant.schedules.iter().any(|schedule|schedule.status!=crate::personal::ScheduleStatus::Cancelled){return Err("Cancel active and proposed schedules before removing this assistant.".into());}
-                let tasks=self.assistant_tasks.list(None).map_err(|error|error.to_string())?;
-                for task in tasks.iter().filter(|task|task.lineage.as_ref().is_some_and(|lineage|lineage.assistant.host_id==assistant.host_id&&lineage.assistant.assistant_id==assistant.id)) {
-                    let settled=matches!(task.status,crate::assistant_tasks::TaskStatus::Done|crate::assistant_tasks::TaskStatus::Cancelled|crate::assistant_tasks::TaskStatus::Failed|crate::assistant_tasks::TaskStatus::Interrupted);
-                    if !settled||crate::assistant_service::has_pending_integration(task)||task.result_data.as_ref().is_some_and(|data|data["leaseHeld"]==true) {return Err("Cancel unfinished project tasks and reconcile pending project integration before removing this assistant.".into());}
-                    if self.assistant_runs.lock().unwrap().get(&task.id).is_some_and(|run|!run.finished.load(std::sync::atomic::Ordering::Acquire)){return Err("Wait for the cancelled project task to stop before removing this assistant.".into());}
-                }
                 assistant.archived_at=Some(crate::personal::now());
             } else {
                 if assistant.archived_at.is_none(){return Err("This assistant is not archived. Refresh its saved state.".into());}

@@ -95,6 +95,7 @@ export type HandoffControlReceipt = { taskId: string; controlRevision: number; r
 export type HandoffQuestion = { questionId: string; questionRevision: number; runId: string; workerName: string; text: string; canContinue: boolean };
 
 export type PersonalAssistantRecord = PersonalSettings & {
+  ownerTransfer?: { phase: "frozen" | "active" | "released" | "restored"; attempt: string; peer: import("./assistantIdentity.ts").AssistantRef };
   responsibilities?: {
     id: string; threadId: string; state: 'watching' | 'paused' | 'cancelled' | 'finished';
     decision?: {messageId: string; workerName: string; status: 'pending' | 'wait' | 'requested'} | null;
@@ -138,6 +139,7 @@ export type PersonalWorkspaceConfigure = {
 
 /** What the ApexAgent conversation needs to show and talk to the personal assistant. */
 export type PersonalLane = {
+  previousDraftKey?: string;
   /** Host-qualified keys for composer drafts and attachment ownership. */
   ref?: import("./assistantIdentity.ts").AssistantRef;
   /** Phone/desktop transport route for the authenticated host in ref. */

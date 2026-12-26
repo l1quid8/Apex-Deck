@@ -2503,6 +2503,28 @@ fn task_check(assistant: &PersonalAssistant, tools: &WorkerTools, proposed: &Pro
     (tool, place_on, problem)
 }
 
+pub(crate) fn propose_replacement_schedule(
+    assistant: &mut PersonalAssistant,
+    event_id: &str,
+    argv: Vec<String>,
+    daily_at: Option<String>,
+    every_ms: Option<u64>,
+    at: u64,
+) -> Result<(), String> {
+    let count = assistant.schedules.len();
+    let request = ProposedSchedule {
+        goal: "Reviewed replacement schedule".into(),
+        argv,
+        daily_at,
+        every_minutes: every_ms.map(|ms| ms as f64 / 60_000.),
+    };
+    propose_schedule(assistant, event_id, request, true, at);
+    if assistant.schedules.len() != count + 1 {
+        return Err("This recurrence is unavailable. Create a new schedule in chat.".into());
+    }
+    Ok(())
+}
+
 /// With `needs_ok`, Full access doesn't confirm it for the person.
 fn propose_schedule(assistant: &mut PersonalAssistant, event_id: &str, proposed: ProposedSchedule, needs_ok: bool, at: u64) {
     let every_ms = proposed.every_minutes.and_then(|m| minutes_ms(m, 30 * 86_400_000));

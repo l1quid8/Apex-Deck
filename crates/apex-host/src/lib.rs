@@ -61,6 +61,7 @@ pub mod monitor_clock;
 pub mod persona_draft;
 mod assistant_inference;
 pub mod alfred;
+pub mod owner_transfer;
 pub mod personal;
 pub mod personal_admin;
 pub mod personal_responsibilities;

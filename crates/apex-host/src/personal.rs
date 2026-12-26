@@ -1293,10 +1293,17 @@ impl crate::Host {
     }
 
     pub(crate) fn change_personal<T>(&self, change: impl FnOnce(&mut Vec<PersonalAssistant>) -> Result<T, String>) -> Result<T, String> {
+        self.edit_personal(|assistants, _, _| change(assistants))
+    }
+
+    fn edit_personal<T>(&self, change: impl FnOnce(&mut Vec<PersonalAssistant>, &[PersonalAssistant], &std::collections::BTreeSet<String>) -> Result<T, String>) -> Result<T, String> {
         let _held = PERSONAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut document = self.store().personal()?.unwrap_or_default();
         let before = document.assistants.clone();
-        let out = change(&mut document.assistants)?;
+        let locked = crate::owner_transfer::reserved(&document)?;
+        let frozen = crate::owner_transfer::withhold(&mut document, &locked);
+        let out = change(&mut document.assistants, &before, &locked)?;
+        crate::owner_transfer::put_back(&mut document, frozen, &locked)?;
         if document.assistants != before {
             self.store().save_personal(&PersonalDocument { version: document.version.max(1), assistants: document.assistants.clone(), extra: document.extra.clone() })?;
             for (assistant, previous) in document.assistants.iter().map(|a| (a, before.iter().find(|b| b.id == a.id))) {
@@ -1322,8 +1329,9 @@ impl crate::Host {
         let mut added = vec![];
         mark.skipped += plan.skipped_ids.len();
         mark.skipped_ids.extend(plan.skipped_ids);
+        let locked = crate::owner_transfer::reserved(&document)?;
         for assistant in plan.assistants {
-            if document.assistants.iter().any(|a| a.id == assistant.id) {
+            if locked.contains(&assistant.id) || document.assistants.iter().any(|a| a.id == assistant.id) {
                 mark.skipped += 1;
                 mark.skipped_ids.push(format!("assistant:{}", assistant.id));
                 continue;
@@ -1364,7 +1372,9 @@ impl crate::Host {
     }
 
     pub fn personal_list(&self) -> Result<Vec<PersonalAssistant>, String> {
-        let mut assistants = self.store().personal()?.unwrap_or_default().assistants;
+        let mut doc = self.store().personal()?.unwrap_or_default();
+        crate::owner_transfer::annotate(&mut doc)?;
+        let mut assistants = doc.assistants;
         let mut tasks = self.assistant_tasks.list(None).map_err(|error|error.to_string())?;
         // This polled lifecycle list carries the same summary data as
         // assistant_tasks_list without include_diffs. Keep patches in the
@@ -1422,12 +1432,12 @@ impl crate::Host {
             _=>return Err("Apply a complete avatar candidate before creating the assistant.".into())
         };
         let owner=crate::assistant_avatar::Owner::Creation{host_id:host_id.clone(),draft_id:input.avatar_draft_id.clone().unwrap_or_else(||"pixel-create".into())};
-        self.with_avatar_selection(owner, selection, |image| self.change_personal(|assistants| {
+        self.with_avatar_selection(owner, selection, |image| self.edit_personal(|assistants, all, locked| {
             if let Some(draft) = input.avatar_draft_id.as_ref() {
-                if assistants.iter().any(|a|a.extra.get("avatarCreationDraftId").and_then(serde_json::Value::as_str)==Some(draft.as_str())) {return Err("This avatar creation draft was already attached. Refresh the assistant list.".into())}
+                if all.iter().any(|a|a.extra.get("avatarCreationDraftId").and_then(serde_json::Value::as_str)==Some(draft.as_str())) {return Err("This avatar creation draft was already attached. Refresh the assistant list.".into())}
             }
-            let n = assistants.len() + 1;
-            let id = (n..).map(|n| format!("asst-{n}")).find(|id| !assistants.iter().any(|a| &a.id == id)).unwrap();
+            let n = all.len() + 1;
+            let id = (n..).map(|n| format!("asst-{n}")).find(|id| !locked.contains(id) && !all.iter().any(|a| &a.id == id)).unwrap();
             let assistant = PersonalAssistant {
                 admin_trust: Default::default(),
                 admin_receipts: Vec::new(),

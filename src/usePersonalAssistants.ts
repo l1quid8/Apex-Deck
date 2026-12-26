@@ -48,6 +48,7 @@ export type PersonalAssistantsOptions = {
 };
 export type PersonalAssistantSummary = {
   ref: AssistantRef; name: string; hostName: string; look?: AssistantLook; shared?: boolean;
+  transferLocked?: boolean;
   offline: boolean; revision: number; archivedAt?:number; lastSeen: number; legacy?: PersonalAssistantRecord["legacy"];
   paused: boolean; personalTasks: PersonalTask[]; taskManagerTodos?: PersonalTodo[]; schedules?: PersonalAssistantRecord["schedules"]; projects: AssistantProjectBinding[];
   /** Its service is this Mac's, so restarting that service stops its work. */
@@ -57,6 +58,11 @@ type HostState = { routeHostId: string; hostId?: string; name: string; state: "r
 type Row = { delivery?: boolean; ref: AssistantRef; routeHostId: string; route: Backend; assistant: PersonalAssistantRecord; epoch: number; written: number; lastSeen: number };
 const selectionKey = "apex.personal-assistant.selection.v1";
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+function updatedAssistant(row: Row, result: PersonalAssistantRecord): PersonalAssistantRecord {
+  const ownerTransfer = row.assistant.ownerTransfer;
+  return ownerTransfer && !result.ownerTransfer ? { ...result, ownerTransfer } : result;
+}
 
 /** Task tombstones live in a separate protected ledger. Adopt newer derived
  * lifecycle data without letting an equal-revision list replace editor settings. */
@@ -134,10 +140,32 @@ export class PersonalAssistantsCollection {
         ? { queueAfterEvent: event } : {}),
     };
   }
+  private transferPeer(row: Row): Row | undefined {
+    const link = row.assistant.ownerTransfer;
+    if (!link?.attempt || this.offline(row)) return;
+    const phase = { frozen: "active", released: "restored", active: "frozen", restored: "released" }[link.phase];
+    const peer = this.rows.get(assistantIdentityKey(link.peer));
+    const reverse = peer?.assistant.ownerTransfer;
+    if (peer && !this.offline(peer) && row.ref.hostId !== peer.ref.hostId && phase && reverse?.phase === phase
+        && reverse.attempt === link.attempt && assistantIdentityKey(reverse.peer) === assistantIdentityKey(row.ref)
+        && (row.assistant.archivedAt == null) !== (peer.assistant.archivedAt == null)) return peer;
+  }
   private choose() {
     if (this.shared) {
       const pinned = this.rows.get(assistantIdentityKey(this.shared.ref));
-      if (pinned?.assistant.archivedAt != null) this.clearShared();
+      if (pinned?.assistant.archivedAt != null && pinned.assistant.ownerTransfer) {
+        const destination = this.transferPeer(pinned);
+        const previous = this.shared;
+        const next = destination ? this.sharedOwner(destination) : { ...previous, queueAfterEvent: undefined };
+        if (destination && sameAssistant(this.selected, previous.ref)) {
+          this.selected = destination.ref;
+          this.persist(destination.ref);
+        }
+        this.shared = next;
+        try {
+          if (sameAssistant(loadSharedOwner(this.options.deviceStorage)?.ref, previous.ref)) saveSharedOwner(next, this.options.deviceStorage);
+        } catch {}
+      } else if (pinned?.assistant.archivedAt != null) this.clearShared();
       else if (pinned && !this.offline(pinned)) {
         const next = this.sharedOwner(pinned);
         if (this.shared.routeId !== next.routeId || this.shared.name !== next.name || this.shared.hostName !== next.hostName
@@ -161,8 +189,17 @@ export class PersonalAssistantsCollection {
       }
     }
     if (this.selected && this.rows.get(assistantIdentityKey(this.selected))?.assistant.archivedAt==null && this.rows.has(assistantIdentityKey(this.selected))) return;
-    if (this.shared) { this.selected = this.shared.ref; return; }
+    if (this.shared) {
+      const pinned = this.rows.get(assistantIdentityKey(this.shared.ref));
+      this.selected = pinned?.assistant.archivedAt != null ? null : this.shared.ref;
+      return;
+    }
     const desired = this.saved && this.rows.get(assistantIdentityKey(this.saved));
+    if (desired?.assistant.archivedAt != null && ["frozen", "released"].includes(desired.assistant.ownerTransfer?.phase ?? "")) {
+      this.selected = this.transferPeer(desired)?.ref ?? null;
+      if (this.selected) this.persist(this.selected);
+      return;
+    }
     this.selected = (desired?.assistant.archivedAt==null?desired?.ref:undefined) ?? [...this.rows.values()].find(row=>row.assistant.archivedAt==null)?.ref ?? null;
     if (this.selected) this.persist(this.selected);
   }
@@ -210,7 +247,7 @@ export class PersonalAssistantsCollection {
         || this.hosts.get(row.routeHostId)?.state === "offline" || this.hosts.get(row.routeHostId)?.state === "error" || this.hosts.get(row.routeHostId)?.state === "unsupported";
     } catch { return true; }
   }
-  private summary(row:Row):PersonalAssistantSummary { return {ref:{...row.ref},name:row.assistant.name,legacy:row.assistant.legacy,look:row.assistant.look,revision:row.assistant.revision,archivedAt:row.assistant.archivedAt,hostName:this.hosts.get(row.routeHostId)?.name??row.routeHostId,offline:this.offline(row),paused:!!row.assistant.paused,personalTasks:row.assistant.tasks,taskManagerTodos:row.assistant.taskManagerTodos,schedules:row.assistant.schedules,projects:row.assistant.projects??[],onThisMac:this.options.hosts.some(h=>h.id===row.routeHostId&&!h.remote),events:row.assistant.events??[],lastSeen:row.lastSeen}; }
+  private summary(row:Row):PersonalAssistantSummary { return {ref:{...row.ref},name:row.assistant.name,legacy:row.assistant.legacy,look:row.assistant.look,revision:row.assistant.revision,archivedAt:row.assistant.archivedAt,transferLocked:row.assistant.ownerTransfer?.phase==="frozen"||row.assistant.ownerTransfer?.phase==="released",hostName:this.hosts.get(row.routeHostId)?.name??row.routeHostId,offline:this.offline(row),paused:!!row.assistant.paused,personalTasks:row.assistant.tasks,taskManagerTodos:row.assistant.taskManagerTodos,schedules:row.assistant.schedules,projects:row.assistant.projects??[],onThisMac:this.options.hosts.some(h=>h.id===row.routeHostId&&!h.remote),events:row.assistant.events??[],lastSeen:row.lastSeen}; }
   private offlineTarget(owner: SharedOwner) {
     const { ref, routeId } = owner;
     if (this.stopped || !sameAssistant(this.selected, ref) || !sameAssistant(this.shared?.ref, ref)
@@ -259,6 +296,10 @@ export class PersonalAssistantsCollection {
   private validate(assistant: PersonalAssistantRecord, hostId: string) {
     if (!assistant || assistant.hostId !== hostId || !assistant.id || !Number.isFinite(assistant.revision)) throw new Error("The assistant record does not match the authenticated machine owner identity.");
     assistantIdentityKey({ hostId, assistantId: assistant.id });
+    if (assistant.ownerTransfer) {
+      assistantIdentityKey(assistant.ownerTransfer.peer);
+      if (!assistant.ownerTransfer.attempt || assistant.ownerTransfer.peer.hostId === hostId) throw new Error("Invalid transfer identity.");
+    }
   }
   private invalidate(routeId: string) {
     this.polls.set(routeId, (this.polls.get(routeId) ?? 0) + 1);
@@ -360,7 +401,9 @@ export class PersonalAssistantsCollection {
         for (const assistant of list) {
           const ref = { hostId, assistantId: assistant.id }, key = assistantIdentityKey(ref), old = this.rows.get(key);
           if (old && old.routeHostId !== host.id && !this.offline(old)) continue;
-          const rebound = old && (old.route !== route || old.routeHostId !== host.id);
+          const rebound = old && (old.route !== route || old.routeHostId !== host.id
+            || old.assistant.ownerTransfer?.attempt !== assistant.ownerTransfer?.attempt
+            || old.assistant.ownerTransfer?.phase !== assistant.ownerTransfer?.phase);
           this.rows.set(key, { ref, routeHostId: host.id, route, delivery: route.supports?.(DELIVERY_CAPABILITY), assistant: newerAssistant(old?.assistant, assistant), epoch: !rebound && old ? old.epoch : ++this.clock, written: old?.written ?? 0, lastSeen: Date.now() });
         }
         this.hosts.set(host.id, { routeHostId: host.id, hostId, name: host.name, state: list.length ? "ready" : "empty", listedAfter: started });
@@ -437,7 +480,7 @@ export class PersonalAssistantsCollection {
       if (result.assistant.id !== assistantId) throw new Error("The host returned a different assistant owner.");
       const current = this.rows.get(key);
       if (current?.epoch === epoch) {
-        const assistant = newerAssistant(current.assistant, result.assistant);
+        const assistant = newerAssistant(current.assistant, updatedAssistant(current, result.assistant));
         if (assistant !== current.assistant) {
           this.rows.set(key, { ...current, assistant, written: ++this.clock });
           this.outbox.reconcile(assistant);
@@ -506,6 +549,7 @@ export class PersonalAssistantsCollection {
       binding.tools !== "off" && binding.project.hostId === currentThread?.project?.hostId && binding.project.cwd === currentThread.project.cwd);
     return {
       ref: { ...row.ref }, routeHostId: row.routeHostId, draftKey: key, attachmentKey: key,
+      previousDraftKey: this.transferPeer(row) ? assistantIdentityKey(row.assistant.ownerTransfer!.peer) : undefined,
       currentThread: permittedThread && currentThread ? {...currentThread,project:currentThread.project && {...currentThread.project}} : undefined,
       shared: route.supports?.("alfred_home_v1") ? {
         enabled: sameAssistant(row.ref, this.shared?.ref),
@@ -670,7 +714,7 @@ export class PersonalAssistantsCollection {
         this.validate(linked.assistant, row.ref.hostId);
         if (linked.assistant.id !== row.ref.assistantId) throw new Error("The machine link returned a different assistant.");
         const current = this.rows.get(key);
-        if (current?.epoch === epoch && linked.assistant.revision > current.assistant.revision) this.rows.set(key, { ...current, assistant: linked.assistant, written: ++this.clock });
+        if (current?.epoch === epoch && linked.assistant.revision > current.assistant.revision) this.rows.set(key, { ...current, assistant: updatedAssistant(current, linked.assistant), written: ++this.clock });
         this.emit();
       },
       unlinkMachine: hostId => after("personal_machine_unlink", { hostId }),
@@ -815,9 +859,13 @@ export class PersonalAssistantsCollection {
   };
   /** A notification for an unseen identity never presents another assistant as its writable destination. */
   pendingLane = (): PersonalLane | null => {
-    const ref = this.pendingNotification;
+    const saved = !this.selected && this.saved ? this.rows.get(assistantIdentityKey(this.saved)) : undefined;
+    const moving = saved?.assistant.archivedAt != null && ["frozen", "released"].includes(saved.assistant.ownerTransfer?.phase ?? "");
+    const ref = this.pendingNotification ?? (moving ? saved?.ref : null);
     if (!ref) return null;
-    const problem = "Waiting for the assistant from this notification. Its machine has not confirmed this identity yet.";
+    const problem = this.pendingNotification ? "Waiting for the assistant from this notification. Its machine has not confirmed this identity yet."
+      : this.options.device === "phone" ? "This copy is read-only. Pair this phone with the new machine, then reconnect both machines to verify the move."
+      : "This copy of Alfred is read-only. Reconnect both machines to verify the move.";
     const unavailable = async (): Promise<never> => { throw new Error(problem); };
     return { ref: { ...ref }, draftKey: assistantIdentityKey(ref), attachmentKey: assistantIdentityKey(ref), name: "Assistant", hostName: [...this.hosts.values()].find(host => host.hostId === ref.hostId)?.name ?? ref.hostId,
       assistant: null, offline: true, problem, send: unavailable, react: unavailable, saveAttachment: unavailable, pickFolder: unavailable, decide: unavailable, cancel: unavailable };

@@ -874,6 +874,7 @@ pub fn protected(name: &str) -> bool {
             | "personal_task_lifecycle"
             | "project_task_lifecycle"
             | "personal_todo"
+            | "personal_transfer"
             | "personal_archive"
             | "personal_reply_cancel"
             | "personal_schedule_cancel"

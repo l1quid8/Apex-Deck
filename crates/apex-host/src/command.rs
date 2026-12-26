@@ -249,6 +249,7 @@ pub enum Command {
         params_hash: String,
         approve: bool,
     },
+    PersonalTransfer { request: crate::owner_transfer::Request },
     PersonalArchive {
         assistant_id: String,
         expected_revision: u64,
@@ -1663,6 +1664,7 @@ impl Command {
             | PersonalSendChecked { .. }
             | PersonalDecideAlways { .. }
             | PersonalDecide { .. }
+            | PersonalTransfer { .. }
             | PersonalArchive { .. }
             | PersonalTaskLifecycle { .. }
             | PersonalTodo { .. }
@@ -2569,6 +2571,7 @@ impl Host {
                 &params_hash,
                 approve,
             )?),
+            PersonalTransfer { request } => reply(self.personal_transfer(request)?),
             PersonalArchive {
                 assistant_id,
                 expected_revision,

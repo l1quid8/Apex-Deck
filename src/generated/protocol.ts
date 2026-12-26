@@ -6,7 +6,7 @@
 export const PROTOCOL = 1 as const;
 
 /** What a daemon may list in its welcome; clients gate features on these. */
-export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "alfred_home_v1", "alfred_delivery_v1", "alfred_worker_health_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "auto_compact_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "auto_resets_v1", "finance_v1", "skills_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1", "alfred_machine_v2"] as const;
+export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "alfred_home_v1", "alfred_delivery_v1", "alfred_worker_health_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "auto_compact_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "auto_resets_v1", "finance_v1", "skills_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1", "alfred_machine_v2", "alfred_owner_transfer_v1"] as const;
 export type Capability = (typeof CAPABILITIES)[number];
 
 /** What a participant is allowed to do to the workspace it runs in. */
@@ -89,6 +89,130 @@ export type AlfredPolicyPatch = {
   /** Preference texts, in order. Existing ones keep their id. */
   preferences?: Array<string> | null;
   urgentThroughQuiet?: boolean | null;
+};
+
+export type AlfredScheduleBinding = {
+  attempt: string;
+  destinationId: string;
+  replacementVersion: string;
+  sourceId: string;
+  sourceVersion: string;
+};
+
+export type AlfredScheduleReview = {
+  dailyAt?: string | null;
+  everyMs?: number | null;
+  runs: number;
+  sourceId: string;
+  timezone: string;
+  version: string;
+};
+
+export type AlfredTransferApproval = {
+  attempt: string;
+  digest: string;
+  phase: AlfredTransferPhase;
+  revision: number;
+  route: AlfredTransferRoute;
+};
+
+export type AlfredTransferAsset = {
+  bytes: number;
+  image: boolean;
+  line: number;
+  messageId: string;
+  name: string;
+  sha256: string;
+};
+
+export type AlfredTransferPhase = "ready" | "offered" | "staged" | "frozen" | "active" | "released" | "restored" | "discarded";
+
+export type AlfredTransferProof = {
+  body: string;
+  count: number;
+  part?: string | null;
+  signature: string;
+};
+
+export type AlfredTransferRequest = {
+  step: "inspect";
+} | {
+  approval: AlfredTransferApproval;
+  index: number;
+  step: "readPiece";
+} | {
+  approval: AlfredTransferApproval;
+  index: number;
+  proof: AlfredTransferProof;
+  step: "acceptPiece";
+} | {
+  approval: AlfredTransferApproval;
+  step: "clearPieces";
+} | {
+  approval: AlfredTransferApproval;
+  argv: Array<string>;
+  confirmReplacement: boolean;
+  folder: string;
+  schedule: AlfredScheduleReview;
+  step: "reviewSchedule";
+} | {
+  approval: AlfredTransferApproval;
+  confirmCopy: boolean;
+  files?: Array<AlfredTransferAsset>;
+  ready: AlfredTransferProof;
+  step: "offer";
+} | {
+  approval: AlfredTransferApproval;
+  offer: AlfredTransferProof;
+  step: "stage";
+} | {
+  approval: AlfredTransferApproval;
+  step: "discard";
+} | {
+  approval: AlfredTransferApproval;
+  confirmReadOnly: boolean;
+  staged: AlfredTransferProof;
+  step: "freeze";
+} | {
+  approval: AlfredTransferApproval;
+  confirmNewAccess: boolean;
+  confirmProvider: boolean;
+  frozen: AlfredTransferProof;
+  step: "activate";
+} | {
+  approval: AlfredTransferApproval;
+  confirmReadOnly: boolean;
+  files?: Array<AlfredTransferAsset>;
+  step: "release";
+} | {
+  approval: AlfredTransferApproval;
+  confirmRestore: boolean;
+  released: AlfredTransferProof;
+  step: "restore";
+};
+
+export type AlfredTransferRole = "source" | "destination";
+
+export type AlfredTransferRoute = {
+  clientEndpointId: string;
+  destinationEndpointId: string;
+  destinationHostId: string;
+  profileAssistantId: string;
+  sourceAssistantId: string;
+  sourceEndpointId: string;
+  sourceHostId: string;
+};
+
+export type AlfredTransferSummary = {
+  completedEffects: number;
+  corrections: number;
+  deletions: number;
+  events: number;
+  memories: number;
+  messages: number;
+  occurrences: number;
+  preferences: number;
+  schedules: number;
 };
 
 /** Something the person chose "Always allow" for. Saved with the thread. */
@@ -1601,6 +1725,26 @@ export type WorkflowKey = {
   root: string;
 };
 
+export type AlfredTransferReport = {
+  approval: AlfredTransferApproval;
+  assets: Array<AlfredTransferAsset>;
+  bindings: Array<AlfredScheduleBinding>;
+  blocker?: string | null;
+  folder?: string | null;
+  jobs: Array<AlfredScheduleReview>;
+  localArtifacts: number;
+  proof?: AlfredTransferProof | null;
+  provider?: string | null;
+  ready?: AlfredTransferProof | null;
+  received: number;
+  receivedBatch?: string | null;
+  role: AlfredTransferRole;
+  selectedFiles: Array<AlfredTransferAsset>;
+  summary?: AlfredTransferSummary | null;
+  targetId?: string | null;
+  verifiedFiles: number;
+};
+
 /** What a client shows about automatic resets on this computer. */
 export type AutoResetsState = {
   /** Credits still listed that Deck won't use, or won't use again. */
@@ -2009,6 +2153,11 @@ export type Command = {
     requestId: string;
   };
   cmd: "personal_decide";
+} | {
+  args: {
+    request: AlfredTransferRequest;
+  };
+  cmd: "personal_transfer";
 } | {
   args: {
     archived: boolean;
@@ -5275,6 +5424,9 @@ export interface Commands {
     remindAt?: number | null;
     text?: string | null;
     todoId?: string | null;
+  };
+  personal_transfer: {
+    request: AlfredTransferRequest;
   };
   personal_watch_set: {
     assistantId: string;
