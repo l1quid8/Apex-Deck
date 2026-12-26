@@ -42,5 +42,14 @@ mod limit_probe {
             journal.committed();
             println!("BENCH write {i}: {:.1} ms CPU, {}", start.elapsed().as_secs_f64()*1e3, if refused {"refused"} else {"accepted"});
         }
+        let shared = std::env::var("SHARED").unwrap();
+        let (file, public) = (format!("{shared}/new.json"), format!("{shared}/new.key"));
+        if std::env::var("MODE").unwrap() == "new" {
+            std::fs::write(file, serde_json::to_vec(&journal).unwrap()).unwrap();
+            std::fs::write(public, key.public_key().as_ref()).unwrap();
+        } else {
+            let answer = Journal::open(&std::fs::read(file).unwrap(), &std::fs::read(public).unwrap());
+            println!("BENCH older version opens the new file: {}", answer.map(|_| "ok".to_string()).unwrap_or_else(|e| e));
+        }
     }
 }

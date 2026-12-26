@@ -21,8 +21,9 @@ jobs:
       - shell: bash
         run: |
           cp crates/apex-provenance/src/lib.rs new.rs
-          for v in old new; do
+          export SHARED=$(mktemp -d); [ "$RUNNER_OS" = Windows ] && export SHARED=$(cygpath -m "$SHARED")
+          for v in new old; do
             [ $v = old ] && src=bench/old_lib.rs || src=new.rs
             cat $src bench/limit.rs > crates/apex-provenance/src/lib.rs
-            echo "BENCH == $v"; cargo test --release --locked -p apex-provenance --lib limit_probe -- --nocapture
+            echo "BENCH == $v"; MODE=$v cargo test --release --locked -p apex-provenance --lib limit_probe -- --nocapture
           done

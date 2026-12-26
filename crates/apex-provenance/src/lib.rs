@@ -2435,24 +2435,6 @@ mod write_cost_bench {
         let _ = line;
         (t1.duration_since(t0).as_secs_f64()*1e3, t2.duration_since(t1).as_secs_f64()*1e3, t3.duration_since(t2).as_secs_f64()*1e3, t3.duration_since(t0).as_secs_f64()*1e3)
     }
-    /// Each write at a full checkpoint, which was refused and tried again.
-    #[test]
-    #[ignore]
-    fn write_cost_with_a_full_checkpoint() {
-        let key = new_key().unwrap();
-        let mut journal = Journal::new();
-        fill(&mut journal, COMPACT_AT, MAX_CHECKPOINT_CLAIMS, &key);
-        for entry in journal.entries.values_mut() { entry.outcome = Some(json!({"status":"succeeded"})); }
-        for i in 0..4 {
-            let start = std::time::Instant::now();
-            let backup = journal.compaction_would_fold(COMPACT_AT).then(|| journal.clone());
-            let result = journal.compact_if_due(&key, COMPACT_AT);
-            let refused = result.is_err();
-            if let (true, Some(backup)) = (refused, backup) { journal = backup; }
-            journal.committed();
-            eprintln!("full checkpoint, write {i}: {:.0} ms, {}", start.elapsed().as_secs_f64()*1e3, if refused { "refused" } else { "accepted" });
-        }
-    }
     #[test]
     #[ignore]
     fn write_cost_at_threshold_with_nothing_foldable() {
