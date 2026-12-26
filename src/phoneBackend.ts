@@ -18,6 +18,7 @@ import { createPersonaDrafter, type PersonaDrafter } from "./phone/personaDrafte
 
 export interface PhoneHost {
   machine: Machine;
+  readonly tier?: "read_only" | "chat" | "full";
   voice: ServerVoiceLink;
   supports(capability: string): boolean;
   backend: Backend;
@@ -53,6 +54,10 @@ export function openPhoneHost(machine: Machine, connect: Connect, shell: Shell, 
   }, connection);
   return {
     machine,
+    get tier() {
+      const tier = client.welcome?.access?.tier;
+      return tier === "read_only" || tier === "chat" || tier === "full" ? tier : undefined;
+    },
     voice: serverVoiceLink(client),
     supports: capability => client.hasCapability(capability),
     backend,

@@ -14,7 +14,10 @@ export function bindHostIdentity(state, hostId, welcome) {
   return { ...state, hosts: state.hosts.map(h => h.id === hostId ? { ...h, daemonHostId } : h) };
 }
 /** Main observes the actual hello; commands cannot precede identity persistence. */
-export async function verifiedLink({ open, handlers, accept }) {
+export async function verifiedLink({ open, handlers, accept, remote }) {
+  const endpoint = remote?.transport === 'paired' ? remote.hostEndpointId : null;
+  const pairedId = endpoint && remote.daemonHostId;
+  let deliveryOwner;
   let hello = null; let ready = false; let link; let ended = false;
   link = await open({
     onClose: reason => { ended = true; handlers.onClose(reason); },
@@ -25,7 +28,13 @@ export async function verifiedLink({ open, handlers, accept }) {
       try { frame = JSON.parse(line); } catch { handlers.onClose('The host sent invalid protocol data.'); link?.close(); ended = true; return; }
       if (hello === null || frame.id !== hello) return;
       if (frame.err) { handlers.onLine(line); return; }
-      try { accept(frame.ok); ready = true; handlers.onLine(line); }
+      try {
+        accept(frame.ok);
+        ready = true;
+        if (pairedId && pairedId === frame.ok.host_id && Array.isArray(frame.ok.capabilities)
+          && frame.ok.capabilities.includes('alfred_delivery_v1')) deliveryOwner = pairedId;
+        handlers.onLine(line);
+      }
       catch (error) {
         handlers.onLine(JSON.stringify({ id: hello, err: error.message }));
         ended = true; link?.close();
@@ -38,6 +47,13 @@ export async function verifiedLink({ open, handlers, accept }) {
       let frame; try { frame = JSON.parse(line); } catch { return; }
       if (!ready) { if (frame.cmd !== 'hello' || hello !== null) return; hello = frame.id; }
       link.send(line);
+    },
+    sendPairedMessage(frame, current) {
+      if (ended || !ready || !deliveryOwner || frame?.cmd !== 'personal_send_checked'
+        || frame.args?.expectedHostId !== deliveryOwner || current?.transport !== 'paired'
+        || current.daemonHostId !== deliveryOwner || current.hostEndpointId !== endpoint) return false;
+      link.send(JSON.stringify({id:frame.id, cmd:frame.cmd, args:frame.args}));
+      return true;
     },
     close() { ended = true; link.close(); },
   };

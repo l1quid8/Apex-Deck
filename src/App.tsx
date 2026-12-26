@@ -2813,7 +2813,7 @@ export function App() {
   const [assistantVoiceHost,setAssistantVoiceHost]=useState<HTMLElement|null>(null);
   const [workDetailOrigin,setWorkDetailOrigin]=useState<'chat'|'work'>('work');
   function hostsChanged(list: HostEntry[], removedId?: string) {
-    if (removedId) assistants.forgetRoute(removedId);
+    if (removedId && !assistants.forgetRoute(removedId)) setStorageError("Some Alfred messages couldn’t be removed from this device. Check storage before pairing this machine again.");
     const added = list.find(host => host.remote && !hostList.some(previous => previous.id === host.id));
     setPairedRoute(added?.id ?? null);
     setHostList(list);

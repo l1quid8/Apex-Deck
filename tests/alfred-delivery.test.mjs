@@ -1,0 +1,396 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { PersonalAssistantsCollection } from '../src/usePersonalAssistants.ts';
+import { hostConnectionStore } from '../src/hostConnections.ts';
+import { daemonTransport } from '../src/daemon/transport.ts';
+import { LOST } from '../src/daemon/client.ts';
+
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const ref = hostId => ({hostId, assistantId:'a'});
+function device() {
+  const data = new Map();
+  return {
+    get length() { return data.size; },
+    key: i => [...data.keys()][i],
+    getItem: key => data.get(key) ?? null,
+    setItem: (key, value) => data.set(key, value),
+    removeItem: key => data.delete(key),
+    queued: () => [...data].filter(([key]) => key.startsWith('apex.alfred.outbox.')).map(([,raw]) => JSON.parse(raw)),
+  };
+}
+
+async function setup() {
+  const storage = device(), calls = [];
+  const server = id => {
+    const connection = hostConnectionStore(id,id);
+    connection.setStatus({kind:'connected', hostId:id});
+    const record = {id:'a',hostId:id,name:'Alfred',revision:1,counters:{event:5,message:0},messages:[],events:[],tasks:[]};
+    return {
+      host:{connection,id}, record, checked:true, holds:[], fail:null,
+      supports(cap) { return cap !== 'alfred_delivery_v1' || this.checked; },
+      async call(command, args) {
+        if (command === 'personal_list') return [structuredClone(this.record)];
+        if (command === 'personal_send') {
+          calls.push([id,command,args]);
+          return {assistant:record};
+        }
+        assert.equal(command,'personal_send_checked');
+        assert.ok(storage.queued().some(v => v.envelope.requestId === args.requestId), 'written before RPC');
+        calls.push([id,command,structuredClone(args)]);
+        if (this.holds.length) await this.holds.shift();
+        if (this.fail === 'paired') throw Object.assign(new Error('Reconnect.'),{reason:'alfred_link_changed'});
+        if (this.fail === 'before') throw new Error(LOST);
+        if (record.counters.event - args.afterEvent >= 500 || this.fail === 'review') throw new Error('Review the conversation.');
+        const event = {id:'pe-'+ ++record.counters.event,requestId:args.requestId,state:'received',
+          source:{kind:'human',text:args.text,viewContext:args.viewContext}};
+        record.events.push(event);
+        record.messages.push({id:'pm-'+ ++record.counters.message,role:'human',kind:'chat',eventId:event.id,text:args.text});
+        record.revision++;
+        if (this.fail === 'after') throw new Error(LOST);
+        return {eventId:event.id,assistant:structuredClone(record)};
+      },
+    };
+  };
+  const a = server('one'), b = server('two'), routes = {one:a,two:b};
+  const options = {
+    device:'phone', deviceStorage:storage,
+    hosts:Object.keys(routes).map(id => ({id, name:'Work', remote:true})),
+    hostBackend:id => routes[id],
+    offlineHost:id => routes[id].host.connection.get().status.kind !== 'connected',
+    viewContext:hostId => ({hostId,focusedThreadId:'first',openThreadIds:['first']}),
+  };
+  const reopen = () => new PersonalAssistantsCollection(options);
+  const collection = reopen();
+  await collection.refresh();
+  return {storage, calls, a, b, options, routes, reopen, collection, lane:()=>collection.lane(ref('one'))};
+}
+
+test('the outbox reconciles a lost acknowledgment across a cold restart without resubmitting',async()=>{
+  const f = await setup();
+  f.a.fail = 'after';
+  await f.lane().queueMessage('Once.');
+  await tick();
+  assert.equal(f.lane().delivery.pending[0].state,'unconfirmed');
+  assert.equal(f.storage.queued().length,1);
+  const next = f.reopen();
+  await next.refresh();
+  assert.equal(next.lane(ref('one')).delivery.pending.length,0);
+  assert.equal(f.storage.queued().length,0);
+  assert.equal(f.calls.length,1);
+  assert.equal(next.lane(ref('one')).assistant.messages.length,1);
+});
+
+test('a lost send replays the immutable envelope on the exact owner after restart',async()=>{
+  const f = await setup();
+  f.lane().shared.set(true);
+  f.a.fail = 'before';
+  await f.lane().queueMessage('Read [attached](attachment:doc-one)');
+  await tick();
+  const [original] = f.calls;
+  f.a.host.connection.setStatus({kind:'reconnecting'});
+  const next = f.reopen();
+  await next.refresh();
+  assert.equal(next.snapshot().sharedDelivery.pending.length,1);
+  next.select(ref('two'));
+  f.options.viewContext = hostId => ({hostId,focusedThreadId:'other',openThreadIds:['other']});
+  f.a.record.counters.event = 6;
+  f.a.record.revision++;
+  f.a.fail = null;
+  f.a.host.connection.setStatus({kind:'connected',hostId:'one'});
+  await next.refresh();
+  await tick();
+  assert.deepEqual(f.calls,[original,original]);
+  assert.equal(original[2].afterEvent,5);
+  assert.equal(original[2].viewContext.focusedThreadId,'first');
+  assert.equal(f.b.record.events.length,0);
+  assert.equal(f.storage.queued().length,0);
+});
+
+test('more than a full retry window of offline sends drain in order with distinct IDs and no concurrent duplicate dispatch',async()=>{
+  const f = await setup();
+  f.a.host.connection.setStatus({kind:'reconnecting'});
+  const text = Array.from({length:525}, (_,i)=>i%2 ? 'identical' : 'task '+i);
+  for (const value of text) await f.lane().queueMessage(value);
+  assert.equal(f.storage.queued().length,525);
+  assert.equal(f.calls.length,0);
+  f.a.record.counters.event += 600;
+  f.a.record.revision++;
+  const gate = Promise.withResolvers();
+  f.a.holds.push(gate.promise);
+  f.a.host.connection.setStatus({kind:'connected',hostId:'one'});
+  await Promise.all(Array.from({length:20},()=>f.collection.refresh()));
+  assert.equal(f.calls.length,1);
+  gate.resolve();
+  await tick();
+  assert.deepEqual(f.calls.map(([, ,args])=>args.text),text);
+  assert.equal(f.calls[0][2].afterEvent,605);
+  assert.equal(f.calls.at(-1)[2].afterEvent,1129);
+  assert.equal(new Set(f.calls.map(([, ,args])=>args.requestId)).size,text.length);
+  assert.equal(f.storage.queued().length,0);
+});
+
+test('an expired request stays for review and never changes identity or silently turns into a new send',async()=>{
+  const f = await setup();
+  f.a.fail = 'review';
+  await f.lane().queueMessage('Check first');
+  await tick();
+  await f.lane().queueMessage('Only after');
+  await f.collection.refresh();
+  const next = f.reopen();
+  await next.refresh();
+  const pending = () => next.lane(ref('one')).delivery;
+  assert.deepEqual(pending().pending.map(p=>p.state),['review','queued']);
+  assert.equal(f.calls.length,1);
+  pending().retry(pending().pending[0].id);
+  await tick();
+  assert.deepEqual(f.calls[0],f.calls[1]);
+  f.a.fail = null;
+  pending().discard(pending().pending[0].id);
+  await tick();
+  assert.equal(f.calls[2][2].text,'Only after');
+  assert.equal(f.storage.queued().length,0);
+});
+
+test('a downgraded host cannot accept queued sends by the legacy method',async()=>{
+  const f = await setup();
+  f.a.host.connection.setStatus({kind:'reconnecting'});
+  await f.lane().queueMessage('original');
+  f.a.checked = false;
+  f.a.host.connection.setStatus({kind:'connected',hostId:'one'});
+  await f.collection.refresh();
+  assert.equal(f.calls.length,0);
+  assert.equal(f.lane().delivery.pending[0].state,'review');
+  assert.equal(f.lane().queueMessage,undefined);
+  await f.lane().send('manual legacy turn');
+  assert.equal(f.calls[0][1],'personal_send');
+  const transport = daemonTransport({call:()=>assert.fail('unsupported command sent'),hasCapability:()=>false});
+  assert.throws(()=>transport.call('personal_send_checked',{}),/update/i);
+});
+
+test('unpairing offline removes queued messages and rejects late submissions from the old lane',async()=>{
+  const f = await setup();
+  const lane = f.lane();
+  f.a.host.connection.setStatus({kind:'reconnecting'});
+  await lane.queueMessage('saved locally');
+  const late = lane.queueMessage('still preparing');
+  f.collection.forgetRoute('one');
+  await assert.rejects(late,/assistant changed/);
+  assert.equal(f.storage.queued().length,0);
+  assert.equal(f.calls.length,0);
+});
+
+test('storage failure never sends or clears a message and a swapped host cannot take a queued send',async()=>{
+  const f = await setup();
+  const save = f.storage.setItem;
+  f.storage.setItem = () => {throw new Error('quota');};
+  await assert.rejects(f.lane().queueMessage('preserve'),/storage/);
+  assert.equal(f.calls.length,0);
+  f.storage.setItem = save;
+  f.a.host.connection.setStatus({kind:'reconnecting'});
+  const old = f.lane();
+  await old.queueMessage('stay here');
+  f.routes.one = f.b;
+  await f.collection.refresh();
+  await assert.rejects(old.queueMessage('wrong host'),/changed/);
+  assert.equal(f.calls.length,0);
+  assert.equal(f.storage.queued().length,1);
+});
+
+test('a cold restart after dispatch preserves the original window even before an error returns',async()=>{
+  const f = await setup();
+  const lost = Promise.withResolvers();
+  f.a.holds.push(lost.promise);
+  await f.lane().queueMessage('Same request after crash');
+  const original = f.calls[0];
+  assert.equal(f.storage.queued()[0].state,'unconfirmed');
+  f.a.record.counters.event += 600;
+  f.a.record.revision++;
+  const next = f.reopen();
+  await next.refresh();
+  await tick();
+  const pending = () => next.lane(ref('one')).delivery;
+  assert.equal(pending().pending[0].state,'review');
+  pending().retry(pending().pending[0].id);
+  await tick();
+  assert.deepEqual(f.calls,[original,original,original]);
+  assert.equal(f.a.record.events.length,0);
+  pending().discard(pending().pending[0].id);
+  lost.reject(new Error(LOST));
+  await tick();
+  assert.equal(f.storage.queued().length,0,'a late failure cannot resurrect a removed item');
+});
+
+test('paired link replacement waits for confirmation and an SSH lane keeps its draft',async()=>{
+  const f = await setup();
+  f.a.fail = 'paired';
+  await f.lane().queueMessage('Wait for the right connection');
+  await tick();
+  assert.equal(f.lane().delivery.pending[0].state,'unconfirmed');
+  f.options.device = 'mac';
+  f.options.hosts[0].ssh = 'server';
+  f.a.fail = null;
+  await f.collection.refresh();
+  assert.equal(f.lane().queueMessage,undefined);
+  await assert.rejects(f.lane().send('Manual turn'), /pair/i);
+  assert.equal(f.calls.length,1);
+  delete f.options.hosts[0].ssh;
+  f.options.hosts[0].transport = 'paired';
+  await f.collection.refresh();
+  await tick();
+  assert.equal(f.calls.length,2);
+  assert.deepEqual(f.calls[0],f.calls[1]);
+});
+
+test('wrong context for the same text and request id cannot confirm a lost reply',async()=>{
+  const f = await setup();
+  f.a.fail = 'after';
+  await f.lane().queueMessage('Same text');
+  await tick();
+  f.a.record.events[0].source.viewContext.focusedThreadId = 'different';
+  const next = f.reopen();
+  await next.refresh();
+  assert.equal(next.lane(ref('one')).delivery.pending[0].state,'review');
+  assert.equal(f.calls.length,1);
+});
+
+test('phone shares stay held across a cold restart and are finished or returned by exact batch id',async()=>{
+  const f = await setup();
+  const changes = [];
+  f.options.onQueuedShares = (ids,status) => changes.push([ids,status]);
+  f.a.host.connection.setStatus({kind:'reconnecting'});
+  await f.lane().queueMessage('Share same',undefined,['photo1']);
+  await f.lane().queueMessage('Share same',undefined,['photo2']);
+  const next = f.reopen();
+  assert.ok(next.hasQueuedShare('photo1'));
+  assert.ok(next.hasQueuedShare('photo2'));
+  assert.deepEqual(changes,[]);
+  f.a.fail = 'after';
+  f.a.host.connection.setStatus({kind:'connected',hostId:'one'});
+  await next.refresh();
+  await tick();
+  const controls = next.lane(ref('one')).delivery;
+  controls.discard(controls.pending[1].id);
+  await tick();
+  assert.deepEqual(changes,[[['photo2'],'return'],[['photo1'],'accepted']]);
+  assert.equal(f.calls.length,1);
+  assert.equal(next.hasQueuedShare('photo1'),false);
+  assert.equal(next.hasQueuedShare('photo2'),false);
+});
+
+test('no send starts if the attempt cannot be saved, and a recovered store can discard that exact copy',async()=>{
+  const f = await setup();
+  f.a.host.connection.setStatus({kind:'reconnecting'});
+  await f.lane().queueMessage('Still here');
+  const save = f.storage.setItem;
+  f.storage.setItem = () => {throw new Error('quota')};
+  f.a.host.connection.setStatus({kind:'connected',hostId:'one'});
+  await f.collection.refresh();
+  assert.equal(f.calls.length,0);
+  assert.equal(f.lane().delivery.pending[0].state,'review');
+  assert.equal(f.storage.queued()[0].state,'queued');
+  f.storage.setItem = save;
+  f.lane().delivery.discard(f.lane().delivery.pending[0].id);
+  await tick();
+  assert.equal(f.storage.queued().length,0);
+  assert.equal(f.calls.length,0);
+});
+
+test('disconnecting the collection mid-drain leaves the next item for the new client',async()=>{
+  const f = await setup();
+  const stop = f.collection.watch();
+  await tick();
+  const gate = Promise.withResolvers();
+  f.a.holds.push(gate.promise);
+  await f.lane().queueMessage('First');
+  await f.lane().queueMessage('Second');
+  stop();
+  gate.resolve();
+  await tick();
+  assert.equal(f.calls.length,1);
+  assert.equal(f.storage.queued()[0].envelope.text,'Second');
+  await f.reopen().refresh();
+  await tick();
+  assert.deepEqual(f.calls.map(c=>c[2].text),['First','Second']);
+});
+
+test('an accepted phone share is never returned as unsent after a storage cleanup error',async()=>{
+  const f = await setup(), actions = [];
+  f.options.onQueuedShares = (ids,status) => actions.push([ids,status]);
+  const remove = f.storage.removeItem, save = f.storage.setItem;
+  const gate = Promise.withResolvers();
+  f.a.holds.push(gate.promise);
+  await f.lane().queueMessage('Already sent',undefined,['batch']);
+  f.storage.setItem = f.storage.removeItem = () => {throw Error('storage')};
+  gate.resolve();
+  await tick();
+  const [copy] = f.lane().delivery.pending;
+  assert.match(copy.problem,/Accepted/);
+  f.storage.setItem = save;
+  f.storage.removeItem = remove;
+  f.lane().delivery.discard(copy.id);
+  await tick();
+  assert.deepEqual(actions,[[['batch'],'accepted']]);
+  assert.equal(f.calls.length,1);
+});
+
+test('unpair keeps clearing other messages when storage cannot remove one and preserves other owners',async()=>{
+  const f = await setup();
+  f.a.host.connection.setStatus({kind:'reconnecting'});
+  f.b.host.connection.setStatus({kind:'reconnecting'});
+  await f.lane().queueMessage('First');
+  await f.lane().queueMessage('Second');
+  await f.collection.lane(ref('two')).queueMessage('Other');
+  const remove = f.storage.removeItem, save = f.storage.setItem;
+  const first = f.lane().delivery.pending[0].id;
+  f.storage.removeItem = k=>{if(k.includes(first)) throw Error('denied'); remove(k)};
+  f.storage.setItem = (k,v)=>{if(k.includes(first)) throw Error('denied'); save(k,v)};
+  assert.equal(f.collection.forgetRoute('one'),false);
+  assert.equal(f.collection.lane(ref('one')),null);
+  assert.deepEqual(f.storage.queued().map(i=>i.envelope.text),['First','Other']);
+  f.storage.removeItem = remove;
+  f.storage.setItem = save;
+  assert.equal(f.collection.forgetRoute('one'),true);
+  assert.deepEqual(f.storage.queued().map(i=>i.envelope.text),['Other']);
+});
+
+test('an unpair in a second window finds recent messages, keeps an independent route and cancels late dispatch',async()=>{
+  const f = await setup();
+  const second = f.reopen();
+  await second.refresh();
+  f.options.hosts.push({id:'second',name:'Duplicate route',remote:true});
+  f.routes.second = f.a;
+  const newest = f.reopen();
+  const otherRoute={...f.options,hosts:[f.options.hosts[2]]};
+  newest.update(otherRoute);
+  await newest.refresh();
+  assert.equal(newest.lane(ref('one')).routeHostId,'second');
+  const lost = Promise.withResolvers();
+  f.a.holds.push(lost.promise);
+  await f.lane().queueMessage('Original route');
+  const original = f.storage.queued()[0];
+  f.a.host.connection.setStatus({kind:'reconnecting'});
+  await newest.lane(ref('one')).queueMessage('Separate saved route');
+  second.forgetRoute('one',['one']);
+  assert.deepEqual(f.storage.queued().map(i=>i.envelope.text),['Separate saved route']);
+  assert.equal(f.calls[0][2].requestId,original.envelope.requestId);
+  lost.reject(new Error(LOST));
+  await tick();
+  f.a.host.connection.setStatus({kind:'connected',hostId:'one'});
+  await f.collection.refresh();
+  await tick();
+  assert.equal(f.calls.filter(call=>call[2].requestId===original.envelope.requestId).length,1);
+});
+
+test('removing an in-flight route does not return an accepted share to the phone inbox',async()=>{
+  const f = await setup(), actions = [];
+  f.options.onQueuedShares = (ids,status) => actions.push([ids,status]);
+  const gate = Promise.withResolvers();
+  f.a.holds.push(gate.promise);
+  await f.lane().queueMessage('Working',undefined,['queued-photo']);
+  f.collection.forgetRoute('one');
+  gate.resolve();
+  await tick();
+  assert.equal(f.a.record.events.length,1);
+  assert.deepEqual(actions,[[['queued-photo'],'discarded']]);
+  assert.equal(f.storage.queued().length,0);
+});

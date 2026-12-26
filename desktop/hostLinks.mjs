@@ -24,6 +24,15 @@ export function createHostLinks({ open, emit }) {
       } catch (error) { stop(state); throw error; }
     },
     send(windowId, hostId, gen, line) { const s = slot(windowId, hostId); if (s?.live && s.gen === gen) s.link?.send(line); },
+    sendPairedMessage(windowId, hostId, gen, frame, current) {
+      const s = slot(windowId, hostId);
+      if (s?.live && s.gen === gen && current?.id === hostId && s.link?.sendPairedMessage(frame, current)) return true;
+      const failure = current?.transport === 'paired'
+        ? {reason:'alfred_link_changed', err:'Reconnect to the original paired machine to confirm this message.'}
+        : {err:'Shared messages need a paired connection. This SSH connection can only read this conversation.'};
+      emit(windowId, hostId, gen, 'daemon:line', JSON.stringify({id:frame.id, ...failure}));
+      return false;
+    },
     close(windowId, hostId, gen) { const s = slot(windowId, hostId); if (s?.gen === gen) s.link?.close(); },
     destroy(windowId) { const hosts = windows.get(windowId); windows.delete(windowId); hosts?.forEach(stop); },
     removeHost(hostId) { windows.forEach(hosts => { const s = hosts.get(hostId); hosts.delete(hostId); stop(s); }); },

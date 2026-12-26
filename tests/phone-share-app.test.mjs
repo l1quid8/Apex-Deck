@@ -47,6 +47,10 @@ const html = `<div id="root"></div><script type="module">
     panes: [{ id: 'r', workspaceId: 'w', kind: 'chat', title: 'First thread', activeAt: Date.now() }, { id: 's', workspaceId: 'w', kind: 'chat', title: 'Second thread', activeAt: Date.now() - 1000 }],
     profiles: [bot], activeWorkspace: 'w', focusedPane: 'r', section: 'threads', gridLayout: null });
   const alfred = { id: 'alfred', name: 'Alfred', hostId: 'h', revision: 1, allowedFolders: [], projects: [], tasks: [], messages: [{ id: 'first', role: 'assistant', kind: 'message', at: 1, text: 'Good morning.' }] };
+  if (f.flags.delivery) {
+    alfred.counters = {event:0,message:1};
+    if (f.flags.holdDelivery) f.hold = 'personal_send_checked';
+  }
   const participants = [bot];
   window.WebSocket = class {
     listeners = {};
@@ -59,7 +63,7 @@ const html = `<div id="root"></div><script type="module">
       f.calls.push(frame);
       let ok = null;
       switch (frame.cmd) {
-        case 'hello': ok = { protocol: 1, host_id: 'h', boot_id: 'b', last_seq: 0, resumed: false, max_frame_bytes: 8 * 1024 * 1024, capabilities: ['assistant_workspace_v4'] }; break;
+        case 'hello': ok = { protocol: 1, host_id: 'h', boot_id: 'b', last_seq: 0, resumed: false, max_frame_bytes: 8 * 1024 * 1024, capabilities: ['assistant_workspace_v4', ...(f.flags.delivery ? ['alfred_delivery_v1'] : [])] }; break;
         case 'session_load': ok = session; break;
         case 'session_save': Object.assign(session, frame.args.session ?? {}); localStorage.setItem('fixture.session', JSON.stringify(session)); break;
         case 'room_state': ok = { snapshot: { participants, options: { policy: 'mention', max_bot_hops: 0 }, transcript: [], pins: [], usage: {}, changes: [] }, active: [], approvals: [], questions: [] }; break;
@@ -67,6 +71,7 @@ const html = `<div id="root"></div><script type="module">
         case 'save_attachment': ok = '/tmp/' + frame.args.name; break;
         case 'personal_list': ok = [alfred]; break;
         case 'personal_send': ok = { assistant: alfred }; break;
+        case 'personal_send_checked': ok = { eventId: 'pe-1', assistant: alfred }; break;
         case 'library_list': case 'monitor_list': case 'agents_detect': case 'agent_models': case 'room_bot_models': case 'chat_list': ok = []; break;
       }
       const answer = () => this.emit('message', { data: JSON.stringify({ id: frame.id, ok }) });
@@ -315,6 +320,27 @@ const scenario = `
         assert.deepEqual(await inbox(), []);
         await restart();
         assert.equal(await asked(), null);
+      },
+      async 'an unconfirmed Alfred share stays in the inbox through restart and retries once with the same uploaded file'() {
+        await start([{ name: 'photo', files: ['first.png'], text:'Please inspect' }], {delivery:true, holdDelivery:true});
+        await pickRow(0);
+        await send();
+        await wait(() => window.fixture.calls.some(c => c.cmd === 'personal_send_checked'));
+        const [original] = await sent('personal_send_checked');
+        assert.ok(original.text.includes('first.png'));
+        assert.deepEqual(await inbox(),['photo']);
+        assert.equal((await sent('save_attachment')).length,1);
+        await restart();
+        await wait(() => window.fixture.calls.some(c => c.cmd === 'personal_send_checked'));
+        assert.equal(await asked(), null);
+        assert.deepEqual(await inbox(),['photo']);
+        assert.deepEqual(await sent('personal_send_checked'),[original]);
+        assert.equal((await sent('save_attachment')).length,0);
+        await run(() => window.fixture.release());
+        await wait(() => JSON.parse(localStorage.getItem('fixture.inbox')).length === 0);
+        await restart();
+        assert.deepEqual(await inbox(),[]);
+        assert.deepEqual(await sent('personal_send_checked'),[]);
       },
       async 'words and files taken out of Alfred stay out after a restart'() {
         await start([{ name: 'mix', text: 'Look at this', files: ['a.png', 'b.txt'] }]);
