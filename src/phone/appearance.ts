@@ -29,6 +29,19 @@ export function savePhoneReplyNames(storage: Pick<Storage, 'setItem'>, value: Re
   catch { return false; }
 }
 
+export const PHONE_THREAD_PULLS_KEY = 'apex-deck.phone.thread-pulls.v1';
+
+/** Whether a thread's pull request shows under its title. On until turned off on this phone. */
+export function loadPhoneThreadPulls(storage: Pick<Storage, 'getItem'>): boolean {
+  try { return storage.getItem(PHONE_THREAD_PULLS_KEY) !== 'off'; }
+  catch { return true; }
+}
+
+export function savePhoneThreadPulls(storage: Pick<Storage, 'setItem'>, shown: boolean): boolean {
+  try { storage.setItem(PHONE_THREAD_PULLS_KEY, shown ? 'on' : 'off'); return true; }
+  catch { return false; }
+}
+
 export const PHONE_THINKING_KEY = 'apex-deck.phone.thinking-indicator.v1';
 
 /** The phone's own busy-shape choice; older phones fall back to the silver sphere. */
