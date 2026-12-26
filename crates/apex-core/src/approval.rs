@@ -510,6 +510,18 @@ mod tests {
     }
 
     #[test]
+    fn a_delayed_approval_cannot_answer_a_reopened_thread() {
+        let (old, _) = ApprovalDesk::default().open();
+        let reopened = ApprovalDesk::default();
+        let (current, answer) = reopened.open();
+        assert_ne!(old, current);
+        assert!(!reopened.resolve(&old, Decision::Approve));
+        assert_eq!(reopened.waiting(), 1);
+        assert!(reopened.resolve(&current, Decision::Reject));
+        assert_eq!(block_on(answer), Ok(Decision::Reject));
+    }
+
+    #[test]
     fn an_answer_reaches_the_one_waiting_and_only_once() {
         let desk = ApprovalDesk::default();
         let (first, first_answer) = desk.open();

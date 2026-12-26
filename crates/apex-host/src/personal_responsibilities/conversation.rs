@@ -1,5 +1,6 @@
 //! Human-originated watch requests. The monitoring loop has no route into this handler.
-use super::{DecisionStatus, Responsibility, ResponsibilityState};
+use super::{DecisionStatus, PlainWatch, Responsibility, ResponsibilityState, WatchCondition};
+use crate::alfred::home::Card;
 use crate::personal::{
     now, EventSource, EventState, OperationSpec, PersonalAssistant, PersonalEvent, TaskStatus,
 };
@@ -9,6 +10,8 @@ use crate::Host;
 use serde::{Deserialize, Serialize};
 
 mod language;
+mod plain;
+use plain::{matching, names_a_thread, plain_watch, same_name, Plain};
 use language::{
     answer, control, deadline, normalized, pick_room, quoted, release_scope, subject, Answer,
     Control,
@@ -50,6 +53,35 @@ fn pending_control<'a>(
     Some((control(text)?.0, text))
 }
 
+/// How long a watch in everyday words lasts when no day is named.
+const PLAIN_DAYS: i64 = 7;
+
+/// What a watch request answers: the words, and the watch it made.
+struct WatchReply {
+    line: String,
+    watch_id: Option<String>,
+}
+
+impl From<String> for WatchReply {
+    fn from(line: String) -> Self {
+        Self { line, watch_id: None }
+    }
+}
+
+fn default_until(at: u64, zone: &str) -> Option<(u64, String)> {
+    use jiff::{Timestamp, ToSpan};
+    let zoned = Timestamp::from_millisecond(i64::try_from(at).ok()?)
+        .ok()?
+        .in_tz(zone)
+        .ok()?;
+    let last = zoned.date().checked_add(PLAIN_DAYS.days()).ok()?;
+    let end = last.checked_add(1.day()).ok()?.in_tz(zone).ok()?.timestamp();
+    Some((
+        u64::try_from(end.as_millisecond()).ok()?,
+        last.strftime("%A, %B %-d").to_string(),
+    ))
+}
+
 fn settle(a: &mut PersonalAssistant, event: &PersonalEvent, line: String, kind: &str) {
     a.post("assistant", kind, line, None, Some(event.id.clone()), now());
     if let Some(e) = a.events.iter_mut().find(|e| e.id == event.id) {
@@ -74,6 +106,7 @@ impl Host {
         let bound = event.request_id.strip_prefix("watch-decision:");
         if bound.is_none()
             && subject(text).is_none()
+            && plain_watch(text, &snapshot.name).is_none()
             && snapshot.responsibilities.is_empty()
             && snapshot.responsibility_draft.is_none()
         {
@@ -102,8 +135,8 @@ impl Host {
                         w.live()
                             && (normalized(&w.thread_id) == normalized(text)
                                 || self
-                                    .personal_room_target(a, &w.thread_id)
-                                    .is_ok_and(|r| normalized(&r.title) == normalized(text)))
+                                    .current_watch_target(a, w)
+                                    .is_some_and(|(r, _)| normalized(&r.title) == normalized(text)))
                     }) {
                     pending_control(a, event).map(|(c, original)| (c, original, Some(text)))
                 } else {
@@ -121,13 +154,18 @@ impl Host {
                     return Ok(true);
                 }
             }
-            let line = if subject(text).is_some() || a.responsibility_draft.is_some() {
-                self.watch_start(a, event, text)?
-            } else {
-                None
+            let reply = match self.plain_start(a, event, text)? {
+                Some(reply) => Some(reply),
+                None if subject(text).is_some() || a.responsibility_draft.is_some() => {
+                    self.watch_start(a, event, text)?
+                }
+                None => None,
             };
-            if let Some(message) = line {
-                settle(a, event, message, "chat");
+            if let Some(reply) = reply {
+                settle(a, event, reply.line, "chat");
+                if let (Some(watch_id), Some(message)) = (reply.watch_id, a.messages.last_mut()) {
+                    message.card = Some(Card::Watch { watch_id });
+                }
                 Ok(true)
             } else {
                 Ok(false)
@@ -135,12 +173,191 @@ impl Host {
         })
     }
 
+    /// A watch in everyday words, or the answer to "which thread?" for one.
+    fn plain_start(
+        &self,
+        a: &mut PersonalAssistant,
+        event: &PersonalEvent,
+        text: &str,
+    ) -> Result<Option<WatchReply>, String> {
+        let draft = a
+            .responsibility_draft
+            .clone()
+            .filter(|d| d.thread_id.is_none() && plain_watch(&d.objective, &a.name).is_some_and(|p| !p.timed() || p.condition != WatchCondition::Any));
+        let asked = plain_watch(text, &a.name);
+        // "watch X through Friday" with no condition keeps the release watch's rules.
+        if asked.as_ref().is_some_and(|p| p.timed() && p.condition == WatchCondition::Any) {
+            return Ok(None);
+        }
+        let answering = asked.is_none() && draft.is_some();
+        let Some((mut wanted, objective, source)) = asked
+            .map(|p| (p, text.to_owned(), event.id.clone()))
+            .or_else(|| {
+                let d = draft.as_ref()?;
+                Some((plain_watch(&d.objective, &a.name)?, d.objective.clone(), d.source_event_id.clone()))
+            })
+        else {
+            return Ok(None);
+        };
+        if answering
+            && matches!(
+                normalized(text).as_str(),
+                "cancel" | "never mind" | "stop watching"
+            )
+        {
+            a.responsibility_draft = None;
+            return Ok(Some(String::from("I dropped the watch request.").into()));
+        }
+        let rooms = self.personal_visible_rooms(a)?;
+        let focused = match &event.source {
+            EventSource::Human {
+                view_context: Some(v),
+                ..
+            } if v.host_id == a.host_id => v.focused_thread_id.clone(),
+            _ => None,
+        };
+        let agent_in = |room: &rooms::Target, name: &str| {
+            room.workers
+                .iter()
+                .find(|(id, shown)| same_name(shown, name) || normalized(id) == normalized(name))
+                .map(|(id, _)| id.clone())
+        };
+        if let Some(agent) = &wanted.agent {
+            if !rooms.iter().any(|r| agent_in(r, agent).is_some()) {
+                return Ok(None);
+            }
+        }
+        let topic = if answering { text } else { wanted.topic.as_str() };
+        let mut found = matching(&rooms, topic, focused.as_deref());
+        if let Some(agent) = wanted.agent.clone() {
+            found.retain(|r| agent_in(r, &agent).is_some());
+            // "when Coder finishes the login fix" may name the job, not the thread.
+            if found.is_empty() && !answering && topic != "it" {
+                found = rooms.iter().filter(|r| agent_in(r, &agent).is_some()).collect();
+            }
+        }
+        let room = match found.as_slice() {
+            [room] => *room,
+            [] if answering => {
+                // Anything else ends the question, so a later message can't start it.
+                a.responsibility_draft = None;
+                return Ok(None);
+            }
+            [] if names_a_thread(&wanted.topic) && !rooms.is_empty() => {
+                let titles: Vec<_> = rooms.iter().take(5).map(|r| r.title.clone()).collect();
+                a.responsibility_draft = Some(ResponsibilityDraft {
+                    source_event_id: source,
+                    objective,
+                    thread_id: None,
+                    until_ms: None,
+                    until_label: None,
+                });
+                return Ok(Some(
+                    format!("I couldn't find a thread called {}. Which one do you mean? I can see {}.", wanted.topic, titles.join(", ")).into(),
+                ));
+            }
+            [] => return Ok(None),
+            several => {
+                let titles: Vec<_> = several.iter().take(5).map(|r| r.title.clone()).collect();
+                a.responsibility_draft = Some(ResponsibilityDraft {
+                    source_event_id: source,
+                    objective,
+                    thread_id: None,
+                    until_ms: None,
+                    until_label: None,
+                });
+                return Ok(Some(format!("Which thread do you mean: {}?", titles.join(", ")).into()));
+            }
+        };
+        if a.paused {
+            return Ok(Some(format!("{} is paused. Resume it to start a watch.", a.name).into()));
+        }
+        wanted.agent = wanted.agent.as_ref().and_then(|name| agent_in(room, name));
+        self.create_plain(a, event, &wanted, room, objective, source)
+    }
+
+    fn create_plain(
+        &self,
+        a: &mut PersonalAssistant,
+        event: &PersonalEvent,
+        wanted: &Plain,
+        room: &rooms::Target,
+        objective: String,
+        source: String,
+    ) -> Result<Option<WatchReply>, String> {
+        let at = now();
+        let named = deadline(&wanted.head, event.received_at, &a.timezone)
+            .filter(|(until, _)| *until > at)
+            .map(|(until, label)| (until, format!("the end of {label}")));
+        let Some((until, label)) = named.or_else(|| default_until(at, &a.timezone)) else {
+            a.responsibility_draft = None;
+            return Ok(Some(String::from("I couldn't work out your time zone, so I didn't start that watch.").into()));
+        };
+        let old = a
+            .responsibilities
+            .iter()
+            .position(|w| w.live() && w.thread_id == room.thread);
+        if old.is_some_and(|i| a.responsibilities[i].plain.is_none()) {
+            a.responsibility_draft = None;
+            return Ok(Some(
+                format!("I'm already watching {}. Ask me to stop that watch first.", room.title).into(),
+            ));
+        }
+        // A newer request replaces the older plain watch on the same thread.
+        let previous = old.map(|i| {
+            let state = a.responsibilities[i].state;
+            a.responsibilities[i].state = ResponsibilityState::Cancelled;
+            (i, a.responsibilities[i].id.clone(), state)
+        });
+        a.responsibility_draft = (source != event.id).then(|| ResponsibilityDraft {
+            source_event_id: source,
+            objective: objective.clone(),
+            thread_id: Some(room.thread.clone()),
+            until_ms: None,
+            until_label: None,
+        });
+        let started = self.start_responsibility(a, &event.id, &objective, &room.thread, until, at);
+        a.responsibility_draft = None;
+        let id = match started {
+            Ok(id) => id,
+            Err(why) => {
+                if let Some((_, old_id, state)) = previous {
+                    if let Some(watch) = a.responsibilities.iter_mut().find(|w| w.id == old_id) {
+                        watch.state = state;
+                    }
+                }
+                return Ok(Some(format!("I couldn't start that watch. {why}").into()));
+            }
+        };
+        if let Some(watch) = a.responsibilities.iter_mut().find(|w| w.id == id) {
+            watch.plain = Some(PlainWatch {
+                condition: wanted.condition,
+                agent: wanted.agent.clone(),
+                told_waiting: false,
+                failed_after: at,
+                unreported: Vec::new(),
+            });
+        }
+        let who = wanted.agent.as_deref().map(|id| room.worker_name(id));
+        let when = match (wanted.condition, who) {
+            (WatchCondition::Blocked, _) => "if it gets blocked".to_owned(),
+            (WatchCondition::Finished, Some(name)) => format!("when {name} finishes"),
+            (WatchCondition::Finished, None) => "when it finishes".to_owned(),
+            (WatchCondition::Failed, _) => "if it fails".to_owned(),
+            (WatchCondition::Any, _) => "when something changes".to_owned(),
+        };
+        Ok(Some(WatchReply {
+            line: format!("I'm watching {}. I'll tell you {when}. I'll stop after {label}.", room.title),
+            watch_id: Some(id),
+        }))
+    }
+
     fn watch_start(
         &self,
         a: &mut PersonalAssistant,
         event: &PersonalEvent,
         text: &str,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<WatchReply>, String> {
         let topic = subject(text);
         let initial = topic.is_some();
         let mut draft = if initial {
@@ -163,13 +380,9 @@ impl Host {
             )
         {
             a.responsibility_draft = None;
-            return Ok(Some("I dropped the watch request.".into()));
+            return Ok(Some(String::from("I dropped the watch request.").into()));
         }
-        let rooms = self
-            .personal_rooms(a)?
-            .into_iter()
-            .filter(|r| self.require_not_trashed(&r.thread).is_ok())
-            .collect::<Vec<_>>();
+        let rooms = self.personal_visible_rooms(a)?;
         let focused = match &event.source {
             EventSource::Human {
                 view_context: Some(v),
@@ -184,7 +397,7 @@ impl Host {
 
         if a.paused {
             return Ok(Some(
-                "Alfred is paused. Resume the assistant to start a watch.".into(),
+                format!("{} is paused. Resume it to start a watch.", a.name).into(),
             ));
         }
         let until = deadline(text, event.received_at, &a.timezone);
@@ -205,31 +418,32 @@ impl Host {
                 .take(5)
                 .map(|r| r.title.clone())
                 .collect::<Vec<_>>();
-            return Ok(Some(if names.is_empty() {
-                "Which project should I watch? Assign its project through Projects & access, then tell me the working thread’s name.".into()
+            let line = if names.is_empty() {
+                "I can’t find a thread to watch on this machine. Check that the thread is available and tell me its name.".into()
             } else {
                 format!(
                     "Which working thread should I watch? I can see {}.",
                     names.join(", ")
                 )
-            }));
+            };
+            return Ok(Some(line.into()));
         };
         let Some(until) = draft.until_ms else {
             return Ok(Some(
-                "Through the end of which day should I watch? For example, “through Friday”."
+                String::from("Through the end of which day should I watch? For example, “through Friday”.")
                     .into(),
             ));
         };
         if until <= now() {
             a.responsibility_draft = None;
             return Ok(Some(
-                "That watch period has already ended. Give me a new watch deadline.".into(),
+                String::from("That watch period has already ended. Give me a new watch deadline.").into(),
             ));
         }
         let Some(room) = rooms.iter().find(|r| r.thread == thread) else {
             a.responsibility_draft = None;
             return Ok(Some(
-                "That working thread is no longer in an assigned project.".into(),
+                String::from("That thread is no longer available on this machine.").into(),
             ));
         };
         if a.responsibilities
@@ -240,14 +454,17 @@ impl Host {
             return Ok(Some(format!(
                 "I’m already watching {}. You can change the deadline or stop the watch.",
                 room.title
-            )));
+            ).into()));
         }
         let result =
             self.start_responsibility(a, &event.id, &draft.objective, thread, until, now());
         a.responsibility_draft = None;
         Ok(Some(match result {
-            Ok(_)=>format!("I’ll watch {} through the end of {} ({}). I’ll follow the agents’ updates here and tell you if the release is at risk.",room.title,draft.until_label.as_deref().unwrap_or("the requested day"),a.timezone),
-            Err(why)=>format!("I couldn’t start that watch. {why}"),
+            Ok(id) => WatchReply {
+                line: format!("I’ll watch {} through the end of {} ({}). I’ll follow the agents’ updates here and tell you if the release is at risk.",room.title,draft.until_label.as_deref().unwrap_or("the requested day"),a.timezone),
+                watch_id: Some(id),
+            },
+            Err(why) => format!("I couldn’t start that watch. {why}").into(),
         }))
     }
 
@@ -266,9 +483,9 @@ impl Host {
             .filter(|(_, w)| w.live())
             .map(|(i, w)| {
                 let name = self
-                    .personal_room_target(a, &w.thread_id)
-                    .map(|r| r.title)
-                    .unwrap_or_else(|_| w.thread_id.clone());
+                    .current_watch_target(a, w)
+                    .map(|(r, _)| r.title)
+                    .unwrap_or_else(|| w.thread_id.clone());
                 (i, name)
             })
             .collect();
@@ -287,7 +504,7 @@ impl Host {
                 .collect::<Vec<_>>();
             return (format!("Current watches\n{}", rows.join("\n")), false);
         }
-        let choices = watches
+        let mut choices = watches
             .iter()
             .filter(|(i, title)| {
                 target.is_none_or(|q| {
@@ -296,6 +513,9 @@ impl Host {
                 })
             })
             .collect::<Vec<_>>();
+        if choices.is_empty() {
+            choices = watches.iter().filter(|(_, title)| target.is_some_and(|q| same_name(q, title))).collect();
+        }
         let [item] = choices.as_slice() else {
             let names = watches
                 .iter()
@@ -314,7 +534,7 @@ impl Host {
             && !self.responsibility_target_allowed(a, &a.responsibilities[index])
         {
             return (
-                "Access to that working thread has changed. Review its project permissions first."
+                "I can’t verify access to the original thread. The watch stays paused."
                     .into(),
                 false,
             );
@@ -333,7 +553,7 @@ impl Host {
             Control::Resume => {
                 if a.paused || r.until_ms <= now() {
                     return (
-                        "Resume Alfred and give this watch a future deadline first.".into(),
+                        format!("Resume {} and give this watch a future deadline first.", a.name),
                         false,
                     );
                 }
@@ -466,7 +686,7 @@ impl Host {
             || r.state != ResponsibilityState::Watching
             || r.until_ms <= now()
             || !self.responsibility_target_allowed(a, r)
-            || !a.admin_trust.allows(AdminToolRisk::Write)
+            || !crate::personal_admin::effective_trust(a).allows(AdminToolRisk::Write)
         {
             return Err("The watch or its authority changed.".into());
         }

@@ -44,6 +44,7 @@ pub fn command_needs(command: &Command) -> Need {
         RoomDiff { .. } | RoomGitStatus { .. } | RoomReplyDecision { .. } | RoomReplyDecisionDismiss { .. } => Need::Paired,
         PersonalAdminTrustSet { .. } | PersonalAdminExecute { .. } | PersonalAdminUndo { .. } => Need::Paired,
         PersonalShipOffers { .. } | PersonalShip { .. } => Need::Paired,
+        PersonalHome { .. } | PersonalWatchSet { .. } | PersonalProposalDecide { .. } => Need::Paired,
         RoomThreadGitAction { .. } | RoomGitAction { .. } => Need::Paired,
         ArtifactsLoad { .. } => Need::Paired,
         AnswersLoad { .. } => Need::Paired,
@@ -345,7 +346,7 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         PersonalSend { .. } => None,
         PersonalReact { .. } => None,
         PersonalApprovalOptions { .. } => None,
-        PersonalDecideAlways { .. } => None,
+        PersonalDecideAlways { .. } => Raises,
         PersonalDecide { .. } => None,
         PersonalArchive { .. } => None,
         PersonalTaskLifecycle { .. } => None,
@@ -366,9 +367,14 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         PersonalAvatarStatus { .. } => None,
         PersonalAvatarCancel { .. } => None,
         PersonalAvatarAsset { .. } => None,
-        PersonalWorkspaceConfigure { .. } => None,
-        PersonalConfigure { .. } => None,
-        PersonalPermissionSet { .. } => None,
+        // A profile, a folder grant or a replacement exception list can widen access.
+        PersonalWorkspaceConfigure { input } if input.profile.is_some()
+            || input.folder_grant.is_some()
+            || input.settings.as_ref().is_some_and(|s| s.pointer("/policy/alwaysAsk").is_some()) => Raises,
+        PersonalConfigure { settings, .. } if settings.policy.as_ref().is_some_and(|p| p.always_ask.is_some()) => Raises,
+        PersonalWorkspaceConfigure { .. } | PersonalConfigure { .. } => None,
+        PersonalPermissionSet { mode: apex_host::personal::permissions::GrantMode::Ask, delegate: false, .. } => None,
+        PersonalPermissionSet { .. } => Raises,
         PersonalRuleAdd { .. } => None,
         PersonalRuleRemove { .. } => None,
         PersonalMemoryAdd { .. } => None,
@@ -465,6 +471,9 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         // A pull request's card in an assistant's conversation and its Ship it tap: a merge, never an access level.
         PersonalAdminTrustSet { .. } | PersonalAdminExecute { .. } | PersonalAdminUndo { .. } => Raises,
         PersonalShipOffers { .. } | PersonalShip { .. } => None,
+        // Resuming a saved schedule can re-enable unattended commands.
+        PersonalWatchSet { on: true, .. } => Raises,
+        PersonalHome { .. } | PersonalWatchSet { on: false, .. } | PersonalProposalDecide { .. } => None,
         ExportThread { .. } => None,
         SaveAttachment { .. } => None,
         CopyAttachment { .. } => None,
@@ -639,6 +648,9 @@ pub(crate) mod tests {
             ("personal_reply_cancel", true, json!({ "assistantId": "asst-1", "requestId": "r5", "eventId": "ev-1" })),
             ("personal_pause", true, json!({ "assistantId": "asst-1", "requestId": "r4", "paused": true })),
             ("personal_conversation_new", true, json!({ "assistantId": "asst-1" })),
+            ("personal_home", true, json!({ "assistantId": "asst-1" })),
+            ("personal_watch_set", true, json!({ "assistantId": "asst-1", "requestId": "r6", "watchId": "w-1", "on": false })),
+            ("personal_proposal_decide", true, json!({ "assistantId": "asst-1", "messageId": "pm-1", "accept": true })),
             ("personal_schedule_cancel", true, json!({ "assistantId": "asst-1", "requestId": "r5", "scheduleId": "ps-1" })),
             ("personal_project_delegate", true, json!({"assistantId":"asst-1","project":{"hostId":"host","workspaceId":"w","cwd":"/p"},"sourceEventId":"pe-1","delegationId":"d","brief":"Fix login","destination":{"threadId":"mine","workers":["null"],"newThread":false},"mode":"isolated","reviewCriteria":[],"expectedRevision":1})),
             ("personal_project_delegate_ui", true, json!({"assistantId":"asst-1","project":{"hostId":"host","workspaceId":"w","cwd":"/p"},"sourceEventId":"","delegationId":"d","brief":"Fix login","destination":{"threadId":"mine","workers":["null"],"newThread":false},"mode":"isolated","reviewCriteria":[],"expectedRevision":1})),
@@ -964,6 +976,34 @@ pub(crate) mod tests {
     fn a_paired_device_receives_every_event_but_quit() {
         for (event, paired) in events() {
             assert_eq!(may_receive(&event), paired, "{}", event.name());
+        }
+    }
+
+    #[test]
+    fn alfred_raising_commands_require_device_authority() {
+        for (name, expected, patch) in [
+            ("personal_decide_always", AccessEffect::Raises, json!({})),
+            ("personal_permission_set", AccessEffect::Raises, json!({})),
+            ("personal_permission_set", AccessEffect::Raises, json!({"mode":"onRequest"})),
+            ("personal_permission_set", AccessEffect::Raises, json!({"mode":"ask","delegate":true})),
+            ("personal_permission_set", AccessEffect::None, json!({"mode":"ask"})),
+        ] {
+            let (_, _, mut args) = table().into_iter().find(|(n, _, _)| *n == name).unwrap();
+            args.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
+            let command = Command::from_json(json!({"cmd":name,"args":args})).unwrap();
+            assert_eq!(access_effect(&command), expected, "{name}");
+        }
+        for (name, patch) in [
+            ("personal_watch_set", json!({"on":true})),
+            ("personal_workspace_configure", json!({"profile":{"access":"full"}})),
+            ("personal_workspace_configure", json!({"settings":{"policy":{"alwaysAsk":[]}}})),
+            ("personal_configure", json!({"settings":{"policy":{"alwaysAsk":[]}}})),
+        ] {
+            let (_, _, mut args) = table().into_iter().find(|(n, _, _)| *n == name).unwrap();
+            let command = |args: &Value| Command::from_json(json!({"cmd":name,"args":args})).unwrap();
+            assert_eq!(access_effect(&command(&args)), AccessEffect::None, "{name}");
+            args.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
+            assert_eq!(access_effect(&command(&args)), AccessEffect::Raises, "{name}");
         }
     }
 

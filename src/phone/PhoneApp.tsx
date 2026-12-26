@@ -679,7 +679,7 @@ export function PhoneApp() {
   const tasksReturn = useRef<"more" | "alfred">("more");
   const [questionLink, setQuestionLink] = useState<AlfredQuestionLink | null>(null);
   const [handoffDetailKey, setHandoffDetailKey] = useState<string | null>(null);
-  // A thread opened from one of Alfred's handoffs goes Back to Alfred, not to the thread list.
+  // A thread opened from Alfred's home or a handoff goes Back to Alfred.
   // Holds that exact thread, so a different thread opened afterwards never inherits the route.
   const threadFromAlfred = useRef<AlfredThreadRoute | null>(null);
   const openAlfred = () => {
@@ -1472,6 +1472,29 @@ export function PhoneApp() {
   const alfredHost = alfredHostRoute ? phoneHost(alfredHostRoute) : null;
   const alfredHostStatus = alfredHost?.connection.get().status;
   const alfredBackend = alfredHostStatus?.kind === "connected" && alfredHostStatus.hostId === personalRef?.hostId ? alfredHost?.backend : undefined;
+  const openAlfredThread = (id: string, source?: EditorTarget) => {
+    const route = source?.routeId ?? alfredHostRoute;
+    const owner = source?.assistant ?? personalRef;
+    const status = route && phoneHost(route)?.connection.get().status;
+    if (!owner || !route || !status || status.kind !== "connected" || status.hostId !== owner.hostId) {
+      setNotice("Reconnect the assistant’s machine to open this thread.");
+      return;
+    }
+    // Include closed session threads and rooms listed only by this machine.
+    const pane = pickOpenPane(panes, chatPlaces.panes, id, route, sessionHost);
+    if (!pane || pane.kind !== "chat") {
+      setNotice("This thread is no longer available on this phone.");
+      return;
+    }
+    if (source) personalCollection.select(owner);
+    setAlfredEditor(null);
+    setHandoffDetailKey(null);
+    setQuestionLink(null);
+    threadFromAlfred.current = { hostId: route, id };
+    setOpenHost(route);
+    setOpenId(id);
+    setTab("threads");
+  };
   const alfredAvatarApi = useMemo(() => alfredBackend && createAssistantAvatarApi(alfredBackend), [alfredBackend]);
   const alfredName = personal?.assistant ? assistantDisplayName(personal.name) : "Alfred";
   const alfredLook = personal?.assistant?.look;
@@ -4303,8 +4326,9 @@ export function PhoneApp() {
             </div>}
             {showAlfredConversation ? <ApexAgentAll
               thinkingIndicator={thinkingIndicator}
+              onAlfredThread={openAlfredThread} onAlfredSettings={openAlfredEditor}
               phone phoneTab phoneCovered={covered} phoneVoiceBusy={Boolean(activeCall)} key={personal?.draftKey ?? 'legacy'} draftKey={personal?.draftKey} assistantAvatar={alfredAvatar}
-              alfredAvatarActions={{ computers: links.map(link => {
+              alfredAvatarActions={{ modern: !!personal?.home, computers: links.map(link => {
                 const assistant = personal?.assistant;
                 const status = phoneHost(link.id)?.connection.get().status;
                 const folders = link.id === alfredHostRoute ? assistant?.allowedFolders
@@ -4832,7 +4856,7 @@ export function PhoneApp() {
         ) : (
           <SideTab tab={tab} link={tab === "agents" ? agentLink : codeLink} codeMachineId={codeLink?.id ?? null} onCodeMachine={setCodeMachine} hosts={hosts} terminalCwd={terminalCwd} agents={detected && detected.owner === agentOwner ? detected.tools : []} covered={covered} assistantProjects={assistantProjects} assistantRegistryErrors={assistantRegistryErrors} terminalSwitcherOpen={terminalSwitcherOpen} onTerminalSwitcherOpened={() => setTerminalSwitcherOpen(false)} terminalResumeSignal={terminalResumeSignal} onTerminalWaiting={setTerminalNeedsAnswer}
             terminalHomeSignal={terminalHomeSignal} onTerminalViewing={setTerminalViewing}
-            assistantRoster={<PhoneAssistantRoster collection={personalCollection} hosts={hosts} onOpen={openAlfred} />}
+            assistantRoster={<PhoneAssistantRoster collection={personalCollection} hosts={hosts} onOpen={openAlfred} onThread={openAlfredThread} />}
             library={<PhoneLibrary machines={libraryMachines} threads={panes} workspaces={workspaces} onOpenThread={openThread} />}
             bots={agentProfiles.map((profile) => ({ ...toPerson(profile), tool: toolWords(profile), ...botDoing(profile.id) }))}
             canEditAgents={!!agentOwner?.ready}
@@ -4853,6 +4877,7 @@ export function PhoneApp() {
             <AlfredQuestionSheet host={linkedWorkerHost} target={questionLink} onBack={() => setQuestionLink(null)} />
           </Sheet>}
         {tab === "alfred" && alfredEditor && <PhoneAssistantEditor target={alfredEditor} collection={personalCollection} hosts={hosts}
+          onThread={id => openAlfredThread(id, alfredEditor)}
           onOpen={ref => { personalCollection.select(ref); openAlfred(); }} onClose={() => setAlfredEditor(null)} />}
         <PhoneCallBar who={activeAssistantCall ? (id) => {
           const record = personalVoiceRoute.current(activeAssistantCall.hostId, activeAssistantCall.roomId)?.assistant;

@@ -58,6 +58,7 @@ import { deriveCompanionCatalog, reconcileCompanionSelection, companionFloatCont
 import { AssistantProjects } from './AssistantProjects';
 import { AssistantCreationDialog } from './AssistantCreationDialog';
 import { AssistantWorkspace, AssistantEditor, AssistantWorkspaceAvatar } from "./AssistantWorkspace";
+import type { Place } from "./alfred/useAlfred";
 import { assistantCallCandidate } from "./assistantFloat";
 import { useAssistantFloat, type AssistantFloatHandle } from "./useAssistantFloat";
 import { assistantVoiceKeeperOwner } from "./voice/assistantVoiceOwner";
@@ -1742,22 +1743,22 @@ export function App() {
   };
   const onIncomingQuotesTaken = useCallback((id: string) => setWaitingQuotes((all) => dropWaitingQuotes(all, id)), []);
 
-  /** Open an existing sub-thread, listed or already on the deck. Throws why it can't. */
-  const openSubThread = (hostId: string, id: string) => {
+  /** Open a thread on its own machine, whether on the deck, closed or only in the machine's list. */
+  const openListedThread = (hostId: string, id: string, label = "thread") => {
     const pane = viewPanes.find((p) => p.id === id && p.kind === "chat" && hostOfPane(p).hostId === hostId);
-    if (deleting.has(id)) throw new Error("That sub-thread is being deleted.");
+    if (deleting.has(id)) throw new Error(`That ${label} is being deleted.`);
     if (pane) {
-      if (poppedIds.has(id)) throw new Error("Close that sub-thread's external window first.");
+      if (poppedIds.has(id)) throw new Error(`Close that ${label}'s external window first.`);
       setOpenChat(null);
       focusPane(pane);
       return;
     }
     const row = findRoom(chats.catalog, hostId, id);
-    if (!row || row.trashedAt) throw new Error("That sub-thread is no longer available.");
+    if (!row || row.trashedAt || row.movedTo) throw new Error(`That ${label} is no longer available on this machine.`);
     if (row.kind === "work") {
       const place = workThreadPlace(savedWorkspaces, panes, hostId, row, () => newId("ws"), folderName);
       if (place === "clash") throw new Error("A thread with the same id from another machine is open. Close it to open this one.");
-      if (place === "unlisted") throw new Error(`${chats.machineName(hostId)} hasn't listed that sub-thread yet. Try again once it's connected.`);
+      if (place === "unlisted") throw new Error(`${chats.machineName(hostId)} hasn't listed that ${label} yet. Try again once it's connected.`);
       openWorkThread(row, row.id);
       return;
     }
@@ -1765,6 +1766,7 @@ export function App() {
     setCreatingAssistant(false);
     setOpenChat({ hostId, room: row.id });
   };
+  const openSubThread = (hostId: string, id: string) => openListedThread(hostId, id, "sub-thread");
 
   /** Where each sub-thread started in this window came from, until its machine lists it. */
   const startedHere = useRef<StartedHere>(new Map());
@@ -2834,7 +2836,23 @@ export function App() {
   const assistantProjectName=(project:ProjectRef)=>workspaces.find(workspace=>workspace.id===project.workspaceId)?.name??pathBase(project.cwd);
   /** Work opens delegated tasks in their project card and personal tasks in Chat's task details. */
   const openWorkItem=(item:WorkItem,origin:'chat'|'work'='work')=>{setWorkDetailOrigin(origin);if(item.source==='delegated'&&item.project){setWorkFocus({project:item.project,taskId:item.taskId,nonce:Date.now()});navigateAssistant('projects');return;}const owner=selectedAssistant?.assistant;if(owner)setChatFocus({key:personalTaskKey(owner.hostId,item.taskId,selectedAssistant?.ref?.assistantId),nonce:Date.now(),origin});navigateAssistant('chat');};
-  const navigateAssistant = (section:AssistantSection) => {setMainView(before=>assistantNavigation({mainView:before},{kind:'section',section}).mainView);};
+  const navigateAssistant = (section: AssistantSection, notebook?: ProjectRef) => {
+    if (section === 'memory') setAssistantNotebookProject(notebook);
+    setMainView(before => assistantNavigation({ mainView: before }, { kind: 'section', section }).mainView);
+  };
+  const openAlfredPlace = (place: Place) => {
+    if (place === 'calls') { setSettingsOpen('calls'); return; }
+    navigateAssistant(place === 'watches' ? 'scheduled' : place);
+  };
+  const openAlfredThread = (id: string) => {
+    const owner = selectedAssistant?.assistant;
+    if (!owner || !assistantHost || authenticatedProjectHost(assistantHost.routeHostId) !== owner.hostId) {
+      toast("Reconnect the assistant’s machine to open this thread.");
+      return;
+    }
+    try { openListedThread(assistantHost.routeHostId, id); }
+    catch (error) { toast(error instanceof Error ? error.message : String(error)); }
+  };
   const openAssistantBrowser=()=>{navigateAssistant('chat');setAssistantBrowser('popup');};
   /** The Browser card opens the assistant's browser as a tab beside Details, not a pop-up (§5.3). */
   const openAssistantBrowserTab=()=>{setPanel(current=>openTab(current,'assistantbrowser',Date.now()));};
@@ -3917,7 +3935,7 @@ export function App() {
           </div>
           {keeperOwner && keeperLane && <AssistantVoiceKeeper key={assistantIdentityKey(keeperOwner)} lane={keeperLane} backend={keeperBackend} settings={settings.voice} onSettings={voice=>setSettings(s=>({...s,voice}))}/>}
           {mainView.kind==='assistant' && selectedAssistant && <AssistantWorkspace onPopOut={window.apexDeck?.popout&&selectedAssistant.ref?popOutAssistant:undefined} detailsOpen={detailsOpen&&detailsTabActive} onToggleDetails={toggleAssistantDetails} onOpenBrowser={openAssistantBrowser} onStartCall={startAssistantCall} callControls={<span ref={setAssistantVoiceHost}/>} browser={<AssistantBrowser lane={selectedAssistant} presentation={assistantBrowser} onExpand={()=>setAssistantBrowser('expanded')} onReturnToChat={()=>{navigateAssistant('chat');setAssistantBrowser('popup');}} onClose={()=>setAssistantBrowser('closed')}/>} key={assistantIdentityKey(mainView.assistant)} delegatedTasks={selectedDelegatedTasks} backend={assistantBackend??undefined} lane={selectedAssistant} section={mainView.section} onNavigate={navigateAssistant} previousSection={mainView.previousSections?.at(-1)} onSubviewBack={()=>setMainView(before=>assistantNavigation({mainView:before},{kind:'back'}).mainView)}
-            memoryProject={assistantNotebookProject}
+            memoryProject={assistantNotebookProject} onOpenPlace={openAlfredPlace} onOpenThread={openAlfredThread}
             projects={assistantBackend&&selectedAssistant.assistant ? <AssistantProjects compact managementOpen assignmentRequest={assignmentRequest?.assistantId===selectedAssistant.assistant.id && assignmentRequest?.hostId===selectedAssistant.assistant.hostId ? assignmentRequest.nonce : null} onAssignmentHandled={()=>setAssignmentRequest(null)} onDetailChange={()=>{}} detailBackLabel={workDetailOrigin==='chat'?'Chat':'Projects & access'} onDetailBack={()=>{if(workDetailOrigin==='chat')navigateAssistant('chat');}} focusTask={workFocus} onFocusHandled={()=>setWorkFocus(null)} lane={selectedAssistant} backend={assistantBackend} profiles={profiles.filter(profile=>!profile.media)}
               onEnsureCoordinator={async(project)=>{
                 const workspace=resolveAssistantProject(project,workspaces,authenticatedProjectHost,canonicalProjectForWorkspace);
@@ -3949,12 +3967,12 @@ export function App() {
               projectChats={project=>viewPanes.filter(pane=>pane.kind==='chat'&&pane.workspaceId===project.workspaceId&&!pane.archived).map(pane=>({id:pane.id,title:pane.title}))}
               onWatchChanged={monitor=>guardedMonitorChange({workspaceId:monitor.workspaceId,hostId:monitor.hostId,cwd:monitor.cwd,version:monitorOwnerVersion(monitor.workspaceId),conversationId:monitor.conversationId})(monitor.workspaceId,monitor.hostId,monitor)}
               onOpenProject={openAssistantProjectCanvas}
-              onOpenNotebook={project=>{setAssistantNotebookProject(project);navigateAssistant('memory');}}
+              onOpenNotebook={project=>navigateAssistant('memory',project)}
               onKeepThread={(project,id)=>{const pane=viewPanes.find(p=>p.id===id&&p.workspaceId===project.workspaceId);if(pane)keepAssistantThread(pane);else toast('Reconnect this task conversation before keeping it.');}}
               onOpenThread={(project,id)=>{const workspace=resolveAssistantProject(project,workspaces,authenticatedProjectHost,canonicalProjectForWorkspace);const destination=workspace?assistantWorkerThreadDestination(workspace,id,viewPanes,new Set([...deleting,...poppedIds])):null;if(!destination?.pane){toast('Reconnect this project or return its worker thread to Deck to open it.');return;}focusPane(destination.pane);setMaximized(destination.maximized);}}
             />:undefined}
-            editor={assistantBackend ? <AssistantEditor onPopOut={window.apexDeck?.popout&&selectedAssistant.ref?popOutAssistant:undefined} onArchived={()=>setMainView({kind:'workspace'})} onOpenBrowser={openAssistantBrowser} machineName={selectedAssistant.hostName} voiceSettings={settings.voice} onVoiceSettings={voice=>setSettings(s=>({...s,voice}))} key={assistantIdentityKey(mainView.assistant)} onOpenMemory={()=>navigateAssistant("memory")} backend={assistantBackend} profiles={profiles} disabledProviders={disabledProviders} lane={selectedAssistant} hostId={mainView.assistant.hostId} projects={workspaces.filter(workspace=>!workspace.hidden && workspaceHost(workspace)===assistantHost?.routeHostId).map(workspace=>{const canonical=canonicalProjectForWorkspace(workspace);return canonical?{...workspace,path:canonical.cwd}:workspace;}).filter(workspace=>Boolean(workspace.path?.trim()))} onCommitted={()=>{void assistants.refresh();}} onSaved={()=>{const owner=mainView.assistant;setMainView(before=>assistantSettingsSaved(before,owner));}}/> : <p role="status">Reconnect the assistant's machine to edit Settings.</p>}
-            chat={<ApexAgentAll thinkingIndicator={settings.thinkingIndicator} onAdminTarget={openAdminTarget} delegatedTasks={selectedDelegatedTasks} voiceBackend={assistantBackend??undefined} voiceSettings={settings.voice} onVoiceSettings={voice=>setSettings(s=>({...s,voice}))} voiceHeader={assistantVoiceHost} onVoiceFocus={()=>navigateAssistant('chat')} onOpenBrowser={openAssistantBrowser} onOpenProjectTask={key=>{const task=selectedDelegatedTasks.find(t=>projectTaskKey(t.owner.hostId,t.owner.workspaceId,t.id)===key);if(!task)return false;const lists=assistantWorkItems([], [task],assistantProjectName);const item=Object.values(lists).flat().find(i=>i.taskId===task.id);if(!item)return false;openWorkItem(item,'chat');return true;}} key={selectedAssistant.draftKey} focusTask={chatFocus} onFocusHandled={()=>setChatFocus(null)} landingTexture={effectiveLandingTexture(settings.landingTexture ?? DEFAULT_LANDING_TEXTURE, appearance)} draftKey={selectedAssistant.draftKey} assistantAvatar={<AssistantWorkspaceAvatar lane={selectedAssistant} backend={assistantBackend??undefined}/>} embedded personalLaneId={selectedAssistant.draftKey} onNavigatePanel={panel=>navigateAssistant(panel==='activity'?'chat':panel)} workspaces={scopedAssistantWorkspaces} monitors={scopedAssistantMonitors} serversByLane={serversByLane} serverStatusByLane={serverStatusByLane} onReply={replyToAssistant} onMutate={mutateAssistant} onReact={(id,message,emoji,enabled)=>id===selectedAssistant.draftKey?selectedAssistant.react(message,emoji,enabled):reactToAssistant(id,message,emoji,enabled)} saveAttachment={(id,name,bytes)=>id===selectedAssistant.draftKey?selectedAssistant.saveAttachment(name,bytes):saveAssistantAttachment(id,name,bytes)} pickAttachmentFolder={id=>id===selectedAssistant.draftKey?selectedAssistant.pickFolder():pickAssistantAttachmentFolder(id)} onSetUp={openApexAgentProject}  onClose={()=>setMainView({kind:'workspace'})}
+            editor={assistantBackend ? <AssistantEditor onPopOut={window.apexDeck?.popout&&selectedAssistant.ref?popOutAssistant:undefined} onArchived={()=>setMainView({kind:'workspace'})} onOpenBrowser={openAssistantBrowser} machineName={selectedAssistant.hostName} voiceSettings={settings.voice} onVoiceSettings={voice=>setSettings(s=>({...s,voice}))} key={assistantIdentityKey(mainView.assistant)} onOpenMemory={()=>openAlfredPlace("memory")} onOpenPlace={openAlfredPlace} onOpenThread={openAlfredThread} backend={assistantBackend} profiles={profiles} disabledProviders={disabledProviders} lane={selectedAssistant} hostId={mainView.assistant.hostId} projects={workspaces.filter(workspace=>!workspace.hidden && workspaceHost(workspace)===assistantHost?.routeHostId).map(workspace=>{const canonical=canonicalProjectForWorkspace(workspace);return canonical?{...workspace,path:canonical.cwd}:workspace;}).filter(workspace=>Boolean(workspace.path?.trim()))} onCommitted={()=>{void assistants.refresh();}} onSaved={()=>{const owner=mainView.assistant;setMainView(before=>assistantSettingsSaved(before,owner));}}/> : <p role="status">Reconnect the assistant's machine to edit Settings.</p>}
+            chat={<ApexAgentAll onAlfredThread={openAlfredThread} onAlfredSettings={()=>openAlfredPlace("settings")} thinkingIndicator={settings.thinkingIndicator} onAdminTarget={openAdminTarget} delegatedTasks={selectedDelegatedTasks} voiceBackend={assistantBackend??undefined} voiceSettings={settings.voice} onVoiceSettings={voice=>setSettings(s=>({...s,voice}))} voiceHeader={assistantVoiceHost} onVoiceFocus={()=>navigateAssistant('chat')} onOpenBrowser={openAssistantBrowser} onOpenProjectTask={key=>{const task=selectedDelegatedTasks.find(t=>projectTaskKey(t.owner.hostId,t.owner.workspaceId,t.id)===key);if(!task)return false;const lists=assistantWorkItems([], [task],assistantProjectName);const item=Object.values(lists).flat().find(i=>i.taskId===task.id);if(!item)return false;openWorkItem(item,'chat');return true;}} key={selectedAssistant.draftKey} focusTask={chatFocus} onFocusHandled={()=>setChatFocus(null)} landingTexture={effectiveLandingTexture(settings.landingTexture ?? DEFAULT_LANDING_TEXTURE, appearance)} draftKey={selectedAssistant.draftKey} assistantAvatar={<AssistantWorkspaceAvatar lane={selectedAssistant} backend={assistantBackend??undefined}/>} embedded personalLaneId={selectedAssistant.draftKey} onNavigatePanel={panel=>navigateAssistant(panel==='activity'?'chat':panel)} workspaces={scopedAssistantWorkspaces} monitors={scopedAssistantMonitors} serversByLane={serversByLane} serverStatusByLane={serverStatusByLane} onReply={replyToAssistant} onMutate={mutateAssistant} onReact={(id,message,emoji,enabled)=>id===selectedAssistant.draftKey?selectedAssistant.react(message,emoji,enabled):reactToAssistant(id,message,emoji,enabled)} saveAttachment={(id,name,bytes)=>id===selectedAssistant.draftKey?selectedAssistant.saveAttachment(name,bytes):saveAssistantAttachment(id,name,bytes)} pickAttachmentFolder={id=>id===selectedAssistant.draftKey?selectedAssistant.pickFolder():pickAssistantAttachmentFolder(id)} onSetUp={openApexAgentProject}  onClose={()=>setMainView({kind:'workspace'})}
             offlineWorkspaceIds={workspaces.filter((workspace) => offlineHost(workspaceHost(workspace))).map((workspace) => workspace.id)} onOpenEvidence={openAssistantEvidence}  overviewEntries={[]} personal={selectedAssistant}
             taskContext={assistantTaskContext && scopedAssistantMonitors.some((monitor) => overviewOwnerKey(overviewOwner(monitor)) === overviewOwnerKey(assistantTaskContext.owner)) ? assistantTaskContext : null} onClearTaskContext={() => setAssistantTaskContext(null)}
             tasks={[...handoffBatches.map((batch) => ({ ...batch, visibleChildren: visibleHandoffChildren(batch, scopedAssistantMonitors) })).filter((batch) => batch.visibleChildren.length > 0).map((batch) => <article className="assistant-chat-message assistant" key={batch.id}>

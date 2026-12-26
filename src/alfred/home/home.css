@@ -1,0 +1,99 @@
+/* Alfred's chat home. Colours are the app's own. Fonts are inherited from the chat. */
+.al-home{min-width:0;width:100%;color:var(--text);font-size:14px;line-height:1.5}
+.al-home.al-home :is(h3,h4,p,ul){margin:0}
+.al-home button{font-family:inherit}
+.al-brief{display:flex;flex-direction:column;gap:20px}
+.al-brief>h3{font-size:19px;line-height:1.35;font-weight:650;letter-spacing:-.015em;text-wrap:balance}
+.al-needs{display:flex;flex-direction:column;gap:10px}
+.al-need{display:flex;flex-direction:column;gap:10px;min-width:0;padding:15px 16px;border:1px solid var(--line);border-radius:14px;background:var(--panel)}
+.al-need h4{font-size:14px;font-weight:600;line-height:1.4;overflow-wrap:anywhere}
+.al-need>p{color:color-mix(in srgb,var(--text) 82%,transparent)}
+.al-need-head{display:flex;flex-direction:column;align-items:flex-start;min-width:0}
+.al-home .al-from{display:block;max-width:100%;padding:0;border:0;background:none;color:var(--muted);font-size:12.5px;text-align:left;overflow-wrap:anywhere;cursor:pointer}
+.al-home :is(.al-from,.al-more,.al-brief-more button):hover{color:var(--text);text-decoration:underline;text-underline-offset:3px;background:none}
+.al-need-actions{display:flex;flex-wrap:wrap;gap:8px}
+.al-need-actions .al-button{min-height:32px;max-width:100%;border-radius:9px;padding:5px 13px;white-space:normal;overflow-wrap:anywhere}
+.al-slot{display:contents}
+.al-text{white-space:pre-wrap;overflow-wrap:anywhere}
+.al-need .settings-confirm{margin:0}
+.al-problem{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;color:var(--warn)}
+.al-need-why{color:var(--muted);font-size:12px}
+.al-need-facts summary{width:max-content;color:var(--muted);font-size:12.5px;cursor:pointer}
+.al-need-facts summary:hover{color:var(--text)}
+.al-home.al-home .al-need-facts ul{margin:8px 0;padding-left:18px;font-size:13px}
+.al-need-facts code{display:block;padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:12px;overflow-wrap:anywhere;white-space:pre-wrap}
+.al-need-change{display:flex;flex-direction:column;gap:10px}
+.al-need-change label{display:flex;flex-direction:column;gap:6px;font-size:13px;font-weight:600}
+.al-need-change textarea{box-sizing:border-box;width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text);font:inherit;font-weight:400;resize:vertical}
+.al-need.is-done{flex-direction:row;flex-wrap:wrap;align-items:flex-start;gap:12px;padding:10px 0;border:0;border-radius:0;background:none}
+.al-need.is-done .al-mark{margin-top:5px}
+.al-need-result{flex:1 1 10em;min-width:0;color:var(--muted);overflow-wrap:anywhere}
+.al-need-result:focus{outline:none}
+.al-need-result strong{display:block;color:var(--text);font-weight:500}
+.al-home.al-home .al-work>h4{margin-bottom:4px;font-size:13px;font-weight:600;color:var(--muted)}
+.al-home .al-work-row{display:flex;align-items:center;gap:12px;width:100%;min-height:46px;padding:6px 0;border:0;border-radius:0;background:none;color:var(--text);font-size:14px;text-align:left;cursor:pointer}
+.al-work-text{flex:1;min-width:0;overflow-wrap:anywhere}
+.al-work-text>*{display:block}
+.al-work-row small{color:var(--muted);font-size:12.5px}
+.al-work-when{flex:none}
+.al-work-row>svg{flex:none;color:var(--muted);opacity:0}
+.al-home .al-work-row:is(:hover,:focus-visible){background:none}
+.al-work-row:is(:hover,:focus-visible)>svg{opacity:1}
+.al-work-row:hover .al-work-text>span{text-decoration:underline;text-underline-offset:3px;text-decoration-color:var(--muted)}
+.al-home :is(.al-more,.al-brief-more button){padding:4px 0;border:0;background:none;color:var(--muted);font-size:13px;cursor:pointer}
+.al-more{margin-left:27px}
+.al-brief-more{display:flex;flex-wrap:wrap;gap:4px 20px}
+.al-old-brief{color:var(--muted)}
+.al-note-card{display:flex;flex-direction:column;gap:12px}
+.al-mark{flex:none;display:grid;grid-template-columns:repeat(3,4px);gap:1.5px;width:15px;height:15px}
+.al-mark i{border-radius:1px;background:color-mix(in srgb,var(--text) 12%,transparent)}
+.al-mark i[data-on]{background:var(--accent)}
+.al-mark[data-kind=run] i[data-on]{animation:al-mark 1.2s linear infinite}
+@keyframes al-mark{0%,60%,100%{opacity:.3}20%{opacity:1}}
+@media (prefers-reduced-motion:reduce){.al-mark i[data-on]{animation:none!important}}
+/* The rich messages use the whole column, without a bubble. */
+.assistant-chat-message.al-wide{width:100%;max-width:100%}
+.ph-app .apex-agent-all.apex-agent-dot .ph-msg.assistant.al-wide{width:100%;max-width:100%;padding:6px 0 0;border-radius:0;background:none}
+/* The pill, on its own line by the message box. */
+.al-pill-line{position:relative;display:flex;min-width:0}
+.assistant-workspace .al-pill-line{width:100%;max-width:704px;margin:6px auto 0}
+.al-pill-line .al-pill{display:inline-flex;align-items:center;gap:8px;max-width:100%;min-height:28px;padding:3px 9px;border:1px solid transparent;border-radius:999px;background:none;color:var(--muted);font-size:12.5px;cursor:pointer}
+.al-pill-line .al-pill:is(:hover,[aria-expanded=true]){color:var(--text);border-color:var(--line);background:var(--panel-2)}
+.al-pill em{margin-left:5px;font-style:normal;opacity:.75}
+.al-pill>i{width:1px;height:12px;background:var(--line)}
+.al-pop{position:absolute;left:0;bottom:calc(100% + 6px);z-index:40;box-sizing:border-box;width:min(420px,100%);max-height:min(660px,78vh);overflow:auto;padding:16px;border:1px solid var(--line);border-radius:14px;background:var(--panel-2);box-shadow:0 18px 50px rgba(0,0,0,.4)}
+.al-settings.al-quick{gap:16px;padding-bottom:0}
+.ph-app .al-pill-line{padding:0 4px 2px}
+.ph-app .al-pill-line .al-pill{min-height:44px;margin:-6px 0;padding:0 8px;font-size:13.5px;border:0;background:none}
+.ph-app .al-sheet{box-sizing:border-box;position:fixed;inset:auto 0 0;width:100%;max-width:560px;max-height:85dvh;margin:0 auto;padding:0;border:1px solid var(--line);border-bottom:0;border-radius:26px 26px 0 0;background:var(--panel);color:var(--text);overflow:auto}
+.ph-app .al-sheet::backdrop{background:rgba(0,0,0,.55)}
+.al-sheet-in{padding:14px 18px max(18px,env(safe-area-inset-bottom))}
+.al-sheet header{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
+.ph-app .al-sheet header h2{margin:0;letter-spacing:-.01em;font-size:19px;font-weight:650}
+.al-sheet header button{min-height:44px;padding:0 4px;border:0;background:none;color:var(--text);font-size:16px;font-weight:600}
+.ph-app .al-settings.al-quick{gap:18px}
+.al-home-toast{position:absolute;left:0;right:0;bottom:188px;display:flex;justify-content:center;z-index:30;pointer-events:none}
+.al-home-toast .al-toast{position:static!important}
+/* Phone sizes. */
+.ph-app .al-home{font-size:16px;line-height:1.45}
+.ph-app .al-brief{gap:22px}
+.ph-app .al-brief>h3{font-size:22px}
+.ph-app .al-need{gap:12px;padding:16px;border-radius:20px}
+.ph-app .al-need.is-done{padding:6px 0}
+.ph-app .al-need h4{font-size:16px}
+.ph-app .al-home .al-from{min-height:44px;font-size:14px}
+.ph-app .al-need-actions .al-button{min-height:44px;border-radius:12px;padding-inline:16px}
+.ph-app :is(.al-need-facts summary,.al-need-why,.al-work-row small){font-size:13.5px}
+.ph-app .al-need-facts summary{box-sizing:border-box;width:auto;min-height:44px;padding:12px 0}
+.ph-app .al-need-facts :is(ul,code){font-size:14px}
+.ph-app .al-need-change textarea{font-size:16px}
+.ph-app .al-work>h4{font-size:14px}
+.ph-app .al-home .al-work-row{min-height:56px;font-size:16px}
+.ph-app .al-work-row>svg{display:none}
+.ph-app .al-home :is(.al-more,.al-brief-more button){min-height:44px;font-size:15px}
+.al-mark.is-check{display:block;color:var(--accent)}
+.al-mark.is-failed{display:block;color:var(--warn)}
+.assistant-workspace .assistant-conversation:has(.al-pill-line):has(>.assistant-thread-composer:not([hidden])) .apex-agent-tabpanel{padding-bottom:calc(var(--assistant-browser-bottom,112px) + 52px)}
+.al-offline{color:var(--warn)}
+.al-home.al-home small{font-size:12px}
+.ph-app .al-home.al-home small{font-size:13.5px}
