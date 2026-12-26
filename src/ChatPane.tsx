@@ -3929,7 +3929,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
             <label className="wide">
               Command
               <input name="command" value={draft.command} onChange={(e) => set("command", e.target.value)} placeholder="e.g. mytool --print" />
-              <span className="hint">Runs once per turn in the workspace folder. The conversation is written to its standard input and its output becomes the reply.</span>
+              <span className="hint">Runs once per turn in the workspace folder. The conversation is written to its standard input and its output becomes the reply. Deck can’t see what the command does, so it can’t ask you before a trade.</span>
             </label>
           )}
           {preset.efforts.length > 0 && (
