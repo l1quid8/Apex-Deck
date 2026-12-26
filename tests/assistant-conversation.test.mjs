@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { assistantConversationMessages } from '../src/assistantConversation.ts';
+import { assistantConversationMessages, retainedConversationMessages } from '../src/assistantConversation.ts';
 
 const receipt = { opId:'op-1', phase:'verified', exitCode:0, outputExcerpt:'Thread renamed.', rerunAfterRestart:false, startedAt:5, finishedAt:9 };
 const task = { id:'task', goal:'Rename this chat', status:'done', completionCriteria:[], targetHost:'host', updatedAt:9, operation:{tool:'room.rename',host:'host',cwd:'/project',argv:['thread','Review']}, receipts:[receipt] };
@@ -165,4 +165,38 @@ test('succeeded inline room.read folds into the steps line only when its reply h
   );
   assert.equal(sendShown.length, 3);
   assert.equal(sendShown[1].text, 'Sent the message to the chat.');
+});
+
+test('retained chat applies one deletion and conversation boundary to saved and projected messages', () => {
+  const project = {hostId:'project', workspaceId:'w', cwd:'/home'};
+  const job = (id, hostId = 'owner') => ({
+    id, lineage:{assistant:{hostId, assistantId:'a'}, project, sourceEventId:'request'},
+    conversationEvents:[{taskId:id, id:'event', kind:'question', atMs:11, text:'Question'}]
+  });
+  const line = (id, taskId) => ({id, taskId, role:'assistant', kind:'chat', text:id, at:10});
+  const assistant = {
+    id:'a', hostId:'owner', conversationFrom:7,
+    purgedDelegatedTaskIds:['purged'], tasks:[{...task, deletedAt:12}],
+    messages:[
+      {...line('past'), at:7}, {...line('request'), role:'human', eventId:'request'},
+      line('removed',task.id), line('tuple', JSON.stringify([project,'purged','event'])),
+      line('gone','deleted'), line('ok','other'), {...line('n'), kind:'notice'}
+    ]
+  };
+  const jobs = [
+    job('purged'), job('kept'), {...job('deleted'), resultData:{deletedAtMs:12}},
+    {...job('other','elsewhere'), resultData:{deletedAtMs:12}}, job('elsewhere','another')
+  ];
+  const ids = () => retainedConversationMessages(assistant, 0, jobs).map(m => m.id);
+  assert.deepEqual(ids(), ['request','ok','handoff:kept:event']);
+  assistant.purgedDelegatedTaskIds.push('kept');
+  assert.deepEqual(ids(), ['request','ok']);
+  assert.deepEqual(retainedConversationMessages(assistant, 10, jobs), []);
+  assert.deepEqual(retainedConversationMessages(null, 0, jobs), []);
+  const snapshot = { ...assistant, messages:[line('saved','old')], deletedDelegatedTasks:[
+    {...job('old'), revision:4, resultData:{deletedAtMs:21}}
+  ]};
+  assert.deepEqual(retainedConversationMessages(snapshot), []);
+  assert.deepEqual(retainedConversationMessages(snapshot, 0, [{...job('old'), revision:3}]), []);
+  assert.deepEqual(retainedConversationMessages(snapshot, 0, [{...job('old'), revision:5}]), snapshot.messages);
 });
