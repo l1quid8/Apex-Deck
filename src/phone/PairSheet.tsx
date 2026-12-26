@@ -10,10 +10,11 @@ import type { RemotePlugin } from "./remotePlugin";
  * out the 6-digit code itself; the person checks it matches the machine's.
  * Closing the sheet cancels the attempt.
  */
-export function PairSheet({ plugin, link, label, ready, onPaired, onFailed, onClose }: {
+export function PairSheet({ plugin, link, label, nameForEndpoint, ready, onPaired, onFailed, onClose }: {
   plugin: RemotePlugin;
   link: string;
   label: string;
+  nameForEndpoint(endpoint: string): string | undefined;
   /** Settles once Automatic mode is set. Pairing waits, and shows the reason if it failed. */
   ready: Promise<void>;
   onPaired(paired: Paired): void;
@@ -65,12 +66,16 @@ export function PairSheet({ plugin, link, label, ready, onPaired, onFailed, onCl
       <button type="button" className="ph-plain ph-wide" onClick={() => onClose("cancelled")}>Cancel</button>
     </>
   );
-  if (state.kind === "done") return (
-    <>
-      <p className="ph-sheet-text">Paired with {state.paired.name}.</p>
-      <button type="button" className="primary ph-wide" onClick={() => onClose("done")}>Done</button>
-    </>
-  );
+  if (state.kind === "done") {
+    const savedName = nameForEndpoint(state.paired.hostEndpointId);
+    return (
+      <>
+        {savedName ? <p className="ph-sheet-text">Paired with {savedName}.</p>
+          : <p className="ph-sheet-text ph-red" role="alert">This machine is missing from your saved list. Check Machines before pairing again.</p>}
+        <button type="button" className="primary ph-wide" onClick={() => onClose("done")}>Done</button>
+      </>
+    );
+  }
   return (
     <>
       <p className="ph-sheet-text ph-red">{state.message}</p>

@@ -906,7 +906,10 @@ export function App() {
           if (merged.conflicts.length) queueMicrotask(() => setMigrationNotice(`Imported ${host.name}; remapped/skipped conflicting IDs: ${merged.conflicts.join(", ")}`));
           return { workspaces: merged.session.workspaces, panes: merged.session.panes, importedHostSessions: merged.session.importedHostSessions! };
         });
-      } catch (error) { if (alive) setMigrationNotice(`Saved chats on ${host.name} could not be imported: ${String(error)}. Deck will retry at next launch.`); }
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+        if (alive) setMigrationNotice([`Couldn’t import saved chats from ${host.name}.`, reason, "Deck will try again next time it opens."].filter(Boolean).join(" "));
+      }
     })));
     return () => { alive = false; };
   }, [backend]);

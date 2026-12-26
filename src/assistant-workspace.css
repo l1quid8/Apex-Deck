@@ -216,3 +216,5 @@
 
 .assistant-workspace-menu .assistant-session-id{display:flex}
 .assistant-workspace-menu .assistant-session-name,.assistant-workspace-menu .assistant-session-status{display:block}
+
+.assistant-team-subtitle > span { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

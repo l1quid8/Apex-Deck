@@ -87,6 +87,10 @@ const fixture = `<meta name="viewport" content="width=device-width,initial-scale
   }
   const params = new URLSearchParams(location.search);
   const second = { ...backup, id: 'studio', name: 'Studio Mac', url: 'ws://studio' };
+  if (params.has('sameName')) {
+    machine.name = 'Downstairs Development Computer';
+    second.name = machine.name + ' 2';
+  }
   if (params.has('setup')) replies.personal_list = [];
   if (params.has('shared')) {
     replies.hello.capabilities.push('alfred_home_v1');
@@ -397,6 +401,15 @@ async function scenario(url) {
       const name = document.querySelector('.alfred-dot-header .alfred-dot-name').getBoundingClientRect();
       return name.top >= avatar.bottom + 4;
     }), 'Alfred header avatar and name pill stay cleanly separated');
+    assert.deepEqual(await run(() => {
+      const trigger = document.querySelector('.alfred-avatar-trigger');
+      const machine = document.getElementById(trigger.getAttribute('aria-describedby'));
+      const label = machine?.getBoundingClientRect();
+      const menu = document.querySelector('.alfred-dot-header summary').getBoundingClientRect();
+      const call = document.querySelector('.alfred-dot-call').getBoundingClientRect();
+      return { machine: machine?.textContent, visible: !!label && label.width > 0 && machine.scrollWidth <= machine.clientWidth,
+        fits: trigger.getBoundingClientRect().left >= menu.right && trigger.getBoundingClientRect().right <= call.left };
+    }), { machine:'Test Mac', visible:true, fits:true }, 'multi-machine chats name the selected host before sending');
     await openAvatar();
     assert.equal(await run(() => document.querySelector('.alfred-avatar-menu').innerText.includes('Backup Server')), false);
     assert.ok(await run(() => {
@@ -513,6 +526,21 @@ async function scenario(url) {
     await run(() => document.querySelector('.ph-tabs [aria-label="Alfred"]').click());
     await wait(() => document.querySelector('.ph-alfred')?.innerText.includes('Studio only.'));
     assert.equal(await run(() => document.querySelector('.ph-alfred').innerText.includes('Good morning.')), false);
+    await win.loadURL(url + '?shared&multi&sameName');
+    await wait(() => document.querySelector('.ph-tabs [aria-label="Alfred"]'));
+    await run(() => document.querySelector('.ph-tabs [aria-label="Alfred"]').click());
+    await wait(() => document.querySelector('.ph-alfred')?.innerText.includes('Studio only.'));
+    assert.deepEqual(await run(() => {
+      const host = document.querySelector('.alfred-dot-host');
+      const label = document.querySelector('.alfred-dot-assistant');
+      const range = document.createRange();
+      const text = host.querySelector('bdi').firstChild;
+      range.setStart(text, text.length - 1);
+      range.setEnd(text, text.length);
+      const end = range.getBoundingClientRect(), box = host.getBoundingClientRect();
+      return { width: innerWidth, machine: host.textContent, clipped: host.scrollWidth > host.clientWidth,
+        suffix: end.left >= box.left && end.right <= box.right + 1, name: label.scrollWidth <= label.clientWidth };
+    }), { width:320, machine:'Downstairs Development Computer 2', clipped:true, suffix:true, name:true });
     app.exit(0);
   } catch (error) {
     console.error(error);
