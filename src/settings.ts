@@ -86,6 +86,8 @@ export interface AppSettings {
   codeRunButtons: boolean;
   /** What the heading over each reply names: the agent, its model, or both. */
   replyNames: ReplyNames;
+  /** Show a thread's pull request under its title in the sidebar. Each phone keeps its own choice. */
+  threadPulls: boolean;
   /** What the bot chips under the message box show. */
   botChips: ChipParts;
   /** The shape and colour of the busy indicator beside a working bot. */
@@ -110,6 +112,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   statusEmojis: false,
   codeRunButtons: true,
   replyNames: DEFAULT_REPLY_NAMES,
+  threadPulls: true,
   botChips: { tool: true, effort: true, usage: true },
   thinkingIndicator: DEFAULT_THINKING_INDICATOR,
 };
@@ -175,6 +178,7 @@ export function readSettings(raw: unknown, legacyDisabled?: unknown): AppSetting
     statusEmojis,
     codeRunButtons: typeof saved.codeRunButtons === "boolean" ? saved.codeRunButtons : d.codeRunButtons,
     replyNames: readReplyNames(saved.replyNames),
+    threadPulls: typeof saved.threadPulls === "boolean" ? saved.threadPulls : d.threadPulls,
     botChips: readBotChips(saved.botChips),
     thinkingIndicator: readThinkingIndicator(saved.thinkingIndicator),
     ...(appearance ? { appearance } : {}),

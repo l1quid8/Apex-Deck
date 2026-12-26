@@ -50,8 +50,8 @@ const HTML = `<!doctype html><html><head><meta name="viewport" content="width=de
   ];
   const root = createRoot(document.getElementById('root'));
   const onOpen = (id) => f.opened.push(id);
-  f.desktop = (section = 'threads') => root.render(React.createElement(ProjectSidebar, {
-    backend: {}, section, workspaces, panes: section === 'code' ? [{ id: 'term', workspaceId: 'w1', kind: 'terminal', title: 'Shell', pr: pr(1, 'open') }] : panes,
+  f.desktop = (section = 'threads', showPulls = true) => root.render(React.createElement(ProjectSidebar, {
+    backend: {}, showPulls, section, workspaces, panes: section === 'code' ? [{ id: 'term', workspaceId: 'w1', kind: 'terminal', title: 'Shell', pr: pr(1, 'open') }] : panes,
     deleting: new Set(), activeWorkspace: 'w1', focusedPane: 'open', hosts: [], attention: { draft: { kind: 'needs_input', note: 'Waiting for you' } }, threadStatus: {},
     statusOf: (p) => p.id === 'merged' ? 'working' : p.id === 'draft' ? 'needs_input' : 'idle', programOf: () => '', paneRename: {}, workspaceRename: {},
     paneMenu: () => [], projectMenu: () => [], onOpenPane: (p) => onOpen(p.id), onOpenPull: (p) => f.links.push(p.repo + '#' + p.number),
@@ -61,7 +61,8 @@ const HTML = `<!doctype html><html><head><meta name="viewport" content="width=de
   }));
   const phoneWorkspaces = [...workspaces, { id: 'w2', name: 'A project with a name too long for any phone to show', path: '/repo/long', hostId: 'local' }];
   const phonePanes = [...panes, { ...pane('long', 'Long project', 2 * min, { pr: pr(1395, 'open') }), workspaceId: 'w2' }];
-  f.phone = () => root.render(React.createElement('div', { className: 'ph-app' }, React.createElement('div', { className: 'phone-frame' }, React.createElement(ThreadList, {
+  f.phone = (showPulls = true) => root.render(React.createElement('div', { className: 'ph-app' }, React.createElement('div', { className: 'phone-frame' }, React.createElement(ThreadList, {
+    showPulls,
     sections: sidebarSections(phonePanes, phoneWorkspaces, 'threads', new Set()), workspaces: phoneWorkspaces, links: [{ id: 'local', name: 'MacBook Pro', kind: 'mac', status: 'online' }],
     folded: {}, draft: null, waiting: {}, busy: { [machineThreadKey('local', 'merged')]: ['a'], [machineThreadKey('local', 'long')]: ['a'], [machineThreadKey('local', 'child')]: ['b', 'b'] }, nameOf: (id) => id === 'a' ? 'Opussy' : 'Gemini Flash Thinking', loaded: true, covered: false, now, machineIcon: () => null,
     onToggle: noop, onOpen, onThreadMenu: noop, onProjectMenu: noop, onMachines: noop, onRetry: noop, archived: 0,
@@ -177,6 +178,12 @@ test('desktop and phone show a pull request under the title, in GitHub\'s colour
         assert.deepEqual(await run(() => [fixture.opened, fixture.links]), [[], ['org/repo#388']], 'the link leaves the thread alone');
         await run(() => document.querySelector('[data-pane-row="merged"]').click());
         assert.deepEqual(await run(() => fixture.opened.splice(0)), ['merged']);
+        // Turned off in Settings: no number, nothing left to click there, and a row as short as any other.
+        await run(() => fixture.desktop('threads', false));
+        await wait(() => !document.querySelector('.pull-mark'));
+        const off = await measure();
+        assert.equal(await run(() => document.querySelectorAll('.pane-row-pull, .has-pull').length), 0);
+        for (const r of off) if (r.id !== 'draft' && r.id !== 'merged') assert.ok(Math.abs(r.row.h - plain(off, r).row.h) <= 1, 'still leaves room for the number: ' + JSON.stringify(r));
         await run(() => fixture.desktop('code'));
         await wait(() => !!document.querySelector('[data-pane-row="term"]'));
         assert.equal(await run(() => document.querySelectorAll('.pull-mark').length), 0, 'a terminal has no pull request');
@@ -241,6 +248,13 @@ test('desktop and phone show a pull request under the title, in GitHub\'s colour
         await hovered('.ph-tl-pull');
         await run(() => document.querySelector('.ph-tl-pull[aria-label="Open Pull request #388, merged"]').click());
         assert.deepEqual(await run(() => [fixture.opened, fixture.links]), [[], ['https://github.com/org/repo/pull/388']]);
+        // Turned off in Settings: a tap where the number was opens the thread, like the rest of the row.
+        const spot = await run(() => { fixture.links.length = 0; const b = document.querySelector('.ph-tl-pull[aria-label="Open Pull request #388, merged"]').getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; });
+        await run(() => fixture.phone(false));
+        await wait(() => !document.querySelector('.pull-mark'));
+        assert.equal(await run(() => document.querySelectorAll('.ph-tl-pull, .ph-tl-row').length), 0);
+        await run((x, y) => document.elementFromPoint(x, y).closest('button').click(), ...spot);
+        assert.deepEqual(await run(() => [fixture.opened.length, fixture.links]), [1, []], 'the thread opens, not GitHub');
         app.exit(0);
       } catch (error) { console.error(error.stack); app.exit(1); } });
     `);
