@@ -1,0 +1,32 @@
+# Temporary: finds out why the first program an agent test starts is killed on a Mac.
+name: measure-mac-first-program
+on:
+  push:
+    branches: [measure/mac-first-program]
+permissions:
+  contents: read
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - run: sw_vers; sysctl -n machdep.cpu.brand_string hw.ncpu
+      - run: cargo test --locked -p apex-adapters --test adapters --no-run --message-format=json | tee /tmp/out.json | tail -1; grep -o '"executable":"[^"]*adapters-[^"]*"' /tmp/out.json | tail -1 | cut -d'"' -f4 > /tmp/bin
+      - name: Same file again and again
+        run: |
+          bin=$(cat /tmp/bin); bad=0
+          for i in $(seq 1 150); do "$bin" a_ > /tmp/run.log 2>&1 || { bad=$((bad+1)); grep -aE "FAILED|SIGKILL|signal" /tmp/run.log | head -5; }; done
+          echo "same file: $bad of 150 runs failed"
+      - name: A fresh copy each time, as after a build
+        run: |
+          bin=$(cat /tmp/bin); bad=0
+          for i in $(seq 1 150); do cp "$bin" "$bin-$i"; printf x$i > /tmp/m; codesign -f -s - -i "t$i" "$bin-$i" 2>/dev/null; "$bin-$i" a_ > /tmp/run.log 2>&1 || { bad=$((bad+1)); grep -aE "FAILED|SIGKILL|signal" /tmp/run.log | head -5; }; rm "$bin-$i"; done
+          echo "fresh copy: $bad of 150 runs failed"
+      - name: What the Mac says about it
+        if: always()
+        run: log show --last 20m --style compact --predicate 'eventMessage CONTAINS "SIGKILL" OR eventMessage CONTAINS "Code Signature" OR eventMessage CONTAINS[c] "killed"' 2>/dev/null | grep -v "logd\|Filtering" | tail -40
