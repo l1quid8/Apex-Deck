@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 base="${SWIFT_SCRATCH_BASE:-$(mktemp -d)}/driver-release"
 mkdir -p "$base"
 fail() { echo "FAIL: $*" >&2; exit 1; }
-has() { strings -a - "$1" | grep -qF -- "$2"; }
+has() { LC_ALL=C grep -aqF -- "$2" "$1"; }
 
 build() { # package, product, scratch name, flags...
   local package="$1" product="$2" scratch="$base/$3"; shift 3
@@ -27,6 +27,7 @@ wait $helper_dev || fail 'the dev helper did not build'
 for name in dev.apexdeck.driver.dev apex-daemon-dev Dev-HMR 'Unified Computer Use Dev' 'ApexDriver Dev'; do
   if has "$base/app/release/ApexDriverApp" "$name"; then fail "the release app names $name"; fi
 done
+has "$base/app/release/ApexDriverApp" 'Unified Computer Use.app' || fail "the search can't find the release app's own helper"
 for name in dev.apexdeck.driver.dev driver-dev; do
   if has "$base/helper/release/SpikeApp" "$name"; then fail "the release helper names $name"; fi
   has "$base/helper-dev/release/SpikeApp" "$name" || fail "the search can't find $name in the dev helper"
