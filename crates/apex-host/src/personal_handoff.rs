@@ -793,6 +793,7 @@ impl crate::Host {
         let task_title=|task:&crate::assistant_tasks::AssistantTask|task.destination.as_ref().filter(|d|d.new_thread).and_then(|d|d.new_thread_title.clone())
             .filter(|t|!t.trim().is_empty()).unwrap_or_else(||crate::personal_remote::clean_job_title(&task.original_request));
         // "Stop Helius on Studio Mac" picks one of several running jobs.
+        let mut names_the_job=false;
         if let Some(named)=(kind==PlainReply::Other).then(||crate::assistant_handoff_reply::named_stop(text)).flatten() {
             use crate::assistant_handoff_reply::names_job;
             use crate::assistant_handoff_reply::is_label;
@@ -800,6 +801,7 @@ impl crate::Host {
             let there=remote_jobs.iter().chain(&unheard_jobs).filter(|j|names_job(&named,&crate::personal_remote::remote_project_label(assistant,&j.project),&crate::personal_remote::remote_machine_name(assistant,&j.host_id))||is_label(&named,&crate::personal_remote::remote_job_title(assistant,j))).cloned().collect::<Vec<_>>();
             if !there.is_empty() || (!here.is_empty() && !(remote_jobs.is_empty() && unheard_jobs.is_empty())) {
                 kind=PlainReply::Stop;
+                names_the_job=true;
                 tasks=here;
                 remote_jobs=there;
             }
@@ -811,7 +813,7 @@ impl crate::Host {
         let pending=assistant.pending_handoffs.len()==1;
         let cancels=pending && crate::assistant_handoff_reply::cancels_pending_handoff(text);
         // An answer to the open handoff ("call it bug #4", "use Thadious", "go").
-        let follow=if pending && !cancels {self.personal_handoff_follow_up(assistant,&event.id,text)?} else {None};
+        let follow=if pending && !cancels && !names_the_job {self.personal_handoff_follow_up(assistant,&event.id,text)?} else {None};
         let reply=if cancels {
             let draft=&assistant.pending_handoffs[0];
             self.personal_reply_cancel(&assistant.id,&format!("draft-stop:{}",event.id),&draft.source_event_id)?;
@@ -823,7 +825,7 @@ impl crate::Host {
             if kind==PlainReply::Continue && tasks.is_empty() {
                 return Ok(false);
             }
-            if pending {
+            if pending && !names_the_job {
                 Some("Choose whether you mean the pending handoff or the active task before changing either.".into())
             } else if active_count!=1 {
                 if remote_jobs.is_empty() {

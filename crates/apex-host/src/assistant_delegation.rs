@@ -226,7 +226,7 @@ fn check_standing_delegation_local(host: &crate::host::Host, assistant: &Persona
 
 /// What must hold for a delegated task to start an attempt. Call under
 /// `PERSONAL` for a local owner or under `machine_lock` for a remote owner.
-fn check_delegated_attempt(host: &crate::host::Host, assistants: Option<&[PersonalAssistant]>, task: &crate::assistant_tasks::AssistantTask, profiles: &[apex_core::ParticipantConfig]) -> Result<(),DelegationBlock> {
+pub(crate) fn check_delegated_attempt(host: &crate::host::Host, assistants: Option<&[PersonalAssistant]>, task: &crate::assistant_tasks::AssistantTask, profiles: &[apex_core::ParticipantConfig]) -> Result<(),DelegationBlock> {
     let lineage = task.lineage.as_ref().ok_or_else(|| DelegationBlock::Denied("Missing task lineage.".into()))?;
     match host.resolve_task_owner_in(assistants, task)? {
         DelegatedOwner::Local(assistant) => {

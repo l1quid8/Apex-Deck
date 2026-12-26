@@ -145,6 +145,8 @@ pub(crate) struct PersonalRemoteState {
     pub(crate) boot_nonce: String,
     /// Local tasks whose stop is being carried out right now, so a repeated stop starts no second one.
     pub(crate) stopping_tasks: Mutex<BTreeSet<String>>,
+    /// Jobs the watchdog is restarting right now, with nobody having asked for it.
+    pub(crate) restarting_tasks: Mutex<BTreeSet<String>>,
     /// Broadcast channel for revocation, takeover, and live carrier reload.
     pub(crate) changes: tokio::sync::broadcast::Sender<MachineChange>,
     /// Synchronous listeners invoked after `machine_lock` is released, so the carrier
@@ -173,6 +175,7 @@ impl Default for PersonalRemoteState {
             last_seen: Mutex::new(HashMap::new()),
             boot_nonce: hex_encode(&bytes),
             stopping_tasks: Mutex::new(BTreeSet::new()),
+            restarting_tasks: Mutex::new(BTreeSet::new()),
             changes,
             listeners: Mutex::new(Vec::new()),
             link_lookups: std::sync::atomic::AtomicU64::new(0),
@@ -207,6 +210,8 @@ pub(crate) enum WaitReason {
     AssistantPaused,
     AlfredPaused,
     HeldUntilFreshSync,
+    /// The money it would spend may have been handed to other work since.
+    LimitUnchecked,
     Offline,
     CostInFlight,
     /// This machine could not read or save its own data just now.
@@ -220,6 +225,9 @@ impl WaitReason {
             Self::AlfredPaused => "The owning remote assistant is paused.",
             Self::HeldUntilFreshSync => {
                 "Waiting for a fresh sync with Alfred after restart before starting."
+            }
+            Self::LimitUnchecked => {
+                "This computer hasn't reached Alfred for a day, so it can't check his spending limit. The job starts once they are connected again."
             }
             Self::Offline => "Waiting for Alfred's host to reconnect.",
             Self::LocalData => "This machine could not read its saved data. It will try again.",
@@ -248,6 +256,8 @@ pub(crate) struct RemoteTaskOwner {
     pub inbox_entry: RemoteInboxJob,
     pub ceiling: AlfredCeiling,
     pub alfred_paused: bool,
+    /// When this machine last had an answer from Alfred on this link.
+    pub reached_at: u64,
 }
 
 /// Resolved owner of a delegated task: either a real local `PersonalAssistant`
@@ -702,6 +712,10 @@ pub struct RemoteJob {
     /// The later day this job ended on, when it ran past the day it was reserved on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settled_day: Option<u64>,
+    /// Its computer was unlinked before the job had ended. The last day it still holds its
+    /// share, because that computer may start it until then (`UNREACHED_START_MS`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlinked_hold_day: Option<u64>,
     /// Actual reported cost from the remote machine once settled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_cost_micros: Option<u64>,
@@ -797,6 +811,7 @@ impl RemoteJob {
             ceiling: input.ceiling,
             budget_day: input.budget_day,
             settled_day: None,
+            unlinked_hold_day: None,
             reported_cost_micros: None,
             unknown_cost_turns: 0,
             machine_status: None,
@@ -927,6 +942,9 @@ impl RemoteJob {
     /// holds its share every day until it does, because it can still spend it.
     fn counts_on(&self, day: u64) -> bool {
         let Some(reserved) = self.budget_day else { return false };
+        if let Some(last) = self.unlinked_hold_day {
+            return reserved <= day && day <= last;
+        }
         if self.settled_day.unwrap_or(reserved) == day {
             return true;
         }
@@ -1298,6 +1316,9 @@ pub fn remote_budget_committed(
         .iter()
         .filter(|job| exclude_job_id != Some(job.id.as_str()) && job.counts_on(day))
         .map(|job| {
+            if job.unlinked_hold_day.is_some() {
+                return job.spend_limit_micros.unwrap_or(0).max(job.reported_cost_micros.unwrap_or(0));
+            }
             if matches!(
                 job.state,
                 RemoteJobState::Cancelled | RemoteJobState::Expired | RemoteJobState::Refused
@@ -1848,7 +1869,16 @@ pub(crate) fn settle_remote_jobs_for_unlinked_host(
     keep_link_id: Option<&str>,
     at: u64,
 ) {
-    // Nobody is left to say what became of these.
+    // Nobody is left to say what became of these. That computer may start one for up to a day
+    // after it last reached this one, so their money stays put today and tomorrow.
+    let tomorrow = assistant.local_day_start(assistant.local_day_start(at).saturating_add(36 * 60 * 60 * 1000));
+    for job in assistant.remote_jobs.iter_mut().filter(|job| {
+        job.host_id == host_id
+            && (matches!(job.state, RemoteJobState::Sent | RemoteJobState::Accepted) || job.outcome_unknown())
+            && keep_link_id.is_none_or(|keep| job.link_id != keep)
+    }) {
+        job.unlinked_hold_day = Some(tomorrow);
+    }
     for job in assistant.remote_jobs.iter_mut().filter(|job| {
         job.host_id == host_id
             && job.outcome_unknown()
@@ -1939,6 +1969,9 @@ pub struct RemoteInboxJob {
     /// machine, also if the project is turned on again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub detached: bool,
+    /// When it ended for Alfred. Whatever a later try here does is this machine's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
     /// Step 5 seam: true once Step 5 has created the thread / started execution.
     #[serde(default)]
     pub started: bool,
@@ -2026,7 +2059,15 @@ pub struct PersonalRemoteInbox {
     pub pending_receipts: Vec<RemotePendingReceipt>,
     #[serde(default)]
     pub alfred_paused: BTreeMap<String, bool>,
+    /// When each link last had an answer from Alfred, to within `REACHED_SAVE_MS`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reached_at: BTreeMap<String, u64>,
 }
+
+/// How long after its last contact with Alfred this machine may still start a job that spends
+/// his money. Alfred holds the job's share this long after an unlink.
+const UNREACHED_START_MS: u64 = 24 * 60 * 60 * 1000;
+const REACHED_SAVE_MS: u64 = 10 * 60 * 1000;
 
 /// One report sent by a linked machine inside `personal_machine_sync`.
 /// Latest-state `Status` snapshots are strictly separate from `Result` and `Question` receipts.
@@ -4344,6 +4385,11 @@ impl Host {
                 }
             }
 
+            if now_ms.abs_diff(inbox.reached_at.get(link_id).copied().unwrap_or(0)) >= REACHED_SAVE_MS {
+                inbox.reached_at.insert(link_id.to_owned(), now_ms);
+                inbox_changed = true;
+            }
+
             // 2. While `moreStops` is true, DO NOT release held jobs and DO NOT accept new jobs.
             if !response.more_stops {
                 // Release restart-held accepted unstarted jobs on this link that survived
@@ -4413,6 +4459,7 @@ impl Host {
                                 tools: RemoteProjectTools::Ask,
                                 held_until_fresh_sync: false,
                                 detached: false,
+                                ended_at: None,
                                 started: false,
                                 accepted_boot_id: None,
                                 job: None,
@@ -4496,6 +4543,7 @@ impl Host {
                                 tools,
                                 held_until_fresh_sync: false,
                                 detached: false,
+                                ended_at: None,
                                 started: false,
                                 accepted_boot_id: Some(self.personal_remote.boot_nonce.clone()),
                                 job: Some(job),
@@ -4539,6 +4587,7 @@ impl Host {
                                 tools: RemoteProjectTools::Ask,
                                 held_until_fresh_sync: false,
                                 detached: false,
+                                ended_at: None,
                                 started: false,
                                 accepted_boot_id: None,
                                 job: None,
@@ -4902,6 +4951,12 @@ impl Host {
             .get(&origin.link_id)
             .copied()
             .unwrap_or(false);
+        let reached_at = inbox
+            .reached_at
+            .get(&origin.link_id)
+            .copied()
+            .unwrap_or(0)
+            .max(entry.accepted_at.unwrap_or(0));
         let ceiling = match &entry.job {
             Some(saved_job) => effective_ceiling_for_job(saved_job).tighten(&origin.ceiling),
             None => origin.ceiling.clone(),
@@ -4912,6 +4967,7 @@ impl Host {
             inbox_entry: entry,
             ceiling,
             alfred_paused,
+            reached_at,
         }))
     }
 
@@ -5028,6 +5084,12 @@ impl Host {
                     "This accepted remote job has no saved job details, so it cannot start.".into(),
                 ));
             }
+            if require_running
+                && (remote.ceiling.spend_limit_micros.is_some() || remote.ceiling.daily_limit_micros.is_some())
+                && now_ms.saturating_sub(remote.reached_at) > UNREACHED_START_MS
+            {
+                return Err(DelegationBlock::Wait(WaitReason::LimitUnchecked));
+            }
         }
         remote
             .ceiling
@@ -5067,8 +5129,20 @@ impl Host {
                 "This remote job's spend limit is exhausted.".into(),
             ));
         }
+        // A restart nobody asked for needs what a first start by itself needs.
+        let restarting = self
+            .personal_remote
+            .restarting_tasks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&task.id);
+        if restarting && remote.inbox_entry.detached {
+            return Err(DelegationBlock::Denied(
+                "This project was turned off since the job started, so a person here has to continue it.".into(),
+            ));
+        }
         let standing = check_standing_auto_start
-            && task.attempts.is_empty()
+            && (task.attempts.is_empty() || restarting)
             && task
                 .result_data
                 .as_ref()
@@ -5176,14 +5250,17 @@ impl Host {
             .get(&task.id)
             .is_some_and(|r| !r.finished.load(std::sync::atomic::Ordering::SeqCst))
             || last_attempt.is_some_and(|a| a.finished_at_ms.is_none());
+        // Stopped by the watchdog, it goes on only while the restart is still under way.
         let transient_interrupt = task.status == TaskStatus::Interrupted
-            && matches!(
-                task.result.as_deref(),
-                Some(
-                    crate::assistant_watchdog::RESTARTED_RESULT
-                        | crate::assistant_service::STEERED_RESULT
-                )
-            );
+            && match task.result.as_deref() {
+                Some(crate::assistant_watchdog::RESTARTED_RESULT) => self
+                    .personal_remote
+                    .restarting_tasks
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .contains(&task.id),
+                result => result == Some(crate::assistant_service::STEERED_RESULT),
+            };
         let ended = !active_run
             && matches!(
                 task.status,
@@ -6105,11 +6182,17 @@ impl Host {
                     continue;
                 }
                 // Once the job has ended for Alfred, a later try here is this machine's own.
-                let last_reported = entry
-                    .reported_state
-                    .is_terminal()
-                    .then(|| task.attempts.iter().rposition(|a| Some(&a.run_id) == entry.run_id.as_ref()))
-                    .flatten();
+                // One that ended before its first try has no attempt to report at all.
+                let ended = entry.reported_state.is_terminal();
+                let ended_at = entry.ended_at.filter(|_| ended);
+                let reportable = if ended {
+                    task.attempts
+                        .iter()
+                        .rposition(|a| Some(&a.run_id) == entry.run_id.as_ref())
+                        .map_or(0, |last| last + 1)
+                } else {
+                    task.attempts.len()
+                };
                 let accepted_at = inbox.jobs[entry_idx].accepted_at;
                 let worktree_path = task
                     .result_data
@@ -6119,7 +6202,7 @@ impl Host {
                 for (index, attempt) in task.attempts.iter().enumerate() {
                     if attempt.finished_at_ms.is_none()
                         || attempt.status == TaskStatus::Cancelled
-                        || last_reported.is_some_and(|last| index > last)
+                        || index >= reportable
                     {
                         continue;
                     }
@@ -6170,6 +6253,9 @@ impl Host {
                         .result_data
                         .as_ref()
                         .and_then(|d| d["startProblem"]["atMs"].as_u64());
+                    if ended_at.is_some_and(|ended| at.is_some_and(|at| at > ended)) {
+                        continue;
+                    }
                     let receipt_id =
                         remote_start_problem_receipt_id(&origin.job_id, &task.id, at);
                     let already_pending = inbox.pending_receipts.iter().any(|p| {
@@ -6348,6 +6434,9 @@ impl Host {
                 }
                 if reported_state == RemoteJobState::Stopped {
                     entry.disposition = RemoteInboxDisposition::Stopped;
+                }
+                if reported_state.is_terminal() {
+                    entry.ended_at = Some(now());
                 }
                 if reported_state.is_terminal() && !entry.may_retry_start() {
                     entry.job = None;
@@ -6563,9 +6652,10 @@ impl Host {
             return Err("Too many allowed projects.".into());
         }
         let local = self.local_host_id()?;
+        let mut called_off = Vec::new();
         let mut affected = BTreeSet::new();
         let out = {
-            let _guard = self.personal_remote.machine_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let mut lock_state = self.personal_remote.machine_lock.lock().unwrap_or_else(|p| p.into_inner());
             let mut allows = self.store().personal_machine()?.unwrap_or_default();
             let existing = allows
                 .allows
@@ -6632,17 +6722,39 @@ impl Host {
                 .ok_or("This machine is not linked to that assistant.")?;
             updated.projects = validated;
             let out = updated.clone();
-            self.store().save_personal_machine(&allows)?;
+            // Its jobs first: if anything goes wrong before the list is saved, the project is
+            // still on and its old jobs are gone. The other way round, turning it on again
+            // would bring them back.
+            let saved = self
+                .close_removed_projects_locked(&out, &mut called_off, &mut affected)
+                .and_then(|()| {
+                    #[cfg(test)]
+                    self.run_remote_test_hook("before_projects_save");
+                    self.store().save_personal_machine(&allows)
+                });
+            // The project list Alfred is sent must not wait for its usual refresh.
+            lock_state.projects_cache.remove(&out.link_id);
             self.bump_allow_version();
-            affected = self.close_removed_projects_locked(&out)?;
-            out
+            saved.map(|()| out)
         };
+        self.stop_preparing(&called_off);
         for workspace_id in affected {
             self.assistant_changed(&workspace_id);
         }
+        let out = out?;
         self.notify_machine_change(MachineChange::LocalAllowChanged);
         self.personal_wake.notify_one();
         Ok(out)
+    }
+
+    /// End the setup of jobs that were just called off, so no more of a project's own setup
+    /// commands run for them.
+    fn stop_preparing(&self, task_ids: &[String]) {
+        let runs = self.assistant_runs.lock().unwrap();
+        for run in task_ids.iter().filter_map(|id| runs.get(id)) {
+            run.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            run.stop_tx.send_replace(true);
+        }
     }
 
     pub(crate) fn bump_allow_version(&self) {
@@ -6658,8 +6770,13 @@ impl Host {
 
     /// After projects were turned off: what hasn't started there is called off, and what has
     /// carries on as this machine's own, telling Alfred only when it ended. Holds `machine_lock`.
-    /// Returns the workspaces whose jobs changed.
-    fn close_removed_projects_locked(&self, allow: &MachineAllow) -> Result<BTreeSet<String>, String> {
+    /// Adds the jobs it called off, and the workspaces whose jobs changed.
+    fn close_removed_projects_locked(
+        &self,
+        allow: &MachineAllow,
+        called_off: &mut Vec<String>,
+        affected: &mut BTreeSet<String>,
+    ) -> Result<(), String> {
         let allowed = |project: &ProjectRef| {
             allow.projects.iter().any(|p| p.workspace_id == project.workspace_id && p.cwd == project.cwd)
         };
@@ -6667,11 +6784,13 @@ impl Host {
             host_id: allow.assistant_host_id.clone(),
             assistant_id: allow.assistant_id.clone(),
         };
-        let affected = self
+        let (cancelled, workspaces) = self
             .assistant_tasks
             .cancel_unstarted_outside_projects(&owner, &allowed, "Cancelled because this project was turned off for the assistant.")
             .map_err(|e| e.to_string())?;
-        let Some(mut inbox) = self.store().personal_remote_inbox()? else { return Ok(affected) };
+        called_off.extend(cancelled);
+        affected.extend(workspaces);
+        let Some(mut inbox) = self.store().personal_remote_inbox()? else { return Ok(()) };
         let mut changed = drop_receipts_outside_projects(&mut inbox, &allow.link_id, &allow.projects);
         let ts = now();
         for job in inbox.jobs.iter_mut().filter(|j| j.link_id == allow.link_id && !j.detached && !allowed(&j.project)) {
@@ -6691,7 +6810,7 @@ impl Host {
         if changed {
             self.store().save_personal_remote_inbox(&inbox)?;
         }
-        Ok(affected)
+        Ok(())
     }
 
     /// Protected local-only command: turn a remote assistant off on THIS machine.
@@ -6786,6 +6905,7 @@ impl Host {
                 .map_err(|e| e.to_string())?;
             (removed, cancelled_tasks, detached_tasks, affected_workspaces)
         };
+        self.stop_preparing(&cancelled_tasks);
         self.notify_machine_change(MachineChange::LocalAllowChanged);
         for workspace_id in affected_workspaces {
             self.assistant_changed(&workspace_id);

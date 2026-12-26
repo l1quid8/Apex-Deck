@@ -61,6 +61,22 @@ impl WatchClock {
     }
 }
 
+/// Marks a job as being restarted by the watchdog until dropped.
+struct Restarting { host: Arc<crate::host::Host>, task: String }
+
+impl Restarting {
+    fn mark(host: &Arc<crate::host::Host>, task: &str) -> Self {
+        host.personal_remote.restarting_tasks.lock().unwrap_or_else(|p| p.into_inner()).insert(task.to_owned());
+        Self { host: Arc::clone(host), task: task.to_owned() }
+    }
+}
+
+impl Drop for Restarting {
+    fn drop(&mut self) {
+        self.host.personal_remote.restarting_tasks.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.task);
+    }
+}
+
 impl crate::host::Host {
     /// One pass over the delegated jobs, run on the personal assistant's clock.
     pub(crate) fn watch_delegated_work(self: &Arc<Self>, at: u64, awake_since: u64) -> Result<(), String> {
@@ -89,6 +105,8 @@ impl crate::host::Host {
             if verdict == Verdict::Fine || self.owner_paused(&task) { continue }
             let run_id = attempt.run_id.clone();
             let result = match verdict {
+                // Left running: a person here can still end it or carry it on.
+                Verdict::Restart if !self.may_restart_by_itself(&task) => continue,
                 Verdict::Restart => self.restart_stuck(task, run, handle),
                 _ => self.tell_stuck(&task, &run_id, saving, quiet_ms, at),
             };
@@ -108,6 +126,16 @@ impl crate::host::Host {
         }
     }
 
+    /// Whether what was allowed when the job started by itself is still allowed. A job from
+    /// this machine's own assistant is only checked when it starts again, as before.
+    fn may_restart_by_itself(self: &Arc<Self>, task: &AssistantTask) -> bool {
+        if !self.is_remote_owned_task(task) { return true }
+        let _restarting = Restarting::mark(self, &task.id);
+        self.delegated_worker_profiles(task).is_ok_and(|profiles| {
+            self.with_machine_lock(|| crate::assistant_delegation::check_delegated_attempt(self, None, task, &profiles).is_ok())
+        })
+    }
+
     /// The restart is saved before the worker is stopped, so no crash or
     /// restart of the service can earn a second one.
     fn restart_stuck(self: &Arc<Self>, task: AssistantTask, run: Arc<AssistantRun>, handle: crate::host::RoomHandle) -> Result<(), String> {
@@ -115,13 +143,18 @@ impl crate::host::Host {
         data["watchdog"]["restarted"] = json!(true);
         append_history(&mut data, "watchdog", "Went quiet, so the watchdog restarted it.");
         self.assistant_tasks.set_result_data(&task.id, task.revision, &task.owner, Some(data)).map_err(|e| e.to_string())?;
+        let restarting = Restarting::mark(self, &task.id);
         run.watchdog_stop.store(true, Ordering::SeqCst);
         run.stop.store(true, Ordering::SeqCst);
         run.stop_tx.send_replace(true);
         handle.runtime.stop(None);
         let host = Arc::clone(self);
         self.runtime().spawn(async move {
-            if let Err(error) = host.continue_after_stop(&task, &run).await {
+            let continued = host.continue_after_stop(&task, &run).await;
+            drop(restarting);
+            if let Err(error) = continued {
+                // Nothing is going to carry it on now, so the other machine hears that it ended.
+                if let Ok(Some(latest)) = host.assistant_tasks.get(&task.id) { let _ = host.sync_remote_task_status_to_inbox(&latest); }
                 let text = format!("Your delegated job is stuck and I could not restart it: {}. {error}", task.brief.chars().take(140).collect::<String>());
                 if let Err(error) = host.tell_human(&task, &format!("watchdog:{}:restart", task.id), text, crate::personal::now()) { eprintln!("Delegated work watchdog: {error}"); }
             }

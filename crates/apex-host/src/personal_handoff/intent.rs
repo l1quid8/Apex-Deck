@@ -588,6 +588,25 @@ pub fn projects_mentioned(text: &str, projects: &[Named]) -> Vec<String> {
         .collect()
 }
 
+/// The first project named comes after a "stop" or a "not", so it wasn't chosen.
+pub fn turns_down(text: &str, projects: &[Named]) -> bool {
+    let folded = fold(text);
+    let Some(at) = projects
+        .iter()
+        .flat_map(|p| phrase_spans(&folded, &fold(&p.name)))
+        .map(|(start, _)| start)
+        .min()
+    else {
+        return false;
+    };
+    let before: Vec<&str> = folded[..at]
+        .split(|c: char| !(c.is_alphanumeric() || c == '\''))
+        .filter(|word| !word.is_empty() && *word != "please")
+        .collect();
+    before.first().is_some_and(|word| matches!(*word, "stop" | "cancel" | "pause" | "skip"))
+        || before.iter().any(|word| matches!(*word, "not" | "never" | "without" | "except" | "dont") || word.ends_with("n't"))
+}
+
 /// "in apex-deck", "for hem", "on tiles": a project the human named.
 pub fn project_pick(text: &str, projects: &[Named]) -> Option<String> {
     let found = project_picks(text, projects);
@@ -631,6 +650,17 @@ fn phrase_occurs(text: &str, phrase: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_project_named_after_a_stop_or_a_not_was_not_chosen() {
+        let projects = [Named { id: "h".into(), name: "Helius".into() }, Named { id: "a".into(), name: "Atlas".into() }];
+        for text in ["stop Helius", "please stop Helius", "Don’t use Helius", "not in Atlas", "anything but not Helius"] {
+            assert!(turns_down(text, &projects), "{text}");
+        }
+        for text in ["Helius", "Helius, not Atlas", "in Helius, and don't push", "no, in Helius", "never mind"] {
+            assert!(!turns_down(text, &projects), "{text}");
+        }
+    }
 
     fn agents() -> Vec<Named> {
         [("jigga", "Opussy"), ("mythos", "Methos"), ("forge", "Negron"), ("null", "Null"), ("thadious", "Thadious")]

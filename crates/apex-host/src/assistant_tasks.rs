@@ -1586,8 +1586,9 @@ impl AssistantTasks {
         assistant: &crate::personal_workspace::AssistantRef,
         allowed: &dyn Fn(&crate::personal_workspace::ProjectRef) -> bool,
         reason: &str,
-    ) -> Result<std::collections::BTreeSet<String>, TaskError> {
-        Ok(self.cancel_unstarted_remote(assistant, reason, Some(allowed))?.2)
+    ) -> Result<(Vec<String>, std::collections::BTreeSet<String>), TaskError> {
+        let (cancelled, _, workspaces) = self.cancel_unstarted_remote(assistant, reason, Some(allowed))?;
+        Ok((cancelled, workspaces))
     }
 
     fn cancel_unstarted_remote(

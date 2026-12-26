@@ -251,9 +251,15 @@ impl Host {
     pub(crate) fn ensure_task_read_access(&self, id: &str, participant: &ParticipantConfig) -> Result<(), String> {
         if participant.access == apex_core::Access::Read { return Ok(()); }
         if let Some(entry) = self.assistant_tasks.execution(id).map_err(|e| e.to_string())? {
-            if self.assistant_tasks.get(&entry.task_id).map_err(|e| e.to_string())?
-                .is_some_and(|task| task.mode == TaskMode::ReadOnly)
+            let task = self.assistant_tasks.get(&entry.task_id).map_err(|e| e.to_string())?;
+            if task.as_ref().is_some_and(|task| task.mode == TaskMode::ReadOnly)
             { return Err("Read-only assistant tasks cannot grant workers editing access.".into()); }
+            // A job from another machine keeps to the list it came with, unless it was let go of.
+            if let Some(task) = task.filter(|task| task.result_data.as_ref().is_none_or(|data| data["remoteDetached"] != true)) {
+                if task.remote_origin.as_ref().is_some_and(|origin| remote_worker_access(participant.access, origin.ceiling.always_ask.as_ref()) != participant.access) {
+                    return Err("This job came from Alfred on another computer, and his Always ask list doesn't allow more access than this.".into());
+                }
+            }
         }
         Ok(())
     }
@@ -1533,7 +1539,7 @@ impl Host {
         if let Some(task) = current.as_ref().filter(|_| started_elsewhere.is_none()) {
             if task.status == TaskStatus::Queued && !moved {
                 match self.ensure_delegated_start_typed(task) {
-                    Ok(()) => self.fail_queued_task(&task.id, owner, &error),
+                    Ok(()) => self.fail_queued_task(queued, owner, &error),
                     Err(crate::personal_remote::DelegationBlock::DowngradeToProposal(reason)) => {
                         let _ = self.demote_remote_task_to_proposal(task, &reason);
                     }
@@ -1609,10 +1615,13 @@ impl Host {
         }
     }
 
-    fn fail_queued_task(&self, id: &str, owner: &TaskOwner, error: &str) {
-        // Read again: the check before this takes long enough for a save.
+    fn fail_queued_task(&self, queued: &AssistantTask, owner: &TaskOwner, error: &str) {
+        let id = queued.id.as_str();
+        // Read again: the check before this takes long enough for a save. A newer approval
+        // saved meanwhile hasn't failed.
         let Ok(Some(task)) = self.assistant_tasks.get(id) else { return };
-        if task.status != TaskStatus::Queued || !task.attempts.is_empty() {
+        if task.status != TaskStatus::Queued || !task.attempts.is_empty()
+            || crate::assistant_tasks::plan_version(&task) != crate::assistant_tasks::plan_version(queued) {
             return;
         }
         let fail = |revision| {
@@ -2396,7 +2405,11 @@ impl Host {
                 }
                 self.recover_task_operations(&task.id)?;
                 // The teardown drops agents' copies for good, so what can refuse is asked first.
-                if task.mode == TaskMode::Isolated {
+                // A job from another machine may have a copy from an approval that was replaced.
+                let own_copy = task.mode == TaskMode::Isolated
+                    || (task.remote_origin.is_some()
+                        && assistant_git::task_dir(self.assistant_data_dir(), &task.id).is_ok_and(|base| base.join("worktree").exists()));
+                if own_copy {
                     assistant_git::check_archive_worktree(
                         Path::new(&input.owner.cwd),
                         &task.id,
@@ -2420,14 +2433,14 @@ impl Host {
                 {
                     return Err("The task's project reservation could not be released; archive was stopped.".into());
                 }
-                let disk_bytes = (task.mode == TaskMode::Isolated)
+                let disk_bytes = own_copy
                     .then(|| {
                         assistant_git::task_dir(self.assistant_data_dir(), &task.id)
                             .ok()
                             .and_then(|base| directory_bytes(&base))
                     })
                     .flatten();
-                if task.mode == TaskMode::Isolated {
+                if own_copy {
                     assistant_git::archive_worktree(
                         Path::new(&input.owner.cwd),
                         &task.id,
@@ -7292,7 +7305,8 @@ mod tests {
                 if live && task.execution_thread_id.as_deref().and_then(|room|f.host.handle(room).ok()).is_some_and(|h|h.runtime.busy()) && f.host.assistant_runs.lock().unwrap().contains_key(id) {return task}
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            panic!("attempt {number} never started: {:?}",f.host.assistant_tasks.get(id).unwrap().unwrap().status);
+            let task=f.host.assistant_tasks.get(id).unwrap().unwrap();
+            panic!("attempt {number} never started: {:?} {:?}",task.status,task.result);
         })
     }
 

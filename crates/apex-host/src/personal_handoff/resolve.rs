@@ -1095,6 +1095,13 @@ impl crate::Host {
                 Err(why) => Ok(Some(why)),
             };
         }
+        // "Stop Helius" or "not in Helius" names a project without choosing it.
+        let names = choices.project_names();
+        if (draft.missing == HandoffSlot::Project && intent::turns_down(text, &names))
+            || (crate::assistant_handoff_reply::named_stop(text).is_some() && !intent::project_picks(text, &names).is_empty())
+        {
+            return Ok(None);
+        }
         let mut next = draft.clone();
         let mut changed = false;
         let mut follow_machine = intent::machine_pick(text, &choices.machines);
