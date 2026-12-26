@@ -1,0 +1,86 @@
+import { useEffect, useState } from "react";
+import { AssistantCreationDialog } from "../AssistantCreationDialog.tsx";
+import { assistantIdentityKey, type AssistantRef } from "../assistantIdentity.ts";
+import type { PersonalLane } from "../personalAssistant.ts";
+import type { usePersonalAssistants } from "../usePersonalAssistants.ts";
+import { sameAssistant } from "./sharedOwner.ts";
+import "./sharedAlfred.css";
+
+type Collection = ReturnType<typeof usePersonalAssistants>;
+
+function Identity({ owner }: { owner: AssistantRef }) {
+  return <details className="al-shared-id">
+    <summary>Compare on another device</summary>
+    <span>Machine <code>{owner.hostId}</code></span>
+    <span>Assistant <code>{owner.assistantId}</code></span>
+  </details>;
+}
+
+function SharedChoice({ lane, onChosen }: { lane: PersonalLane; onChosen?: (ref: AssistantRef) => void }) {
+  const [error, setError] = useState("");
+  const { shared, ref } = lane;
+  if (!shared || !ref) return null;
+  return <div className="al-shared-choice">
+    <strong>{onChosen ? lane.name : shared.enabled ? "Default conversation" : "Shared conversation"} · {lane.hostName}</strong>
+    <span>{shared.enabled ? "This device opens this conversation by default." : "Choose the same assistant on each device to share its chat."}</span>
+    <Identity owner={ref} />
+    <button type="button" disabled={lane.offline && !shared.enabled} onClick={() => {
+      setError("");
+      try {
+        shared.set(!shared.enabled);
+        if (!shared.enabled) onChosen?.(ref);
+      } catch (cause) { setError(cause instanceof Error ? cause.message : "Couldn’t change the default."); }
+    }}>{shared.enabled ? "Stop using as default" : "Use this Alfred on my devices"}</button>
+    {error && <span role="alert">{error}</span>}
+  </div>;
+}
+
+export function SharedSetting({ lane }: { lane: PersonalLane }) {
+  return lane.shared && lane.ref ? <div className="settings-row al-row stacked">
+    <SharedChoice key={assistantIdentityKey(lane.ref)} lane={lane} />
+  </div> : null;
+}
+
+export function PairedAlfred({ collection, routeId, onOpen, onClose }: {
+  collection: Collection; routeId: string; onOpen(ref: AssistantRef): void; onClose(): void;
+}) {
+  const host = collection.hosts.find(h => h.routeHostId === routeId);
+  const owner = host && host.state === "ready" ? host.hostId : undefined;
+  const choices = owner ? collection.assistants.flatMap(row => {
+    if (row.offline || row.ref.hostId !== owner || sameAssistant(row.ref, collection.shared?.ref)) return [];
+    const lane = collection.lane(row.ref);
+    return lane?.shared && lane.routeHostId === routeId && !lane.offline ? [lane] : [];
+  }) : [];
+  useEffect(() => {
+    if (!choices.length && (host?.state === "ready" || host?.state === "empty" || host?.state === "unsupported")) onClose();
+  }, [host?.state, choices.length, onClose]);
+  if (!choices.length) return null;
+  return <AssistantCreationDialog title="Choose a shared conversation" onClose={onClose}>
+    <div className="al-shared-picker">
+      {choices.map(lane => <SharedChoice key={lane.draftKey} lane={lane} onChosen={ref => { onClose(); onOpen(ref); }} />)}
+      <button type="button" onClick={onClose}>Later</button>
+    </div>
+  </AssistantCreationDialog>;
+}
+
+export function UnavailableAlfred({ collection, onOpen, onClose }: {
+  collection: Collection; onOpen(ref: AssistantRef): void; onClose(): void;
+}) {
+  const [error, setError] = useState("");
+  const owner = collection.shared;
+  if (!owner) return null;
+  const confirmed = collection.hosts.some(h => h.hostId === owner.ref.hostId && (h.state === "ready" || h.state === "empty"));
+  return <div className="al-shared-unavailable">
+    <strong>{owner.name} · {owner.hostName}</strong>
+    <span role="status">{confirmed ? "This machine no longer lists the selected assistant." : "Offline. Reconnect this machine to open the shared chat."}</span>
+    <Identity owner={owner.ref} />
+    <button type="button" onClick={() => void collection.refresh()}>Check again</button>
+    {collection.assistants.filter(row => !row.offline).map(row =>
+      <button type="button" key={assistantIdentityKey(row.ref)} onClick={() => onOpen(row.ref)}>Open {row.name} on {row.hostName}</button>)}
+    <button type="button" onClick={() => {
+      try { collection.unshare(owner.ref); onClose(); }
+      catch (cause) { setError(cause instanceof Error ? cause.message : "Couldn’t remove the default."); }
+    }}>Stop using as default</button>
+    {error && <span role="alert">{error}</span>}
+  </div>;
+}
