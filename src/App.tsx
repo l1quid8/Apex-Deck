@@ -3772,6 +3772,7 @@ export function App() {
             reviewBackend={reviewBackend}
             onOpenPane={pane=>{setOpenChat(null);setMainView({kind:"workspace"});focusPane(pane);}}
             onTogglePin={(pane) => { if (!(pane as Pane & { assistantTaskId?: string }).assistantTaskId) runPaneMenu(pane, "pin", "rail"); }}
+            showPulls={settings.threadPulls}
             onOpenPull={(pull) => openInBrowser(pullUrl(pull))}
             onRenamePane={(id, title) => { if (viewPanes.find((pane) => pane.id === id && (pane as Pane & { assistantTaskId?: string }).assistantTaskId)) setTaskPaneTitle(id, title); else renamePane(id, title); }}
             onRenameWorkspace={(id, name) => void renameProject(id, name)}

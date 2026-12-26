@@ -570,6 +570,9 @@ function General({ settings, onChange, backend: _backend, updates: _updates, onR
           {REPLY_NAME_CHOICES.map(choice=><option key={choice.value} value={choice.value}>{choice.value==='both' ? 'Agent name and model' : choice.label}</option>)}
         </select>
       </Row>
+      <Row id="thread-pulls" label="Pull requests under thread titles" note="The number under a thread in the sidebar, which opens the pull request on GitHub. Each phone has its own switch in its Settings.">
+        <input type="checkbox" aria-label="Pull requests under thread titles" checked={settings.threadPulls} onChange={e=>onChange({ ...settings, threadPulls: e.target.checked })} />
+      </Row>
     </div>
     <div className="settings-card">
       <Row id="apex-code-mode" label="Apex Code Mode" note="Let supported API models, Claude Code and Codex batch tool calls and filter results to reduce context use. Off stops active batches and pending batch approvals; completed writes stay in place. Ordinary tools remain available.">

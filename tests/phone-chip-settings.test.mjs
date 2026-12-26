@@ -25,6 +25,10 @@ test('phone Settings previews chip styles and restores the selected style after 
         await wait('!!document.querySelector("button[aria-label=Settings]")');
         await run('document.querySelector("button[aria-label=Settings]").click()');
         await wait('!!document.querySelector(".ph-preference")');
+        const pulls='[role=switch][aria-label="Pull requests under thread titles"]';
+        assert.equal(await run("document.querySelector('"+pulls+"').ariaChecked"),'true','pull requests show until turned off');
+        await run("document.querySelector('"+pulls+"').click()");
+        await wait("document.querySelector('"+pulls+"').ariaChecked === 'false'");
         await run('[...document.querySelectorAll(".ph-preference")].find(b=>b.textContent.includes("Appearance")).click()');
         await wait('!!document.querySelector(".ph-appearance")');
         assert.equal(await run('!!document.querySelector(".ph-chip-preview [role=radiogroup]")'),true,'Appearance contains chip controls');
@@ -46,6 +50,7 @@ test('phone Settings previews chip styles and restores the selected style after 
         await wait('document.querySelector(".ph-app")?.dataset.chipStyle === "ticket"');
         await run('document.querySelector("button[aria-label=Settings]").click()');
         await wait('!!document.querySelector(".ph-preference")');
+        assert.equal(await run("document.querySelector('"+pulls+"').ariaChecked"),'false','the pull request choice survives a reload');
         await run('[...document.querySelectorAll(".ph-preference")].find(b=>b.textContent.includes("Appearance")).click()');
         await wait('!!document.querySelector(".ph-chip-preview [role=radio][aria-checked=true]")');
         assert.equal(await run('document.querySelector(".ph-chip-preview [role=radio][aria-checked=true]").textContent.replace("✓", "").trim()'),'Ticket');

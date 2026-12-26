@@ -27,9 +27,15 @@ test('actual phone Work rows include CLI threads once and keep identical ids on 
   const start = source.indexOf('  const fromChats =');
   const end = source.indexOf('  /** The chat a sheet acts on:', start);
   const code = transform(source.slice(start,end), {transforms:['typescript','jsx'],jsxRuntime:'classic'}).code;
-  const render = panes => new Function('React','chatView','promotedWork','panes','sessionHost','linkOf','ageWords','WithPull','PullMark', `${code};return fromChats;`)(React,chatView,promotedWork,panes,p => p.hostId,()=>null,()=> 'New','row','mark');
+  const render = (panes, threadPulls = true) => new Function('React','chatView','promotedWork','panes','sessionHost','linkOf','ageWords','WithPull','PullMark','threadPulls', `${code};return fromChats;`)(React,chatView,promotedWork,panes,p => p.hostId,()=>null,()=> 'New','row','mark',threadPulls);
   assert.deepEqual(render([]).map(group=>[group.hostId,group.rows.length]), [['local',1],['vps',1]]);
   assert.deepEqual(render([{id:'cli',hostId:'local'}]).map(group=>[group.hostId,group.rows.length]), [['vps',1]]);
+  // Its pull request, and the tap over it, both go when Settings hides them.
+  const pr = {repo:'org/repo',number:388,state:'merged'};
+  chatView = withListedRooms(emptyCatalog(), 'local', 'Mac', parseChatList('local', {rooms:[{id:'cli',kind:'work',cwd:'/repo',title:'CLI plans',pr}]}), 1);
+  const pulls = shown => { const row = render([], shown)[0].rows[0]; return [row.props.pull, row.props.children.props.children.find(part => part?.type === 'mark')?.props.pull]; };
+  assert.deepEqual(pulls(true), [pr, pr]);
+  assert.deepEqual(pulls(false), [undefined, undefined]);
 });
 const listed = (rows, at) => withListedRooms(emptyCatalog(), 'local', 'Mac', parseChatList('local', { rooms: rows.map(row => ({ id: 'thread', kind: 'work', cwd: '/repo', title: 'Host title', metadataRevision: 1, ...row })) }), at);
 
