@@ -82,11 +82,12 @@ export function createHostBackends({ local, hosts, make }: { local: Backend; hos
     if (r.connection.get().status.kind === "connected") return r;
     await new Promise<void>((resolve, reject) => {
       let off = () => {};
-      const timer = setTimeout(() => { off(); reject(new Error("The host is unavailable; migration will retry at next launch.")); }, 20000);
+      const unavailable = () => { off(); reject(new Error("The machine was unavailable when Deck opened.")); };
+      const timer = setTimeout(unavailable, 20000);
       const check = () => {
         const status = r.connection.get().status;
         if (status.kind === "connected") { clearTimeout(timer); off(); resolve(); }
-        else if (status.kind === "failed" || status.kind === "reconnecting") { clearTimeout(timer); off(); reject(new Error("The host is unavailable; migration will retry at next launch.")); }
+        else if (status.kind === "failed" || status.kind === "reconnecting") { clearTimeout(timer); unavailable(); }
       };
       off = r.connection.subscribe(check); check();
     });
