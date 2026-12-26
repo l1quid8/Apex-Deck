@@ -393,3 +393,12 @@ test('shared agent, provider setup, and backend lifecycle intents bind exact pro
     await assert.rejects(mod.attestFrame(frame,{dataDir:'/data',uid:501,publicKey:raw,issue:async request=>response({...request.command,args:{...args,substituted:true}})}),/Receipt does not match/);
   }
 });
+
+test('a journal that went missing on Windows is reported with its own advice, not as a repair', () => {
+  const source = readFileSync(new URL('../crates/apex-provenance/src/journal_head.rs', import.meta.url), 'utf8');
+  const refusal = /true => Err\("([^"]+)"/.exec(source)[1];
+  assert.match(refusal, /restore it from a backup/);
+  assert.equal(mod.windowsIdentityError(`apex-provenance: ${refusal}\r\n`).message, refusal);
+  for (const other of ['', undefined, 'apex-provenance: Authority request timed out\r\n'])
+    assert.match(mod.windowsIdentityError(other).message, /Repair the Apex Deck installation/);
+});
