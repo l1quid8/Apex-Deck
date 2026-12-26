@@ -341,6 +341,11 @@ export class PersonalAssistantsCollection {
       correctFact: (factId, text) => after("personal_memory_correct", { factId, text, ...memoryRevision() }),
       forgetFact: factId => after("personal_memory_forget", { factId, ...memoryRevision() }),
       projectMemory, projectMemoryProblem: projectMemory ? undefined : "Update this machine's service to inspect and edit shared project memory.",
+      workerHealth: route.supports?.("alfred_worker_health_v1") !== true ? undefined : async () => {
+        const health = await route.call<import("./generated/protocol").PersonalWorkerHealth>("personal_worker_health", { assistantId: need() });
+        need();
+        return health;
+      },
       home: route.supports?.("alfred_home_v1") !== true ? undefined : () => call<import("./personalAssistant").AlfredHome>("personal_home", {assistantId: need()}),
       setWatch: route.supports?.("alfred_home_v1") !== true ? undefined : (watchId, on) => after("personal_watch_set", { requestId: request(), watchId, on }),
       decideProposal: route.supports?.("alfred_home_v1") !== true ? undefined : (messageId, accept) => after("personal_proposal_decide", { messageId, accept }),

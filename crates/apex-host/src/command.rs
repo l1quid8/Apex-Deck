@@ -181,6 +181,9 @@ pub enum Command {
     PersonalGet {
         assistant_id: String,
     },
+    PersonalWorkerHealth {
+        assistant_id: String,
+    },
     /// The work steps behind a published personal assistant reply.
     PersonalSteps {
         assistant_id: String,
@@ -1804,6 +1807,7 @@ impl Command {
             // Personal
             PersonalList { .. }
             | PersonalGet { .. }
+            | PersonalWorkerHealth { .. }
             | PersonalSteps { .. }
             | PersonalReact { .. }
             | PersonalApprovalOptions { .. }
@@ -2413,6 +2417,10 @@ impl Host {
                     .map(crate::personal::PersonalAssistantView::from)
                     .collect();
                 reply(views)
+            }
+            PersonalWorkerHealth { assistant_id } => {
+                let host = Arc::clone(self);
+                reply(blocking(move || host.personal_worker_health(&assistant_id)).await?)
             }
             PersonalGet { assistant_id } => {
                 let a = self.personal_get(&assistant_id)?;
@@ -4404,8 +4412,9 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 324);
+        assert_eq!(names.len(), 325);
         for name in [
+            "personal_worker_health",
             "personal_home",
             "personal_watch_set",
             "personal_proposal_decide",

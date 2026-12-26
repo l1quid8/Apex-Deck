@@ -162,6 +162,7 @@ export type PersonalLane = {
   undoAdmin?(receiptId: string): Promise<unknown>;
   /** Missing on hosts without `alfred_home_v1`; those keep a plain chat. */
   home?(): Promise<AlfredHome>;
+  workerHealth?(): Promise<import("./generated/protocol").PersonalWorkerHealth>;
   setWatch?(watchId: string, on: boolean): Promise<void>;
   decideProposal?(messageId: string, accept: boolean): Promise<void>;
   /** Answer an agent's own approval or question in its thread, as the person. */
