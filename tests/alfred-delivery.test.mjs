@@ -325,6 +325,7 @@ test('an accepted phone share is never returned as unsent after a storage cleanu
   await tick();
   const [copy] = f.lane().delivery.pending;
   assert.match(copy.problem,/Accepted/);
+  assert.equal(copy.shareOnRemove, 'accepted');
   f.storage.setItem = save;
   f.storage.removeItem = remove;
   f.lane().delivery.discard(copy.id);

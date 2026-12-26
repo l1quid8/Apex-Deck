@@ -10,6 +10,12 @@ const labels = {
   review: "Needs review",
 };
 
+const shareRemoval = {
+  return: "The shared items will return to Deck’s inbox.",
+  discarded: "This also removes the shared items from Deck’s inbox.",
+  accepted: "The machine already accepted this message. Removing the local copy clears the shared items from Deck’s inbox without sending them again.",
+};
+
 export function PendingMessages({ delivery, offline }: { delivery: DeliveryControls; offline: boolean }) {
   const [confirm, setConfirm] = useState("");
   const [problem, setProblem] = useState("");
@@ -34,9 +40,7 @@ export function PendingMessages({ delivery, offline }: { delivery: DeliveryContr
         {state !== "sending" && (confirm === id ?
           <div>
             <span>Remove this local copy? Copy the text first if you need it. This won’t stop work the machine already accepted.</span>
-            {shareOnRemove && <span>{shareOnRemove === "return"
-              ? "The shared items will return to Deck’s inbox."
-              : "This also removes the shared items from Deck’s inbox."}</span>}
+            {shareOnRemove && <span>{shareRemoval[shareOnRemove]}</span>}
             <button type="button" onClick={() => setConfirm("")}>Keep</button>
             <button type="button" onClick={() => act(id, "discard")}>Remove from queue</button>
           </div> :

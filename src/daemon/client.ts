@@ -50,6 +50,7 @@ export interface Timers {
 export { PROTOCOL };
 export const LOST = "The connection to the host was lost, so this may not have finished.";
 export const NOT_CONNECTED = "Not connected to the host.";
+export class RequestNotSent extends Error {}
 
 const realTimers: Timers = {
   setTimeout: (fn, ms) => setTimeout(fn, ms),
@@ -148,7 +149,7 @@ export class DaemonClient {
 
   call<T>(...[cmd, args = {}]: HostCommandArgs): Promise<T> {
     const link = this.link;
-    if (!link || !this.ready) return Promise.reject(new Error(NOT_CONNECTED));
+    if (!link || !this.ready) return Promise.reject(new RequestNotSent(NOT_CONNECTED));
     const id = this.nextId++;
     const response = new Promise<T>((resolve, reject) => {
       const line = JSON.stringify({ id, cmd, args });
@@ -156,7 +157,7 @@ export class DaemonClient {
       const hostLimit = Number.isSafeInteger(advertised) && advertised! > 0 ? advertised! : Infinity;
       const limit = Math.min(link.maxFrameBytes ?? Infinity, hostLimit);
       if (new TextEncoder().encode(line).byteLength > limit) {
-        reject(new Error(cmd === "save_attachment"
+        reject(new RequestNotSent(cmd === "save_attachment"
           ? "This attachment is too large for this connection. Choose a smaller file; your draft is unchanged."
           : "This request exceeds the connection's frame limit."));
         return;

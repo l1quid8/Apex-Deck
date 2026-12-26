@@ -491,7 +491,16 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         await run(()=>window.fixture.deliveryClick('Retry same request'));
         await run(()=>window.fixture.deliveryClick('Remove…'));
         await wait(()=>document.querySelector('.al-delivery')?.textContent.includes('Keep'));
-        assert.match(await run(()=>document.querySelector('.al-delivery').textContent), /removes the shared items/);
+        assert.match(await run(()=>document.querySelector('.al-delivery').textContent), /This also removes the shared items from Deck’s inbox/);
+        await run(()=>{window.fixture.personal.delivery.pending[0].shareOnRemove='return';window.fixture.render()});
+        await wait(()=>document.querySelector('.al-delivery').textContent.includes('The shared items will return to Deck’s inbox.'));
+        await run(()=>{
+          const f=window.fixture;
+          Object.assign(f.personal.delivery.pending[0],{shareOnRemove:'accepted',problem:'Accepted. Check device storage and remove the local copy.'});
+          f.render();
+        });
+        await wait(()=>document.querySelector('.al-delivery').textContent.includes('The machine already accepted this message.'));
+        assert.match(await run(()=>document.querySelector('.al-delivery').textContent), /clears the shared items from Deck’s inbox without sending them again/);
         await run(()=>window.fixture.deliveryClick('Keep'));
         assert.deepEqual(await run(()=>window.fixture.deliveryActions),[['retry','old']]);
         await run(()=>window.fixture.deliveryClick('Remove…'));

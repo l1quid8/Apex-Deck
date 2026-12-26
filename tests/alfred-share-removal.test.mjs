@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AlfredOutbox } from '../src/alfred/delivery.ts';
-import { LOST } from '../src/daemon/client.ts';
+import { DaemonClient, LOST } from '../src/daemon/client.ts';
 
 const owner = { hostId: 'remote', assistantId: 'a' };
 const requestId = 'share-request';
@@ -157,4 +157,83 @@ test('a matching snapshot inside a failed submit still releases a queued follow-
   assert.deepEqual(sent, ['Uploaded photo','Next']);
   assert.deepEqual(actions, [[['photo'],'accepted']]);
   assert.deepEqual(outbox.list(owner), []);
+});
+
+async function beforeLink(frameLimit) {
+  let receive;
+  const sent = [];
+  const client = new DaemonClient(async () => ({
+    send(value) { sent.push(JSON.parse(value)); },
+    close() {}, onLine(cb) { receive = cb; }, onClose() {},
+  }));
+  if (frameLimit) {
+    const ready = client.start();
+    await new Promise(setImmediate);
+    receive(JSON.stringify({id:sent[0].id,ok:{protocol:1,host_id:owner.hostId,boot_id:'b1',last_seq:0,resumed:false,max_frame_bytes:frameLimit}}));
+    await ready;
+  }
+  return {client, sent, lane: () => ({supported:true, afterEvent:7, submit:e=>client.call('personal_send_checked',e)})};
+}
+
+for (const [name, size] of [['a disconnected link',undefined],['the frame limit',12]]) {
+  for (const afterLoss of [false,true]) {
+    test('rejection before dispatch by ' + name + (afterLoss ? ' preserves an earlier uncertain attempt' : ' returns a never-sent photo'), async () => {
+      const { reopen, actions, loseReply } = phoneShare();
+      if (afterLoss) await loseReply();
+      const {client, sent, lane} = await beforeLink(size);
+      await reopen().deliver(owner, lane, () => {});
+      assert.equal(sent.filter(frame=>frame.cmd==='personal_send_checked').length,0);
+      const next = reopen();
+      const [row] = next.list(owner);
+      assert.equal(row.shareOnRemove, afterLoss ? 'discarded' : 'return');
+      next.change(owner, requestId, 'discard');
+      assert.deepEqual(actions, [[['photo'], afterLoss ? 'discarded' : 'return']]);
+      client.close();
+    });
+  }
+}
+
+test('retry after a local rejection reserves the same window and records the next handoff before sending', async () => {
+  const { reopen, saved } = phoneShare();
+  const {client, lane} = await beforeLink(12);
+  await reopen().deliver(owner, lane, () => {});
+  client.close();
+  const next = reopen();
+  next.change(owner, requestId, 'retry');
+  assert.deepEqual(next.list(owner).map(item => [item.state, item.shareOnRemove]), [['queued', 'return']]);
+  await next.deliver(owner, () => ({
+    supported:true, afterEvent:800, async submit(envelope) {
+      assert.equal(envelope.afterEvent,7);
+      assert.equal(reopen().list(owner)[0].shareOnRemove,'discarded');
+      return {eventId:'sent'};
+    },
+  }), () => {});
+  assert.equal(saved.size,0);
+});
+
+test('a local rejection cannot return a photo that a second window already handed off', async () => {
+  const { outbox, reopen, actions, saved } = phoneShare();
+  const offline = await beforeLink();
+  const reject = Promise.withResolvers(), receipt = Promise.withResolvers();
+  const first = outbox.deliver(owner, () => ({
+    supported:true, afterEvent:7, async submit(e) {
+      await reject.promise;
+      return offline.lane().submit(e);
+    },
+  }), () => {});
+  const other = reopen();
+  let window;
+  const second = other.deliver(owner, () => ({
+    supported:true, afterEvent:900, submit(e) { window = e.afterEvent; return receipt.promise; },
+  }), () => {});
+  assert.equal(window,7);
+  assert.equal(JSON.parse([...saved.values()][0]).attempted, true);
+  reject.resolve();
+  await first;
+  assert.equal(reopen().list(owner)[0].shareOnRemove,'discarded');
+  receipt.resolve({eventId:'saved'});
+  await second;
+  assert.deepEqual(actions, [[['photo'],'accepted']]);
+  assert.deepEqual(reopen().list(owner), []);
+  offline.client.close();
 });

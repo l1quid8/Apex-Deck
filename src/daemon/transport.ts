@@ -2,7 +2,7 @@
 // the desktop bridge and the phone's WebSocket both use this.
 
 import type { Transport } from "../commandBackend.ts";
-import type { DaemonClient } from "./client.ts";
+import { RequestNotSent, type DaemonClient } from "./client.ts";
 import { AttachmentAborted, AttachmentDeferred } from "../attachmentRead.ts";
 
 export function toBase64(bytes: Uint8Array): string {
@@ -26,7 +26,7 @@ export function daemonTransport(client: Pick<DaemonClient, "call" | "on"> & Part
       const [cmd] = request;
       const args: Record<string, unknown> | undefined = request[1];
       if (cmd === "personal_send_checked" && client.hasCapability?.("alfred_delivery_v1") !== true)
-        throw new Error("Update the assistant’s machine before retrying queued messages.");
+        throw new RequestNotSent("Update the assistant’s machine before retrying queued messages.");
       if (cmd.startsWith("personal_handoff_") && client.hasCapability?.("assistant_conversation_handoff_v1") !== true)
         throw new Error("Update the assistant machine's service to use conversational handoffs.");
       if (cmd.startsWith("personal_avatar_") && client.hasCapability?.("assistant_avatar_generation_v1") !== true)
