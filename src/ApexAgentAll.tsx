@@ -40,6 +40,7 @@ import { useAssistantVoice } from './voice/useAssistantVoice';
 import { VoiceCallBar, VoiceCallControls, VoiceSessionStrip } from './voice/VoiceCallControls';
 import { composerButton } from './voice/callView';
 import { phoneQueueCopy } from './composerStatus';
+import { fitPhoneComposer } from './fit';
 import { ThreadComposerBox, ComposerModeControls, PhoneComposerRow, ComposerPlanControl } from './ThreadComposer';
 import { withTldr } from './tldr';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -1029,8 +1030,11 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   useLayoutEffect(() => {
     const input = composerInput.current;
     if (!input) return;
-    input.style.height = 'auto';
-    input.style.height = `${Math.min(input.scrollHeight, phone ? 140 : embedded ? 200 : 144)}px`;
+    if (phone) fitPhoneComposer(input);
+    else {
+      input.style.height = 'auto';
+      input.style.height = `${Math.min(input.scrollHeight, embedded ? 200 : 144)}px`;
+    }
     if (dictating) input.scrollTop = input.scrollHeight;
   }, [text, view, dictating, showPhoneSend, tldr, phone, embedded]);
   const callDisabled = busy || !!personal?.offline;

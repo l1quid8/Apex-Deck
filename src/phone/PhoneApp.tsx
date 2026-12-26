@@ -2,6 +2,7 @@ import { MAX_STEPS_SHOWN, PhoneActivitySteps, PhoneWorkingTurn } from './PhoneWo
 import { phoneCompanionMode } from './phoneCompanion';
 import { LinkedMedia } from '../media/LinkedMedia';
 import { PhoneComposerRow } from '../ThreadComposer';
+import { fitPhoneComposer } from '../fit';
 import { WorkspaceTaskDetails } from '../WorkspaceTaskDetails';
 import { projectTaskKey } from '../apexAgentTaskView.ts';
 import { addTokenUsage } from "../tokenUsage";
@@ -6443,9 +6444,7 @@ function ThreadView(props: {
   // Size the box to its text whenever the draft loads or changes, not only while typing.
   useLayoutEffect(() => {
     const input = inputRef.current;
-    if (!input) return;
-    input.style.height = "auto";
-    input.style.height = `${Math.min(input.scrollHeight, 140)}px`;
+    if (input) fitPhoneComposer(input);
   }, [props.draft.text]);
   const working = Object.entries(props.working);
   const cut = Object.entries(props.cut);

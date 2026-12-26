@@ -287,7 +287,8 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
             const active=document.querySelector('textarea');
             states.push({stage,stable:panel.isConnected&&active===input&&active.form===form,
               focused:document.activeElement===active,value:active.value,caret:active.selectionStart,
-              gap:box.top-last.getBoundingClientRect().bottom,height:box.height,top:panel.scrollTop});
+              gap:box.top-last.getBoundingClientRect().bottom,height:box.height,top:panel.scrollTop,
+              field:active.offsetHeight,scrollHeight:panel.scrollHeight});
           };
           const route=async(online,home=true)=>{
             f.online=online;
@@ -307,6 +308,9 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
           f.type('Follow up on the previous reply. '.repeat(6));
           await frame();
           measure('expanded');
+          f.type(input.value+'x');
+          await frame();
+          measure('continued');
           await route(false);
           measure('disconnected');
           await route(true,false);
@@ -330,12 +334,18 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         });
         for(const state of reconnect) {
           assert.ok(state.stable&&state.focused,'reconnect preserves focus and the chat nodes '+JSON.stringify(state));
-          assert.equal(state.value,state.stage==='connected'?'Short draft':'Follow up on the previous reply. '.repeat(6));
+          const long='Follow up on the previous reply. '.repeat(6);
+          assert.equal(state.value,state.stage==='connected'?'Short draft':state.stage==='expanded'?long:long+'x');
           if(!['reading','resumed'].includes(state.stage)) assert.ok(state.gap>=-1&&state.gap<30,'latest reply above composer '+JSON.stringify(state));
         }
-        assert.equal(reconnect[0].caret,3);
-        assert.ok(reconnect[1].height>reconnect[0].height+40,'typing expands the composer');
-        assert.ok(Math.abs(reconnect[4].top-360)<2&&Math.abs(reconnect[5].top-360)<2,'reading position survives a capability change');
+        const {connected,expanded,continued,reading,resumed}=Object.fromEntries(reconnect.map(row=>[row.stage,row]));
+        assert.equal(connected.caret,3);
+        assert.ok(expanded.height>connected.height+40,'typing expands the composer');
+        assert.equal(expanded.field,140);
+        assert.equal(continued.height,expanded.height,'continued typing stays at the height limit');
+        assert.equal(continued.scrollHeight,expanded.scrollHeight);
+        assert.ok(Math.abs(continued.top-expanded.top)<1,'another keystroke preserves the scroll offset');
+        assert.ok([reading,resumed].every(state=>Math.abs(state.top-360)<2),'reading position survives a capability change');
 
         const saving=await run(async()=>{
           const f=window.fixture, saved=f.personal.assistant, writes=[];

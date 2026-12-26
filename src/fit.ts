@@ -20,3 +20,13 @@ export function fitHeight(box: TextBox): void {
   box.style.height = "auto";
   box.style.height = `${box.scrollHeight + box.offsetHeight - box.clientHeight}px`;
 }
+
+export function fitPhoneComposer(input: HTMLTextAreaElement): void {
+  const field = input.parentElement;
+  if (!field) return;
+  const minHeight = field.style.minHeight;
+  field.style.minHeight = getComputedStyle(field).height;
+  input.style.height = "auto";
+  input.style.height = `${Math.min(input.scrollHeight, 140)}px`;
+  field.style.minHeight = minHeight;
+}
