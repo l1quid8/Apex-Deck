@@ -35,10 +35,8 @@ export async function signedApp(bundle, executable, requirement, resolve = realp
   }
 }
 
-/**
- * `installed` is the packaged Stable app's own ApexDriver, the only one a shipped Deck can open.
- * A checkout's dev app passes its own page, bundle and checks instead (driverDev.mjs, not shipped).
- */
+// The only ApexDriver a shipped Deck can open. A checkout passes its own page, bundle and
+// checks instead (driverDev.mjs, which isn't shipped).
 const installed = { page: 'app://deck/', bundle, prepare: async () => true };
 
 export function installApexDriver({ ipcMain, deckWindow, windows, enabled, verify = installedPreview, present = verify,
