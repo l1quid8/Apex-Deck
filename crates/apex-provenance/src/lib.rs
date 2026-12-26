@@ -480,6 +480,11 @@ impl Journal {
         let mut archive = self.archive.clone();
         if payload.claims.len() > MAX_CHECKPOINT_CLAIMS {
             let segment = claim_archive::Segment::new(payload.claims.keys())?;
+            // One that stays and shares a shortened key would keep the saved
+            // journal from loading.
+            if self.entries.keys().any(|id| !payload.claims.contains_key(id) && segment.contains(id)) {
+                return Err("Claim archive conflicts with a live submission".into());
+            }
             payload.archive.push(segment.seal());
             if payload.archived().is_none() {
                 return Err("Protected checkpoint capacity reached; no claims were evicted".into());
@@ -909,11 +914,13 @@ pub fn protected(name: &str) -> bool {
 /// 2 minutes for each project on screen, and doing one twice changes nothing. So
 /// compaction keeps no claim for them. Their old receipts stay unusable: a claim
 /// needs the live entry, and issuing the same ID again signs another receipt.
+/// A phone's key names its connection and request but not the command, so its
+/// reads do keep a claim: the same request could come back as another command.
 fn only_reads(command: &Value) -> bool {
     matches!(
         command["cmd"].as_str(),
         Some("project_triage_queue" | "project_triage_diff" | "project_triage_reviewers")
-    )
+    ) && !command["provenanceRequestId"].as_str().is_some_and(phone::is_phone_id)
 }
 fn content_bound_startup_preflight(command: &Value) -> bool {
     command["cmd"] == "assistant_task_action"
@@ -1550,21 +1557,41 @@ mod tests {
         }
         let mut every: Vec<_> = claims.into_keys().collect();
         every.extend(journal.entries.keys().cloned());
-        journal.write_document(0, FOLDER, "devices.json", 0, json!({"version":1}), true).unwrap();
+        // Some still wait: one to be claimed, one to be finished.
+        let waiting = journal.issue(0, FOLDER, post("waiting"), true).unwrap();
+        let signed_waiting = sign(&key, &json!({"domain":DOMAIN,"kind":"submission","receipt":waiting})).unwrap();
+        let running = journal.issue(0, FOLDER, post("running"), true).unwrap();
+        journal.claim(0, FOLDER, &running, NONCE).unwrap();
+        let phone = "a".repeat(64);
+        journal.write_document(0, FOLDER, "devices.json", 0, json!({"version":1,"devices":[{"endpointId":phone}],"revoked":[]}), true).unwrap();
         journal.committed();
         // What the update finds on disk, written by the version before it.
         let before = serde_json::to_vec(&journal).unwrap();
         let journal = Journal::open(&before, &public).unwrap();
 
         let send = |journal: &Journal, request: Value, ui: bool| broker::transaction(journal, &key, FOLDER, &request, ui, !ui);
+        // Any kind of write can come first.
+        for request in [
+            json!({"op":"claim","submission":signed_waiting,"nonce":NONCE}),
+            json!({"op":"finish","key":running.key,"nonce":NONCE,"outcome":{"status":"succeeded"}}),
+            json!({"op":"write","name":"devices.json","expectedRevision":1,"value":{"version":1},"nonce":NONCE}),
+            json!({"op":"phone_claim","endpoint":phone,"session":NONCE,"requestId":1,"assistantRoom":false,"nonce":NONCE,
+                "command":{"cmd":"room_post","args":{"id":"room","text":"hi"}}}),
+        ] {
+            let (next, _) = send(&journal, request, false).unwrap();
+            assert!(next.entries.len() < 4 && next.archive.len() == 1);
+        }
+        // Nothing above was saved, so this is also the retry of a failed save.
         let (journal, issued) = send(&journal, json!({"op":"issue","command":post("new")}), true).unwrap();
-        assert_eq!((journal.entries.len(), journal.claims.len(), journal.archive.len()), (1, 0, 1));
+        assert_eq!((journal.entries.len(), journal.claims.len(), journal.archive.len()), (3, 0, 1));
         let after = serde_json::to_vec(&journal).unwrap();
         assert!(after.len() < before.len() / 4, "{} of {}", after.len(), before.len());
 
         // The same after a restart, and for every other kind of write.
         let journal = Journal::open(&after, &public).unwrap();
         let (journal, _) = send(&journal, json!({"op":"claim","submission":issued,"nonce":NONCE}), false).unwrap();
+        let (journal, _) = send(&journal, json!({"op":"claim","submission":signed_waiting,"nonce":NONCE}), false).unwrap();
+        let (journal, _) = send(&journal, json!({"op":"finish","key":running.key,"nonce":NONCE,"outcome":{"status":"succeeded"}}), false).unwrap();
         let id = command_key(0, FOLDER, &post("new")).unwrap();
         let (journal, _) = send(&journal, json!({"op":"finish","key":id,"nonce":NONCE,"outcome":{"status":"succeeded"}}), false).unwrap();
         let (journal, _) = send(&journal, json!({"op":"write","name":"devices.json","expectedRevision":1,"value":{"version":1,"devices":[]},"nonce":NONCE}), false).unwrap();
@@ -1583,9 +1610,53 @@ mod tests {
         // And in the compactions that follow.
         let mut journal = journal;
         journal.compact(&key).unwrap();
-        assert_eq!((journal.entries.len(), journal.claims.len(), journal.archive.len()), (0, 1, 1));
+        assert_eq!((journal.entries.len(), journal.claims.len(), journal.archive.len()), (1, 2, 1));
         let journal = Journal::open(&serde_json::to_vec(&journal).unwrap(), &public).unwrap();
         assert!(every.iter().all(|key| journal.consumed(key)) && journal.consumed(&id));
+    }
+
+    // A phone's key does not name the command, so a forgotten read would let
+    // the same request come back as something that acts.
+    #[test]
+    fn a_phone_request_used_for_a_read_cannot_be_used_again() {
+        let key = new_key().unwrap();
+        let mut journal = Journal::new();
+        let phone = "a".repeat(64);
+        journal.write_document(501, "/data", "devices.json", 0, json!({"version":1,"devices":[{"endpointId":phone}],"revoked":[]}), true).unwrap();
+        let ask = |journal: &mut Journal, name: &str| {
+            journal.claim_device_command(501, "/data", &phone, NONCE, 7, json!({"cmd":name,"args":{}}), false, NONCE, true)
+        };
+        let claimed = ask(&mut journal, "project_triage_queue").unwrap();
+        let used = claimed["receipt"]["key"].as_str().unwrap().to_owned();
+        journal.finish(501, "/data", &used, json!({"status":"succeeded"}), true).unwrap();
+        journal.compact(&key).unwrap();
+        let mut journal = Journal::open(&serde_json::to_vec(&journal).unwrap(), key.public_key().as_ref()).unwrap();
+        assert!(journal.entries.is_empty() && journal.consumed(&used));
+        for name in ["project_triage_merge", "project_triage_queue", "room_post"] {
+            assert!(ask(&mut journal, name).unwrap_err().contains("already consumed"), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_archive_that_could_not_be_loaded_again_is_not_saved() {
+        let key = new_key().unwrap();
+        let mut journal = Journal::new();
+        let done = claimed(&mut journal);
+        journal.finish(501, "/data", &done.key, json!({"status":"succeeded"}), true).unwrap();
+        let mut other = command("other");
+        other["args"]["requestId"] = json!("r2");
+        let live = journal.issue(501, "/data", other, true).unwrap();
+        // A used key that differs from the live one only past what the archive keeps.
+        let last = if live.key.ends_with('0') { '1' } else { '0' };
+        let near = format!("{}{last}", &live.key[..63]);
+        let mut claims = BTreeMap::from([(near, 1)]);
+        for i in 1..MAX_CHECKPOINT_CLAIMS {
+            claims.insert(format!("{:x}", Sha256::digest(i.to_le_bytes())), 1);
+        }
+        journal.checkpoint = Some(checkpoint(&key, claims, &[]));
+        let before = serde_json::to_vec(&journal).unwrap();
+        assert!(journal.compact(&key).unwrap_err().contains("conflicts"));
+        assert_eq!(serde_json::to_vec(&journal).unwrap(), before);
     }
 
     #[test]

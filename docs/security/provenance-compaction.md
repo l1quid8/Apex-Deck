@@ -7,7 +7,7 @@ activation acceptance. Phase 4 and Full access execution rules are unchanged.
 
 The broker compacts its candidate journal before mutating operations once the
 live entry count reaches 75,000, and retries compaction if the serialized
-candidate exceeds 128 MiB. It uses the existing atomic write and fsync path;
+candidate exceeds 128 MiB, on Windows too. It uses the existing atomic write and fsync path;
 it acknowledges only after persistence. Failed operations discard the candidate.
 Read operations do not compute or discard a new checkpoint.
 
@@ -35,8 +35,9 @@ between checkpoint claims and live entries.
   `project_triage_reviewers` only read, and the first runs on a timer. Once
   finished, or unresolved for seven days, they fold without keeping a claim and
   count as expired. Their old receipts still cannot be claimed, because a claim
-  needs the live entry with the same `issuanceId`. Only the trusted UI, or the
-  daemon for a paired phone, could submit the same read again.
+  needs the live entry with the same `issuanceId`. Only the trusted UI could
+  submit the same read again. Reads from a paired phone keep their claim, since
+  a phone's key names the connection and request but not the command.
 - Both issue and claim refuse checkpoint-consumed keys. Repeated compaction and
   restart cannot re-mint authority for a consumed submission. Finish explicitly
   reports archival for folded keys. Finish remains idempotent for live entries.
