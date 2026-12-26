@@ -8,16 +8,17 @@ import SpikeCore
 struct LiveDocumentName: Equatable {
   let units: [UInt16]
   let windowCount: Int?
+  private(set) var heading: LiveDocumentHeading?
 
-  /// Pin the already focused URL. This internal one-window constraint
-  /// cannot be supplied to a named focus or append from the wire.
-  init?(focusedDocument: [UInt8]?) {
+  /// Pin the already focused URL, whatever its file is called. The words that
+  /// chose it cannot be supplied to a named focus or append from the wire.
+  init?(focusedDocument: [UInt8]?, heading: LiveDocumentHeading) {
     guard let bytes = focusedDocument, let raw = String(bytes:bytes,encoding:.utf8),
       let url = URL(string:raw), LiveDocumentWindow.plausible(url),
-      url.absoluteString.utf8.elementsEqual(bytes),
-      let leaf = Self(url.lastPathComponent) else { return nil }
-    units = leaf.units
-    windowCount = 1
+      url.absoluteString.utf8.elementsEqual(bytes) else { return nil }
+    units = Array(url.lastPathComponent.utf16)
+    windowCount = nil
+    self.heading = heading
   }
 
   init?(_ raw: Any?, windowCount: Any? = nil) {
@@ -155,17 +156,18 @@ struct LiveDocumentOperation: Equatable {
   /// Compare the existing range only. Never expand it or select a nearby
   /// unit. Sentence segmentation includes separator whitespace, so require
   /// the exact span of all its non-whitespace tokens, including punctuation.
-  private func matchesSelection(_ selection: NSRange, in value: String) -> Bool {
-    guard let selectedUnit, selection.length > 0, let range = Range(selection,in:value) else { return false }
-    if selectedUnit == .text { return true }
+  /// Whitespace selected after that span is not part of the sentence.
+  private func replaceable(_ selection: NSRange, in value: String) -> NSRange? {
+    guard let selectedUnit, selection.length > 0, let range = Range(selection,in:value) else { return nil }
+    if selectedUnit == .text { return selection }
     let tagger = NLTagger(tagSchemes:[.tokenType])
     tagger.string = value
     if selectedUnit == .word {
       let (type,word) = tagger.tag(at:range.lowerBound,unit:.word,scheme:.tokenType)
-      return type == .word && NSRange(word,in:value) == selection
+      return type == .word && NSRange(word,in:value) == selection ? selection : nil
     }
     let sentence = tagger.tokenRange(at:range.lowerBound,unit:.sentence)
-    guard sentence.lowerBound <= range.lowerBound, range.upperBound <= sentence.upperBound else { return false }
+    guard sentence.lowerBound <= range.lowerBound, range.upperBound <= sentence.upperBound else { return nil }
     var first: String.Index?, last: String.Index?, hasWord = false, valid = true
     tagger.enumerateTags(in:sentence,unit:.word,scheme:.tokenType,options:.omitWhitespace) { tag,token in
       guard let tag, !token.isEmpty, sentence.lowerBound <= token.lowerBound,
@@ -176,8 +178,9 @@ struct LiveDocumentOperation: Equatable {
       hasWord = hasWord || tag == .word
       return true
     }
-    guard valid, hasWord, let first, let last else { return false }
-    return NSRange(first..<last,in:value) == selection
+    guard valid, hasWord, let first, let last, first == range.lowerBound, last <= range.upperBound,
+      value[last..<range.upperBound].allSatisfy(\.isWhitespace) else { return nil }
+    return NSRange(first..<last,in:value)
   }
 
   /// This extra scope never turns a local file operation into generic
@@ -191,6 +194,16 @@ struct LiveDocumentOperation: Equatable {
     return plan
   }
 
+  private static let wordEdge = try! NSRegularExpression(pattern:"\\b",options:.useUnicodeWordBoundaries)
+
+  /// A mark has a word edge on both sides, so the edges alone would find "C++" in "C++11".
+  private static func joined(_ found: NSRange, in value: String) -> Bool {
+    guard let range = Range(found,in:value) else { return false }
+    func wordy(_ c: Character?) -> Bool { c.map { $0.isLetter || $0.isNumber } ?? false }
+    return wordy(value[..<range.lowerBound].last) && !wordy(value[range].first)
+      || wordy(value[range.upperBound...].first) && !wordy(value[range].last)
+  }
+
   /// Deliberately bounded. Never normalize the file or split a grapheme.
   /// An overlapping match gives two plausible ways of counting occurrences.
   func resolve(value: String, selection: NSRange) -> LiveDocumentPlan? {
@@ -200,16 +213,20 @@ struct LiveDocumentOperation: Equatable {
     let units = Array(value.utf16)
     let range: NSRange, insert: [UInt16]
     if kind == .replaceSelection {
-      guard matchesSelection(selection,in:value),
-        !units[selection.location..<NSMaxRange(selection)].elementsEqual(text) else { return nil }
+      guard let unit = replaceable(selection,in:value),
+        !units[unit.location..<NSMaxRange(unit)].elementsEqual(text) else { return nil }
+      // Selecting less than the person did would be a second effect, so
+      // the space after a sentence is written back unchanged.
       range = selection
-      insert = text
+      insert = text + units[NSMaxRange(unit)..<NSMaxRange(selection)]
     } else if let expected {
-      // Exact whole buffer and collapsed end caret. Never derive a writable
-      // range from a substring or choose a first match in a longer file.
-      guard units == expected, selection.location == units.count else { return nil }
-      range = selection
-      insert = kind == .lineAfter ? [0x0A] + text : text
+      // Exact whole buffer. Never derive a writable range from a substring
+      // or choose a first match in a longer file. A line below the whole text
+      // has one place to go, so the cursor may stand anywhere in it.
+      let ended = kind == .lineAfter && (units == expected + [0x0A] || units == expected + [0x0D,0x0A])
+      guard ended || units == expected, kind == .lineAfter || selection.location == units.count else { return nil }
+      range = NSRange(location:units.count,length:0)
+      insert = kind == .lineAfter && !ended ? [0x0A] + text : text
     } else if kind == .append {
       range = NSRange(location:units.count,length:0)
       insert = text
@@ -223,10 +240,16 @@ struct LiveDocumentOperation: Equatable {
       range = selection
     } else {
       guard units.count >= find.count else { return nil }
+      // The same letters inside a longer word are not the words that were asked for.
+      let edges = heading.map { _ in
+        Set(Self.wordEdge.matches(in:value,range:NSRange(location:0,length:units.count)).map(\.range.location))
+      }
       var ranges = [NSRange]()
       for start in 0...(units.count - find.count) where units[start] == find[0] {
         let candidate = NSRange(location:start,length:find.count)
-        guard units[start..<NSMaxRange(candidate)].elementsEqual(find) else { continue }
+        guard units[start..<NSMaxRange(candidate)].elementsEqual(find),
+          edges.map({ $0.contains(start) && $0.contains(NSMaxRange(candidate)) && !Self.joined(candidate,in:value) }) ?? true
+        else { continue }
         guard ranges.last.map({ NSMaxRange($0) <= start }) ?? true else { return nil }
         if ranges.count < ordinal, !LiveFocusedEdit.validSelection(candidate,in:value) { return nil }
         ranges.append(candidate)
@@ -234,7 +257,6 @@ struct LiveDocumentOperation: Equatable {
       }
       guard ranges.count >= ordinal else { return nil }
       range = ranges[ordinal-1]
-      if let heading, !heading.permits(range,in:value) { return nil }
       insert = text
     }
     if kind == .select {
@@ -247,7 +269,7 @@ struct LiveDocumentOperation: Equatable {
     guard result.utf16.elementsEqual(changed), LiveFocusedEdit.validSelection(caret,in:result),
       LiveFocusedEdit.validSelection(NSRange(location:range.location,length:0),in:result) else { return nil }
     return LiveDocumentPlan(range:range,replacement:String(decoding:insert,as:UTF16.self),result:result,
-      caret:caret,moveToEnd:kind == .append && range != selection,alreadySelected:kind == .replaceSelection)
+      caret:caret,moveToEnd:range.length == 0 && range != selection,alreadySelected:kind == .replaceSelection)
   }
 }
 

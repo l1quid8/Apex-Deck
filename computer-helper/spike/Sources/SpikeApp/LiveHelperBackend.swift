@@ -5024,7 +5024,7 @@ extension LiveHelperBackend {
       let prior = namedWindow
       namedWindow = nil
       guard operation.kind == .replaceLine, let (scene,_) = documentPlan(operation,view:view,in:t),
-        let name = heading.focusedName(scene.document),
+        let name = heading.focusedName(scene.document,text:scene.field.value),
         let current = documentProof(name,front:t), current.source == current.destination.windowID,
         current.epoch == scene.epoch, CFEqual(current.field,scene.field.handle),
         scene.document == current.inventory.file.address, let value = scene.field.value,
@@ -5132,7 +5132,7 @@ extension LiveHelperBackend {
     let approved = documentMenu
     let destination: LiveDocumentWindow.Proof?
     if operation.kind == .append || operation.kind == .replaceLine {
-      let requested = operation.kind == .append ? operation.name : operation.heading?.focusedName(scene.document)
+      let requested = operation.kind == .append ? operation.name : operation.heading?.focusedName(scene.document,text:value)
       guard let name = requested, let located, located.ready, located.refreshed, located.view == view,
         located.proof.name == name, located.proof.epoch == scene.epoch, located.proof.source == t.windowID,
         CFEqual(located.proof.field,scene.field.handle), located.proof.original.matches(value,scene.selection)
@@ -5168,7 +5168,7 @@ extension LiveHelperBackend {
       }
       guard let live = LiveFocusedEdit.read(field,proveSelection:operation.requiresSingleRange),
         live.matches(text,range) else { throw Refusal("field_changed") }
-      if let destination, destination.name.windowCount != nil {
+      if let destination, destination.name.windowCount != nil || operation.heading != nil {
         try LiveDocumentWindow.confirmEditor(value:text,range:range,gate:gate,members:destination.stillPresent) {
           self.ax.withDeadline(0.08,{ LiveFocusedEdit.read(field,proveSelection:true) })
         }

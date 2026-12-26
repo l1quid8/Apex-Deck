@@ -9,21 +9,32 @@ final class HeadingLineTests: XCTestCase {
     ["kind":"replace_line","scope":"heading","heading":heading,"find":find,"text":text]
   }
 
-  func testImplicitNameNeedsBothFileAndHeadingInTheSameDocument() throws {
+  private func address(_ path: String) -> [UInt8] { Array(URL(fileURLWithPath:path).absoluteString.utf8) }
+
+  func testANameInWordsIsTheFileOrTheFirstLineOfTheDocument() throws {
     let ordinary = request()
     var named = ordinary
     named["scope"] = "named"
-    let op = try XCTUnwrap(LiveDocumentOperation(named))
-    let proof = try XCTUnwrap(op.heading)
-    let original = Array("file:///tmp/Schedule.txt".utf8)
-    let other = Array("file:///tmp/Backup.txt".utf8)
-    XCTAssertNotNil(proof.focusedName(original))
-    XCTAssertNil(proof.focusedName(other))
-    XCTAssertNil(proof.focusedName(Array("file:///tmp/Schedule.old.txt".utf8)))
-    XCTAssertNil(proof.focusedName(Array("file:///tmp/Schedule%20copy.txt".utf8)))
-    XCTAssertNotNil(LiveDocumentOperation(ordinary)?.heading?.focusedName(other))
+    let words = try XCTUnwrap(LiveDocumentOperation(named)?.heading)
+    let headed = try XCTUnwrap(LiveDocumentOperation(ordinary)?.heading)
+    // A first line names a document whatever its file is called.
+    let other = "/tmp/Tom's notes & plans, v2.txt"
+    for (file,text) in [("/tmp/Schedule.txt","Weekly\nMonday"),("/tmp/SCHEDULE.md","Monday"),("/tmp/schedule",""),
+      (other,"Schedule\nMonday"),(other,"SCHEDULE\r\nMonday"),(other,"schedule"),("/tmp/Schedule.txt","Schedule\nMonday")] {
+      XCTAssertNotNil(words.focusedName(address(file),text:text),file+text)
+      let first = text.lowercased().hasPrefix("schedule")
+      XCTAssertEqual(headed.focusedName(address(file),text:text) != nil,first,file+text)
+    }
+    for (file,text) in [(other,"Weekly\nMonday"),(other,"Weekly\nSchedule\nMonday"),(other,"Schedules\nMonday"),(other,"Schedule for June"),
+      (other," Schedule\nMonday"),(other,"Schedule \nMonday"),(other,"ſchedule\nMonday"),(other,"\nSchedule"),(other,"Schedul\ne"),
+      (other,""),("/tmp/Schedule.old.txt","Weekly"),("/tmp/Schedule copy.txt","Weekly"),("/tmp/Schedule/Weekly.txt","Weekly")] {
+      XCTAssertNil(words.focusedName(address(file),text:text),file+text)
+      XCTAssertNil(headed.focusedName(address(file),text:text),file+text)
+    }
+    XCTAssertNil(words.focusedName(address("/tmp/Schedule.txt"),text:nil))
+    XCTAssertNil(words.focusedName(nil,text:"Schedule\nMonday"))
+    XCTAssertNil(words.focusedName(Array("https://example.org/Schedule.txt".utf8),text:"Schedule\nMonday"))
     XCTAssertNotEqual(LiveDocumentOperation(named),LiveDocumentOperation(ordinary))
-    XCTAssertNil(op.resolve(value:"Backup\nMonday",selection:NSRange(location:0,length:0)))
     for value: Any in [false,NSNull(),"field","name",0] {
       named["scope"] = value
       XCTAssertNil(LiveDocumentOperation(named))
@@ -32,31 +43,73 @@ final class HeadingLineTests: XCTestCase {
     XCTAssertNil(LiveDocumentOperation(named))
   }
 
-  func testOneBodyLineInTheCurrentlyHeadedDocument() throws {
-    let op = try XCTUnwrap(LiveDocumentOperation(request()))
-    XCTAssertTrue(op.requiresSingleRange)
+  func testAnotherOpenDocumentThatFitsTheNameTooIsNeverGuessedBetween() throws {
+    func pick(_ front: String, _ text: String, _ others: [(String,String?)], scope: String = "named", at place: Int = 0) throws -> Int? {
+      let heading = try XCTUnwrap(LiveDocumentOperation(request().merging(["scope":scope]) { $1 })?.heading)
+      let name = try XCTUnwrap(heading.focusedName(address(front),text:text))
+      var open: [(String,String?)] = others
+      open.insert((front,nil),at:place)
+      // The front document was read when it was named. Its words may change with the edit, so they aren't asked for again.
+      return LiveDocumentWindow.unique(name,files:open.map { URL(fileURLWithPath:$0.0) },count:open.count,front:place) {
+        XCTAssertNotEqual($0,place)
+        return open[$0].1
+      }
+    }
+    let file = "/tmp/Schedule.txt", weekly = "Weekly\nMonday"
+    XCTAssertEqual(try pick(file,weekly,[]),0)
+    XCTAssertEqual(try pick(file,weekly,[("/tmp/Report.txt","Report\nSchedule"),("/tmp/Schedule 2.txt","")]),0)
+    XCTAssertEqual(try pick(file,weekly,[("/tmp/Report.txt","Report"),("/tmp/Notes.txt","Notes")],at:1),1)
+    XCTAssertEqual(try pick("/tmp/a/Notes.txt","Schedule\nMonday",[("/tmp/b/Notes.txt","Groceries")]),0)
+    for other: (String,String?) in [("/tmp/Report.txt","schedule\nTuesday"),("/tmp/Report.txt","Schedule"),("/tmp/Schedule.md","Report"),
+      ("/tmp/b/Schedule.txt","Report"),("/tmp/Report.txt",nil)] {
+      XCTAssertNil(try pick(file,weekly,[other]),other.0)
+      XCTAssertNil(try pick("/tmp/Notes.txt","Schedule\nMonday",[("/tmp/Plan.txt","Plan"),other],at:2),other.0)
+    }
+    // "Headed" only ever means the first line.
+    XCTAssertEqual(try pick("/tmp/Notes.txt","Schedule\nMonday",[(file,"Weekly")],scope:"heading"),0)
+    XCTAssertNil(try pick("/tmp/Notes.txt","Schedule\nMonday",[("/tmp/Plan.txt","Schedule")],scope:"heading"))
+    XCTAssertNil(try pick(file,"Schedule\nMonday",[("/tmp/Plan.txt",nil)],scope:"heading"))
+  }
+
+  func testWordsAreFoundWhereverTheyStandOnceAsWholeWords() throws {
     let caret = NSRange(location:0,length:0)
-    for newline in ["\n","\r\n"] {
-      let input = ["Schedule","🍇","Monday","Next"].joined(separator:newline)
-      let plan = try XCTUnwrap(op.resolve(value:input,selection:caret))
-      XCTAssertEqual(plan.range, (input as NSString).range(of:"Monday"))
-      XCTAssertEqual(plan.result,["Schedule","🍇","Friday","Next"].joined(separator:newline))
-      XCTAssertEqual(plan.caret,NSRange(location:plan.range.location+6,length:0))
+    func result(_ value: String, _ find: String = "Monday", _ text: String = "Friday") throws -> String? {
+      let op = try XCTUnwrap(LiveDocumentOperation(request("schedule",find,text)))
+      XCTAssertTrue(op.requiresSingleRange)
+      guard let plan = op.resolve(value:value,selection:caret) else { return nil }
+      XCTAssertEqual((value as NSString).substring(with:plan.range),find)
+      XCTAssertEqual(plan.caret,NSRange(location:plan.range.location+text.utf16.count,length:0))
       XCTAssertFalse(plan.moveToEnd)
       XCTAssertFalse(plan.alreadySelected)
+      return plan.result
     }
-    XCTAssertNotNil(op.resolve(value:"SCHEDULE\nMonday",selection:caret))
+    for (value,expected) in [("Monday","Friday"),("Schedule\n🍇\nMonday\nNext","Schedule\n🍇\nFriday\nNext"),
+      ("Schedule\r\n🍇 Monday\r\n","Schedule\r\n🍇 Friday\r\n"),("Standup on Monday at 9.","Standup on Friday at 9."),
+      ("- Monday: standup","- Friday: standup"),("(Monday)","(Friday)"),("“Monday,” she said","“Friday,” she said"),
+      ("Open Monday-Thursday","Open Friday-Thursday"),("Schedule\n Monday ","Schedule\n Friday "),
+      // The same letters inside a longer word are another word, before or after the one that is meant.
+      ("Mondays\nMonday","Mondays\nFriday"),("Monday\nBlueMonday Monday2","Friday\nBlueMonday Monday2"),
+      ("Schedule\nMonday\nschedule","Schedule\nFriday\nschedule"),("One\nMonday\r\nTwo\rThree","One\nFriday\r\nTwo\rThree")] {
+      XCTAssertEqual(try result(value),expected,value)
+    }
+    for value in ["","Schedule","Schedule\nTuesday","monday","Mondays","Monday's plan","Monday’s plan","BlueMonday","Monday2","Monday_plan",
+      "Monday\u{301}","Monday\nMonday","Monday, then Monday","Schedule for Monday\nMonday"] {
+      XCTAssertNil(try result(value),value)
+    }
+    XCTAssertEqual(try result("June 1, then June 10","June 1","June 2"),"June 2, then June 10")
+    for value in ["June 10","June 1.5","June 1st","June 1 and June 1"] { XCTAssertNil(try result(value,"June 1","June 2"),value) }
+    // A mark has a word edge on both sides, so a letter or digit right against it still makes a longer word.
+    XCTAssertEqual(try result("C++11, then C++ (new)","C++","Java"),"C++11, then Java (new)")
+    XCTAssertEqual(try result("US$5, then $5.","$5","$6"),"US$5, then $6.")
+    for (value,find) in [("C++11 notes","C++"),("US$5 each","$5"),("Room#1","#1"),("50%off","50%")] {
+      XCTAssertNil(try result(value,find),value)
+    }
+    XCTAssertNil(try result("a b a b a","a b a","c"))
+    XCTAssertEqual(try result("今天会议取消","会议","讨论"),"今天讨论取消")
+    XCTAssertEqual(try result("Plan\ncafé","café","tea"),"Plan\ntea")
+    XCTAssertNil(try result("Plan\ncafe\u{301}","café","tea"))
+    let op = try XCTUnwrap(LiveDocumentOperation(request()))
     XCTAssertNil(op.resolve(value:"Schedule\nMonday",selection:NSRange(location:0,length:1)))
-    for other in ["Notes\nMonday","Schedule\nMonday morning","Schedule\nMonday\nMonday",
-      "Schedule\nMonday\nschedule"," Schedule\nMonday","Schedule \nMonday","ſchedule\nMonday",
-      "Schedule\nMonday\r\nFocus","Schedule\rMonday","Schedule\u{2028}Monday",
-      "Schedule\nMondays\nMonday","Schedule\nOther Monday","Schedule\n Monday",
-      "Schedule\nMonday\u{301}","Schedule\nMonday\n Schedule ","Schedule\nMonday\nSCHEDULE"] {
-      XCTAssertNil(op.resolve(value:other,selection:caret),other)
-    }
-    let composed = try XCTUnwrap(LiveDocumentOperation(request("plan","café","tea")))
-    XCTAssertNil(composed.resolve(value:"Plan\ncafe\u{301}",selection:caret))
-    XCTAssertNotNil(composed.resolve(value:"Plan\ncafé",selection:caret))
   }
 
   func testHeadingIsADocumentConstraintAndNeverAFilePath() throws {
@@ -74,11 +127,13 @@ final class HeadingLineTests: XCTestCase {
     req = request()
     req["kind"] = "replace"
     XCTAssertNil(LiveDocumentOperation(req))
-    let focused = try XCTUnwrap(LiveDocumentName(focusedDocument:Array("file:///tmp/Untitled.txt".utf8)))
-    let location = URL(fileURLWithPath:"/tmp/Untitled.txt")
-    XCTAssertEqual(LiveDocumentWindow.unique(focused,files:[location],count:1),0)
-    XCTAssertNil(LiveDocumentWindow.unique(focused,files:[location,URL(fileURLWithPath:"/tmp/More.txt")],count:2))
-    XCTAssertNil(LiveDocumentName(focusedDocument:Array("https://example.org/Untitled.txt".utf8)))
+    let heading = try XCTUnwrap(LiveDocumentOperation(request("field notes"))?.heading)
+    let focused = try XCTUnwrap(LiveDocumentName(focusedDocument:address("/tmp/Untitled.txt"),heading:heading))
+    XCTAssertNotEqual(focused,LiveDocumentName("Untitled.txt"))
+    XCTAssertNil(LiveDocumentWindow.unique(focused,files:[URL(fileURLWithPath:"/tmp/Untitled.txt")],count:1))
+    for address in ["https://example.org/Untitled.txt","file://elsewhere/Untitled.txt","file:///tmp/x%2FUntitled.txt","file:///tmp/"] {
+      XCTAssertNil(LiveDocumentName(focusedDocument:Array(address.utf8),heading:heading),address)
+    }
   }
 
   func testStopAfterSelectionLeavesTheOriginalTextAlone() throws {

@@ -47,13 +47,41 @@ final class LiveDocumentTests: XCTestCase {
     XCTAssertThrowsError(try p.apply(check:{ _ in throw Refusal("field_changed") },
       select:{ _ in XCTFail() },write:{ _ in XCTFail() },verify:{ _,_ in true }))
     for bad in [NSRange(location:6,length:0),NSRange(location:6,length:14),NSRange(location:5,length:16),
-                NSRange(location:6,length:16),NSRange(location:9,length:12),NSRange(location:0,length:21)] {
+                NSRange(location:9,length:12),NSRange(location:0,length:21)] {
       XCTAssertNil(plan(op,source,bad))
     }
     let spanish = "¡Sí! ¿Cómo estás?"
     let question = (spanish as NSString).range(of:"¿Cómo estás?")
     XCTAssertEqual(plan(op,spanish,question)?.result,"¡Sí! We are ready.")
     XCTAssertNil(plan(op,spanish,NSRange(location:question.location+1,length:question.length-1)))
+  }
+
+  func testTheSpaceOrLineBreakSelectedWithASentenceIsPutBack() throws {
+    let op = ["kind":"replace_selection","unit":"sentence","text":"We are ready."]
+    let opening = "Plan. ", sentence = "We are waiting."
+    for space in [" ","  ","\t","\u{A0}","\n","\r\n"," \n","\u{2029}"] {
+      for next in ["","End.","\nEnd."] {
+        let source = opening+sentence+space+next
+        let range = NSRange(location:opening.utf16.count,length:(sentence+space).utf16.count)
+        let p = try XCTUnwrap(plan(op,source,range),source.debugDescription)
+        XCTAssertEqual(p.range,range)
+        XCTAssertEqual(p.replacement,"We are ready."+space)
+        XCTAssertEqual(p.result,opening+"We are ready."+space+next)
+        XCTAssertEqual(p.caret,NSRange(location:(opening+"We are ready."+space).utf16.count,length:0))
+        XCTAssertTrue(p.alreadySelected)
+        XCTAssertFalse(p.moveToEnd)
+      }
+    }
+    let gap = "We are waiting.  End."
+    XCTAssertEqual(plan(op,gap,NSRange(location:0,length:16))?.result,"We are ready.  End.")
+    // Another paragraph, another sentence, half a sentence and words that are already there change nothing.
+    for (source,selected) in [("We are waiting.\n\nEnd.","We are waiting.\n\n"),("We are waiting.\n  End.","We are waiting.\n  "),
+      ("We are waiting. End.","We are waiting. E"),("We are waiting. End.","waiting. "),("We are waiting. End."," "),
+      ("Plan.  End."," End."),("We are ready. End.","We are ready. ")] {
+      XCTAssertNil(plan(op,source,(source as NSString).range(of:selected)),selected.debugDescription)
+    }
+    let word = ["kind":"replace_selection","unit":"word","text":"tea"]
+    XCTAssertNil(plan(word,"A cup here",NSRange(location:2,length:4)))
   }
 
   func testGuardedSelectionDistinguishesWordTextAndInvalidWire() {
@@ -114,11 +142,13 @@ final class LiveDocumentTests: XCTestCase {
     let blank = ["kind":"fill_blank","text":"First"]
     XCTAssertEqual(plan(blank,"")?.result, "First")
     for other in [" ","\n","A"] { XCTAssertNil(plan(blank,other)) }
+    // Only a new line can go somewhere other than right at the cursor.
+    XCTAssertNil(plan(insert,source+"\n"))
+    XCTAssertNil(plan(insert,source,NSRange(location:0,length:0)))
     for op in [line,insert] {
-      for value in ["","Été 🦋","E\u{301}té 🦋 ",source+"\n",source+"Next","a"+source] {
+      for value in ["","Été 🦋","E\u{301}té 🦋 ",source+"\n\n",source+"Next","a"+source] {
         XCTAssertNil(plan(op,value))
       }
-      XCTAssertNil(plan(op,source,NSRange(location:0,length:0)))
       XCTAssertNil(plan(op,source,NSRange(location:source.utf16.count-1,length:1)))
       let resolved = try XCTUnwrap(plan(op,source))
       let payload = op["kind"] == "line_after" ? "\nNext" : "next"
@@ -133,6 +163,34 @@ final class LiveDocumentTests: XCTestCase {
       XCTAssertFalse(try resolved.apply(check:{ _ in },select:{ _ in XCTFail() },
         write:{ writes.append($0) },verify:{ _,_ in false }))
       XCTAssertEqual(writes,[payload])
+    }
+  }
+
+  func testALineAfterTheWholeTextGoesToItsEndFromAnyCursorPosition() throws {
+    let op = ["kind":"line_after","expected":"Agenda 🦋","text":"Budget"]
+    for (value,payload) in [("Agenda 🦋","\nBudget"),("Agenda 🦋\n","Budget"),("Agenda 🦋\r\n","Budget")] {
+      let end = NSRange(location:value.utf16.count,length:0)
+      for location in [0,3,7,end.location] {
+        let p = try XCTUnwrap(plan(op,value,NSRange(location:location,length:0)),"\(value.debugDescription) \(location)")
+        XCTAssertEqual(p.range,end)
+        XCTAssertEqual(p.result,value+payload)
+        XCTAssertEqual(p.caret,NSRange(location:(value+payload).utf16.count,length:0))
+        var steps = [String]()
+        XCTAssertTrue(try p.apply(check:{ XCTAssertEqual($0,end); steps.append("check") },
+          select:{ XCTAssertEqual($0,end); steps.append("move") },write:{ steps.append($0) },
+          verify:{ $0 == p.result && $1 == p.caret }))
+        XCTAssertEqual(steps,location == end.location ? ["check",payload] : ["move","check",payload])
+        XCTAssertThrowsError(try p.apply(check:{ _ in throw Refusal("field_changed") },select:{ _ in },
+          write:{ _ in XCTFail("changed after caret move") },verify:{ _,_ in true }))
+      }
+      for selected in [NSRange(location:0,length:6),NSRange(location:0,length:end.location),NSRange(location:end.location,length:1)] {
+        XCTAssertNil(plan(op,value,selected))
+      }
+      XCTAssertNil(plan(op,value,NSRange(location:8,length:0)))
+    }
+    for value in ["agenda 🦋","Agenda 🦋\n\n","Agenda 🦋\n ","Agenda 🦋 \n","\nAgenda 🦋","Agenda 🦋\nMonday","Agenda 🦋\nMonday\n","Agenda 🦋\r","Agenda 🦋\u{2028}","\n"] {
+      XCTAssertNil(plan(op,value,NSRange(location:0,length:0)),value.debugDescription)
+      XCTAssertNil(plan(op,value),value.debugDescription)
     }
   }
 
