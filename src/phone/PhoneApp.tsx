@@ -4480,7 +4480,7 @@ export function PhoneApp() {
             {questionLink && !linkedWorkerHost && <div className="ph-question-route" role="status">
               Connecting to the worker thread… <button type="button" onClick={() => setQuestionLink(null)}>Dismiss</button>
             </div>}
-            {sharedUnavailable ? <UnavailableAlfred collection={personalCollection}
+            {sharedUnavailable ? <UnavailableAlfred collection={personalCollection} phone hasSharedItems={key => shareDrafts.hasDraftFor(key)}
               onOpen={ref => { personalCollection.select(ref); openAlfred(); }} onClose={() => setTab("agents")} />
             : showAlfredConversation ? <ApexAgentAll
               thinkingIndicator={thinkingIndicator}

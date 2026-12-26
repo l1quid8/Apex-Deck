@@ -95,6 +95,10 @@ const fixture = `<meta name="viewport" content="width=device-width,initial-scale
   if (params.has('shared')) {
     replies.hello.capabilities.push('alfred_home_v1');
     if (params.has('readOnly')) replies.hello.access = { tier: 'read_only' };
+    if (params.has('delivery')) {
+      replies.hello.capabilities.push('alfred_delivery_v1');
+      assistant.counters={event:5,message:1};
+    }
     if (params.has('away')) second.url = 'ws://unreachable';
   }
   window.WebSocket = class extends EventTarget {
@@ -519,6 +523,7 @@ async function scenario(url) {
     await sharedSettings('');
     assert.match(await run(() => document.querySelector('.al-shared-choice').innerText), /queue messages offline/);
     assert.deepEqual(await run(() => [...document.querySelectorAll('.al-shared-choice code')].map(el => el.textContent)), ['studio-host','alfred']);
+    await sharedSettings('&delivery');
     await run(() => document.querySelector('.al-shared-choice button').click());
     await wait(() => document.querySelector('.al-shared-choice button')?.textContent === 'Stop using as default');
     await win.loadURL(url + '?shared&multi&away');
@@ -527,13 +532,43 @@ async function scenario(url) {
     await wait(() => document.querySelector('.al-shared-unavailable')?.innerText.includes('Open Alfred on Test Mac'));
     assert.match(await run(() => document.querySelector('.al-shared-unavailable').innerText), /Alfred · Studio Mac/);
     assert.equal(await run(() => !!document.querySelector('[aria-label="Message Alfred"]')), false);
+    await wait(() => document.querySelector('[aria-label="Draft for Alfred"]'));
+    await run(() => {
+      const original=Storage.prototype.setItem;
+      Storage.prototype.setItem=function(key,value) {
+        if (key.startsWith('apex.alfred.outbox.')) throw new Error('Full');
+        original.call(this,key,value);
+      };
+      window.restoreStorage=()=>{ Storage.prototype.setItem=original; };
+      const field=document.querySelector('[aria-label="Draft for Alfred"]');
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(field,'Keep for Studio');
+      field.dispatchEvent(new Event('input',{bubbles:true}));
+    });
+    await run(() => [...document.querySelectorAll('.al-shared-unavailable button')].find(b => b.innerText === 'Queue on this device').click());
+    await wait(() => document.querySelector('.al-shared-unavailable [role=alert]')?.innerText.includes('storage'));
+    assert.equal(await run(() => document.querySelector('[aria-label="Draft for Alfred"]').value),'Keep for Studio');
+    await run(() => window.restoreStorage());
+    await run(() => [...document.querySelectorAll('.al-shared-unavailable button')].find(b => b.innerText === 'Queue on this device').click());
+    await wait(() => document.querySelector('.al-delivery')?.innerText.includes('Queued on this device'));
+    assert.equal(await run(() => document.querySelector('[aria-label="Draft for Alfred"]').value),'');
+    assert.equal(await run(() => document.querySelector('.al-delivery p').innerText),'Keep for Studio');
+    await run(() => [...document.querySelectorAll('.al-delivery button')].find(b => b.innerText === 'Remove…').click());
+    await run(() => [...document.querySelectorAll('.al-delivery button')].find(b => b.innerText === 'Remove from queue').click());
+    await wait(() => !document.querySelector('.al-delivery'));
+    await run(() => {
+      const field=document.querySelector('[aria-label="Draft for Alfred"]');
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(field,'Unsent for Studio');
+      field.dispatchEvent(new Event('input',{bubbles:true}));
+    });
     await run(() => [...document.querySelectorAll('.al-shared-unavailable button')].find(b => b.innerText === 'Open Alfred on Test Mac').click());
     await wait(() => document.querySelector('.ph-alfred')?.innerText.includes('Good morning.'));
+    assert.notEqual(await run(() => document.querySelector('[aria-label="Message Alfred"]').value),'Unsent for Studio');
     await win.loadURL(url + '?shared&multi');
     await wait(() => document.querySelector('.ph-tabs [aria-label="Alfred"]'));
     await run(() => document.querySelector('.ph-tabs [aria-label="Alfred"]').click());
     await wait(() => document.querySelector('.ph-alfred')?.innerText.includes('Studio only.'));
     assert.equal(await run(() => document.querySelector('.ph-alfred').innerText.includes('Good morning.')), false);
+    assert.equal(await run(() => document.querySelector('[aria-label="Message Alfred"]').value),'Unsent for Studio');
     await win.loadURL(url + '?shared&multi&sameName');
     await wait(() => document.querySelector('.ph-tabs [aria-label="Alfred"]'));
     await run(() => document.querySelector('.ph-tabs [aria-label="Alfred"]').click());

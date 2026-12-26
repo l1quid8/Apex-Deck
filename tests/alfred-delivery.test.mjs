@@ -86,6 +86,96 @@ test('the float keeps its original request identity and cannot replace an unconf
   assert.equal(f.calls.length,1);
 });
 
+test('a pinned laptop can receive a text queued on a cold phone only after verified reconnect',async()=>{
+  const f = await setup();
+  f.lane().shared.set(true);
+  f.a.host.connection.setStatus({kind:'reconnecting'});
+  const offline=f.reopen();
+  await offline.refresh();
+  const cold=offline.snapshot();
+  assert.equal(offline.lane(ref('one')),null);
+  assert.deepEqual(cold.selected,ref('one'));
+  cold.queueOffline('When you wake up');
+  const [saved]=f.storage.queued();
+  assert.deepEqual(saved.envelope,{assistantId:'a',expectedHostId:'one',afterEvent:5,requestId:saved.envelope.requestId,text:'When you wake up'});
+  assert.match(saved.envelope.requestId,/^phone:/);
+  assert.deepEqual(f.calls,[]);
+  const second=f.reopen();
+  await second.refresh();
+  assert.equal(second.snapshot().sharedDelivery.pending[0].state,'queued');
+  second.select(ref('two'));
+  assert.equal(second.lane(ref('two')).delivery.pending.length,0);
+  f.a.host.connection.setStatus({kind:'connected',hostId:'one'});
+  await second.refresh();
+  await tick();
+  assert.equal(second.snapshot().queueOffline,undefined);
+  assert.deepEqual(f.calls,[['one','personal_send_checked',saved.envelope]]);
+  assert.equal(f.storage.queued().length,0);
+  await second.refresh();
+  assert.equal(f.calls.length,1);
+});
+
+test('a reopened desktop submits cold text once in order after a long gap without changing attempted messages',async()=>{
+  const f = await setup();
+  f.options.device = 'mac';
+  f.options.hosts[0].transport = 'paired';
+  f.lane().shared.set(true);
+  f.a.host.connection.setStatus({kind:'reconnecting'});
+  const cold = f.reopen();
+  await cold.refresh();
+  const {queueOffline} = cold.snapshot();
+  queueOffline('First');
+  queueOffline('Second');
+  const ids = f.storage.queued().map(row => row.envelope.requestId);
+  assert.equal(new Set(ids).size,2);
+  ids.forEach(id=>assert.match(id,/^mac:/));
+  f.a.record.revision++;
+  f.a.record.counters.event=602;
+  f.a.host.connection.setStatus({kind:'connected',hostId:'one'});
+  const resumed = f.reopen();
+  await resumed.refresh();
+  await tick();
+  await resumed.refresh();
+  assert.deepEqual(f.calls.map(([,,args])=>[args.requestId,args.text,args.afterEvent]),[[ids[0],'First',602],[ids[1],'Second',603]]);
+  assert.deepEqual(f.storage.queued(),[]);
+});
+
+test('offline composition never submits to a renamed route, a removed pin or an older host',async()=>{
+  const f=await setup();
+  f.lane().shared.set(true);
+  f.a.host.connection.setStatus({kind:'reconnecting'});
+  const cold=f.reopen();
+  await cold.refresh();
+  const queue=cold.snapshot().queueOffline;
+  assert.equal(typeof queue,'function');
+  assert.throws(()=>queue('   '),/Enter a message/);
+  cold.select(ref('two'));
+  assert.throws(()=>queue('Changed selection'));
+  cold.select(ref('one'));
+  const host=f.options.hosts[0];
+  host.tier='read_only';
+  assert.equal(cold.snapshot().queueOffline,undefined);
+  assert.throws(()=>queue('No access'));
+  host.tier='chat';
+  f.a.host.connection.setStatus({kind:'connected',hostId:'other-owner'});
+  assert.throws(()=>queue('Changed host'));
+  f.a.host.connection.setStatus({kind:'reconnecting'});
+  f.collection.unshare(ref('one'));
+  assert.throws(()=>queue('Removed in another window'));
+  cold.unshare(ref('one'));
+  assert.throws(()=>queue('No pin'));
+  f.a.host.connection.setStatus({kind:'connected',hostId:'one'});
+  f.a.checked=false;
+  await f.collection.refresh();
+  f.lane().shared.set(true);
+  f.a.host.connection.setStatus({kind:'reconnecting'});
+  const legacy=f.reopen();
+  await legacy.refresh();
+  assert.equal(legacy.snapshot().queueOffline,undefined);
+  assert.deepEqual(f.storage.queued(),[]);
+  assert.deepEqual(f.calls,[]);
+});
+
 test('the outbox reconciles a lost acknowledgment across a cold restart without resubmitting',async()=>{
   const f = await setup();
   f.a.fail = 'after';

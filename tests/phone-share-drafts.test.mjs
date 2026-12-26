@@ -17,6 +17,16 @@ const share = (batchId, text, files = []) => ({ batchId, text, files: files.map(
 const thread = (key) => ({ kind: "thread", key, hostId: "local", paneId: key });
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
+test("a shared item blocks text-only offline sends for its Alfred until resolved across launches", async () => {
+  const it = phone();
+  it.open().place(share("a", "paperwork", ["photo"]), { kind: "alfred", key: "studio", hostId: "mac" });
+  const drafts = it.open();
+  assert.equal(drafts.hasDraftFor("studio"), true);
+  assert.equal(drafts.hasDraftFor("office"), false);
+  await drafts.finish(["a"]);
+  assert.equal(it.open().hasDraftFor("studio"), false);
+});
+
 test("a box that isn't drawn yet is not an emptied box", async () => {
   const it = phone();
   const drafts = it.open();

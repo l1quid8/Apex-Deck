@@ -124,15 +124,27 @@ export class PersonalAssistantsCollection {
     try { saveSharedOwner(null, this.options.deviceStorage); } catch {}
     this.shared = null;
   }
+  private sharedOwner(row: Row): SharedOwner {
+    const event = row.assistant.counters?.event;
+    return {
+      ref: { ...row.ref }, routeId: row.routeHostId, name: row.assistant.name,
+      hostName: this.hosts.get(row.routeHostId)?.name ?? row.routeHostId,
+      ...(row.delivery && !this.sendProblem(row) && event != null && Number.isSafeInteger(event) && event >= 0
+        ? { queueAfterEvent: event } : {}),
+    };
+  }
   private choose() {
     if (this.shared) {
       const pinned = this.rows.get(assistantIdentityKey(this.shared.ref));
       if (pinned?.assistant.archivedAt != null) this.clearShared();
       else if (pinned && !this.offline(pinned)) {
-        const name = pinned.assistant.name, hostName = this.hosts.get(pinned.routeHostId)?.name ?? pinned.routeHostId;
-        if (this.shared.routeId !== pinned.routeHostId || this.shared.name !== name || this.shared.hostName !== hostName) {
-          this.shared = { ref: { ...pinned.ref }, name, hostName, routeId: pinned.routeHostId };
-          try { saveSharedOwner(this.shared, this.options.deviceStorage); } catch {}
+        const next = this.sharedOwner(pinned);
+        if (this.shared.routeId !== next.routeId || this.shared.name !== next.name || this.shared.hostName !== next.hostName
+          || this.shared.queueAfterEvent !== next.queueAfterEvent) {
+          this.shared = next;
+          try {
+            if (sameAssistant(loadSharedOwner(this.options.deviceStorage)?.ref, next.ref)) saveSharedOwner(next, this.options.deviceStorage);
+          } catch {}
         }
       }
     }
@@ -198,6 +210,26 @@ export class PersonalAssistantsCollection {
     } catch { return true; }
   }
   private summary(row:Row):PersonalAssistantSummary { return {ref:{...row.ref},name:row.assistant.name,legacy:row.assistant.legacy,look:row.assistant.look,revision:row.assistant.revision,archivedAt:row.assistant.archivedAt,hostName:this.hosts.get(row.routeHostId)?.name??row.routeHostId,offline:this.offline(row),paused:!!row.assistant.paused,personalTasks:row.assistant.tasks,taskManagerTodos:row.assistant.taskManagerTodos,schedules:row.assistant.schedules,projects:row.assistant.projects??[],onThisMac:this.options.hosts.some(h=>h.id===row.routeHostId&&!h.remote),events:row.assistant.events??[],lastSeen:row.lastSeen}; }
+  private offlineTarget(owner: SharedOwner) {
+    const { ref, routeId } = owner;
+    if (this.stopped || !sameAssistant(this.selected, ref) || !sameAssistant(this.shared?.ref, ref)
+      || this.shared?.routeId !== routeId || this.rows.has(assistantIdentityKey(ref))
+      || this.hosts.get(routeId)?.state !== "offline" || this.accessProblem(this.options.hosts.find(h => h.id === routeId))) return false;
+    try { return this.options.offlineHost(routeId); }
+    catch { return false; }
+  }
+  private queueOffline(owner: SharedOwner, text: string) {
+    const saved = loadSharedOwner(this.options.deviceStorage);
+    if (!saved || !sameAssistant(saved.ref, owner.ref) || saved.routeId !== owner.routeId
+      || saved.queueAfterEvent === undefined || !this.offlineTarget(owner))
+      throw new Error("This conversation changed. Reopen it before queuing a message.");
+    if (!text.trim()) throw new Error("Enter a message first.");
+    this.outbox.add(saved.routeId, {
+      expectedHostId: saved.ref.hostId, assistantId: saved.ref.assistantId, afterEvent: saved.queueAfterEvent,
+      requestId: requestId(this.options.device ?? "mac"), text,
+    });
+    this.emit();
+  }
   snapshot = () => {
     const assistants = [...this.rows.values()].filter(row => row.assistant.archivedAt == null).map(row => this.summary(row));
     const shared = this.shared && { ...this.shared, ref: { ...this.shared.ref } };
@@ -209,6 +241,8 @@ export class PersonalAssistantsCollection {
     }
     return {
       assistants, shared, roster, sharedDelivery: shared ? this.deliveryControls(shared.ref) : undefined,
+      queueOffline: shared?.queueAfterEvent !== undefined && this.offlineTarget(shared)
+        ? (text: string) => this.queueOffline(shared, text) : undefined,
       archivedAssistants: [...this.rows.values()].filter(row => row.assistant.archivedAt != null).map(row => this.summary(row)),
       selected: this.selected ? { ...this.selected } : null,
       hosts: [...this.hosts.values()],
@@ -476,8 +510,7 @@ export class PersonalAssistantsCollection {
           const current = this.rows.get(key)!;
           const problem = this.sendProblem(current);
           if (problem) throw new Error(problem);
-          const shared = { ref: { ...current.ref }, name: current.assistant.name, routeId: current.routeHostId,
-            hostName: this.hosts.get(current.routeHostId)?.name ?? current.routeHostId };
+          const shared = this.sharedOwner(current);
           saveSharedOwner(shared, this.options.deviceStorage);
           this.shared = shared;
           this.select(current.ref);

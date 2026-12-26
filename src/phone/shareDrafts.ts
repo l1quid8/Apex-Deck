@@ -87,6 +87,10 @@ export class ShareDrafts {
     for (const key of Object.keys(this.book.starts)) if (!used.has(key)) delete this.book.starts[key];
   }
 
+  hasDraftFor(key: string): boolean {
+    return Object.values(this.book.shares).some(share => !share.done && share.to?.key === key);
+  }
+
   isDone(id: string): boolean { return this.book.shares[id]?.done === true; }
 
   /** Where a share was put, by this phone's own record first. */
