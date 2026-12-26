@@ -42,6 +42,8 @@ pub mod windows;
 #[path="ownership_windows.rs"]
 mod ownership;
 mod claim_archive;
+#[cfg(any(unix, windows))]
+pub mod journal_head;
 mod phone;
 pub use phone::phone_command;
 #[cfg(unix)]
@@ -318,6 +320,9 @@ impl Journal {
         let bytes = serde_json::to_vec(self).map_err(|e| e.to_string());
         self.log_generation = previous;
         Ok((bytes?, next))
+    }
+    pub fn generation(&self) -> u64 {
+        self.log_generation
     }
     pub fn adopt_generation(&mut self, generation: u64) {
         self.log_generation = generation;
