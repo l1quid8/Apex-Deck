@@ -19,6 +19,124 @@ test('collection discovers every local and remote record with durable identities
  f.collection.select(ref('beta')); const restored=new PersonalAssistantsCollection(f.options);await restored.refresh();assert.deepEqual(restored.snapshot().selected,ref('beta'));
  assert.equal(f.calls.some(([,cmd])=>cmd==='personal_create'),false);
 });
+function sharedFixture() {
+ const f=fixture();
+ const data=new Map();
+ f.options.deviceStorage={getItem:key=>data.get(key)??null,setItem:(key,value)=>data.set(key,value),removeItem:key=>data.delete(key)};
+ for(const route of Object.values(f.routes)) route.supports=cap=>cap==='alfred_home_v1';
+ for(const list of Object.values(f.lists)) for(const row of list)row.name='Alfred';
+ return {...f,data,reopen:()=>new PersonalAssistantsCollection(f.options)};
+}
+
+test('a shared default survives a cold offline launch, same-name collision, explicit switch and notification',async()=>{
+ const f=sharedFixture(), owner=ref('beta');
+ await f.collection.refresh();
+ f.collection.lane(owner).shared.set(true);
+ assert.deepEqual(f.collection.snapshot().selected,owner);
+ f.collection.select(ref('mac'));
+ f.collection.openNotification({notification:{data:ref('alpha')}});
+ assert.deepEqual(f.collection.snapshot().selected,ref('alpha'));
+ f.offline.add('b');
+ const reopened=f.reopen();
+ await reopened.refresh();
+ const state=reopened.snapshot();
+ assert.deepEqual(state.selected,owner);
+ assert.equal(state.shared.hostName,'B');
+ assert.equal(state.shared.name,'Alfred');
+ assert.equal(state.roster.filter(row=>row.shared).length,1);
+ assert.equal(state.roster.find(row=>row.shared).offline,true);
+ assert.equal(reopened.lane(owner),null);
+ assert.throws(()=>reopened.lane(ref('alpha')).shared.set(false),/default/i);
+ f.offline.delete('b');
+ f.routes.b.host.connection.get=()=>({status:{kind:'connected',hostId:'another'}});
+ f.lists.b=[{...record('another'),name:'Alfred'}];
+ await reopened.refresh();
+ assert.deepEqual(reopened.snapshot().selected,owner);
+ assert.equal(reopened.lane(owner),null);
+ assert.equal(f.calls.some(([,cmd])=>cmd==='personal_send'),false);
+ f.routes.b.host.connection.get=()=>({status:{kind:'connected',hostId:'beta'}});
+ f.lists.b=[{...record('beta'),name:'Alfred'}];
+ await reopened.refresh();
+ assert.equal(reopened.lane(owner).shared.enabled,true);
+ assert.equal(reopened.snapshot().roster.filter(row=>row.shared).length,1);
+ await reopened.lane(owner).send('hello');
+ assert.deepEqual(f.calls.filter(([,cmd])=>cmd==='personal_send').map(([route])=>route),['b']);
+ reopened.lane(owner).shared.set(false);
+ assert.equal(f.reopen().snapshot().shared,null);
+});
+
+test('a shared default requires a current verified lane and durable storage, and clears on archive or unpair',async()=>{
+ const f=sharedFixture(), owner=ref('alpha');
+ await f.collection.refresh();
+ const lane=f.collection.lane(owner);
+ f.offline.add('a');
+ assert.throws(()=>lane.shared.set(true),/offline/i);
+ f.offline.clear();
+ const storage=f.options.deviceStorage;
+ f.options.deviceStorage={...storage,setItem:()=>{throw Error('disabled')}};
+ assert.throws(()=>lane.shared.set(true),/save/i);
+ assert.equal(f.collection.snapshot().shared,null);
+ f.options.deviceStorage=storage;
+ lane.shared.set(true);
+ assert.doesNotMatch([...f.data.values()].join(''),/profile|allowedFolders|messages|tasks/);
+ f.lists.a=[{...record('alpha','asst-1',3),archivedAt:123}];
+ await f.collection.refresh();
+ assert.equal(f.reopen().snapshot().shared,null);
+ f.collection.lane(ref('beta')).shared.set(true);
+ f.offline.add('b');
+ const cold=f.reopen();
+ await cold.refresh();
+ cold.forgetRoute('b');
+ assert.equal(f.reopen().snapshot().shared,null);
+ assert.notDeepEqual(cold.snapshot().selected,ref('beta'));
+});
+
+test('no stale lane can pin an assistant after route replacement, including a reused name or id',async()=>{
+ const f=sharedFixture();
+ await f.collection.refresh();
+ const lane=f.collection.lane(ref('alpha'));
+ f.routes.a={...f.routes.a};
+ await f.collection.refresh();
+ assert.throws(()=>lane.shared.set(true),/removed|available|identity/i);
+ f.collection.lane(ref('alpha')).shared.set(true);
+ const before=f.collection.snapshot().shared;
+ f.routes.a.host.connection.get=()=>({status:{kind:'connected',hostId:'other'}});
+ f.lists.a=[{...record('other'),name:'Alfred'}];
+ await f.collection.refresh();
+ assert.deepEqual(f.collection.snapshot().shared,before);
+ assert.deepEqual(f.collection.snapshot().selected,ref('alpha'));
+ assert.equal(f.collection.lane(ref('alpha')),null);
+});
+
+test('unpair drops a late roster response and clears the saved pin even if removing the storage key fails',async()=>{
+ const f=sharedFixture(), owner=ref('beta'), gate=defer();
+ await f.collection.refresh();
+ f.collection.lane(owner).shared.set(true);
+ f.handlers['b:personal_list']=()=>gate.promise;
+ const pending=f.collection.refresh();
+ f.options.deviceStorage.removeItem=()=>{throw Error('failed')};
+ f.collection.forgetRoute('b');
+ f.options.hosts=f.options.hosts.filter(h=>h.id!=='b');
+ gate.resolve(f.lists.b);
+ await pending;
+ assert.equal(f.collection.snapshot().hosts.some(h=>h.routeHostId==='b'),false);
+ assert.equal(f.collection.lane(owner),null);
+ assert.equal(f.reopen().snapshot().shared,null);
+});
+
+test('removing a second route to the same verified host keeps the shared default',async()=>{
+ const f=sharedFixture(), owner=ref('alpha');
+ f.routes.b.host.connection.get=()=>({status:{kind:'connected',hostId:'alpha'}});
+ f.lists.b=f.lists.a;
+ await f.collection.refresh();
+ const lane=f.collection.lane(owner);
+ lane.shared.set(true);
+ const other=lane.routeHostId==='a'?'b':'a';
+ f.collection.forgetRoute(other,['alpha']);
+ assert.deepEqual(f.reopen().snapshot().shared.ref,owner);
+ assert.equal(f.collection.lane(owner).offline,false);
+});
+
 test('summaries carry paused, tasks and projects for the shared status, not a status string',async()=>{
  const f=fixture();f.lists.local=[{...record('mac'),paused:true,tasks:[{id:'t',status:'needsYou'}],projects:[{project:{hostId:'mac',workspaceId:'w',cwd:'/r'},tools:'ask'}]}];await f.collection.refresh();
  const mac=f.collection.snapshot().assistants[0];assert.equal(mac.paused,true);assert.deepEqual(mac.personalTasks.map(t=>t.id),['t']);assert.equal(mac.projects[0].project.cwd,'/r');assert.equal('status' in mac,false);
@@ -322,122 +440,4 @@ test('unchanged assistant polls stay quiet while revisions and connection change
  f.offline.clear();
  await f.collection.refresh();
  assert.equal(updates,4);
-});
-
-function sharedFixture() {
- const f=fixture();
- const data=new Map();
- f.options.deviceStorage={getItem:key=>data.get(key)??null,setItem:(key,value)=>data.set(key,value),removeItem:key=>data.delete(key)};
- for(const route of Object.values(f.routes)) route.supports=cap=>cap==='alfred_home_v1';
- for(const list of Object.values(f.lists)) for(const row of list)row.name='Alfred';
- return {...f,data,reopen:()=>new PersonalAssistantsCollection(f.options)};
-}
-
-test('a shared default survives a cold offline launch, same-name collision, explicit switch and notification',async()=>{
- const f=sharedFixture(), owner=ref('beta');
- await f.collection.refresh();
- f.collection.lane(owner).shared.set(true);
- assert.deepEqual(f.collection.snapshot().selected,owner);
- f.collection.select(ref('mac'));
- f.collection.openNotification({notification:{data:ref('alpha')}});
- assert.deepEqual(f.collection.snapshot().selected,ref('alpha'));
- f.offline.add('b');
- const reopened=f.reopen();
- await reopened.refresh();
- const state=reopened.snapshot();
- assert.deepEqual(state.selected,owner);
- assert.equal(state.shared.hostName,'B');
- assert.equal(state.shared.name,'Alfred');
- assert.equal(state.roster.filter(row=>row.shared).length,1);
- assert.equal(state.roster.find(row=>row.shared).offline,true);
- assert.equal(reopened.lane(owner),null);
- assert.throws(()=>reopened.lane(ref('alpha')).shared.set(false),/default/i);
- f.offline.delete('b');
- f.routes.b.host.connection.get=()=>({status:{kind:'connected',hostId:'another'}});
- f.lists.b=[{...record('another'),name:'Alfred'}];
- await reopened.refresh();
- assert.deepEqual(reopened.snapshot().selected,owner);
- assert.equal(reopened.lane(owner),null);
- assert.equal(f.calls.some(([,cmd])=>cmd==='personal_send'),false);
- f.routes.b.host.connection.get=()=>({status:{kind:'connected',hostId:'beta'}});
- f.lists.b=[{...record('beta'),name:'Alfred'}];
- await reopened.refresh();
- assert.equal(reopened.lane(owner).shared.enabled,true);
- assert.equal(reopened.snapshot().roster.filter(row=>row.shared).length,1);
- await reopened.lane(owner).send('hello');
- assert.deepEqual(f.calls.filter(([,cmd])=>cmd==='personal_send').map(([route])=>route),['b']);
- reopened.lane(owner).shared.set(false);
- assert.equal(f.reopen().snapshot().shared,null);
-});
-
-test('a shared default requires a current verified lane and durable storage, and clears on archive or unpair',async()=>{
- const f=sharedFixture(), owner=ref('alpha');
- await f.collection.refresh();
- const lane=f.collection.lane(owner);
- f.offline.add('a');
- assert.throws(()=>lane.shared.set(true),/offline/i);
- f.offline.clear();
- const storage=f.options.deviceStorage;
- f.options.deviceStorage={...storage,setItem:()=>{throw Error('disabled')}};
- assert.throws(()=>lane.shared.set(true),/save/i);
- assert.equal(f.collection.snapshot().shared,null);
- f.options.deviceStorage=storage;
- lane.shared.set(true);
- assert.doesNotMatch([...f.data.values()].join(''),/profile|allowedFolders|messages|tasks/);
- f.lists.a=[{...record('alpha','asst-1',3),archivedAt:123}];
- await f.collection.refresh();
- assert.equal(f.reopen().snapshot().shared,null);
- f.collection.lane(ref('beta')).shared.set(true);
- f.offline.add('b');
- const cold=f.reopen();
- await cold.refresh();
- cold.forgetRoute('b');
- assert.equal(f.reopen().snapshot().shared,null);
- assert.notDeepEqual(cold.snapshot().selected,ref('beta'));
-});
-
-test('no stale lane can pin an assistant after route replacement, including a reused name or id',async()=>{
- const f=sharedFixture();
- await f.collection.refresh();
- const lane=f.collection.lane(ref('alpha'));
- f.routes.a={...f.routes.a};
- await f.collection.refresh();
- assert.throws(()=>lane.shared.set(true),/removed|available|identity/i);
- f.collection.lane(ref('alpha')).shared.set(true);
- const before=f.collection.snapshot().shared;
- f.routes.a.host.connection.get=()=>({status:{kind:'connected',hostId:'other'}});
- f.lists.a=[{...record('other'),name:'Alfred'}];
- await f.collection.refresh();
- assert.deepEqual(f.collection.snapshot().shared,before);
- assert.deepEqual(f.collection.snapshot().selected,ref('alpha'));
- assert.equal(f.collection.lane(ref('alpha')),null);
-});
-
-test('unpair drops a late roster response and clears the saved pin even if removing the storage key fails',async()=>{
- const f=sharedFixture(), owner=ref('beta'), gate=defer();
- await f.collection.refresh();
- f.collection.lane(owner).shared.set(true);
- f.handlers['b:personal_list']=()=>gate.promise;
- const pending=f.collection.refresh();
- f.options.deviceStorage.removeItem=()=>{throw Error('failed')};
- f.collection.forgetRoute('b');
- f.options.hosts=f.options.hosts.filter(h=>h.id!=='b');
- gate.resolve(f.lists.b);
- await pending;
- assert.equal(f.collection.snapshot().hosts.some(h=>h.routeHostId==='b'),false);
- assert.equal(f.collection.lane(owner),null);
- assert.equal(f.reopen().snapshot().shared,null);
-});
-
-test('removing a second route to the same verified host keeps the shared default',async()=>{
- const f=sharedFixture(), owner=ref('alpha');
- f.routes.b.host.connection.get=()=>({status:{kind:'connected',hostId:'alpha'}});
- f.lists.b=f.lists.a;
- await f.collection.refresh();
- const lane=f.collection.lane(owner);
- lane.shared.set(true);
- const other=lane.routeHostId==='a'?'b':'a';
- f.collection.forgetRoute(other,['alpha']);
- assert.deepEqual(f.reopen().snapshot().shared.ref,owner);
- assert.equal(f.collection.lane(owner).offline,false);
 });
