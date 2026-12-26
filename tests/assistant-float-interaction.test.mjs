@@ -2,6 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as model from '../src/assistantFloat.ts';
 
+test('the floating chat identifies its own paired machine and leaves local status alone',()=>{
+  const ref={hostId:'one',assistantId:'alfred'};
+  const label=(routeHostId,hostName)=>model.assistantFloatState({
+    ref,lane:{ref,name:'Alfred',routeHostId,hostName,offline:true},voice:{status:'off',muted:false},
+    draft:'',error:'',alwaysOnTop:false,
+  }).hostName;
+  assert.equal(label('local','On this computer'),undefined);
+  assert.equal(label(undefined,'No route'),undefined);
+  assert.equal(label('saved-route','Studio 2'),'Studio 2');
+  assert.equal(label('saved-route',undefined),'Paired machine');
+});
+
 test('drag click guard never leaves a minimized avatar stuck after a drag without click',()=>{
   assert.equal(typeof model.createAssistantFloatDragGuard,'function');
   let now=1000;const guard=model.createAssistantFloatDragGuard(()=>now);

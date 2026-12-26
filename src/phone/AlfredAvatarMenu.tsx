@@ -38,6 +38,8 @@ export function AlfredAvatarMenu({ name, avatar, computers, homeRouteId, modern,
   const menuId = useId();
   const computersId = useId();
   const home = computers.find(computer => computer.id === homeRouteId);
+  const homeLabel = computers.length > 1 ? home?.name : undefined;
+  const homeLabelId = useId();
   const orderedComputers = home ? [home, ...computers.filter(computer => computer !== home)] : computers;
 
   const close = () => {
@@ -71,12 +73,16 @@ export function AlfredAvatarMenu({ name, avatar, computers, homeRouteId, modern,
       }
     }}>
     <button ref={trigger} type="button" className="alfred-avatar-trigger" aria-label={`${name} options`}
+      aria-describedby={homeLabel ? homeLabelId : undefined}
       aria-expanded={open} aria-controls={menuId} onClick={() => {
         if (open) close();
         else { onOpen(); setOpen(true); }
       }}>
       {avatar && <span className="alfred-dot-avatar">{avatar}</span>}
-      <span className="alfred-dot-name">{name}</span>
+      <span className="alfred-dot-name">
+        <span className="alfred-dot-assistant">{name}</span>
+        {homeLabel && <span id={homeLabelId} className="alfred-dot-host" dir="rtl"><bdi>{homeLabel}</bdi></span>}
+      </span>
     </button>
     <div className="alfred-avatar-menu" id={menuId} hidden={!open} role="group" aria-label={`${name} actions`}>
       <button type="button" onClick={() => choose(onOpenBrowser)}>

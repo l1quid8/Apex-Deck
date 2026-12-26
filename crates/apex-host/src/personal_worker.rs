@@ -656,6 +656,7 @@ impl Host {
         self.warm_thread_board();
         let owner = Arc::downgrade(self);
         let wake = self.personal_wake.clone();
+        *self.personal_health.lock().unwrap() = health::Monitor::default();
         *worker = Some(self.runtime().spawn(async move {
             let mut jobs = tokio::task::JoinSet::new();
             // Keys held by each running job, so a panicked job still frees them.
@@ -668,10 +669,12 @@ impl Host {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     continue;
                 };
-                let mut delay = Duration::from_secs(60);
+                let mut delay = health::MAX_IDLE;
                 // A person's message starts before any housekeeping reads the disk.
                 let busy: HashSet<String> = held.values().flatten().cloned().collect();
-                match host.personal_claim_events(&tools, &busy, usize::MAX, 0, true) {
+                let foreground = host.personal_claim_events(&tools, &busy, usize::MAX, 0, true);
+                let mut healthy = foreground.is_ok();
+                match foreground {
                     Ok(claimed) => run_claimed(&host, &tools, claimed, &mut jobs, &mut held),
                     Err(error) => eprintln!("Personal assistant: {error}"),
                 }
@@ -696,7 +699,10 @@ impl Host {
                             }
                         }
                     }
-                    Err(error) => eprintln!("Personal assistant clock: {error}"),
+                    Err(error) => {
+                        healthy = false;
+                        eprintln!("Personal assistant clock: {error}");
+                    }
                 }
                 // A reply/helper completion wakes this loop after recording
                 // its cost, so a held standing delegation can revalidate and run.
@@ -709,9 +715,11 @@ impl Host {
                     Ok(claimed) => run_claimed(&host, &tools, claimed, &mut jobs, &mut held),
                     Err(error) => {
                         eprintln!("Personal assistant: {error}");
+                        healthy = false;
                         delay = delay.min(Duration::from_secs(5));
                     }
                 }
+                host.personal_health.lock().unwrap().tick(healthy);
                 // Sendblue's live stream: opened while a line here wants it,
                 // closed the moment none does. Every settings change wakes this.
                 host.personal_sendblue_stream_tick();
@@ -1042,7 +1050,7 @@ impl Host {
             output=async {
                 if !computing && snapshot.workspace_config_version==Some(4) {
                     self.admin_conversation(&drafting,&snapshot.id,&event.id,&text,profile.clone(),request,attachment_roots,turn_outside).await
-                } else {(drafting.reason)(profile.clone(),request,attachment_roots).await.map(|out| (out, admin::AdminTurn::default()))}
+                } else {self.personal_reason(&drafting, &snapshot.id, &profile, request, attachment_roots).await.map(|out| (out, admin::AdminTurn::default()))}
             }=>Some(output),
         };
         drop(lease);
@@ -1168,7 +1176,7 @@ impl Host {
         let system = context::consolidate_prompt(&snapshot, &question, &reports, now());
         let bytes = system.len();
         if !self.personal_model_event_admission(&snapshot.id,&event.id,&profile)? {return Ok(())}
-        match (tools.reason)(profile.clone(), read_only_request(system), vec![]).await {
+        match self.personal_reason(tools, &snapshot.id, &profile, read_only_request(system), vec![]).await {
             Ok(out) => {
                 let cost = cost_entry("summary", &out, bytes, endpoint(&profile), now());
                 // Only the text is used: a summary of helper reports can't start anything.
@@ -1695,7 +1703,7 @@ impl Host {
         if !admitted {return Ok(())}
         let system = context::helper_prompt(&assignment);
         let bytes = system.len();
-        let call = (tools.reason)(profile.clone(), read_only_request(system), vec![]);
+        let call = self.personal_reason(tools, assistant_id, &profile, read_only_request(system), vec![]);
         let result = tokio::select! {
             result = call => Some(result),
             () = stop.notified() => None,
@@ -3055,6 +3063,7 @@ pub(crate) mod browser;
 pub(crate) mod computer;
 pub(crate) mod connectors;
 mod context;
+pub mod health;
 mod admin;
 pub(crate) mod reply_details;
 pub(crate) mod delegation_reports;

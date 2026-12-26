@@ -443,13 +443,14 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
       age={pane.activeAt ? ageWords(now - pane.activeAt) : ""} who={props.threadStatus[pane.id]?.who ?? []} folder={<ProjectFolder tint={remote ? tints.get(hostId) : undefined} size={14} />} />);
   };
 
+  const showAssistantMachine = hosts.some(host => host.remote);
   return (
     <aside ref={rail} className="rail" style={props.style}>
       {props.search}
       {/* Only the lists scroll; the preferences row below stays at the bottom. */}
       <div className="rail-scroll" onScroll={hover.hide}>
       <div className="rail-sec"><span>Your team</span><button type="button" className="icon" aria-label="Add teammate" onClick={props.onCreateAssistant}>+</button></div>
-      {props.assistants?.map(assistant => <AssistantTeamRow key={assistantIdentityKey(assistant.ref)} assistant={assistant} status={props.assistantStatusFor?.(assistant.ref) ?? assistantStatus({offline:assistant.offline,paused:assistant.paused,personalTasks:assistant.personalTasks,delegatedTasks:[]})} selected={!!props.selectedAssistant && assistantIdentityKey(props.selectedAssistant)===assistantIdentityKey(assistant.ref)} backend={props.assistantBackend?.(assistant.ref)} floated={!!props.floatingAssistant && assistantIdentityKey(props.floatingAssistant)===assistantIdentityKey(assistant.ref)} onPopOut={props.onPopOutAssistant} onOpen={ref=>props.onOpenAssistant?.(ref)}/>)}
+      {props.assistants?.map(assistant => <AssistantTeamRow key={assistantIdentityKey(assistant.ref)} assistant={assistant} showMachine={showAssistantMachine} status={props.assistantStatusFor?.(assistant.ref) ?? assistantStatus({offline:assistant.offline,paused:assistant.paused,personalTasks:assistant.personalTasks,delegatedTasks:[]})} selected={!!props.selectedAssistant && assistantIdentityKey(props.selectedAssistant)===assistantIdentityKey(assistant.ref)} backend={props.assistantBackend?.(assistant.ref)} floated={!!props.floatingAssistant && assistantIdentityKey(props.floatingAssistant)===assistantIdentityKey(assistant.ref)} onPopOut={props.onPopOutAssistant} onOpen={ref=>props.onOpenAssistant?.(ref)}/>)}
       {!props.assistants?.length && <p className="assistant-team-empty">{props.rosterProblem ?? 'No assistants yet.'}</p>}
       {/* Loops live here, not in the composer: a quiet line per loop, nothing when there are none. */}
       {props.scheduled && props.scheduled.length > 0 && <>

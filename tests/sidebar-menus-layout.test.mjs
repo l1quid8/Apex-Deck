@@ -12,6 +12,8 @@ test('add-project menu escapes sidebar clipping and worktree actions copy the fu
   const html = `<div id="root"></div><script type="module">
     import React from 'react'; import {createRoot} from 'react-dom/client';
     import {WorkspaceHostMenu} from '/src/WorkspaceHostMenu.tsx';
+    import {ProjectSidebar} from '/src/Sidebar.tsx';
+    import '/src/assistant-workspace.css';
     import {RightWorktreesTab} from '/src/RightWorktrees.tsx';
     import '/src/styles.css'; import '/src/right-panel.css'; import '/src/glass-theme.css'; import '/src/clay-theme.css';
     const h=React.createElement;
@@ -24,7 +26,17 @@ test('add-project menu escapes sidebar clipping and worktree actions copy the fu
       {path:'/srv/worktrees/missing-task',branch:'task/missing',task:true,prunable:true}
     ].map(w=>({head:'12345678',main:false,locked:false,prunable:false,changes:0,task:false,...w}));
     const backend={hosts:{list:async()=>[{id:'local',name:'This Mac',remote:false},{id:'remote',name:'Apex-Terminal with a very long machine name',remote:true}]},worktreeList:async()=>({root:items[0].path,items})};
-    createRoot(document.getElementById('root')).render(h('div',{style:{display:'flex',height:'100%',gap:20}},
+    const root=createRoot(document.getElementById('root'));
+    fixture.roster=async (remote,count)=>{
+      const hosts=await backend.hosts.list();
+      const assistants=hosts.slice(0,count).map((host,i)=>({
+        ref:{hostId:'owner-'+i,assistantId:'a'},name:'Alfred',hostName:host.name,
+        shared:i===1,lastSeen:1,offline:i===1,personalTasks:[],projects:[],paused:false
+      }));
+      root.render(h(ProjectSidebar,{backend,section:'chat',panes:[],workspaces:[],deleting:new Set(),
+        hosts:remote?hosts:hosts.slice(0,1),assistants,onPopOutAssistant(){},style:{width:180}}));
+    };
+    root.render(h('div',{style:{display:'flex',height:'100%',gap:20}},
       h('aside',{className:'rail',style:{width:180,height:400}},h('div',{className:'rail-scroll'},h('div',{className:'rail-sec'},'Projects',h(WorkspaceHostMenu,{backend,choose:async id=>{fixture.chosen.push(id);},manage:()=>{fixture.managed++;}})),h('div',{style:{height:800}},'Project list'))),
       h('div',{style:{width:340,height:500}},h(RightWorktreesTab,{root:items[0].path,backend,visible:true,onOpen(){}}))));
   </script>`;
@@ -104,6 +116,20 @@ test('add-project menu escapes sidebar clipping and worktree actions copy the fu
         const cleared=await run('new Promise(resolve=>{const end=performance.now()+1800;const check=()=>{const status=document.querySelector(".right-worktrees-toolbar [role=status]");if(!status?.textContent)return resolve(true);if(performance.now()>=end)return resolve(false);setTimeout(check,25);};check();})');
         assert.equal(cleared,true,'copy feedback clears automatically');
         assert.equal(await run('document.querySelector(".right-worktrees-list").getBoundingClientRect().top'),listTop,'clearing feedback does not move the list');
+        await run('fixture.roster(false,1)');await frame();
+        assert.equal(await run('document.querySelector(".assistant-team-row").textContent'),'Alfred');
+        await run('fixture.roster(true,1)');await frame();
+        assert.match(await run('document.querySelector(".assistant-team-row").textContent'),/This Mac/,'a saved remote still loading keeps the machine visible');
+        await run('fixture.roster(true,2)');await frame();
+        for (const width of [128,180,240]) {
+          await run('document.querySelector(".rail").style.width="'+width+'px"');await frame();
+          const rows=await run('[...document.querySelectorAll(".assistant-team-group")].map(g=>{const sub=g.querySelector(".assistant-team-subtitle > span"),pop=g.querySelector(".assistant-team-popout");return {subtitle:sub.textContent,tooltip:g.querySelector(".assistant-team-row").title,pop:pop.getAttribute("aria-label"),ellipsis:getComputedStyle(sub).textOverflow,inside:sub.getBoundingClientRect().right<=pop.getBoundingClientRect().left+1&&pop.getBoundingClientRect().right<=g.getBoundingClientRect().right+1}})');
+          assert.equal(rows.length,2);
+          assert.equal(rows[0].subtitle,'This Mac');
+          assert.match(rows[1].subtitle,/^Apex-Terminal .*Offline/);
+          assert.match(rows[1].tooltip,/Apex-Terminal with a very long machine name/);
+          assert.ok(rows.every(r=>r.ellipsis==='ellipsis'&&r.inside&&r.pop.includes(' on ')),JSON.stringify({width,rows}));
+        }
         console.log('Project popup visible and actionable across themes, sizes and scrolling; full-path copy and transient header feedback passed');app.exit(0);
       }catch(e){console.error(e.stack);app.exit(1);}
     });

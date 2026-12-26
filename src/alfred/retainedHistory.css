@@ -1,0 +1,23 @@
+.al-retained-history {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.al-retained-history button {
+  font: inherit;
+  font-weight: 550;
+  color: var(--text);
+  padding: 8px 14px;
+  border: 1px solid var(--line);
+  background: transparent;
+  border-radius: 18px;
+  cursor: pointer;
+}
+.al-retained-history button:hover { background: color-mix(in srgb, currentColor 6%, transparent); }
+.ph-app .al-retained-history button { min-height: 44px; border-radius: 24px; }

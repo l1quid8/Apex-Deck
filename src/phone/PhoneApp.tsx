@@ -2,6 +2,7 @@ import { MAX_STEPS_SHOWN, PhoneActivitySteps, PhoneWorkingTurn } from './PhoneWo
 import { phoneCompanionMode } from './phoneCompanion';
 import { LinkedMedia } from '../media/LinkedMedia';
 import { PhoneComposerRow } from '../ThreadComposer';
+import { fitPhoneComposer } from '../fit';
 import { WorkspaceTaskDetails } from '../WorkspaceTaskDetails';
 import { projectTaskKey } from '../apexAgentTaskView.ts';
 import { addTokenUsage } from "../tokenUsage";
@@ -60,6 +61,8 @@ import { ApexAgentSources } from "../ApexAgentSources";
 import { ApexAgentAll } from "../ApexAgentAll";
 import "../apex-agent-dock.css";
 import { PhoneAssistantEditor, PhoneAssistantRoster, type EditorTarget } from "./PhoneAssistantRoster";
+import { PairedAlfred, UnavailableAlfred } from "../alfred/SharedAlfred";
+import { sameAssistant } from "../alfred/sharedOwner";
 import { usePersonalAssistants } from "../usePersonalAssistants.ts";
 import { PhoneTasks } from "./PhoneTasks";
 import { formatAppBuildLine, formatDevServerLine } from "./buildSummary";
@@ -587,6 +590,9 @@ export function PhoneApp() {
   };
   const [machines, setMachines] = useState<Machine[]>(() => loadMachines(typeof localStorage === "undefined" ? null : localStorage.getItem(machinesKey())));
   const [hosts, setHosts] = useState<PhoneHost[]>([]);
+  const [pairedEndpoint, setPairedEndpoint] = useState<string | null>(null);
+  const pairedMachineFor = (endpoint: string) => machines.find(m => isPaired(m) && m.hostEndpointId === endpoint);
+  const pairedRoute = pairedEndpoint && pairedMachineFor(pairedEndpoint)?.id;
   const plugin = useMemo(() => remotePlugin(), []);
   /** One Automatic setup for this launch. The old Direct only key is deleted, not read. */
   const automaticReady = useRef<Promise<void> | null>(null);
@@ -620,6 +626,7 @@ export function PhoneApp() {
       return { done, cancel() { stopped = true; attempt?.cancel(); settle.reject(new Error("Setup was stopped.")); } };
     },
     save(paired, request, os) {
+      setPairedEndpoint(paired.hostEndpointId);
       setMachines((list) => {
         const made: PairedMachine = { ...identityFor(list, { name: request.label || paired.name, host: paired.hostEndpointId, os }), transport: "iroh", hostEndpointId: paired.hostEndpointId, addrs: paired.addrs, pairedAt: Date.now(), setup: { host: request.host, port: request.port, user: request.user, kept: request.keep, ...(request.channel ? { channel: request.channel } : {}) } };
         try { return withPairedMachine(list, made); } catch (error) { setNotice(words(error)); return list; }
@@ -1476,10 +1483,18 @@ export function PhoneApp() {
   const assistantWorkspace = workspaces.find((workspace) => workspace.id === assistantWorkspaceId) ?? null;
   // One collection discovers all paired machines; notifications select their exact durable owner.
   const personalCollection = usePersonalAssistants({
-    hosts: hosts.map((host) => ({ id: host.machine.id, name: host.machine.name, remote: true })),
+    hosts: hosts.map((host) => ({ id: host.machine.id, name: host.machine.name, remote: true,
+      transport: isPaired(host.machine) ? "paired" : undefined, tier: host.tier })),
     hostBackend: (id) => { const host = phoneHost(id); if (!host) throw new Error("That machine isn't paired with this phone."); return host.backend; },
-    offlineHost: (id) => linkOf(id)?.status !== "online",
+    offlineHost: (id) => phoneHost(id)?.connection.get().status.kind !== "connected",
     open: tab === "agents" || tab === "tasks" || tab === "alfred", device: "phone",
+    onQueuedShares: (ids, status) => {
+      if (status === "return") reofferShares((_, id) => ids.includes(id));
+      else {
+        for (const id of ids) shownShareIds.current.add(id);
+        void shareDrafts.finish(ids);
+      }
+    },
     onOpen: (_ref, question) => {
       if (sameNotificationChoice(notificationTarget.current, question)) return;
       openAlfred();
@@ -1487,6 +1502,7 @@ export function PhoneApp() {
     },
   });
   const personal = personalCollection.pendingLane() ?? (personalCollection.selected ? personalCollection.lane(personalCollection.selected) : personalCollection.emptyLane());
+  const sharedUnavailable = !personal && sameAssistant(personalCollection.selected, personalCollection.shared?.ref);
   const setupHomes = personalCollection.hosts.flatMap(home => {
     if (home.state !== "empty" || !home.hostId) return [];
     const host = phoneHost(home.routeHostId);
@@ -2474,7 +2490,7 @@ export function PhoneApp() {
     void shareDrafts.clearDone();
     const freshPending: SharedNote[] = [];
     let tryAgain = false;
-    const known = (id: string) => shareDrafts.isDone(id) || shownShareIds.current.has(id) || shareUndoRef.current?.batchId === id;
+    const known = (id: string) => personalCollection.hasQueuedShare(id) || shareDrafts.isDone(id) || shownShareIds.current.has(id) || shareUndoRef.current?.batchId === id;
     for (const batch of batches) {
       if (known(batch.id) || loadingShareIds.current.has(batch.id)) continue;
       loadingShareIds.current.add(batch.id);
@@ -2491,7 +2507,7 @@ export function PhoneApp() {
       shownShareIds.current.add(batch.id);
       const to = shareDrafts.destination(batch.id, batch.assigned);
       if (to && putShareBack(loaded, to)) continue;
-      if (to) void shareDrafts.takeOut((item) => item.key === to.key);
+      if (to) void shareDrafts.takeOut((_, id) => id === batch.id);
       freshPending.push(shareDrafts.remaining(loaded));
     }
     if (freshPending.length) {
@@ -2504,7 +2520,7 @@ export function PhoneApp() {
     if (tryAgain) setTimeout(() => { void syncShareInboxRef.current(); }, 1500);
   };
   /** A thread, project or machine was removed: ask again where its unsent shares should go. */
-  const reofferShares = (gone: (to: ShareDestination) => boolean) => {
+  const reofferShares = (gone: (to: ShareDestination, id: string) => boolean) => {
     void shareDrafts.takeOut(gone).then((ids) => {
       if (!ids.length) return;
       for (const id of ids) { shownShareIds.current.delete(id); waitingAlfredShares.current.delete(id); }
@@ -4464,7 +4480,9 @@ export function PhoneApp() {
             {questionLink && !linkedWorkerHost && <div className="ph-question-route" role="status">
               Connecting to the worker thread… <button type="button" onClick={() => setQuestionLink(null)}>Dismiss</button>
             </div>}
-            {showAlfredConversation ? <ApexAgentAll
+            {sharedUnavailable ? <UnavailableAlfred collection={personalCollection} phone hasSharedItems={key => shareDrafts.hasDraftFor(key)}
+              onOpen={ref => { personalCollection.select(ref); openAlfred(); }} onClose={() => setTab("agents")} />
+            : showAlfredConversation ? <ApexAgentAll
               thinkingIndicator={thinkingIndicator}
               onAlfredThread={openAlfredThread} onAlfredSettings={openAlfredEditor}
               phone phoneTab phoneCovered={covered} phoneVoiceBusy={Boolean(activeCall)} key={personal?.draftKey ?? 'legacy'} draftKey={personal?.draftKey} assistantAvatar={alfredAvatar}
@@ -4487,15 +4505,17 @@ export function PhoneApp() {
               phoneTasks={{ count: waitingTaskCount, onOpen: () => { tasksReturn.current = "alfred"; setOpenId(null); setTab("tasks"); } }}
               onOpenQuestion={personalRef ? target => setQuestionLink({ ...target, assistant: personalRef }) : undefined}
               offlineWorkspaceIds={assistantProjects.filter(project => project.link?.status !== 'online' || !project.allowed || !!assistantRegistryErrors[project.workspace.id]).map(project => project.workspace.id)}
-              monitors={[]} personal={personal ? {
-                ...personal,
-                send: async (...args) => {
-                  const result = await personal.send(...args);
-                  const sent = personal.draftKey ? heldAlfredShares.current.get(personal.draftKey) : undefined;
+              monitors={[]} personal={personal}
+              onSubmitPersonalDraft={!personal ? undefined : async (text, design) => {
+                const key = personal.draftKey;
+                const sent = key ? heldAlfredShares.current.get(key) : undefined;
+                if (personal.queueMessage) await personal.queueMessage(text, design, sent);
+                else {
+                  await personal.send(text, design);
                   if (sent?.length) void shareDrafts.finish(sent);
-                  return result;
-                },
-              } : personal}
+                }
+                if (key && sent && heldAlfredShares.current.get(key) === sent) heldAlfredShares.current.delete(key);
+              }}
               serverStatusByLane={{ personal: 'Use Connections for integrations; direct tool commands are unavailable here.' }}
               onReply={async () => {}} onMutate={async () => {}}
               onReact={(laneId, messageId, emoji, enabled) => laneId === 'personal' && personal ? personal.react(messageId, emoji, enabled) : Promise.reject(new Error('That assistant lane is unavailable.'))}
@@ -4902,7 +4922,9 @@ export function PhoneApp() {
             onUnpair={(id) => {
               const gone = machines.find((machine) => machine.id === id);
               const reachedAs = phoneHost(id)?.connection.get().status;
-              discardAlfredTextDraftsForMachine(id, reachedAs?.kind === "connected" ? reachedAs.hostId : undefined);
+              const owners = discardAlfredTextDraftsForMachine(id, reachedAs?.kind === "connected" ? reachedAs.hostId : undefined);
+              if (!personalCollection.forgetRoute(id, owners)) setNotice("Some Alfred messages couldn’t be removed from this phone. Check storage before pairing this machine again.");
+              if (pairedRoute === id) setPairedEndpoint(null);
               if (gone && isPaired(gone) && gone.setup) {
                 if (gone.setup.kept) void ssh?.forget(signInId(gone.setup)).catch(() => {});
                 try {
@@ -5149,11 +5171,13 @@ export function PhoneApp() {
             onBack={() => setAssistantWorkspaceId(null)}
             onClose={() => setAssistantWorkspaceId(null)}
           /></div>)}
+        {!pairing && pairedRoute && <PairedAlfred collection={personalCollection} routeId={pairedRoute} onOpen={openAlfred} onClose={() => setPairedEndpoint(null)} />}
         {pairing && plugin && (
           <Sheet title={`Pair ${pairing.name}`} onClose={() => endLink("cancelled")}>
-            <PairSheet key={pairing.attempt} plugin={plugin} link={pairing.link} label={deviceLabel} ready={ready} onFailed={() => settle("failed", false)} onClose={(why) => endLink(why === "failed" ? "failed" : "cancelled")} onPaired={(paired) => {
+            <PairSheet key={pairing.attempt} plugin={plugin} link={pairing.link} label={deviceLabel} nameForEndpoint={endpoint => pairedMachineFor(endpoint)?.name} ready={ready} onFailed={() => settle("failed", false)} onClose={(why) => endLink(why === "failed" ? "failed" : "cancelled")} onPaired={(paired) => {
               const made: PairedMachine = { id: pairing.id, name: pairing.name, kind: pairing.kind, transport: "iroh", hostEndpointId: paired.hostEndpointId, addrs: paired.addrs, pairedAt: Date.now() };
               setMachines((list) => { try { return withPairedMachine(list, made); } catch (error) { setNotice(words(error)); return list; } });
+              setPairedEndpoint(paired.hostEndpointId);
               settle("paired", false);
             }} />
           </Sheet>
@@ -6420,9 +6444,7 @@ function ThreadView(props: {
   // Size the box to its text whenever the draft loads or changes, not only while typing.
   useLayoutEffect(() => {
     const input = inputRef.current;
-    if (!input) return;
-    input.style.height = "auto";
-    input.style.height = `${Math.min(input.scrollHeight, 140)}px`;
+    if (input) fitPhoneComposer(input);
   }, [props.draft.text]);
   const working = Object.entries(props.working);
   const cut = Object.entries(props.cut);

@@ -566,7 +566,7 @@ impl Host {
                 turn.read_outside = true;
             }
             let response =
-                (tools.reason)(profile.clone(), request.clone(), roots.clone()).await?;
+                self.personal_reason(tools, owner, &profile, request.clone(), roots.clone()).await?;
             let Some(call) = next_action(&response.text).or_else(|| (step < 7).then(|| queued_read_call(&response.text)).flatten()) else {
                 // The final reply keeps its actions. After a tool step the caller
                 // drops, and says so, any that others' text could have set or

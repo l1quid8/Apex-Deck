@@ -29,9 +29,10 @@ export async function workspaceFixture(t, prefix, { replyForPrompt } = {}) {
       response.setHeader('Content-Type', 'application/json');
       response.end(JSON.stringify({ data: [{ id: 'fixture-text', object: 'model' }] }));
     } else {
+      const reply = await replyForPrompt?.(Buffer.concat(chunks).toString('utf8')) ?? 'Recorded your project request.';
+      if (reply instanceof Error) return response.writeHead(400).end(reply.message);
       response.setHeader('Content-Type', 'text/event-stream');
-      const reply = replyForPrompt?.(Buffer.concat(chunks).toString('utf8')) ?? 'Recorded your project request.';
-      response.end(`data: ${JSON.stringify({ choices: [{ delta: { content: JSON.stringify({ reply }) } }], usage: { prompt_tokens: 1, completion_tokens: 1 } })}\n\ndata: [DONE]\n\n`);
+      response.end(`data: ${JSON.stringify({ choices: [{ delta: { content: JSON.stringify(typeof reply === 'string' ? { reply } : reply) } }], usage: { prompt_tokens: 1, completion_tokens: 1 } })}\n\ndata: [DONE]\n\n`);
     }
   });
   t.after(async () => {
@@ -62,7 +63,7 @@ export async function workspaceFixture(t, prefix, { replyForPrompt } = {}) {
       state.client = client; state.hostId = welcome.host_id;
       return client;
     };
-    state.start = async () => {
+    state.start = async ({ connect = true } = {}) => {
       fs.rmSync(path.join(data, 'daemon.json'), { force: true });
       state.exit = undefined; state.error = '';
       const binary = process.env.APEX_DAEMON_BIN ?? path.resolve('target/debug/apex-daemon-fixture');
@@ -74,7 +75,7 @@ export async function workspaceFixture(t, prefix, { replyForPrompt } = {}) {
         if (state.exit !== undefined) throw new Error(state.error);
         return fs.existsSync(path.join(data, 'daemon.json'));
       });
-      await state.connect();
+      if (connect) await state.connect();
     };
     hosts.push(state); await state.start(); return state;
   }

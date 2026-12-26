@@ -23,7 +23,7 @@ export function AssistantWorkingTurn({ lane, event, steps, queued, busy, thinkin
   const ref = lane.ref ?? { hostId: lane.assistant!.hostId, assistantId: lane.assistant!.id };
   const look = assistantAppearance(ref, lane.assistant?.look);
   const active = event.state === 'processing' && !lane.offline;
-  const doing = lane.offline ? 'Waiting for connection' : active ? `${lane.name} is working…` : `${lane.name} is waiting…`;
+  const doing = lane.offline ? 'Waiting for connection' : active ? `${lane.name} is working…` : lane.queueMessage ? 'Accepted · Queued' : `${lane.name} is waiting…`;
   return <PhoneWorkingTurn name={lane.name} doing={doing} open={open} progressId={progressId}
     stepCount={active ? steps.length : 0} onToggle={() => setOpen(!open)} asking={!active} onStop={onStop} stopDisabled={busy || lane.offline}
     thinkingIndicator={thinkingIndicator} activity={steps.at(-1)} runKey={`assistant:${ref.hostId}:${ref.assistantId}:${event.id}`}

@@ -122,11 +122,13 @@ export function moveAlfredDraftMachine(fromId: string, toId: string): void {
 
 /** Unpairing a machine, connected or not, removes every Alfred draft saved
  * under any Host id it ever answered as, and forgets those ids. */
-export function discardAlfredTextDraftsForMachine(machineId: string, liveHostId?: string): void {
+export function discardAlfredTextDraftsForMachine(machineId: string, liveHostId?: string): string[] {
   const all = readMachineHosts();
   const { [machineId]: known = [], ...rest } = all;
-  discardAlfredTextDraftsForHosts([machineId, liveHostId ?? '', ...known]);
+  const verified = liveHostId ? [...known, liveHostId] : known;
+  discardAlfredTextDraftsForHosts([machineId, ...verified]);
   if (machineId in all) writeMachineHosts(rest);
+  return verified;
 }
 
 /** Unpairing a machine removes every saved Alfred draft for it: on disk, in

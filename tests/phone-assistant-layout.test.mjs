@@ -10,9 +10,9 @@ import { runElectronScenario } from './helpers/electron-test.mjs';
 test('phone assistant fits narrow and keyboard viewports with reachable message actions and one send', {timeout:120000}, async () => {
   const temp=fs.mkdtempSync(path.join(os.tmpdir(),'phone-assistant-layout-'));
   const html=`<html><meta name="viewport" content="width=device-width,initial-scale=1"><body><div id="root"></div><script type="module">
-    import React from 'react';import {createRoot} from 'react-dom/client';
+    import React from 'react';import {createRoot} from 'react-dom/client';import {flushSync} from 'react-dom';
     import {setAssistantComposerField} from '/src/assistantComposerDrafts.ts';import '/src/styles.css';import '/src/clay-theme.css';import '/src/thinkingGlyph.css';import '/src/assistant-workspace.css';import {ApexAgentAll} from '/src/ApexAgentAll.tsx';import '/src/phone/phone.css';
-    const f=window.fixture={sent:[],reactions:[],stopped:[],phone:true};f.setPlan=()=>setAssistantComposerField('layout-test','planOn',true);
+    const f=window.fixture={sent:[],reactions:[],stopped:[],phone:true,flushSync};f.setPlan=()=>setAssistantComposerField('layout-test','planOn',true);
     const personal={name:'Alfred',hostName:'MacBook Pro with a long destination name',offline:false,
       assistant:{id:'a',name:'Alfred',hostId:'mac',revision:1,allowedFolders:[],tasks:[],messages:[
         {id:'m1',role:'human',kind:'message',at:Date.now()-60000,text:'Check these changes for me.'},
@@ -34,7 +34,7 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
       f.render();
     };
     const root=createRoot(document.getElementById('root'));
-    f.render=()=>root.render(React.createElement('div',{className:f.phone?'ph-app':f.embedded?'assistant-workspace':''},React.createElement('div',{className:'apex-agent-backdrop'},React.createElement(ApexAgentAll,{voiceBackend:f.embedded?f.backend:undefined,embedded:f.embedded,phone:f.phone,phoneTab:f.phoneTab,draftKey:'layout-test',taskContext:f.taskContext,workspaces:[],monitors:[],personal,onReply:async()=>{},onMutate:async()=>{},onSetUp(){},onClose(){},onReact:async(...args)=>f.reactions.push(args),saveAttachment:async(_lane,name)=>'/attachments/'+name}))));
+    f.render=()=>root.render(React.createElement('div',{className:f.phone?'ph-app':f.embedded?'assistant-workspace':''},React.createElement('div',{className:'apex-agent-backdrop'},React.createElement(ApexAgentAll,{phoneAssistantBackend:f.online?f.backend:undefined,voiceBackend:f.embedded?f.backend:undefined,embedded:f.embedded,phone:f.phone,phoneTab:f.phoneTab,focusTask:f.focusTask,key:f.instance,clearedAt:f.clearedAt,draftKey:'layout-test',taskContext:f.taskContext,workspaces:[],monitors:[],personal,onReply:async()=>{},onMutate:async()=>{},onSetUp(){},onClose(){},onReact:async(...args)=>f.reactions.push(args),saveAttachment:async(_lane,name)=>'/attachments/'+name}))));
     f.render();
   </script></body></html>`;
   const server=await createServer({cacheDir:path.join(temp,'cache'),logLevel:'error',server:{port:0},plugins:[{name:'assistant-layout-fixture',configureServer(server){server.middlewares.use('/assistant-layout',async(_req,res)=>{res.setHeader('Content-Type','text/html');res.end(await server.transformIndexHtml('/assistant-layout',html));});}}]});
@@ -275,6 +275,123 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         await wait(()=>!!document.querySelector('[data-message-id="newest-reply"]'));
         assert.ok(await run(()=>{const list=document.querySelector('.apex-agent-tabpanel');return list.scrollHeight-list.clientHeight-list.scrollTop<=2;}),'a new send returns to the newest reply');
 
+        await resize(402,554);
+        const reconnect=await run(async()=>{
+          const f=window.fixture, panel=document.querySelector('.apex-agent-tabpanel');
+          const input=document.querySelector('textarea'), form=input.form;
+          const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+          const states=[];
+          const measure=stage=>{
+            const last=document.querySelector('[data-message-id="newest-reply"] article');
+            const box=document.querySelector('.apex-agent-all-composer').getBoundingClientRect();
+            const active=document.querySelector('textarea');
+            states.push({stage,stable:panel.isConnected&&active===input&&active.form===form,
+              focused:document.activeElement===active,value:active.value,caret:active.selectionStart,
+              gap:box.top-last.getBoundingClientRect().bottom,height:box.height,top:panel.scrollTop,
+              field:active.offsetHeight,scrollHeight:panel.scrollHeight,
+              status:form.querySelector('[role="status"].alfred-offline')?.innerText});
+          };
+          const route=async(online,home=true)=>{
+            f.online=online;
+            f.personal.offline=!online;
+            f.personal.home=home?async()=>({}):undefined;
+            f.flushSync(f.render);
+            await frame();
+          };
+          document.documentElement.setAttribute('data-keyboard','');
+          await route(false);
+          input.focus();
+          f.type('Short draft');
+          await frame();
+          measure('legacy');
+          input.setSelectionRange(3,3);
+          await route(true);
+          measure('connected');
+          f.type('Follow up on the previous reply. '.repeat(6));
+          await frame();
+          measure('expanded');
+          f.type(input.value+'x');
+          await frame();
+          measure('continued');
+          f.personal.queueMessage=f.personal.send;
+          await route(false);
+          measure('disconnected');
+          delete f.personal.queueMessage;
+          await route(true,false);
+          measure('checking host');
+          panel.dispatchEvent(new WheelEvent('wheel',{bubbles:true}));
+          panel.scrollTop=360;
+          panel.dispatchEvent(new Event('scroll'));
+          await frame();
+          measure('reading');
+          await route(true);
+          measure('resumed');
+          await route(false,false);
+          f.personal.offline=false;
+          f.type('');
+          f.render();
+          document.documentElement.removeAttribute('data-keyboard');
+          await frame();
+          panel.scrollTop=panel.scrollHeight;
+          await frame();
+          return states;
+        });
+        for(const state of reconnect) {
+          assert.ok(state.stable&&state.focused,'reconnect preserves focus and the chat nodes '+JSON.stringify(state));
+          const long='Follow up on the previous reply. '.repeat(6);
+          assert.equal(state.value,['legacy','connected'].includes(state.stage)?'Short draft':state.stage==='expanded'?long:long+'x');
+          assert.equal(state.status,state.stage==='legacy'?'Offline':state.stage==='disconnected'?'Offline · Messages queue here':undefined,'show current delivery state in the open chat at '+state.stage);
+          if(!['reading','resumed'].includes(state.stage)) assert.ok(state.gap>=-1&&state.gap<30,'latest reply above composer '+JSON.stringify(state));
+        }
+        const {connected,expanded,continued,reading,resumed}=Object.fromEntries(reconnect.map(row=>[row.stage,row]));
+        assert.equal(connected.caret,3);
+        assert.ok(expanded.height>connected.height+40,'typing expands the composer');
+        assert.equal(expanded.field,140);
+        assert.equal(continued.height,expanded.height,'continued typing stays at the height limit');
+        assert.equal(continued.scrollHeight,expanded.scrollHeight);
+        assert.ok(Math.abs(continued.top-expanded.top)<1,'another keystroke preserves the scroll offset');
+        assert.ok([reading,resumed].every(state=>Math.abs(state.top-360)<2),'reading position survives a capability change');
+
+        const saving=await run(async()=>{
+          const f=window.fixture, saved=f.personal.assistant, writes=[];
+          const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+          let release;
+          const gate=new Promise(resolve=>{release=resolve});
+          f.personal.configureWorkspace=async ({profile})=>{
+            writes.push(profile.access);
+            await gate;
+            f.personal.assistant={...saved,profile,revision:saved.revision+1};
+            return f.personal.assistant;
+          };
+          f.personal.assistant={...saved,profile:{access:'ask',backend:{kind:'agent',tool:'codex',model:'fixture'}}};
+          f.personal.home=async()=>({});
+          f.online=true;
+          f.flushSync(f.render);
+          document.querySelector('.al-pill').click();
+          await frame();
+          const pick=label=>Array.from(document.querySelectorAll('.al-access [role=radio]')).find(e=>e.textContent===label).click();
+          pick('Read only');
+          await frame();
+          pick('Ask first');
+          await frame();
+          f.online=false;
+          f.flushSync(f.render);
+          release();
+          await frame();
+          f.online=true;
+          f.flushSync(f.render);
+          await frame();
+          const notice=document.querySelector('.al-home-toast .al-toast-box[data-problem]');
+          const status={writes,notice:!!notice,undo:!!notice?.querySelector('.al-toast-undo'),
+            saved:f.personal.assistant.profile.access,shown:document.querySelector('.al-pill span:last-of-type').textContent};
+          Object.assign(f.personal,{assistant:saved,home:undefined,configureWorkspace:undefined});
+          f.online=false;
+          f.flushSync(f.render);
+          await frame();
+          return status;
+        });
+        assert.deepEqual(saving,{writes:['read'],notice:true,undo:false,saved:'read',shown:'Read only'},'an interrupted setting prompts a check and never replays the queued change');
+
         // Landscape Alfred + menu stays inside the viewport, clear of the header, and does not raise the keyboard on tap.
         await resize(874,402);
         await run(()=>{document.querySelector('textarea').focus();document.querySelector('.composer-plus').click();});
@@ -469,6 +586,48 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         assert.equal(await run(()=>document.querySelector('textarea').value),'Keep this draft');
         await run(()=>{window.fixture.personal.assistant.events[0].state='received';window.fixture.render()});
         await wait(()=>document.querySelector('.working-line.quiet .working-status')?.textContent==='Queued');
+        await run(()=>{window.fixture.personal.queueMessage=async()=>{};window.fixture.render()});
+        await wait(()=>document.querySelector('.working-line.quiet .working-status')?.textContent==='Accepted · Queued');
+        await run(()=>{
+          const f=window.fixture;
+          f.deliveryActions=[];
+          f.originalShell=window.apexDeck;
+          window.apexDeck={...f.originalShell,clipboard:{writeText:async text=>{f.copied=text}}};
+          f.personal.delivery={
+            pending:[{id:'old',text:'An earlier message',state:'review',problem:'Check this message.',shareOnRemove:'discarded'}],
+            retry:id=>f.deliveryActions.push(['retry',id]),
+            discard:id=>{if (!f.canDiscard) throw Error('storage'); f.deliveryActions.push(['discard',id]);},
+          };
+          f.deliveryClick=label=>[...document.querySelectorAll('.al-delivery button')].find(b=>b.textContent===label).click();
+          f.render();
+        });
+        await wait(()=>document.querySelector('.al-delivery [role=status]')?.textContent==='Needs review');
+        await run(()=>window.fixture.deliveryClick('Copy text'));
+        await wait(()=>document.querySelector('.al-delivery')?.textContent.includes('Copied'));
+        assert.equal(await run(()=>window.fixture.copied),'An earlier message');
+        await run(()=>window.fixture.deliveryClick('Retry same request'));
+        await run(()=>window.fixture.deliveryClick('Remove…'));
+        await wait(()=>document.querySelector('.al-delivery')?.textContent.includes('Keep'));
+        assert.match(await run(()=>document.querySelector('.al-delivery').textContent), /This also removes the shared items from Deck’s inbox/);
+        await run(()=>{window.fixture.personal.delivery.pending[0].shareOnRemove='return';window.fixture.render()});
+        await wait(()=>document.querySelector('.al-delivery').textContent.includes('The shared items will return to Deck’s inbox.'));
+        await run(()=>{
+          const f=window.fixture;
+          Object.assign(f.personal.delivery.pending[0],{shareOnRemove:'accepted',problem:'Accepted. Check device storage and remove the local copy.'});
+          f.render();
+        });
+        await wait(()=>document.querySelector('.al-delivery').textContent.includes('The machine already accepted this message.'));
+        assert.match(await run(()=>document.querySelector('.al-delivery').textContent), /clears the shared items from Deck’s inbox without sending them again/);
+        await run(()=>window.fixture.deliveryClick('Keep'));
+        assert.deepEqual(await run(()=>window.fixture.deliveryActions),[['retry','old']]);
+        await run(()=>window.fixture.deliveryClick('Remove…'));
+        await wait(()=>document.querySelector('.al-delivery')?.textContent.includes('Remove from queue'));
+        await run(()=>window.fixture.deliveryClick('Remove from queue'));
+        await wait(()=>!!document.querySelector('.al-delivery [role=alert]'));
+        await run(()=>{window.fixture.canDiscard=true;window.fixture.deliveryClick('Remove from queue')});
+        assert.deepEqual(await run(()=>window.fixture.deliveryActions),[['retry','old'],['discard','old']]);
+        assert.equal(await run(()=>document.querySelector('textarea').value),'Keep this draft');
+        await run(()=>{window.apexDeck=window.fixture.originalShell;delete window.fixture.personal.delivery;window.fixture.render()});
         assert.equal(await run(()=>document.querySelectorAll('.working-line-companion, .bot-row > .identicon.working').length),0);
         assert.equal(await run(()=>document.querySelectorAll('.working-line.quiet .working-dots i').length),3);
         assert.equal(await run(()=>document.querySelector('.working-right .bubble-stop').disabled),false);
@@ -479,6 +638,174 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         assert.equal(await run(()=>document.querySelector('.working-right .bubble-stop').disabled),true);
         await run(()=>{window.fixture.personal.assistant.events=[];window.fixture.render()});
         await wait(()=>!document.querySelector('.working-line .bubble-stop'));
+
+        await resize(393,852);
+        await run(()=>{
+          const f=window.fixture;
+          f.phone=f.phoneTab=true;f.embedded=false;
+          f.history=Array.from({length:501},(_,i)=>({id:'page-'+i,role:'assistant',kind:'chat',at:i+1,text:'Saved reply '+i}));
+          f.personal.assistant={...f.personal.assistant,hostId:'paged-1'};
+          f.setTranscript(f.history.slice(0,50),[]);
+          f.topOf=id=>document.querySelector('[data-message-id="page-'+id+'"] > article').getBoundingClientRect().top;
+          f.readEarlier=()=>{
+            const list=document.querySelector('.apex-agent-tabpanel');
+            list.dispatchEvent(new WheelEvent('wheel',{bubbles:true}));list.scrollTop=0;list.dispatchEvent(new Event('scroll'));
+          };
+          f.more=()=>document.querySelector('.al-retained-history button').click();
+          f.pageAndReopen=()=>{
+            f.flushSync(f.more);
+            const afterPaging=f.topOf(416);
+            f.focusTask=null;f.instance='reopen';
+            f.flushSync(f.render);
+            return {afterPaging,afterReopen:f.topOf(416)};
+          };
+        });
+        await wait(()=>!!document.querySelector('[data-message-id="page-49"]'));
+        const countRows=()=>document.querySelectorAll('.assistant-entry-group').length;
+        const earlierLabel=()=>document.querySelector('.al-retained-history button')?.textContent.trim();
+        assert.equal(await run(countRows),50);
+        assert.equal(await run(earlierLabel),undefined);
+        await run(()=>window.fixture.setTranscript(window.fixture.history.slice(0,51),[]));
+        await wait(()=>!!document.querySelector('[data-message-id="page-50"]'));
+        assert.equal(await run(earlierLabel),'Show 1 earlier message');
+        assert.equal(await run(countRows),50);
+        await run(()=>window.fixture.setTranscript(window.fixture.history.slice(0,500),[]));
+        await wait(()=>!!document.querySelector('[data-message-id="page-499"]'));
+        assert.equal(await run(countRows),50);
+        assert.equal(await run(earlierLabel),'Show 50 earlier messages');
+        assert.match(await run(()=>document.querySelector('.al-retained-history').textContent),/up to 500 recent messages/);
+        const previousTop=await run(()=>{const f=window.fixture;f.readEarlier();return f.topOf(450)});
+        await run(()=>window.fixture.more());
+        await wait(()=>!!document.querySelector('[data-message-id="page-400"]'));
+        assert.equal(await run(countRows),100);
+        const nextTop=await run(()=>window.fixture.topOf(450));
+        assert.ok(Math.abs(nextTop-previousTop)<2,'prepending preserves the reading position '+JSON.stringify({previousTop,nextTop}));
+        await run(()=>{
+          const f=window.fixture;
+          f.personal.ref={hostId:'paged-1',assistantId:'a'};
+          f.cached=f.personal.assistant;
+          f.personal.assistant=null;f.personal.offline=true;f.personal.problem='Connecting';
+          f.instance='phone-reopen';f.render();
+        });
+        await wait(()=>!document.querySelector('[data-message-id="page-450"]'));
+        await run(()=>{
+          const f=window.fixture;
+          const list=document.querySelector('.apex-agent-tabpanel');
+          list.dispatchEvent(new Event('scroll'));
+          f.personal.assistant=f.cached;f.personal.offline=false;f.personal.problem=undefined;f.render();
+        });
+        await wait(()=>!!document.querySelector('[data-message-id="page-499"]'));
+        assert.equal(await run(countRows),100,'reconnecting the phone keeps its page');
+        assert.ok(Math.abs(await run(()=>window.fixture.topOf(450))-previousTop)<2,'the phone restores the saved position after loading its assistant');
+        await run(()=>window.fixture.setTranscript(window.fixture.history.slice(1),[]));
+        await wait(()=>!!document.querySelector('[data-message-id="page-500"]'));
+        assert.equal(await run(countRows),101);
+        assert.ok(Math.abs(await run(()=>window.fixture.topOf(450))-previousTop)<2,'live replies keep the same first row');
+        await run(()=>{
+          const f=window.fixture;
+          f.history[420].taskId='removed';
+          f.history[370].taskId='purged';
+          f.personal.assistant={...f.personal.assistant,tasks:[{id:'removed',deletedAt:1,status:'done',receipts:[]}],purgedDelegatedTaskIds:['purged']};
+          f.setTranscript(f.history.slice(1),[]);
+        });
+        await wait(()=>!document.querySelector('[data-message-id="page-420"]'));
+        await run(()=>{window.fixture.readEarlier();window.fixture.more()});
+        await wait(()=>!!document.querySelector('[data-message-id="page-360"]'));
+        assert.equal(await run(()=>document.querySelectorAll('[data-message-id="page-370"],[data-message-id="page-420"]').length),0);
+        const readingTop=await run(()=>window.fixture.topOf(401));
+        await run(()=>{
+          const f=window.fixture;
+          const ids=[...document.querySelectorAll('.assistant-entry-group')].map(el=>el.dataset.messageId);
+          f.setTranscript(f.history.filter(m=>m.id!==ids[0]&&m.id!==ids[5]).slice(1),[]);
+        });
+        await wait(()=>document.querySelectorAll('.assistant-entry-group').length===148);
+        assert.ok(Math.abs(await run(()=>window.fixture.topOf(401))-readingTop)<2,'discarding a page cursor keeps the visible article in place');
+        await run(()=>{
+          const f=window.fixture;
+          const list=document.querySelector('.apex-agent-tabpanel');
+          list.scrollTop=list.scrollHeight;list.dispatchEvent(new Event('scroll'));
+        });
+        await wait(()=>document.querySelectorAll('.assistant-entry-group').length===50);
+        const bottomGap=await run(()=>{
+          const f=window.fixture;
+          f.instance='at-bottom';f.flushSync(f.render);
+          const list=document.querySelector('.apex-agent-tabpanel');
+          return list.scrollHeight-list.clientHeight-list.scrollTop;
+        });
+        assert.ok(Math.abs(bottomGap)<2,'returning at the latest reply stays pinned');
+        await run(()=>{
+          const f=window.fixture;
+          f.history[410]={...f.history[410],kind:'approval',role:'system',taskId:'closed'};
+          f.setTranscript(f.history.slice(1),[]);
+        });
+        await wait(()=>!!document.querySelector('[data-message-id="page-500"]'));
+        assert.equal(await run(countRows),50,'a historical approval with no live decision does not pin the page open');
+        await run(()=>{
+          const f=window.fixture;
+          f.personal.assistant={...f.personal.assistant,conversationFrom:425};f.render();
+        });
+        await wait(()=>!document.querySelector('[data-message-id="page-360"]'));
+        assert.equal(await run(countRows),50);
+        assert.equal(await run(earlierLabel),'Show 26 earlier messages');
+        await run(()=>{window.fixture.readEarlier();window.fixture.more()});
+        await wait(()=>!!document.querySelector('[data-message-id="page-425"]'));
+        assert.equal(await run(countRows),76);
+        assert.equal(await run(earlierLabel),undefined);
+        await run(()=>{
+          const f=window.fixture;
+          f.phone=f.phoneTab=false;f.embedded=true;
+          f.personal.assistant={...f.personal.assistant,hostId:'paged-2',tasks:[],purgedDelegatedTaskIds:[]};
+          f.render();
+        });
+        await wait(()=>document.querySelectorAll('.assistant-workspace .assistant-entry-group').length===50);
+        assert.equal(await run(earlierLabel),'Show 26 earlier messages');
+        await run(()=>{const f=window.fixture;f.focusTask={key:'page-427',nonce:27};f.render()});
+        await wait(()=>!!document.querySelector('[data-message-id="page-427"] > article.is-highlighted'));
+        assert.equal(await run(()=>getComputedStyle(document.querySelector('[data-message-id="page-427"] > article')).animationName),'msg-highlight');
+        await run(()=>{window.fixture.focusTask=null;window.fixture.render()});
+        await run(()=>{
+          const f=window.fixture;
+          const messages=f.personal.assistant.messages.map(m=>m.id==='page-500'?{...m,text:'Expanded last reply. '.repeat(24)}:m);
+          f.setTranscript(messages,[]);
+        });
+        await wait(()=>document.querySelector('[data-message-id="page-500"]')?.textContent.includes('Expanded last reply.'));
+        await run(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+        assert.equal(await run(countRows),74);
+        assert.ok(await run(()=>{
+          const row=document.querySelector('[data-message-id="page-427"] > article').getBoundingClientRect();
+          const panel=document.querySelector('.apex-agent-tabpanel').getBoundingClientRect();
+          return row.bottom>panel.top && row.top<panel.bottom;
+        }),'the older reply is visible after opening it from Work');
+        await run(()=>{
+          const f=window.fixture;
+          f.personal.ref={hostId:'paged-2',assistantId:'b'};
+          f.personal.assistant={...f.personal.assistant,id:'b',tasks:[{id:'approve',goal:'Review',updatedAt:427,receipts:[],status:'needsYou',decision:{id:'d',status:'open',kind:'command',prompt:'Earlier decision'}}]};
+          f.history[426]={...f.history[426],taskId:'approve',kind:'approval',role:'system'};
+          f.setTranscript(f.history.slice(1),[]);
+        });
+        await wait(()=>!!document.querySelector('[data-task-id="approve"]'));
+        assert.equal(await run(earlierLabel),'Show 1 earlier message');
+        await run(()=>{const f=window.fixture;f.focusTask={key:JSON.stringify(['personal','paged-2','b','approve']),nonce:28};f.render()});
+        await wait(()=>!!document.querySelector('[data-task-id="approve"] > article.is-highlighted'));
+        await run(()=>{
+          const f=window.fixture;
+          f.personal.assistant={...f.personal.assistant,id:'c',tasks:[],conversationFrom:0};
+          f.personal.ref={hostId:'paged-2',assistantId:'c'};
+          f.focusTask={key:'page-416',nonce:29};f.render();
+        });
+        await wait(()=>!!document.querySelector('[data-message-id="page-416"] > article.is-highlighted'));
+        const focusedTop=await run(()=>{const f=window.fixture;f.readEarlier();return f.topOf(416)});
+        const restored=await run(()=>window.fixture.pageAndReopen());
+        const positions=JSON.stringify({focusedTop,...restored});
+        assert.ok(Math.abs(restored.afterPaging-focusedTop)<2,'a handled focus does not block paging '+positions);
+        assert.ok(Math.abs(restored.afterReopen-focusedTop)<2,'the saved page and reading position restore together '+positions);
+        assert.ok(await run(()=>!!document.querySelector('[data-message-id="page-366"]')&&!document.querySelector('article.is-highlighted')));
+        await run(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+        assert.ok(Math.abs(await run(()=>window.fixture.topOf(416))-focusedTop)<2,'the saved position remains stable after layout');
+        await run(()=>{const f=window.fixture;f.clearedAt=480;f.render()});
+        await wait(()=>document.querySelectorAll('.assistant-entry-group').length===21);
+        assert.equal(await run(earlierLabel),undefined);
+        assert.equal(await run(()=>document.querySelector('textarea').value),'Keep this draft');
         win.destroy();app.exit(0);
       }catch(error){console.error(error.stack);app.exit(1);}});
     `);
