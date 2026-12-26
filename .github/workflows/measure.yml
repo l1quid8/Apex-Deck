@@ -3,7 +3,7 @@ on: { push: { branches: ["measure/**"] } }
 permissions: { contents: read }
 jobs:
   whole:
-    strategy: { fail-fast: false, matrix: { os: [macos-26], threads: [14] } }
+    strategy: { fail-fast: false, matrix: { os: [macos-latest], threads: [14] } }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -11,6 +11,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: |
+          cargo test --locked -p apex-adapters --test mac_start_gate 2>&1 | tail -15 || true
+          echo "ABOVE: BEFORE THE FIX"
           cargo test --locked -p apex-adapters --test adapters --no-run --message-format=json > /tmp/o.json
           bin=$(grep -o '"executable":"[^"]*adapters-[^"]*"' /tmp/o.json | tail -1 | cut -d'"' -f4); echo "BIN $bin"
           cd crates/apex-adapters
@@ -26,3 +28,7 @@ jobs:
               if th.get('triggered'): print('FRAMES',[f.get('symbol') for f in th['frames'][:14]])
           P
           done
+          cd ../..; git apply gate.patch
+          cargo test --locked -p apex-adapters --test mac_start_gate 2>&1 | tail -15 || true
+          echo "ABOVE: AFTER THE FIX"
+          cargo test --locked -p apex-adapters --test adapters --lib 2>&1 | tail -12
