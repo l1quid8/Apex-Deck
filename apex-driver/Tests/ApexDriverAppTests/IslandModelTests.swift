@@ -124,6 +124,56 @@ struct IslandModelTests {
         }
     }
 
+    /// The Host may have acted on them already, so they mustn't wait in the box to be sent a second time.
+    @Test func wordsThatWentOutWithoutAnAnswerAreNotOfferedAgain() {
+        for end in Self.endsByItself {
+            var sent = live()
+            _ = sent.openText()
+            sent.updateDraft("send it")
+            #expect(sent.submitDraft() == [.text("send it")])
+            var never = sent, changed = sent
+            end(&sent)
+            #expect(sent.draft.isEmpty)
+            never.textWasNotSent()
+            end(&never)
+            #expect(never.draft == "send it", "these never left the Mac")
+            _ = changed.openText()
+            changed.updateDraft("send it to Sam")
+            end(&changed)
+            #expect(changed.draft == "send it to Sam", "these are new")
+        }
+    }
+
+    @Test func aWarningThatComesWhileTypingOrReviewingShowsAfterwards() {
+        let warning = ShelfMessage(.warn, "I couldn't check that click")
+        for held in [false, true] {
+            var typing = live()
+            if held { typing.tookOver(.pointer) }
+            _ = typing.openText()
+            typing.hostShelf(warning)
+            #expect(typing.shelf?.kind == .text)
+            _ = typing.dismissText()
+            #expect(typing.shelf == warning)
+            _ = typing.openText()
+            _ = typing.dismissText()
+            #expect(typing.shelf != warning, "once")
+        }
+        for outcome in [ConfirmOutcome.approved, .declined, .expired, .invalidated] {
+            var reviewing = live()
+            reviewing.confirmRequested(actionID: "a", message: .confirm("Click Export CSV in Safari"))
+            reviewing.hostShelf(warning)
+            #expect(reviewing.shelf?.kind == .confirm)
+            reviewing.confirmCleared(actionID: "a", outcome: outcome)
+            #expect(reviewing.shelf == warning)
+        }
+        var answered = live()
+        _ = answered.openText()
+        answered.hostShelf(warning)
+        answered.updateDraft("try again")
+        _ = answered.submitDraft()
+        #expect(answered.shelf == nil)
+    }
+
     /// They say nothing about the task at hand, so they don't take the place of its progress until the box is opened again.
     @Test func wordsLeftFromAnEndedSessionDoNotHideTheNextOnesProgress() {
         var model = live()
@@ -422,6 +472,19 @@ struct IslandModelTests {
         #expect(model.escape().isEmpty)
         #expect(model.phase == .ready)
         #expect(model.pendingConfirm == nil)
+    }
+
+    @Test func aStepThatCannotBeShownWholeCannotBeApproved() {
+        for screenTooSmall in [false, true] {
+            var model = live()
+            let words = screenTooSmall ? "Click Export CSV in Safari" : String(repeating: "x", count: ShelfMessage.maxConfirm + 1)
+            model.confirmRequested(actionID: "a", message: .confirm(words))
+            #expect(model.asks(about: "a") == screenTooSmall && !model.asks(about: "b") && !model.asks(about: nil))
+            if screenTooSmall { model.questionDoesNotFit() }
+            #expect(!model.asks(about: "a") && model.shelf == .tooLong && model.phase == .reviewing)
+            #expect(model.confirmApproved().isEmpty && model.phase == .reviewing)
+            #expect(model.escape().isEmpty && model.phase == .ready, "Esc still works")
+        }
     }
 
     @Test func muteKeepsAPendingCue() {

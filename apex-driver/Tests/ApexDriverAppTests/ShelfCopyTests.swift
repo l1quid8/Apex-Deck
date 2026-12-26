@@ -124,7 +124,7 @@ struct ShelfCopyTests {
 
     @Test func whatMustBeSeenIsCutBetweenWordsToFit() throws {
         let limit = ShelfMessage.maxWords
-        for (kind, cue) in Self.mustBeSeen {
+        for (kind, cue) in Self.mustBeSeen where kind != .confirm {
             func shown(_ words: String) throws -> String {
                 let message = try #require(ShelfMessage(kind, words, cue: cue).shown)
                 #expect(message.isValid && message.kind == kind && message.cue == cue && message.shown == message)
@@ -141,6 +141,20 @@ struct ShelfCopyTests {
             let pieces = ShelfMessage(kind, (0..<13).map { ShelfSpan.text("\($0) ") }, cue: cue)
             #expect(pieces.shown?.words == "0 1 2 3 4 5 6 7 8 9 10 11 12")
         }
+    }
+
+    /// Approving covers all of it, so all of it shows, or none of it can be approved.
+    @Test func aStepToApproveIsNeverShortened() throws {
+        let long = "Replace “" + String(repeating: "four ", count: 40) + "” with “five” in “Plan”?"
+        #expect(long.count > ShelfMessage.maxWords)
+        let shown = try #require(ShelfMessage.confirm(long).shown)
+        #expect(shown.words == long && shown.approvable && shown.isValid)
+        let pieces = ShelfMessage(.confirm, (0..<13).map { ShelfSpan.text("\($0) ") }, cue: ShelfMessage.confirmCue)
+        #expect(pieces.shown?.words == "0 1 2 3 4 5 6 7 8 9 10 11 12" && pieces.shown?.approvable == true)
+        let tooLong = try #require(ShelfMessage.confirm(String(repeating: "x", count: ShelfMessage.maxConfirm + 1)).shown)
+        #expect(tooLong == .tooLong && !tooLong.approvable && tooLong.isValid && tooLong.shown == tooLong)
+        #expect(!tooLong.spoken.contains("⌘"))
+        #expect(!ShelfMessage(.confirm, "Send it?", cue: ShelfMessage.escCue).isValid, "only for that sentence")
     }
 
     @Test func aMalformedMessageIsRefusedHoweverMuchItMatters() {

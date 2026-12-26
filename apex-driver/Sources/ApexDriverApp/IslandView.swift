@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// The Island itself. Two wings flanking the camera, one shelf under them.
@@ -14,7 +15,7 @@ struct IslandView: View {
 
     /// Fixed wings for the selected display, plus the shelf when open.
     private var contentHeight: CGFloat {
-        layout.stripHeight + (shelfOpen ? IslandLayout.shelfHeight : 0)
+        layout.stripHeight + (shelfOpen ? layout.openHeight : 0)
     }
 
     var body: some View {
@@ -42,7 +43,8 @@ struct IslandView: View {
         if controller.canBecomeKey {
             TextRow(controller: controller)
         } else if shelfOpen, let message = controller.shelf {
-            ShelfRow(message: message, controller: controller, finish: controller.finish, stripHeight: layout.stripHeight)
+            ShelfRow(message: message, controller: controller, finish: controller.finish, stripHeight: layout.stripHeight,
+                     height: layout.openHeight)
         }
     }
 
@@ -119,6 +121,22 @@ struct ShelfRow: View {
     var controller: IslandController?
     var finish: IslandFinish = .black
     var stripHeight: CGFloat = IslandLayout.barHeight
+    var height: CGFloat = IslandLayout.shelfHeight
+
+    /// How much taller the shelf must be to show all of a step to approve, at full size. It is measured a little narrower
+    /// than it is drawn, so that a line that breaks elsewhere still has room.
+    static func extraHeight(for message: ShelfMessage, shelfWidth: CGFloat) -> CGFloat {
+        guard message.kind == .confirm else { return 0 }
+        let cue = (message.cue ?? "") as NSString
+        let cueWidth = cue.size(withAttributes: [.font: NSFont.monospacedSystemFont(ofSize: 11, weight: .medium)]).width
+        let width = (shelfWidth - 36 - 8 - cueWidth.rounded(.up)) * 0.96
+        guard width > 0 else { return .infinity }
+        let lines = (message.words as NSString).boundingRect(
+            with: CGSize(width: width, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: NSFont.systemFont(ofSize: 13.5)]).height.rounded(.up)
+        return lines <= 34 ? 0 : lines + 14 - IslandLayout.shelfHeight
+    }
 
     /// Words with a dial are draggable; every other span stays plain text.
     private var hasDials: Bool {
@@ -150,9 +168,11 @@ struct ShelfRow: View {
                 .font(.system(size: 13.5, weight: .regular))
                 .foregroundStyle(.white.opacity(0.92))
                 // A question names its choices: two lines, a little smaller when it needs them.
-                .lineLimit(2)
-                .minimumScaleFactor(0.8)
+                // A step to approve is never shortened: the shelf is as tall as it needs.
+                .lineLimit(message.kind == .confirm ? nil : 2)
+                .minimumScaleFactor(message.kind == .confirm ? 1 : 0.8)
                 .truncationMode(.tail)
+                .fixedSize(horizontal: false, vertical: message.kind == .confirm)
                 .accessibilityLabel(message.spoken)
         }
     }
@@ -169,7 +189,7 @@ struct ShelfRow: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 18)
-        .frame(height: IslandLayout.shelfHeight)
+        .frame(height: height)
         .background(finish == .glass ? Color.clear : IslandView.ink)
         .overlay(alignment: .top) { Rectangle().fill(.white.opacity(finish.shelfDividerOpacity)).frame(height: 1) }
     }

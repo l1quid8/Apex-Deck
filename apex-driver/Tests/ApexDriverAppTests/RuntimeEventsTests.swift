@@ -113,7 +113,9 @@ struct RuntimeEventsTests {
 
     @Test func whatMustBeSeenIsShortenedAndChatterThatLongIsDropped() throws {
         let long = String(repeating: "word ", count: 60) + "end?"
-        for kind in [ShelfKind.confirm, .steer, .warn] {
+        guard case .event(.confirm(_, let step)) = sent(.confirm, long) else { Issue.record("the step was dropped"); return }
+        #expect(step.words == long && step.approvable, "a step to approve is never shortened")
+        for kind in [ShelfKind.steer, .warn] {
             let shown: ShelfMessage
             switch sent(kind, long) {
             case .event(.confirm(_, let message)), .event(.shelf(let message)): shown = message

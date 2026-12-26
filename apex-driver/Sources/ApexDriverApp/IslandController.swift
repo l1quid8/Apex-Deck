@@ -424,13 +424,31 @@ final class IslandController {
             auxiliary(.islandRects(rects))
             panelUpdate = auxiliaryChain
         }
+        // The Host takes ⌘↵ for a step only once all of it is on screen. This goes out again with every redraw while the
+        // step waits, since an event on its way can drop one.
+        if presented, !rects.isEmpty, let id = model.pendingActionID, model.asks(about: id) {
+            auxiliary(.islandRects(rects, panelID: id))
+        }
         guard presented, !rects.isEmpty, model.phase == .acting,
               let id = approvedPanelID, model.shelf?.panelID == id else { return }
         approvedPanelID = nil
         auxiliary(.islandRects(rects, panelID:id))
     }
 
+    /// The Island with room for all of a step to approve. On a screen without that room the step can't be approved.
+    func fitQuestion(in layout: IslandLayout) -> IslandLayout {
+        guard let shelf = model.shelf, shelf.kind == .confirm else { return layout }
+        func room(for message: ShelfMessage) -> IslandLayout? {
+            layout.growing(by: ShelfRow.extraHeight(for: message, shelfWidth: layout.shelf.width))
+        }
+        if let fits = room(for: shelf) { return fits }
+        model.questionDoesNotFit()
+        return room(for: .tooLong) ?? layout
+    }
+
     @ObservationIgnored private var approvedPanelID: String?
+    /// How many typed instructions had gone out before the one now being sent.
+    @ObservationIgnored private var textsBefore: Int?
     @ObservationIgnored private var lastRects: [[Int]] = []
     @ObservationIgnored private var panelRevision: UInt64 = 0
     @ObservationIgnored private var panelUpdate: Task<Void, Never>?
@@ -443,6 +461,7 @@ final class IslandController {
         work?.cancel()
         work = nil
         busy = false
+        model.textWasNotSent()
     }
     @ObservationIgnored private var auxiliaryChain: Task<Void, Never>?
     // The audio gate drops future transcripts. Also invalidate speech still
@@ -484,8 +503,8 @@ final class IslandController {
             guard !Task.isCancelled, self?.attempt == id else { return }
             switch command {
             case .islandRects(_, let id?):
-                guard let self, self.panelRevision == revision, self.model.phase == .acting,
-                      self.model.shelf?.panelID == id else { return }
+                guard let self, self.panelRevision == revision, self.model.asks(about: id)
+                    || self.model.phase == .acting && self.model.shelf?.panelID == id else { return }
             case .onset, .goal:
                 guard let self, self.attempt == id, generation == self.speechGeneration,
                       !self.model.muted, !self.model.canBecomeKey else { return }
@@ -703,6 +722,9 @@ final class IslandController {
     private func release() {
         attempt = UUID()
         runtime?.stop()
+        // Nothing goes out after that, so what hasn't by now never will.
+        if let textsBefore, runtime?.textsSent == textsBefore { model.textWasNotSent() }
+        textsBefore = nil
         runtime = nil
         voice.end()
         auxiliaryChain?.cancel()
@@ -798,7 +820,9 @@ final class IslandController {
         case .resume: command = .resume
         case .mute: command = .mute
         case .unmute: command = .unmute
-        case .text(let text): command = .text(text)
+        case .text(let text):
+            command = .text(text)
+            textsBefore = runtime?.textsSent
         case .continueDriving: command = .continueDriving
         }
         guard let runtime, !busy else { stop(); return }
@@ -916,6 +940,7 @@ final class IslandController {
                 self.busy = false
                 self.work = nil
                 // Preserve the unsent draft and the incoming takeover/cue.
+                self.model.textWasNotSent()
                 self.refresh()
                 if self.deferredMute {
                     self.deferredMute = false

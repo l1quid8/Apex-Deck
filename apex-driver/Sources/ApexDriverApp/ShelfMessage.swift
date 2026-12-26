@@ -41,6 +41,12 @@ struct ShelfMessage: Equatable, Sendable {
 
     static let confirmCue = "⌘↵ · Esc"
     static let maxWords = 160
+    /// A step to approve is shown whole or not at all, so the shelf grows for it. A typed instruction can't be longer.
+    static let maxConfirm = 1200
+    static let escCue = "Esc"
+    /// In place of a step that can't be shown whole. It can't be approved, because what it does was never seen.
+    static let tooLong = ShelfMessage(.confirm, "This is too long to show here. Press Esc to skip it.", cue: escCue)
+    var approvable: Bool { kind == .confirm && cue == Self.confirmCue }
     static let maxSpans = 12
 
     let kind: ShelfKind
@@ -74,8 +80,9 @@ struct ShelfMessage: Equatable, Sendable {
     /// A message is drawn only when it is worth a row.
     var isValid: Bool {
         let words = words.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !words.isEmpty, words.count <= Self.maxWords, spans.count <= Self.maxSpans else { return false }
-        if kind == .confirm { return cue == Self.confirmCue }
+        guard !words.isEmpty, words.count <= (kind == .confirm ? Self.maxConfirm : Self.maxWords),
+              spans.count <= Self.maxSpans else { return false }
+        if kind == .confirm { return cue == Self.confirmCue || self == Self.tooLong }
         return cue == nil
     }
 
@@ -83,7 +90,12 @@ struct ShelfMessage: Equatable, Sendable {
     /// for how it reads or how long it is: the helper may already be listening for the ⌘↵ of a step nobody saw.
     var shown: ShelfMessage? {
         switch kind {
-        case .confirm, .steer, .warn:
+        case .confirm:
+            guard cue != nil else { return nil }
+            let message = isValid ? self : ShelfMessage(kind, words.trimmingCharacters(in: .whitespacesAndNewlines), cue: cue)
+            if message.isValid { return message }
+            return cue == Self.confirmCue && message.words.count > Self.maxConfirm ? Self.tooLong : nil
+        case .steer, .warn:
             let message = isValid ? self : ShelfMessage(kind, Self.shortened(words), cue: cue)
             return message.isValid ? message : nil
         case .status, .text: return isValid && !hasCodeyText ? self : nil

@@ -450,8 +450,7 @@ impl Ctx {
         self.cancel_resume();
         let (gen, begun) = {
             let core = self.core.lock().unwrap();
-            // A question waits for the person's words. Going on would take it off the shelf unanswered.
-            if !core.plan.unfinished() || core.plan.waiting() || core.resumes >= MAX_RESUMES {
+            if !core.goes_on_alone() || core.resumes >= MAX_RESUMES {
                 return;
             }
             (core.planning_generation, core.begun)
@@ -934,7 +933,7 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                 let due = {
                     let mut core = ctx.core.lock().unwrap();
                     let due = state.phase == Phase::Ready && ctx.resume_id == id && core.planning_generation == gen && core.cue.is_none()
-                        && core.plan.unfinished() && !core.plan.waiting();
+                        && core.goes_on_alone();
                     core.resumes += u32::from(due);
                     due
                 };

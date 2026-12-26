@@ -2754,6 +2754,39 @@ mod live {
         assert!(unexpected.is_empty(),"Unexpected requests: {unexpected:?}");
     }
 
+    /// These say which document or which words they mean. The planner can't prove either, so it never gets them.
+    #[tokio::test]
+    async fn an_edit_of_one_document_that_cannot_be_proven_ends_there() {
+        for request in ["In the schedule, replace “Monday” with “Friday”.", "In the document headed “Notes”, replace “Dawn” with “Dusk”.",
+            "With a word selected, replace the selected text with “ready”.", "With “Notes” on the first line, add “Next” on a new line below.",
+            "In a blank document, type “New title”."] {
+            for mode in ["ref", "extra", "missing", "fallback", "refused", "no_window"] {
+                let d = decider(|_,r| Ok(finish(view_of(r))), false);
+                let helper: Arc<Reply> = Arc::new(move |m,p| {
+                    if m == "driver/target" && mode == "no_window" { return Some(json!({"__error":"no_window"})); }
+                    if m == "driver/observe" && p["native_action"] == "document" && mode != "fallback" {
+                        if mode == "refused" { return Some(json!({"__error":"target_changed"})); }
+                        let mut read = json!({"native_kind":"document","native_ref":"e2","view":p["view"]});
+                        if p["view"] == 2 {
+                            if mode == "ref" { read["native_ref"] = json!("e1"); }
+                            if mode == "extra" { read["value"] = json!("test"); }
+                            if mode == "missing" { return Some(json!({})); }
+                        }
+                        return Some(read);
+                    }
+                    default_reply(m,p)
+                });
+                let mut r = rig(d.clone(), Level::Supervised, true, helper, |p| { with_vision(true)(p); p.deps.general = true; }).await;
+                r.autopilot.store(true, Ordering::SeqCst);
+                goal(&mut r.app, request).await;
+                r.app.goal_over().await;
+                sleep(Duration::from_millis(50)).await;
+                assert_eq!((d.calls.load(Ordering::SeqCst), r.count("driver/act")), (0, 0), "{request} {mode}");
+                assert!(r.core.lock().unwrap().goal.is_none(), "{request} {mode}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn document_commands_require_two_equivalent_reads_and_one_native_act() {
         for (request, operation) in [
@@ -7486,6 +7519,79 @@ mod live {
             std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/apexdriver/fixtures/c2-host-requests.jsonl"), &produced).unwrap();
         }
         assert_eq!(FIXTURE, produced, "C2 requests drifted: regenerate with APEX_WRITE_FIXTURES=1");
+    }
+
+    /// A helper that takes no ⌘↵ until it hears that the question is on screen.
+    fn waiting_helper() -> Arc<Reply> {
+        Arc::new(|m, p| match m {
+            "driver/cue" if p["await_shown"] == true => Some(json!({"pending":true,"waits":true})),
+            _ => default_reply(m, p),
+        })
+    }
+    fn told(r: &Rig) -> Vec<String> {
+        r.log.lock().unwrap().iter().filter(|(m, p)| m == "driver/cue" && p["shown"] == true)
+            .map(|(_, p)| p["action_id"].as_str().unwrap().to_string()).collect()
+    }
+    async fn draws(r: &mut Rig, id: &str) {
+        r.app.send("island_rects", json!({"rects":[[10,20,300,40]],"panel_id":id})).await;
+        r.app.until(|v| v["state"].is_string()).await;
+        sleep(Duration::from_millis(30)).await;
+    }
+
+    #[tokio::test]
+    async fn the_helper_hears_that_a_question_is_on_screen_only_from_the_app() {
+        let mut r = rig(decider(|n, r| click_then_finish(n % 2, r), false), Level::Supervised, true, waiting_helper(), |_| {}).await;
+        goal(&mut r.app, "press the blue adapter").await;
+        let id = r.app.until(is_confirm).await.pop().unwrap()["action_id"].as_str().unwrap().to_string();
+        draws(&mut r, &"c".repeat(32)).await;
+        assert!(told(&r).is_empty(), "that was another question");
+        draws(&mut r, &id).await;
+        assert_eq!(told(&r), [id.clone()]);
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":id,"approved":true}}));
+        r.app.goal_over().await;
+        draws(&mut r, &id).await;
+        assert_eq!(told(&r).len(), 1, "it is closed");
+        // This app says so when it has drawn one, so time alone no longer counts.
+        goal(&mut r.app, "press the blue adapter").await;
+        let next = r.app.until(is_confirm).await.pop().unwrap()["action_id"].as_str().unwrap().to_string();
+        sleep(Duration::from_millis(450)).await;
+        assert_eq!(told(&r).len(), 1);
+        draws(&mut r, &next).await;
+        assert_eq!(told(&r), [id, next]);
+    }
+
+    /// An app from before this never says so. It has a moment to draw the question, and then ⌘↵ works as it did.
+    #[tokio::test]
+    async fn an_older_app_still_gets_its_questions_answered_unless_it_cuts_them() {
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, waiting_helper(), |_| {}).await;
+        goal(&mut r.app, "press the blue adapter").await;
+        let id = r.app.until(is_confirm).await.pop().unwrap()["action_id"].as_str().unwrap().to_string();
+        assert!(told(&r).is_empty());
+        sleep(Duration::from_millis(450)).await;
+        assert_eq!(told(&r), [id]);
+        // It shows 160 characters of this one, so nobody saw all of it.
+        let helper: Arc<Reply> = Arc::new(|m, p| match m {
+            "driver/observe" if p["native_action"] == "document" => Some(json!({"native_kind":"document","native_ref":"e2","view":p["view"]})),
+            _ => waiting_helper()(m, p),
+        });
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, helper, with_vision(true)).await;
+        goal(&mut r.app, &format!("Replace “{}” with “{}”.", "a ".repeat(45).trim(), "b ".repeat(45).trim())).await;
+        let asked = r.app.until(is_confirm).await.pop().unwrap();
+        let words: String = asked["message"]["spans"].as_array().unwrap().iter().map(|s| s["text"].as_str().unwrap()).collect();
+        assert!(words.chars().count() > 160 && words.contains(&"b b b b".to_string()), "the app gets all of it: {words}");
+        sleep(Duration::from_millis(450)).await;
+        assert!(told(&r).is_empty());
+    }
+
+    /// An older helper ends the session over a request it doesn't know, and takes ⌘↵ from the start.
+    #[tokio::test]
+    async fn an_older_helper_is_told_nothing_new() {
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "press the blue adapter").await;
+        let id = r.app.until(is_confirm).await.pop().unwrap()["action_id"].as_str().unwrap().to_string();
+        draws(&mut r, &id).await;
+        sleep(Duration::from_millis(450)).await;
+        assert!(told(&r).is_empty());
     }
 
     /// Helper → host (C2): the Swift `LiveSession`'s real replies and notification (c2-helper-lines.jsonl,

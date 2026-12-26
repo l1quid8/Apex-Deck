@@ -65,6 +65,8 @@ struct IslandModel: Sendable {
     private var draftWaiting = false
     /// What was last sent, until the Host has it. Those words aren't unsent.
     private var sentDraft: String?
+    /// A warning that came while the box or a step to approve had the shelf. It shows once that closes.
+    private var missed: ShelfMessage?
     /// The words are left from a session that ended. They wait in the box, and say nothing until it is opened again.
     private var draftIsOld = false
     private var hasUnsentWords: Bool {
@@ -89,6 +91,10 @@ struct IslandModel: Sendable {
     }
     private(set) var pendingConfirm: ShelfMessage?
     private(set) var pendingActionID: String?
+    /// The step with this id is on the shelf, and all of it can be shown.
+    func asks(about actionID: String?) -> Bool {
+        phase == .reviewing && actionID != nil && pendingActionID == actionID && pendingConfirm?.approvable == true
+    }
     /// Speech onset and takeover can still arrive while the host is paused.
     /// Once Pause is acknowledged, only a Resume reply can release it.
     private var pauseAcknowledged = false
@@ -242,6 +248,7 @@ struct IslandModel: Sendable {
             shelf = question
         case .text:
             draft = ""
+            sentDraft = nil
         case .continueDriving, .reserve, .consent, .stop:
             return
         }
@@ -273,23 +280,29 @@ struct IslandModel: Sendable {
         _ = dismissText()
         // These words are the answer, or the correction that was waiting.
         question = nil
+        missed = nil
         draftWaiting = false
         sentDraft = words
         if phase != .held { shelf = nil }
         return [.text(words)]
     }
 
+    /// What was sent never left the Mac, so it is the person's again.
+    mutating func textWasNotSent() { sentDraft = nil }
+
     /// Esc. Retracts the field and keeps the draft.
     mutating func dismissText() -> [IslandEffect] {
         boxOutlived = false
         guard phase == .typing else { return [] }
         phase = resumePhase
+        let waited = question ?? missed
+        missed = nil
         switch phase {
-        case .held: shelf = question ?? heldMessage
+        case .held: shelf = waited ?? heldMessage
         case .thinking, .acting:
             draftWaiting = true
-            shelf = question ?? draftHint ?? ShelfMessage(progress: phase == .thinking ? .thinking : .working)
-        default: shelf = question ?? draftHint
+            shelf = waited ?? draftHint ?? ShelfMessage(progress: phase == .thinking ? .thinking : .working)
+        default: shelf = waited ?? draftHint
         }
         return []
     }
@@ -320,6 +333,13 @@ struct IslandModel: Sendable {
         shelf = message
     }
 
+    /// No room on this screen for all of it.
+    mutating func questionDoesNotFit() {
+        guard phase == .reviewing, pendingConfirm?.approvable == true else { return }
+        pendingConfirm = .tooLong
+        shelf = .tooLong
+    }
+
     /// A host `confirm_cleared`. Ignored unless it names the pending cue.
     mutating func confirmCleared(actionID: String, outcome: ConfirmOutcome) {
         guard phase == .reviewing, pendingActionID == actionID else { return }
@@ -333,6 +353,8 @@ struct IslandModel: Sendable {
         case .expired: shelf = ShelfMessage(.status, "That took too long, so I didn't do it.")
         case .invalidated: shelf = ShelfMessage(.status, "That changed, so I didn't do it.")
         }
+        if let missed { shelf = missed }
+        missed = nil
     }
 
     /// A host `phase`. Typing and review own the shelf and keep their phase;
@@ -384,6 +406,7 @@ struct IslandModel: Sendable {
         guard isLive, !pauseAcknowledged, message.kind != .confirm, let message = message.shown else { return }
         // A question is kept even while the field or a cue owns the shelf.
         if message.kind == .steer { question = message }
+        if message.kind == .warn, phase == .typing || phase == .reviewing { missed = message }
         guard phase != .typing, phase != .reviewing else { return }
         if message.progress != nil {
             // An approved step waits until this line is seen on screen (`panelID`), so not even the hint about unsent
@@ -436,7 +459,7 @@ struct IslandModel: Sendable {
 
     /// Command-Return while reviewing: approve once, back to live.
     mutating func confirmApproved() -> [IslandEffect] {
-        guard phase == .reviewing, pendingConfirm != nil else { return [] }
+        guard phase == .reviewing, pendingConfirm?.approvable == true else { return [] }
         pendingConfirm = nil
         pendingActionID = nil
         phase = .ready
@@ -504,9 +527,11 @@ struct IslandModel: Sendable {
     /// Runtime loss: ended, but the words say so.
     mutating func lost(_ words: String) -> [IslandEffect] { unavailable(words) }
 
-    /// Words that were never sent stay for the next session. Only the person's Return sends them.
+    /// Words that were never sent stay for the next session. Only the person's Return sends them. Words that went out
+    /// without an answer may have arrived, so they don't wait here to be sent again.
     private mutating func finish() {
-        let words = draft, typing = canBecomeKey
+        let sent = sentDraft != nil && draft.trimmingCharacters(in: .whitespacesAndNewlines) == sentDraft
+        let words = sent ? "" : draft, typing = canBecomeKey
         self = IslandModel()
         phase = .ended
         draft = words

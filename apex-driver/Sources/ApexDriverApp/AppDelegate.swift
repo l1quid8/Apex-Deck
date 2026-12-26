@@ -341,8 +341,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             selectedScreen = nil
             return
         }
-        guard let layout = currentLayout() else { stop(); return }
+        guard var layout = currentLayout() else { stop(); return }
         let open = controller.shelf != nil && controller.model.compactProgress(in: layout) == nil
+        if open { layout = controller.fitQuestion(in: layout) }
         let frame = layout.panelFrame(shelfOpen: open)
         let view = IslandView(controller: controller, layout: layout, shelfOpen: open)
         let panel = self.panel ?? IslandPanel()

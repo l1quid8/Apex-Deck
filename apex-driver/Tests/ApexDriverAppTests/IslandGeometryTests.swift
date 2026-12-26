@@ -66,6 +66,32 @@ struct IslandGeometryTests {
         #expect(!leftWing.intersects(CGRect(x: left.maxX, y: 950, width: 185, height: 32)))
     }
 
+    /// On a notch and on a pill, the shelf grows until a step to approve fits, and every part of the Island agrees on it.
+    @Test func theShelfGrowsForALongStepToApprove() throws {
+        let visible = CGRect(x: 0, y: 0, width: 1512, height: 950)
+        for layout in [IslandLayout(screen: screen, left: left, right: right),
+                       IslandLayout(screen: screen, visibleFrame: visible, left: nil, right: nil)] {
+            let layout = try #require(layout)
+            func extra(_ words: String) -> CGFloat {
+                ShelfRow.extraHeight(for: .confirm(words), shelfWidth: layout.shelf.width)
+            }
+            #expect(extra("Click “Send”?") == 0)
+            let some = extra(String(repeating: "four ", count: 60)), more = extra(String(repeating: "four ", count: 120))
+            #expect(some > 0 && more > some)
+            #expect(extra("One\nTwo\nThree\nFour") > 0)
+            // Nothing else ever changes the height.
+            #expect(ShelfRow.extraHeight(for: ShelfMessage(.steer, String(repeating: "four ", count: 60)), shelfWidth: layout.shelf.width) == 0)
+            let grown = try #require(layout.growing(by: more))
+            #expect(grown.shelf.height == IslandLayout.shelfHeight + more && grown.shelf.maxY == layout.shelf.maxY)
+            #expect(grown.panelFrame(shelfOpen: true) == grown.exclusion && grown.exclusion.minY == grown.shelf.minY)
+            #expect(grown.panelFrame(shelfOpen: false) == layout.panelFrame(shelfOpen: false))
+            #expect(grown.hitAreas(shelfOpen: true).last?.height == grown.shelf.height)
+            #expect(layout.growing(by: 0) == layout)
+            #expect(layout.growing(by: 2_000) == nil && layout.growing(by: .infinity) == nil, "no room on this screen")
+            #expect(layout.growing(by: extra(String(repeating: "four ", count: 220))) != nil, "the longest typed instruction fits")
+        }
+    }
+
     @Test func wingsShrinkOnANarrowScreen() throws {
         let narrow = CGRect(x: 0, y: 0, width: 640, height: 400)
         let layout = try #require(IslandLayout(screen: narrow,

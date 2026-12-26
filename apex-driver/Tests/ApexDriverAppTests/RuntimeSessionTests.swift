@@ -1002,6 +1002,38 @@ struct IslandControllerTests {
         #expect(!daemon.server.hasPendingInput())
     }
 
+    /// The Host takes ⌘↵ for a step only after this, so it is said for the step on screen, whole, and again if one was lost.
+    @Test(arguments: ["shown","notPresented","tooLong","cleared"])
+    func aStepToApproveIsReportedOnceItIsOnScreen(_ mode: String) async throws {
+        let (ui, daemon, helper) = try await reserve(defaults: voiceDefaults("off"))
+        defer { ui.stop(); _ = helper }
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        _ = try daemon.request()
+        try daemon.answer("ready")
+        try await waitUntil { ui.isLive && !ui.busy }
+        let id = String(repeating: "b", count: 32), rects = [[10, 0, 416, 28]]
+        ui.updateIslandRects(rects, presented: true)
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["panel_id"] == nil)
+        try daemon.answer("ready")
+        let words = mode == "tooLong" ? String(repeating: "x", count: ShelfMessage.maxConfirm + 1) : "Switch?"
+        ui.handle(.confirm(actionID: id, message: .confirm(words)))
+        if mode == "cleared" { ui.handle(.confirmCleared(actionID: id, outcome: .expired)) }
+        for _ in 0..<(mode == "shown" ? 2 : 1) {
+            ui.updateIslandRects(rects, presented: mode != "notPresented")
+            guard mode == "shown" else { break }
+            try await waitUntil { daemon.server.hasPendingInput() }
+            let shown = try daemon.request()
+            #expect(shown["op"] as? String == "island_rects" && shown["panel_id"] as? String == id)
+            #expect(shown["rects"] as? [[Int]] == rects)
+            try daemon.answer("ready")
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(!daemon.server.hasPendingInput())
+        #expect(ui.model.phase == (mode == "cleared" ? .ready : .reviewing))
+    }
+
     @Test(arguments: ["send","takeover","geometry","pause","stop","failure"])
     func typedGoalWaitsForTheActualPanelFrame(_ mode: String) async throws {
         let (ui, daemon, helper) = try await reserve(defaults: voiceDefaults("off"))

@@ -934,6 +934,10 @@ impl Core {
     /// Every act this session sent, settled or not.
     pub(super) fn acts_sent(&self) -> u32 { self.effects.saturating_add(self.unresolved_effects) }
 
+    /// A planned task goes on by itself once the person lets go of the Mac, unless its question waits for their words:
+    /// going on would take that off the shelf unanswered. It can appear in the very moment they touch the mouse.
+    pub(super) fn goes_on_alone(&self) -> bool { self.plan.unfinished() && !self.plan.waiting() }
+
     /// Passes a request no exact command can finish to the planned path. Never once this goal has sent anything the
     /// Host didn't verify itself, so nothing is done twice.
     /// Nor one that says which document, words or place it means: the planner can't prove any of them, and could change
