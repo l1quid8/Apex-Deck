@@ -35,8 +35,7 @@ function harness(args) {
 }
 
 test('the phone asks for notifications once, sends its token to the assistant host, and a tap opens the assistant', async () => {
-  const savedInterval = globalThis.setInterval;
-  globalThis.setInterval = () => 0; // the conversation poll is not under test
+  let h;
   const listeners = {};
   const push = {
     requested: 0, registered: 0,
@@ -58,7 +57,7 @@ test('the phone asks for notifications once, sends its token to the assistant ho
   };
   let opened = 0;
   try {
-    const h = harness({ hosts: [{ id: 'vps', name: 'VPS', remote: true }], hostBackend: () => backend, offlineHost: () => false, open: true, device: 'phone', onOpen: () => { opened += 1; } });
+    h = harness({ hosts: [{ id: 'vps', name: 'VPS', remote: true }], hostBackend: () => backend, offlineHost: () => false, open: true, device: 'phone', onOpen: () => { opened += 1; } });
     for (let i = 0; i < 3; i += 1) { h.render(); await settle(); }
     assert.equal(push.requested, 1, 'permission is asked once, however many renders');
     assert.equal(push.registered, 1);
@@ -69,7 +68,7 @@ test('the phone asks for notifications once, sends its token to the assistant ho
     listeners.pushNotificationActionPerformed.forEach((callback) => callback({}));
     assert.equal(opened, 1, 'tapping a notification opens the assistant');
   } finally {
-    globalThis.setInterval = savedInterval;
+    h?.unmount();
     delete globalThis.Capacitor;
   }
 });
@@ -80,8 +79,7 @@ test('the phone sends its bundle APNs topic when ApexAppInfo reports Nightly or 
     ['dev.apexdeck.phone', 'dev.apexdeck.phone'],
     ['dev.apexdeck.phone.vpstest', null],
   ]) {
-    const savedInterval = globalThis.setInterval;
-    globalThis.setInterval = () => 0;
+    let h;
     const listeners = {};
     const push = {
       requestPermissions: async () => ({ receive: 'granted' }),
@@ -106,7 +104,7 @@ test('the phone sends its bundle APNs topic when ApexAppInfo reports Nightly or 
       },
     };
     try {
-      const h = harness({ hosts: [{ id: 'vps', name: 'VPS', remote: true }], hostBackend: () => backend, offlineHost: () => false, open: true, device: 'phone' });
+      h = harness({ hosts: [{ id: 'vps', name: 'VPS', remote: true }], hostBackend: () => backend, offlineHost: () => false, open: true, device: 'phone' });
       h.render(); await settle();
       h.render(); await settle();
       listeners.registration.forEach((callback) => callback({ value: 'token-abc' }));
@@ -115,14 +113,13 @@ test('the phone sends its bundle APNs topic when ApexAppInfo reports Nightly or 
       const registered = calls.filter(([cmd]) => cmd === 'personal_push_register').map(([, args]) => args);
       assert.deepEqual(registered, expectedTopic ? [{ assistantId: 'asst-1', token: 'token-abc', topic: expectedTopic }] : []);
     } finally {
-      globalThis.setInterval = savedInterval;
+      h?.unmount();
       delete globalThis.Capacitor;
     }
   }
 });
 
 test('a completed import refreshes assistant discovery immediately and unsubscribes on unmount', async () => {
- const savedInterval=globalThis.setInterval;globalThis.setInterval=()=>0;
  let reads=0;let imported=false;
  const assistant={id:'old',hostId:'mac',revision:1,name:'Restored',messages:[],tasks:[],timezone:'UTC',utcOffsetMinutes:0};
  const route={supports:()=>false,host:{connection:{get:()=>({status:{kind:'connected',hostId:'mac'}})}},call:async cmd=>{if(cmd==='personal_list'){reads++;return imported?[assistant]:[];}return {};}};
@@ -132,5 +129,5 @@ test('a completed import refreshes assistant discovery immediately and unsubscri
   imported=true;announceImport();await settle();
   assert.equal(h.render().assistants[0].name,'Restored');
   h.unmount();const before=reads;announceImport();await settle();assert.equal(reads,before);
- } finally {h.unmount();globalThis.setInterval=savedInterval;}
+ } finally {h.unmount();}
 });
