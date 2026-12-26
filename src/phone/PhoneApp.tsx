@@ -3039,10 +3039,8 @@ export function PhoneApp() {
     const queue = queueFor(paneId, host.machine.id);
     const can = await host.backend.postCapabilities?.().catch(() => null);
     if (!can?.keep_default_v1) return queue.send(text);
-    if (to.length) return queue.sendOnce(text, to);
-    await host.backend.roomPostTo(paneId, text, [], undefined, undefined, true);
-    // No agent to wait for, so it never joined the queue that reports what was delivered.
-    direct?.();
+    // With no agent to wait for it never joins the queue, which reports what was delivered, so `direct` does.
+    return to.length ? queue.sendOnce(text, to) : host.backend.roomPostTo(paneId, text, [], undefined, undefined, true).then(direct);
   };
 
   /** Answer a goal's or loop's question with a button: it is said in the thread, then done. */
