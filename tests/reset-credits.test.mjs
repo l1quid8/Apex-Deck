@@ -73,3 +73,20 @@ test('an attempt nobody answered is asked again with the same key, whatever its 
   assert.equal(new Set(used).size, 4, 'a new attempt, machine or credit gets its own');
   assert.equal(keys.size, 0);
 });
+
+test('repeated taps while a reset is being used wait for its one answer', async () => {
+  const keys = new Map();
+  let answer, asked = 0;
+  const use = () => spendOnce(keys, 'mac:codex', { id: 'c1' }, () => { asked++; return new Promise((resolve, reject) => { answer = { resolve, reject }; }); });
+  const taps = [use(), use(), use()];
+  assert.equal(asked, 1);
+  answer.resolve('reset');
+  assert.deepEqual(await Promise.all(taps), ['reset', 'reset', 'reset']);
+  // One that failed is over too, so the next tap asks again.
+  const failed = [use(), use()];
+  assert.equal(asked, 2);
+  answer.reject(Error('offline'));
+  assert.deepEqual((await Promise.allSettled(failed)).map((tap) => tap.reason?.message), ['offline', 'offline']);
+  void use().catch(() => {});
+  assert.equal(asked, 3);
+});

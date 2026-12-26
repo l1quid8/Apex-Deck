@@ -321,3 +321,22 @@ fn changing_a_late_reply_label_does_not_duplicate_merged_history() {
         .is_empty());
     assert_eq!(room.transcript().len(), 1);
 }
+
+#[test]
+fn merged_history_never_takes_a_number_a_message_here_already_has() {
+    let mut room = Room::new(vec![], RoomOptions::default());
+    room.append_deck_note("said here".into(), &|_| {});
+    let moved = |seq: usize| -> apex_core::Message {
+        serde_json::from_value(json!({
+            "seq": seq, "originSeq": seq, "speaker": { "kind": "bot", "id": "first" }, "text": "said there",
+            "origin": { "machine": "source", "room": "chat", "seq": seq }
+        }))
+        .unwrap()
+    };
+    // Nothing is used up by a merge that could not be saved.
+    assert!(room.merge_history(vec![moved(0)], &|_| Err("disk full".into())).is_err());
+    assert_eq!(room.merge_history(vec![moved(0), moved(1)], &|_| Ok(())).unwrap().len(), 2);
+    room.append_deck_note("said here after".into(), &|_| {});
+    let numbers: Vec<_> = room.transcript().iter().map(|message| message.origin_seq).collect();
+    assert_eq!(numbers, vec![Some(0), Some(1), Some(2), Some(3)]);
+}

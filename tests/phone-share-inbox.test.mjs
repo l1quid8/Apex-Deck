@@ -249,3 +249,21 @@ test("native ShareInboxStore Swift checks pass", { skip: process.platform !== "d
     fs.rmSync(tmpBin, { force: true });
   }
 });
+
+test("an assistant's limit counts bytes, as the machine does, after the ends are trimmed", async () => {
+  const { tooLongForAssistant } = await import("../src/phone/shareInbox.ts");
+  const limit = /pub const MAX_TEXT_BYTES: usize = (\d+) \* (\d+);/.exec(read("crates/apex-host/src/personal.rs"));
+  const bytes = Number(limit[1]) * Number(limit[2]);
+  assert.equal(tooLongForAssistant("a".repeat(bytes)), false);
+  assert.equal(tooLongForAssistant(`${"a".repeat(bytes)}\n\n`), false);
+  assert.equal(tooLongForAssistant("a".repeat(bytes + 1)), true);
+  assert.equal(tooLongForAssistant("é".repeat(bytes / 2 + 1)), true);
+});
+
+test("the app starts its page on the unlock the lock really announces", () => {
+  const scene = read("iphone/App/App/SceneDelegate.swift");
+  assert.match(read("iphone/App/App/AppLock.swift"), /post\(name: AppLock\.didUnlock/);
+  assert.match(scene, /addObserver\(self, selector: #selector\(appUnlocked\),\s*name: AppLock\.didUnlock/);
+  assert.match(scene, /removeObserver\(self, name: AppLock\.didUnlock/);
+  assert.doesNotMatch(scene, /ApexGeneratedCardsUnlocked/);
+});

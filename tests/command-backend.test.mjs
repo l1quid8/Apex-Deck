@@ -154,7 +154,9 @@ const COMMANDS = [
   ['worktreePrune', ['/repo'], 'worktree_prune', { path: '/repo' }],
   ['roomPost', ['t', 'hi'], 'room_post', { id: 't', text: 'hi' }],
   ['roomPost', ['t', 'hi', true], 'room_post', { id: 't', text: 'hi', interactive_answers: true }],
-  ['roomTargets', ['t', 'hi'], 'room_targets', { id: 't', text: 'hi' }],
+  // Who answers is asked while you type, so only the names in a draft may leave: never its words.
+  ['roomTargets', ['t', 'hi'], 'room_targets', { id: 't', text: '' }],
+  ['roomTargets', ['t', 'my secret @Null-2, and me@mail.dev. ask @all!'], 'room_targets', { id: 't', text: '@null-2 @all' }],
   ['roomRefreshPlans', ['t'], 'room_refresh_plans', { id: 't' }],
   ['roomApplyAccess', ['t', 'null'], 'room_apply_access', { id: 't', participant: 'null' }],
   ['roomPostTo', ['t', 'hi', ['p']], 'room_post_to', { id: 't', text: 'hi', targets: ['p'] }],

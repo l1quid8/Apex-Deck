@@ -59,6 +59,12 @@ export const joinNote = (box: string, note: string): string => {
   return [before, !before.trim() && words.startsWith("/") ? `/${words}` : words].filter(Boolean).join("\n\n");
 };
 
+/** The longest message an assistant takes, in bytes: MAX_TEXT_BYTES in crates/apex-host/src/personal.rs. */
+const ASSISTANT_TEXT_BYTES = 20 * 1024;
+
+/** Whether `text` is more than an assistant takes in one message. */
+export const tooLongForAssistant = (text: string): boolean => new TextEncoder().encode(text.trim()).length > ASSISTANT_TEXT_BYTES;
+
 /** Appends shared attachments without duplicating items that already share the same id. */
 export function mergeSharedFiles(
   existing: readonly ComposerAttachment[],

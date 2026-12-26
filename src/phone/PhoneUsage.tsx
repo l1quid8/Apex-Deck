@@ -5,6 +5,7 @@ import {
   applyUsagePlanUpdate,
   formatSharedNames,
   refreshUsage,
+  rereadUsage,
   useUsageSnapshot,
 } from "../moreDataStore";
 import type { PhoneHost } from "../phoneBackend";
@@ -136,10 +137,11 @@ function HostUsageSection({
                   if (reply.plan) {
                     applyUsagePlanUpdate(host.backend, entry.provider, reply.plan);
                   } else {
-                    void refreshUsage(host.backend);
+                    void rereadUsage(host.backend);
                   }
                   return reply.outcome;
-                });
+                  // Refused: what is listed may be another account's, or already used.
+                }, (error) => { void rereadUsage(host.backend); throw error; });
               }}
             />
           )}

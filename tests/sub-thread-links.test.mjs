@@ -276,7 +276,7 @@ test("a tap that can't open leaves you where you are and says why", () => {
 });
 
 /** Run the phone's landing: its own effects and landOn over a small stand-in page. */
-function landing({ jump, openHostId = "mac", openId = "p", room }) {
+function landing({ jump, openHostId = "mac", openId = "p", room, status = "online" }) {
   const land = between(phone, "  const landOn = (", "  useEffect(() => {\n    const jump = searchJump.current;");
   const effects = between(phone, "  // A sub-thread's ↰ lands on the reply", "  const openParentId = openPane &&");
   const log = { asked: [], landed: [] }, replyJump = { current: jump };
@@ -285,7 +285,7 @@ function landing({ jump, openHostId = "mac", openId = "p", room }) {
     scrollIntoView: () => log.landed.push(seq),
   });
   const scope = {
-    useEffect: (run) => { run(); }, stick() {}, tab: "threads", openId, openHostId, replyJump, messageAtOrigin,
+    useEffect: (run) => { run(); }, stick() {}, tab: "threads", openId, openHostId, openLink: { status }, replyJump, messageAtOrigin,
     openRoom: room, searchHighlightTimer: { current: null }, searchHighlightNode: { current: null }, window: { setTimeout: () => 1, clearTimeout() {} },
     document: { querySelector: (selector) => { const seq = Number(/data-seq="(\d+)"/.exec(selector)[1]); log.asked.push(seq); return page(seq); } },
   };
@@ -301,6 +301,19 @@ test("↰ lands on the reply once the parent has loaded, by its stable place", (
   const there = landing({ jump, room: loaded });
   assert.deepEqual([there.landed, there.jump], [[3], null]);
   assert.deepEqual(landing({ jump: { ...jump, originSeq: 5 }, room: loaded }).landed, [], "a reverted reply just opens the parent");
+});
+
+test("with the machine offline, ↰ lands in the copy the phone kept", () => {
+  assert.deepEqual(landing({ jump, status: "offline", room: { ...loaded, stale: true } }).landed, [3]);
+  assert.deepEqual(landing({ jump, status: "connecting", room: { ...loaded, stale: true } }).landed, [], "one still connecting may bring a newer copy");
+  assert.deepEqual(landing({ jump: { ...jump, originSeq: 5 }, status: "offline", room: { ...loaded, stale: true } }).jump, { ...jump, originSeq: 5 }, "a reply the copy lacks waits for the machine");
+});
+
+test("in a chat that took in another computer's history, a link means the reply said here", () => {
+  const moved = { ...bot(1, 20, 7), origin: { machine: "old", room: "chat", seq: 7 } };
+  assert.equal(messageAtOrigin([moved, bot(3, 60, 7)], 7).seq, 3);
+  assert.equal(messageAtOrigin([moved], 7).seq, 1);
+  assert.equal(messageAtOrigin([moved], 8), undefined);
 });
 
 test("swiping to a same-id thread on another machine before the parent loads drops the jump", () => {

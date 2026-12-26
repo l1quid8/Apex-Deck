@@ -6,6 +6,9 @@
 .ph-share-file { display: grid; place-items: center; flex: none; width: 56px; height: 56px; border-radius: 10px; background: var(--panel-2); color: var(--muted); }
 .ph-app .ph-share-note p { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; color: var(--muted); font-size: 15px; line-height: 1.4; overflow-wrap: anywhere; }
 .ph-app .ph-share-warn { margin: 0 0 10px; color: var(--warn, #e5a93c); font-size: 13px; line-height: 1.35; }
+.ph-share-undo { display: flex; align-items: center; margin: 0 0 6px; color: var(--muted); font-size: 14px; }
+.ph-share-undo > span { flex: 1; min-width: 0; }
+.ph-share-undo.ph-share-undo button { min-height: 44px; padding: 0 0 0 12px; border: 0; background: transparent; color: var(--mint); font-weight: 600; }
 
 /* The list runs to the sheet's edges, so a pressed row lights up all the way across. */
 .ph-sheet-body:has(> .ph-share) { margin: 0 -20px; padding-inline: 20px; }

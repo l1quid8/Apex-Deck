@@ -133,9 +133,14 @@ export function parentThread(rows: readonly SubThreadRow[], hostId: string | und
   return { id: parent, ...(row ? { title: row.title } : {}), open: Boolean(row && !row.trashedAt) };
 }
 
-/** The message a stable `originSeq` names. Messages saved before it was kept go by their position. */
-export function messageAtOrigin<T extends Pick<Message, "seq" | "originSeq">>(messages: readonly T[], originSeq: number): T | undefined {
-  return messages.find((message) => (message.originSeq ?? message.seq) === originSeq);
+/**
+ * The message a stable `originSeq` names. Messages saved before it was kept go by their position. In a chat that
+ * took in history from another computer, a message from there can carry the same number as one said here; the
+ * one said here is the one meant.
+ */
+export function messageAtOrigin<T extends Pick<Message, "seq" | "originSeq" | "origin">>(messages: readonly T[], originSeq: number): T | undefined {
+  const named = messages.filter((message) => (message.originSeq ?? message.seq) === originSeq);
+  return named.find((message) => !message.origin) ?? named[0];
 }
 
 /** Where a sub-thread's link goes in its parent: `after` a message, by `seq`, or `first`, above them all. */
@@ -146,7 +151,7 @@ export interface PlacedSubThreads { first: SubThreadTarget[]; after: Map<number,
  * reverted away, goes after the last message that was there when it was started. With no time either, it
  * goes first. One its machine hasn't listed yet goes under its reply or waits. Several in one place are oldest first, so a link never moves when its thread is used.
  */
-export function placeSubThreads(messages: readonly Pick<Message, "seq" | "originSeq" | "speaker" | "at">[], targets: readonly SubThreadTarget[]): PlacedSubThreads {
+export function placeSubThreads(messages: readonly Pick<Message, "seq" | "originSeq" | "origin" | "speaker" | "at">[], targets: readonly SubThreadTarget[]): PlacedSubThreads {
   const placed: PlacedSubThreads = { first: [], after: new Map() };
   // One not listed yet was only just started.
   const when = (target: SubThreadTarget) => target.startedAt ?? (target.placeUnknown ? Infinity : 0);

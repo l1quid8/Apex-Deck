@@ -128,6 +128,12 @@ export function refreshUsage(backend: Backend): Promise<void> {
   return entry.pending;
 }
 
+/** Read usage as it is from now on: a read already on its way may have left before what just changed. */
+export function rereadUsage(backend: Backend): Promise<void> {
+  const pending = usageStores.get(backend)?.pending;
+  return pending ? pending.then(() => refreshUsage(backend)) : refreshUsage(backend);
+}
+
 /** Stale-while-revalidate read for More tab switches so provider quota endpoints aren't hammered. */
 export function refreshUsageIfStale(backend: Backend, maxAgeMs = 15_000): Promise<void> | undefined {
   if (typeof backend.usageSnapshot !== "function") return undefined;
