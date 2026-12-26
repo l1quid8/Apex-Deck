@@ -19139,9 +19139,16 @@ done
         let at = job.result_oid.clone().unwrap()[..8].to_owned();
         t.runtime
             .block_on(t.host.advance_thread_merge("r".into(), job));
-        let saved = t.host.store.room("r").unwrap().unwrap();
+        // The background merge worker can also take the saved workflow. If it
+        // wins the transition to Merged, our advance can return before that
+        // worker finishes saving the note. Poll the durable transcript (not a
+        // reopened room) for the same exact note, as the other merge tests do.
         let deck = apex_core::Speaker::Bot(ParticipantId::new("deck"));
-        assert!(saved.snapshot.transcript.iter().any(|m| m.speaker == deck && m.text == format!("**PR #42 is merged.**\n\nThe project folder on your Mac is up to date. It's ready for you to test.\n\nMerge commit {at}")), "{:?}", saved.snapshot.transcript);
+        let expected = format!("**PR #42 is merged.**\n\nThe project folder on your Mac is up to date. It's ready for you to test.\n\nMerge commit {at}");
+        t.until(|| {
+            let saved = t.host.store.room("r").unwrap().unwrap();
+            saved.snapshot.transcript.iter().any(|m| m.speaker == deck && m.text == expected)
+        });
         t.finish();
     }
 
