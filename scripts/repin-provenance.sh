@@ -217,8 +217,11 @@ if [[ -n "$BACKUP" ]]; then
   say ''
   say "Previous authority preserved at: $BACKUP"
   say 'Its records are not restored automatically. To carry them forward, copy'
-  say 'private-key, public-key and journal.json back into the authority directory'
-  say '(keep the new config.json) and restart the daemon — the key and journal must'
-  say 'be restored together or the broker refuses with "Authority key mismatch".'
+  say 'private-key, public-key and journal.json back into the authority directory,'
+  say 'with journal.log and journal-head if the backup has them (keep the new'
+  say 'config.json). Stop the daemon first, and remove the new journal.json,'
+  say 'journal.log and journal-head before copying: a journal without its own log'
+  say 'forgets used submissions. The key and journal must be restored together or the'
+  say 'broker refuses with "Authority key mismatch". Then start the daemon again.'
 fi
 exit 0
