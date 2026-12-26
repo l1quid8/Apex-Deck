@@ -28,7 +28,6 @@ for (const { platform, settingsKeys, searchKeys, modifiers } of [
       await run('window.dispatchEvent(new KeyboardEvent("keydown",'+JSON.stringify({key:',',code:'Comma',bubbles:true,cancelable:true,...${JSON.stringify(modifiers)}})+'))');
       await until('!!document.querySelector(".settings-search-wrap input")','the Settings shortcut to open Settings');
       assert.equal(await run('document.querySelector(".settings-search-wrap kbd").textContent'),${JSON.stringify(searchKeys)});
-      assert.equal(await run('document.querySelector(".settings-nav-foot kbd").textContent'),${JSON.stringify(settingsKeys)});
       await run('window.dispatchEvent(new KeyboardEvent("keydown",'+JSON.stringify({key:'f',code:'KeyF',bubbles:true,cancelable:true,${platform === 'Win32' ? 'ctrlKey:true' : 'metaKey:true'}})+'))');
       assert.equal(await run('document.activeElement===document.querySelector(".settings-search-wrap input")'),true,'the displayed search shortcut focuses Settings search');
     `, { plugins: [platformFixture(platform)], timeoutMs: 45000 });

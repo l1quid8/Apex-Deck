@@ -126,32 +126,31 @@ export const CATALOG_ENTRIES: CatalogEntry[] = [
   { id: 'status-emojis', section: 'threads', label: 'Status emojis in replies', keywords: ['emoji','status','formatting','prettier','readable'], scope: 'new-thread', scopeLabel: SCOPE_LABEL['new-thread'], anchorId: 'status-emojis' },
 
   // Terminal
-  { id: 'print-grants', section: 'terminal', label: 'Print grants', keywords: ['cli','apex -p','permissions','expiry','unlimited','revoke'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'print-grants' },
+  { id: 'print-grants', section: 'terminal', label: 'Command line grants', keywords: ['cli','print','grants','apex -p','permissions','expiry','unlimited','revoke'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'print-grants' },
   { id: 'terminal-font', section: 'terminal', label: 'Terminal font size', keywords: ['terminal','font','size','text','monospace'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'terminal-font' },
   { id: 'scrollback', section: 'terminal', label: 'Scrollback lines', keywords: ['scrollback','terminal','lines'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'scrollback' },
 
   // Providers / Models & providers
-  { id: 'provider-list', section: 'models', label: 'Provider connections', keywords: ['providers','api','models','claude','codex','deepseek','ollama','configured','installed','hidden'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'provider-list' },
+  { id: 'provider-list', section: 'models', label: 'Provider connections', keywords: ['providers','api','models','claude','codex','deepseek','ollama','configured','installed','hidden','visibility','show','hide','tools'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'provider-list' },
   { id: 'api-key', section: 'models', label: 'API keys and status', keywords: ['api','key','credentials','keychain','openai','deepseek','xai','venice','image','usage'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'api-key' },
   { id: 'plaid-keys', section: 'models', label: 'Finance (Plaid Trial keys)', keywords: ['plaid','finance','bank','cards','trial','byok','keychain'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'plaid-keys' },
-  { id: 'all-tools', section: 'models', label: 'All tools & provider visibility', keywords: ['all','tools','visibility','show','hide','installed','enable'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'all-tools', advanced: true },
 
   // Computers (Hosts)
   { id: 'connections', section: 'computers', label: 'SSH connections', keywords: ['hosts','computers','remote','ssh','key','disconnected','connected','status'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'connections' },
-  { id: 'computer-add', section: 'computers', label: 'Add computer', keywords: ['add','host','computer','ssh'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'computer-add' },
-  { id: 'computer-edit', section: 'computers', label: 'Edit / Remove computer', keywords: ['edit','remove','ssh','diagnostic'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'computer-edit', advanced: true },
+  { id: 'computer-add', section: 'computers', label: 'Add computer', keywords: ['add','host','computer','ssh'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'connections' },
+  { id: 'computer-edit', section: 'computers', label: 'Edit / Remove computer', keywords: ['edit','remove','ssh','diagnostic'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'connections' },
 
   // Phones
   { id: 'paired', section: 'phones', label: 'Paired phones', keywords: ['phones','paired','devices','rename','access','full','chat'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'paired' },
-  { id: 'phone-remote', section: 'phones', label: 'Remote connections and network', keywords: ['remote','network','addresses','port','udp','endpoint','advertised'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'phone-remote', advanced: true },
-  { id: 'phone-tier', section: 'phones', label: 'Phone access tier and revoke', keywords: ['access','tier','revoke','phone','chat','full'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'phone-tier', advanced: true },
+  { id: 'phone-remote', section: 'phones', label: 'Remote connections and network', keywords: ['remote','network','addresses','port','udp','endpoint','advertised'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'paired' },
+  { id: 'phone-tier', section: 'phones', label: 'Phone access tier and revoke', keywords: ['access','tier','revoke','phone','chat','full'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'paired' },
 
   // Unified Computer Use
   { id: 'ucu-enable', section: 'computer', label: 'Enable Unified Computer Use', keywords: ['computer','use','enable','desktop','tools'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'ucu-enable' },
   { id: 'ucu-app-prompts', section: 'computer', label: 'App permissions: ask for each app or skip prompts', keywords: ['app','permissions','ask','skip','prompts','full','access','approval'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'ucu-app-prompts' },
   { id: 'ucu-status', section: 'computer', label: 'Mac permissions and setup', keywords: ['setup','permissions','accessibility','screen','recording','input','monitoring'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'ucu-status', platforms: ['mac'] },
   { id: 'ucu-away', section: 'computer', label: "Keep working while I'm away", keywords: ['away','lock','locked','idle','sleep','awake','shield','unattended','prompts'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'ucu-away' },
-  { id: 'thread-grants', section: 'computer', label: 'Approval per Work thread', keywords: ['thread','grants','approval','allow','apps','permissions'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'thread-grants' },
+  { id: 'thread-grants', section: 'computer', label: 'Approval per Work thread', keywords: ['thread','grants','approval','allow','apps','permissions'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'ucu-enable' },
   { id: 'cursor', section: 'computer', label: 'Cursor indicator and labels', keywords: ['cursor','pointer','mouse','labels','bubble','duration','indicator'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'cursor' },
   { id: 'cursor-style', section: 'computer', label: 'Cursor style presets', keywords: ['cursor','style','preset','default','simple','ring','pointer','custom'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'cursor' },
   { id: 'cursor-colors', section: 'computer', label: 'Cursor colors fill accent outline', keywords: ['cursor','colors','fill','accent','outline','rim','hex'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'cursor' },
@@ -160,16 +159,15 @@ export const CATALOG_ENTRIES: CatalogEntry[] = [
   { id: 'cursor-image', section: 'computer', label: 'Custom cursor PNG image', keywords: ['cursor','image','png','custom','upload','reset'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'cursor' },
   { id: 'cursor-motion', section: 'computer', label: 'Cursor motion travel dwell timing', keywords: ['cursor','motion','travel','dwell','linger','bow','overshoot','tremor','speed'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'cursor-customize' },
   { id: 'cursor-labels', section: 'computer', label: 'Cursor action labels', keywords: ['cursor','labels','action','description'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'cursor' },
-  { id: 'ucu-privacy', section: 'computer', label: 'Privacy', keywords: ['privacy','model','screenshots'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'ucu-privacy', advanced: true },
 
   // Gateway
   { id: 'gateway-endpoint', section: 'gateway', label: 'Gateway endpoint and URL', keywords: ['gateway','endpoint','url','network','localhost','port','save'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'gateway-endpoint' },
-  { id: 'gateway-network', section: 'gateway', label: 'Network configuration', keywords: ['listen','address','port','http','https','advanced'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'gateway-network', advanced: true },
-  { id: 'gateway-keys', section: 'gateway', label: 'Gateway API keys and providers', keywords: ['gateway','keys','providers','access','key','creation','revoke','usage','spend','scope','daily'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'gateway-keys', advanced: true },
+  { id: 'gateway-network', section: 'gateway', label: 'Network configuration', keywords: ['listen','address','port','http','https','advanced'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'gateway-endpoint' },
+  { id: 'gateway-keys', section: 'gateway', label: 'Gateway API keys and providers', keywords: ['gateway','keys','providers','access','key','creation','revoke','usage','spend','scope','daily'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'gateway-endpoint' },
 
   // Extensions (Mods)
   { id: 'extension-list', section: 'extensions', label: 'Installed extensions', keywords: ['extensions','mods','plugin','status','purpose','commands','capabilities','permissions'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'extension-list' },
-  { id: 'extension-manage', section: 'extensions', label: 'Manage extension & permissions', keywords: ['add','reload','reinstall','remove','enable','options','file','folder','picker'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'extension-manage', advanced: true },
+  { id: 'extension-manage', section: 'extensions', label: 'Manage extension & permissions', keywords: ['add','reload','reinstall','remove','enable','options','file','folder','picker'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'extension-list' },
   { id: 'extension-mcp', section: 'extensions', label: 'MCP servers add or remove', keywords: ['mcp','server','add','remove','tools','claude','codex','url','command','http','sse','by hand','manual'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'extension-mcp' },
   { id: 'extension-skills', section: 'extensions', label: 'Deck skills library', keywords: ['skill','skills','library','create','creator','import','export','instructions','prompts','tools','SKILL.md','design','engineering','quality'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'extension-skills' },
 

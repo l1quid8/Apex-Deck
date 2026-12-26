@@ -5,7 +5,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 
 import { deckLabel, displayName, editedKeys, modeName, presetNameError, revertKeys, baseValuesOf } from "./appearanceDraft";
 import { HUES } from "./AppearanceControls";
-import { BUILTIN_SKINS, accentHex, builtinFor, effectiveLightFromMode, type AppearanceValues, type SkinFile } from "./themes";
+import { BUILTIN_SKINS, accentHex, effectiveLightFromMode, type AppearanceValues, type SkinFile } from "./themes";
 import type { AppSettings } from "./settings";
 import type { AppearanceStudioState } from "./useAppearanceDraft";
 
@@ -87,7 +87,6 @@ export function StudioStatus({ studio, settings, systemDark, light, askName }: {
       {open && <div className="studio-popover" ref={pop}>
         {pending.length > 0 && <div className="studio-pop-section">
           <p className="studio-pop-title">Not applied yet</p>
-          <p className="studio-pop-note">Deck stays as it is until you apply, and this draft stays if you leave. Saving a preset doesn't apply it.</p>
           <ul className="studio-pending-list">
             {pending.map((row) => <li key={row.label}><span>{row.label}</span><em>{row.from} → {row.to}</em>
               <button type="button" className="studio-link-btn" aria-label={`Revert ${row.label} to ${row.from}`} onClick={() => { studio.revert(row.label); refocus(); }}>Revert</button></li>)}
@@ -120,8 +119,6 @@ export function SaveDialog({ naming, studio, saved, onClose }: { naming: Naming;
   const [name, setName] = useState(naming.rename ?? "");
   const [error, setError] = useState<string | null>(null);
   const { rename } = naming;
-  const preset = displayName(studio.draft.source);
-  const base = builtinFor(studio.draft.values).name;
 
   useEffect(() => {
     dialog.current?.showModal();
@@ -140,11 +137,9 @@ export function SaveDialog({ naming, studio, saved, onClose }: { naming: Naming;
   return <dialog ref={dialog} className="studio-dialog" aria-labelledby="studio-save-title" onClose={onClose} onKeyDown={(event) => event.stopPropagation()}>
     <form onSubmit={submit}>
       <h3 id="studio-save-title">{rename !== undefined ? `Rename ${rename}` : "Save as a new preset"}</h3>
-      <p className="studio-hint">{rename !== undefined ? `Based on ${base}.` : `Saved with ${base}'s theme, based on ${base}. ${preset} stays as it was. Deck only changes when you apply it.`}</p>
       <label htmlFor="studio-save-name">Name</label>
       <input ref={input} id="studio-save-name" type="text" maxLength={40} autoComplete="off" value={name} aria-invalid={error !== null} aria-describedby={error ? "studio-save-err" : undefined} onChange={(event) => { setName(event.currentTarget.value); setError(null); }} />
       {error && <p className="studio-err studio-save-err" id="studio-save-err" role="alert">{error}</p>}
-      {rename === undefined && <p className="studio-hint">Mode, chips and the empty-thread field aren't stored in presets.</p>}
       <div className="studio-row-actions studio-end">
         <button type="button" className="studio-btn" onClick={onClose}>Cancel</button>
         <button type="submit" id="studio-save-confirm" className="studio-btn studio-primary">{rename !== undefined ? "Rename" : "Save preset"}</button>

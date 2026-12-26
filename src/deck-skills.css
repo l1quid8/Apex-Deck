@@ -345,7 +345,6 @@
 .dsk-row-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .dsk-row-copy strong { font-size: 13.5px; font-weight: 600; overflow-wrap: anywhere; }
 .dsk-row-copy small { font-size: 12px; line-height: 1.4; color: var(--muted); overflow-wrap: anywhere; }
-.dsk-row input[role="switch"] { flex: none; width: 24px; height: 24px; accent-color: var(--accent); }
 .dsk-pill { flex: none; padding: 2px 9px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 11px; font-weight: 500; white-space: nowrap; }
 .dsk-pill.mine { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); color: var(--accent); }
 .dsk-pill.warn { border-color: color-mix(in srgb, var(--warn) 55%, var(--line)); color: var(--warn); }
@@ -388,7 +387,6 @@
 .dsk-phone :is(.dsk-row-copy strong, .dsk-field) { font-size: 15px; }
 .dsk-phone .dsk-row-copy small { font-size: 13px; }
 .dsk-phone .dsk-actions { margin-left: 0; }
-.dsk-phone .dsk-row input[role="switch"] { min-height: 28px; width: 28px; height: 28px; }
 
 .dsk-machine { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin: 22px 0 10px; }
 .dsk-machine h3 { margin: 0; }

@@ -4,12 +4,12 @@ import type { LandingTextureSettings } from "./settings";
 import { deckClipboard } from "./copyText";
 
 const FILE_LIMIT = 32_000;
-const SLIDERS: { key: "glow" | "blur" | "opacity" | "radius" | "backdrop"; label: string; help: string; min: number; max: number; suffix: string }[] = [
-  { key: "glow", label: "Glow", help: "Strength of the light around active work.", min: 0, max: 100, suffix: "%" },
-  { key: "blur", label: "Frost", help: "Blur behind glass surfaces.", min: 0, max: 40, suffix: "px" },
-  { key: "opacity", label: "Surface", help: "Lower values let more backdrop through.", min: 30, max: 100, suffix: "%" },
-  { key: "radius", label: "Corners", help: "Corner size across panels and controls.", min: 4, max: 30, suffix: "px" },
-  { key: "backdrop", label: "Backdrop", help: "Strength of the color field behind glass.", min: 0, max: 100, suffix: "%" },
+const SLIDERS: { key: "glow" | "blur" | "opacity" | "radius" | "backdrop"; label: string; min: number; max: number; suffix: string }[] = [
+  { key: "glow", label: "Glow", min: 0, max: 100, suffix: "%" },
+  { key: "blur", label: "Frost", min: 0, max: 40, suffix: "px" },
+  { key: "opacity", label: "Surface", min: 30, max: 100, suffix: "%" },
+  { key: "radius", label: "Corners", min: 4, max: 30, suffix: "px" },
+  { key: "backdrop", label: "Backdrop", min: 0, max: 100, suffix: "%" },
 ];
 
 function asSkin(name: string, appearance: AppearanceValues): SkinFile {
@@ -91,21 +91,21 @@ export function LandingTextureControls({ value, onChange, switchId }: { value: L
   };
   const rainbow = value.mode === "rainbow";
   return <section className="appearance-section" aria-labelledby="appearance-landing-title">
-    <div className="appearance-section-heading"><div><h3 id="appearance-landing-title">Empty thread field</h3><p>Tiny glyphs drift behind a new thread. Fast pointer moves warm them; clicks ripple — every third click takes the chosen shape.</p></div></div>
+    <div className="appearance-section-heading"><div><h3 id="appearance-landing-title">Empty thread field</h3></div></div>
     <div className="appearance-controls">
       <label className="appearance-option">
-        <span className="appearance-control-copy"><strong>Show the field</strong><small>Behind empty threads only, never behind messages.</small></span>
+        <span className="appearance-control-copy"><strong>Show the field</strong></span>
         <input id={switchId} type="checkbox" role="switch" checked={value.enabled} onChange={(event) => patch({ enabled: event.currentTarget.checked })} />
       </label>
       <div className="appearance-option">
-        <div className="appearance-control-copy"><strong>Color</strong><small>Rainbow cycles hues across the field, or pick one color.</small></div>
+        <div className="appearance-control-copy"><strong>Color</strong></div>
         <div className="appearance-segment" role="group" aria-label="Field color mode">
           <button type="button" aria-pressed={rainbow} disabled={!value.enabled} onClick={() => patch({ mode: "rainbow" })}>Rainbow</button>
           <button type="button" aria-pressed={!rainbow} disabled={!value.enabled} onClick={() => patch({ mode: "single" })}>One color</button>
         </div>
       </div>
       <div className="appearance-option appearance-color">
-        <div className="appearance-control-copy"><label htmlFor="appearance-landing-color">Field color</label><small>Used in One color mode. Ripples brighten it toward white.</small></div>
+        <div className="appearance-control-copy"><label htmlFor="appearance-landing-color">Field color</label></div>
         <div className="appearance-color-inputs">
           <input id="appearance-landing-color" type="color" value={value.color} disabled={!value.enabled || rainbow} onChange={(event) => { setHexBad(false); patch({ color: event.currentTarget.value }); }} />
           <input aria-label="Field hex color" type="text" value={hexText} spellCheck={false} maxLength={7} disabled={!value.enabled || rainbow} aria-invalid={hexBad} aria-describedby={hexBad ? "appearance-landing-color-error" : undefined}
@@ -116,16 +116,15 @@ export function LandingTextureControls({ value, onChange, switchId }: { value: L
       </div>
       {hexBad && <p id="appearance-landing-color-error" role="alert">Enter a hex color such as #35aabb.</p>}
       <div className="appearance-slider">
-        <div className="appearance-control-copy"><label htmlFor="appearance-landing-speed">Rainbow speed</label><small>How fast the hues cycle. Zero freezes the gradient.</small></div>
+        <div className="appearance-control-copy"><label htmlFor="appearance-landing-speed">Rainbow speed</label></div>
         <input id="appearance-landing-speed" type="range" min={0} max={3} step={0.1} value={value.rainbowSpeed} disabled={!value.enabled || !rainbow} onChange={(event) => patch({ rainbowSpeed: Number(event.currentTarget.value) })} />
         <output htmlFor="appearance-landing-speed">{value.rainbowSpeed.toFixed(1)}×</output>
       </div>
       <div className="appearance-option">
-        <div className="appearance-control-copy"><label htmlFor="appearance-landing-shape">Third-click ripple</label><small>The shape every third click makes. The Apex logo arrives in a later update.</small></div>
+        <div className="appearance-control-copy"><label htmlFor="appearance-landing-shape">Third-click ripple</label></div>
         <select id="appearance-landing-shape" value={value.rippleShape} disabled={!value.enabled} onChange={(event) => patch({ rippleShape: event.currentTarget.value as LandingTextureSettings["rippleShape"] })}>
           <option value="diamond">Diamond</option>
           <option value="circle">Circle</option>
-          <option value="logo" disabled>Apex logo (coming later)</option>
         </select>
       </div>
     </div>
@@ -254,13 +253,8 @@ export function AppearanceSettings({ value, onChange, textTransfer = false, land
   };
 
   return <div className="appearance-settings">
-    <header className="appearance-heading">
-      <div><p>Skins change how Deck looks, never how it works.</p></div>
-      <span className="appearance-current">Using <strong>{current.name}</strong></span>
-    </header>
-
     <section className="appearance-section" aria-labelledby="appearance-skins-title">
-      <div className="appearance-section-heading"><div><h3 id="appearance-skins-title">Skins</h3><p>Choose a starting point or return to a skin you saved.</p></div></div>
+      <div className="appearance-section-heading"><div><h3 id="appearance-skins-title">Skins</h3></div></div>
       <div className="appearance-gallery" role="group" aria-label="Appearance skins">
         {gallery.map(({ id, name, note, skin, savedIndex }) => {
           return <div key={id} className="appearance-skin-tile">
@@ -277,10 +271,10 @@ export function AppearanceSettings({ value, onChange, textTransfer = false, land
     </section>
 
     <section className="appearance-section" aria-labelledby="appearance-tune-title">
-      <div className="appearance-section-heading"><div><h3 id="appearance-tune-title">Tune this skin</h3><p>Changes apply as you move each control.</p></div></div>
+      <div className="appearance-section-heading"><div><h3 id="appearance-tune-title">Tune this skin</h3></div></div>
       <div className="appearance-controls">
         <div className="appearance-option appearance-color">
-          <div className="appearance-control-copy"><label htmlFor="appearance-color">Accent color</label><small>Pick any color, or enter its hex value.</small></div>
+          <div className="appearance-control-copy"><label htmlFor="appearance-color">Accent color</label></div>
           <div className="appearance-color-inputs">
             <input id="appearance-color" type="color" value={color} onChange={event => { tune(colorAppearance(event.currentTarget.value)); setHexInput(event.currentTarget.value); setHexError(false); }} />
             <input aria-label="Accent hex color" type="text" value={hexInput} spellCheck={false} maxLength={7} aria-invalid={hexError} aria-describedby={hexError ? "appearance-color-error" : undefined}
@@ -297,36 +291,33 @@ export function AppearanceSettings({ value, onChange, textTransfer = false, land
         {hexError && <p id="appearance-color-error" role="alert">Enter a hex color such as #35aabb.</p>}
         {isClay && <>
           <div className="appearance-option">
-            <div className="appearance-control-copy"><strong>Clay accent</strong><small>Derived per mode so it stays readable as text on Ember and Paper. Picking an exact color above overrides it; an exact color is used as-is in both modes, so it may read poorly in one of them.</small></div>
+            <div className="appearance-control-copy"><strong>Clay accent</strong></div>
             <div className="appearance-segment" role="group" aria-label="Clay accent">
               {CLAY_ACCENT_PRESETS.map((preset) => <button key={preset.id} type="button" aria-pressed={!appearance.accentColor && appearance.hue === preset.hue} onClick={() => tune({ hue: preset.hue, accentColor: undefined })}>{preset.name}</button>)}
             </div>
           </div>
-          <p>Clay is solid, with serif replies. Glow, Frost, Surface, Backdrop and the Background glows don’t apply. Light surfaces below switches Ember to Paper. The empty-thread field follows this accent while its own color is still the default mint.</p>
         </>}
-        {(isClay ? SLIDERS.filter(({ key }) => key === "radius") : SLIDERS).map(({ key, label, help, min, max, suffix }) => <div className="appearance-slider" key={key}>
-          <div className="appearance-control-copy"><label htmlFor={`appearance-${key}`}>{label}</label><small>{help}</small></div>
+        {(isClay ? SLIDERS.filter(({ key }) => key === "radius") : SLIDERS).map(({ key, label, min, max, suffix }) => <div className="appearance-slider" key={key}>
+          <div className="appearance-control-copy"><label htmlFor={`appearance-${key}`}>{label}</label></div>
           <input id={`appearance-${key}`} type="range" min={min} max={max} step="1" value={appearance[key]} onChange={(event) => tune({ [key]: Number(event.currentTarget.value) })} />
           <output htmlFor={`appearance-${key}`}>{appearance[key]}{suffix}</output>
         </div>)}
         <div className="appearance-option">
-          <div className="appearance-control-copy"><strong>Reading density</strong><small>How much room rows and messages get.</small></div>
+          <div className="appearance-control-copy"><strong>Reading density</strong></div>
           <div className="appearance-segment" role="group" aria-label="Reading density">
             <button type="button" aria-pressed={appearance.density === 0.72} onClick={() => tune({ density: 0.72 })}>Compact</button>
             <button type="button" aria-pressed={appearance.density === 1} onClick={() => tune({ density: 1 })}>Roomy</button>
           </div>
         </div>
-        <p className="appearance-note">Light/Dark/System is now at the top of Appearance, separate from skin styling. The skin's portable light hint is preserved but no longer edited here directly.</p>
         {!isClay && <label className="appearance-option">
-          <span className="appearance-control-copy"><strong>Flat surfaces</strong><small>Solid panels without the glass effect.</small></span>
+          <span className="appearance-control-copy"><strong>Flat surfaces</strong></span>
           <input type="checkbox" role="switch" checked={appearance.flat} onChange={(event) => tune({ flat: event.currentTarget.checked })} />
         </label>}
       </div>
     </section>
 
     {!isClay && <section className="appearance-section" aria-labelledby="appearance-background-title">
-      <div className="appearance-section-heading"><div><h3 id="appearance-background-title">Background</h3><p>The colored glow behind the glass.</p></div></div>
-      {appearance.flat && <p>Flat surfaces hide the background. Changing it here turns glass on.</p>}
+      <div className="appearance-section-heading"><div><h3 id="appearance-background-title">Background</h3></div></div>
       <div className="appearance-pattern-grid" role="group" aria-label="Background pattern">
         {BACKDROP_PATTERNS.map(({ id, name }) => {
           // Tiles stay visible even when the Backdrop slider is low.
@@ -339,11 +330,11 @@ export function AppearanceSettings({ value, onChange, textTransfer = false, land
       </div>
       <div className="appearance-controls">
         <label className="appearance-option">
-          <span className="appearance-control-copy"><strong>Match accent</strong><small>Glows follow the accent color. Turn this off to pick each glow.</small></span>
+          <span className="appearance-control-copy"><strong>Match accent</strong></span>
           <input type="checkbox" role="switch" checked={appearance.glowColors === undefined} onChange={(event) => tuneBackground(event.currentTarget.checked ? { glowColors: undefined, glowCount } : { glowColors: colors })} />
         </label>
         <div className="appearance-option">
-          <div className="appearance-control-copy"><strong>Glows</strong><small>How many colored glows sit behind the glass.</small></div>
+          <div className="appearance-control-copy"><strong>Glows</strong></div>
           <div className="appearance-stepper">
             <button type="button" aria-label="Fewer glows" disabled={glowCount <= MIN_GLOWS} onClick={removeGlow}>−</button>
             <output aria-live="polite">{glowCount}</output>
@@ -353,13 +344,13 @@ export function AppearanceSettings({ value, onChange, textTransfer = false, land
         {appearance.glowColors
           ? colors.map((hex, index) => <GlowColorRow key={index} index={index} color={hex} onCommit={(next) => setGlowColor(index, next)} />)
           : <div className="appearance-option">
-            <div className="appearance-control-copy"><strong>Glow colors</strong><small>Following the accent. Turn off Match accent to edit them.</small></div>
+            <div className="appearance-control-copy"><strong>Glow colors</strong></div>
             <div className="appearance-swatches" role="group" aria-label="Glow colors from the accent">
               {colors.map((hex, index) => <span key={index} className="appearance-swatch" title={hex} style={{ backgroundColor: hex }} />)}
             </div>
           </div>}
         <div className="appearance-slider">
-          <div className="appearance-control-copy"><label htmlFor="appearance-glow-size">Size</label><small>Makes the glows tighter or wider.</small></div>
+          <div className="appearance-control-copy"><label htmlFor="appearance-glow-size">Size</label></div>
           <input id="appearance-glow-size" type="range" min={50} max={200} step="1" value={glowSize} onChange={(event) => tuneBackground({ glowSize: Number(event.currentTarget.value) })} />
           <output htmlFor="appearance-glow-size">{glowSize}%</output>
         </div>
@@ -373,7 +364,7 @@ export function AppearanceSettings({ value, onChange, textTransfer = false, land
     {landingTexture && onLandingTexture && <LandingTextureControls value={landingTexture} onChange={onLandingTexture} />}
 
     <section className="appearance-section appearance-save" aria-labelledby="appearance-save-title">
-      <div className="appearance-section-heading"><div><h3 id="appearance-save-title">Save this skin</h3><p>Keep a named copy in your appearance gallery.</p></div></div>
+      <div className="appearance-section-heading"><div><h3 id="appearance-save-title">Save this skin</h3></div></div>
       <div className="appearance-inline-form">
         <label className="visually-hidden" htmlFor="appearance-skin-name">Skin name</label>
         <input id="appearance-skin-name" type="text" maxLength={40} value={skinName} placeholder="Name this skin" onChange={(event) => setSkinName(event.currentTarget.value)} onKeyDown={(event) => { if (event.key === "Enter") saveCurrent(); }} />
@@ -382,7 +373,7 @@ export function AppearanceSettings({ value, onChange, textTransfer = false, land
     </section>
 
     <section className="appearance-section" aria-labelledby="appearance-share-title">
-      <div className="appearance-section-heading"><div><h3 id="appearance-share-title">Share a skin</h3><p>Skin files contain the supported appearance values only.</p></div></div>
+      <div className="appearance-section-heading"><div><h3 id="appearance-share-title">Share a skin</h3></div></div>
       <div className="appearance-actions">
         <button type="button" onClick={exportSkin}>{textTransfer ? "Show current skin JSON" : "Export current skin"}</button>
         <button type="button" onClick={() => picker.current?.click()}>Import JSON skin</button>
@@ -390,7 +381,6 @@ export function AppearanceSettings({ value, onChange, textTransfer = false, land
       </div>
       {textTransfer && <div className="appearance-prompt">
         <label htmlFor="appearance-transfer">Skin JSON</label>
-        <p>Copy a skin to another device, or paste one here to import it.</p>
         <textarea id="appearance-transfer" rows={5} maxLength={FILE_LIMIT} value={transferText} spellCheck={false} autoCapitalize="off" autoCorrect="off" onChange={(event) => setTransferText(event.currentTarget.value)} />
         <div className="appearance-actions">
           <button type="button" disabled={!transferText.trim()} onClick={() => void copyText(transferText, "Skin JSON copied.")}>Copy JSON</button>
@@ -402,12 +392,10 @@ export function AppearanceSettings({ value, onChange, textTransfer = false, land
       </div>}
       <div className="appearance-prompt">
         <label htmlFor="appearance-prompt-description">Copy an AI prompt</label>
-        <p>Describe a look, then copy a prompt that explains Deck’s skin file format. Deck does not generate the skin for you.</p>
         <textarea id="appearance-prompt-description" rows={3} maxLength={500} value={description} placeholder="Deep ocean at night, calm, with a soft teal accent" onChange={(event) => setDescription(event.currentTarget.value)} />
         <button type="button" onClick={copyPrompt}>Copy AI prompt</button>
       </div>
       <p className="appearance-notice" role={notice.error ? "alert" : "status"} aria-live={notice.error ? "assertive" : "polite"}>{notice.text}</p>
-      <p className="appearance-safety">Skin files cannot change Deck’s behavior. Approval cards keep their readable, solid treatment.</p>
     </section>
   </div>;
 }

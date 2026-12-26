@@ -93,7 +93,7 @@ test('App permissions is one Mac-wide choice that waits for the host, and there 
         v=await view();assert.deepEqual(v.pressed,[ASK],'still Ask until the Mac confirms');assert.equal(v.confirm,null);
         await run(()=>{window.fixture.hold=false;window.fixture.release();});
         await wait(()=>document.querySelector('[role=group][aria-label="App permissions"] button[aria-pressed=true]')?.textContent.trim()==='Skip prompts for Full-access agents','host confirmed Skip');
-        v=await view();assert.match(v.enable,/Full-access agents skip app prompts\\./,'the On switch says prompts are skipped');
+        v=await view();assert.deepEqual(v.pressed,[SKIP],'the choice says prompts are skipped');
         assert.deepEqual(await run(()=>window.fixture.calls),[['computer_set_app_prompts',{skip:true}]]);
 
         // Ask is sent at once, with no confirmation.

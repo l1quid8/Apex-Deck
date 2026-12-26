@@ -51,7 +51,6 @@ export function HostsSettings({ backend, hosts }: { backend: Backend; hosts: Hos
           <span className="hdot blank" />
           <div className="hosts-text">
             <strong>No other machines yet</strong>
-            <small>Add a Linux server with guided setup, or connect another Mac running Deck.</small>
           </div>
           <button className="sm" disabled={backend.demo} onClick={() => open({ kind: "add" })}>+ Add host</button>
         </div>

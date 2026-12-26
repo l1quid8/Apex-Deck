@@ -23,7 +23,7 @@ export function ModsSettings({ backend }: { backend: Backend }) {
     <div className="mod-list">
       <div><button type="button" onClick={add}>Add mod folder…</button></div>
       {problem && <p className="error">{problem}</p>}
-      {mods.mods.length === 0 && <p className="muted">No mods yet. A mod is a Claude Code plugin folder whose hooks/hooks.json names <code>modules</code>.</p>}
+      {mods.mods.length === 0 && <p className="muted">No mods yet</p>}
       {mods.mods.map((mod) => <ModCard key={mod.name} mod={mod} backend={backend} />)}
     </div>
   );

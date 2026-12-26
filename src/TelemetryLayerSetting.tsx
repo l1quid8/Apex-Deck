@@ -5,7 +5,6 @@ import { telemetryLayerMode, type TelemetryLayerMode } from "./telemetryLayer";
 import "./reply-suggestions-setting.css";
 
 const LABEL = "Emoji Telemetry & Simplification";
-const HELP = "Native deck layer that simplifies replies and adds autonomous emoji status tracking without using persona character budget.";
 const OPTIONS: { value: TelemetryLayerMode; text: string }[] = [
   { value: "off", text: "Off" },
   { value: "minimal", text: "Minimal" },
@@ -65,7 +64,7 @@ export function TelemetryLayerSetting({ backend, hostName }: { backend: Backend;
   }
   return <>
     <div className="settings-label ph-grow"><strong>{LABEL}</strong>
-      <small>{hostName && `${hostName} · `}{HELP}</small>
+      {hostName && <small>{hostName}</small>}
     </div>
     <div className="suggestion-controls telemetry-layer-controls">
       <div className="segmented" role="radiogroup" aria-label={LABEL} aria-busy={saving || mode === null}>
