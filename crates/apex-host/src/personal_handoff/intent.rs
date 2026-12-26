@@ -343,6 +343,79 @@ pub enum MachineChoice {
     Ambiguous(Vec<String>),
 }
 
+/// True when the human explicitly picks this server/machine (as opposed to a linked machine).
+pub fn picks_local_machine(text: &str, bare: bool) -> bool {
+    let folded = fold(text);
+    let explicit = [
+        "this machine",
+        "this server",
+        "this computer",
+        "this host",
+    ]
+    .iter()
+    .any(|cue| phrase_occurs(&folded, cue));
+    if explicit {
+        return true;
+    }
+    if !bare {
+        return false;
+    }
+    let trimmed = folded
+        .trim()
+        .trim_end_matches(['.', '!'])
+        .trim_start_matches("on ")
+        .trim();
+    matches!(trimmed, "local" | "locally" | "here" | "this one" | "local machine" | "the local machine" | "local server" | "the local server")
+}
+
+/// Find every unshadowed link-name match: a shorter name is dropped ONLY if
+/// every one of its occurrences sits strictly inside a longer matched name's span
+/// (e.g., "MacBook" inside "MacBook Pro"), never across separate mentions like
+/// "on PC and on MacBook".
+fn matched_machine_names<'a>(
+    folded: &str,
+    machines: &'a [MachineCandidate],
+) -> Vec<(&'a MachineCandidate, Vec<(usize, usize)>)> {
+    let name_hits: Vec<(&MachineCandidate, Vec<(usize, usize)>)> = machines
+        .iter()
+        .filter_map(|m| {
+            let name = fold(m.name.trim());
+            let spans = phrase_spans(folded, &name);
+            (!name.is_empty() && !spans.is_empty()).then_some((m, spans))
+        })
+        .collect();
+    let all_spans: Vec<(usize, usize)> = name_hits
+        .iter()
+        .flat_map(|(_, spans)| spans.iter().copied())
+        .collect();
+    name_hits
+        .into_iter()
+        .filter_map(|(m, spans)| {
+            let unshadowed: Vec<(usize, usize)> = spans
+                .into_iter()
+                .filter(|&(s, e)| {
+                    !all_spans
+                        .iter()
+                        .any(|&(os, oe)| os <= s && oe >= e && (oe - os) > (e - s))
+                })
+                .collect();
+            (!unshadowed.is_empty()).then_some((m, unshadowed))
+        })
+        .collect()
+}
+
+fn has_unconsumed_cue(folded: &str, cue: &str, consumed_spans: &[(usize, usize)]) -> bool {
+    phrase_spans(folded, cue).into_iter().any(|(s, e)| {
+        // Beside a machine's own name, "Windows" or "Mac" alone is more likely the
+        // subject ("fix the Windows build on my MacBook") than a second machine.
+        let before = &folded[..s];
+        let placed = before.ends_with("my ")
+            || (cue != "windows" && (before.ends_with("on ") || before.ends_with("on the ")));
+        (consumed_spans.is_empty() || placed)
+            && !consumed_spans.iter().any(|&(cs, ce)| s < ce && cs < e)
+    })
+}
+
 /// Match a machine from the human's own words: the link's name, plus "Mac",
 /// "MacBook" and "laptop" for macOS ("laptop" counts ONLY when exactly one Mac
 /// is linked), and "PC", "Windows" and "Windows machine" for Windows.
@@ -351,46 +424,32 @@ pub fn machine_pick(text: &str, machines: &[MachineCandidate]) -> MachineChoice 
         return MachineChoice::None;
     }
     let folded = fold(text);
-    // 1. Exact link name matches win over generic OS cues.
-    let by_name: Vec<&MachineCandidate> = machines
+    // 1. Exact link name matches (unshadowed by a longer containing link name).
+    let kept_hits = matched_machine_names(&folded, machines);
+    let kept_spans: Vec<(usize, usize)> = kept_hits
         .iter()
-        .filter(|m| {
-            let name = fold(m.name.trim());
-            !name.is_empty() && phrase_occurs(&folded, &name)
-        })
+        .flat_map(|(_, spans)| spans.iter().copied())
         .collect();
-    if by_name.len() == 1 {
-        return MachineChoice::One(by_name[0].host_id.clone());
-    }
-    if by_name.len() > 1 {
-        // Prefer the longest matching name when one name contains another ("MacBook Pro" vs "MacBook").
-        let longest = by_name.iter().map(|m| m.name.trim().len()).max().unwrap_or(0);
-        let best: Vec<&MachineCandidate> = by_name
-            .iter()
-            .copied()
-            .filter(|m| m.name.trim().len() == longest)
-            .collect();
-        if best.len() == 1 {
-            return MachineChoice::One(best[0].host_id.clone());
-        }
-        return MachineChoice::Ambiguous(best.into_iter().map(|m| m.name.clone()).collect());
-    }
 
-    // 2. OS cues: "mac", "macbook", "laptop" (only when exactly 1 Mac is linked);
-    //    "pc", "windows", "windows machine" for Windows.
+    // 2. OS cues evaluated ONLY on spans not already consumed by a matched link name,
+    //    so exact link names win over generic OS cues ("MacBook" won't also pull in
+    //    "Studio Mac") while separate cues ("on my PC and on MacBook") still match both.
     let mac_count = machines
         .iter()
         .filter(|m| m.os.as_deref().is_some_and(|os| os.eq_ignore_ascii_case("macos")))
         .count();
-    let wants_mac = phrase_occurs(&folded, "mac")
-        || phrase_occurs(&folded, "macbook")
-        || (mac_count == 1 && phrase_occurs(&folded, "laptop"));
-    let wants_windows = phrase_occurs(&folded, "windows machine")
-        || phrase_occurs(&folded, "windows")
-        || phrase_occurs(&folded, "pc");
+    let wants_mac = has_unconsumed_cue(&folded, "mac", &kept_spans)
+        || has_unconsumed_cue(&folded, "macbook", &kept_spans)
+        || (mac_count == 1 && has_unconsumed_cue(&folded, "laptop", &kept_spans));
+    let wants_windows = has_unconsumed_cue(&folded, "windows machine", &kept_spans)
+        || has_unconsumed_cue(&folded, "windows", &kept_spans)
+        || has_unconsumed_cue(&folded, "pc", &kept_spans);
 
-    let mut matched: Vec<&MachineCandidate> = Vec::new();
+    let mut matched: Vec<&MachineCandidate> = kept_hits.iter().map(|(m, _)| *m).collect();
     for m in machines {
+        if matched.iter().any(|x| x.host_id == m.host_id) {
+            continue;
+        }
         let is_mac = m.os.as_deref().is_some_and(|os| os.eq_ignore_ascii_case("macos"));
         let is_win = m.os.as_deref().is_some_and(|os| os.eq_ignore_ascii_case("windows"));
         if (wants_mac && is_mac) || (wants_windows && is_win) {
@@ -402,6 +461,67 @@ pub fn machine_pick(text: &str, machines: &[MachineCandidate]) -> MachineChoice 
         [one] => MachineChoice::One(one.host_id.clone()),
         many => MachineChoice::Ambiguous(many.iter().map(|m| m.name.clone()).collect()),
     }
+}
+
+/// True when `text` unambiguously names `host_id` in the context of ALL linked `machines`
+/// (and `local_host_id` for this server). Generic OS cues ("Mac", "laptop", "PC") only
+/// identify a specific linked machine when it is the ONLY machine with that OS.
+pub fn host_explicitly_named(
+    text: &str,
+    host_id: &str,
+    local_host_id: &str,
+    machines: &[MachineCandidate],
+) -> bool {
+    if host_id == local_host_id {
+        return picks_local_machine(text, false);
+    }
+    let Some(target) = machines.iter().find(|m| m.host_id == host_id) else {
+        return false;
+    };
+    let folded = fold(text);
+    let kept_hits = matched_machine_names(&folded, machines);
+    if kept_hits.iter().any(|(m, _)| m.host_id == host_id) {
+        return true;
+    }
+    let kept_spans: Vec<(usize, usize)> = kept_hits
+        .iter()
+        .flat_map(|(_, spans)| spans.iter().copied())
+        .collect();
+    let is_mac = target
+        .os
+        .as_deref()
+        .is_some_and(|os| os.eq_ignore_ascii_case("macos"));
+    if is_mac {
+        let mac_count = machines
+            .iter()
+            .filter(|m| m.os.as_deref().is_some_and(|os| os.eq_ignore_ascii_case("macos")))
+            .count();
+        if mac_count == 1
+            && (has_unconsumed_cue(&folded, "mac", &kept_spans)
+                || has_unconsumed_cue(&folded, "macbook", &kept_spans)
+                || has_unconsumed_cue(&folded, "laptop", &kept_spans))
+        {
+            return true;
+        }
+    }
+    let is_win = target
+        .os
+        .as_deref()
+        .is_some_and(|os| os.eq_ignore_ascii_case("windows"));
+    if is_win {
+        let win_count = machines
+            .iter()
+            .filter(|m| m.os.as_deref().is_some_and(|os| os.eq_ignore_ascii_case("windows")))
+            .count();
+        if win_count == 1
+            && (has_unconsumed_cue(&folded, "windows machine", &kept_spans)
+                || has_unconsumed_cue(&folded, "windows", &kept_spans)
+                || has_unconsumed_cue(&folded, "pc", &kept_spans))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Every distinct project id named in `text` ("in apex-deck", "for hem", "on tiles").
@@ -447,15 +567,23 @@ pub fn confirms(text: &str) -> bool {
         | "start it" | "do it" | "yes please" | "please do" | "sounds good" | "go for it" | "ship it" | "👍")
 }
 
-fn phrase_occurs(text: &str, phrase: &str) -> bool {
+fn phrase_spans(text: &str, phrase: &str) -> Vec<(usize, usize)> {
     if phrase.is_empty() {
-        return false;
+        return Vec::new();
     }
-    text.match_indices(phrase).any(|(at, found)| {
-        let before = text[..at].chars().next_back();
-        let after = text[at + found.len()..].chars().next();
-        before.is_none_or(|c| !c.is_alphanumeric()) && after.is_none_or(|c| !c.is_alphanumeric())
-    })
+    text.match_indices(phrase)
+        .filter_map(|(at, found)| {
+            let before = text[..at].chars().next_back();
+            let after = text[at + found.len()..].chars().next();
+            (before.is_none_or(|c| !c.is_alphanumeric())
+                && after.is_none_or(|c| !c.is_alphanumeric()))
+            .then_some((at, at + found.len()))
+        })
+        .collect()
+}
+
+fn phrase_occurs(text: &str, phrase: &str) -> bool {
+    !phrase_spans(text, phrase).is_empty()
 }
 
 #[cfg(test)]

@@ -861,6 +861,31 @@ impl Host {
         }
     }
 
+    pub(crate) fn assemble_personal_context(
+        &self,
+        assistant: &PersonalAssistant,
+        text: &str,
+        now_ms: u64,
+        connected: &[(&str, &str)],
+        reserved: usize,
+    ) -> (String, context::Seen) {
+        let online_links: std::collections::HashSet<String> = assistant
+            .machines
+            .iter()
+            .filter_map(|m| m.link_id.as_deref())
+            .filter(|lid| self.is_machine_online(lid, now_ms))
+            .map(str::to_owned)
+            .collect();
+        context::assemble_seen_reserved_with_online(
+            assistant,
+            text,
+            now_ms,
+            connected,
+            reserved,
+            Some(&online_links),
+        )
+    }
+
     /// Answer the user: privacy and spend checks in code, then one model
     /// call with the assembled context. It has no tools, apart from any
     /// computer turn the helper accepts for this reply.
@@ -897,7 +922,7 @@ impl Host {
             Some(design.preview(room_budget, &self.attachment_dir(&snapshot.id)?))
         } else { None };
         let reserved = catalog.chars().count() + preview.as_ref().map_or(0, |p| p.chars().count());
-        let (mut system, mut seen) = context::assemble_seen_reserved(&snapshot, &text, at, &tools_on, reserved);
+        let (mut system, mut seen) = self.assemble_personal_context(&snapshot, &text, at, &tools_on, reserved);
         system.push_str(&catalog);
         seen.report |= outside;
         let turn_outside = outside || preview.is_some();
@@ -1423,6 +1448,15 @@ impl Host {
                 announcement_id:format!("ann-{event_id}:{index}"),
                 owner,revision,standing_allowed,human_confirmed:false,remote,
             });
+        }
+        let multi_machine_batch = several
+            && reply
+                .delegations
+                .iter()
+                .take(3)
+                .any(|d| d.project.host_id != initial.host_id);
+        if multi_machine_batch && (!refusals.is_empty() || reply.bad_delegations > 0) {
+            frozen.clear();
         }
         let mut text=reply.reply.trim().to_owned();
         let unread=reply.bad_delegations;
@@ -3226,7 +3260,7 @@ pub(crate) fn decide(assistant: &mut PersonalAssistant, decision_id: &str, param
 pub(crate) mod browser;
 pub(crate) mod computer;
 pub(crate) mod connectors;
-mod context;
+pub(crate) mod context;
 mod admin;
 mod reply_details;
 pub(crate) mod delegation_reports;

@@ -767,6 +767,7 @@ impl crate::Host {
         let tasks=self.assistant_tasks.list(None).map_err(|e|e.to_string())?.into_iter().filter(|t|t.lineage.as_ref().is_some_and(|l|l.assistant.assistant_id==assistant.id&&l.assistant.host_id==assistant.host_id)
             && !matches!(t.status,crate::assistant_tasks::TaskStatus::Done|crate::assistant_tasks::TaskStatus::Cancelled|crate::assistant_tasks::TaskStatus::Failed|crate::assistant_tasks::TaskStatus::Interrupted|crate::assistant_tasks::TaskStatus::ReadyForReview|crate::assistant_tasks::TaskStatus::Applying)).collect::<Vec<_>>();
         let remote_jobs=assistant.remote_jobs.iter().filter(|j|!j.state.is_terminal() && j.stop_requested_at.is_none()).cloned().collect::<Vec<_>>();
+        let stopping_remote_jobs=assistant.remote_jobs.iter().filter(|j|!j.state.is_terminal() && j.stop_requested_at.is_some()).cloned().collect::<Vec<_>>();
         let active_count=tasks.len()+remote_jobs.len();
         // A handoff still being set up is the open question, so a cancel goes to
         // it first. Cancelling a draft starts and stops nothing.
@@ -782,9 +783,28 @@ impl crate::Host {
         } else if follow.is_some() {
             follow
         } else if kind!=PlainReply::Other && active_count>0 {
+            if kind==PlainReply::Continue && tasks.is_empty() {
+                return Ok(false);
+            }
             if pending {
                 Some("Choose whether you mean the pending handoff or the active task before changing either.".into())
-            } else if active_count!=1 {Some("Choose which task you mean before stopping or continuing it.".into())}
+            } else if active_count!=1 {
+                if remote_jobs.is_empty() {
+                    Some("Choose which task you mean before stopping or continuing it.".into())
+                } else {
+                    let mut labels=Vec::with_capacity(active_count);
+                    for task in &tasks {
+                        let proj=task.lineage.as_ref().map(|l|self.delegation_project(&l.project)).unwrap_or_else(||task.owner.workspace_id.clone());
+                        labels.push(format!("{proj} on this machine"));
+                    }
+                    for job in &remote_jobs {
+                        let proj=crate::personal_remote::remote_project_label(assistant,&job.project);
+                        let machine=crate::personal_remote::remote_machine_name(assistant,&job.host_id);
+                        labels.push(format!("{proj} on {machine}"));
+                    }
+                    Some(format!("Choose which task you mean before stopping or continuing it ({}).",labels.join(", ")))
+                }
+            }
             else if let Some(task)=tasks.first() {
                 let question=if kind==PlainReply::Continue {self.personal_handoff_question_impl(&assistant.id,&task.id)?} else {None};
                 if kind==PlainReply::Continue && question.as_ref().is_none_or(|q|!q.can_continue) {
@@ -795,12 +815,17 @@ impl crate::Host {
                 Some(match receipt.outcome {ControlOutcome::Stopped=>"The task has stopped.",ControlOutcome::Stopping=>"The task is stopping; cleanup has not finished.",ControlOutcome::Continued=>"Your answer reached the waiting worker.",_=>"The task had already settled."}.into())
             } else {
                 let remote=&remote_jobs[0];
-                if kind==PlainReply::Continue {
-                    return Ok(false);
-                }
                 let (_,settled)=self.stop_remote_job(&assistant.id,&remote.id)?;
                 let machine=crate::personal_remote::remote_machine_name(assistant,&remote.host_id);
                 Some(if settled {format!("The remote job on {machine} has stopped.")} else {format!("Stopping the remote job on {machine}.")})
+            }
+        } else if kind==PlainReply::Stop && active_count==0 && !pending && !stopping_remote_jobs.is_empty() {
+            if stopping_remote_jobs.len()==1 {
+                let machine=crate::personal_remote::remote_machine_name(assistant,&stopping_remote_jobs[0].host_id);
+                Some(format!("Stopping the remote job on {machine}."))
+            } else {
+                let machines=stopping_remote_jobs.iter().map(|j|crate::personal_remote::remote_machine_name(assistant,&j.host_id)).collect::<Vec<_>>().join(", ");
+                Some(format!("Stopping the remote jobs on {machines}."))
             }
         } else if pending {
             let draft=&assistant.pending_handoffs[0];

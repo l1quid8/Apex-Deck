@@ -690,6 +690,10 @@ pub struct RemoteJob {
     /// Question receipt ids already delivered; independent of `machine_revision`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub delivered_question_ids: BTreeSet<String>,
+    /// Currently open worker question request ids for the active run; cleared
+    /// when the job leaves `Accepted`/`NeedsYou` or moves to a new run.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub open_question_requests: BTreeSet<String>,
     /// Canonical SHA-256 of the immutable job payload, so a changed job under
     /// an already-used id is always detected and refused.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -767,6 +771,7 @@ impl RemoteJob {
             refusal_reason: None,
             delivered_result_ids: BTreeSet::new(),
             delivered_question_ids: BTreeSet::new(),
+            open_question_requests: BTreeSet::new(),
             content_hash: String::new(),
         };
         job.content_hash = job.compute_content_hash();
@@ -938,6 +943,7 @@ impl RemoteJob {
             }
             update.state
         };
+        let prev_run_id = self.run_id.clone();
         self.state = next_state;
         self.machine_revision = update.revision;
         if let Some(task_id) = update.machine_task_id {
@@ -951,6 +957,12 @@ impl RemoteJob {
         }
         if let Some(status) = update.machine_status {
             self.machine_status = Some(status);
+        }
+        if self.state != RemoteJobState::Accepted
+            || self.machine_status != Some(TaskStatus::NeedsYou)
+            || self.run_id != prev_run_id
+        {
+            self.open_question_requests.clear();
         }
         if let Some(accepted_at) = update.accepted_at {
             self.accepted_at.get_or_insert(accepted_at);
@@ -978,6 +990,12 @@ impl RemoteJob {
         if receipt_id.trim().is_empty() {
             return Err("Result receipt id is required.".into());
         }
+        if matches!(
+            self.state,
+            RemoteJobState::Waiting | RemoteJobState::Cancelled | RemoteJobState::Refused
+        ) {
+            return Err("Cannot record a result for a job that was never sent or was refused.".into());
+        }
         // After expiry, only a receipt from a job accepted before `expires_at` may be recorded.
         if self.state == RemoteJobState::Expired {
             let known_accepted = self.accepted_at.or(accepted_at);
@@ -997,6 +1015,12 @@ impl RemoteJob {
     ) -> Result<bool, String> {
         if receipt_id.trim().is_empty() {
             return Err("Question receipt id is required.".into());
+        }
+        if matches!(
+            self.state,
+            RemoteJobState::Waiting | RemoteJobState::Cancelled | RemoteJobState::Refused
+        ) {
+            return Err("Cannot record a question for a job that was never sent or was refused.".into());
         }
         if self.state == RemoteJobState::Expired {
             let known_accepted = self.accepted_at.or(accepted_at);
@@ -1178,9 +1202,10 @@ pub fn remote_budget_committed(
             ) {
                 return 0;
             }
-            if job.state == RemoteJobState::Stopped
-                && job.accepted_at.is_none()
+            if matches!(job.state, RemoteJobState::Stopped | RemoteJobState::Settled)
                 && job.reported_cost_micros.is_none()
+                && job.unknown_cost_turns == 0
+                && (job.accepted_at.is_none() || job.run_id.is_none())
             {
                 return 0;
             }
@@ -1191,7 +1216,12 @@ pub fn remote_budget_committed(
                     return cost;
                 }
             }
-            job.spend_limit_micros.unwrap_or(0)
+            let reserved = job.spend_limit_micros.unwrap_or(0);
+            if job.unknown_cost_turns > 0 {
+                reserved.max(job.reported_cost_micros.unwrap_or(0))
+            } else {
+                reserved
+            }
         })
         .fold(0u64, u64::saturating_add)
 }
@@ -1396,6 +1426,10 @@ pub struct RemoteInboxJob {
     /// creation and authority rechecks survive restarts. Cleared when finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<RemoteJob>,
+    /// Receipt ids already queued for this job so confirmed receipts are never
+    /// re-queued after restart or repeat reconciliation.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub queued_receipt_ids: BTreeSet<String>,
     pub updated_at: u64,
 }
 
@@ -1534,6 +1568,327 @@ impl MachineSyncReport {
             | Self::Question { job_id, .. } => job_id,
         }
     }
+
+    pub fn receipt_id(&self) -> Option<&str> {
+        match self {
+            Self::Status { .. } => None,
+            Self::Result { receipt_id, .. } | Self::Question { receipt_id, .. } => {
+                Some(receipt_id)
+            }
+        }
+    }
+}
+
+pub(crate) fn remote_result_receipt_id(job_id: &str, task_id: &str, run_id: &str) -> String {
+    let payload = serde_json::to_vec(&("result", job_id, task_id, run_id)).unwrap_or_default();
+    let hex = hex_encode(&Sha256::digest(payload)[..16]);
+    format!("res:{hex}")
+}
+
+pub(crate) fn remote_start_problem_receipt_id(
+    job_id: &str,
+    task_id: &str,
+    at_ms: Option<u64>,
+) -> String {
+    let payload = serde_json::to_vec(&("start", job_id, task_id, at_ms)).unwrap_or_default();
+    let hex = hex_encode(&Sha256::digest(payload)[..16]);
+    format!("start:{hex}")
+}
+
+pub(crate) fn remote_question_receipt_id(
+    job_id: &str,
+    task_id: &str,
+    run_id: &str,
+    request_id: &str,
+) -> String {
+    let payload =
+        serde_json::to_vec(&("question", job_id, task_id, run_id, request_id)).unwrap_or_default();
+    let hex = hex_encode(&Sha256::digest(payload)[..16]);
+    format!("q:{hex}")
+}
+
+fn redact_pem_blocks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("-----BEGIN ") {
+        out.push_str(&rest[..start]);
+        let after_begin = &rest[start..];
+        if let Some(end_marker) = after_begin.find("-----END ") {
+            let after_end = &after_begin[end_marker..];
+            let block_end = after_end
+                .find('\n')
+                .map(|nl| end_marker + nl + 1)
+                .unwrap_or(after_begin.len());
+            out.push_str("[redacted secret]");
+            rest = &after_begin[block_end..];
+        } else {
+            out.push_str("[redacted secret]");
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn replace_case_aware(text: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return text.to_owned();
+    }
+    #[cfg(windows)]
+    {
+        let hay_lower = text.to_ascii_lowercase();
+        let needle_lower = needle.to_ascii_lowercase();
+        if hay_lower.len() != text.len() {
+            return text.replace(needle, replacement);
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut idx = 0;
+        while let Some(pos) = hay_lower[idx..].find(&needle_lower) {
+            let abs = idx + pos;
+            if text.is_char_boundary(abs) && text.is_char_boundary(abs + needle.len()) {
+                out.push_str(&text[idx..abs]);
+                out.push_str(replacement);
+                idx = abs + needle.len();
+            } else {
+                break;
+            }
+        }
+        out.push_str(&text[idx..]);
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        text.replace(needle, replacement)
+    }
+}
+
+fn path_is_inside_allowed(candidate: &str, allowed_norm: &str) -> bool {
+    if allowed_norm.is_empty() {
+        return false;
+    }
+    let cand_norm = candidate.replace('\\', "/");
+    let cand_trimmed = cand_norm.trim_end_matches('/');
+    let allow_trimmed = allowed_norm.trim_end_matches('/');
+    if allow_trimmed.is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    let (c_cmp, a_cmp) = (
+        cand_trimmed.to_ascii_lowercase(),
+        allow_trimmed.to_ascii_lowercase(),
+    );
+    #[cfg(not(windows))]
+    let (c_cmp, a_cmp) = (cand_trimmed.to_owned(), allow_trimmed.to_owned());
+    c_cmp == a_cmp
+        || c_cmp
+            .strip_prefix(&a_cmp)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn looks_like_absolute_path_token(core: &str) -> bool {
+    let b = core.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/') {
+        return true;
+    }
+    if core.starts_with(r"\\") && core.len() >= 4 {
+        return true;
+    }
+    if let Some(rest) = core.strip_prefix('/') {
+        if rest.is_empty() || rest.starts_with('/') {
+            return false;
+        }
+        let first = rest.split('/').next().unwrap_or("");
+        if first.is_empty()
+            || !first
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+        {
+            return false;
+        }
+        // Only real top-level folders: "/api/users" is a web address, not a path.
+        matches!(
+            first,
+            "etc"
+                | "var"
+                | "tmp"
+                | "Users"
+                | "home"
+                | "root"
+                | "private"
+                | "opt"
+                | "Volumes"
+                | "mnt"
+                | "Library"
+                | "Applications"
+                | "System"
+                | "usr"
+                | "proc"
+                | "srv"
+                | "data"
+                | "run"
+                | "bin"
+                | "sbin"
+                | "nix"
+                | "media"
+                | "Network"
+                | "sys"
+                | "dev"
+        )
+    } else {
+        false
+    }
+}
+
+fn is_secret_token(core: &str) -> bool {
+    let has_tail = |prefix: &str, min_tail: usize| -> bool {
+        core.strip_prefix(prefix).is_some_and(|tail| {
+            tail.len() >= min_tail
+                && tail
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        })
+    };
+    has_tail("sk-ant-", 12)
+        || has_tail("sk-proj-", 12)
+        || has_tail("sk-", 20)
+        || has_tail("ghp_", 16)
+        || has_tail("gho_", 16)
+        || has_tail("ghu_", 16)
+        || has_tail("ghs_", 16)
+        || has_tail("github_pat_", 16)
+        || has_tail("xoxb-", 16)
+        || has_tail("xoxp-", 16)
+        || has_tail("AIza", 20)
+        || has_tail("AKIA", 16)
+}
+
+fn scrub_token_value(val: &str, allowed_norm: &str, prev_was_bearer: bool) -> String {
+    let lead_len = val
+        .bytes()
+        .take_while(|&b| matches!(b, b'"' | b'\'' | b'`' | b'(' | b'[' | b'{'))
+        .count();
+    let rest = &val[lead_len..];
+    let trail_len = rest
+        .bytes()
+        .rev()
+        .take_while(|&b| {
+            matches!(
+                b,
+                b'"' | b'\'' | b'`' | b')' | b']' | b'}' | b',' | b';' | b'.' | b':' | b'!' | b'?'
+            )
+        })
+        .count();
+    let core_end = rest.len().saturating_sub(trail_len);
+    let lead = &val[..lead_len];
+    let core = &rest[..core_end];
+    let tail = &rest[core_end..];
+    if core.is_empty() {
+        return val.to_owned();
+    }
+    if prev_was_bearer
+        && core.len() >= 20
+        && core.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
+        })
+    {
+        return format!("{lead}[redacted secret]{tail}");
+    }
+    if is_secret_token(core) {
+        return format!("{lead}[redacted secret]{tail}");
+    }
+    if let Some(file_path) = core.strip_prefix("file://") {
+        let stripped = if file_path.len() >= 4
+            && file_path.starts_with('/')
+            && file_path.as_bytes()[1].is_ascii_alphabetic()
+            && file_path.as_bytes()[2] == b':'
+        {
+            &file_path[1..]
+        } else {
+            file_path
+        };
+        if !path_is_inside_allowed(stripped, allowed_norm) {
+            return format!("{lead}[outside path]{tail}");
+        }
+    } else if looks_like_absolute_path_token(core) && !path_is_inside_allowed(core, allowed_norm) {
+        return format!("{lead}[outside path]{tail}");
+    }
+    val.to_owned()
+}
+
+fn scrub_outside_paths_and_secrets(
+    text: &str,
+    data_dir: &str,
+    allowed_project_cwd: &str,
+    worktree_path: Option<&str>,
+) -> String {
+    let mut cleaned = redact_pem_blocks(text);
+    if let Some(wt) = worktree_path.filter(|w| !w.trim().is_empty()) {
+        cleaned = replace_case_aware(&cleaned, wt, "[worktree]");
+        let wt_slash = wt.replace('\\', "/");
+        if wt_slash != wt {
+            cleaned = replace_case_aware(&cleaned, &wt_slash, "[worktree]");
+        }
+    }
+    if !data_dir.trim().is_empty() {
+        cleaned = replace_case_aware(&cleaned, data_dir, "[local path]");
+        let dd_slash = data_dir.replace('\\', "/");
+        if dd_slash != data_dir {
+            cleaned = replace_case_aware(&cleaned, &dd_slash, "[local path]");
+        }
+    }
+    let allowed_norm = allowed_project_cwd.replace('\\', "/");
+    let mut out = String::with_capacity(cleaned.len());
+    let mut prev_was_bearer = false;
+    let mut iter = cleaned.char_indices().peekable();
+    while let Some((start, ch)) = iter.next() {
+        if ch.is_whitespace() {
+            let mut end = start + ch.len_utf8();
+            while let Some(&(idx, next_ch)) = iter.peek() {
+                if next_ch.is_whitespace() {
+                    end = idx + next_ch.len_utf8();
+                    iter.next();
+                } else {
+                    break;
+                }
+            }
+            if cleaned[start..end].contains('\n') {
+                prev_was_bearer = false;
+            }
+            out.push_str(&cleaned[start..end]);
+            continue;
+        }
+        let mut end = start + ch.len_utf8();
+        while let Some(&(idx, next_ch)) = iter.peek() {
+            if !next_ch.is_whitespace() {
+                end = idx + next_ch.len_utf8();
+                iter.next();
+            } else {
+                break;
+            }
+        }
+        let token = &cleaned[start..end];
+        if let Some((lhs, rhs)) = token.split_once('=') {
+            if !lhs.is_empty()
+                && !rhs.is_empty()
+                && lhs
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            {
+                let scrubbed_rhs = scrub_token_value(rhs, &allowed_norm, false);
+                out.push_str(lhs);
+                out.push('=');
+                out.push_str(&scrubbed_rhs);
+                prev_was_bearer = false;
+                continue;
+            }
+        }
+        let scrubbed = scrub_token_value(token, &allowed_norm, prev_was_bearer);
+        out.push_str(&scrubbed);
+        prev_was_bearer = token
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '(' | ')' | ':' | ','))
+            .eq_ignore_ascii_case("bearer");
+    }
+    out
 }
 
 /// Arguments for `personal_machine_sync`. Deliberately carries NO `linkId`, `hostId`,
@@ -2306,6 +2661,7 @@ impl Host {
             .is_none_or(|&prev| now_ms.saturating_sub(prev) >= MACHINE_LAST_SEEN_PERSIST_MS);
 
         let mut persisted_seen = false;
+        let mut wake_personal = false;
         let response = self.change_personal(|assistants| {
             // Find the exact (link_id, carrier_id) pair across all unarchived assistants.
             let mut found_idx: Option<(usize, usize)> = None;
@@ -2333,6 +2689,14 @@ impl Host {
             pre_save_check(&assistants[ai].machines[mi])?;
 
             let link_host_id = assistants[ai].machines[mi].host_id.clone();
+            let link_name = {
+                let trimmed = assistants[ai].machines[mi].name.trim();
+                if trimmed.is_empty() {
+                    link_host_id.clone()
+                } else {
+                    trimmed.to_owned()
+                }
+            };
 
             let assistant = &mut assistants[ai];
             let before = assistant.clone();
@@ -2365,13 +2729,25 @@ impl Host {
                 }
             }
 
-            // Apply reports one by one. Unknown/other-link jobs and permanently refused updates
-            // are returned in `rejected_report_ids` (using the same answer whether unknown or
-            // belonging to another link) without failing the sync or changing anything.
+            // Apply reports one by one, processing Status snapshots ahead of Result/Question
+            // receipts so reordered reports in the same pass still see updated thread/run ids.
+            // Unknown/other-link jobs and permanently refused updates are returned in
+            // `rejected_report_ids` (using the same answer whether unknown or belonging to
+            // another link) without failing the sync or changing anything.
             // Reports held back ONLY because of clock skew are neither confirmed nor rejected.
             let mut confirmed_report_ids: Vec<String> = Vec::new();
             let mut rejected_report_ids: Vec<String> = Vec::new();
-            for report in request.reports {
+            let (status_reports, receipt_reports): (Vec<_>, Vec<_>) = request
+                .reports
+                .into_iter()
+                .partition(|r| matches!(r, MachineSyncReport::Status { .. }));
+            // A status held back for clock skew holds that job's receipts too: judged against
+            // the old status they would be refused for good.
+            let mut held_jobs: BTreeSet<String> = BTreeSet::new();
+            for report in status_reports.into_iter().chain(receipt_reports) {
+                if !matches!(report, MachineSyncReport::Status { .. }) && held_jobs.contains(report.job_id()) {
+                    continue;
+                }
                 match report {
                     MachineSyncReport::Status {
                         report_id,
@@ -2401,11 +2777,13 @@ impl Host {
                             && matches!(state, RemoteJobState::Accepted | RemoteJobState::Settled);
                         if first_time_acceptance && clock_skew_bad {
                             // Held back ONLY because of clock skew: do NOT reject, try again later.
+                            held_jobs.insert(job_id);
                             continue;
                         }
                         if let Some(t) = accepted_at {
                             if t > now_ms.saturating_add(MAX_CLOCK_SKEW_MS) {
                                 // Held back for clock skew: do NOT reject, try again later.
+                                held_jobs.insert(job_id);
                                 continue;
                             }
                         }
@@ -2455,16 +2833,18 @@ impl Host {
                         let jid = assistant.remote_jobs[job_idx].id.clone();
                         match assistant.remote_jobs[job_idx].record_result_receipt(&receipt_id, accepted_at) {
                             Ok(true) => {
-                                // Save receipt and conversation change together as outside text!
-                                assistant.post_outside(
-                                    OutsideSource::Report,
-                                    text,
-                                    Some(source_event_id),
-                                    now_ms,
-                                );
-                                if let Some(msg) = assistant.messages.last_mut() {
-                                    msg.kind = "result".into();
-                                    msg.task_id = Some(jid);
+                                // Save receipt and conversation change together as outside text,
+                                // naming the link's own saved machine name.
+                                let ledger_key = format!("remote:{link_id}:{jid}:{receipt_id}");
+                                if assistant.delegated_result_receipts.insert(ledger_key) {
+                                    let attributed = format!("From {link_name}:\n{text}");
+                                    crate::personal_worker::delegation_reports::post(
+                                        assistant,
+                                        attributed,
+                                        jid,
+                                        source_event_id,
+                                        now_ms,
+                                    );
                                 }
                                 confirmed_report_ids.push(report_id);
                             }
@@ -2503,14 +2883,34 @@ impl Host {
                                 continue;
                             }
                         }
-                        let source_event_id = assistant.remote_jobs[job_idx].source_event_id.clone();
-                        let jid = assistant.remote_jobs[job_idx].id.clone();
+                        let (Some(q_thread), Some(q_run), Some(q_req)) =
+                            (thread_id, run_id, request_id)
+                        else {
+                            rejected_report_ids.push(report_id);
+                            continue;
+                        };
+                        let job_ref = &assistant.remote_jobs[job_idx];
+                        if job_ref.thread_id.as_deref() != Some(q_thread.as_str())
+                            || job_ref.run_id.as_deref() != Some(q_run.as_str())
+                        {
+                            rejected_report_ids.push(report_id);
+                            continue;
+                        }
+                        let source_event_id = job_ref.source_event_id.clone();
+                        let jid = job_ref.id.clone();
                         match assistant.remote_jobs[job_idx].record_question_receipt(&receipt_id, accepted_at) {
                             Ok(true) => {
+                                let job_mut = &mut assistant.remote_jobs[job_idx];
+                                if job_mut.state == RemoteJobState::Accepted
+                                    && job_mut.machine_status == Some(TaskStatus::NeedsYou)
+                                {
+                                    job_mut.open_question_requests.insert(q_req.clone());
+                                }
                                 // Save question receipt and outside-text update/notice together!
+                                let attributed = format!("From {link_name}:\n{text}");
                                 assistant.post_outside(
                                     OutsideSource::Report,
-                                    text,
+                                    attributed,
                                     Some(source_event_id),
                                     now_ms,
                                 );
@@ -2518,27 +2918,24 @@ impl Host {
                                     msg.kind = "update".into();
                                     msg.task_id = Some(jid.clone());
                                 }
-                                let target = match (thread_id, run_id, request_id) {
-                                    (Some(room_id), Some(run_id), Some(req)) => {
-                                        Some(crate::personal_questions::WorkerQuestionNotice {
-                                            task_id: jid.clone(),
-                                            room_id,
-                                            host_id: link_host_id.clone(),
-                                            request: req,
-                                            run_id,
-                                        })
-                                    }
-                                    _ => None,
-                                };
-                                crate::personal_worker::notify::save_notice(
+                                let target = Some(crate::personal_questions::WorkerQuestionNotice {
+                                    task_id: jid.clone(),
+                                    room_id: q_thread,
+                                    host_id: link_host_id.clone(),
+                                    request: q_req,
+                                    run_id: q_run,
+                                });
+                                if crate::personal_worker::notify::save_notice(
                                     assistant,
-                                    "A worker on a linked machine has a question for you.".into(),
+                                    format!("A worker on {link_name} has a question for you."),
                                     Some(jid),
                                     true,
                                     format!("remote-question:{job_id}:{receipt_id}"),
                                     target,
                                     now_ms,
-                                );
+                                ) {
+                                    wake_personal = true;
+                                }
                                 confirmed_report_ids.push(report_id);
                             }
                             Ok(false) => {
@@ -2690,6 +3087,10 @@ impl Host {
         }
         if persisted_seen {
             lock_state.last_seen_saved.insert(link_id.to_owned(), now_ms);
+        }
+        drop(lock_state);
+        if wake_personal {
+            self.personal_wake.notify_one();
         }
         Ok(response)
     }
@@ -3330,6 +3731,7 @@ impl Host {
                                 started: false,
                                 accepted_boot_id: None,
                                 job: None,
+                                queued_receipt_ids: BTreeSet::new(),
                                 updated_at: now_ms,
                             });
                             inbox_changed = true;
@@ -3411,6 +3813,7 @@ impl Host {
                                 started: false,
                                 accepted_boot_id: Some(self.personal_remote.boot_nonce.clone()),
                                 job: Some(job),
+                                queued_receipt_ids: BTreeSet::new(),
                                 updated_at: now_ms,
                             });
                             inbox_changed = true;
@@ -3452,6 +3855,7 @@ impl Host {
                                 started: false,
                                 accepted_boot_id: None,
                                 job: None,
+                                queued_receipt_ids: BTreeSet::new(),
                                 updated_at: now_ms,
                             });
                             inbox_changed = true;
@@ -4257,6 +4661,9 @@ impl Host {
                 eprintln!("Linked machine job start: {error}");
             }
         }
+        // A result or question that could not be saved when it happened is tried again here.
+        let tasks = self.assistant_tasks.list(None).map_err(|e| e.to_string())?;
+        self.reconcile_remote_delegation_results(&tasks);
         Ok(())
     }
 
@@ -4814,7 +5221,232 @@ impl Host {
         Ok(Some(task))
     }
 
-    /// Step 5 seam (plain function, never a command): queue an unconfirmed result or question
+    /// Scrub outside paths, local data/worktree paths, and secrets from text
+    /// sent back to Alfred's host, bounding it to `MAX_SYNC_REPORT_TEXT_LEN`.
+    pub(crate) fn sanitize_remote_report_text(
+        &self,
+        raw: &str,
+        allowed_project_cwd: &str,
+        worktree_path: Option<&str>,
+        fallback: &str,
+    ) -> String {
+        let data_dir = self.data_dir().to_string_lossy();
+        let cleaned =
+            scrub_outside_paths_and_secrets(raw, &data_dir, allowed_project_cwd, worktree_path);
+        let bounded = shorten_utf8_bytes(&cleaned, MAX_SYNC_REPORT_TEXT_LEN, true);
+        if bounded.is_empty() {
+            shorten_utf8_bytes(fallback, MAX_SYNC_REPORT_TEXT_LEN, true)
+        } else {
+            bounded
+        }
+    }
+
+    /// Queue bounded, sanitized result receipts for finished remote-owned attempts
+    /// and start/checkout-wait problems into `personal-remote-inbox-v1.json`.
+    /// Must be called OUTSIDE `PERSONAL` lock (takes `machine_lock` -> `assistant_tasks`).
+    /// Never fails local reconciliation if the remote inbox cannot be read or saved.
+    pub(crate) fn reconcile_remote_delegation_results(
+        &self,
+        snapshots: &[crate::assistant_tasks::AssistantTask],
+    ) {
+        let remote_snapshots: Vec<&crate::assistant_tasks::AssistantTask> = snapshots
+            .iter()
+            .filter(|t| t.remote_origin.is_some())
+            .collect();
+        if remote_snapshots.is_empty() {
+            return;
+        }
+        let mut changed_links: BTreeSet<String> = BTreeSet::new();
+        {
+            let _guard = self
+                .personal_remote
+                .machine_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let allows = match self.store().personal_machine() {
+                Ok(v) => v.unwrap_or_default(),
+                Err(error) => {
+                    eprintln!("Linked machine results: {error}");
+                    return;
+                }
+            };
+            let mut inbox = match self.store().personal_remote_inbox() {
+                Ok(v) => v.unwrap_or_default(),
+                Err(error) => {
+                    eprintln!("Linked machine results: {error}");
+                    return;
+                }
+            };
+            let mut inbox_changed = false;
+
+            for snapshot in remote_snapshots {
+                let task = match self.assistant_tasks.get(&snapshot.id) {
+                    Ok(Some(t)) => t,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        eprintln!("Linked machine results: {error}");
+                        continue;
+                    }
+                };
+                if task.result_data.as_ref().is_some_and(|d| {
+                    d["deletedAtMs"].is_number() || d["remoteDetached"] == true
+                }) {
+                    continue;
+                }
+                let Some(lineage) = &task.lineage else {
+                    continue;
+                };
+                let Some(origin) = &task.remote_origin else {
+                    continue;
+                };
+                let allowed = allows.allows.iter().any(|a| {
+                    a.assistant_id == lineage.assistant.assistant_id
+                        && a.assistant_host_id == lineage.assistant.host_id
+                        && !a.link_id.is_empty()
+                        && a.link_id == origin.link_id
+                        && a.alfred_endpoint_id.is_some()
+                });
+                if !allowed {
+                    continue;
+                }
+                if inbox
+                    .stopped_jobs
+                    .iter()
+                    .any(|s| s.link_id == origin.link_id && s.job_id == origin.job_id)
+                {
+                    continue;
+                }
+                let Some(entry_idx) = inbox.jobs.iter().position(|j| {
+                    j.link_id == origin.link_id
+                        && j.job_id == origin.job_id
+                        && j.content_hash == origin.content_hash
+                        && j.assistant_id == lineage.assistant.assistant_id
+                        && j.assistant_host_id == lineage.assistant.host_id
+                }) else {
+                    continue;
+                };
+                if inbox.jobs[entry_idx].disposition == RemoteInboxDisposition::Refused {
+                    continue;
+                }
+                let accepted_at = inbox.jobs[entry_idx].accepted_at;
+                let worktree_path = task
+                    .result_data
+                    .as_ref()
+                    .and_then(|d| d["worktreePath"].as_str());
+
+                for attempt in task.attempts.iter().filter(|a| a.finished_at_ms.is_some()) {
+                    if attempt.status == TaskStatus::Cancelled {
+                        continue;
+                    }
+                    let receipt_id =
+                        remote_result_receipt_id(&origin.job_id, &task.id, &attempt.run_id);
+                    let already_pending = inbox.pending_receipts.iter().any(|p| {
+                        p.link_id == origin.link_id
+                            && (p.report.report_id() == receipt_id
+                                || p.report.receipt_id() == Some(receipt_id.as_str()))
+                    });
+                    if inbox.jobs[entry_idx].queued_receipt_ids.contains(&receipt_id)
+                        || already_pending
+                    {
+                        continue;
+                    }
+                    let raw = crate::personal_worker::delegation_reports::factual(&task, attempt);
+                    let text = self.sanitize_remote_report_text(
+                        &raw,
+                        &lineage.project.cwd,
+                        worktree_path,
+                        "The remote job finished.",
+                    );
+                    inbox.jobs[entry_idx]
+                        .queued_receipt_ids
+                        .insert(receipt_id.clone());
+                    inbox.pending_receipts.push(RemotePendingReceipt {
+                        link_id: origin.link_id.clone(),
+                        report: MachineSyncReport::Result {
+                            report_id: receipt_id.clone(),
+                            job_id: origin.job_id.clone(),
+                            receipt_id,
+                            run_id: Some(attempt.run_id.clone()),
+                            accepted_at,
+                            text,
+                        },
+                        rejected: false,
+                        rejected_at: None,
+                    });
+                    inbox_changed = true;
+                    changed_links.insert(origin.link_id.clone());
+                }
+
+                if let Some(reason) =
+                    crate::personal_worker::delegation_reports::start_problem(&task)
+                {
+                    let at = task
+                        .result_data
+                        .as_ref()
+                        .and_then(|d| d["startProblem"]["atMs"].as_u64());
+                    let receipt_id =
+                        remote_start_problem_receipt_id(&origin.job_id, &task.id, at);
+                    let already_pending = inbox.pending_receipts.iter().any(|p| {
+                        p.link_id == origin.link_id
+                            && (p.report.report_id() == receipt_id
+                                || p.report.receipt_id() == Some(receipt_id.as_str()))
+                    });
+                    if !inbox.jobs[entry_idx].queued_receipt_ids.contains(&receipt_id)
+                        && !already_pending
+                    {
+                        let raw = crate::personal_worker::delegation_reports::start_report(
+                            &task, &reason,
+                        );
+                        let text = self.sanitize_remote_report_text(
+                            &raw,
+                            &lineage.project.cwd,
+                            worktree_path,
+                            "The remote job couldn't start.",
+                        );
+                        inbox.jobs[entry_idx]
+                            .queued_receipt_ids
+                            .insert(receipt_id.clone());
+                        inbox.pending_receipts.push(RemotePendingReceipt {
+                            link_id: origin.link_id.clone(),
+                            report: MachineSyncReport::Result {
+                                report_id: receipt_id.clone(),
+                                job_id: origin.job_id.clone(),
+                                receipt_id,
+                                run_id: None,
+                                accepted_at,
+                                text,
+                            },
+                            rejected: false,
+                            rejected_at: None,
+                        });
+                        inbox_changed = true;
+                        changed_links.insert(origin.link_id.clone());
+                    }
+                }
+            }
+
+            if inbox_changed {
+                if let Err(error) = self.store().save_personal_remote_inbox(&inbox) {
+                    eprintln!("Linked machine results: {error}");
+                    return;
+                }
+            }
+        }
+        for link_id in changed_links {
+            self.notify_machine_change(MachineChange::LocalInboxChanged { link_id });
+        }
+        // Questions still open; one already queued is not queued again.
+        for task in snapshots.iter().filter(|t| t.remote_origin.is_some() && t.status == TaskStatus::NeedsYou) {
+            let (Some(room), Some(attempt)) = (task.execution_thread_id.as_deref(), task.attempts.last()) else { continue };
+            for wait in task.result_data.as_ref().and_then(|d| d["pendingQuestions"].as_array()).into_iter().flatten() {
+                if let Some(request) = wait["request"].as_str() {
+                    self.record_worker_question(task, room, &attempt.run_id, request);
+                }
+            }
+        }
+    }
+
+    /// Plain function (never a command): queue an unconfirmed result or question
     /// receipt for `link_id` in `personal-remote-inbox-v1.json` and wake the carrier.
     pub fn personal_remote_queue_receipt(
         &self,
@@ -4824,9 +5456,10 @@ impl Host {
         if !is_valid_link_id(link_id) {
             return Err("Invalid link id.".into());
         }
-        if matches!(report, MachineSyncReport::Status { .. }) {
+        let Some(receipt_id) = report.receipt_id().map(str::to_owned) else {
             return Err("Use personal_remote_update_job_status for status snapshots.".into());
-        }
+        };
+        let mut queued = false;
         {
             let _guard = self
                 .personal_remote
@@ -4834,11 +5467,29 @@ impl Host {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             let mut inbox = self.store().personal_remote_inbox()?.unwrap_or_default();
-            if !inbox
-                .pending_receipts
-                .iter()
-                .any(|p| p.link_id == link_id && p.report.report_id() == report.report_id())
+            let already_pending = inbox.pending_receipts.iter().any(|p| {
+                p.link_id == link_id
+                    && (p.report.report_id() == report.report_id()
+                        || p.report.receipt_id() == Some(receipt_id.as_str()))
+            });
+            let job_id = report.job_id().to_owned();
+            if let Some(entry) = inbox
+                .jobs
+                .iter_mut()
+                .find(|j| j.link_id == link_id && j.job_id == job_id)
             {
+                if !entry.queued_receipt_ids.contains(&receipt_id) && !already_pending {
+                    entry.queued_receipt_ids.insert(receipt_id);
+                    inbox.pending_receipts.push(RemotePendingReceipt {
+                        link_id: link_id.to_owned(),
+                        report,
+                        rejected: false,
+                        rejected_at: None,
+                    });
+                    self.store().save_personal_remote_inbox(&inbox)?;
+                    queued = true;
+                }
+            } else if !already_pending {
                 inbox.pending_receipts.push(RemotePendingReceipt {
                     link_id: link_id.to_owned(),
                     report,
@@ -4846,11 +5497,14 @@ impl Host {
                     rejected_at: None,
                 });
                 self.store().save_personal_remote_inbox(&inbox)?;
+                queued = true;
             }
         }
-        self.notify_machine_change(MachineChange::LocalInboxChanged {
-            link_id: link_id.to_owned(),
-        });
+        if queued {
+            self.notify_machine_change(MachineChange::LocalInboxChanged {
+                link_id: link_id.to_owned(),
+            });
+        }
         Ok(())
     }
 

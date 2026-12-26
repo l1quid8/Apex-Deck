@@ -841,8 +841,8 @@ impl crate::host::Host {
     }
 
     /// Result and permanent receipt share one atomic personal-store save.
-    /// Remote-owned tasks are skipped without failing and without marking any
-    /// receipt as sent, so Step 6 can send them to Alfred's host.
+    /// Remote-owned tasks queue sanitized receipts in the project machine's
+    /// inbox after `PERSONAL` is released (preserving lock order).
     pub(crate) fn reconcile_delegation_results(&self) -> Result<(), String> {
         let tasks = self.assistant_tasks.list(None).map_err(|e|e.to_string())?;
         self.change_personal(|assistants| {
@@ -878,7 +878,9 @@ impl crate::host::Host {
                 }
             }
             Ok(())
-        })
+        })?;
+        self.reconcile_remote_delegation_results(&tasks);
+        Ok(())
     }
 
     /// Delegated tasks belong to a project's coordinator. A project without one

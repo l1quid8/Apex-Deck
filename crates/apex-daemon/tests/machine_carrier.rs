@@ -1968,3 +1968,113 @@ fn test_16_stop_daemon_mid_job_and_start_second_daemon_reports_interrupted() {
     drop(vps);
     rt_vps.shutdown_timeout(Duration::from_secs(2));
 }
+
+// Guard (Step 6 daemon carrier): break by removing
+// `self.reconcile_remote_delegation_results(&tasks);` in
+// `Host::reconcile_delegation_results` in crates/apex-host/src/assistant_delegation.rs.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_17_step6_window_closed_daemon_delivers_result_to_alfred_chat_once() {
+    let vps = TempHost::new("vps-17-s6");
+    let pc = TempHost::new("pc-17-s6");
+    let alfred = vps.create_assistant("Alfred", "full");
+    let project = pc.save_workspace_and_worker("ws-17-s6", "apex-deck", "apex-deck");
+    init_git_repo(std::path::Path::new(&project.cwd)).unwrap();
+    add_carrier_worker(
+        &pc.daemon.host,
+        "coder",
+        "Coder",
+        "ask",
+        json!({ "kind": "scripted", "lines": ["Built and verified headless."] }),
+    );
+    let (vps_ep, vps_addr, vps_accept) = vps.start_remote().await;
+    let key = link_pc_to_vps(
+        &vps,
+        &vps_ep,
+        &vps_addr,
+        &alfred.id,
+        &pc,
+        &project,
+        RemoteProjectTools::Full,
+    );
+
+    // Zero Deck windows connected on either daemon.
+    let carrier = MachineCarrier::start(
+        Arc::clone(&pc.daemon),
+        CarrierConfig::direct_only(fast_timing(None)),
+    );
+    wait_until(Duration::from_secs(10), || {
+        vps.daemon
+            .host
+            .personal_get(&alfred.id)
+            .ok()
+            .and_then(|a| {
+                a.machines
+                    .into_iter()
+                    .find(|m| m.link_id.as_deref() == Some(key.link_id.as_str()))
+            })
+            .is_some_and(|m| m.projects.len() == 1)
+    })
+    .await;
+
+    let created_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let job = queue_remote_job(
+        &vps.daemon.host,
+        &alfred.id,
+        &key.link_id,
+        "job-17-s6-result",
+        &project,
+        "Build and verify headless",
+        vec!["coder".into()],
+        TaskMode::Isolated,
+        created_at,
+    )
+    .unwrap();
+
+    // Daemon runs the job with no window connected and delivers the result text to Alfred's chat!
+    wait_until(Duration::from_secs(60), || {
+        let Ok(a) = vps.daemon.host.personal_get(&alfred.id) else {
+            return false;
+        };
+        let settled = a
+            .remote_jobs
+            .iter()
+            .find(|j| j.id == job.id)
+            .is_some_and(|j| j.state == RemoteJobState::Settled);
+        let has_result = a.messages.iter().any(|m| {
+            m.kind == "result"
+                && m.task_id.as_deref() == Some(job.id.as_str())
+                && m.text.contains("From PC:")
+                && m.text.contains("Built and verified headless.")
+                && m.outside == Some(OutsideSource::Report)
+        });
+        settled && has_result
+    })
+    .await;
+
+    // Wait past additional carrier syncs to prove the result arrives strictly ONCE.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let alfred_final = vps.daemon.host.personal_get(&alfred.id).unwrap();
+    let result_msgs: Vec<_> = alfred_final
+        .messages
+        .iter()
+        .filter(|m| m.kind == "result" && m.task_id.as_deref() == Some(job.id.as_str()))
+        .collect();
+    assert_eq!(result_msgs.len(), 1, "result text must reach Alfred's chat exactly once");
+    assert!(result_msgs[0].text.contains("From PC:"));
+    assert!(result_msgs[0].text.contains("Built and verified headless."));
+    assert_eq!(result_msgs[0].outside, Some(OutsideSource::Report));
+    assert!(pc
+        .daemon
+        .host
+        .personal_remote_inbox()
+        .unwrap()
+        .pending_receipts
+        .is_empty());
+
+    carrier.shutdown().await;
+    vps_accept.abort();
+    vps_ep.close().await;
+}

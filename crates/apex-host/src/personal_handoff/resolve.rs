@@ -272,6 +272,19 @@ fn join_names(names: &[String], last: &str) -> String {
     }
 }
 
+fn machine_phrase(name: &str) -> String {
+    if name.eq_ignore_ascii_case("this machine") || name.to_ascii_lowercase().starts_with("the ") {
+        name.to_owned()
+    } else {
+        format!("the {name}")
+    }
+}
+
+fn ask_on_which_machine(names: &[String]) -> String {
+    let phrases: Vec<String> = names.iter().map(|n| machine_phrase(n)).collect();
+    format!("On {}?", join_names(&phrases, "or"))
+}
+
 impl crate::Host {
     fn handoff_choices(&self, assistant: &PersonalAssistant) -> Result<Choices, String> {
         let mut projects = assistant
@@ -406,14 +419,30 @@ impl crate::Host {
         // Resolve the person's machine choice against ALL candidates BEFORE
         // admitting any job.
         let machine_choice = intent::machine_pick(&text, &choices.machines);
+        let wants_local = !choices.machines.is_empty() && intent::picks_local_machine(&text, false);
         let mut ambiguity_question: Option<String> = None;
-        let host_filter: Option<&str> = match &machine_choice {
-            MachineChoice::Ambiguous(names) => {
-                ambiguity_question = Some(format!("Which machine: {}?", join_names(names, "or")));
+        let host_filter: Option<&str> = match (&machine_choice, wants_local) {
+            (MachineChoice::Ambiguous(names), false) => {
+                ambiguity_question = Some(ask_on_which_machine(names));
                 None
             }
-            MachineChoice::One(host_id) => Some(host_id.as_str()),
-            MachineChoice::None => None,
+            (MachineChoice::Ambiguous(names), true) => {
+                let mut all = vec![choices.machine_name(&choices.host_id)];
+                all.extend(names.iter().cloned());
+                ambiguity_question = Some(ask_on_which_machine(&all));
+                None
+            }
+            (MachineChoice::One(host_id), true) => {
+                let names = vec![
+                    choices.machine_name(&choices.host_id),
+                    choices.machine_name(host_id),
+                ];
+                ambiguity_question = Some(ask_on_which_machine(&names));
+                None
+            }
+            (MachineChoice::One(host_id), false) => Some(host_id.as_str()),
+            (MachineChoice::None, true) => Some(choices.host_id.as_str()),
+            (MachineChoice::None, false) => None,
         };
         if let Some(host_id) = host_filter {
             if !choices.projects.iter().any(|(p, _)| p.host_id == host_id) {
@@ -455,7 +484,7 @@ impl crate::Host {
                 }
             }
             if host_names.len() > 1 {
-                ambiguity_question = Some(format!("Which machine: {}?", join_names(&host_names, "or")));
+                ambiguity_question = Some(ask_on_which_machine(&host_names));
             }
             None
         } else {
@@ -592,39 +621,74 @@ impl crate::Host {
     ) -> Result<(), String> {
         let (text, _) = Self::handoff_human_text(assistant, event_id)?;
         let choices = self.handoff_choices(assistant)?;
+        if choices.machines.is_empty() {
+            return Ok(());
+        }
+        for project in projects {
+            if !choices.projects.iter().any(|(p, _)| p == project) {
+                let label = choices.project_label(project);
+                return Err(format!(
+                    "I didn't start anything: {label} isn't an enabled project on {}.",
+                    choices.machine_name(&project.host_id)
+                ));
+            }
+        }
+        let distinct_targets: std::collections::BTreeSet<&str> =
+            projects.iter().map(|p| p.host_id.as_str()).collect();
+        let wants_local = intent::picks_local_machine(&text, false);
         match intent::machine_pick(&text, &choices.machines) {
             MachineChoice::Ambiguous(names) => {
                 // Only ambiguous if the batch doesn't explicitly disambiguate every target host
                 // (e.g., two different machines named explicitly like "on PC and on MacBook").
-                let distinct_targets: std::collections::BTreeSet<&str> =
-                    projects.iter().map(|p| p.host_id.as_str()).collect();
                 let named_distinct = distinct_targets.iter().all(|host_id| {
-                    choices
-                        .machines
-                        .iter()
-                        .find(|m| m.host_id == *host_id)
-                        .is_some_and(|m| matches!(intent::machine_pick(&text, std::slice::from_ref(m)), MachineChoice::One(_)))
+                    intent::host_explicitly_named(
+                        &text,
+                        host_id,
+                        &choices.host_id,
+                        &choices.machines,
+                    )
                 });
                 if !named_distinct || distinct_targets.len() < 2 {
-                    return Err(format!("Which machine: {}?", join_names(&names, "or")));
+                    let mut all = if wants_local {
+                        vec![choices.machine_name(&choices.host_id)]
+                    } else {
+                        Vec::new()
+                    };
+                    all.extend(names);
+                    return Err(ask_on_which_machine(&all));
                 }
             }
             MachineChoice::One(chosen_host) => {
                 for project in projects {
                     if project.host_id != chosen_host {
-                        return Err(format!(
-                            "You asked for {}, not {}.",
-                            choices.machine_name(&chosen_host),
-                            choices.machine_name(&project.host_id)
-                        ));
+                        let allowed_local = wants_local && project.host_id == choices.host_id;
+                        if !allowed_local {
+                            return Err(format!(
+                                "You asked for {}, not {}.",
+                                choices.machine_name(&chosen_host),
+                                choices.machine_name(&project.host_id)
+                            ));
+                        }
                     }
                 }
             }
-            MachineChoice::None => {}
+            MachineChoice::None => {
+                if wants_local {
+                    for project in projects {
+                        if project.host_id != choices.host_id {
+                            return Err(format!(
+                                "You asked for {}, not {}.",
+                                choices.machine_name(&choices.host_id),
+                                choices.machine_name(&project.host_id)
+                            ));
+                        }
+                    }
+                }
+            }
         }
         // Check every project in the batch for cross-machine name collisions:
-        // if a named project exists on multiple machines, each targeted remote
-        // machine must be explicitly named in the message.
+        // if a named project exists on multiple machines, each targeted machine
+        // (including this server) must be explicitly named in the message.
         for project in projects {
             let label = choices.project_label(project);
             let same_name_hosts: Vec<String> = choices
@@ -636,17 +700,18 @@ impl crate::Host {
                 .into_iter()
                 .collect();
             if same_name_hosts.len() > 1 {
-                let target_named = choices
-                    .machines
-                    .iter()
-                    .find(|m| m.host_id == project.host_id)
-                    .is_some_and(|m| matches!(intent::machine_pick(&text, std::slice::from_ref(m)), MachineChoice::One(_)));
+                let target_named = intent::host_explicitly_named(
+                    &text,
+                    &project.host_id,
+                    &choices.host_id,
+                    &choices.machines,
+                );
                 if !target_named {
                     let names: Vec<String> = same_name_hosts
                         .iter()
                         .map(|h| choices.machine_name(h))
                         .collect();
-                    return Err(format!("Which machine for {label}: {}?", join_names(&names, "or")));
+                    return Err(ask_on_which_machine(&names));
                 }
             }
         }
@@ -999,16 +1064,35 @@ impl crate::Host {
         let mut next = draft.clone();
         let mut changed = false;
         let follow_machine = intent::machine_pick(text, &choices.machines);
-        let follow_host = match &follow_machine {
-            MachineChoice::One(host_id) => Some(host_id.as_str()),
+        let wants_local = !choices.machines.is_empty()
+            && intent::picks_local_machine(text, draft.missing == HandoffSlot::Project);
+        let follow_host = match (&follow_machine, wants_local) {
+            (MachineChoice::One(host_id), false) => Some(host_id.as_str()),
+            (MachineChoice::None, true) => Some(choices.host_id.as_str()),
+            (MachineChoice::Ambiguous(names), false) if draft.missing == HandoffSlot::Project => {
+                return Ok(Some(ask_on_which_machine(names)));
+            }
+            (MachineChoice::Ambiguous(names), true) if draft.missing == HandoffSlot::Project => {
+                let mut all = vec![choices.machine_name(&choices.host_id)];
+                all.extend(names.iter().cloned());
+                return Ok(Some(ask_on_which_machine(&all)));
+            }
+            (MachineChoice::One(host_id), true) if draft.missing == HandoffSlot::Project => {
+                let names = vec![
+                    choices.machine_name(&choices.host_id),
+                    choices.machine_name(host_id),
+                ];
+                return Ok(Some(ask_on_which_machine(&names)));
+            }
             _ => None,
         };
         let follow_project = intent::project_pick(text, &choices.project_names_for(follow_host))
             .or_else(|| (draft.missing == HandoffSlot::Project).then(|| intent::bare_choice(text, &choices.project_names_for(follow_host))).flatten())
             .and_then(|key| choices.project_by_key(&key))
             .or_else(|| {
-                // Answering "Which machine: PC or MacBook?" with "MacBook" / "on my MacBook":
-                // combine the chosen machine with the original request's project name.
+                // Answering "On the PC or the MacBook?" / "On this machine or the MacBook?"
+                // with "MacBook", "the PC", or "this machine": combine the chosen machine
+                // with the original request's project name.
                 let host_id = follow_host?;
                 let orig_picks = intent::project_picks(&draft.original_request, &choices.project_names_for(Some(host_id)));
                 if orig_picks.len() == 1 {
@@ -1018,10 +1102,70 @@ impl crate::Host {
                 (on_host.len() == 1).then(|| on_host[0].0.clone())
             });
         if let Some(project) = follow_project.filter(|p| next.project.as_ref() != Some(p)) {
-            next.project = Some(project);
+            let was_unset = draft.project.is_none();
+            next.project = Some(project.clone());
             // A thread from another project no longer applies; the agents you named still do.
             next.destination = next.destination.map(|d| if d.new_thread { TaskDestination { thread_id: None, ..d } }
                 else { TaskDestination { thread_id: None, workers: d.workers, new_thread: false, new_thread_title: None } });
+            if was_unset {
+                // Re-resolve thread and worker ids from the original request against this
+                // newly chosen machine's project so host-scoped ids always match.
+                let key = project_key(&project);
+                let proj_names = choices
+                    .project_names()
+                    .into_iter()
+                    .filter(|n| n.id == key)
+                    .collect::<Vec<_>>();
+                let orig_workers = intent::named_workers(
+                    &next.original_request,
+                    &choices.agent_names_for(Some(&project)),
+                    false,
+                );
+                if next.destination.as_ref().is_none_or(|d| !d.new_thread && d.thread_id.is_none()) {
+                    match intent::thread_pick(&next.original_request, &choices.threads_in(Some(&project))) {
+                        Some(ThreadPick::Existing(id)) => {
+                            let workers = if orig_workers.is_empty() {
+                                next.destination.as_ref().map(|d| d.workers.clone()).unwrap_or_default()
+                            } else {
+                                orig_workers.clone()
+                            };
+                            next.destination = Some(TaskDestination {
+                                thread_id: Some(id),
+                                workers,
+                                new_thread: false,
+                                new_thread_title: None,
+                            });
+                        }
+                        Some(ThreadPick::New { title }) => {
+                            let workers = if orig_workers.is_empty() {
+                                next.destination.as_ref().map(|d| d.workers.clone()).unwrap_or_default()
+                            } else {
+                                orig_workers.clone()
+                            };
+                            let resolved_title = title
+                                .and_then(|t| intent::trim_project_tail(&t, &proj_names))
+                                .or_else(|| intent::new_title_in(&next.original_request, &proj_names))
+                                .or_else(|| intent::topic_title(&next.original_request));
+                            next.destination = Some(TaskDestination {
+                                thread_id: None,
+                                workers,
+                                new_thread: true,
+                                new_thread_title: resolved_title,
+                            });
+                        }
+                        None => {}
+                    }
+                }
+                if !orig_workers.is_empty() {
+                    let destination = next.destination.get_or_insert(TaskDestination {
+                        thread_id: None,
+                        workers: vec![],
+                        new_thread: false,
+                        new_thread_title: None,
+                    });
+                    destination.workers = orig_workers;
+                }
+            }
             changed = true;
         }
         let threads = choices.threads_in(next.project.as_ref());
