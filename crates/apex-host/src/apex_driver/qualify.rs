@@ -137,6 +137,7 @@ fn decision_error_code(err: &DecisionError) -> &'static str {
     match err {
         DecisionError::Cancelled => "cancelled",
         DecisionError::NoKey => "no_key",
+        DecisionError::SignIn => "sign_in",
         DecisionError::Http(_) => "http_error",
         DecisionError::Timeout => "timeout",
         DecisionError::Transport | DecisionError::Proposal(_) => "transport",
@@ -1089,6 +1090,7 @@ mod tests {
     async fn error_code_mapping_transport_failures_and_send_bound() {
         assert_eq!(decision_error_code(&DecisionError::Cancelled), "cancelled");
         assert_eq!(decision_error_code(&DecisionError::NoKey), "no_key");
+        assert_eq!(decision_error_code(&DecisionError::SignIn), "sign_in");
         assert_eq!(decision_error_code(&DecisionError::Http(503)), "http_error");
         assert_eq!(decision_error_code(&DecisionError::Timeout), "timeout");
         assert_eq!(decision_error_code(&DecisionError::Transport), "transport");
@@ -1118,9 +1120,9 @@ mod tests {
             rx,
         )
         .await;
-        assert_eq!(out["ok"], true);
-        assert_eq!(out["level"], "none");
-        assert_eq!(out["scores"]["valid"], 0.0);
+        // The model never said a word, so nothing is held against it and nothing is saved.
+        assert_eq!(out, json!({"version": 1, "state": "qualify", "ok": false, "error": "transport"}));
+        assert!(!qual_path.exists());
 
         fn assert_send<T: Send>(_: &T) {}
         let (_tx2, rx2) = watch::channel(false);

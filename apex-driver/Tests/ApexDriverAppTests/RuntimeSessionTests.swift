@@ -684,6 +684,78 @@ struct IslandControllerTests {
         #expect(!daemon.server.hasPendingInput())
     }
 
+    /// The real field in a window that is never shown. What is typed on must not reach the app behind, and nothing is sent.
+    @Test func theFieldKeepsTheKeysWhenTheSessionEndsUnderIt() async throws {
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let layout = try #require(IslandLayout(screen: screen, visibleFrame: screen, left: nil, right: nil))
+        _ = NSApplication.shared
+        for leave in [#selector(NSResponder.insertNewline(_:)), #selector(NSResponder.cancelOperation(_:))] {
+            let (ui, daemon, helper) = try await reserve()
+            defer { ui.stop(); _ = helper }
+            ui.consentGiven()
+            try await waitUntil { daemon.server.hasPendingInput() }
+            _ = try daemon.request()
+            try daemon.answer("ready")
+            try await waitUntil { !ui.busy }
+            ui.openText()
+
+            let window = NSWindow(contentRect: layout.panelFrame(shelfOpen: true), styleMask: .borderless, backing: .buffered, defer: true)
+            window.isReleasedWhenClosed = false
+            let island = NSHostingView(rootView: IslandView(controller: ui, layout: layout, shelfOpen: true))
+            window.contentView = island
+            func draw() async throws {
+                island.rootView = IslandView(controller: ui, layout: layout, shelfOpen: ui.shelf != nil)
+                island.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            func field(in view: NSView) -> NSTextField? {
+                (view as? NSTextField).flatMap { $0.isEditable ? $0 : nil } ?? view.subviews.lazy.compactMap { field(in: $0) }.first
+            }
+            try await draw()
+            let box = try #require(field(in: island))
+            try #require(window.makeFirstResponder(box))
+            let keys = try #require(window.firstResponder as? NSTextView)
+            let end = NSRange(location: NSNotFound, length: 0)
+            keys.insertText("tell her", replacementRange: end)
+            #expect(ui.draft == "tell her")
+
+            ui.handle(.ended(.timeout))
+            try await draw()
+            #expect(window.firstResponder === keys && ui.canBecomeKey)
+            keys.insertText(" I'll be late", replacementRange: end)
+            try await draw()
+            #expect(ui.draft == "tell her I'll be late" && ui.shelf?.words == "The session timed out. Open it again.")
+            keys.doCommand(by: leave)
+            #expect(!ui.canBecomeKey && ui.draft == "tell her I'll be late" && ui.shelf?.kind == .warn)
+            try await draw()
+            #expect(field(in: island) == nil)
+            #expect(throws: Failure.disconnected) { try daemon.request() }
+        }
+    }
+
+    @Test func aBoxThePersonLeftDoesNotOutliveItsSession() async throws {
+        for keys in [true, false] {
+            let (ui, daemon, helper) = try await reserve()
+            defer { ui.stop() }
+            ui.consentGiven()
+            try await waitUntil { daemon.server.hasPendingInput() }
+            _ = try daemon.request()
+            try daemon.answer("ready")
+            try await waitUntil { !ui.busy }
+            ui.boxHasKeys = { keys }
+            ui.openText()
+            ui.updateDraft("tell her")
+            helper.server.interrupt()
+            try await waitUntil { ui.model.phase == .ended }
+            #expect(ui.canBecomeKey == keys && ui.draft == "tell her" && ui.shelf?.kind == .warn)
+            guard keys else { continue }
+            // Hiding the sentence would give the keyboard back in the middle of theirs.
+            ui.showShortcutNote("ApexDriver will open at login.", kind: .status)
+            try await Task.sleep(for: .milliseconds(3400))
+            #expect(ui.canBecomeKey && ui.shelf != nil)
+        }
+    }
+
     #if DEBUG
     @Test func practiceWaitsForActivationAndCancelsDelayedKeyboard() async throws {
         let (ui, daemon, helper) = try await reserve()
@@ -928,6 +1000,38 @@ struct IslandControllerTests {
         }
         try await Task.sleep(for:.milliseconds(30))
         #expect(!daemon.server.hasPendingInput())
+    }
+
+    /// The Host takes ⌘↵ for a step only after this, so it is said for the step on screen, whole, and again if one was lost.
+    @Test(arguments: ["shown","notPresented","tooLong","cleared"])
+    func aStepToApproveIsReportedOnceItIsOnScreen(_ mode: String) async throws {
+        let (ui, daemon, helper) = try await reserve(defaults: voiceDefaults("off"))
+        defer { ui.stop(); _ = helper }
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        _ = try daemon.request()
+        try daemon.answer("ready")
+        try await waitUntil { ui.isLive && !ui.busy }
+        let id = String(repeating: "b", count: 32), rects = [[10, 0, 416, 28]]
+        ui.updateIslandRects(rects, presented: true)
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["panel_id"] == nil)
+        try daemon.answer("ready")
+        let words = mode == "tooLong" ? String(repeating: "x", count: ShelfMessage.maxConfirm + 1) : "Switch?"
+        ui.handle(.confirm(actionID: id, message: .confirm(words)))
+        if mode == "cleared" { ui.handle(.confirmCleared(actionID: id, outcome: .expired)) }
+        for _ in 0..<(mode == "shown" ? 2 : 1) {
+            ui.updateIslandRects(rects, presented: mode != "notPresented")
+            guard mode == "shown" else { break }
+            try await waitUntil { daemon.server.hasPendingInput() }
+            let shown = try daemon.request()
+            #expect(shown["op"] as? String == "island_rects" && shown["panel_id"] as? String == id)
+            #expect(shown["rects"] as? [[Int]] == rects)
+            try daemon.answer("ready")
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(!daemon.server.hasPendingInput())
+        #expect(ui.model.phase == (mode == "cleared" ? .ready : .reviewing))
     }
 
     @Test(arguments: ["send","takeover","geometry","pause","stop","failure"])

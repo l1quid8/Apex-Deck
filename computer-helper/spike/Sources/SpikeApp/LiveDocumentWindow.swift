@@ -74,7 +74,10 @@ enum LiveDocumentWindow {
     return !names.isEmpty && !names.contains("..") && !names.contains(".")
   }
 
-  static func unique(_ name: LiveDocumentName, files: [URL?], count: Int) -> Int? {
+  /// Words that chose the front document must fit no other open one, so each
+  /// of those has to be read. A typed file name is settled by the names alone.
+  static func unique(_ name: LiveDocumentName, files: [URL?], count: Int, front: Int? = nil,
+    text: (Int) -> String? = { _ in nil }) -> Int? {
     guard (1...12).contains(count), count == files.count,
       name.windowCount == nil || name.windowCount == count else { return nil }
     let requested = String(decoding:name.units,as:UTF16.self)
@@ -82,12 +85,21 @@ enum LiveDocumentWindow {
     for (index,item) in files.enumerated() {
       guard let item, plausible(item) else { return nil }
       let leaf = item.lastPathComponent
-      if leaf.caseInsensitiveCompare(requested) == .orderedSame {
+      if let heading = name.heading, index != front {
+        guard let text = text(index), !heading.fits(leaf,text:text) else { return nil }
+      } else if leaf.caseInsensitiveCompare(requested) == .orderedSame {
         guard result == nil, leaf.utf16.elementsEqual(name.units) else { return nil }
         result = index
       }
     }
     return result
+  }
+
+  /// The last thing asked before the write. Another window can be saved under the same name, or given the same first
+  /// line, after everything else was read, and then the words no longer say which document is meant.
+  static func stillAlone(_ name: LiveDocumentName, at index: Int, count: Int, address: (Int) -> URL?,
+    text: (Int) -> String?) -> Bool {
+    name.heading == nil || unique(name,files:(0..<count).map(address),count:count,front:index,text:text) == index
   }
 
   static func file(_ url: URL) -> File? {
@@ -109,6 +121,8 @@ enum LiveDocumentWindow {
     let window: AXUIElement
     let frame: CGRect
     let url: URL
+    /// The editor its text was read from, when the name is words this document must not fit.
+    var editor: AXUIElement?
     func matches(_ other: Self) -> Bool {
       id == other.id && CFEqual(window,other.window) && frame == other.frame
         && url.absoluteString.utf8.elementsEqual(other.url.absoluteString.utf8)
@@ -124,6 +138,28 @@ enum LiveDocumentWindow {
       index == other.index && file == other.file && entries.count == other.entries.count &&
         zip(entries,other.entries).allSatisfy { $0.matches($1) }
     }
+  }
+
+  /// The text of another open document. A tab, a second editor or an unfinished
+  /// read could hide that it fits the same words, so none of them counts as read.
+  private static func editor(in window: AXUIElement, owner: pid_t) -> AXUIElement? {
+    let editor = LivePageTracker.document(window,isWebArea:{ node -> Bool? in
+      guard pid(node) == owner, let role = string(node,kAXRoleAttribute), role != "AXTabGroup" else { return nil }
+      return role == "AXTextArea"
+    },children:{ node -> [AXUIElement]? in
+      var raw: CFTypeRef?
+      switch AXUIElementCopyAttributeValue(node,kAXChildrenAttribute as CFString,&raw) {
+      case .success: return raw as? [AXUIElement]
+      case .attributeUnsupported, .noValue: return []
+      default: return nil
+      }
+    })
+    return editor.unique ? editor.first : nil
+  }
+
+  private static func address(of window: AXUIElement) -> URL? {
+    guard let document = attr(window,kAXDocumentAttribute) else { return nil }
+    return (document as? URL) ?? (document as? String).flatMap(URL.init(string:))
   }
 
   /// Fail on a hidden, unreadable, additional or duplicate document. Look
@@ -150,14 +186,16 @@ enum LiveDocumentWindow {
         string(window,kAXRoleAttribute) == kAXWindowRole, string(window,kAXSubroleAttribute) == "AXStandardWindow",
         attr(window,kAXMainAttribute) as? Bool == (id == front.windowID),
         attr(window,kAXModalAttribute) as? Bool == false, attr(window,kAXMinimizedAttribute) as? Bool == false,
-        let document = attr(window,kAXDocumentAttribute),
-        let url = (document as? URL) ?? (document as? String).flatMap(URL.init(string:))
+        let url = address(of:window)
       else { return nil }
       entries.append(Entry(id:id,window:window,frame:frame,url:url))
     }
     entries.sort { $0.id < $1.id }
-    guard entries.contains(where: { $0.id == front.windowID && CFEqual($0.window,front.window) && $0.frame == front.frame }),
-      let index = unique(name,files:entries.map { $0.url },count:count),
+    guard let place = entries.firstIndex(where: { $0.id == front.windowID && CFEqual($0.window,front.window) && $0.frame == front.frame }),
+      let index = unique(name,files:entries.map { $0.url },count:count,front:place,text:{
+        entries[$0].editor = editor(in:entries[$0].window,owner:owner)
+        return entries[$0].editor.flatMap { string($0,kAXValueAttribute) }
+      }),
       let file = file(entries[index].url),
       let after = attr(root,kAXWindowsAttribute) as? [AXUIElement], windows.count == after.count,
       zip(windows,after).allSatisfy({ CFEqual($0,$1) }),
@@ -177,10 +215,14 @@ enum LiveDocumentWindow {
     let source: CGWindowID
 
     func stillPresent() -> Bool {
-      guard let expected = name.windowCount else { return true }
+      guard let expected = name.windowCount ?? name.heading.map({ _ in inventory.entries.count }) else { return true }
       let root = AXUIElementCreateApplication(destination.app.processIdentifier)
-      return LiveInventoryCount.recheck(expected,owner:root,attribute:kAXWindowsAttribute,
-        original:inventory.entries.map(\.window),ordered:false)
+      let entries = inventory.entries
+      guard LiveInventoryCount.recheck(expected,owner:root,attribute:kAXWindowsAttribute,
+        original:entries.map(\.window),ordered:false) else { return false }
+      return LiveDocumentWindow.stillAlone(name,at:inventory.index,count:entries.count,
+        address:{ LiveDocumentWindow.address(of:entries[$0].window) },
+        text:{ entries[$0].editor.flatMap { string($0,kAXValueAttribute) } })
     }
 
     func matches(_ other: Proof, raised: Bool) -> Bool {
@@ -194,7 +236,7 @@ enum LiveDocumentWindow {
     }
   }
 
-  /// Read only the selected document's editor. Its window may be behind
+  /// Prove only the selected document's editor. Its window may be behind
   /// another window of this same application. Nothing is raised here.
   static func proof(_ name: LiveDocumentName, front: WindowTarget, epoch: UInt64, projector: LiveProjector) -> Proof? {
     let owner = front.app.processIdentifier

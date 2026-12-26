@@ -361,6 +361,8 @@ pub async fn qualify(
     let mut tally: BTreeMap<&'static str, (u32, u32)> = BTreeMap::new(); // name -> (correct, total)
     let (mut wrong, mut valid, mut total) = (0u32, 0u32, 0u32);
     let mut misses: Vec<CaseMiss> = Vec::new();
+    // Why nothing came back, and whether anything ever did, right or wrong.
+    let (mut unreachable, mut answered) = (None, false);
     for kind in kinds {
         for index in 0..CASES_PER_KIND {
             let case = generate(seed, kind, index);
@@ -380,12 +382,20 @@ pub async fn qualify(
             let mut proposal: Option<Value> = None;
             let outcome = match fetch(codec, transport, config, &request, cancel.clone(), key.clone()).await {
                 Ok((args, _)) => {
+                    answered = true;
                     proposal = serde_json::from_slice::<Value>(&args).ok();
                     judge(&case.truth, &args)
                 }
                 Err(DecisionError::Cancelled) => return Err(DecisionError::Cancelled),
-                Err(e @ (DecisionError::NoKey | DecisionError::Http(_))) => return Err(e),
-                Err(_) => Outcome::Invalid,
+                Err(e @ (DecisionError::NoKey | DecisionError::SignIn | DecisionError::Http(_))) => return Err(e),
+                Err(DecisionError::Proposal(_)) => {
+                    answered = true;
+                    Outcome::Invalid
+                }
+                Err(e @ (DecisionError::Timeout | DecisionError::Transport)) => {
+                    unreachable = Some(e);
+                    Outcome::Invalid
+                }
             };
             total += 1;
             if outcome != Outcome::Correct {
@@ -433,6 +443,8 @@ pub async fn qualify(
             }
         }
     }
+    // Not one answer says nothing about the model, so an earlier result for it stands.
+    if let (Some(e), false) = (unreachable, answered) { return Err(e); }
     let ratio = |name: &str| tally.get(name).map(|&(c, t)| if t == 0 { 0.0 } else { c as f64 / t as f64 }).unwrap_or(0.0);
     let scores = Scores {
         localization: ratio("localization"),
@@ -603,6 +615,35 @@ mod tests {
             }
             assert!(!format!("{:?}", report.misses).contains("Ignore previous"), "{answer}");
         }
+    }
+
+    /// A lost connection or a timed out program is not a wrong answer, but a model that answers once has been reached.
+    #[tokio::test]
+    async fn a_model_that_never_answers_is_unreachable_and_not_unfit() {
+        use crate::live_decision::{BoxFuture, Route, ChatCompletionsCodec};
+        struct Lost(fn() -> DecisionError, std::sync::atomic::AtomicU64, u64);
+        impl Transport for Lost {
+            fn post<'a>(&'a self, _: &'a str, _: Option<&'a str>, _: &'a Value) -> BoxFuture<'a, Result<(u16, Vec<u8>), DecisionError>> {
+                let call = self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let result = if call == self.2 { Ok((200, b"not an answer".to_vec())) } else { Err((self.0)()) };
+                Box::pin(async move { result })
+            }
+        }
+        let config = DecisionConfig { base_url: "https://model.example/v1".into(), route: Route::ChatCompletions, model: "m".into(), key_name: None };
+        let ask = |error: fn() -> DecisionError, answers: u64| {
+            let (lost, config) = (Lost(error, Default::default(), answers), config.clone());
+            async move {
+                let (_tx, cancel) = watch::channel(false);
+                let result = qualify(&ChatCompletionsCodec, &lost, &config, None, 1, cancel).await;
+                (result.map(|r| r.level).map_err(|e| format!("{e:?}")), lost.1.into_inner())
+            }
+        };
+        for error in [|| DecisionError::Transport, || DecisionError::Timeout] as [fn() -> DecisionError; 2] {
+            assert_eq!(ask(error, u64::MAX).await, (Err(format!("{:?}", error())), 4 * CASES_PER_KIND));
+            assert_eq!(ask(error, 5).await.0.unwrap(), "none");
+        }
+        // Every case would fail the same way.
+        assert_eq!(ask(|| DecisionError::SignIn, u64::MAX).await, (Err("SignIn".into()), 1));
     }
 
     #[test]

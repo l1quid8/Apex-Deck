@@ -105,6 +105,9 @@ final class RuntimeSession: @unchecked Sendable {
         var local: UInt64 = 0
     }
     private var currentText = TextFence()
+    private var texts = 0
+    /// How many typed instructions have gone out, answered or not.
+    var textsSent: Int { gate.withLock { texts } }
     func textFence(observedEvents: UInt64) -> TextFence {
         gate.withLock { TextFence(events: observedEvents, local: currentText.local) }
     }
@@ -384,6 +387,8 @@ final class RuntimeSession: @unchecked Sendable {
             // callback is still pending. Never send or sequence stale text.
             if case .text = command, currentText != textFence { throw TextSuperseded() }
             if case .islandRects(_, .some) = command, currentText != textFence { return nil }
+            // Counted first: a line that fails halfway may have arrived.
+            if case .text = command { texts += 1 }
             try service.sendLine(frame)
             if let nextSeq { seq = nextSeq }
             return service

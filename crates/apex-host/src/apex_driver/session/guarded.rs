@@ -62,9 +62,19 @@ impl GuardedEdit {
             if values.len() != 1 || !Self::selection_action(action) { return Err(()); }
             return Ok(Some(Self::ReplaceSelection { unit, text: literal(0)? }));
         }
+        // "the selected sentence" is the same condition said the short way.
+        let unit = match words {
+            ["replace", "the", "selected", "word", "with", "v1"] => Some(SelectionUnit::Word),
+            ["replace", "the", "selected", "sentence", "with", "v1"] => Some(SelectionUnit::Sentence),
+            _ => None,
+        };
+        if let Some(unit) = unit {
+            if values.len() != 1 { return Err(()); }
+            return Ok(Some(Self::ReplaceSelection { unit, text: literal(0)? }));
+        }
         // Keep the document description with the replacement. Only the
-        // native reader can establish a unique matching first line and
-        // a separate, unambiguous body line in the currently focused file.
+        // native reader can establish that the focused file is the one
+        // called that, and that the words stand in it exactly once.
         let body = lower.strip_suffix('.').unwrap_or(lower);
         let body = body.strip_prefix("please ").unwrap_or(body);
         let descriptor = if body == "in the document headed v1, replace v2 with v3" {

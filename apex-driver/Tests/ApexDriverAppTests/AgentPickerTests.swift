@@ -1136,6 +1136,8 @@ struct AgentPickerControllerTests {
         let details = try #require(item.submenu).items
         #expect(details.count == 2)
         #expect(details.last?.title == "No result received. Check Deck before retrying.")
+        let signedOut = ModelTestResult(name: "Demo", outcome: .init(ok: false, error: "sign_in")).menuItem()
+        #expect(signedOut.submenu?.items.last?.title == "Sign in to this agent again, then test.")
         for scores in [#"{"valid":1.1}"#, #"{"wrong_target":-1}"#, #"{"extra":42}"#] {
             let json = #"{"version":1,"state":"qualify","ok":true,"level":"none","profile_id":"p","scores":\#(scores)}"#
             #expect(throws: RuntimeFailure.invalidReply) {

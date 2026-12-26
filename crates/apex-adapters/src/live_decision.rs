@@ -138,6 +138,8 @@ pub struct Decision {
 pub enum DecisionError {
     Proposal(ProposalError),
     NoKey,
+    /// The program's own sign-in can't be used: missing, run out, or not a subscription.
+    SignIn,
     Timeout,
     Http(u16),
     Transport,
@@ -812,6 +814,10 @@ impl Transport for SubscriptionTransport {
             if tool == AgentTool::ClaudeCode && has_claude_forbidden_env(|k| std::env::var(k).ok()) {
                 return Err(DecisionError::Transport);
             }
+            // Before the sign-in, which isn't to blame when no folder can be made.
+            let scratch = create_private_temp_dir()?;
+            let _guard = TempDirGuard(scratch.clone());
+
             let iso_backend = backend.clone();
             let iso_path = path.clone();
             let isolation = tokio::task::spawn_blocking(move || {
@@ -828,11 +834,8 @@ impl Transport for SubscriptionTransport {
             })
             .await
             .map_err(|_| DecisionError::Transport)?
-            .map_err(|_| DecisionError::Transport)?;
+            .map_err(|e| if crate::gateway_sandbox::Isolation::blames_sign_in(&e) { DecisionError::SignIn } else { DecisionError::Transport })?;
             let verified_isolation = std::sync::Arc::new(isolation);
-
-            let scratch = create_private_temp_dir()?;
-            let _guard = TempDirGuard(scratch.clone());
 
             // Every subscription CLI takes both pictures (each `Attached image:` line, in order).
             let window = stage_subscription_image(&scratch, &body["image"])?;
@@ -1567,7 +1570,7 @@ echo "{\"type\":\"result\",\"is_error\":false,\"result\":\"$reply\"}"
         // 1. Missing credentials -> fail closed (never spawns).
         assert_eq!(
             transport.post("subscription://claude_code/subscription", None, &body).await.unwrap_err(),
-            DecisionError::Transport
+            DecisionError::SignIn
         );
         assert!(!spawn_log.exists());
 
@@ -1579,7 +1582,7 @@ echo "{\"type\":\"result\",\"is_error\":false,\"result\":\"$reply\"}"
         .unwrap();
         assert_eq!(
             transport.post("subscription://claude_code/subscription", None, &body).await.unwrap_err(),
-            DecisionError::Transport
+            DecisionError::SignIn
         );
         std::fs::write(
             &creds_path,
@@ -1595,7 +1598,7 @@ echo "{\"type\":\"result\",\"is_error\":false,\"result\":\"$reply\"}"
         .unwrap();
         assert_eq!(
             transport.post("subscription://claude_code/subscription", None, &body).await.unwrap_err(),
-            DecisionError::Transport
+            DecisionError::SignIn
         );
 
         // 3. Valid Claude OAuth subscription login -> succeeds in isolated
@@ -1646,7 +1649,7 @@ echo "{\"type\":\"result\",\"is_error\":false,\"result\":\"$reply\"}"
         std::fs::remove_file(&creds_path).unwrap();
         assert_eq!(
             transport.post("subscription://claude_code/subscription", None, &body).await.unwrap_err(),
-            DecisionError::Transport
+            DecisionError::SignIn
         );
     }
 
@@ -1733,7 +1736,7 @@ done
         // 1. Missing auth file -> fail closed.
         assert_eq!(
             transport.post("subscription://codex/subscription", None, &body).await.unwrap_err(),
-            DecisionError::Transport
+            DecisionError::SignIn
         );
 
         // 2. Staged API-key mode -> fail closed (never returns "api-mode-leaked").
@@ -1748,7 +1751,7 @@ done
         .unwrap();
         assert_eq!(
             transport.post("subscription://codex/subscription", None, &body).await.unwrap_err(),
-            DecisionError::Transport
+            DecisionError::SignIn
         );
 
         // 3. Valid ChatGPT subscription mode (unexpired JWT) -> succeeds with model pin & image.
@@ -1795,7 +1798,7 @@ done
         .unwrap();
         assert_eq!(
             transport.post("subscription://codex/subscription", None, &body).await.unwrap_err(),
-            DecisionError::Transport
+            DecisionError::SignIn
         );
     }
 
@@ -1891,7 +1894,7 @@ done
             write_profile(bad_extra.clone());
             assert_eq!(
                 transport.post("subscription://muse/subscription", None, &body).await.unwrap_err(),
-                DecisionError::Transport,
+                DecisionError::SignIn,
                 "expected Muse profile {bad_extra} to be refused"
             );
         }
@@ -1971,7 +1974,7 @@ exit 12
             std::fs::write(&auth_path, bad).unwrap();
             assert_eq!(
                 transport.post("subscription://grok/subscription", None, &body).await.unwrap_err(),
-                DecisionError::Transport,
+                DecisionError::SignIn,
                 "expected Grok auth {bad} to be refused"
             );
         }
@@ -2054,7 +2057,7 @@ exit 12
         .unwrap();
         assert_eq!(
             transport.post("subscription://gemini/subscription", None, &body).await.unwrap_err(),
-            DecisionError::Transport
+            DecisionError::SignIn
         );
     }
 
@@ -2106,5 +2109,21 @@ exit 12
             (window, display)
         };
         assert!(!window.exists() && !display.exists() && !scratch.exists());
+    }
+
+    /// "Sign in again" would be the wrong advice when it is the temporary folder that can't be used. That folder is the
+    /// whole process's, so another one asks.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_missing_temporary_folder_is_not_a_refused_sign_in() {
+        if std::env::var_os("TMPDIR").is_none_or(|temp| temp != "/nonexistent") {
+            let asked = std::process::Command::new(std::env::current_exe().unwrap()).env("TMPDIR", "/nonexistent")
+                .args(["--exact", "live_decision::tests::a_missing_temporary_folder_is_not_a_refused_sign_in"]).output().unwrap();
+            let said = String::from_utf8_lossy(&asked.stdout);
+            assert!(asked.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let body = json!({"system": "offline", "user_text": "offline", "model": "m", "image": null});
+        assert_eq!(SubscriptionTransport::new(None).post("subscription://codex/subscription", None, &body).await.unwrap_err(), DecisionError::Transport);
     }
 }
