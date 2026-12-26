@@ -52,6 +52,8 @@ import { assistantDisplayName } from "./assistantName.ts";
 import { ApexAgentTasks } from "./lazyViews";
 import { overviewOwner, overviewOwnerKey, loadHandoffBatches, saveHandoffBatches, visibleHandoffChildren } from "./apexAgentOverview.ts";
 import { ApexAgentAll, type MonitorCommand, type MonitorMutation } from "./ApexAgentAll";
+import { PairedAlfred, UnavailableAlfred } from "./alfred/SharedAlfred";
+import { sameAssistant } from "./alfred/sharedOwner";
 import { usePersonalAssistants } from "./usePersonalAssistants";
 import { assistantViewContext } from "./assistantViewContext.ts";
 import { deriveCompanionCatalog, reconcileCompanionSelection, companionFloatContext, companionViewContext, companionNewThreadTarget, loadCompanionSelection, saveCompanionSelection, type CompanionCatalog, type CompanionSelection } from "./assistantCompanionContext.ts";
@@ -305,6 +307,7 @@ export function App() {
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   /** Saved machines, for the sidebar's server names and Copy folder path. */
   const [hostList, setHostList] = useState<HostEntry[]>([]);
+  const [pairedRoute, setPairedRoute] = useState<string | null>(null);
   /** Short notes at the bottom: what was copied, archived, saved. Some offer Undo. */
   const [toasts, setToasts] = useState<{ id: number; text: string; undo?: () => void }[]>([]);
   const toastSeq = useRef(0);
@@ -2809,6 +2812,12 @@ export function App() {
   const [assistantBrowser,setAssistantBrowser]=useState<AssistantBrowserPresentation>('closed');
   const [assistantVoiceHost,setAssistantVoiceHost]=useState<HTMLElement|null>(null);
   const [workDetailOrigin,setWorkDetailOrigin]=useState<'chat'|'work'>('work');
+  function hostsChanged(list: HostEntry[], removedId?: string) {
+    if (removedId) assistants.forgetRoute(removedId);
+    const added = list.find(host => host.remote && !hostList.some(previous => previous.id === host.id));
+    setPairedRoute(added?.id ?? null);
+    setHostList(list);
+  }
   const selectedAssistant = mainView.kind === 'assistant' ? assistants.lane(mainView.assistant) : null;
   const openAssistant = (ref:AssistantRef) => { assistants.select(ref); setMainView({kind:'assistant',assistant:ref,section:'chat'}); setCreatingAssistant(false); setSettingsOpen(null); closeApexAgent(); };
   const assistantHost = mainView.kind === 'assistant' ? assistants.hosts.find(host=>host.hostId===mainView.assistant.hostId) : undefined;
@@ -3740,8 +3749,8 @@ export function App() {
             search={backend ? <SearchDeck machines={searchMachines} portOf={searchPort} settings={settingMatches} onOpen={openSearchPlace} focusRequest={searchFocus}
               shortcut={/Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent) ? "⌘P" : "Ctrl+Shift+P"} /> : undefined}
             backend={backend}
-            assistants={assistants.assistants}
-            assistantStatusFor={ref=>{const summary=assistants.assistants.find(item=>assistantIdentityKey(item.ref)===assistantIdentityKey(ref));return assistantStatus({offline:summary?.offline??false,paused:summary?.paused??false,personalTasks:summary?.personalTasks??[],delegatedTasks:summary?delegatedTasksForAssistant(currentAssistantRegistry.owners,ref,summary.projects):[]});}}
+            assistants={assistants.roster}
+            assistantStatusFor={ref=>{const summary=assistants.roster.find(item=>assistantIdentityKey(item.ref)===assistantIdentityKey(ref));return assistantStatus({offline:summary?.offline??false,paused:summary?.paused??false,personalTasks:summary?.personalTasks??[],delegatedTasks:summary?delegatedTasksForAssistant(currentAssistantRegistry.owners,ref,summary.projects):[]});}}
             assistantBackend={ref=>{const host=assistants.hosts.find(host=>host.hostId===ref.hostId);if(!host)return undefined;try{return hostBackend(host.routeHostId);}catch{return undefined;}}}
             selectedAssistant={mainView.kind==='assistant'?mainView.assistant:null}
             floatingAssistant={floatControls.visible?assistantFloat?.ref:null}
@@ -4007,7 +4016,9 @@ export function App() {
               return <ApexAgentTasks key={JSON.stringify([monitor.workspaceId, monitor.hostId, monitor.cwd, monitor.conversationId, monitorOwnerVersion(monitor.workspaceId)])} backend={route} assistantIdentity={{ref:mainView.assistant,name:selectedAssistant.name,avatar:<AssistantWorkspaceAvatar lane={selectedAssistant} backend={assistantBackend??undefined}/>}} requestRecovery={requestRecovery} projectName={workspaces.find((workspace) => workspace.id === monitor.workspaceId)?.name} owner={overviewOwner(monitor)} panes={viewPanes} profiles={profiles} view="conversation" clearedAt={apexAgentClearedAt} onSelectTask={(task, send) => setAssistantTaskContext({ id: task.id, project: workspaces.find((workspace) => workspace.id === monitor.workspaceId)?.name ?? 'Project', label: task.originalRequest, owner: task.owner, send })} onTaskClosed={(id) => setAssistantTaskContext((current) => current?.id === id ? null : current)} onOpenThread={(id) => { const pane = viewPanes.find((item) => item.id === id && item.workspaceId === monitor.workspaceId); if (pane) focusPane(pane); }} onMonitorUpdate={guardedMonitorChange({ workspaceId: monitor.workspaceId, hostId: monitor.hostId, cwd: monitor.cwd, version: monitorOwnerVersion(monitor.workspaceId) }).bind(null, monitor.workspaceId, monitor.hostId)} />;
             })]}
             />} />}
-          {mainView.kind==='assistant' && !selectedAssistant && <div className="picker"><p role="status">This assistant is unavailable. Refresh or reconnect its machine.</p><button onClick={()=>setMainView({kind:'workspace'})}>Back to Workspaces</button></div>}
+          {mainView.kind==='assistant' && !selectedAssistant && (sameAssistant(mainView.assistant, assistants.shared?.ref)
+            ? <UnavailableAlfred collection={assistants} onOpen={openAssistant} onClose={() => setMainView({kind:'workspace'})} />
+            : <div className="picker"><p role="status">This assistant is unavailable. Refresh or reconnect its machine.</p><button onClick={()=>setMainView({kind:'workspace'})}>Back to Workspaces</button></div>)}
           {creatingAssistant && <AssistantCreationDialog onClose={()=>setCreatingAssistant(false)}>{(()=>{
             const machinePicker=<label className="assistant-setting-row"><span>Machine</span><select aria-label="Assistant machine" value={creationHost} onChange={e=>setCreationHost(e.target.value)}>{assistants.hosts.map(host=><option key={host.routeHostId} value={host.routeHostId} disabled={!host.hostId||host.state==='offline'}>{host.name}</option>)}</select></label>;
             const host=assistants.hosts.find(host=>host.routeHostId===creationHost);
@@ -4135,15 +4146,16 @@ export function App() {
           </aside>
         </>}
         {/* Over the deck, not instead of it: terminals and threads keep running underneath. */}
-        {settingsOpen && <SettingsPage section={settingsOpen} onSection={setSettingsOpen} settings={settings} onChange={setSettings} appearanceStudio={appearanceStudio} agents={agents} profiles={profiles} backend={backend} updates={updates} onRestartToUpdate={restartToUpdate} onClose={closeSettings} jump={settingsJump}
+        {settingsOpen && <SettingsPage onHostsChanged={hostsChanged} section={settingsOpen} onSection={setSettingsOpen} settings={settings} onChange={setSettings} appearanceStudio={appearanceStudio} agents={agents} profiles={profiles} backend={backend} updates={updates} onRestartToUpdate={restartToUpdate} onClose={closeSettings} jump={settingsJump}
           skills={{ machines: chatMachines, host: skillsHost, onHost: setSkillsHost, backend: skillsBackend(skillsHost) }} />}
       </div>
       {question ? <ConfirmDialog question={question} onCancel={() => setQuestion(null)} />
         : closingQuestion && <ConfirmDialog question={closingQuestion} onCancel={() => setClosingAll(null)} />}
+      {pairedRoute && <PairedAlfred collection={assistants} routeId={pairedRoute} onOpen={openAssistant} onClose={() => setPairedRoute(null)} />}
       {connectionDialog && backend.hosts && <ConnectionDialog mode={connectionDialog} hosts={hostList} api={backend.hosts}
         uses={connectionDialog.kind === "edit" ? hostUses(connectionDialog.hostId) : ""}
         onClose={() => setConnectionDialog(null)}
-        onSaved={(list, words) => { setHostList(list); setConnectionDialog(null); toast(words); }} />}
+        onSaved={(list, words) => { hostsChanged(list); setConnectionDialog(null); toast(words); }} />}
       <PathPrompt backend={backend} />
       <ModOverlays />
       {headMenu && (() => {
