@@ -74,7 +74,33 @@ fn peer_roles(stream: &UnixStream, config: &Config, installed: &mut macos_peer::
         || is(Peer::Cli, config.cli_standalone_cdhash.as_deref());
     (uid, app, daemon, cli)
 }
+fn sync_folder(folder: &Path) -> Result<(), String> {
+    std::fs::File::open(folder)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| e.to_string())
+}
+/// One broker at a time. A second one would rewrite the journal, and what the
+/// first adds to its log after that would not count at the next start. The
+/// system frees the lock when this process ends, however it ends.
+fn only_broker(root: &Path) -> Result<std::fs::File, String> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(root.join("broker.lock"))
+        .map_err(|e| e.to_string())?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err("Another provenance broker is running".into());
+    }
+    Ok(file)
+}
 fn atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    atomic_with(path, bytes, mode, sync_folder)
+}
+fn atomic_with(path: &Path, bytes: &[u8], mode: u32, sync_folder: fn(&Path) -> Result<(), String>) -> Result<(), String> {
     let temporary = path.with_extension("pending");
     // Only the root-owned parent can contain this name. Do not follow even a
     // stale symlink; failed durability never updates the in-memory journal.
@@ -94,9 +120,7 @@ fn atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
         .and_then(|_| file.sync_all())
         .map_err(|e| e.to_string())?;
     std::fs::rename(&temporary, path).map_err(|e| e.to_string())?;
-    std::fs::File::open(path.parent().unwrap())
-        .and_then(|f| f.sync_all())
-        .map_err(|e| e.to_string())
+    sync_folder(path.parent().unwrap())
 }
 fn append(path: &Path, line: &[u8]) -> Result<(), String> {
     let created = !path.exists();
@@ -136,6 +160,8 @@ struct Store {
     // After a failed append or truncate the log may end in a torn line;
     // never append after it until a rewrite has retired that generation.
     must_rewrite: bool,
+    // Replaced in a test, for a disk that fails after the file is in place.
+    sync_folder: fn(&Path) -> Result<(), String>,
 }
 impl Store {
     fn commit(&mut self, next: &mut Journal, key: &Ed25519KeyPair) -> Result<(), String> {
@@ -174,7 +200,10 @@ impl Store {
         if bytes.len() > JOURNAL_BYTES {
             return Err("Protected journal is full; transaction was not committed".into());
         }
-        atomic(&self.journal, &bytes, 0o600)?;
+        // The new file can be in place even so. It retires the log's lines, so
+        // appending more would lose them at the next start: replace it first.
+        atomic_with(&self.journal, &bytes, 0o600, self.sync_folder)
+            .inspect_err(|_| self.must_rewrite = true)?;
         if let Some(copy) = compacted {
             *next = copy;
         }
@@ -225,6 +254,14 @@ fn run() -> Result<(), String> {
     {
         return Err("Invalid pinned UI CDHash".into());
     }
+    // Before anything is changed. A broker from before the lock only has a socket.
+    let _only = only_broker(root)?;
+    if Path::new(SOCKET).exists() {
+        if UnixStream::connect(SOCKET).is_ok() {
+            return Err("Another provenance broker is running".into());
+        }
+        std::fs::remove_file(SOCKET).map_err(|e| e.to_string())?;
+    }
     let key_path = root.join("private-key");
     if !key_path.exists() {
         // Never rotate authority or silently bless old receipts after key loss.
@@ -260,6 +297,15 @@ fn run() -> Result<(), String> {
     }
     let journal_path = root.join("journal.json");
     let log_path = root.join("journal.log");
+    let head_path = root.join(journal_head::FILE);
+    let head = match std::fs::symlink_metadata(&head_path) {
+        Ok(_) => Some(root_file(&head_path)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    if !journal_path.exists() {
+        journal_head::check(head.as_deref(), None, log_path.exists())?;
+    }
     let mut journal: Journal = if journal_path.exists() {
         let log = if log_path.exists() {
             root_file_limit(&log_path, LOG_BYTES)?
@@ -281,18 +327,22 @@ fn run() -> Result<(), String> {
         log: log_path,
         log_len: 0,
         must_rewrite: false,
+        sync_folder,
     };
+    let found = store.journal.exists().then(|| journal.generation());
     // Fold any replayed log into one snapshot so appends start on a clean
     // file (a torn tail from a crash must never prefix an acknowledged line).
     if store.log.exists() {
         store.rewrite(&mut journal, &key)?;
         journal.committed();
     }
-    if Path::new(SOCKET).exists() {
-        if UnixStream::connect(SOCKET).is_ok() {
-            return Err("Another provenance broker is running".into());
+    if let Some(found) = found {
+        if let Some(notice) = journal_head::check(head.as_deref(), Some(found), false)?.notice {
+            eprintln!("apex-provenance: {notice}");
         }
-        std::fs::remove_file(SOCKET).map_err(|e| e.to_string())?;
+        if let Some(note) = journal_head::check(head.as_deref(), Some(journal.generation()), false)?.save {
+            atomic(&head_path, &note, 0o600)?;
+        }
     }
     let listener = provenance_listener(Path::new(SOCKET))?;
     std::fs::set_permissions(SOCKET, std::fs::Permissions::from_mode(0o666))
@@ -676,6 +726,7 @@ mod tests {
             journal_len: 0,
             log_len: 0,
             must_rewrite: false,
+            sync_folder,
         }
     }
     fn message(id: usize, text: &str) -> serde_json::Value {
@@ -725,6 +776,63 @@ mod tests {
             serde_json::to_value(reopen(&store, &key)).unwrap(),
             serde_json::to_value(&journal).unwrap()
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // The new file was in place, but the save counted as failed. The broker went
+    // on from its old copy and added to a log that the new file had retired, so
+    // a restart forgot those claims.
+    #[test]
+    fn a_claim_survives_a_disk_error_right_after_the_journal_was_replaced() {
+        let dir = std::env::temp_dir().join(format!("apex-prov-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = apex_provenance::new_key().unwrap();
+        let mut store = store(&dir);
+        let mut journal = Journal::new();
+        let receipt = journal.issue(501, "/data", message(0, "a"), true).unwrap();
+        store.commit(&mut journal, &key).unwrap();
+        journal.committed();
+
+        store.sync_folder = |_| Err("disk error".into());
+        journal.issue(501, "/data", message(1, "b"), true).unwrap();
+        assert_eq!(store.rewrite(&mut journal, &key).unwrap_err(), "disk error");
+        journal.rollback().unwrap();
+        // The same again while the disk still fails, and then it recovers.
+        journal.claim(501, "/data", &receipt, NONCE).unwrap();
+        assert!(store.commit(&mut journal, &key).is_err());
+        journal.rollback().unwrap();
+        store.sync_folder = sync_folder;
+        journal.claim(501, "/data", &receipt, NONCE).unwrap();
+        store.commit(&mut journal, &key).unwrap();
+        journal.committed();
+
+        let mut reopened = reopen(&store, &key);
+        assert!(reopened.claim(501, "/data", &receipt, NONCE).unwrap_err().contains("already consumed"));
+        assert_eq!(serde_json::to_value(&reopened).unwrap(), serde_json::to_value(&journal).unwrap());
+        // Small changes go to the log again.
+        journal.issue(501, "/data", message(2, "c"), true).unwrap();
+        store.commit(&mut journal, &key).unwrap();
+        journal.committed();
+        assert!(store.log_len > 0);
+        assert_eq!(serde_json::to_value(reopen(&store, &key)).unwrap(), serde_json::to_value(&journal).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_second_broker_is_refused_until_the_first_ends() {
+        let dir = std::env::temp_dir().join(format!("apex-prov-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = only_broker(&dir).unwrap();
+        assert!(only_broker(&dir).unwrap_err().contains("Another provenance broker"));
+        // What the first one starts must not keep the lock after it.
+        let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        drop(first);
+        let second = only_broker(&dir);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        second.unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

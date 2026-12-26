@@ -141,6 +141,14 @@ impl State {
         } else {
             win::atomic(&public, key.public_key().as_ref())?;
         }
+        let head_path = private.join(journal_head::FILE);
+        let head = match head_path.exists() {
+            true => Some(win::root_file(&head_path, 4096)?),
+            false => None,
+        };
+        if !path.exists() {
+            journal_head::check(head.as_deref(), None, false)?;
+        }
         let journal = if path.exists() {
             Journal::open(
                 &win::root_file(&path, JOURNAL_BYTES)?,
@@ -149,6 +157,13 @@ impl State {
         } else {
             Journal::new()
         };
+        // Windows saves the whole journal each time and does not count them, so
+        // here the note only says that there is one.
+        if path.exists() {
+            if let Some(note) = journal_head::check(head.as_deref(), Some(journal.generation()), false)?.save {
+                win::atomic(&head_path, &note)?;
+            }
+        }
         Ok(Self { key, journal, path })
     }
     fn apply(
