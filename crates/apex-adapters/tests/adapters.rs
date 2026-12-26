@@ -3631,3 +3631,48 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'
     assert!(std::fs::read_to_string(cwd.join("input")).unwrap().contains("this turn only"));
     std::fs::remove_dir_all(provider).unwrap();
 }
+
+#[cfg(target_os = "macos")]
+mod gate_measure {
+    use super::*;
+    unsafe extern "C" {
+        fn guarded_open_np(path: *const libc::c_char, guard: *const u64, guardflags: u32, flags: i32, ...) -> i32;
+        fn proc_pidfdinfo(pid: i32, fd: i32, flavor: i32, buffer: *mut libc::c_void, size: i32) -> i32;
+    }
+    /// (type, flags, path) of an open descriptor that carries a guard.
+    fn guarded(fd: i32) -> Option<(i32, u32, String)> {
+        for flavor in [2, 3, 6, 7, 10, 5, 4, 9, 11] {
+            let mut b = [0u64; 512];
+            let n = unsafe { proc_pidfdinfo(libc::getpid(), fd, flavor, b.as_mut_ptr().cast(), 4096) };
+            if n > 0 {
+                let w = unsafe { std::slice::from_raw_parts(b.as_ptr().cast::<u32>(), 1024) };
+                let bytes = unsafe { std::slice::from_raw_parts(b.as_ptr().cast::<u8>(), 4096) };
+                let text = String::from_utf8_lossy(bytes).chars().filter(|c| c.is_ascii_graphic()).collect::<String>();
+                return (w[1] & 8 != 0 || w[5] != 0).then(|| (flavor, w[5], text.chars().take(120).collect()));
+            }
+        }
+        None
+    }
+    #[test]
+    fn a_a_scan() {
+        let start = std::time::Instant::now();
+        let mut seen = std::collections::BTreeMap::new();
+        while start.elapsed().as_millis() < 1500 {
+            for fd in 0..24 { if let Some(g) = guarded(fd) { seen.entry((fd, g.0, g.1, g.2)).or_insert(start.elapsed().as_micros()); } }
+        }
+        eprintln!("SCAN {seen:?}");
+    }
+    #[tokio::test]
+    async fn a_guarded_three() {
+        let guard = 0x1234u64;
+        let mut open = vec![];
+        for _ in 0..20 { let fd = unsafe { guarded_open_np(c"/dev/null".as_ptr(), &guard, 1 | 2, libc::O_RDONLY | libc::O_CLOEXEC) }; open.push(fd); }
+        eprintln!("GUARDED {open:?} err {}", std::io::Error::last_os_error());
+        let dir = fake_tool("measure-guard", "claude", FAKE_CLAUDE_PLANNING);
+        let mut cfg = config("jigga", Backend::Agent { tool: apex_core::AgentTool::ClaudeCode, model: None });
+        cfg.access = Access::Full;
+        let bot = build(cfg, &context_in(&dir));
+        let (r, _, _) = work_asking_with(bot.as_ref(), &Fixed::new(Decision::Approve), planning("hi")).await;
+        eprintln!("RESULT {r:?}");
+    }
+}

@@ -1,9 +1,9 @@
-name: measure
+name: measure-guard
 on: { push: { branches: ["measure/**"] } }
 permissions: { contents: read }
 jobs:
   whole:
-    strategy: { fail-fast: false, matrix: { os: [macos-latest, macos-26], threads: [6, 14] } }
+    strategy: { fail-fast: false, matrix: { os: [macos-26], threads: [14] } }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -12,24 +12,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: |
           cargo test --locked -p apex-adapters --test adapters --no-run
-          bin=$(ls -t target/debug/deps/adapters-* | grep -v '\.' | head -1)
-          fail=0
-          end=$((SECONDS+420)); n=0
-          while [ $SECONDS -lt $end ]; do
-            n=$((n+1))
-            (cd crates/apex-adapters && "../../$bin" --test-threads ${{ matrix.threads }} a_ api_ claude_ > /tmp/out 2>&1) || {
-              fail=$((fail+1))
-              if [ $fail -le 5 ]; then grep -E "FAILED|panicked|Err\` value|SIGKILL" /tmp/out | head -12; fi
-            }
-          done
-          echo "RUNS $n FAILED $fail"
-          sleep 5
-          for r in $(ls -t ~/Library/Logs/DiagnosticReports/*.ips /Library/Logs/DiagnosticReports/*.ips 2>/dev/null | head -4); do
-            echo "== $r"; python3 - "$r" <<'P'
+          bin=$PWD/$(ls -t target/debug/deps/adapters-* | grep -v '\.' | head -1)
+          cd crates/apex-adapters
+          "$bin" --exact gate_measure::a_guarded_three --nocapture 2>&1 | grep -E "GUARDED|RESULT"
+          for i in $(seq 1 25); do "$bin" --test-threads 14 --nocapture a_ api_ --skip a_guarded_three 2>&1 | grep -E "SCAN|FAILED|SIGKILL"; done
+          sleep 4
+          for r in $(ls -t ~/Library/Logs/DiagnosticReports/*.ips 2>/dev/null | head -3); do
+            python3 - "$r" <<'P'
           import json,sys
           t=open(sys.argv[1]).read().split('\n',1)[1]; d=json.loads(t)
-          print({k:d.get(k) for k in('procName','procPath','exception','termination','parentProc')})
+          print('REPORT',{k:d.get(k) for k in('procName','procPath','exception','termination','parentProc')})
           for th in d.get('threads',[]):
-              if th.get('triggered'): print([ (f.get('symbol'),d['usedImages'][f['imageIndex']].get('name')) for f in th['frames'][:14]])
+              if th.get('triggered'): print('FRAMES',[f.get('symbol') for f in th['frames'][:14]])
           P
           done
