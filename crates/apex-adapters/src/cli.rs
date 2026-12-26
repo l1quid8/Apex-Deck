@@ -144,11 +144,29 @@ pub struct CliParticipant {
     code_mode_cancel: std::sync::Arc<crate::code_mode_mcp::Cancellation>,
     /// Skills the agent may look up itself.
     skills: Option<apex_core::deck_skills::AgentSkills>,
+    /// Where the person's own settings are, if not in their home folder.
+    home: Option<PathBuf>,
+}
+
+/// A start with Deck's approval hook, and the arguments that load it.
+struct Hooked {
+    hook: codex_hook::Hook,
+    args: Vec<String>,
+    unloaded: Unloaded,
+}
+
+/// What to do with a program that hasn't said the hook is loaded.
+#[derive(Clone, Copy, PartialEq)]
+enum Unloaded {
+    /// Stop it at its first line, and start it with trading refused.
+    Stop,
+    /// Let it run: it would have run without the hook.
+    CarryOn,
 }
 
 impl CliParticipant {
     pub fn new(config: ParticipantConfig) -> Self {
-        Self { config, live: None, timeout: TURN_TIMEOUT, watchdog_managed: false, cwd: None, path: None, find_path: None, codex_hook: None, temp: None, plan: None, tools_disabled: false, native_guarded: false, review_scoped: false, mcp_disabled: false, isolation: None, processes: Registry::default(), cargo_target_dir: None, attachment_roots: Vec::new(), deck: None, data_dir: None, observed_addrs: Vec::new(), computer: None, computer_only: false, own_login: false, prefer_agy: false, code_mode: None, code_mode_cancel: Default::default(), skills: None }
+        Self { config, live: None, timeout: TURN_TIMEOUT, watchdog_managed: false, cwd: None, path: None, find_path: None, codex_hook: None, temp: None, plan: None, tools_disabled: false, native_guarded: false, review_scoped: false, mcp_disabled: false, isolation: None, processes: Registry::default(), cargo_target_dir: None, attachment_roots: Vec::new(), deck: None, data_dir: None, observed_addrs: Vec::new(), computer: None, computer_only: false, own_login: false, prefer_agy: false, code_mode: None, code_mode_cancel: Default::default(), skills: None, home: None }
     }
 
     /// Start a conversation turn with tools disabled at both the CLI and
@@ -352,6 +370,13 @@ impl CliParticipant {
         self.skills = context.skills.clone();
         self.data_dir = context.data_dir.clone();
         self.observed_addrs = context.observed_addrs.clone();
+        self
+    }
+
+    /// Look for the person's settings here. For tests.
+    #[doc(hidden)]
+    pub fn with_home(mut self, home: PathBuf) -> Self {
+        self.home = Some(home);
         self
     }
 
@@ -844,49 +869,60 @@ fn random_token() -> String {
         on_progress: ProgressSink<'_>,
         approver: &dyn Approver,
     ) -> Result<Reply, ParticipantError> {
-        #[cfg(unix)]
-        if let Some((hook, asking)) = self.grok_hook(args) {
-            let env = [(codex_hook::SOCKET_ENV, hook.socket().expect("a bound hook has a socket").into_os_string())];
-            let child = self.start_with(program, &asking, &env)?;
-            if let Some(reply) = self.read_run(program, child, format, prompt.clone(), on_progress, approver, Some(&hook)).await? {
+        if let Some(asking) = self.trade_hook(program, args) {
+            let env = [(codex_hook::SOCKET_ENV, asking.hook.socket().expect("a bound hook has a socket").into_os_string())];
+            let child = self.start_with(program, &asking.args, &env)?;
+            if let Some(reply) = self.read_run(program, child, format, prompt.clone(), on_progress, approver, Some((&asking.hook, asking.unloaded))).await? {
                 return Ok(reply);
             }
-            // An older Grok, or one whose hooks are switched off. `args`
-            // still refuses its trading tools.
-            eprintln!("[apex-deck] Grok did not load Deck's approval hook; its trading tools are refused this turn");
+            // An older program, or one whose hooks are switched off. Grok's
+            // `args` still refuse its trading tools; Gemini has no such rule.
+            eprintln!("[apex-deck] `{program}` did not start with Deck's approval hook, so it runs without it this turn");
         }
         let child = self.start(program, args)?;
         let reply = self.read_run(program, child, format, prompt, on_progress, approver, None).await?;
         Ok(reply.expect("only a hook can stop a run early"))
     }
 
-    /// Grok at Full, with a card for each trade in place of refusing it.
-    /// Below Full it runs no command, and no tool the person didn't allow in
-    /// Grok itself, so its trading tools stay refused there.
-    #[cfg(unix)]
-    fn grok_hook(&self, args: &[String]) -> Option<(codex_hook::Hook, Vec<String>)> {
-        if !matches!(self.config.backend, Backend::Agent { tool: AgentTool::Grok, .. })
-            || self.config.access != Access::Full || self.tools_disabled || self.isolation.is_some() {
+    /// Grok or Gemini at Full, with a card for each trade: in place of
+    /// refusing it for Grok, and of running it for Gemini. Below Full they
+    /// run no command, and no tool the person didn't allow there.
+    fn trade_hook(&self, program: &str, args: &[String]) -> Option<Hooked> {
+        let Backend::Agent { tool, .. } = &self.config.backend else { return None };
+        if self.config.access != Access::Full || self.tools_disabled || self.isolation.is_some() {
             return None;
         }
-        let helper = self.codex_hook.as_deref().filter(|helper| helper.is_file())?;
-        let (hook, plugin) = codex_hook::Hook::bind_grok(helper).map_err(|e| eprintln!("[apex-deck] Grok approval hook unavailable: {e}")).ok()?;
-        let mut asking = vec!["--plugin-dir".to_string(), plugin.to_string_lossy().into_owned()];
-        let mut rest = args.iter().peekable();
-        while let Some(arg) = rest.next() {
-            // Grok's refusals come before its hooks, so a refused trade
-            // would never reach the card.
-            if arg == "--deny" && rest.peek().is_some_and(|rule| rule.starts_with("MCPTool(")) {
-                rest.next();
-            } else {
-                asking.push(arg.clone());
+        let unavailable = |e: std::io::Error| eprintln!("[apex-deck] `{program}` approval hook unavailable: {e}");
+        match tool {
+            AgentTool::Grok => {
+                let (hook, plugin) = codex_hook::Hook::bind_grok(&self.bridge_helper()?).map_err(unavailable).ok()?;
+                let mut asking = vec!["--plugin-dir".to_string(), plugin.to_string_lossy().into_owned()];
+                let mut rest = args.iter().peekable();
+                while let Some(arg) = rest.next() {
+                    // Grok's refusals come before its hooks, so a refused
+                    // trade would never reach the card.
+                    if arg == "--deny" && rest.peek().is_some_and(|rule| rule.starts_with("MCPTool(")) {
+                        rest.next();
+                    } else {
+                        asking.push(arg.clone());
+                    }
+                }
+                Some(Hooked { hook, args: asking, unloaded: Unloaded::Stop })
             }
+            // The older `gemini` program has no hooks Deck can add.
+            AgentTool::Gemini if program != "gemini" => {
+                let home = self.home.clone().or_else(|| std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from))?;
+                let (hook, folder) = codex_hook::Hook::bind_gemini(&self.bridge_helper()?, &home.join(".gemini")).map_err(unavailable).ok()?;
+                let mut asking = vec!["--gemini_dir".to_string(), folder.to_string_lossy().into_owned()];
+                asking.extend(args.iter().cloned());
+                Some(Hooked { hook, args: asking, unloaded: Unloaded::CarryOn })
+            }
+            _ => None,
         }
-        Some((hook, asking))
     }
 
-    /// Read one started program to its end. `None` means that it began
-    /// without loading `hook`: it was stopped before it could use a tool.
+    /// Read one started program to its end. `None` means that it didn't run
+    /// with `hook`, and that it did nothing yet: it can be started again.
     #[allow(clippy::too_many_arguments)]
     async fn read_run(
         &self,
@@ -896,7 +932,7 @@ fn random_token() -> String {
         prompt: String,
         on_progress: ProgressSink<'_>,
         approver: &dyn Approver,
-        hook: Option<&codex_hook::Hook>,
+        hook: Option<(&codex_hook::Hook, Unloaded)>,
     ) -> Result<Option<Reply>, ParticipantError> {
         let mut stdin = child.stdin.take().expect("stdin was piped");
         let mut stdout = child.stdout.take().expect("stdout was piped");
@@ -924,20 +960,24 @@ fn random_token() -> String {
         // stream they are escaped inside the JSON and must be left alone.
         let mut clean = |text: String| if format == OutputFormat::Text { cleaner.push(&text) } else { text };
         let mut gates = codex_hook::Gates::for_trades();
+        let (hook, unloaded) = hook.unzip();
         let mut loaded = hook.is_none();
+        let mut began = false;
         loop {
             let read = tokio::select! {
                 biased;
                 call = codex_hook::next_call(hook) => {
                     let call = call.map_err(|e| ParticipantError::Failed(format!("the approval hook stopped: {e}")))?;
-                    loaded |= codex_hook::serve(call, &mut gates, approver, on_progress).await;
+                    let heard = codex_hook::serve(call, &mut gates, approver, on_progress).await;
+                    loaded |= heard != codex_hook::Heard::Nobody;
+                    began |= heard == codex_hook::Heard::Call;
                     continue;
                 }
                 read = stdout.read(&mut buffer) => read,
             }.map_err(|e| ParticipantError::Failed(format!("reading output failed: {e}")))?;
-            // The hook says it is there before the model is asked anything,
+            // Grok's hook says it is there before the model is asked anything,
             // and so before the first line of output.
-            if !loaded {
+            if !loaded && unloaded == Some(Unloaded::Stop) {
                 child.terminate_tree().await.map_err(ParticipantError::CleanupIncomplete)?;
                 return Ok(None);
             }
@@ -946,6 +986,7 @@ fn random_token() -> String {
             }
             let text = clean(decoder.push(&buffer[..read]));
             let steps=reader.push(&text);
+            began |= !steps.is_empty();
             if let Some(action) = reader.restricted_action.take() { approver.access_denied(action); }
             if self.tools_disabled && reader.has_native_action() {
                 child.terminate_tree().await.map_err(ParticipantError::CleanupIncomplete)?;
@@ -970,6 +1011,17 @@ fn random_token() -> String {
         child.terminate_tree().await.map_err(ParticipantError::CleanupIncomplete)?;
         let _ = writer.await;
         let stderr_text = errors.await.unwrap_or_default();
+        // It may not know the flags the hook came with, or not find its
+        // sign-in. Without them it runs as it always has.
+        if unloaded == Some(Unloaded::CarryOn) {
+            if !status.success() && !began {
+                eprintln!("[apex-deck] `{program}` stopped before it began: {}", failure_summary(&AnsiStripper::default().push(stderr_text.trim()), ""));
+                return Ok(None);
+            }
+            if !loaded {
+                eprintln!("[apex-deck] `{program}` ran without loading Deck's approval hook, so nothing held a trade this turn");
+            }
+        }
 
         self.settle(program, status.success(), &status.to_string(), &stderr_text, reader).map(Some)
     }
@@ -1634,6 +1686,18 @@ impl Participant for CliParticipant {
             // Grok's pictures are saved to disk, so the ones this turn made
             // are found by comparing the folder before and after.
             if matches!(&self.config.backend, Backend::Agent { tool: AgentTool::Grok, .. }) {
+                // Windows has no `/dev/stdin`, so there the prompt is a file.
+                #[cfg(windows)]
+                let _prompt = match args.iter().position(|arg| arg == "/dev/stdin") {
+                    Some(at) => {
+                        let files = crate::attachments::Staged::new()?;
+                        let path = files.dir.join("prompt.txt");
+                        std::fs::write(&path, &prompt).map_err(|e| ParticipantError::Failed(format!("Couldn't write the message for Grok: {e}")))?;
+                        args[at] = path.to_string_lossy().into_owned();
+                        Some(files)
+                    }
+                    None => None,
+                };
                 let root = self.cwd.as_deref().and_then(grok_images::session_root);
                 let before = root.as_deref().map(grok_images::pictures_in).unwrap_or_default();
                 let mut reply = self.run(program, &args, format, prompt, on_progress, &approver).await?;

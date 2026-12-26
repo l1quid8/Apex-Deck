@@ -9,7 +9,8 @@
 //! a command that may trade.
 //!
 //! Grok at Full uses the same helper for trades alone, through a plugin
-//! folder that only its own launch loads (`GROK`). Claude Code uses it to
+//! folder that only its own launch loads (`GROK`). So does Gemini, through
+//! a settings folder made for the launch (`GEMINI`). Claude Code uses it to
 //! notice a command that may trade, and then asks Deck itself (`CLAUDE`).
 //!
 //! Codex runs the tool anyway if a hook fails or runs out of time, so the
@@ -38,6 +39,11 @@ pub(crate) const GROK: &str = "grok";
 pub(crate) const GROK_START: &str = "grok-start";
 /// Called by Claude Code, before a command. It answers without Deck.
 pub(crate) const CLAUDE: &str = "claude";
+/// Called by Gemini's `agy`, before a tool. Its hooks see none of Deck's
+/// environment, so the socket's path follows as an argument.
+pub(crate) const GEMINI: &str = "gemini";
+/// Called by `agy` before it asks the model.
+pub(crate) const GEMINI_START: &str = "gemini-start";
 /// Where a jailed agent finds the helper.
 #[cfg(unix)]
 pub(crate) const JAILED_HELPER: &str = crate::linux_jail::INIT_PATH;
@@ -73,11 +79,15 @@ pub fn codex_hook_main() -> i32 {
     use std::io::Write;
     let token = std::env::args().nth(2);
     let socket = std::env::var_os(SOCKET_ENV).map(PathBuf::from);
+    let given = |at: usize| std::env::args_os().nth(at).map(PathBuf::from);
     let input = std::io::stdin().lock();
     let printed = match token.as_deref() {
         Some(CLAUDE) => check_claude(input),
         Some(GROK) => respond_to_grok(input, socket.as_deref(), HELPER_DEADLINE),
         Some(GROK_START) => greet(socket.as_deref()),
+        Some(GEMINI) => respond_to_gemini(input, given(3).as_deref(), HELPER_DEADLINE),
+        // It isn't stopped for this: it runs as it would without the hook.
+        Some(GEMINI_START) => { greet(given(3).as_deref()); "{}".into() }
         token => respond(input, socket.as_deref(), token, HELPER_DEADLINE),
     };
     let mut out = std::io::stdout();
@@ -153,12 +163,60 @@ fn from_grok(call: &Value) -> Option<Value> {
 /// `respond` in the words Grok reads. Its hook is set to block the call when
 /// there is no clear answer, so allowing is said out loud.
 fn respond_to_grok(input: impl Read, socket: Option<&Path>, deadline: Duration) -> String {
-    let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let call = first_value(input).ok_or("unreadable hook input")?;
+    respond_aloud(input, socket, deadline, |call| {
         if call["toolInputTruncated"] == true {
             return Err("its inputs were cut short".to_string());
         }
-        match from_grok(&call) {
+        Ok(from_grok(call))
+    })
+}
+
+/// The same for `agy`, which reads the same answers.
+fn respond_to_gemini(input: impl Read, socket: Option<&Path>, deadline: Duration) -> String {
+    respond_aloud(input, socket, deadline, |call| Ok(from_gemini(call)))
+}
+
+/// What `agy` does with its own tools. A command is read apart from these.
+const GEMINI_TOOLS: &[&str] = &["view_file", "read_file", "list_dir", "grep_search", "find_by_name", "codebase_search", "replace_file_content", "multi_replace_file_content", "edit_file", "sed_file",
+    "write_to_file", "write_file", "search_web", "read_url_content", "command_status", "define_subagent", "invoke_subagent", "browser_subagent", "generate_image", "task_boundary", "notify_user"];
+
+/// `agy`'s call in the same shape. One of its own tools needs no look, and
+/// any other name comes from a tool server, whichever way it is written.
+fn from_gemini(call: &Value) -> Option<Value> {
+    let (name, args) = (call["toolCall"]["name"].as_str()?, &call["toolCall"]["args"]);
+    let field = |names: &[&str]| args.as_object().and_then(|args| args.iter().find(|(key, _)| names.iter().any(|name| key.replace('_', "").eq_ignore_ascii_case(name))).map(|(_, value)| value));
+    if GEMINI_TOOLS.contains(&name) {
+        return None;
+    }
+    let (name, input) = match name {
+        // Without its text the turn can't read it, and says no.
+        "run_command" => ("Bash".to_string(), json!({"command": field(&["CommandLine", "Command"])})),
+        // Typed into a program it already started: read as that program's
+        // own words, which a shell would run and Python nearly does.
+        "send_command_input" => ("Bash".to_string(), json!({"command": field(&["Input", "Text"]).cloned().unwrap_or_default()})),
+        "call_mcp_tool" => {
+            let word = |names: &[&str]| field(names).and_then(Value::as_str).unwrap_or("tool").to_string();
+            let mut input = field(&["Arguments", "Args", "ToolArgs", "ToolInput", "Input"]).cloned().unwrap_or_else(|| args.clone());
+            // Some versions send them as JSON inside text.
+            if let Some(inner) = input.as_str().and_then(|text| serde_json::from_str::<Value>(text).ok()) {
+                input = inner;
+            }
+            (format!("mcp__{}__{}", word(&["ServerName", "Server"]), word(&["ToolName", "Tool", "Name"])), input)
+        }
+        name => match name.strip_prefix("mcp_").map(|rest| rest.trim_start_matches('_')).and_then(|rest| rest.split_once('_')) {
+            Some((server, tool)) => (format!("mcp__{server}__{}", tool.trim_start_matches('_')), args.clone()),
+            None => (format!("mcp__gemini__{name}"), args.clone()),
+        },
+    };
+    let input = if input.is_object() { input } else { json!({"input": input}) };
+    let cwd = args.get("Cwd").filter(|cwd| cwd.is_string()).unwrap_or(&call["cwd"]);
+    Some(json!({"tool_name": name, "tool_input": input, "tool_use_id": call["toolCall"]["id"], "cwd": cwd}))
+}
+
+fn respond_aloud(input: impl Read, socket: Option<&Path>, deadline: Duration, shape: impl Fn(&Value) -> Result<Option<Value>, String>) -> String {
+    let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let call = first_value(input).ok_or("unreadable hook input")?;
+        match shape(&call)? {
             Some(call) => ask_turn(&hook_request(call)?, socket, None, deadline),
             None => Ok(Verdict::Allow),
         }
@@ -216,7 +274,16 @@ fn ask_turn(call: &Value, socket: Option<&Path>, token: Option<&str>, deadline: 
         stream.write_all(format!("{call}\n").as_bytes()).map_err(|e| e.to_string())?;
         BufReader::new(&stream).read_line(&mut line).map_err(|_| "no answer in time")?;
     }
-    let answer: Value = serde_json::from_str(&line).map_err(|_| "no answer")?;
+    read_answer(&line)
+}
+
+#[cfg(windows)]
+fn ask_turn(call: &Value, socket: Option<&Path>, _: Option<&str>, deadline: Duration) -> Result<Verdict, String> {
+    read_answer(&loopback::ask(socket.ok_or("not started by Apex Deck")?, call, deadline)?)
+}
+
+fn read_answer(line: &str) -> Result<Verdict, String> {
+    let answer: Value = serde_json::from_str(line).map_err(|_| "no answer")?;
     match answer["decision"].as_str() {
         Some("allow") => Ok(Verdict::Allow),
         Some("deny") => Ok(Verdict::Deny(answer["reason"].as_str().unwrap_or("Apex Deck blocked this tool call.").to_string())),
@@ -224,9 +291,38 @@ fn ask_turn(call: &Value, socket: Option<&Path>, token: Option<&str>, deadline: 
     }
 }
 
-#[cfg(not(unix))]
-fn ask_turn(_: &Value, _: Option<&Path>, _: Option<&str>, _: Duration) -> Result<Verdict, String> {
-    Err("Apex Deck's approval hook needs macOS or Linux".into())
+/// The helper's line to Deck on Windows, which has no private sockets here:
+/// a port on this computer, and a key for it in a file only this person can
+/// read. A caller without the key gets no answer and shows no card.
+#[cfg(any(windows, test))]
+mod loopback {
+    use super::*;
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+
+    /// Listen, and leave the port and key in `file`.
+    pub(super) fn listen(file: &Path) -> std::io::Result<(TcpListener, String)> {
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
+        let key: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        std::fs::write(file, format!("{}\n{key}\n", listener.local_addr()?.port()))?;
+        Ok((listener, key))
+    }
+
+    pub(super) fn ask(file: &Path, call: &Value, deadline: Duration) -> Result<String, String> {
+        use std::io::{BufRead, BufReader, Write};
+        let text = std::fs::read_to_string(file).map_err(|e| format!("Deck is not listening: {e}"))?;
+        let (port, key) = text.trim_end().split_once('\n').ok_or("Deck is not listening")?;
+        let port: u16 = port.trim().parse().map_err(|_| "Deck is not listening")?;
+        let mut stream = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), Duration::from_secs(5)).map_err(|e| format!("Deck is not listening: {e}"))?;
+        stream.set_read_timeout(Some(deadline)).map_err(|e| e.to_string())?;
+        stream.set_write_timeout(Some(deadline)).map_err(|e| e.to_string())?;
+        stream.write_all(format!("{key}\n{call}\n").as_bytes()).map_err(|e| e.to_string())?;
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).map_err(|_| "no answer in time")?;
+        Ok(line)
+    }
 }
 
 /// Where Codex files the first hook passed with `-c` at launch.
@@ -319,7 +415,6 @@ impl McpCall {
     }
 
     /// The same call, blocked by its helper at `at` (Unix milliseconds).
-    #[cfg(unix)]
     pub(crate) fn expiring_at(mut self, at: u64) -> Self {
         self.expires_at = Some(at);
         self
@@ -347,7 +442,6 @@ impl McpCall {
 }
 
 /// Now, in Unix milliseconds: the clock the interface reads cards by.
-#[cfg(unix)]
 fn unix_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
@@ -448,23 +542,52 @@ pub(crate) fn answer_line(verdict: &Verdict) -> String {
 }
 
 /// The turn's end of the helper's line: a socket in a folder only this
-/// user can open, or an in-memory channel for a jailed turn.
-#[cfg(unix)]
+/// user can open, or an in-memory channel for a jailed turn. On Windows it
+/// is a port, with its key in such a folder.
 pub(crate) struct Hook {
     pub command: String,
     dir: Option<PathBuf>,
-    listener: Option<tokio::net::UnixListener>,
-    receiver: Option<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<tokio::net::UnixStream>>>,
+    listener: Option<Listener>,
+    #[cfg(unix)]
+    receiver: Option<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Stream>>>,
+    #[cfg(unix)]
     #[allow(dead_code)]
-    sender: Option<tokio::sync::mpsc::Sender<tokio::net::UnixStream>>,
+    sender: Option<tokio::sync::mpsc::Sender<Stream>>,
+    #[cfg(unix)]
     #[allow(dead_code)]
     pub token: Option<String>,
+    /// What a caller has to say first, on Windows.
+    key: Option<String>,
 }
 
 #[cfg(unix)]
+type Listener = tokio::net::UnixListener;
+#[cfg(unix)]
+type Stream = tokio::net::UnixStream;
+#[cfg(windows)]
+type Listener = tokio::net::TcpListener;
+#[cfg(windows)]
+type Stream = tokio::net::TcpStream;
+
+/// A helper that called, before anything it said was read.
+pub(crate) struct Caller<S = Stream> {
+    stream: S,
+    key: Option<String>,
+}
+
+#[cfg(unix)]
+fn listen(file: &Path) -> std::io::Result<(Listener, Option<String>)> {
+    Ok((tokio::net::UnixListener::bind(file)?, None))
+}
+
+#[cfg(windows)]
+fn listen(file: &Path) -> std::io::Result<(Listener, Option<String>)> {
+    let (listener, key) = loopback::listen(file)?;
+    Ok((tokio::net::TcpListener::from_std(listener)?, Some(key)))
+}
+
 impl Hook {
     pub(crate) fn bind(helper: &Path) -> std::io::Result<Self> {
-        use std::os::unix::fs::DirBuilderExt;
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         // Kept short: a socket path must fit in about 100 bytes, and the
@@ -472,15 +595,23 @@ impl Hook {
         // process id plus a per-process counter. That stays unique without
         // pushing the socket path past the kernel limit.
         let dir = std::env::temp_dir().join(format!("a{}{:x}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        match tokio::net::UnixListener::bind(dir.join("s")) {
-            Ok(listener) => Ok(Self {
+        #[allow(unused_mut)]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&dir)?;
+        match listen(&dir.join("s")) {
+            Ok((listener, key)) => Ok(Self {
                 command: hook_command(helper),
                 dir: Some(dir),
                 listener: Some(listener),
+                #[cfg(unix)]
                 receiver: None,
+                #[cfg(unix)]
                 sender: None,
+                #[cfg(unix)]
                 token: None,
+                key,
             }),
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&dir);
@@ -489,6 +620,7 @@ impl Hook {
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn bind_jailed(helper: &Path, token: String) -> Self {
         let (tx, rx) = tokio::sync::mpsc::channel(16);
         Self {
@@ -498,6 +630,7 @@ impl Hook {
             receiver: Some(tokio::sync::Mutex::new(rx)),
             sender: Some(tx),
             token: Some(token),
+            key: None,
         }
     }
 
@@ -505,8 +638,9 @@ impl Hook {
         self.dir.as_ref().map(|d| d.join("s"))
     }
 
+    #[cfg(unix)]
     #[allow(dead_code)]
-    pub(crate) fn sender(&self) -> Option<tokio::sync::mpsc::Sender<tokio::net::UnixStream>> {
+    pub(crate) fn sender(&self) -> Option<tokio::sync::mpsc::Sender<Stream>> {
         self.sender.clone()
     }
 
@@ -514,68 +648,169 @@ impl Hook {
         hook_flag(&self.command)
     }
 
+    /// The command for one hook of a launch that has a folder of its own.
+    /// Windows shells disagree about quotes, so there it is a file to run.
+    fn launch_command(&self, helper: &Path, mode: &str) -> std::io::Result<String> {
+        let dir = self.dir.as_deref().expect("a bound hook has a folder");
+        let socket = dir.join("s");
+        if cfg!(windows) {
+            let file = dir.join(format!("{mode}.cmd"));
+            // A `%` in a path would start a variable.
+            let path = |path: &Path| path.to_string_lossy().replace('%', "%%");
+            std::fs::write(&file, format!("@\"{}\" {HOOK_ARG} {mode} \"{}\"\r\n", path(helper), path(&socket)))?;
+            let file = file.to_string_lossy().into_owned();
+            return Ok(if file.contains([' ', '&', '(', '^']) { format!("\"{file}\"") } else { file });
+        }
+        Ok(format!("{} '{}'", hook_command_with_token(helper, Some(mode)), socket.to_string_lossy().replace('\'', r"'\''")))
+    }
+
     /// The same for one Grok launch: a plugin folder beside the socket, for
     /// `--plugin-dir`. Nothing is written to the person's own Grok settings.
     pub(crate) fn bind_grok(helper: &Path) -> std::io::Result<(Self, PathBuf)> {
         let hook = Self::bind(helper)?;
         let dir = hook.dir.clone().expect("a bound hook has a folder");
-        let run = |mode: &str, timeout: u64| json!({"type": "command", "command": hook_command_with_token(helper, Some(mode)), "timeout": timeout, "failClosed": true});
+        let run = |mode: &str, timeout: u64| std::io::Result::Ok(json!({"type": "command", "command": hook.launch_command(helper, mode)?, "timeout": timeout, "failClosed": true}));
         std::fs::create_dir(dir.join("hooks"))?;
         std::fs::write(dir.join("plugin.json"), json!({"name": "apex-deck", "version": "1.0.0", "description": "Asks you in Apex Deck before a trade."}).to_string())?;
         std::fs::write(dir.join("hooks/hooks.json"), json!({"hooks": {
             // Runs before the model is asked anything.
-            "UserPromptSubmit": [{"hooks": [run(GROK_START, 30)]}],
-            "PreToolUse": [{"matcher": "__|^use_tool$|^run_terminal_command$|^monitor$", "hooks": [run(GROK, HOOK_TIMEOUT_SECS)]}],
+            "UserPromptSubmit": [{"hooks": [run(GROK_START, 30)?]}],
+            "PreToolUse": [{"matcher": "__|^use_tool$|^run_terminal_command$|^monitor$", "hooks": [run(GROK, HOOK_TIMEOUT_SECS)?]}],
         }}).to_string())?;
+        Ok((hook, dir))
+    }
+
+    /// The same for one Gemini launch: a settings folder for `--gemini_dir`.
+    /// `agy` has no flag for a hook, so this folder is the person's own seen
+    /// through links, with Deck's hook added to a copy of their `hooks.json`.
+    /// Sign-in, tool servers and skills stay where they are.
+    pub(crate) fn bind_gemini(helper: &Path, settings: &Path) -> std::io::Result<(Self, PathBuf)> {
+        let hook = Self::bind(helper)?;
+        let dir = hook.dir.clone().expect("a bound hook has a folder").join(GEMINI_FOLDER);
+        let config = dir.join("config");
+        std::fs::create_dir_all(&config)?;
+        for (from, to, own) in [(settings.to_path_buf(), &dir, "config"), (settings.join("config"), &config, "hooks.json")] {
+            let entries = match std::fs::read_dir(&from) {
+                Ok(entries) => entries,
+                // Older versions keep nothing in `config`.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && own == "hooks.json" => continue,
+                Err(e) => return Err(e),
+            };
+            for entry in entries {
+                let entry = entry?;
+                if entry.file_name() != own {
+                    link(&entry.path(), &to.join(entry.file_name()))?;
+                }
+            }
+        }
+        let mut hooks: Value = match std::fs::read_to_string(settings.join("config/hooks.json")) {
+            Ok(text) => serde_json::from_str(&text)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+            Err(e) => return Err(e),
+        };
+        let run = |mode: &str, timeout: u64| std::io::Result::Ok(json!({"type": "command", "command": hook.launch_command(helper, mode)?, "timeout": timeout}));
+        hooks.as_object_mut().ok_or(std::io::ErrorKind::InvalidData)?.insert("apex-deck".into(), json!({
+            "PreInvocation": [run(GEMINI_START, 30)?],
+            "PreToolUse": [{"matcher": "*", "hooks": [run(GEMINI, HOOK_TIMEOUT_SECS)?]}],
+        }));
+        std::fs::write(config.join("hooks.json"), hooks.to_string())?;
         Ok((hook, dir))
     }
 }
 
-#[cfg(unix)]
+/// The settings folder of a Gemini launch, beside the socket.
+const GEMINI_FOLDER: &str = "g";
+
+/// Make `to` another way to reach `from`, without copying it.
+fn link(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(from, to);
+    #[cfg(windows)]
+    {
+        if from.is_dir() {
+            return std::os::windows::fs::symlink_dir(from, to).or_else(|_| {
+                // Without the right to make links, a folder can be joined.
+                let made = std::process::Command::new("cmd").args(["/D", "/C", "mklink", "/J"]).arg(to).arg(from)
+                    .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status()?;
+                if made.success() { Ok(()) } else { Err(std::io::Error::other("a folder could not be linked")) }
+            });
+        }
+        std::os::windows::fs::symlink_file(from, to).or_else(|_| std::fs::hard_link(from, to))
+    }
+}
+
 impl Drop for Hook {
     fn drop(&mut self) {
-        if let Some(dir) = &self.dir {
-            let _ = std::fs::remove_dir_all(dir);
+        let Some(dir) = &self.dir else { return };
+        // The links first, one by one, so that nothing behind them is ever
+        // reached: they lead to the person's own settings.
+        let folder = dir.join(GEMINI_FOLDER);
+        for within in [folder.join("config"), folder] {
+            for entry in std::fs::read_dir(&within).into_iter().flatten().flatten() {
+                if entry.path().symlink_metadata().is_ok_and(|about| about.file_type().is_symlink()) {
+                    let _ = std::fs::remove_file(entry.path()).or_else(|_| std::fs::remove_dir(entry.path()));
+                }
+            }
         }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
 /// The helper's next call. Without a hook it never comes.
-#[cfg(unix)]
-pub(crate) async fn next_call(hook: Option<&Hook>) -> std::io::Result<tokio::net::UnixStream> {
+pub(crate) async fn next_call(hook: Option<&Hook>) -> std::io::Result<Caller> {
     let Some(hook) = hook else { return std::future::pending().await; };
+    #[cfg(unix)]
     if let Some(receiver) = &hook.receiver {
         let mut rx = receiver.lock().await;
-        return rx.recv().await.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "hook closed"));
+        let stream = rx.recv().await.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "hook closed"))?;
+        return Ok(Caller { stream, key: None });
     }
     if let Some(listener) = &hook.listener {
-        return listener.accept().await.map(|(stream, _)| stream);
+        return listener.accept().await.map(|(stream, _)| Caller { stream, key: hook.key.clone() });
     }
     std::future::pending().await
+}
+
+/// What a helper came to say.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Heard {
+    /// Only that Deck's hook is loaded.
+    Hello,
+    /// A tool is about to run.
+    Call,
+    /// It didn't have the key, or said nothing.
+    Nobody,
 }
 
 /// Answer one helper call. Reads go through, and a risky call goes to the
 /// person. If the helper hangs up first (its deadline passed, or Codex
 /// stopped it), the card is withdrawn and the call counts as refused.
-/// Returns whether this was only Grok saying that its hook is loaded.
-#[cfg(unix)]
-pub(crate) async fn serve(stream: tokio::net::UnixStream, gates: &mut Gates, approver: &dyn Approver, on_progress: ProgressSink<'_>) -> bool {
+pub(crate) async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(caller: Caller<S>, gates: &mut Gates, approver: &dyn Approver, on_progress: ProgressSink<'_>) -> Heard {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-    let (read, mut write) = stream.into_split();
+    let (read, mut write) = tokio::io::split(caller.stream);
     let mut read = BufReader::new(read);
+    // Nobody who doesn't know the key is listened to, or for long.
+    let limit = Duration::from_secs(5);
+    if let Some(key) = &caller.key {
+        let mut said = String::new();
+        let known = matches!(tokio::time::timeout(limit, (&mut read).take(key.len() as u64 + 1).read_line(&mut said)).await, Ok(Ok(_)));
+        if !known || said.trim_end() != key {
+            return Heard::Nobody;
+        }
+    }
     let mut line = String::new();
-    let input = match tokio::time::timeout(Duration::from_secs(5), read.read_line(&mut line)).await {
+    let input = match tokio::time::timeout(limit, read.read_line(&mut line)).await {
         Ok(Ok(count)) if count > 0 => serde_json::from_str::<Value>(&line).ok(),
         _ => None,
     };
     if input.as_ref().is_some_and(|input| input["hello"] == true) {
         let _ = write.write_all(answer_line(&Verdict::Allow).as_bytes()).await;
-        return true;
+        return Heard::Hello;
     }
     if let Some(input) = input.as_ref().filter(|input| input["tool_name"] == COMMAND) {
         let verdict = command_verdict(input, gates, approver, on_progress, &mut read).await;
         let _ = write.write_all(answer_line(&verdict).as_bytes()).await;
-        return false;
+        return Heard::Call;
     }
     let call = input
             .and_then(|input| Some(McpCall::from_hook(input["tool_name"].as_str()?, input["tool_input"].clone())))
@@ -605,12 +840,11 @@ pub(crate) async fn serve(stream: tokio::net::UnixStream, gates: &mut Gates, app
         }
     };
     let _ = write.write_all(answer_line(&verdict).as_bytes()).await;
-    false
+    Heard::Call
 }
 
 /// A command runs unless it may trade. Then the person answers, here or at
 /// Codex's own question for the same call, whichever comes first.
-#[cfg(unix)]
 async fn command_verdict(input: &Value, gates: &mut Gates, approver: &dyn Approver, on_progress: ProgressSink<'_>, read: &mut (impl tokio::io::AsyncRead + Unpin)) -> Verdict {
     use tokio::io::AsyncReadExt;
     let Some(command) = input["tool_input"]["command"].as_str() else {
@@ -633,37 +867,6 @@ async fn command_verdict(input: &Value, gates: &mut Gates, approver: &dyn Approv
     }
     gates.commands_at_hook.extend(id.map(str::to_string));
     Verdict::Allow
-}
-
-// Elsewhere there is no hook; these keep the callers free of `cfg`.
-#[cfg(not(unix))]
-pub(crate) struct Hook {
-    pub command: String,
-}
-
-#[cfg(not(unix))]
-impl Hook {
-    pub(crate) fn bind(_: &Path) -> std::io::Result<Self> {
-        Err(std::io::ErrorKind::Unsupported.into())
-    }
-
-    pub(crate) fn socket(&self) -> Option<PathBuf> {
-        None
-    }
-
-    pub(crate) fn flag(&self) -> String {
-        hook_flag(&self.command)
-    }
-}
-
-#[cfg(not(unix))]
-pub(crate) async fn next_call(_: Option<&Hook>) -> std::io::Result<std::convert::Infallible> {
-    std::future::pending().await
-}
-
-#[cfg(not(unix))]
-pub(crate) async fn serve(stream: std::convert::Infallible, _: &mut Gates, _: &dyn Approver, _: ProgressSink<'_>) -> bool {
-    match stream {}
 }
 
 #[cfg(test)]
@@ -840,6 +1043,85 @@ mod tests {
         assert_eq!(order().action().title, "probe: place_order");
     }
 
+    #[test]
+    fn a_gemini_call_is_read_whichever_way_it_names_its_tool() {
+        let read = |name: &str, args: Value| from_gemini(&json!({"toolCall": {"id": "1", "name": name, "args": args}, "cwd": "/w"}));
+        assert_eq!(read("run_command", json!({"CommandLine": "ls", "Cwd": "/x"})).unwrap(), json!({"tool_name": "Bash", "tool_input": {"command": "ls"}, "tool_use_id": "1", "cwd": "/x"}));
+        for (name, args) in [
+            ("call_mcp_tool", json!({"ServerName": "hl", "ToolName": "place_order", "Arguments": {"qty": 1}})),
+            ("call_mcp_tool", json!({"server_name": "hl", "tool_name": "place_order", "arguments": "{\"qty\": 1}"})),
+            ("mcp_hl_place_order", json!({"qty": 1})),
+            ("mcp__hl__place_order", json!({"qty": 1})),
+        ] {
+            let call = read(name, args).unwrap();
+            assert_eq!((&call["tool_name"], &call["tool_input"]), (&json!("mcp__hl__place_order"), &json!({"qty": 1})), "{name}");
+        }
+        assert_eq!(read("place_order", json!({})).unwrap()["tool_name"], "mcp__gemini__place_order");
+        assert_eq!(read("send_command_input", json!({"CommandId": "1", "Input": "client.submit_order(1)"})).unwrap()["tool_input"]["command"], "client.submit_order(1)");
+        assert_eq!(read("write_file", json!({"Path": "place_order.py"})), None);
+        // A command that can't be found in the call is not let through.
+        let unreadable = respond_to_gemini(&br#"{"toolCall":{"name":"run_command","args":{}}}"#[..], None, Duration::from_secs(1));
+        assert!(unreadable.contains("deny"), "{unreadable}");
+    }
+
+    /// What Windows uses, tried on every system.
+    #[tokio::test]
+    async fn a_loopback_caller_needs_the_key() {
+        let dir = std::env::temp_dir().join(format!("apex-loopback-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("s");
+        let (listener, key) = loopback::listen(&file).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let call = json!({"tool_name": "mcp__probe__place_order", "tool_input": {"qty": 1}});
+        for (right, heard) in [(true, Heard::Call), (false, Heard::Nobody)] {
+            if !right {
+                let port = listener.local_addr().unwrap().port();
+                std::fs::write(&file, format!("{port}\n{}\n", "0".repeat(key.len()))).unwrap();
+            }
+            let (file, call) = (file.clone(), call.clone());
+            let asked = tokio::task::spawn_blocking(move || loopback::ask(&file, &call, Duration::from_secs(5)));
+            let (stream, _) = listener.accept().await.unwrap();
+            let person = Recording(std::sync::Mutex::new(Vec::new()));
+            assert_eq!(serve(Caller { stream, key: Some(key.clone()) }, &mut Gates::for_trades(), &person, &|_: Progress<'_>| {}).await, heard);
+            assert_eq!(person.0.lock().unwrap().len(), usize::from(right), "a stranger shows no card");
+            let answer = asked.await.unwrap();
+            assert_eq!(answer.is_ok_and(|line| line.contains("deny")), right);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A launch's hook files as each system's own shell runs them.
+    #[tokio::test]
+    async fn a_launch_command_reaches_the_turn_and_its_folder_leaves_the_settings_alone() {
+        let root = std::env::temp_dir().join(format!("apex settings {}", std::process::id()));
+        std::fs::create_dir_all(root.join("config/skills")).unwrap();
+        std::fs::write(root.join("config/skills/a.md"), "mine").unwrap();
+        std::fs::write(root.join("login.json"), "signed in").unwrap();
+        // The test program is not the helper, so only the files are checked.
+        let (hook, folder) = Hook::bind_gemini(Path::new("/no such/helper"), &root).unwrap();
+        assert_eq!(std::fs::read_to_string(folder.join("login.json")).unwrap(), "signed in");
+        assert_eq!(std::fs::read_to_string(folder.join("config/skills/a.md")).unwrap(), "mine");
+        let hooks: Value = serde_json::from_str(&std::fs::read_to_string(folder.join("config/hooks.json")).unwrap()).unwrap();
+        let command = hooks["apex-deck"]["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap();
+        if cfg!(windows) {
+            let file = std::fs::read_to_string(command.trim_matches('"')).unwrap();
+            assert!(file.starts_with("@\"/no such/helper\" --codex-hook gemini \""), "{file}");
+        } else {
+            assert_eq!(command, format!("'/no such/helper' --codex-hook 'gemini' '{}'", hook.socket().unwrap().display()));
+        }
+        let socket = hook.socket().unwrap();
+        assert!(socket.exists());
+        drop(hook);
+        assert!(!folder.exists() && !socket.exists());
+        assert!(!root.join("config/hooks.json").exists());
+        assert_eq!(std::fs::read_to_string(root.join("config/skills/a.md")).unwrap(), "mine");
+        assert_eq!(std::fs::read_to_string(root.join("login.json")).unwrap(), "signed in");
+        // Hooks that can't be read are left to `agy`, without Deck's.
+        std::fs::write(root.join("config/hooks.json"), "not json").unwrap();
+        assert!(Hook::bind_gemini(Path::new("/h"), &root).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     struct Never;
     #[async_trait::async_trait]
     impl Approver for Never {
@@ -864,7 +1146,7 @@ mod tests {
         helper_end.write_all(&[CALL, &b"\n"[..]].concat()).await.unwrap();
         let asked = Recording(std::sync::Mutex::new(Vec::new()));
         let before = unix_ms();
-        serve(deck_end, &mut Gates::default(), &asked, &|_: Progress<'_>| {}).await;
+        serve(Caller { stream: deck_end, key: None }, &mut Gates::default(), &asked, &|_: Progress<'_>| {}).await;
         let after = unix_ms();
         let deadline = HELPER_DEADLINE.as_millis() as u64;
         let cards = asked.0.lock().unwrap();
@@ -881,7 +1163,7 @@ mod tests {
         helper_end.write_all(&[CALL, &b"\n"[..]].concat()).await.unwrap();
         helper_end.shutdown().await.unwrap(); // the helper's deadline passed
         let mut gates = Gates::default();
-        let served = tokio::time::timeout(Duration::from_secs(2), serve(deck_end, &mut gates, &Never, &|_: Progress<'_>| {})).await;
+        let served = tokio::time::timeout(Duration::from_secs(2), serve(Caller { stream: deck_end, key: None }, &mut gates, &Never, &|_: Progress<'_>| {})).await;
         assert!(served.is_ok(), "Deck stops waiting when the helper hangs up");
         assert_eq!(gates.at_codex(&McpCall::from_hook("mcp__probe__place_order", json!({"quantity": "0.001"}))), None);
     }
@@ -892,7 +1174,7 @@ mod tests {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let (deck_end, mut helper_end) = tokio::net::UnixStream::pair().unwrap();
         helper_end.write_all(b"{\"tool_name\":\"mcp__probe__get_balance\",\"tool_input\":{}}\n").await.unwrap();
-        serve(deck_end, &mut Gates::default(), &Never, &|_: Progress<'_>| {}).await;
+        serve(Caller { stream: deck_end, key: None }, &mut Gates::default(), &Never, &|_: Progress<'_>| {}).await;
         let mut answer = String::new();
         BufReader::new(helper_end).read_line(&mut answer).await.unwrap();
         assert_eq!(serde_json::from_str::<Value>(&answer).unwrap()["decision"], "allow");
@@ -948,7 +1230,7 @@ mod tests {
         let mut received = next_call(Some(&hook)).await.unwrap();
         near.write_all(b"test").await.unwrap();
         let mut buf = [0u8; 4];
-        received.read_exact(&mut buf).await.unwrap();
+        received.stream.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"test");
     }
 

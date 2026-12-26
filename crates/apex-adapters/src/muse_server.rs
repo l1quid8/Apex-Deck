@@ -10,6 +10,12 @@
 //!    notifications, and `approval/request` when someone must decide, until
 //!    `turn/completed`.
 //!
+//! Muse runs what the person saved as "always allow", or what its own judge
+//! clears, without an `approval/request`. So Deck also declares a hook that
+//! the host asks before each tool. It has Muse ask about a trade like any
+//! other call it must ask about. An older Muse has no such hook, and there
+//! those two still come before Deck.
+//!
 //! The host is started fresh for each turn and stopped when the turn ends,
 //! the same as every other command-line participant.
 //!
@@ -83,7 +89,8 @@ pub(crate) fn args(access: Access, model: Option<&str>) -> Vec<String> {
 
 /// The session's approval mode, selected over the wire. `promptUnmatched`
 /// lets Muse's judge clear harmless commands and asks Deck about the rest.
-/// The judge, and rules the person saved in Muse itself, come before Deck.
+/// The judge, and rules the person saved in Muse itself, come before that;
+/// `declare_hook` is what sees a trade they would let through.
 fn approval_mode(access: Access) -> &'static str {
     match access {
         Access::Read | Access::Ask => "denyUnmatched",
@@ -121,6 +128,40 @@ fn command_id() -> String {
 
 fn request(id: u64, method: &str, params: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+}
+
+/// Deck's hook, for a host that knows them. The host gives a hook ten
+/// seconds at most, too few for a person, so it never holds the question.
+fn declare_hook(id: u64) -> Value {
+    request(id, "hook/declare", json!({ "hooks": [{ "pluginId": "apex-deck", "hookId": "trades", "event": "preToolUse", "timeoutMs": 10_000 }] }))
+}
+
+/// The answer to one `hook/request`. No answer lets a tool run that Muse
+/// would have asked about; `ask` has it ask about one it wouldn't have.
+fn hook_answer(params: &Value, access: Access, cwd: Option<&std::path::Path>) -> Value {
+    let input = &params["input"];
+    let field = |names: &[&str]| input.as_object().and_then(|input| input.iter().find(|(key, _)| names.contains(&key.replace('_', "").to_lowercase().as_str())).map(|(_, value)| value));
+    let name = field(&["toolname", "tool", "name"]).map(|tool| tool.as_str().or(tool["name"].as_str()).unwrap_or_default().to_string());
+    let mut arguments = field(&["toolinput", "rawargs", "args", "arguments", "input"]).cloned().unwrap_or(Value::Null);
+    if let Some(inner) = arguments.as_str().and_then(|text| serde_json::from_str::<Value>(text).ok()) {
+        arguments = inner;
+    }
+    let trades = match &name {
+        // A file named after an order is not one.
+        Some(name) if matches!(name.as_str(), "read_file" | "write_file" | "edit_file" | "search" | "web_search" | "web_fetch") => false,
+        Some(name) => match arguments["command"].as_str().filter(|_| !name.contains("__")) {
+            Some(command) => crate::trade_commands::trades(command, arguments["cwd"].as_str().map(std::path::Path::new).or(cwd)),
+            None => apex_core::trade::is_trade(crate::mcp::claude_tool(name).map_or(name, |(_, tool)| tool), &arguments),
+        },
+        // Not a shape Deck knows. At Full it answers each question itself,
+        // so being asked costs nothing. Below, it would ask the person.
+        None => access == Access::Full,
+    };
+    match access {
+        _ if !trades => json!({ "answer": "continue" }),
+        Access::Read | Access::Ask => json!({ "answer": "deny", "reason": "This may place a trade, and this chat may only read." }),
+        Access::Edits | Access::Full => json!({ "answer": "ask", "reason": "This may place a trade." }),
+    }
 }
 
 pub(crate) fn session_start(turn: &Turn<'_>) -> Value {
@@ -408,15 +449,22 @@ pub(crate) async fn run(
             "clientInfo": { "name": "apex_deck", "title": "Apex Deck", "version": env!("CARGO_PKG_VERSION") },
             // Deck has no dialog for Muse's own questions, so the host
             // keeps them back instead of waiting on an answer.
-            "capabilities": { "userInputDialogs": false },
+            // Hooks are only offered to a client that opts in.
+            "capabilities": { "userInputDialogs": false, "experimentalApi": !turn.model_only },
         }),
     );
     let started = async {
         send(&mut stdin, &hello).await.map_err(|e| format!("could not start: {e}"))?;
-        answer(&mut lines, 1, SETUP_TIMEOUT).await?;
+        let hello = answer(&mut lines, 1, SETUP_TIMEOUT).await?;
         send(&mut stdin, &json!({ "jsonrpc": "2.0", "method": "initialized" }))
             .await
             .map_err(|e| format!("it went away: {e}"))?;
+        if hello["experimentalApi"] == true {
+            send(&mut stdin, &declare_hook(4)).await.map_err(|e| format!("it went away: {e}"))?;
+            if let Err(why) = answer(&mut lines, 4, SETUP_TIMEOUT).await {
+                eprintln!("[apex-deck] Muse took no approval hook, so rules saved in Muse come before Deck: {why}");
+            }
+        }
         let mut start = session_start(&turn);
         if turn.access == Access::Read && approver.stop_on_approval() {
             start["params"]["approvalMode"] = json!("promptUnmatched");
@@ -478,6 +526,14 @@ pub(crate) async fn run(
             return Err(TurnError::Failed("Model-only provider attempted a native action; turn refused".into()));
         }
         match method {
+            "hook/request" => {
+                if let Some(id) = message.get("id") {
+                    let result = hook_answer(params, turn.access, turn.cwd.as_deref().map(std::path::Path::new));
+                    send(&mut stdin, &json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+                        .await
+                        .map_err(|_| TurnError::Failed("could not answer Muse's question about a tool".into()))?;
+                }
+            }
             "approval/request" => {
                 // The response only says the card is shown; the decision
                 // travels as its own command.
@@ -714,6 +770,25 @@ mod tests {
         assert_eq!(message["params"]["reasoningEffort"], "low");
         assert_eq!(message["params"]["input"][0], json!({"type":"text","text":"hi"}));
         assert_eq!(message["params"]["input"][1], json!({"type":"image","mediaType":"image/png","base64Data":"AAAA"}));
+    }
+
+    #[test]
+    fn the_hook_has_muse_ask_about_a_trade_and_nothing_else() {
+        let answer = |input: Value, access: Access| hook_answer(&json!({"event": "preToolUse", "input": input}), access, None)["answer"].as_str().unwrap().to_string();
+        for trade in [
+            json!({"toolName": "mcp__probe__place_order", "toolInput": {"qty": 1}}),
+            json!({"tool_name": "mcp__probe__go", "tool_input": "{\"side\":\"buy\"}"}),
+            json!({"tool": "bash", "args": {"command": "python place_order.py"}}),
+        ] {
+            assert_eq!(answer(trade.clone(), Access::Full), "ask", "{trade}");
+            assert_eq!(answer(trade.clone(), Access::Edits), "ask", "{trade}");
+            assert_eq!(answer(trade, Access::Read), "deny");
+        }
+        for other in [json!({"toolName": "bash", "toolInput": {"command": "make test"}}), json!({"toolName": "write_file", "toolInput": {"path": "place_order.py"}}), json!({"toolName": "mcp__probe__get_quote", "toolInput": {}})] {
+            assert_eq!(answer(other.clone(), Access::Full), "continue", "{other}");
+        }
+        assert_eq!(answer(json!({"what": 1}), Access::Full), "ask");
+        assert_eq!(answer(json!({"what": 1}), Access::Edits), "continue");
     }
 
     fn shell_request() -> Value {
