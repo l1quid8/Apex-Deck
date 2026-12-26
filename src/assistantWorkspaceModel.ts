@@ -1,10 +1,10 @@
 import type { Backend } from './backend.ts';
 import { assistantIdentityKey, projectIdentityKey, type AssistantRef, type ProjectRef } from './assistantIdentity.ts';
 import type { ParticipantConfig, ModelChoice, Workspace, Pane } from './types.ts';
-export type AssistantSection = 'chat' | 'projects' | 'memory' | 'settings';
+export type AssistantSection = 'chat' | 'projects' | 'memory' | 'notices' | 'scheduled' | 'actions' | 'settings';
 export type MainView = { kind: 'workspace' } | { kind: 'assistant'; assistant: AssistantRef; section: AssistantSection; previousSections?: AssistantSection[] };
 const MAIN_VIEW_STORAGE_KEY = 'apex-deck.main-view.v1';
-const ASSISTANT_SECTIONS:readonly AssistantSection[] = ['chat','projects','memory','settings'];
+const ASSISTANT_SECTIONS:readonly AssistantSection[] = ['chat','projects','memory','notices','scheduled','actions','settings'];
 /** Views saved before the assistant became one chat. Work is gone, so anything
  *  that used to open it now opens the chat; Projects & access keeps its name. */
 const LEGACY_SECTIONS:Record<string,AssistantSection> = {conversation:'chat',work:'chat',activity:'chat'};

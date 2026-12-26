@@ -12,8 +12,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod condition;
 pub(crate) mod conversation;
 mod reports;
+pub use condition::{PlainWatch, WatchCondition};
 pub use conversation::ResponsibilityDraft;
 
 const CHECK_INTERVAL_MS: u64 = 60_000;
@@ -25,6 +27,8 @@ const MAX_HISTORY: usize = 100;
 #[derive(Default)]
 pub(crate) struct ResponsibilityClock {
     due: BTreeMap<(String, String), u64>,
+    /// The last failed reply per thread: when, and which agent's.
+    failed: BTreeMap<String, (u64, String)>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -97,6 +101,9 @@ pub struct Responsibility {
     pub state: ResponsibilityState,
     pub decision: Option<WatchDecision>,
     pub risk_only: bool,
+    /// Set for a watch asked in everyday words; `None` is the release watch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plain: Option<PlainWatch>,
     next_check_at: u64,
     next_origin_seq: usize,
     workers: BTreeMap<String, WatchedWorker>,
@@ -183,7 +190,7 @@ impl Host {
             return Ok(id);
         }
         if a.paused || a.archived_at.is_some() {
-            return Err("Resume Alfred before starting a watch.".into());
+            return Err(format!("Resume {} before starting a watch.", a.name));
         }
         if until_ms <= at {
             return Err("Choose a deadline in the future.".into());
@@ -215,6 +222,7 @@ impl Host {
             state: ResponsibilityState::Watching,
             decision: None,
             risk_only: true,
+            plain: None,
             next_check_at: at,
             next_origin_seq: next_seq(&snapshot),
             workers: target
@@ -248,13 +256,34 @@ impl Host {
         objective: &str,
     ) -> Result<(Target, RoomSnapshot), String> {
         self.require_not_trashed(thread)?;
-        let (target, snapshot) = self.personal_room_target_snapshot(a, thread)?;
+        let (target, snapshot) = self.personal_room_read_snapshot(a, thread)?;
         if target.project.host_id != a.host_id
             || !can_auto_read_context(a, &target, READ, objective)
         {
-            return Err("Alfred needs permission to read this thread on its home machine.".into());
+            return Err(format!("{} needs permission to read this thread on its home machine.", a.name));
         }
         Ok((target, snapshot))
+    }
+
+    fn watched_live(&self, thread: &str, failure: Option<&(u64, String)>) -> condition::Live {
+        let handle = self.handle(thread).ok();
+        condition::Live {
+            busy: handle.as_ref().is_some_and(|h| h.busy()),
+            waiting: handle.as_ref().is_some_and(|h| h.has_pending_human_waits()),
+            failure: failure.cloned(),
+        }
+    }
+
+    /// Revalidate the original read scope, including a standalone thread's empty
+    /// project identity. A thread moved into or out of a project needs a new watch.
+    fn current_watch_target(
+        &self,
+        a: &PersonalAssistant,
+        watch: &Responsibility,
+    ) -> Option<(Target, RoomSnapshot)> {
+        self.watch_target(a, &watch.thread_id, &watch.objective)
+            .ok()
+            .filter(|(target, _)| target.project == watch.project)
     }
 
     pub(crate) fn responsibility_target_allowed(
@@ -262,8 +291,27 @@ impl Host {
         a: &PersonalAssistant,
         watch: &Responsibility,
     ) -> bool {
-        self.watch_target(a, &watch.thread_id, &watch.objective)
-            .is_ok_and(|(target, _)| target.project == watch.project)
+        self.current_watch_target(a, watch).is_some()
+    }
+
+    /// A thread stopped, asked for something or failed: look at its watches now.
+    pub(crate) fn watch_room_event(&self, thread: &str, event: &apex_core::RoomEvent) {
+        use apex_core::RoomEvent;
+        match event {
+            RoomEvent::Failed { id, .. } => {
+                self.responsibility_clock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .failed
+                    .insert(thread.to_owned(), (crate::personal::now(), id.to_string()));
+            }
+            RoomEvent::Idle
+            | RoomEvent::ParticipantIdle { .. }
+            | RoomEvent::ApprovalRequested { .. }
+            | RoomEvent::QuestionRequested { .. } => {}
+            _ => return,
+        }
+        self.wake_responsibility_room(thread);
     }
 
     /// A persisted worker reply wakes watches on its own room. The periodic
@@ -304,6 +352,7 @@ impl Host {
         }
         let mut next = None;
         let mut watches = std::mem::take(&mut a.responsibilities);
+        let said = a.counters.message;
         for watch in &mut watches {
             if watch.state != ResponsibilityState::Watching {
                 continue;
@@ -316,17 +365,13 @@ impl Host {
                 .unwrap_or(at.min(watch.next_check_at))
                 .min(watch.until_ms);
             if at >= due {
-                let checked = self
-                    .watch_target(a, &watch.thread_id, &watch.objective)
-                    .ok()
-                    .filter(|(target, _)| target.project == watch.project);
-                let Some((_, snapshot)) = checked else {
+                let Some((target, snapshot)) = self.current_watch_target(a, watch) else {
                     let text = if at >= watch.until_ms {
                         watch.state = ResponsibilityState::Finished;
                         "The watch reached its deadline. I couldn’t verify the final thread reports."
                     } else {
                         watch.state = ResponsibilityState::Paused;
-                        "I paused the watch because I can no longer read its assigned thread. Review its access before resuming."
+                        "I paused the watch because I can no longer verify access to the original thread."
                     };
                     watch.decision = None;
                     a.post(
@@ -340,21 +385,38 @@ impl Host {
                     clock.due.remove(&key);
                     continue;
                 };
-                // Only evidence produced within the watch period counts, including
-                // reports already on disk when an overdue home wakes up.
-                let changed = watch.collect_reports(&snapshot, at);
-                if at >= watch.until_ms {
-                    watch.finish(a, at);
-                    clock.due.remove(&key);
-                    continue;
+                let mut wait = CHECK_INTERVAL_MS;
+                if watch.plain.is_some() {
+                    let live = self.watched_live(&watch.thread_id, clock.failed.get(&watch.thread_id));
+                    if let Some(soon) = watch.report_condition(a, &target.title, &snapshot, live, at) {
+                        wait = soon.saturating_sub(at);
+                    }
+                    if watch.state == ResponsibilityState::Watching && at >= watch.until_ms {
+                        watch.expire(a, &target.title, at);
+                    }
+                    if watch.state != ResponsibilityState::Watching {
+                        clock.due.remove(&key);
+                        continue;
+                    }
+                } else {
+                    // Only evidence produced within the watch period counts, including
+                    // reports already on disk when an overdue home wakes up.
+                    let changed = watch.collect_reports(&snapshot, at);
+                    if at >= watch.until_ms {
+                        watch.finish(a, at);
+                        clock.due.remove(&key);
+                        continue;
+                    }
+                    let can_ask = !target.read_only(a);
+                    watch.publish_updates(a, changed, at, can_ask);
                 }
-                watch.publish_updates(a, changed, at);
-                due = at.saturating_add(CHECK_INTERVAL_MS).min(watch.until_ms);
+                due = at.saturating_add(wait).min(watch.until_ms);
                 clock.due.insert(key, due);
             }
             next = Some(next.map_or(due, |old: u64| old.min(due)));
         }
         a.responsibilities = watches;
+        crate::alfred::interruptions::watch_messages(a, said, at);
         next
     }
 }

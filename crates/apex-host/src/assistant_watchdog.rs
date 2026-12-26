@@ -177,7 +177,9 @@ impl crate::host::Host {
     fn tell_human(&self, task: &AssistantTask, fingerprint: &str, text: String, at: u64) -> Result<(), String> {
         let lineage = task.lineage.as_ref().ok_or("This job has no owning assistant.")?;
         self.change_assistant(&lineage.assistant.assistant_id, |assistant| {
-            if crate::personal_worker::notify::notify(assistant, text.clone(), Some(task.id.clone()), true, fingerprint.to_owned(), at) {
+            use crate::alfred::interruptions::{kind_of, policy_of, speaks};
+            let wanted = speaks(policy_of(assistant).attention, kind_of(assistant, fingerprint, true));
+            if crate::personal_worker::notify::notify(assistant, text.clone(), Some(task.id.clone()), true, fingerprint.to_owned(), at) && wanted {
                 assistant.post("assistant", "result", text, Some(task.id.clone()), Some(lineage.source_event_id.clone()), at);
             }
             Ok(())

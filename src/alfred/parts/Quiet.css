@@ -1,0 +1,19 @@
+/* The times sit on their own full-width line, so the label and switch stay where they are. */
+.al-row:has(>.al-quiet-more){flex-wrap:wrap;row-gap:8px}
+.al-row:has(>.al-quiet-more)>.settings-label{flex:1}
+.al-quiet-more{flex-basis:100%;min-width:0;display:flex;flex-direction:column;gap:6px}
+.al-quiet-more>small{color:var(--muted);font-size:12px}
+.al-quiet-times{display:flex;flex-wrap:wrap;gap:8px}
+.al-quiet-times>span{display:inline-flex;align-items:center;gap:8px}
+.al-quiet-times input:disabled{opacity:.6}
+.ph-app .al-quiet-more>small{font-size:13px}
+/* Too narrow for one line: "From" and "to" form a column, so the two boxes line up. */
+.al-quiet-more{container-type:inline-size}
+@container (max-width:23em){
+  .al-quiet-times{display:grid;grid-template-columns:auto auto;justify-content:start;align-items:center}
+  .al-quiet-times>span{display:contents}
+}
+.al-attention{display:flex;min-width:0;margin:0;padding:0;border:0}
+.al-attention>.segmented{flex:1}
+.al-attention .seg:disabled{opacity:.55;cursor:default}
+.al-zone{display:flex;flex-direction:column;align-items:flex-start;gap:8px}
