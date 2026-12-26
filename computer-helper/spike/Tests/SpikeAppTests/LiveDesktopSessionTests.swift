@@ -161,6 +161,10 @@ final class LiveDesktopSessionTests: XCTestCase {
     func key(_ code: Int64) { live.human(LiveHumanEvent(kind: .key, keyCode: code)); drain() }
     key(53)
     XCTAssertEqual(escaped(), false, "nothing was held")
+    func ago() -> Int? { result(call("driver/idle"))["escape_ms"] as? Int }
+    XCTAssertEqual(ago(), 0, "but a task with no window yet still has to hear of it")
+    hands.time += 4; touch()
+    XCTAssertEqual(ago(), 4000, "other input doesn't reset it")
     ready()
     touch()
     XCTAssertEqual(escaped(), false)

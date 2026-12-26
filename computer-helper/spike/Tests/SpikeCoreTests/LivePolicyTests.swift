@@ -36,6 +36,8 @@ final class LiveKeysTests: XCTestCase {
       XCTAssertFalse(LivePolicy.typeTextOK(bad), bad)
     }
     XCTAssertFalse(LivePolicy.fieldValueOK("a\nb"))
+    // A line break by itself is no exception to this rule: `check` lets it through where the cursor is, and nowhere else.
+    XCTAssertFalse(LivePolicy.typeTextOK(LivePolicy.newLine))
   }
 }
 

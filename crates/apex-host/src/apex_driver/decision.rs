@@ -2,6 +2,7 @@
 //! (supervised) cue → approval → one act → receipt → next observation.
 //! Every await is followed by a planning-generation re-check; the session
 //! loop also aborts this task on any interrupt, so a stale task does nothing.
+mod abroad;
 mod admission;
 mod carry;
 mod consent;
@@ -103,6 +104,7 @@ fn act_json(p: &Proposal) -> Option<Value> {
     let view = p.view;
     Some(match &p.verb {
         Verb::Click { target } => json!({"verb":"click","view":view,"ref":target}),
+        Verb::OpenItem { target } => json!({"verb":"open_item","view":view,"ref":target}),
         Verb::ClickAt { at } => json!({"verb":"click","view":view,"at":at}),
         Verb::ScrollAt { at, direction, steps } => json!({"verb":"scroll","view":view,"at":at,
             "direction":match direction { Direction::Up => "up", Direction::Down => "down" },"steps":steps}),
@@ -1217,7 +1219,12 @@ fn verdict_detail<'a>(verb: &Verb, receipt: &'a Receipt) -> Option<&'a str> {
         known @ ("ax_target_gone" | "ax_element_changed" | "ax_role_changed" | "ax_disabled"
             | "ax_content_changed" | "ax_moved" | "ax_outside_window" | "ax_island_area"
             | "ax_occluded" | "ax_protected_field" | "ax_capture_unavailable" | "ax_unknown_ref"
-            | "ax_stale" | "frame_changed" | "view_mismatch" | "binding_mismatch" | "revalidate_failed" | "content_changed") => Some(known),
+            | "ax_stale" | "frame_changed" | "view_mismatch" | "binding_mismatch" | "revalidate_failed" | "content_changed"
+            | "scroll_owner_unknown" | "point_outside_window") => Some(known),
+        // Any other step the helper refused before it sent anything: why, as its own short code.
+        known @ ("target_changed" | "moved" | "disabled" | "bad_proposal" | "not_approved" | "not_allowed" | "fence_closed"
+            | "app_would_not_come_forward" | "window_moved_or_closed" | "human_input_during_action")
+            if receipt.status == ReceiptStatus::Refused && receipt.effects == 0 => Some(known),
         _ => None,
     }
 }
@@ -1251,6 +1258,8 @@ fn verb_name(verb: &Verb) -> &'static str {
         Verb::SwitchWindow { .. } => "switch_window",
         Verb::AskPerson { .. } => "ask_person",
         Verb::NotFound { .. } => "not_found",
+        Verb::NewLine => "new_line",
+        Verb::OpenItem { .. } => "open_item",
         Verb::Wait { .. } => "wait",
         Verb::Ask { .. } => "ask",
         Verb::Finish { .. } => "finish",
@@ -1278,6 +1287,8 @@ fn verb_facts(verb: &Verb, o: &Observation) -> (&'static str, Option<String>, Op
         Verb::SwitchWindow { .. } => ("switch_window", None),
         Verb::AskPerson { .. } => ("ask_person", None),
         Verb::NotFound { .. } => ("not_found", None),
+        Verb::NewLine => ("new_line", None),
+        Verb::OpenItem { target } => ("open_item", Some(target)),
         Verb::Wait { .. } => ("wait", None),
         Verb::Ask { .. } => ("ask", None),
         Verb::Finish { .. } => ("finish", None),
@@ -1769,12 +1780,26 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         }
         let mut allow_image = vision && !replaces_selection && !submit_read && !needs_player
             && field_state.is_none() && result_position.is_none() && !scoped_search;
-        let observe_started = std::time::Instant::now();
-        let mut observed = run.rpc.observe_for_action(view, allow_image, gen,
-            native_request.map(native_action::Kind::name), !submit_read && field_state.is_none() && result_position.is_none() && !scoped_search,
-            result_position).await;
+        let mut observe_started = std::time::Instant::now();
+        let mut again = 0;
+        let mut observed = loop {
+            let seen = run.rpc.observe_for_action(view, allow_image, gen,
+                native_request.map(native_action::Kind::name), !submit_read && field_state.is_none() && result_position.is_none() && !scoped_search,
+                result_position).await;
+            run.alive(gen)?;
+            // It was still drawing: nothing was shown to anyone and nothing was done, so look once it has settled.
+            again += 1;
+            if again >= planned::LOOK_LIMIT || !seen.as_ref().is_ok_and(|raw| raw["withheld"] == "incoherent") { break seen }
+            tokio::time::sleep(planned::LOOK_AGAIN).await;
+            run.alive(gen)?;
+            let mut core = run.core.lock().unwrap();
+            view = core.next_view;
+            core.next_view += 1;
+            drop(core);
+            frame_before = run.rpc.frame();
+            observe_started = std::time::Instant::now();
+        };
         let observed_at = std::time::Instant::now();
-        run.alive(gen)?;
         let timing = observed.as_mut().ok().and_then(|raw| take_visual_timing(raw, view, allow_image));
         let observed_code = match &observed {
             Ok(_) => "ok".to_string(),
@@ -2199,7 +2224,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             }
             // Never decoded for an exact command (`decode_proposal`).
             Verb::TypeWords { .. } | Verb::OpenApp { .. } | Verb::SwitchWindow { .. }
-                | Verb::AskPerson { .. } | Verb::NotFound { .. } =>
+                | Verb::AskPerson { .. } | Verb::NotFound { .. } | Verb::NewLine | Verb::OpenItem { .. } =>
                 return run.end(gen, "steer", "action_unbound", "I couldn't match that action to your request, so I stopped"),
             Verb::Finish { .. } if run.core.lock().unwrap().unproven => {
                 return run.end(gen, "warn", "finish_unconfirmed", "I stopped there, but I couldn't confirm every step went in")
@@ -2612,7 +2637,7 @@ fn click_then_return(steps: &[Step]) -> bool {
 fn click_return(run: &Run, gen: u64) -> Option<()> {
     run.deps.activity.log("notice", json!({"code":"click_return"}));
     run.end(gen, "steer", "click_return",
-        "I can't press Return right after a click, because I can't confirm where it would go, so I didn't do anything. Type something and press enter instead, like type “hi” and press enter")
+        "I can't confirm where Return would go right after a click, so I didn't do anything. Try something like type “hi” and press enter")
 }
 
 /// Controls that never take typed text. Typing aimed at one is refused before anything is asked.
@@ -3004,7 +3029,7 @@ async fn launch_app(run: &Run, gen: u64, cancel: watch::Receiver<bool>, plan: su
     run.deps.activity.log("resolve_app", json!({"rpc":match &resolved { Ok(_) => "ok".to_string(), Err(e) => rpc_code(e) },
         "bundle_id":resolved.as_ref().ok().and_then(|v| v["bundle_id"].as_str()).map(code)}));
     let (bundle, name) = match &resolved {
-        Ok(v) => match (v["bundle_id"].as_str(), v["app"].as_str().and_then(plain_label)) {
+        Ok(v) => match (v["bundle_id"].as_str(), v["app"].as_str().and_then(super::protocol::app_label)) {
             (Some(b), Some(n)) if !b.is_empty() && b.len() <= 255 => (b.to_string(), n),
             _ => return run.end(gen, "warn", "launch_unverified", "I couldn't verify that app"),
         },
@@ -3054,6 +3079,19 @@ async fn launch_app(run: &Run, gen: u64, cancel: watch::Receiver<bool>, plan: su
 async fn confirm_action(
     run: &Run, gen: u64, ask: &str, navigation: Option<(Value, u64)>, typed: bool, must_ask: bool,
 ) -> Option<(String, bool)> {
+    // Everything done for the person starts here. The helper tells of a takeover only while it watches a window, so an
+    // Escape pressed while none was bound yet is asked for.
+    let begun = run.core.lock().unwrap().begun;
+    let idle = run.rpc.idle().await;
+    run.alive(gen)?;
+    if idle.is_none_or(|i| i.escaped_since(begun)) {
+        if run.core.lock().unwrap().plan.planned() {
+            planned::pause(run, gen, "held_input", "Paused while you work · Type to continue");
+        } else {
+            run.end(gen, "status", "escaped", "Stopped, because you pressed Escape");
+        }
+        return None;
+    }
     let action_id = random_hex(16)?;
     // The session's own limit is Autopilot's even for a step that asks.
     let budget = (run.deps.caps)().autopilot;
@@ -3165,13 +3203,22 @@ async fn await_published_cue(run: &Run, gen: u64, action_id: &str, typed: bool,
             if typed { "Typed, but I didn't press Return" } else { "Okay, I won't do that" }),
         Ok(Err(_)) => None, // invalidated; whoever took the cue reported it
         Err(_) => {
-            {
+            let planned = {
                 let mut core = run.core.lock().unwrap();
                 if core.planning_generation != gen || !core.cue.as_ref().is_some_and(|c| c.action_id == action_id) {
                     return None;
                 }
                 core.cue = None;
                 run.emit(super::protocol::confirm_cleared(action_id, "expired"));
+                let planned = core.plan.planned();
+                if planned { core.plan.unanswered() }
+                planned
+            };
+            // Only this step was skipped: a planned task may have done others, and keeps its place.
+            if planned {
+                planned::pause(run, gen, "approval_expired", "I waited for your OK and didn't do that step · Type to continue");
+                ensure_cue_clear(&run.rpc, &run.core).await;
+                return None;
             }
             // Only the Return expired: the edit before it was made and verified.
             let note = if typed { "Typed, but I didn't press Return" } else { "Nothing was changed — ask again whenever you're ready" };
@@ -3186,8 +3233,9 @@ enum Dispatch<'a> {
     /// An exact command: the person named that very step, and the Host proved it. `bool`: it may cost money, so it waits
     /// for ⌘↵ even under Autopilot. Nothing else does.
     Model(admission::Bound<'a>, bool),
-    /// A planned step the person asked for (`risk`). `bool`: as above.
-    Planned(admission::Bound<'a>, bool),
+    /// A planned step the person asked for (`risk`). `bool`: as above. Then what else a repaint must leave as it is
+    /// (`outlasts_repaint`).
+    Planned(admission::Bound<'a>, bool, Option<Vec<String>>),
     Submit(&'a Proposal, bool),
     Direct(&'a direct::Ready),
 }
@@ -3224,9 +3272,10 @@ async fn confirm_and_act(
 ) -> Option<Receipt> {
     let local = match &dispatch { Dispatch::Direct(request) => Some(request.kind), _ => None };
     let planned = matches!(&dispatch, Dispatch::Planned(..));
-    let must_ask = matches!(&dispatch, Dispatch::Planned(_, true) | Dispatch::Model(_, true) | Dispatch::Submit(_, true));
+    let must_ask = matches!(&dispatch, Dispatch::Planned(_, true, _) | Dispatch::Model(_, true) | Dispatch::Submit(_, true));
+    let beside = if let Dispatch::Planned(_, _, beside) = &dispatch { beside.clone() } else { None };
     let (wire, verb) = match dispatch {
-        Dispatch::Planned(bound, _) if submit_into.is_none() && !arm && refreshed.is_none() => {
+        Dispatch::Planned(bound, ..) if submit_into.is_none() && !arm && refreshed.is_none() => {
             let (wire,verb) = bound.wire()?;
             (wire,Some(verb))
         }
@@ -3432,7 +3481,15 @@ async fn confirm_and_act(
             if current.0 == frame_before.0 { current } else { frame_before }
         } else { frame_before };
         let charge = ActCharge::new(&run.core, &action_id, view);
-        let queued = run.rpc.act_start(slot, frame, binding, wire, value, submit_into, arm, charge);
+        // A routine step on a listed control was matched in a fresh look, and the helper checks that control once more.
+        // It can only tell a control by words: its own, and those beside it that say what it acts on.
+        let repaints = match verb {
+            _ if must_ask || !autopilot || !planned => None,
+            Some(Verb::Click { .. }) => beside.as_deref(),
+            Some(Verb::Scroll { .. }) => Some(&[][..]),
+            _ => None,
+        };
+        let queued = run.rpc.act_start(slot, frame, binding, wire, value, submit_into, arm, repaints, charge);
         if queued.is_ok() { core.spend_pending(); }
         queued
     };
@@ -3713,7 +3770,7 @@ mod tests {
 
     fn el(r: &str, role: &str, label: &str) -> Element {
         Element { element_ref: r.into(), role: role.into(), label: label.into(), enabled: true, frame: [0, 0, 1, 1],
-                  value: None, actions: vec![] }
+                  value: None, actions: vec![], sidebar: false, focused: false, selected: false, caret: None, lines: false }
     }
     fn refs(elements: &[Element], name: &str) -> Vec<String> {
         named_fields(elements, name).iter().map(|e| e.element_ref.clone()).collect()

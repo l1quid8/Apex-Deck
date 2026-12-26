@@ -15,7 +15,19 @@ public struct LiveElement: Codable, Equatable {
   public let frame: [Int]
   public let value: String?
   public let actions: [String]
-  enum CodingKeys: String, CodingKey { case ref, role, label, enabled, frame, value, actions }
+  /// In the window's own sidebar (`LiveNode.sidebar`). On the wire only when true.
+  public var sidebar: Bool? = nil
+  /// The keyboard is in it. On the wire only when true.
+  public var focused: Bool? = nil
+  /// A row, or a file's icon, that is selected in its list. On the wire only when true.
+  public var selected: Bool? = nil
+  /// Where the cursor is in the box that has the keyboard, when that could be read.
+  public var caret: LiveCaret? = nil
+  /// That box takes a line break as text, so none needs a Return. On the wire only when true.
+  public var lines: Bool? = nil
+  enum CodingKeys: String, CodingKey {
+    case ref, role, label, enabled, frame, value, actions, sidebar, focused, selected, caret, lines
+  }
   public func encode(to encoder: Encoder) throws {
     var c = encoder.container(keyedBy: CodingKeys.self)
     try c.encode(ref, forKey: .ref); try c.encode(role, forKey: .role)
@@ -23,6 +35,28 @@ public struct LiveElement: Codable, Equatable {
     try c.encode(frame, forKey: .frame)
     if let value { try c.encode(value, forKey: .value) } else { try c.encodeNil(forKey: .value) }
     try c.encode(actions, forKey: .actions)
+    if sidebar == true { try c.encode(true, forKey: .sidebar) }
+    if focused == true { try c.encode(true, forKey: .focused) }
+    if selected == true { try c.encode(true, forKey: .selected) }
+    try c.encodeIfPresent(caret, forKey: .caret)
+    if lines == true { try c.encode(true, forKey: .lines) }
+  }
+}
+
+/// Where the cursor is in a box, and so what typing does there.
+public enum LiveCaret: String, Codable, Equatable, Sendable {
+  /// Nothing is selected: typing only adds, before, inside or after the text. An empty box is at its end.
+  case start, middle, end
+  /// Part of the text, or all of it, is selected: typing replaces that.
+  case selection, all
+
+  /// `at`: where the selection starts and how long it is. `count`: how much text there is. `places`: how many stretches
+  /// are selected, an empty one being a cursor; typing goes into each.
+  public init?(at: [Int], count: Int, places: Int?) {
+    guard at.count == 2, at[0] >= 0, at[1] >= 0, at[0] <= count, at[1] <= count - at[0] else { return nil }
+    if places ?? 1 > 1 { self = .selection }
+    else if at[1] > 0 { self = at[1] == count ? .all : .selection }
+    else { self = at[0] == count ? .end : at[0] == 0 ? .start : .middle }
   }
 }
 
@@ -153,6 +187,13 @@ public struct LiveNode<H> {
   public var recognized: LiveRecognized?
   /// For a list, table or outline: the scroll area it sat in when read (`LiveArea`). nil otherwise.
   public var area: LiveArea<H>?
+  /// In the list down the left edge of the window, before its first divider: picking there changes what is shown.
+  public var sidebar = false
+  /// Selected in its list (rows and icons only).
+  public var selected = false
+  /// Set by `LiveObservationBuilder.placed`, for the box that has the keyboard.
+  public var caret: LiveCaret?
+  public var lines = false
   public init(role: String, subrole: String = "", label: String, value: String? = nil, enabled: Bool = true,
               frame: CGRect?, actions: [String] = [], handle: H, zone: LiveZone = .body, focused: Bool = false) {
     self.zone = zone; self.focused = focused
@@ -259,6 +300,20 @@ public enum LiveObservationBuilder {
     "AXShowMenu": "show_menu", "AXPick": "pick", "AXConfirm": "confirm", "AXCancel": "cancel",
   ]
 
+  /// `nodes` with the keyboard where it is now: what a key sent on this look is held to, never where it was when the read
+  /// began. `caret` and `lines` are read from `focus` itself. Words read off the picture share the element under them and
+  /// never count.
+  public static func placed<H>(_ nodes: [LiveNode<H>], focus: H?, caret: LiveCaret?, lines: Bool = false, same: (H, H) -> Bool)
+    -> [LiveNode<H>] {
+    nodes.map { node in
+      var node = node
+      node.focused = node.recognized == nil && focus.map { same($0, node.handle) } ?? false
+      node.caret = node.focused ? caret : nil
+      node.lines = node.focused && lines
+      return node
+    }
+  }
+
   /// `nodes` arrive depth-first. Elements are kept only if allow-listed and visible in the image.
   public static func build<H>(view: UInt64, scene: UInt64, app: String, windowTitle: String,
                               geometry: LiveGeometry, nodes: [LiveNode<H>], image: LiveImage?,
@@ -281,7 +336,9 @@ public enum LiveObservationBuilder {
       let actions = n.actions.compactMap { actionNames[$0] }
       out.append(LiveElement(ref: ref, role: role, label: secure ? "secure field" : LiveText.clean(n.label),
                              enabled: n.enabled, frame: [r.x, r.y, r.w, r.h],
-                             value: secure ? nil : n.value.map { LiveText.clean($0) }, actions: actions))
+                             value: secure ? nil : n.value.map { LiveText.clean($0) }, actions: actions,
+                             sidebar: n.sidebar ? true : nil, focused: n.focused ? true : nil, selected: n.selected ? true : nil,
+                             caret: n.focused && !secure ? n.caret : nil, lines: n.focused && !secure && n.lines ? true : nil))
       table[ref] = n.recognized.map {
         LiveEntry(handle: n.handle, role: $0.backingRole, frame: $0.backingFrame, signature: $0.backingSignature, recognized: $0,
                   exact: $0.backingExact)

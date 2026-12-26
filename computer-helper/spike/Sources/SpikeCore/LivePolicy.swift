@@ -88,11 +88,15 @@ public enum LivePolicy {
   /// Rules for `type_text`: literal text only. No control character at all, `\n` and `\t` included: typing them posts
   /// Return and Tab keys, which one approved text step must never hide (primitive review of c83f2a78). A Return or
   /// Tab is its own `press_key` step. Refused whole, before the first character goes.
+  /// The one exception is a line break by itself where the cursor is (`newLine`), which no key is ever pressed for.
   public static func typeTextOK(_ text: String) -> Bool {
     !text.isEmpty && text.utf16.count <= maxTypeTextUnits && Policy.text(text)
       && !text.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) || $0.value == 0x2028 || $0.value == 0x2029
         || $0.value == 0x85 }
   }
+
+  /// Put into a box that holds lines of text as text, never as a Return, so it can send nothing.
+  public static let newLine = "\n"
 
   private static func invalidBinding(_ binding: LiveBinding, state: LiveHelperState, view: UInt64) -> LiveDecision? {
     guard case .driverSession(let session) = binding.owner else { return .refuse("wrong_owner") }
@@ -159,7 +163,7 @@ public enum LivePolicy {
       effect = .replaceField(ref: ref, text: value)
     case .typeText(let ref, _):
       guard let value else { return .refuse("needs_value") }
-      guard typeTextOK(value) else { return .refuse("invalid_value") }
+      guard typeTextOK(value) || ref == nil && value == newLine else { return .refuse("invalid_value") }
       effect = .typeText(ref: ref, text: value)
     case .typeTextAt(let at, _):
       guard let value else { return .refuse("needs_value") }
