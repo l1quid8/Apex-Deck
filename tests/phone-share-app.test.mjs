@@ -47,10 +47,14 @@ const html = `<div id="root"></div><script type="module">
     panes: [{ id: 'r', workspaceId: 'w', kind: 'chat', title: 'First thread', activeAt: Date.now() }, { id: 's', workspaceId: 'w', kind: 'chat', title: 'Second thread', activeAt: Date.now() - 1000 }],
     profiles: [bot], activeWorkspace: 'w', focusedPane: 'r', section: 'threads', gridLayout: null });
   const alfred = { id: 'alfred', name: 'Alfred', hostId: 'h', revision: 1, allowedFolders: [], projects: [], tasks: [], messages: [{ id: 'first', role: 'assistant', kind: 'message', at: 1, text: 'Good morning.' }] };
+  const capabilities = ['assistant_workspace_v4'];
+  if (f.flags.handoff) capabilities.push('assistant_permissions_v1', 'assistant_delegation', 'assistant_conversation_handoff_v1');
   if (f.flags.delivery) {
+    capabilities.push('alfred_delivery_v1');
     alfred.counters = {event:0,message:1};
     if (f.flags.holdDelivery) f.hold = 'personal_send_checked';
   }
+  const owner = { hostId: 'local', cwd: '/tmp/project', workspaceId: 'w', conversationId: 'conversation' };
   const participants = [bot];
   window.WebSocket = class {
     listeners = {};
@@ -63,12 +67,18 @@ const html = `<div id="root"></div><script type="module">
       f.calls.push(frame);
       let ok = null;
       switch (frame.cmd) {
-        case 'hello': ok = { protocol: 1, host_id: 'h', boot_id: 'b', last_seq: 0, resumed: false, max_frame_bytes: 8 * 1024 * 1024, capabilities: ['assistant_workspace_v4', ...(f.flags.delivery ? ['alfred_delivery_v1'] : [])] }; break;
+        case 'hello': ok = { protocol: 1, host_id: 'h', boot_id: 'b', last_seq: 0, resumed: false, max_frame_bytes: 8 * 1024 * 1024, capabilities }; break;
         case 'session_load': ok = session; break;
         case 'session_save': Object.assign(session, frame.args.session ?? {}); localStorage.setItem('fixture.session', JSON.stringify(session)); break;
         case 'room_state': ok = { snapshot: { participants, options: { policy: 'mention', max_bot_hops: 0 }, transcript: [], pins: [], usage: {}, changes: [] }, active: [], approvals: [], questions: [] }; break;
         case 'room_targets': ok = ['bot']; break;
         case 'save_attachment': ok = '/tmp/' + frame.args.name; break;
+        case 'monitor_get': ok = f.flags.handoff && frame.args.workspaceId === owner.workspaceId ? owner : null; break;
+        case 'assistant_tasks_list': ok = { workspaceId: owner.workspaceId, revision: 1, executions: [], tasks: [{
+          id: 'task', owner, workspaceId: owner.workspaceId, status: 'needs_you', revision: 1, originalRequest: 'Check project', updatedAtMs: 1,
+          lineage: { assistant: { hostId: alfred.hostId, assistantId: alfred.id }, project: { ...owner, hostId: alfred.hostId } },
+        }] }; break;
+        case 'personal_handoff_question': ok = { canContinue: true, workerName: 'Worker', text: 'Continue?', questionId: 'question', questionRevision: 1 }; break;
         case 'personal_list': ok = [alfred]; break;
         case 'personal_send': ok = { assistant: alfred }; break;
         case 'personal_send_checked': ok = { eventId: 'pe-1', assistant: alfred }; break;
@@ -320,6 +330,32 @@ const scenario = `
         assert.deepEqual(await inbox(), []);
         await restart();
         assert.equal(await asked(), null);
+      },
+      async 'a handoff Ask during upload leaves the shared photo for the Alfred draft'() {
+        await start([{ name: 'photo', files: ['draft.png'], text: 'Inspect this photo' }], { delivery: true, handoff: true });
+        await pickRow(0);
+        await wait(() => !!document.querySelector('.assistant-handoff-composer input'));
+        await run(() => { window.fixture.hold = 'save_attachment'; });
+        await send();
+        await wait(() => window.fixture.calls.some(c => c.cmd === 'save_attachment'));
+        await run(() => {
+          const input = document.querySelector('.assistant-handoff-composer input');
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'Explain the question');
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        await run(() => document.querySelector('.assistant-handoff-composer button').click());
+        await wait(() => window.fixture.calls.some(c => c.cmd === 'personal_send_checked') &&
+          !Object.keys(localStorage).some(key => key.startsWith('apex.alfred.outbox.')));
+        assert.deepEqual((await sent('personal_send_checked')).map(c => c.text), ['Explain the question']);
+        assert.deepEqual(await inbox(), ['photo']);
+        await run(() => { window.fixture.release(); window.fixture.hold = 'personal_send_checked'; });
+        await wait(() => window.fixture.calls.filter(c => c.cmd === 'personal_send_checked').length === 2);
+        const [, draft] = await sent('personal_send_checked');
+        assert.ok(draft.text.includes('Inspect this photo') && draft.text.includes('draft.png'));
+        assert.deepEqual(await inbox(), ['photo']);
+        await run(() => window.fixture.release());
+        await wait(() => JSON.parse(localStorage.getItem('fixture.inbox')).length === 0);
+        assert.equal(await run(() => window.fixture.native.filter(([method]) => method === 'consume').length), 1);
       },
       async 'an unconfirmed Alfred share stays in the inbox through restart and retries once with the same uploaded file'() {
         await start([{ name: 'photo', files: ['first.png'], text:'Please inspect' }], {delivery:true, holdDelivery:true});

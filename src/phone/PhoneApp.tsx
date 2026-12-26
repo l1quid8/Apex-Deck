@@ -2,6 +2,7 @@ import { MAX_STEPS_SHOWN, PhoneActivitySteps, PhoneWorkingTurn } from './PhoneWo
 import { phoneCompanionMode } from './phoneCompanion';
 import { LinkedMedia } from '../media/LinkedMedia';
 import { PhoneComposerRow } from '../ThreadComposer';
+import { fitPhoneComposer } from '../fit';
 import { WorkspaceTaskDetails } from '../WorkspaceTaskDetails';
 import { projectTaskKey } from '../apexAgentTaskView.ts';
 import { addTokenUsage } from "../tokenUsage";
@@ -4479,7 +4480,7 @@ export function PhoneApp() {
             {questionLink && !linkedWorkerHost && <div className="ph-question-route" role="status">
               Connecting to the worker thread… <button type="button" onClick={() => setQuestionLink(null)}>Dismiss</button>
             </div>}
-            {sharedUnavailable ? <UnavailableAlfred collection={personalCollection}
+            {sharedUnavailable ? <UnavailableAlfred collection={personalCollection} phone hasSharedItems={key => shareDrafts.hasDraftFor(key)}
               onOpen={ref => { personalCollection.select(ref); openAlfred(); }} onClose={() => setTab("agents")} />
             : showAlfredConversation ? <ApexAgentAll
               thinkingIndicator={thinkingIndicator}
@@ -4504,20 +4505,17 @@ export function PhoneApp() {
               phoneTasks={{ count: waitingTaskCount, onOpen: () => { tasksReturn.current = "alfred"; setOpenId(null); setTab("tasks"); } }}
               onOpenQuestion={personalRef ? target => setQuestionLink({ ...target, assistant: personalRef }) : undefined}
               offlineWorkspaceIds={assistantProjects.filter(project => project.link?.status !== 'online' || !project.allowed || !!assistantRegistryErrors[project.workspace.id]).map(project => project.workspace.id)}
-              monitors={[]} personal={personal ? {
-                ...personal,
-                send: async (...args) => {
-                  const sent = personal.draftKey ? heldAlfredShares.current.get(personal.draftKey) : undefined;
-                  await personal.send(...args);
+              monitors={[]} personal={personal}
+              onSubmitPersonalDraft={!personal ? undefined : async (text, design) => {
+                const key = personal.draftKey;
+                const sent = key ? heldAlfredShares.current.get(key) : undefined;
+                if (personal.queueMessage) await personal.queueMessage(text, design, sent);
+                else {
+                  await personal.send(text, design);
                   if (sent?.length) void shareDrafts.finish(sent);
-                },
-                queueMessage: !personal.queueMessage ? undefined : async (text, design) => {
-                  const key = personal.draftKey;
-                  const sent = key ? heldAlfredShares.current.get(key) : undefined;
-                  await personal.queueMessage!(text, design, sent);
-                  if (key && sent && heldAlfredShares.current.get(key) === sent) heldAlfredShares.current.delete(key);
-                },
-              } : personal}
+                }
+                if (key && sent && heldAlfredShares.current.get(key) === sent) heldAlfredShares.current.delete(key);
+              }}
               serverStatusByLane={{ personal: 'Use Connections for integrations; direct tool commands are unavailable here.' }}
               onReply={async () => {}} onMutate={async () => {}}
               onReact={(laneId, messageId, emoji, enabled) => laneId === 'personal' && personal ? personal.react(messageId, emoji, enabled) : Promise.reject(new Error('That assistant lane is unavailable.'))}
@@ -5173,7 +5171,7 @@ export function PhoneApp() {
             onBack={() => setAssistantWorkspaceId(null)}
             onClose={() => setAssistantWorkspaceId(null)}
           /></div>)}
-        {pairedRoute && <PairedAlfred collection={personalCollection} routeId={pairedRoute} onOpen={openAlfred} onClose={() => setPairedEndpoint(null)} />}
+        {!pairing && pairedRoute && <PairedAlfred collection={personalCollection} routeId={pairedRoute} onOpen={openAlfred} onClose={() => setPairedEndpoint(null)} />}
         {pairing && plugin && (
           <Sheet title={`Pair ${pairing.name}`} onClose={() => endLink("cancelled")}>
             <PairSheet key={pairing.attempt} plugin={plugin} link={pairing.link} label={deviceLabel} nameForEndpoint={endpoint => pairedMachineFor(endpoint)?.name} ready={ready} onFailed={() => settle("failed", false)} onClose={(why) => endLink(why === "failed" ? "failed" : "cancelled")} onPaired={(paired) => {
@@ -6446,9 +6444,7 @@ function ThreadView(props: {
   // Size the box to its text whenever the draft loads or changes, not only while typing.
   useLayoutEffect(() => {
     const input = inputRef.current;
-    if (!input) return;
-    input.style.height = "auto";
-    input.style.height = `${Math.min(input.scrollHeight, 140)}px`;
+    if (input) fitPhoneComposer(input);
   }, [props.draft.text]);
   const working = Object.entries(props.working);
   const cut = Object.entries(props.cut);

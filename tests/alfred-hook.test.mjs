@@ -51,15 +51,24 @@ async function provider() {
   const slots = [];
   let at = 0;
   const slot = make => { const i = at++; if (!(i in slots)) slots[i] = make(); return slots[i]; };
+  const memo = (make, deps) => {
+    const ref = slot(() => ({}));
+    if (!ref.deps || deps.some((value,i) => !Object.is(value, ref.deps[i]))) {
+      ref.value = make();
+      ref.deps = deps;
+    }
+    return ref.value;
+  };
   const hooks = {
     createContext: () => ({ Provider: 'provider' }),
     useRef: value => slot(() => ({ current: value })),
     useState: initial => { const s = slot(() => ({ value: initial })); return [s.value, next => { s.value = typeof next === 'function' ? next(s.value) : next; }]; },
-    useCallback: fn => slot(() => fn),
-    useMemo: fn => fn(),
+    useCallback: (fn,deps) => memo(() => fn,deps),
+    useMemo: memo,
+    useLayoutEffect: effect => { effect(); },
     useEffect: () => {},
   };
-  const { AlfredProvider } = await load('../src/alfred/useAlfred.tsx', { react: hooks }, (_, props) => props);
+  const { AlfredProvider } = await load('../src/alfred/useAlfred.tsx', { react: hooks }, (_, props, children) => ({ ...props, children }));
   const record = (patch = {}, id = 'a') => ({ id, hostId: 'mac', revision: 1, name: 'Max', profile: { access: 'ask' }, policy: { ...DEFAULT_POLICY, alwaysAsk: ['send'] }, ...patch });
   const server = { record: record(), sent: [], gate: null };
   const lane = { offline: false, assistant: server.record, configureWorkspace: async input => {
@@ -70,10 +79,11 @@ async function provider() {
     return server.record;
   } };
   const backend = { call: async () => server.record };
-  const view = () => { at = 0; return AlfredProvider({ lane, backend, machineName: 'This Mac' }).value; };
+  const view = (current = lane) => { at = 0; return AlfredProvider({ lane: current, backend, machineName: 'This Mac' }).value; };
+  const disable = children => { at = 0; return AlfredProvider({ disabled: true, children }); };
   const elsewhere = patch => { server.record = { ...server.record, ...patch, revision: server.record.revision + 1 }; };
   const asks = list => ({ settings: { policy: { alwaysAsk: list } } });
-  return { server, lane, view, elsewhere, record, asks };
+  return { server, lane, backend, view, disable, elsewhere, record, asks };
 }
 
 for (const arrived of [true, false]) test(`saving and undoing a list keeps another device's restriction (${arrived ? 'seen' : 'conflict'})`, async () => {
@@ -121,6 +131,80 @@ test('a queued save is dropped when the machine goes offline or the assistant ch
     assert.equal(f.server.sent.length, 1);
     if (f.lane.assistant.id === 'b') assert.deepEqual(f.view().policy.alwaysAsk, ['send']);
   }
+});
+
+for (const hostId of ['mac', 'vps']) test(`disabling Alfred preserves chat and drops pending settings before returning to ${hostId}`, async () => {
+  const f = await provider(), gate = defer(), chat = {};
+  const screen = f.view();
+  const busy = screen.run(() => gate.promise, '');
+  await tick();
+  const pending = screen.save(f.asks(['send', 'files']), 'old');
+  assert.deepEqual(f.view().policy.alwaysAsk, ['send', 'files']);
+  const disabled = f.disable(chat);
+  assert.equal(disabled.value, null);
+  assert.equal(disabled.children, chat);
+  f.lane.assistant = f.server.record = f.record({ hostId });
+  f.view();
+  const next = f.view();
+  assert.deepEqual(next.policy.alwaysAsk, ['send']);
+  assert.equal(!!next.toast?.problem,hostId === 'mac');
+  let staleRuns = 0;
+  assert.equal(await screen.run(async () => { staleRuns++; }, 'old'), false);
+  assert.equal(staleRuns, 0);
+  gate.resolve();
+  await busy;
+  assert.equal(await pending, false);
+  assert.equal(f.server.sent.length, 0);
+  assert.equal(await next.save(f.asks(['send', 'apps']), 'new'), true);
+  assert.equal(f.server.sent.length, 1);
+  assert.deepEqual(f.server.record.policy.alwaysAsk, ['send', 'apps']);
+  f.view().dismiss();
+});
+
+test('losing a receipt for an in-flight setting asks for a check without reapplying or offering an old Undo', async () => {
+  const f = await provider();
+  await f.view().save(f.asks(['send','files']), 'first');
+  const undo = f.view().toast.undo;
+  f.server.gate = defer();
+  const write = f.view().save(f.asks(['send','files','apps']), 'second');
+  await tick();
+  f.disable();
+  f.server.gate.resolve();
+  assert.equal(await write,true);
+  f.lane.assistant = f.server.record;
+  f.view();
+  const returned = f.view();
+  assert.equal(returned.toast?.problem,true);
+  assert.equal(returned.toast.undo,undefined);
+  assert.deepEqual(returned.policy.alwaysAsk,['send','files','apps']);
+  undo();
+  await tick();
+  assert.equal(f.server.sent.length,2);
+  returned.dismiss();
+});
+
+test('a refreshed lane for the same owner accepts an immediate change and an idle reload gives no alert', async () => {
+  const f = await provider();
+  f.view({...f.lane,offline:true});
+  const live = f.view({...f.lane,offline:false});
+  assert.equal(await live.save(f.asks(['send','files']), 'updated'), true);
+  assert.equal(f.server.sent.length, 1);
+  f.view({...f.lane,assistant:undefined});
+  f.lane.assistant = f.server.record;
+  f.view();
+  const returned = f.view();
+  assert.equal(returned.toast,null);
+  assert.deepEqual(returned.policy.alwaysAsk, ['send','files']);
+});
+
+test('settings recovery rejects the same assistant ID on another host', async () => {
+  const f = await provider();
+  f.elsewhere({});
+  f.backend.call = async () => ({ ...f.server.record, hostId: 'other' });
+  assert.equal(await f.view().save(f.asks(['send','files']), 'changed'), false);
+  assert.equal(f.server.sent.length, 0);
+  assert.equal(f.view().record.hostId, 'mac');
+  f.view().dismiss();
 });
 
 test("an old assistant's Undo does nothing after switching", async () => {

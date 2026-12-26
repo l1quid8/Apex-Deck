@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DaemonClient } from '../src/daemon/client.ts';
+import { DaemonClient, LOST } from '../src/daemon/client.ts';
+import { daemonTransport } from '../src/daemon/transport.ts';
+import { hostConnectionStore } from '../src/hostConnections.ts';
+import { PersonalAssistantsCollection } from '../src/usePersonalAssistants.ts';
 
 const tick = async () => { for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r)); };
 
@@ -48,14 +51,14 @@ function fakeDaemon() {
 const welcome = (over = {}) => ({ host_id: 'h1', boot_id: 'b1', protocol: 1, last_seq: 10, resumed: false, ...over });
 
 /** A client past its first welcome. */
-async function connected(options = {}) {
+async function connected({ welcomeFields, ...options } = {}) {
   const daemon = fakeDaemon(); const timers = fakeTimers();
   const client = new DaemonClient(daemon.connect, { timers, ...options });
   const statuses = []; client.onStatus(s => statuses.push(s));
   const started = client.start();
   await tick();
   const hello = daemon.last().sent[0];
-  daemon.last().receive({ id: hello.id, ok: welcome() });
+  daemon.last().receive({ id: hello.id, ok: welcome(welcomeFields) });
   const w = await started;
   return { daemon, timers, client, statuses, welcome: w };
 }
@@ -131,6 +134,109 @@ test('calls carry increasing ids and are answered by id, in any order', async ()
   assert.equal(await a, null);
   assert.deepEqual(await b, { version: 1 });
   await assert.rejects(c, (e) => e instanceof Error && e.message === 'no such room');
+});
+
+const checkedSend = { expectedHostId: 'h1', assistantId: 'a', requestId: 'r', afterEvent: 1, text: 'hello' };
+
+test('only the unanswered checked send expires and its late reply cannot settle a retry', async () => {
+  const { daemon, client, timers, statuses } = await connected();
+  const link = daemon.last();
+  const first = client.call('personal_send_checked', checkedSend);
+  const other = client.call('session_load');
+  const [original, unrelated] = link.sent.slice(1);
+  assert.deepEqual(timers.pending(), [30_000]);
+  const expired = assert.rejects(first, { message: LOST });
+  timers.advance(30_000);
+  await expired;
+  assert.equal(statuses.at(-1).kind, 'connected');
+  const retry = client.call('personal_send_checked', checkedSend);
+  const next = link.sent.at(-1);
+  link.receive({ id: original.id, ok: 'late' });
+  link.receive({ id: next.id, ok: 'confirmed' });
+  link.receive({ id: unrelated.id, ok: 'unaffected' });
+  assert.equal(await retry, 'confirmed');
+  assert.equal(await other, 'unaffected');
+  assert.deepEqual(timers.pending(), []);
+});
+
+for (const saved of [false, true]) test(`after a live link timeout Alfred ${saved ? 'recognizes a saved send' : 'retries the original request'}`, async t => {
+  const { daemon, timers, client } = await connected({ welcomeFields: { capabilities: ['alfred_delivery_v1', 'assistant_live_context_v1'] } });
+  t.after(() => client.close());
+  const link = daemon.last(), data = new Map(), connection = hostConnectionStore('paired', 'VPS');
+  client.onStatus(connection.setStatus);
+  const backend = { ...daemonTransport(client), host: { id: 'paired', connection } };
+  let thread = 'original';
+  const collection = new PersonalAssistantsCollection({
+    hosts: [{ id: 'paired', name: 'VPS', remote: true, transport: 'paired' }],
+    hostBackend: () => backend, offlineHost: () => connection.get().status.kind !== 'connected',
+    deviceStorage: { getItem: k => data.get(k) ?? null, setItem: (k,v) => data.set(k,v), removeItem: k => data.delete(k) },
+    viewContext: () => ({ hostId: 'h1', focusedThreadId: thread, openThreadIds: [thread] }),
+  });
+  const lane = () => collection.lane({ hostId: 'h1', assistantId: 'a' });
+  const sends = () => link.sent.filter(frame => frame.cmd === 'personal_send_checked');
+  const snapshot = async record => {
+    const refresh = collection.refresh();
+    const request = link.sent.at(-1);
+    assert.equal(request.cmd, 'personal_list');
+    link.receive({ id: request.id, ok: [record] });
+    await refresh;
+  };
+  const base = { id: 'a', hostId: 'h1', name: 'Alfred', revision: 1, counters: { event: 1, message: 0 }, messages: [], events: [], tasks: [] };
+  await snapshot(base);
+  await lane().queueMessage('Hello');
+  const [first] = sends();
+  assert.equal(first.args.afterEvent, 1);
+  assert.equal(first.args.viewContext.focusedThreadId, thread);
+  timers.advance(29_999);
+  await tick();
+  assert.equal(lane().delivery.pending[0].state, 'sending');
+  timers.advance(1);
+  await tick();
+  assert.equal(lane().delivery.pending[0].state, 'unconfirmed');
+  assert.equal(connection.get().status.kind, 'connected');
+  assert.equal(sends().length, 1);
+  thread = 'changed';
+  const eventId = 'pe-3', { requestId, text, viewContext } = first.args;
+  const assistant = { ...base, revision: 3, counters: { event: 3, message: 2 },
+    events: [{ id: eventId, requestId, state: 'done', source: { kind: 'human', text, viewContext } }],
+    messages: [{ eventId, role: 'human', text }, { eventId, role: 'assistant', text: 'Hi' }] };
+  await snapshot(saved ? assistant : { ...base, revision: 2, counters: { event: 2, message: 0 } });
+  assert.equal(sends().length, saved ? 1 : 2);
+  if (saved) assert.deepEqual(lane().delivery.pending, []);
+  link.receive({ id: first.id, ok: { eventId, assistant } });
+  await tick();
+  if (!saved) {
+    const retry = sends()[1];
+    assert.notEqual(retry.id, first.id);
+    assert.deepEqual(retry.args, first.args);
+    assert.equal(lane().delivery.pending[0].state, 'sending');
+    assert.deepEqual(lane().assistant.messages, []);
+    link.receive({ id: retry.id, ok: { eventId, assistant } });
+    await tick();
+  }
+  assert.deepEqual(lane().delivery.pending, []);
+  assert.deepEqual(lane().assistant.messages.map(m => [m.role, m.text]), [['human', 'Hello'], ['assistant', 'Hi']]);
+  assert.equal(sends().length, saved ? 1 : 2);
+  assert.equal(data.size, 0);
+  assert.deepEqual(timers.pending(), []);
+});
+
+test('checked sends clear deadlines on refusal, send failure and client close', async () => {
+  const { daemon, client, timers } = await connected();
+  const link = daemon.last();
+  const refused = client.call('personal_send_checked', checkedSend);
+  link.receive({ id: link.sent.at(-1).id, err: 'refused' });
+  await assert.rejects(refused, { message: 'refused' });
+  assert.deepEqual(timers.pending(), []);
+  const send = link.send;
+  link.send = () => { throw new Error('unavailable'); };
+  await assert.rejects(client.call('personal_send_checked', checkedSend), { message: 'unavailable' });
+  assert.deepEqual(timers.pending(), []);
+  link.send = send;
+  const pending = client.call('personal_send_checked', checkedSend);
+  client.close();
+  await assert.rejects(pending, { message: LOST });
+  assert.deepEqual(timers.pending(), []);
 });
 
 test('a refusal keeps the daemon\'s reason word on the error, for callers that switch on it', async () => {

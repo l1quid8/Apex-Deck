@@ -7,13 +7,23 @@ import electron from 'electron';
 import { createServer } from 'vite';
 import { runElectronScenario } from './helpers/electron-test.mjs';
 
-test('phone composer hardware arrows recall local history and preserve native editing', { timeout: 120000 }, async () => {
+test('phone composer preserves local history, native editing and thread position while typing', { timeout: 120000 }, async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'phone-composer-history-'));
   // Export the real private component only in this test server; no production test API.
-  const html = `<div id="root"></div><script type="module">
+  const html = `<div id="root"><div class="ph-app"><div class="phone-frame"></div></div></div><script type="module">
     import React, {useState} from 'react';
     import {createRoot} from 'react-dom/client';
+    import '/src/styles.css';
+    import '/src/glass-theme.css';
+    import '/src/clay-theme.css';
+    import '/src/appearance-settings.css';
+    import '/src/bot-chip-styles.css';
+    import '/src/thinkingGlyph.css';
     import {ThreadView} from '/src/phone/PhoneApp.tsx';
+    import '/src/phone/phone.css';
+    import '/src/phone/composer-panel.css';
+    import '/src/phone/work-location.css';
+    import '/src/phone/phone-themes.css';
     const message = (text, seq, kind = 'human') => ({text, seq, speaker: {kind, id: 'bot'}, at: 1});
     function Harness() {
       const [draft, setDraft] = useState({text: 'unfinished', files: [{id:'file', name:'keep.txt'}]});
@@ -23,6 +33,12 @@ test('phone composer hardware arrows recall local history and preserve native ed
       window.replaceDraft = text => setDraft(d => ({...d, text}));
       window.switchContext = setContext;
       window.replaceHistory = texts => setMessages(texts.map((text, i) => message(text, i + 1)));
+      const stuck = React.useRef(true);
+      window.loadThread = () => {
+        setQuotes([]);
+        setDraft({text:'', files:[]});
+        setMessages(Array.from({length:24}, (_, i) => message('Reply ' + (i+1), i+1, 'bot')));
+      };
       window.draft = draft;
       return React.createElement(ThreadView, {
         paneId:context.paneId, link:{id:context.host,status:'online'}, messages, draft,
@@ -33,12 +49,14 @@ test('phone composer hardware arrows recall local history and preserve native ed
         swipe:{next:null,previous:null,position:''}, onSwipe(){},
         steps:null, pictures:{read:async()=>new ArrayBuffer(0),blocked:null},
         onPasteFiles(files) { window.pastedFiles = files.map(file => file.name); },
-        onDraft:window.replaceDraft, onResized() {}, onScrolled() {}, places:new Map(),
+        onDraft:window.replaceDraft, places:new Map(),
+        onScrolled(near) { stuck.current = near; },
+        onResized(chat) { if (stuck.current) chat.scrollTop = chat.scrollHeight; },
         onSend(){window.sends++; window.replaceDraft('');}
       });
     }
     window.sends=0;
-    createRoot(document.getElementById('root')).render(React.createElement(Harness));
+    createRoot(document.querySelector('.phone-frame')).render(React.createElement(Harness));
   </script>`;
   const server = await createServer({
     cacheDir: path.join(temp, 'cache'), server: {port: 0}, logLevel: 'error',
@@ -132,6 +150,37 @@ test('phone composer hardware arrows recall local history and preserve native ed
         assert.equal(await run('window.sends'),1);
         await history([]);
         assert.equal(await synthetic({}),false); assert.equal(await value(),'','empty history leaves draft alone');
+
+        win.setContentSize(402,554);
+        await run('document.documentElement.setAttribute("data-keyboard",""); loadThread()');
+        await frame();
+        await caret(0);
+        await run('const chat=document.querySelector(".ph-chat");chat.scrollTop=chat.scrollHeight');
+        const measure = async () => {
+          await frame();
+          return run('({height:document.querySelector("textarea").offsetHeight,top:chat.scrollTop,gap:chat.scrollHeight-chat.clientHeight-chat.scrollTop})');
+        };
+        const long = Array(6).fill('Next line').join('\\n');
+        for (const reading of [false,true]) {
+          if (reading) await run('chat.scrollTop=260');
+          const short = await measure();
+          assert.ok(short.top>0 && (reading ? short.gap>100 : Math.abs(short.gap)<2));
+          await win.webContents.insertText(long);
+          const expanded = await measure();
+          await win.webContents.insertText('x');
+          const continued = await measure();
+          assert.equal(await value(),long+'x');
+          await replace('');
+          const cleared = await measure();
+          assert.ok(short.height<expanded.height);
+          assert.equal(expanded.height,140);
+          assert.equal(continued.height,expanded.height);
+          assert.equal(cleared.height,short.height);
+          for (const state of [expanded,continued,cleared]) {
+            if (reading) assert.ok(Math.abs(state.top-short.top)<2,'typing keeps an earlier reply in place');
+            else assert.ok(Math.abs(state.gap)<2,'newest reply stays visible '+JSON.stringify(state));
+          }
+        }
         win.destroy(); app.exit(0);
       } catch(error) {console.error(error.stack);app.exit(1);}});
     `);

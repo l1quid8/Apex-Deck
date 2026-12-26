@@ -40,6 +40,7 @@ import { useAssistantVoice } from './voice/useAssistantVoice';
 import { VoiceCallBar, VoiceCallControls, VoiceSessionStrip } from './voice/VoiceCallControls';
 import { composerButton } from './voice/callView';
 import { phoneQueueCopy } from './composerStatus';
+import { fitPhoneComposer } from './fit';
 import { ThreadComposerBox, ComposerModeControls, PhoneComposerRow, ComposerPlanControl } from './ThreadComposer';
 import { withTldr } from './tldr';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -138,7 +139,7 @@ function ReplyElapsed({ receivedAt }: { receivedAt: number }) {
   return elapsed(Math.max(0, now - receivedAt));
 }
 
-export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp, onClose, onHide, onCustomize, clearedAt = 0, onClear, fullScreen = false, onFullScreen, offlineWorkspaceIds = [], onOpenEvidence, onOverview, overviewEntries = [], tasks, taskNodes, filterWorkspaceId = null, onClearFilter, taskContext = null, onClearTaskContext, personal = null, personalLaneId = 'personal', onNavigatePanel, embedded = false, phone = false, phoneTab = false, phoneCovered = false, phoneVoiceBusy = false, assistantAvatar, alfredAvatarActions, subscribeToAssistantSteps, phoneAssistantBackend, draftKey, onReact, saveAttachment, pickAttachmentFolder, pickFolderUnavailableReason, serversByLane = {}, serverStatusByLane = {}, onCommand, landingTexture, thinkingIndicator = DEFAULT_THINKING_INDICATOR, focusTask = null, onFocusHandled, voiceBackend, voiceSettings, onVoiceSettings, voiceHeader, phoneCall, onOpenBrowser, onVoiceFocus, onOpenProjectTask, onOpenQuestion, onAdminTarget, delegatedTasks=[], phoneTasks, onAlfredThread, onAlfredSettings }: {
+export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp, onClose, onHide, onCustomize, clearedAt = 0, onClear, fullScreen = false, onFullScreen, offlineWorkspaceIds = [], onOpenEvidence, onOverview, overviewEntries = [], tasks, taskNodes, filterWorkspaceId = null, onClearFilter, taskContext = null, onClearTaskContext, personal = null, onSubmitPersonalDraft, personalLaneId = 'personal', onNavigatePanel, embedded = false, phone = false, phoneTab = false, phoneCovered = false, phoneVoiceBusy = false, assistantAvatar, alfredAvatarActions, subscribeToAssistantSteps, phoneAssistantBackend, draftKey, onReact, saveAttachment, pickAttachmentFolder, pickFolderUnavailableReason, serversByLane = {}, serverStatusByLane = {}, onCommand, landingTexture, thinkingIndicator = DEFAULT_THINKING_INDICATOR, focusTask = null, onFocusHandled, voiceBackend, voiceSettings, onVoiceSettings, voiceHeader, phoneCall, onOpenBrowser, onVoiceFocus, onOpenProjectTask, onOpenQuestion, onAdminTarget, delegatedTasks=[], phoneTasks, onAlfredThread, onAlfredSettings }: {
   onAlfredThread?: (id: string) => void;
   onAlfredSettings?: () => void;
   /** The phone's one Tasks list across every assistant: ☰ → Tasks opens it and shows its count. */
@@ -167,6 +168,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   };
   onOpenBrowser?: () => void;
   personal?: PersonalLane | null;
+  onSubmitPersonalDraft?: PersonalLane["send"];
   personalLaneId?: string;
   onAdminTarget?: (target: import("./generated/protocol").UiTarget) => void;
   onNavigatePanel?: (section: 'memory' | 'settings' | 'activity' | 'scheduled' | 'actions' | 'notices') => void;
@@ -440,8 +442,25 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   const [reported, setReported] = useState<Record<string, TaskSummary[]>>({});
   const [noticesSeenThrough, setNoticesSeenThrough] = useState(0);
   const scroller = useRef<HTMLDivElement | null>(null);
-  const composerShell=useRef<HTMLFormElement|null>(null);
-  useEffect(()=>{const el=composerShell.current;if(!el||!embedded||typeof ResizeObserver==='undefined')return;const place=()=>{const workspace=el.closest<HTMLElement>('.assistant-workspace');if(workspace)workspace.style.setProperty('--assistant-browser-bottom',`${el.getBoundingClientRect().height+12}px`);};place();const watch=new ResizeObserver(place);watch.observe(el);return()=>watch.disconnect();},[embedded]);
+  const hasComposer = watched.length > 0 || !!selectedTaskContext || !!assistant;
+  const composerShell = useRef<HTMLFormElement | null>(null);
+  useLayoutEffect(() => {
+    const form = composerShell.current;
+    if (!embedded || !hasComposer || !form) return;
+    const workspace = form.closest<HTMLElement>('.assistant-workspace');
+    if (!workspace) return;
+    const place = () => {
+      const height = form.getBoundingClientRect().height;
+      if (height) workspace.style.setProperty('--assistant-browser-bottom', `${height + 12}px`);
+    };
+    place();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(place);
+    observer?.observe(form);
+    return () => {
+      observer?.disconnect();
+      workspace.style.removeProperty('--assistant-browser-bottom');
+    };
+  }, [embedded, hasComposer]);
   const composerInput = useRef<HTMLTextAreaElement | null>(null);
   const composerMenu = useRef<ComposerMenuHandle | null>(null);
   const composerTools = useRef<ApexAgentComposerToolsHandle | null>(null);
@@ -542,6 +561,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       }
     }
   };
+  const panelOwnsScroll = embedded || phoneTab;
   const bottom = useRef<HTMLDivElement | null>(null);
   const isPinnedToBottom = useRef(savedScroll.chat === null);
   const focusId = embedded && assistant && focusTask ? personalEntries.find(entry =>
@@ -561,19 +581,19 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     if (stateRef.current.view !== 'chat') return;
     if (isPinnedToBottom.current) {
       if (scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
-      if (!phoneTab) bottom.current?.scrollIntoView?.({ block: 'end' });
+      if (!panelOwnsScroll) bottom.current?.scrollIntoView?.({ block: 'end' });
     }
-  }, [historyScope, entries.length, entries.at(-1)?.message.id, findings.length, assistant?.messages?.length, assistant?.tasks?.length, pendingReply?.id, pendingReplies.length, pendingCount, seenMessageId, phoneTab, streaming]);
+  }, [historyScope, entries.length, entries.at(-1)?.message.id, findings.length, assistant?.messages?.length, assistant?.tasks?.length, pendingReply?.id, pendingReplies.length, pendingCount, seenMessageId, panelOwnsScroll, streaming]);
   useEffect(() => {
     const el = scroller.current;
-    if (!phoneTab || !el || typeof ResizeObserver === 'undefined') return;
+    if (!panelOwnsScroll || waitingForHistory || !el || typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => {
-      if (stateRef.current.view === 'chat' && isPinnedToBottom.current) el.scrollTop = el.scrollHeight;
+      if (stateRef.current.view === 'chat' && isPinnedToBottom.current && el.clientHeight) el.scrollTop = el.scrollHeight;
     });
     observer.observe(el);
     if (el.firstElementChild) observer.observe(el.firstElementChild);
     return () => observer.disconnect();
-  }, [phoneTab]);
+  }, [panelOwnsScroll, waitingForHistory]);
   // Returning to a view puts its list back where it was; a detail always starts at the top.
   useLayoutEffect(() => {
     const el = scroller.current;
@@ -611,7 +631,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     if (focusId) {
       const el = scroller.current?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(focusId)}"] > article`);
       if (el) {
-        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        el.scrollIntoView({ block: 'center' });
         el.classList.add('is-highlighted');
         setTimeout(() => el.classList.remove('is-highlighted'), 1500);
         onFocusHandled?.();
@@ -632,11 +652,12 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     setBusy(true); setError('');
     try { await work(); } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); } finally { setBusy(false); }
   };
+  const sendPersonal = personal?.queueMessage ?? personal?.send;
   const sendSuggestion = (text: string) => {
-    if (!personal || personal.offline || assistant?.paused || busy || sending.current) return;
+    if (!sendPersonal || personal?.offline || assistant?.paused || busy || sending.current) return;
     sending.current = true;
     void run(async () => {
-      try { await (personal.queueMessage ?? personal.send)(text); }
+      try { await sendPersonal(text); }
       finally { sending.current = false; }
     });
   };
@@ -724,7 +745,8 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
         if (capturedTask) await capturedTask.send(outgoing);
         else if (globalReply || sendLane === '*') await onOverview!(outgoing);
         else if (sendLane === PERSONAL) {
-          await (personal!.queueMessage ?? personal!.send)(outgoing, attachedDesign ?? undefined);
+          if (!sendPersonal) throw new Error('This assistant is no longer available.');
+          await (onSubmitPersonalDraft ?? sendPersonal)(outgoing, attachedDesign ?? undefined);
           setAttachedDesign(null);
         }
         else await onReply(sendLane!, outgoing);
@@ -994,22 +1016,28 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   // The Host handles one personal reply at a time and accepts the next message immediately.
   const personalReplyInProgress = phoneTab && !personal?.offline && assistant?.events?.some(event =>
     event.state === 'processing' && (event.source?.kind === 'human' || event.source?.kind === 'internal'));
-  const queueCopy = personalReplyInProgress && composerDestination === PERSONAL && !selectedTaskContext && !globalReply
-    && !('command' in parseComposer(text.trim())) ? phoneQueueCopy(conversationName) : null;
+  const personalDraft = !selectedTaskContext && !globalReply && composerLane === PERSONAL;
+  const phoneMessage = phoneTab && personalDraft && !('command' in parseComposer(text.trim()));
+  const queueCopy = personalReplyInProgress && phoneMessage && composerDestination === PERSONAL
+    ? phoneQueueCopy(conversationName) : null;
+  const canQueueOffline = phoneMessage && personal?.queueMessage && !attachmentState.held && !attachmentState.pending && !attachmentState.hasErrors;
   const composerPlaceholder = firstRun ? `Give ${personal!.name} its first brief`
     : selectedTaskContext ? 'Reply to this task…'
     : queueCopy?.placeholder ?? (composerDestination === PERSONAL ? `Message ${personal!.name}…` : 'Ask about any project…');
 
   const sendDisabled = busy || (!text.trim() && !hasFiles) || attachmentState.pending || attachmentState.hasErrors || (!selectedTaskContext && !target && !globalReply);
   const hasDraftContent = !!text.trim() || hasFiles || attachmentState.pending || attachmentState.hasErrors;
-  const phoneMic = phone && !phoneTab && !embedded && !!personal && !!assistant && !selectedTaskContext && !globalReply && composerLane === PERSONAL && !hasDraftContent;
+  const phoneMic = phone && !phoneTab && !embedded && !!personal && !!assistant && personalDraft && !hasDraftContent;
   const showDictateMic = phoneTab && !embedded && !!speech?.canListen && !calling && (!phoneCall?.live || !hasDraftContent);
   const showPhoneSend = phoneTab ? (!dictating && (hasDraftContent || (!showDictateMic && !phoneCall?.live))) : !phoneMic;
   useLayoutEffect(() => {
     const input = composerInput.current;
     if (!input) return;
-    input.style.height = 'auto';
-    input.style.height = `${Math.min(input.scrollHeight, phone ? 140 : embedded ? 200 : 144)}px`;
+    if (phone) fitPhoneComposer(input);
+    else {
+      input.style.height = 'auto';
+      input.style.height = `${Math.min(input.scrollHeight, embedded ? 200 : 144)}px`;
+    }
     if (dictating) input.scrollTop = input.scrollHeight;
   }, [text, view, dictating, showPhoneSend, tldr, phone, embedded]);
   const callDisabled = busy || !!personal?.offline;
@@ -1126,7 +1154,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       const current = stateRef.current;
       if (current.view === 'tasks' && current.selectedKey) return;
       if (current.view === 'chat') {
-        if (waitingForHistory) return;
+        if (waitingForHistory || el.clientHeight === 0) return;
         const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 40;
         // WKWebView also scrolls when the composer resizes or the transcript grows.
         // Keep following the reply until a scroll gesture actually leaves the bottom.
@@ -1257,7 +1285,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
               offer={{ by: personal!.name, pending: false, steps: nextSteps.map(text => ({ label: text, prompt: text })) }}
               onStep={step => phone ? fillSuggestion(step.prompt) : sendSuggestion(step.prompt)} />}
           </>;
-          const personalActions = (item.role === 'human' || item.role === 'assistant') ? <ApexAgentMessageActions compact={phone} mine={item.role === 'human'} text={item.text} at={item.at} stateKey={messageStateKey(assistant!.hostId, PERSONAL, item.id)} onRetry={item.role === 'assistant' ? () => personal!.send(retryMessageText(item.text)) : undefined} onRevert={item.role === 'human' ? () => restoreMessage(PERSONAL, item.text) : undefined} reactions={item.reactions} disabled={busy || !!personal?.offline} onReply={!attachmentLane || attachmentLane === PERSONAL ? () => {
+          const personalActions = (item.role === 'human' || item.role === 'assistant') ? <ApexAgentMessageActions compact={phone} mine={item.role === 'human'} text={item.text} at={item.at} stateKey={messageStateKey(assistant!.hostId, PERSONAL, item.id)} onRetry={item.role === 'assistant' && sendPersonal ? () => sendPersonal(retryMessageText(item.text)) : undefined} onRevert={item.role === 'human' ? () => restoreMessage(PERSONAL, item.text) : undefined} reactions={item.reactions} disabled={busy || !!personal?.offline} onReply={!attachmentLane || attachmentLane === PERSONAL ? () => {
             addReplyQuote({ messageId: item.id, author: item.role === 'human' ? 'You' : personal!.name, text: item.text, laneId: PERSONAL });
           } : undefined} onToggleReaction={onReact ? (emoji, enabled) => run(() => onReact(PERSONAL, item.id, emoji, enabled)) : undefined} /> : null;
           // Before Alfred replies, his notes wait under your message, outside your bubble.
@@ -1348,7 +1376,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       {!!monitors.length && !!unwatched.length && entries.length === 0 && <p className="apex-agent-muted">Not watching yet: {unwatched.map((workspace) => workspace.name).join(', ')}.</p>}
       </> : view === 'tasks' ? tasksSlot : notificationsSlot}
       {shownTasks}
-      <div ref={bottom} />
+      {!panelOwnsScroll && <div ref={bottom} />}
     </div></div>
     {/* Over the whole popup, not inside the scrolling transcript. */}
     {panelOpen && personal && (phoneTab
@@ -1359,11 +1387,11 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       : <div className="apex-agent-panels-sheet">
       <PersonalPanels onOpenBrowser={onOpenBrowser ? () => { setPanelOpen(null); onOpenBrowser(); } : undefined} key={panelOpen} lane={personal} initial={panelOpen} onClose={() => setPanelOpen(null)} />
     </div>)}
-    {(!!watched.length || !!selectedTaskContext || !!assistant) && <form ref={composerShell} className={embedded?`composer assistant-thread-composer${tldr?' tldr':''}${planOn?' plan':''}`:`apex-agent-all-composer${phone ? ` ph-composer${tldr?' tldr':''}${planOn?' plan':''}` : ''}`} onSubmit={send} hidden={!embedded && view !== 'chat'}>
+    {hasComposer && <form ref={composerShell} className={embedded?`composer assistant-thread-composer${tldr?' tldr':''}${planOn?' plan':''}`:`apex-agent-all-composer${phone ? ` ph-composer${tldr?' tldr':''}${planOn?' plan':''}` : ''}`} onSubmit={send} hidden={!embedded && view !== 'chat'}>
       {embedded&&<VoiceCallBar settings={voice.settings} candidates={voice.candidates} who={voice.who}/>}
       {selectedTaskContext && <div className="assistant-composer-heading"><strong>{selectedTaskContext.project} · {selectedTaskContext.label}</strong><button type="button" onClick={() => { setDraftTaskContext(null); setFocus(null); setDraftFallback(null); onClearTaskContext?.(); }}>New message</button></div>}
       <ApexAgentReplyQuote quotes={replyQuotes} onClear={() => setReplyQuotes([])} onRemove={(index) => setReplyQuotes((list) => list.filter((_, i) => i !== index))} />
-      {!selectedTaskContext && !globalReply && composerLane === PERSONAL && (availableDesign || attachedDesign) && <div className="assistant-composer-heading">
+      {personalDraft && (availableDesign || attachedDesign) && <div className="assistant-composer-heading">
         {attachedDesign ? <><span title={attachedDesign.cwd}>Attached · {attachedDesign.designPath}</span><button type="button" disabled={busy} onClick={() => setAttachedDesign(null)}>Remove</button></> :
           <button type="button" disabled={busy} title={`Share ${availableDesign?.cwd}/${availableDesign?.path} with Alfred and workers on this request`} onClick={() => {
             if (!personal?.designRoute || !personal.ref || !availableDesign) return;
@@ -1372,7 +1400,9 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
           }}>Attach design · {availableDesign?.path}</button>}
       </div>}
       {phone && planOn && <ComposerPlanControl onPlan={()=>setPlanOn(false)}/>}
-      {homeEnabled && phone && <Pill phone />}
+      {phoneTab && personalDraft && personal?.offline
+        ? <div className="alfred-offline" role="status">{canQueueOffline ? 'Offline · Messages queue here' : 'Offline'}</div>
+        : homeEnabled && phone && <Pill phone />}
       {composerToolsView}
       {homeEnabled && !phone && <Pill />}
       <div className="apex-agent-all-compose-row" hidden={embedded || (phone && !!assistant && composerLane === PERSONAL && !globalReply && lanes.length <= 1 && !selectedTaskContext && !attachmentLane && !replyQuotes.length)}><small className="apex-agent-muted apex-agent-all-destination">{selectedTaskContext ? `Reply to ${selectedTaskContext.project} · ${selectedTaskContext.label}` : globalReply ? 'About all projects' : (attachmentLane ?? replyQuotes[0]?.laneId ?? target) === PERSONAL ? `To ${personalTag}` : attachmentLane || replyQuotes.length ? `About ${laneNames[attachmentLane ?? replyQuotes[0]!.laneId] ?? 'Project'} · fixed for this reply` : target ? `About ${laneNames[target]}` : ''}{!selectedTaskContext && lanes.length > 1 && !replyQuotes.length && !attachmentLane ? ' · name a project to switch' : ''}{attachmentState.paths.length ? ` · ${attachmentState.paths.length} attachment${attachmentState.paths.length === 1 ? '' : 's'}` : ''}</small>{!phone && <button className="primary apex-agent-all-send" disabled={sendDisabled}>{embedded?<><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-6 6 6-6 6 6"/></svg><span className="sr-only">{busy?'Sending…':'Send'}</span></>:busy ? 'Sending…' : 'Send'}</button>}</div>
@@ -1384,7 +1414,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     {homeEnabled && (homePage ? <HomePagePhone page={homePage} onClose={() => setHomePage(null)} />
       : <div className="al-home-toast"><AlfredToast /></div>)}
   </section></TaskViewContext.Provider>;
-  if (!homeEnabled || !personal || !alfredBackend) return conversation;
+  if (!homeEnabled || !personal || !alfredBackend) return <AlfredProvider disabled>{conversation}</AlfredProvider>;
   return <AlfredProvider lane={personal} backend={alfredBackend} phone={phone} machineName={personal.hostName}
     openThread={id => onAlfredThread?.(id)}
     openJob={(workspace, id) => openTask(projectTaskKey(assistant!.hostId, workspace, id))}

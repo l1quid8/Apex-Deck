@@ -292,13 +292,23 @@ export async function electronBackend(bridge: DeckBridge): Promise<Backend> {
       start: () => remoteClient.start(), close: () => { remoteClient.close(); connect.dispose(); } };
   } });
   backend.machines = machines;
+  const registerHosts = (list: HostEntry[]) => { machines.setHosts(list); return list; };
+  const setup = hosts.setup;
+  if (setup) hosts.setup = {
+    ...setup,
+    finish: async ticket => registerHosts(await setup.finish(ticket)),
+    async pairStatus() {
+      const result = await setup.pairStatus();
+      return result.kind === "done" ? { ...result, hosts: registerHosts(await hosts.list()) } : result;
+    },
+  };
   const oldAdd = hosts.add;
-  hosts.add = async host => { const list = await oldAdd(host); machines.setHosts(list); return list; };
+  hosts.add = async host => registerHosts(await oldAdd(host));
   const oldUpdate = hosts.update;
   hosts.update = async (id, fields) => {
     const result = await oldUpdate(id, fields);
     if (result.ok) {
-      machines.setHosts(result.hosts);
+      registerHosts(result.hosts);
       // A server that couldn't be reached tries its new address now.
       const kind = machines.connection(id).get().status.kind;
       if (kind === "reconnecting" || kind === "failed") machines.connection(id).retryNow();
@@ -306,7 +316,7 @@ export async function electronBackend(bridge: DeckBridge): Promise<Backend> {
     return result;
   };
   const oldRemove = hosts.remove;
-  hosts.remove = async id => { const list = await oldRemove(id); machines.dispose(id); machines.setHosts(list); return list; };
+  hosts.remove = async id => { const list = await oldRemove(id); machines.dispose(id); return registerHosts(list); };
   if (bridge.smoke) window.__deck = { backend, recentFiles };
   return backend;
 }

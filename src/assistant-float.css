@@ -22,3 +22,12 @@ html.assistant-float-document,html.assistant-float-document body,html.assistant-
 .assistant-float-picker>input{min-width:0;max-width:calc(100% - 20px)}
 .assistant-float-thread-list{min-width:0;min-height:0;flex:1 1 126px;overflow-x:hidden}
 .assistant-float-thread,.assistant-float-use-thread{min-width:0;max-width:100%}
+
+.assistant-float-pending{flex:none;align-self:flex-start;margin:0 10px 6px;padding:5px 8px;border:1px solid var(--af-border);border-radius:7px;background:transparent;color:var(--af-muted);font-size:11px}
+.assistant-float-chat>header{gap:8px}
+.assistant-float-chat>header strong,.assistant-float-host{min-width:0;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
+.assistant-float-chat>header button{flex-shrink:0}
+.assistant-float-chat>header .assistant-float-host{flex:0 0 auto;max-width:46%;font-size:12px;color:var(--af-muted)}
+.assistant-float-host{direction:rtl;text-align:left}
+.assistant-float-identity small[title]{display:flex;gap:5px}
+.assistant-float-identity small>span:first-child:not(.assistant-float-host){flex:none}
