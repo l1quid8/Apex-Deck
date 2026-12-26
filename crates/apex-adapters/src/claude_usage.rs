@@ -191,8 +191,12 @@ pub(crate) fn claim_outcome(body: &Value) -> Result<ResetOutcome, String> {
 /// The organization Claude Code is signed in to, from `.claude.json` in
 /// `CLAUDE_CONFIG_DIR` or the home folder.
 pub(crate) async fn organization() -> Option<String> {
-    let path = crate::catalog::claude_config()?;
-    let config: Value = serde_json::from_str(&tokio::fs::read_to_string(path).await.ok()?).ok()?;
+    static LAST: crate::catalog::LastRead = crate::catalog::LastRead::new();
+    LAST.read(&crate::catalog::claude_config()?, organization_in).await.ok()?
+}
+
+fn organization_in(config: &str) -> Option<String> {
+    let config: Value = serde_json::from_str(config).ok()?;
     config["oauthAccount"]["organizationUuid"]
         .as_str()
         .map(str::trim)

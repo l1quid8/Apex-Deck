@@ -226,6 +226,19 @@ async fn a_credit_already_used_is_left_alone() {
 }
 
 #[tokio::test]
+async fn a_round_right_after_the_regular_check_does_not_read_again() {
+    for (checked_ago, reads) in [(1, 0), (RETRY, 1)] {
+        let (dir, fake) = (TestDataDir::new(), Fake::new(END - LEAD, &[("a", Some(END))]));
+        let auto = on(&dir);
+        let before = fake.0.lock().unwrap().reads;
+        auto.polled(CODEX, "", END - LEAD - checked_ago);
+        auto.round(&fake).await;
+        assert_eq!(fake.0.lock().unwrap().reads - before, reads, "checked {checked_ago} s ago");
+        assert_eq!(fake.times(), [LEAD], "it is used either way");
+    }
+}
+
+#[tokio::test]
 async fn a_failed_recheck_does_not_stop_the_try() {
     let (dir, fake) = (TestDataDir::new(), Fake::new(END - 1000, &[("a", Some(END))]));
     let auto = on(&dir);

@@ -49,7 +49,7 @@ const source = stripTypeScriptTypes([
  * `confirm` and `cancel` answer it as ConfirmDialog does.
  */
 function deck(panes, { visible = panes, runs = {}, status = {}, focused = null, maximized = null } = {}) {
-  const state = { panes, runs, focused, maximized, question: null, closedTasks: [], outside: new Set(), offline: new Set(), toasts: [], dialogs: [] };
+  const state = { panes, runs, focused, maximized, question: null, closedTasks: [], outside: new Set(), offline: new Set(), toasts: [], dialogs: [], left: [] };
   const set = (key) => (value) => { state[key] = typeof value === "function" ? value(state[key]) : value; };
   const cells = [];
   const render = () => {
@@ -68,6 +68,7 @@ function deck(panes, { visible = panes, runs = {}, status = {}, focused = null, 
       setMaximized: set("maximized"), setFocusedPane: set("focused"), setQuestion: set("question"),
       hostOfPane: (pane) => ({ hostId: pane.hostId ?? "local" }), reachable: (hostId) => !state.offline.has(hostId), toast: (text) => state.toasts.push(text),
       document: { querySelectorAll: (selector) => { assert.equal(selector, '[aria-modal="true"]'); return state.dialogs; } },
+      leaveRunning: (id) => state.left.push(id),
       setTaskPaneClosed: (id, closed) => state.closedTasks.push([id, closed]),
     };
     const now = new Function(...Object.keys(scope), `${source}\nreturn { closeAllPanes, closePane, closingQuestion, setClosingAll };`)(...Object.values(scope));
@@ -170,6 +171,7 @@ test("× never does something else to a program than its question said", () => {
   assert.match(left.ask().body, /leaves its program running/);
   left.confirm();
   assert.deepEqual(left.state.panes, []);
+  assert.deepEqual(left.state.left, ["far"]);
 
   const back = far();
   back.state.offline.add("vps");
@@ -180,6 +182,7 @@ test("× never does something else to a program than its question said", () => {
   assert.equal(back.ask().title, "far's machine is connected again.");
   back.confirm();
   assert.deepEqual(back.state.panes, []);
+  assert.deepEqual(back.state.left, []);
 
   const dropped = far();
   dropped.close("far");

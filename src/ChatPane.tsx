@@ -2119,6 +2119,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     },
   ));
   turnQueue.job = () => jobReopenAfter;
+  turnQueue.attempts = () => jobAttempt ?? 0;
   turnQueue.interrupt = () => current.current.roomStop(pane.id, undefined, jobAttempt ?? 0);
   useEffect(() => () => turnQueue.close(), [turnQueue]);
   useEffect(() => {

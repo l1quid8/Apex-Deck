@@ -34,7 +34,8 @@ interface Props {
  * the chat. With hundreds of messages that takes longer than the gap between two
  * keys, and the window shows nothing until the typing stops. A redraw for a key
  * skips this part unless something it shows changed as well; any other redraw draws
- * it as usual. The redraw after the typing covers whatever `now` leaves out.
+ * it as usual. The redraw after the typing covers whatever `now` leaves out. The app
+ * does the same with whole threads while a message to several of them is written.
  */
 export const StillWhileTyping = memo(function StillWhileTyping({ draw }: Props) {
   return draw();

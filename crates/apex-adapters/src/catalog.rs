@@ -273,12 +273,40 @@ fn codex_home() -> Option<PathBuf> {
     Some(home_dir()?.join(".codex"))
 }
 
+/// What one login file says, read again only when the file has changed. Who is
+/// signed in is asked for every few seconds, and Claude's file can be large.
+pub(crate) struct LastRead(std::sync::Mutex<Option<(PathBuf, std::time::SystemTime, u64, String)>>);
+
+impl LastRead {
+    /// A file changed this recently can change again without its time showing it.
+    const SETTLED: std::time::Duration = std::time::Duration::from_secs(3);
+
+    pub(crate) const fn new() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+
+    pub(crate) async fn read(&self, path: &std::path::Path, parse: impl Fn(&str) -> Option<String>) -> std::io::Result<Option<String>> {
+        let meta = tokio::fs::metadata(path).await?;
+        let (changed, len) = (meta.modified()?, meta.len());
+        if let Some((at, when, size, said)) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if at == path && *when == changed && *size == len {
+                return Ok(Some(said.clone()));
+            }
+        }
+        let said = parse(&tokio::fs::read_to_string(path).await?);
+        let settled = changed.elapsed().is_ok_and(|age| age >= Self::SETTLED);
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = said.clone().filter(|_| settled).map(|said| (path.to_path_buf(), changed, len, said));
+        Ok(said)
+    }
+}
+
 /// The account Codex is signed in to. Empty when its login names none, as
 /// with an API key, or is kept outside `auth.json`. `None` when the file is
 /// there but can't be read, such as while Codex is writing it.
 pub(crate) async fn codex_account() -> Option<String> {
-    match tokio::fs::read_to_string(codex_home()?.join("auth.json")).await {
-        Ok(login) => codex_account_in(&login),
+    static LAST: LastRead = LastRead::new();
+    match LAST.read(&codex_home()?.join("auth.json"), codex_account_in).await {
+        Ok(account) => account,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
         Err(_) => None,
     }
@@ -403,6 +431,31 @@ pub fn codex_models_from_cache(json: &str) -> Vec<ModelChoice> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_login_file_is_read_again_only_when_it_changed() {
+        let path = std::env::temp_dir().join(format!("apex-last-read-{}", std::process::id()));
+        let write = |text: &str, age: u64| {
+            std::fs::write(&path, text).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age)).unwrap();
+        };
+        let reads = std::cell::Cell::new(0);
+        let parse = |text: &str| { reads.set(reads.get() + 1); Some(text.to_string()) };
+        let last = LastRead::new();
+
+        write("first", 60);
+        for _ in 0..3 { assert_eq!(last.read(&path, parse).await.unwrap().as_deref(), Some("first")); }
+        assert_eq!(reads.get(), 1, "an unchanged file is read once");
+
+        // Just written: it could change again within the same tick, so it is not kept yet.
+        write("other", 0);
+        for _ in 0..2 { assert_eq!(last.read(&path, parse).await.unwrap().as_deref(), Some("other")); }
+        assert_eq!(reads.get(), 3);
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(last.read(&path, parse).await.is_err(), "a file that is gone is not answered from the last read");
+    }
 
     #[test]
     fn a_codex_login_names_its_account() {

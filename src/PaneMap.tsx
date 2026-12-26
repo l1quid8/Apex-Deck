@@ -90,6 +90,7 @@ export function PaneMap(props: PaneMapProps) {
     }
   }
 
+  const targetRef = useRef<string | null | undefined>(undefined);
   const updateVisibility = () => {
     const el = root.current;
     if (!el) return;
@@ -101,7 +102,9 @@ export function PaneMap(props: PaneMapProps) {
     const one = !p.focus && p.levels[p.levelIdx]?.shown === 1;
     // Borrowed height and ResizeObserver arrive in separate renders. A stale
     // size pair can momentarily look like one-pane zoom while clearing text.
-    if (!stale()) now.onTargetOnly?.(full ? now.maximized : one ? centreId(p, scroll) : null);
+    // Said only when it changes: the app redraws for every answer, even the same one.
+    const target = full ? now.maximized : one ? centreId(p, scroll) : null;
+    if (!stale() && target !== targetRef.current) { targetRef.current = target; now.onTargetOnly?.(target); }
     const ids = now.mounted.filter(id => {
       if (full) return now.maximized === id;
       if (p.focus?.id === id) return true;

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { seenAutoResets, setAutoResets, useAutoResets } from "./autoResets.ts";
 import type { Backend } from "./backend";
 
@@ -9,6 +9,9 @@ const plain = (error: unknown) => String(error instanceof Error ? error.message 
 function HostNotices({ host, named, card }: { host: AutoResetHost; named: boolean; card: string }) {
   const auto = useAutoResets(host.backend);
   const [problem, setProblem] = useState("");
+  // Once the switch or the notices are different, a failed press on what was there before is over.
+  const shown = auto && JSON.stringify([auto.enabled, auto.notice, auto.results.map((result) => result.id)]);
+  useEffect(() => setProblem(""), [shown]);
   if (!auto) return null;
   const run = (work: Promise<void>) => { setProblem(""); work.catch((error) => setProblem(plain(error))); };
   const where = named ? <small className="auto-reset-host">{host.name}</small> : null;

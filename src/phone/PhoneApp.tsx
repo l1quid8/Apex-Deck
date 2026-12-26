@@ -2173,7 +2173,8 @@ export function PhoneApp() {
       },
     );
     queue.job = () => { const pane = jobPane(); return pane && jobThreadProps(jobsRef.current, pane).jobReopenAfter; };
-    queue.interrupt = () => { const pane = jobPane(); return backend().roomStop(paneId, undefined, (pane && jobThreadProps(jobsRef.current, pane).jobAttempt) ?? 0); };
+    queue.attempts = () => { const pane = jobPane(); return (pane && jobThreadProps(jobsRef.current, pane).jobAttempt) ?? 0; };
+    queue.interrupt = () => backend().roomStop(paneId, undefined, queue.attempts());
     for (const id of busyRef.current[queueKey(hostId, paneId)] ?? []) queue.started(id);
     queues.current.set(queueKey(hostId, paneId), queue);
     const shown = roomRef.current;
@@ -2886,7 +2887,7 @@ export function PhoneApp() {
     if (!host) return;
     // Files upload before the message goes. Whether it may reopen this job is settled now, so that
     // stopping the job meanwhile still holds.
-    const reopenAfter = openPane?.assistantTaskId ? jobThreadProps(jobsRef.current, openPane).jobReopenAfter ?? null : undefined;
+    const reopenAfter = openPane?.assistantTaskId ? queueFor(openPane.id, host.machine.id).written() ?? null : undefined;
     // One send at a time: a second tap must not post twice or start a second thread.
     sendingRef.current = true;
     stick(true);

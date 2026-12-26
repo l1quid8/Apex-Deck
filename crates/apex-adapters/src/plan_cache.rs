@@ -121,11 +121,13 @@ struct Provider {
     /// slot's answer can outlive a change of login, so its credits can't say
     /// whose they are.
     credits: Mutex<HashMap<String, (Instant, ResetCredits)>>,
+    /// Who was signed in when the plan was last asked for.
+    account: Mutex<Option<String>>,
 }
 
 impl Provider {
     fn new() -> Self {
-        Self { gate: tokio::sync::Mutex::const_new(()), slots: Mutex::new(HashMap::new()), credits: Mutex::new(HashMap::new()) }
+        Self { gate: tokio::sync::Mutex::const_new(()), slots: Mutex::new(HashMap::new()), credits: Mutex::new(HashMap::new()), account: Mutex::new(None) }
     }
 
     fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<String, Slot>> {
@@ -169,6 +171,33 @@ impl Provider {
             known.available = known.available.saturating_sub(1);
             known.credits.retain(|c| credit.is_some_and(|used| c.id != used));
         }
+    }
+
+    /// Note who is signed in. True when that is someone else than last time.
+    fn login_changed(&self, account: &str) -> bool {
+        let was = self.account.lock().unwrap_or_else(|e| e.into_inner()).replace(account.to_string());
+        was.is_some_and(|was| was != account)
+    }
+
+    /// `shown` as `account` may see it: a cached plan, or one a running agent
+    /// reports, can outlive a change of login, and another account's resets
+    /// aren't this one's. Without any of its own, an empty list says so, since
+    /// the apps keep the last list they got when none is sent. `mark` gives an
+    /// account's mark, or that of one that couldn't be told.
+    fn credits_shown_to(&self, account: &str, shown: ResetCredits, mark: impl Fn(Option<&str>) -> String) -> ResetCredits {
+        let known = self.credits();
+        let same = |credits: &ResetCredits| credits.account.is_some() && credits.account == shown.account;
+        let own = known.get(account).map(|(_, credits)| credits);
+        let Some(whose) = shown.account.as_deref() else { return shown };
+        if whose == mark(Some(account)) || own.is_some_and(same) {
+            return shown;
+        }
+        // A login kept outside the login file names nobody there. Then only a
+        // list known to be someone else's is taken out.
+        if account.is_empty() && !known.iter().any(|(other, (_, credits))| !other.is_empty() && (same(credits) || whose == mark(Some(other)))) {
+            return shown;
+        }
+        own.cloned().unwrap_or_else(|| ResetCredits { account: Some(mark(Some(account))), ..Default::default() })
     }
 
     /// The last plan noted for a tool whose answer is not per model.
@@ -243,6 +272,19 @@ pub(crate) fn credits_of(tool: AgentTool, account: &str) -> Option<(Instant, Res
     provider(tool)?.credits().get(account).cloned()
 }
 
+/// Whether `account` signed in to `tool` since the last time this was asked.
+pub(crate) fn login_changed(tool: AgentTool, account: &str) -> bool {
+    provider(tool).is_some_and(|provider| provider.login_changed(account))
+}
+
+/// Take another account's resets out of a plan shown while `account` is signed in.
+pub(crate) fn only_own_credits(tool: AgentTool, account: &str, mut plan: PlanUsage) -> PlanUsage {
+    if let (Some(provider), Some(credits)) = (provider(tool), plan.reset_credits.take()) {
+        plan.reset_credits = Some(provider.credits_shown_to(account, credits, |who| crate::account_mark(tool, who)));
+    }
+    plan
+}
+
 /// `account` used `credit`, or one the provider picked, and what is left
 /// couldn't be read.
 pub(crate) fn credit_spent(tool: AgentTool, account: &str, credit: Option<&str>) {
@@ -293,6 +335,34 @@ mod tests {
         assert!(provider.get(key, Duration::ZERO, || async { Err(Failure::new("401", Failure::SHORT)) }).await.is_err());
         let during_backoff = provider.get(key, Duration::ZERO, || async { panic!("must respect failure backoff") }).await.unwrap();
         assert_eq!(during_backoff, None);
+    }
+
+    #[test]
+    fn a_plan_read_before_a_login_change_does_not_lend_its_resets_to_the_new_account() {
+        let provider = Provider::new();
+        let mark = |who: Option<&str>| format!("mark of {}", who.unwrap_or("nobody"));
+        let credits = |account: &str, available| ResetCredits { available, credits: vec![], account: Some(mark(Some(account))) };
+        let shown = |account: &str, list: ResetCredits| provider.credits_shown_to(account, list, mark);
+        assert!(!provider.login_changed("first"), "nothing was known before");
+        assert_eq!(shown("first", credits("first", 2)), credits("first", 2));
+
+        assert!(provider.login_changed("second") && !provider.login_changed("second"), "it is new only once");
+        // The first account's list was never read here, only reported by an agent still signed in as it.
+        assert_eq!(shown("second", credits("first", 2)), credits("second", 0), "an empty list clears what the apps show");
+        let nobodys = ResetCredits { account: Some(mark(None)), ..credits("", 2) };
+        assert_eq!(shown("second", nobodys.clone()), credits("second", 0), "read while the login changed");
+        provider.credits().insert("second".into(), (Instant::now(), credits("second", 1)));
+        assert_eq!(shown("second", credits("first", 2)), credits("second", 1));
+        assert_eq!(shown("second", credits("second", 3)), credits("second", 3));
+
+        // Signed in through the system keychain: only the agent's own server says who, by email.
+        let by_email = credits("a@example.com", 4);
+        assert_eq!(shown("", by_email.clone()), by_email);
+        assert_eq!(shown("", nobodys.clone()), nobodys);
+        assert_eq!(shown("", credits("second", 1)).available, 0, "that one is known to be another's");
+        provider.credits().insert("".into(), (Instant::now(), by_email.clone()));
+        assert_eq!(shown("", credits("second", 1)), by_email);
+        assert_eq!(shown("second", by_email), credits("second", 1));
     }
 
     #[test]
