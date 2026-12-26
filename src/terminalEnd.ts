@@ -14,6 +14,8 @@ const sending = new Map<string, Promise<void>>();
 /** Programs waiting to start until such an order is answered. Calling one drops the start. */
 const starting = new Map<string, () => void>();
 const leaving = new Set<string>();
+/** A connection can stall without dropping, and then an order is never answered. */
+const ANSWER_LIMIT_MS = 3000;
 
 const keyOf = (backend: Backend, ptyId: string) => JSON.stringify([backend.host?.id ?? "local", ptyId]);
 
@@ -55,8 +57,9 @@ export function endPaneProgram(backend: Backend, paneId: string, ptyId: string):
  * A program is starting under this id, so an older order must not end it. One
  * already on its way could still arrive second: then this gives a promise to
  * wait for, false when the program was ended meanwhile and must not start.
+ * It waits `limitMs` at most, so a terminal always starts.
  */
-export function programStarting(backend: Backend, ptyId: string): Promise<boolean> | null {
+export function programStarting(backend: Backend, ptyId: string, limitMs = ANSWER_LIMIT_MS): Promise<boolean> | null {
   const key = keyOf(backend, ptyId);
   waiting.get(key)?.();
   const older = sending.get(key);
@@ -64,7 +67,11 @@ export function programStarting(backend: Backend, ptyId: string): Promise<boolea
   let wanted = true;
   const drop = () => { wanted = false; };
   starting.set(key, drop);
-  return older.then(() => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<void>((resolve) => { timer = setTimeout(resolve, limitMs); });
+  return Promise.race([older, limit]).then(() => {
+    clearTimeout(timer);
+    if (sending.get(key) === older) sending.delete(key);
     if (starting.get(key) === drop) starting.delete(key);
     return wanted;
   });

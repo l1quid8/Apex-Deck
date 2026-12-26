@@ -102,3 +102,17 @@ test("a program with a reused id starts only after the order on its way is answe
   first(); answer();
   assert.equal(await again, false);
 });
+
+test("a program starts even when the older order is never answered", async () => {
+  const pc = machine("f");
+  await settle();
+  pc.backend.ptyKill = () => new Promise(() => {});
+  endProgram(pc.backend, "side:1");
+  assert.equal(await programStarting(pc.backend, "side:1", 20), true);
+  assert.equal(programStarting(pc.backend, "side:1", 20), null, "it is waited for only once");
+  // Closed again during such a wait: still not started.
+  endProgram(pc.backend, "side:1");
+  const waiting = programStarting(pc.backend, "side:1", 20);
+  endProgram(pc.backend, "side:1");
+  assert.equal(await waiting, false);
+});
