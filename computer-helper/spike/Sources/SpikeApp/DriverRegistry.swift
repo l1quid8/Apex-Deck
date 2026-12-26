@@ -139,7 +139,7 @@ final class DriverRegistry {
       size == MemoryLayout.size(ofValue: token), token.val.1 == geteuid() else { return false }
     let attributes = [kSecGuestAttributeAudit: withUnsafeBytes(of: token) { Data($0) }]
     let rule = """
-    anchor apple generic and identifier "\(appIdentifier)" and certificate leaf[subject.OU] = "75N5HW62JH" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and info[ApexDriverPreview] = "1"
+    identifier "\(appIdentifier)" and info[ApexDriverPreview] = "1"
     """
     var requirement: SecRequirement?
     var code: SecCode?

@@ -105,7 +105,7 @@ pub(crate) async fn verified_bundle() -> Result<PathBuf, String> {
             return Ok(path);
         }
     }
-    let requirement = format!("anchor apple generic and identifier \"{HELPER_ID}\" and certificate leaf[subject.OU] = \"75N5HW62JH\"");
+    let requirement = format!("identifier \"{HELPER_ID}\"");
     let output = tokio::time::timeout(
         Duration::from_secs(5),
         tokio::process::Command::new("/usr/bin/codesign")

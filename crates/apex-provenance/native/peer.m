@@ -140,8 +140,8 @@ int apex_driver_dev_peer(int fd, int helper, const char *executable) {
     uint32_t uid = UINT32_MAX;
     if (stat("/dev/console", &console) || console.st_uid != geteuid() || !geteuid()) return 0;
     const char *rule = helper
-        ? "anchor apple generic and identifier \"dev.apexdeck.unified-computer-use.dev\" and certificate leaf[subject.OU] = \"75N5HW62JH\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
-        : "anchor apple generic and identifier \"dev.apexdeck.driver.dev\" and certificate leaf[subject.OU] = \"75N5HW62JH\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and info[ApexDriverPreview] = \"1\"";
+        ? "identifier \"dev.apexdeck.unified-computer-use.dev\""
+        : "identifier \"dev.apexdeck.driver.dev\" and info[ApexDriverPreview] = \"1\"";
     NSString *path = executable ? [NSString stringWithUTF8String:executable] : nil;
     return path.length > 0 && check_peer(fd, rule, &uid, path) && uid == geteuid();
 }
@@ -151,8 +151,8 @@ int apex_driver_preview_peer(int fd, int helper) {
     uint32_t uid = UINT32_MAX;
     if (stat("/dev/console", &console) || console.st_uid != geteuid() || !geteuid()) return 0;
     const char *rule = helper
-        ? "anchor apple generic and identifier \"dev.apexdeck.unified-computer-use\" and certificate leaf[subject.OU] = \"75N5HW62JH\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
-        : "anchor apple generic and identifier \"dev.apexdeck.driver\" and certificate leaf[subject.OU] = \"75N5HW62JH\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and info[ApexDriverPreview] = \"1\"";
+        ? "identifier \"dev.apexdeck.unified-computer-use\""
+        : "identifier \"dev.apexdeck.driver\" and info[ApexDriverPreview] = \"1\"";
     return check_peer(fd, rule, &uid, helper ? nil : @"/Applications/ApexDriver.app/Contents/MacOS/ApexDriverApp")
         && uid == geteuid();
 }

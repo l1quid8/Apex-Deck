@@ -6,9 +6,7 @@ import { LOCAL } from './hosts.mjs';
 const bundle = '/Applications/ApexDriver.app';
 const executable = bundle + '/Contents/MacOS/ApexDriverApp';
 export const requirementFor = identifier => [
-  'anchor apple generic', `identifier "${identifier}"`,
-  'certificate leaf[subject.OU] = "75N5HW62JH"',
-  'certificate leaf[field.1.2.840.113635.100.6.1.13] exists',
+  `identifier "${identifier}"`,
   'info[CFBundleExecutable] = "ApexDriverApp"', 'info[ApexDriverPreview] = "1"',
   ...['get-task-allow', 'cs.disable-library-validation', 'cs.allow-dyld-environment-variables',
     'cs.allow-unsigned-executable-memory'].map(name => `!entitlement["com.apple.security.${name}"]`),

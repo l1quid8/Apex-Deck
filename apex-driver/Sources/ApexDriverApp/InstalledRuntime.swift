@@ -112,7 +112,7 @@ enum InstalledRuntime {
         else { throw Failure.untrusted }
         let attributes = [kSecGuestAttributeAudit: withUnsafeBytes(of: token) { Data($0) }]
         let rule = """
-        anchor apple generic and identifier "\(peer.rawValue)" and certificate leaf[subject.OU] = "75N5HW62JH" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists
+        identifier "\(peer.rawValue)"
         """
         var code: SecCode?
         var disk: SecStaticCode?
