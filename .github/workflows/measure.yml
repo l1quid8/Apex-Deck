@@ -1,0 +1,50 @@
+name: measure-apexdriver-dev
+on: { push: { branches: ['measure/apexdriver-dev'] } }
+jobs:
+  swift:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: Stable app tests
+        run: swift test --package-path apex-driver --no-parallel -Xswiftc -DAPEXDRIVER_PREVIEW 2>&1 | tail -60
+        shell: bash -eo pipefail {0}
+      - name: Dev app tests
+        if: always()
+        run: swift test --package-path apex-driver --scratch-path /tmp/dev --no-parallel -Xswiftc -DAPEXDRIVER_PREVIEW -Xswiftc -DAPEX_DRIVER_DEV --filter DriverBuildTests 2>&1 | tail -60
+        shell: bash -eo pipefail {0}
+  helper:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    strategy: { fail-fast: false, matrix: { flags: ['-Xswiftc -DAPEXDRIVER_PREVIEW', '-Xswiftc -DAPEXDRIVER_PREVIEW -Xswiftc -DAPEX_DEV_HMR', '-Xswiftc -DAPEX_NIGHTLY'] } }
+    steps:
+      - uses: actions/checkout@v5
+      - run: swift test --package-path computer-helper/spike ${{ matrix.flags }} --filter 'DriverRegistryTests|TurnRegistryTests|ValidationTests' 2>&1 | tail -60
+        shell: bash -eo pipefail {0}
+      - run: swift build --package-path computer-helper/fixtures/LiveFixture
+  release:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: time scripts/check-driver-release.sh
+  live:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: node --test tests/driver-dev.test.mjs tests/desktop-apex-driver.test.mjs tests/apex-driver-sidebar.test.mjs
+      - run: cargo test --locked -p apex-provenance --lib --features apexdriver-dev dev_driver_tests::
+      - run: cargo build -p apex-daemon --features remote,apexdriver-dev --bin apex-daemon-dev
+      - name: The whole dev launch, with a throwaway ad hoc signature
+        run: node scripts/measure-live.mjs
+        env: { APEX_DECK_SIGN_IDENTITY: '-' }
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: shot, path: /tmp/shot.png, if-no-files-found: ignore }
