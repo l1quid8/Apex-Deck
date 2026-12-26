@@ -4504,20 +4504,17 @@ export function PhoneApp() {
               phoneTasks={{ count: waitingTaskCount, onOpen: () => { tasksReturn.current = "alfred"; setOpenId(null); setTab("tasks"); } }}
               onOpenQuestion={personalRef ? target => setQuestionLink({ ...target, assistant: personalRef }) : undefined}
               offlineWorkspaceIds={assistantProjects.filter(project => project.link?.status !== 'online' || !project.allowed || !!assistantRegistryErrors[project.workspace.id]).map(project => project.workspace.id)}
-              monitors={[]} personal={personal ? {
-                ...personal,
-                send: async (...args) => {
-                  const sent = personal.draftKey ? heldAlfredShares.current.get(personal.draftKey) : undefined;
-                  await personal.send(...args);
+              monitors={[]} personal={personal}
+              onSubmitPersonalDraft={!personal ? undefined : async (text, design) => {
+                const key = personal.draftKey;
+                const sent = key ? heldAlfredShares.current.get(key) : undefined;
+                if (personal.queueMessage) await personal.queueMessage(text, design, sent);
+                else {
+                  await personal.send(text, design);
                   if (sent?.length) void shareDrafts.finish(sent);
-                },
-                queueMessage: !personal.queueMessage ? undefined : async (text, design) => {
-                  const key = personal.draftKey;
-                  const sent = key ? heldAlfredShares.current.get(key) : undefined;
-                  await personal.queueMessage!(text, design, sent);
-                  if (key && sent && heldAlfredShares.current.get(key) === sent) heldAlfredShares.current.delete(key);
-                },
-              } : personal}
+                }
+                if (key && sent && heldAlfredShares.current.get(key) === sent) heldAlfredShares.current.delete(key);
+              }}
               serverStatusByLane={{ personal: 'Use Connections for integrations; direct tool commands are unavailable here.' }}
               onReply={async () => {}} onMutate={async () => {}}
               onReact={(laneId, messageId, emoji, enabled) => laneId === 'personal' && personal ? personal.react(messageId, emoji, enabled) : Promise.reject(new Error('That assistant lane is unavailable.'))}

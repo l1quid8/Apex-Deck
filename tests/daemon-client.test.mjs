@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DaemonClient } from '../src/daemon/client.ts';
+import { DaemonClient, LOST } from '../src/daemon/client.ts';
 
 const tick = async () => { for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r)); };
 
@@ -131,6 +131,47 @@ test('calls carry increasing ids and are answered by id, in any order', async ()
   assert.equal(await a, null);
   assert.deepEqual(await b, { version: 1 });
   await assert.rejects(c, (e) => e instanceof Error && e.message === 'no such room');
+});
+
+const checkedSend = { expectedHostId: 'h1', assistantId: 'a', requestId: 'r', afterEvent: 1, text: 'hello' };
+
+test('only the unanswered checked send expires and its late reply cannot settle a retry', async () => {
+  const { daemon, client, timers, statuses } = await connected();
+  const link = daemon.last();
+  const first = client.call('personal_send_checked', checkedSend);
+  const other = client.call('session_load');
+  const [original, unrelated] = link.sent.slice(1);
+  assert.deepEqual(timers.pending(), [30_000]);
+  const expired = assert.rejects(first, { message: LOST });
+  timers.advance(30_000);
+  await expired;
+  assert.equal(statuses.at(-1).kind, 'connected');
+  const retry = client.call('personal_send_checked', checkedSend);
+  const next = link.sent.at(-1);
+  link.receive({ id: original.id, ok: 'late' });
+  link.receive({ id: next.id, ok: 'confirmed' });
+  link.receive({ id: unrelated.id, ok: 'unaffected' });
+  assert.equal(await retry, 'confirmed');
+  assert.equal(await other, 'unaffected');
+  assert.deepEqual(timers.pending(), []);
+});
+
+test('checked sends clear deadlines on refusal, send failure and client close', async () => {
+  const { daemon, client, timers } = await connected();
+  const link = daemon.last();
+  const refused = client.call('personal_send_checked', checkedSend);
+  link.receive({ id: link.sent.at(-1).id, err: 'refused' });
+  await assert.rejects(refused, { message: 'refused' });
+  assert.deepEqual(timers.pending(), []);
+  const send = link.send;
+  link.send = () => { throw new Error('unavailable'); };
+  await assert.rejects(client.call('personal_send_checked', checkedSend), { message: 'unavailable' });
+  assert.deepEqual(timers.pending(), []);
+  link.send = send;
+  const pending = client.call('personal_send_checked', checkedSend);
+  client.close();
+  await assert.rejects(pending, { message: LOST });
+  assert.deepEqual(timers.pending(), []);
 });
 
 test('a refusal keeps the daemon\'s reason word on the error, for callers that switch on it', async () => {

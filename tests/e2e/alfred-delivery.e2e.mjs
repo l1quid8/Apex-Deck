@@ -47,10 +47,9 @@ test('the host verifies owner, retained intent and retry window, including after
   assert.equal(current.messages.filter(m => m.text === 'Delivery confirmed.').length, 2);
 });
 
-test('a committed send with a dropped response survives both client and daemon restarts', async t => {
-  const {host, a, read} = await machine(t);
+function pairedDevice(host, a, call) {
   const hostId = host.hostId, ref = {hostId, assistantId:a.id};
-  const data = new Map(), sent = [];
+  const data = new Map();
   const deviceStorage = {
     get length() {return data.size;},
     key:i=>[...data.keys()][i],
@@ -58,20 +57,13 @@ test('a committed send with a dropped response survives both client and daemon r
     setItem:(k,v)=>data.set(k,v),
     removeItem:k=>data.delete(k),
   };
-  const boot = async () => {
+  return async () => {
     const connection = hostConnectionStore('paired','VPS');
     connection.setStatus({kind:'connected',hostId});
     const backend = {
       host:{connection,id:'paired'},
       supports: cap => host.client.hasCapability(cap),
-      call: async (cmd,args) => {
-        const result = await host.client.call(cmd,args);
-        if (cmd === 'personal_send_checked') {
-          sent.push(result.eventId);
-          throw new Error(LOST);
-        }
-        return result;
-      },
+      call,
     };
     const client = new PersonalAssistantsCollection({
       device:'mac', deviceStorage, hosts:[{id:'paired',name:'VPS',remote:true,transport:'paired'}],
@@ -79,9 +71,22 @@ test('a committed send with a dropped response survives both client and daemon r
       viewContext:()=>({hostId,openThreadIds:['t1'],focusedThreadId:'t1'}),
     });
     await client.refresh();
-    return () => client.lane(ref);
+    return {lane:() => client.lane(ref), refresh:client.refresh};
   };
-  const old = await boot();
+}
+
+test('a committed send with a dropped response survives both client and daemon restarts', async t => {
+  const {host, a, read} = await machine(t);
+  const sent = [];
+  const boot = pairedDevice(host, a, async (cmd,args) => {
+    const result = await host.client.call(cmd,args);
+    if (cmd === 'personal_send_checked') {
+      sent.push(result.eventId);
+      throw new Error(LOST);
+    }
+    return result;
+  });
+  const {lane:old} = await boot();
   await old().queueMessage('Check recovery, once.');
   await eventually('host committed but client has no receipt', () =>
     old().delivery.pending[0]?.state === 'unconfirmed');
@@ -89,11 +94,43 @@ test('a committed send with a dropped response survives both client and daemon r
   await eventually('first reply saved', async () => (await read()).events[0].state === 'done');
   await host.stop();
   await host.start();
-  const fresh = await boot();
+  const {lane:fresh} = await boot();
   assert.deepEqual(fresh().delivery.pending,[]);
   assert.equal(sent.length,1);
   const result = await read();
   assert.deepEqual(result.events.map(e=>[e.id,e.attempts]),[[sent[0],1]]);
   assert.deepEqual(result.messages.filter(m => m.eventId === sent[0]).map(m=>m.text),
     ['Check recovery, once.','Delivery confirmed.']);
+});
+
+test('a saved first message lets the next send proceed while its receipt is still held', async t => {
+  const {host, a, read} = await machine(t);
+  const held = Promise.withResolvers(), sends = [];
+  const boot = pairedDevice(host, a, async (cmd,args) => {
+    const response = host.client.call(cmd,args);
+    if (cmd === 'personal_send_checked') {
+      sends.push(response);
+      if (sends.length === 1) {
+        await response;
+        await held.promise;
+      }
+    }
+    return response;
+  });
+  const {lane,refresh} = await boot();
+  await lane().queueMessage('First');
+  const first = await sends[0];
+  assert.ok(first.eventId);
+  await lane().queueMessage('Second');
+  assert.equal(sends.length,1);
+  await refresh();
+  assert.equal(sends.length,2);
+  held.resolve();
+  await eventually('both replies saved and the queue clear', async () =>
+    !lane().delivery.pending.length && (await read()).messages.filter(m => m.text === 'Delivery confirmed.').length === 2);
+  const saved = await read();
+  assert.equal(sends.length,2);
+  assert.deepEqual(saved.events.map(e => [e.id,e.attempts]), [[first.eventId,1],[(await sends[1]).eventId,1]]);
+  assert.deepEqual(saved.events.map(e => saved.messages.filter(m => m.eventId === e.id).map(m => m.text)),
+    [['First','Delivery confirmed.'],['Second','Delivery confirmed.']]);
 });

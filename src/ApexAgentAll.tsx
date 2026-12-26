@@ -138,7 +138,7 @@ function ReplyElapsed({ receivedAt }: { receivedAt: number }) {
   return elapsed(Math.max(0, now - receivedAt));
 }
 
-export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp, onClose, onHide, onCustomize, clearedAt = 0, onClear, fullScreen = false, onFullScreen, offlineWorkspaceIds = [], onOpenEvidence, onOverview, overviewEntries = [], tasks, taskNodes, filterWorkspaceId = null, onClearFilter, taskContext = null, onClearTaskContext, personal = null, personalLaneId = 'personal', onNavigatePanel, embedded = false, phone = false, phoneTab = false, phoneCovered = false, phoneVoiceBusy = false, assistantAvatar, alfredAvatarActions, subscribeToAssistantSteps, phoneAssistantBackend, draftKey, onReact, saveAttachment, pickAttachmentFolder, pickFolderUnavailableReason, serversByLane = {}, serverStatusByLane = {}, onCommand, landingTexture, thinkingIndicator = DEFAULT_THINKING_INDICATOR, focusTask = null, onFocusHandled, voiceBackend, voiceSettings, onVoiceSettings, voiceHeader, phoneCall, onOpenBrowser, onVoiceFocus, onOpenProjectTask, onOpenQuestion, onAdminTarget, delegatedTasks=[], phoneTasks, onAlfredThread, onAlfredSettings }: {
+export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp, onClose, onHide, onCustomize, clearedAt = 0, onClear, fullScreen = false, onFullScreen, offlineWorkspaceIds = [], onOpenEvidence, onOverview, overviewEntries = [], tasks, taskNodes, filterWorkspaceId = null, onClearFilter, taskContext = null, onClearTaskContext, personal = null, onSubmitPersonalDraft, personalLaneId = 'personal', onNavigatePanel, embedded = false, phone = false, phoneTab = false, phoneCovered = false, phoneVoiceBusy = false, assistantAvatar, alfredAvatarActions, subscribeToAssistantSteps, phoneAssistantBackend, draftKey, onReact, saveAttachment, pickAttachmentFolder, pickFolderUnavailableReason, serversByLane = {}, serverStatusByLane = {}, onCommand, landingTexture, thinkingIndicator = DEFAULT_THINKING_INDICATOR, focusTask = null, onFocusHandled, voiceBackend, voiceSettings, onVoiceSettings, voiceHeader, phoneCall, onOpenBrowser, onVoiceFocus, onOpenProjectTask, onOpenQuestion, onAdminTarget, delegatedTasks=[], phoneTasks, onAlfredThread, onAlfredSettings }: {
   onAlfredThread?: (id: string) => void;
   onAlfredSettings?: () => void;
   /** The phone's one Tasks list across every assistant: ☰ → Tasks opens it and shows its count. */
@@ -167,6 +167,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   };
   onOpenBrowser?: () => void;
   personal?: PersonalLane | null;
+  onSubmitPersonalDraft?: PersonalLane["send"];
   personalLaneId?: string;
   onAdminTarget?: (target: import("./generated/protocol").UiTarget) => void;
   onNavigatePanel?: (section: 'memory' | 'settings' | 'activity' | 'scheduled' | 'actions' | 'notices') => void;
@@ -632,11 +633,12 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     setBusy(true); setError('');
     try { await work(); } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); } finally { setBusy(false); }
   };
+  const sendPersonal = personal?.queueMessage ?? personal?.send;
   const sendSuggestion = (text: string) => {
-    if (!personal || personal.offline || assistant?.paused || busy || sending.current) return;
+    if (!sendPersonal || personal?.offline || assistant?.paused || busy || sending.current) return;
     sending.current = true;
     void run(async () => {
-      try { await (personal.queueMessage ?? personal.send)(text); }
+      try { await sendPersonal(text); }
       finally { sending.current = false; }
     });
   };
@@ -724,7 +726,8 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
         if (capturedTask) await capturedTask.send(outgoing);
         else if (globalReply || sendLane === '*') await onOverview!(outgoing);
         else if (sendLane === PERSONAL) {
-          await (personal!.queueMessage ?? personal!.send)(outgoing, attachedDesign ?? undefined);
+          if (!sendPersonal) throw new Error('This assistant is no longer available.');
+          await (onSubmitPersonalDraft ?? sendPersonal)(outgoing, attachedDesign ?? undefined);
           setAttachedDesign(null);
         }
         else await onReply(sendLane!, outgoing);
@@ -1257,7 +1260,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
               offer={{ by: personal!.name, pending: false, steps: nextSteps.map(text => ({ label: text, prompt: text })) }}
               onStep={step => phone ? fillSuggestion(step.prompt) : sendSuggestion(step.prompt)} />}
           </>;
-          const personalActions = (item.role === 'human' || item.role === 'assistant') ? <ApexAgentMessageActions compact={phone} mine={item.role === 'human'} text={item.text} at={item.at} stateKey={messageStateKey(assistant!.hostId, PERSONAL, item.id)} onRetry={item.role === 'assistant' ? () => personal!.send(retryMessageText(item.text)) : undefined} onRevert={item.role === 'human' ? () => restoreMessage(PERSONAL, item.text) : undefined} reactions={item.reactions} disabled={busy || !!personal?.offline} onReply={!attachmentLane || attachmentLane === PERSONAL ? () => {
+          const personalActions = (item.role === 'human' || item.role === 'assistant') ? <ApexAgentMessageActions compact={phone} mine={item.role === 'human'} text={item.text} at={item.at} stateKey={messageStateKey(assistant!.hostId, PERSONAL, item.id)} onRetry={item.role === 'assistant' && sendPersonal ? () => sendPersonal(retryMessageText(item.text)) : undefined} onRevert={item.role === 'human' ? () => restoreMessage(PERSONAL, item.text) : undefined} reactions={item.reactions} disabled={busy || !!personal?.offline} onReply={!attachmentLane || attachmentLane === PERSONAL ? () => {
             addReplyQuote({ messageId: item.id, author: item.role === 'human' ? 'You' : personal!.name, text: item.text, laneId: PERSONAL });
           } : undefined} onToggleReaction={onReact ? (emoji, enabled) => run(() => onReact(PERSONAL, item.id, emoji, enabled)) : undefined} /> : null;
           // Before Alfred replies, his notes wait under your message, outside your bubble.

@@ -477,7 +477,7 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
           f.originalShell=window.apexDeck;
           window.apexDeck={...f.originalShell,clipboard:{writeText:async text=>{f.copied=text}}};
           f.personal.delivery={
-            pending:[{id:'old',text:'An earlier message',state:'review',problem:'Check this message.'}],
+            pending:[{id:'old',text:'An earlier message',state:'review',problem:'Check this message.',shareOnRemove:'discarded'}],
             retry:id=>f.deliveryActions.push(['retry',id]),
             discard:id=>{if (!f.canDiscard) throw Error('storage'); f.deliveryActions.push(['discard',id]);},
           };
@@ -491,6 +491,7 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         await run(()=>window.fixture.deliveryClick('Retry same request'));
         await run(()=>window.fixture.deliveryClick('Remove…'));
         await wait(()=>document.querySelector('.al-delivery')?.textContent.includes('Keep'));
+        assert.match(await run(()=>document.querySelector('.al-delivery').textContent), /removes the shared items/);
         await run(()=>window.fixture.deliveryClick('Keep'));
         assert.deepEqual(await run(()=>window.fixture.deliveryActions),[['retry','old']]);
         await run(()=>window.fixture.deliveryClick('Remove…'));

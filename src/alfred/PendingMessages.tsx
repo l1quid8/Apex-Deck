@@ -25,7 +25,7 @@ export function PendingMessages({ delivery, offline }: { delivery: DeliveryContr
     catch { setProblem("Couldn’t update this device’s queue. Check available storage."); }
   };
   return <section className="al-delivery" aria-label="Outgoing messages">
-    {delivery.pending.map(({id, text, state, problem}, index) =>
+    {delivery.pending.map(({id, text, state, problem, shareOnRemove}, index) =>
       <article key={id}>
         <p>{text}</p>
         <strong role="status">{labels[state]}</strong>
@@ -34,6 +34,9 @@ export function PendingMessages({ delivery, offline }: { delivery: DeliveryContr
         {state !== "sending" && (confirm === id ?
           <div>
             <span>Remove this local copy? Copy the text first if you need it. This won’t stop work the machine already accepted.</span>
+            {shareOnRemove && <span>{shareOnRemove === "return"
+              ? "The shared items will return to Deck’s inbox."
+              : "This also removes the shared items from Deck’s inbox."}</span>}
             <button type="button" onClick={() => setConfirm("")}>Keep</button>
             <button type="button" onClick={() => act(id, "discard")}>Remove from queue</button>
           </div> :

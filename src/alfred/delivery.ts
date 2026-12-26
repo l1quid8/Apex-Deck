@@ -15,12 +15,14 @@ type Item = {
   createdAt: number;
   envelope: Envelope;
   state: "queued" | "unconfirmed" | "review";
+  attempted?: boolean;
   problem?: string;
 };
 export type PendingMessage = {
   id: string;
   text: string;
   state: Item["state"] | "sending";
+  shareOnRemove?: ShareOutcome;
   problem?: string;
 };
 export type DeliveryControls = {
@@ -46,9 +48,14 @@ function readItem(key: string, raw: string): Item | undefined {
       || (item.batchIds != null && (!Array.isArray(item.batchIds) || item.batchIds.some(id => typeof id !== "string" || !id)))
       || typeof item.routeId !== "string" || !item.routeId || !Number.isSafeInteger(item.createdAt)
       || !["queued", "unconfirmed", "review"].includes(item.state)
+      || (item.attempted !== undefined && typeof item.attempted !== "boolean")
       || (item.problem != null && typeof item.problem !== "string")) return;
     return item;
   } catch { return; }
+}
+
+function attempted(item: Item) {
+  return item.state === "unconfirmed" || (item.state === "review" && item.attempted !== false);
 }
 
 function contextKey(view: Envelope["viewContext"]) {
@@ -99,10 +106,22 @@ export class AlfredOutbox {
     return [...this.items.values()].filter(item => sameAssistant(ref, owner(item.envelope)))
       .sort((a,b) => a.createdAt - b.createdAt);
   }
+  private active(ref: AssistantRef) {
+    const attempt = this.sending.get(assistantIdentityKey(ref));
+    if (!attempt) return;
+    const row = this.items.get(storageKey(attempt.envelope));
+    if (row?.state !== "unconfirmed" || this.blocked.has(row)) return;
+    if (row === attempt || JSON.stringify(row.envelope) === JSON.stringify(attempt.envelope)) return row;
+  }
+  private shareOnRemove(item: Item): ShareOutcome {
+    if (this.blocked.get(item) === "accepted") return "accepted";
+    return attempted(item) ? "discarded" : "return";
+  }
   list(ref: AssistantRef): PendingMessage[] {
-    const active = this.sending.get(assistantIdentityKey(ref));
+    const active = this.active(ref);
     return this.rows(ref).map(item => ({
       id: item.envelope.requestId, text: item.envelope.text,
+      shareOnRemove: item.batchIds?.length ? this.shareOnRemove(item) : undefined,
       state: active === item ? "sending" : this.blocked.has(item) ? "review" : item.state,
       problem: this.blocked.get(item) === "accepted" ? "Accepted. Check device storage and remove the local copy."
         : this.blocked.has(item) ? "Couldn’t update the queue. Check device storage before retrying." : item.problem,
@@ -138,17 +157,17 @@ export class AlfredOutbox {
     this.revision++;
     return false;
   }
-  private remove(item: Item, status: ShareOutcome = "return") {
+  private remove(item: Item, status: ShareOutcome = this.shareOnRemove(item)) {
     const key = storageKey(item.envelope);
     if (!this.current(item)) return;
     try { this.store!.removeItem(key); }
     catch { this.store!.setItem(key, ""); }
     this.items.delete(key);
     this.revision++;
-    if (item.batchIds?.length) this.onShares?.(item.batchIds, this.blocked.get(item) === "accepted" ? "accepted" : status);
+    if (item.batchIds?.length) this.onShares?.(item.batchIds, status);
   }
   private failed(item: Item, problem: string, retryable: boolean) {
-    const next: Item = {...item, state: retryable ? "unconfirmed" : "review", problem};
+    const next: Item = {...item, state: retryable ? "unconfirmed" : "review", attempted: attempted(item), problem};
     if (item.problem === next.problem && item.state === next.state) return;
     try { if (this.current(item)) this.save(next); }
     catch {
@@ -166,7 +185,7 @@ export class AlfredOutbox {
     try { this.sync(); } catch { complete = false; }
     for (const item of this.items.values()) {
       if (item.routeId !== routeId && (!hostIds.includes(item.envelope.expectedHostId) || savedRoutes.includes(item.routeId))) continue;
-      try { this.remove(item, item.state === "unconfirmed" ? "discarded" : "return"); }
+      try { this.remove(item); }
       catch {
         if (!this.blocked.has(item)) this.blocked.set(item, "unsaved");
         complete = false;
@@ -176,9 +195,9 @@ export class AlfredOutbox {
   }
   change(ref: AssistantRef, id: string, action: "retry" | "discard") {
     const item = this.rows(ref).find(row => row.envelope.requestId === id);
-    if (!item || this.sending.get(assistantIdentityKey(ref)) === item) return;
+    if (!item || this.active(ref) === item) return;
     if (action === "discard" || this.blocked.get(item) === "accepted") this.remove(item);
-    else if (this.current(item)) this.save({...item, state:item.state === "queued" ? "queued" : "unconfirmed", problem:undefined});
+    else if (this.current(item)) this.save({...item, state:attempted(item) ? "unconfirmed" : "queued", attempted:undefined, problem:undefined});
   }
   reconcile(record: PersonalAssistantRecord) {
     const ref = {hostId:record.hostId, assistantId:record.id};
@@ -199,8 +218,7 @@ export class AlfredOutbox {
     submit(envelope: Envelope): Promise<{eventId?: string}>;
   } | undefined, changed: () => void) {
     const key = assistantIdentityKey(ref);
-    if (this.sending.has(key)) return;
-    for (;;) {
+    while (!this.active(ref)) {
       let item = this.rows(ref)[0];
       if (!item || item.state === "review" || this.blocked.has(item)) return;
       const target = lane();
@@ -221,16 +239,18 @@ export class AlfredOutbox {
         changed();
         const receipt = await target.submit(structuredClone(item.envelope));
         if (!receipt?.eventId) throw new Error("Delivery wasn’t confirmed. Check the conversation before retrying.");
-        this.confirm(item);
+        const acknowledged = this.sending.get(key) === item && this.active(ref);
+        if (acknowledged) this.confirm(acknowledged);
       } catch (cause) {
-        if (this.items.get(id) !== item) continue;
+        if (!this.items.has(id)) continue;
+        if (this.items.get(id) !== item || this.blocked.has(item)) return;
         const problem = cause instanceof Error ? cause.message : String(cause);
         const retryable = problem === LOST || problem === NOT_CONNECTED
           || (cause instanceof Error && "reason" in cause && cause.reason === "alfred_link_changed") || !lane();
         this.failed(item, retryable ? "Waiting to confirm delivery." : problem, retryable);
         return;
       } finally {
-        this.sending.delete(key);
+        if (this.sending.get(key) === item) this.sending.delete(key);
         changed();
       }
     }

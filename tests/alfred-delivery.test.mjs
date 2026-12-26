@@ -394,3 +394,57 @@ test('removing an in-flight route does not return an accepted share to the phone
   assert.deepEqual(actions,[[['queued-photo'],'discarded']]);
   assert.equal(f.storage.queued().length,0);
 });
+
+for (const late of ['receipt','error']) {
+  test(`a snapshot unblocks the next message and a late ${late} cannot take over its delivery`, async () => {
+    const f = await setup();
+    const first = Promise.withResolvers(), second = Promise.withResolvers();
+    const call = f.a.call.bind(f.a);
+    f.a.call = async (cmd, args) => {
+      const result = await call(cmd, args);
+      if (cmd === 'personal_send_checked' && args.text === 'First') await first.promise;
+      return result;
+    };
+    await f.lane().queueMessage('First');
+    await tick();
+    f.a.holds.push(second.promise);
+    await f.lane().queueMessage('Second');
+    assert.equal(f.calls.length, 1);
+    await f.collection.refresh();
+    assert.deepEqual(f.lane().delivery.pending.map(p => [p.text,p.state]), [['Second','sending']]);
+    assert.equal(f.calls[1][2].afterEvent, 6);
+    if (late === 'error') first.reject(new Error(LOST));
+    else first.resolve();
+    await tick();
+    await f.lane().queueMessage('Third');
+    await f.collection.refresh();
+    assert.deepEqual(f.calls.map(c => c[2].text), ['First','Second']);
+    assert.deepEqual(f.lane().delivery.pending.map(p => p.state), ['sending','queued']);
+    second.resolve();
+    await tick();
+    assert.deepEqual(f.calls.map(c => c[2].text), ['First','Second','Third']);
+    assert.deepEqual(f.a.record.messages.map(m => m.text), ['First','Second','Third']);
+    assert.equal(f.storage.queued().length, 0);
+  });
+}
+
+test('a mismatched request snapshot allows review even if the old RPC has no reply', async () => {
+  const f = await setup();
+  const gate = Promise.withResolvers();
+  f.a.holds.push(gate.promise);
+  await f.lane().queueMessage('Local');
+  const requestId = f.calls[0][2].requestId;
+  f.a.record.events.push({id:'pe-6', requestId, source:{kind:'human',text:'Other'}});
+  f.a.record.revision++;
+  await f.collection.refresh();
+  const controls = f.lane().delivery;
+  assert.equal(controls.pending[0].state, 'review');
+  controls.discard(requestId);
+  assert.equal(f.storage.queued().length, 0);
+  await f.lane().queueMessage('Next');
+  await tick();
+  assert.equal(f.calls.length, 2);
+  gate.reject(new Error(LOST));
+  await tick();
+  assert.equal(f.calls.length, 2);
+});

@@ -150,7 +150,7 @@ export class DaemonClient {
     const link = this.link;
     if (!link || !this.ready) return Promise.reject(new Error(NOT_CONNECTED));
     const id = this.nextId++;
-    return new Promise<T>((resolve, reject) => {
+    const response = new Promise<T>((resolve, reject) => {
       const line = JSON.stringify({ id, cmd, args });
       const advertised = this.latest?.max_frame_bytes;
       const hostLimit = Number.isSafeInteger(advertised) && advertised! > 0 ? advertised! : Infinity;
@@ -165,6 +165,13 @@ export class DaemonClient {
       try { link.send(line); }
       catch (error) { this.pending.delete(id); reject(error instanceof Error ? error : new Error(String(error))); }
     });
+    if (cmd !== "personal_send_checked") return response;
+    const waiting = this.pending.get(id);
+    if (!waiting) return response;
+    const deadline = this.timers.setTimeout(() => {
+      if (this.pending.delete(id)) waiting.reject(new Error(LOST));
+    }, 30_000);
+    return response.finally(() => this.timers.clearTimeout(deadline));
   }
 
   sendVoice(frame: VoiceFrame): boolean {
