@@ -1,8 +1,9 @@
 import type { Access, ApiModel, ModelChoice, ParticipantConfig, Speed } from "../types.ts";
+import type { ChatProfile } from "../chatCatalog.ts";
 import { botIdentity, slug } from "../slug.ts";
 import { botGroups, phoneSpeed, reasoningLevels } from "../phoneRules.ts";
 import { accessOptions } from "../accessChange.ts";
-import { mediaKind } from "../media.ts";
+import { mediaKind, sameAddress } from "../media.ts";
 
 /**
  * The Agents tab creates, changes and deletes the agents saved on the Mac. Those live in the
@@ -76,9 +77,18 @@ export function agentDraft(config: ParticipantConfig): AgentDraft {
 export const agentTemplateDraft = (template: ParticipantConfig): AgentDraft => ({ ...agentDraft(template), name: "" });
 
 /**
- * What a new agent starts from. `listed` is the row the person tapped. It comes from the talk-only
- * list, which leaves out the name of an API agent's key, its picture settings and its real access.
- * The saved agent has them all, so the new agent is built from that one. Access still opens at the
+ * The agents a new one can start from: every agent saved on the machine, at Read only until the
+ * person picks more. A machine with none saved offers the tools it found (`templates`). That list is
+ * made for talk-only chats, so it can't stand in for the saved agents: it turns picture agents away.
+ */
+export function agentSources(saved: readonly ParticipantConfig[], templates: readonly ChatProfile[] | null): ParticipantConfig[] {
+  if (saved.length > 0) return saved.map((agent) => ({ ...agent, access: "read" }));
+  return (templates ?? []).filter((item) => item.ok).map((item) => item.profile);
+}
+
+/**
+ * What a new agent starts from. `listed` is the row the person tapped. It may lack
+ * what the machine keeps to itself, so the new agent is built from the saved one when there is one. Access still opens at the
  * level the row showed, and counts as chosen, so a new agent never takes a higher level unseen.
  */
 export function agentStart(listed: ParticipantConfig, saved: readonly ParticipantConfig[]): { template: ParticipantConfig; initial: AgentDraft; draft: AgentDraft } {
@@ -185,6 +195,17 @@ export const agentFromDraft = (
 ) => mergeAgentDraft(template, draft, options);
 
 /**
+ * Whether a copy may still use the key named in `template`: the agent it was copied from still sends
+ * that key to that address. A key keeps its name when it is replaced, so if the agent has moved, the
+ * name may now hold the new provider's key, and the copy would send it to the old one.
+ */
+function sameKeyHome(template: ParticipantConfig, now: ParticipantConfig | undefined): boolean {
+  const then = template.backend;
+  if (then.kind !== "open_ai_compatible" || !then.api_key_env) return true;
+  return now?.backend.kind === "open_ai_compatible" && now.backend.api_key_env === then.api_key_env && sameAddress(now.backend.base_url, then.base_url);
+}
+
+/**
  * The agent list to save: the sheet's changes merged into the machine's own copy of the agent.
  *
  * `fresh` is the list as the Mac has it this moment, read immediately before saving. An agent
@@ -192,6 +213,9 @@ export const agentFromDraft = (
  * asked to change. Returns the reason as a string when it can't be saved.
  */
 export function saveAgentDraft(fresh: readonly ParticipantConfig[], change: AgentSave): ParticipantConfig[] | string {
+  const source = change.id === null ? fresh.find((item) => item.id === change.template.id) : undefined;
+  if (change.id === null && !sameKeyHome(change.template, source))
+    return source ? "The agent this one starts from now uses another provider or key. Close this and start again." : "The agent this one starts from was deleted. Close this and start again.";
   const base = change.id === null ? change.template : fresh.find((item) => item.id === change.id);
   if (!base) return "That agent was deleted on your Mac while this was open. Close this and start again.";
   const merged = mergeAgentDraft(base, change.draft, {

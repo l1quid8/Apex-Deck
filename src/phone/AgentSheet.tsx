@@ -5,7 +5,7 @@ import { createAppearance } from "../identicon";
 import { effortLabel } from "../models";
 import { SPEED_OPTIONS } from "../speed";
 import { profileLine } from "./ChatSheets";
-import { agentAccessChoices, agentDraft, agentModels, agentPicksModel, agentPicksSpeed, agentProblem, agentReasoning, agentStart, type AgentDraft, type AgentSave } from "./agentEdit";
+import { agentAccessChoices, agentDraft, agentModels, agentPicksModel, agentPicksSpeed, agentProblem, agentReasoning, agentSources, agentStart, type AgentDraft, type AgentSave } from "./agentEdit";
 import type { PersonaDrafter, WriterOption } from "./personaDrafter";
 import { applyPersona, DraftRun } from "../personaDraft";
 
@@ -193,15 +193,16 @@ export function AgentSheet(props: {
 
   // Making one: pick the bot it starts from, which is what gives it a tool to run.
   if (!template || !draft) {
-    const ready = (props.templates ?? []).filter((item) => item.ok);
+    const ready = agentSources(props.others, props.templates);
+    const waiting = props.others.length === 0;
     return <>
       <p className="ph-sheet-text">An agent starts from a saved agent its machine already knows. Pick one, then name it and adjust what it does.</p>
-      {!props.templates && !props.templatesProblem && <p className="ph-sheet-text">Asking for this machine's agents…</p>}
-      {props.templatesProblem && <p className="ph-sheet-text ph-amber">{props.templatesProblem}</p>}
+      {waiting && !props.templates && !props.templatesProblem && <p className="ph-sheet-text">Asking for this machine's agents…</p>}
+      {waiting && props.templatesProblem && <p className="ph-sheet-text ph-amber">{props.templatesProblem}</p>}
       {props.templates && ready.length === 0 && <p className="ph-sheet-text">This machine has no agents to start from. Set one up on the Mac first.</p>}
       <div className="ph-list">{ready.map((item) => (
-        <button key={item.profile.id} type="button" className="ph-srow ph-project-assistant" onClick={() => { const start = agentStart(item.profile, props.others); setTemplate(start.template); setInitial(start.initial); setDraft(start.draft); }}>
-          <span className="ph-grow"><strong>{item.profile.display_name}</strong><small>{profileLine(item.profile)}</small></span>
+        <button key={item.id} type="button" className="ph-srow ph-project-assistant" onClick={() => { const start = agentStart(item, props.others); setTemplate(start.template); setInitial(start.initial); setDraft(start.draft); }}>
+          <span className="ph-grow"><strong>{item.display_name}</strong><small>{profileLine(item)}</small></span>
         </button>
       ))}</div>
     </>;

@@ -10,17 +10,27 @@ export function mediaKind(model: ApiModel | undefined | null): MediaKind | null 
   return model?.kind === "image" || model?.kind === "video" ? model.kind : null;
 }
 
+const plainAddress = (url: string) => url.trim().replace(/\/+$/, "");
+/** Whether two provider addresses are one. A slash at the end doesn't matter, as the machine drops it too. */
+export const sameAddress = (a: string, b: string) => plainAddress(a) === plainAddress(b);
+
 /**
  * The picture and video choices an edited agent keeps. The full form doesn't show them, so they
  * carry over from `before` while the agent stays with one provider. They go when it moves to
- * another provider, or to a model that isn't known to make pictures or videos: an agent with these
- * choices counts as a picture agent, and is left off lists of agents that can do other work.
+ * another provider, or to a model its provider lists as a text model: an agent with these choices
+ * counts as a picture agent, and is left off lists of agents that can do other work. A model the
+ * list doesn't name keeps them, as nothing says it can't use them.
  */
 export function keptMedia(before: ParticipantConfig | null | undefined, next: ParticipantBackend, models: readonly ApiModel[]): MediaSettings | undefined {
   const from = before?.backend;
-  if (!before?.media || from?.kind !== "open_ai_compatible" || next.kind !== "open_ai_compatible" || from.base_url !== next.base_url) return undefined;
-  return from.model === next.model || mediaKind(models.find((model) => model.id === next.model)) ? before.media : undefined;
+  if (!before?.media || from?.kind !== "open_ai_compatible" || next.kind !== "open_ai_compatible" || !sameAddress(from.base_url, next.base_url)) return undefined;
+  const listed = models.find((model) => model.id === next.model);
+  return from.model === next.model || !listed || mediaKind(listed) ? before.media : undefined;
 }
+
+/** Whether `keptMedia` needs the provider's list: a picture agent moved to a model that `models` doesn't name. */
+export const unknownModel = (before: ParticipantConfig | null | undefined, next: ParticipantBackend, models: readonly ApiModel[]): next is Extract<ParticipantBackend, { kind: "open_ai_compatible" }> =>
+  next.kind === "open_ai_compatible" && keptMedia(before, next, []) !== undefined && before?.backend.kind === "open_ai_compatible" && before.backend.model !== next.model && !models.some((model) => model.id === next.model);
 
 export interface ResolvedMedia {
   aspect_ratio?: string;
