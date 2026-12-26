@@ -29,6 +29,8 @@ export function Diff({ text }: { text: string }) {
 
 interface CardProps {
   phoneLook?: { seed: string; color: string };
+  /** Delegated task surfaces approve the exact request once, not standing rules. */
+  onceOnly?: boolean;
   hostName?: string;
   disabled?: boolean;
   action: ProposedAction;
@@ -61,7 +63,7 @@ export function approvalStartsOpen(action: ProposedAction): boolean {
  * says what Always allow would cover; others say it in Always allow's tooltip
  * (plan cards, while it is hovered or focused).
  */
-export function ApprovalCard({ phoneLook, action, deadline = null, name, onDecide, request, by, hostName = LOCAL_HOST_NAME, disabled = false }: CardProps) {
+export function ApprovalCard({ phoneLook, onceOnly = false, action, deadline = null, name, onDecide, request, by, hostName = LOCAL_HOST_NAME, disabled = false }: CardProps) {
   const isPlan = action.kind === "plan";
   const [answered, setAnswered] = useState<Answer | null>(null);
   const pending = useRef(false);
@@ -79,13 +81,13 @@ export function ApprovalCard({ phoneLook, action, deadline = null, name, onDecid
     setError("");
     void sendApprovalAnswer(answer, onDecide, setAnswered).catch(error => setError(`Could not send your answer: ${String(error)}`)).finally(() => { pending.current = false; });
   };
-  if (phoneLook && action.kind === "command") {
+  if (phoneLook && !onceOnly && action.kind === "command") {
     return <PhoneCommandCard key={request} look={phoneLook} action={action} name={name} hostName={hostName}
       request={request} by={by} deadline={deadline} error={error} answered={answered} decide={decide}
       disabled={disabled || answered !== null || (action.expires_at != null && action.expires_at <= Date.now())} />;
   }
 
-  const buttons = choicesFor(action).map((answer) => {
+  const buttons = choicesFor(action).filter(answer => !onceOnly || answer !== "always").map((answer) => {
     const always = answer === "always";
     return (
       <button
@@ -124,7 +126,7 @@ export function ApprovalCard({ phoneLook, action, deadline = null, name, onDecid
           {deadline && <span className="approval-deadline">{deadline}</span>}
         </div>
         {/* The line keeps its space while faded out, so hovering Always allow never resizes the card. */}
-        {showsScope(action) && (
+        {!onceOnly && showsScope(action) && (
           <p id={scopeId} className={`approval-scope${action.risky || previewing ? "" : " faded"}`}>{scopeLine(name, action)}</p>
         )}
         {error && <p role="alert">{error}</p>}
@@ -166,10 +168,10 @@ export function ApprovalCard({ phoneLook, action, deadline = null, name, onDecid
           {buttons}
         </div>
       </div>
-      {showsScope(action) && !action.risky && <p id={scopeId} className="approval-scope" hidden>{scopeLine(name, action)}</p>}
-      {(action.risky || deadline) && (
+      {!onceOnly && showsScope(action) && !action.risky && <p id={scopeId} className="approval-scope" hidden>{scopeLine(name, action)}</p>}
+      {((!onceOnly && action.risky) || deadline) && (
         <div className="approval-compact-meta">
-          {action.risky && showsScope(action) && <p id={scopeId} className="approval-scope">{scopeLine(name, action)}</p>}
+          {!onceOnly && action.risky && showsScope(action) && <p id={scopeId} className="approval-scope">{scopeLine(name, action)}</p>}
           {deadline && <span className="approval-deadline">{deadline}</span>}
         </div>
       )}

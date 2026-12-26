@@ -13,6 +13,8 @@ import './phone/voice-call.css';
 import './phone/alfred-dot.css';
 import { ShipOfferCard, useShipOffers } from './ShipOfferCard';
 import { HandoffPullRequestDecision } from './HandoffPullRequestDecision';
+import { delegatedShipKey } from './delegatedCardModel';
+import type { ReplyOffer } from './replyDecision';
 import { observeDesignContext, captureDesignContext, type CapturedDesign } from './designContext';
 import { useComposerHistory } from "./useComposerHistory";
 import { LOCAL_HOST_REFERENCE } from "./hostFacts.ts";
@@ -385,6 +387,19 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   const [tldr,setTldr]=useAssistantComposerDraftState(draftKey,'tldr',false);
   const [planOn,setPlanOn]=useAssistantComposerDraftState(draftKey,'planOn',false);
   const shipOffers = useShipOffers(personal);
+  const [nativeShipKeys, setNativeShipKeys] = useState<Record<string,string>>({});
+  const onWorkerOffer = useCallback((task: AssistantTask, offer: ReplyOffer | null) => {
+    const lineage = task.lineage;
+    if (!lineage || !task.executionThreadId) return;
+    const id = JSON.stringify([lineage.assistant.hostId,lineage.assistant.assistantId,lineage.project.hostId,task.id,task.executionThreadId]);
+    const key = offer?.decision?.pr && offer.checkout && lineage.assistant.hostId === lineage.project.hostId
+      ? delegatedShipKey(lineage.project.hostId,lineage.assistant.assistantId,task.executionThreadId,offer.checkout.repo,offer.decision.pr) : undefined;
+    setNativeShipKeys(old => {
+      if (old[id] === key) return old;
+      const next = {...old}; if (key) next[id] = key; else delete next[id]; return next;
+    });
+  }, []);
+  const nativeShipVisible = (offer: import('./replyDecision').ShipOffer) => offer.state !== 'merged' && !!assistant?.hostId && !!offer.room && !!offer.checkout && Object.values(nativeShipKeys).includes(delegatedShipKey(assistant.hostId,assistant.id,offer.room,offer.checkout.repo,offer.pr));
   const voice=useAssistantVoice({lane:personal,backend:voiceBackend,settings:voiceSettings,onSettings:onVoiceSettings,onFocus:onVoiceFocus});
   // One conversation, plus a Tasks view. Each project's task components report their rows here by store.
   const [savedView, setSavedView] = useAssistantComposerDraftState<'chat' | 'tasks' | 'notifications'>(draftKey, 'view', 'chat');
@@ -636,7 +651,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     const announcement = assistant?.messages.filter(message => message.role === 'assistant' && message.kind === 'chat' && message.eventId === task.lineage?.sourceEventId).at(-1);
     return announcement ? [[task.id, announcement.id] as const] : [];
   }));
-  const handoffPrDecision = (task: AssistantTask) => decisionBackendForTask ? <HandoffPullRequestDecision key={JSON.stringify([task.owner.hostId, task.owner.workspaceId, task.id, task.executionThreadId])} task={task} backend={decisionBackendForTask(task)} phone={phone} /> : null;
+  const handoffPrDecision = (task: AssistantTask) => decisionBackendForTask ? <HandoffPullRequestDecision key={JSON.stringify([task.owner.hostId, task.owner.workspaceId, task.id, task.executionThreadId])} task={task} backend={decisionBackendForTask(task)} phone={phone} onOffer={onWorkerOffer} /> : null;
   const handoffPill = (task: AssistantTask, sentence?: string) => <HandoffPillView offline={!!personal?.offline || offlineWorkspaceIds.includes(task.workspaceId)} task={task} sentence={sentence} progress={task.conversationProgress} events={task.conversationEvents} threadLabel={workspaces.find(w => w.id === task.workspaceId)?.name ?? task.workspaceId} onOpen={taskId => onOpenProjectTask?.(projectTaskKey(task.owner.hostId, task.owner.workspaceId, taskId))} onStop={(taskId, expectedTaskRevision) => void run(async () => { await personal!.handoffControl!({taskId, expectedTaskRevision, action:'stop'}); })} onRetry={(taskId, expectedTaskRevision) => void run(async () => { await personal!.handoffControl!({taskId, expectedTaskRevision, action:'retry'}); })} />;
 
   const localPlan = embedded || phone;
@@ -1211,7 +1226,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
             {adminNotes && item.role !== 'human' && !(phone && item.role === 'assistant' && eventId && (item.stepCount ?? 0) > 0 && personal?.readSteps) && <div className="dot-actions admin-notes">
               <span>{adminNotes.label}</span>{adminNotes.buttons}
             </div>}
-            {item.role !== 'human' && shipOffers.offers.filter(offer => offer.messageId === item.id).map(offer => <ShipOfferCard key={offer.pr} offer={offer} lane={personal!} refresh={shipOffers.refresh} />)}
+            {item.role !== 'human' && shipOffers.offers.filter(offer => offer.messageId === item.id && !nativeShipVisible(offer)).map(offer => <ShipOfferCard key={offer.pr} offer={offer} lane={personal!} refresh={shipOffers.refresh} />)}
             {phone && item.role === 'assistant' && eventId && item.stepCount !== undefined && item.stepCount > 0 && personal?.readSteps &&
               (adminNotes
                 ? <div className="dot-actions admin-notes"><SavedSteps count={item.stepCount} label={adminNotes.label} unavailableText="Steps are no longer available." load={() => personal.readSteps!(eventId)} />{adminNotes.buttons}</div>
