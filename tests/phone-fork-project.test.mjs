@@ -6,7 +6,9 @@ const claude = { id: 'claude', display_name: 'Claude', persona: '', backend: { k
 const said = { seq: 0, originSeq: 0, speaker: { kind: 'human' }, text: 'Look at the login bug', at: 1 };
 const machine = {
   capabilities: ['project_lifecycle_v1'],
-  session: { version: 1, workspaces: [{ id: 'w', name: 'Sample', path: 'C:\\sample' }], panes: [{ id: 'room', workspaceId: 'w', kind: 'chat', title: 'Login bug', activeAt: 2 }], profiles: [claude], profileRevision: 0 },
+  session: { version: 1, workspaces: [{ id: 'v', name: 'Server', path: '/srv', hostId: 'vps' }, { id: 'w', name: 'Sample', path: 'C:\\sample' }],
+    // Another machine's thread with the same id comes first in the list.
+    panes: [{ id: 'room', workspaceId: 'v', kind: 'chat', title: 'Server thread', activeAt: 1 }, { id: 'room', workspaceId: 'w', kind: 'chat', title: 'Login bug', activeAt: 2 }], profiles: [claude], profileRevision: 0 },
   rooms: { room: { participants: [claude], options: { policy: 'mention', max_bot_hops: 2 }, transcript: [said], pins: [], compaction: null, usage: {} } },
 };
 
@@ -21,7 +23,7 @@ const commands = (host) => {
       if (!folders[at]) throw new Error('No folder ' + at);
       return { path: '\\\\?\\' + at, parent: parents[at] ? '\\\\?\\' + parents[at] : null, folders: folders[at], files: [], drives: ['C:\\', 'D:\\'] };
     },
-    project_add: ({ path, name }) => { host.calls.push(['project', path]); return { path, name: name ?? path.split('\\').pop(), removed: false, revision: 1 }; },
+    project_add: ({ path, name }) => { host.calls.push(['project', path]); return { path: '\\\\?\\' + path, name: name ?? path.split('\\').pop(), removed: false, revision: 1 }; },
     room_import: ({ id, snapshot, cwd }) => { host.calls.push(['import', snapshot.transcript.length, cwd]); host.rooms[id] = snapshot; },
   };
 };
@@ -43,10 +45,10 @@ test('phone: a thread forks from its menu into a new project on another drive', 
     await calls();
     // Two quick taps make one fork.
     await run('(()=>{const b='+find('Use this folder')+';b.click();b.click();})()');
-    await until('!document.querySelector(".ph-path")&&window.host.session.panes.length===2','the fork');
-    assert.deepEqual(await calls(),[['project','D:\\new-app'],['import',1,'D:\\new-app']]);
+    await until('!document.querySelector(".ph-path")&&window.host.session.panes.length===3','the fork');
+    assert.deepEqual(await calls(),[['project','D:\\new-app'],['import',1,'\\\\?\\D:\\new-app']]);
     const session=await run('window.host.session');
-    const project=session.workspaces.find(w=>w.path==='D:\\new-app');
+    const project=session.workspaces.find(w=>w.path==='\\\\?\\D:\\new-app');
     const fork=session.panes.find(p=>p.id!=='room');
     assert.deepEqual([fork.title,fork.workspaceId,fork.fork.from],['Login bug (fork)',project.id,'room']);
     await until('document.querySelector(".ph-nav-title")?.textContent.includes("Login bug (fork)")','the fork to open');

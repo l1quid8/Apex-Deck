@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { spendOnce } from "../resetCredits";
+import { useEffect, useState } from "react";
+import { resetKeys, spendOnce } from "../resetCredits";
 import { countdown, isLow, liveWindows, percent, windowLabel } from "../battery";
 import {
   applyUsagePlanUpdate,
@@ -33,13 +33,11 @@ function HostUsageSection({
   hostName,
   online,
   nowSeconds,
-  resetKeys,
 }: {
   host: PhoneHost;
   hostName: string;
   online: boolean;
   nowSeconds: number;
-  resetKeys: React.MutableRefObject<Map<string, string>>;
 }) {
   const { data, error, loading } = useUsageSnapshot(online ? host.backend : null);
   const spendReset = host.backend.usagePlanReset;
@@ -133,7 +131,7 @@ function HostUsageSection({
               backend={host.backend}
               offline={offlineReason}
               use={(credit, account) => {
-                return spendOnce(resetKeys.current, `${host.machine.id}:${entry.provider}`, credit, (key) => spendReset(entry.provider, credit?.id ?? null, key, account)).then((reply) => {
+                return spendOnce(resetKeys, `${host.machine.id}:${entry.provider}`, credit, (key) => spendReset(entry.provider, credit?.id ?? null, key, account).then((reply) => {
                   if (reply.plan) {
                     applyUsagePlanUpdate(host.backend, entry.provider, reply.plan);
                   } else {
@@ -141,7 +139,7 @@ function HostUsageSection({
                   }
                   return reply.outcome;
                   // Refused: what is listed may be another account's, or already used.
-                }, (error) => { void rereadUsage(host.backend); throw error; });
+                }, (error) => { void rereadUsage(host.backend); throw error; }));
               }}
             />
           )}
@@ -189,7 +187,6 @@ export function PhoneUsage({
   covered: boolean;
 }) {
   const nowSeconds = useNowSeconds();
-  const resetKeys = useRef(new Map<string, string>());
   const [refreshing, setRefreshing] = useState(false);
 
   const capableHosts = hosts.filter(
@@ -248,7 +245,6 @@ export function PhoneUsage({
               hostName={link?.name ?? host.machine.name}
               online={isHostOnline(host)}
               nowSeconds={nowSeconds}
-              resetKeys={resetKeys}
             />
           );
         })

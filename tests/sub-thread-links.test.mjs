@@ -313,6 +313,8 @@ test("in a chat that took in another computer's history, a link means the reply 
   const moved = { ...bot(1, 20, 7), origin: { machine: "old", room: "chat", seq: 7 } };
   assert.equal(messageAtOrigin([moved, bot(3, 60, 7)], 7).seq, 3);
   assert.equal(messageAtOrigin([moved], 7).seq, 1);
+  assert.equal(messageAtOrigin([human(0, 10, 7), moved], 7).seq, 1, "a sub-thread starts from a reply, never from your message");
+  assert.equal(messageAtOrigin([human(0, 10, 7)], 7).seq, 0);
   assert.equal(messageAtOrigin([moved], 8), undefined);
 });
 

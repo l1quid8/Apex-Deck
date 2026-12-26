@@ -68,6 +68,9 @@ export function resetAsk(windows: PlanWindow[], credit: ResetCredit | null, prov
   };
 }
 
+/** The keys of every reset asked for in this app, by machine, provider and credit: one list, so the Usage tab and an agent's sheet can't each spend one. */
+export const resetKeys = new Map<string, string>();
+
 /** Uses still waiting for their answer, by the `keys` they were asked with. */
 const asking = new WeakMap<Map<string, string>, Map<string, Promise<unknown>>>();
 

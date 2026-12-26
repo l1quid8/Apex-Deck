@@ -135,12 +135,14 @@ export function parentThread(rows: readonly SubThreadRow[], hostId: string | und
 
 /**
  * The message a stable `originSeq` names. Messages saved before it was kept go by their position. In a chat that
- * took in history from another computer, a message from there can carry the same number as one said here; the
- * one said here is the one meant.
+ * took in history from another computer, a message from there can carry the same number as one said here. A
+ * sub-thread starts from an agent's reply, so that is the one meant, and of two the one said here.
  */
-export function messageAtOrigin<T extends Pick<Message, "seq" | "originSeq" | "origin">>(messages: readonly T[], originSeq: number): T | undefined {
+export function messageAtOrigin<T extends Pick<Message, "seq" | "originSeq" | "origin"> & Partial<Pick<Message, "speaker">>>(messages: readonly T[], originSeq: number): T | undefined {
   const named = messages.filter((message) => (message.originSeq ?? message.seq) === originSeq);
-  return named.find((message) => !message.origin) ?? named[0];
+  const replies = named.filter((message) => message.speaker?.kind === "bot");
+  const meant = replies.length ? replies : named;
+  return meant.find((message) => !message.origin) ?? meant[0];
 }
 
 /** Where a sub-thread's link goes in its parent: `after` a message, by `seq`, or `first`, above them all. */

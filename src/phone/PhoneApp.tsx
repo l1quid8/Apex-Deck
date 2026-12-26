@@ -5,7 +5,7 @@ import { PhoneComposerRow } from '../ThreadComposer';
 import { WorkspaceTaskDetails } from '../WorkspaceTaskDetails';
 import { projectTaskKey } from '../apexAgentTaskView.ts';
 import { addTokenUsage } from "../tokenUsage";
-import { spendOnce } from "../resetCredits";
+import { resetKeys, spendOnce } from "../resetCredits";
 import { gatewayPlan, planProvider, planModel } from "../gatewayTelemetry";
 import '../runner/runner.css';
 import { useRunner } from '../runner/useRunner.ts';
@@ -67,7 +67,7 @@ import { collectPhoneTasks, phoneTaskBackend, phoneTasksNeedAttention, phonePers
 import { currentAssistantRegistry, emptyAssistantRegistry, jobThreadProps, mergeAssistantPanes, reduceAssistantSnapshot, type AssistantRegistryState, type AssistantVisiblePane } from "../assistantRegistry";
 import { ReasoningSlider } from "../ReasoningSlider";
 import { SPEED_OPTIONS, speedHint } from "../speed";
-import { accessOptions, heldAccess, holdAccess, readHeldAccess, rejoinHeldAccess, replyMark, saveHeldAccess, type HeldAccess } from "../accessChange";
+import { accessOptions, followHeldAccess, heldAccess, holdAccess, readHeldAccess, rejoinHeldAccess, replyMark, saveHeldAccess, type HeldAccess } from "../accessChange";
 import { latestSaveQueue } from "../settingsSave";
 import { elapsed, phoneQueueCopy } from "../composerStatus";
 import { legacyAppearance } from "../identicon";
@@ -210,7 +210,7 @@ import { mergePlan, percent } from "../battery";
 import { planKey, planOf, planRefreshEvery } from "../plans";
 import { DEFAULT_REPLY_NAMES, modelSetting, modelWords, replyHeading, REPLY_NAME_CHOICES, type ReplyNames } from "../replyNames";
 import type { Access, AgentTool, ApiModel, AppSession, FolderListing, Message, ModelChoice, NextStep, Pane, ParticipantConfig, PlanWindow, ResetCredits, RoomEvent, RoomOptions, RoomSnapshot, RoomState, Speed, TokenTotals, ToolServer, TurnPolicy, Workspace, Worktree } from "../types";
-import { createFolderUnsupported, folderRows, plainListing } from "../typedPath";
+import { createFolderUnsupported, folderRows, plainListing, plainPath } from "../typedPath";
 import { addFolders } from "../workspaces";
 import {
   ArrowDown, ArrowLeft, ArrowUp, Check, CheckCircle, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Eye, EyeOff, Folder, GitBranch, Globe, Laptop, Lock, MessageSquare,
@@ -321,8 +321,8 @@ type Room = {
 /** What a bar pill shows for one bot: context left as a hairline, and whether its plan is nearly used up. */
 type PillMeter = { context: number | null; low: boolean; planLow: boolean };
 /** Long-press or ⋯ on a row, + at the top of Threads, renaming a thread, or checking it for updates. */
-type Menu = { kind: "thread"; id: string } | { kind: "project"; id: string } | { kind: "new" } | { kind: "fork"; id: string } | { kind: "draft-bots" } | { kind: "rename"; id: string; text: string } | { kind: "bots"; id: string }
-  | { kind: "artifacts"; id: string; artifact?: string } | { kind: "delete"; id: string; preview?: SubThreadDeletePreview; previewLoading?: boolean; previewError?: string } | { kind: "archived" } | { kind: "remove"; id: string };
+type Menu = { kind: "thread"; id: string; hostId?: string } | { kind: "project"; id: string } | { kind: "new" } | { kind: "fork"; id: string; hostId?: string } | { kind: "draft-bots" } | { kind: "rename"; id: string; hostId?: string; text: string } | { kind: "bots"; id: string; hostId?: string }
+  | { kind: "artifacts"; id: string; hostId?: string; artifact?: string } | { kind: "delete"; id: string; hostId?: string; preview?: SubThreadDeletePreview; previewLoading?: boolean; previewError?: string } | { kind: "archived" } | { kind: "remove"; id: string };
 /** What a chat adds to the thread view: its banner and the messages its outbox still holds. */
 interface ChatThreadExtras {
   banner: ReactNode;
@@ -341,9 +341,9 @@ type Browse = {
   projectName: string | null;
   family?: string;
   macCopy: boolean;
-  /** After the folder is saved, point this thread at it. */
-  paneId: string | null;
-  /** What happens once the folder is saved, instead of pointing the thread at it: a new thread there, or a fork of `paneId`. */
+  /** After the folder is saved, point this thread at it. The thread itself, not its id: another machine can have one with the same id, and the saved list can lack it. */
+  pane: Pane | null;
+  /** What happens once the folder is saved, instead of pointing the thread at it: a new thread there, or a fork of `pane`. */
   then?: "start" | "fork";
 };
 
@@ -845,24 +845,22 @@ export function PhoneApp() {
   /** Why the machine refused the last save, shown in the sheet so the sheet stays open. */
   const [agentSaveProblem, setAgentSaveProblem] = useState("");
   const [agentSaving, setAgentSaving] = useState(false);
-  /** One key per reset asked for, by machine, provider and credit. Kept after a failure, so trying
-   *  again can't spend a second credit if the first went through unseen. */
-  const resetKeys = useRef(new Map<string, string>());
   /** The Access each working agent's reply started with, for a change made during it. Kept here because the agent's sheet can close and reopen meanwhile. */
   const accessHeldRef = useRef<HeldAccess | null>(null);
   const accessHeld = (accessHeldRef.current ??= (() => { try { return readHeldAccess(localStorage.getItem(ACCESS_HELD_KEY)); } catch { return new Map(); } })());
   const keepAccessHeld = () => { try { localStorage.setItem(ACCESS_HELD_KEY, saveHeldAccess(accessHeld)); } catch { /* It lasts for this session. */ } };
-  /** Hold what this reply runs on, then ask the machine which reply that is, so the note outlives a reload. */
+  /** Hold what this reply runs on, and by which messages to know it again. The machine adds how far the agent has read. */
   const holdReplyAccess = (hostId: string, paneId: string, agent: string, turn: number | undefined, from: Access) => {
     const key = `${hostId}:${paneId}:${agent}`;
-    holdAccess(accessHeld, key, turn, from);
+    const open = roomRef.current;
+    holdAccess(accessHeld, key, turn, from, open?.id === paneId && open.hostId === hostId ? replyMark(open.messages, agent) : undefined);
     keepAccessHeld();
     void phoneHost(hostId)?.backend.call<RoomState>("room_state", { id: paneId }).then((state) => {
       const entry = accessHeld.get(key);
-      const shown = roomRef.current;
+      const now = replyMark(state.snapshot.transcript, agent, state.snapshot.cursors ?? {});
       // The reply may have ended while this was on its way, and this would be the next one's.
-      if (!entry || entry.turn !== turn || shown?.id !== paneId || shown.hostId !== hostId || shown.working[agent]?.startedAt !== turn || !state.active.includes(agent)) return;
-      entry.mark = replyMark(state.snapshot, agent);
+      if (!entry?.mark || entry.turn !== turn || !state.active.includes(agent) || now.said !== entry.mark.said) return;
+      entry.mark = now;
       keepAccessHeld();
     }).catch(() => {});
   };
@@ -2707,6 +2705,7 @@ export function PhoneApp() {
       } : current);
       if (event.type === "journal_warning") setNotice(event.error);
       if (event.type === "failed") setNotice(`${roomRef.current?.participants.find((person) => person.id === event.id)?.display_name ?? event.id} couldn't reply: ${event.error}`);
+      if (followHeldAccess(accessHeld, `${openHostId}:${id}:`, event)) keepAccessHeld();
       setCuts((all) => { const now = all[key]; const next = now && applyCutEvent(now, event); return !now || next === now ? all : { ...all, [key]: next }; });
       setRoom((current) => {
         if (!current || current.id !== id) return current;
@@ -2991,17 +2990,20 @@ export function PhoneApp() {
       let outcome = talk?.first ? await talk.act() : null;
       const key = `${queueKey(host.machine.id, sentPane.id)}\u0000${body}`;
       const entry: QueuedDraft = { draft, quotes: sentQuotes, inBox: true, imageWarning: imageNotice?.text };
+      // One with the same words can still be waiting for an agent. It keeps its draft and shares whatever happens to this one.
+      const earlier = queuedDrafts.current.get(key);
+      const forget = () => { if (queuedDrafts.current.get(key) !== entry) return; if (earlier) queuedDrafts.current.set(key, earlier); else queuedDrafts.current.delete(key); };
       queuedDrafts.current.set(key, entry);
       shareDrafts.queue(key, sentShares);
       sharesQueued = true;
       try {
-        if (talk?.to) await postTalk(host, sentPane.id, body, talk.to, () => { queuedDrafts.current.delete(key); shareDrafts.delivered(key); });
+        if (talk?.to) await postTalk(host, sentPane.id, body, talk.to, () => { forget(); shareDrafts.delivered(key, sentShares); });
         else await queueFor(sentPane.id, host.machine.id).send(body, "message", sentSkills.length ? { routing: body, parts: { typed: draft.text, paths, tldr: tldrOf(sentBox) }, servers: [], skills: sentSkills } : undefined, reopenAfter);
       }
-      catch (error) { queuedDrafts.current.delete(key); shareDrafts.returned(key); throw error; }
+      catch (error) { forget(); shareDrafts.returned(key, false, sentShares); throw error; }
       finally { entry.inBox = false; }
       // Refused: it never left the box, and the notice says so.
-      if (entry.failed) { queuedDrafts.current.delete(key); shareDrafts.returned(key); return; }
+      if (entry.failed) { forget(); shareDrafts.returned(key, false, sentShares); return; }
       // Clear only what was sent; anything typed, attached or quoted while it was sending stays.
       setDrafts((all) => {
         const now = all[sentBox] ?? emptyDraft();
@@ -3799,7 +3801,8 @@ export function PhoneApp() {
     const next = await saveSession((current) => ({ ...current, workspaces: addFolders(current.workspaces, [path], () => `ws-${Date.now().toString(36)}`, nameOf, browsing.hostId, browsing.family).list }));
     setBrowse(null);
     const workspace = next.workspaces.find((item) => item.path === path && workspaceHost(item) === browsing.hostId);
-    const pane = browsing.paneId ? next.panes.find((item) => item.id === browsing.paneId) ?? null : null;
+    if (!workspace) { setNotice("That folder was saved, but it isn't in your projects yet. Try again."); return; }
+    const pane = browsing.pane;
     if (pane && workspace && browsing.then === "fork") await forkTo(pane, workspace);
     else if (pane && workspace) choose(pane, workspace);
     else if (workspace && browsing.then === "start") startIn(workspace);
@@ -3836,12 +3839,36 @@ export function PhoneApp() {
     }
   }
 
-  async function openBrowse(hostId: string, project: Workspace | null, paneId: string | null, then?: Browse["then"]) {
+  /** Make a folder where the sheet is, and open it there unless you have gone somewhere else meanwhile. */
+  async function makeFolder(at: Browse, name: string) {
+    const host = phoneHost(at.hostId);
+    if (!name || !host || createFolderBusy) return;
+    const asked = ++browseAsk.current;
+    const here = () => asked === browseAsk.current;
+    const show = (change: Partial<Browse>) => { if (here()) setBrowse((current) => current && current.hostId === at.hostId ? { ...current, ...change } : current); };
+    setCreateFolderBusy(true);
+    try {
+      const listing = plainListing(await host.backend.createFolder(at.listing?.path ?? null, name));
+      show({ listing, path: listing.path, error: "" });
+      if (here()) { setCreatingFolder(false); setNewFolderName(""); }
+    } catch (error) {
+      if (createFolderUnsupported(error)) {
+        setCreateFolderUnsupportedHost(at.hostId);
+        if (here()) setCreatingFolder(false);
+        show({ error: `Update apex-daemon on ${linkOf(at.hostId)?.name ?? at.hostId} to create folders.` });
+      } else show({ error: words(error) });
+    } finally {
+      setCreateFolderBusy(false);
+    }
+  }
+
+  async function openBrowse(hostId: string, project: Workspace | null, pane: Pane | null, then?: Browse["then"]) {
     const host = phoneHost(hostId);
     if (!host) { setNotice("That machine isn't paired with this phone."); return; }
     if (toLink(host.connection.get().status) !== "online") { setNotice(downWords(hostId, host.machine.name)); return; }
     const macHasCopy = project ? workspaces.some((workspace) => !workspace.hidden && workspace.path && workspaceHost(workspace) === "local" && workspaceFamily(workspace) === workspaceFamily(project)) : false;
-    setBrowse({ hostId, path: null, listing: null, error: "", projectName: project?.name ?? null, family: project ? workspaceFamily(project) : undefined, macCopy: macHasCopy && hostId !== "local", paneId, then });
+    setCreatingFolder(false); setNewFolderName(""); setCreateFolderBusy(false);
+    setBrowse({ hostId, path: null, listing: null, error: "", projectName: project?.name ?? null, family: project ? workspaceFamily(project) : undefined, macCopy: macHasCopy && hostId !== "local", pane, then });
     await lookIn(hostId, null);
   }
 
@@ -4174,7 +4201,7 @@ export function PhoneApp() {
   useEffect(() => {
     if ((tab === "machine" || tab === "computer" || tab === "app-permissions") && !selectedMachine) setTab("machines");
   }, [tab, selectedMachine]);
-  const menuPane = menu && (menu.kind === "thread" || menu.kind === "rename" || menu.kind === "bots" || menu.kind === "artifacts" || menu.kind === "delete" || menu.kind === "fork") ? panes.find((pane) => pane.id === menu.id) ?? null : null;
+  const menuPane = menu && (menu.kind === "thread" || menu.kind === "rename" || menu.kind === "bots" || menu.kind === "artifacts" || menu.kind === "delete" || menu.kind === "fork") ? panes.find((pane) => pane.id === menu.id && (!menu.hostId || sessionHost(pane) === menu.hostId)) ?? null : null;
   // A Bots sheet that can't show (thread closed or its room not loaded) must not leave the screen covered.
   const botsStale = menu?.kind === "bots" && !(menuPane && room && room.id === menuPane.id);
   useEffect(() => { if (botsStale) setMenu(null); }, [botsStale]);
@@ -4471,7 +4498,7 @@ export function PhoneApp() {
             workingPhrases={openPane ? findRoom(catalog, openHostId, openPane.id)?.workingPhrases : undefined}
             thinkingIndicator={thinkingIndicator}
             onCrew={foldCrew}
-            onBots={() => { if (viewingPending) setMenu({ kind: "draft-bots" }); else if (openPane) { setBotChange(null); setMenu({ kind: "bots", id: openPane.id }); } }}
+            onBots={() => { if (viewingPending) setMenu({ kind: "draft-bots" }); else if (openPane) { setBotChange(null); setMenu({ kind: "bots", id: openPane.id, hostId: openHostId }); } }}
             swipe={{ next: swipePeek("next"), previous: swipePeek("previous"), place: stripPlace(swipeKeys, openKey ?? null) }}
             onSwipe={swipeTo}
             botOpen={botSheet}
@@ -4560,7 +4587,7 @@ export function PhoneApp() {
                 setTab("alfred");
               }
             }}
-            onMenu={() => { if (openChat) setChatSheet({ kind: "menu" }); else if (openWork) setChatSheet({ kind: "work-menu", hostId: openWork.hostId, id: openWork.id }); else if (openPane && !openPane.assistantTaskId) setMenu({ kind: "thread", id: openPane.id }); }}
+            onMenu={() => { if (openChat) setChatSheet({ kind: "menu" }); else if (openWork) setChatSheet({ kind: "work-menu", hostId: openWork.hostId, id: openWork.id }); else if (openPane && !openPane.assistantTaskId) setMenu({ kind: "thread", id: openPane.id, hostId: openHostId }); }}
             pins={openRoom ? openRoom.pins : []}
             pinning={pinning}
             onUnpin={(index) => { if (openPane) changePin(openPane.id, { kind: "unpin", index }); }}
@@ -4663,7 +4690,10 @@ export function PhoneApp() {
             onOpen={openThread}
             onNew={startIn}
             onPick={() => { setQuery(""); setMenu({ kind: "new" }); }}
-            onThreadMenu={(id) => { if (!panes.find((pane) => pane.id === id)?.assistantTaskId) setMenu({ kind: "thread", id }); }}
+            onThreadMenu={({ id, workspaceId }) => {
+              const pane = panes.find((item) => item.id === id && item.workspaceId === workspaceId);
+              if (pane && !pane.assistantTaskId) setMenu({ kind: "thread", id, hostId: sessionHost(pane) });
+            }}
             onProjectMenu={(id) => setMenu({ kind: "project", id })}
             onMachines={() => { machinesReturn.current = "threads"; setTab("machines"); }}
             onRetry={(id) => phoneHost(id)?.connection.retryNow()}
@@ -5124,7 +5154,7 @@ export function PhoneApp() {
         {sheet && openWorkspace && openLink && (
           <Sheet title={sheet === "project" ? "Project" : sheet === "worktree" ? "Worktree" : sheet === "where" ? "Where this runs" : "Tools"} onClose={() => setSheet(null)} variant={sheet === "where" ? "location" : undefined}>
             {sheet === "project" && <ProjectSheet rows={pickerRows(workspaces, panes, openWorkspace.id, (id) => linkOf(id)?.status !== "online")} links={links} query={query} machineIcon={machineIcon} onQuery={setQuery} onPick={pickWhere} />}
-            {sheet === "project" && newProjectRows(openPane ? "Then choose a new thread or a fork" : "Starts this thread there", (hostId) => { setSheet(null); void openBrowse(hostId, null, openPane?.id ?? null); })}
+            {sheet === "project" && newProjectRows(openPane ? "Then choose a new thread or a fork" : "Starts this thread there", (hostId) => { setSheet(null); void openBrowse(hostId, null, openPane); })}
             {sheet === "where" && (
               <WorkSheet
                 rows={workInRows(workspaces, machines.map((machine) => machine.id), openWorkspace, (id) => linkOf(id)?.status !== "online")}
@@ -5135,7 +5165,7 @@ export function PhoneApp() {
                 machineIcon={machineIcon}
                 onPick={pickWhere}
                 /* This project already has a folder on its own machine, so another folder there is another project. */
-                onBrowse={(hostId) => { void openBrowse(hostId, hostId === openHostId ? null : openWorkspace, openPane?.id ?? null); setSheet(null); }}
+                onBrowse={(hostId) => { void openBrowse(hostId, hostId === openHostId ? null : openWorkspace, openPane); setSheet(null); }}
                 onProject={() => openSheet("project")}
                 worktree={threadTree}
               />
@@ -5243,7 +5273,7 @@ export function PhoneApp() {
                 const spend = resetBackend?.roomPlanReset;
                 if (!provider || !credits || !resetBackend || !spend || gatewayPlan(config)) return null;
                 return <PhoneResets compact={compactAgent} credits={credits} windows={planOf(room.plans, provider, planModel(config)) ?? []} provider={toolName(provider)} tool={provider} backend={resetBackend} offline={openLink.status !== "online" ? downLine(openLink) : ""} use={(credit, account) =>
-                  spendOnce(resetKeys.current, `${openLink.id}:${provider}`, credit, (key) => spend(room.id, provider, credit?.id ?? null, key, account))
+                  spendOnce(resetKeys, `${openLink.id}:${provider}`, credit, (key) => spend(room.id, provider, credit?.id ?? null, key, account))
                     // A refused one means this list is out of date: another account's, or already used.
                     .then((outcome) => { if (outcome !== "reset") void resetBackend.roomRefreshPlans(room.id).catch(() => {}); return outcome; },
                       (error) => { void resetBackend.roomRefreshPlans(room.id).catch(() => {}); throw error; })} />;
@@ -5271,7 +5301,7 @@ export function PhoneApp() {
           <Sheet title="Fork to…" onClose={() => setMenu(null)}>
             <p className="ph-sheet-text">Copies the history of “{menuPane.title}” into a new thread. Nothing runs until you send.</p>
             <ProjectSheet rows={pickerRows(workspaces, panes, menuPane.workspaceId, (id) => linkOf(id)?.status !== "online")} links={links} query={query} machineIcon={machineIcon} onQuery={setQuery} onPick={(workspace) => { setMenu(null); void forkTo(menuPane, workspace); }} />
-            {newProjectRows("Forks this thread there", (hostId) => { setMenu(null); void openBrowse(hostId, null, menuPane.id, "fork"); })}
+            {newProjectRows("Forks this thread there", (hostId) => { setMenu(null); void openBrowse(hostId, null, menuPane, "fork"); })}
           </Sheet>
         )}
         {menu?.kind === "thread" && menuPane && (() => {
@@ -5281,14 +5311,14 @@ export function PhoneApp() {
             <Sheet title={menuPane.title} onClose={() => setMenu(null)}>
               <div className="ph-card">
                 <p><strong>{workspace?.name ?? "No project"}</strong>{link ? ` · ${link.name}` : ""}</p>
-                {workspace?.path && <p className="ph-path">{workspace.path}</p>}
+                {workspace?.path && <p className="ph-path">{plainPath(workspace.path)}</p>}
                 <p className="ph-meta">{link && link.status !== "online" ? `${downLine(link)} · ` : ""}{menuPane.activeAt ? activeWords(ageWords(Date.now() - menuPane.activeAt)) : "Not started"}</p>
               </div>
               {/* Close first and Delete last: they sit in the same menu and sound alike, but one keeps the
                   conversation and the other removes it. */}
               <MenuRow label="Close thread" detail="Closes its window. Stays in Threads" onClick={() => closeThread(threadKey(menuPane, sessionHost(menuPane)))} />
               {menuPane.id === openId && room && room.id === openPane?.id && (
-                <button type="button" className="ph-srow ph-bots-menu" onClick={() => { setBotChange(null); setMenu({ kind: "bots", id: menuPane.id }); }}>
+                <button type="button" className="ph-srow ph-bots-menu" onClick={() => { setBotChange(null); setMenu({ kind: "bots", id: menuPane.id, hostId: menu.hostId }); }}>
                   <span className="ph-grow"><strong>Agents</strong><small>{room.participants.length} in this thread</small></span>
                   <span className="ph-bots-preview">{room.participants.slice(0, 4).map((who) => <Avatar key={who.id} seed={who.look.seed} color={who.look.color} size="sm" />)}</span>
                   <ChevronRight size={18} />
@@ -5299,16 +5329,16 @@ export function PhoneApp() {
               )}
               {/* A task's thread belongs to its assistant, and one that hasn't started has nothing to copy. */}
               {menuPane.kind === "chat" && !menuPane.assistantTaskId && workspace && menuPane.activeAt && (
-                <MenuRow label="Fork to another project" detail="A copy of this thread, in any project or folder" onClick={() => { setQuery(""); setMenu({ kind: "fork", id: menuPane.id }); }} />
+                <MenuRow label="Fork to another project" detail="A copy of this thread, in any project or folder" onClick={() => { setQuery(""); setMenu({ kind: "fork", id: menuPane.id, hostId: menu.hostId }); }} />
               )}
               <MenuRow label={menuPane.pinned ? "Unpin" : "Pin"} onClick={() => { patchPane(menuPane, { pinned: !menuPane.pinned }); setMenu(null); }} />
-              <MenuRow label="Rename…" onClick={() => setMenu({ kind: "rename", id: menuPane.id, text: menuPane.title })} />
+              <MenuRow label="Rename…" onClick={() => setMenu({ kind: "rename", id: menuPane.id, hostId: menu.hostId, text: menuPane.title })} />
               {!menuPane.unread && <MenuRow label="Mark as unread" onClick={() => { patchPane(menuPane, { unread: true }); setMenu(null); if (openId === menuPane.id) setOpenId(null); }} />}
               {workspace?.path && <MenuRow label="Copy folder path" onClick={() => { copyPath(workspace.path); setMenu(null); }} />}
               {menuPane.id === openId && worktreesShown && (
                 <MenuRow label="Worktrees" detail={copyNeedsYou(worktreeState.listing) ? "An agent copy needs you" : "Branches and agent copies for this project"} onClick={() => { setMenu(null); setWorktreesOpen(true); }} />
               )}
-              <MenuRow label="Artifacts" detail="Pages, drawings and documents its replies made" onClick={() => setMenu({ kind: "artifacts", id: menuPane.id })} />
+              <MenuRow label="Artifacts" detail="Pages, drawings and documents its replies made" onClick={() => setMenu({ kind: "artifacts", id: menuPane.id, hostId: menu.hostId })} />
               <MenuRow label="Archive" danger onClick={() => { patchPane(menuPane, { archived: true, pinned: false }); setMenu(null); if (openId === menuPane.id) setOpenId(null); }} />
               <MenuRow label="Delete thread…" danger onClick={() => {
                 const target = menuPane;
@@ -5316,7 +5346,7 @@ export function PhoneApp() {
                 const hId = ws ? workspaceHost(ws) : "local";
                 const host = phoneHost(hId);
                 const needsPreview = Boolean(host && toLink(host.connection.get().status) === "online" && host.backend.supports?.(SUB_THREADS_CAPABILITY) === true);
-                setMenu({ kind: "delete", id: target.id, previewLoading: needsPreview });
+                setMenu({ kind: "delete", id: target.id, hostId: menu.hostId, previewLoading: needsPreview });
                 if (needsPreview && host) {
                   host.backend.call<SubThreadDeletePreview>("room_delete_preview", { id: target.id }).then((preview) => {
                     setMenu((cur) => (cur?.kind === "delete" && cur.id === target.id ? { ...cur, preview, previewLoading: false, previewError: undefined } : cur));
@@ -5636,46 +5666,14 @@ export function PhoneApp() {
                     onKeyDown={(event) => {
                       if (event.key === "Enter") {
                         event.preventDefault();
-                        const trimmed = newFolderName.trim();
-                        const host = phoneHost(browse.hostId);
-                        if (!trimmed || !host || createFolderBusy) return;
-                        setCreateFolderBusy(true);
-                        void host.backend.createFolder(browse.listing?.path ?? null, trimmed)
-                          .then((made) => { const listing = plainListing(made); setBrowse((current) => current ? { ...current, listing, path: listing.path, error: "" } : current); setCreatingFolder(false); setNewFolderName(""); })
-                          .catch((error) => {
-                            if (createFolderUnsupported(error)) {
-                              setCreateFolderUnsupportedHost(browse.hostId);
-                              setCreatingFolder(false);
-                              setBrowse((current) => current ? { ...current, error: `Update apex-daemon on ${linkOf(browse.hostId)?.name ?? browse.hostId} to create folders.` } : current);
-                            } else {
-                              setBrowse((current) => current ? { ...current, error: words(error) } : current);
-                            }
-                          })
-                          .finally(() => setCreateFolderBusy(false));
+                        void makeFolder(browse, newFolderName.trim());
                       } else if (event.key === "Escape") {
                         event.preventDefault();
                         setCreatingFolder(false);
                         setNewFolderName("");
                       }
                     }} />
-                  <button type="button" className="primary" disabled={createFolderBusy || !newFolderName.trim()} onClick={() => {
-                    const trimmed = newFolderName.trim();
-                    const host = phoneHost(browse.hostId);
-                    if (!trimmed || !host || createFolderBusy) return;
-                    setCreateFolderBusy(true);
-                    void host.backend.createFolder(browse.listing?.path ?? null, trimmed)
-                      .then((made) => { const listing = plainListing(made); setBrowse((current) => current ? { ...current, listing, path: listing.path, error: "" } : current); setCreatingFolder(false); setNewFolderName(""); })
-                      .catch((error) => {
-                        if (createFolderUnsupported(error)) {
-                          setCreateFolderUnsupportedHost(browse.hostId);
-                          setCreatingFolder(false);
-                          setBrowse((current) => current ? { ...current, error: `Update apex-daemon on ${linkOf(browse.hostId)?.name ?? browse.hostId} to create folders.` } : current);
-                        } else {
-                          setBrowse((current) => current ? { ...current, error: words(error) } : current);
-                        }
-                      })
-                      .finally(() => setCreateFolderBusy(false));
-                  }}>Create</button>
+                  <button type="button" className="primary" disabled={createFolderBusy || !newFolderName.trim()} onClick={() => { void makeFolder(browse, newFolderName.trim()); }}>Create</button>
                   <button type="button" onClick={() => { setCreatingFolder(false); setNewFolderName(""); }}>Cancel</button>
                 </div>
               )}
@@ -6390,6 +6388,8 @@ function ThreadView(props: {
   const placeKey = `${props.link.id}\u0000${props.paneId}`;
   const places = props.places;
   const restoredFor = useRef<string | null>(null);
+  /** The place was found in the copy this phone kept, which can still hold a reply the machine took back. */
+  const unchecked = useRef(false);
   // The machine's own copy of the thread is here, so a reply that isn't in it won't come.
   const whole = props.loaded && !props.stale && !props.load;
   const rememberPlace = (box: HTMLElement) => {
@@ -6401,7 +6401,14 @@ function ThreadView(props: {
   };
   useLayoutEffect(() => {
     const box = chatRef.current;
-    if (!box || restoredFor.current === placeKey) return;
+    if (!box) return;
+    if (restoredFor.current === placeKey) {
+      if (!whole || !unchecked.current) return;
+      unchecked.current = false;
+      const kept = places.get(placeKey);
+      if (kept && placeInThread(kept, props.messages, true) === "end") { places.delete(placeKey); props.onScrolled(true); }
+      return;
+    }
     const place = placeInThread(places.get(placeKey), props.messages, whole);
     // Its replies are still arriving: this runs again when they do, and until then nothing moves.
     if (place === "wait") return;
@@ -6409,6 +6416,7 @@ function ThreadView(props: {
     // Hand the thread back to following the newest message; the thread scrolls there as it does for new replies.
     else { places.delete(placeKey); props.onScrolled(true); }
     restoredFor.current = placeKey;
+    unchecked.current = !whole;
   }, [placeKey, props.messages.length, whole]);
   // Reply decision cards ("Deck asks:") and next-step pills mount asynchronously after the thread
   // opens; keep the real bottom in view when the reader is still following the end.

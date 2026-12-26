@@ -24,7 +24,7 @@ test("the app counts a message it posted directly as delivered, and only that on
   assert.deepEqual(log.splice(0), ["queued once", "queued"], "the queue reports these itself");
   await assert.rejects(post(true, [], true), /offline/);
   assert.deepEqual(log, []);
-  assert.match(phone, /postTalk\(host, sentPane\.id, body, talk\.to, \(\) => \{ queuedDrafts\.current\.delete\(key\); shareDrafts\.delivered\(key\); \}\)/);
+  assert.match(phone, /postTalk\(host, sentPane\.id, body, talk\.to, \(\) => \{ forget\(\); shareDrafts\.delivered\(key, sentShares\); \}\)/);
 });
 
 test("a share delivered that way doesn't come back after a restart", async () => {
@@ -40,4 +40,25 @@ test("a share delivered that way doesn't come back after a restart", async () =>
   await new Promise((resolve) => setTimeout(resolve));
   assert.equal(native.size, 0);
   assert.equal(new ShareDrafts(bridge, storage).destination("170-note"), undefined);
+});
+
+test("sending the same words straight away leaves an earlier share that is still waiting alone", async () => {
+  const drafts = new ShareDrafts({ assign: async () => true, unassign: async () => true, consume: async () => true }, null);
+  const box = { kind: "thread", key: "mac:room", hostId: "mac", paneId: "room" };
+  const hold = (batchId) => {
+    drafts.place({ batchId, text: "again", files: [] }, box);
+    drafts.boxChanged(box.key, "again", []);
+    const ids = drafts.hold(box.key);
+    drafts.queue("key", ids);
+    return ids;
+  };
+  const first = hold("first"), second = hold("second");
+  drafts.delivered("key", second);
+  drafts.delivered("key", second);
+  assert.deepEqual([drafts.isDone("first"), drafts.isDone("second")], [false, true], "saying it twice ticks off no other");
+  const third = hold("third");
+  drafts.returned("key", false, third);
+  drafts.delivered("key");
+  assert.deepEqual([drafts.isDone("first"), drafts.isDone("third")], [true, false]);
+  assert.equal(first.length, 1);
 });
