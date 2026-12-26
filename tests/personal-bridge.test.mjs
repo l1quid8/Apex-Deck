@@ -147,6 +147,7 @@ test('linking for threads undoes the remote link when local allow fails', async 
     'local:personal_machine_allow',
     'vps:personal_machine_unlink',
   ]);
+  assert.equal(log.at(-1)[2].linkId, 'link-2', 'only the link that failed is undone, never a newer one');
 });
 
 test('test 12: missing personal_machine_threads_v1 on either side changes nothing and shows Update Deck line', async () => {

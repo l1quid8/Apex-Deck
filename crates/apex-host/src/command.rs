@@ -396,6 +396,9 @@ pub enum Command {
     PersonalMachineUnlink {
         assistant_id: String,
         host_id: String,
+        /// Remove this link only; a newer one for the same machine stays.
+        #[serde(default)]
+        link_id: Option<String>,
     },
     PersonalMachineClaim {
         assistant_id: String,
@@ -2185,7 +2188,7 @@ impl Host {
         if matches!(command, Command::PersonalMachineSync { .. }) {
             return Err("personal_machine_sync is only allowed over a linked machine connection.".into());
         }
-        self.call_from_inner(command, caller, false).await
+        Box::pin(self.call_from_inner(command, caller, false)).await
     }
 
     async fn call_from_inner(self: &Arc<Self>, command: Command, caller: Caller, from_device: bool) -> Result<Value, String> {
@@ -2195,12 +2198,12 @@ impl Host {
         #[cfg(feature="test-support")]
         if crate::test_support::isolated(self.data_dir())
             && !matches!(command, Command::PrintGrantCreate { .. } | Command::PrintGrantRevoke { .. }) {
-            return self.dispatch_command(command, caller, from_device).await;
+            return Box::pin(self.dispatch_command(command, caller, from_device)).await;
         }
         #[cfg(all(debug_assertions, feature = "dev-hmr"))]
         if crate::dev_hmr::is_registered(self.data_dir()) {
             if crate::dev_hmr::admits_command(&command) {
-                return self.dispatch_command(command, caller, from_device).await;
+                return Box::pin(self.dispatch_command(command, caller, from_device)).await;
             }
             return Err("Broker receipts and standalone backend stop are disabled in unprivileged Dev HMR mode.".into());
         }
@@ -2234,7 +2237,7 @@ impl Host {
             command if needs_receipt(&command)? => return Err("A protected provenance receipt from the installed Apex UI is required; local socket and CLI access do not establish human origin.".into()),
             command => command,
         };
-        let result=self.dispatch_command(command, caller, from_device).await;
+        let result=Box::pin(self.dispatch_command(command, caller, from_device)).await;
         if let Some(key)=source_key {
             let folder=self.data_dir().to_path_buf();
             let reason=result.as_ref().err().cloned();
@@ -2282,27 +2285,27 @@ impl Host {
             // receipt to check here, so the machine's own folder list is the
             // authorization — see `apex-daemon allow-root`.
             if self.device_folder_command(&command)? {
-                return self.dispatch_command(command, caller, true).await;
+                return Box::pin(self.dispatch_command(command, caller, true)).await;
             }
             // The daemon already checked this device's full grant, and it's all a receipt would prove here.
             if matches!(command, Command::PersonalBrowserSession {}) {
-                return self.dispatch_command(command, caller, true).await;
+                return Box::pin(self.dispatch_command(command, caller, true)).await;
             }
-            return self.call_from_inner(command, caller, true).await;
+            return Box::pin(self.call_from_inner(command, caller, true)).await;
         }
         #[cfg(feature="test-support")]
-        if crate::test_support::isolated(self.data_dir()) { return self.dispatch_command(command, caller, true).await; }
+        if crate::test_support::isolated(self.data_dir()) { return Box::pin(self.dispatch_command(command, caller, true)).await; }
         #[cfg(all(debug_assertions, feature = "dev-hmr"))]
-        if crate::dev_hmr::is_registered(self.data_dir()) { return self.call_from_inner(command, caller, true).await; }
+        if crate::dev_hmr::is_registered(self.data_dir()) { return Box::pin(self.call_from_inner(command, caller, true)).await; }
         let assistant_room = match intent["args"]["id"].as_str() {
             Some(id) => self.assistant_tasks.execution(id).map_err(|e| e.to_string())?.is_some(),
             None => false,
         };
         let protected = command.requires_provenance() || (assistant_room && matches!(command, Command::RoomPost { .. } | Command::RoomPostTo { .. } | Command::RoomTurn { .. }));
-        if !protected { return self.call_from_inner(command, caller, true).await; }
+        if !protected { return Box::pin(self.call_from_inner(command, caller, true)).await; }
         let folder = self.data_dir().to_path_buf();
         let receipt = blocking(move || apex_provenance::io::consume_device(&folder, &endpoint, &session, request_id, intent, assistant_room)).await?;
-        let result = self.dispatch_command(command, caller, true).await;
+        let result = Box::pin(self.dispatch_command(command, caller, true)).await;
         let folder = self.data_dir().to_path_buf();
         let reason = result.as_ref().err().cloned();
         blocking(move || apex_provenance::io::finish(&folder, &receipt.key, reason.as_deref())).await
@@ -2357,7 +2360,7 @@ impl Host {
                 // Folder picks retain the machine's explicit allowed-root
                 // boundary; that allow-list never supplies raise authority.
                 self.device_folder_command(&command)?;
-                self.dispatch_command(command, caller, true).await
+                Box::pin(self.dispatch_command(command, caller, true)).await
             }
         }
     }
@@ -2388,7 +2391,7 @@ impl Host {
                 return self.call_from(command, caller).await;
             }
         }
-        self.dispatch_command(command, caller, false).await
+        Box::pin(self.dispatch_command(command, caller, false)).await
     }
 
     // Tests of downstream behavior explicitly assume a previously verified UI
@@ -2802,7 +2805,8 @@ impl Host {
             PersonalMachineUnlink {
                 assistant_id,
                 host_id,
-            } => reply(self.personal_machine_unlink(&assistant_id, &host_id)?),
+                link_id,
+            } => reply(self.personal_machine_unlink_link(&assistant_id, &host_id, link_id.as_deref())?),
             PersonalMachineClaim {
                 assistant_id,
                 host_id,

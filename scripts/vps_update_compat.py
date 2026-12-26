@@ -130,6 +130,12 @@ NATIVE_REGIONS = (
         # Refusal only; it is PROTECTED like its siblings, so the receipt gate
         # and paired-device admission are unchanged.
         "45aa405b5a9ffb173a5398f4e2b8bbc47c6bdbb7fb52e9d7dd5ec179394fdbb4",
+        # Every entry refuses PersonalMachineSync, which only a linked computer's own
+        # connection may send, and devices are also refused thread links, their
+        # projects and their keys. from_device only tells dispatch where a call came
+        # from, and the calls are boxed to use less stack. The receipt gate, the
+        # confined device check and the local CLI verdict are unchanged.
+        "f014b5b20cb29dac3c3cd23d7ad5a60dcb695ac461ccf5dfab2968662b2338eb",
     }),
 )
 

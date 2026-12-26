@@ -741,11 +741,18 @@ impl Host {
     /// The saved copy of a job that is still waiting to start. Its
     /// announcement, a note or a pause can be saved while a dispatch waits, so
     /// the copy the dispatch began with cannot be used to write.
-    fn fresh_queued_task(&self, id: &str) -> Result<AssistantTask, String> {
+    ///
+    /// `began_with` is the dispatch's own copy: once the job went back to being a proposal
+    /// or was approved again, the plan that dispatch carries is not the one to start.
+    fn fresh_queued_task(&self, began_with: &AssistantTask) -> Result<AssistantTask, String> {
+        let id = &began_with.id;
         // The check reads files and waits for locks, so the job can be saved
         // while it runs. Then it is judged again.
         for _ in 0..3 {
             let task = self.assistant_tasks.get(id).map_err(|e|e.to_string())?.ok_or("Task unavailable.")?;
+            if crate::assistant_tasks::plan_version(&task) != crate::assistant_tasks::plan_version(began_with) {
+                return Err(TASK_CHANGED.into());
+            }
             self.ensure_delegated_start(&task)?;
             #[cfg(test)]
             dispatch_step(self.data_dir(), "checked");
@@ -847,7 +854,7 @@ impl Host {
         child_id: String,
         run: Arc<AssistantRun>,
     ) -> Result<(), String> {
-        task = self.fresh_queued_task(&task.id)?;
+        task = self.fresh_queued_task(&task)?;
         // It may start now, so an earlier "can't start" no longer holds. A wait
         // for the checkout goes on, also after a restart, and was already told.
         let mut data = task.result_data.clone().filter(|data| data["startProblem"]["reason"] != CHECKOUT_BUSY);
@@ -920,11 +927,11 @@ impl Host {
             .await
             .map_err(|e| format!("Could not reserve checkout: {e:?}"))?) };
         self.assistant_tasks.end_checkout_wait(&task.id).map_err(|e| e.to_string())?;
-        task = self.fresh_queued_task(&task.id)?;
+        task = self.fresh_queued_task(&task)?;
         let baseline = if input.mode == TaskMode::ReadOnly { None } else {
             let baseline = assistant_git::capture(self.data_dir(), Path::new(&owner.cwd), &task.id, "baseline")?;
             // The capture runs many Git commands; keep what was saved meanwhile.
-            task = self.fresh_queued_task(&task.id)?;
+            task = self.fresh_queued_task(&task)?;
             Some(baseline)
         };
         let mut baseline_data = task.result_data.clone().unwrap_or_else(|| initial_task_data(input, &profiles));
@@ -1029,7 +1036,7 @@ impl Host {
         // Opening the rooms takes time; keep what was saved meanwhile.
         #[cfg(test)]
         dispatch_step(self.data_dir(), "bind");
-        task = self.fresh_queued_task(&task.id)?;
+        task = self.fresh_queued_task(&task)?;
         let baseline_data = task.result_data.clone().unwrap_or(baseline_data);
         #[cfg(test)]
         dispatch_step(self.data_dir(), "bound");
@@ -1064,7 +1071,7 @@ impl Host {
         #[cfg(test)]
         dispatch_step(self.data_dir(), "begin");
         // The last may-it-still-start check, on the copy the attempt claims.
-        let task = self.fresh_queued_task(&task.id)?;
+        let task = self.fresh_queued_task(&task)?;
         #[cfg(test)]
         dispatch_step(self.data_dir(), "beginning");
         let (task, run_id) = self
@@ -1122,7 +1129,7 @@ impl Host {
             .await
             .map_err(|e| format!("Could not capture the isolated task baseline: {e:?}"))?;
         self.assistant_tasks.end_checkout_wait(&task.id).map_err(|e| e.to_string())?;
-        task = self.fresh_queued_task(&task.id)?;
+        task = self.fresh_queued_task(&task)?;
         // A job held back after its worktree was made keeps that baseline: the
         // worktree can only be reused at the same commit.
         let saved = task.result_data.as_ref()
@@ -1134,7 +1141,7 @@ impl Host {
         };
         drop(lease);
         // The capture runs many Git commands; keep what was saved meanwhile.
-        task = self.fresh_queued_task(&task.id)?;
+        task = self.fresh_queued_task(&task)?;
         let mut startup_data = task.result_data.clone().unwrap_or_else(|| json!({}));
         clear_start_problem(&mut startup_data);
         startup_data["mode"] = json!(TaskMode::Isolated);
@@ -1153,7 +1160,7 @@ impl Host {
             .assistant_isolated_slots
             .acquire(Path::new(&owner.cwd).to_path_buf(), &mut stop)
             .await?;
-        task = self.fresh_queued_task(&task.id)?;
+        task = self.fresh_queued_task(&task)?;
         let mut selected_profiles = if parent.is_some() || profiles.is_empty() {
             let snapshot = parent
                 .as_ref()
@@ -1183,7 +1190,7 @@ impl Host {
         {
             Ok(prepared) => prepared,
             Err(needs_you) => {
-                task = self.fresh_queued_task(&task.id)?;
+                task = self.fresh_queued_task(&task)?;
                 let mut data = task.result_data.clone().unwrap_or_else(|| json!({}));
                 data["startup"] = serde_json::to_value(&needs_you).map_err(|e| e.to_string())?;
                 data["baselineSnapshot"] =
@@ -1245,7 +1252,7 @@ impl Host {
                 .set_result_data(&latest.id, latest.revision, owner, Some(result_data.clone()))
                 .map_err(|e| e.to_string())?;
         }
-        task = self.fresh_queued_task(&task.id)?;
+        task = self.fresh_queued_task(&task)?;
         let parent_thread = parent
             .as_ref()
             .map(|room| room.checkpoint.lock().unwrap().snapshot.clone());
@@ -1282,7 +1289,7 @@ impl Host {
         // Opening the rooms takes time; keep what was saved meanwhile.
         #[cfg(test)]
         dispatch_step(self.data_dir(), "bind");
-        task = self.fresh_queued_task(&task.id)?;
+        task = self.fresh_queued_task(&task)?;
         let result_data = task.result_data.clone().unwrap_or(result_data);
         #[cfg(test)]
         dispatch_step(self.data_dir(), "bound");
@@ -1306,7 +1313,7 @@ impl Host {
         #[cfg(test)]
         dispatch_step(self.data_dir(), "begin");
         // The last may-it-still-start check, on the copy the attempt claims.
-        let task = self.fresh_queued_task(&task.id)?;
+        let task = self.fresh_queued_task(&task)?;
         #[cfg(test)]
         dispatch_step(self.data_dir(), "beginning");
         let (task, run_id) = self
@@ -1509,8 +1516,9 @@ impl Host {
         // An attempt this dispatch did not begin belongs to whoever did.
         let began = run.began.load(Ordering::SeqCst);
         // Another save made this dispatch's copy old. Nothing has failed.
-        let moved = !began && error == TASK_CHANGED;
         let current = self.assistant_tasks.get(&queued.id).ok().flatten();
+        let replanned = |task: &AssistantTask| crate::assistant_tasks::plan_version(task) != crate::assistant_tasks::plan_version(queued);
+        let moved = !began && (error == TASK_CHANGED || current.as_ref().is_some_and(replanned));
         let started_elsewhere = current.as_ref().filter(|task| !began && !task.attempts.is_empty());
         // Their reservation has this task's name too, so leave it while in use.
         let reservation_in_use = started_elsewhere.is_some_and(|task| {
@@ -1573,7 +1581,12 @@ impl Host {
         run.finished.store(true, Ordering::SeqCst);
         run.done.notify_waiters();
         self.assistant_changed(&owner.workspace_id);
-        if moved && current.is_some_and(|task| task.status == TaskStatus::Queued && task.attempts.is_empty()) {
+        // An approval saved while this one was ending found its run still listed and
+        // started nothing, so look at the job as it is now that the run is gone.
+        let latest = self.assistant_tasks.get(&queued.id).ok().flatten();
+        if (moved || latest.as_ref().is_some_and(|task| !began && replanned(task)))
+            && latest.is_some_and(|task| task.status == TaskStatus::Queued && task.attempts.is_empty())
+        {
             self.retry_moved_start(queued.id.clone());
         }
     }
@@ -2240,6 +2253,9 @@ impl Host {
                 let latest = self.assistant_tasks.get(&task.id).map_err(|e| e.to_string())?.ok_or("Task not found.")?;
                 if latest.owner != input.owner || latest.revision != input.revision { return Err("Task ownership or revision is stale.".into()); }
                 if matches!(latest.status, TaskStatus::Done | TaskStatus::Cancelled | TaskStatus::Applying) { return Err("This task can no longer receive notes or a spend limit.".into()); }
+                // Held until the change is saved, so turning the project off can't slip in between.
+                let machine = latest.remote_origin.is_some()
+                    .then(|| self.personal_remote.machine_lock.lock().unwrap_or_else(|p| p.into_inner()));
                 let mut data = latest.result_data.clone().unwrap_or_else(|| json!({}));
                 if input.action == "note" {
                     let text = input.text.as_deref().filter(|text| !text.trim().is_empty()).ok_or("Write a note before sending.")?;
@@ -2263,7 +2279,7 @@ impl Host {
                         let raises = data["spendLimitMicros"].as_u64()
                             .is_some_and(|saved| input.spend_limit_micros.is_none_or(|limit| limit > saved));
                         if raises {
-                            self.validate_delegated_task(&latest, true)?;
+                            self.validate_remote_task_held(&latest)?;
                             if let (Some(daily), Some(day)) = (origin.ceiling.daily_limit_micros, origin.ceiling.budget_day) {
                                 let left = self.assistant_tasks.left_of_day(&latest, day, daily);
                                 if input.spend_limit_micros.is_none_or(|limit| limit > left) {
@@ -2276,6 +2292,7 @@ impl Host {
                     append_history(&mut data, "spend_limit", &input.spend_limit_micros.map(|limit| format!("Spend limit set to ${:.2}.", limit as f64 / 1_000_000.0)).unwrap_or_else(|| "Spend limit removed.".into()));
                 }
                 let updated = self.assistant_tasks.set_result_data(&latest.id, latest.revision, &input.owner, Some(data)).map_err(|e| e.to_string())?;
+                drop(machine);
                 if budget_exceeded(&updated) {
                     if let Some(run) = self.assistant_runs.lock().unwrap().get(&updated.id) {
                         run.budget_pause.store(true, Ordering::SeqCst);
@@ -2949,7 +2966,7 @@ impl Host {
             }
             "approve" | "clarify" => {
                 if task.result_data.as_ref().is_some_and(|data|data["startupPreflight"].is_object()) && (input.destination != task.destination || !input.new_worker_profiles.is_empty() || input.checks.as_ref().is_some_and(|checks|json!(checks)!=task.result_data.as_ref().unwrap()["checks"])) { return Err("Approve the exact preflighted worker, checks and project plan revision.".into()); }
-                if self.is_remote_owned_task(&task) {
+                let remote_plan = if self.is_remote_owned_task(&task) {
                     let destination = input
                         .destination
                         .clone()
@@ -2985,8 +3002,15 @@ impl Host {
                         .and_then(|data| serde_json::from_value(data["mode"].clone()).ok())
                         .unwrap_or(task.mode);
                     let mode = input.mode.unwrap_or(requested_mode);
-                    self.check_remote_approval_allowed(&task, mode, &selected)
-                        .map_err(|b| b.message())?;
+                    Some((mode, selected))
+                } else {
+                    None
+                };
+                // Turning the project off waits until the approval is saved, or comes first.
+                let machine = remote_plan.is_some()
+                    .then(|| self.personal_remote.machine_lock.lock().unwrap_or_else(|p| p.into_inner()));
+                if let Some((mode, selected)) = &remote_plan {
+                    self.check_remote_approval_allowed_held(&task, *mode, selected).map_err(|b| b.message())?;
                 }
                 let approved = self.change_monitors(|monitors| {
                 if task.result_data.as_ref().is_some_and(|data| data["batchId"].is_string()) {
@@ -3123,7 +3147,9 @@ impl Host {
                     .get(&queued.id)
                     .map_err(|e| e.to_string())?
                     .ok_or("Task not found after approval.".to_string())
-                })?;
+                });
+                drop(machine);
+                let approved = approved?;
                 // Delegation reconciliation takes PERSONAL; release MONITORS first.
                 // Proposal preparation takes those locks in the opposite direction.
                 self.assistant_changed(&input.owner.workspace_id);

@@ -55,7 +55,7 @@ impl TestHost {
     fn create_assistant(&self, name: &str, access: &str) -> PersonalAssistant {
         let folder = self.root.join(format!("alfred-{name}"));
         std::fs::create_dir_all(&folder).unwrap();
-        self.host
+        let created = self.host
             .personal_create(
                 serde_json::from_value(json!({
                     "name": name,
@@ -71,7 +71,18 @@ impl TestHost {
                 }))
                 .unwrap(),
             )
-            .unwrap()
+            .unwrap();
+        // The daily brief is posted by the clock and quotes agents, which changes what
+        // he may start by himself. No test here is about it.
+        self.host
+            .change_assistant(&created.id, |a| {
+                if let Some(policy) = a.policy.as_mut() {
+                    policy.brief.on = false;
+                }
+                Ok(())
+            })
+            .unwrap();
+        self.host.personal_get(&created.id).unwrap()
     }
 
     fn save_workspace(&self, workspace_id: &str, name: &str, folder_name: &str) -> ProjectRef {
@@ -784,7 +795,8 @@ async fn test_10_late_job_expires_on_both_ends_for_waiting_and_sent() {
         .iter()
         .filter(|m| m.text.contains("waited 24 hours for") && m.text.contains("Want me to try again?"))
         .collect();
-    assert_eq!(questions.len(), 2, "both Waiting and Sent jobs post expiry question");
+    assert_eq!(questions.len(), 1, "a job that never left is offered again");
+    assert_eq!(after.messages.iter().filter(|m| m.text.contains("never heard whether it started")).count(), 1, "a job that was sent may have run");
 
     // Receiving-end guard: after expires_at, creating for first time is refused,
     // while reporting an existing receipt is still allowed!
@@ -3594,6 +3606,11 @@ async fn fix_4_bad_reports_rejected_without_blocking_link_and_clock_skew_retried
         rejected: false,
         rejected_at: None,
     });
+    // Known here with its status already settled, and unknown to Alfred.
+    let mut orphan = inbox.jobs.last().unwrap().clone();
+    orphan.job_id = "missing-job".into();
+    orphan.confirmed_revision = orphan.revision;
+    inbox.jobs.push(orphan);
     pc.host.store().save_personal_remote_inbox(&inbox).unwrap();
 
     let p1 = pc.host.personal_remote_outbox_at(&key.link_id, &[], None, t0 + 300).unwrap();
@@ -3666,7 +3683,11 @@ async fn fix_4_bad_reports_rejected_without_blocking_link_and_clock_skew_retried
         })
         .unwrap();
 
-    let mut skew_inbox = PersonalRemoteInbox::default();
+    // Settled jobs stay known here; only the new statuses wait.
+    let mut skew_inbox = pc.host.store().personal_remote_inbox().unwrap().unwrap();
+    skew_inbox.pending_receipts.clear();
+    skew_inbox.jobs.retain(|j| j.job_id == "job-good-status");
+    skew_inbox.jobs[0].confirmed_revision = skew_inbox.jobs[0].revision;
     for i in 0..64 {
         skew_inbox.jobs.push(RemoteInboxJob {
             link_id: key.link_id.clone(),
@@ -4211,6 +4232,13 @@ async fn fix_7_project_catalog_cached_per_link_reads_each_room_once_and_zero_whe
     // Change a room within 5s: throttled until 5s have passed, while report changes STILL go out at once!
     save_work("room-b2", &proj_b.cwd, "Thread B2");
     let reads_after_save = pc.host.store().room_file_reads();
+    let mut inbox = pc.host.store().personal_remote_inbox().unwrap().unwrap_or_default();
+    inbox.jobs.push(serde_json::from_value(json!({
+        "linkId": key.link_id, "assistantHostId": "vps", "assistantId": alfred.id, "jobId": "j-fast", "contentHash": "h",
+        "disposition": "accepted", "revision": 1, "confirmedRevision": 1, "expiresAt": t0 + REMOTE_JOB_TTL_MS,
+        "reportedState": "accepted", "project": proj_b, "mode": "isolated", "tools": "ask", "updatedAt": t0,
+    })).unwrap());
+    pc.host.store().save_personal_remote_inbox(&inbox).unwrap();
     pc.host
         .personal_remote_queue_receipt(
             &key.link_id,
@@ -8838,6 +8866,310 @@ async fn a_later_try_by_hand_sends_no_second_result() {
     f.pc.host.reconcile_delegation_results().unwrap();
     assert_eq!(f.task("job-again").unwrap().attempts.len(), 2);
     assert_eq!(f.entry("job-again").queued_receipt_ids, queued);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_alfred_must_ask_before_reading_for_waits_for_a_person() {
+    use crate::alfred::policy::Ask;
+    let f = step5_pair("reading", RemoteProjectTools::Full);
+    let ceiling = AlfredCeiling { always_ask: Some([Ask::Reading].into()), ..full_ceiling_for("coder", false) };
+    assert!(ceiling.auto_start && !ceiling.may_auto_start(RemoteProjectTools::Full, false));
+    f.accept(f.job("job-read", ceiling));
+    f.pc.host.personal_remote_process_inbox_only_at(f.t0).unwrap();
+    assert_eq!(f.task("job-read").unwrap().status, TaskStatus::Proposed);
+    // Alfred's own machine already sends it as one that waits.
+    set_always_ask(&f.vps.host, &f.alfred.id, json!(["reading"]));
+    let a = f.vps.host.personal_get(&f.alfred.id).unwrap();
+    assert!(!AlfredCeiling::from_assistant(&a, TaskMode::ReadOnly, &["coder".into()], true, None, None).auto_start);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_left_from_yesterday_still_holds_its_share_of_the_daily_limit() {
+    const DAY: u64 = 24 * 60 * 60 * 1000;
+    let f = step5_pair("midnight", RemoteProjectTools::Ask);
+    let today = f.alfred.local_day_start(f.t0);
+    let mut job = f.job("job-old", full_ceiling_for("coder", false));
+    job.budget_day = Some(today - DAY);
+    job.spend_limit_micros = Some(700);
+    job.state = RemoteJobState::Accepted;
+    job.accepted_at = Some(f.t0 - DAY);
+    job.sent_at = Some(f.t0 - DAY);
+    f.queue(job);
+    let committed = |day: u64| remote_budget_committed(&f.vps.host.personal_get(&f.alfred.id).unwrap(), day, None);
+    assert_eq!((committed(today - DAY), committed(today)), (700, 700), "it can still be started today");
+    // What it really cost counts on the day it ended.
+    let report = MachineSyncReport::Status {
+        report_id: "status:job-old:5".into(), job_id: "job-old".into(), revision: 5, state: RemoteJobState::Settled,
+        machine_task_id: None, thread_id: None, run_id: Some("run-1".into()), machine_status: Some(TaskStatus::ReadyForReview),
+        accepted_at: Some(f.t0 - DAY), refusal_reason: None, reported_cost_micros: Some(300), unknown_cost_turns: None,
+    };
+    f.vps.host.personal_machine_sync_verified_at(&f.key.link_id, &f.key.public_id, None,
+        MachineSyncRequest { reports: vec![report], clock_ms: Some(f.t0), ..Default::default() }, f.t0, |_| Ok(())).unwrap();
+    assert_eq!((committed(today - DAY), committed(today)), (0, 300));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_promised_from_a_daily_limit_while_a_reply_is_still_being_paid_for() {
+    let f = step5_pair("inflight", RemoteProjectTools::Full);
+    f.queue(f.job("job-wait", full_ceiling_for("coder", false)));
+    let sent = f.vps.host.personal_send(&f.alfred.id, "inflight-1", "hello").unwrap();
+    let set = |state: EventState, limit: Option<u64>| f.vps.host.change_assistant(&f.alfred.id, |a| {
+        a.budget.daily_limit_micros = limit;
+        a.budget.unknown_cost_ok = true;
+        a.events.iter_mut().find(|e| e.id == sent.event_id).unwrap().state = state;
+        Ok(())
+    }).unwrap();
+    let offered = |at: u64| f.vps.host.personal_machine_sync_verified_at(&f.key.link_id, &f.key.public_id, None,
+        MachineSyncRequest { clock_ms: Some(at), ..Default::default() }, at, |_| Ok(())).unwrap().jobs.len();
+    set(EventState::Processing, Some(1_000));
+    assert_eq!(offered(f.t0 + 1), 0);
+    assert_eq!(f.alfreds("job-wait").state, RemoteJobState::Waiting);
+    set(EventState::Done, Some(1_000));
+    assert_eq!(offered(f.t0 + 2), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_finished_before_its_stop_arrived_keeps_its_result_and_cost() {
+    let f = step5_pair("race", RemoteProjectTools::Full);
+    let mut job = f.job("job-race", AlfredCeiling { spend_limit_micros: Some(900), ..full_ceiling_for("coder", false) });
+    job.budget_day = Some(f.alfred.local_day_start(f.t0));
+    job.mark_sent(f.t0).unwrap();
+    f.queue(job);
+    f.vps.host.stop_remote_job(&f.alfred.id, "job-race").unwrap();
+    let status = |clock: u64| MachineSyncRequest {
+        reports: vec![MachineSyncReport::Status {
+            report_id: "status:job-race:3".into(), job_id: "job-race".into(), revision: 3, state: RemoteJobState::Settled,
+            machine_task_id: None, thread_id: None, run_id: Some("run-1".into()), machine_status: Some(TaskStatus::ReadyForReview),
+            accepted_at: Some(f.t0 + 1), refusal_reason: None, reported_cost_micros: Some(250), unknown_cost_turns: None,
+        }],
+        confirmed_stop_ids: vec!["job-race".into()],
+        clock_ms: Some(clock),
+        ..Default::default()
+    };
+    let sync = |request: MachineSyncRequest, at: u64| f.vps.host.personal_machine_sync_verified_at(&f.key.link_id, &f.key.public_id, None, request, at, |_| Ok(())).unwrap();
+    // Its clock is off, so its status waits, and so does the stop.
+    let held = sync(status(f.t0 + 2 * MAX_CLOCK_SKEW_MS), f.t0 + 10);
+    assert!(held.acked_stop_ids.is_empty() && held.confirmed_report_ids.is_empty());
+    assert_eq!(f.alfreds("job-race").state, RemoteJobState::Sent);
+    let answer = sync(status(f.t0 + 20), f.t0 + 20);
+    assert_eq!(answer.acked_stop_ids, vec!["job-race".to_string()]);
+    let saved = f.alfreds("job-race");
+    assert_eq!((saved.state, saved.reported_cost_micros), (RemoteJobState::Settled, Some(250)));
+    let a = f.vps.host.personal_get(&f.alfred.id).unwrap();
+    assert_eq!(remote_budget_committed(&a, a.local_day_start(f.t0), None), 250);
+    assert!(!a.messages.iter().any(|m| m.task_id.as_deref() == Some("job-race") && m.text.contains("topped")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_prepared_before_an_approval_never_replaces_it() {
+    approve_over_an_older_start("plan-waiting", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_saved_while_an_older_start_ends_still_starts_the_job() {
+    approve_over_an_older_start("plan-ending", false).await;
+}
+
+/// `in_line`: the older start already waits for the checkout when the project changes.
+async fn approve_over_an_older_start(name: &str, in_line: bool) {
+    let f = step5_pair(name, RemoteProjectTools::Full);
+    let gate = f.pc.host.checkout_gate(std::path::Path::new(&f.project.cwd));
+    let chat = gate.acquire("a-chat", Arc::new(std::sync::atomic::AtomicBool::new(false))).await.unwrap();
+    // It starts by itself with its own copy of the files, and waits for the checkout.
+    f.accept(f.job("job-plan", full_ceiling_for("coder", false)));
+    f.pc.host.personal_remote_process_inbox_at(f.t0).unwrap();
+    let queued = f.task("job-plan").unwrap();
+    assert_eq!((queued.status, queued.mode), (TaskStatus::Queued, TaskMode::Isolated));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !f.pc.host.assistant_runs.lock().unwrap().contains_key(&queued.id) || (in_line && gate.queued() == 0) {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    f.set_tools(RemoteProjectTools::Ask);
+    let queued = f.task("job-plan").unwrap();
+    assert!(f.pc.host.demote_remote_task_to_proposal(&queued, "Ask now.").unwrap());
+    // A person approves it as read-only while the first start still waits.
+    let task = f.task("job-plan").unwrap();
+    f.pc.host.assistant_task_action(serde_json::from_value(json!({
+        "taskId": task.id, "revision": task.revision, "owner": task.owner, "action": "approve", "mode": "read_only", "destination": task.destination,
+    })).unwrap()).await.unwrap();
+    assert_eq!(f.task("job-plan").unwrap().mode, TaskMode::ReadOnly);
+    assert_eq!(f.pc.host.ensure_delegated_start_typed(&f.task("job-plan").unwrap()), Ok(()), "an approved job may start");
+    drop(chat);
+    let done = wait_for_task_matching(&f.pc.host, "job-plan", |t| !t.attempts.is_empty() && t.attempts[0].finished_at_ms.is_some()).await;
+    assert_eq!(done.mode, TaskMode::ReadOnly);
+    let data = done.result_data.unwrap();
+    assert_eq!(data["mode"], "read_only");
+    assert!(data["worktreePath"].is_null() && data["baselineSnapshot"].is_null(), "{data}");
+    assert_eq!(done.attempts.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_and_turning_the_project_off_never_overlap() {
+    let f = step5_pair("serial", RemoteProjectTools::Ask);
+    f.accept(f.job("job-serial", full_ceiling_for("coder", false)));
+    f.pc.host.personal_remote_process_inbox_only_at(f.t0).unwrap();
+    let task = f.task("job-serial").unwrap();
+    // The settings are being changed: an approval waits for that, then sees the result.
+    let held = f.pc.host.personal_remote.machine_lock.lock().unwrap();
+    let host = Arc::clone(&f.pc.host);
+    let approving = tokio::spawn(async move {
+        host.assistant_task_action(serde_json::from_value(json!({
+            "taskId": task.id, "revision": task.revision, "owner": task.owner, "action": "set_budget", "spendLimitMicros": 5,
+        })).unwrap()).await
+    });
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!approving.is_finished());
+    drop(held);
+    approving.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn an_older_command_folder_inside_a_project_runs_nothing() {
+    let f = step5_pair("overlap", RemoteProjectTools::Ask);
+    let mut allows = f.pc.host.store().personal_machine().unwrap().unwrap();
+    allows.allows[0].folder = f.project.cwd.clone();
+    f.pc.host.store().save_personal_machine(&allows).unwrap();
+    let run = || f.pc.host.personal_execute_local(&f.alfred.id, "vps", serde_json::from_value(json!({
+        "host": "pc", "tool": "host.command", "cwd": f.project.cwd, "argv": ["git", "--version"],
+    })).unwrap());
+    assert!(run().await.err().unwrap().contains("overlaps a project"));
+    // Turning the project off is always possible, and leaves the folder to commands.
+    f.pc.host.set_projects_now(&f.alfred.id, "vps", vec![]).unwrap();
+    assert!(!run().await.is_err_and(|e| e.contains("overlaps a project")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_never_leaves_after_its_project_is_turned_off() {
+    let f = step5_pair("leave", RemoteProjectTools::Full);
+    f.queue(f.job("job-leave", full_ceiling_for("coder", false)));
+    sync_once_step5(&f.vps.host, &f.pc.host, &f.key, f.t0 + 10, true).await;
+    wait_for_remote_settled_and_queued(&f.pc.host, "job-leave").await;
+    f.pc.host.set_projects_now(&f.alfred.id, "vps", vec![]).unwrap();
+    let results = |at: u64| f.pc.host.personal_remote_outbox_at(&f.key.link_id, &[], None, at).unwrap().request.reports.iter()
+        .filter(|r| !matches!(r, MachineSyncReport::Status { .. })).count();
+    assert_eq!(results(f.t0 + 20), 0);
+    // Not even when it is turned on again, and one queued meanwhile is dropped on the way out.
+    f.set_tools(RemoteProjectTools::Full);
+    assert_eq!(results(f.t0 + 30), 0);
+    let mut inbox = f.pc.host.store().personal_remote_inbox().unwrap().unwrap();
+    inbox.pending_receipts.push(RemotePendingReceipt {
+        link_id: f.key.link_id.clone(), rejected: false, rejected_at: None,
+        report: MachineSyncReport::Result { report_id: "r-late".into(), job_id: "job-leave".into(), receipt_id: "r-late".into(), run_id: None, accepted_at: None, outcome: None, text: "secret".into() },
+    });
+    f.pc.host.store().save_personal_remote_inbox(&inbox).unwrap();
+    assert_eq!(results(f.t0 + 40), 1);
+    let mut allows = f.pc.host.store().personal_machine().unwrap().unwrap();
+    allows.allows[0].projects.clear();
+    f.pc.host.store().save_personal_machine(&allows).unwrap();
+    assert_eq!(results(f.t0 + 50), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_was_sent_and_never_heard_of_is_not_called_unstarted() {
+    let f = step5_pair("unheard", RemoteProjectTools::Full);
+    let mut job = f.job("job-unheard", AlfredCeiling { spend_limit_micros: Some(400), ..full_ceiling_for("coder", false) });
+    job.budget_day = Some(f.alfred.local_day_start(f.t0));
+    job.spend_limit_micros = Some(400);
+    job.mark_sent(f.t0).unwrap();
+    f.queue(job);
+    let late = f.t0 + REMOTE_JOB_TTL_MS + 1_000;
+    f.vps.host.change_assistant(&f.alfred.id, |a| { expire_remote_jobs(a, late); Ok(()) }).unwrap();
+    let told = || f.vps.host.personal_get(&f.alfred.id).unwrap().messages.into_iter()
+        .filter(|m| m.task_id.as_deref() == Some("job-unheard")).map(|m| m.text).collect::<Vec<_>>();
+    assert!(told()[0].contains("never heard whether it started") && !told()[0].contains("try again"), "{:?}", told());
+    let committed = |at: u64| { let a = f.vps.host.personal_get(&f.alfred.id).unwrap(); remote_budget_committed(&a, a.local_day_start(at), None) };
+    assert_eq!(committed(late), 400, "it may have run, so its share stays held");
+    let sync = |request: MachineSyncRequest, at: u64| f.vps.host.personal_machine_sync_verified_at(&f.key.link_id, &f.key.public_id, None, request, at, |_| Ok(())).unwrap();
+    // While the machine still has things to say, it isn't called off.
+    let busy = MachineSyncRequest { clock_ms: Some(late), reports: vec![MachineSyncReport::Result { report_id: "r".into(), job_id: "other".into(), receipt_id: "r".into(), run_id: None, accepted_at: None, outcome: None, text: "x".into() }], ..Default::default() };
+    assert!(sync(busy, late).stops.is_empty());
+    let answer = sync(MachineSyncRequest { clock_ms: Some(late), ..Default::default() }, late + 1);
+    assert_eq!(answer.stops.len(), 1);
+    f.pc.host.personal_remote_apply_at(&f.key.link_id, answer, late + 1).unwrap();
+    let pass = f.pc.host.personal_remote_outbox_at(&f.key.link_id, &[], None, late + 2).unwrap();
+    assert_eq!(pass.request.confirmed_stop_ids, vec!["job-unheard".to_string()]);
+    assert!(sync(pass.request, late + 2).stops.is_empty());
+    assert!(told().last().unwrap().contains("never started"), "{:?}", told());
+    assert_eq!((told().len(), committed(late)), (2, 0));
+}
+
+#[tokio::test]
+async fn a_missing_drive_never_blocks_turning_another_project_off() {
+    let f = step5_pair("drive", RemoteProjectTools::Full);
+    let gone = AllowedRemoteProject { workspace_id: "ws-gone".into(), cwd: f.pc.root.join("unplugged").to_string_lossy().into_owned(), tools: RemoteProjectTools::Full, name: Some("gone".into()) };
+    let mut allows = f.pc.host.store().personal_machine().unwrap().unwrap();
+    allows.allows[0].projects.push(gone.clone());
+    f.pc.host.store().save_personal_machine(&allows).unwrap();
+    let ask = AllowedRemoteProject { tools: RemoteProjectTools::Ask, ..gone.clone() };
+    assert_eq!(f.pc.host.set_projects_now(&f.alfred.id, "vps", vec![ask.clone()]).unwrap().projects, vec![ask]);
+    assert!(f.pc.host.set_projects_now(&f.alfred.id, "vps", vec![gone]).is_err(), "more access still needs its folder");
+}
+
+#[tokio::test]
+async fn undoing_a_failed_link_leaves_a_newer_one_alone() {
+    let f = step5_pair("undo", RemoteProjectTools::Full);
+    assert!(f.vps.host.personal_machine_unlink_link(&f.alfred.id, "pc", Some("an-earlier-link")).is_err());
+    assert_eq!(f.vps.host.personal_get(&f.alfred.id).unwrap().machines.len(), 1);
+    f.vps.host.personal_machine_unlink_link(&f.alfred.id, "pc", Some(&f.key.link_id)).unwrap();
+    assert!(f.vps.host.personal_get(&f.alfred.id).unwrap().machines.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_word_about_the_work_never_moves_it_to_another_computers_project() {
+    let vps = TestHost::new("vps");
+    let alfred = vps.create_assistant("Alfred", "full");
+    let project = |ws: &str, cwd: &str, name: &str| RemoteProjectInfo {
+        workspace_id: ws.into(), cwd: cwd.into(), name: name.into(), tools: RemoteProjectTools::Full, threads: vec![], agents: vec![remote_agent("coder", "Coder", true)],
+    };
+    attach_remote_project(&vps.host, &alfred.id, "win", "Tower", r"D:\cmd", "link-win", &"4".repeat(64), "windows", vec![project("ws-atlas", r"D:\atlas", "Atlas")]);
+    attach_remote_project(&vps.host, &alfred.id, "mac", "Studio", "/cmd", "link-mac", &"5".repeat(64), "macos", vec![project("ws-helius", "/helius", "Helius")]);
+    let ask = |id: &str, text: &str| {
+        let sent = vps.host.personal_send(&alfred.id, id, text).unwrap();
+        let a = vps.host.personal_get(&alfred.id).unwrap();
+        let out = vps.host.resolve_personal_handoff(&a, &sent.event_id, None, false).unwrap();
+        vps.host.change_assistant(&alfred.id, |a| { a.events.iter_mut().for_each(|e| e.state = EventState::Done); a.pending_handoffs.clear(); Ok(()) }).unwrap();
+        out
+    };
+    let started = |out: HandoffResolution| match out { HandoffResolution::Start { project, .. } => project.host_id, other => panic!("{other:?}") };
+    assert_eq!(started(ask("w1", "Have Coder fix the Windows build in Helius in a new thread called Fix")), "mac");
+    assert_eq!(started(ask("w2", "Have Coder fix the Windows build in Atlas in a new thread called Fix")), "win");
+    assert_eq!(started(ask("w3", "Have Coder fix the tests in Atlas on my PC in a new thread called Fix")), "win");
+    // Both were said plainly and don't fit together, so he starts nothing.
+    let HandoffResolution::Reply(text) = ask("w4", "Have Coder fix the tests in Helius on my PC in a new thread called Fix") else { panic!() };
+    assert_eq!(text, "I didn't start anything: Helius is on Studio, not Tower. Tell me which project and computer you want.");
+    // No project named: he asks instead of taking the only one on Windows.
+    let HandoffResolution::Reply(text) = ask("w5", "Have Coder fix the Windows build in a new thread called Fix") else { panic!() };
+    assert!(text.contains("Atlas") && text.contains("Helius"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_jobs_in_one_project_are_stopped_by_their_titles() {
+    let f = step5_pair("titles", RemoteProjectTools::Full);
+    for (id, title) in [("job-t1", "Fix sign-in"), ("job-t2", "Fix the search")] {
+        let mut job = f.job(id, full_ceiling_for("coder", false));
+        job.destination.new_thread = true;
+        job.destination.thread_id = None;
+        job.destination.new_thread_title = Some(title.into());
+        job.mark_sent(f.t0).unwrap();
+        f.queue(job);
+    }
+    let say = |id: &'static str, text: &'static str| {
+        let (host, aid) = (Arc::clone(&f.vps.host), f.alfred.id.clone());
+        async move {
+            let sent = host.personal_send(&aid, id, text).unwrap();
+            host.change_assistant(&aid, |a| { a.events.iter_mut().find(|e| e.id == sent.event_id).unwrap().state = EventState::Processing; Ok(()) }).unwrap();
+            let a = host.personal_get(&aid).unwrap();
+            let event = a.events.iter().find(|e| e.id == sent.event_id).unwrap().clone();
+            assert!(host.personal_handoff_human_reply(&a, &event, text).await.unwrap());
+            host.personal_get(&aid).unwrap().messages.last().unwrap().text.clone()
+        }
+    };
+    let asked = say("t-1", "stop").await;
+    assert!(asked.contains("Fix sign-in") && asked.contains("Fix the search"), "{asked}");
+    say("t-2", "stop Fix sign-in").await;
+    assert!(f.alfreds("job-t1").stop_requested_at.is_some());
+    assert!(f.alfreds("job-t2").stop_requested_at.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]

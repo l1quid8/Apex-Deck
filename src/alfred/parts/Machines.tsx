@@ -221,10 +221,13 @@ export default function Machines() {
     if (!localBackend) return Promise.resolve(false);
     const mine = ownerNow.current;
     const id = ++opSeq.current;
+    const link = savedAllowRef.current?.linkId;
     setPendingOps((all) => [...all, { id, patch }]);
     return enqueue(async () => {
       if (ownerNow.current !== mine) return false;
       try {
+        // Meant for the link shown at the time, never for one that has replaced it since.
+        if (savedAllowRef.current?.linkId !== link) throw new Error("This computer was linked again. Check the settings and try again.");
         const base = savedAllowRef.current?.projects ?? [];
         const next = applyProjectPatch(base, patch);
         const updated = await localBackend.call<MachineAllow>("personal_remote_projects_set", {
@@ -296,14 +299,12 @@ export default function Machines() {
     void enqueue(async () => {
       if (ownerNow.current !== mine) return;
       try {
-        await laneNow.current.linkThisMachineForThreads!(folder);
-        if (ownerNow.current !== mine) return;
-        const linked = await readAllow();
+        const linkId = await laneNow.current.linkThisMachineForThreads!(folder);
         if (ownerNow.current !== mine) return;
         const updated = await localBackend.call<MachineAllow>("personal_remote_projects_set", {
           assistantId: recordNow.current.id,
           assistantHostId: recordNow.current.hostId,
-          expectedLinkId: linked?.linkId ?? "",
+          expectedLinkId: linkId,
           expectedProjects: [],
           projects: picked,
         });

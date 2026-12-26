@@ -2086,3 +2086,24 @@ async fn test_17_step6_window_closed_daemon_delivers_result_to_alfred_chat_once(
     vps_accept.abort();
     vps_ep.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_starts_by_itself_once_its_settings_can_be_read_again() {
+    let vps = TempHost::new("vps-unread");
+    let pc = TempHost::new("pc-unread");
+    let alfred = vps.create_assistant("Alfred", "full");
+    let project = pc.save_workspace_and_worker("ws-unread", "apex-deck", "apex-deck");
+    let (vps_ep, vps_addr, vps_accept) = vps.start_remote().await;
+    let key = link_pc_to_vps(&vps, &vps_ep, &vps_addr, &alfred.id, &pc, &project, RemoteProjectTools::Full);
+    let (file, aside) = (pc.daemon.data.join("host-id"), pc.daemon.data.join("host-id.aside"));
+    std::fs::rename(&file, &aside).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let carrier = MachineCarrier::start(Arc::clone(&pc.daemon), CarrierConfig::direct_only(fast_timing(None)));
+    assert!(carrier.active_links().is_empty());
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&aside, &file).unwrap();
+    // No setting changes: it looks again by itself.
+    wait_until(Duration::from_secs(15), || carrier.link_status(&key.link_id).is_some_and(|s| s.sync_passes >= 1)).await;
+    carrier.shutdown().await;
+    vps_accept.abort();
+}

@@ -2283,6 +2283,8 @@ export type Command = {
   args: {
     assistantId: string;
     hostId: string;
+    /** Remove this link only; a newer one for the same machine stays. */
+    linkId?: string | null;
   };
   cmd: "personal_machine_unlink";
 } | {
@@ -5155,6 +5157,8 @@ export interface Commands {
   personal_machine_unlink: {
     assistantId: string;
     hostId: string;
+    /** Remove this link only; a newer one for the same machine stays. */
+    linkId?: string | null;
   };
   personal_memory_add: {
     assistantId: string;

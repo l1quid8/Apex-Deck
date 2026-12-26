@@ -105,6 +105,12 @@ impl Host {
                 {
                     return;
                 }
+                // Once the job has ended for the assistant, a later try here is this machine's own.
+                if remote.inbox_entry.reported_state.is_terminal()
+                    && remote.inbox_entry.run_id.as_deref() != Some(run)
+                {
+                    return;
+                }
                 let _ = self.sync_remote_task_status_to_inbox(&current);
                 let (raw, fallback) = format_remote_question_text(&current, request);
                 let worktree_path = current

@@ -167,6 +167,9 @@ struct CarrierInner {
     links: Mutex<HashMap<LinkKey, RunningLink>>,
     status: Mutex<HashMap<String, LinkStatus>>,
     reconcile_count: AtomicU64,
+    /// Failed reads of the saved links in a row, and whether another try is already waiting.
+    failed_reads: std::sync::atomic::AtomicU32,
+    retry_waiting: AtomicBool,
 }
 
 /// Live machine-link carrier supervisor attached to a daemon.
@@ -201,6 +204,8 @@ impl MachineCarrier {
             links: Mutex::new(HashMap::new()),
             status: Mutex::new(HashMap::new()),
             reconcile_count: AtomicU64::new(0),
+            failed_reads: std::sync::atomic::AtomicU32::new(0),
+            retry_waiting: AtomicBool::new(false),
         });
 
         inner.reconcile();
@@ -329,9 +334,26 @@ impl CarrierInner {
             return;
         }
         self.reconcile_count.fetch_add(1, Ordering::SeqCst);
-        let Ok(allows) = self.daemon.host.thread_link_allows() else {
-            return;
+        let allows = match self.daemon.host.thread_link_allows() {
+            Ok(allows) => allows,
+            Err(error) => {
+                // Nothing announces that the file can be read again, so look again by itself.
+                let failed = self.failed_reads.fetch_add(1, Ordering::SeqCst).min(6);
+                if !self.retry_waiting.swap(true, Ordering::SeqCst) {
+                    eprintln!("Linked machines: {error}");
+                    let weak = Arc::downgrade(self);
+                    self.runtime.spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(1 << failed)).await;
+                        if let Some(inner) = weak.upgrade() {
+                            inner.retry_waiting.store(false, Ordering::SeqCst);
+                            inner.reconcile();
+                        }
+                    });
+                }
+                return;
+            }
         };
+        self.failed_reads.store(0, Ordering::SeqCst);
         let desired: HashMap<LinkKey, (LinkSpec, Vec<AllowedRemoteProject>)> = allows
             .into_iter()
             .filter_map(spec_from_allow)

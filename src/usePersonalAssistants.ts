@@ -428,7 +428,7 @@ export class PersonalAssistantsCollection {
           folder,
           alfredEndpointId: remoteEntry?.hostEndpointId ?? "",
           alfredAddrs: remoteEntry?.addrs ?? [],
-          localName: thisMachineOs() === "linux" ? "Linux PC" : mac.name || LOCAL_HOST_NAME,
+          localName: thisMachineOs() === "linux" && (!mac.name || mac.name === LOCAL_HOST_NAME) ? "Linux PC" : mac.name || LOCAL_HOST_NAME,
           remoteName: hostName,
           assertOwner,
           assertVpsOwner,
@@ -439,6 +439,7 @@ export class PersonalAssistantsCollection {
         const current = this.rows.get(key);
         if (current?.epoch === epoch && linked.assistant.revision > current.assistant.revision) this.rows.set(key, { ...current, assistant: linked.assistant, written: ++this.clock });
         this.emit();
+        return linked.linkId;
       },
       unlinkMachine: hostId => after("personal_machine_unlink", { hostId }),
       connectors: () => call<ConnectorState[]>("personal_connectors"),

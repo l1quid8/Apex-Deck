@@ -771,6 +771,7 @@ impl AssistantTasks {
             ));
         }
         task.status = TaskStatus::Proposed;
+        let next_plan = plan_version(task) + 1;
         if let Some(data) = task
             .result_data
             .as_mut()
@@ -778,6 +779,7 @@ impl AssistantTasks {
         {
             data.insert("standingTrust".into(), serde_json::json!(false));
             data.insert("humanApproved".into(), serde_json::json!(false));
+            data.insert("planVersion".into(), serde_json::json!(next_plan));
             data.remove("standingTrustPolicy");
             data.remove("standingWorkerHash");
             data.remove("startProblem");
@@ -1114,9 +1116,11 @@ impl AssistantTasks {
         task.workers = destination.workers.clone();
         task.brief = brief;
         task.status = TaskStatus::Queued;
+        let next_plan = plan_version(task) + 1;
         let data = task.result_data.get_or_insert_with(||serde_json::json!({}));
         data["humanApproved"] = serde_json::json!(true);
         terms(data);
+        data["planVersion"] = serde_json::json!(next_plan);
         task.mode = serde_json::from_value(data["mode"].clone()).unwrap_or(task.mode);
         task.updated_at_ms = now_ms();
         task.revision += 1;
@@ -1785,6 +1789,12 @@ pub(crate) fn stop_can_retry(task: &AssistantTask) -> bool {
 }
 
 pub(crate) const DELETED_TASK: &str = "Restore this deleted task before acting.";
+
+/// Which saved plan a waiting job stands for: it moves each time the job goes back to being a
+/// proposal or is approved, so a start prepared for an earlier plan can be told apart.
+pub(crate) fn plan_version(task: &AssistantTask) -> u64 {
+    task.result_data.as_ref().and_then(|data| data["planVersion"].as_u64()).unwrap_or(0)
+}
 
 pub(crate) fn is_deleted(task: &AssistantTask) -> bool {
     task.result_data.as_ref().is_some_and(|data| data["deletedAtMs"].is_number())

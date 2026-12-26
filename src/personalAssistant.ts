@@ -218,7 +218,8 @@ export type PersonalLane = {
   /** Let the assistant run commands on this Mac, in one folder, while Deck is open here. */
   linkThisMac?(folder: string): Promise<void>;
   /** Link this machine for Alfred threads in the brief's order (key -> remote link -> local allow, with rollback). */
-  linkThisMachineForThreads?(folder: string): Promise<void>;
+  /** Resolves to the id of the link it made, so what follows only touches that one. */
+  linkThisMachineForThreads?(folder: string): Promise<string>;
   /** Set when either this machine or the assistant's host lacks `personal_machine_threads_v1`. */
   machineThreadsProblem?: string;
   /** When each linked machine was last heard from, by host id. Newer than `assistant.machines`, which doesn't redraw for it. */
@@ -391,7 +392,7 @@ export async function linkThisMachineForThreadsOn({
   } catch (error) {
     try {
       assertVpsOwner();
-      await vps.call("personal_machine_unlink", { assistantId, hostId: localHostId });
+      await vps.call("personal_machine_unlink", { assistantId, hostId: localHostId, linkId: key.linkId });
     } catch {
       // Preserve the original local refusal or owner-change error.
     }

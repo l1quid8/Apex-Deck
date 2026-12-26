@@ -31,6 +31,9 @@ pub const REMOTE_JOB_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 /// Beyond this bound neither end trusts the other's clock for first-time acceptance
 /// or post-expiry acceptance claims.
 pub const MAX_CLOCK_SKEW_MS: u64 = 5 * 60 * 1000;
+/// How long a job that was handed over and never heard of again keeps its share of the daily
+/// limit. A machine that comes back sooner settles it.
+const UNKNOWN_OUTCOME_HOLD_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 /// A linked machine counts as online if it synced within the last 20 seconds.
 pub const MACHINE_ONLINE_WINDOW_MS: u64 = 20_000;
@@ -468,7 +471,9 @@ impl AlfredCeiling {
             && !assistant.paused
             && assistant.archived_at.is_none()
             // Starting work on the Always ask list stays a proposal, here as on Alfred's own machine.
-            && !crate::alfred::policy::holds(assistant, crate::alfred::policy::Ask::Work);
+            && !crate::alfred::policy::holds(assistant, crate::alfred::policy::Ask::Work)
+            // No worker asks before each file it reads, so a person has to start the job.
+            && !crate::alfred::policy::holds(assistant, crate::alfred::policy::Ask::Reading);
         let allowed_endpoints = if assistant.privacy.allowed_endpoints.is_empty() {
             None
         } else {
@@ -541,7 +546,10 @@ impl AlfredCeiling {
     /// ceiling AND Full on the remote machine's project, with Alfred not paused.
     pub fn may_auto_start(&self, machine_tools: RemoteProjectTools, alfred_paused: bool) -> bool {
         self.auto_start
-            && self.always_ask.is_some()
+            && self
+                .always_ask
+                .as_ref()
+                .is_some_and(|asks| !asks.contains(&crate::alfred::policy::Ask::Reading))
             && machine_tools == RemoteProjectTools::Full
             && !alfred_paused
     }
@@ -690,6 +698,9 @@ pub struct RemoteJob {
     /// Local day start on Alfred's host when budget was reserved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_day: Option<u64>,
+    /// The later day this job ended on, when it ran past the day it was reserved on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_day: Option<u64>,
     /// Actual reported cost from the remote machine once settled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_cost_micros: Option<u64>,
@@ -784,6 +795,7 @@ impl RemoteJob {
             stop_confirmed_at: None,
             ceiling: input.ceiling,
             budget_day: input.budget_day,
+            settled_day: None,
             reported_cost_micros: None,
             unknown_cost_turns: 0,
             machine_status: None,
@@ -900,6 +912,27 @@ impl RemoteJob {
             && self.brief == brief
             && self.destination == *destination
             && self.mode == mode
+    }
+
+    /// It was handed over, and nobody has said since whether it started.
+    pub fn outcome_unknown(&self) -> bool {
+        self.state == RemoteJobState::Expired
+            && self.sent_at.is_some()
+            && self.accepted_at.is_none()
+            && self.stop_confirmed_at.is_none()
+    }
+
+    /// Whether this job counts against the daily limit on `day`. One that hasn't ended
+    /// holds its share every day until it does, because it can still spend it.
+    fn counts_on(&self, day: u64) -> bool {
+        let Some(reserved) = self.budget_day else { return false };
+        if self.settled_day.unwrap_or(reserved) == day {
+            return true;
+        }
+        reserved < day
+            && (!self.state.is_terminal()
+                || (self.outcome_unknown()
+                    && day < self.expires_at.saturating_add(UNKNOWN_OUTCOME_HOLD_MS)))
     }
 
     /// Whether a transition from `self.state` to `next` is valid.
@@ -1260,12 +1293,13 @@ pub fn remote_budget_committed(
     assistant
         .remote_jobs
         .iter()
-        .filter(|job| exclude_job_id != Some(job.id.as_str()) && job.budget_day == Some(day))
+        .filter(|job| exclude_job_id != Some(job.id.as_str()) && job.counts_on(day))
         .map(|job| {
             if matches!(
                 job.state,
                 RemoteJobState::Cancelled | RemoteJobState::Expired | RemoteJobState::Refused
-            ) {
+            ) && !job.outcome_unknown()
+            {
                 return 0;
             }
             if matches!(job.state, RemoteJobState::Stopped | RemoteJobState::Settled)
@@ -1541,7 +1575,21 @@ pub(crate) fn remote_job_expired_line(
 ) -> String {
     let title = remote_job_title(assistant, job);
     let place = machine_phrase(machine_name);
+    if job.outcome_unknown() {
+        return format!("I sent **{title}** to {place} but never heard whether it started. Check Deck there before you ask for it again.");
+    }
     format!("**{title}** waited 24 hours for {place}, so I didn't start it. Want me to try again?")
+}
+
+/// The machine came back and confirmed that a job it was sent never started.
+fn remote_job_never_started_line(
+    assistant: &PersonalAssistant,
+    job: &RemoteJob,
+    machine_name: &str,
+) -> String {
+    let title = remote_job_title(assistant, job);
+    let place = machine_phrase(machine_name);
+    format!("**{title}** never started on {place}. Want me to try again?")
 }
 
 /// Notice wording for `alfred::interruptions::remote_job_report`.
@@ -1650,6 +1698,61 @@ fn tell_refused(assistant: &mut PersonalAssistant, job_id: &str, machine: &str, 
     )
 }
 
+/// Apply the stops a machine confirmed, ONLY for this link's own jobs. An id that is unknown
+/// or belongs elsewhere is ignored without failing the sync or leaking ownership. A job in
+/// `held` has a status still to be judged, so its stop is confirmed on a later sync.
+#[allow(clippy::too_many_arguments)]
+fn apply_stop_confirmations(
+    assistant: &mut PersonalAssistant,
+    link_id: &str,
+    host_id: &str,
+    machine: &str,
+    confirmed: &[String],
+    held: &BTreeSet<String>,
+    acked: &mut Vec<String>,
+    at: u64,
+) -> bool {
+    let mut wake = false;
+    for stop_id in confirmed.iter().filter(|id| !held.contains(*id)) {
+        if !acked.contains(stop_id) {
+            acked.push(stop_id.clone());
+        }
+        let Some(job) = assistant
+            .remote_jobs
+            .iter_mut()
+            .find(|j| j.id == *stop_id && j.link_id == link_id && j.host_id == host_id)
+        else {
+            continue;
+        };
+        if job.outcome_unknown() {
+            job.stop_confirmed_at = Some(at);
+            if job.stop_requested_at.is_some() {
+                wake |= tell_stopped(assistant, link_id, stop_id, machine, at);
+                continue;
+            }
+            let (id, source) = (job.id.clone(), job.source_event_id.clone());
+            let Some(job) = assistant.remote_jobs.iter().find(|j| j.id == id) else { continue };
+            let text = remote_job_never_started_line(assistant, job, machine);
+            assistant.post("assistant", "update", text.clone(), Some(id.clone()), Some(source), at);
+            wake |= crate::personal_worker::notify::notify(
+                assistant,
+                text,
+                Some(id.clone()),
+                false,
+                format!("remote-never-started:{id}"),
+                at,
+            );
+        } else if job.stop_requested_at.is_some() {
+            job.stop_confirmed_at.get_or_insert(at);
+            if job.state == RemoteJobState::Sent {
+                job.state = RemoteJobState::Stopped;
+                wake |= tell_stopped(assistant, link_id, stop_id, machine, at);
+            }
+        }
+    }
+    wake
+}
+
 /// Confirm once in the conversation that a requested stop completed on the remote machine.
 /// Guarded by `delegated_result_receipts` so repeated syncs and restarts never repost it.
 fn tell_stopped(
@@ -1742,6 +1845,14 @@ pub(crate) fn settle_remote_jobs_for_unlinked_host(
     keep_link_id: Option<&str>,
     at: u64,
 ) {
+    // Nobody is left to say what became of these.
+    for job in assistant.remote_jobs.iter_mut().filter(|job| {
+        job.host_id == host_id
+            && job.outcome_unknown()
+            && keep_link_id.is_none_or(|keep| job.link_id != keep)
+    }) {
+        job.stop_confirmed_at = Some(at);
+    }
     for job in assistant.remote_jobs.iter_mut().filter(|job| {
         job.host_id == host_id
             && !job.state.is_terminal()
@@ -2472,7 +2583,7 @@ fn thread_belongs_to_project(saved: &crate::storage::SavedRoom, project: &Projec
 }
 
 /// Whether one folder is the other or holds it.
-fn folders_overlap(a: &str, b: &str) -> bool {
+pub(crate) fn folders_overlap(a: &str, b: &str) -> bool {
     let full = |p: &str| {
         std::path::Path::new(p).canonicalize().unwrap_or_else(|_| std::path::PathBuf::from(p))
     };
@@ -3129,35 +3240,12 @@ impl Host {
             // Enforce 24-hour expiry on Waiting and Sent jobs before offering or processing reports.
             expire_remote_jobs(assistant, now_ms);
 
+            let today = assistant.local_day_start(now_ms);
+
             // Check clock skew against Alfred's authoritative wall clock.
             let clock_skew_bad = request
                 .clock_ms
                 .is_some_and(|peer| peer.abs_diff(now_ms) > MAX_CLOCK_SKEW_MS);
-
-            // Apply stop confirmations ONLY for this link's own jobs; ignore any stop id
-            // that is unknown or belongs elsewhere without failing the sync or leaking ownership.
-            let mut acked_stop_ids: Vec<String> = Vec::new();
-            let mut seen_acked_stops: BTreeSet<String> = BTreeSet::new();
-            let mut stopped_to_tell: Vec<String> = Vec::new();
-            for stop_id in &request.confirmed_stop_ids {
-                if seen_acked_stops.insert(stop_id.clone()) {
-                    acked_stop_ids.push(stop_id.clone());
-                }
-                if let Some(job) = assistant.remote_jobs.iter_mut().find(|j| {
-                    j.id == *stop_id && j.link_id == link_id && j.host_id == link_host_id
-                }) {
-                    if job.stop_requested_at.is_some() {
-                        job.stop_confirmed_at.get_or_insert(now_ms);
-                        if job.state == RemoteJobState::Sent {
-                            job.state = RemoteJobState::Stopped;
-                            stopped_to_tell.push(job.id.clone());
-                        }
-                    }
-                }
-            }
-            for id in stopped_to_tell {
-                wake_personal |= tell_stopped(assistant, link_id, &id, &link_name, now_ms);
-            }
 
             // Apply reports one by one, processing Status snapshots ahead of Result/Question
             // receipts so reordered reports in the same pass still see updated thread/run ids.
@@ -3174,7 +3262,29 @@ impl Host {
             // A status held back for clock skew holds that job's receipts too: judged against
             // the old status they would be refused for good.
             let mut held_jobs: BTreeSet<String> = BTreeSet::new();
-            for report in status_reports.into_iter().chain(receipt_reports) {
+            let caught_up = status_reports.is_empty() && receipt_reports.is_empty();
+            let mut acked_stop_ids: Vec<String> = Vec::new();
+            for report in status_reports
+                .into_iter()
+                .map(Some)
+                .chain(std::iter::once(None))
+                .chain(receipt_reports.into_iter().map(Some))
+            {
+                // Between the statuses and the receipts: how a job really ended always
+                // counts before a bare "stopped".
+                let Some(report) = report else {
+                    wake_personal |= apply_stop_confirmations(
+                        assistant,
+                        link_id,
+                        &link_host_id,
+                        &link_name,
+                        &request.confirmed_stop_ids,
+                        &held_jobs,
+                        &mut acked_stop_ids,
+                        now_ms,
+                    );
+                    continue;
+                };
                 if !matches!(report, MachineSyncReport::Status { .. }) && held_jobs.contains(report.job_id()) {
                     continue;
                 }
@@ -3234,6 +3344,9 @@ impl Host {
                         let was_ended = job.state.is_terminal();
                         match job.apply_status_update(update) {
                             Ok(_) => {
+                                if !was_ended && job.state.is_terminal() && job.budget_day.is_some_and(|day| day < today) {
+                                    job.settled_day = Some(today);
+                                }
                                 confirmed_report_ids.push(report_id);
                                 if !was_refused && job.state == RemoteJobState::Refused && job.stop_requested_at.is_none() {
                                     let id = job.id.clone();
@@ -3439,14 +3552,17 @@ impl Host {
             let mut more_stops = false;
 
             for job in &assistant.remote_jobs {
-                if job.link_id != link_id || job.host_id != link_host_id || job.state.is_terminal() {
+                if job.link_id != link_id || job.host_id != link_host_id {
                     continue;
                 }
-                let Some(stop_at) = job.stop_requested_at else {
+                // Once the machine has nothing left to report, a job it never mentioned can
+                // be called off for good. Its answer settles what became of it.
+                let unheard = caught_up && job.outcome_unknown();
+                let Some(stop_at) = job.stop_requested_at.or(unheard.then_some(job.expires_at)) else {
                     continue;
                 };
                 if job.stop_confirmed_at.is_some()
-                    || !matches!(job.state, RemoteJobState::Sent | RemoteJobState::Accepted)
+                    || !(unheard || matches!(job.state, RemoteJobState::Sent | RemoteJobState::Accepted))
                 {
                     continue;
                 }
@@ -3484,6 +3600,14 @@ impl Host {
                         continue;
                     }
                     if job.state == RemoteJobState::Waiting && alfred_paused {
+                        continue;
+                    }
+                    // What a running reply or helper costs isn't known yet, so nothing new
+                    // is promised from the daily limit until it is.
+                    if job.state == RemoteJobState::Waiting
+                        && assistant.budget.daily_limit_micros.is_some()
+                        && crate::assistant_delegation::personal_cost_inflight(assistant, None)
+                    {
                         continue;
                     }
                     // Every other job still counts here, so two machines never get the same money.
@@ -3647,6 +3771,7 @@ impl Host {
             }
         }
         inbox_changed |= prune_remote_inbox(&mut inbox, now_ms);
+        inbox_changed |= drop_receipts_outside_projects(&mut inbox, link_id, &allow.projects);
         if inbox_changed {
             self.store().save_personal_remote_inbox(&inbox)?;
         }
@@ -3707,7 +3832,18 @@ impl Host {
             })
             .map(|s| s.job_id.clone())
             .collect();
-        for stop_id in &unconfirmed_stops {
+        // How a stopped job ended goes with its stop or before it, never after.
+        let status_waiting: BTreeSet<String> = inbox
+            .jobs
+            .iter()
+            .filter(|j| {
+                j.link_id == link_id
+                    && j.revision > j.confirmed_revision.max(j.rejected_revision)
+                    && unconfirmed_stops.contains(&j.job_id)
+            })
+            .map(|j| j.job_id.clone())
+            .collect();
+        for stop_id in unconfirmed_stops.iter().filter(|id| !status_waiting.contains(*id)) {
             if request.confirmed_stop_ids.len() >= MAX_SYNC_CONFIRMED_IDS {
                 has_more = true;
                 break;
@@ -3807,6 +3943,22 @@ impl Host {
             }
             used_bytes = used_bytes.saturating_add(item_bytes);
             request.reports.push(report);
+        }
+
+        for stop_id in &status_waiting {
+            let sent = request.reports.iter().any(|r| {
+                matches!(r, MachineSyncReport::Status { .. }) && r.job_id() == stop_id
+            });
+            let extra = json_byte_len(stop_id) + 24;
+            if sent
+                && request.confirmed_stop_ids.len() < MAX_SYNC_CONFIRMED_IDS
+                && used_bytes.saturating_add(extra) <= MACHINE_SYNC_JSON_BUDGET
+            {
+                used_bytes = used_bytes.saturating_add(extra);
+                request.confirmed_stop_ids.push(stop_id.clone());
+            } else {
+                has_more = true;
+            }
         }
 
         // Exact final check so serialized JSON never exceeds `MACHINE_SYNC_JSON_BUDGET`.
@@ -4953,17 +5105,13 @@ impl Host {
     }
 
     /// Item F + Item D check when a person presses Start (`approve`) on a remote proposal.
-    pub(crate) fn check_remote_approval_allowed(
+    /// The caller holds `machine_lock` until the approval is saved.
+    pub(crate) fn check_remote_approval_allowed_held(
         &self,
         task: &crate::assistant_tasks::AssistantTask,
         mode: TaskMode,
         profiles: &[apex_core::ParticipantConfig],
     ) -> Result<(), DelegationBlock> {
-        let _guard = self
-            .personal_remote
-            .machine_lock
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
         let DelegatedOwner::Remote(remote) = self.resolve_task_owner_in(None, task)? else {
             return Ok(());
         };
@@ -6402,7 +6550,15 @@ impl Host {
                     workspace_id: entry.workspace_id,
                     cwd: entry.cwd,
                 };
-                let checked = self.validate_project_identity(candidate)?;
+                // Something already allowed that stays the same or gets stricter needs no new
+                // look at its folder, so a missing drive never blocks turning another one off.
+                // Every job checks the folder again before it starts.
+                let kept = existing.projects.iter().any(|p| {
+                    p.workspace_id == candidate.workspace_id
+                        && p.cwd == candidate.cwd
+                        && (p.tools == entry.tools || entry.tools == RemoteProjectTools::Ask)
+                });
+                let checked = if kept { candidate } else { self.validate_project_identity(candidate)? };
                 if validated
                     .iter()
                     .any(|p| p.workspace_id == checked.workspace_id || p.cwd == checked.cwd)
@@ -6438,6 +6594,12 @@ impl Host {
             updated.projects = validated;
             let out = updated.clone();
             self.store().save_personal_machine(&allows)?;
+            // Reports still waiting from a project just turned off never leave this machine.
+            if let Some(mut inbox) = self.store().personal_remote_inbox()? {
+                if drop_receipts_outside_projects(&mut inbox, &out.link_id, &out.projects) {
+                    self.store().save_personal_remote_inbox(&inbox)?;
+                }
+            }
             out
         };
         self.notify_machine_change(MachineChange::LocalAllowChanged);
@@ -6560,6 +6722,28 @@ impl Host {
             Ok((job.clone(), settled))
         })
     }
+}
+
+/// What a worker wrote leaves this machine only while its project is still turned on here.
+fn drop_receipts_outside_projects(
+    inbox: &mut PersonalRemoteInbox,
+    link_id: &str,
+    projects: &[AllowedRemoteProject],
+) -> bool {
+    let before = inbox.pending_receipts.len();
+    let jobs = &inbox.jobs;
+    inbox.pending_receipts.retain(|pending| {
+        pending.link_id != link_id
+            || jobs
+                .iter()
+                .find(|j| j.link_id == link_id && j.job_id == pending.report.job_id())
+                .is_some_and(|j| {
+                    projects
+                        .iter()
+                        .any(|p| p.workspace_id == j.project.workspace_id && p.cwd == j.project.cwd)
+                })
+    });
+    inbox.pending_receipts.len() != before
 }
 
 fn apply_confirmed_report_ids(

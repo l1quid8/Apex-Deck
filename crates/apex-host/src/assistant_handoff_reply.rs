@@ -108,6 +108,12 @@ pub(crate) fn names_job(named: &str, project: &str, machine: &str) -> bool {
         .any(|label| !label.is_empty() && label == named)
 }
 
+/// Whether `named` is all of this job's own title.
+pub(crate) fn is_label(named: &str, title: &str) -> bool {
+    let title = normalize(title);
+    !title.is_empty() && title == named
+}
+
 #[cfg(test)]
 mod tests {
     use super::{classify_plain_reply, normalize, PlainReply};

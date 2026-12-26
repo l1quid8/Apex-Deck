@@ -523,11 +523,19 @@ impl crate::Host {
     }
 
     pub fn personal_machine_unlink(&self, id: &str, host_id: &str) -> Result<Changed, String> {
+        self.personal_machine_unlink_link(id, host_id, None)
+    }
+
+    /// With `link_id`, only that link is removed: undoing a failed link never takes a newer one with it.
+    pub fn personal_machine_unlink_link(&self, id: &str, host_id: &str, link_id: Option<&str>) -> Result<Changed, String> {
         let removed_links = {
             let mut lock_state = self.personal_remote.machine_lock.lock().unwrap_or_else(|p| p.into_inner());
             let mut removed: Vec<(String, Option<String>)> = Vec::new();
             self.change_assistant(id, |assistant| {
                 let before = assistant.machines.len();
+                if link_id.is_some_and(|only| !assistant.machines.iter().any(|m| m.host_id == host_id && m.link_id.as_deref() == Some(only))) {
+                    return Err("That link was already replaced or removed.".into());
+                }
                 for m in assistant.machines.iter().filter(|m| m.host_id == host_id) {
                     if let Some(lid) = m.link_id.as_ref() {
                         removed.push((lid.clone(), m.carrier_id.clone()));

@@ -159,7 +159,7 @@ pub(crate) fn standing_worker_hash(profiles: &[apex_core::ParticipantConfig], mo
 }
 
 /// A model call whose cost isn't in the ledger yet.
-fn personal_cost_inflight(assistant: &PersonalAssistant, returned_event: Option<&str>) -> bool {
+pub(crate) fn personal_cost_inflight(assistant: &PersonalAssistant, returned_event: Option<&str>) -> bool {
     assistant.events.iter().any(|event|event.state==crate::personal::EventState::Processing&&Some(event.id.as_str())!=returned_event)
         || assistant.tasks.iter().any(|task|task.kind==crate::personal::TaskKind::Helper&&task.status==crate::personal::TaskStatus::Running)
 }
@@ -708,6 +708,15 @@ impl crate::host::Host {
 
     pub(crate) fn validate_delegated_task(&self, task: &crate::assistant_tasks::AssistantTask, require_running: bool) -> Result<(), String> {
         self.validate_delegated_task_typed(task, require_running).map_err(|b| b.message())
+    }
+
+    /// `validate_delegated_task` for a job from another machine, by a caller that holds
+    /// `machine_lock` and keeps it until the change it checked for is saved.
+    pub(crate) fn validate_remote_task_held(&self, task: &crate::assistant_tasks::AssistantTask) -> Result<(), String> {
+        let Some(lineage) = &task.lineage else { return Ok(()); };
+        self.resolve_task_owner_in(None, task)
+            .and_then(|owner| self.check_delegated_task(&owner, lineage, Some(task), true))
+            .map_err(|b| b.message())
     }
 
     pub(crate) fn validate_delegated_task_typed(&self, task: &crate::assistant_tasks::AssistantTask, require_running: bool) -> Result<(), DelegationBlock> {

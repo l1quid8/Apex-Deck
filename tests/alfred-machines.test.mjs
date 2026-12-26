@@ -229,6 +229,7 @@ function makeHarness({
         alfredEndpointId: 'a'.repeat(64),
         projects: [],
       };
+      return 'link-new';
     },
     unlinkMachine: async (hostId) => {
       hostCalls.push(['unlinkMachine', hostId]);
@@ -717,4 +718,21 @@ test('Settings can turn an assistant off on this computer while its own computer
     assert.deepEqual(calls[1], ['personal_machine_disallow', { assistantId: 'alfred-1', assistantHostId: 'vps-host' }]);
     assert.equal(textOf(show()), '');
   } finally { renderer.unmount(); }
+});
+
+test('a draft goes only to the link it was made with, even when another window links in between', async () => {
+  const sets = [];
+  const h = makeHarness({
+    onLinkThreads: async () => { h.setCurrentAllow({ ...linkedAllow([]), linkId: 'link-of-another-window' }); return 'link-mine'; },
+    onProjectsSet: async (args) => { sets.push(args); throw new Error('These settings changed in another window. Check them and try again.'); },
+  });
+  try {
+    let tree = await h.mount();
+    nodes(tree).find((n) => n.type === 'input' && n.props['aria-label'] === 'Allow web-app').props.onChange({ target: { checked: true } });
+    tree = h.render();
+    nodes(tree).find((n) => n.type === 'button' && textOf(n).includes('Link this PC')).props.onClick();
+    for (let i = 0; i < 6; i++) await tick();
+    assert.deepEqual(sets.map((s) => s.expectedLinkId), ['link-mine']);
+    assert.match(h.said.at(-1).text, /changed in another window/);
+  } finally { h.unmount(); }
 });

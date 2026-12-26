@@ -788,11 +788,14 @@ impl crate::Host {
         let mut remote_jobs=assistant.remote_jobs.iter().filter(|j|!j.state.is_terminal() && j.stop_requested_at.is_none()).cloned().collect::<Vec<_>>();
         let stopping_remote_jobs=assistant.remote_jobs.iter().filter(|j|!j.state.is_terminal() && j.stop_requested_at.is_some()).cloned().collect::<Vec<_>>();
         let task_project=|task:&crate::assistant_tasks::AssistantTask|task.lineage.as_ref().map(|l|self.delegation_project(&l.project)).unwrap_or_else(||task.owner.workspace_id.clone());
+        let task_title=|task:&crate::assistant_tasks::AssistantTask|task.destination.as_ref().filter(|d|d.new_thread).and_then(|d|d.new_thread_title.clone())
+            .filter(|t|!t.trim().is_empty()).unwrap_or_else(||crate::personal_remote::clean_job_title(&task.original_request));
         // "Stop Helius on Studio Mac" picks one of several running jobs.
         if let Some(named)=(kind==PlainReply::Other).then(||crate::assistant_handoff_reply::named_stop(text)).flatten() {
             use crate::assistant_handoff_reply::names_job;
-            let here=tasks.iter().filter(|t|names_job(&named,&task_project(t),"this machine")).cloned().collect::<Vec<_>>();
-            let there=remote_jobs.iter().filter(|j|names_job(&named,&crate::personal_remote::remote_project_label(assistant,&j.project),&crate::personal_remote::remote_machine_name(assistant,&j.host_id))).cloned().collect::<Vec<_>>();
+            use crate::assistant_handoff_reply::is_label;
+            let here=tasks.iter().filter(|t|names_job(&named,&task_project(t),"this machine")||is_label(&named,&task_title(t))).cloned().collect::<Vec<_>>();
+            let there=remote_jobs.iter().filter(|j|names_job(&named,&crate::personal_remote::remote_project_label(assistant,&j.project),&crate::personal_remote::remote_machine_name(assistant,&j.host_id))||is_label(&named,&crate::personal_remote::remote_job_title(assistant,j))).cloned().collect::<Vec<_>>();
             if !there.is_empty() || (!here.is_empty() && !remote_jobs.is_empty()) {
                 kind=PlainReply::Stop;
                 tasks=here;
@@ -825,13 +828,16 @@ impl crate::Host {
                 } else {
                     let mut labels=Vec::with_capacity(active_count);
                     for task in &tasks {
-                        labels.push(format!("{} on this machine",task_project(task)));
+                        labels.push((format!("{} on this machine",task_project(task)),task_title(task)));
                     }
                     for job in &remote_jobs {
                         let proj=crate::personal_remote::remote_project_label(assistant,&job.project);
                         let machine=crate::personal_remote::remote_machine_name(assistant,&job.host_id);
-                        labels.push(format!("{proj} on {machine}"));
+                        labels.push((format!("{proj} on {machine}"),crate::personal_remote::remote_job_title(assistant,job)));
                     }
+                    // Two jobs in one place go by what each is called.
+                    let places=labels.iter().map(|(place,_)|place.clone()).collect::<Vec<_>>();
+                    let labels=labels.into_iter().map(|(place,title)|if places.iter().filter(|p|**p==place).count()>1 {title} else {place}).collect::<Vec<_>>();
                     Some(format!("Choose which task you mean before stopping or continuing it ({}). To stop one, say \"stop\" and its name, like \"stop {}\".",labels.join(", "),labels.last().map(String::as_str).unwrap_or_default()))
                 }
             }

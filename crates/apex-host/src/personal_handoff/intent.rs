@@ -463,6 +463,37 @@ pub fn machine_pick(text: &str, machines: &[MachineCandidate]) -> MachineChoice 
     }
 }
 
+/// True when the only sign of a machine is a word like "Windows" that may just as well be
+/// about the work ("fix the Windows build", "the Mac version crashes") as about where to do it.
+pub fn machine_cue_is_loose(text: &str, machines: &[MachineCandidate]) -> bool {
+    let folded = fold(text);
+    if !matched_machine_names(&folded, machines).is_empty() {
+        return false;
+    }
+    const SUBJECT: [&str; 12] = [
+        "build", "builds", "version", "installer", "app", "release", "test", "tests", "bug", "crash", "port", "support",
+    ];
+    let next_word = |end: usize| {
+        folded[end..]
+            .split(|c: char| !c.is_alphanumeric())
+            .find(|w| !w.is_empty())
+            .unwrap_or("")
+            .to_owned()
+    };
+    ["windows", "pc", "mac", "macbook", "laptop"].iter().all(|cue| {
+        phrase_spans(&folded, cue).into_iter().all(|(start, end)| {
+            let next = next_word(end);
+            if folded[..start].ends_with("my ") && !SUBJECT.contains(&next.as_str()) {
+                return false;
+            }
+            if *cue == "windows" {
+                return !matches!(next.as_str(), "machine" | "pc" | "computer" | "laptop" | "box");
+            }
+            SUBJECT.contains(&next.as_str())
+        })
+    })
+}
+
 /// True when `text` unambiguously names `host_id` in the context of ALL linked `machines`
 /// (and `local_host_id` for this server). Generic OS cues ("Mac", "laptop", "PC") only
 /// identify a specific linked machine when it is the ONLY machine with that OS.

@@ -418,8 +418,37 @@ impl crate::Host {
 
         // Resolve the person's machine choice against ALL candidates BEFORE
         // admitting any job.
-        let machine_choice = intent::machine_pick(&text, &choices.machines);
+        let mut machine_choice = intent::machine_pick(&text, &choices.machines);
         let wants_local = !choices.machines.is_empty() && intent::picks_local_machine(&text, false);
+        // The project you named decides, wherever it is. "Windows" or "Mac" beside it may
+        // only be what the work is about, and never sends the job to another project.
+        let named: Vec<ProjectRef> = intent::project_picks(&text, &choices.project_names())
+            .iter()
+            .filter_map(|key| choices.project_by_key(key))
+            .collect();
+        let named_on = |host: &str| named.iter().any(|p| p.host_id == host);
+        if !wants_local && intent::machine_cue_is_loose(&text, &choices.machines) {
+            let keep = match &machine_choice {
+                MachineChoice::One(host) => named_on(host),
+                _ => named.len() != 1,
+            };
+            if !keep {
+                machine_choice = MachineChoice::None;
+            }
+        }
+        let asked_for = match (&machine_choice, wants_local) {
+            (MachineChoice::One(host), false) => Some(host.as_str()),
+            (MachineChoice::None, true) => Some(choices.host_id.as_str()),
+            _ => None,
+        };
+        if let (Some(host), Some(project)) = (asked_for.filter(|host| !named_on(host)), named.first()) {
+            return Ok(HandoffResolution::Reply(format!(
+                "I didn't start anything: {} is on {}, not {}. Tell me which project and computer you want.",
+                choices.project_label(project),
+                choices.machine_name(&project.host_id),
+                choices.machine_name(host),
+            )));
+        }
         let mut ambiguity_question: Option<String> = None;
         let host_filter: Option<&str> = match (&machine_choice, wants_local) {
             (MachineChoice::Ambiguous(names), false) => {
