@@ -1,35 +1,35 @@
-# Temporary: finds out why the first program an agent test starts is killed on a Mac.
-name: measure-mac-first-program
-on:
-  push:
-    branches: [measure/mac-first-program]
-concurrency:
-  group: measure-mac
-  cancel-in-progress: true
-permissions:
-  contents: read
+name: measure
+on: { push: { branches: ["measure/**"] } }
+permissions: { contents: read }
 jobs:
-  mac:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, macos-26]
+  whole:
+    strategy: { fail-fast: false, matrix: { os: [macos-latest, macos-26], threads: [6, 14] } }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
-      - run: sw_vers; sysctl -n machdep.cpu.brand_string hw.ncpu
-      - run: cargo test --locked -p apex-adapters --test adapters --no-run --message-format=json | tee /tmp/out.json | tail -1; grep -o '"executable":"[^"]*adapters-[^"]*"' /tmp/out.json | tail -1 | cut -d'"' -f4 > /tmp/bin
-      - name: Same file again and again
-        run: |
-          bin=$(cat /tmp/bin); bad=0
-          for i in $(seq 1 150); do "$bin" --exact a_planning_claude_asks_before_it_starts_the_work > /tmp/run.log 2>&1 || { bad=$((bad+1)); grep -aE "FAILED|SIGKILL|signal" /tmp/run.log | head -5; }; done
-          echo "same file: $bad of 150 runs failed"
-      - name: A fresh copy each time, as after a build
-        run: |
-          bin=$(cat /tmp/bin); bad=0
-          for i in $(seq 1 150); do cp "$bin" "$bin-$i"; printf x$i > /tmp/m; codesign -f -s - -i "t$i" "$bin-$i" 2>/dev/null; "$bin-$i" --exact a_planning_claude_asks_before_it_starts_the_work > /tmp/run.log 2>&1 || { bad=$((bad+1)); grep -aE "FAILED|SIGKILL|signal" /tmp/run.log | head -5; }; rm "$bin-$i"; done
-          echo "fresh copy: $bad of 150 runs failed"
-      - name: What the Mac says about it
-        if: always()
-        run: log show --last 20m --style compact --predicate 'eventMessage CONTAINS "SIGKILL" OR eventMessage CONTAINS "Code Signature" OR eventMessage CONTAINS[c] "killed"' 2>/dev/null | grep -v "logd\|Filtering" | tail -40
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          cargo test --locked -p apex-adapters --test adapters --no-run
+          bin=$(ls -t target/debug/deps/adapters-* | grep -v '\.' | head -1)
+          fail=0
+          end=$((SECONDS+420)); n=0
+          while [ $SECONDS -lt $end ]; do
+            n=$((n+1))
+            (cd crates/apex-adapters && "../../$bin" --test-threads ${{ matrix.threads }} a_ api_ claude_ > /tmp/out 2>&1) || {
+              fail=$((fail+1))
+              if [ $fail -le 5 ]; then grep -E "FAILED|panicked|Err\` value|SIGKILL" /tmp/out | head -12; fi
+            }
+          done
+          echo "RUNS $n FAILED $fail"
+          sleep 5
+          for r in $(ls -t ~/Library/Logs/DiagnosticReports/*.ips /Library/Logs/DiagnosticReports/*.ips 2>/dev/null | head -4); do
+            echo "== $r"; python3 - "$r" <<'P'
+          import json,sys
+          t=open(sys.argv[1]).read().split('\n',1)[1]; d=json.loads(t)
+          print({k:d.get(k) for k in('procName','procPath','exception','termination','parentProc')})
+          for th in d.get('threads',[]):
+              if th.get('triggered'): print([ (f.get('symbol'),d['usedImages'][f['imageIndex']].get('name')) for f in th['frames'][:14]])
+          P
+          done
