@@ -161,7 +161,8 @@ import { messageAtOrigin, originRef, type ParentThread, parseOriginRef, placeSub
 import { ParentThreadLink, SubThreadLinks } from "./SubThreadLinks";
 import { checkingImages, imageInputNotice } from "./imageInput";
 import { attachedAudio, attachedImages, attachedVideos, attachmentName, isImage, replyAudio, replyImages, replyVideos, withAttachments, type Attachment } from "./attachments";
-import { mediaKind, priceLabel } from "./media";
+import { keptMedia, mediaKind, priceLabel, unknownModel } from "./media";
+import { atAddress, keyHomes, keyNameOf, providerAt, withKeyHome, type KeyHome } from "./keyHome";
 import { mediaSendsFor, missingPicture, priceSend, sourceKey } from "./mediaPrice";
 import { ModelMetricPills } from "./ModelMetricPills";
 import { METRICS_CAPABILITY, metricsRequest } from "./modelMetrics.ts";
@@ -477,6 +478,8 @@ interface Draft {
   speed?: Speed | "";
   baseUrl: string;
   keyEnv: string;
+  /** The key name the form came with or last used, and the provider it is for. */
+  keyHome?: KeyHome;
   /** A key typed into the form and not yet saved. Saved to the machine, never into the bot's settings. */
   apiKey?: string;
   canReadImages?: boolean;
@@ -510,11 +513,6 @@ function emptyDraft(preset: PresetKey, access: Access = "read"): Draft {
   return { name: "", preset, model: "", effort: "", baseUrl: found?.api?.baseUrl ?? "", keyEnv: "", command: "", persona: "", access: allowed };
 }
 
-/** The name the draft's key is filed under: the one it names, else one made from the address or the bot's name. */
-export function keyNameOf(draft: Pick<Draft, "keyEnv" | "baseUrl" | "name">): string {
-  return draft.keyEnv.trim() || keyNameFor(draft.baseUrl) || (slug(draft.name) ? `${slug(draft.name).toUpperCase().replace(/[^A-Z0-9]+/g, "_")}_API_KEY` : "");
-}
-
 function keyNote(state: KeyState | null, name: string): string {
   if (state === "saved") return `Saved on this machine as ${name}. Leave blank to keep it.`;
   if (state === "environment") return `Using ${name} from the environment.`;
@@ -543,7 +541,7 @@ export function configToDraft(config: ParticipantConfig): Draft {
   if (b.kind === "agent") return { ...base, preset: b.tool, model: b.model ?? "" };
   if (b.kind === "open_ai_compatible") {
     const preset = providerForConfig(config) as PresetKey;
-    return { ...base, preset, baseUrl: b.base_url, model: b.model, keyEnv: b.api_key_env ?? "" };
+    return withKeyHome({ ...base, preset, baseUrl: b.base_url, model: b.model, keyEnv: b.api_key_env ?? "" });
   }
   if (b.kind === "cli") return { ...base, preset: "command", command: [b.program, ...b.args].map(quoteArg).join(" ") };
   return { ...base, preset: "scripted" };
@@ -1873,20 +1871,25 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   }, [focused, adding, ready]);
 
   const closeForm = (preset: PresetKey) => {
+    listing.current++;
     setDraft(emptyDraft(preset, defaults.current.newBotAccess));
     setFormError("");
     setAdding(false);
     setEditing(null);
   };
 
+  /** The name the draft's key is saved under, never one that agents here use at another provider. */
+  const keyOf = (draft: Draft) => keyNameOf(draft, keyHomes([...profiles, ...participants]));
+  /** Counts up when the form moves on, so a model list asked for before that is dropped. */
+  const listing = useRef(0);
   /** Save a typed key to this machine and point the draft at it. A draft with no key named picks up one already saved for its provider. */
   const withKey = async (draft: Draft): Promise<Draft> => {
     if (!takesKey(draft.preset)) return draft;
-    const name = keyNameOf(draft);
+    const name = keyOf(draft);
     if (draft.apiKey?.trim()) {
       if (!name) throw new Error("Give the agent a name first, so its key can be saved.");
       await backend.apiKeySave(name, draft.apiKey);
-      setDraft((d) => ({ ...d, keyEnv: name, apiKey: "" }));
+      setDraft((d) => d.baseUrl === draft.baseUrl ? withKeyHome({ ...d, keyEnv: name, apiKey: "" }) : { ...d, apiKey: d.apiKey === draft.apiKey ? "" : d.apiKey });
       setKeyState("saved");
       return { ...draft, keyEnv: name, apiKey: "" };
     }
@@ -1902,7 +1905,11 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     // The id a bot is saved under never changes; its @mention follows its name.
     const identity = botIdentity(built, { editing, others: participants, agents: profiles, place: profileMode ? "agents" : "chat" });
     if ("error" in identity) return setFormError(identity.error);
-    const config = { ...built, id: identity.id, appearance: built.appearance ?? (editing ? appearance(editing) : createAppearance([...identities.current.values()])) };
+    // A picture agent moved to a model typed by hand: ask its provider what kind of model that is.
+    const before = editing ? editingBase.current : null, next = built.backend;
+    const listed = unknownModel(before, next, apiModels) ? await backend.apiModels(next.base_url, next.api_key_env).catch(() => []) : apiModels;
+    const media = keptMedia(before, next, listed);
+    const config = { ...built, id: identity.id, ...(media ? { media } : {}), appearance: built.appearance ?? (editing ? appearance(editing) : createAppearance([...identities.current.values()])) };
     try {
       if (profileMode) {
         const next = editing ? participants.map((p) => p.id === editing ? config : p) : [...participants, config];
@@ -1931,6 +1938,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     editingBase.current = config;
     setDraft(configToDraft({ ...config, appearance: appearance(config.id) }));
     setFormError("");
+    listing.current++;
     setApiModels([]);
     setModelNote("");
     setEditing(config.id);
@@ -3454,7 +3462,12 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   };
 
   const set = <K extends keyof Draft>(key: K, value: Draft[K]) => setDraft((d) => ({ ...d, [key]: value }));
-  const keyName = (adding || quickAdd) && takesKey(draft.preset) ? keyNameOf(draft) : "";
+  /** Move the form to another address. The key and the models of the provider it leaves stay behind. */
+  const setBaseUrl = (baseUrl: string) => {
+    if (providerAt(baseUrl) !== providerAt(draft.baseUrl)) { listing.current++; setApiModels([]); setModelNote(""); }
+    setDraft((d) => atAddress(d, baseUrl));
+  };
+  const keyName = (adding || quickAdd) && takesKey(draft.preset) ? keyOf(draft) : "";
   useEffect(() => {
     setKeyState(null);
     if (!keyName || backend.demo) return;
@@ -3488,17 +3501,22 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [adding, tool]);
 
-  const loadModels = async (baseUrl: string, keyEnv: string) => {
+  /** List what the draft's provider offers, with the draft's own key and no other. */
+  const loadModels = async (from: Draft) => {
+    const baseUrl = from.baseUrl, mine = ++listing.current;
     if (!baseUrl.trim()) return setModelNote("Enter the base URL first.");
     setModelNote("Looking for models…");
     try {
       // Some servers only list models for a key, so save a typed one first.
-      const keyed = await withKey({ ...draft, baseUrl, keyEnv });
-      const found = await backend.apiModels(baseUrl.trim(), keyed.keyEnv.trim() || (keyState && keyState !== "missing" ? keyNameOf(keyed) : "") || null);
+      const key = (await withKey(from)).keyEnv.trim();
+      if (key) setDraft((d) => d.baseUrl === baseUrl ? withKeyHome(d, key) : d);
+      const found = await backend.apiModels(baseUrl.trim(), key || null);
+      if (mine !== listing.current) return;
       setApiModels(found);
       setModelNote(found.length ? `Found ${found.length} model${found.length === 1 ? "" : "s"}. Pick one or type a name.` : "The server answered but listed no models.");
       if (found.length) setDraft((d) => (d.model ? d : { ...d, model: found[0].id, effort: found[0].efforts ? defaultEffortFor(found[0].efforts) : d.effort }));
     } catch (error) {
+      if (mine !== listing.current) return;
       setApiModels([]);
       setModelNote(/\b401\b/.test(String(error))
         ? "The server wants an API key before it lists models. Paste one under API key, then press List models."
@@ -3509,12 +3527,14 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   const choosePreset = (key: PresetKey) => {
     const next = PRESETS.find((p) => p.key === key)!;
     // Only tools that enforce access themselves can stop and ask.
-    setDraft((d) => ({ ...emptyDraft(key), appearance: d.appearance, name: d.name, persona: d.persona, access: d.access === "ask" && !asksFirst(next) ? "read" : d.access }));
+    const opened = emptyDraft(key);
+    setDraft((d) => ({ ...opened, appearance: d.appearance, name: d.name, persona: d.persona, access: d.access === "ask" && !asksFirst(next) ? "read" : d.access }));
     // Model and effort names differ between backends, so they start empty.
+    listing.current++;
     setApiModels([]);
     setModelNote("");
     setFormError("");
-    if (next.api?.autoLoad) loadModels(next.api.baseUrl, next.api.key ? keyNameFor(next.api.baseUrl) : "");
+    if (next.api?.autoLoad) loadModels({ ...opened, name: draft.name, keyEnv: next.api.key ? keyNameFor(next.api.baseUrl) : "" });
   };
 
   const agentGroups = preset.agent ? modelGroups(preset.agent.tool, reported[preset.agent.tool] ?? [], preset.label) : [];
@@ -3805,7 +3825,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   /** Open the full form for a new bot or agent. */
   function openNewForm() {
     details?.show("form");
-    if (preset.api?.autoLoad && apiModels.length === 0) loadModels(draft.baseUrl, draft.keyEnv);
+    if (preset.api?.autoLoad && apiModels.length === 0) loadModels(draft);
     setDraft((d) => {
       const base = providerEnabled(d.preset, disabledProviders) ? d : emptyDraft(firstPreset, defaults.current.newBotAccess);
       // A new agent picks its pattern and colour as soon as the form opens, so
@@ -3891,13 +3911,13 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
             <>
               <label>
                 Base URL
-                <input name="base-url" value={draft.baseUrl} onChange={(e) => set("baseUrl", e.target.value)} placeholder="e.g. https://api.example.com/v1" />
+                <input name="base-url" value={draft.baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="e.g. https://api.example.com/v1" />
               </label>
               <label>
                 Model
                 <span className="row">
                   <input name="model" list={`models-${pane.id}`} value={draft.model} onChange={(e) => setApiModel(e.target.value)} placeholder="e.g. llama3" />
-                  <button type="button" className="ghost" onClick={() => loadModels(draft.baseUrl, draft.keyEnv)}>
+                  <button type="button" className="ghost" onClick={() => loadModels(draft)}>
                     List models
                   </button>
                 </span>
@@ -3913,12 +3933,12 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
                 <label>
                   API key
                   <input name="api-key" type="password" autoComplete="off" spellCheck={false} value={draft.apiKey ?? ""} onChange={(e) => set("apiKey", e.target.value)} placeholder={keyState === "saved" ? "Saved. Paste a new key to replace it" : keyState === "environment" ? "Found in the environment. Paste one to save it" : "Paste your API key"} />
-                  <span className="hint">{keyNote(keyState, keyNameOf(draft))}</span>
+                  <span className="hint">{keyNote(keyState, keyOf(draft))}</span>
                 </label>
                 <details className="key-name">
                   <summary>Key name</summary>
                   <div className="key-name-body">
-                  <input name="key-env" aria-label="Key name" value={draft.keyEnv} onChange={(e) => set("keyEnv", e.target.value.toUpperCase().replace(/[^A-Z0-9_]/g, ""))} placeholder={keyNameOf({ ...draft, keyEnv: "" }) || "e.g. MY_PROVIDER_API_KEY"} />
+                  <input name="key-env" aria-label="Key name" value={draft.keyEnv} onChange={(e) => set("keyEnv", e.target.value.toUpperCase().replace(/[^A-Z0-9_]/g, ""))} placeholder={keyOf({ ...draft, keyEnv: "" }) || "e.g. MY_PROVIDER_API_KEY"} />
                   <span className="hint">Agents that share a name share one key. An environment variable with this name also works.</span>
                   </div>
                 </details>
@@ -4160,7 +4180,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     const start = providerEnabled(draft.preset, disabledProviders) && installed(preset) ? draft.preset : firstPreset;
     setDraft({ ...emptyDraft(start), access: draft.access });
     const startPreset = PRESETS.find((p) => p.key === start);
-    if (startPreset?.api?.autoLoad) loadModels(startPreset.api.baseUrl, startPreset.api.key ? keyNameFor(startPreset.api.baseUrl) : "");
+    if (startPreset?.api?.autoLoad) loadModels({ ...emptyDraft(start), keyEnv: startPreset.api.key ? keyNameFor(startPreset.api.baseUrl) : "" });
     setQuickAdd(where);
   };
   /** Up to three tools for the quick menu: installed coding agents, then local models. */
@@ -4262,16 +4282,16 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
       {preset.api && (
         <>
           <label>Base URL
-            <input name="quick-base-url" value={draft.baseUrl} onChange={(e) => set("baseUrl", e.target.value)} placeholder="e.g. https://api.example.com/v1" />
+            <input name="quick-base-url" value={draft.baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="e.g. https://api.example.com/v1" />
           </label>
           {preset.api.key && (
             <label>API key
               <input name="quick-api-key" type="password" autoComplete="off" spellCheck={false} value={draft.apiKey ?? ""} onChange={(e) => set("apiKey", e.target.value)} placeholder="Paste your API key" />
-              <span className="hint">{keyNote(keyState, keyNameOf(draft))}</span>
+              <span className="hint">{keyNote(keyState, keyOf(draft))}</span>
             </label>
           )}
           <label>Key name
-            <input name="quick-key-env" value={draft.keyEnv} onChange={(e) => set("keyEnv", e.target.value.toUpperCase().replace(/[^A-Z0-9_]/g, ""))} placeholder={keyNameOf({ ...draft, keyEnv: "" }) || "e.g. MY_PROVIDER_API_KEY"} />
+            <input name="quick-key-env" value={draft.keyEnv} onChange={(e) => set("keyEnv", e.target.value.toUpperCase().replace(/[^A-Z0-9_]/g, ""))} placeholder={keyOf({ ...draft, keyEnv: "" }) || "e.g. MY_PROVIDER_API_KEY"} />
           </label>
         </>
       )}

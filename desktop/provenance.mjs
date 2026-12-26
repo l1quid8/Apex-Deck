@@ -245,12 +245,18 @@ export function protectWindowsProcess(run=execFileSync){
   catch(error){ console.warn(`Windows process protection unavailable: ${error.message}`); }
 }
 
+// A repair can't bring a lost journal back, so pass on what the service advises.
+export function windowsIdentityError(stderr=''){
+  const refusal=/^apex-provenance: (The protected journal[^\r\n]* is missing; restore [^\r\n]+)$/m.exec(stderr)?.[1];
+  return new Error(refusal ?? 'Protected Windows authority unavailable. Repair the Apex Deck installation.');
+}
+
 // The installed helper verifies SYSTEM ownership and ACLs before reading the
 // per-SID public key. It cannot issue receipts on behalf of its parent.
 export function windowsIdentity(dataDir) {
   const helper=windowsHelper();
-  return new Promise((resolve,reject)=>execFile(helper,['identity',dataDir],{windowsHide:true,timeout:30000,maxBuffer:16384,env:{SystemRoot:process.env.SystemRoot}},(error,stdout)=>{
-    if(error)return reject(new Error('Protected Windows authority unavailable. Repair the Apex Deck installation.'));
+  return new Promise((resolve,reject)=>execFile(helper,['identity',dataDir],{windowsHide:true,timeout:30000,maxBuffer:16384,env:{SystemRoot:process.env.SystemRoot}},(error,stdout,stderr)=>{
+    if(error)return reject(windowsIdentityError(stderr));
     try { const value=JSON.parse(stdout); if(value.uid!==0 || typeof value.dataDir!=='string' || typeof value.publicKey!=='string' || Buffer.from(value.publicKey,'base64').length!==32)throw new Error('Invalid Windows authority identity.');resolve(value); }catch(error){reject(error);}
   }));
 }
