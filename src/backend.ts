@@ -68,6 +68,7 @@ export interface Backend extends ArtifactUpdateStore {
   onSessionChanged?(cb: (session: AppSession) => void): Promise<Unlisten>;
   onThreadCatalogChanged?(cb: () => void): Promise<Unlisten>;
   onAssistantNavigate?(cb: (event: import('./generated/protocol').HostEvents['ui-navigate']) => void): Promise<Unlisten>;
+  onAssistantChanged?(cb: (event: import('./generated/protocol').HostEvents['personal-changed']) => void): Promise<Unlisten>;
   onAssistantStream?(cb: (event: import('./generated/protocol').HostEvents['personal-stream']) => void): Promise<Unlisten>;
   /** settings.json, beside the session file; settings.ts reads it. */
   settingsLoad(): Promise<unknown>;

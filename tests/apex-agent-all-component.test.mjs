@@ -67,6 +67,7 @@ function harness(props, { effects = false, voice = {} } = {}) {
     useCallback(fn) { cursor++; return fn; },
   };
   hooks.useLayoutEffect = hooks.useEffect;
+  hooks.useHostConnection = backend => backend?.host?.connection.get() ?? { status: {kind:'connected'}, revision: 0 };
   // The voice coordinator has external stores and a native audio transport;
   // this harness exercises its caller boundary without starting either one.
   const useAssistantVoice = input => {
