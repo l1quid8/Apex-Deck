@@ -469,6 +469,38 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         assert.equal(await run(()=>document.querySelector('textarea').value),'Keep this draft');
         await run(()=>{window.fixture.personal.assistant.events[0].state='received';window.fixture.render()});
         await wait(()=>document.querySelector('.working-line.quiet .working-status')?.textContent==='Queued');
+        await run(()=>{window.fixture.personal.queueMessage=async()=>{};window.fixture.render()});
+        await wait(()=>document.querySelector('.working-line.quiet .working-status')?.textContent==='Accepted · Queued');
+        await run(()=>{
+          const f=window.fixture;
+          f.deliveryActions=[];
+          f.originalShell=window.apexDeck;
+          window.apexDeck={...f.originalShell,clipboard:{writeText:async text=>{f.copied=text}}};
+          f.personal.delivery={
+            pending:[{id:'old',text:'An earlier message',state:'review',problem:'Check this message.'}],
+            retry:id=>f.deliveryActions.push(['retry',id]),
+            discard:id=>{if (!f.canDiscard) throw Error('storage'); f.deliveryActions.push(['discard',id]);},
+          };
+          f.deliveryClick=label=>[...document.querySelectorAll('.al-delivery button')].find(b=>b.textContent===label).click();
+          f.render();
+        });
+        await wait(()=>document.querySelector('.al-delivery [role=status]')?.textContent==='Needs review');
+        await run(()=>window.fixture.deliveryClick('Copy text'));
+        await wait(()=>document.querySelector('.al-delivery')?.textContent.includes('Copied'));
+        assert.equal(await run(()=>window.fixture.copied),'An earlier message');
+        await run(()=>window.fixture.deliveryClick('Retry same request'));
+        await run(()=>window.fixture.deliveryClick('Remove…'));
+        await wait(()=>document.querySelector('.al-delivery')?.textContent.includes('Keep'));
+        await run(()=>window.fixture.deliveryClick('Keep'));
+        assert.deepEqual(await run(()=>window.fixture.deliveryActions),[['retry','old']]);
+        await run(()=>window.fixture.deliveryClick('Remove…'));
+        await wait(()=>document.querySelector('.al-delivery')?.textContent.includes('Remove from queue'));
+        await run(()=>window.fixture.deliveryClick('Remove from queue'));
+        await wait(()=>!!document.querySelector('.al-delivery [role=alert]'));
+        await run(()=>{window.fixture.canDiscard=true;window.fixture.deliveryClick('Remove from queue')});
+        assert.deepEqual(await run(()=>window.fixture.deliveryActions),[['retry','old'],['discard','old']]);
+        assert.equal(await run(()=>document.querySelector('textarea').value),'Keep this draft');
+        await run(()=>{window.apexDeck=window.fixture.originalShell;delete window.fixture.personal.delivery;window.fixture.render()});
         assert.equal(await run(()=>document.querySelectorAll('.working-line-companion, .bot-row > .identicon.working').length),0);
         assert.equal(await run(()=>document.querySelectorAll('.working-line.quiet .working-dots i').length),3);
         assert.equal(await run(()=>document.querySelector('.working-right .bubble-stop').disabled),false);

@@ -258,6 +258,7 @@ const links = createHostLinks({
     knownHost(hostId);
     const remote = remoteHost(hostId);
     return verifiedLink({
+      remote,
       open: callbacks => remote ? openRemoteHost(remote, callbacks) : ensureLocal().then(d => socketLink(d.socket, callbacks)),
       handlers,
       accept: welcome => {
@@ -380,9 +381,10 @@ ipcMain.on('daemon:send', async (event, hostId, gen, line) => {
     return;
   }
   if (hostId === LOCAL && linuxSaves?.outgoing(event.sender.id, gen, frame)) return;
-  // Remote coding rooms and phone-grant management use authenticated SSH;
-  // the destination host enforces its own grant boundary. Remote assistant
-  // authority is unavailable until its own broker is deployed.
+  if (hostId !== LOCAL && frame.cmd === 'personal_send_checked') {
+    links.sendPairedMessage(event.sender.id, hostId, gen, frame, remoteHost(hostId));
+    return;
+  }
   if (needsAttestation(frame.cmd, hostId !== LOCAL)) {
     try {
       if (hostId === LOCAL && plan.protectedSubmissionError) throw new Error(plan.protectedSubmissionError);

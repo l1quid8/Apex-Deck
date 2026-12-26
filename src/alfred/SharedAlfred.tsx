@@ -3,6 +3,7 @@ import { AssistantCreationDialog } from "../AssistantCreationDialog.tsx";
 import { assistantIdentityKey, type AssistantRef } from "../assistantIdentity.ts";
 import type { PersonalLane } from "../personalAssistant.ts";
 import type { usePersonalAssistants } from "../usePersonalAssistants.ts";
+import { PendingMessages } from "./PendingMessages.tsx";
 import { sameAssistant } from "./sharedOwner.ts";
 import "./sharedAlfred.css";
 
@@ -74,6 +75,7 @@ export function UnavailableAlfred({ collection, onOpen, onClose }: {
     <strong>{owner.name} · {owner.hostName}</strong>
     <span role="status">{confirmed ? "This machine no longer lists the selected assistant." : "Offline. Reconnect this machine to open the shared chat."}</span>
     <Identity owner={owner.ref} />
+    {!!collection.sharedDelivery?.pending.length && <PendingMessages delivery={collection.sharedDelivery} offline />}
     <button type="button" onClick={() => void collection.refresh()}>Check again</button>
     {collection.assistants.filter(row => !row.offline).map(row =>
       <button type="button" key={assistantIdentityKey(row.ref)} onClick={() => onOpen(row.ref)}>Open {row.name} on {row.hostName}</button>)}
