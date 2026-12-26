@@ -31,6 +31,12 @@ between checkpoint claims and live entries.
   New receipts have an optional random `issuanceId` so old receipts cannot be
   revived by renewal. Exact live retries reuse the original token; legacy
   receipts without this field remain readable.
+- Code Review's `project_triage_queue`, `project_triage_diff` and
+  `project_triage_reviewers` only read, and the first runs on a timer. Once
+  finished, or unresolved for seven days, they fold without keeping a claim and
+  count as expired. Their old receipts still cannot be claimed, because a claim
+  needs the live entry with the same `issuanceId`. Only the trusted UI, or the
+  daemon for a paired phone, could submit the same read again.
 - Both issue and claim refuse checkpoint-consumed keys. Repeated compaction and
   restart cannot re-mint authority for a consumed submission. Finish explicitly
   reports archival for folded keys. Finish remains idempotent for live entries.
@@ -40,6 +46,23 @@ checks. Do **not** downgrade to the pre-compaction broker: that binary ignores
 checkpoint fields and cannot enforce archived claim state. Root-owned build
 pins and controlled installation remain part of this requirement. Update broker
 and daemon together: older receipt parsers reject the new `issuanceId` field.
+
+## Claim archive
+
+The checkpoint holds up to 200,000 claims. When a compaction would exceed that,
+all of them move into one segment of `archive` in `journal.json`: the first 128
+bits of each key, sorted, as base64. `CheckpointPayload.archive` names the count
+and SHA-256 of each segment under the same signature, so loading refuses a
+segment that is missing, added, reordered or changed. Issue, claim, finish and
+the overlap check look in the segments too. A shared 128-bit prefix could only
+refuse a new submission, never admit an old one. Claim times are not kept; no
+decision used them.
+
+A computer already at the limit recovers at its first write after the update,
+without a migration step. `archive` is absent until then, so other journals keep
+the old form. Once it is there, an older broker refuses to load the journal
+(`deny_unknown_fields`) instead of forgetting the archived claims, which also
+means that going back to such a build stops the protected service.
 
 ## Requested eight tests
 
@@ -70,11 +93,12 @@ journal. The expiry test was observed failing before implementing the fix.
 ## Limits and remaining activation work
 
 This reclaims live-entry slots and payload bytes; it is not infinite retention.
-Checkpoint claims remain capped at 200,000 and signed payloads at 16 MiB. The
+Checkpoint claims remain capped at 200,000 and signed payloads at 16 MiB, and the
+archive at 3,000,000 claims (about 64 MiB). The
 fully serialized journal remains bounded at 128 MiB, including protected
 ledgers. Capacity failures preserve claims and reject the transaction. A journal
 filled entirely with noneligible live entries cannot be reclaimed yet. Growing
-beyond the checkpoint cap needs a separate storage/retention design, not silent
+beyond the archive cap needs a separate storage/retention design, not silent
 claim eviction. Whole-file root rollback protection needs an external monotonic
 anchor and remains outside the same-UID worker threat boundary.
 
