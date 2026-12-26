@@ -504,6 +504,7 @@ fn error_sentence(error: &DecisionError, acted: bool) -> Option<&'static str> {
         DecisionError::Proposal(_) if acted => "I couldn't use the model's next answer, so I stopped",
         DecisionError::Proposal(_) => "The model gave an answer I can't use, so nothing changed — try again",
         DecisionError::NoKey => "No key is saved for this model yet",
+        DecisionError::SignIn => "This model's sign-in can't be used, so sign in to it again",
         DecisionError::Timeout => "The model took too long to answer",
         DecisionError::Http(_) | DecisionError::Transport => "I couldn't reach the model",
     })
@@ -1234,6 +1235,7 @@ fn outcome_code(result: &Result<Decision, DecisionError>) -> String {
         Ok(_) => "ok".into(),
         Err(DecisionError::Proposal(p)) => format!("parse_error:{}", p.code()),
         Err(DecisionError::NoKey) => "no_key".into(),
+        Err(DecisionError::SignIn) => "sign_in".into(),
         Err(DecisionError::Timeout) => "timeout".into(),
         Err(DecisionError::Http(n)) => format!("http_{n}"),
         Err(DecisionError::Transport) => "transport".into(),
