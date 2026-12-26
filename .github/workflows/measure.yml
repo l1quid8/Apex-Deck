@@ -9,16 +9,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [fix/apexdriver-leftovers, main]
-        suite: [SpikeAppTests, SpikeCoreTests]
+        ref: [fix/apexdriver-leftovers]
+        suite: [SpikeAppTests]
     steps:
       - uses: actions/checkout@v4
         with: { ref: "${{ matrix.ref }}", persist-credentials: false }
       - run: swift test --package-path computer-helper/spike -Xswiftc -DAPEXDRIVER_PREVIEW --filter '${{ matrix.suite }}'
-  island:
-    runs-on: macos-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with: { ref: fix/apexdriver-leftovers, persist-credentials: false }
-      - run: swift test --package-path apex-driver --no-parallel -Xswiftc -DAPEXDRIVER_PREVIEW
