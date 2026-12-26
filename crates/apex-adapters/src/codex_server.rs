@@ -2468,6 +2468,19 @@ done"#;
     #[cfg(unix)]
     #[tokio::test]
     async fn the_resets_listed_after_a_reply_say_whose_they_are() {
+        // The resets are also held against the login on this machine, so a Mac that is signed in to Codex would answer for
+        // itself. Another process asks, in a home where nobody is signed in: the environment is the whole process's.
+        const CHILD: &str = "APEX_TEST_NO_CODEX_LOGIN";
+        if std::env::var_os(CHILD).is_none() {
+            let home = std::env::temp_dir().join(format!("apex-no-codex-login-{}", std::process::id()));
+            std::fs::create_dir_all(&home).unwrap();
+            let asked = std::process::Command::new(std::env::current_exe().unwrap()).env(CHILD, "1").env("CODEX_HOME", &home)
+                .args(["--exact", "codex_server::tests::the_resets_listed_after_a_reply_say_whose_they_are"]).output().unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            let said = String::from_utf8_lossy(&asked.stdout);
+            assert!(asked.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
         struct Never;
         #[async_trait::async_trait]
         impl Approver for Never {
