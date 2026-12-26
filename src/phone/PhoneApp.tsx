@@ -69,6 +69,7 @@ import { ReasoningSlider } from "../ReasoningSlider";
 import { SPEED_OPTIONS, speedHint } from "../speed";
 import { accessOptions, followHeldAccess, heldAccess, holdAccess, readHeldAccess, rejoinHeldAccess, replyMark, saveHeldAccess, type HeldAccess } from "../accessChange";
 import { latestSaveQueue } from "../settingsSave";
+import { accessPick, turnSaver, type AccessPick, type TurnSave } from "./turnSave";
 import { elapsed, phoneQueueCopy } from "../composerStatus";
 import { legacyAppearance } from "../identicon";
 import { Markdown } from "../Markdown";
@@ -201,7 +202,7 @@ import { AutoCompactSetting } from "../AutoCompactSetting";
 import { AgentsOpenPullRequestsSetting } from "../AgentsOpenPullRequestsSetting";
 import { decisionPlace, visibleReply } from "../replyDecision";
 import { PhoneThreadGit } from "./PhoneThreadGit";
-import { WorktreeSheet, WorktreesPane, copyNeedsYou, useWorktrees } from "./WorktreesPane";
+import { WorktreeSheet, WorktreesPane, copyNeedsYou, useWorktrees, type WorktreesState } from "./WorktreesPane";
 import { draftWorktrees, newBelow, samePath, tailPath, worktreeName } from "./worktrees";
 import { mountWorktree } from "../worktreeMount";
 import { copyText } from "../copyText";
@@ -879,7 +880,7 @@ export function PhoneApp() {
   /** What each API account offers and has left, asked for through a bot on it. Keyed by machine and account. */
   const [apiOffered, setApiOffered] = useState<Record<string, { models?: ApiModel[]; balance?: number | null }>>({});
   /** One save line per bot, so its model and reasoning reach the machine in the order they were picked. */
-  const turnSaves = useRef(new Map<string, (save: { change: TurnChange; reported: ModelChoice[]; apiModels: ApiModel[] }) => Promise<void>>());
+  const turnSaves = useRef(new Map<string, (save: TurnSave) => Promise<void>>());
   const [crewShut, setCrewShut] = useState(() => { try { return localStorage.getItem(CREW_KEY) === "shut"; } catch { return false; } });
   const foldCrew = (shut: boolean) => {
     setCrewShut(shut);
@@ -3205,17 +3206,26 @@ export function PhoneApp() {
     const key = `${hostId}:${paneId}:${botId}`;
     let save = turnSaves.current.get(key);
     if (!save) {
-      save = latestSaveQueue<{ change: TurnChange; reported: ModelChoice[]; apiModels: ApiModel[] }>(async ({ change, reported, apiModels }) => {
+      const machine = () => {
         const host = phoneHost(hostId);
         const link = linkOf(hostId);
         if (!host || !link || link.status !== "online") throw new Error(link ? `${downLine(link)}. Nothing changed.` : "That machine isn't paired with this phone.");
-        const now = await host.backend.roomCreate(paneId, [], { policy: "mention", max_bot_hops: 0, status_emojis: false }, "");
-        const saved = now.participants.find((config) => config.id === botId);
-        if (!saved) throw new Error("This agent is no longer in the thread.");
-        const next = withPhoneChange(saved, change, reported, apiModels);
-        const result = await host.backend.roomUpdateParticipant(paneId, next, saved);
-        const actual = result || (await host.backend.roomCreate(paneId, [], { policy: "mention", max_bot_hops: 0, status_emojis: false }, "")).participants.find(config => config.id === botId) || next;
-        if (!result) setRoom((current) => current && current.id === paneId ? { ...current, configs: current.configs.map((config) => config.id === botId ? actual : config) } : current);
+        return host.backend;
+      };
+      const read = async (backend: ReturnType<typeof machine>) => (await backend.roomCreate(paneId, [], { policy: "mention", max_bot_hops: 0, status_emojis: false }, "")).participants.find((config) => config.id === botId);
+      save = turnSaver({
+        read: async () => {
+          const saved = await read(machine());
+          if (!saved) throw new Error("This agent is no longer in the thread.");
+          return saved;
+        },
+        write: async (next, base, folder) => {
+          const backend = machine();
+          if (await backend.roomUpdateParticipant(paneId, next, base, folder)) return;
+          // An older machine doesn't say what it saved, so ask. The save itself went through, so this may fail.
+          const actual = (await read(backend).catch(() => undefined)) ?? next;
+          setRoom((current) => current && current.id === paneId ? { ...current, configs: current.configs.map((config) => config.id === botId ? actual : config) } : current);
+        },
       });
       turnSaves.current.set(key, save);
     }
@@ -4107,6 +4117,12 @@ export function PhoneApp() {
   const worktreeState = useWorktrees(treesHost?.backend ?? null, openWorkspace?.path ?? "", openPane?.id ?? pending?.id ?? "", treesHost !== null && openLink?.status === "online",
     Object.keys(openRoom?.working ?? {}).length > 0, viewingPending ? pending?.tree : openRoom?.cwd);
   const worktrees = worktreeState.listing?.items ?? [];
+  /** The pane's own switch moves the thread on screen too, so an Access change right after it names the new folder. */
+  const threadTrees: WorktreesState = { ...worktreeState, mountedTo: (cwd) => {
+    worktreeState.mountedTo(cwd);
+    const paneId = openPane?.id, hostId = openHostId;
+    setRoom((current) => current && current.id === paneId && current.hostId === hostId ? { ...current, cwd } : current);
+  } };
   const draftTrees = viewingPending ? draftWorktrees(worktrees, openWorkspace?.path ?? "", pending?.tree) : null;
   /** The worktree an existing thread works in. Null in the project's own folder. */
   const threadTree = worktreeHost && !samePath(worktreeState.mounted, openWorkspace?.path ?? "") ? worktrees.find((item) => samePath(item.path, worktreeState.mounted)) ?? null : null;
@@ -5172,7 +5188,7 @@ export function PhoneApp() {
         )}
         {worktreesOpen && worktreesShown && worktreeHost && openPane && openWorkspace && openLink && (
           <WorktreesPane backend={worktreeHost.backend} root={openWorkspace.path} thread={openPane.id} threadTitle={openPane.title} project={openWorkspace.name} machine={openLink.name}
-            state={worktreeState} busyTurn={Object.keys(openRoom?.working ?? {}).length > 0} options={NEW_THREAD}
+            state={threadTrees} busyTurn={Object.keys(openRoom?.working ?? {}).length > 0} options={NEW_THREAD}
             onClose={() => setWorktreesOpen(false)} onNotice={setNotice} />
         )}
         {agentSheet && agentSheet.owner === agentOwner && (() => {
@@ -5330,7 +5346,7 @@ export function PhoneApp() {
               turn={turn?.startedAt}
               accessFrom={heldAccess(accessHeld, `${openLink.id}:${room.id}:${who.id}`, turn?.startedAt)}
               onAccessFrom={(from) => holdReplyAccess(openLink.id, room.id, who.id, turn?.startedAt, from)}
-              onSave={(change) => openChat ? saveChatTurn(openChat, who.id)({ change, reported, apiModels }) : saveTurn(room.id, openLink.id, who.id)({ change, reported, apiModels })}
+              onSave={(change, pick) => openChat ? saveChatTurn(openChat, who.id)({ change, reported, apiModels }) : saveTurn(room.id, openLink.id, who.id)({ change, pick, reported, apiModels, folder: room.cwd ?? undefined })}
               accessEditable={!openChat}
               extra={openChat ? <TalkOnlyRow name={who.display_name} onMove={openChat.promotedTo ? undefined : () => { setBotPanel(null); setChatSheet({ kind: "move" }); }} /> : undefined}
               onMention={() => { if (openKey) setDraft(openKey, { ...draft, text: tagFromBar(draft.text, who, room.participants) }); setBotPanel(null); }}
@@ -5819,7 +5835,8 @@ function BotSheet(props: {
   resets: ReactNode;
   /** Why the bot's machine can't take changes right now; empty while it's online. */
   offline: string;
-  onSave(change: TurnChange): Promise<void>; onMention(): void; onStop(): void; onClose(): void;
+  /** `pick` is the Access pick in `change`, when it holds one. */
+  onSave(change: TurnChange, pick: AccessPick | null): Promise<void>; onMention(): void; onStop(): void; onClose(): void;
   /** Shown above Mention: a chat's locked Access row. */
   extra?: ReactNode;
   /** A Work thread's bot can change Access here; a chat's Access is fixed. */
@@ -5845,6 +5862,7 @@ function BotSheet(props: {
   // Picks not yet saved go in each write together, so a newer pick never drops an older one.
   // Once saved they're dropped, so a later write doesn't undo a change made on the Mac since.
   const touched = useRef<TurnChange>({});
+  const accessPicked = useRef<AccessPick | null>(null);
   const version = useRef(0);
   const saved = useRef(props.config);
   saved.current = props.config;
@@ -5888,15 +5906,16 @@ function BotSheet(props: {
   const apply = async (change: TurnChange) => {
     const sent = { ...touched.current, ...change };
     touched.current = sent;
+    const picked = "access" in sent ? accessPicked.current : null;
     const mine = ++version.current;
     setResult({ saving: true, error: "", saved: false });
     try {
-      await props.onSave(sent);
+      await props.onSave(sent, picked);
       const left: TurnChange = { ...touched.current };
       if (left.model === sent.model) delete left.model;
       if (left.effort === sent.effort) delete left.effort;
       if (left.speed === sent.speed) delete left.speed;
-      if (left.access === sent.access) delete left.access;
+      if (accessPicked.current?.id === picked?.id) delete left.access;
       touched.current = left;
       setSettled((n) => n + 1);
       if (mine === version.current) setResult({ saving: false, error: "", saved: true });
@@ -5921,6 +5940,7 @@ function BotSheet(props: {
       props.onAccessFrom?.(from);
     }
     setAccess(value);
+    accessPicked.current = accessPick(saved.current.access, "access" in touched.current ? accessPicked.current : null);
     void apply({ access: value });
   };
   const accessWaits = accessFrom !== null && accessFrom !== access && props.working;

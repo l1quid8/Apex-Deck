@@ -1,0 +1,107 @@
+import test from 'node:test';
+import { withPhoneApp } from './helpers/electron-phone-app.mjs';
+
+const look = { seed: 'one', color: '#80ceca' };
+const claude = { id: 'claude', display_name: 'Claude', persona: '', backend: { kind: 'agent', tool: 'claude_code', model: 'opus' }, appearance: look, access: 'edits', effort: null, speed: null };
+const painter = { id: 'painter', display_name: 'Painter', persona: 'Paints.', appearance: look, access: 'full', effort: null, media: { aspect_ratio: '16:9' },
+  backend: { kind: 'open_ai_compatible', base_url: 'https://api.venice.ai/api/v1', model: 'flux', api_key_env: 'MY_API_KEY' } };
+const machine = {
+  capabilities: ['chat_rooms'],
+  session: { version: 1, workspaces: [{ id: 'w', name: 'Sample', path: '/sample' }], panes: [{ id: 'room', workspaceId: 'w', kind: 'chat', title: 'My thread' }], profiles: [claude, painter], profileRevision: 1 },
+  rooms: { room: { participants: [claude], options: { policy: 'mention', max_bot_hops: 2 }, transcript: [], pins: [], compaction: null, usage: {} } },
+  folder: '/sample',
+};
+
+/** Runs in the page: one machine that saves agents, and switches a thread's folder, as the daemon does. */
+const commands = (host) => {
+  const room = host.rooms.room;
+  host.setAgent = (change) => { room.participants = room.participants.map((agent) => ({ ...agent, ...change })); host.emit('room-event', { room: 'room', event: { type: 'participant_changed', participant: room.participants[0] } }); };
+  host.desktopSaves = (profiles) => { host.session = { ...host.session, profiles, profileRevision: host.session.profileRevision + 1 }; };
+  const tree = (path, branch, main) => ({ path, branch, main, head: 'abc', locked: false, prunable: false, changes: 0, task: false, copy: null });
+  return {
+    room_state: () => ({ snapshot: room, active: [], approvals: [], questions: [], plan: false, cwd: host.folder }),
+    room_create: () => room,
+    room_update_participant: async ({ participant, folder }) => {
+      host.calls.push([participant.access, participant.speed ?? null, folder ?? null]);
+      if (participant.access === 'full' && folder !== host.folder) throw new Error('This phone may not raise access in that folder.');
+      host.setAgent(participant);
+      await host.gate;
+      return participant;
+    },
+    room_mount: ({ cwd }) => { host.folder = cwd; return { cwd }; },
+    worktree_list: () => ({ root: '/sample', items: [tree('/sample', 'main', true), tree('/sample-worktrees/fix', 'fix', false)] }),
+    // The talk-only list turns picture agents away and leaves out key names.
+    chat_profiles: () => ({ profiles: host.session.profiles.map((profile) => ({ profile: { ...profile, media: null, access: 'read' }, chatOk: !profile.media, reason: null })) }),
+    session_save: ({ session }) => { host.session = { ...session, profileRevision: host.session.profileRevision + 1, profileSavedBy: session.savedBy }; },
+    detect_agents: () => [], agent_models: () => [], agent_bot_models: () => [], room_bot_models: () => [],
+  };
+};
+
+test('phone: an agent change keeps to what the person saw, wherever the thread now works', { timeout: 150000 }, async () => {
+  await withPhoneApp('phone-agent-changes', machine, commands, String.raw`
+    const agent=()=>run('window.host.rooms.room.participants[0]');
+    const radio=(name)=>'[...document.querySelectorAll(".ph-sheet [role=radio]")].find(b=>b.textContent.trim()==='+JSON.stringify(name)+')';
+    const pick=async(name)=>{ await until('!!'+radio(name),name); await run(radio(name)+'.click()'); };
+    const sheet=async()=>{ await until('!!document.querySelector(".ph-crew-pill[aria-label^=Claude]")','the agent chip'); await run('document.querySelector(".ph-crew-pill[aria-label^=Claude]").dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true}))'); await until('!!'+radio('Full'),'the agent sheet'); };
+    await open('My thread');
+    await sheet();
+    await shot('agent-sheet');
+
+    // Full, then Speed before Full has finished saving. In between, the desktop takes access away.
+    await run('window.host.gate=new Promise(r=>{window.host.open=r;});0');
+    await pick('Full');
+    await until('window.host.calls.length===1','Full to be sent');
+    await pick('Fast');
+    await run('window.host.setAgent({access:"read"});window.host.gate=null;window.host.open();0');
+    await until('window.host.calls.length===2','Speed to be sent');
+    await until(radio('Read-only')+'.getAttribute("aria-checked")==="true"','the sheet to show the level set on the desktop');
+    assert.deepEqual(await calls(),[['full',null,'/sample'],['read','fast','/sample']]);
+    assert.equal((await agent()).access,'read');
+    await run('document.querySelector(".ph-sheet [aria-label=Close]").click()');
+
+    // Switch the thread to a worktree, then raise access straight away.
+    await run('document.querySelector(".ph-menu-btn").click()');
+    const row=(text)=>'[...document.querySelectorAll(".ph-sheet button, .ph-wt-pane button")].find(b=>!b.disabled&&b.innerText.includes('+JSON.stringify(text)+'))';
+    const tap=async(text)=>{ await until('!!'+row(text),text); await run(row(text)+'.click()'); };
+    await tap('Worktrees');await until('!!document.querySelector(".ph-wt-row")','the worktrees');
+    await run('[...document.querySelectorAll(".ph-wt-row")].find(b=>b.getAttribute("aria-label").startsWith("fix")).click()');
+    await tap('Mount in this thread');
+    await until('window.host.folder==="/sample-worktrees/fix"&&!document.querySelector(".ph-wt-over")','the switch');
+    await run('document.querySelector(".ph-wt-head [aria-label^=Close]").click()');
+    await sheet();await pick('Full');
+    await until('window.host.rooms.room.participants[0].access==="full"','Full in the new folder');
+    assert.deepEqual(await calls(),[['full','fast','/sample-worktrees/fix']]);
+  `);
+});
+
+test('phone: a picture agent can be copied, but not after its provider changed underneath', { timeout: 150000 }, async () => {
+  await withPhoneApp('phone-agent-copy', machine, commands, String.raw`
+    const saved=()=>run('window.host.session.profiles');
+    const button=(scope,text)=>'[...document.querySelectorAll('+JSON.stringify(scope+' button')+')].find(b=>!b.disabled&&b.innerText.includes('+JSON.stringify(text)+'))';
+    const tap=async(scope,text)=>{ await until('!!'+button(scope,text),text); await run(button(scope,text)+'.click()'); };
+    const name=async(text)=>{ const input='document.querySelector(".ph-sheet .ph-label input")'; await until('!!'+input,'the name box'); await run('(()=>{const i='+input+';Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(i,'+JSON.stringify(text)+');i.dispatchEvent(new Event("input",{bubbles:true}));})()'); };
+    await until('!!document.querySelector(".ph-tabs [aria-label=More]")','the tabs'); await run('document.querySelector(".ph-tabs [aria-label=More]").click()');
+    await tap('body','Agents');
+    await tap('body','+ New agent');
+    await tap('.ph-sheet','Painter');
+    await name('Second painter');
+    await shot('agent-copy');
+    await tap('.ph-sheet','Create agent');
+    await until('window.host.session.profiles.length===3','the copy to be saved');
+    const copy=(await saved())[2];
+    assert.equal(copy.display_name,'Second painter');
+    assert.deepEqual(copy.media,{aspect_ratio:'16:9'});
+    assert.equal(copy.backend.api_key_env,'MY_API_KEY');
+    assert.equal(copy.access,'read');
+
+    // With the sheet open again, the desktop moves Painter to another provider under the same key name.
+    await until('!document.querySelector(".ph-sheet")','the sheet to close');
+    await tap('body','+ New agent');
+    await tap('.ph-sheet','Painter');
+    await name('Third painter');
+    await run('window.host.desktopSaves(window.host.session.profiles.map(p=>p.id==="painter"?{...p,backend:{...p.backend,base_url:"https://api.example.com/v1"}}:p));0');
+    await tap('.ph-sheet','Create agent');
+    await until('document.querySelector(".ph-sheet")?.innerText.includes("another provider or key")','the reason');
+    assert.equal((await saved()).length,3);
+  `);
+});
