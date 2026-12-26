@@ -25,7 +25,7 @@ const {
   suspendThinking,
   thinkingShapeFor,
   fitCanvas,
-  geometry,
+
   inkAt,
   logoGeometry,
   parseHex,
@@ -97,10 +97,10 @@ test("the bag deals every shape once before any repeats", () => {
   }
 });
 
-test("sixteen starts give two full sets and never repeat back to back", () => {
+test("two full sets include every shape and never repeat back to back", () => {
   const pick = createShapeBag(seeded(99));
   const drawn = [];
-  for (let i = 0; i < 16; i++) {
+  for (let i = 0; i < 2 * THINKING_SHAPES.length; i++) {
     const shape = pick();
     if (drawn.length) assert.notEqual(shape, drawn[drawn.length - 1]);
     drawn.push(shape);
@@ -166,12 +166,41 @@ test("the cycle starts on mint, repeats every twelve seconds and stays valid", (
 // ---- Shapes ----
 
 test("every shape has dots that move", () => {
-  THINKING_SHAPES.forEach((shape, k) => {
-    const start = geometry(k, 0);
-    assert.ok(start.length > 0, shape);
-    const later = geometry(k, 1.5);
-    assert.notDeepEqual(later, start, shape);
-  });
+  assert.equal(THINKING_SHAPES.length, 18);
+  for (const shape of THINKING_SHAPES) {
+    const start = fakeCanvas(), later = fakeCanvas();
+    drawShape(start.canvas, shape, 0, "#FFFFFF");
+    drawShape(later.canvas, shape, 1.5, "#FFFFFF");
+    assert.ok(start.arcs.length > 0, shape);
+    assert.notDeepEqual(later.arcs, start.arcs, shape);
+  }
+});
+
+const { activity, STAGES, stageFor } = await import("../src/particleShapes.ts");
+
+test("only the branded symbol is named Apex, including old preferences", () => {
+  assert.equal(motion.readThinkingIndicator({ shape: "apex" }).shape, "apex-deck");
+  assert.equal(motion.SHAPE_NAMES["apex-deck"], "Apex");
+  assert.equal(new Set(Object.values(motion.SHAPE_NAMES)).size, 18);
+});
+
+test("motion follows work with approval and writing taking precedence", () => {
+  assert.equal(stageFor(true, "Waiting for you", "Searching"), "Approval");
+  assert.equal(stageFor(false, "Writing…", "Running tests"), "Writing");
+  assert.equal(stageFor(false, "Thinking", "Reading notes"), "Research");
+  assert.equal(stageFor(false, "Running tests"), "Tools");
+  assert.equal(stageFor(false, "Planning"), "Thinking");
+  assert.ok(activity("Tools", 1).rate > activity("Thinking", 1).rate);
+  assert.ok(activity("Approval", .44).scale > activity("Approval", 1.5).scale);
+  assert.equal(activity("Done", 1.5).opacity, 0);
+});
+
+test("every activity renders finite particles for all shapes", () => {
+  for (const shape of THINKING_SHAPES) for (const stage of STAGES) {
+    const { canvas, arcs } = fakeCanvas();
+    drawShape(canvas, shape, 1, "#FFFFFF", false, activity(stage, .44), .44);
+    assert.ok(arcs.length && arcs.flat().every(Number.isFinite), shape + stage);
+  }
 });
 
 // ---- Drawing ----
@@ -374,10 +403,10 @@ test("the glyph publishes each frame's ink so the words follow the shape", () =>
   const glyph = readFileSync(new URL("../src/ThinkingGlyph.tsx", import.meta.url), "utf8");
   // One colour sequence feeds both the canvas and the words.
   assert.match(glyph, /const ink = cycle \? inkAt\(seconds\) : hex;/);
-  assert.match(glyph, /drawShape\(node, selected, seconds, ink, preview\);/);
+  assert.match(glyph, /drawShape\(node, selected, phase, ink, preview, style, seconds\);/);
   assert.match(glyph, /setProperty\("--lc-ink", ink\)/);
   const line = readFileSync(new URL("../src/ParticleActivity.tsx", import.meta.url), "utf8");
-  assert.match(line, /<ThinkingGlyph runKey=\{runKey\} prefs=\{prefs\} shell=\{shell\} still=\{mode === "waiting"\} \/>/);
+  assert.ok(line.includes('stage={stageFor(mode === "waiting", status, activity)}'));
   assert.match(line, /ref=\{shell\}/);
 });
 

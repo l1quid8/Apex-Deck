@@ -251,7 +251,7 @@ test('working lines scale and retain turn shapes, with live motion and hex setti
               document.querySelectorAll('.thinking-tile').length, document.querySelector('.thinking-tile canvas').offsetWidth,
               settings.scrollWidth <= settings.clientWidth];
           });
-          assert.deepEqual(preview, [56, '1px', 56, 8, 44, true], 'styled phone preview and tiles at 320px');
+          assert.deepEqual(preview, [56, '1px', 56, 18, 44, true], 'styled phone preview and tiles at 320px');
 
           // Compare the actual painted canvas pixels against the computed text
           // gradient stops so forcing the canvas grey or removing the gradient

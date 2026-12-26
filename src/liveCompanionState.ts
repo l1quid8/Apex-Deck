@@ -5,7 +5,7 @@
  *   Rotating phrases.
  * - `gentle`: writing, planning, curating, or a named tool outside the live window.
  *   The real status.
- * - `waiting`: waiting on an answer or approval. The real status, holding still.
+ * - `waiting`: waiting on an answer or approval. The real status, with a slow pulse.
  */
 export type CompanionMode = "full" | "gentle" | "waiting";
 
@@ -39,7 +39,7 @@ export interface CompanionStatusLabels {
  * Precedence:
  * 1. Completed / stopped / failed / historical: null (three dots)
  * 2. Quiet / stalled: null (three dots beside the warning)
- * 3. Waiting for input/approval: "waiting" (holds still, "Waiting for you")
+ * 3. Waiting for input/approval: "waiting" (pulses slowly, "Waiting for you")
  * 4. Curating / Writing / Planning / tool outside live window: "gentle"
  * 5. Thinking / working / live activity window / between steps: "full"
  */

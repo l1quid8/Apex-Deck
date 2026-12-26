@@ -1,22 +1,34 @@
-// The thinking indicator: eight pulsating particle shapes drawn on a small
+import { drawParticles, particleBrush, type MotionStyle } from "./particleShapes.ts";
+
+// The thinking indicator: 18 pulsating particle shapes drawn on a small
 // canvas. Ported from the supplied reference engine and kept dependency-free.
 //
 // Time is in seconds and unbounded, so a long turn keeps moving smoothly. The
 // same drawing function serves the chat row and the settings preview.
 
-export const THINKING_SHAPES = ["sphere", "torus", "helix", "cube", "wave", "apex", "tetrahedron", "apex-deck"] as const;
+export const THINKING_SHAPES = ["sphere", "torus", "helix", "cube", "wave", "supernova", "tetrahedron", "apex-deck", "atom", "infinity", "black-hole", "dna-sphere", "neural-network", "saturn", "tesseract", "lotus", "mobius-strip", "fractal"] as const;
 export type ThinkingShape = (typeof THINKING_SHAPES)[number];
 
 /** What each shape is called in Settings. */
 export const SHAPE_NAMES: Record<ThinkingShape, string> = {
-  sphere: "Sphere",
-  torus: "Torus",
-  helix: "Helix",
-  cube: "Cube",
-  wave: "Wave",
-  apex: "Apex",
-  tetrahedron: "3D Triangle",
-  "apex-deck": "Apex-Deck",
+  "sphere": "Sphere",
+  "torus": "Torus",
+  "helix": "Helix",
+  "cube": "Cube",
+  "wave": "Wave",
+  "supernova": "Supernova",
+  "tetrahedron": "3D Triangle",
+  "apex-deck": "Apex",
+  "atom": "Atom",
+  "infinity": "Infinity",
+  "black-hole": "Black Hole",
+  "dna-sphere": "DNA Sphere",
+  "neural-network": "Neural Network",
+  "saturn": "Saturn",
+  "tesseract": "Tesseract",
+  "lotus": "Lotus",
+  "mobius-strip": "Möbius Strip",
+  "fractal": "Fractal",
 };
 
 /** First launch and Reset: a silver sphere, both modes off. */
@@ -59,7 +71,7 @@ export function readThinkingIndicator(raw: unknown): ThinkingIndicator {
   const saved = raw !== null && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
   const d = DEFAULT_THINKING_INDICATOR;
   return {
-    shape: isShape(saved.shape) ? saved.shape : d.shape,
+    shape: saved.shape === "apex" ? "apex-deck" : isShape(saved.shape) ? saved.shape : d.shape,
     // Only a literal true turns a switch on.
     random: saved.random === true,
     hex: parseHex(saved.hex) ?? d.hex,
@@ -242,7 +254,6 @@ export function geometry(k: number, a: number): Point[] {
   if (k === 2) for (let i = 0; i < 24; i++) { const y = i / 12 - 0.96; for (const s of [-1, 1]) p(s * 0.49 * C(y * 5 + a), y, s * 0.49 * S(y * 5 + a)); if (i % 3 === 0) p(0, y); }
   if (k === 3) for (let i = -3; i <= 3; i++) for (const j of [-3, 3]) for (const l of [-3, 3]) { p(i * 0.19, j * 0.19, l * 0.19); if (Math.abs(i) < 3) { p(j * 0.19, i * 0.19, l * 0.19); p(j * 0.19, l * 0.19, i * 0.19); } }
   if (k === 4) for (let i = -6; i <= 6; i++) { const h = 0.46 + 0.33 * S(i * 0.75 - a * 2); for (let j = -3; j <= 3; j++) p(i * 0.16, j * h / 3, 0.7 * C(i * 0.75 - a * 2)); }
-  if (k === 5) for (let j = 0; j < 3; j++) for (let i = 0; i < 13; i++) { const b = j * 2 * PI / 3; const d = b + 2 * PI / 3; const f = i / 13; for (const r of [1, 0.63]) p(r * (S(b) * (1 - f) + S(d) * f), 0.12 - r * (C(b) * (1 - f) + C(d) * f), S(a * 2 + i * 0.48 + j * 2)); }
   if (k === 6) {
     const corners: [number, number, number][] = [[0, -1, 0]];
     for (let i = 0; i < 3; i++) {
@@ -272,7 +283,6 @@ export function geometry(k: number, a: number): Point[] {
     if (k === 2) { const flex = 1 + 0.16 * S(beat - 4 * y); x *= flex; z *= flex; y += 0.044 * S(q); }
     if (k === 3 || k === 6) { x += 0.038 * S(beat + 3 * y); y += 0.04 * C(beat + 3 * z); z += 0.036 * S(beat + 3 * x); }
     if (k === 4) y *= 1 + 0.22 * C(q);
-    if (k === 5) y += 0.042 * S(beat + 4 * x);
     x *= r; y *= r; z *= r;
     const spunX = x * C(u) + z * S(u);
     const spunZ = z * C(u) - x * S(u);
@@ -285,14 +295,20 @@ export function geometry(k: number, a: number): Point[] {
  * Paint one shape. `small` brightens and enlarges it a little for the settings
  * thumbnails, where the canvas is only 48 CSS pixels across.
  */
-export function drawShape(canvas: HTMLCanvasElement, shape: ThinkingShape, seconds: number, ink: string, small = false): void {
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
+export function drawShape(canvas: HTMLCanvasElement, shape: ThinkingShape, seconds: number, ink: string, small = false, style?: MotionStyle, clock = seconds): void {
+  const target = canvas.getContext("2d");
+  if (!target) return;
   const k = THINKING_SHAPES.indexOf(shape);
-  ctx.save();
-  ctx.setTransform(canvas.width / 144, 0, 0, canvas.height / 144, 0, 0);
-  ctx.clearRect(0, 0, 144, 144);
-  ctx.fillStyle = ink;
+  target.save();
+  target.setTransform(canvas.width / 144, 0, 0, canvas.height / 144, 0, 0);
+  target.clearRect(0, 0, 144, 144);
+  target.fillStyle = ink;
+  const ctx = style ? particleBrush(target, style, clock * 5.8) : target;
+  if (k === 5 || k >= 8) {
+    drawParticles(ctx, k, seconds, small);
+    target.restore();
+    return;
+  }
   if (k === 7) {
     // Far half, then the prompt, then the near half. Clearing only the pixels
     // under each nearer dot keeps crossings readable in one colour.
@@ -321,7 +337,7 @@ export function drawShape(canvas: HTMLCanvasElement, shape: ThinkingShape, secon
         ctx.fill();
       }
     });
-    ctx.restore();
+    target.restore();
     return;
   }
   for (const [x, y, z, glow] of geometry(k < 0 ? 0 : k, seconds * 1.78 + 0.4)) {
@@ -346,7 +362,7 @@ export function drawShape(canvas: HTMLCanvasElement, shape: ThinkingShape, secon
     ctx.arc(72 + px * 60, 72 + py * 60, size, 0, PI * 2);
     ctx.fill();
   }
-  ctx.restore();
+  target.restore();
 }
 
 /** Size the backing buffer for the device pixel ratio, capped at 3x. */

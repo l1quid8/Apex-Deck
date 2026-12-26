@@ -5,6 +5,7 @@
 
 import { useEffect, useRef, useState } from "react";
 
+import { STAGES, type Stage } from "./particleShapes";
 import { ThinkingGlyph } from "./ThinkingGlyph";
 import {
   CYCLE_COLORS,
@@ -39,6 +40,7 @@ export function ThinkingIndicatorControls({ value, onChange, switchId, phone = f
   switchId?: string;
   phone?: boolean;
 }) {
+  const [stage, setStage] = useState<Stage>("Thinking");
   const [hexText, setHexText] = useState(value.hex);
   const [hexBad, setHexBad] = useState(false);
   useEffect(() => { setHexText(value.hex); setHexBad(false); }, [value.hex]);
@@ -61,10 +63,16 @@ export function ThinkingIndicatorControls({ value, onChange, switchId, phone = f
   return <section className="appearance-section" aria-labelledby="appearance-thinking-title">
     <div className="appearance-section-heading"><div><h3 id="appearance-thinking-title">Thinking indicator</h3><p>A small moving shape beside a working agent. {phone ? "Saved on this phone." : "Your phone has its own setting."}</p></div></div>
     <div className="thinking-preview">
-      <span className="thinking-preview-frame"><ThinkingGlyph prefs={value} /></span>
+      <span className="thinking-preview-frame"><ThinkingGlyph prefs={value} stage={stage} /></span>
       <span className="thinking-preview-copy"><strong>{random ? "A new shape each turn" : SHAPE_NAMES[value.shape]}</strong><br />{cycle ? "Colors cycling" : value.hex}</span>
     </div>
     <div className="appearance-controls">
+      <label className="appearance-option">
+        <span className="appearance-control-copy"><strong>Preview activity</strong><small>In chat, motion follows the agent automatically.</small></span>
+        <select value={stage} onChange={(event) => setStage(event.currentTarget.value as Stage)}>
+          {STAGES.map((name) => <option key={name}>{name}</option>)}
+        </select>
+      </label>
       <label className="appearance-option">
         <span className="appearance-control-copy"><strong>New shape each turn</strong><small>Drawn from a shuffled bag, so all {THINKING_SHAPES.length} shapes appear before any repeats.</small></span>
         <input id={switchId} type="checkbox" role="switch" checked={random} onChange={(event) => patch({ random: event.currentTarget.checked })} />
