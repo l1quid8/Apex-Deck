@@ -73,7 +73,7 @@ impl Opening {
             return false;
         }
         match self.op.as_str() {
-            "enable" | "disable" | "emergency" | "reserve" | "profiles" => true,
+            "enable" | "disable" | "emergency" | "reserve" | "profiles" | "rules" => true,
             "capability" => self.name.is_some() && self.on.is_some(),
             "qualify" => self.target.as_deref().is_some_and(valid_qualify_target),
             _ => false,
@@ -342,6 +342,11 @@ pub(super) fn confirm_event(action_id: &str, text: &str) -> Value {
     )
 }
 
+/// Which rules this Host goes by, for the words the app shows before a session. A question of its own: an app from before
+/// it takes no reply with a field it doesn't know, and a Host from before it hangs up, which is an answer too.
+/// `only_asked`: what the person asked for goes at once, nothing else goes, and only paying waits for ⌘↵.
+pub(super) fn rules_reply() -> Value { json!({"version":1,"state":"rules","only_asked":true}) }
+
 /// Untrusted UI text may only appear in a sentence when it is short and
 /// plain: no digits, quotes or control characters (By Feel copy rule).
 pub(super) fn plain_label(label: &str) -> Option<String> {
@@ -360,6 +365,26 @@ pub(super) fn plain_label(label: &str) -> Option<String> {
             .chars()
             .all(|c| !c.is_control() && !c.is_ascii_digit() && !"\"“”<>`\\{}#".contains(c));
     plain.then(|| label.to_string())
+}
+
+/// An installed app's name for a sentence. Unlike a label it may hold a number ("1Password", "Things3"): the helper read it
+/// off the app itself. A version or a readout the app would take for a raw value is left out ("Blender 4.2" is Blender).
+pub(super) fn app_label(name: &str) -> Option<String> {
+    if let Some(plain) = plain_label(name) { return Some(plain) }
+    if name.contains(|c: char| c.is_control()) { return None }
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let numbered = |w: &str| w.bytes().any(|b| b.is_ascii_digit());
+    let spelled = |w: &str| w.chars().any(char::is_alphabetic) && w.bytes().filter(u8::is_ascii_digit).count() <= 3
+        && !w.contains(|c: char| matches!(c, '.' | ',' | '%' | '×' | '/')) && !w.to_lowercase().split('x').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        && !(w.starts_with(['X', 'Y']) && w[1..].starts_with(|c: char| c.is_ascii_digit()))
+        && !["px", "pt"].iter().any(|unit| w.strip_suffix(unit).is_some_and(|n| n.ends_with(|c: char| c.is_ascii_digit())));
+    // A bare number stands only at the end and after a word ("Fantastical 2", "Excel 2019").
+    let kept = |i: usize| !numbered(words[i]) || spelled(words[i]) || i > 0 && i + 1 == words.len() && words[i].len() <= 4
+        && words[i].bytes().all(|b| b.is_ascii_digit()) && !matches!(words[i - 1], "X" | "Y") && !numbered(words[i - 1]);
+    let name = (0..words.len()).filter(|i| kept(*i)).map(|i| words[i]).collect::<Vec<_>>().join(" ");
+    let letters: String = name.chars().filter(|c| !c.is_ascii_digit()).collect();
+    (name.chars().count() <= 40 && plain_label(&letters).is_some()
+        && !name.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w.len() >= 8 && w.bytes().all(|b| b.is_ascii_hexdigit()))).then_some(name)
 }
 
 pub(super) async fn write_line(app: &mut (impl AsyncWriteExt + Unpin), value: &Value) -> Option<()> {
@@ -389,6 +414,9 @@ pub(super) fn extract_literals(goal: &str) -> (String, Vec<String>) {
         let close = match c {
             '"' => '"',
             '“' => '”',
+            // „So“, «así».
+            '„' => '“',
+            '«' => '»',
             _ => {
                 out.push(c);
                 continue;
@@ -456,6 +484,14 @@ mod tests {
         for bad in ["", "e", "e0", "e01", "e10000", "E1", "v1", "e1 ", "e-1"] {
             assert!(!valid_ref(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_rules_question_stands_alone() {
+        let opening = |v: Value| serde_json::from_value::<Opening>(v).is_ok_and(|o| o.shape_ok());
+        assert!(opening(json!({"version":1,"op":"rules"})) && opening(json!({"version":1,"op":"profiles"})));
+        assert!(!opening(json!({"version":1,"op":"rules","name":"decide","on":true})) && !opening(json!({"version":1,"op":"rules","extra":1})));
+        assert_eq!(rules_reply(), json!({"version":1,"state":"rules","only_asked":true}));
     }
 
     #[test]
@@ -535,6 +571,17 @@ mod tests {
         for bad in ["", "7", "x".repeat(41).as_str(), "a\nb", "Say \"hi\"", "128 px", "#general", "Join #add"] {
             assert_eq!(plain_label(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn an_app_may_have_a_number_in_its_name() {
+        for name in ["1Password", "Things3", "Fantastical 2", "Microsoft Excel 2019", "Safari", "Final Cut Pro", "Affinity Photo 2", "3DMark", "Office365"] {
+            assert_eq!(app_label(name).as_deref(), Some(name));
+        }
+        for (name, shown) in [("Blender 4.2", "Blender"), ("Parallels 20.1 Tools", "Parallels Tools"), ("8x8 Work", "Work"), ("macOS X 128", "macOS X"), ("Sizer 128px", "Sizer"), ("Tool 12 34", "Tool")] {
+            assert_eq!(app_label(name).as_deref(), Some(shown), "{name}");
+        }
+        for bad in ["", "7", "4.2", "a\u{7}b1", "#1", "deadbeef01", "x=1"] { assert_eq!(app_label(bad), None, "{bad}") }
     }
 
     /// The words the app's `hasCodeyText` keys on, restated: a digit, `=`, `#`, or a run of 8+ hex.

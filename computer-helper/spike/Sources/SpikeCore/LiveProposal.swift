@@ -149,7 +149,7 @@ public struct LiveProposal: Equatable {
       }
     case "scroll":
       let spot = try target("at")
-      let direction = try oneOf("direction", ["up", "down"]), steps = try bounded("steps", 1...5)
+      let direction = try oneOf("direction", ["up", "down"]), steps = try bounded("steps", 1...100)
       switch spot {
       case .ref(let r): v = .scroll(ref: r, direction: direction, steps: steps)
       case .at(let a): v = .scrollAt(a, direction: direction, steps: steps)

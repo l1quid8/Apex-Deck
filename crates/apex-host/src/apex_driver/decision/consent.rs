@@ -15,6 +15,8 @@ pub(super) struct Ask {
     pub verb: String,
     /// What it is about: the other words of the instruction that name something.
     pub object: Vec<String>,
+    /// Those of them before the place: "the Budget file in Work" is about Budget.
+    thing: Vec<String>,
     /// "Click …": the rest is a control's name, whatever it does.
     pub press: bool,
     /// "Open …", "go to …": the rest is a place to look at.
@@ -274,9 +276,9 @@ const STEMS: &[(&str, &str)] = &[("delet", "delete"), ("remov", "remove"), ("era
 const FOREIGN: &[(&str, &str)] = &[
     ("send", "senden absenden abschicken verschicken enviar envoyer invia inviare versturen verzenden stuur skicka sende wyślij gönder отправить надіслати 发送 發送 傳送 送信 보내기 전송 إرسال भेजें שלח kirim gửi"),
     ("delete", "löschen entfernen borrar eliminar supprimer elimina eliminare cancella excluir apagar verwijderen radera slet slett usuń sil удалить видалити 删除 刪除 削除 삭제 حذف हटाएं מחק hapus xóa"),
-    ("buy", "kaufen jetztkaufen comprar compra acheter acquista acquistare kopen köp kjøp køb kup kupuję купить купити 购买 購買 購入 구매 구입 شراء खरीदें קנה beli mua"),
-    ("pay", "bezahlen zahlen pagar payer paga pagare betalen betala betal zapłać öde оплатить заплатить сплатити 支付 付款 支払う 결제 ادفع भुगतान שלם bayar kasse zahlungspflichtig paiement pago pagamento afrekenen kassan оплата 结账 結帳 结算 結算 決済"),
-    ("order", "bestellen pedir commander commande ordina ordinare bestel beställ bestil zamów заказать замовити 下单 下單 注文 주문 اطلب pesan"),
+    ("buy", "kaufen jetztkaufen comprar compra acheter acquista acquistare kopen köp kjøp køb kup kupuję купить купити koupit kúpiť vásárlás megveszem osta cumpără αγορά αγοράστε kupi купи خرید acquisto achat einkaufen 购买 購買 購入 구매 구입 شراء खरीदें קנה beli mua"),
+    ("pay", "bezahlen zahlen pagar payer paga pagare betalen betala betal zapłać öde оплатить заплатить сплатити 支付 付款 支払う 결제 ادفع भुगतान שלם bayar zahlungspflichtig paiement zaplatit zaplatiť maksa fizetés fizetek plătește πληρωμή plati плати پرداخت paiement pago pagamento afrekenen kassan оплата 结账 結帳 结算 結算 決済"),
+    ("order", "bestellen pedir commander commande ordina ordinare bestel beställ bestil objednat objednať megrendelem tilaa comandă παραγγείλετε naruči поръчай سفارش zamawiam zamów заказать замовити 下单 下單 注文 주문 اطلب pesan"),
     ("book", "buchen reservieren reservar réserver prenota prenotare boeken reserveren boka zarezerwuj забронировать 预订 預訂 予約 예약 احجز"),
     ("submit", "einreichen soumettre 提交 送出 제출"),
     ("continue", "weiter continuer continuar continua doorgaan fortsätt kontynuuj продолжить 继续 繼續 続ける 계속"),
@@ -297,6 +299,24 @@ const FOREIGN: &[(&str, &str)] = &[
     ("like", "gefällt megusta jaime curtir лайк 点赞 讚 いいね 좋아요 إعجاب"),
     ("block", "blockieren bloquear bloquer blocca blokkeren blockera заблокировать 屏蔽 封鎖 ブロック 차단 حظر"),
 ];
+
+/// Ways to buy that are more than one word, or are written without spaces, in any language.
+const BUYS_ABROAD: &[&str] = &["satın al", "sipariş ver", "đặt hàng", "thanh toán", "ซื้อ", "ชำระเงิน", "สั่งซื้อ", "レジに進む", "お支払い", "ご購入", "提交订单", "提交訂單", "确认订单", "確認訂單",
+    "去付款", "לקופה", "לתשלום", "कार्ट से खरीदें", "コンビニ払い", "do kasy", "zur kasse", "do pokladny", "till kassan", "til kassen", "à la caisse", "alla cassa", "ir a caja", "naar de kassa"];
+/// An order in other languages. By itself it is a thing to look at; with a word that finishes it, it is placed.
+const ORDERS_ABROAD: &[&str] = &["bestellung", "einkauf", "pedido", "compra", "commande", "achat", "lachat", "ordine", "lordine", "allordine", "acquisto", "lacquisto", "encomenda", "bestelling", "beställning", "bestilling", "zamówienie",
+    "sipariş", "siparişi", "заказ", "замовлення", "objednávku", "objednávka", "rendelés", "tilaus", "comanda", "παραγγελία", "الطلب", "pesanan", "order", "订单", "訂單", "注文", "주문"];
+const FINISHES: &[&str] = &["aufgeben", "abschicken", "absenden", "senden", "abschliessen", "abschließen", "bestätigen", "tätigen", "tramitar", "realizar", "finalizar", "confirmar", "completar",
+    "terminar", "hacer", "fechar", "concluir", "enviar", "passer", "valider", "finaliser", "confirmer", "terminer", "procedi", "concludi", "completa", "conferma", "invia", "plaatsen", "afronden",
+    "bevestigen", "voltooien", "slutför", "bekräfta", "skicka", "fullfør", "gennemfør", "bekreft", "złóż", "potwierdź", "onayla", "tamamla", "оформить", "подтвердить", "оформити", "підтвердити",
+    "dokončit", "potvrdit", "odeslat", "elküldése", "vahvista", "lähetä", "finalizează", "plasează", "ολοκλήρωση", "إتمام", "تأكيد", "buat", "提交", "确认", "確認", "確定", "する", "하기", "확인"];
+
+/// It pays, in another language and in words no list of single ones holds.
+fn buys_abroad(label: &str, words: &[String]) -> bool {
+    let text = label.to_lowercase();
+    let either = |list: &[&str]| words.iter().any(|w| has(list, w) || list.iter().any(|l| !l.is_ascii() && l.chars().all(|c| c > '\u{2fff}') && w.contains(l)));
+    BUYS_ABROAD.iter().any(|b| text.contains(b)) || either(ORDERS_ABROAD) && either(FINISHES)
+}
 
 /// Lowercase words, with what two or three words say together folded into one ("sign in", "get rid of").
 pub(super) fn plain(text: &str) -> Vec<String> {
@@ -357,6 +377,43 @@ pub(super) fn plain(text: &str) -> Vec<String> {
     out
 }
 
+/// "Fire off that email" and "fire it off" send it: said as one word, so that "don't fire it off" is read as one too.
+/// Only with "off" right beside the verb or behind what goes, and only for something that is sent: "fire up Safari and turn
+/// off autoplay" and "whip the cover off" send nothing.
+pub(super) fn idioms(text: &str) -> String {
+    const SENT: &[&str] = &["email", "emails", "mail", "mails", "message", "messages", "text", "texts", "reply", "replies", "response", "answer", "note", "letter", "invite", "invites",
+        "invitation", "invoice", "tweet", "post", "comment", "dm", "thanks", "thank", "report", "update", "request", "question", "file", "document", "photo", "picture", "link", "draft", "one", "memo", "line"];
+    const POINTS: &[&str] = &["it", "that", "this", "them", "those", "these", "anything", "nothing", "everything"];
+    let mut out: Vec<String> = text.split(' ').map(str::to_string).collect();
+    let core = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    let ends = |w: &str| w.ends_with([',', '.', ';', ':', '!', '?']) || w.contains('\n');
+    let mut i = 0;
+    while i < out.len() {
+        let verb = core(&out[i]);
+        i += 1;
+        if !matches!(verb.as_str(), "fire" | "shoot" | "fling" | "whip") || ends(&out[i - 1]) { continue }
+        let Some(end) = (i..out.len().min(i + 6)).take_while(|j| *j == i || !ends(&out[*j - 1])).find(|j| core(&out[*j]) == "off") else { continue };
+        let between: Vec<String> = out[i..end].iter().map(|w| core(w)).collect();
+        // What goes, named before "off" or behind it.
+        let after: Vec<String> = if ends(&out[end]) { vec![] } else { out[end + 1..].iter().take(6).scan(false, |over, w| { let last = *over; *over |= ends(w); (!last).then(|| core(w)) })
+            .take_while(|w| !matches!(w.as_str(), "and" | "then" | "but" | "to")).collect() };
+        let thing = if between.is_empty() { &after } else { &between };
+        let starts = thing.first().is_some_and(|w| has(POINTS, w) || has(NOT_VERBS, w) || has(SENT, w) || handle(w).is_some() || between.is_empty());
+        let loose = thing.iter().any(|w| matches!(w.as_str(), "and" | "then" | "but" | "or" | "to" | "up")
+            || matches!(w.as_str(), "turn" | "switch" | "shut" | "take" | "log" | "sign" | "cut" | "power" | "set" | "put"));
+        let sent = thing.iter().any(|w| has(SENT, w) || handle(w).is_some()) || matches!(verb.as_str(), "fire" | "shoot") && thing.first().is_some_and(|w| has(POINTS, w));
+        // "Don't fire anything off" rules it out whatever the thing is.
+        let not = out[..i - 1].iter().rev().take(3).any(|w| matches!(core(w).replace('\u{2019}', "'").as_str(), "don't" | "dont" | "not" | "never" | "without"));
+        if loose || !starts && !not || !sent && !not { continue }
+        out[i - 1] = out[i - 1].to_lowercase().replace(&verb, "send");
+        // What closed the clause stays: "fire it off, then …".
+        let tail: String = out[end].chars().rev().take_while(|c| !c.is_alphanumeric()).collect::<Vec<_>>().into_iter().rev().collect();
+        out.remove(end);
+        out[end - 1].push_str(&tail);
+    }
+    out.join(" ")
+}
+
 fn has(list: &[&str], word: &str) -> bool { list.contains(&word) }
 /// Whether this word names something that is done.
 pub(super) fn act(word: &str) -> bool { act_of(word).is_some() }
@@ -387,8 +444,8 @@ fn act_of(word: &str) -> Option<&str> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Join { Sentence, Comma, Colon, And, Then }
 
-/// Single-quoted text becomes handles like the rest. Where a quote is left open, everything after it is text.
-fn unquote(text: &str, quoted: &[String]) -> (String, Vec<String>) {
+/// Single-quoted text becomes handles like the rest. Where a quote is left open, everything after it is text: `false`.
+pub(super) fn unquote(text: &str, quoted: &[String]) -> (String, Vec<String>, bool) {
     let (mut out, mut names) = (String::new(), quoted.to_vec());
     let chars: Vec<char> = text.chars().collect();
     let (single, mut i) = (|c: char| matches!(c, '\'' | '‘' | '’' | '`' | '‚'), 0);
@@ -396,12 +453,12 @@ fn unquote(text: &str, quoted: &[String]) -> (String, Vec<String>) {
         let c = chars[i];
         if matches!(c, '"' | '“' | '”' | '„' | '«' | '»' | '「' | '」') {
             // The double ones that closed were taken out already.
-            return (out, names);
+            return (out, names, false);
         }
         let starts = i == 0 || !chars[i - 1].is_alphanumeric();
         if single(c) && starts && chars.get(i + 1).is_some_and(|n| !n.is_whitespace()) {
             let end = (i + 2..chars.len()).find(|j| single(chars[*j]) && chars.get(j + 1).is_none_or(|n| !n.is_alphanumeric()));
-            let Some(end) = end else { return (out, names) };
+            let Some(end) = end else { return (out, names, false) };
             names.push(chars[i + 1..end].iter().collect());
             out.push_str(&format!(" v{} ", names.len()));
             i = end + 1;
@@ -410,7 +467,7 @@ fn unquote(text: &str, quoted: &[String]) -> (String, Vec<String>) {
         out.push(c);
         i += 1;
     }
-    (out, names)
+    (out, names, true)
 }
 
 /// Each sentence, and whether it ends as a question.
@@ -458,14 +515,36 @@ fn depends(words: &[String]) -> bool {
 
 /// "Send it at 5", "delete it in an hour": not now. "Delete the meeting on Monday" says which meeting.
 fn waits(verb: &str, object: &[String]) -> bool {
-    const DAYS: &[&str] = &["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "week", "month", "year", "morning", "afternoon", "evening", "weekend"];
-    let spoken = object.first().is_some_and(|w| matches!(w.as_str(), "it" | "this" | "that" | "them")) || has(SENDS, verb) && !matches!(verb, "reply" | "respond" | "answer");
-    spoken && object.windows(2).any(|w| match w[0].as_str() {
-        "at" => w[1].starts_with(|c: char| c.is_ascii_digit()) || matches!(w[1].as_str(), "noon" | "midnight"),
-        "on" | "next" | "this" => has(DAYS, &w[1]),
-        "in" => object.iter().any(|w| matches!(w.as_str(), "hour" | "hours" | "minute" | "minutes" | "day" | "days" | "week" | "weeks")),
+    const DAYS: &[&str] = &["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "week", "month", "year", "morning", "afternoon", "evening", "weekend",
+        "noon", "midnight", "tomorrow", "tonight", "lunch", "lunchtime", "dinner", "breakfast"];
+    const MONTHS: &[&str] = &["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
+    const UNITS: &[&str] = &["hour", "hours", "minute", "minutes", "day", "days", "week", "weeks", "month", "months", "bit", "while", "moment"];
+    let digit = |w: &String| w.starts_with(|c: char| c.is_ascii_digit());
+    // "The schedule for Friday", "the invoice from January": which one, not when.
+    let which = |at: usize| object[..at].iter().rev().find(|w| !has(DAYS, w) && !has(MONTHS, w) && !digit(w)
+        && !matches!(w.as_str(), "the" | "a" | "next" | "this" | "last" | "coming" | "first" | "thing"))
+        .is_some_and(|w| matches!(w.as_str(), "for" | "from" | "of" | "about" | "since" | "by" | "until" | "till" | "before" | "regarding"));
+    let spoken = object.first().is_some_and(|w| matches!(w.as_str(), "it" | "this" | "that" | "them")) || has(SENDS, verb) && !matches!(verb, "reply" | "respond" | "answer")
+        || matches!(verb, "call" | "phone" | "dial" | "ring" | "facetime" | "share");
+    // "Tell Sam the meeting is Monday" says what to tell.
+    let told = object.iter().any(|w| matches!(w.as_str(), "is" | "are" | "was" | "will" | "moved"));
+    spoken && (object.windows(2).enumerate().any(|(i, w)| match w[0].as_str() {
+        "at" => digit(&w[1]) || hour(&w[1]) || has(DAYS, &w[1]),
+        "on" => has(DAYS, &w[1]) || has(MONTHS, &w[1]) || digit(&w[1]) || w[1] == "the" && object.get(i + 2).is_some_and(digit),
+        "next" | "this" => has(DAYS, &w[1]) && !which(i),
+        "in" => has(MONTHS, &w[1]) || object.iter().any(|w| has(UNITS, w)),
+        "later" => w[1] == "today",
+        "after" | "following" => w[1] != "that",
+        // "March 3", "the 5th of March".
+        m if has(MONTHS, m) => digit(&w[1]) && !which(i),
+        n if n.starts_with(|c: char| c.is_ascii_digit()) => object[i + 1..].iter().find(|w| !matches!(w.as_str(), "of" | "from")).is_some_and(|w| has(MONTHS, w)) && !which(i),
         _ => false,
-    })
+    }) || !told && object.last().is_some_and(|w| has(DAYS, w)) && !which(object.len() - 1))
+}
+
+/// An hour as a word: "at five".
+pub(super) fn hour(word: &str) -> bool {
+    matches!(word, "one" | "two" | "three" | "four" | "five" | "six" | "seven" | "eight" | "nine" | "ten" | "eleven" | "twelve" | "noon" | "midnight" | "half" | "quarter")
 }
 
 /// The words in pieces that each say one thing.
@@ -543,6 +622,7 @@ impl Ask {
             verb: verb.to_string(), press: has(PRESSES, verb), opens: has(OPENS, verb), many: rest.iter().any(|w| has(QUANTITY, w)), number,
             plural: object.iter().any(|w| plural(w)) || matches!(rest.first().map(String::as_str), Some("them" | "those" | "these")),
             count: 1, text: false, who: Vec::new(), object,
+            thing: rest.iter().take_while(|w| !has(PLACES, w)).filter(|w| !has(EMPTY, w)).cloned().collect(),
         }
     }
 
@@ -583,7 +663,7 @@ fn recipient(verb: &str, object: &[String]) -> Vec<String> {
 impl Asks {
     /// `text`: the person's message with quoted text as handles (`v1`). `quoted`: that text, in order.
     pub(super) fn read(text: &str, quoted: &[String]) -> Self {
-        let (text, quoted) = unquote(text, quoted);
+        let (text, quoted, _) = unquote(text, quoted);
         let mut asks = Self { said: plain(&text), ..Default::default() };
         // After "read this line:" the rest of the message is the text it speaks of.
         let mut text = text.as_str();
@@ -808,7 +888,7 @@ impl Asks {
     pub(super) fn agreed(&mut self, masked: &str, quoted: &[String]) {
         const OFFERS: &[&[&str]] = &[&["should", "i"], &["shall", "i"], &["do", "you", "want", "me", "to"], &["want", "me", "to"],
             &["would", "you", "like", "me", "to"], &["ok", "to"], &["okay", "to"], &["is", "it", "ok", "to"], &["can", "i"], &["may", "i"], &["ready", "to"]];
-        let (text, quoted) = unquote(masked, quoted);
+        let (text, quoted, _) = unquote(masked, quoted);
         let Some((last, _)) = sentences(&text).pop() else { return };
         let words = plain(&last);
         if words.iter().any(|w| w == "or") || depends(&words) { return }
@@ -846,6 +926,17 @@ impl Asks {
         self.draft_only || self.said.iter().take(3).any(|w| matches!(w.as_str(), "wait" | "scratch" | "stop" | "nevermind" | "hold")) || self.said.windows(2).any(|w| w[0] == "never" && w[1] == "mind")
             || !self.list.is_empty() && (self.said.iter().take(3).any(|w| matches!(w.as_str(), "actually" | "no" | "nope" | "sorry"))
                 || self.said.iter().any(|w| matches!(w.as_str(), "instead" | "rather")))
+    }
+
+    /// The reply to a question asks for something else in place of what was going on: "actually, show my calendar instead".
+    /// "Use the new one instead" and "no, the other one" only answer it.
+    pub(super) fn replaces(&self) -> bool {
+        let starts = |words: &[&str]| self.said.iter().take(3).any(|w| has(words, w));
+        let does = |a: &Ask| act_word(&a.verb) && !has(LOCAL, &a.verb);
+        let looks = |a: &Ask| (has(LOOKS, &a.verb) || has(OPENS, &a.verb)) && a.verb != "use" && !a.object.is_empty();
+        if starts(&["scratch", "stop", "nevermind"]) || self.said.windows(2).any(|w| w[0] == "never" && w[1] == "mind") { return true }
+        if starts(&["actually", "wait", "hold"]) || self.said.iter().any(|w| matches!(w.as_str(), "instead" | "rather")) { return self.list.iter().any(|a| does(a) || looks(a)) }
+        starts(&["no", "nope", "sorry"]) && self.list.iter().any(does)
     }
 
     fn says(&self, word: &str) -> bool { self.said.iter().any(|w| w == word) || self.list.iter().any(|a| a.object.iter().any(|w| w == word)) }
@@ -896,7 +987,7 @@ impl Asks {
         if name.words.is_empty() && !name.pays { return None }
         if name.drops() { return self.drops().then(|| Grant { key: "discard".into(), pays: false, times: 1, text: false, who: Vec::new() }) }
         // More than the person said it could reach.
-        if name.words.iter().any(|w| MUST_SAY.iter().any(|set| has(set, w) && !set.iter().any(|s| self.says(s)))) { return None }
+        if name.words.iter().chain(&name.objects).any(|w| MUST_SAY.iter().any(|set| has(set, w) && !set.iter().any(|s| self.says(s)))) { return None }
         if name.pays {
             // Named, or on the way to what they asked for. Either way the card comes first.
             let named = |a: &Ask| a.press && name.acts.iter().chain(&name.words).any(|w| a.object.contains(w));
@@ -925,6 +1016,36 @@ impl Asks {
             if grant.as_ref().is_none_or(|g| has(LOCAL, &g.key) && !has(LOCAL, key)) { grant = Some(here) }
         }
         grant
+    }
+
+    /// What the person called the thing to take away: "the Budget file" is budget. Words that any item has, or that only
+    /// say which in time, tell nothing.
+    pub(super) fn named_for(&self, act: &str) -> Vec<String> {
+        let named = |of: fn(&Ask) -> &Vec<String>| self.list.iter().filter(|a| a.covers(act) && !a.press).flat_map(|a| of(a).iter()).filter(|w| Self::name(w)).cloned().collect::<Vec<_>>();
+        let things = if self.takes_several(act) { vec![] } else { named(|a| &a.thing) };
+        if things.is_empty() { named(|a| &a.object) } else { things }
+    }
+
+    /// Numbers in what they called it: "Report 2". Not how many there are.
+    pub(super) fn numbers_for(&self, act: &str) -> Vec<String> {
+        self.list.iter().filter(|a| a.covers(act) && !a.press).flat_map(|a| a.object.iter().filter(|w| w.bytes().all(|b| b.is_ascii_digit()) && w.parse().ok() != a.number)).cloned().collect()
+    }
+
+    /// They asked for this to be done to more than one thing.
+    pub(super) fn takes_several(&self, act: &str) -> bool {
+        self.list.iter().filter(|a| a.covers(act)).any(|a| a.many || a.plural || a.count > 1 || a.number.is_some_and(|n| n > 1))
+    }
+
+    /// The word says which thing it is, as far as anyone can compare it with a list. "Spam" and "yesterday" describe one.
+    fn name(w: &str) -> bool {
+        // Acts that are as often what a file is called.
+        const CALLED: &[&str] = &["report", "review", "quote", "book", "release", "schedule", "record", "update", "trade", "bid", "call", "vote"];
+        const WHEN: &[&str] = &["old", "older", "oldest", "new", "newer", "newest", "last", "latest", "recent", "first", "second", "third", "next", "previous", "other", "whole", "entire", "current", "empty",
+            "spam", "junk", "duplicate", "duplicates", "unused", "unread", "blank", "broken", "wrong", "extra", "big", "biggest", "large", "largest", "small", "smallest", "yesterday", "tomorrow",
+            "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "week", "month", "year", "morning", "afternoon", "evening"];
+        !has(NEUTRAL, w) && !w.strip_suffix('s').is_some_and(|w| has(NEUTRAL, w)) && !has(EMPTY, w) && !has(SOFT, w)
+            && !has(QUANTITY, w) && !has(WHEN, w) && !has(PLACES, w) && (!act_word(w) || has(CALLED, w)) && !KINDS.iter().any(|k| has(k, w)) && !w.bytes().all(|b| b.is_ascii_digit())
+            && !NUMBERS.iter().any(|(n, _)| *n == w)
     }
 
     /// The control is about what the person named, as far as its own name says.
@@ -994,7 +1115,13 @@ impl Name {
             || matches!(words.iter().map(String::as_str).collect::<Vec<_>>().as_slice(), ["not", "now"] | ["no"] | ["no", "thanks"] | ["maybe", "later"] | ["cancel"] | ["dismiss"]);
         let (mut acts, mut objects): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
         let (mut verbs, mut goes, mut to) = (true, false, Vec::new());
+        // "Konto löschen" and "Eliminar cuenta" say what they do it to, as "Delete account" does.
+        let abroad = words.iter().any(|w| foreign(w).is_some());
         for (i, w) in words.iter().enumerate() {
+            if let Some(noun) = super::abroad::noun(w).filter(|_| abroad && foreign(w).is_none()) {
+                objects.extend(noun.split(' ').filter(|n| !has(EMPTY, n)).map(str::to_string));
+                continue;
+            }
             let led = i > 0 && matches!(words[i - 1].as_str(), "and" | "to" | "then" | "please" | "or");
             match act_of(w) {
                 Some(act) if !has(SOFT, act) && (verbs || led || !has(NOUNISH, act) || foreign(w).is_some()) => { acts.push(act.to_string()); verbs = false }
@@ -1011,6 +1138,7 @@ impl Name {
         }
         // "Save", "Finish" and "Apply" say what they do when nothing stronger stands beside them.
         if acts.is_empty() && !declines { acts.extend(words.iter().filter(|w| matches!(w.as_str(), "save" | "apply" | "finish" | "complete")).take(1).cloned()) }
+        if !declines && buys_abroad(label, &words) { acts.insert(0, "buy".into()) }
         // "Order history" and "Orders by date" are lists.
         let list = acts.first().is_some_and(|a| a == "order") && objects.iter().any(|w| matches!(w.as_str(), "history" | "details" | "status" | "number" | "summary" | "tracking"));
         if list { acts.clear() }
@@ -1028,6 +1156,12 @@ impl Name {
     pub(super) fn commits(&self) -> bool {
         self.acts.iter().any(|a| matches!(a.as_str(), "submit" | "join" | "signup" | "register" | "enroll" | "apply" | "accept" | "agree"))
     }
+
+    /// "Delete" or "Delete message", and nothing about which.
+    pub(super) fn bare(&self) -> bool { self.objects.iter().all(|w| has(NEUTRAL, w) || KINDS.iter().any(|k| has(k, w))) }
+
+    /// Nothing here says what it does: no act, nothing soft, and not a way out.
+    pub(super) fn unknown(&self) -> bool { self.acts.is_empty() && !self.soft && !self.declines && !self.list && !self.words.is_empty() }
 
     /// "Don't Save" throws the text away.
     pub(super) fn drops(&self) -> bool { self.words.iter().map(String::as_str).eq(["dont", "save"]) }

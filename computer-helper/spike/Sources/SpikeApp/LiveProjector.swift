@@ -50,6 +50,49 @@ final class LiveProjector {
     mutating func incomplete() { safe = false }
   }
 
+  /// One element's attributes, asked for in one message instead of one each. Every attribute keeps its own answer or its
+  /// own error, so "there is none" and "it couldn't be read" stay as different as they are one by one. The value is never
+  /// part of it: whether it may be read at all depends on the role.
+  struct NodeRead {
+    static let keys = [kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXTitleAttribute,
+      kAXDescriptionAttribute, kAXEnabledAttribute, kAXChildrenAttribute, kAXSelectedAttribute]
+    let element: AXUIElement
+    private var answers: [String: (AXError, CFTypeRef?)] = [:]
+
+    init(_ e: AXUIElement) {
+      element = e
+      AXUIElementSetMessagingTimeout(e, 0.1)
+      var raw: CFArray?
+      guard AXUIElementCopyMultipleAttributeValues(e, Self.keys as CFArray, [], &raw) == .success,
+        let values = raw as? [AnyObject], values.count == Self.keys.count else { return }
+      for (key, value) in zip(Self.keys, values) {
+        var error = AXError.success
+        let v = value as CFTypeRef
+        if CFGetTypeID(v) == CFNullGetTypeID() { error = .noValue }
+        else if CFGetTypeID(v) == AXValueGetTypeID(), AXValueGetType(v as! AXValue) == .axError {
+          AXValueGetValue(v as! AXValue, .axError, &error)
+          if error == .success { error = .failure }
+        }
+        answers[key] = (error, error == .success ? v : nil)
+      }
+    }
+    func copy(_ key: String) -> (AXError, CFTypeRef?) {
+      if let known = answers[key] { return known }
+      var result: CFTypeRef?
+      let error = AXUIElementCopyAttributeValue(element, key as CFString, &result)
+      return (error, error == .success ? result : nil)
+    }
+    func attr(_ key: String) -> CFTypeRef? { copy(key).1 }
+    func string(_ key: String) -> String? { attr(key) as? String }
+    var rect: CGRect? {
+      guard let p = attr(kAXPositionAttribute), let s = attr(kAXSizeAttribute),
+        CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID() else { return nil }
+      var point = CGPoint.zero, size = CGSize.zero
+      guard AXValueGetValue(p as! AXValue, .cgPoint, &point), AXValueGetValue(s as! AXValue, .cgSize, &size) else { return nil }
+      return CGRect(origin: point, size: size)
+    }
+  }
+
   /// Depth-first read of `window`. Elements appear only if on-screen within the window frame.
   func read(window: AXUIElement, windowID: CGWindowID, frame: CGRect, budget: Double = 1.5, checkImage: Bool = false,
     requireWebArea: Bool = false, forEdit: Bool = false, identify: Bool = false) -> Read {
@@ -72,22 +115,24 @@ final class LiveProjector {
 
     // Leaf nodes commonly lack these attributes. An AX timeout or failed read
     // must not be mistaken for a leaf or a non-secure subrole.
-    func imageAttribute(_ e: AXUIElement, _ key: String) -> CFTypeRef? {
+    func imageAttribute(_ e: NodeRead, _ key: String, emptyIf: Bool = false) -> CFTypeRef? {
       guard ProcessInfo.processInfo.systemUptime < deadline else { scan.incomplete(); return nil }
-      var result: CFTypeRef?
-      switch AXUIElementCopyAttributeValue(e, key as CFString, &result) {
+      let (error, result) = e.copy(key)
+      switch error {
       case .success: return result
       case .attributeUnsupported, .noValue: return nil
+      case .failure where !forEdit && !requireWebArea && emptyIf: return nil
       default: scan.incomplete(); return nil
       }
     }
     // `area`: the nearest scroll area above `e` (`LiveArea`), carried down so a list records the one it sits in.
-    func walk(_ e: AXUIElement, depth: Int, zone inherited: LiveZone, area: LiveArea<AXUIElement>) {
+    func walk(_ e: AXUIElement, depth: Int, zone inherited: LiveZone, area: LiveArea<AXUIElement>, side: Side, page: Bool = false) {
       guard depth <= (checkImage ? Policy.maxAncestry : Self.maxDepth), visited < Self.maxNodes,
         ProcessInfo.processInfo.systemUptime < deadline else { scan.incomplete(); return }
       visited += 1
-      let role = string(e, kAXRoleAttribute) ?? ""
-      let subrole = checkImage ? imageAttribute(e, kAXSubroleAttribute) as? String : nil
+      let seen = NodeRead(e)
+      let role = seen.string(kAXRoleAttribute) ?? ""
+      let subrole = checkImage ? imageAttribute(seen, kAXSubroleAttribute, emptyIf: !page && Self.holdsNoText(role)) as? String : nil
       if checkImage { scan.visit(role, subrole ?? "") }
       if forEdit {
         guard scan.safe, !role.isEmpty, visited <= LiveObservationBuilder.maxElements,
@@ -95,32 +140,46 @@ final class LiveProjector {
         else { scan.incomplete(); return }
         editTree.append((e, role, subrole ?? "", depth, attributes))
       }
-      let zone = Self.zone(role: role, inherited: inherited, element: e)
+      let zone = Self.zone(role: role, inherited: inherited) { seen.string(kAXSubroleAttribute) }
       if depth > 0, LiveObservationBuilder.allowedRoles.contains(role) || role == "AXSecureTextField",
-        let f = rect(e), f.intersects(frame) {
-        let actualSubrole = checkImage ? (subrole ?? "") : (string(e, kAXSubroleAttribute) ?? "")
+        let f = seen.rect, f.intersects(frame) {
+        let actualSubrole = checkImage ? (subrole ?? "") : (seen.string(kAXSubroleAttribute) ?? "")
         let value = Policy.protectedRole(role, actualSubrole) ? nil : Self.valueText(e)
-        let title = string(e, kAXTitleAttribute), description = string(e, kAXDescriptionAttribute)
+        let title = seen.string(kAXTitleAttribute), description = seen.string(kAXDescriptionAttribute)
         let label = Self.label(role:role,subrole:actualSubrole,title:title,description:description) {
           string(e,kAXPlaceholderValueAttribute)
         }
-        let enabledRead = attr(e, kAXEnabledAttribute) as? Bool
+        let enabledRead = seen.attr(kAXEnabledAttribute) as? Bool
         var node = LiveNode(role: role, subrole: actualSubrole, label: label,
                             value: value, enabled: enabledRead ?? true, frame: f, actions: actions(e), handle: e,
                             zone: zone, focused: focusedElement.map { CFEqual($0, e) } ?? false)
         node.enabledRead = enabledRead
         node.titleRead = title; node.descriptionRead = description
         if LiveArea<AXUIElement>.recorded.contains(role) { node.area = area }
+        node.sidebar = Self.picksPage(role: role, frame: f, side: side)
+        node.selected = Self.picked.contains(role) && seen.attr(kAXSelectedAttribute) as? Bool == true
         nodes.append(node)
       }
       let children = practiceTables && role == "AXTable" ? kAXVisibleRowsAttribute : kAXChildrenAttribute
-      let raw = checkImage ? imageAttribute(e, children) : attr(e, children)
+      let raw = checkImage ? imageAttribute(seen, children, emptyIf: !page && Self.foldedAway(role, seen.rect)) : seen.attr(children)
       if let raw, !(raw is [AXUIElement]) { scan.incomplete() }
       // Read exactly as every check before a wheel event reads it, so the two compare like for like.
       let inner = area.below(role: role, handle: e, read: { LiveHelperBackend.liveRead(e).exact })
-      for kid in (raw as? [AXUIElement]) ?? [] { walk(kid, depth: depth + 1, zone: zone, area: inner) }
+      let kids = (raw as? [AXUIElement]) ?? []
+      let below = Self.side(role: role, inherited: side, window: frame, frame: { seen.rect }) {
+        kids.compactMap { kid in
+          guard string(kid, kAXRoleAttribute) == "AXSplitter",
+            string(kid, kAXOrientationAttribute) == kAXVerticalOrientationValue as String else { return nil }
+          return rect(kid)?.minX
+        }
+      }
+      for (i, kid) in kids.enumerated() {
+        // Only what comes first in a split view can be its sidebar.
+        let first = role != "AXSplitGroup" || i == 0
+        walk(kid, depth: depth + 1, zone: zone, area: inner, side: first ? below : .none, page: page || role == "AXWebArea")
+      }
     }
-    walk(window, depth: 0, zone: .body, area: .outside)
+    walk(window, depth: 0, zone: .body, area: .outside, side: .none)
     // At most `maxElements`, most useful first (focus, sheets, toolbar, sidebar, enabled controls), in reading order.
     let complete = forEdit && checkImage && editTree.count == visited && nodes.count <= LiveObservationBuilder.maxElements
     nodes = LiveObservationBuilder.prioritize(nodes)
@@ -133,14 +192,57 @@ final class LiveProjector {
       && ProcessInfo.processInfo.systemUptime < deadline, editTree: complete ? editTree : nil)
   }
 
+  /// Finder, Font Book and other apps built with SwiftUI answer `.failure` for every attribute a control has no value
+  /// for, so for the subrole of one of these it means there is none (2026-12-22: no picture of a Finder window was ever
+  /// sent). A text box, an unknown role, a timeout and any other error still stop the picture.
+  static func holdsNoText(_ role: String) -> Bool {
+    ["AXGroup", "AXToolbar", "AXSplitGroup"].contains(role)
+      || LiveObservationBuilder.allowedRoles.contains(role) && !ActionCheck.textRoles.contains(role)
+        && !["AXDateField", "AXTimeField"].contains(role)
+  }
+
+  /// A list row with no height, which a list keeps for what it isn't showing now: SwiftUI counts something in it and can't
+  /// say what (2026-12-22: one in System Settings' sidebar kept every picture of that window back).
+  static func foldedAway(_ role: String, _ frame: CGRect?) -> Bool {
+    ["AXCell", "AXRow"].contains(role) && frame?.height == 0
+  }
+
+  /// What a list says is selected: its rows, or in a list of icons the icons.
+  static let picked: Set<String> = ["AXRow", "AXCell", "AXImage"]
+
+  /// Where a node is with respect to the window's sidebar: nowhere near it, in the pane that may hold it (up to this x),
+  /// in the list itself, or in a row of it with this frame.
+  enum Side: Equatable { case none, pane(CGFloat), list, row(CGRect) }
+
+  /// A row, its words, or the button it starts with picks a page (System Settings sizes that button to its words). A
+  /// button further along the row does something else.
+  static func picksPage(role: String, frame: CGRect, side: Side) -> Bool {
+    guard case .row(let row) = side else { return side == .list && role == "AXRow" }
+    return role != "AXButton" || frame.minX - row.minX <= 28
+  }
+
+  /// How apps build one: an outline against the window's left edge, in the first pane of a split view, before a vertical
+  /// divider in the left half. Never anything inside a page.
+  static func side(role: String, inherited: Side, window: CGRect, frame: () -> CGRect?, dividers: () -> [CGFloat]) -> Side {
+    if role == "AXWebArea" { return .none }
+    if case .row = inherited { return inherited }
+    if inherited == .list { return role == "AXRow" ? frame().map { .row($0) } ?? .none : .list }
+    if role == "AXSplitGroup" {
+      guard let x = dividers().min(), x > window.minX + 40, x - window.minX <= window.width * 0.45 else { return .none }
+      return .pane(x)
+    }
+    if role == "AXOutline", case .pane(let edge) = inherited, let f = frame(), abs(f.minX - window.minX) <= 12, f.maxX <= edge + 2 { return .list }
+    return inherited
+  }
+
   /// Which region of the window `e` starts, so its descendants rank accordingly. A sheet stays a sheet.
-  static func zone(role: String, inherited: LiveZone, element e: AXUIElement) -> LiveZone {
+  static func zone(role: String, inherited: LiveZone, subrole: () -> String?) -> LiveZone {
     if inherited == .sheet { return .sheet }
     switch role {
     case "AXSheet", "AXDrawer", "AXPopover": return .sheet
     case "AXToolbar": return .toolbar
     case "AXOutline", "AXList", "AXScrollArea", "AXSplitGroup", "AXGroup":
-      let sub = string(e, kAXSubroleAttribute) ?? ""
+      let sub = subrole() ?? ""
       if sub == "AXSourceList" || sub == "AXSidebar" { return .sidebar }
     default: break
     }
@@ -163,9 +265,10 @@ final class LiveProjector {
   }
 
   /// Builds the observation, installs the table (latest view only) and returns the projection.
-  /// `frozen` nil ⇒ AX-only with a virtual image size.
+  /// `frozen` nil ⇒ AX-only with a virtual image size, `density` pixels to a point.
   func project(view: UInt64, scene: UInt64, app: String, title: String, read: Read, frozen: FrozenSample?,
-               wantImage: Bool, withheld: LiveWithheld?, table: inout ViewTable<AXUIElement>) throws -> LiveObservation {
+               wantImage: Bool, withheld: LiveWithheld?, density: CGFloat = 1,
+               table: inout ViewTable<AXUIElement>) throws -> LiveObservation {
     let frame = frozen?.windowFrame ?? read.ax.frame
     let geometry: LiveGeometry
     if let frozen {
@@ -174,7 +277,7 @@ final class LiveProjector {
       geometry = try LiveGeometry(windowFrame: frame, scale: s,
                                   imageSize: IntSize(frozen.image.width, frozen.image.height), generation: view)
     } else {
-      geometry = try LiveGeometry.virtual(windowFrame: frame, generation: view)
+      geometry = try LiveGeometry.virtual(windowFrame: frame, generation: view, longEdge: Self.longEdge, density: density)
     }
     let image = wantImage && read.imageSafe && withheld == nil ? frozen.flatMap { Self.jpeg($0.image) } : nil
     let (obs, entries) = LiveObservationBuilder.build(view: view, scene: scene, app: app, windowTitle: title,

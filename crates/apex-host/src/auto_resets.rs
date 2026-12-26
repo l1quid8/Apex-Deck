@@ -168,6 +168,9 @@ struct State {
     /// When each account may be tried again, and was last read.
     next: BTreeMap<String, u64>,
     read_at: BTreeMap<String, u64>,
+    /// When the regular check last read each account, so a round right after it
+    /// doesn't read the same list again.
+    polled: BTreeMap<String, u64>,
     /// Who each provider was last signed in as, by `whose_of`.
     accounts: BTreeMap<String, String>,
     /// Providers whose login can't be read now, as when signed out.
@@ -500,6 +503,7 @@ impl AutoResets {
             }
             // The list may have changed meanwhile, so it is read before a try.
             state.read_at.clear();
+            state.polled.clear();
             state.on_at = Some(now);
         }
         state.record.enabled = Some(enabled);
@@ -598,6 +602,11 @@ impl AutoResets {
         }
     }
 
+    /// The regular check read `account`'s credits at `now`.
+    fn polled(&self, tool: AgentTool, account: &str, now: u64) {
+        self.lock().polled.insert(account_slot(tool, &whose_of(tool, account)), now);
+    }
+
     async fn round_for(&self, tool: AgentTool, provider: &impl Provider) {
         let Some(account) = provider.account(tool).await else {
             self.lock().signed_out.insert(slot(tool));
@@ -610,7 +619,7 @@ impl AutoResets {
             self.take_in(tool, &account, &credits, read_at, provider.now());
         }
         let started = provider.now();
-        let (due, recheck) = {
+        let (due, mut recheck) = {
             let mut state = self.lock();
             if !self.on(&state) {
                 return;
@@ -624,6 +633,15 @@ impl AutoResets {
             let unread = state.unread.contains_key(&slot);
             (first.is_some(), first == Some(true) || (old && (first.is_some() || unread)))
         };
+        if recheck {
+            let mut state = self.lock();
+            // After a sleep, the regular check and a deadline can come together.
+            if let Some(at) = state.polled.get(&slot).copied().filter(|at| started.abs_diff(*at) < RETRY) {
+                state.read_at.insert(slot.clone(), at);
+                state.unread.remove(&slot);
+                recheck = false;
+            }
+        }
         if recheck {
             self.lock().read_at.insert(slot.clone(), started);
             // A failed read doesn't mean the credit is gone, so the try goes ahead.
@@ -836,7 +854,9 @@ impl Host {
         // it isn't enough.
         futures::future::join_all(used.map(|tool| async move {
             if let Some(account) = apex_adapters::reset_account(tool).await {
-                let _ = tokio::time::timeout(READ_TIMEOUT, apex_adapters::fresh_reset_credits(tool, &account, context)).await;
+                if let Ok(Some(_)) = tokio::time::timeout(READ_TIMEOUT, apex_adapters::fresh_reset_credits(tool, &account, context)).await {
+                    self.auto_resets.polled(tool, &account, unix_now());
+                }
             }
         })).await;
     }

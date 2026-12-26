@@ -36,6 +36,30 @@ final class LiveObservationTests: XCTestCase {
     XCTAssertEqual(table["e3"]?.exact?.enabled, true)
   }
 
+  /// What the Host judges a key by: which box has the keyboard, whether typing there only adds, and which rows are picked.
+  func testTheKeyboardAndSelectedRowsAreOnTheWireOnlyWhereTheyAre() throws {
+    var row = node("AXRow", "Agenda.txt", handle: 1); row.selected = true
+    let note = node("AXTextArea", "Note", at: 60, value: "Agenda", handle: 2)
+    // It had the keyboard when the read began, and has it no longer.
+    var button = node("AXButton", "Done", at: 110, handle: 3); button.focused = true
+    // A word read off the picture shares the element under it.
+    var word = node("AXStaticText", "Agenda", at: 60, handle: 2)
+    word.recognized = LiveRecognized(point: .zero, box: .zero, text: "Agenda", backingRole: "AXTextArea", backingFrame: .zero, backingSignature: "")
+    let placed = LiveObservationBuilder.placed([row, note, button, word], focus: 2, caret: .end, lines: true, same: ==)
+    let (obs, _) = LiveObservationBuilder.build(view: 1, scene: 1, app: "A", windowTitle: "T", geometry: try geo(), nodes: placed, image: nil)
+    let wire = try obs.elements.map { try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode($0)) as? [String: Any]) }
+    XCTAssertEqual(wire.map { $0["focused"] as? Bool }, [nil, true, nil, nil])
+    XCTAssertEqual(wire.map { $0["caret"] as? String }, [nil, "end", nil, nil])
+    XCTAssertEqual(wire.map { $0["lines"] as? Bool }, [nil, true, nil, nil])
+    XCTAssertEqual(wire.map { $0["selected"] as? Bool }, [true, nil, nil, nil])
+    XCTAssertEqual(try JSONDecoder().decode(LiveObservation.self, from: JSONEncoder().encode(obs)), obs)
+    // Nobody's: nothing is said to have it. A password box never says what is in it.
+    XCTAssertFalse(LiveObservationBuilder.placed(placed, focus: nil, caret: .end, same: ==).contains { $0.focused || $0.caret != nil })
+    let secret = LiveObservationBuilder.placed([node("AXTextField", "pw", subrole: "AXSecureTextField", handle: 4)], focus: 4, caret: .selection, same: ==)
+    let (hidden, _) = LiveObservationBuilder.build(view: 1, scene: 1, app: "A", windowTitle: "T", geometry: try geo(), nodes: secret, image: nil)
+    XCTAssertEqual(hidden.elements[0].focused, true); XCTAssertNil(hidden.elements[0].caret)
+  }
+
   func testAllowListAndRefsAreSequential() throws {
     let nodes = [node("AXGroup", "g"), node("AXButton", "a", handle: 1), node("AXWindow", "w"), node("AXLink", "b", handle: 2)]
     let (obs, table) = LiveObservationBuilder.build(view: 1, scene: 1, app: "A", windowTitle: "T", geometry: try geo(), nodes: nodes, image: nil)
@@ -82,6 +106,14 @@ final class LiveObservationTests: XCTestCase {
     XCTAssertEqual(kept.filter { $0.role == "AXButton" && $0.enabled }.count, 300 + 2)
     // Reading order is preserved.
     XCTAssertEqual(kept.map(\.handle), kept.map(\.handle).sorted())
+  }
+
+  func testOnlyASidebarItemSaysSoOnTheWire() throws {
+    let plain = LiveElement(ref: "e1", role: "AXButton", label: "Dark", enabled: true, frame: [1, 1, 9, 9], value: nil, actions: [])
+    var side = plain; side.sidebar = true
+    XCTAssertFalse(String(decoding: try JSONEncoder().encode(plain), as: UTF8.self).contains("sidebar"))
+    XCTAssertTrue(String(decoding: try JSONEncoder().encode(side), as: UTF8.self).contains("\"sidebar\":true"))
+    XCTAssertEqual(try JSONDecoder().decode(LiveElement.self, from: JSONEncoder().encode(side)), side)
   }
 
   func testPrioritizeUnderTheCapKeepsEverythingAllowedInOrder() {

@@ -14,6 +14,22 @@ const nothing = { since: 'nothing' }, something = { since: 'something' }, questi
 const read = (text, run, context) => { const reply = detectRunnerReply(text, run, context); return reply && (reply.seconds ?? reply.action + (reply.more ? '+' : '')); };
 const each = (expected, run, context, lines) => { for (const line of lines) assert.equal(read(line, run, context), expected, JSON.stringify(line)); };
 
+test('an instruction put off or left for later approval changes nothing, however it is joined', () => {
+  each(null, goal(), nothing, [
+    "end the goal, but let's not do that yet", "end the goal. Let's not do it yet", "end the goal. We shouldn't do that yet", 'end the goal, though not just yet',
+    "end the goal, I haven't decided yet", 'end the goal, as long as I approve', 'end the goal, pending my ok',
+  ]);
+  each(null, loop(), nothing, [
+    'change it to every hour, assuming I approve', 'change it to every hour, as long as I approve', 'change it to every hour, pending my ok', 'change it to every hour, given my approval',
+    "change it to every hour. Let's not do that yet",
+  ]);
+  each(null, goal(mine), nothing, ["keep going, but let's not do that yet", "keep going, but let's not start until CI is green", "keep going, but let's not resume it for now", "keep going, but let's not continue"]);
+  // More work for the run is not a change of mind.
+  each('end+', goal(), nothing, ["end the goal and let's not forget the changelog"]);
+  each(3600, loop(), nothing, ['change it to every hour, and skip weekends']);
+  each('resume', goal(mine), nothing, ["keep going, and let's not change the header", "keep going, and let's not start a new branch", "keep going, and let's not continue with the old layout", "keep going, and let's not switch this file to tabs"]);
+});
+
 test('a paused run picks back up when told to, in the ways people say it', () => {
   for (const paused of [checkIn, mine, { phase: 'paused', reason: 'recovery' }, { phase: 'paused', reason: 'blocked' }]) {
     each('resume', goal(paused), nothing, [

@@ -194,14 +194,17 @@ export class ShareDrafts {
 
   queue(message: string, ids: string[]) { this.queued.set(message, [...this.queued.get(message) ?? [], ids]); }
 
-  private next(message: string): string[] {
-    const [ids = [], ...rest] = this.queued.get(message) ?? [];
+  /** The oldest shares waiting under `message`, or `exact` ones: two messages waiting there can read the same. */
+  private next(message: string, exact?: string[]): string[] {
+    const sets = this.queued.get(message) ?? [];
+    if (exact && !sets.includes(exact)) return [];
+    const ids = exact ?? sets[0] ?? [], rest = sets.filter((set) => set !== ids);
     if (rest.length) this.queued.set(message, rest); else this.queued.delete(message);
     return ids;
   }
 
-  delivered(message: string) { void this.finish(this.next(message)); }
-  returned(message: string, putBack = false) { this.release(this.next(message), putBack); }
+  delivered(message: string, exact?: string[]) { void this.finish(this.next(message, exact)); }
+  returned(message: string, putBack = false, exact?: string[]) { this.release(this.next(message, exact), putBack); }
 
   /** An unsent new thread became a real one. */
   move(from: string, to: ShareDestination) {

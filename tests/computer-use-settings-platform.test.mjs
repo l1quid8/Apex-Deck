@@ -107,7 +107,7 @@ test('Unified Computer Use settings follow the host platform on desktop and phon
         await wait(()=>!!document.querySelector('[role=dialog]'),'Windows confirmation sheet');
         const sheet=await run(()=>document.querySelector('[role=dialog]').innerText);
         assert.match(sheet,/Windows apps without asking first/);
-        assert.match(sheet,/Sign-in windows and password fields still apply/);
+        assert.match(sheet,/Password fields it recognizes stay off limits, but sign-in windows and security apps don.t/);
         assert.doesNotMatch(sheet,/System Settings|Keychain/,'no Mac-only protected apps on Windows');
         for(const platform of ['macos',null]){
           await run((p)=>window.mount('policy',p??undefined),platform);

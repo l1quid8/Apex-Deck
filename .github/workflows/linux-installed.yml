@@ -3,8 +3,8 @@
 # real installer, broker and supervised UI run here: Nightly on both
 # architectures, and Stable on x64 for its own names and version order.
 #
-# Pull requests use an evaluation broker built with a throwaway key generated
-# in this job; that key never leaves the runner and is never a release key.
+# Pull requests use evaluation brokers built with throwaway keys generated in
+# this job; those keys never leave the runner and are never release keys.
 name: linux-installed
 
 on:
@@ -88,42 +88,58 @@ jobs:
       - run: node --test tests/package-linux-installer.test.mjs tests/seal-linux-installer.test.mjs tests/package-linux.test.mjs tests/desktop-linux-saves.test.mjs
       - name: Build the AppImage and its unpacked tree
         run: npm run desktop:linux
-      - name: Build an evaluation broker with a throwaway key
+      - name: Build evaluation brokers with throwaway keys
         shell: bash
         run: |
           set -euo pipefail
-          key="$RUNNER_TEMP/evaluation.pem"
+          pub() { openssl pkey -in "$1" -pubout -outform DER | tail -c 32 | base64; }
+          broker() { # PUBLIC_KEYS OUT
+            APEX_LINUX_EVALUATION_PUBLIC_KEY="$1" cargo build --release --locked -p apex-provenance \
+              --features linux-evaluation-verifier --target-dir target-evaluation
+            install -D target-evaluation/release/apex-provenance "$2"
+            strip "$2"
+          }
+          key="$RUNNER_TEMP/evaluation.pem" next="$RUNNER_TEMP/evaluation-next.pem"
           (umask 077 && openssl genpkey -algorithm ed25519 -out "$key")
-          pub=$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | base64)
-          APEX_LINUX_EVALUATION_PUBLIC_KEY="$pub" cargo build --release --locked -p apex-provenance \
-            --features linux-evaluation-verifier --target-dir target-evaluation
-          strip target-evaluation/release/apex-provenance
-          echo "EVALUATION_KEY=$key" >>"$GITHUB_ENV"
+          if [[ "$APEX_CHANNEL" == stable ]]; then
+            # A change of signing key, the way it is done: the first release
+            # lists the old key and the new one, and the update, signed with
+            # the new one, no longer lists the old.
+            (umask 077 && openssl genpkey -algorithm ed25519 -out "$next")
+            broker "$(pub "$key"),$(pub "$next")" evaluation/first/apex-provenance
+            broker "$(pub "$next")" evaluation/next/apex-provenance
+          else
+            cp "$key" "$next"
+            broker "$(pub "$key")" evaluation/first/apex-provenance
+            install -D evaluation/first/apex-provenance evaluation/next/apex-provenance
+          fi
+          { echo "EVALUATION_KEY=$key"; echo "EVALUATION_NEXT_KEY=$next"; } >>"$GITHUB_ENV"
       - name: Package two signed native builds for update and rollback
         shell: bash
         run: |
           set -euo pipefail
           out=release; [[ "$APEX_CHANNEL" == stable ]] || out=release/nightly
           unpacked=$(ls -d "$out"/linux*-unpacked)
-          metadata=$(ls "$out"/*.AppImage.json)
           node scripts/package-linux-installer.mjs --unpacked "$unpacked" \
-            --provenance target-evaluation/release/apex-provenance \
-            --appimage-json "$metadata" \
+            --provenance evaluation/first/apex-provenance \
+            --appimage-json "$(ls "$out"/*.AppImage.json)" \
             --out release/installer --evaluation-key "$EVALUATION_KEY"
           if [[ "$APEX_CHANNEL" == stable ]]; then
-            # Stable orders releases by version, so the same app ships as the next patch.
-            node -e 'const fs = require("fs"), file = process.argv[1], meta = JSON.parse(fs.readFileSync(file));
-              meta.version = meta.version.replace(/\d+$/, (patch) => Number(patch) + 1);
-              fs.writeFileSync(file, JSON.stringify(meta));' "$metadata"
+            # Stable orders releases by version, so the update is the next
+            # patch, built again from its own commit as a release would be.
+            rm "$out"/*.AppImage*
+            node scripts/bump-version.mjs "$(node -p 'require("./package.json").version.replace(/\d+$/, patch => Number(patch) + 1)')"
+            git -c user.name=ci -c user.email=ci@localhost commit --quiet --all --message "The next version, for this test only"
+            npm run desktop:linux
           else
             export APEX_BUILD_NUMBER=$((APEX_BUILD_NUMBER + 1))
             npm run desktop:linux
           fi
           node scripts/package-linux-installer.mjs --unpacked "$unpacked" \
-            --provenance target-evaluation/release/apex-provenance \
-            --appimage-json "$metadata" \
-            --out release/installer-update --evaluation-key "$EVALUATION_KEY"
-          rm -f "$EVALUATION_KEY"
+            --provenance evaluation/next/apex-provenance \
+            --appimage-json "$(ls "$out"/*.AppImage.json)" \
+            --out release/installer-update --evaluation-key "$EVALUATION_NEXT_KEY"
+          rm -f "$EVALUATION_KEY" "$EVALUATION_NEXT_KEY"
           cd release/installer && sha256sum --check ./*.sha256
       - name: Install the fixture agent
         run: sudo install -m 0755 scripts/linux-installed/fake-codex /usr/bin/codex

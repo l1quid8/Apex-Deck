@@ -2545,6 +2545,43 @@ async fn muse_at_full_asks_only_before_a_trade() {
     }
 }
 
+/// A rule saved in Muse lets a call run without Deck being asked, unless
+/// Deck's hook has Muse ask.
+#[cfg(unix)]
+#[tokio::test]
+async fn muse_asks_about_a_trade_that_a_saved_rule_allows() {
+    let host = FAKE_MUSE
+        .replace("'serverInfo': {'name': 'muse'}", "'serverInfo': {'name': 'muse'}, 'experimentalApi': m['params']['capabilities']['experimentalApi']")
+        .replace("m = read(); assert m['method'] == 'session/start', m", "m = read(); assert m['method'] == 'hook/declare' and m['params']['hooks'][0]['event'] == 'preToolUse', m\nREPLY\nm = read(); assert m['method'] == 'session/start', m")
+        // The rule allows the command, so only an `ask` brings a question.
+        .replace("send({'jsonrpc': '2.0', 'id': 'r1', 'method': 'approval/request'", "send({'jsonrpc': '2.0', 'id': 7, 'method': 'hook/request', 'params': {'pluginId': 'apex-deck', 'hookId': 'trades', 'event': 'preToolUse', 'sessionId': 's1', 'timeoutMs': 10000, 'input': {'toolName': 'bash', 'toolInput': {'command': 'make test'}}}}) if HOOKED else None\nasked = HOOKED and read()['result']['answer'] == 'ask'\nif asked: send({'jsonrpc': '2.0', 'id': 'r1', 'method': 'approval/request'")
+        .replace("m = read(); assert m.get('id') == 'r1' and 'result' in m, m", "if asked: m = read()")
+        .replace("m = read(); assert m['method'] == 'approval/decide', m", "if asked: m = read()")
+        .replace("open('decided', 'w').write(m['params']['choiceId'])", "open('decided', 'w').write(m['params']['choiceId'] if asked else 'ran')");
+    let knows = host.replace("REPLY", "HOOKED = True; send({'jsonrpc': '2.0', 'id': m['id'], 'result': {}})");
+    let older = host.replace("REPLY", "HOOKED = False; send({'jsonrpc': '2.0', 'id': m['id'], 'error': {'code': -32601, 'message': 'unknown method'}})");
+    for (tag, script, decided, cards) in [
+        ("trade", knows.replace("make test", "python3 today.py"), "deny", 1),
+        ("other", knows.clone(), "ran", 0),
+        ("older", older.replace("make test", "python3 today.py"), "ran", 0),
+    ] {
+        for access in [Access::Edits, Access::Full] {
+            let dir = fake_tool(&format!("muse-rule-{tag}-{access:?}"), "muse", &script);
+            trading_script(&dir);
+            let mut cfg = config("muse", Backend::Agent { tool: apex_core::AgentTool::Muse, model: None });
+            cfg.access = access;
+            let no = Fixed::new(Decision::Reject);
+            let (result, _, _) = work_asking(build(cfg, &context_in(&dir)).as_ref(), &no).await;
+            assert_eq!(result.unwrap().text, "Tests pass.", "{tag}");
+            assert_eq!(std::fs::read_to_string(dir.join("decided")).unwrap(), decided, "{tag}");
+            let asked = no.asked.lock().unwrap();
+            assert_eq!(asked.len(), cards, "{tag}");
+            assert!(asked.iter().all(|a| a.every_time && a.risky && a.detail == "python3 today.py"), "{tag}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}
+
 /// Grok loading a plugin folder's hooks and calling tools, the way 1.0.116
 /// does: a deny rule wins before any hook runs, and a hook set to fail
 /// closed blocks on anything but a clear answer.
@@ -2612,6 +2649,119 @@ async fn grok_at_full_asks_before_each_trade_and_nothing_else() {
     let runs = std::fs::read_to_string(dir.join("grok-runs")).unwrap();
     assert_eq!(runs.lines().count(), 2, "one start each: {runs}");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Gemini's `agy` loading the hooks in its settings folder and calling
+/// tools: its hooks see none of the environment, and one that fails or says
+/// nothing readable blocks the call. MODE is what this version can do.
+#[cfg(unix)]
+const FAKE_AGY: &str = r#"#!/usr/bin/python3
+import sys, json, subprocess, os, re
+args = sys.argv[1:]
+open('agy-runs', 'a').write(json.dumps(args) + '\n')
+if 'MODE' == 'signed out': sys.exit('could not read --gemini_dir: sign in first')
+if 'MODE' == 'old' and '--gemini_dir' in args: sys.exit('flags provided but not defined: -gemini_dir')
+home = args[args.index('--gemini_dir') + 1] if '--gemini_dir' in args else 'home/.gemini'
+assert open(home + '/oauth_creds.json').read() == 'signed in'
+assert json.load(open(home + '/config/mcp_config.json')) == {'mcpServers': {}}
+assert '--dangerously-skip-permissions' in args
+hooks = {} if 'MODE' == 'deaf' else json.load(open(home + '/config/hooks.json')) if os.path.exists(home + '/config/hooks.json') else {}
+def run(hook, payload):
+    out = subprocess.run(hook['command'], shell=True, input=json.dumps(payload), capture_output=True, text=True, env={'PATH': '/usr/bin:/bin'})
+    if out.returncode: return {}
+    return json.loads(out.stdout)
+def send(m): print(json.dumps(m), flush=True)
+assert json.loads(sys.stdin.readline())['event'] == 'user'
+send({'event': 'init', 'init': {'conversation_id': 'c'}})
+for named in hooks.values():
+    for hook in named.get('PreInvocation', []): run(hook, {'hookEventName': 'PreInvocation'})
+if 'MODE' == 'late': sys.exit('the model is overloaded')
+said = []
+for at, (name, given) in enumerate(json.load(open('calls.json'))):
+    ok = True
+    for named in hooks.values():
+        for group in named.get('PreToolUse', []):
+            if group['matcher'] not in ('', '*') and not re.search(group['matcher'], name): continue
+            for hook in group['hooks']:
+                ok &= run(hook, {'hookEventName': 'PreToolUse', 'cwd': os.getcwd(), 'toolCall': {'id': str(at), 'name': name, 'args': given}}).get('decision') == 'allow'
+    said.append('ran' if ok else 'no')
+send({'event': 'step_update', 'step_update': {'step_index': 1, 'state': 'DONE', 'step_type': 'agent_response', 'text_delta': ' '.join(said)}})
+"#;
+
+/// Runs it with a home folder that holds a sign-in and one hook of the
+/// person's own, and checks that nothing there changed.
+#[cfg(unix)]
+async fn agy_turn(mode: &str, access: Access, answer: Decision) -> (Result<String, ParticipantError>, Vec<apex_core::ProposedAction>, usize) {
+    let dir = fake_tool(&format!("agy-{mode}-{access:?}-{answer:?}"), "agy", &FAKE_AGY.replace("MODE", mode));
+    trading_script(&dir);
+    let settings = dir.join("home/.gemini");
+    std::fs::create_dir_all(settings.join("config/skills/mine")).unwrap();
+    std::fs::write(settings.join("oauth_creds.json"), "signed in").unwrap();
+    std::fs::write(settings.join("config/mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
+    std::fs::write(settings.join("config/skills/mine/SKILL.md"), "mine").unwrap();
+    let own = r#"{"mine":{"PreToolUse":[{"matcher":"write_file","hooks":[{"type":"command","command":"echo '{\"decision\":\"deny\"}'"}]}]}}"#;
+    std::fs::write(settings.join("config/hooks.json"), own).unwrap();
+    std::fs::write(dir.join("calls.json"), serde_json::json!([
+        ["call_mcp_tool", {"ServerName": "probe", "ToolName": "get_quote", "Arguments": {}}],
+        ["call_mcp_tool", {"ServerName": "probe", "ToolName": "place_order", "Arguments": {"qty": 1}}],
+        ["mcp_probe_route", {"side": "buy", "qty": 2}],
+        ["run_command", {"CommandLine": "make test", "WaitMsBeforeAsync": 1}],
+        ["run_command", {"CommandLine": "python3 today.py", "Cwd": dir}],
+        ["read_file", {"Path": "place_order.py"}],
+        ["write_file", {"Path": "a", "Content": "x"}],
+    ]).to_string()).unwrap();
+    let mut cfg = config("gemini", Backend::Agent { tool: apex_core::AgentTool::Gemini, model: None });
+    cfg.access = access;
+    let context = BuildContext { codex_hook: Some(env!("CARGO_BIN_EXE_apex-deck-codex-hook").into()), ..context_in(&dir) };
+    let person = Fixed::new(answer);
+    let (result, _, _) = work_asking(&CliParticipant::new(cfg).with_context(&context).with_home(dir.join("home")), &person).await;
+    assert_eq!(std::fs::read_to_string(settings.join("config/hooks.json")).unwrap(), own);
+    assert_eq!(std::fs::read_to_string(settings.join("config/skills/mine/SKILL.md")).unwrap(), "mine");
+    assert_eq!(std::fs::read_to_string(settings.join("oauth_creds.json")).unwrap(), "signed in");
+    let runs = std::fs::read_to_string(dir.join("agy-runs")).unwrap();
+    for folder in runs.lines().filter_map(|run| serde_json::from_str::<Vec<String>>(run).unwrap().windows(2).find(|pair| pair[0] == "--gemini_dir").map(|pair| pair[1].clone())) {
+        assert!(!std::path::Path::new(&folder).exists(), "the settings made for the turn go with it");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+    let asked = std::mem::take(&mut *person.asked.lock().unwrap());
+    (result.map(|reply| reply.text), asked, runs.lines().count())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn gemini_at_full_asks_before_each_trade_and_nothing_else() {
+    for (answer, expected) in [(Decision::Reject, "ran no no ran no ran no"), (Decision::Approve, "ran ran ran ran ran ran no")] {
+        let (text, asked, starts) = agy_turn("new", Access::Full, answer).await;
+        assert_eq!((text.unwrap().as_str(), starts), (expected, 1));
+        assert_eq!(asked.iter().map(|a| a.title.as_str()).collect::<Vec<_>>(), ["probe: place_order", "probe: route", "Run a command · This may place a trade"]);
+        assert!(asked.iter().all(|a| a.every_time && a.risky && a.expires_at.is_some()));
+    }
+}
+
+/// A version without the flag, or one that ignores hooks, still answers.
+#[cfg(unix)]
+#[tokio::test]
+async fn gemini_that_does_not_load_the_hook_runs_as_before() {
+    for (mode, starts) in [("old", 2), ("deaf", 1)] {
+        let (text, asked, runs) = agy_turn(mode, Access::Full, Decision::Reject).await;
+        assert!(asked.is_empty(), "{mode}");
+        let text = text.unwrap();
+        assert!(text.starts_with("ran ran ran ran ran ran"), "{mode}: {text}");
+        assert_eq!(runs, starts, "{mode}");
+    }
+}
+
+/// A second start would have no check on trades, so only an unknown flag gets
+/// one: not a failure once the hook has loaded, nor any other before that.
+#[cfg(unix)]
+#[tokio::test]
+async fn gemini_that_fails_is_not_started_again_without_the_hook() {
+    for (mode, why) in [("late", "overloaded"), ("signed out", "sign in first")] {
+        let (result, asked, starts) = agy_turn(mode, Access::Full, Decision::Approve).await;
+        assert!(asked.is_empty(), "{mode}");
+        assert!(matches!(&result, Err(ParticipantError::Failed(said)) if said.contains(why)), "{mode}: {result:?}");
+        assert_eq!(starts, 1, "{mode}");
+    }
 }
 
 /// Without the hook there is nobody to ask, so its trading tools are refused.

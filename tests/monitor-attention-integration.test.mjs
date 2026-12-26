@@ -735,6 +735,9 @@ test('the rendered section alerts and sidebar badge keep an unresolved ApexAgent
   h.unmount();
 });
 
+/** HostPane is stubbed, so call its render function, and the one that keeps a thread still while someone types, to reach the ChatPane. */
+const threadOf = host => find(host.children.find(item => typeof item === 'function')?.([]), node => typeof node.props?.draw === 'function')?.props.draw();
+
 test('the rendered Mark ready as seen button clears ordinary Ready flags but keeps the ApexAgent blocker', async () => {
   const h = appHarness();
   const drawNav = realSectionNavigation();
@@ -750,9 +753,8 @@ test('the rendered Mark ready as seen button clears ordinary Ready flags but kee
   // An ordinary thread finishes, as ChatPane reports it.
   child(tree, 'ProjectSidebar').props.onOpenPane(pane);
   tree = h.render();
-  // HostPane is stubbed, so call its render function to reach the thread's ChatPane.
   const host = find(tree, node => typeof node.type === 'function' && node.type.displayName === 'HostPane' && node.props.backend);
-  const chat = host && find(host.children.find(c => typeof c === 'function')?.([]), node => typeof node.type === 'function' && node.type.displayName === 'ChatPane' && node.props.pane?.id === pane.id);
+  const chat = host && find(threadOf(host), node => typeof node.type === 'function' && node.type.displayName === 'ChatPane' && node.props.pane?.id === pane.id);
   assert.ok(chat, 'the ordinary thread is on screen');
   chat.props.onSignal(pane.id, 'done', 'Finished');
   tree = h.render();
@@ -783,7 +785,7 @@ test('a focused thread scrolled out of view keeps its attention until it is seen
   map.props.onVisiblePanes?.([]);
   tree = h.render();
   const host = find(tree, node => typeof node.type === 'function' && node.type.displayName === 'HostPane' && node.props.backend);
-  const chat = find(host.children.find(c => typeof c === 'function')?.([]), node => typeof node.type === 'function' && node.type.displayName === 'ChatPane' && node.props.pane?.id === pane.id);
+  const chat = find(threadOf(host), node => typeof node.type === 'function' && node.type.displayName === 'ChatPane' && node.props.pane?.id === pane.id);
   chat.props.onSignal(pane.id, 'done', 'Finished off screen');
   tree = h.render(); tree = h.render();
   const rows = attentionMenuOf(tree).props.flags.threads.rows;
@@ -897,7 +899,7 @@ test('a native-created Work thread appears closed and the actual sidebar opens i
  assert.equal(sidebar.props.panes.find(p=>p.id===created.id).closed,false);
  const section=find(tree,node=>node.props?.['data-pane-id']==='created-by-alfred');
  const host=child(section,'HostPane');assert.ok(host);
- const mounted=host.children.find(item=>typeof item==='function')([]);
+ const mounted=threadOf(host);
  assert.equal(mounted.props.pane.id,'created-by-alfred');assert.equal(mounted.props.pane.closed,false);
  assert.ok(!calls.some(([cmd])=>['room_turn','room_post','room_post_to'].includes(cmd)));h.unmount();
 });

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { availableCount, exactDeadline, liveCredits, outcomeLine, clockCountdown, resetAsk, spendOnce } from '../src/resetCredits.ts';
+import { availableCount, exactDeadline, liveCredits, outcomeLine, clockCountdown, resetAsk, resetKeys, spendOnce } from '../src/resetCredits.ts';
 
 const credits = {
   available: 3,
@@ -72,4 +72,35 @@ test('an attempt nobody answered is asked again with the same key, whatever its 
   await spendOnce(keys, 'mac:codex', { id: 'c1' }, spend(Promise.resolve('reset')));
   assert.equal(new Set(used).size, 4, 'a new attempt, machine or credit gets its own');
   assert.equal(keys.size, 0);
+});
+
+test('repeated taps while a reset is being used wait for its one answer', async () => {
+  const keys = new Map();
+  let answer, asked = 0;
+  const use = () => spendOnce(keys, 'mac:codex', { id: 'c1' }, () => { asked++; return new Promise((resolve, reject) => { answer = { resolve, reject }; }); });
+  const taps = [use(), use(), use()];
+  assert.equal(asked, 1);
+  answer.resolve('reset');
+  assert.deepEqual(await Promise.all(taps), ['reset', 'reset', 'reset']);
+  // One that failed is over too, so the next tap asks again.
+  const failed = [use(), use()];
+  assert.equal(asked, 2);
+  answer.reject(Error('offline'));
+  assert.deepEqual((await Promise.allSettled(failed)).map((tap) => tap.reason?.message), ['offline', 'offline']);
+  void use().catch(() => {});
+  assert.equal(asked, 3);
+});
+
+test('the Usage tab and an agent sheet ask with the same key, also after one of them closed', async () => {
+  const { readFileSync } = await import('node:fs');
+  for (const file of ['PhoneUsage.tsx', 'PhoneApp.tsx']) {
+    const source = readFileSync(new URL(`../src/phone/${file}`, import.meta.url), 'utf8');
+    assert.match(source, /spendOnce\(resetKeys, `\$\{(host\.machine|openLink)\.id\}:\$\{(entry\.)?provider\}`/, file);
+    assert.doesNotMatch(source, /resetKeys = useRef/, file);
+  }
+  let answer, asked = 0;
+  const use = () => spendOnce(resetKeys, 'mac:codex', null, () => { asked++; return new Promise((resolve) => { answer = resolve; }); });
+  const both = [use(), use()];
+  answer('reset');
+  assert.deepEqual([await Promise.all(both), asked, resetKeys.size], [['reset', 'reset'], 1, 0]);
 });

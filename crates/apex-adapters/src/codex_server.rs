@@ -1010,7 +1010,7 @@ impl CodexLive {
                 }
                 call = next_call(listening) => {
                     match call {
-                        Ok(stream) => { serve(stream, &mut gates, approver, on_progress).await; }
+                        Ok(caller) => { serve(caller, &mut gates, approver, on_progress).await; }
                         Err(e) => {
                             eprintln!("[apex-deck] Codex approval hook stopped listening: {e}");
                             listening = None;
@@ -1310,6 +1310,8 @@ impl CodexLive {
                 clean &= signed_in.is_some();
                 credits.account = Some(crate::account_mark(apex_core::AgentTool::Codex, signed_in.as_deref()));
             }
+            // This server keeps the login it started with. Someone else may have signed in since.
+            let plan = crate::for_signed_in(apex_core::AgentTool::Codex, plan).await;
             crate::plan_cache::remember(&plan);
             on_progress(Progress::Plan(&plan));
         }

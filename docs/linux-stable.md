@@ -11,4 +11,4 @@ Signing stops with an error when the secret is missing, or when its public half 
 
 Keep a backup of the private key outside GitHub, because GitHub never shows a secret again. Rotation works as in [Linux Nightly](linux-nightly.md#publisher-key).
 
-To move an installed Stable release to a newer one, download and extract the newer installer, then run `sudo apex-deck-install update <extracted folder>`. The approval history is kept. See [Linux Nightly](linux-nightly.md#publisher-key) for the version rules.
+To move an installed Stable release to a newer one, run `sudo apex-deck-install update`. It downloads `Apex-Deck_<version>_<arch>.linux-installer.tar` from the latest GitHub release, so publish the installers under the names the run gives them, beside the other downloads of `v<version>`. With an installer you already have, extract it and run `sudo apex-deck-install update <extracted folder>`. The approval history is kept. See [Linux Nightly](linux-nightly.md#publisher-key) for the version rules.

@@ -14,6 +14,23 @@ struct RecognizedLine: Equatable {
 
 enum RecognizeError: Error, Equatable { case timedOut, failed }
 
+/// The words of the last picture read, for the next look at that same picture: the check right before an act comes a
+/// second or two after the look it was chosen from. Any repaint, a moved or resized window, another capture or
+/// `lifetime` ends them. A click on one is still checked against a picture taken then (`recheck`).
+struct LiveWordsSeen<Stamp: Equatable> {
+  static var lifetime: Double { 10 }
+  private var last: (stamp: Stamp, frame: CGRect, at: Double, lines: [RecognizedLine])?
+
+  /// `stamp` is from before the picture was taken, so a repaint during the reading already ends them.
+  mutating func keep(_ lines: [RecognizedLine], stamp: Stamp?, frame: CGRect, at now: Double) {
+    last = stamp.map { ($0, frame, now, lines) }
+  }
+  func lines(stamp: Stamp?, frame: CGRect, at now: Double) -> [RecognizedLine]? {
+    guard let last, let stamp, last.stamp == stamp, last.frame == frame, (0...Self.lifetime).contains(now - last.at) else { return nil }
+    return last.lines
+  }
+}
+
 enum LiveTextRecognizer {
   /// Minimum text height as a fraction of image height. 0.008 = ~9 px on a 1080 px tall image,
   /// ~17 px on 2160. UI text (13 pt at 2x = 26 px glyph, cap height ~19 px) is well above it, while
@@ -41,6 +58,13 @@ enum LiveTextRecognizer {
     -> Result<[RecognizedLine], RecognizeError>
   {
     run(region: region, budget: budget, minConfidence: minConfidence) { VNImageRequestHandler(cgImage: image, options: [:]) }
+  }
+
+  /// One reading, started now. The answer waits for it, within the budget counted from here, and keeps only the lines
+  /// that need no confirming.
+  static func start(_ image: CGImage, budget: Double, minConfidence: Float = 0.5) -> () -> Result<[RecognizedLine], RecognizeError> {
+    let finish = begin(region: nil, deadline: .now() + max(budget, 0), correct: false) { VNImageRequestHandler(cgImage: image, options: [:]) }
+    return { finish().map { $0.filter { $0.confidence >= minConfidence } } }
   }
 
   private static func run(
@@ -92,7 +116,14 @@ enum LiveTextRecognizer {
     region: CGRect?, deadline: DispatchTime, correct: Bool,
     makeHandler: @escaping () -> VNImageRequestHandler
   ) -> Result<[RecognizedLine], RecognizeError> {
-    guard DispatchTime.now() < deadline else { return .failure(.timedOut) }
+    begin(region: region, deadline: deadline, correct: correct, makeHandler: makeHandler)()
+  }
+
+  private static func begin(
+    region: CGRect?, deadline: DispatchTime, correct: Bool,
+    makeHandler: @escaping () -> VNImageRequestHandler
+  ) -> () -> Result<[RecognizedLine], RecognizeError> {
+    guard DispatchTime.now() < deadline else { return { .failure(.timedOut) } }
     let request = VNRecognizeTextRequest()
     request.recognitionLevel = .accurate
     request.usesLanguageCorrection = correct
@@ -101,7 +132,7 @@ enum LiveTextRecognizer {
     var roi: CGRect?
     if let region {
       let clipped = region.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
-      if clipped.isNull || clipped.width <= 0 || clipped.height <= 0 { return .success([]) }
+      if clipped.isNull || clipped.width <= 0 || clipped.height <= 0 { return { .success([]) } }
       request.regionOfInterest = clipped
       roi = clipped
     }
@@ -121,11 +152,14 @@ enum LiveTextRecognizer {
       }
       done.signal()
     }
-    if done.wait(timeout: deadline) == .timedOut {
-      request.cancel()
-      return .failure(.timedOut)
+    return {
+      if done.wait(timeout: deadline) == .timedOut {
+        request.cancel()
+        return .failure(.timedOut)
+      }
+      done.signal()
+      return slot.get() ?? .failure(.failed)
     }
-    return slot.get() ?? .failure(.failed)
   }
 
   /// Vision returns boundingBox relative to the region of interest (verified by test); map back to the whole image.

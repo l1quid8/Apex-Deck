@@ -77,7 +77,7 @@ test('App permissions is one Mac-wide choice that waits for the host, and there 
         await press('App permissions',SKIP);await wait(()=>document.querySelector('[role=group][aria-label="Confirm skipping app prompts"]'),'confirmation opens');
         v=await view();
         assert.match(v.confirm,/Skip app prompts for all Full-access agents on this Mac\\?/);
-        assert.match(v.confirm,/[Pp]rotected apps/);assert.match(v.confirm,/password fields/);
+        assert.match(v.confirm,/off limits, but System Settings, Keychain, Passwords and sign-in windows don.t/);assert.match(v.confirm,/Password fields/);
         assert.match(v.confirm,/[Ss]topping an agent.s output stops its computer use/);assert.match(v.confirm,/model provider/);
         assert.deepEqual(v.confirmButtons,['Cancel','Skip prompts']);
         assert.deepEqual(v.pressed,[ASK],'Ask stays selected while the confirmation is open');

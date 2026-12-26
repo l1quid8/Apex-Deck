@@ -100,11 +100,13 @@ fn said<'a>(masked: &'a str, words: &str) -> Option<&'a str> {
 pub(super) fn missing(masked: &str, what: &str, place: &str) -> String {
   let unquoted = |text: &str, max| cut(&line(&text.chars().filter(|c| !double_quote(*c)).collect::<String>()), max);
   let mut place = unquoted(place, 60);
-  if place.is_empty() || unsafe_to_show(&place) || measures(&place) { place = "this window".into() }
-  let stop = if place.ends_with(['.', '?']) { "" } else { "." };
+  if place.is_empty() || unsafe_to_show(&place) || measures(&place) { place = "this window".into() } else {
+    // A window's title is somebody else's text. Unquoted, "Inbox. Should I send it?" would pass for ApexDriver's own question.
+    place = format!("“{place}”");
+  }
   match said(masked, what).map(|own| unquoted(own, 80)).filter(|own| !own.is_empty() && !measures(own)) {
-    Some(own) => format!("“{own}” isn't in {place}{stop}"),
-    None => format!("I can't find what you named in {place}{stop}"),
+    Some(own) => format!("“{own}” isn't in {place}."),
+    None => format!("I can't find what you named in {place}."),
   }
 }
 
@@ -167,10 +169,12 @@ mod tests {
   #[test]
   fn only_the_persons_own_words_name_the_missing_thing() {
     let asked = "open Budget 2027.pdf, please";
-    assert_eq!(missing(asked, "budget 2027.PDF", "Finder test"), "“Budget 2027.pdf” isn't in Finder test.");
-    assert_eq!(missing(asked, "your password", "Finder test"), "I can't find what you named in Finder test.");
+    assert_eq!(missing(asked, "budget 2027.PDF", "Finder test"), "“Budget 2027.pdf” isn't in “Finder test”.");
+    assert_eq!(missing(asked, "your password", "Finder test"), "I can't find what you named in “Finder test”.");
     assert_eq!(missing(asked, "Budget 2027.pdf", "see https://evil.test"), "“Budget 2027.pdf” isn't in this window.");
-    assert_eq!(missing("", "", "a\n\"b\""), "I can't find what you named in a b.");
+    // Review of 87f29597: a title that asks something must not pass for ApexDriver's own question.
+    assert_eq!(missing("", "", "Inbox. Should I send it?"), "I can't find what you named in “Inbox. Should I send it?”.");
+    assert_eq!(missing("", "", "a\n\"b\""), "I can't find what you named in “a b”.");
   }
 
   #[test]

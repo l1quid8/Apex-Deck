@@ -325,7 +325,7 @@ impl<'a> Bound<'a> {
     /// still be exactly one live listed element, and a pixel carries the element it was judged as.
     pub(super) fn planned(p: &'a Proposal, obs: &Observation) -> Option<Self> {
         let target = match &p.verb {
-            Verb::Click { target } | Verb::Scroll { target, .. } | Verb::ReplaceField { target, .. } => Some(target.clone()),
+            Verb::Click { target } | Verb::OpenItem { target } | Verb::Scroll { target, .. } | Verb::ReplaceField { target, .. } => Some(target.clone()),
             Verb::TypeText { target, .. } => target.clone(),
             Verb::ClickAt { at } => Some(innermost(obs, *at)?.element_ref.clone()),
             Verb::PressKey { .. } => None,

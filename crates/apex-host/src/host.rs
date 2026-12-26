@@ -658,6 +658,11 @@ impl Host {
                     host.start_reconcile_turn(thread_id, bot_id, message_text).await
                 })
             }));
+        let host_for_notes = Arc::downgrade(&host);
+        host.fold_queue.set_closed_note(Arc::new(move |thread_id, note| {
+            let host = host_for_notes.upgrade().ok_or("host shut down")?;
+            host.save_note_in_closed_thread(thread_id, note)
+        }));
 
         for copy in crate::bot_copies::recover_unfolded_copies(&host.paths.data) {
             let thread_id = copy.thread.clone();
@@ -968,15 +973,35 @@ impl Host {
     }
 
     /// The thread's live transcript as it is when the fold queue posts a
-    /// note: the room open under this id then, or none.
+    /// note; None while the thread is closed.
     fn fold_room_lookup(self: &Arc<Self>, thread_id: String) -> crate::bot_copies::RoomLookup {
         let host = Arc::downgrade(self);
         Arc::new(move || {
-            host.upgrade()?
-                .handle(&thread_id)
-                .ok()
-                .map(|handle| Arc::clone(&handle.room))
+            let host = host.upgrade()?;
+            host.handle(&thread_id).ok().map(|handle| Arc::clone(&handle.room))
         })
+    }
+
+    /// Add Deck's note to a closed thread's saved transcript. The thread stays
+    /// closed, so nothing can start working in it. `false` when the thread is
+    /// open after all, and its live transcript should get the note.
+    fn save_note_in_closed_thread(&self, id: &str, note: String) -> Result<bool, String> {
+        // Opening and closing a thread hold this too.
+        let _lifecycle = self.room_lifecycle.lock().unwrap();
+        if self.handle(id).is_ok() {
+            return Ok(false);
+        }
+        self.store.require_room_not_deleted(id)?;
+        self.refuse_archived_task_thread(id)?;
+        if self.store.chat_meta(id)?.is_some_and(|meta| meta.archived || meta.trashed_at.is_some()) {
+            return Err("the thread is archived or in the trash".into());
+        }
+        let mut saved = self.store.room(id)?.ok_or("the thread has no saved chat")?;
+        saved.snapshot.append_deck_note(note);
+        self.store.save_room(id, &saved)?;
+        let last = saved.snapshot.transcript.last().expect("the note was just added");
+        update_chat_message_meta(&self.store, id, saved.snapshot.kind.is_chat(), last);
+        Ok(true)
     }
 
     /// Async control operations keep their original handle across replacement.
@@ -7739,7 +7764,8 @@ impl Host {
         if let Some(hook) = self.fold_hook.lock().unwrap().take() {
             hook();
         }
-        let handle = self.handle(&thread_id)?;
+        // No agent starts working in a closed thread by itself.
+        let handle = self.handle(&thread_id).map_err(|_| "the thread is closed".to_string())?;
         let error = Mutex::new(None);
         let batch = handle
             .runtime
@@ -8956,8 +8982,16 @@ impl Host {
         let handle = self.handle(&id)?;
         let workflow = self.thread_git.get(&id).ok().flatten();
         let busy = handle.busy() || handle.has_open_questions();
-        // A room mid-turn holds its own lock; that is "busy", not something to wait on.
-        let last = handle.room.try_lock().and_then(|room| {
+        // A working room is "busy", not something to wait on. A quiet one can still
+        // be locked for a moment: Idle is announced just before its turn lets go.
+        let room = if busy {
+            handle.room.try_lock()
+        } else {
+            tokio::time::timeout(std::time::Duration::from_secs(2), handle.room.lock())
+                .await
+                .ok()
+        };
+        let last = room.and_then(|room| {
             room.transcript().last().map(|m| {
                 (
                     m.seq,
@@ -16499,6 +16533,64 @@ done
     }
 
     #[test]
+    fn a_copy_refused_at_startup_leaves_its_note_in_the_closed_thread() {
+        let (host, runtime, data) = host("copy-refused-at-start");
+        // Beside the data folder: no project may be inside it.
+        let root = data.with_extension("checkout");
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            let out = crate::project_process::fixture_git_command()
+                .arg("-C").arg(&root).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(root.join("seed.txt"), "seed").unwrap();
+        git(&["add", "seed.txt"]);
+        git(&["commit", "-m", "seed"]);
+        for id in ["closed", "archived", "trashed"] {
+            host.room_create(id.into(), vec![scripted("null", &["working"]), scripted("other", &["working"])], RoomOptions::default(), Some(root.to_string_lossy().into_owned())).unwrap();
+            let copy = crate::bot_copies::create_copy(&root, &data, id, "null").unwrap();
+            // Its folder is still there but is no longer a checkout, so it can't be copied back.
+            std::fs::remove_file(copy.work.join(".git")).unwrap();
+        }
+        // The other agent's copy changed what main changed too, which an open thread's agent is asked to fix.
+        let clash = crate::bot_copies::create_copy(&root, &data, "closed", "other").unwrap();
+        std::fs::write(clash.work.join("seed.txt"), "theirs").unwrap();
+        std::fs::write(root.join("seed.txt"), "ours").unwrap();
+        git(&["commit", "-am", "ours"]);
+        host.store.update_chat_meta("archived", |meta| meta.archived = true).unwrap();
+        host.room_set_trashed("trashed".into(), true).unwrap();
+        host.shutdown();
+        drop(host);
+
+        let host = {
+            let _inside = runtime.enter();
+            Host::new(HostPaths { data: data.clone(), downloads: None }, runtime.handle().clone())
+        };
+        runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(60), host.fold_queue.wait_idle()).await.unwrap()
+        });
+        let saved = host.store.room("closed").unwrap().unwrap().snapshot.transcript;
+        assert_eq!(saved.len(), 2, "{saved:?}");
+        for (seq, note) in saved.iter().enumerate() {
+            assert_eq!((note.seq, &note.speaker), (seq, &apex_core::Speaker::Bot(ParticipantId::new("deck"))), "only Deck wrote here: {saved:?}");
+            assert!(note.text.contains("couldn't be folded in"), "{}", note.text);
+        }
+        assert!(saved.iter().any(|note| note.text.contains("the thread is closed")), "{saved:?}");
+        for id in ["archived", "trashed"] {
+            assert!(host.store.room(id).unwrap().unwrap().snapshot.transcript.is_empty(), "{id}");
+        }
+        for id in ["closed", "archived", "trashed"] {
+            assert!(host.handle(id).is_err(), "{id} stays closed");
+        }
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn the_reply_decision_command_answers_per_setting_and_remembers_a_dismissal() {
         use crate::reply_suggestions::Mode;
         let (host, runtime, data) = host("reply-decision-command");
@@ -16524,14 +16616,15 @@ done
             ))
             .unwrap();
         assert!(wait_for(&seen, |e| matches!(e, RoomEvent::Idle)).is_some());
-        // Idle is announced while the room is still locked, and a locked room has no decision yet.
+        // Idle is announced while the room is still locked. Asking right then waits for the card.
         let handle = host.handle("r").unwrap();
-        let settled = (0..500).any(|_| {
-            let free = !handle.busy() && handle.room.try_lock().is_some();
-            if !free { std::thread::sleep(std::time::Duration::from_millis(10)); }
-            free
+        let (locked, held) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let _room = handle.room.lock().await;
+            locked.send(()).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         });
-        assert!(settled, "the room is released after its turn");
+        held.recv().unwrap();
         let ask = |host: &Arc<Host>| {
             runtime
                 .block_on(host.room_reply_decision("r".into()))

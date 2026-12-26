@@ -292,7 +292,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         // The lock draws its cover in this window, so it needs the window before the first frame.
         AppLock.shared.window = window
         NotificationCenter.default.addObserver(self, selector: #selector(appUnlocked),
-                                               name: Notification.Name("ApexGeneratedCardsUnlocked"), object: nil)
+                                               name: AppLock.didUnlock, object: nil)
         AppLock.shared.started()
 
         if let response = connectionOptions.notificationResponse,
@@ -382,7 +382,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     func sceneDidDisconnect(_ scene: UIScene) {
         bridgeAppeared = false
         pendingLinks.removeAll()
-        NotificationCenter.default.removeObserver(self, name: Notification.Name("ApexGeneratedCardsUnlocked"), object: nil)
+        NotificationCenter.default.removeObserver(self, name: AppLock.didUnlock, object: nil)
         if AppLock.shared.window === window { AppLock.shared.window = nil }
     }
 }

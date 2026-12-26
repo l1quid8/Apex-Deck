@@ -47,6 +47,8 @@ export function PhoneResets({ credits, windows, provider, tool, backend, offline
   /** Whose credit is being asked about. A later sign-in must not change it. */
   const askedFor = useRef("");
   const [busy, setBusy] = useState(false);
+  /** Set by the first tap at once: `busy` only greys the button when the sheet is next drawn. */
+  const using = useRef(false);
   const [status, setStatus] = useState<{ text: string; good: boolean } | null>(null);
   const live = liveCredits(credits, now);
   const count = availableCount(credits, now);
@@ -58,6 +60,8 @@ export function PhoneResets({ credits, windows, provider, tool, backend, offline
   const toggle = () => { setOpen((was) => !(was || asking !== undefined)); setAsking(undefined); setStatus(null); };
 
   const confirm = (credit: ResetCredit | null) => {
+    if (using.current) return;
+    using.current = true;
     setBusy(true);
     use(credit, askedFor.current)
       .then((outcome) => {
@@ -69,7 +73,7 @@ export function PhoneResets({ credits, windows, provider, tool, backend, offline
         // Asking again starts from the list as it is now, which can be another account's.
         setAsking(undefined);
       })
-      .finally(() => setBusy(false));
+      .finally(() => { using.current = false; setBusy(false); });
   };
   const ask = (credit: ResetCredit | null) => { setStatus(null); askedFor.current = credits.account ?? ""; setAsking(credit); };
 

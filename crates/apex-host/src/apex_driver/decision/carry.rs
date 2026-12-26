@@ -19,6 +19,18 @@ pub(super) fn same_place(old: &Observation, new: &Observation) -> bool {
         && new.elements.iter().filter(modal).all(|e| count(new, e) <= count(old, e))
 }
 
+/// The keyboard is in the same place on both looks, or neither says where. A box is known by its name, and by where it is
+/// when another has the same one.
+pub(super) fn same_hands(old: &Observation, new: &Observation) -> bool {
+    match (super::risk::focused(old), super::risk::focused(new)) {
+        (Some(a), Some(b)) => a.role == b.role && a.label == b.label
+            && (near(a, b) || new.elements.iter().filter(|e| e.role == b.role && e.label == b.label).count() == 1 && !a.label.trim().is_empty()
+                || a.frame[0].abs_diff(b.frame[0]) <= SLACK as u64 && a.frame[1].abs_diff(b.frame[1]) <= SLACK as u64),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// The chosen step as it applies to `new`, or `None` when it must not be performed as chosen.
 /// `still`: the window has not repainted between the looks.
 pub(super) fn carry(verb: &Verb, old: &Observation, new: &Observation, still: bool) -> Option<Verb> {
@@ -26,8 +38,14 @@ pub(super) fn carry(verb: &Verb, old: &Observation, new: &Observation, still: bo
     match &mut out {
         // Scrolling the area at the same spot is the same step, whatever has moved inside it.
         Verb::Scroll { target, .. } => *target = find(target, old, new, Inside::Any)?.element_ref.clone(),
-        Verb::Click { target }
-        | Verb::Inspect { target: Target::Ref(target) }
+        Verb::Click { target } | Verb::OpenItem { target } => {
+            let found = find(target, old, new, Inside::Same(still))?;
+            if !still && !speaks_for_same(old, listed(old, target)?, new, found) {
+                return None;
+            }
+            *target = found.element_ref.clone();
+        }
+        Verb::Inspect { target: Target::Ref(target) }
         | Verb::Point { target: Target::Ref(target) }
         | Verb::Wait { target: Some(target), .. } => *target = find(target, old, new, Inside::Same(still))?.element_ref.clone(),
         Verb::ReplaceField { target, .. }
@@ -40,7 +58,10 @@ pub(super) fn carry(verb: &Verb, old: &Observation, new: &Observation, still: bo
             *target = found.element_ref.clone();
         }
         Verb::ClickAt { at } => {
-            under(innermost, *at, old, new, Inside::Same(still))?;
+            let (was, now) = under(innermost, *at, old, new, Inside::Same(still))?;
+            if !still && !speaks_for_same(old, was, new, now) {
+                return None;
+            }
         }
         Verb::Inspect { target: Target::At(at) } | Verb::Point { target: Target::At(at) } => {
             under(innermost, *at, old, new, Inside::Same(still))?;
@@ -56,6 +77,7 @@ pub(super) fn carry(verb: &Verb, old: &Observation, new: &Observation, still: bo
         }
         // No target: only the place can be checked.
         Verb::PressKey { .. }
+        | Verb::NewLine
         | Verb::TypeText { target: None, .. }
         | Verb::TypeWords { target: None, .. }
         | Verb::Inspect { target: Target::Crop(_) }
@@ -136,6 +158,45 @@ fn inside<'a>(obs: &'a Observation, e: &Element) -> Vec<Content<'a>> {
         .collect()
 }
 
+/// What an element says: its name, or else what it holds.
+pub(super) fn says(e: &Element) -> &str {
+    if e.label.trim().is_empty() { e.value.as_deref().unwrap_or("").trim() } else { e.label.trim() }
+}
+
+/// The words in a row that has no name of its own, as a list shows it; for a cell, those in the whole row, which is what a
+/// press picks. A picture's name comes last: it is often of no use.
+pub(super) fn row_words<'a>(obs: &'a Observation, e: &Element) -> Vec<&'a str> {
+    if !e.label.trim().is_empty() || !matches!(e.role.as_str(), "AXRow" | "AXCell" | "AXOutlineRow") { return vec![] }
+    let middle = [e.frame[0].saturating_add(e.frame[2] / 2), e.frame[1].saturating_add(e.frame[3] / 2)];
+    let whole = obs.elements.iter().filter(|x| e.role == "AXCell" && matches!(x.role.as_str(), "AXRow" | "AXOutlineRow") && {
+        let [x0, y0, xw, xh] = x.frame;
+        x0 <= middle[0] && middle[0] < x0.saturating_add(xw) && y0 <= middle[1] && middle[1] < y0.saturating_add(xh)
+    }).min_by_key(|x| x.frame[2].saturating_mul(x.frame[3]));
+    let row = whole.unwrap_or(e);
+    let [left, top, w, h] = row.frame;
+    let mut within: Vec<&Element> = obs.elements.iter().filter(|x| {
+        let [x0, y0, xw, xh] = x.frame;
+        let (cx, cy) = (x0.saturating_add(xw / 2), y0.saturating_add(xh / 2));
+        x.element_ref != row.element_ref && xw <= w && xh <= h
+            && left <= cx && cx < left.saturating_add(w) && top <= cy && cy < top.saturating_add(h)
+    }).collect();
+    within.sort_by_key(|x| x.role == "AXImage");
+    whole.iter().chain(&within).flat_map(|x| [Some(x.label.trim()), x.value.as_deref().map(str::trim)]).flatten()
+        .filter(|s| s.chars().any(char::is_alphabetic)).collect()
+}
+
+/// What an item is called: its own words, or else the first ones in the row it sits in.
+pub(super) fn called<'a>(obs: &'a Observation, e: &'a Element) -> &'a str {
+    if !says(e).is_empty() { return says(e) }
+    if let Some(first) = row_words(obs, e).first() { return first }
+    let (cx, cy) = (e.frame[0].saturating_add(e.frame[2] / 2), e.frame[1].saturating_add(e.frame[3] / 2));
+    obs.elements.iter().filter(|x| matches!(x.role.as_str(), "AXRow" | "AXCell" | "AXOutlineRow") && {
+        let [x0, y0, w, h] = x.frame;
+        x0 <= cx && cx < x0.saturating_add(w) && y0 <= cy && cy < y0.saturating_add(h)
+    }).min_by_key(|x| x.frame[2].saturating_mul(x.frame[3]))
+        .and_then(|row| Some(says(row)).filter(|s| !s.is_empty()).or_else(|| row_words(obs, row).first().copied())).unwrap_or("")
+}
+
 /// The element `id` named in `old`, as it appears in `new`. A lone match may have moved; where either look holds
 /// several alike, or it has no name, only the one still in the old frame will do. `rule`: what must be true of a nameless one besides.
 fn find<'a>(id: &str, old: &Observation, new: &'a Observation, rule: Inside) -> Option<&'a Element> {
@@ -158,6 +219,51 @@ fn find<'a>(id: &str, old: &Observation, new: &'a Observation, rule: Inside) -> 
     };
     let known = nameable(was) || rule.holds(&inside(old, was), &inside(new, found));
     (known && usable(found) && listed(new, &found.element_ref).is_some()).then_some(found)
+}
+
+/// Controls that are the thing they name. Any other acts on something written around it.
+const ITEMS: &[&str] = &["AXRow", "AXCell", "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXMenuItem", "AXMenuBarItem"];
+/// Controls whose reading moves by itself while something plays or loads. They name nothing.
+const GAUGES: &[&str] = &["AXSlider", "AXProgressIndicator", "AXBusyIndicator", "AXLevelIndicator", "AXScrollBar", "AXValueIndicator"];
+
+/// Controls that name what they do, and seldom what a control beside them acts on.
+const BUTTONS: &[&str] = &["AXButton", "AXLink", "AXPopUpButton", "AXMenuButton", "AXCheckBox", "AXRadioButton", "AXSwitch"];
+
+/// The words that say what a control acts on, when it isn't that thing itself: those in its row, the nearest lines above
+/// and below it, and the heading it stands under. With nothing but other buttons that near, whatever it acts on is named somewhere else, so every
+/// word in the window is one. A counter or a clock says nothing, so only words with a letter in them count.
+pub(super) fn around<'a>(obs: &'a Observation, e: &Element) -> Vec<&'a Element> {
+    if e.sidebar || ITEMS.contains(&e.role.as_str()) {
+        return vec![];
+    }
+    let [left, top, w, h] = e.frame;
+    let (right, bottom) = (left.saturating_add(w), top.saturating_add(h));
+    let ends = |x: &Element| (x.frame[0].saturating_add(x.frame[2]), x.frame[1].saturating_add(x.frame[3]));
+    let worded = |s: &str| s.chars().any(char::is_alphabetic);
+    let words: Vec<&Element> = obs.elements.iter()
+        .filter(|x| x.element_ref != e.element_ref && !x.sidebar && !GAUGES.contains(&x.role.as_str()) && (worded(&x.label) || x.value.as_deref().is_some_and(worded)))
+        .collect();
+    let over = |x: &Element| x.frame[0] < right && left < ends(x).0;
+    let above = words.iter().filter(|x| over(x) && ends(x).1 <= top).map(|x| ends(x).1).max();
+    let below = words.iter().filter(|x| over(x) && x.frame[1] >= bottom).map(|x| x.frame[1]).min();
+    let heading = words.iter().filter(|x| x.role == "AXHeading" && ends(x).1 <= bottom).map(|x| ends(x).1).max();
+    // A title and the badge or second line next to it rarely end at the very same pixel.
+    let near: Vec<&Element> = words.iter().copied()
+        .filter(|x| {
+            let (x_top, x_bottom) = (x.frame[1], ends(x).1);
+            (x_top < bottom && top < x_bottom) || x.role == "AXHeading" && Some(x_bottom) == heading
+                || over(x) && (above.is_some_and(|a| x_bottom <= top && x_bottom >= a - 2 * h) || below.is_some_and(|b| x_top >= bottom && x_top <= b + h))
+        })
+        .collect();
+    let names = |x: &&Element| !BUTTONS.contains(&x.role.as_str()) && x.frame[1] <= bottom + h && ends(x).1 >= top - h;
+    if near.iter().any(names) { near } else { words }
+}
+
+/// Nothing the control's words were read with has gone. More may have come.
+fn speaks_for_same(old: &Observation, was: &Element, new: &Observation, now: &Element) -> bool {
+    let words = |x: &&Element| (x.role.clone(), x.label.clone(), x.value.clone());
+    let there: Vec<_> = around(new, now).iter().map(words).collect();
+    around(old, was).iter().map(words).all(|x| there.contains(&x))
 }
 
 type Hit = for<'a> fn(&'a Observation, [u32; 2]) -> Option<&'a Element>;
@@ -202,6 +308,7 @@ mod tests {
             frame,
             value: None,
             actions: vec!["press".into()],
+            sidebar: false, focused: false, selected: false, caret: None, lines: false,
         }
     }
 
@@ -224,6 +331,40 @@ mod tests {
 
     fn click(id: &str) -> Verb {
         Verb::Click { target: id.into() }
+    }
+
+    /// Independent review, 2026-12-22: a player went on to its next title while the model was choosing its one Play button.
+    #[test]
+    fn a_button_is_the_same_only_while_what_it_acts_on_is() {
+        let page = |title: &str, clock: &str| obs(vec![el("e1", "AXStaticText", "Library", [10, 10, 80, 10]), el("e2", "AXStaticText", title, [10, 40, 80, 10]),
+            el("e3", "AXButton", "Play", [10, 60, 40, 20]), el("e4", "AXStaticText", clock, [60, 60, 30, 10])]);
+        let (old, step) = (page("First song", "0:31"), click("e3"));
+        assert_eq!(around(&old, &old.elements[2]).iter().map(|e| e.element_ref.as_str()).collect::<Vec<_>>(), ["e1", "e2"], "the lines above, not the clock");
+        assert_eq!(carry(&step, &old, &page("First song", "0:32")), Some(step.clone()));
+        assert_eq!(carry(&step, &old, &page("Second song", "0:00")), None);
+        assert_eq!(super::super::carry::carry(&step, &old, &page("Second song", "0:31"), true), Some(step));
+        // The same for a spot in the picture, and with the title under the button beside a badge. A gauge names nothing.
+        assert_eq!(carry(&Verb::ClickAt { at: [20, 70] }, &old, &page("Second song", "0:31")), None);
+        let under = |title: &str, seek: &str| {
+            let mut seek_bar = el("e4", "AXSlider", "Seek", [60, 10, 90, 20]);
+            seek_bar.value = Some(seek.into());
+            obs(vec![el("e1", "AXButton", "Pause", [10, 10, 40, 20]), el("e2", "AXStaticText", "HD", [10, 34, 20, 10]), el("e3", "AXStaticText", title, [32, 36, 80, 10]), seek_bar])
+        };
+        assert_eq!(carry(&click("e1"), &under("First film", "1 minute"), &under("First film", "2 minutes")), Some(click("e1")));
+        assert_eq!(carry(&click("e1"), &under("First film", "1 minute"), &under("Second film", "1 minute")), None);
+        // The title is at the other end of the pane: neither the button next to it nor a word far above it says what it plays.
+        let hero = |title: &str| obs(vec![el("e1", "AXStaticText", title, [20, 20, 120, 20]), el("e2", "AXButton", "Play", [400, 80, 90, 30]),
+            el("e3", "AXLink", "Trailer", [500, 80, 90, 30]), el("e4", "AXStaticText", "Account", [410, 0, 60, 15])]);
+        assert_eq!(carry(&click("e2"), &hero("First film"), &hero("First film")), Some(click("e2")));
+        assert_eq!(carry(&click("e2"), &hero("First film"), &hero("Second film")), None);
+        // Words beside it that say nothing about it don't hide the heading it stands under.
+        let show = |title: &str| obs(vec![el("e1", "AXHeading", title, [20, 20, 120, 20]), el("e2", "AXButton", "Play", [400, 80, 90, 30]),
+            el("e3", "AXStaticText", "New episode", [500, 80, 90, 30])]);
+        assert_eq!(carry(&click("e2"), &show("First film"), &show("First film")), Some(click("e2")));
+        assert_eq!(carry(&click("e2"), &show("First film"), &show("Second film")), None);
+        // A thing chosen by its own name is known by that name.
+        let row = |title: &str| obs(vec![el("e1", "AXStaticText", title, [10, 10, 80, 10]), el("e2", "AXRow", "Report.pdf", [10, 30, 80, 10])]);
+        assert_eq!(carry(&click("e2"), &row("12 items"), &row("13 items")), Some(click("e2")));
     }
 
     #[test]

@@ -152,3 +152,21 @@
   box-sizing: border-box;
   min-height: 44px;
 }
+
+/* A phone on its side is too short for six rows, and the last one, Pause, was cut off. Two columns fit them all. */
+@media (orientation: landscape) and (max-height: 500px) {
+  .ph-app .alfred-avatar-menu:not([hidden]) {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: min(480px, calc(100vw - 32px));
+  }
+
+  .ph-app .alfred-avatar-menu hr {
+    display: none;
+  }
+
+  /* The list of computers opens under its row, across both columns. */
+  .ph-app .alfred-avatar-computers {
+    grid-column: 1 / -1;
+  }
+}

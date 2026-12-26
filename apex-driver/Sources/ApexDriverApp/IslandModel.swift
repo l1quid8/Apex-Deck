@@ -56,10 +56,8 @@ struct IslandModel: Sendable {
     var canSubmitDraft: Bool {
         phase == .typing && !draftTooLong && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
-    var canOpenText: Bool {
-        phase == .ready || phase == .listening || phase == .held
-            || ((phase == .thinking || phase == .acting) && (question != nil || draftHint != nil))
-    }
+    /// Also while a task runs, for a change of mind: opening the box holds the task (`RuntimeSession.Command.typing`).
+    var canOpenText: Bool { [.ready, .listening, .held, .thinking, .acting].contains(phase) }
     /// The Host's own question. It stays until it is answered or other work starts.
     private(set) var question: ShelfMessage?
     static let unsentHint = "Open the keyboard · Press Return to send"
@@ -299,6 +297,7 @@ struct IslandModel: Sendable {
 
     // The host also holds after uncertain delivery, without a takeover event.
     private static let unverified = ShelfMessage(.warn, "Check the result before trying again.")
+    private static let waiting = ShelfMessage(.status, "Paused · Type to continue")
     private var heldMessage = IslandModel.unverified
 
     /// A host `confirm` event. The cue can arrive while the Island shows any
@@ -338,6 +337,8 @@ struct IslandModel: Sendable {
         if phase == .typing {
             guard working || next == .ready || next == .held else { return }
             let resumed = resumePhase == .held && working
+            // The box itself held the task, so closing it unsent says that and not that something went wrong.
+            if next == .held, resumePhase == .thinking || resumePhase == .acting { heldMessage = Self.waiting }
             resumePhase = next == .thinking ? .thinking : next == .acting ? .acting : next == .held ? .held : .ready
             // The task goes on by itself: give up key focus so nothing it types lands here.
             // The unsent words stay in the draft.

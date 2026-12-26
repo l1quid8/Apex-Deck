@@ -2,6 +2,7 @@ import { completeCommand } from "./daemon/requests.ts";
 import { skillStudio } from "./skillStudio";
 import { dockTarget } from "./composerTarget";
 import { useMultiDraft } from "./useMultiDraft";
+import { StillWhileTyping, useTyping } from "./StillWhileTyping";
 import { useSendApis, ownerRefusal, leaveRefusal } from './threadSendApi';
 import type { PendingFile } from './threadSendApi';
 import { useMultiBatches } from './useMultiBatches';
@@ -74,6 +75,7 @@ import { LayoutPicker } from "./LayoutPicker";
 import { NewMenu } from "./NewMenu";
 import { TerminalPane } from "./TerminalPane";
 import { PreviewPane, type ServerChoice } from "./PreviewPane";
+import { leaveRunning } from "./terminalEnd";
 import { isRunning, ptyIdFor, stateWord, terminalStatus, toolInstalled, toolName, type TerminalRun } from "./terminalRun";
 import { nextTitle, programTitle } from "./terminalTitle";
 import { hostLabel } from "./previewAddress";
@@ -424,6 +426,8 @@ export function App() {
   )), []);
   const [focusedPane, setFocusedPane] = useState<string | null>(null);
   const multiDraft = useMultiDraft();
+  // A key in the message to several threads redraws the app, but nothing inside the threads.
+  const multiTyping = useTyping(multiDraft.doc);
   const outside = useRef(new Set<string>());
   const [outsideIds, setOutsideIds] = useState<Set<string>>(new Set());
   const sendApis = useSendApis(id => outside.current.has(id));
@@ -1148,6 +1152,7 @@ export function App() {
   const multiOn = multiDraft.on && multiAllowed;
   if (previousMulti.current && !multiOn) dockSince.current = Date.now();
   previousMulti.current = multiOn;
+  const multiWaiting = multiAllowed && !multiDraft.on && multiDraft.doc.some(line => line.some(token => token.kind !== "text" || token.text.trim()));
   const openMulti = () => { if (multiAllowed) multiDraft.open(); };
   const composerCandidates = (targetOnly ? shown.filter(p => p.id === targetOnly) : visiblePanes).filter(p => p.kind === "chat" && !poppedIds.has(p.id));
   const composerTargetId = dockTarget({ focused: targetOnly ?? focusedPane, recent: recentThreads, candidates: composerCandidates.map(p => p.id), popped: poppedIds });
@@ -1719,7 +1724,11 @@ export function App() {
     const run = runs[id], status = statusOf(pane);
     const held = told && told.run === run ? told.does : undefined;
     const does = cantEnd(pane) ? "leaves" : held === "leaves" || closeNeedsConfirm(pane.kind, status) ? "ends" : undefined;
-    if (!does || does === held) { endPane(id); return; }
+    if (!does || does === held) {
+      if (does === "leaves") leaveRunning(id);
+      endPane(id);
+      return;
+    }
     const words = does === "leaves" ? unreachableCloseQuestion(pane.title) : held === "leaves" ? reconnectedCloseQuestion(pane.title) : closeQuestion(pane.title, status);
     setQuestion({ ...words, onConfirm: () => endOrAskNow.current(id, { run, does }) });
   };
@@ -2737,7 +2746,8 @@ export function App() {
   sideProject.current = sideTerminalProject(sideProject.current, listed.find((pane) => pane.id === focusedPane)?.workspaceId ?? null, activeWorkspace, (id) => workspaces.some((w) => w.id === id));
   const openChatRow = openChat ? findRoom(chats.catalog, openChat.hostId, openChat.room) : null;
   // Unsent text per chat (machine + room), kept here so switching chats doesn't drop it.
-  const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
+  // Kept out of state: the message box shows its own text, and redrawing the app at every key is slow.
+  const chatDrafts = useRef<Record<string, string>>({});
   /** `work` is the machine's own answer to a move, which the list may not hold yet. */
   const openWorkThread = (row: ChatEntry, workId: string, work?: ChatEntry) => {
     const place = workThreadPlace(savedWorkspaces, panes, row.hostId, work ?? findRoom(chats.catalog, row.hostId, workId), () => newId("ws"), folderName);
@@ -3799,7 +3809,7 @@ export function App() {
         <main ref={canvasRef} className={`canvas section-${section}`} inert={sidePanelFull && !chatShown ? true : undefined} aria-hidden={sidePanelFull && !chatShown ? true : undefined}>
           {chatShown && (openChatRow
             ? <TalkOnlyChat onManageSkills={() => openSkills(openChat!.hostId)} onCreateSkill={skillCreator(openChat!.hostId)} onOpenChat={id => setOpenChat({hostId:openChat!.hostId,room:id})} incomingQuotes={waitingQuotes[subThreadKey(openChat!.hostId, openChat!.room)]?.[0]} onIncomingQuotesTaken={onIncomingQuotesTaken} onQueueQuote={(id, quote) => queueQuote(openChat!.hostId, id, quote)} settings={settings} agents={agents} profiles={profiles} onProfilesChange={saveAgents} key={chatKey(openChat!)} row={openChatRow} chats={chats} onClose={() => setOpenChat(null)}
-                draft={chatDrafts[chatKey(openChat!)] ?? ""} onDraft={(text) => { const key = chatKey(openChat!); setChatDrafts((all) => ({ ...all, [key]: text })); }}
+                draft={chatDrafts.current[chatKey(openChat!)] ?? ""} onDraft={(text) => { chatDrafts.current[chatKey(openChat!)] = text; }}
                 onOpenWork={openWorkThread} reveal={reveal && reveal.room === openChat!.room && reveal.hostId === openChat!.hostId ? reveal : undefined} onRevealed={onRevealed}
                 citationReveal={citationReveal && citationReveal.room === openChat!.room && citationReveal.hostId === openChat!.hostId ? citationReveal : undefined} onCitationRevealed={onCitationRevealed}
                 onOpenThreadCitation={(target) => openThreadCitation(openChat!.hostId, openChat!.room, target)} />
@@ -3901,10 +3911,15 @@ export function App() {
                         onFullWindow={onFullWindow}
                       />
                     ) : (
-                      <ChatPane {...subThreadPaneProps(pane, paneBackend)} {...jobThreadProps(currentAssistantRegistry, pane)} goalSlot={goalSlot} loopSlot={loopSlot} onOpenRunnerControls={(kind) => openRunnerControls(pane.id, kind)} onRunner={onRunner} onRunnerStarted={(objective) => { const name = runThreadName(pane.title, objective); if (name) renamePane(pane.id, name); }} onManageSkills={() => openSkills(hostOfPane(pane).hostId)} onCreateSkill={skillCreator(hostOfPane(pane).hostId)} tagThreads={(multiAllowed ? [...multiThreads.values()] : []).map(t => ({paneId:t.paneId,hostId:t.hostId,title:t.title,project:t.project??"",outside:!t.open}))} onTagThread={onTagThread} multiWaiting={multiAllowed && !multiDraft.on && multiDraft.doc.some(line => line.some(token => token.kind !== "text" || token.text.trim()))} onOpenMulti={openMulti} multiBlocked={batches.failed.length > 0} onSendApi={sendApis.register} dock={{ target: !multiOn && composerTarget?.id === pane.id, slot: composerSlot, since: dockSince.current, multi: multiOn }} onWantComposer={onWantComposer} onPlanRuns={onPlanRuns} onOpenPlan={openPlan} voiceSettings={settings.voice} onVoiceSettings={voice => setSettings(s => ({...s,voice}))} onVoiceFocus={id => { const target=viewPanes.find(p=>p.id===id); if(target)focusPane(target); }} visible={visible && section !== "agents"} onStatus={onThreadStatus} onCopy={onThreadCopy} menuRequest={(pane as Pane & { assistantTaskId?: string }).assistantTaskId ? undefined : threadRequests[pane.id]} onMenuDone={(id) => setThreadRequests((all) => all[pane.id]?.id === id ? { ...all, [pane.id]: undefined } : all)} reveal={reveal && reveal.room === pane.id && reveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? reveal : undefined} onRevealed={onRevealed} citationReveal={citationReveal && citationReveal.room === pane.id && citationReveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? citationReveal : undefined} onCitationRevealed={onCitationRevealed} onOpenThreadCitation={(target) => openThreadCitation(workspace ? workspaceHost(workspace) : "local", pane.id, target)} onSeen={onThreadSeen} details={detailsHost} artifactsHost={artifactsHost} onOpenDesign={(path, originCwd) => {
+                      <StillWhileTyping typing={multiTyping} now={[
+                        pane, workspace, workspaces, paneBackend, hostAgents, profiles, settings, appearance, chats.catalog, copyRenames, waitingQuotes,
+                        visible, focusedPane, picking, settingsOpen, panel, detailsTarget, artifactsSlot, overlayDetails, goalSlot, loopSlot,
+                        multiOn, multiWaiting, multiAllowed, batches.failed.length, composerTarget?.id, composerSlot, apiRevision,
+                        threadRequests[pane.id], reveal, citationReveal,
+                      ]} draw={() => <ChatPane {...subThreadPaneProps(pane, paneBackend)} {...jobThreadProps(currentAssistantRegistry, pane)} goalSlot={goalSlot} loopSlot={loopSlot} onOpenRunnerControls={(kind) => openRunnerControls(pane.id, kind)} onRunner={onRunner} onRunnerStarted={(objective) => { const name = runThreadName(pane.title, objective); if (name) renamePane(pane.id, name); }} onManageSkills={() => openSkills(hostOfPane(pane).hostId)} onCreateSkill={skillCreator(hostOfPane(pane).hostId)} tagThreads={(multiAllowed ? [...multiThreads.values()] : []).map(t => ({paneId:t.paneId,hostId:t.hostId,title:t.title,project:t.project??"",outside:!t.open}))} onTagThread={onTagThread} multiWaiting={multiWaiting} onOpenMulti={openMulti} multiBlocked={batches.failed.length > 0} onSendApi={sendApis.register} dock={{ target: !multiOn && composerTarget?.id === pane.id, slot: composerSlot, since: dockSince.current, multi: multiOn }} onWantComposer={onWantComposer} onPlanRuns={onPlanRuns} onOpenPlan={openPlan} voiceSettings={settings.voice} onVoiceSettings={voice => setSettings(s => ({...s,voice}))} onVoiceFocus={id => { const target=viewPanes.find(p=>p.id===id); if(target)focusPane(target); }} visible={visible && section !== "agents"} onStatus={onThreadStatus} onCopy={onThreadCopy} menuRequest={(pane as Pane & { assistantTaskId?: string }).assistantTaskId ? undefined : threadRequests[pane.id]} onMenuDone={(id) => setThreadRequests((all) => all[pane.id]?.id === id ? { ...all, [pane.id]: undefined } : all)} reveal={reveal && reveal.room === pane.id && reveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? reveal : undefined} onRevealed={onRevealed} citationReveal={citationReveal && citationReveal.room === pane.id && citationReveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? citationReveal : undefined} onCitationRevealed={onCitationRevealed} onOpenThreadCitation={(target) => openThreadCitation(workspace ? workspaceHost(workspace) : "local", pane.id, target)} onSeen={onThreadSeen} details={detailsHost} artifactsHost={artifactsHost} onOpenDesign={(path, originCwd) => {
                         const origin = designOrigin(pane, workspace);
                         openDesign(path, { ...origin, cwd: originCwd ?? origin.cwd });
-                      }} onFork={(title, upto, at) => (pane as Pane & { assistantTaskId?: string }).assistantTaskId ? Promise.resolve("") : forkThread(pane, title, upto, at)} moveAsk={askFor(pane)} work={workFor(pane)} pane={pane} cwd={chatFolder(pane, workspace)} onFolder={cwd => setChatFolder(pane.id, cwd)} onWorktrees={() => setPanel(p => openTab({...p, open:true}, "worktrees", Date.now()))} workspaceName={workspace?.name ?? ""} agents={hostAgents} backend={paneBackend} profiles={profiles} copyRenames={copyRenames} onCopyRenamed={onCopyRenamed} disabledProviders={disabledProviders} newThread={settings.newThread} newBotAccess={settings.newBotAccess} confirmSteer={settings.confirmSteer} chipParts={settings.botChips} thinkingIndicator={settings.thinkingIndicator} workingPhrases={findRoom(chats.catalog, hostOfPane(pane).hostId, pane.id)?.workingPhrases} codeRunButtons={settings.codeRunButtons} replyNames={settings.replyNames} onOpenTerminal={(command) => openTerminalWith(pane.workspaceId, command)} landingTexture={effectiveLandingTexture(settings.landingTexture ?? DEFAULT_LANDING_TEXTURE, appearance)} onConfirmSteer={(confirmSteer) => setSettings((s) => ({ ...s, confirmSteer }))} onProfilesChange={saveAgents} focused={pane.id === focusedPane && visible && !picking && !settingsOpen} onActivity={onActivity} onSignal={onSignal} onApprovals={onApprovals} onServer={onServer} onPreview={(address, auto) => openPreview(address, pane.id, auto)} />
+                      }} onFork={(title, upto, at) => (pane as Pane & { assistantTaskId?: string }).assistantTaskId ? Promise.resolve("") : forkThread(pane, title, upto, at)} moveAsk={askFor(pane)} work={workFor(pane)} pane={pane} cwd={chatFolder(pane, workspace)} onFolder={cwd => setChatFolder(pane.id, cwd)} onWorktrees={() => setPanel(p => openTab({...p, open:true}, "worktrees", Date.now()))} workspaceName={workspace?.name ?? ""} agents={hostAgents} backend={paneBackend} profiles={profiles} copyRenames={copyRenames} onCopyRenamed={onCopyRenamed} disabledProviders={disabledProviders} newThread={settings.newThread} newBotAccess={settings.newBotAccess} confirmSteer={settings.confirmSteer} chipParts={settings.botChips} thinkingIndicator={settings.thinkingIndicator} workingPhrases={findRoom(chats.catalog, hostOfPane(pane).hostId, pane.id)?.workingPhrases} codeRunButtons={settings.codeRunButtons} replyNames={settings.replyNames} onOpenTerminal={(command) => openTerminalWith(pane.workspaceId, command)} landingTexture={effectiveLandingTexture(settings.landingTexture ?? DEFAULT_LANDING_TEXTURE, appearance)} onConfirmSteer={(confirmSteer) => setSettings((s) => ({ ...s, confirmSteer }))} onProfilesChange={saveAgents} focused={pane.id === focusedPane && visible && !picking && !settingsOpen} onActivity={onActivity} onSignal={onSignal} onApprovals={onApprovals} onServer={onServer} onPreview={(address, auto) => openPreview(address, pane.id, auto)} />} />
                     )}</HostPane>}
                   </div>
                 </section>

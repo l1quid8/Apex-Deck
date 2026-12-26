@@ -70,11 +70,11 @@ Releases are signed with the Linux Nightly publisher key. The broker trusts only
 
 Signing runs in its own `sign` job in the `linux-nightly-signing` GitHub environment, which only `main` can use. The job holds the key and runs no npm or cargo code. It takes the build's identity from the plan and signs only a manifest that names this commit, build number and payload. It guards who can use the key; it doesn't prove what the build job put in the payload. A `verify` job then runs each bundle's own production broker against it, on that architecture, before anything is published.
 
-To rotate the key, add the new public key to the list, ship a release signed with the old key so installs pick up a broker that trusts both, switch the secret, and remove the old key once installs have moved. A leaked key means a new key and a reinstall: there is no revocation list.
+To rotate the key, add the new public key to the list, ship a release signed with the old key so installs pick up a broker that trusts both, switch the secret, and remove the old key once installs have moved. A leaked key means a new key and a reinstall: there is no revocation list. Every build stops when a key in the list isn't a real Ed25519 key, or is listed for both channels. An installed release keeps the public key that signed it, so `rollback` still works after a build stops listing that key.
 
 Stable has its own publisher key since December 25, 2026, listed under `stable`. The two channels never share a key: a Stable broker refuses a Nightly signature, and a Nightly broker refuses a Stable one. No signed Stable installer has been published yet.
 
-An installed Stable release updates, rolls back and repairs like Nightly, with `sudo apex-deck-install`. Stable has no Linux feed, so `update` needs the path to the newer release's extracted installer bundle. Stable orders releases by their `X.Y.Z` version instead of a build number: it refuses an older version, and a different build of a version it already accepted.
+An installed Stable release updates, rolls back and repairs like Nightly, with `sudo apex-deck-install`. Stable has no Linux feed: `update` takes the installer from the latest GitHub release, or from an extracted bundle you name. Stable orders releases by their `X.Y.Z` version instead of a build number: it refuses an older version, and a different build of a version it already accepted.
 
 For evaluation, CI's `linux-installed` workflow builds a separate evaluation broker with a throwaway key (`--features linux-evaluation-verifier`) and signs evaluation manifests, which a production broker refuses.
 

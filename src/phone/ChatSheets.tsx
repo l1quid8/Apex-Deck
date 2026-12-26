@@ -11,7 +11,7 @@ import type { Access, FolderListing, ParticipantConfig } from "../types";
 import { botNames, type ChatEntry, type ChatProfile, type LegacyChat } from "../chatCatalog";
 import { projectSubThreads, topLevelThreadCount } from "../subThreads.ts";
 import { startingBots } from "./chatRoutes";
-import { createFolderUnsupported, driveRows } from "../typedPath";
+import { createFolderUnsupported, driveRows, folderRows, plainListing } from "../typedPath";
 import { ArrowLeft, Check, ChevronRight, Folder, Lock, MessageSquare, Plus } from "./icons";
 
 const words = (error: unknown) => String(error).replace(/^Error: /, "");
@@ -305,14 +305,14 @@ export function MoveToWorkBody(props: {
   const [creating, setCreating] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
   const [createUnsupported, setCreateUnsupported] = useState(false);
-  const open = (path: string | null) => props.listFolder(path).then(setListing, (error) => setState({ busy: false, error: words(error) }));
+  const open = (path: string | null) => props.listFolder(path).then((next) => setListing(plainListing(next)), (error) => setState({ busy: false, error: words(error) }));
   const makeFolder = async () => {
     const trimmed = newFolderName.trim();
     if (!props.createFolder || !trimmed || state.busy) return;
     setState({ busy: true, error: "" });
     try {
       const next = await props.createFolder(listing?.path ?? null, trimmed);
-      setListing(next);
+      setListing(plainListing(next));
       setCreating(false);
       setNewFolderName("");
       setState({ busy: false, error: "" });
@@ -374,8 +374,8 @@ export function MoveToWorkBody(props: {
         </div>
       )}
       {listing.parent !== null && <button type="button" className="ph-srow" onClick={() => { void open(listing.parent); }}><span className="ph-srow-icon"><ArrowLeft size={18} /></span><span className="ph-grow"><strong>Up</strong></span></button>}
-      {listing.folders.map((child) => (
-        <button key={child} type="button" className="ph-srow" onClick={() => { void open(`${listing.path.replace(/[\\/]$/, "")}/${child}`); }}>
+      {folderRows(listing, "directory", true).map(({ name: child, path }) => (
+        <button key={child} type="button" className="ph-srow" onClick={() => { void open(path); }}>
           <span className="ph-srow-icon"><Folder size={18} /></span><span className="ph-grow"><strong>{child}</strong></span><ChevronRight size={16} />
         </button>
       ))}

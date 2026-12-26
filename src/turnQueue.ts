@@ -198,6 +198,15 @@ export class ParticipantQueues {
   /** In a job's own thread: how many attempts it had if it is over and can start again, else null.
    * Undefined in any other thread. A job's workers run as one attempt, so a message waits for them all. */
   job: () => number | null | undefined = () => undefined;
+  /** How many attempts the job in this thread has had. */
+  attempts: () => number = () => 0;
+  /** The attempt Stop was last pressed on from here. The thread shows its job as over only a moment later. */
+  private stoppedAttempt = 0;
+  /** What `job()` says, as a message written now means it: after Stop, it starts the job again. */
+  written(): number | null | undefined {
+    const said = this.job();
+    return said === null && this.stoppedAttempt && this.stoppedAttempt === this.attempts() ? this.stoppedAttempt : said;
+  }
   /** Steer in a job's own thread: ends every worker's turn for the next message, without cancelling the job. */
   interrupt?: () => Promise<void>;
   /** How many times the job in this thread was stopped from here. */
@@ -384,7 +393,7 @@ export class ParticipantQueues {
   get active() {
     return Object.values(this.state).includes("working");
   }
-  /** `reopenAfter` is what `job()` said when the person pressed Send, for a caller with work to do
+  /** `reopenAfter` is what `written()` said when the person pressed Send, for a caller with work to do
    * before it gets here. By then the job may have been stopped, which the message must not undo. */
   send(
     text: string,
@@ -409,7 +418,7 @@ export class ParticipantQueues {
     voice?: { requestId: string; canceled?: () => boolean },
     meta?: ItemMeta,
     hostOptions?: ParticipantMessage["hostOptions"],
-    written: number | null | undefined = this.job(),
+    written: number | null | undefined = this.written(),
   ): Promise<number> {
     const id = ++this.serial;
     const refusedAtCall = this.suspended;
@@ -475,7 +484,7 @@ export class ParticipantQueues {
   }
   admit(a: Admission): { id: number; done: Promise<number> } {
     const id = ++this.serial;
-    const reopenAfter = this.job() ?? undefined;
+    const reopenAfter = this.written() ?? undefined;
     const item: ParticipantMessage = {
       id,
       text: a.label,
@@ -690,7 +699,7 @@ export class ParticipantQueues {
   /** The person sends this one again, knowing how the job stands now. */
   private decideAgain(item: ParticipantMessage) {
     delete item.held;
-    const over = this.job();
+    const over = this.written();
     if (over !== undefined) item.reopenAfter = over ?? undefined;
   }
   private waiting() {
@@ -855,6 +864,7 @@ export class ParticipantQueues {
   private holdJob(): boolean {
     if (this.job() === undefined) return false;
     this.jobStops++;
+    this.stoppedAttempt = this.attempts();
     for (const item of this.waiting()) item.held = true;
     return true;
   }

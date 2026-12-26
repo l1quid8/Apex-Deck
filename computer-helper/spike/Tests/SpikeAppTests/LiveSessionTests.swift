@@ -116,6 +116,9 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
     try beforeClickCheck?()
     try revalidate(view: view, ref: ref, exempt: exempt)
   }
+  var reads = true
+  var reread = [String]()
+  func stillReads(view: UInt64, ref: String) -> Bool { reread.append(ref); return reads }
   var atChecks = [[Int]]()
   var atRefs = [String]()
   func revalidateAt(view: UInt64, at: [Int], ref: String, exempt: [CGRect]) throws {
@@ -467,6 +470,37 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertEqual(refusal(AppDirectory.pick("microsoft", apps: apps)), "app_ambiguous")
     XCTAssertEqual(refusal(AppDirectory.pick("the file menu", apps: apps)), "app_not_found")
     XCTAssertEqual(AppDirectory.choose("brave", apps: twins)?.bundle, "com.brave.Browser")
+  }
+
+  func testAnAppIsFoundWithANumberInItsName() {
+    let apps = [
+      AppDirectory.App(name: "1Password", bundle: "com.1password.1password"),
+      AppDirectory.App(name: "Things3", bundle: "com.culturedcode.ThingsMac"),
+      AppDirectory.App(name: "Adobe Photoshop 2026", bundle: "com.adobe.Photoshop"),
+      AppDirectory.App(name: "Blender 4.2", bundle: "org.blenderfoundation.blender"),
+      AppDirectory.App(name: "Affinity Photo 2", bundle: "com.seriflabs.affinityphoto2"),
+      AppDirectory.App(name: "Affinity Designer 2", bundle: "com.seriflabs.affinitydesigner2"),
+    ]
+    for (said, bundle) in [("1Password", "com.1password.1password"), ("one password", "com.1password.1password"), ("1 password", "com.1password.1password"),
+      ("things", "com.culturedcode.ThingsMac"), ("things 3", "com.culturedcode.ThingsMac"), ("photoshop", "com.adobe.Photoshop"),
+      ("adobe photoshop", "com.adobe.Photoshop"), ("blender", "org.blenderfoundation.blender"), ("affinity photo", "com.seriflabs.affinityphoto2")] {
+      XCTAssertEqual(AppDirectory.choose(said, apps: apps)?.bundle, bundle, said)
+    }
+    XCTAssertEqual(refusal(AppDirectory.pick("affinity", apps: apps)), "app_ambiguous")
+    XCTAssertEqual(refusal(AppDirectory.pick("thing", apps: apps)), "app_not_found")
+    XCTAssertEqual(refusal(AppDirectory.pick("2026", apps: apps)), "app_not_found")
+  }
+
+  func testAppsOneFolderDownAreFoundAndUninstallersAreNot() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? fm.removeItem(at: root) }
+    for path in ["Notes.app", "Adobe Photoshop 2026/Adobe Photoshop 2026.app", "Adobe Photoshop 2026/Uninstall Adobe Photoshop 2026.app",
+      "Suite/Deep/Hidden Tool.app", "Notes.app/Contents/Helper.app"] {
+      try fm.createDirectory(at: root.appendingPathComponent(path), withIntermediateDirectories: true)
+    }
+    try fm.createSymbolicLink(at: root.appendingPathComponent("Elsewhere"), withDestinationURL: root.appendingPathComponent("Suite/Deep"))
+    XCTAssertEqual(Set(AppDirectory.apps(in: root).map(\.lastPathComponent)), ["Notes.app", "Adobe Photoshop 2026.app"])
   }
 
   func testResolveAppIsAllowedOnTheWire() {
@@ -1049,6 +1083,56 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertEqual(act(click, id: action2)["detail"] as? String, "fence_closed")
   }
 
+  /// Live on 2026-12-22: a repaint elsewhere in the window (a blinking cursor, a video) voided every step.
+  func testARepaintDoesNotVoidARoutineStepOnAListedControl() {
+    func go(_ proposal: [String: Any], approved: Bool = false, flag: Any = [String](), reads: Bool = true, to frame: (UInt64, UInt64) = (1, 9)) -> [String: Any] {
+      setUp(); backend.reads = reads; backend.repaint?(1, 1); drain(); ready(); autoApprove = false
+      if approved { approve(action1) }
+      else { call("driver/fence", ["open": true, "planning_generation": 1, "autopilot": true]) }
+      backend.repaint?(frame.0, frame.1); drain()
+      return result(call("driver/act", ["binding": binding(), "proposal": proposal, "repaints": flag]))
+    }
+    let scroll: [String: Any] = ["verb": "scroll", "view": 1, "ref": "e1", "direction": "down", "steps": 2]
+    for step in [click, scroll] { XCTAssertEqual(go(step)["status"] as? String, "verified") }
+    expectFrameStale(go(click, to: (2, 1)))      // another window's pictures
+    expectFrameStale(go(click, approved: true))  // the person approved the picture they saw
+    for step: [String: Any] in [["verb": "press_key", "view": 1, "keys": "tab"], ["verb": "click", "view": 1, "at": [5, 5]]] {
+      XCTAssertEqual(go(step)["detail"] as? String, "bad_proposal")
+    }
+    for flag in [1, true, ["x"], ["e1", 2], (0..<13).map { "e\($0)" }] as [Any] {
+      XCTAssertEqual(go(click, flag: flag)["detail"] as? String, "bad_proposal")
+    }
+    // What the control acts on is read again right before the input.
+    XCTAssertEqual(go(click, flag: ["e2"])["status"] as? String, "verified"); XCTAssertEqual(Set(backend.reread), ["e2"])
+    let sent = go(click, flag: ["e2"], reads: false)
+    XCTAssertEqual(sent["detail"] as? String, "target_changed"); XCTAssertEqual(sent["effects"] as? Int, 0)
+    // With no pictures arriving, before or since, nothing says it was only a repaint.
+    for (then, now) in [(nil, nil), (9, nil), (9, 10)] as [(UInt64?, UInt64?)] {
+      setUp(); backend.captureContinuity = then; backend.repaint?(1, 1); drain(); ready(); autoApprove = false
+      call("driver/fence", ["open": true, "planning_generation": 1, "autopilot": true])
+      backend.captureContinuity = now; backend.repaint?(1, 9); drain()
+      expectFrameStale(result(call("driver/act", ["binding": binding(), "proposal": click, "repaints": [String]()])))
+    }
+  }
+
+  /// The capture's picture can be ahead of its notice. For such a step that is one more repaint, so the words beside the
+  /// control are read again. Another stream's picture still stops it.
+  func testAPictureAheadOfItsNoticeIsOneMoreRepaintForARoutineStep() {
+    func go(reads: Bool = true, sameStream: Bool = true) -> [String: Any] {
+      setUp(); backend.reads = reads; ready(); autoApprove = false
+      call("driver/fence", ["open": true, "planning_generation": 1, "autopilot": true])
+      backend.beforeEffect = { [weak backend] in
+        guard let stamp = backend?.captureFrame else { return XCTFail("no picture") }
+        backend?.captureFrame = .init(stream: sameStream ? stamp.stream : UUID(), generation: stamp.generation,
+          revision: stamp.revision + 1, continuity: stamp.continuity)
+      }
+      return result(call("driver/act", ["binding": binding(), "proposal": click, "repaints": ["e2"]]))
+    }
+    XCTAssertEqual(go()["status"] as? String, "verified"); XCTAssertEqual(Set(backend.reread), ["e2"])
+    XCTAssertEqual(go(reads: false)["detail"] as? String, "target_changed")
+    expectFrameStale(go(sameStream: false))
+  }
+
   func testAutopilotIsClearedByTakeover() {
     ready(); autoApprove = false
     call("driver/fence", ["open": true, "planning_generation": 1, "autopilot": true])
@@ -1275,6 +1359,17 @@ final class LiveSessionTests: XCTestCase {
   // real input between them was never a takeover.
 
   private let typing: [String: Any] = ["verb": "type_text", "view": 1, "value": "v1"]
+
+  func testALineBreakByItselfGoesOnlyWhereTheCursorIs() {
+    ready()
+    XCTAssertEqual(act(["verb": "type_text", "view": 1, "ref": "e2", "value": "v1"], value: "\n", id: action2)["detail"] as? String, "bad_value")
+    for hidden in ["a\n", "\n\n", "\r", "\t"] {
+      XCTAssertEqual(act(typing, value: hidden, id: action2)["detail"] as? String, "bad_value", hidden.debugDescription)
+    }
+    XCTAssertTrue(backend.delivered.isEmpty)
+    XCTAssertEqual(act(typing, value: "\n", id: action2)["status"] as? String, "verified")
+    XCTAssertEqual(backend.delivered, [.typeText(ref: nil, text: "\n")])
+  }
 
   func testATypingStepTheHostArmsBindsItsReturnAndListensForInput() {
     ready()

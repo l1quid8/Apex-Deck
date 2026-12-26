@@ -619,6 +619,26 @@ pub struct RoomSnapshot {
 }
 
 impl RoomSnapshot {
+    /// The number the next message gets, also for a chat saved before they were counted.
+    fn next_origin(&self) -> usize {
+        self.next_origin_seq.max(
+            self.transcript.iter().map(|message| message.origin_seq.unwrap_or(message.seq).saturating_add(1)).max().unwrap_or(0),
+        )
+    }
+
+    /// `Room::append_deck_note` for a saved chat that no one has open.
+    pub fn append_deck_note(&mut self, text: String) {
+        let origin_seq = self.next_origin();
+        self.next_origin_seq = origin_seq.saturating_add(1);
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_millis() as u64);
+        self.transcript.push(Message {
+            origin_seq: Some(origin_seq), origin: None, client_message_id: None, reply_to_client_message_id: None, late_reply_from: None, model: None,
+            servers: vec![], skills: vec![], dropped_skills: vec![], seq: self.transcript.len(), speaker: Speaker::Bot(ParticipantId::new("deck")), text, at,
+        });
+    }
+}
+
+impl RoomSnapshot {
     /// No card or turn survives a restart: settle the saved plan runs and
     /// return the ones that changed.
     pub fn settle_plan_runs(&mut self) -> Vec<crate::PlanRun> {
@@ -791,12 +811,10 @@ impl Room {
     }
 
     pub fn restore(roster: Vec<Arc<dyn Participant>>, snapshot: RoomSnapshot) -> Self {
+        let next_origin_seq = snapshot.next_origin();
         let desk = ApprovalDesk::default();
         desk.set_allowed(snapshot.allowed);
         let plan = !snapshot.kind.is_chat() && snapshot.plan;
-        let next_origin_seq = snapshot.next_origin_seq.max(
-            snapshot.transcript.iter().map(|message| message.origin_seq.unwrap_or(message.seq).saturating_add(1)).max().unwrap_or(0),
-        );
         Self {
             next_origin_seq,
             client_messages: snapshot.client_messages,
@@ -1665,15 +1683,23 @@ impl Room {
         if entries.iter().any(|message| message.origin.as_ref().is_none_or(|origin| origin.machine.is_empty() || origin.room.is_empty())) { return Err("every merged entry requires its origin machine, room and seq".into()); }
         let mut origins: std::collections::HashSet<_> = self.transcript.iter().filter_map(|message| message.origin.clone()).collect();
         let before = self.transcript.len();
+        let previous_origin = self.next_origin_seq;
         for mut message in entries {
             if !origins.insert(message.origin.clone().unwrap()) { continue; }
             message.seq = self.transcript.len();
+            // Its number in the room it came from may already name another message here.
+            message.origin_seq = Some(self.next_origin_seq);
+            self.next_origin_seq = self.next_origin_seq.saturating_add(1);
             self.transcript.push(message);
         }
         if self.transcript.len() == before { return Ok(vec![]); }
         let mut snapshot = self.snapshot();
         snapshot.remember_history_ids();
-        if let Err(error) = commit(&snapshot) { self.transcript.truncate(before); return Err(error); }
+        if let Err(error) = commit(&snapshot) {
+            self.transcript.truncate(before);
+            self.next_origin_seq = previous_origin;
+            return Err(error);
+        }
         self.client_messages = snapshot.client_messages;
         Ok(self.transcript[before..].to_vec())
     }
