@@ -1,12 +1,8 @@
 // Settings: reorganized for usability - grouped nav, search, true black palette, explicit Light/Dark/System
 import { artifactAutoOpen, setArtifactAutoOpen } from "./artifacts";
 import { AppearanceStudio } from "./AppearanceStudio";
-import { ReplySuggestionsSetting } from "./ReplySuggestionsSetting";
-import { TelemetryLayerSetting } from "./TelemetryLayerSetting";
-import { AutoCompactSetting } from "./AutoCompactSetting";
-import { AgentsOpenPullRequestsSetting } from "./AgentsOpenPullRequestsSetting";
-import { CodeModeControl } from "./CodeModeControl";
-import { AgentCopiesControl } from "./AgentCopiesControl";
+import { SharedSetting } from "./SharedSetting";
+import type { SharedSettings } from "./sharedSettings.ts";
 import type { AppearanceStudioState } from "./useAppearanceDraft";
 import { useSystemDark } from "./useAppearance";
 import { WorktreeSettings } from "./WorktreeSettings";
@@ -69,6 +65,8 @@ interface Props {
   onClose: () => void;
   /** A setting to open and mark, from Search Deck. A new `nonce` asks again. */
   jump?: { id: string; nonce: number };
+  /** The settings that are the same on every machine. */
+  shared: SharedSettings;
   /** Skills are kept per machine. `backend` is null while that machine can't be reached. */
   skills?: SkillsTarget;
 }
@@ -90,7 +88,7 @@ function Stepper({ value, min, max, unit, label, onChange }: { value: number; mi
   </span>;
 }
 
-export function SettingsPage({ section, onSection, settings, onChange, appearanceStudio, agents, profiles, backend, onHostsChanged, updates = null, onRestartToUpdate, onClose, jump, skills }: Props) {
+export function SettingsPage({ section, onSection, settings, onChange, appearanceStudio, agents, profiles, backend, onHostsChanged, updates = null, onRestartToUpdate, onClose, jump, shared, skills }: Props) {
   const mac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
   const systemDark = useSystemDark();
   const navFocusRef = useRef<HTMLElement>(null);
@@ -121,8 +119,7 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
   }, [backend]);
   // Search only offers a row this machine shows.
   const entries = useMemo(() => CATALOG_ENTRIES.filter((entry) =>
-    (entry.anchorId !== 'connections' || (backend.hosts && !backend.demo))
-    && (entry.id !== 'agents-open-pull-requests' || !backend.supports || backend.supports('git_settings_v1'))), [backend]);
+    entry.anchorId !== 'connections' || (backend.hosts && !backend.demo)), [backend]);
 
   // Arriving at a section means leaving the results, or the page would stay hidden behind them.
   // The scroll comes before the focus below, which brings its row back into view.
@@ -378,13 +375,13 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
               <h2>{currentPage ? currentPage.label : currentSec.label}</h2>
             </header>
 
-            {!page && resolvedSection==='general' && <General settings={settings} onChange={onChange} backend={backend} />}
+            {!page && resolvedSection==='general' && <General settings={settings} onChange={onChange} shared={shared} />}
             {!page && resolvedSection==='voice' && <CallsSection settings={settings} onChange={onChange} backend={backend} highlightId={highlightId} onKeys={()=>navigateToResult(CATALOG_ENTRIES.find(e=>e.id==='api-key')!)} />}
             {!page && resolvedSection==='providers' && <>
               <ProvidersSection settings={settings} onChange={onChange} agents={agents} profiles={profiles} backend={backend} highlightId={highlightId} />
               {visible.has('gateway') && <div className="settings-card"><PageRow page="gateway" onOpen={onSection} /></div>}
             </>}
-            {!page && resolvedSection==='agents' && <AgentsSection settings={settings} profiles={profiles} onChange={onChange} backend={backend} highlightId={highlightId} />}
+            {!page && resolvedSection==='agents' && <AgentsSection settings={settings} profiles={profiles} onChange={onChange} shared={shared} highlightId={highlightId} />}
             {!page && resolvedSection==='skills' && <ExtensionsSection backend={backend} highlightId={highlightId} skills={skills} profiles={profiles} disabledProviders={settings.disabledProviders ?? NO_PROVIDERS} />}
             {!page && resolvedSection==='code' && <>
               <TerminalSection settings={settings} onChange={onChange} highlightId={highlightId} />
@@ -482,7 +479,7 @@ function errorMessage(err: unknown) {
   return "Try again.";
 }
 
-function General({ settings, onChange, backend: _backend }: { settings: AppSettings; onChange: (s: AppSettings)=>void; backend: Backend }) {
+function General({ settings, onChange, shared }: { settings: AppSettings; onChange: (s: AppSettings)=>void; shared: SharedSettings }) {
   const [autoOpen, setAutoOpen] = useState(artifactAutoOpen);
   return <>
     <div className="settings-card">
@@ -494,12 +491,8 @@ function General({ settings, onChange, backend: _backend }: { settings: AppSetti
       </Row>
     </div>
     <div className="settings-card">
-      <div className="settings-row" id="reply-suggestions" tabIndex={-1}>
-        <ReplySuggestionsSetting backend={_backend} />
-      </div>
-      <div className="settings-row" id="telemetry-layer" tabIndex={-1}>
-        <TelemetryLayerSetting backend={_backend} />
-      </div>
+      <SharedSetting shared={shared} setting="suggestions" id="reply-suggestions" />
+      <SharedSetting shared={shared} setting="emoji" id="telemetry-layer" />
       <Row id="run-buttons" label="Run buttons on code">
         <SettingsSwitch label="Run buttons on code" on={settings.codeRunButtons} onChange={on=>onChange({ ...settings, codeRunButtons: on })} />
       </Row>
@@ -841,7 +834,7 @@ export function PlaidSettingsCard({ backend, highlight }: { backend: Backend; hi
   </>;
 }
 
-function AgentsSection({ settings, profiles, onChange, backend, highlightId }: { settings: AppSettings; profiles: ParticipantConfig[]; onChange: (s:AppSettings)=>void; backend: Backend; highlightId: string | null }) {
+function AgentsSection({ settings, profiles, onChange, shared, highlightId }: { settings: AppSettings; profiles: ParticipantConfig[]; onChange: (s:AppSettings)=>void; shared: SharedSettings; highlightId: string | null }) {
   const thread=settings.newThread;
   // Keep the saved default and the per-thread copy in step. New threads take
   // the copy; threads already open keep what they were made with.
@@ -858,9 +851,7 @@ function AgentsSection({ settings, profiles, onChange, backend, highlightId }: {
       </select>
     </Row>
     {isWindows && (settings.newBotAccess==='full' || profiles.some(agent=>agent.access==='full')) && <p className="settings-note" role="note">⚠ On Windows, an agent with Full access could approve its own commands. Use it only with agents you trust.</p>}
-    <Row id="agent-copies" label="Copies of one agent">
-      <AgentCopiesControl backend={backend} />
-    </Row>
+    <SharedSetting shared={shared} setting="copies" id="agent-copies" />
     </div>
     <div className="settings-subhead"><h3>New threads</h3></div>
     <div className="settings-card">
@@ -887,15 +878,10 @@ function AgentsSection({ settings, profiles, onChange, backend, highlightId }: {
   </div>
     <div className="settings-subhead"><h3>Work</h3></div>
     <div className="settings-card">
-      <div className="settings-row" id="auto-compact" tabIndex={-1}>
-        <AutoCompactSetting backend={backend} />
-      </div>
-      <Row id="apex-code-mode" label="Apex Code Mode">
-        <CodeModeControl backend={backend} />
-      </Row>
-      {(!backend.supports || backend.supports("git_settings_v1")) && <div className="settings-row" id="agents-open-pull-requests" tabIndex={-1}>
-        <AgentsOpenPullRequestsSetting backend={backend} />
-      </div>}
+      <SharedSetting shared={shared} setting="compact" id="auto-compact" />
+      <SharedSetting shared={shared} setting="codeMode" id="apex-code-mode" />
+      <SharedSetting shared={shared} setting="skills" id="agents-load-skills" />
+      <SharedSetting shared={shared} setting="pullRequests" id="agents-open-pull-requests" />
     </div>
   </>;
 }

@@ -327,13 +327,14 @@ test('mobile UI fixes: assistant inset, machine detail margins, tasks heading, p
           const dotMargin = await run(() => parseFloat(getComputedStyle(document.querySelector('.ph-group .ph-srow small .ph-dot')).marginRight));
           assert.ok(dotMargin >= 5, 'Machines status dot has right spacing: ' + dotMargin);
           await run(() => document.querySelector('.ph-group .ph-srow').click());
-          await wait(() => [...document.querySelectorAll('button')].some(b => b.textContent === 'Refresh machine settings'), 'machine detail');
+          await wait(() => [...document.querySelectorAll('button')].some(b => b.textContent === 'Unpair…'), 'machine detail');
           const detailMetrics = await run(() => {
-            const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Refresh machine settings').getBoundingClientRect();
+            const row = [...document.querySelectorAll('button')].find(b => b.textContent === 'Unpair…');
+            const btn = { left: row.querySelector('strong').getBoundingClientRect().left, right: row.getBoundingClientRect().right - parseFloat(getComputedStyle(row).paddingRight) };
             const foot = document.querySelector('.ph-foot')?.textContent ?? '';
             return { left: btn.left, rightGap: innerWidth - btn.right, foot };
           });
-          assert.ok(detailMetrics.left >= 15 && detailMetrics.rightGap >= 15, 'Refresh machine settings has horizontal inset: ' + JSON.stringify(detailMetrics));
+          assert.ok(detailMetrics.left >= 12 && detailMetrics.rightGap >= 12, 'Unpair… has horizontal inset: ' + JSON.stringify(detailMetrics));
           assert.match(detailMetrics.foot, /apex-daemon 0\\.9\\.20 \\(0a7b0fb34\\)/, 'Machine Detail shows host daemon version and commit: ' + detailMetrics.foot);
 
           // 2. Tasks standalone check: no duplicate <h2>Tasks</h2> in toolbar, Select mode keeps compact heading.

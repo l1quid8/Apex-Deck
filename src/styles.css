@@ -5163,11 +5163,6 @@ button.quick-cell:focus-visible { outline: 2px solid var(--accent); outline-offs
 .body.project-review-open .ws-row.active { border-color: color-mix(in srgb, var(--accent) 40%, transparent); background: color-mix(in srgb, var(--accent) 9%, var(--panel)); }
 .deck-menu [data-key="code-review"] > svg { color: var(--accent); }
 
-/* Settings → Agent copies: switch, then the 1-4 stepper. */
-.agent-copies-control { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
-.agent-copies-stepper { display: inline-flex; align-items: center; gap: 6px; }
-.agent-copies-stepper output { min-width: 1.5em; text-align: center; font-variant-numeric: tabular-nums; }
-
 /* Inline thread alerts sit directly below the agent picker (or at the bottom of an unfocused split pane) and auto-dismiss. */
 .composer-notices {
   display: flex;

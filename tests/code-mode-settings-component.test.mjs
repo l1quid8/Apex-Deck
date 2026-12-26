@@ -7,26 +7,25 @@ import electron from 'electron';
 import { createServer } from 'vite';
 import { runElectronScenario } from './helpers/electron-test.mjs';
 
-test('Code Mode controls acknowledge saves, show failures, sync host changes and gate phone writes', { timeout: 180000 }, async () => {
+test('one control saves to every machine, shows failures and differences, and follows changes made elsewhere', { timeout: 180000 }, async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'code-mode-controls-'));
   const html = `<html><body><div id="root"></div><script type="module">
     import React from 'react'; import {createRoot} from 'react-dom/client';
-    import {CodeModeControl} from '/src/CodeModeControl.tsx';
-    import {CodeModeSettings} from '/src/phone/CodeModeSettings.tsx';
-    const root=createRoot(document.getElementById('root'));
-    const listeners=new Set(), connections=new Set();
-    const f=window.fixture={mode:'auto',kind:'connected',calls:[],fail:false,hold:false,
-      emit(mode){this.mode=mode;for(const cb of listeners)cb({apexCodeMode:mode});},
-      connection(kind){this.kind=kind;for(const cb of connections)cb();},
-      mount(phone){root.render(React.createElement(phone?CodeModeSettings:CodeModeControl,phone?{host}:{backend}));}};
-    const backend={settingsLoad:async()=>({apexCodeMode:f.mode}),
-      onSettingsChanged:async cb=>{listeners.add(cb);return()=>listeners.delete(cb);},
-      async call(cmd,args){f.calls.push([cmd,args]);if(f.fail)throw Error('save refused');
-        if(f.hold)await new Promise(resolve=>f.release=resolve);
-        f.emit(args.enabled?'auto':'off');return {mode:f.mode};}};
-    const host={machine:{id:'mac',name:'Test Mac'},backend,
-      connection:{get:()=>({status:{kind:f.kind}}),subscribe:cb=>{connections.add(cb);return()=>connections.delete(cb);}}};
-    f.mount(false);window.ready=true;
+    import {SharedSetting} from '/src/SharedSetting.tsx';
+    import {SharedSettings} from '/src/sharedSettings.ts';
+    const machine=(id,name)=>{const listeners=new Set();const m={id,name,mode:'auto',calls:[],fail:'',online:true,
+      emit(mode){m.mode=mode;for(const cb of listeners)cb({apexCodeMode:mode});},
+      backend:{onSettingsChanged:async cb=>{listeners.add(cb);return()=>listeners.delete(cb);},
+        async call(cmd,args){if(cmd==='settings_load')return {apexCodeMode:m.mode};
+          m.calls.push([cmd,args]);if(m.fail)throw Error(m.fail);
+          if(m.hold)await new Promise(resolve=>m.release=resolve);
+          m.mode=args.enabled?'auto':'off';return {mode:m.mode};}}};return m;};
+    const mac=machine('mac','Mac'),vps=machine('vps','VPS');
+    const shared=new SharedSettings(localStorage);
+    window.fixture={mac,vps,update(){shared.setMachines([mac,vps].map(({id,name,online,backend})=>({id,name,online,backend})));}};
+    window.fixture.update();
+    createRoot(document.getElementById('root')).render(React.createElement(SharedSetting,{shared,setting:'codeMode'}));
+    window.ready=true;
   </script></body></html>`;
   const server = await createServer({ cacheDir: path.join(temp, 'vite-cache'), server: { host: '127.0.0.1', port: 0 }, logLevel: 'error', plugins: [{ name: 'code-mode-test', configureServer(server) { server.middlewares.use('/__code_mode_test', async (_req, res) => { res.setHeader('Content-Type', 'text/html'); res.end(await server.transformIndexHtml('/__code_mode_test', html)); }); } }] });
   await server.listen();
@@ -37,26 +36,34 @@ test('Code Mode controls acknowledge saves, show failures, sync host changes and
       win.webContents.on('console-message',(_event,_level,message)=>console.log(message));
       const run=fn=>win.webContents.executeJavaScript('('+fn.toString()+')()');
       const wait=async(fn,label)=>{for(let i=0;i<200;i++){if(await run(fn))return;await new Promise(r=>setTimeout(r,30));}throw Error('Timed out: '+label);};
-      const choose=async value=>win.webContents.executeJavaScript('('+function(value){const s=document.querySelector('select[aria-label="Apex Code Mode"]');const set=Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set;set.call(s,value);s.dispatchEvent(new Event('change',{bubbles:true}));}.toString()+')('+JSON.stringify(value)+')');
-      try{await win.loadURL(${JSON.stringify(url)});await wait(()=>window.ready&&document.querySelector('select')?.value==='auto','desktop load');
-        await run(()=>{window.fixture.hold=true;});await choose('off');
-        await wait(()=>document.querySelector('select').disabled,'pending save disables control');
-        assert.equal(await run(()=>document.querySelector('select').value),'auto');
-        await run(()=>{window.fixture.hold=false;window.fixture.release();});
-        await wait(()=>document.querySelector('select').value==='off'&&document.body.innerText.includes('Saved'),'desktop acknowledged Off');
-        await run(()=>{window.fixture.fail=true;});await choose('auto');
-        await wait(()=>document.body.innerText.includes('Could not confirm'),'save error');
-        assert.equal(await run(()=>document.querySelector('select').value),'off');
-        await run(()=>{window.fixture.fail=false;window.fixture.emit('auto');});
-        await wait(()=>document.querySelector('select').value==='auto','external host update');
-        await run(()=>window.fixture.mount(true));await wait(()=>document.body.innerText.includes('Apex Code Mode')&&document.querySelector('select[aria-label="Apex Code Mode"]')?.value==='auto','phone load');
-        assert.equal(await run(()=>document.querySelector('select[aria-label="Apex Code Mode"]').disabled),false);
-        assert.doesNotMatch(await run(()=>document.body.innerText),/Full access is required/);
-        await choose('off');await wait(()=>document.body.innerText.includes('Test Mac confirmed Off'),'phone acknowledged save');
-        await run(()=>window.fixture.connection('idle'));
-        await wait(()=>document.body.innerText.includes('disconnected')&&document.querySelector('select[aria-label="Apex Code Mode"]').disabled,'offline phone');
-        assert.doesNotMatch(await run(()=>document.body.innerText),/Full access is required/);
-        const calls=await run(()=>window.fixture.calls);assert.equal(calls.length,3);assert.ok(calls.every(c=>c[0]==='settings_code_mode_set'));assert.deepEqual(calls[0][1],{enabled:false});
+      const flip=()=>run(()=>document.querySelector('[role=switch]').click());
+      const press=async text=>win.webContents.executeJavaScript('[...document.querySelectorAll("button")].find(b=>b.textContent==='+JSON.stringify(text)+').click()');
+      const tags=()=>run(()=>[...document.querySelectorAll('.shared-tags button')].map(b=>b.textContent));
+      try{await win.loadURL(${JSON.stringify(url)});await wait(()=>window.ready&&document.querySelector('[role=switch]')?.checked,'load');
+        await run(()=>{window.fixture.mac.hold=true;});await flip();
+        await wait(()=>document.querySelector('[role=switch]').disabled,'a save under way disables the control');
+        await run(()=>{window.fixture.mac.hold=false;window.fixture.mac.release();});
+        await wait(()=>!document.querySelector('[role=switch]').checked&&!document.querySelector('[role=switch]').disabled,'both confirmed Off');
+        assert.deepEqual(await run(()=>[window.fixture.mac.mode,window.fixture.vps.mode]),['off','off']);assert.deepEqual(await tags(),[]);
+        await run(()=>{window.fixture.vps.fail='Raising access is only allowed from a paired device on this Linux host';});await flip();
+        await wait(()=>document.querySelector('.shared-tag.failed'),'the refusal has a tag');
+        assert.deepEqual(await tags(),['Change VPS from your phone']);assert.equal(await run(()=>document.querySelector('[role=switch]').checked),true);
+        await run(()=>{window.fixture.vps.fail='';});await press('Change VPS from your phone');
+        await wait(()=>document.activeElement.textContent==='Try VPS again','the focus goes to what the tag opened');
+        assert.match(await run(()=>document.querySelector('.shared-why').textContent),/paired device/);
+        await run(()=>{document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));});
+        await wait(()=>document.activeElement.textContent==='Change VPS from your phone','Escape closes it and the focus comes back');
+        await press('Change VPS from your phone');await press('Try VPS again');
+        await wait(()=>window.fixture.vps.mode==='auto'&&!document.querySelector('.shared-tag'),'the retry clears the tag');
+        await wait(()=>document.activeElement===document.querySelector('[role=switch]'),'the focus goes to the switch once the tag is gone');
+        await run(()=>window.fixture.vps.emit('off'));await wait(()=>document.querySelector('.shared-tag')?.textContent==='Off on VPS','a change made there shows');
+        await press('Off on VPS');await press('Match VPS');await wait(()=>window.fixture.vps.mode==='auto','match');
+        await run(()=>{window.fixture.vps.online=false;window.fixture.update();});await flip();
+        await wait(()=>document.querySelector('.shared-tag')?.textContent==="VPS when it's back",'waiting');
+        assert.equal(await run(()=>window.fixture.vps.mode),'auto');
+        await run(()=>{window.fixture.vps.online=true;window.fixture.update();});
+        await wait(()=>window.fixture.vps.mode==='off'&&!document.querySelector('.shared-tag'),'it catches up');
+        assert.ok(await run(()=>window.fixture.vps.calls.every(c=>c[0]==='settings_code_mode_set')));
         console.log('CODE_MODE_CONTROLS_OK');win.destroy();app.exit(0);
       }catch(e){console.error(e.stack);win.destroy();app.exit(1);}});
   `);

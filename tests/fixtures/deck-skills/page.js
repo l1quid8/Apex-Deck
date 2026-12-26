@@ -4,8 +4,8 @@ import '/src/styles.css'; import '/src/phone/phone.css'; import {DeckSkillsSetti
 const f=window.fixture={calls:[],hold:null};
 const root=createRoot(document.getElementById('root'));
 f.mount=(phone)=>{
-  const saved=new Map(); let agentsLoad=true, changed=()=>{};
-  const list=()=>({skills:[{id:'ui-101',title:'UI 101',description:'d',mine:false},...[...saved.values()].map(({id,title,description})=>({id,title,description,mine:true}))],skipped:[{folder:'notes',why:"This isn't a skill Deck saved. Import it in Settings."}],agentsLoad});
+  const saved=new Map(); let changed=()=>{};
+  const list=()=>({skills:[{id:'ui-101',title:'UI 101',description:'d',mine:false},...[...saved.values()].map(({id,title,description})=>({id,title,description,mine:true}))],skipped:[{folder:'notes',why:"This isn't a skill Deck saved. Import it in Settings."}]});
   const backend={supports:name=>name==='skills_v1',onSkillsChanged:async cb=>{changed=cb;return()=>{}},call:async(cmd,args)=>{
     f.calls.push([cmd,args]);
     if(cmd==='skills_list')return list();
@@ -16,7 +16,6 @@ f.mount=(phone)=>{
     if(cmd==='skill_save'){const id=args.id??'my-ios-like-apple';const skill={id,title:args.skill.title,description:args.skill.description,body:'# '+args.skill.title+'\n\n'+args.skill.instructions,resources:args.skill.resources};saved.set(id,skill);changed();return skill;}
     if(cmd==='skill_delete'){saved.delete(args.id);changed();return null;}
     if(cmd==='skill_export')return'/Users/me/Downloads/my-ios-like-apple';
-    if(cmd==='settings_skills_set'){agentsLoad=args.agentsLoad;return{agentsLoad};}
     throw Error('unexpected '+cmd);
   }};
   const profiles=[],disabledProviders=[];

@@ -16,7 +16,7 @@ function machine(replies = {}) {
       calls.push([cmd, args]);
       const reply = replies[cmd];
       if (typeof reply === "function") return reply(args);
-      if (cmd === "skills_list") return { skills: [{ id: "ui-101", title: "UI 101", description: "d", mine: false }, { id: "my-a", title: "A", description: "d", mine: true }], skipped: [], agentsLoad: true };
+      if (cmd === "skills_list") return { skills: [{ id: "ui-101", title: "UI 101", description: "d", mine: false }, { id: "my-a", title: "A", description: "d", mine: true }], skipped: [] };
       if (cmd === "skill_save") return { id: args.id ?? "my-quiet", title: args.skill.title, description: args.skill.description, body: `# ${args.skill.title}\n\n${args.skill.instructions}`, resources: args.skill.resources };
       return reply ?? null;
     },
@@ -142,7 +142,7 @@ test("a brief outlives saving some other skill, and an unchanged skill leaves no
 test("panes on one machine share a studio and one read", async () => {
   const connection = {};
   const reads = [];
-  const pane = () => ({ host: { connection }, supports: () => true, call: async (cmd) => { reads.push(cmd); return { skills: [], skipped: [], agentsLoad: true }; } });
+  const pane = () => ({ host: { connection }, supports: () => true, call: async (cmd) => { reads.push(cmd); return { skills: [], skipped: [] }; } });
   const [a, b] = [skillStudio(pane()), skillStudio(pane())];
   assert.equal(a, b);
   await Promise.all([a.refresh(), b.refresh()]);

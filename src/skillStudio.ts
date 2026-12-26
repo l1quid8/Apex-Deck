@@ -32,7 +32,6 @@ export type Busy = "" | "draft" | "test" | "save" | "delete" | "export" | "impor
 export interface StudioState {
   skills: DeckSkill[];
   skipped: { folder: string; why: string }[];
-  agentsLoad: boolean | null;
   loadError: string;
   view: View;
   open: StoredSkill | null;
@@ -52,7 +51,7 @@ type Host = Pick<Backend, "call" | "supports" | "onSkillsChanged">;
 
 export class SkillStudio {
   private state: StudioState = {
-    skills: [], skipped: [], agentsLoad: null, loadError: "", view: "library", open: null, brief: emptyBrief(), draft: null, reply: null, busy: "", problem: "", status: "",
+    skills: [], skipped: [], loadError: "", view: "library", open: null, brief: emptyBrief(), draft: null, reply: null, busy: "", problem: "", status: "",
   };
   private listeners = new Set<() => void>();
   private run = 0;
@@ -96,13 +95,13 @@ export class SkillStudio {
     }
     const turn = ++this.read;
     try {
-      const list = await this.host.call<{ skills: DeckSkill[]; skipped: StudioState["skipped"]; agentsLoad: boolean }>("skills_list", {});
+      const list = await this.host.call<{ skills: DeckSkill[]; skipped: StudioState["skipped"] }>("skills_list", {});
       if (turn !== this.read) return;
       const skills = list.skills.filter((skill) => skill.mine);
       const { draft } = this.state;
       const gone = !!draft?.id && !skills.some((skill) => skill.id === draft.id);
       this.set({
-        skills, skipped: list.skipped, agentsLoad: list.agentsLoad, loadError: "",
+        skills, skipped: list.skipped, loadError: "",
         // Deleted from another window. Changes to it can still be kept, as a new skill.
         ...(gone ? { draft: draft.dirty ? { ...draft, id: undefined, origin: "The saved skill was deleted. Saving keeps this as a new one." } : null } : {}),
         ...(gone && !draft.dirty && this.state.view === "draft" ? { view: "library" as const } : {}),
@@ -259,12 +258,6 @@ export class SkillStudio {
   }
   exportSkill(id: string): Promise<void> {
     return this.work("export", () => this.host.call<string>("skill_export", { id }), (path) => this.set({ status: `Exported to ${path}` }));
-  }
-  setAgentsLoad(on: boolean): Promise<void> {
-    return this.work("setting", () => this.host.call<{ agentsLoad: boolean }>("settings_skills_set", { agentsLoad: on }), (saved) => {
-      this.read += 1;
-      this.set({ agentsLoad: saved.agentsLoad });
-    });
   }
 }
 

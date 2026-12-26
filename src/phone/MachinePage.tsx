@@ -2,8 +2,6 @@ import { useEffect, useState, type ReactNode } from "react";
 import type { PhoneHost } from "../phoneBackend";
 import { downLine, isPaired, type LinkView, type Machine, type PairedMachine } from "../phoneRules";
 import type { Route } from "./remotePlugin";
-import { CodeModeSettings } from "./CodeModeSettings";
-import { AgentCopiesSettings } from "./AgentCopiesSettings";
 import { DeckViewer } from "./DeckViewer";
 import { formatDaemonBuildLine } from "./buildSummary";
 import type { PhoneComputerStatus } from "./ComputerUseSettings";
@@ -54,7 +52,6 @@ export function MachinePage({
   const [confirmUnpair, setConfirmUnpair] = useState(false);
   const [edit, setEdit] = useState({ name: machine.name, url: paired ? "" : machine.url, token: "", id: machine.kind === "server" ? machine.id : "" });
   const [, refreshHost] = useState(0);
-  const [settingsReload, setSettingsReload] = useState(0);
   useEffect(() => host?.connection.subscribe(() => refreshHost(n => n + 1)), [host]);
   const conn = host?.connection.get();
   const daemonLine = online && conn ? formatDaemonBuildLine(conn.helper, conn.build) : null;
@@ -162,11 +159,6 @@ export function MachinePage({
               <ChevronRight size={15} />
             </button>
           </div>
-          <CodeModeSettings host={host} reload={settingsReload} />
-          <AgentCopiesSettings host={host} reload={settingsReload} />
-          {/* One Refresh for both machine settings above. */}
-          <button type="button" className="ph-wide" disabled={!host || conn?.status.kind !== "connected"} onClick={() => setSettingsReload(value => value + 1)}>Refresh machine settings</button>
-
           <div className="ph-list">
             <button
               type="button"

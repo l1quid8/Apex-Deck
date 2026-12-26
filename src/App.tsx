@@ -26,6 +26,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, use
 
 import { getBackend, type Backend, type HostEntry } from "./backend";
 import { connection, statusWords } from "./connection";
+import { SharedSettings } from "./sharedSettings.ts";
 import { SettingsPage, type SettingsSection } from "./lazyViews";
 import { DEFAULT_LANDING_TEXTURE, DEFAULT_SETTINGS, effectiveLandingTexture, readSettings, type AppSettings } from "./settings";
 import { DEFAULT_APPEARANCE } from "./themes";
@@ -337,6 +338,19 @@ export function App() {
   // Presentation is derived, never saved over the complete session. Restoring
   // a folder (or reconnecting an unknown host) must retain its original records.
   const workOnlineKey = chats.machines.filter(machine => chats.online(machine.id)).map(machine => machine.id).join('\n');
+  // Settings that are the same everywhere follow every machine, open or not, so one that was away catches up.
+  const [sharedSettings] = useState(() => new SharedSettings(localStorage));
+  useEffect(() => {
+    if (!backend) return;
+    sharedSettings.setMachines(chatMachines.map((machine) => {
+      const online = chats.online(machine.id);
+      let there: Backend | null = null;
+      try { there = online ? hostBackend(machine.id) : null; } catch { /* removed meanwhile */ }
+      return { ...machine, online: there !== null, backend: there };
+    }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sharedSettings, chatMachines, workOnlineKey]);
+  useEffect(() => () => sharedSettings.close(), [sharedSettings]);
   const presentation = useMemo(() => workPresentation(savedWorkspaces, panes, chats.catalog, chats.online), [savedWorkspaces, panes, chats.catalog, workOnlineKey]);
   const workspaces = presentation.workspaces;
   const [assistantRegistry, setAssistantRegistry] = useState<AssistantRegistryState>(() => emptyAssistantRegistry());
@@ -4193,7 +4207,7 @@ export function App() {
           </aside>
         </>}
         {/* Over the deck, not instead of it: terminals and threads keep running underneath. */}
-        {settingsOpen && <SettingsPage onHostsChanged={hostsChanged} section={settingsOpen} onSection={setSettingsOpen} settings={settings} onChange={setSettings} appearanceStudio={appearanceStudio} agents={agents} profiles={profiles} backend={backend} updates={updates} onRestartToUpdate={restartToUpdate} onClose={closeSettings} jump={settingsJump}
+        {settingsOpen && <SettingsPage onHostsChanged={hostsChanged} section={settingsOpen} onSection={setSettingsOpen} settings={settings} onChange={setSettings} appearanceStudio={appearanceStudio} agents={agents} profiles={profiles} backend={backend} updates={updates} onRestartToUpdate={restartToUpdate} onClose={closeSettings} jump={settingsJump} shared={sharedSettings}
           skills={{ machines: chatMachines, host: skillsHost, onHost: setSkillsHost, backend: skillsBackend(skillsHost) }} />}
       </div>
       {question ? <ConfirmDialog question={question} onCancel={() => setQuestion(null)} />
