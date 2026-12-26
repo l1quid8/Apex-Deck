@@ -145,8 +145,9 @@ pub(crate) struct PersonalRemoteState {
     pub(crate) boot_nonce: String,
     /// Local tasks whose stop is being carried out right now, so a repeated stop starts no second one.
     pub(crate) stopping_tasks: Mutex<BTreeSet<String>>,
-    /// Jobs the watchdog is restarting right now, with nobody having asked for it.
-    pub(crate) restarting_tasks: Mutex<BTreeSet<String>>,
+    /// Jobs stopped partway since this start of the service so a person's message could go in.
+    /// After a restart nothing carries them on by itself.
+    pub(crate) steered_tasks: Mutex<BTreeSet<String>>,
     /// Broadcast channel for revocation, takeover, and live carrier reload.
     pub(crate) changes: tokio::sync::broadcast::Sender<MachineChange>,
     /// Synchronous listeners invoked after `machine_lock` is released, so the carrier
@@ -175,7 +176,7 @@ impl Default for PersonalRemoteState {
             last_seen: Mutex::new(HashMap::new()),
             boot_nonce: hex_encode(&bytes),
             stopping_tasks: Mutex::new(BTreeSet::new()),
-            restarting_tasks: Mutex::new(BTreeSet::new()),
+            steered_tasks: Mutex::new(BTreeSet::new()),
             changes,
             listeners: Mutex::new(Vec::new()),
             link_lookups: std::sync::atomic::AtomicU64::new(0),
@@ -1870,14 +1871,15 @@ pub(crate) fn settle_remote_jobs_for_unlinked_host(
     at: u64,
 ) {
     // Nobody is left to say what became of these. That computer may start one for up to a day
-    // after it last reached this one, so their money stays put today and tomorrow.
-    let tomorrow = assistant.local_day_start(assistant.local_day_start(at).saturating_add(36 * 60 * 60 * 1000));
+    // after it last reached this one, so their money stays put for longer than that, with room
+    // for a clock change or two clocks that differ.
+    let last_day = assistant.local_day_start(at.saturating_add(UNREACHED_START_MS + UNREACHED_START_MS / 2));
     for job in assistant.remote_jobs.iter_mut().filter(|job| {
         job.host_id == host_id
             && (matches!(job.state, RemoteJobState::Sent | RemoteJobState::Accepted) || job.outcome_unknown())
             && keep_link_id.is_none_or(|keep| job.link_id != keep)
     }) {
-        job.unlinked_hold_day = Some(tomorrow);
+        job.unlinked_hold_day = Some(last_day);
     }
     for job in assistant.remote_jobs.iter_mut().filter(|job| {
         job.host_id == host_id
@@ -4955,8 +4957,8 @@ impl Host {
             .reached_at
             .get(&origin.link_id)
             .copied()
-            .unwrap_or(0)
-            .max(entry.accepted_at.unwrap_or(0));
+            .or(entry.accepted_at)
+            .unwrap_or(0);
         let ceiling = match &entry.job {
             Some(saved_job) => effective_ceiling_for_job(saved_job).tighten(&origin.ceiling),
             None => origin.ceiling.clone(),
@@ -5086,7 +5088,8 @@ impl Host {
             }
             if require_running
                 && (remote.ceiling.spend_limit_micros.is_some() || remote.ceiling.daily_limit_micros.is_some())
-                && now_ms.saturating_sub(remote.reached_at) > UNREACHED_START_MS
+                // A last contact in the future means this clock was set back, so nobody knows how long ago it was.
+                && now_ms.checked_sub(remote.reached_at).is_none_or(|since| since > UNREACHED_START_MS)
             {
                 return Err(DelegationBlock::Wait(WaitReason::LimitUnchecked));
             }
@@ -5129,20 +5132,8 @@ impl Host {
                 "This remote job's spend limit is exhausted.".into(),
             ));
         }
-        // A restart nobody asked for needs what a first start by itself needs.
-        let restarting = self
-            .personal_remote
-            .restarting_tasks
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains(&task.id);
-        if restarting && remote.inbox_entry.detached {
-            return Err(DelegationBlock::Denied(
-                "This project was turned off since the job started, so a person here has to continue it.".into(),
-            ));
-        }
         let standing = check_standing_auto_start
-            && (task.attempts.is_empty() || restarting)
+            && task.attempts.is_empty()
             && task
                 .result_data
                 .as_ref()
@@ -5250,17 +5241,14 @@ impl Host {
             .get(&task.id)
             .is_some_and(|r| !r.finished.load(std::sync::atomic::Ordering::SeqCst))
             || last_attempt.is_some_and(|a| a.finished_at_ms.is_none());
-        // Stopped by the watchdog, it goes on only while the restart is still under way.
         let transient_interrupt = task.status == TaskStatus::Interrupted
-            && match task.result.as_deref() {
-                Some(crate::assistant_watchdog::RESTARTED_RESULT) => self
-                    .personal_remote
-                    .restarting_tasks
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .contains(&task.id),
-                result => result == Some(crate::assistant_service::STEERED_RESULT),
-            };
+            && task.result.as_deref() == Some(crate::assistant_service::STEERED_RESULT)
+            && self
+                .personal_remote
+                .steered_tasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&task.id);
         let ended = !active_run
             && matches!(
                 task.status,
@@ -5554,6 +5542,23 @@ impl Host {
         ) {
             // It ended already; the inbox may not say so yet.
             self.sync_remote_task_status_to_inbox(&task)?;
+            return Ok(());
+        }
+        // Once the job has ended for Alfred, a later try here is this machine's own.
+        let entry = {
+            let _guard = self.personal_remote.machine_lock.lock().unwrap_or_else(|p| p.into_inner());
+            self.store()
+                .personal_remote_inbox()?
+                .unwrap_or_default()
+                .jobs
+                .into_iter()
+                .find(|j| j.link_id == link_id && j.job_id == job_id)
+        };
+        if entry.is_some_and(|entry| {
+            entry.reported_state == RemoteJobState::Settled
+                || (entry.reported_state.is_terminal()
+                    && task.attempts.last().map(|a| &a.run_id) != entry.run_id.as_ref())
+        }) {
             return Ok(());
         }
         let active_run = self.assistant_runs.lock().unwrap().get(&task.id).cloned();
@@ -6253,7 +6258,8 @@ impl Host {
                         .result_data
                         .as_ref()
                         .and_then(|d| d["startProblem"]["atMs"].as_u64());
-                    if ended_at.is_some_and(|ended| at.is_some_and(|at| at > ended)) {
+                    // One saved before the end was noted can't be told from a later try.
+                    if ended && ended_at.is_none_or(|ended| at.is_some_and(|at| at > ended)) {
                         continue;
                     }
                     let receipt_id =
@@ -6720,28 +6726,32 @@ impl Host {
                 .iter_mut()
                 .find(|a| a.assistant_id == assistant_id && a.assistant_host_id == assistant_host_id)
                 .ok_or("This machine is not linked to that assistant.")?;
+            let mut kept = existing.clone();
+            kept.projects.retain(|p| validated.iter().any(|v| v.workspace_id == p.workspace_id && v.cwd == p.cwd));
+            // Jobs left from an earlier time a project was on, because the clean-up below never
+            // finished, must be gone before it is on again.
+            if kept.projects.len() < validated.len() {
+                self.close_removed_projects_locked(&existing, &mut called_off, &mut affected)?;
+            }
             updated.projects = validated;
             let out = updated.clone();
-            // Its jobs first: if anything goes wrong before the list is saved, the project is
-            // still on and its old jobs are gone. The other way round, turning it on again
-            // would bring them back.
-            let saved = self
-                .close_removed_projects_locked(&out, &mut called_off, &mut affected)
-                .and_then(|()| {
-                    #[cfg(test)]
-                    self.run_remote_test_hook("before_projects_save");
-                    self.store().save_personal_machine(&allows)
-                });
+            // The permission goes first, and nothing about its jobs can keep it on. Whatever is
+            // left of them can't start without it.
+            self.store().save_personal_machine(&allows)?;
             // The project list Alfred is sent must not wait for its usual refresh.
             lock_state.projects_cache.remove(&out.link_id);
             self.bump_allow_version();
-            saved.map(|()| out)
+            #[cfg(test)]
+            self.run_remote_test_hook("after_projects_save");
+            if let Err(error) = self.close_removed_projects_locked(&kept, &mut called_off, &mut affected) {
+                eprintln!("Linked machine project turned off: {error}");
+            }
+            out
         };
         self.stop_preparing(&called_off);
         for workspace_id in affected {
             self.assistant_changed(&workspace_id);
         }
-        let out = out?;
         self.notify_machine_change(MachineChange::LocalAllowChanged);
         self.personal_wake.notify_one();
         Ok(out)
@@ -6796,14 +6806,19 @@ impl Host {
         for job in inbox.jobs.iter_mut().filter(|j| j.link_id == allow.link_id && !j.detached && !allowed(&j.project)) {
             job.detached = true;
             changed = true;
+            if job.reported_state.is_terminal() || job.disposition != RemoteInboxDisposition::Accepted {
+                continue;
+            }
+            // A job whose task was deleted here has nothing left to run.
             let started = job.started
                 || job.run_id.is_some()
                 || self
                     .assistant_tasks
                     .handoff_for_request(&job.job_id)
-                    .map_err(|e| e.to_string())?
+                    .ok()
+                    .flatten()
                     .is_some_and(|(_, task)| !task.attempts.is_empty());
-            if !started && !job.reported_state.is_terminal() && job.disposition == RemoteInboxDisposition::Accepted {
+            if !started {
                 refuse_inbox_entry_in(job, "The project was turned off there.", ts);
             }
         }

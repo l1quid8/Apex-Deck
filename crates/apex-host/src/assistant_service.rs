@@ -750,6 +750,26 @@ impl Host {
     ///
     /// `began_with` is the dispatch's own copy: once the job went back to being a proposal
     /// or was approved again, the plan that dispatch carries is not the one to start.
+    /// Starts one of a project's own setup commands. For a job from another machine its
+    /// permission is checked again under the lock that every change to it takes.
+    pub(crate) fn start_setup_command(&self, task_id: &str, version: u64, start: &mut dyn FnMut()) -> Result<(), String> {
+        let task = self.assistant_tasks.get(task_id).map_err(|e| e.to_string())?.ok_or("Task unavailable.")?;
+        if !self.is_remote_owned_task(&task) {
+            start();
+            return Ok(());
+        }
+        let profiles = self.delegated_worker_profiles(&task)?;
+        self.with_machine_lock(|| {
+            let latest = self.assistant_tasks.get(task_id).map_err(|e| e.to_string())?.ok_or("Task unavailable.")?;
+            if latest.status != TaskStatus::Queued || crate::assistant_tasks::plan_version(&latest) != version {
+                return Err(TASK_CHANGED.into());
+            }
+            crate::assistant_delegation::check_delegated_attempt(self, None, &latest, &profiles).map_err(|block| block.message())?;
+            start();
+            Ok(())
+        })
+    }
+
     fn fresh_queued_task(&self, began_with: &AssistantTask) -> Result<AssistantTask, String> {
         let id = &began_with.id;
         // The check reads files and waits for locks, so the job can be saved
@@ -1186,12 +1206,15 @@ impl Host {
             profiles
         };
         self.enforce_task_access(&task, &mut selected_profiles);
+        let gated = (task.id.clone(), crate::assistant_tasks::plan_version(&task));
+        let setup_gate = |start: &mut dyn FnMut()| self.start_setup_command(&gated.0, gated.1, start);
         let prepared = match crate::assistant_isolation::prepare(
             &baseline,
             &task.id,
             self.assistant_data_dir(),
             &selected_profiles,
             &mut stop,
+            &setup_gate,
         )
         .await
         {
@@ -2405,11 +2428,7 @@ impl Host {
                 }
                 self.recover_task_operations(&task.id)?;
                 // The teardown drops agents' copies for good, so what can refuse is asked first.
-                // A job from another machine may have a copy from an approval that was replaced.
-                let own_copy = task.mode == TaskMode::Isolated
-                    || (task.remote_origin.is_some()
-                        && assistant_git::task_dir(self.assistant_data_dir(), &task.id).is_ok_and(|base| base.join("worktree").exists()));
-                if own_copy {
+                if task.mode == TaskMode::Isolated {
                     assistant_git::check_archive_worktree(
                         Path::new(&input.owner.cwd),
                         &task.id,
@@ -2433,14 +2452,14 @@ impl Host {
                 {
                     return Err("The task's project reservation could not be released; archive was stopped.".into());
                 }
-                let disk_bytes = own_copy
+                let disk_bytes = (task.mode == TaskMode::Isolated)
                     .then(|| {
                         assistant_git::task_dir(self.assistant_data_dir(), &task.id)
                             .ok()
                             .and_then(|base| directory_bytes(&base))
                     })
                     .flatten();
-                if own_copy {
+                if task.mode == TaskMode::Isolated {
                     assistant_git::archive_worktree(
                         Path::new(&input.owner.cwd),
                         &task.id,
@@ -3750,8 +3769,13 @@ fn spawn_task_attempt(project_data: &std::path::Path,
             }
         };
         let result = if watchdog_stop && !run.manual_pause.load(Ordering::SeqCst) {
-            Some(crate::assistant_watchdog::RESTARTED_RESULT.into())
+            Some(if task_before.as_ref().is_some_and(|task| task.remote_origin.is_some()) {
+                crate::assistant_watchdog::QUIET_RESULT
+            } else {
+                crate::assistant_watchdog::RESTARTED_RESULT
+            }.into())
         } else if status == TaskStatus::Interrupted && !run.manual_pause.load(Ordering::SeqCst) {
+            host_for_task.personal_remote.steered_tasks.lock().unwrap_or_else(|p| p.into_inner()).insert(task_id.clone());
             Some(STEERED_RESULT.into())
         } else if status == TaskStatus::Interrupted {
             Some("Stopped safely for pause. This adapter cannot checkpoint; Resume then Retry starts a new attempt and retains the previous work.".into())

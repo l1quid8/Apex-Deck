@@ -9267,7 +9267,7 @@ async fn a_start_that_fails_before_its_first_try_says_why_and_can_be_tried_again
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_job_that_went_quiet_restarts_by_itself_only_while_that_is_still_allowed() {
+async fn a_job_from_alfred_that_went_quiet_is_stopped_and_never_restarts_by_itself() {
     let f = step5_pair("quiet", RemoteProjectTools::Full);
     let (base_url, entered_rx, release_tx) = start_blocking_http_worker();
     add_http_worker(&f.pc.host, "slow", "Slow", "read", &base_url);
@@ -9278,76 +9278,107 @@ async fn a_job_that_went_quiet_restarts_by_itself_only_while_that_is_still_allow
     f.queue(job);
     sync_once_step5(&f.vps.host, &f.pc.host, &f.key, f.t0 + 10, true).await;
     entered_rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
-    let running = wait_for_task_matching(&f.pc.host, "job-quiet", |t| t.status == TaskStatus::Running).await;
-    let profiles = f.pc.host.delegated_worker_profiles(&running).unwrap();
-    let check = || crate::assistant_delegation::check_delegated_attempt(&f.pc.host, None, &running, &profiles);
-    let restarting = |on: bool| {
-        let mut tasks = f.pc.host.personal_remote.restarting_tasks.lock().unwrap();
-        if on { tasks.insert(running.id.clone()); } else { tasks.remove(&running.id); }
-    };
-    restarting(true);
-    assert_eq!(check(), Ok(()));
-    // Ask first now: a person may carry it on, the watchdog may not.
-    f.set_tools(RemoteProjectTools::Ask);
-    assert!(matches!(check(), Err(DelegationBlock::DowngradeToProposal(_))));
-    restarting(false);
-    assert_eq!(check(), Ok(()));
-    let quiet = crate::personal::now() + 21 * 60_000;
-    f.pc.host.watch_delegated_work(quiet, 0).unwrap();
-    let run = f.pc.host.assistant_runs.lock().unwrap().get(&running.id).cloned().unwrap();
-    assert!(!run.stop.load(std::sync::atomic::Ordering::SeqCst), "it is left running");
-    // Off and on again: it is no longer Alfred's to restart, however the project is set.
-    f.pc.host.set_projects_now(&f.alfred.id, "vps", vec![]).unwrap();
-    f.set_tools(RemoteProjectTools::Full);
-    restarting(true);
-    assert!(matches!(check(), Err(DelegationBlock::Denied(_))));
-    restarting(false);
-    f.pc.host.watch_delegated_work(quiet, 0).unwrap();
-    assert!(!run.stop.load(std::sync::atomic::Ordering::SeqCst));
-    assert_eq!(f.task("job-quiet").unwrap().attempts.len(), 1);
+    wait_for_task_matching(&f.pc.host, "job-quiet", |t| t.status == TaskStatus::Running).await;
+    f.pc.host.watch_delegated_work(crate::personal::now() + 21 * 60_000, 0).unwrap();
+    let stopped = wait_for_task_matching(&f.pc.host, "job-quiet", |t| t.status == TaskStatus::Interrupted).await;
     let _ = release_tx.send(());
+    assert_eq!(stopped.result.as_deref(), Some(crate::assistant_watchdog::QUIET_RESULT));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    f.pc.host.sync_remote_task_status_to_inbox(&stopped).unwrap();
+    f.pc.host.reconcile_delegation_results().unwrap();
+    assert_eq!(f.task("job-quiet").unwrap().attempts.len(), 1);
+    assert_eq!(f.entry("job-quiet").reported_state, RemoteJobState::Settled);
+    let inbox = f.pc.host.store().personal_remote_inbox().unwrap().unwrap();
+    assert!(inbox.pending_receipts.iter().any(|p| matches!(&p.report, MachineSyncReport::Result { text, .. } if text.contains("went quiet"))));
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_restart_that_never_came_ends_the_job_for_alfred() {
+async fn a_message_that_never_went_in_ends_the_job_after_a_restart() {
     let f = step5_pair("norestart", RemoteProjectTools::Full);
     f.accept(f.job("job-nr", full_ceiling_for("coder", false)));
     f.pc.host.personal_remote_process_inbox_only_at(f.t0).unwrap();
     let task = f.task("job-nr").unwrap();
     let (claimed, run) = f.pc.host.begin_delegated_attempt(&task, &task.owner).unwrap();
     let stopped = f.pc.host.assistant_tasks.finish_attempt(&claimed.id, &run, crate::assistant_tasks::TaskOutcome {
-        status: TaskStatus::Interrupted, result: Some(crate::assistant_watchdog::RESTARTED_RESULT.into()), result_data: claimed.result_data.clone(), usage: None,
+        status: TaskStatus::Interrupted, result: Some(crate::assistant_service::STEERED_RESULT.into()), result_data: claimed.result_data.clone(), usage: None,
     }).unwrap();
-    f.pc.host.personal_remote.restarting_tasks.lock().unwrap().insert(stopped.id.clone());
+    f.pc.host.personal_remote.steered_tasks.lock().unwrap().insert(stopped.id.clone());
     f.pc.host.sync_remote_task_status_to_inbox(&stopped).unwrap();
     assert_eq!(f.entry("job-nr").reported_state, RemoteJobState::Accepted);
-    // As after a restart of the service, or when the new try was refused.
-    f.pc.host.personal_remote.restarting_tasks.lock().unwrap().clear();
+    // As after a restart of the service.
+    f.pc.host.personal_remote.steered_tasks.lock().unwrap().clear();
     f.pc.host.sync_remote_task_status_to_inbox(&stopped).unwrap();
     assert_eq!(f.entry("job-nr").reported_state, RemoteJobState::Settled);
+    // A late stop from Alfred is about the try that ended, not a later one here.
+    let again = f.pc.host.assistant_tasks.get(&stopped.id).unwrap().unwrap();
+    let (later, _) = f.pc.host.assistant_tasks.begin_attempt(&again.id, again.revision, &again.owner).unwrap();
+    f.pc.host.cancel_or_signal_stopped_remote_task(&f.key.link_id, "job-nr").unwrap();
+    let now = f.task("job-nr").unwrap();
+    assert_eq!((now.status, now.control.desired_state), (TaskStatus::Running, crate::assistant_tasks::DesiredState::Running));
+    assert_eq!(now.attempts.len(), later.attempts.len());
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn turning_a_project_off_ends_its_setups_and_lets_go_of_its_jobs_before_it_is_saved() {
+async fn turning_a_project_off_holds_whatever_becomes_of_its_jobs() {
     let f = step5_pair("order", RemoteProjectTools::Full);
     f.accept(f.job("job-order", full_ceiling_for("coder", false)));
     f.pc.host.personal_remote_process_inbox_only_at(f.t0).unwrap();
     let task = f.task("job-order").unwrap();
     let names = |at: u64| f.pc.host.personal_remote_outbox_at(&f.key.link_id, &[], None, at).unwrap().request.projects;
     assert_eq!(names(f.t0 + 1).unwrap().len(), 1);
+    let version = crate::assistant_tasks::plan_version(&task);
+    let setup = || {
+        let mut started = false;
+        let result = f.pc.host.start_setup_command(&task.id, version, &mut || started = true);
+        assert_eq!(result.is_ok(), started);
+        started
+    };
+    // Its own setup commands start only while the project allows the job.
+    f.pc.host.assistant_tasks.set_status_for_test(&task.id, TaskStatus::Queued);
+    assert!(setup());
     let run = Arc::new(crate::assistant_service::AssistantRun::new());
     f.pc.host.assistant_runs.lock().unwrap().insert(task.id.clone(), Arc::clone(&run));
     let (host, id) = (Arc::clone(&f.pc.host), task.id.clone());
     let (seen_tx, seen_rx) = std::sync::mpsc::channel();
-    f.pc.host.set_remote_test_hook("before_projects_save", move || {
-        let on = !host.store().personal_machine().unwrap().unwrap().allows[0].projects.is_empty();
+    // The service ends right after the save: put the unfinished clean-up back as it was then.
+    f.pc.host.set_remote_test_hook("after_projects_save", move || {
+        let off = host.store().personal_machine().unwrap().unwrap().allows[0].projects.is_empty();
         let inbox = host.store().personal_remote_inbox().unwrap().unwrap();
-        seen_tx.send((on, host.assistant_tasks.get(&id).unwrap().unwrap().status, inbox.jobs[0].detached)).unwrap();
+        seen_tx.send((off, host.assistant_tasks.get(&id).unwrap().unwrap().status, inbox)).unwrap();
     });
     f.pc.host.set_projects_now(&f.alfred.id, "vps", vec![]).unwrap();
-    assert_eq!(seen_rx.recv().unwrap(), (true, TaskStatus::Cancelled, true));
+    let (off, status, inbox) = seen_rx.recv().unwrap();
+    assert_eq!((off, status, inbox.jobs[0].detached), (true, TaskStatus::Queued, false));
+    assert!(!setup(), "nothing of the project starts any more");
     assert!(run.stop.load(std::sync::atomic::Ordering::SeqCst) && *run.stop_tx.borrow(), "its setup is told to end");
     assert_eq!(names(f.t0 + 2).map(|p| p.len()), Some(0), "the project list goes out new at once");
+    f.pc.host.store().save_personal_remote_inbox(&inbox).unwrap();
+    f.pc.host.assistant_tasks.set_status_for_test(&task.id, TaskStatus::Queued);
+    // On again: what was left from before is let go of first.
+    f.set_tools(RemoteProjectTools::Full);
+    assert_eq!(f.task("job-order").unwrap().status, TaskStatus::Cancelled);
+    assert!(f.entry("job-order").detached && f.entry("job-order").reported_state.is_terminal());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_proposal_never_keeps_a_project_on() {
+    let f = step5_pair("purged", RemoteProjectTools::Ask);
+    f.accept(f.job("job-purged", full_ceiling_for("coder", false)));
+    f.pc.host.personal_remote_process_inbox_only_at(f.t0).unwrap();
+    let task = f.task("job-purged").unwrap();
+    let gone = f.pc.host.assistant_tasks.transition(&task.id, task.revision, &task.owner, TaskStatus::Cancelled, None).unwrap();
+    f.pc.host.assistant_tasks.purge_exact(&[(gone.id.clone(), gone.revision, gone.owner.clone())], None).unwrap();
+    assert!(f.pc.host.assistant_tasks.handoff_for_request("job-purged").is_err());
+    f.pc.host.set_projects_now(&f.alfred.id, "vps", vec![]).unwrap();
+    assert!(f.pc.host.store().personal_machine().unwrap().unwrap().allows[0].projects.is_empty());
+    assert!(f.entry("job-purged").reported_state.is_terminal());
+    f.set_tools(RemoteProjectTools::Ask);
+    // The same link sent again keeps its projects; other settings need a new link.
+    let before = f.pc.host.store().personal_machine().unwrap().unwrap().allows[0].clone();
+    let again = |endpoint: &str| f.pc.host.personal_machine_allow_with_link(
+        &f.alfred.id, "vps", &before.folder, Some(&before.link_id), Some(endpoint), before.alfred_addrs.clone());
+    assert_eq!(again(before.alfred_endpoint_id.as_deref().unwrap()).unwrap().projects, before.projects);
+    assert!(again(&"b".repeat(64)).is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -9367,11 +9398,21 @@ async fn unlinking_keeps_the_money_of_a_job_that_could_still_start_there() {
 
     f.vps.host.personal_machine_unlink(&f.alfred.id, "pc").unwrap();
     let a = f.vps.host.personal_get(&f.alfred.id).unwrap();
-    let next = |day: u64| a.local_day_start(day + 36 * 60 * 60 * 1000);
-    let (tomorrow, after) = (next(today), next(next(today)));
+    let hour = 60 * 60 * 1000;
+    let unlinked = a.remote_jobs[0].stop_requested_at.unwrap();
     assert_eq!(remote_budget_committed(&a, today, None), 400);
-    assert_eq!(remote_budget_committed(&a, tomorrow, None), 400);
-    assert_eq!(remote_budget_committed(&a, after, None), 0);
+    assert_eq!(remote_budget_committed(&a, a.local_day_start(unlinked + 24 * hour), None), 400);
+    assert_eq!(remote_budget_committed(&a, a.local_day_start(unlinked + 84 * hour), None), 0);
+    // The night the clocks go forward: still held at the last moment it may start there.
+    let mut spring = a.clone();
+    spring.timezone = "America/Los_Angeles".into();
+    let saturday: jiff::Timestamp = "2026-03-08T07:55:00Z".parse().unwrap();
+    let at = saturday.as_millisecond() as u64;
+    let job = &mut spring.remote_jobs[0];
+    job.state = RemoteJobState::Accepted;
+    job.budget_day = Some(crate::alfred::interruptions::day_start(&jiff::tz::TimeZone::get("America/Los_Angeles").unwrap(), at));
+    settle_remote_jobs_for_unlinked_host(&mut spring, "pc", None, at);
+    assert_eq!(remote_budget_committed(&spring, spring.local_day_start(at + 24 * hour), None), 400);
 
     // The other computer starts it only within a day of its last contact.
     let DelegatedOwner::Remote(remote) = f.pc.host.resolve_task_owner_in(None, &proposal).unwrap() else { panic!() };
@@ -9380,6 +9421,7 @@ async fn unlinking_keeps_the_money_of_a_job_that_could_still_start_there() {
     let day = 24 * 60 * 60 * 1000;
     assert_eq!(start(f.t0 + day), Ok(()));
     assert_eq!(start(f.t0 + day + 60_000), Err(DelegationBlock::Wait(WaitReason::LimitUnchecked)));
+    assert_eq!(start(f.t0 - day), Err(DelegationBlock::Wait(WaitReason::LimitUnchecked)), "the clock was set back");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -9415,7 +9457,7 @@ async fn stopping_a_job_by_name_never_answers_which_project() {
         "brief": "fix the build", "mode": "isolated", "missing": "project", "selectionEventIds": [], "createdAtMs": f.t0, "updatedAtMs": f.t0,
     })).unwrap();
     host.change_assistant(&aid, |a| { a.events.iter_mut().for_each(|e| e.state = EventState::Done); a.pending_handoffs = vec![draft]; Ok(()) }).unwrap();
-    for (id, text) in [("sn-2", format!("not in {name}")), ("sn-3", format!("don't use {name}"))] {
+    for (id, text) in [("sn-2", format!("not in {name}")), ("sn-3", format!("don't use {name}")), ("sn-5", format!("anything but {name}")), ("sn-6", format!("why {name}"))] {
         let a = host.personal_get(&aid).unwrap();
         assert_eq!(host.personal_handoff_follow_up(&a, id, &text).unwrap(), None, "{text}");
     }

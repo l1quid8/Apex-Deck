@@ -604,7 +604,42 @@ pub fn turns_down(text: &str, projects: &[Named]) -> bool {
         .filter(|word| !word.is_empty() && *word != "please")
         .collect();
     before.first().is_some_and(|word| matches!(*word, "stop" | "cancel" | "pause" | "skip"))
-        || before.iter().any(|word| matches!(*word, "not" | "never" | "without" | "except" | "dont") || word.ends_with("n't"))
+        || before.iter().any(|word| {
+            matches!(
+                *word,
+                "not" | "never" | "without" | "except" | "excluding" | "dont" | "but" | "anything" | "anywhere"
+                    | "everything" | "everywhere" | "other" | "besides" | "than" | "neither" | "nor" | "avoid"
+            ) || word.ends_with("n't") || word.ends_with("n’t")
+        })
+}
+
+/// Nothing in `text` but the names of projects and computers, and words that only choose one.
+/// A project named in any other sentence may be a question, or a project to leave out.
+pub fn only_chooses(text: &str, projects: &[Named], machines: &[MachineCandidate]) -> bool {
+    let folded = fold(text);
+    if folded.contains('?') {
+        return false;
+    }
+    let mut rest = folded.clone().into_bytes();
+    for name in projects.iter().map(|p| &p.name).chain(machines.iter().map(|m| &m.name)) {
+        for (start, end) in phrase_spans(&folded, &fold(name)) {
+            rest[start..end].fill(b' ');
+        }
+    }
+    // Names begin and end between words, so what is left is still whole words.
+    let rest = String::from_utf8(rest).unwrap_or(folded);
+    rest.split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '’'))
+        .filter(|word| !word.is_empty())
+        .all(|word| {
+            matches!(
+                word,
+                "the" | "project" | "folder" | "repo" | "one" | "in" | "on" | "for" | "to" | "at" | "of" | "with" | "please"
+                    | "use" | "go" | "pick" | "choose" | "take" | "try" | "do" | "run" | "start" | "put" | "make" | "it"
+                    | "it's" | "its" | "that" | "that's" | "this" | "my" | "i" | "i'd" | "i'll" | "mean" | "meant" | "want" | "say"
+                    | "let's" | "lets" | "yes" | "yeah" | "yep" | "ok" | "okay" | "sure" | "thanks" | "machine" | "computer"
+                    | "pc" | "mac" | "macbook" | "laptop" | "desktop" | "windows" | "linux" | "s" | "should" | "be"
+            )
+        })
 }
 
 /// "in apex-deck", "for hem", "on tiles": a project the human named.
@@ -654,11 +689,18 @@ mod tests {
     #[test]
     fn a_project_named_after_a_stop_or_a_not_was_not_chosen() {
         let projects = [Named { id: "h".into(), name: "Helius".into() }, Named { id: "a".into(), name: "Atlas".into() }];
-        for text in ["stop Helius", "please stop Helius", "Don’t use Helius", "not in Atlas", "anything but not Helius"] {
+        for text in ["stop Helius", "please stop Helius", "Don’t use Helius", "not in Atlas", "anything but not Helius", "anything but Helius", "anywhere other than in Atlas"] {
             assert!(turns_down(text, &projects), "{text}");
         }
         for text in ["Helius", "Helius, not Atlas", "in Helius, and don't push", "no, in Helius", "never mind"] {
             assert!(!turns_down(text, &projects), "{text}");
+        }
+        let machines = [MachineCandidate { host_id: "m".into(), name: "Studio Mac".into(), os: None }];
+        for text in ["Helius", "the Helius one please", "Let’s use Atlas", "Helius on Studio Mac", "I meant Atlas."] {
+            assert!(only_chooses(text, &projects, &machines), "{text}");
+        }
+        for text in ["anything but Helius", "Helius?", "why Helius", "Helius is broken", "no Helius", "leave Atlas out of it"] {
+            assert!(!only_chooses(text, &projects, &machines), "{text}");
         }
     }
 

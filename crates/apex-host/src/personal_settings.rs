@@ -620,6 +620,15 @@ impl crate::Host {
                 self.remove_link_keys_locked(assistant_id, assistant_host_id)?;
                 (String::new(), None, Vec::new())
             };
+            let mut allows = self.machine_allows()?;
+            // Sent twice, the same link stays as it is, with its projects.
+            let same_link = allows.allows.iter().find(|a| {
+                !a.link_id.is_empty() && a.link_id == final_link_id && a.assistant_id == assistant_id && a.assistant_host_id == assistant_host_id
+            });
+            if same_link.is_some_and(|a| a.folder != folder || a.alfred_endpoint_id != final_endpoint) {
+                return Err("That link is already on with other settings. Turn it off on this machine, then link it again.".into());
+            }
+            let projects = same_link.map(|a| a.projects.clone()).unwrap_or_default();
             let allow = MachineAllow {
                 host_id: local_host_id,
                 assistant_id: assistant_id.into(),
@@ -628,9 +637,8 @@ impl crate::Host {
                 link_id: final_link_id,
                 alfred_endpoint_id: final_endpoint,
                 alfred_addrs: final_addrs,
-                projects: Vec::new(),
+                projects,
             };
-            let mut allows = self.machine_allows()?;
             let ended: Vec<String> = allows
                 .allows
                 .iter()

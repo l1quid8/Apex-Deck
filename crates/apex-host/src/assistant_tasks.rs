@@ -600,6 +600,15 @@ impl AssistantTasks {
         Ok(task)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_status_for_test(&self, id: &str, status: TaskStatus) {
+        let mut document = self.inner.document.lock().unwrap();
+        let task = document.tasks.get_mut(id).unwrap();
+        task.status = status;
+        task.control.desired_state = DesiredState::Running;
+        task.revision += 1;
+    }
+
     pub(crate) fn handoff_for_request(&self, id: &str) -> Result<Option<(HandoffPreparation, AssistantTask)>, TaskError> {
         let document = self.inner.document.lock().unwrap();
         let Some(receipt) = document.handoffs.get(id) else { return Ok(None) };

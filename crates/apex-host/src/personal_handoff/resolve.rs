@@ -1111,7 +1111,7 @@ impl crate::Host {
         // word about the work ("the Windows build") picks a computer only when it is all
         // there is to the answer.
         let mut named = intent::project_picks(text, &choices.project_names());
-        if named.is_empty() && draft.missing == HandoffSlot::Project {
+        if named.is_empty() && draft.missing == HandoffSlot::Project && intent::only_chooses(text, &names, &choices.machines) {
             named = intent::projects_mentioned(text, &choices.project_names());
         }
         let named: Vec<ProjectRef> = named
