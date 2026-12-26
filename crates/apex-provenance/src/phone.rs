@@ -31,6 +31,10 @@ pub fn phone_command(
     Ok(command)
 }
 
+pub(crate) fn is_phone_id(id: &str) -> bool {
+    id.starts_with("phone:")
+}
+
 pub(crate) fn phone_key(
     uid: u32,
     data_dir: &str,
