@@ -132,6 +132,7 @@ import { DiffPanel } from "./DiffPanel";
 import { ChangedFilesStrip } from "./ChangedFilesStrip";
 import { GitChangesMenu, type GitMenuRequest } from "./GitChangesMenu";
 import { MAX_STEPS_SHOWN, SavedSteps, WorkSteps, InterruptedSteps } from "./WorkSteps.tsx";
+import { WorkingReplyActions } from "./WorkingReplyActions";
 import { ParticleActivity } from "./ParticleActivity.tsx";
 import { DEFAULT_THINKING_INDICATOR, type ThinkingIndicator } from "./thinkingMotion";
 import { companionModeFor, companionStatusFor } from "./liveCompanionState.ts";
@@ -4836,10 +4837,9 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
                       <span className="working-status">{companionStatus}</span>
                     </>
                   )}
-                  <span className="working-right">
-                    {turn && !quiet && <span className="working-time">{elapsed(now - turn.startedAt)}</span>}
-                    {turn && <button type="button" className="bubble-stop" aria-label={`Stop ${agentName(id)}`} title={chargeWarning([id]) ? `Stop ${agentName(id)}. ${chargeWarning([id])}` : `Stop ${agentName(id)}`} onClick={() => stopBots(id)}><StopSquare /> Stop</button>}
-                  </span>
+                  <WorkingReplyActions name={agentName(id)} time={turn && !quiet ? elapsed(now - turn.startedAt) : undefined}
+                    title={turn && chargeWarning([id]) ? `Stop ${agentName(id)}. ${chargeWarning([id])}` : undefined}
+                    onStop={turn ? () => stopBots(id) : undefined} />
                 </div>
               </div>
             </div>
@@ -5140,10 +5140,6 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
       </div>)}
     </div>
   );
-}
-
-function StopSquare({ size = 10 }: { size?: number }) {
-  return <svg width={size} height={size} viewBox="0 0 10 10" aria-hidden="true"><rect x="1" y="1" width="8" height="8" rx="1.5" fill="currentColor" /></svg>;
 }
 
 function SendArrow() {

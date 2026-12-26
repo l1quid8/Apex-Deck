@@ -16,12 +16,6 @@ export { AssistantEditor } from './AssistantEditor';
 export type { AssistantCreation } from './AssistantEditor';
 import './assistant-workspace.css';
 
-export function AssistantWorkspaceAvatar({lane,backend}:{lane:PersonalLane;backend?:Backend}) {
- const record=lane.assistant;const ref=lane.ref??{hostId:record?.hostId??lane.hostName,assistantId:record?.id??lane.name};
- const look=assistantAppearance(ref,record?.look);const api=useMemo(()=>backend?createAssistantAvatarApi(backend):undefined,[backend]);
- return <Avatar seed={look.seed} color={look.color} image={look.kind==='image'?look.image:undefined} assistant={ref} avatarApi={api} size="sm"/>;
-}
-
 export function AssistantWorkspace({lane,backend,section,onNavigate,onOpenPlace,onOpenThread,chat,projects,editor,memoryProject,delegatedTasks=[],onSubviewBack,previousSection='chat',callControls,browser,onOpenBrowser,detailsOpen,onToggleDetails,onStartCall,onPopOut}:{lane:PersonalLane;backend?:Backend;section:AssistantSection;onNavigate:(section:AssistantSection)=>void;onOpenPlace:(place:Place)=>void;onOpenThread:(id:string)=>void;chat:ReactNode;projects:ReactNode;editor:ReactNode;memoryProject?:ProjectRef;delegatedTasks?:AssistantTask[];onSubviewBack?:()=>void;previousSection?:AssistantSection;callControls?:ReactNode;browser?:ReactNode;onOpenBrowser?:()=>void;detailsOpen?:boolean;onToggleDetails?:()=>void;onStartCall?:()=>void;onPopOut?:()=>void}) {
  const record=lane.assistant;
  const ref=lane.ref??{hostId:record?.hostId??lane.hostName,assistantId:record?.id??lane.name};
