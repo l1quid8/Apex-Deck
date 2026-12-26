@@ -3583,7 +3583,7 @@ export function App() {
     backend.onMenu((action) => {
       if (action === "settings") setSettingsOpen((open) => (open ? null : "general"));
       if (action === "hosts") setSettingsOpen("hosts");
-      if (action === "updates") setSettingsOpen("general");
+      if (action === "updates") setSettingsOpen("about");
     }).then((unlisten) => (live ? (stop = unlisten) : unlisten()));
     return () => { live = false; stop?.(); };
   }, [backend]);

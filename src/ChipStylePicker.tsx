@@ -37,13 +37,11 @@ export function ChipSampleRow({ style, details = [] }: { style: ChipStyle; detai
 export function ChipStylePicker({ value, onChange }: { value: ChipStyle; onChange: (style: ChipStyle) => void }) {
   const [hovered, setHovered] = useState<ChipStyle | null>(null);
   const shown = hovered ?? value;
-  const label = CHIP_STYLES.find(style => style.id === shown)?.label ?? "Classic";
   return <div className="chip-style-picker">
     <div className="chip-style-preview chat" data-bot-chip-style={shown} aria-hidden="true">
       {shown === "tab" && <div className="chip-style-preview-composer composer-box" />}
       <ChipSampleRow style={shown} />
     </div>
-    <p className="chip-style-caption" role="status">{hovered && hovered !== value ? `Previewing ${label}` : `${label} (in use)`} · Jigga gets the message; Null doesn't</p>
     <div className="chip-style-names" role="radiogroup" aria-label="Chip style" onMouseLeave={() => setHovered(null)}>
       {CHIP_STYLES.map(style => <button key={style.id} type="button" role="radio" aria-checked={style.id === value}
         className={style.id === value ? "chip-style-name current" : "chip-style-name"}

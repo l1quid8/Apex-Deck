@@ -145,9 +145,7 @@ export function PrintGrantSettings({ backend, highlight }: { backend: Backend; h
 
   return <section id="print-grants" aria-labelledby="print-grants-title" className={`settings-card print-grants ${highlight ? "search-highlight" : ""}`}>
     <div className="settings-row">
-      <div className="settings-label"><strong id="print-grants-title">Print grants</strong>
-        <small>Allow an agent to use specific tools in one folder when you run <code>apex -p</code>.</small>
-      </div>
+      <div className="settings-label"><strong id="print-grants-title">Command line grants</strong></div>
       <button type="button" disabled={locked} onClick={() => setRefresh(n => n + 1)}>Refresh</button>
       {!editing && <button type="button" disabled={locked || !profiles.length} onClick={() => {
         setFolder(""); setSelectedProfile(""); setRules(""); setError("");

@@ -5,12 +5,6 @@ import { useSuggestionsMode } from "./useSuggestionsMode";
 
 import "./reply-suggestions-setting.css";
 
-const descriptions: Record<SuggestionsMode, string> = {
-  off: "Hide suggested replies.",
-  decision_card: "Offer one suggested reply to edit before sending.",
-  next_steps: "Show up to three choices beneath the latest agent reply.",
-};
-
 export function ReplySuggestionsSetting({ backend, hostName }: { backend: Backend; hostName?: string }) {
   const { mode, loadError, refresh, confirmMode } = useSuggestionsMode(backend);
   const [saving, setSaving] = useState(false);
@@ -27,10 +21,10 @@ export function ReplySuggestionsSetting({ backend, hostName }: { backend: Backen
   }
   return <>
     <div className="settings-label ph-grow"><strong>Suggestions after a reply</strong>
-      <small>{hostName && `${hostName} · `}{mode && descriptions[mode]}</small>
+      {hostName && <small>{hostName}</small>}
     </div>
     <div className="suggestion-controls">
-      {mode && <span className="usage-credit-chip">{mode === "off" ? "No usage credits" : "Usage credits"}</span>}
+      {mode && mode !== "off" && <span className="usage-credit-chip">Usage credits</span>}
       <select aria-label="Suggestions after a reply" disabled={saving || mode === null} value={mode ?? ""} onChange={e => void save(e.target.value as SuggestionsMode)}>
         {mode === null && <option value="">Loading…</option>}
         <option value="off">Off</option>

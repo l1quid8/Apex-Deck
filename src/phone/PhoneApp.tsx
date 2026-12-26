@@ -4956,7 +4956,7 @@ export function PhoneApp() {
             </section>
             <div className="appearance-settings">
               {thinkingSaveError && <p className="ph-banner" role="alert">This indicator is active, but couldn't be saved on this phone. Storage may be full or unavailable.</p>}
-              <ThinkingIndicatorControls phone value={thinkingIndicator} onChange={changeThinkingIndicator} />
+              <ThinkingIndicatorControls value={thinkingIndicator} onChange={changeThinkingIndicator} />
             </div>
           </main>
         ) : tab === "machines" ? (

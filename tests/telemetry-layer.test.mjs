@@ -32,7 +32,6 @@ test('every client can send the setting and the phone only shows it to a Host th
   assert.match(protocol, /export type TelemetryLayerMode = "off" \| "minimal" \| "full";/);
   assert.match(protocol, /"telemetry_layer_v1"/);
   const setting = fs.readFileSync(path.join(root, 'src', 'TelemetryLayerSetting.tsx'), 'utf8');
-  assert.ok(setting.includes('Native deck layer that simplifies replies and adds autonomous emoji status tracking without using persona character budget.'));
   assert.ok(setting.includes('{ value: "off", text: "Off" }') && setting.includes('{ value: "minimal", text: "Minimal" }') && setting.includes('{ value: "full", text: "Full" }'));
   const phone = fs.readFileSync(path.join(root, 'src', 'phone', 'PhoneApp.tsx'), 'utf8');
   assert.match(phone, /supports\("telemetry_layer_v1"\)[\s\S]{0,200}<TelemetryLayerSetting/);

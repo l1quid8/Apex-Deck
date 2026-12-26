@@ -50,7 +50,7 @@
 .studio-sep { color: var(--muted); }
 .studio-id-state { color: var(--muted); }
 .studio-state-btn { padding: 0; line-height: inherit; font-size: 13px; font-weight: 600; color: var(--studio-attention); text-decoration-color: currentColor; }
-.studio-id-actions { display: flex; gap: 6px; flex: none; }
+.studio-actions { display: flex; gap: 6px; flex: none; }
 .studio-btn { min-height: 32px; padding: 4px 11px; border: 1px solid var(--studio-edge); background: var(--panel-2); border-radius: var(--radius); cursor: pointer; white-space: nowrap; max-width: 210px; overflow: hidden; text-overflow: ellipsis; }
 .studio-btn:hover:not(:disabled) { border-color: var(--muted); }
 .studio-btn.studio-primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
@@ -60,7 +60,6 @@
 .studio-link-btn.danger, .studio-err { color: var(--studio-danger); }
 .studio-popover { position: absolute; top: calc(100% + 10px); left: 0; z-index: 20; width: min(340px, 86vw); background: var(--panel-2); border: 1px solid var(--studio-edge); border-radius: var(--radius); padding: 12px; box-shadow: 0 16px 40px -18px rgb(0 0 0 / .6); }
 .studio-pop-title { font-weight: 600; margin-bottom: 6px; }
-.studio-pop-note { font-size: 12px; color: var(--muted); margin: -3px 0 6px; }
 .studio-popover ul { list-style: none; margin: 0; padding: 0; }
 .studio-popover li { display: grid; grid-template-columns: 1fr auto; column-gap: 12px; padding: 5px 0; border-top: 1px solid var(--line); }
 .studio-popover li em { grid-column: 1; font-style: normal; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
@@ -69,7 +68,6 @@
 .studio-pinned { flex: none; padding: 8px 14px 0; }
 .studio-row { display: grid; grid-template-columns: 62px minmax(0, 1fr); align-items: center; gap: 8px; min-height: 34px; }
 .studio-row-label { font-weight: 600; font-size: 13px; }
-.studio-row-note { padding-left: 70px; font-size: 11.5px; color: var(--muted); margin-bottom: 4px; }
 .studio-preset-block { margin-top: 2px; }
 .studio-preset-head { display: flex; align-items: center; gap: 8px; min-height: 28px; }
 .studio-preset-count { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; display: flex; align-items: center; gap: 6px; }
@@ -80,7 +78,6 @@
 .studio-nav-arrow:hover:not([aria-disabled="true"]) { border-color: var(--muted); }
 .studio-nav-arrow[aria-disabled="true"] { background: none; color: var(--studio-edge); cursor: default; }
 .studio-preset-meta { display: flex; align-items: center; gap: 8px; min-height: 20px; }
-.studio-preset-owner { font-size: 11.5px; color: var(--muted); min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .studio-preset-actions { margin-left: auto; display: flex; gap: 8px; flex: none; }
 .studio-preset-actions .studio-link-btn { padding: 0 1px; font-size: 11.5px; }
 /* One row in every theme, so nothing below it moves. The next card is left cut off on purpose. */
@@ -97,19 +94,16 @@
 .studio-first-yours { margin-left: 9px; }
 .studio-first-yours::after { content: ""; position: absolute; left: -9px; top: 4px; height: 50px; border-left: 1px solid var(--studio-edge); }
 .studio-yours-tag { position: absolute; left: 3px; top: 3px; font-size: 9.5px; line-height: 13px; font-weight: 600; padding: 0 4px; border-radius: 3px; background: rgb(0 0 0 / .78); color: #fff; }
-.studio-preset-empty { flex: 0 0 104px; align-self: flex-start; height: 42px; display: grid; place-items: center; margin-left: 4px; padding: 0 8px; border: 1px dashed var(--studio-edge); border-radius: 6px; font-size: 11px; line-height: 1.2; color: var(--muted); text-align: center; }
 
 .studio-tabs { display: flex; gap: 0; padding: 0 8px; border-bottom: 1px solid var(--line); border-top: 1px solid var(--line); flex: none; }
 .studio-tabs button { background: none; border: 0; border-bottom: 2px solid transparent; padding: 7px 7px 6px; color: var(--muted); cursor: pointer; font-size: 13px; white-space: nowrap; }
 .studio-tabs button[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
 .studio-tab-tag { font-size: 11px; font-weight: 400; color: var(--muted); }
 .studio-panel { overflow-y: auto; padding: 6px 14px 14px; flex: 1; min-height: 0; scrollbar-width: thin; }
-.studio-panel-note { color: var(--muted); font-size: 12.5px; padding-top: 6px; }
 .studio-block { padding: 10px 0; border-bottom: 1px solid var(--line); }
 .studio-block:last-child { border-bottom: 0; }
 .studio-block-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 6px; }
 .studio-block-head h3 { font-size: 13.5px; font-weight: 600; }
-.studio-hint { font-size: 11.5px; color: var(--muted); }
 
 /* ---- Segmented ---- */
 .studio-seg { display: flex; border: 1px solid var(--line); border-radius: var(--radius); padding: 2px; gap: 2px; background: var(--studio-code); min-width: 0; }
@@ -166,8 +160,6 @@ textarea { width: 100%; font: 12px/1.45 ui-monospace, "SF Mono", Menlo, monospac
 .studio-res-item { height: 22px; border: 1px solid var(--line); border-radius: 5px; padding: 0 7px; display: flex; gap: 6px; align-items: center; font-size: 11.5px; min-width: 0; white-space: nowrap; }
 .studio-res-chip { width: 10px; height: 10px; border-radius: 3px; flex: none; }
 .studio-res-ratio { overflow: hidden; text-overflow: ellipsis; }
-.studio-cap-line { font-size: 12.5px; padding: 4px 0 6px; }
-.studio-cap-note { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 8px; padding: 8px 10px; border: 1px solid var(--line); background: var(--studio-code); border-radius: var(--radius); font-size: 12.5px; }
 .studio-stepper { display: flex; align-items: center; gap: 10px; }
 .studio-stepper output { min-width: 14px; text-align: center; }
 .studio-pattern-strip { display: flex; gap: 6px; overflow-x: auto; padding: 2px; scrollbar-width: thin; }
@@ -214,10 +206,34 @@ dialog.studio-dialog label { display: block; margin-top: 10px; font-weight: 500;
 .studio-notice { margin-top: 8px; font-size: 12px; color: var(--muted); }
 .studio-notice[role="alert"] { color: var(--studio-danger); }
 .studio-check-row { display: flex; gap: 16px; margin-top: 8px; font-size: 13px; }
-.studio-block .appearance-section { padding: 0; border: 0; background: none; }
+/* The empty-thread field, thinking indicator and glow colors are shared with the phone, so they
+   bring their own markup. Here they are drawn as the Studio's own rows. */
+.appearance-section { padding: 0; border: 0; background: none; }
+.appearance-section-heading { margin-bottom: 6px; }
+.appearance-controls { display: block; }
+.appearance-section-heading h3 { margin: 0; font-size: 13.5px; font-weight: 600; }
+.appearance-option, .appearance-slider { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; min-height: 36px; padding: 3px 0; }
+.appearance-slider { display: grid; grid-template-columns: 104px minmax(0, 1fr) 44px; column-gap: 8px; }
+.appearance-control-copy :is(strong, label) { font-weight: 500; white-space: nowrap; }
+.appearance-slider output { text-align: right; color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.appearance-segment { display: flex; flex: 0 0 170px; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--studio-code); }
+.appearance-segment button { flex: 1; min-height: 0; padding: 3px 8px; border: 0; border-radius: 5px; background: none; color: var(--muted); white-space: nowrap; cursor: pointer; }
+.appearance-segment button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
+.appearance-segment button:disabled { opacity: .5; cursor: default; }
+.appearance-color-inputs { display: flex; align-items: center; gap: 8px; }
+.appearance-color-inputs input[type="text"] { width: 96px; height: 30px; padding: 4px 8px; background: var(--studio-code); border: 1px solid var(--studio-edge); border-radius: 6px; font: 12px/1.45 ui-monospace, "SF Mono", Menlo, monospace; }
+:is(.appearance-option, .appearance-slider) :is(input, select):disabled { opacity: .45; cursor: default; }
+.appearance-option select { height: 30px; padding: 3px 8px; color: var(--text); background: var(--studio-code); border: 1px solid var(--studio-edge); border-radius: 6px; }
+.appearance-section [role="alert"], .appearance-glow-error { font-size: 12px; color: var(--studio-danger); }
+.appearance-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+:is(.appearance-option, .appearance-actions) > button { min-height: 28px; padding: 2px 9px; font-size: 12.5px; border: 1px solid var(--studio-edge); border-radius: var(--radius); background: var(--panel-2); cursor: pointer; }
+:is(.appearance-option, .appearance-actions) > button:hover:not(:disabled) { border-color: var(--muted); }
+:is(.appearance-option, .appearance-actions) > button:disabled { opacity: .45; cursor: default; }
+.thinking-tile-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 2px 0 6px; }
+.thinking-tile { min-width: 0; min-height: 0; padding: 4px 2px; }
 .studio-block .chip-style-picker { min-width: 0; }
 .studio-accent-mode { position: absolute; right: 0; top: 5px; width: 170px; }
-.studio-accent { position: relative; height: 142px; }
+.studio-accent { position: relative; height: 124px; }
 .studio-t-rail, .studio-t-pane, .studio-t-l, .studio-t-a, .studio-t-box { display: block; }
 
 @media (max-width: 1040px) { .studio-workspace { grid-template-columns: 348px minmax(0, 1fr); } }
@@ -245,12 +261,11 @@ dialog.studio-dialog label { display: block; margin-top: 10px; font-weight: 500;
   .studio-hue-item { width: 40px; height: 40px; }
   .studio-swatches { height: 42px; gap: 2px; justify-content: space-between; }
   .studio-accent-slot { height: 84px; }
-  .studio-accent { height: 168px; }
+  .studio-accent { height: 150px; }
   input[type="range"] { height: 36px; }
 }
 @media (max-width: 480px) {
   .studio-line-seg .studio-seg { flex-basis: 158px; }
-  .studio-cap-note { flex-direction: column; align-items: stretch; }
   .studio-btn { padding: 5px 8px; }
   .studio-preview-frame { height: clamp(190px, 28dvh, 250px); }
   .studio-tabs button { padding-inline: 6px; font-size: 12.5px; }

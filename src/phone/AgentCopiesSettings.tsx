@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { PhoneHost } from "../phoneBackend";
 import { copyPolicy, MAX_COPIES_PER_AGENT, type CopyPolicy } from "../copyNames";
-import { COPIES_HINT, saveCopyPolicy } from "../AgentCopiesControl";
+import { saveCopyPolicy } from "../AgentCopiesControl";
 
 /** The machine's agent-copies setting, saved on that machine, never on the phone. */
 export function AgentCopiesSettings({ host, reload = 0 }: { host: PhoneHost | null; reload?: number }) {
@@ -48,7 +48,6 @@ export function AgentCopiesSettings({ host, reload = 0 }: { host: PhoneHost | nu
         <div className="ph-srow ph-lock-row">
           <span className="ph-grow">
             <strong id="machine-agent-copies-title">Agent copies</strong>
-            <small>{COPIES_HINT}</small>
           </span>
           <button type="button" role="switch" aria-checked={policy?.enabled ?? false} aria-label="Agent copies"
             className={`ph-composer-switch${policy?.enabled ? " on" : ""}`} disabled={disabled} onClick={() => policy && void save({ ...policy, enabled: !policy.enabled })}>

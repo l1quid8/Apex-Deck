@@ -12,7 +12,7 @@ import { AppearancePreview, type PreviewScene } from "./AppearancePreview";
 import { displayName, draftTheme, editedKeys, pickTheme } from "./appearanceDraft";
 import type { AppSettings } from "./settings";
 import { STUDIO_ANCHORS, type StudioTab } from "./settingsCatalog";
-import { builtinFor, effectiveLightFromMode, type AppearanceValues, type ColorMode, type ThemeId } from "./themes";
+import { effectiveLightFromMode, type AppearanceValues, type ColorMode, type ThemeId } from "./themes";
 import type { AppearanceStudioState } from "./useAppearanceDraft";
 
 const TABS: { id: StudioTab; name: string }[] = [
@@ -42,7 +42,7 @@ export function AppearanceStudio({ studio, settings, systemDark, highlightId, on
   };
   const [naming, setNaming] = useState<Naming | null>(null);
   // A search result opens its tab and lands on its control. A glass result on
-  // Clay opens Material, which says why it needs Liquid, and stays on Clay.
+  // Clay opens Material, which offers Liquid, and stays on Clay.
   useEffect(() => {
     const anchor = highlightId ? STUDIO_ANCHORS[highlightId] : undefined;
     if (!anchor) return;
@@ -77,20 +77,18 @@ export function AppearanceStudio({ studio, settings, systemDark, highlightId, on
             <span className="studio-row-label" id="studio-h-mode">Mode</span>
             <Segmented name="studio-mode" labelledBy="studio-h-mode" options={MODES} value={draft.colorMode} onChange={(colorMode) => studio.edit({ ...draft, colorMode })} />
           </div>
-          <p className="studio-row-note">Previews here first. Presets never store it.</p>
           <div className="studio-row">
             <span className="studio-row-label" id="studio-h-theme">Theme</span>
             <Segmented name="studio-theme" labelledBy="studio-h-theme" options={THEMES} value={theme} onChange={onTheme} />
           </div>
           <div data-ctl="preset"><AppearancePresetRow theme={theme} saved={saved} selected={draft.source} light={light} onPick={studio.pick} /></div>
           <div className="studio-preset-meta">
-            <span className="studio-preset-owner">{draft.source.kind === "saved" ? `${name}: yours, based on ${builtinFor(draft.values).name}` : `${name}: built-in, can't be changed`}</span>
             <span className="studio-preset-actions">
               {edits > 0 && <button type="button" className="studio-link-btn studio-clear-edits" aria-label={`Clear edits, back to ${name}`} onClick={studio.clear}>Clear edits</button>}
               {presetName && <>
                 <button type="button" className="studio-link-btn" onClick={() => setNaming({ rename: presetName })}>Rename</button>
                 <button type="button" className="studio-link-btn" onClick={() => setTab("share")}>Export</button>
-                <button type="button" className="studio-link-btn studio-danger" onClick={() => { studio.remove(presetName); document.querySelector<HTMLElement>("input[name=studio-theme]:checked")?.focus(); }}>Delete</button>
+                <button type="button" className="studio-link-btn danger" onClick={() => { studio.remove(presetName); document.querySelector<HTMLElement>("input[name=studio-theme]:checked")?.focus(); }}>Delete</button>
               </>}
             </span>
           </div>
