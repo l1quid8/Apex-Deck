@@ -357,7 +357,8 @@ async function scenario(url) {
     await run(() => window.openAssistantNotification('alfred', { hostId: 'fixture-host', roomId: 'room', taskId: 'task', runId: 'run-2', request: 'request-1' }, 'apex.question.choice.0', ['SQLite']));
     assert.equal(await run(() => !!document.querySelector('.qform-ask,dialog[open]')), false, 'a duplicate tap cannot race the pending acknowledgement');
     await run(() => window.releaseAnswer());
-    await wait(() => document.body.innerText.includes('Answer sent.') && !document.querySelector('dialog[open]'));
+    await wait(() => !document.querySelector('dialog[open]'));
+    assert.equal(await run(() => document.body.innerText.includes('Answer sent.')), false);
     await wait(() => window.workerAnswers.length === 2);
     assert.deepEqual(await run(() => window.workerAnswer.answers), [['SQLite']]);
     await run(() => window.openAssistantNotification('alfred', { hostId: 'fixture-host', roomId: 'room', taskId: 'task', runId: 'run-2', request: 'request-1' }, 'apex.question.choice.0', ['SQLite']));

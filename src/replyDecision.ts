@@ -94,12 +94,12 @@ export async function actOnDecision(backend: Backend, id: string, shown: ReplyOf
       // The host takes a decision key only with an answer the agent offered. The person's
       // own words go as their message to that agent: one reply, the thread's default agent kept.
       await backend.call("room_post_to", { id, targets: [card.to], text, clientMessageId: crypto.randomUUID(), maxBotHops: 0, keepDefault: true });
-      return "Sent to the agent.";
+      return "";
     }
     const text = answer?.choice ?? card.prompt;
     if (text !== card.prompt && !card.choices?.includes(text)) throw new Error("That answer was not offered.");
     await backend.call("room_post_to", { id, targets: [card.to], text, decisionKey: card.key });
-    return "Sent to the agent.";
+    return "";
   }
   if (card.kind === "question") throw new Error("There is no executable action.");
   const kind = ({ pull_request: "open_pull_request", merge: "merge_ready", fix_checks: "fix_checks", fix_failed: "ask_fix", merging: "cancel_merge" } as const)[card.kind];
