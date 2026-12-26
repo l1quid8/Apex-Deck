@@ -1,0 +1,24 @@
+# Scratch, never merged: runs the Mac helper's whole test suite, which the normal checks only compile.
+name: measure-apexdriver-helper
+on: { push: { branches: [measure/apexdriver-helper] } }
+permissions: { contents: read }
+jobs:
+  helper:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [fix/apexdriver-leftovers, main]
+        suite: [SpikeAppTests, SpikeCoreTests]
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ matrix.ref }}", persist-credentials: false }
+      - run: swift test --package-path computer-helper/spike -Xswiftc -DAPEXDRIVER_PREVIEW --filter '${{ matrix.suite }}'
+  island:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: fix/apexdriver-leftovers, persist-credentials: false }
+      - run: swift test --package-path apex-driver --no-parallel -Xswiftc -DAPEXDRIVER_PREVIEW
