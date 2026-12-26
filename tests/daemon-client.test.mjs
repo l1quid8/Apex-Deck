@@ -467,6 +467,30 @@ test('capabilities are optional and missing features fail with an update instruc
   legacy.close();
 });
 
+test('a copy needs a current full-access machine service welcome', async () => {
+  const daemon = fakeDaemon(), timers = fakeTimers();
+  const client = new DaemonClient(daemon.connect, { timers });
+  const capability = 'alfred_machine_v2';
+  const started = client.start();
+  for (const [access, capabilities, allowed] of [
+    [undefined, [capability], false],
+    [{ tier: 'read_only' }, [capability], false],
+    [{ tier: 'full' }, [capability], true],
+    [{ tier: 'full' }, [], false],
+  ]) {
+    await tick();
+    const link = daemon.last();
+    link.receive({ id: link.sent[0].id, ok: welcome({ access, capabilities }) });
+    await started;
+    await tick();
+    assert.equal(client.hasCapability(capability), allowed);
+    link.drop('offline');
+    assert.equal(client.hasCapability(capability), false);
+    timers.advance(1000);
+  }
+  client.close();
+});
+
 test('advertised capabilities work regardless of helper version', async () => {
   const daemon = fakeDaemon(); const client = new DaemonClient(daemon.connect, { timers: fakeTimers() });
   const started = client.start(); await tick();

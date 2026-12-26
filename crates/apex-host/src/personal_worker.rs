@@ -123,6 +123,7 @@ impl WorkerTools {
 
 /// Chat operations run on the host itself, so every worker knows them.
 fn tool_repeatable(tools: &WorkerTools, op: &OperationSpec) -> Option<bool> {
+    if machine::service::known(&op.tool) { return Some(true); }
     // Bulk deletion resumes through its durable per-ID journal; it never
     // replays an in-flight deletion whose outcome remains uncertain.
     if op.tool.starts_with("app.") { return Some(false); }
@@ -1984,7 +1985,11 @@ fn finish_run(assistant: &mut PersonalAssistant, task_id: &str, op_id: &str, ope
             receipt.phase = if run.exit_code == 0 || repeating { OpPhase::Verified } else { OpPhase::Failed };
             let rerun = if receipt.rerun_after_restart { " It ran again after a restart left the first run unfinished." } else { "" };
             let printed = receipt.output_excerpt.trim_end();
-            let body = if printed.trim().is_empty() {
+            let body = if machine::service::known(&operation.tool) {
+                let note = "The paired computer returned the requested file information. See Tasks for the excerpt.";
+                receipt.note = Some(note.into());
+                note.to_owned()
+            } else if printed.trim().is_empty() {
                 format!("`{what}` exited with {}.{rerun} It printed nothing.", run.exit_code)
             } else {
                 format!("`{what}` exited with {}.{rerun}\n```\n{printed}\n```", run.exit_code)
@@ -2309,7 +2314,7 @@ fn tick_assistant(assistant: &mut PersonalAssistant, local_id: &str, at: u64) ->
         .filter_map(|t| t.operation.as_ref()?.plan.as_ref()?.deadline_at)
         .flat_map(|d| [d.saturating_sub(AT_RISK_MS), d]).filter(|d| *d > at);
     let schedules = assistant.schedules.iter().filter(|s| s.status == ScheduleStatus::Active).filter_map(|s| s.next_at);
-    let next = timers.chain(deadlines).chain(schedules).chain(notify::next_due(assistant)).min();
+    let next = timers.chain(deadlines).chain(schedules).chain(notify::next_due(assistant)).chain(machine::service::next_deadline(assistant)).min();
     (next, pushes)
 }
 
@@ -2445,7 +2450,11 @@ fn propose_task(assistant: &mut PersonalAssistant, tools: &WorkerTools, local: &
         }
         gateway::Gate::HandOff => {
             let mut decision = open_decision(assistant, DecisionKind::HandOff, &operation, at);
-            decision.prompt = format!("Your turn: run `{}` in {} on {} yourself{plan}, then tell me it's done.", shown(&operation), operation.cwd, machine_name(assistant, &operation.host));
+            decision.prompt = if machine::service::known(&operation.tool) {
+                format!("Find “{}” in the approved folder on your {} and let me know when you're done.", operation.argv.join(" "), machine_name(assistant, &operation.host))
+            } else {
+                format!("Your turn: run `{}` in {} on {} yourself{plan}, then tell me it's done.", shown(&operation), operation.cwd, machine_name(assistant, &operation.host))
+            };
             let line = decision.prompt.clone();
             task.decision = Some(decision);
             task.last_update = Some("Handed to you.".into());
@@ -2471,9 +2480,7 @@ fn task_check(assistant: &PersonalAssistant, tools: &WorkerTools, proposed: &Pro
     let place_on = match machine {
         _ if room.is_some() => Ok(room.map(|r| (r.project.host_id.clone(), Some(r.project.cwd.clone()))).unwrap_or_default()),
         None => Ok((assistant.host_id.clone(), assistant.allowed_folders.first().cloned())),
-        Some(name) => assistant.machines.iter().find(|m| m.name.eq_ignore_ascii_case(name) || m.host_id == name)
-            .map(|m| (m.host_id.clone(), Some(m.folder.clone())))
-            .ok_or_else(|| format!("there's no machine called \"{name}\" linked to the assistant")),
+        Some(name) => machine::service::target(assistant, name),
     };
     let probe = OperationSpec { tool: tool.clone(), host: String::new(), cwd: String::new(), argv: proposed.argv.clone(), plan: None };
     let problem = if tool.starts_with("app.") {
@@ -2487,7 +2494,11 @@ fn task_check(assistant: &PersonalAssistant, tools: &WorkerTools, proposed: &Pro
     } else if let Err(why) = valid_argv(&proposed.argv) {
         Some(why)
     } else {
-        match &place_on { Err(why) => Some(why.clone()), Ok((_, None)) => Some("the assistant has no folder on that machine".to_owned()), Ok(_) => None }
+        match &place_on {
+            Err(why) => Some(why.clone()),
+            Ok((_, None)) => Some("the assistant has no folder on that machine".to_owned()),
+            Ok((host, _)) => machine::service::refusal(assistant, host, &tool, &proposed.argv, proposed.every_minutes.is_some()),
+        }
     };
     (tool, place_on, problem)
 }
@@ -2795,6 +2806,14 @@ fn open_decision(assistant: &mut PersonalAssistant, kind: DecisionKind, operatio
         params_hash: operation.hash(),
         prompt: if operation.tool == COMMAND_TOOL {
             format!("Run `{}` in {} on {}?", shown(operation), operation.cwd, machine_name(assistant, &operation.host))
+        } else if machine::service::known(&operation.tool) {
+            let name = machine_name(assistant, &operation.host);
+            let query = operation.argv.join(" ");
+            if operation.tool == "machine.read" {
+                format!("Read up to 4 KB from “{query}” in the approved folder on your {name}?")
+            } else {
+                format!("Search the approved folder on your {name} for “{query}” and read up to 4 KB if one file matches?")
+            }
         } else if let Some(prompt) = rooms::bulk_delete_prompt(operation) {
             prompt
         } else {

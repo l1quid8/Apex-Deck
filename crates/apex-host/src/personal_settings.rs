@@ -279,8 +279,11 @@ impl crate::Host {
         if host_id.is_empty() || name.is_empty() || name.len() > 64 || !folder.starts_with('/') { return Err("Linking a machine needs its id, a name and a full folder path.".into()); }
         self.changed(id, |assistant| {
             if host_id == assistant.host_id { return Err("The assistant already lives on this machine.".into()); }
+            if assistant.machines.iter().any(|m| m.host_id == host_id && m.service.is_some()) {
+                return Err("Remove the paired folder grant on that computer first.".into());
+            }
             assistant.machines.retain(|m| m.host_id != host_id);
-            assistant.machines.push(MachineLink { host_id: host_id.to_owned(), name: name.to_owned(), folder: folder.to_owned(), last_seen: None });
+            assistant.machines.push(MachineLink { host_id: host_id.to_owned(), name: name.to_owned(), folder: folder.to_owned(), last_seen: None, service: None });
             Ok(())
         })
     }
@@ -288,7 +291,7 @@ impl crate::Host {
     pub fn personal_machine_unlink(&self, id: &str, host_id: &str) -> Result<Changed, String> {
         self.changed(id, |assistant| {
             let before = assistant.machines.len();
-            assistant.machines.retain(|m| m.host_id != host_id);
+            crate::personal_worker::machine::service::revoke(assistant, host_id, now());
             if before == assistant.machines.len() { return Err("That machine isn't linked.".into()); }
             Ok(())
         })

@@ -34,7 +34,7 @@ pub fn command_needs(command: &Command) -> Need {
         | PersonalHandoffOptions { .. } | PersonalHandoffQuestion { .. } | PersonalHandoffSelect { .. } | PersonalHandoffControl { .. } | PersonalProjectDelegate { .. } | PersonalProjectDelegateUi { .. } | PersonalProjectProposeUi { .. } | PersonalScheduleCancel { .. } | PersonalWorkspaceConfigure { .. } | PersonalConfigure { .. } | PersonalPermissionSet { .. } | PersonalRuleAdd { .. } | PersonalRuleRemove { .. }
         | PersonalMemoryAdd { .. } | PersonalMemoryCorrect { .. } | PersonalMemoryForget { .. } | PersonalNoticesSeen { .. }
         | PersonalPushRegister { .. } | PersonalSendblueStatus { .. } | PersonalSendblueConfigure { .. } | PersonalSendblueTest { .. } | PersonalSendblueDisconnect { .. }
-        | PersonalMachineLink { .. } | PersonalMachineUnlink { .. } | PersonalMachineClaim { .. }
+        | PersonalMachineCopy { .. } | PersonalMachineService { .. } | PersonalMachineLink { .. } | PersonalMachineUnlink { .. } | PersonalMachineClaim { .. }
         | PersonalMachineResult { .. } | PersonalMachineAllow { .. } | PersonalMachineAllowed {} | PersonalExecuteLocal { .. }
         | PersonalConnectors {} | PersonalBrowserSession {} | PersonalBrowserView { .. } | PersonalBrowserTakeOver { .. } | PersonalBrowserInput { .. }
         | BrowserTabs { .. } | BrowserTabOpen { .. } | BrowserTabClose { .. } | BrowserTabControl { .. } | BrowserTabShare { .. } | BrowserTabFrame { .. }
@@ -386,6 +386,7 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         PersonalSendblueConfigure { .. } => None,
         PersonalSendblueTest { .. } => None,
         PersonalSendblueDisconnect { .. } => None,
+        PersonalMachineService { .. } | PersonalMachineCopy { .. } => Raises,
         PersonalMachineLink { .. } => None,
         PersonalMachineUnlink { .. } => None,
         PersonalMachineClaim { .. } => None,
@@ -662,6 +663,8 @@ pub(crate) mod tests {
             ("personal_rule_add", true, json!({ "assistantId": "asst-1", "text": "ask", "class": "write", "mode": "ask" })),
             ("personal_memory_forget", true, json!({ "assistantId": "asst-1", "factId": "f-1" })),
             ("personal_machine_claim", true, json!({ "assistantId": "asst-1", "hostId": "mac" })),
+            ("personal_machine_service", true, json!({ "assistantId": "asst-1", "hostId": "mac", "grantId": "paired-folder-id", "request": {"kind":"poll","availability":"ready"} })),
+            ("personal_machine_copy", true, json!({ "assistantId": "asst-1", "expectedHostId": "server", "expectedRevision": 7, "taskId": "pt-1", "machineId": "mac", "paramsHash":"hash", "text":"Invoice" })),
             ("personal_execute_local", true, json!({ "assistantId": "asst-1", "assistantHostId": "vps", "operation": { "tool": "host.command", "host": "mac", "cwd": "/x", "argv": ["ls"] } })),
             ("personal_browser_input", true, json!({ "session": "s", "input": { "kind": "back" } })),
             ("personal_rule_remove", true, json!({ "assistantId": "asst-1", "ruleId": "pr-1" })),

@@ -10,6 +10,7 @@ import type { PersonalLane } from "../../personalAssistant.ts";
 import { pathPrompt } from "../../typedPath.ts";
 import { Button, Confirm, Group, Note, Row, Status, Switch } from "../kit.tsx";
 import { short, useAlfred } from "../useAlfred.tsx";
+import { MachineFolder } from "../MachineFolder.tsx";
 import "./Mac.css";
 
 const DEFAULT_FOLDER = "~/apex-assistant";
@@ -110,7 +111,8 @@ export default function Mac() {
   const readOnly = access === "read" ? "Read only is on, so it can't run or change anything." : undefined;
 
   return <>
-    {linkable ? <Group note={`Commands for ${here} run here. Nothing moves to another computer.`}>
+    {lane.machineFolder && !phone ? <MachineFolder key={JSON.stringify(lane.machineFolder.ref)} target={lane.machineFolder} name={name} offline={offline} />
+    : linkable ? <Group note={`Commands for ${here} run here. Nothing moves to another computer.`}>
       <div ref={top}>
         <Row label={`Let ${name} work on ${here}`} note={readOnly}>
           <Switch label={`Let ${name} work on ${here}`} on={!!mine} disabled={!!mine && !lane.unlinkMachine} onChange={(on) => { if (!on) setAsking(!asking); else if (value.trim()) { void link(value.trim()).then((ok) => { if (ok) setDraft(null); }); } }} />
@@ -129,7 +131,7 @@ export default function Mac() {
       <Row label={`${name} runs on ${phone ? machineName : here}`} note={readOnly} />
     </Group>}
     <Group note="These limit which folders it can work in, even with Full access. Seeing a thread, or starting a new project thread, doesn't add one.">
-      <Row label={`Folders you've allowed${linkable ? ` on ${machineName}` : ""}`} note={granted.length
+      <Row label={`Folders you've allowed${linkable || lane.machineFolder ? ` on ${lane.hostName}` : ""}`} note={granted.length
         ? granted.map((folder) => <span className="al-mac-path" key={folder}>{short(folder)} and its subfolders</span>)
         : "No folders allowed."} />
       {!!available.length && lane.configureWorkspace && <Row label="Allow a folder" stacked>

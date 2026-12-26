@@ -1,5 +1,11 @@
 import { validHost } from './hosts.mjs';
 
+const pairedAlfredCommands = new Map([
+  ['personal_send_checked', 'alfred_delivery_v1'],
+  ['personal_machine_copy', 'alfred_machine_v2'],
+]);
+export const usesPairedAlfred = cmd => pairedAlfredCommands.has(cmd);
+
 export function checkWelcome(expectedId, welcome) {
   if (!welcome || welcome.protocol !== 1) throw new Error('The host protocol is incompatible.');
   if (typeof welcome.host_id !== 'string' || !welcome.host_id.trim()) throw new Error('The host has no valid daemon identity.');
@@ -15,9 +21,9 @@ export function bindHostIdentity(state, hostId, welcome) {
 }
 /** Main observes the actual hello; commands cannot precede identity persistence. */
 export async function verifiedLink({ open, handlers, accept, remote }) {
-  const endpoint = remote?.transport === 'paired' ? remote.hostEndpointId : null;
+  const endpoint = remote?.transport === 'paired' && typeof remote.hostEndpointId === 'string' && remote.hostEndpointId.trim() ? remote.hostEndpointId : null;
   const pairedId = endpoint && remote.daemonHostId;
-  let deliveryOwner;
+  let pairedCapabilities = new Set(), fullAccess = false, chatAccess = false;
   let hello = null; let ready = false; let link; let ended = false;
   link = await open({
     onClose: reason => { ended = true; handlers.onClose(reason); },
@@ -31,8 +37,11 @@ export async function verifiedLink({ open, handlers, accept, remote }) {
       try {
         accept(frame.ok);
         ready = true;
-        if (pairedId && pairedId === frame.ok.host_id && Array.isArray(frame.ok.capabilities)
-          && frame.ok.capabilities.includes('alfred_delivery_v1')) deliveryOwner = pairedId;
+        if (pairedId && pairedId === frame.ok.host_id && Array.isArray(frame.ok.capabilities)) {
+          pairedCapabilities = new Set(frame.ok.capabilities);
+          fullAccess = remote.tier === 'full' && frame.ok.access?.tier === 'full';
+          chatAccess = remote.tier !== 'read_only' && frame.ok.access?.tier !== 'read_only';
+        }
         handlers.onLine(line);
       }
       catch (error) {
@@ -48,11 +57,13 @@ export async function verifiedLink({ open, handlers, accept, remote }) {
       if (!ready) { if (frame.cmd !== 'hello' || hello !== null) return; hello = frame.id; }
       link.send(line);
     },
-    sendPairedMessage(frame, current) {
-      if (ended || !ready || !deliveryOwner || frame?.cmd !== 'personal_send_checked'
-        || frame.args?.expectedHostId !== deliveryOwner || current?.transport !== 'paired'
-        || current.daemonHostId !== deliveryOwner || current.hostEndpointId !== endpoint) return false;
-      link.send(JSON.stringify({id:frame.id, cmd:frame.cmd, args:frame.args}));
+    sendPairedAlfred(frame, current) {
+      const capability = pairedAlfredCommands.get(frame?.cmd);
+      if (ended || !ready || !pairedId || !capability || !pairedCapabilities.has(capability)
+        || frame.args?.expectedHostId !== pairedId || current?.transport !== 'paired'
+        || current.daemonHostId !== pairedId || current.hostEndpointId !== endpoint
+        || (frame.cmd === 'personal_send_checked' ? !chatAccess || current.tier === 'read_only' : !fullAccess || current.tier !== 'full')) return false;
+      link.send(JSON.stringify({ id: frame.id, cmd: frame.cmd, args: frame.args }));
       return true;
     },
     close() { ended = true; link.close(); },

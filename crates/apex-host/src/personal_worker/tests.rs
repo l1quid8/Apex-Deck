@@ -13,6 +13,8 @@ mod routine_request_tests;
 
 #[path = "health_tests.rs"]
 mod health_tests;
+#[path = "machine/service_tests.rs"]
+mod machine_service;
 
 static FIXTURE: AtomicUsize = AtomicUsize::new(0);
 /// Marks taken for test orphans right after they start.

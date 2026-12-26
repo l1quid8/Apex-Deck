@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useBackLayer } from "../../backLayers.ts";
 import { PersonalBrowser } from "../../PersonalBrowser.tsx";
+import { machinePresence } from "../../machineFolder.ts";
 import type { ConnectorState, SendblueStatus } from "../../personalAssistant.ts";
 import { GitBranch, Globe, Laptop, Eye, MessageSquare } from "../../phone/icons";
 import { Button, Confirm, Group, LinkRow, Note, Row, Status } from "../kit.tsx";
@@ -71,7 +72,8 @@ export default function Connections() {
     : linked(textingState(texting) === "on", textingState(texting) === "problem");
 
   const machines = record.machines ?? [], here = lane.localHostId ?? record.hostId;
-  const onHere = record.hostId === here || machines.some((m) => m.hostId === here);
+  const linkedHere = machines.find((m) => m.hostId === here);
+  const presence = linkedHere?.service ? machinePresence(linkedHere) : record.hostId === here || linkedHere ? "On" : "Off";
   const others = machines.filter((machine) => machine.hostId !== here);
   return <>
     {local && <Paused what="Connected apps, texting and web pages are paused" />}
@@ -79,7 +81,7 @@ export default function Connections() {
       <LinkRow lead={lead(GitBranch)} label={TITLE.github} value={app(on("github"))} onClick={() => go("github")} />
       <LinkRow lead={lead(Globe)} label={TITLE.google} note="Gmail and Drive" value={app(on("gmail", "drive"))} onClick={() => go("google")} />
       {lane.sendblue && <LinkRow lead={lead(MessageSquare)} label={TITLE.imessage} value={imessage} onClick={() => go("imessage")} />}
-      <LinkRow lead={lead(Laptop)} label={machineName} value={<Status state={onHere ? "on" : "off"}>{onHere ? "On" : "Off"}</Status>} onClick={() => go("mac")} />
+      <LinkRow lead={lead(Laptop)} label={machineName} value={<Status state={presence === "On" || presence === "Running" ? "on" : "off"}>{presence}</Status>} onClick={() => go("mac")} />
     </Group>
     {(failed || texting === "failed") && <Failed onRetry={() => { setTexting(undefined); setAsked(asked + 1); void reload(); }} />}
     {lane.browserView && <Browser available={on("browser")} known={!!list} failed={failed} />}
@@ -136,7 +138,7 @@ function Computer({ computer, name }: { computer: Machine; name: string }) {
   return <div className="al-connections-computer" ref={box} onKeyDown={(e) => {
     if (asking && e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setAsking(false); }
   }}>
-    <Row label={computer.name} note={short(computer.folder)}>
+    <Row label={computer.name} note={computer.service ? "Search and read · " + machinePresence(computer) : short(computer.folder)}>
       {lane.unlinkMachine && <Button label={`Remove ${computer.name}`} onClick={() => setAsking(true)}>Remove</Button>}
     </Row>
     {asking && !offline && <div className="al-connections-ask">

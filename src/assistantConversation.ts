@@ -24,6 +24,7 @@ function verifiedOutcome(task: PersonalTask, receipt: PersonalReceipt): string {
   const operation = task.operation;
   const argv = operation?.argv ?? [];
   switch (operation?.tool) {
+    case 'machine.read': case 'machine.search': return receipt.note || 'The paired computer returned the requested file information.';
     case 'room.create': return argv[2] ? `Created the chat “${argv[2]}”.` : 'Created the chat.';
     case 'room.rename': return argv[1] ? `Renamed the chat to “${argv[1]}”.` : 'Renamed the chat.';
     case 'room.addParticipant': return 'Added the participant to the chat.';
@@ -72,6 +73,7 @@ export function assistantConversationMessages(messages: readonly PersonalMessage
     // Successful helpers already return their written report as an ordinary message.
     if (task.kind === 'helper' && task.status === 'done') continue;
     const receipt = task.receipts.at(-1);
+    if (task.status === 'waiting' && task.wait?.kind === 'machine' && task.operation?.tool.startsWith('machine.')) continue;
     // A cost receipt records authorization consumption, before the actual provider call.
     const permissionOnly = ['model.reply', 'model.summary', 'computer.reply'].includes(task.operation?.tool ?? '');
     if (task.status === 'done' && task.decision?.status === 'approved' && (permissionOnly || task.decision.kind === 'handOff' || (!receipt && task.decision.kind === 'spend'))) continue;

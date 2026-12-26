@@ -21,6 +21,7 @@ import { clientCapabilitiesForGeneratedRuntime, type ClientCapabilities } from '
 
 /** What desktop/preload.cjs puts on `window.apexDeck`. */
 export interface DeckBridge {
+  machine?: import("./machineFolder").MachineApi;
   apexDriver?: { available(): Promise<boolean>; reveal(): Promise<boolean> };
   clipboard?: { writeText(text: string): Promise<void> };
   voice?: {

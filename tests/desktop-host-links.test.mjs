@@ -42,7 +42,7 @@ test('only a matching current paired welcome admits a checked Alfred message', a
     }),
   });
   const frame = {id:4,cmd:'personal_send_checked',args:{expectedHostId:'owner',assistantId:'a',requestId:'one',text:'One',afterEvent:2}};
-  const send = (gen,message=frame,current=saved) => pool.sendPairedMessage(1,'vps',gen,message,current);
+  const send = (gen,message=frame,current=saved) => pool.sendPairedAlfred(1,'vps',gen,message,current);
   const greet = (gen,capabilities=['alfred_delivery_v1']) => {
     pool.send(1,'vps',gen,JSON.stringify({id:1,cmd:'hello',args:{protocol:1}}));
     receive(JSON.stringify({id:1,ok:{protocol:1,host_id:'owner',capabilities}}));
@@ -107,7 +107,7 @@ test('the desktop and daemon client carry paired link changes as retryable and S
     send(data){
       const frame=JSON.parse(data);
       if(frame.cmd==='hello')pool.send(1,'qa',gen,data);
-      else pool.sendPairedMessage(1,'qa',gen,frame,current);
+      else pool.sendPairedAlfred(1,'qa',gen,frame,current);
     },
     onLine:cb=>{line=cb},onClose:()=>{},close:()=>pool.destroy(1),
   }));

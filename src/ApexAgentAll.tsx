@@ -22,6 +22,7 @@ import { useComposerHistory } from "./useComposerHistory";
 import { LOCAL_HOST_REFERENCE } from "./hostFacts.ts";
 import { assistantHistoryTexts } from "./composerHistory";
 import { PersonalAlwaysPermission } from './PersonalApprovalActions';
+import { MachineWaiting } from './alfred/MachineWaiting';
 import { PersonalTaskTiming } from './PersonalTaskTiming';
 import { ReplyNextSteps } from './ReplyNextSteps';
 import { stepDraft } from './phone/stepDraft';
@@ -839,7 +840,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     const meta = [
       runs ? `Ran ${runs === 1 ? 'once' : runs === 2 ? 'twice' : `${runs} times`}` : '',
       stoppable && task.wait?.kind === 'timer' ? `Next run at ${clock(task.wait.at)}` : '',
-      stoppable && task.wait?.kind === 'machine' ? 'Waiting for the Mac to connect' : '',
+      stoppable && task.wait?.kind === 'machine' ? 'Waiting for ' + machineOf(task) + ' to connect' : '',
       stoppable && until ? `Stops when ${until}` : '',
       newest && !asking ? `Updated ${clock(newest.at)}` : '',
     ].filter(Boolean).join(' · ');
@@ -847,8 +848,8 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     const off = busy || personal!.offline;
     const answer = (approve: boolean) => () => void run(() => personal!.decide(decision!.id, decision!.paramsHash, approve));
     const operationRows = task.operation && <dl className="apex-agent-operation">
-      <dt>Command</dt><dd><code>{task.operation.argv.join(' ')}</code></dd>
-      <dt>Folder</dt><dd><code>{task.operation.cwd}</code></dd>
+      <dt>{task.operation.tool === 'machine.search' ? 'Search' : task.operation.tool === 'machine.read' ? 'File' : 'Command'}</dt><dd><code>{task.operation.argv.join(' ')}</code></dd>
+      <dt>Folder</dt><dd><code>{task.operation.tool.startsWith('machine.') ? 'Approved text files' : task.operation.cwd}</code></dd>
       <dt>Machine</dt><dd>{machineOf(task)}</dd>
       {planRows(task.operation.plan)}
     </dl>;
@@ -1208,8 +1209,8 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
               <details className="dot-details">
                 <summary>Details</summary>
                 <dl className="apex-agent-operation">
-                  {task.operation.argv && <><dt>Command</dt><dd><code>{task.operation.argv.join(' ')}</code></dd></>}
-                  {task.operation.cwd && <><dt>Folder</dt><dd><code>{task.operation.cwd}</code></dd></>}
+                  {task.operation.argv && <><dt>{task.operation.tool === 'machine.search' ? 'Search' : task.operation.tool === 'machine.read' ? 'File' : 'Command'}</dt><dd><code>{task.operation.argv.join(' ')}</code></dd></>}
+                  {task.operation.cwd && <><dt>Folder</dt><dd><code>{task.operation.tool.startsWith('machine.') ? 'Approved text files' : task.operation.cwd}</code></dd></>}
                   <dt>Machine</dt><dd>{machineOf(task)}</dd>
                   {planRows(task.operation.plan)}
                 </dl>
@@ -1321,6 +1322,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       {handoffTasks.filter(task => !handoffMessageIds.has(task.id)).map(dt => <article className="assistant-chat-message assistant apex-agent-personal apex-agent-handoff" key={`handoff:${dt.id}`}>{handoffPill(dt, dt.brief)}<HandoffTaskQuestion task={dt} lane={personal!} /></article>)}
       {personal?.handoffControl && personal.assistant?.handoffControlConfirmations?.map(pending => <HandoffControlConfirmationView key={`${pending.eventId}:${pending.binding.runId}`} pending={pending} lane={personal} />)}
       {personal?.handoffSelect && personal.assistant?.pendingHandoffs?.map(draft => <HandoffDraftView key={draft.id} draft={draft} lane={personal} />)}
+      {personal && !filterWorkspaceId && <MachineWaiting lane={personal} visibleFrom={Math.max(clearedAt, assistant?.conversationFrom ?? 0)} />}
       {embedded && visibleSchedules.map((schedule) => {
         const decision = schedule.decision!;
         const off = busy || personal!.offline;

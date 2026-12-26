@@ -4490,7 +4490,7 @@ export function PhoneApp() {
                 const assistant = personal?.assistant;
                 const status = phoneHost(link.id)?.connection.get().status;
                 const folders = link.id === alfredHostRoute ? assistant?.allowedFolders
-                  : status?.kind === "connected" ? assistant?.machines?.filter(machine => machine.hostId === status.hostId).map(machine => machine.folder) : undefined;
+                  : status?.kind === "connected" ? assistant?.machines?.filter(machine => machine.hostId === status.hostId).map(machine => machine.service ? "Shared text files" : machine.folder) : undefined;
                 return { ...link, folders };
               }), homeRouteId: alfredHostRoute || undefined, startsOnAlfred, onToggleStartScreen: toggleAlfredStartScreen, onEdit: openAlfredEditor }}
               subscribeToAssistantSteps={alfredBackend?.onAssistantStream} phoneAssistantBackend={alfredBackend}

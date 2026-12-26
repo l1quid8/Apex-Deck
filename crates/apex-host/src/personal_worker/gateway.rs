@@ -148,6 +148,7 @@ pub fn classify(op: &OperationSpec, folders: &[String]) -> (ToolClass, bool) {
         }
         // Opening any address the model picks can carry data to that site.
         "browser.open" => (ToolClass::Send, false),
+        tool if super::machine::service::known(tool) => (ToolClass::Read, false),
         crate::personal_worker::rooms::READ | crate::personal_worker::rooms::READ_FILE | crate::personal_worker::rooms::STATUS => (ToolClass::Read, false),
         crate::personal_worker::rooms::SEND | crate::personal_worker::rooms::RESUME | crate::personal_worker::rooms::ASSIGN => (ToolClass::Send, false),
         tool if tool.starts_with("github.") || tool.starts_with("gmail.") || tool.starts_with("drive.") => {
@@ -181,6 +182,9 @@ pub fn gate(assistant: &PersonalAssistant, task: &PersonalTask, asked: Option<&s
     if op.tool.starts_with("app.") { return Gate::Ask; }
     if assistant.privacy.local_only && uses_network(op) {
         return Gate::Refuse("Local-only mode is on, so nothing that uses the network runs.");
+    }
+    if super::machine::service::known(&op.tool) && !assistant.machines.iter().any(|m| m.host_id == op.host && m.folder == op.cwd && m.service.is_some()) {
+        return Gate::Refuse("This operation needs the original folder grant on the paired computer.");
     }
     let folders: Vec<String> = if op.host == assistant.host_id {
         crate::alfred::projects::tool_folders(assistant)
@@ -249,6 +253,9 @@ pub fn gate(assistant: &PersonalAssistant, task: &PersonalTask, asked: Option<&s
             _ => chat,
         });
     let mode = operation_mode(assistant, op, class);
+    if super::machine::service::known(&op.tool) && mode != ActionMode::HandOff {
+        return Gate::Ask;
+    }
     if mode == ActionMode::OnRequest && assistant.permissions.resolve(op,false,false).is_some() && !crate::personal::permissions::explicit_request(assistant,task) {return Gate::Ask;}
     match mode {
         ActionMode::HandOff => Gate::HandOff,

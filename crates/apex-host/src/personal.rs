@@ -435,6 +435,8 @@ pub struct MachineLink {
     pub name: String,
     pub folder: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<crate::personal_worker::machine::service::Service>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen: Option<u64>,
 }
 
@@ -1022,6 +1024,7 @@ impl PersonalAssistant {
         }
         for task in &mut self.tasks {
             if task.status == TaskStatus::Running {
+                if self.machines.iter().any(|m| m.service.as_ref().is_some_and(|s| s.owns(task))) { continue; }
                 for receipt in &mut task.receipts {
                     if receipt.phase == OpPhase::Attempted {
                         receipt.phase = OpPhase::Uncertain;

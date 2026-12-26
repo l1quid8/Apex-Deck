@@ -199,6 +199,41 @@ test('attachments carry original owner through selection changes and deleted own
  const f=fixture();await f.collection.refresh();const lane=f.collection.lane(ref('alpha'));const d=defer();f.routes.a.saveAttachment=async(id)=>{f.calls.push(['a','attachment',{id}]);return d.promise;};const save=lane.saveAttachment('x',new Uint8Array([1]));f.collection.select(ref('beta'));d.resolve('/alpha/x');assert.equal(await save,'/alpha/x');assert.equal(lane.draftKey,'["alpha","asst-1"]');assert.equal(lane.attachmentKey,'["alpha","asst-1"]');await lane.pickFolder();assert.ok(f.calls.some(([host,cmd,args])=>host==='a'&&cmd==='copy'&&args.id==='asst-1'));
  f.lists.a=[];await f.collection.refresh();await assert.rejects(lane.send('gone'),/available|removed/i);
 });
+test('the desktop session owns new grants and a reviewed copy goes only to its captured waiting task', async () => {
+  const f = fixture();
+  const owner = f.options.hosts[1];
+  Object.assign(owner, { transport: 'paired', tier: 'full', daemonHostId: 'alpha' });
+  f.collection.update({ ...f.options, bridge: true });
+  const record = f.lists.a[0];
+  record.machines = [{ hostId: 'mac', name: 'Mac', folder: 'grant:origin', service: { availability: 'locked' } }];
+  record.tasks = [{ id: 'invoice', status: 'waiting', wait: { kind: 'machine', hostId: 'mac' },
+    operation: { tool: 'machine.read', host: 'mac' }, decision: { status: 'approved', paramsHash: 'reviewed' } }];
+  await f.collection.refresh();
+  await f.collection.bridge();
+  const lane = () => f.collection.lane(ref('alpha'));
+  assert.equal(f.calls.some(([,cmd]) => cmd === 'personal_machine_claim'), false);
+  assert.equal(lane().copyMachineFile, undefined);
+  assert.match(lane().machineFolder.problem, /Update/);
+  f.routes.a.supports = capability => capability === 'alfred_machine_v2';
+  owner.tier = 'read_only';
+  assert.equal(lane().copyMachineFile, undefined);
+  assert.match(lane().machineFolder.problem, /full access/);
+  owner.tier = 'full';
+  assert.equal(lane().linkThisMac, undefined);
+  assert.deepEqual(lane().machineFolder.ref, { hostId: 'mac', assistantId: 'asst-1', ownerId: 'alpha', routeId: 'a' });
+  const supply = lane().copyMachineFile;
+  f.collection.select(ref('beta'));
+  await assert.rejects(supply('invoice', 0, 'stale'));
+  await assert.rejects(supply('different', 1, 'wrong'));
+  f.handlers['a:personal_machine_copy'] = () => ({ kind: 'accepted' });
+  await supply('invoice', 1, 'reviewed text');
+  f.routes.a.supports = () => false;
+  await assert.rejects(supply('invoice', 1, 'lost support'));
+  assert.deepEqual(f.calls.filter(([,cmd]) => cmd === 'personal_machine_copy'), [['a', 'personal_machine_copy', {
+    expectedHostId: 'alpha', assistantId: 'asst-1', taskId: 'invoice', expectedRevision: 1, machineId: 'mac', paramsHash: 'reviewed', text: 'reviewed text',
+  }]]);
+});
+
 test('bridge visits all linked identities while closed and serializes claim passes by owner',async()=>{
  const f=fixture();for(const list of Object.values(f.lists))for(const a of list)a.machines=[{hostId:'mac',name:'Mac',folder:'/folder'}];await f.collection.refresh();f.collection.select(ref('beta'));const pending=defer();f.handlers['a:personal_machine_claim']=()=>pending.promise;const first=f.collection.bridge();await f.collection.bridge();pending.resolve([]);await first;const claims=f.calls.filter(([,cmd])=>cmd==='personal_machine_claim');assert.deepEqual(claims.map(([host,,args])=>[host,args.assistantId]).sort(),[['a','asst-1'],['a','asst-2'],['b','asst-1'],['local','asst-1']]);
 });

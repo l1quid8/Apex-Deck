@@ -76,18 +76,29 @@ pub(crate) fn routine_request_allowed(assistant:&super::PersonalAssistant,task:&
     if assistant.permissions.resolve(op,false,false).is_some_and(|grant|grant.revoked||grant.mode==GrantMode::Ask) {return false}
     !matches!(crate::personal_worker::gateway::gate(assistant,task,None),crate::personal_worker::gateway::Gate::Refuse(_)|crate::personal_worker::gateway::Gate::HandOff)
 }
+fn machine_grants(assistant: &super::PersonalAssistant) -> Vec<super::MachineLink> {
+    let mut links = assistant.machines.clone();
+    for link in &mut links {
+        if let Some(service) = &mut link.service {
+            link.last_seen = None;
+            service.clear_presence();
+        }
+    }
+    links
+}
+
 fn routine_policy_hash(assistant:&super::PersonalAssistant,op:&OperationSpec)->String {
     use sha2::{Digest,Sha256};
     format!("{:x}",Sha256::digest(serde_json::to_vec(&(
         assistant.workspace_config_version,assistant.profile.as_ref().map(|profile|profile.access),
-        crate::alfred::projects::bindings_at(assistant,&op.host,&op.cwd),&assistant.allowed_folders,&assistant.machines,&assistant.privacy,&assistant.rules,&assistant.modes
+        crate::alfred::projects::bindings_at(assistant,&op.host,&op.cwd),&assistant.allowed_folders,machine_grants(assistant),&assistant.privacy,&assistant.rules,&assistant.modes
     )).unwrap_or_default()))
 }
 fn full_policy_hash(assistant:&super::PersonalAssistant,op:&OperationSpec)->String {
     use sha2::{Digest,Sha256};
     format!("{:x}",Sha256::digest(serde_json::to_vec(&(
         assistant.workspace_config_version,&assistant.profile,crate::alfred::projects::bindings_at(assistant,&op.host,&op.cwd),&assistant.allowed_folders,
-        &assistant.machines,&assistant.privacy,assistant.policy.as_ref().map(|p| &p.always_ask)
+        machine_grants(assistant),&assistant.privacy,assistant.policy.as_ref().map(|p| &p.always_ask)
     )).unwrap_or_default()))
 }
 /// What `full_policy_hash` covered before the Always ask list.
@@ -95,7 +106,7 @@ pub(crate) fn earlier_full_policy_hash(assistant:&super::PersonalAssistant)->Str
     use sha2::{Digest,Sha256};
     format!("{:x}",Sha256::digest(serde_json::to_vec(&(
         assistant.workspace_config_version,&assistant.profile,&assistant.projects,&assistant.allowed_folders,
-        &assistant.machines,&assistant.privacy,&assistant.budget
+        machine_grants(assistant),&assistant.privacy,&assistant.budget
     )).unwrap_or_default()))
 }
 /// A Full access marker that an older Deck made for `before`, written for the same
@@ -161,6 +172,7 @@ pub fn delegated_operation(room:&OperationSpec,pending:&serde_json::Value)->Resu
 }
 /// Classified from native operation names, never supplied by the model.
 pub fn capability(op:&OperationSpec)->Capability { match op.tool.as_str() {
+    t if crate::personal_worker::machine::service::known(t) => Capability::FileRead,
     "room.status"=>Capability::StatusRead,
     "room.readFile"=>Capability::FileRead,"room.editFile"=>Capability::FileEdit,
     "room.approve"=>Capability::ApprovalDelegate,"room.delegateEdit"=>Capability::FileEdit,"room.delegateCommand"=>Capability::CommandRun,"room.delegateSpend"=>Capability::Spend,"room.delegatePublish"=>Capability::Publish,

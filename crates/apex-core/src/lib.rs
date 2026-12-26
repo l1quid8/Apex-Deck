@@ -10,6 +10,12 @@
 //! live in `apex-adapters`.
 
 mod approval;
+
+pub fn is_control_or_format(c: char) -> bool {
+    use unicode_general_category::{get_general_category, GeneralCategory};
+    matches!(get_general_category(c), GeneralCategory::Control | GeneralCategory::Format)
+}
+
 pub mod agent_copies;
 mod print_scope;
 pub use print_scope::PrintScope;

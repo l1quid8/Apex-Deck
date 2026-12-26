@@ -87,6 +87,12 @@ contextBridge.exposeInMainWorld('apexDeck', {
     onChange: (cb) => subscribe('updates:changed', cb),
   },
   googleSignIn: (args) => ipcRenderer.invoke('google:signIn', args),
+  machine: ['darwin', 'win32'].includes(process.platform) ? {
+    status: ref => ipcRenderer.invoke('machine:status', ref),
+    start: ref => ipcRenderer.invoke('machine:start', ref),
+    stop: ref => ipcRenderer.invoke('machine:stop', ref),
+    remove: ref => ipcRenderer.invoke('machine:remove', ref),
+  } : undefined,
   daemon: {
     connect: (hostId) => ipcRenderer.invoke('daemon:connect', hostId),
     send: (hostId, gen, line) => ipcRenderer.send('daemon:send', hostId, gen, line),

@@ -99,6 +99,7 @@ export class DaemonClient {
     return Array.isArray(advertised) ? advertised.filter((value): value is string => typeof value === "string") : [];
   }
   hasCapability(capability: string): boolean {
+    if (capability === "alfred_machine_v2" && (!this.ready || this.latest?.access?.tier !== "full")) return false;
     return this.capabilities.includes(capability);
   }
   requireCapability(capability: string, feature = capability.replaceAll("_", " ")): void {

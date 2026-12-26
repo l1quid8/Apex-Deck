@@ -123,7 +123,7 @@ export type PersonalAssistantRecord = PersonalSettings & {
   events?: { id: string; requestId: string; state: 'received' | 'processing' | 'held' | 'done' | 'failed'; error?: string; source?: { kind: string; text?: string; viewContext?: import("./generated/protocol.ts").PersonalViewContext }; receivedAt?: number }[];
   permissions?: {revision:number;grants:CapabilityGrant[];audit?:{actor:string;thread:string;request:string;operationHash:string;capability:AssistantCapability;grantIds:string[];revision:number;at:number;result:string}[]};
   rules?: StandingRule[]; facts?: Fact[]; schedules?: Schedule[]; notices?: Notice[]; costs?: CostEntry[];
-  machines?: { hostId: string; name: string; folder: string; lastSeen?: number }[];
+  machines?: { hostId: string; name: string; folder: string; lastSeen?: number; service?: { availability: "ready" | "locked" | "asleep" | "stopped" } }[];
 };
 
 /** Versioned transaction: callers retain the revision from their editor draft. */
@@ -210,6 +210,8 @@ export type PersonalLane = {
   seeNotices?(): Promise<void>;
   /** Let the assistant run commands on this Mac, in one folder, while Deck is open here. */
   linkThisMac?(folder: string): Promise<void>;
+  machineFolder?: import("./machineFolder").MachineTarget;
+  copyMachineFile?(taskId: string, expectedRevision: number, text: string): Promise<void>;
   unlinkMachine?(hostId: string): Promise<void>;
   /** This Mac's host id, when known, to tell whether it's linked. */
   localHostId?: string;

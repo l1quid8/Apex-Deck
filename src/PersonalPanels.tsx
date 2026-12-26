@@ -3,6 +3,8 @@ import { ArrowLeft } from './phone/icons';
 import { taskStatusLabel, type AssistantTask } from './assistantTaskModel.ts';
 import type { ProjectRef } from './assistantIdentity.ts';
 import { AssistantPermissions } from './AssistantPermissions.tsx';
+import { MachineFolder } from './alfred/MachineFolder.tsx';
+import { machinePresence } from './machineFolder.ts';
 import { PersonalBrowser } from './PersonalBrowser.tsx';
 import { isWindows, pathBase } from './paths.ts';
 import { pathPrompt } from './typedPath.ts';
@@ -605,6 +607,7 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
     const GOOGLE_KEYS = ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET', 'GOOGLE_REFRESH_TOKEN'];
     return (
       <>
+        {lane.machineFolder ? <MachineFolder key={JSON.stringify(lane.machineFolder.ref)} target={lane.machineFolder} name={lane.name} offline={lane.offline} /> : <>
         <h4>{LOCAL_HOST_NAME}</h4>
         <p className="personal-panels-muted">{mine ? `Linked. Folder: ${mine.folder}` : 'Not linked.'}</p>
         {!mine && lane.linkThisMac && (
@@ -620,10 +623,11 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
         )}
         {mine && lane.unlinkMachine && lane.localHostId && <div className="personal-panels-actions"><button type="button" disabled={locked} onClick={() => void run(() => lane.unlinkMachine!(lane.localHostId!))}>Stop using {LOCAL_HOST_REFERENCE}</button></div>}
         <p className="personal-panels-muted">Commands for {LOCAL_HOST_REFERENCE} run here. Nothing moves to another machine.</p>
+        </>}
         {others.map((machine) => (
           <div className="personal-panels-row" key={machine.hostId}>
             <div className="personal-panels-rowmain"><span className="personal-panels-goal">{machine.name}</span></div>
-            <div className="personal-panels-muted">{machine.folder}</div>
+            <div className="personal-panels-muted">{machine.service ? 'Search and read · ' + machinePresence(machine) : machine.folder}</div>
             {lane.unlinkMachine && <div className="personal-panels-actions"><button type="button" disabled={locked} onClick={() => void run(() => lane.unlinkMachine!(machine.hostId))}>Remove</button></div>}
           </div>
         ))}

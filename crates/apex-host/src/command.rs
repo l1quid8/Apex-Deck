@@ -393,6 +393,20 @@ pub enum Command {
     PersonalSendblueDisconnect {
         assistant_id: String,
     },
+    PersonalMachineCopy {
+        #[serde(flatten)]
+        input: crate::personal_worker::machine::service::MachineCopy,
+        #[serde(skip)]
+        endpoint: Option<String>,
+    },
+    PersonalMachineService {
+        assistant_id: String,
+        host_id: String,
+        grant_id: String,
+        request: crate::personal_worker::machine::service::MachineRequest,
+        #[serde(skip)]
+        endpoint: Option<String>,
+    },
     PersonalMachineLink {
         assistant_id: String,
         host_id: String,
@@ -1590,6 +1604,14 @@ impl Policy {
 }
 
 impl Command {
+    fn from_device_json(intent: Value, peer: &str) -> Result<Self, String> {
+        let mut command = Self::from_json(intent)?;
+        if let Self::PersonalMachineService { endpoint, .. } | Self::PersonalMachineCopy { endpoint, .. } = &mut command {
+            *endpoint = Some(peer.to_owned());
+        }
+        Ok(command)
+    }
+
     /// How the host admits this command. Every variant is named here on
     /// purpose, with no catch-all arm: a new command does not compile until
     /// someone has decided both answers for it. "Open" is a decision, never
@@ -1660,6 +1682,8 @@ impl Command {
             | PersonalMemoryAdd { .. }
             | PersonalMemoryCorrect { .. }
             | PersonalMemoryForget { .. }
+            | PersonalMachineService { .. }
+            | PersonalMachineCopy { .. }
             | PersonalMachineLink { .. }
             | PersonalMachineUnlink { .. }
             | PersonalMachineClaim { .. }
@@ -2195,7 +2219,7 @@ impl Host {
     /// Called only with the peer ID from the daemon's authenticated iroh
     /// session. Ordinary local/CLI calls retain the public receipt gate above.
     pub async fn call_from_device(self: &Arc<Self>, intent: Value, endpoint: String, session: String, request_id: u64, capability: apex_core::GeneratedUiCapability) -> Result<Value, String> {
-        let command = Command::from_json(intent.clone())?;
+        let command = Command::from_device_json(intent.clone(), &endpoint)?;
         if matches!(command, Command::PrintGrantCreate { .. } | Command::PrintGrantRevoke { .. } | Command::PrintGrantList {}) {
             return Err("Print grant management requires the local installed app or signed terminal.".into());
         }
@@ -2242,10 +2266,10 @@ impl Host {
     /// supplied by the daemon, never deserialized from the command, and reads
     /// the current grant, trust epoch and confinement state again at mutation.
     pub async fn call_from_confined_device(
-        self: &Arc<Self>, intent: Value, caller: Caller,
+        self: &Arc<Self>, intent: Value, caller: Caller, endpoint: String,
         check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
     ) -> Result<Value, String> {
-        let command = Command::from_json(intent)?;
+        let command = Command::from_device_json(intent, &endpoint)?;
         if matches!(command, Command::PrintGrantCreate { .. } | Command::PrintGrantRevoke { .. } | Command::PrintGrantList {}) {
             return Err("Print grant management requires the local installed app or signed terminal.".into());
         }
@@ -2701,6 +2725,14 @@ impl Host {
             }
             PersonalSendblueDisconnect { assistant_id } => {
                 reply(self.personal_sendblue_disconnect(&assistant_id).await?)
+            }
+            PersonalMachineCopy { input, endpoint } => {
+                let endpoint = endpoint.ok_or("Attach a copy from a paired device.")?;
+                reply(self.personal_machine_copy(&endpoint, input)?)
+            }
+            PersonalMachineService { assistant_id, host_id, grant_id, request, endpoint } => {
+                let endpoint = endpoint.ok_or("Use a verified paired computer for folder requests.")?;
+                reply(self.personal_machine_service(&assistant_id, &host_id, &endpoint, &grant_id, request)?)
             }
             PersonalMachineLink {
                 assistant_id,

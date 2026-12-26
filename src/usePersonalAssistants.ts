@@ -11,6 +11,7 @@ import { subscribeToImports } from "./legacyImportRefresh.ts";
 import type { Backend, HostEntry } from "./backend";
 import { assistantIdentityKey, projectIdentityKey, type AssistantRef, type AssistantLook } from "./assistantIdentity.ts";
 import { ASSISTANT_FOLDER, ASSISTANT_PROFILE, linkThisMacOn, requestId, runMachineBridge } from "./personalAssistant.ts";
+import { machineTarget } from "./machineFolder.ts";
 import type { AssistantProjectBinding } from "./assistantIdentity.ts";
 import type { PersonalTask, PersonalTodo } from "./personalAssistant.ts";
 import type { PersonalAssistantRecord, PersonalLane, PersonalSettings, ConnectorState, BrowserView, BrowserInput, SendblueStatus, SendblueTestReceipt } from "./personalAssistant.ts";
@@ -34,7 +35,7 @@ type AssistantMutation =
   | "personal_send" | "personal_send_checked" | "personal_task_lifecycle" | "personal_workspace_configure";
 
 export type PersonalAssistantsOptions = {
-  hosts: Pick<HostEntry, "id" | "name" | "remote" | "transport" | "ssh" | "tier">[];
+  hosts: Pick<HostEntry, "id" | "name" | "remote" | "transport" | "ssh" | "tier" | "daemonHostId">[];
   hostBackend: (routeHostId: string) => Backend;
   offlineHost: (routeHostId: string) => boolean;
   open?: boolean; device?: string; bridge?: boolean;
@@ -452,6 +453,12 @@ export class PersonalAssistantsCollection {
   lane = (ref: AssistantRef): PersonalLane | null => {
     const bound = this.captured(ref); if (!bound) return null;
     const { key, row, route, need, after, afterResult, epoch } = bound;
+    const savedHost = this.options.hosts.find(entry => entry.id === row.routeHostId);
+    const canSupplyCopy = !!savedHost?.remote && route.supports?.("alfred_machine_v2") === true
+      && (!this.options.bridge || (savedHost.transport === "paired" && savedHost.tier === "full" && savedHost.daemonHostId === row.ref.hostId));
+    const machineFolder = this.options.bridge
+      ? machineTarget(savedHost, this.localHostId, row.assistant, route.supports?.("alfred_machine_v2") === true)
+      : undefined;
     const request = () => requestId(this.options.device ?? "mac");
     const sendProblem = this.sendProblem(row);
     const call = <T,>(...request: HostCommandArgs): Promise<T> => { need(); return route.call<T>(...request); };
@@ -635,7 +642,23 @@ export class PersonalAssistantsCollection {
       cancelSchedule: scheduleId => after("personal_schedule_cancel", { requestId: request(), scheduleId }),
       seeNotices: () => after("personal_notices_seen", { upTo: Date.now() }),
       localHostId: this.localHostId,
-      linkThisMac: async folder => {
+      machineFolder,
+      copyMachineFile: !canSupplyCopy ? undefined : async (taskId, expectedRevision, text) => {
+        const assistantId = need();
+        const current = this.rows.get(key)?.assistant;
+        const task = current?.tasks.find(t => t.id === taskId);
+        if (route.supports?.("alfred_machine_v2") !== true || current?.revision !== expectedRevision || current.privacy.localOnly ||
+          !task || task.status !== "waiting" || task.wait?.kind !== "machine" || task.decision?.status !== "approved" ||
+          !task.operation || !["machine.read", "machine.search"].includes(task.operation.tool) || task.wait.hostId !== task.operation.host) {
+          throw new Error("This read changed. Refresh and review the task again.");
+        }
+        const ack = await call<{kind: string}>("personal_machine_copy", {
+          expectedHostId: row.ref.hostId, assistantId, taskId, expectedRevision, machineId: task.wait.hostId, paramsHash: task.decision.paramsHash, text,
+        });
+        if (ack?.kind !== "accepted") throw new Error("The host did not confirm this copy. Check the task before trying again.");
+        await this.refresh();
+      },
+      linkThisMac: machineFolder ? undefined : async folder => {
         need(); const mac = this.options.hosts.find(h => !h.remote); if (!mac || this.options.offlineHost(mac.id)) throw new Error(`${LOCAL_HOST_NAME}'s Deck isn't running.`);
         const local = this.options.hostBackend(mac.id), localId = this.owner(local);
         const assertOwner = () => {
@@ -722,7 +745,7 @@ export class PersonalAssistantsCollection {
     try { localId = this.owner(localRoute); this.localHostId = localId; } catch { return; }
     await Promise.all([...this.rows.values()].map(async row => {
       const key = assistantIdentityKey(row.ref);
-      if (row.assistant.archivedAt!=null || this.bridges.has(key) || this.offline(row) || !row.assistant.machines?.some(m => m.hostId === localId)) return;
+      if (row.assistant.archivedAt!=null || this.bridges.has(key) || this.offline(row) || !row.assistant.machines?.some(m => m.hostId === localId && !m.service)) return;
       const bound = this.captured(row.ref); if (!bound) return;
       this.bridges.add(key);
       try {
