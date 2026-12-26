@@ -1,0 +1,5 @@
+.al-row:has(>.al-limit-box){flex-wrap:wrap}
+.al-limit-box{flex:none;display:inline-flex;align-items:center;gap:6px;color:var(--muted)}
+.al-limit-box input{width:92px;text-align:right}
+.al-limit-wrong{flex-basis:100%;color:var(--danger);font-size:12px;text-align:right}
+.ph-app .al-limit-wrong{font-size:13px}

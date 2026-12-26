@@ -164,6 +164,10 @@ impl RoomHandle {
         let live = self.live.lock().unwrap();
         !live.view.approvals.is_empty() || !live.view.questions.is_empty()
     }
+    pub(crate) fn waits_for(&self, request: &str) -> bool {
+        let live = self.live.lock().unwrap();
+        live.view.approvals.iter().chain(&live.view.questions).any(|wait| wait["request"].as_str() == Some(request))
+    }
     /// When a worker last did something, and whether a command is still running.
     pub(crate) fn worker_activity(&self) -> (u64, bool) {
         let live = self.live.lock().unwrap();
@@ -241,8 +245,10 @@ pub struct Host {
     /// post a Deck note once the turn lets go of the thread.
     pub(crate) me: std::sync::OnceLock<std::sync::Weak<Host>>,
     pub(crate) reply_suggestions: crate::reply_suggestions::ReplySuggestions,
+    pub(crate) alfred_board: crate::alfred::board::Board,
     pub(crate) thread_titles: crate::thread_titles::ThreadTitles,
     pub(crate) ship_relay: crate::ship_relay::ShipRelay,
+    pub(crate) alfred_projects: crate::alfred::projects::State,
     pub(crate) search: crate::search::Search,
     snapshots: Arc<checkpoints::Snapshots>,
     quit: QuitGate,
@@ -554,6 +560,7 @@ impl Host {
             print_grants: crate::print_grants::PrintGrants::new(&paths.data),
             task_branches: Arc::new(crate::task_branches::TaskBranches::new(&paths.data)),
             me: std::sync::OnceLock::new(),
+            alfred_board: Default::default(),
             reply_suggestions: crate::reply_suggestions::ReplySuggestions::new(
                 &paths.data,
                 crate::reply_suggestions::Mode::from_settings(
@@ -562,6 +569,7 @@ impl Host {
             ),
             thread_titles: crate::thread_titles::ThreadTitles::new(),
             ship_relay: Default::default(),
+            alfred_projects: Default::default(),
             search: Default::default(),
             #[cfg(all(
                 target_os = "macos",
@@ -906,6 +914,9 @@ impl Host {
     }
 
     pub(crate) fn emit(&self, event: HostEvent) {
+        if let HostEvent::Room { room, event: what, .. } = &event {
+            self.observe_thread_board(room, what);
+        }
         self.events.emit(event);
     }
 
@@ -1022,7 +1033,9 @@ impl Host {
         let plan_off = handle.is_some_and(|handle| handle.live.lock().unwrap().observe(&event));
         if let Some(handle) = handle {
             self.observe_assistant_event(room, handle, &event, recovery_seq.unwrap_or(0));
+            self.interruptions_room_event(room, &event);
         }
+        self.watch_room_event(room, &event);
         let (plan_changes, plan_save) = handle
             .map(|handle| track_plan_runs(handle, &event, plan_off))
             .unwrap_or_default();
@@ -4324,12 +4337,17 @@ impl Host {
         self.require_not_trashed(&id)?;
         self.refuse_moved_chat(&id)?;
         let targets = self.admin_recipients(owner, &id, text, targets)?;
+        // Deck holds agents with less than Full access itself. One that has it is told.
+        let full = handle.checkpoint.lock().unwrap().snapshot.participants.iter()
+            .any(|p| targets.contains(&p.id) && p.access == apex_core::Access::Full);
+        let note = if full { crate::alfred::policy::note_for_agents(&self.personal_get(owner)?) } else { String::new() };
+        let text = format!("{text}{note}");
         let speaker = apex_core::Speaker::Bot(ParticipantId::new(format!("assistant:{owner}")));
         let batch = handle
             .runtime
             .begin_post_with_commit_keeping_default(
                 speaker,
-                text,
+                &text,
                 Some(targets),
                 true,
                 &|snapshot| self.commit_client_snapshot(&id, &handle, snapshot),
@@ -5395,6 +5413,24 @@ impl Host {
             .get(id)
             .is_some_and(|handle| handle.runtime.busy())
     }
+    /// `None` when nothing is running or waiting in the thread.
+    pub(crate) fn board_live(&self, id: &str) -> Option<crate::alfred::board::BoardLive> {
+        let handle = self.handle(id).ok()?;
+        let busy = handle.runtime.busy();
+        let live = handle.live.lock().unwrap();
+        let view = &live.view;
+        if !busy && view.active.is_empty() && view.approvals.is_empty() && view.questions.is_empty() {
+            return None;
+        }
+        Some(crate::alfred::board::BoardLive {
+            busy,
+            active: view.active.iter().cloned().collect(),
+            approvals: view.approvals.clone(),
+            questions: view.questions.clone(),
+            activity: view.activity.clone(),
+            progress: self.steps.snapshot(id),
+        })
+    }
     pub(crate) fn computer_participant_label(
         &self,
         thread: &str,
@@ -5780,6 +5816,7 @@ impl Host {
             if underlying.argv.get(2) != Some(expected) {
                 return Err("The underlying approval changed. Read it again.".into());
             }
+            crate::alfred::policy::approval_gate(assistant, task, &pending["action"])?;
             let requested = permissions::explicit_request(assistant, task);
             let full = permissions::full_access(assistant);
             let mut grants = if full {
@@ -5888,6 +5925,7 @@ impl Host {
             if underlying.argv.get(2) != Some(expected) {
                 return Err("The underlying approval changed.".into());
             }
+            crate::alfred::policy::approval_gate(assistant, task, &pending["action"])?;
             if permissions::full_access(assistant) {
                 permissions::full_delegated_authority(
                     assistant,
@@ -11758,8 +11796,8 @@ mod tests {
     /// `TurnLifecycleHook::on_retired` while it still owns the agent's slot, so
     /// tools published by the next reply survive whether background retirement
     /// runs before or after that next reply.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn next_reply_published_tools_survive_background_retirement() {
+    #[test]
+    fn next_reply_published_tools_survive_background_retirement() {
         use apex_core::Participant;
         struct ToolBot {
             config: ParticipantConfig,
@@ -11816,6 +11854,19 @@ mod tests {
         }
 
         for queued_before_update in [false, true] {
+            // shutdown() does not join background writers. Drop the runtime before
+            // removing the fixture so a late save cannot race Windows directory removal.
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let path = runtime.block_on(run_case(queued_before_update));
+            drop(runtime);
+            std::fs::remove_dir_all(path).unwrap();
+        }
+
+        async fn run_case(queued_before_update: bool) -> std::path::PathBuf {
             let label = if queued_before_update {
                 "tools-survive-queued-first"
             } else {
@@ -11997,8 +12048,15 @@ mod tests {
                 !live.iter().any(|s| s.token == "old-tool"),
                 "{label}: stale old-tool remained in {live:?}"
             );
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while host.chains.load(Ordering::SeqCst) != 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("reply chains must finish saving before teardown");
             host.shutdown();
-            std::fs::remove_dir_all(path).unwrap();
+            path
         }
     }
 
@@ -18026,7 +18084,7 @@ done
     /// An assistant, Alfred, whose one project is the thread's repository.
     fn alfred(t: &ShipThread, access: &str, tools: &str) {
         let cwd = t.repo.root().display().to_string();
-        let assistant: crate::personal::PersonalAssistant = serde_json::from_value(serde_json::json!({"id":"alfred","name":"Alfred","style":"","hostId":"h","profile":{"id":"p","display_name":"P","backend":{"kind":"agent","tool":"claude_code"},"access":access},"workspaceConfigVersion":4,"allowedFolders":[cwd],"projects":[{"project":{"hostId":"h","workspaceId":"w","cwd":cwd},"tools":tools}],"paused":false,"revision":1,"createdAt":0,"counters":{"message":0,"event":0,"task":0,"decision":0},"messages":[],"events":[],"tasks":[]})).unwrap();
+        let assistant: crate::personal::PersonalAssistant = serde_json::from_value(serde_json::json!({"id":"alfred","name":"Alfred","style":"","hostId":"h","profile":{"id":"p","display_name":"P","backend":{"kind":"agent","tool":"claude_code"},"access":access},"workspaceConfigVersion":4,"policy":{"alwaysAsk":["delete"]},"allowedFolders":[cwd],"projects":[{"project":{"hostId":"h","workspaceId":"w","cwd":cwd},"tools":tools}],"paused":false,"revision":1,"createdAt":0,"counters":{"message":0,"event":0,"task":0,"decision":0},"messages":[],"events":[],"tasks":[]})).unwrap();
         t.host
             .store()
             .save_personal(&crate::personal::PersonalDocument {
@@ -18053,6 +18111,26 @@ done
             pr,
             serde_json::json!({"state":"OPEN","headRefName":format!("fix/{who}"),"headRefOid":head,"baseRefName":"main","isCrossRepository":false}),
         );
+    }
+
+    #[test]
+    fn full_access_still_holds_a_spoken_ship_request_under_the_default_send_exception() {
+        use crate::thread_git::{Checks, Phase};
+        let t = ship_thread(
+            "relay-held",
+            &["a"],
+            &[("a", apex_core::Access::Full, &["Built.\nDeck built {sha:a}"])],
+        );
+        t.say("a", "@a fix the alert");
+        alfred(&t, "full", "full");
+        t.host.change_assistant("alfred", |a| { a.policy = None; Ok(()) }).unwrap();
+        open_pull(9019, "a", t.sha("a"));
+        crate::thread_git::fake_checks(t.sha("a"), Checks::Passed { pr: 9019 });
+        t.host.relay_ship_later("alfred", "pe-1", "ship PR 9019");
+        t.until(|| told(&t).len() == 1);
+        assert!(told(&t)[0].contains("Always ask"));
+        assert_eq!(t.workflow().unwrap().phase, Phase::Ready);
+        t.finish();
     }
 
     #[test]
@@ -20919,12 +20997,13 @@ mod assistant_permission_delivery_tests {
     async fn full_access_delegates_only_current_typed_native_actions_without_extra_grants() {
         for (kind, title, detail, risky, allowed) in [
             ("command", "Run command", "true", false, true),
+            ("command", "Trade", "trade request", false, false),
             ("edit", "Edit note.txt", "new content", false, true),
-            ("spend", "Reply cost", "model reply", true, true),
+            ("spend", "Reply cost", "model reply", true, false),
             ("spend", "Reply cost", "exhausted budget", true, false),
             ("spend", "Reply cost", "delegated reservation", true, false),
             ("spend", "Reply cost", "unknown cost", true, false),
-            ("spend", "Reply cost", "unknown cost accepted", true, true),
+            ("spend", "Reply cost", "unknown cost accepted", true, false),
             ("plan", "Change access", "enable full", false, false),
             (
                 "other",
@@ -20935,6 +21014,7 @@ mod assistant_permission_delivery_tests {
             ),
             ("edit", "Edit ../outside", "new content", false, false),
             ("command", "Run risky command", "opaque payload", true, true),
+            ("command", "Run risky command", "held payload", true, false),
         ] {
             let root = std::env::temp_dir().join(format!(
                 "apex-full-delegated-{}-{}-{kind}",
@@ -20964,7 +21044,7 @@ mod assistant_permission_delivery_tests {
             let handle = host.handle("r").unwrap();
             let (request, mut answer) = handle.approvals.open_for(ParticipantId::new("worker"));
             let action: apex_core::ProposedAction = serde_json::from_value(
-                serde_json::json!({"kind":kind,"title":title,"detail":detail,"risky":risky}),
+                serde_json::json!({"kind":kind,"title":title,"detail":detail,"risky":risky,"every_time":detail == "trade request"}),
             )
             .unwrap();
             host.room_event(
@@ -21017,6 +21097,19 @@ mod assistant_permission_delivery_tests {
                     .unwrap();
             }
             let mut task:PersonalTask=serde_json::from_value(serde_json::json!({"id":"pt-1","goal":"Approve","completionCriteria":[],"targetHost":"h","status":"running","operation":operation,"fromEvent":"pe-1","maxAttempts":1,"createdAt":0,"updatedAt":0,"decision":{"id":"pd-1","kind":"approve","paramsHash":operation.hash(),"prompt":"Approve","status":"approved","openedAt":0}})).unwrap();
+            // A migrated ApprovalDelegate Ask must stop even Full access. Exercise
+            // typed delivery below only after the user clears that hold.
+            assert!(marker(&assistant, &task, false, true).unwrap_err().contains("Always ask"));
+            let mut policy = crate::alfred::policy::Policy::default();
+            if detail == "held payload" {
+                policy.always_ask.push(crate::alfred::policy::Ask::Send);
+            }
+            assistant.policy = Some(policy);
+            if detail == "trade request" {
+                assert!(assistant.policy.as_ref().unwrap().always_ask.is_empty());
+                assert!(delegated_operation(&operation, &pending).is_err());
+                assert!(crate::alfred::policy::approval_gate(&assistant, &task, &pending["action"]).is_err());
+            }
             task.decision.as_mut().unwrap().decided_by_event =
                 marker(&assistant, &task, false, true).unwrap();
             assistant.tasks.push(task);
@@ -21088,6 +21181,10 @@ mod assistant_permission_delivery_tests {
                 assert!(host.personal_room_approve("a", "pt-1", &operation).is_err());
             } else {
                 assert!(matches!(answer.try_recv(), Ok(None)));
+                if detail == "trade request" {
+                    host.room_decide("r".into(), request, true, None, None).unwrap();
+                    assert_eq!(answer.await.unwrap(), apex_core::Decision::Approve);
+                }
             }
             drop(host);
             let _ = std::fs::remove_dir_all(root);

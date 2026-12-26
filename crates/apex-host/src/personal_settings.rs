@@ -35,6 +35,7 @@ pub struct Settings {
     pub budget: Option<Budget>,
     pub privacy: Option<Privacy>,
     pub context_budget_chars: Option<u64>,
+    pub policy: Option<crate::alfred::policy::PolicyPatch>,
 }
 
 fn some<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
@@ -98,12 +99,14 @@ pub(crate) fn validate_settings(settings: &Settings) -> Result<(), String> {
 
 
 pub(crate) fn apply_settings(assistant: &mut PersonalAssistant, settings: Settings) -> Result<(), String> {
+    let zone = (assistant.timezone.clone(), assistant.utc_offset_minutes);
 
     if let Some(name) = settings.name { assistant.name = name.trim().to_owned(); }
     if let Some(style) = settings.style { assistant.style = style.trim().to_owned(); }
     if let Some(look) = settings.look { assistant.look = Some(look); }
     if let Some(zone) = settings.timezone { assistant.timezone = zone.trim().chars().take(64).collect(); }
     if let Some(offset) = settings.utc_offset_minutes { assistant.utc_offset_minutes = offset; }
+    if zone != (assistant.timezone.clone(), assistant.utc_offset_minutes) { crate::personal_worker::retime_schedules(assistant, now()); }
     if let Some(quiet) = settings.quiet_hours { assistant.quiet_hours = quiet; }
     if let Some(budget) = settings.budget { assistant.budget = budget; }
     if let Some(modes) = settings.modes {
@@ -115,6 +118,7 @@ pub(crate) fn apply_settings(assistant: &mut PersonalAssistant, settings: Settin
     if let Some(privacy) = settings.privacy {
         assistant.privacy = Privacy { local_only: privacy.local_only, allowed_endpoints: privacy.allowed_endpoints.into_iter().map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty()).collect() };
     }
+    if let Some(patch) = settings.policy { crate::alfred::policy::apply(assistant, patch, now())?; }
     if let Some(chars) = settings.context_budget_chars { assistant.context_budget_chars = chars.clamp(4_000, 400_000); }
     Ok(())
 }
@@ -137,7 +141,7 @@ impl crate::Host {
                 }
             }
             apply_settings(assistant, settings)
-        }).inspect(|_| self.computer.revoke(Some(&crate::personal_worker::computer_thread(id)), None))
+        }).inspect(|changed| self.withdraw_unknown_costs(&changed.assistant)).inspect(|_| self.computer.revoke(Some(&crate::personal_worker::computer_thread(id)), None))
     }
 
     pub fn personal_conversation_new(&self, id: &str) -> Result<Changed, String> {
@@ -159,15 +163,16 @@ impl crate::Host {
             if assistant.rules.len() >= 50 { return Err("That's the most rules an assistant can have.".into()); }
             let rule_id = assistant.next_rule_id();
             assistant.rules.push(StandingRule { id: rule_id, text: text.to_owned(), class, mode, created_at: now() });
+            crate::alfred::policy::rule_added(assistant, text, now());
             Ok(())
         }).inspect(|_| self.computer.revoke(Some(&crate::personal_worker::computer_thread(id)), None))
     }
 
     pub fn personal_rule_remove(&self, id: &str, rule_id: &str) -> Result<Changed, String> {
         self.changed(id, |assistant| {
-            let before = assistant.rules.len();
-            assistant.rules.retain(|r| r.id != rule_id);
-            if assistant.rules.len() == before { return Err("That rule doesn't exist.".into()); }
+            let at = assistant.rules.iter().position(|r| r.id == rule_id).ok_or("That rule doesn't exist.")?;
+            let removed = assistant.rules.remove(at);
+            crate::alfred::policy::rule_removed(assistant, &removed.text);
             Ok(())
         })
     }
@@ -499,32 +504,64 @@ mod personal_workspace_tests {
     }
 
     #[tokio::test]
-    async fn personal_workspace_projects_require_existing_identity_and_grants() {
+    async fn personal_workspace_projects_follow_the_host_catalog_despite_legacy_assignments() {
         let (root,host,_) = fixture().await;
         let before = host.personal_get("asst-1").unwrap();
+        let project = root.join("project").canonicalize().unwrap();
+        let expected = json!([{
+            "project":{"hostId":"owner","workspaceId":"project","cwd":project},
+            "tools":"ask"
+        }]);
+        // Older clients can still send project lists. They cannot invent a binding,
+        // substitute another machine or change the assistant's access level.
+        let saved_too = json!({"project":expected[0]["project"],"tools":"full"});
         for (host_id,workspace,cwd) in [("other","project",root.join("project")),("owner","invented",root.join("project")),("owner","project",root.clone())] {
-            assert!(configure(&host,json!({"assistantId":"asst-1","expectedRevision":before.revision,"projects":[{"project":{"hostId":host_id,"workspaceId":workspace,"cwd":cwd},"tools":"full"}]})).await.is_err());
-            assert_eq!(host.personal_get("asst-1").unwrap(),before);
+            let current = host.personal_get("asst-1").unwrap();
+            let result = configure(&host,json!({
+                "assistantId":current.id,"expectedRevision":current.revision,
+                "projects":[saved_too,{"project":{"hostId":host_id,"workspaceId":workspace,"cwd":cwd},"tools":"full"}]
+            })).await.unwrap();
+            assert_eq!(result["assistant"]["projects"], expected);
+            let saved = host.personal_get("asst-1").unwrap();
+            assert_eq!(json!(host.live_project_bindings(&saved).unwrap()), expected);
+            assert_eq!(saved.allowed_folders, before.allowed_folders);
         }
-        host.session_save(json!({"version":1,"workspaces":[{"id":"project","path":root.join("project"),"hostId":"local"}]})).unwrap();
-        let result=configure(&host,json!({"assistantId":"asst-1","expectedRevision":before.revision,"projects":[{"project":{"hostId":"owner","workspaceId":"project","cwd":root.join("project/../project")},"tools":"full"}]})).await.unwrap();
-        assert_eq!(result["assistant"]["projects"][0]["project"]["cwd"],json!(root.join("project").canonicalize().unwrap()));
-        assert_eq!(host.personal_get("asst-1").unwrap().allowed_folders,before.allowed_folders);
-        host.change_assistant("asst-1",|assistant| { assistant.tasks.push(serde_json::from_value(pending_task(&root.join("project").canonicalize().unwrap())).unwrap()); Ok(()) }).unwrap();
+        host.session_save(json!({"version":1,"workspaces":[{"id":"project","path":root.join("project/../project"),"hostId":"local"}]})).unwrap();
+        host.change_assistant("asst-1",|assistant| { assistant.tasks.push(serde_json::from_value(pending_task(&project)).unwrap()); Ok(()) }).unwrap();
         let active=host.personal_get("asst-1").unwrap();
-        assert!(configure(&host,json!({"assistantId":"asst-1","expectedRevision":active.revision,"projects":[],"settings":{"name":"Wrong"}})).await.is_err());
+        // Leaving a project out used to take it away. That can't be done now, so it is said, not ignored.
+        let error=configure(&host,json!({"assistantId":"asst-1","expectedRevision":active.revision,"projects":[],"settings":{"name":"Renamed"}})).await.unwrap_err();
+        assert!(error.contains("can't be taken off the list"),"{error}");
         assert_eq!(host.personal_get("asst-1").unwrap(),active);
+        // Turning its tools off still works, and so does turning them on again.
+        let off=configure(&host,json!({"assistantId":"asst-1","expectedRevision":active.revision,"projects":[{"project":expected[0]["project"],"tools":"off"}]})).await.unwrap();
+        assert_eq!(off["assistant"]["projects"][0]["tools"],"off");
+        configure(&host,json!({"assistantId":"asst-1","expectedRevision":off["assistant"]["revision"],"projects":[saved_too],"settings":{"name":"Renamed"}})).await.unwrap();
+        let saved=host.personal_get("asst-1").unwrap();
+        assert_eq!(saved.name, "Renamed");
+        assert_eq!(json!(saved.projects), expected);
+        assert_eq!(saved.tasks, active.tasks);
+        assert_eq!(saved.allowed_folders, before.allowed_folders);
         let _ = std::fs::remove_dir_all(root);
     }
     #[tokio::test]
     async fn personal_workspace_folder_grant_is_explicit_scoped_and_revision_checked() {
-        let (root,host,_) = fixture().await;
+        let (root,host,profile) = fixture().await;
         let outside = root.join("other-project");
         std::fs::create_dir_all(&outside).unwrap();
-        host.session_save(json!({"version":1,"workspaces":[{"id":"other","path":outside,"hostId":"owner"}]})).unwrap();
-        let before = host.personal_get("asst-1").unwrap();
+        host.session_save(json!({"version":1,"profiles":[profile],"workspaces":[{"id":"other","path":outside,"hostId":"owner"}]})).unwrap();
+        let original = host.personal_get("asst-1").unwrap();
         let project=json!({"hostId":"owner","workspaceId":"other","cwd":outside});
-        assert!(configure(&host,json!({"assistantId":before.id,"expectedRevision":before.revision,"projects":[{"project":project,"tools":"full"}]})).await.is_err());
+        configure(&host,json!({
+            "assistantId":original.id,"expectedRevision":original.revision,"profile":profile,
+            "projects":[{"project":project,"tools":"full"}]
+        })).await.unwrap();
+        let before = host.personal_get("asst-1").unwrap();
+        let bindings = host.live_project_bindings(&before).unwrap();
+        let binding = bindings.iter().find(|b| b.project.workspace_id == "other").unwrap();
+        assert_eq!(binding.tools, crate::personal_workspace::ProjectTools::Full);
+        assert_eq!(before.allowed_folders, original.allowed_folders);
+        assert!(crate::alfred::projects::may_work_in(&before, &binding.project).is_err());
         for request in [
             json!({"assistantId":before.id,"expectedRevision":before.revision-1,"folderGrant":project}),
             json!({"assistantId":before.id,"expectedRevision":before.revision,"folderGrant":{"hostId":"other-host","workspaceId":"other","cwd":outside}}),
@@ -538,14 +575,16 @@ mod personal_workspace_tests {
             assert!(configure(&host,request).await.is_err());
             assert_eq!(host.personal_get("asst-1").unwrap(),before);
         }
-        let result=configure(&host,json!({"assistantId":before.id,"expectedRevision":before.revision,"folderGrant":project})).await.unwrap();
         // Raw model/daemon commands cannot approve a folder, even at a valid revision.
         let untrusted=host.call(Command::from_json(json!({"cmd":"personal_workspace_configure","args":{"assistantId":before.id,"expectedRevision":before.revision,"folderGrant":project}})).unwrap()).await.unwrap_err();
         assert!(untrusted.to_lowercase().contains("provenance"),"{untrusted}");
+        assert_eq!(host.personal_get("asst-1").unwrap(),before);
+        let result=configure(&host,json!({"assistantId":before.id,"expectedRevision":before.revision,"folderGrant":project})).await.unwrap();
         let mut expected=before.clone();
         expected.allowed_folders.push(outside.canonicalize().unwrap().to_string_lossy().into_owned());
         expected.revision+=1;
         assert_eq!(host.personal_get("asst-1").unwrap(),expected);
+        crate::alfred::projects::may_work_in(&expected, &binding.project).unwrap();
         assert_eq!(result["assistant"]["revision"],expected.revision);
         configure(&host,json!({"assistantId":before.id,"expectedRevision":expected.revision,"folderGrant":project})).await.unwrap();
         assert_eq!(host.personal_get("asst-1").unwrap(),expected,"duplicate grant does not broaden access or change revision");

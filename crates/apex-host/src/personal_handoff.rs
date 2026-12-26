@@ -25,6 +25,8 @@ pub(crate) fn resolve_proposal(destination: Option<TaskDestination>, brief: Stri
     resolve::Proposal { destination, brief, mode }
 }
 
+const SET_ASIDE: &str = "I set aside the earlier job that was waiting for you. Nothing was started for it.";
+
 /// Which piece is still missing from a pending handoff.
 #[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -425,6 +427,7 @@ mod tests {
             announcement_receipts: Default::default(),
             archived_at: None,
             pending_handoffs: vec![draft.clone()],
+            policy: None,
         };
         let input = HandoffSelectInput {
             assistant_id: "asst-1".into(),
@@ -485,6 +488,7 @@ mod tests {
             announcement_receipts: Default::default(),
             archived_at: None,
             pending_handoffs: vec![],
+            policy: None,
         };
         let mut input = HandoffSelectInput {
             assistant_id: "asst-1".into(),
@@ -565,6 +569,7 @@ mod tests {
             announcement_receipts: Default::default(),
             archived_at: None,
             pending_handoffs: vec![],
+            policy: None,
         };
         let input = HandoffSelectInput {
             assistant_id: "asst-1".into(),
@@ -645,6 +650,7 @@ mod tests {
             announcement_receipts: Default::default(),
             archived_at: None,
             pending_handoffs: vec![],
+            policy: None,
         };
         let input = HandoffSelectInput {
             assistant_id: "asst-1".into(),
@@ -748,6 +754,19 @@ impl crate::Host {
         Ok(saved.then(|| format!("{label} Confirm below; execution is unchanged.")))
     }
 
+    /// A plan waiting for Start expires on any other message, so a later "yes" can't
+    /// fire it. For messages that something else answered before this could see them.
+    pub(crate) fn expire_handoff_plan(&self,assistant_id:&str,event_id:&str)->Result<(),String> {
+        self.change_assistant(assistant_id,|a|{
+            let before=a.pending_handoffs.len();
+            a.pending_handoffs.retain(|d|d.missing!=HandoffSlot::Confirm);
+            if a.pending_handoffs.len()!=before {
+                a.post("system","update",SET_ASIDE.into(),None,Some(event_id.to_owned()),crate::personal::now());
+            }
+            Ok(())
+        })
+    }
+
     /// Runs only for the saved authenticated Human event, before the reasoner sees its text.
     pub(crate) async fn personal_handoff_human_reply(self:&std::sync::Arc<Self>,assistant:&PersonalAssistant,event:&crate::personal::PersonalEvent,text:&str)->Result<bool,String> {
         use crate::personal::{EventSource,EventState};
@@ -795,7 +814,7 @@ impl crate::Host {
                 self.change_assistant(&assistant.id,|a|{
                     if a.pending_handoffs.iter().any(|d|d.id==id) {
                         a.pending_handoffs.retain(|d|d.id!=id);
-                        a.post("system","update","I set aside the earlier job that was waiting for you. Nothing was started for it.".into(),None,Some(event.id.clone()),crate::personal::now());
+                        a.post("system","update",SET_ASIDE.into(),None,Some(event.id.clone()),crate::personal::now());
                     }
                     Ok(())
                 })?;
@@ -1115,7 +1134,7 @@ mod host_integration_tests {
         let assistant: PersonalAssistant=serde_json::from_value(json!({"id":"a","hostId":"h","name":"A","style":"","profile":null,"projects":[{"project":{"hostId":"h","workspaceId":"w","cwd":cwd},"tools":"full"}],"allowedFolders":[cwd],"paused":false,"revision":1,"createdAt":0,"counters":{"message":0,"event":0,"task":0,"decision":0},"messages":[],"events":[],"tasks":[]})).unwrap();
         host.store().save_personal(&PersonalDocument{version:1,assistants:vec![assistant],extra:Default::default()}).unwrap();
         let owner=TaskOwner{workspace_id:"w".into(),cwd:cwd.clone(),host_id:"h".into(),conversation_id:"parent".into()};
-        let task=host.assistant_tasks.prepare_handoff_authorized(HandoffPreparation{request_id:"req".into(),batch_id:"batch".into(),owner:owner.clone(),revision:1,original_request:"Fix login".into(),brief:"Fix login".into(),destination:TaskDestination{thread_id:Some("parent".into()),workers:vec!["worker".into()],new_thread:false,new_thread_title:None},mode:TaskMode::ReadOnly,review_criteria:vec![],context:None,lineage:Some(AssistantLineage{assistant:AssistantRef{host_id:"h".into(),assistant_id:"a".into()},project:ProjectRef{host_id:"h".into(),workspace_id:"w".into(),cwd},source_event_id:"source".into(),delegation_id:"delegation".into()})},Some(crate::assistant_tasks::StandingHandoffAuthority{policy_hash:"policy".into(),worker_hash:"workers".into(),budget_day:0,remaining_budget_micros:None,unknown_cost_accepted:true})).unwrap();
+        let task=host.assistant_tasks.prepare_handoff_authorized(HandoffPreparation{request_id:"req".into(),batch_id:"batch".into(),owner:owner.clone(),revision:1,original_request:"Fix login".into(),brief:"Fix login".into(),destination:TaskDestination{thread_id:Some("parent".into()),workers:vec!["worker".into()],new_thread:false,new_thread_title:None},mode:TaskMode::ReadOnly,review_criteria:vec![],context:None,lineage:Some(AssistantLineage{assistant:AssistantRef{host_id:"h".into(),assistant_id:"a".into()},project:ProjectRef{host_id:"h".into(),workspace_id:"w".into(),cwd},source_event_id:"source".into(),delegation_id:"delegation".into()})},Some(crate::assistant_tasks::StandingHandoffAuthority{always_ask:vec![],policy_hash:"policy".into(),worker_hash:"workers".into(),budget_day:0,remaining_budget_micros:None,unknown_cost_accepted:true})).unwrap();
         (host,root,task)
     }
     fn waiting_question(host:&Arc<crate::Host>,task:crate::assistant_tasks::AssistantTask)->(crate::assistant_tasks::AssistantTask,String,futures::channel::oneshot::Receiver<apex_core::Answer>) {

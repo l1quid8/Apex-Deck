@@ -10,7 +10,26 @@ import type { AssistantLook, AssistantProjectBinding } from "./assistantIdentity
 import type { ProjectMemoryApi } from "./projectMemory.ts";
 
 export type PersonalLegacyMarker = { sourceSha256: string; importedAtMs: number; originalId?: string; originalStatus?: string; verified: false };
-export type PersonalMessage = { id: string; role: "human" | "assistant" | "system"; kind: "chat" | "approval" | "result" | "update" | "helper" | "notice" | "delegation_failed"; text: string; at: number; taskId?: string; eventId?: string; reactions?: string[]; legacy?: PersonalLegacyMarker; stepCount?: number; nextSteps?: string[] };
+export type PersonalMessage = { id: string; role: "human" | "assistant" | "system"; kind: "chat" | "approval" | "result" | "update" | "helper" | "notice" | "delegation_failed"; text: string; at: number; taskId?: string; eventId?: string; reactions?: string[]; legacy?: PersonalLegacyMarker; stepCount?: number; nextSteps?: string[]; /** Drawn as a card. Only the host sets it. */ card?: AlfredCard };
+/** Alfred's saved policy, home and cards, as the host sends them (crates/apex-host/src/alfred). */
+export type { AlfredAsk, AlfredAttention, AlfredPolicyPatch } from "./generated/protocol";
+type AlfredAskId = import("./generated/protocol").AlfredAsk;
+type AlfredAttentionId = import("./generated/protocol").AlfredAttention;
+export type AlfredPolicy = { alwaysAsk: AlfredAskId[]; preferences: { id: string; text: string; createdAt: number }[]; attention: AlfredAttentionId; urgentThroughQuiet: boolean; brief: { on: boolean; at: string }; lastBriefDay: number };
+export type AlfredChange = { kind: "rule"; ask: AlfredAskId } | { kind: "preference"; text: string } | { kind: "attention"; attention: AlfredAttentionId };
+export type AlfredCard = { kind: "brief" } | { kind: "watch"; watchId: string } | { kind: "proposal"; proposal: { change: AlfredChange; words: string; accepted?: boolean } };
+export type AlfredThreadNeed =
+  | { kind: "approval"; request: string; participant: string; who: string; title: string; detail: string; risky: boolean }
+  | { kind: "question"; request: string; participant: string; who: string; title: string; payload: unknown };
+export type AlfredHomeNeed = { id: string; threadId: string | null; threadTitle: string; projectName: string; why: string; since: number } & (
+  | { from: "waiting" }
+  | { from: "thread"; need: AlfredThreadNeed }
+  | { from: "alfred"; decisionId: string; decisionKind?: PersonalDecision["kind"]; paramsHash: string; title: string; detail: string; risky?: boolean });
+export type AlfredHomeWork = { threadId: string; title: string; who: string[]; projectName: string; at: number; progress: [number, number] | null; now: string | null; failed: boolean };
+export type AlfredHomeWatch = { id: string; title: string; note: string; on: boolean; repeats: boolean; threadId: string | null };
+export type AlfredHomeAction = { id: string; text: string; place: string; at: number; undo: string | null; undone: boolean; fixed: string | null };
+export type AlfredHomeJob = { id: string; workspace: string; thread: string | null; title: string; status: string; needsYou: boolean; listedInNeeds?: boolean; at: number };
+export type AlfredHome = { at: number; jobs?: AlfredHomeJob[]; needs: AlfredHomeNeed[]; finished: AlfredHomeWork[]; running: AlfredHomeWork[]; watches: AlfredHomeWatch[]; actions: AlfredHomeAction[] };
 export type ToolClass = "read" | "write" | "send" | "spend";
 /** Dot's four rule choices: do it without asking, only when I say so, ask first, hand it to me. */
 export type ActionMode = "auto" | "onRequest" | "ask" | "handOff";
@@ -50,7 +69,7 @@ export type StandingRule = { id: string; text: string; class: ToolClass; mode: A
 export type AssistantCapability = 'conversationRead' | 'fileRead' | 'statusRead' | 'threadCreate' | 'threadOrganize' | 'threadArchive' | 'threadTrash' | 'threadDelete' | 'participantAdd' | 'participantRemove' | 'agentAssign' | 'agentMessage' | 'workPause' | 'workResume' | 'fileEdit' | 'commandRun' | 'browserUse' | 'computerUse' | 'spend' | 'publish' | 'approvalDelegate';
 export type PermissionScope = {kind:'allProjects'} | {kind:'project';host:string;cwd:string} | {kind:'thread';host:string;cwd:string;thread:string};
 export type PersonalApprovalOptions = {decisionId:string;paramsHash:string;permissionRevision:number;capability:AssistantCapability;label:string;scopes:{scope:PermissionScope;label:string}[];reason?:string|null};
-export type CapabilityGrant = { id:string; capability:AssistantCapability; scope:PermissionScope; mode:'ask'|'onRequest'|'always'; delegate:boolean; revoked:boolean };
+export type CapabilityGrant = { id:string; capability:AssistantCapability; scope:PermissionScope; mode:'ask'|'onRequest'|'always'; delegate:boolean; revoked:boolean; confirmedGlobal?:boolean };
 export type PersonalSettings = {
   name: string; style: string; look?: AssistantLook;
   timezone: string; quietHours?: { start: string; end: string };
@@ -80,6 +99,8 @@ export type PersonalAssistantRecord = PersonalSettings & {
     id: string; threadId: string; state: 'watching' | 'paused' | 'cancelled' | 'finished';
     decision?: {messageId: string; workerName: string; status: 'pending' | 'wait' | 'requested'} | null;
   }[];
+  /** Missing on older hosts. */
+  policy?: AlfredPolicy;
   adminTrust?: import('./generated/protocol').AdminTrustTier;
   adminReceipts?: import('./generated/protocol').AdminReceipt[];
   legacy?: PersonalLegacyMarker;
@@ -106,9 +127,10 @@ export type PersonalAssistantRecord = PersonalSettings & {
 
 /** Versioned transaction: callers retain the revision from their editor draft. */
 export type PersonalWorkspaceConfigure = {
+  folderGrant?: AssistantProjectBinding["project"];
   expectedRevision: number;
   avatar?: import("./assistantAvatar.ts").AvatarSelection;
-  settings?: Omit<Partial<PersonalSettings>, 'quietHours'> & { quietHours?: PersonalSettings['quietHours'] | null };
+  settings?: Omit<Partial<PersonalSettings>, 'quietHours'> & { policy?: import("./generated/protocol").AlfredPolicyPatch; quietHours?: PersonalSettings['quietHours'] | null };
   profile?: ParticipantConfig;
   projects?: AssistantProjectBinding[];
 };
@@ -138,6 +160,12 @@ export type PersonalLane = {
   handoffQuestion?(taskId: string): Promise<HandoffQuestion | null>;
   handoffControl?(input: HandoffControlInput): Promise<HandoffControlReceipt>;
   undoAdmin?(receiptId: string): Promise<unknown>;
+  /** Missing on hosts without `alfred_home_v1`; those keep a plain chat. */
+  home?(): Promise<AlfredHome>;
+  setWatch?(watchId: string, on: boolean): Promise<void>;
+  decideProposal?(messageId: string, accept: boolean): Promise<void>;
+  /** Answer an agent's own approval or question in its thread, as the person. */
+  answerNeed?(need: AlfredHomeNeed, answer: { approve: boolean } | { text: string }): Promise<void>;
   setAdminTrust?(trust: import('./generated/protocol').AdminTrustTier): Promise<PersonalAssistantRecord>;
   /** Pull request cards under this conversation's recent replies. */
   shipOffers?(): Promise<{ offers: import("./replyDecision").ShipOffer[] }>;

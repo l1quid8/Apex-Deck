@@ -1,0 +1,5 @@
+.al-github{display:flex;flex-direction:column;gap:12px;min-width:0}
+.al-github-form{display:flex;flex-direction:column;gap:10px;min-width:0}
+.al-github-form .al-note{margin:0}
+.al-github-actions{display:flex;flex-wrap:wrap;gap:8px}
+.ph-app .al-github-link.al-inline-link{display:block;min-height:44px}

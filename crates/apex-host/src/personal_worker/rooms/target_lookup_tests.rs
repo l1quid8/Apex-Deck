@@ -45,13 +45,12 @@ async fn exact_target_survives_an_unrelated_unreadable_saved_room() {
 
 #[tokio::test]
 async fn exact_target_rechecks_current_project_and_archive_boundaries() {
-    for change in ["off", "unassigned", "folder-revoked", "workspace-moved", "room-moved", "session-archived", "meta-archived", "missing", "foreign-host"] {
+    for change in ["off", "unassigned", "workspace-moved", "room-moved", "session-archived", "meta-archived", "missing", "foreign-host"] {
         let mut f = Fixture::new();
         assert!(f.host.personal_room_target(&f.assistant, "selected").is_ok());
         match change {
             "off" => f.assistant.projects[0].tools = ProjectTools::Off,
             "unassigned" => f.assistant.projects.clear(),
-            "folder-revoked" => f.assistant.allowed_folders.clear(),
             "workspace-moved" => f.host.store().save_session(&json!({"workspaces":[{"id":"project","path":f.root}],"panes":[]})).unwrap(),
             "room-moved" => {
                 let mut saved = f.host.store().room("selected").unwrap().unwrap();
@@ -69,6 +68,35 @@ async fn exact_target_rechecks_current_project_and_archive_boundaries() {
             _ => unreachable!(),
         }
         assert!(f.host.personal_room_target(&f.assistant, "selected").is_err(), "must reject changed boundary: {change}");
+    }
+}
+
+#[tokio::test]
+async fn revoking_folder_access_preserves_thread_reads_but_blocks_writes_and_file_access() {
+    use crate::personal::PersonalTask;
+    use crate::personal_worker::gateway::gate;
+
+    let mut f = Fixture::new();
+    let target = f.host.personal_room_target(&f.assistant, "selected").unwrap();
+    let task = |tool: &str, argument: &str| -> PersonalTask {
+        serde_json::from_value(json!({
+            "id":"task","goal":"Check access","completionCriteria":[],"targetHost":target.project.host_id,
+            "status":"queued","fromEvent":"event","maxAttempts":1,"createdAt":0,"updatedAt":0,
+            "operation":{"host":target.project.host_id,"cwd":target.project.cwd,"tool":tool,"argv":[target.thread,argument]}
+        })).unwrap()
+    };
+    let rename = task(RENAME, "Changed title");
+    assert!(!matches!(gate(&f.assistant, &rename, None), Gate::Refuse(_)));
+    f.assistant.allowed_folders.clear();
+
+    for tool in [READ, STATUS] {
+        let room = f.host.personal_room_operation_target(&f.assistant, "selected", tool).unwrap();
+        assert_eq!(room.project, target.project);
+        assert!(can_auto_read_context(&f.assistant, &room, tool, "What is happening?"));
+    }
+    assert!(crate::alfred::projects::may_work_in(&f.assistant, &target.project).is_err());
+    for operation in [rename, task(READ_FILE, "notes.txt"), task(EDIT_FILE, r#"{"path":"notes.txt","text":"change","expected":"version"}"#)] {
+        assert!(matches!(gate(&f.assistant, &operation, None), Gate::Refuse(_)));
     }
 }
 

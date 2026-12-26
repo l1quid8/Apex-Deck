@@ -1,0 +1,95 @@
+/* Colours come from the app's own variables: --bg --panel --panel-2 --line --text --muted --accent --accent-ink --danger --warn. */
+.al-settings{width:100%;max-width:680px;margin:0 auto;display:flex;flex-direction:column;gap:20px;color:var(--text);font-size:13px;line-height:1.5;padding-bottom:72px}
+.al-page{display:flex;flex-direction:column;gap:20px;min-width:0}
+.al-page-head{display:flex;flex-direction:column;align-items:flex-start;gap:10px}
+.al-page-head h2{margin:0;font-size:20px;font-weight:650;letter-spacing:-.02em}
+.al-settings .al-page-head .al-back{padding:0;border:0;background:none;color:var(--muted);font-size:11px}
+.al-settings .al-page-head .al-back:hover:not(:disabled){color:var(--text)}
+.al-group{display:flex;flex-direction:column;gap:8px;min-width:0}
+.al-group-title{margin:0 2px;font-size:13px;font-weight:600;color:var(--text)}
+.al-group-note,.al-note{margin:0 2px;font-size:12px;line-height:1.55;color:var(--muted)}
+.al-card{overflow:clip}
+.al-row{min-width:0;min-height:52px;box-sizing:border-box}
+.al-row:not(.stacked){flex-direction:row;align-items:center;gap:16px}
+.al-row.stacked{gap:12px}
+.al-row>.settings-label>label{cursor:inherit}
+.al-link{width:100%;border-width:1px 0 0;border-radius:0;background:none;text-align:left;color:var(--text)}
+.al-link:first-child{border-top:0}
+.al-link:hover:not(:disabled){background:color-mix(in srgb,var(--text) 4%,transparent);border-color:var(--line)}
+.al-link>svg{flex:none;color:var(--muted)}
+.al-link[data-danger]{color:var(--danger)}
+.al-value{color:var(--muted);font-size:12.5px;text-align:right;min-width:0;overflow-wrap:anywhere}
+.al-switch-hit{flex:none;display:grid;place-items:center;min-width:34px;min-height:32px}
+.al-switch:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.al-select,.al-settings :is(input:not([type=checkbox],[type=range],[type=color]),textarea){box-sizing:border-box;min-width:0;max-width:100%;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:7px 10px;color:var(--text);font:inherit;font-size:13px}
+.al-settings textarea{width:100%;min-height:64px;resize:vertical;line-height:1.5}
+.al-settings :is(input,textarea)::placeholder{color:var(--muted);opacity:.8}
+.al-button{font-size:12.5px;white-space:nowrap}
+.al-button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);font-weight:600}
+.al-button[data-kind=danger]{color:var(--danger);border-color:color-mix(in srgb,var(--danger) 45%,var(--line))}
+.al-button[data-kind=quiet]{border-color:transparent;background:none;color:var(--muted);padding-inline:6px}
+.al-button[data-kind=quiet]:hover:not(:disabled){color:var(--text)}
+.al-confirm:not([data-danger]){border-color:var(--line);background:var(--panel-2)}
+.al-confirm strong{font-weight:600}
+.al-chip{display:inline-flex;align-items:center;gap:4px;max-width:100%;padding:4px 4px 4px 10px;border:1px solid var(--line);border-radius:999px;background:var(--panel-2);font-size:12.5px;line-height:1.35}
+.al-chip>span{min-width:0;overflow-wrap:anywhere}
+.al-chip>span:last-child{padding-right:6px}
+.al-chip>button{flex:none;display:grid;place-items:center;width:22px;height:22px;padding:0;border:0;border-radius:50%;background:none;color:var(--muted)}
+.al-chip>button:hover:not(:disabled){color:var(--text);background:color-mix(in srgb,var(--text) 10%,transparent)}
+.al-field{display:flex;flex-direction:column;gap:6px;min-width:0;font-size:12.5px}
+.al-field>span{font-weight:600}
+.al-field>small{color:var(--muted);font-size:12px}
+.al-field>:is(input,textarea){width:100%}
+.al-status{display:inline-flex;align-items:center;gap:6px;color:var(--muted);font-size:12.5px;white-space:nowrap}
+.al-status>i{width:7px;height:7px;border-radius:50%;background:var(--muted);opacity:.6}
+.al-status[data-state=on]>i{background:var(--accent);opacity:1}
+.al-status[data-state=problem]{color:var(--warn)}
+.al-status[data-state=problem]>i{background:var(--warn);opacity:1}
+/* Only one Back link at a time on the desktop. */
+.assistant-workspace-subview:has(.al-sub)>.assistant-settings-back{display:none}
+/* Phone: a full screen, plain rows, no boxes, 44px targets, 16px inputs. */
+.ph-app .al-screen{position:fixed;inset:0;box-sizing:border-box;width:100%;height:var(--ph-height,100dvh);max-width:none;max-height:none;margin:0;padding:max(8px,env(safe-area-inset-top)) 0 0;border:0;background:var(--bg);color:var(--text);display:flex;flex-direction:column;overflow:hidden}
+.ph-app .al-screen>.alfred-memory-header{flex:none;padding:0 16px 8px}
+.ph-app .al-scroll{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding:4px 16px max(24px,env(safe-area-inset-bottom))}
+.ph-app .al-settings{font-size:15px;gap:26px}
+.ph-app .al-page{gap:26px}
+:root .ph-app .al-settings .al-card.settings-card{border:0;border-radius:0;background:none;box-shadow:none;-webkit-backdrop-filter:none;backdrop-filter:none;overflow:visible}
+.ph-app .al-row{padding:13px 0;min-height:52px}
+.ph-app .al-row:not(.stacked){gap:12px}
+.ph-app .al-inline-link{min-height:0}
+.ph-app .al-row .settings-label strong{font-weight:500}
+.ph-app :is(.al-row .settings-label small,.al-group-note,.al-note,.al-field>small){font-size:13px}
+.ph-app .al-group-title{margin:0;font-size:13px;color:var(--muted)}
+.ph-app :is(.al-group-note,.al-note){margin-inline:0}
+.ph-app .al-value,.ph-app .al-status{font-size:14px}
+.ph-app .al-segments{display:flex;width:100%;box-sizing:border-box}
+.ph-app .al-segments .seg{flex:1;min-height:44px;padding:6px 4px;font-size:14px}
+.ph-app .al-switch-hit{min-width:44px;min-height:44px;justify-items:end}
+.ph-app .al-button{min-height:44px;font-size:15px}
+.ph-app .al-chip{font-size:14px;padding:3px 3px 3px 13px}
+.ph-app .al-chip>button{width:38px;height:38px}
+.ph-app .al-field{font-size:14px}
+.ph-app :is(.al-select,.al-settings :is(input:not([type=checkbox],[type=range],[type=color]),textarea)){font-size:16px;min-height:44px}
+@media (prefers-reduced-motion:reduce){.al-settings *{transition:none!important;animation:none!important}}
+.al-inline-link{display:inline;padding:0;border:0;background:none;color:var(--text);font:inherit;text-decoration:underline;text-underline-offset:3px;cursor:pointer}
+.al-page-head h2:focus,.al-screen h1:focus{outline:none}
+[data-broken-part]{color:var(--danger);padding:12px 16px}
+/* Notifications on the computer: same column as Settings. */
+.al-notices-title{font-size:16px;font-weight:600;margin-top:18px;margin-bottom:10px}
+.assistant-workspace-subview>.al-notices-title+.personal-panels.personal-panels-embedded{max-width:790px;font-size:13px}
+.assistant-workspace .al-notices-title+.personal-panels .personal-panels-row{padding:12px 0}
+
+/* From the whole-page checks. */
+.al-settings .al-select,.al-settings input[type=time]{height:36px}
+.al-settings :is(input:not([type=checkbox]),textarea):disabled{opacity:.55}
+.al-link>.settings-label{flex:1 1 0;min-width:min-content}
+.al-link>.settings-label,.al-link>.settings-label>*{overflow-wrap:normal;word-break:normal}
+.al-link>.al-value{flex:0 1 auto}
+.ph-app .al-row:not(.stacked,.al-link){flex-wrap:wrap}
+.ph-app .al-row:not(.stacked,.al-link)>.settings-label{flex:1 1 7em;min-width:0}
+.ph-app .al-button{white-space:normal;max-width:100%}
+.ph-app .al-link:hover:not(:disabled){background:none}
+.ph-app .al-segments .seg:not(.on):hover{background:transparent}
+.ph-app .al-screen>.alfred-memory-header h1{min-width:0;font-size:min(1.25rem,7vw)}
+.ph-app .al-settings :is(input[type=time],.al-select){height:auto}
+.assistant-workspace .al-notices-title+.personal-panels .personal-panels-actions{margin-left:-11px}
