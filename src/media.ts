@@ -1,13 +1,25 @@
 // Image and video bots: the choices actually sent and what a message costs.
 // Must match `resolve` in crates/apex-adapters/src/media.rs.
 
-import type { ApiModel, MediaSettings, MediaSpec } from "./types";
+import type { ApiModel, MediaSettings, MediaSpec, ParticipantBackend, ParticipantConfig } from "./types";
 
 export type MediaKind = "image" | "video";
 
 /** The kind of a provider model, or null for a text model. */
 export function mediaKind(model: ApiModel | undefined | null): MediaKind | null {
   return model?.kind === "image" || model?.kind === "video" ? model.kind : null;
+}
+
+/**
+ * The picture and video choices an edited agent keeps. The full form doesn't show them, so they
+ * carry over from `before` while the agent stays with one provider. They go when it moves to
+ * another provider, or to a model that isn't known to make pictures or videos: an agent with these
+ * choices counts as a picture agent, and is left off lists of agents that can do other work.
+ */
+export function keptMedia(before: ParticipantConfig | null | undefined, next: ParticipantBackend, models: readonly ApiModel[]): MediaSettings | undefined {
+  const from = before?.backend;
+  if (!before?.media || from?.kind !== "open_ai_compatible" || next.kind !== "open_ai_compatible" || from.base_url !== next.base_url) return undefined;
+  return from.model === next.model || mediaKind(models.find((model) => model.id === next.model)) ? before.media : undefined;
 }
 
 export interface ResolvedMedia {

@@ -3,8 +3,9 @@ import type { AgentTool, ApiModel, ModelChoice, ParticipantConfig } from "../typ
 import type { ChatProfile } from "../chatCatalog";
 import { createAppearance } from "../identicon";
 import { effortLabel } from "../models";
+import { SPEED_OPTIONS } from "../speed";
 import { profileLine } from "./ChatSheets";
-import { agentAccessChoices, agentDraft, agentModels, agentPicksModel, agentPicksSpeed, agentProblem, agentReasoning, agentTemplateDraft, type AgentDraft, type AgentSave } from "./agentEdit";
+import { agentAccessChoices, agentDraft, agentModels, agentPicksModel, agentPicksSpeed, agentProblem, agentReasoning, agentStart, type AgentDraft, type AgentSave } from "./agentEdit";
 import type { PersonaDrafter, WriterOption } from "./personaDrafter";
 import { applyPersona, DraftRun } from "../personaDraft";
 
@@ -199,7 +200,7 @@ export function AgentSheet(props: {
       {props.templatesProblem && <p className="ph-sheet-text ph-amber">{props.templatesProblem}</p>}
       {props.templates && ready.length === 0 && <p className="ph-sheet-text">This machine has no agents to start from. Set one up on the Mac first.</p>}
       <div className="ph-list">{ready.map((item) => (
-        <button key={item.profile.id} type="button" className="ph-srow ph-project-assistant" onClick={() => { const start = agentTemplateDraft(item.profile); setTemplate(item.profile); setInitial(start); setDraft(start); }}>
+        <button key={item.profile.id} type="button" className="ph-srow ph-project-assistant" onClick={() => { const start = agentStart(item.profile, props.others); setTemplate(start.template); setInitial(start.initial); setDraft(start.draft); }}>
           <span className="ph-grow"><strong>{item.profile.display_name}</strong><small>{profileLine(item.profile)}</small></span>
         </button>
       ))}</div>
@@ -345,8 +346,8 @@ export function AgentSheet(props: {
     {agentPicksSpeed(template) && <>
       <div className="ph-section">Speed</div>
       <div className="ph-segment" role="radiogroup" aria-label="Speed">
-        {[{ id: "", text: "Standard" }, { id: "fast", text: "Fast" }].map((choice) => (
-          <button key={choice.id} type="button" role="radio" aria-checked={draft.speed === choice.id} onClick={() => set({ speed: choice.id })}>{choice.text}</button>
+        {SPEED_OPTIONS.map((choice) => (
+          <button key={choice.value} type="button" role="radio" aria-checked={draft.speed === choice.value} onClick={() => set({ speed: choice.value })}>{choice.text}</button>
         ))}
       </div>
     </>}

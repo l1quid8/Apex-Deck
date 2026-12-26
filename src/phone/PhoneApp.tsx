@@ -320,6 +320,8 @@ type Room = {
 };
 /** What a bar pill shows for one bot: context left as a hairline, and whether its plan is nearly used up. */
 type PillMeter = { context: number | null; low: boolean; planLow: boolean };
+/** One change to a bot, with the lists it was picked from. `folder` is the thread folder on screen: a machine that confines phones raises a bot to Full access only when the phone names it. */
+type TurnSave = { change: TurnChange; reported: ModelChoice[]; apiModels: ApiModel[]; folder?: string };
 /** Long-press or ⋯ on a row, + at the top of Threads, renaming a thread, or checking it for updates. */
 type Menu = { kind: "thread"; id: string; hostId?: string } | { kind: "project"; id: string } | { kind: "new" } | { kind: "fork"; id: string; hostId?: string } | { kind: "draft-bots" } | { kind: "rename"; id: string; hostId?: string; text: string } | { kind: "bots"; id: string; hostId?: string }
   | { kind: "artifacts"; id: string; hostId?: string; artifact?: string } | { kind: "delete"; id: string; hostId?: string; preview?: SubThreadDeletePreview; previewLoading?: boolean; previewError?: string } | { kind: "archived" } | { kind: "remove"; id: string };
@@ -869,7 +871,7 @@ export function PhoneApp() {
   /** What each API account offers and has left, asked for through a bot on it. Keyed by machine and account. */
   const [apiOffered, setApiOffered] = useState<Record<string, { models?: ApiModel[]; balance?: number | null }>>({});
   /** One save line per bot, so its model and reasoning reach the machine in the order they were picked. */
-  const turnSaves = useRef(new Map<string, (save: { change: TurnChange; reported: ModelChoice[]; apiModels: ApiModel[] }) => Promise<void>>());
+  const turnSaves = useRef(new Map<string, (save: TurnSave) => Promise<void>>());
   const [crewShut, setCrewShut] = useState(() => { try { return localStorage.getItem(CREW_KEY) === "shut"; } catch { return false; } });
   const foldCrew = (shut: boolean) => {
     setCrewShut(shut);
@@ -3195,7 +3197,7 @@ export function PhoneApp() {
     const key = `${hostId}:${paneId}:${botId}`;
     let save = turnSaves.current.get(key);
     if (!save) {
-      save = latestSaveQueue<{ change: TurnChange; reported: ModelChoice[]; apiModels: ApiModel[] }>(async ({ change, reported, apiModels }) => {
+      save = latestSaveQueue<TurnSave>(async ({ change, reported, apiModels, folder }) => {
         const host = phoneHost(hostId);
         const link = linkOf(hostId);
         if (!host || !link || link.status !== "online") throw new Error(link ? `${downLine(link)}. Nothing changed.` : "That machine isn't paired with this phone.");
@@ -3203,7 +3205,7 @@ export function PhoneApp() {
         const saved = now.participants.find((config) => config.id === botId);
         if (!saved) throw new Error("This agent is no longer in the thread.");
         const next = withPhoneChange(saved, change, reported, apiModels);
-        const result = await host.backend.roomUpdateParticipant(paneId, next, saved);
+        const result = await host.backend.roomUpdateParticipant(paneId, next, saved, folder);
         const actual = result || (await host.backend.roomCreate(paneId, [], { policy: "mention", max_bot_hops: 0, status_emojis: false }, "")).participants.find(config => config.id === botId) || next;
         if (!result) setRoom((current) => current && current.id === paneId ? { ...current, configs: current.configs.map((config) => config.id === botId ? actual : config) } : current);
       });
@@ -5308,7 +5310,7 @@ export function PhoneApp() {
               turn={turn?.startedAt}
               accessFrom={heldAccess(accessHeld, `${openLink.id}:${room.id}:${who.id}`, turn?.startedAt)}
               onAccessFrom={(from) => holdReplyAccess(openLink.id, room.id, who.id, turn?.startedAt, from)}
-              onSave={(change) => openChat ? saveChatTurn(openChat, who.id)({ change, reported, apiModels }) : saveTurn(room.id, openLink.id, who.id)({ change, reported, apiModels })}
+              onSave={(change) => openChat ? saveChatTurn(openChat, who.id)({ change, reported, apiModels }) : saveTurn(room.id, openLink.id, who.id)({ change, reported, apiModels, folder: room.cwd ?? undefined })}
               accessEditable={!openChat}
               extra={openChat ? <TalkOnlyRow name={who.display_name} onMove={openChat.promotedTo ? undefined : () => { setBotPanel(null); setChatSheet({ kind: "move" }); }} /> : undefined}
               onMention={() => { if (openKey) setDraft(openKey, { ...draft, text: tagFromBar(draft.text, who, room.participants) }); setBotPanel(null); }}

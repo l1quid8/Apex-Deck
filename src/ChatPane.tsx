@@ -161,7 +161,7 @@ import { messageAtOrigin, originRef, type ParentThread, parseOriginRef, placeSub
 import { ParentThreadLink, SubThreadLinks } from "./SubThreadLinks";
 import { checkingImages, imageInputNotice } from "./imageInput";
 import { attachedAudio, attachedImages, attachedVideos, attachmentName, isImage, replyAudio, replyImages, replyVideos, withAttachments, type Attachment } from "./attachments";
-import { mediaKind, priceLabel } from "./media";
+import { keptMedia, mediaKind, priceLabel } from "./media";
 import { mediaSendsFor, missingPicture, priceSend, sourceKey } from "./mediaPrice";
 import { ModelMetricPills } from "./ModelMetricPills";
 import { METRICS_CAPABILITY, metricsRequest } from "./modelMetrics.ts";
@@ -1902,7 +1902,8 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     // The id a bot is saved under never changes; its @mention follows its name.
     const identity = botIdentity(built, { editing, others: participants, agents: profiles, place: profileMode ? "agents" : "chat" });
     if ("error" in identity) return setFormError(identity.error);
-    const config = { ...built, id: identity.id, appearance: built.appearance ?? (editing ? appearance(editing) : createAppearance([...identities.current.values()])) };
+    const media = keptMedia(editing ? editingBase.current : null, built.backend, apiModels);
+    const config = { ...built, id: identity.id, ...(media ? { media } : {}), appearance: built.appearance ?? (editing ? appearance(editing) : createAppearance([...identities.current.values()])) };
     try {
       if (profileMode) {
         const next = editing ? participants.map((p) => p.id === editing ? config : p) : [...participants, config];

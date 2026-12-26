@@ -76,6 +76,18 @@ export function agentDraft(config: ParticipantConfig): AgentDraft {
 export const agentTemplateDraft = (template: ParticipantConfig): AgentDraft => ({ ...agentDraft(template), name: "" });
 
 /**
+ * What a new agent starts from. `listed` is the row the person tapped. It comes from the talk-only
+ * list, which leaves out the name of an API agent's key, its picture settings and its real access.
+ * The saved agent has them all, so the new agent is built from that one. Access still opens at the
+ * level the row showed, and counts as chosen, so a new agent never takes a higher level unseen.
+ */
+export function agentStart(listed: ParticipantConfig, saved: readonly ParticipantConfig[]): { template: ParticipantConfig; initial: AgentDraft; draft: AgentDraft } {
+  const template = saved.find((item) => item.id === listed.id) ?? listed;
+  const initial = agentTemplateDraft(template);
+  return { template, initial, draft: { ...initial, access: listed.access } };
+}
+
+/**
  * Model choices for the agent: for a coding agent, what its machine says the account is offered
  * (`reported`, from `agent_models`), then the phone's built-in names; for an API agent, what its
  * server lists (`apiModels`, from `agent_bot_models`). No thread or room is needed.
