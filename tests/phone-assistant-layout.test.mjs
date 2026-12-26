@@ -11,7 +11,7 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
   const temp=fs.mkdtempSync(path.join(os.tmpdir(),'phone-assistant-layout-'));
   const html=`<html><meta name="viewport" content="width=device-width,initial-scale=1"><body><div id="root"></div><script type="module">
     import React from 'react';import {createRoot} from 'react-dom/client';
-    import {setAssistantComposerField} from '/src/assistantComposerDrafts.ts';import '/src/styles.css';import '/src/thinkingGlyph.css';import {ApexAgentAll} from '/src/ApexAgentAll.tsx';import '/src/phone/phone.css';
+    import {setAssistantComposerField} from '/src/assistantComposerDrafts.ts';import '/src/styles.css';import '/src/thinkingGlyph.css';import '/src/assistant-workspace.css';import {ApexAgentAll} from '/src/ApexAgentAll.tsx';import '/src/phone/phone.css';
     const f=window.fixture={sent:[],reactions:[],stopped:[],phone:true};f.setPlan=()=>setAssistantComposerField('layout-test','planOn',true);
     const personal={name:'Alfred',hostName:'MacBook Pro with a long destination name',offline:false,
       assistant:{id:'a',name:'Alfred',hostId:'mac',revision:1,allowedFolders:[],tasks:[],messages:[
@@ -19,6 +19,9 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         {id:'m2',role:'assistant',kind:'message',at:Date.now(),text:'I’ll check the changes and let you know what needs attention.\\n\\n## Next steps\\n\\n1. Review the proposed changes.\\n2. Check the tests before merging.\\n3. Report the result clearly.'}]},
       cancelReply:async id=>{f.stopped.push(id)},send:async text=>{f.sent.push(text)},decide:async()=>{},cancel:async()=>{}};
     f.personal=personal;
+    const listeners=new Set();
+    f.backend={onAssistantStream:async fn=>{listeners.add(fn);return ()=>listeners.delete(fn)}};
+    f.stream=text=>listeners.forEach(fn=>fn({assistantId:'a',eventId:'desktop-active',kind:'text',text}));
     f.type=value=>{
       const input=document.querySelector('textarea');
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(input,value);
@@ -31,7 +34,7 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
       f.render();
     };
     const root=createRoot(document.getElementById('root'));
-    f.render=()=>root.render(React.createElement('div',{className:f.phone?'ph-app':''},React.createElement('div',{className:'apex-agent-backdrop'},React.createElement(ApexAgentAll,{embedded:f.embedded,phone:f.phone,phoneTab:f.phoneTab,draftKey:'layout-test',taskContext:f.taskContext,workspaces:[],monitors:[],personal,onReply:async()=>{},onMutate:async()=>{},onSetUp(){},onClose(){},onReact:async(...args)=>f.reactions.push(args),saveAttachment:async(_lane,name)=>'/attachments/'+name}))));
+    f.render=()=>root.render(React.createElement('div',{className:f.phone?'ph-app':f.embedded?'assistant-workspace':''},React.createElement('div',{className:'apex-agent-backdrop'},React.createElement(ApexAgentAll,{voiceBackend:f.embedded?f.backend:undefined,embedded:f.embedded,phone:f.phone,phoneTab:f.phoneTab,draftKey:'layout-test',taskContext:f.taskContext,workspaces:[],monitors:[],personal,onReply:async()=>{},onMutate:async()=>{},onSetUp(){},onClose(){},onReact:async(...args)=>f.reactions.push(args),saveAttachment:async(_lane,name)=>'/attachments/'+name}))));
     f.render();
   </script></body></html>`;
   const server=await createServer({cacheDir:path.join(temp,'cache'),logLevel:'error',server:{port:0},plugins:[{name:'assistant-layout-fixture',configureServer(server){server.middlewares.use('/assistant-layout',async(_req,res)=>{res.setHeader('Content-Type','text/html');res.end(await server.transformIndexHtml('/assistant-layout',html));});}}]});
@@ -442,10 +445,22 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         assert.equal(await run(()=>document.querySelectorAll('.compact-actions').length),0);
         assert.ok(await run(()=>document.querySelectorAll('.message-primary-actions .copy').length)>0);
         await run(()=>{window.fixture.personal.assistant.events=[{id:'desktop-active',source:{kind:'human'},state:'processing'}];window.fixture.render()});
-        await wait(()=>!!document.querySelector('.assistant-reply-progress'));
+        await wait(()=>!!document.querySelector('.working-line .bubble-stop'));
         assert.equal(await run(()=>document.querySelectorAll('.ph-live').length),0);
-        await run(()=>{window.fixture.embedded=true;window.fixture.render()});
-        await wait(()=>!!document.querySelector('.assistant-chat-message .thinking-glyph + .lc-phrase[aria-hidden=true]'));
+        await run(()=>{window.fixture.embedded=true;window.fixture.personal.home={};window.fixture.render()});
+        await wait(()=>!!document.querySelector('.bubble.writing .thinking-glyph + .lc-phrase[aria-hidden=true]'));
+        assert.equal(await run(()=>document.querySelectorAll('form .bubble-stop, .assistant-reply-progress').length),0);
+        await run(()=>{window.fixture.stopButton=document.querySelector('.working-right .bubble-stop');window.fixture.stream('Partial reply')});
+        await wait(()=>document.querySelector('.bubble.writing .draft-text')?.textContent==='Partial reply');
+        assert.equal(await run(()=>document.querySelector('.working-right .bubble-stop')===window.fixture.stopButton),true);
+        assert.equal(await run(()=>getComputedStyle(window.fixture.stopButton).fontSize),'11px');
+        await run(()=>{window.fixture.type('Keep this draft');document.querySelector('.working-right .bubble-stop').click()});
+        await wait(()=>window.fixture.stopped.at(-1)==='desktop-active');
+        await run(()=>document.querySelector('textarea').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true})));
+        assert.deepEqual(await run(()=>window.fixture.stopped.slice(-2)),['desktop-active','desktop-active']);
+        assert.equal(await run(()=>document.querySelector('textarea').value),'Keep this draft');
+        await run(()=>{window.fixture.personal.assistant.events=[];window.fixture.render()});
+        await wait(()=>!document.querySelector('.working-line .bubble-stop'));
         win.destroy();app.exit(0);
       }catch(error){console.error(error.stack);app.exit(1);}});
     `);
