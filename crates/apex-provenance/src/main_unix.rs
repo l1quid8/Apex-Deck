@@ -728,6 +728,45 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The steps `run` takes around a write, at a full list and a disk that fails once.
+    #[test]
+    fn a_full_list_survives_a_failed_save_and_the_retry() {
+        let dir = std::env::temp_dir().join(format!("apex-prov-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = apex_provenance::new_key().unwrap();
+        let claims: std::collections::BTreeMap<_, _> = (0..MAX_CHECKPOINT_CLAIMS).map(|i| (format!("{i:032x}{i:032x}"), 1)).collect();
+        let count = claims.len();
+        let checkpoint = sign(&key, &json!({"domain":DOMAIN,"kind":"checkpoint","generation":1,"claims":claims,"folded":count,"resolved":count,"orphaned":0,"expired":0})).unwrap();
+        let old = serde_json::to_vec(&json!({"version":1,"entries":{},"checkpoint":checkpoint})).unwrap();
+        let mut journal = Journal::open(&old, key.public_key().as_ref()).unwrap();
+        let receipt = journal.issue(501, "/data", message(0, "a"), true).unwrap();
+        journal.claim(501, "/data", &receipt, NONCE).unwrap();
+        journal.finish(501, "/data", &receipt.key, json!({"status":"succeeded"}), true).unwrap();
+        let mut store = store(&dir);
+        store.rewrite(&mut journal, &key).unwrap();
+        journal.committed();
+        let saved = std::fs::read(&store.journal).unwrap();
+
+        let backup = journal.clone();
+        assert!(journal.compact_if_due(&key, 1).unwrap());
+        let path = std::mem::replace(&mut store.journal, dir.join("missing/journal.json"));
+        assert!(store.commit(&mut journal, &key).is_err());
+        journal = backup;
+        store.journal = path;
+        assert_eq!(std::fs::read(&store.journal).unwrap(), saved);
+
+        assert!(journal.compact_if_due(&key, 1).unwrap());
+        store.commit(&mut journal, &key).unwrap();
+        journal.committed();
+        assert!(store.journal_len < saved.len() / 3);
+        let mut reopened = reopen(&store, &key);
+        assert_eq!(serde_json::to_value(&reopened).unwrap(), serde_json::to_value(&journal).unwrap());
+        assert!(reopened.claim(501, "/data", &receipt, NONCE).unwrap_err().contains("already consumed"));
+        assert!(reopened.issue(501, "/data", message(0, "a"), true).unwrap_err().contains("already consumed"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// cargo test --release -p apex-provenance --bin apex-provenance -- --ignored --nocapture
     #[test]
     #[ignore]
