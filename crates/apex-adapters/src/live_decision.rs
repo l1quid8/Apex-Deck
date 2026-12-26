@@ -12,7 +12,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
-use apex_core::computer_live::PLANNED_SCROLL_MAX;
+use apex_core::computer_live::{Verb, PLANNED_SCROLL_MAX};
 pub use apex_core::computer_live::{decode_planned, decode_planned_steps, decode_proposal, Observation, Proposal, ProposalError, Receipt};
 use crate::gateway_sandbox::Isolation;
 use apex_core::{Access, AgentTool, Backend, Participant, ParticipantConfig, ParticipantId, Role, TurnRequest, ViewTurn};
@@ -139,6 +139,8 @@ pub struct Decision {
 pub enum DecisionError {
     Proposal(ProposalError),
     NoKey,
+    /// The program's own sign-in can't be used: missing, run out, or not a subscription.
+    SignIn,
     Timeout,
     Http(u16),
     Transport,
@@ -655,23 +657,22 @@ fn is_loopback_host(rest: &str) -> bool {
 #[derive(Clone, Debug, Default)]
 pub struct SubscriptionTransport {
     path: Option<String>,
-    /// More questions will follow this one: open a session for a later one while this one's answer is carried out.
-    more: bool,
 }
 
 impl SubscriptionTransport {
     pub fn new(path: Option<String>) -> Self {
-        Self { path, more: false }
+        Self { path }
     }
 }
 
 type Opening = tokio::task::JoinHandle<Option<(std::sync::Arc<Isolation>, crate::CliParticipant)>>;
 
 /// A Codex session opened ahead of its question, for this model, PATH and sign-in.
-struct Ahead { model: String, path: Option<String>, login: Login, made: std::time::Instant, opening: Opening }
+struct Ahead { model: String, path: Option<String>, login: Login, made: std::time::SystemTime, opening: Opening }
 impl Ahead {
     fn fits(&self, model: &str, path: &Option<String>, login: Login) -> bool {
-        self.model == model && self.path == *path && self.login == login && self.made.elapsed() < AHEAD_FOR
+        // By the wall clock: `Instant` stands still while the Mac sleeps. If it was set back, this counts as too old.
+        self.model == model && self.path == *path && self.login == login && self.made.elapsed().is_ok_and(|age| age < AHEAD_FOR)
     }
 }
 /// When the Codex sign-in was last written: signing in again, or as someone else, retires a session opened before.
@@ -681,8 +682,10 @@ fn codex_login() -> Login {
         .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".codex")))?;
     std::fs::metadata(home.join("auth.json")).ok()?.modified().ok()
 }
-/// Oldest first.
-static AHEAD: std::sync::Mutex<Vec<Ahead>> = std::sync::Mutex::new(Vec::new());
+/// Oldest first. `None` once the process is ending: nothing opens any more.
+static AHEAD: std::sync::Mutex<Option<Vec<Ahead>>> = std::sync::Mutex::new(Some(Vec::new()));
+/// Held by every private folder still being made and every turn still running: closing waits for those too.
+static BUSY: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 /// Nobody asked anything for this long: the session is closed.
 const AHEAD_FOR: Duration = Duration::from_secs(120);
 /// Codex answers a session's first question only once it has warmed up, some two seconds after it opened (measured on
@@ -694,7 +697,8 @@ const READY: usize = 2;
 pub fn open_ahead(config: &DecisionConfig, path: Option<String>) {
     if config.route != Route::Subscription || subscription_tool_from_origin(&config.base_url) != Some(AgentTool::Codex) { return }
     let Ok(model) = validate_subscription_model(&config.model) else { return };
-    top_up(&mut AHEAD.lock().unwrap(), &model, &path, codex_login(), || {
+    let Some(open) = &mut *AHEAD.lock().unwrap() else { return };
+    top_up(open, &model, &path, codex_login(), || {
         let (model, path) = (model.clone(), path.clone());
         tokio::spawn(async move {
             let isolation = isolate(AgentTool::Codex, &model, path.clone()).await.ok()?;
@@ -703,16 +707,29 @@ pub fn open_ahead(config: &DecisionConfig, path: Option<String>) {
             Some((isolation, participant))
         })
     });
-    tokio::spawn(async {
+    // Not by their age: a clock that is set back meanwhile must not keep them open.
+    let opened = std::time::SystemTime::now();
+    tokio::spawn(async move {
         tokio::time::sleep(AHEAD_FOR).await;
-        AHEAD.lock().unwrap().retain(|a| a.made.elapsed() < AHEAD_FOR || { a.opening.abort(); false });
+        if let Some(open) = &mut *AHEAD.lock().unwrap() { open.retain(|a| a.made > opened || { a.opening.abort(); false }) }
     });
+}
+
+/// The process is about to end, and nothing would drop what waits in `AHEAD`: stop those programs and remove their copies
+/// of the sign-in. Takes two seconds at most.
+pub async fn close_ahead() {
+    let open = AHEAD.lock().unwrap().take().unwrap_or_default();
+    for a in &open { a.opening.abort() }
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        for a in open { drop(a.opening.await) }
+        drop(BUSY.write().await);
+    }).await;
 }
 
 fn top_up(open: &mut Vec<Ahead>, model: &str, path: &Option<String>, login: Login, opening: impl Fn() -> Opening) {
     open.retain(|a| a.fits(model, path, login) || { a.opening.abort(); false });
     while open.len() < READY {
-        open.push(Ahead { model: model.into(), path: path.clone(), login, made: std::time::Instant::now(), opening: opening() });
+        open.push(Ahead { model: model.into(), path: path.clone(), login, made: std::time::SystemTime::now(), opening: opening() });
     }
 }
 
@@ -730,17 +747,19 @@ async fn isolate(tool: AgentTool, model: &str, path: Option<String>) -> Result<s
         return Err(DecisionError::Transport);
     }
     let backend = Backend::Agent { tool, model: Some(model.to_string()) };
-    let isolation = tokio::task::spawn_blocking(move || {
+    // This goes on by itself when nobody waits for it any more, so it holds on until its folder is gone or handed over.
+    let busy = BUSY.read().await;
+    let (isolation, _busy) = tokio::task::spawn_blocking(move || {
         let iso = Isolation::new_with_path_for_agy(&backend, path.as_deref(), false)?;
         if tool == AgentTool::ClaudeCode {
             iso.stage_claude_subscription_auth()?;
         }
         iso.verify_subscription_auth(tool)?;
-        Ok::<_, apex_core::ParticipantError>(iso)
+        Ok::<_, apex_core::ParticipantError>((iso, busy))
     })
     .await
     .map_err(|_| DecisionError::Transport)?
-    .map_err(|_| DecisionError::Transport)?;
+    .map_err(|_| DecisionError::SignIn)?;
     Ok(std::sync::Arc::new(isolation))
 }
 
@@ -763,7 +782,7 @@ fn subscription_participant(tool: AgentTool, model: String, context: crate::Buil
     .with_isolation(isolation)
 }
 
-/// Stops the turn when nobody waits for it any more.
+/// Stops the turn, or the opening of its session, when nobody waits for it any more.
 struct Turn<T>(tokio::task::JoinHandle<T>, bool);
 impl<T> Drop for Turn<T> {
     fn drop(&mut self) { if self.1 { self.0.abort() } }
@@ -918,15 +937,16 @@ impl Transport for SubscriptionTransport {
             let system = body["system"].as_str().ok_or(DecisionError::Transport)?;
             let mut user_content = body["user_text"].as_str().ok_or(DecisionError::Transport)?.to_string();
 
-            let ahead = if tool == AgentTool::Codex {
-                let taken = take_ahead(&mut AHEAD.lock().unwrap(), &model, &path, codex_login());
-                // Already on its way, so waiting for it is never slower than starting over.
-                match taken { Some(a) => a.opening.await.ok().flatten(), None => None }
-            } else { None };
-            let isolation = match &ahead { Some((isolation, _)) => isolation.clone(), None => isolate(tool, &model, path.clone()).await? };
-
+            // Before the sign-in, which isn't to blame when no folder can be made.
             let scratch = create_private_temp_dir()?;
             let _guard = TempDirGuard(scratch.clone());
+
+            let ahead = if tool == AgentTool::Codex {
+                let taken = AHEAD.lock().unwrap().as_mut().and_then(|open| take_ahead(open, &model, &path, codex_login()));
+                // Already on its way, so waiting for it is never slower than starting over.
+                match taken { Some(a) => (&mut Turn(a.opening, true).0).await.ok().flatten(), None => None }
+            } else { None };
+            let isolation = match &ahead { Some((isolation, _)) => isolation.clone(), None => isolate(tool, &model, path.clone()).await? };
 
             // Every subscription CLI takes both pictures (each `Attached image:` line, in order).
             let window = stage_subscription_image(&scratch, &body["image"])?;
@@ -966,17 +986,17 @@ impl Transport for SubscriptionTransport {
             };
             let (tx, mut last) = tokio::sync::mpsc::unbounded_channel();
             let participant = participant.telling(tx);
+            let busy = BUSY.read().await;
             let mut turn = Turn(tokio::spawn(async move {
-                let _guard = _guard;
-                participant.respond(request, &|_| {}).await
+                // Dropped last to first: the program with its sign-in, the pictures, and `_busy` once both are gone.
+                let (_busy, _guard, participant) = (busy, _guard, participant);
+                // Once the answer is handed over nobody waits for the rest, so the turn keeps the time limit itself.
+                tokio::time::timeout(SUBSCRIPTION_TIMEOUT, participant.respond(request, &|_| {})).await.ok()?.ok()
             }), true);
             let text = match answer(&mut turn, &mut last).await {
-                Ok(reply) => reply.map_err(|_| DecisionError::Transport)?.text,
+                Ok(reply) => reply.ok_or(DecisionError::Transport)?.text,
                 Err(whole) => whole.ok_or(DecisionError::Transport)?,
             };
-            if self.more {
-                open_ahead(&DecisionConfig { base_url: base.to_string(), route: Route::Subscription, model, key_name: None }, path);
-            }
             let bytes = text.into_bytes();
             if bytes.len() > MAX_RESPONSE {
                 return Err(DecisionError::Transport);
@@ -1060,8 +1080,11 @@ pub async fn decide_with_path(
     path: Option<String>,
 ) -> Result<Decision, DecisionError> {
     if config.route == Route::Subscription {
-        let transport = SubscriptionTransport { more: request.planned.is_some(), path };
-        return decide_with(&SubscriptionCodec, &transport, config, request, cancel, None).await;
+        let (transport, planned) = (SubscriptionTransport::new(path.clone()), request.planned.is_some());
+        let answer = decide_with(&SubscriptionCodec, &transport, config, request, cancel, None).await;
+        // A session for a later question opens while this answer is carried out.
+        if planned && asks_again(&answer) { open_ahead(config, path) }
+        return answer;
     }
     let key = match &config.key_name {
         Some(name) => Some(crate::keys::lookup(name).ok_or(DecisionError::NoKey)?),
@@ -1073,6 +1096,16 @@ pub async fn decide_with_path(
         Route::Subscription => unreachable!("handled above"),
     };
     decide_with(codec.as_ref(), &ReqwestTransport, config, request, cancel, key).await
+}
+
+/// Whether a planned task has another question after this answer. One that can't be used is asked for again; the verbs
+/// listed end the task or hand it to the person.
+fn asks_again(answer: &Result<Decision, DecisionError>) -> bool {
+    match answer {
+        Ok(step) => !matches!(step.proposal.verb, Verb::Finish { .. } | Verb::Stop { .. } | Verb::Ask { .. } | Verb::AskPerson { .. }
+            | Verb::NotFound { .. } | Verb::Point { .. } | Verb::Inspect { .. }),
+        Err(error) => matches!(error, DecisionError::Proposal(_)),
+    }
 }
 
 #[cfg(test)]
@@ -1671,7 +1704,7 @@ echo "{\"type\":\"result\",\"is_error\":false,\"result\":\"$reply\"}"
         // 1. Missing credentials -> fail closed (never spawns).
         assert_eq!(
             transport.post("subscription://claude_code/subscription", None, &body).await.unwrap_err(),
-            DecisionError::Transport
+            DecisionError::SignIn
         );
         assert!(!spawn_log.exists());
 
@@ -1683,7 +1716,7 @@ echo "{\"type\":\"result\",\"is_error\":false,\"result\":\"$reply\"}"
         .unwrap();
         assert_eq!(
             transport.post("subscription://claude_code/subscription", None, &body).await.unwrap_err(),
-            DecisionError::Transport
+            DecisionError::SignIn
         );
         std::fs::write(
             &creds_path,
@@ -1699,7 +1732,7 @@ echo "{\"type\":\"result\",\"is_error\":false,\"result\":\"$reply\"}"
         .unwrap();
         assert_eq!(
             transport.post("subscription://claude_code/subscription", None, &body).await.unwrap_err(),
-            DecisionError::Transport
+            DecisionError::SignIn
         );
 
         // 3. Valid Claude OAuth subscription login -> succeeds in isolated
@@ -1750,7 +1783,7 @@ echo "{\"type\":\"result\",\"is_error\":false,\"result\":\"$reply\"}"
         std::fs::remove_file(&creds_path).unwrap();
         assert_eq!(
             transport.post("subscription://claude_code/subscription", None, &body).await.unwrap_err(),
-            DecisionError::Transport
+            DecisionError::SignIn
         );
     }
 
@@ -1773,6 +1806,7 @@ echo "{\"type\":\"result\",\"is_error\":false,\"result\":\"$reply\"}"
             }
         }
 
+        let _one = CODEX_HOME.lock().await;
         let dir = create_private_temp_dir().unwrap();
         let _dir_guard = TempDirGuard(dir.clone());
         let bin_dir = dir.join("bin");
@@ -1837,7 +1871,7 @@ done
         // 1. Missing auth file -> fail closed.
         assert_eq!(
             transport.post("subscription://codex/subscription", None, &body).await.unwrap_err(),
-            DecisionError::Transport
+            DecisionError::SignIn
         );
 
         // 2. Staged API-key mode -> fail closed (never returns "api-mode-leaked").
@@ -1852,7 +1886,7 @@ done
         .unwrap();
         assert_eq!(
             transport.post("subscription://codex/subscription", None, &body).await.unwrap_err(),
-            DecisionError::Transport
+            DecisionError::SignIn
         );
 
         // 3. Valid ChatGPT subscription mode (unexpired JWT) -> succeeds with model pin & image.
@@ -1899,7 +1933,7 @@ done
         .unwrap();
         assert_eq!(
             transport.post("subscription://codex/subscription", None, &body).await.unwrap_err(),
-            DecisionError::Transport
+            DecisionError::SignIn
         );
     }
 
@@ -1995,7 +2029,7 @@ done
             write_profile(bad_extra.clone());
             assert_eq!(
                 transport.post("subscription://muse/subscription", None, &body).await.unwrap_err(),
-                DecisionError::Transport,
+                DecisionError::SignIn,
                 "expected Muse profile {bad_extra} to be refused"
             );
         }
@@ -2075,7 +2109,7 @@ exit 12
             std::fs::write(&auth_path, bad).unwrap();
             assert_eq!(
                 transport.post("subscription://grok/subscription", None, &body).await.unwrap_err(),
-                DecisionError::Transport,
+                DecisionError::SignIn,
                 "expected Grok auth {bad} to be refused"
             );
         }
@@ -2158,7 +2192,7 @@ exit 12
         .unwrap();
         assert_eq!(
             transport.post("subscription://gemini/subscription", None, &body).await.unwrap_err(),
-            DecisionError::Transport
+            DecisionError::SignIn
         );
     }
 
@@ -2237,5 +2271,246 @@ exit 12
         open[0].made -= AHEAD_FOR;
         let kept = open[1].opening.id();
         assert_eq!(take_ahead(&mut open, "m", &path, None).unwrap().opening.id(), kept);
+        // The clock was set back since: how long this one has waited is anyone's guess.
+        open[0].made = std::time::SystemTime::now() + AHEAD_FOR;
+        assert!(take_ahead(&mut open, "m", &path, None).is_none());
+    }
+
+    /// `CODEX_HOME` belongs to the whole process, so the tests with a made-up sign-in take turns.
+    #[cfg(unix)]
+    static CODEX_HOME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Codex as a shell script, with a sign-in that is made up. Once it is asked, `turn` sets the answer it will `say`, and
+    /// maybe what it does for the `rest` of the turn.
+    #[cfg(target_os = "macos")]
+    struct FakeCodex { path: Option<String>, home: Option<std::ffi::OsString>, dir: TempDirGuard, _one: tokio::sync::MutexGuard<'static, ()> }
+    #[cfg(target_os = "macos")]
+    impl Drop for FakeCodex {
+        fn drop(&mut self) {
+            *AHEAD.lock().unwrap() = Some(Vec::new());
+            match self.home.take() { Some(home) => std::env::set_var("CODEX_HOME", home), None => std::env::remove_var("CODEX_HOME") }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    async fn fake_codex(turn: &str) -> FakeCodex {
+        use base64::Engine;
+        use std::os::unix::fs::PermissionsExt;
+        let one = CODEX_HOME.lock().await;
+        let dir = create_private_temp_dir().unwrap();
+        let program = dir.join("codex");
+        std::fs::write(&program, r#"#!/bin/sh
+case " $* " in *" mcp list --json "*) echo '[]'; exit 0;; esac
+echo $$ > "$HOME/pid"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) echo '{"id":0,"result":{}}';;
+    *'"mcpServerStatus/list"'*) echo "{\"id\":$id,\"result\":{\"data\":[]}}";;
+    *'"thread/start"'*) echo '{"id":1,"result":{"thread":{"id":"T"}}}';;
+    *'"turn/start"'*)
+      echo "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"u1\"}}}"
+      @TURN@
+      printf '%s\n' "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"T\",\"turnId\":\"u1\",\"item\":{\"type\":\"agentMessage\",\"id\":\"m1\",\"text\":\"$say\",\"phase\":\"final_answer\"}}}"
+      $rest
+      echo '{"method":"turn/completed","params":{"threadId":"T","turn":{"id":"u1","status":"completed"}}}';;
+    *) [ -z "$id" ] || echo "{\"id\":$id,\"result\":{}}";;
+  esac
+done
+"#.replace("@TURN@", turn)).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let day = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 86_400;
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json!({ "exp": day }).to_string());
+        std::fs::write(dir.join("auth.json"), json!({"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":
+            {"access_token":format!("header.{claims}.sig"),"id_token":"id-tok","account_id":"acct-1","refresh_token":"canonical-refresh"}}).to_string()).unwrap();
+        let home = std::env::var_os("CODEX_HOME");
+        std::env::set_var("CODEX_HOME", &dir);
+        FakeCodex { path: Some(format!("{}:/bin:/usr/bin", dir.display())), home, dir: TempDirGuard(dir), _one: one }
+    }
+
+    /// The answer is handed over before the turn is over, and from then on nobody waits for it or can stop it.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_turn_that_stalls_after_its_answer_ends_at_the_time_limit() {
+        let codex = fake_codex(r#"rest='sleep 1000'; say="$$ $HOME $(printf '%s' "$line" | sed -n 's|.*Attached image: \([^"]*\)/observation.png.*|\1|p')""#).await;
+        let body = json!({"system": "offline", "user_text": "offline", "model": "m",
+            "image": {"mime": "image/png", "base64": "iVBORw0KGgpmaXh0dXJl"}});
+        let (_, said) = SubscriptionTransport::new(codex.path.clone())
+            .post("subscription://codex/subscription", None, &body).await.expect("the answer itself came");
+        let said = String::from_utf8(said).unwrap();
+        let [program, home, pictures] = said.split(' ').collect::<Vec<_>>()[..] else { panic!("{said}") };
+        let (program, home, pictures) = (program.parse::<i32>().unwrap(), std::path::Path::new(home), std::path::Path::new(pictures));
+        assert!(home.join(".codex/auth.json").is_file() && pictures.join("observation.png").is_file(), "{said}");
+        tokio::time::pause();
+        tokio::time::advance(SUBSCRIPTION_TIMEOUT).await;
+        for _ in 0..5 { tokio::task::yield_now().await }
+        assert!(!home.exists(), "the copy of the sign-in is gone");
+        assert!(!pictures.exists(), "and so are the pictures of the screen");
+        tokio::time::resume();
+        gone(program).await;
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn gone(program: i32) {
+        for _ in 0..300 {
+            // SAFETY: signal 0 only checks that the process exists.
+            if unsafe { libc::kill(program, 0) } == -1 { return }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the program is still running");
+    }
+
+    #[cfg(target_os = "macos")]
+    fn planned(goal: &str) -> DecisionRequest {
+        let observation = serde_json::from_value(json!({"view": 1, "scene": 1, "app": "Synthetic", "window_title": "Synthetic",
+            "image_size": [100, 100], "elements": [], "image": null, "withheld": null})).unwrap();
+        DecisionRequest { goal: goal.into(), intent_revision: 1, last_receipt: None, observation, allow_image: false,
+            planned: Some(vec![]), desktop: None, desktop_image: None }
+    }
+    #[cfg(target_os = "macos")]
+    fn codex_config() -> DecisionConfig {
+        DecisionConfig { base_url: subscription_origin(AgentTool::Codex), route: Route::Subscription, model: "m".into(), key_name: None }
+    }
+    #[cfg(target_os = "macos")]
+    fn waiting() -> Option<usize> { AHEAD.lock().unwrap().as_ref().map(Vec::len) }
+
+    /// Opening one more after the last answer only starts a program, with a copy of the sign-in, that nobody will use.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_session_opens_early_only_when_another_question_will_follow() {
+        let codex = fake_codex(r#"case "$line" in
+        *THE-LAST-ONE*) say='{\"verb\":\"finish\",\"view\":1,\"refs\":[]}';;
+        *THE-ODD-ONE*) say='{\"verb\":\"dance\",\"view\":1}';;
+        *) say='{\"verb\":\"click\",\"view\":1,\"ref\":\"e1\"}';;
+      esac"#).await;
+        let (config, (_stop, cancel)) = (codex_config(), watch::channel(false));
+        let ask = |goal: &str| decide_with_path(&config, planned(goal), cancel.clone(), codex.path.clone());
+        open_ahead(&config, codex.path.clone());
+        assert_eq!(waiting(), Some(2));
+        assert!(matches!(ask("click it").await.unwrap().proposal.verb, Verb::Click { .. }));
+        assert_eq!(waiting(), Some(2), "one was used, and one more is on its way");
+        assert!(matches!(ask("THE-ODD-ONE").await, Err(DecisionError::Proposal(_))));
+        assert_eq!(waiting(), Some(2), "the same question is asked again");
+        assert!(matches!(ask("THE-LAST-ONE").await.unwrap().proposal.verb, Verb::Finish { .. }));
+        assert_eq!(waiting(), Some(1), "one was used, and that was all");
+        // Nobody asks for that one either.
+        tokio::time::pause();
+        tokio::time::advance(AHEAD_FOR).await;
+        for _ in 0..5 { tokio::task::yield_now().await }
+        assert_eq!(waiting(), Some(0));
+    }
+
+    #[test]
+    fn only_an_answer_that_carries_the_task_on_is_followed_by_a_question() {
+        let after = |answer: &str| asks_again(&decode_planned_steps(answer.as_bytes()).map(|mut steps| Decision {
+            proposal: steps.remove(0), more: steps, usage: Usage::default() }).map_err(DecisionError::Proposal));
+        for on in [r#"{"verb":"click","view":1,"ref":"e1"}"#, r#"{"verb":"switch_window","view":1,"window":"w2"}"#, r#"{"verb":"wait","view":1,"seconds":2}"#,
+            r#"{"view":1,"steps":[{"verb":"click","ref":"e1"},{"verb":"press_key","keys":"return"}]}"#, "not a step"] {
+            assert!(after(on), "{on}");
+        }
+        for over in [r#"{"verb":"finish","view":1,"refs":[]}"#, r#"{"verb":"stop","view":1,"reason":"unsafe"}"#,
+            r#"{"verb":"ask","view":1,"question":"Which one?"}"#, r#"{"verb":"ask","view":1,"reason":"needs_value","candidates":[]}"#,
+            r#"{"verb":"not_found","view":1,"what":"a file"}"#, r#"{"verb":"point","view":1,"ref":"e1"}"#, r#"{"verb":"inspect","view":1,"ref":"e1"}"#] {
+            assert!(decode_planned_steps(over.as_bytes()).is_ok() && !after(over), "{over}");
+        }
+        for lost in [DecisionError::Transport, DecisionError::Timeout, DecisionError::Cancelled] { assert!(!asks_again(&Err(lost))) }
+    }
+
+    /// The private folders of this process's sessions that look like this.
+    #[cfg(target_os = "macos")]
+    fn folders(like: impl Fn(&std::path::Path) -> bool) -> Vec<std::path::PathBuf> {
+        let ours = format!("apex-vision-{}-", std::process::id());
+        let mut found: Vec<_> = std::fs::read_dir(std::env::temp_dir()).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&ours)).map(|e| e.path()).filter(|dir| like(dir)).collect();
+        found.sort();
+        found
+    }
+
+    /// A process that ends drops nothing that is in a static, and nothing it no longer waits for.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closing_leaves_no_program_and_no_copy_of_the_sign_in() {
+        let codex = fake_codex(r#"rest='sleep 0.5'; say='{\"verb\":\"click\",\"view\":1,\"ref\":\"e1\"}'"#).await;
+        // Only this test has a made-up sign-in now, so every copy is its own.
+        let copies = || folders(|dir| dir.join("home/.codex/auth.json").exists());
+        let (config, (_stop, cancel)) = (codex_config(), watch::channel(false));
+        open_ahead(&config, codex.path.clone());
+        decide_with_path(&config, planned("click it"), cancel, codex.path.clone()).await.unwrap();
+        // One turn is not quite over, one session waits and the next is on its way.
+        let programs: Vec<i32> = copies().iter().filter_map(|dir| std::fs::read_to_string(dir.join("home/pid")).ok()?.trim().parse().ok()).collect();
+        assert!(programs.len() >= 2, "{programs:?}");
+        close_ahead().await;
+        assert_eq!(copies(), Vec::<std::path::PathBuf>::new());
+        for program in programs { gone(program).await }
+        open_ahead(&config, codex.path.clone());
+        assert_eq!(waiting(), None, "nothing opens in a process that is ending");
+    }
+
+    /// A private folder is made on a thread of its own, which can't be stopped halfway.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn closing_waits_for_a_folder_still_being_made_but_not_for_long() {
+        let codex = fake_codex("").await;
+        // Reading this sign-in takes as long as the test holds it.
+        let login = codex.dir.0.join("auth.json");
+        std::fs::remove_file(&login).unwrap();
+        assert!(std::process::Command::new("/usr/bin/mkfifo").arg(&login).status().unwrap().success());
+        let held = std::fs::OpenOptions::new().read(true).write(true).open(&login).unwrap();
+        // The next thing to be written once the sign-in is in place.
+        let being_made = || folders(|dir| dir.join("work/.git").exists() && !dir.join("config/grok/config.toml").exists());
+        open_ahead(&codex_config(), codex.path.clone());
+        for _ in 0..1_000 {
+            if being_made().len() >= READY { break }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let closing = tokio::spawn(close_ahead());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!closing.is_finished());
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(1), closing).await.expect("the service still ends in time").unwrap();
+        let ours = being_made();
+        assert!(ours.len() >= READY, "{ours:?}");
+
+        let closing = tokio::spawn(close_ahead());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!closing.is_finished());
+        std::fs::remove_file(&login).unwrap();
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(1), closing).await.expect("both are done").unwrap();
+        assert!(ours.iter().all(|dir| !dir.exists()), "{ours:?}");
+    }
+
+    /// Stop, or the service ending, drops the question. The session it was waiting for is in no list any more.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_question_given_up_stops_the_session_it_waited_for() {
+        let codex = fake_codex("").await;
+        let opening = tokio::spawn(std::future::pending());
+        let session = opening.abort_handle();
+        *AHEAD.lock().unwrap() = Some(vec![Ahead { model: "m".into(), path: codex.path.clone(), login: codex_login(), made: std::time::SystemTime::now(), opening }]);
+        let body = json!({"system": "offline", "user_text": "offline", "model": "m", "image": null});
+        let asked = SubscriptionTransport::new(codex.path.clone());
+        assert!(tokio::time::timeout(Duration::from_millis(50), asked.post("subscription://codex/subscription", None, &body)).await.is_err());
+        assert_eq!(waiting(), Some(0));
+        tokio::task::yield_now().await;
+        assert!(session.is_finished());
+    }
+
+    /// "Sign in again" would be the wrong advice when it is the temporary folder that can't be used. That folder is the
+    /// whole process's, so another one asks.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_missing_temporary_folder_is_not_a_refused_sign_in() {
+        if std::env::var_os("TMPDIR").is_none_or(|temp| temp != "/nonexistent") {
+            let asked = std::process::Command::new(std::env::current_exe().unwrap()).env("TMPDIR", "/nonexistent")
+                .args(["--exact", "live_decision::tests::a_missing_temporary_folder_is_not_a_refused_sign_in"]).output().unwrap();
+            let said = String::from_utf8_lossy(&asked.stdout);
+            assert!(asked.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let body = json!({"system": "offline", "user_text": "offline", "model": "m", "image": null});
+        assert_eq!(SubscriptionTransport::new(None).post("subscription://codex/subscription", None, &body).await.unwrap_err(), DecisionError::Transport);
     }
 }

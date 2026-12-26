@@ -40,4 +40,4 @@ keyring = { version = "3", features = ["apple-native"] }
 
 [dev-dependencies]
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
