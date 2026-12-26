@@ -1,4 +1,4 @@
-# Scratch, never merged: runs the Mac helper's whole test suite, which the normal checks only compile.
+# Scratch, never merged: runs the Mac helper's whole test suite, which the normal checks only compile. Run 4.
 name: measure-apexdriver-helper
 on: { push: { branches: [measure/apexdriver-helper] } }
 permissions: { contents: read }
