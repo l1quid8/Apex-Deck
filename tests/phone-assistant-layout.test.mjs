@@ -809,7 +809,7 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         win.destroy();app.exit(0);
       }catch(error){console.error(error.stack);app.exit(1);}});
     `);
-    const result=await runElectronScenario(electron,main,temp,{attempts:1});
-    assert.equal(result.code,0,result.output);
+    const result=await runElectronScenario(electron,main,temp,{attempts:1, timeoutMs:process.platform==='win32'?150000:60000});
+    assert.equal(result.code,0,result.output || (result.code === null ? 'Electron did not finish before the scenario timeout' : 'Electron exited without a result'));
   }finally{await server.close();fs.rmSync(temp,{recursive:true,force:true});}
 });
