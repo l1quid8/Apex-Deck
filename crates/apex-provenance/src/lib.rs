@@ -839,6 +839,7 @@ pub fn protected(name: &str) -> bool {
             | "personal_admin_undo"
             | "personal_ship"
             | "personal_decide"
+            | "personal_decide_checked"
             | "personal_decide_always"
             | "room_post"
             | "room_post_to"
@@ -871,6 +872,7 @@ pub fn protected(name: &str) -> bool {
             | "personal_machine_allow"
             | "personal_pause"
             | "personal_cancel"
+            | "personal_cancel_checked"
             | "personal_task_lifecycle"
             | "project_task_lifecycle"
             | "personal_todo"
@@ -968,7 +970,7 @@ fn stored_command_key(uid: u32, data_dir: &str, command: &Value) -> Result<Strin
     let id = if name.starts_with("room_")
         || !matches!(
             name,
-            "assistant_message" | "personal_send" | "personal_send_checked" | "personal_decide" | "personal_decide_always" | "assistant_task_action" | "personal_handoff_select" | "personal_handoff_control"
+            "assistant_message" | "personal_send" | "personal_send_checked" | "personal_decide" | "personal_decide_checked" | "personal_decide_always" | "assistant_task_action" | "personal_handoff_select" | "personal_handoff_control"
         ) {
         json!(command["provenanceRequestId"]
             .as_str()

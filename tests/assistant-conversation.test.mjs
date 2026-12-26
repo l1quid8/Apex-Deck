@@ -200,3 +200,25 @@ test('retained chat applies one deletion and conversation boundary to saved and 
   assert.deepEqual(retainedConversationMessages(snapshot, 0, [{...job('old'), revision:3}]), []);
   assert.deepEqual(retainedConversationMessages(snapshot, 0, [{...job('old'), revision:5}]), snapshot.messages);
 });
+
+test('the grouped chat projection retains one final and never revives cleared or removed work', () => {
+  const parent = { ...task, id: 'parent', kind: 'goal', fromEvent: 'ask', createdAt: 2, receipts: [] };
+  const child = { ...task, id: 'command', parent: 'parent', fromEvent: 'ask', createdAt: 2 };
+  const helper = { ...child, id: 'helper', kind: 'helper' };
+  const human = { id: 'ask-msg', eventId: 'ask', at: 1, role: 'human', kind: 'chat', text: 'Compare these.' };
+  const progress = { ...update, eventId: 'ask', taskId: 'parent', kind: 'progress' };
+  const answer = { ...result, taskId: 'parent', eventId: 'ask', kind: 'chat', text: 'The second option is cheaper.' };
+  const entries = [human, progress, { ...result, id: 'raw', taskId: 'command' }, answer];
+  assert.deepEqual(assistantConversationMessages(entries, [parent, child, helper], 0, [], true), [human, answer]);
+  assert.deepEqual(assistantConversationMessages(entries, [parent, child, helper], 4, [], true), [human]);
+  assert.deepEqual(assistantConversationMessages([human, progress], [], 0, [], true), [human]);
+});
+
+test('cancelled work reports a late receipt and interrupted cancellation honestly', () => {
+  for (const [phase, expected] of [['attempted', /Waiting for confirmation/], ['uncertain', /restarted/], ['verified', /finished before/], ['failed', /Task cancelled/]]) {
+    const stopped = { ...task, status: 'cancelled', receipts: [{ ...receipt, phase, finishedAt: phase === 'attempted' ? undefined : 9 }] };
+    const [row] = assistantConversationMessages([update], [stopped], 0, [], true);
+    assert.match(row.text, expected);
+    assert.notEqual(row.taskProgress, 'active');
+  }
+});

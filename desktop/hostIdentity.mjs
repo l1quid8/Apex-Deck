@@ -1,6 +1,8 @@
 import { validHost } from './hosts.mjs';
 
 const pairedAlfredCommands = new Map([
+  ['personal_decide_checked', 'alfred_task_controls_v1'],
+  ['personal_cancel_checked', 'alfred_task_controls_v1'],
   ['personal_send_checked', 'alfred_delivery_v1'],
   ['personal_machine_copy', 'alfred_machine_v2'],
 ]);

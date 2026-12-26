@@ -95,6 +95,69 @@ mod device_access_updates {
     }
 
     #[tokio::test]
+    async fn paired_task_controls_recheck_device_and_bind_the_current_task() {
+        use apex_host::personal_worker::{ReasonOut, WorkerTools};
+        let (mut daemon, data, _, folder) = fixture(true, Ok(()));
+        let host = crate::identity::host_id(&data.0).unwrap();
+        Arc::get_mut(&mut daemon).unwrap().host_id = host.clone();
+        let phone_id = add(&daemon, 77);
+        let desktop_id = add(&daemon, 78);
+        let (mut phone, session) = connect_device(&daemon, &phone_id, 1 << 17);
+        let (mut desktop, _session) = connect_device(&daemon, &desktop_id, 1 << 17);
+        for client in [&mut phone, &mut desktop] {
+            let welcome = client.hello().await;
+            assert_eq!(welcome["ok"]["access"]["tier"], "full");
+            assert!(welcome["ok"]["capabilities"].as_array().unwrap().contains(&json!("alfred_task_controls_v1")));
+        }
+        let profile = json!({"id":"alfred","display_name":"Alfred","access":"ask",
+            "backend":{"kind":"agent","tool":"codex","model":null}});
+        phone.send(json!({"id":1,"cmd":"personal_create","args":{"name":"Alfred","folder":folder,"profile":profile}})).await;
+        let created = phone.until_reply(1).await.pop().unwrap();
+        let id = created["ok"]["id"].as_str().unwrap();
+        phone.send(json!({"id":2,"cmd":"personal_send","args":{"assistantId":id,"text":"Save a draft.","requestId":"phone:send"}})).await;
+        let accepted = phone.until_reply(2).await.pop().unwrap();
+        assert!(accepted.get("ok").is_some(), "{accepted}");
+        let tools = WorkerTools {
+            reason: Arc::new(|_,_,_| Box::pin(async { Ok(ReasonOut::text(r#"{"reply":"Review the draft.","task":{"goal":"Save a draft","argv":["write-draft","note.txt"]}}"#)) })),
+            execute: Arc::new(|_,_| panic!("Cancelled work must never run")),
+            tool: Arc::new(|_| Some(false)),
+        };
+        assert!(daemon.host.personal_step(&tools).await.unwrap());
+        let task = daemon.host.personal_get(id).unwrap().tasks.remove(0);
+        let decision = task.decision.unwrap();
+        let mut args = json!({"expectedHostId":host,"assistantId":id,"requestId":"phone:approve","decisionId":decision.id,
+            "subject":{"kind":"task","taskId":task.id},"expectedOpenedAt":decision.opened_at,"paramsHash":decision.params_hash,"approve":true});
+        phone.send(json!({"id":3,"cmd":"personal_decide_checked","args":args})).await;
+        let accepted = phone.until_reply(3).await.pop().unwrap();
+        let queued = &accepted["ok"]["assistant"]["tasks"][0];
+        assert_eq!(queued["status"], "queued", "{accepted}");
+        args["requestId"] = json!("desktop:reply");
+        args["approve"] = json!(false);
+        desktop.send(json!({"id":1,"cmd":"personal_decide_checked","args":args})).await;
+        assert!(desktop.until_reply(1).await.pop().unwrap().get("err").is_some());
+        let cancel = json!({"id":2,"cmd":"personal_cancel_checked","args":{
+            "expectedHostId":host,"assistantId":id,"requestId":"desktop:cancel","taskId":task.id,
+            "expectedFromEvent":task.from_event,"expectedUpdatedAt":queued["updatedAt"]}});
+        let mut token = connect_to(&daemon, Trust::Token);
+        token.send(json!({"id":0,"cmd":"hello","args":{"protocol":1,"token":"secret"}})).await;
+        assert!(token.next().await.unwrap().get("ok").is_some());
+        for frame in [cancel.clone(), json!({"id":2,"cmd":"personal_decide_checked","args":args})] {
+            token.send(frame).await;
+            let refused = token.until_reply(2).await.pop().unwrap();
+            assert!(refused["err"].as_str().is_some_and(|s| s.contains("Pair this device")), "{refused}");
+        }
+        daemon.devices.revoke(&phone_id).unwrap();
+        assert_eq!(ended_within(session, Duration::from_secs(1)).await, Ended::Revoked);
+        let command = Command::from_json(json!({"cmd":cancel["cmd"],"args":cancel["args"]})).unwrap();
+        assert!(daemon.authorize_linux_device(&phone_id, &command).is_err());
+        assert!(daemon.authorize_linux_device(&desktop_id, &command).is_ok());
+        desktop.send(cancel).await;
+        let stopped = desktop.until_reply(2).await.pop().unwrap();
+        assert_eq!(stopped["ok"]["assistant"]["tasks"][0]["status"], "cancelled", "{stopped}");
+        assert!(!daemon.host.personal_step(&tools).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn linux_device_can_lower_access() {
         let (daemon, _data, bot, folder) = fixture(true, Ok(()));
         let phone = add(&daemon, 75);

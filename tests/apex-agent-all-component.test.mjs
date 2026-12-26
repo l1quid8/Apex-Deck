@@ -1,3 +1,4 @@
+import { cancellationPending, operationArguments } from '../src/alfred/taskControls.ts';
 import { DEFAULT_THINKING_INDICATOR } from '../src/thinkingMotion.ts';
 import { observeDesignContext, captureDesignContext, publishDesignContext } from '../src/designContext.ts';
 import { historyHookFor } from './helpers/composer-history-hook.mjs';
@@ -73,7 +74,7 @@ function harness(props, { effects = false, voice = {} } = {}) {
     const settings = readVoiceSettings(input.settings);
     return { settings, candidates: [], slot: { live: false, look: settings.look }, hint: undefined, who: () => undefined, ...voice };
   };
-  const bindings = { observeDesignContext, captureDesignContext, HandoffPillView: HandoffPillStub, HandoffDraftView: HandoffDraftStub, HandoffTaskQuestion: HandoffQuestionStub, HandoffControlConfirmationView: () => null, useShipOffers: () => ({ offers: [], refresh() {} }), ShipOfferCard: () => null, projectTaskKey, useComposerHistory: historyHookFor(hooks), assistantHistoryTexts, PersonalTaskTiming: () => null, retainedConversationMessages, PersonalAlwaysPermission: () => null, assistantComposerDraftFor, useAssistantComposerDraftState: draftHookFor(hooks), React, Markdown: MarkdownStub, LegacyBadge: LegacyBadgeStub, ...hooks, mergeProjectConversations, replyTarget, laneMentions, mentionedLane, mentionsAll, withoutLaneMentions, PersonalPanels: PersonalPanelsStub, PersonalCall: PersonalCallStub, TaskViewContext, personalTaskGroup, personalTaskKey, ApexAgentMessageActions: ApexAgentMessageActionsStub, ApexAgentReplyQuote: ApexAgentReplyQuoteStub, ApexAgentComposerTools: ApexAgentComposerToolsStub, findTrigger, mentionFor, parseComposer, assistantDisplayName, formatApexAgentQuote, messageStateKey, retryMessageText, LandingTexture: LandingTextureStub, useAssistantVoice, composerButton, withTldr, ThreadComposerBox, ComposerModeControls, VoiceCallBar: VoiceCallBarStub, VoiceCallControls: VoiceCallControlsStub, VoiceCallCapsule: VoiceCallCapsuleStub, VoiceSessionStrip: VoiceSessionStripStub, createPortal: children => children };
+  const bindings = { cancellationPending, operationArguments, observeDesignContext, captureDesignContext, HandoffPillView: HandoffPillStub, HandoffDraftView: HandoffDraftStub, HandoffTaskQuestion: HandoffQuestionStub, HandoffControlConfirmationView: () => null, useShipOffers: () => ({ offers: [], refresh() {} }), ShipOfferCard: () => null, projectTaskKey, useComposerHistory: historyHookFor(hooks), assistantHistoryTexts, PersonalTaskTiming: () => null, retainedConversationMessages, PersonalAlwaysPermission: () => null, assistantComposerDraftFor, useAssistantComposerDraftState: draftHookFor(hooks), React, Markdown: MarkdownStub, LegacyBadge: LegacyBadgeStub, ...hooks, mergeProjectConversations, replyTarget, laneMentions, mentionedLane, mentionsAll, withoutLaneMentions, PersonalPanels: PersonalPanelsStub, PersonalCall: PersonalCallStub, TaskViewContext, personalTaskGroup, personalTaskKey, ApexAgentMessageActions: ApexAgentMessageActionsStub, ApexAgentReplyQuote: ApexAgentReplyQuoteStub, ApexAgentComposerTools: ApexAgentComposerToolsStub, findTrigger, mentionFor, parseComposer, assistantDisplayName, formatApexAgentQuote, messageStateKey, retryMessageText, LandingTexture: LandingTextureStub, useAssistantVoice, composerButton, withTldr, ThreadComposerBox, ComposerModeControls, VoiceCallBar: VoiceCallBarStub, VoiceCallControls: VoiceCallControlsStub, VoiceCallCapsule: VoiceCallCapsuleStub, VoiceSessionStrip: VoiceSessionStripStub, createPortal: children => children };
   Object.assign(bindings, { PhoneComposerRow: 'phone-composer-row', PhoneHandset: 'phone-handset', CompactMenu: 'compact-menu', ArrowUp: 'arrow-up', Plan: 'plan-icon', Bell: 'bell-icon', Clock: 'clock-icon', Coins: 'coins-icon', useSuggestionsMode: () => ({ mode: null }), getSpeech, mergeDictatedDraft });
   Object.assign(bindings, { AlfredProvider: 'alfred-provider', AssistantWorkspaceAvatar: 'assistant-avatar', workspaceAvatarLook: () => ({look:{color:'#123456'}}), DEFAULT_THINKING_INDICATOR, WorkingReplyActions: 'working-reply-actions', ParticleActivity: 'particle-activity' });
   bindings.MachineWaiting = 'machine-waiting';
@@ -1659,5 +1660,47 @@ test('handoff start bubble renders markdown bold title instead of literal asteri
     const pill = find(attached, n => n.type === HandoffPillStub);
     assert.ok(pill, 'expected HandoffPillView');
     assert.equal(pill.props.sentence, '', 'pill must not repeat raw markdown text');
+  }
+});
+
+test('Mac and phone both answer an exact operation in chat and cancel the separate parent task', async () => {
+  for (const surface of [{ embedded: true }, { phone: true, phoneTab: true }]) {
+    const parent = { id: 'pt-2', kind: 'goal', fromEvent: 'pe-1', goal: 'Check both reports', completionCriteria: [],
+      targetHost: 'vps', status: 'waiting', wait: { kind: 'children', taskIds: ['pt-1', 'pt-3'] }, receipts: [],
+      updatedAt: 4, lastUpdate: '1 of 2 steps finished. Waiting for your decision.' };
+    const command = { ...personalTask('needsYou'), fromEvent: 'pe-1', parent: parent.id,
+      operation: { ...operation, argv: ['cat', 'backup note.txt'], plan: { timeoutMs: 4000 } } };
+    const messages = [
+      { ...pm('pm-1', 'human', 'chat', 1, 'Check both reports'), eventId: 'pe-1' },
+      pm('pm-2', 'system', 'approval', 2, 'Review the file', command.id),
+      pm('pm-3', 'system', 'progress', 3, 'Working.', parent.id),
+    ];
+    const { lane, calls } = personalLane([command, parent], messages, { taskControls: true });
+    const render = () => harness({ ...surface, personal: lane, workspaces: [], monitors: [] }).render();
+    const tree = render();
+    const details = find(tree, n => n.type === 'details' && n.props?.className === 'dot-details');
+    assert.match(textOf(details), /host\.command/);
+    assert.match(textOf(details), /cat "backup note\.txt"/);
+    assert.match(textOf(details), /apex-terminal · vps/);
+    assert.match(textOf(details), /4 seconds/);
+    assert.match(textOf(tree), /1 of 2 steps finished/);
+    const button = (tree, label) => find(tree, n => n.type === 'button' && textOf(n) === label);
+    button(tree, 'Allow once').props.onClick();
+    assert.deepEqual(calls.at(-1), ['decide', 'pd-1', 'sha256:abc', true]);
+    command.status = 'running';
+    command.decision.status = 'approved';
+    const answered = render();
+    assert.equal(button(answered, 'Allow once'), null);
+    assert.equal(button(answered, 'Decline'), null);
+    assert.match(textOf(answered), /Approved\./);
+    button(answered, 'Cancel task').props.onClick();
+    assert.deepEqual(calls.at(-1), ['cancel', parent.id]);
+    command.status = parent.status = 'cancelled';
+    command.receipts = [{ phase: 'attempted', opId: 'one', startedAt: 5 }];
+    const stopping = render();
+    assert.match(textOf(stopping), /Waiting for confirmation/);
+    assert.equal(button(stopping, 'Cancel task'), null);
+    command.receipts[0] = { phase: 'failed', finishedAt: 7 };
+    assert.match(textOf(render()), /Task cancelled/);
   }
 });

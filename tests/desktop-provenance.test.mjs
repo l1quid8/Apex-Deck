@@ -61,6 +61,8 @@ test('approval grants, permission edits, trash and action labels bind exact sign
   assert.ok(mod.protectedCommands.has('computer_set_app_prompts'));
   assert.equal(mod.needsAttestation('computer_set_app_prompts',false),true);
   const frames=[
+    {id:29,cmd:'personal_decide_checked',args:{expectedHostId:'home',assistantId:'alfred',requestId:'answer-1',subject:{kind:'task',taskId:'task-1'},decisionId:'decision-1',paramsHash:'params-hash',expectedOpenedAt:7,approve:true}},
+    {id:30,cmd:'personal_cancel_checked',args:{expectedHostId:'home',assistantId:'alfred',requestId:'cancel-1',taskId:'task-1',expectedFromEvent:'event-1',expectedUpdatedAt:8}},
     {id:31,cmd:'personal_decide_always',args:{assistantId:'alfred',requestId:'approval-request',decisionId:'decision-1',paramsHash:'params-hash',expectedRevision:7,capability:'commandRun',scope:{kind:'project',host:'mac',cwd:'/project'}}},
     {id:32,cmd:'personal_permission_set',args:{assistantId:'alfred',expectedRevision:8,capability:'commandRun',scope:{kind:'allProjects'},mode:'always',delegate:false}},
     {id:33,cmd:'room_set_trashed',args:{id:'thread-1',trashed:true}},
@@ -82,7 +84,7 @@ test('approval grants, permission edits, trash and action labels bind exact sign
     assert.equal(result.cmd,'provenance_execute',`${frame.cmd} must be attested`);
     assert.equal(result.id,frame.id);
     assert.equal(issued.cmd,frame.cmd);assert.deepEqual(issued.args,frame.args);
-    if(frame.cmd==='personal_decide_always') assert.equal(issued.provenanceRequestId,undefined,'atomic approval retries use the original requestId');
+    if(['personal_decide_always','personal_decide_checked'].includes(frame.cmd)) assert.equal(issued.provenanceRequestId,undefined,'atomic approval retries use the original requestId');
     else assert.match(issued.provenanceRequestId,/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
     assert.deepEqual(JSON.parse(result.args.receipt.payload).receipt.command,issued);
     await assert.rejects(mod.attestFrame(frame,{dataDir:'/data',uid:501,publicKey:raw,issue:async request=>response({...request.command,args:{...request.command.args,expectedRevision:99}})}),/Receipt does not match/);

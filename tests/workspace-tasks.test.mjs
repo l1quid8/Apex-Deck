@@ -219,3 +219,12 @@ test('cancelled schedules remain locked while their generated task has an unfini
 test('task search includes authoritative reported results',()=>{
  const p=project();const rows=collectWorkspaceTasks([],[source(p,[task('result',p,{status:'done',result:'Unique result excerpt'})])]);assert.equal(filterWorkspaceTasks(rows,{query:'unique result'}).length,1);
 });
+
+test('a cancelled goal and its running child remain active until the receipt closes', () => {
+  const parent = { id:'p', kind:'goal', status:'cancelled', goal:'Report', updatedAt:10, receipts:[] };
+  const step = { id:'s', parent:'p', status:'cancelled', goal:'Read', updatedAt:10, receipts:[{ phase:'attempted' }] };
+  const rows = () => collectWorkspaceTasks([personal(assistant(), { tasks:[parent, step] })], []);
+  assert.ok(rows().every(row => row.group === 'working' && row.status === 'cancelling' && row.purgeBlocked));
+  step.receipts[0] = { phase:'failed', finishedAt:12 };
+  assert.ok(rows().every(row => row.group === 'done' && row.status === 'cancelled' && !row.purgeBlocked));
+});

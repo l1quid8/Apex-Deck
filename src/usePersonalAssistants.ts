@@ -1,6 +1,7 @@
 import { AlfredOutbox, DELIVERY_CAPABILITY, type DeliveryControls, type QueuedShares } from "./alfred/delivery.ts";
 import { watchConversation } from "./alfred/watchConversation.ts";
 import { loadSharedOwner, saveSharedOwner, sameAssistant, type DeviceStorage, type SharedOwner } from "./alfred/sharedOwner.ts";
+import { checkedCancellation, checkedDecision } from "./alfred/taskControls.ts";
 import { isPushAvailable, phonePlatform } from "./phone/capabilities.ts";
 import { readAlfredQuestion, readNotificationChoice } from "./phone/alfredQuestion.ts";
 import { stageDesignContext, type CapturedDesign } from "./designContext.ts";
@@ -26,8 +27,8 @@ import type { PersonalViewContext } from "./assistantViewContext.ts";
 const digitsOnly = (value: string) => value.replace(/[^0-9+]/g, '');
 
 type AssistantMutation =
-  | "personal_archive" | "personal_cancel" | "personal_configure"
-  | "personal_conversation_new" | "personal_decide" | "personal_decide_always"
+  | "personal_archive" | "personal_cancel" | "personal_cancel_checked" | "personal_configure"
+  | "personal_conversation_new" | "personal_decide" | "personal_decide_checked" | "personal_decide_always"
   | "personal_machine_unlink" | "personal_memory_add" | "personal_memory_correct"
   | "personal_memory_forget" | "personal_notices_seen" | "personal_pause"
   | "personal_permission_set" | "personal_react" | "personal_reply_cancel"
@@ -506,6 +507,20 @@ export class PersonalAssistantsCollection {
     const sendProblem = this.sendProblem(row);
     const call = <T,>(...request: HostCommandArgs): Promise<T> => { need(); return route.call<T>(...request); };
     const attachment = async (work: () => Promise<string>) => { need(); const result = await work(); if (this.rows.get(key)?.epoch !== epoch) throw new Error("The attachment's assistant was removed while saving."); return result; };
+    const taskControls = route.supports?.("alfred_task_controls_v1") === true;
+    const actOnTask = async (send: () => Promise<void>) => {
+      try {
+        need();
+        if (route.supports?.("alfred_task_controls_v1") !== true) throw new Error("Reconnect and review the current task.");
+        await send();
+      } catch (error) {
+        void this.refresh();
+        throw error;
+      }
+    };
+    const decide = (decisionId: string, paramsHash: string, approve: boolean) => taskControls
+      ? actOnTask(() => after("personal_decide_checked", { requestId: request(), ...checkedDecision(row.assistant, decisionId, paramsHash, approve) }))
+      : after("personal_decide", { requestId: request(), decisionId, paramsHash, approve });
     const expectedMemoryRevision = row.assistant.revision;
     const memoryRevision = () => route.supports?.(PROJECT_MEMORY_CAPABILITY) === true ? { expectedRevision: expectedMemoryRevision } : {};
     const projectMemory = route.supports?.(PROJECT_MEMORY_CAPABILITY) !== true ? undefined : createProjectMemoryClient({
@@ -639,8 +654,10 @@ export class PersonalAssistantsCollection {
         if(result.decisionId!==decisionId||result.paramsHash!==paramsHash)throw new Error("The host returned a different approval.");return result;
       },
       decideAlways: route.supports?.("assistant_approval_grants_v1") !== true ? undefined : (options,scope) => after("personal_decide_always",{requestId:request(),decisionId:options.decisionId,paramsHash:options.paramsHash,expectedRevision:options.permissionRevision,capability:options.capability,scope}),
-      decide: (decisionId, paramsHash, approve) => after("personal_decide", { requestId: request(), decisionId, paramsHash, approve }),
-      cancel: taskId => after("personal_cancel", { requestId: request(), taskId }),
+      taskControls, decide,
+      cancel: taskId => taskControls
+        ? actOnTask(() => after("personal_cancel_checked", { requestId: request(), ...checkedCancellation(row.assistant, taskId) }))
+        : after("personal_cancel", { requestId: request(), taskId }),
       pause: paused => after("personal_pause", { requestId: request(), paused }),
       newConversation: () => after("personal_conversation_new", {}),
       configure: settings => { this.legacySettings(settings); return after("personal_configure", { settings }); },
@@ -667,7 +684,7 @@ export class PersonalAssistantsCollection {
       answerNeed: route.supports?.("alfred_home_v1") !== true ? undefined : async (item, answer) => {
         if (item.from === "alfred") {
           if (!("approve" in answer)) throw new Error("This one only takes yes or no.");
-          return after("personal_decide", { requestId: request(), decisionId: item.decisionId, paramsHash: item.paramsHash, approve: answer.approve });
+          return decide(item.decisionId, item.paramsHash, answer.approve);
         }
         if (item.from === "waiting") throw new Error("Open the thread to answer this one.");
         const thread = item.threadId, ask = item.need;

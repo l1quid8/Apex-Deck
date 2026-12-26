@@ -242,6 +242,10 @@ pub enum Command {
         capability: crate::personal::permissions::Capability,
         scope: crate::personal::permissions::Scope,
     },
+    PersonalDecideChecked {
+        #[serde(flatten)]
+        input: crate::personal::controls::CheckedDecision,
+    },
     PersonalDecide {
         assistant_id: String,
         request_id: String,
@@ -267,6 +271,10 @@ pub enum Command {
         assistant_id: String,
         request_id: String,
         event_id: String,
+    },
+    PersonalCancelChecked {
+        #[serde(flatten)]
+        input: crate::personal::controls::CheckedCancellation,
     },
     PersonalCancel {
         assistant_id: String,
@@ -1663,12 +1671,14 @@ impl Command {
             | PersonalSend { .. }
             | PersonalSendChecked { .. }
             | PersonalDecideAlways { .. }
+            | PersonalDecideChecked { .. }
             | PersonalDecide { .. }
             | PersonalTransfer { .. }
             | PersonalArchive { .. }
             | PersonalTaskLifecycle { .. }
             | PersonalTodo { .. }
             | PersonalReplyCancel { .. }
+            | PersonalCancelChecked { .. }
             | PersonalCancel { .. }
             | PersonalPause { .. }
             | PersonalScheduleCancel { .. }
@@ -2558,6 +2568,7 @@ impl Host {
                 capability,
                 scope,
             )?),
+            PersonalDecideChecked { input } => reply(self.personal_decide_checked(input)?),
             PersonalDecide {
                 assistant_id,
                 request_id,
@@ -2585,6 +2596,7 @@ impl Host {
                 request_id,
                 event_id,
             } => reply(self.personal_reply_cancel(&assistant_id, &request_id, &event_id)?),
+            PersonalCancelChecked { input } => reply(self.personal_cancel_checked(input)?),
             PersonalCancel {
                 assistant_id,
                 request_id,

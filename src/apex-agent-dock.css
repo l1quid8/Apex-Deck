@@ -191,3 +191,24 @@
 .apex-agent-all .apex-agent-head { display: grid; gap: 4px; align-items: stretch; }
 .apex-agent-all .apex-agent-views { justify-content: flex-start; overflow-x: hidden; }
 .apex-agent-all .apex-agent-view-tab { border-radius: 0; background: none; box-shadow: none; min-height: 0; width: auto; flex: none; }
+
+.apex-agent-work-update {
+  display: flex;
+  align-items: center;
+  gap: 4px 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+  padding: 4px 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.45;
+}
+.apex-agent-work-update > span { flex: 1 1 16em; min-width: 0; overflow-wrap: anywhere; }
+.apex-agent-work-update strong { font-weight: 500; color: var(--text); }
+.apex-agent-work-update button { color: var(--accent); font: inherit; padding: 4px; border: none; background: transparent; }
+.ph-app .apex-agent-all .apex-agent-work-update { padding-inline: 12px; }
+.ph-app .apex-agent-all .dot-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ph-app .apex-agent-all .apex-agent-work-update button,
+.ph-app .apex-agent-all .dot-actions > button,
+.ph-app .apex-agent-all .dot-details > summary { min-height: 44px; }
+.ph-app .apex-agent-all .dot-details > summary { padding-block: 10px; }

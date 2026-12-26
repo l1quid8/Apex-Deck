@@ -338,3 +338,55 @@ async fn a_late_machine_read_and_user_copy_race_to_resolve_one_original_task() {
         assert_eq!(f.get().messages.iter().filter(|m| m.text == "Draft ready.").count(), 1);
     }
 }
+#[tokio::test]
+async fn mixed_quote_and_sleeping_invoice_rejoin_once_on_restart() {
+    let mut f = Fixture::new();
+    std::fs::write(f.root.join("slice/quote.txt"), "Quote 231: $150").unwrap();
+    assert_eq!(call(&f, json!({"kind":"link","name":"Mac"})).await["kind"], "accepted");
+    let fake = Fake::new(true);
+    fake.say(r#"{"reply":"Checking the quote and invoice.","task":{"goal":"Read the invoice","tool":"machine.read","argv":["invoice.txt"],"machine":"mac-1","parallelReads":[{"goal":"Read the quote","argv":["cat","quote.txt"]}]}}"#);
+    f.host.personal_send(&f.id, "phone:compare", "Read quote.txt here and compare it to invoice.txt on my Mac. Draft a reply.").unwrap();
+    f.drain(&fake.tools()).await;
+    let a = f.get();
+    assert_eq!(a.tasks.len(), 3, "{:?}", a.messages);
+    let quote = a.tasks.iter().find(|t| t.kind == TaskKind::ParallelRead).unwrap();
+    let parent = a.tasks.iter().find(|t| t.kind == TaskKind::Goal).unwrap();
+    let invoice = f.file_task();
+    for task in [quote, &invoice] {
+        assert_eq!(task.parent.as_ref(), Some(&parent.id));
+        assert_eq!(task.status, TaskStatus::NeedsYou);
+    }
+    f.host.personal_decide_checked(super::long_work_tests::answer(&f, quote, "phone:quote", true)).unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(f.get().tasks.iter().find(|t| t.id == quote.id).unwrap().receipts[0].output_excerpt, "Quote 231: $150");
+    assert_eq!(f.file_task().status, TaskStatus::NeedsYou);
+    f.host.personal_decide_checked(super::long_work_tests::answer(&f, &invoice, "mac:invoice", true)).unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(call(&f, json!({"kind":"poll","availability":"asleep"})).await["kind"], "idle");
+    assert_eq!(f.file_task().status, TaskStatus::Waiting);
+    fake.say(r#"{"reply":"Vienna."}"#);
+    f.host.personal_send(&f.id, "phone:other", "What is the capital of Austria?").unwrap();
+    f.drain(&fake.tools()).await;
+    assert!(f.get().messages.iter().any(|m| m.text == "Vienna."));
+    let reservation = call(&f, poll()).await;
+    assert_eq!(reservation["kind"], "reserved");
+    assert_eq!(call(&f, attempt(&reservation, "start")).await["kind"], "started");
+    f.restart();
+    assert_eq!(call(&f, result(&reservation)).await["kind"], "accepted");
+    f.restart();
+    assert_eq!(call(&f, result(&reservation)).await["kind"], "accepted");
+    fake.say(r#"{"reply":"Draft reply: Invoice 501 is $30 below quote 231."}"#);
+    f.drain(&fake.tools()).await;
+    let a = f.get();
+    let goal = a.tasks.iter().find(|t| t.id == parent.id).unwrap();
+    assert_eq!(goal.status, TaskStatus::Done, "{:?}", a.messages);
+    assert_eq!(goal.receipts.len(), 1);
+    assert_eq!(goal.receipts[0].phase, OpPhase::Verified);
+    assert_eq!(f.file_task().receipts.len(), 1);
+    let prompt = fake.prompts.lock().unwrap().last().unwrap().clone();
+    assert!(prompt.contains("Invoice 501: $120") && prompt.contains("Quote 231: $150"));
+    f.restart();
+    f.drain(&fake.tools()).await;
+    assert_eq!(f.get().messages.iter().filter(|m| m.text.starts_with("Draft reply:")).count(), 1);
+    assert_eq!(fake.runs(), 0);
+}

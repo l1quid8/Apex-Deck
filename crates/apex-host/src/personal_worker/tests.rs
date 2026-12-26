@@ -8,6 +8,9 @@ use crate::HostPaths;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex as StdMutex;
 
+#[path = "long_work_tests.rs"]
+mod long_work_tests;
+
 #[path = "routine_request_tests.rs"]
 mod routine_request_tests;
 

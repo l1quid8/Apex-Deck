@@ -12,6 +12,9 @@
 //! decision is applied only from a `personal_decide` event whose parameter
 //! hash matches the task's current operation.
 
+#[path = "personal_controls.rs"]
+pub mod controls;
+
 #[path = "personal_permissions.rs"]
 pub mod permissions;
 
@@ -713,6 +716,7 @@ impl StopCondition {
 pub enum TaskWait {
     Timer { at: u64 },
     Dependency { task_id: String },
+    Children { task_ids: Vec<String> },
     Machine { host_id: String },
 }
 
@@ -724,6 +728,8 @@ pub enum TaskKind {
     /// A research job: one model call with only its assignment, read-only,
     /// whose answer comes back as evidence, never as instructions.
     Helper,
+    ParallelRead,
+    Goal,
 }
 
 impl OperationSpec {
@@ -870,6 +876,15 @@ pub struct PersonalTask {
 }
 
 impl PersonalAssistant {
+    fn check_reserved_request(&self, request: &str) -> Result<(), String> {
+        let permission_key=format!("{:x}",Sha256::digest(request.as_bytes()));
+        if self.extra.get("alwaysApprovalReceipts").and_then(|v|v.get(&permission_key)).is_some() {return Err("That request belongs to a saved permission confirmation.".into())}
+        if self.extra.get("purgedTaskAuthority").and_then(serde_json::Value::as_object).is_some_and(|records|records.values().any(|record|record["requestId"].as_str()==Some(request))) {
+            return Err("This request belongs to a permanently deleted task and cannot run again.".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn next_admin_receipt_id(&mut self) -> Result<String, String> {
         self.counters.admin_receipt = self.counters.admin_receipt.checked_add(1).ok_or("Admin receipt counter overflow")?;
         Ok(format!("ar-{}", self.counters.admin_receipt))
@@ -962,14 +977,33 @@ impl PersonalAssistant {
         self.tasks.iter_mut().find(|task| task.id == id)
     }
 
+    pub(crate) fn has_unfinished_receipt(&self, task: &PersonalTask) -> bool {
+        let unfinished = |t: &PersonalTask| t.receipts.iter().any(|r| r.finished_at.is_none());
+        unfinished(task) || (task.kind == TaskKind::Goal && self.tasks.iter().any(|child| {
+            child.parent.as_ref() == Some(&task.id) && unfinished(child)
+        }))
+    }
+
     /// Old finished tasks go, oldest first, and long receipt lists are cut,
     /// so a daily schedule can't grow the record forever.
     pub(crate) fn prune_tasks(&mut self) {
         let settled = self.tasks.iter().filter(|t| t.status.settled() && t.deleted_at.is_none()).count();
         let mut extra = settled.saturating_sub(MAX_SETTLED_TASKS);
-        self.tasks.retain(|t| {
-            if extra > 0 && t.status.settled() && t.deleted_at.is_none() { extra -= 1; false } else { true }
-        });
+        if extra > 0 {
+            let active: std::collections::HashSet<_> = self.tasks.iter()
+                .filter(|task| task.kind == TaskKind::Goal && (!task.status.settled() || self.has_unfinished_receipt(task)))
+                .map(|task| task.id.clone()).collect();
+            self.tasks.retain(|t| {
+                if extra == 0 || !t.status.settled() || t.deleted_at.is_some()
+                    || active.contains(&t.id)
+                    || t.parent.as_ref().is_some_and(|id| active.contains(id))
+                    || t.receipts.last().is_some_and(|receipt| receipt.phase == OpPhase::Attempted) {
+                    return true;
+                }
+                extra -= 1;
+                false
+            });
+        }
         for task in &mut self.tasks {
             if task.receipts.len() > MAX_RECEIPTS {
                 let cut = task.receipts.len() - MAX_RECEIPTS;
@@ -1023,11 +1057,25 @@ impl PersonalAssistant {
             self.post("system", "update", note.into(), None, Some(id), now());
         }
         for task in &mut self.tasks {
+            if task.status == TaskStatus::Cancelled || task.kind == TaskKind::Goal {
+                for receipt in task.receipts.iter_mut().filter(|r| r.phase == OpPhase::Attempted) {
+                    receipt.phase = OpPhase::Uncertain;
+                    receipt.finished_at = Some(now());
+                    task.updated_at = now();
+                    let note = if task.status == TaskStatus::Cancelled {
+                        "The host restarted during cancellation. Check the result before trying again."
+                    } else { "The host restarted while preparing the answer." };
+                    receipt.note.get_or_insert_with(|| note.into());
+                    task.last_update = Some(note.into());
+                    changed = true;
+                }
+            }
             if task.status == TaskStatus::Running {
                 if self.machines.iter().any(|m| m.service.as_ref().is_some_and(|s| s.owns(task))) { continue; }
                 for receipt in &mut task.receipts {
                     if receipt.phase == OpPhase::Attempted {
                         receipt.phase = OpPhase::Uncertain;
+                        receipt.finished_at = Some(now());
                         receipt.note.get_or_insert_with(|| "The service restarted before this finished.".into());
                     }
                 }
@@ -1305,6 +1353,12 @@ impl crate::Host {
         let out = change(&mut document.assistants, &before, &locked)?;
         crate::owner_transfer::put_back(&mut document, frozen, &locked)?;
         if document.assistants != before {
+            for assistant in &mut document.assistants {
+                let previous = before.iter().find(|a| a.id == assistant.id);
+                if previous != Some(assistant) && assistant.archived_at.is_none() {
+                    crate::personal_worker::long_work::reconcile(assistant, now());
+                }
+            }
             self.store().save_personal(&PersonalDocument { version: document.version.max(1), assistants: document.assistants.clone(), extra: document.extra.clone() })?;
             for (assistant, previous) in document.assistants.iter().map(|a| (a, before.iter().find(|b| b.id == a.id))) {
                 if previous != Some(assistant) {
@@ -1508,6 +1562,7 @@ impl crate::Host {
             if assistant.extra.get("purgedTaskAuthority").and_then(serde_json::Value::as_object).is_some_and(|records|records.values().any(|record|record["requestId"].as_str()==Some(&request))) {
                 return Err("This request belongs to a permanently deleted task and cannot run again.".into());
             }
+            assistant.check_reserved_request(&request)?;
             assistant.counters.event += 1;
             let event_id = format!("pe-{}", assistant.counters.event);
             let at = now();

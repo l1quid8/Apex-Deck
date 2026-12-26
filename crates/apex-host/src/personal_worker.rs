@@ -269,9 +269,11 @@ struct ProposedDelegation {
     #[serde(default)] review_criteria: Vec<String>,
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ProposedTask {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    parallel_reads: Vec<serde_json::Value>,
     #[serde(default)]
     goal: String,
     #[serde(default)]
@@ -854,6 +856,7 @@ impl Host {
                     let event=&mut assistant.events[index];
                     let human = matches!(event.source, EventSource::Human { .. });
                     if people_only && !human { continue; }
+                    if assistant.paused && long_work::owner(&event.source).is_some() { continue; }
                     let internal = matches!(event.source, EventSource::Internal { .. });
                     if limited && reporting && (human || internal) { continue; }
                     let key = if human || (limited && internal) { format!("reply:{id}") } else if internal { format!("report:{id}") } else { format!("event:{id}:{}", event.id) };
@@ -1118,6 +1121,13 @@ impl Host {
     fn admit_model_call(&self,id:&str,event_id:&str,profile:&ParticipantConfig,hold:bool)->Result<bool,String> {
         self.change_assistant(id,|a| {
             let Some(event)=a.events.iter().find(|e|e.id==event_id&&e.state==EventState::Processing).cloned() else {return Ok(false)};
+            if a.paused && long_work::owner(&event.source).is_some() {
+                if let Some(saved) = a.events.iter_mut().find(|e| e.id == event_id) {
+                    saved.state = EventState::Received;
+                    saved.attempts = saved.attempts.saturating_sub(1);
+                }
+                return Ok(false);
+            }
             if let Some(why)=endpoint_refusal(a,profile) {
                 if let Some(saved)=a.events.iter_mut().find(|e|e.id==event_id) {saved.state=EventState::Failed;saved.error=Some(why.clone());}
                 // The reason lived only on the event, so a request that came in
@@ -1134,6 +1144,9 @@ impl Host {
                 let mut receipt=attempt(next_op_id(task),operation.hash(),now(),false);
                 receipt.phase=OpPhase::Verified;receipt.finished_at=Some(now());receipt.note=Some("One model-call cost authorization consumed before provider invocation.".into());task.receipts.push(receipt);
             }
+            if let Some(id) = long_work::owner(&event.source) {
+                long_work::begin_summary(a, id, operation.hash(), now())?;
+            }
             if let Some(saved)=a.events.iter_mut().find(|e|e.id==event_id){saved.spend_approved=false;}
             Ok(true)
         })
@@ -1142,7 +1155,13 @@ impl Host {
     /// Work the host gave itself. Today: pull helpers' reports into one answer.
     async fn personal_internal(&self, tools: &WorkerTools, snapshot: PersonalAssistant, event: &PersonalEvent, what: String) -> Result<(), String> {
         if let Some(report)=what.strip_prefix("delegated-report:") { return self.personal_delegation_report(tools,snapshot,event,report).await; }
-        let (source, reported) = if let Some(parent) = what.strip_prefix("consolidate:") {
+        let goal = long_work::owner(&event.source);
+        let (source, reported) = if let Some(id) = goal {
+            let Some(parent) = snapshot.tasks.iter().find(|t| t.id == id && t.kind == TaskKind::Goal && t.status == TaskStatus::Waiting) else {
+                return self.finish_event(&snapshot.id, &event.id, Ok(()));
+            };
+            (parent.from_event.clone(), true)
+        } else if let Some(parent) = what.strip_prefix("consolidate:") {
             (parent.to_owned(), false)
         } else if let Some(task) = what.strip_prefix("report:") {
             let source = snapshot.tasks.iter().find(|t| t.id == task).map(|t| t.from_event.clone()).unwrap_or_default();
@@ -1161,7 +1180,9 @@ impl Host {
             return self.change_assistant(&snapshot.id,|a|{hold_for_spend(a,&event.id,prompt,now());Ok(())});
         }
         let question = snapshot.events.iter().find(|e| e.id == parent).and_then(|e| match &e.source { EventSource::Human { text, .. } => Some(text.clone()), _ => None }).unwrap_or_default();
-        let reports: Vec<(String, String)> = if let Some(task) = what.strip_prefix("report:") {
+        let reports: Vec<(String, String)> = if let Some(id) = goal {
+            long_work::reports(&snapshot, id).unwrap_or_default()
+        } else if let Some(task) = what.strip_prefix("report:") {
             snapshot.tasks.iter().filter(|t| t.id == task)
                 .map(|t| (t.goal.clone(), t.receipts.last().map(|r| r.output_excerpt.clone()).unwrap_or_default()))
                 .collect()
@@ -1176,17 +1197,32 @@ impl Host {
         }
         let system = context::consolidate_prompt(&snapshot, &question, &reports, now());
         let bytes = system.len();
+        let stop = goal.map(|id| long_work::ReportStop::register(self, &snapshot.id, id));
         if !self.personal_model_event_admission(&snapshot.id,&event.id,&profile)? {return Ok(())}
-        match self.personal_reason(tools, &snapshot.id, &profile, read_only_request(system), vec![]).await {
+        let call = self.personal_reason(tools, &snapshot.id, &profile, read_only_request(system), vec![]);
+        let result = match &stop {
+            Some(stop) => tokio::select! {
+                biased;
+                () = stop.signal.notified() => Err("Stopped preparing the answer.".into()),
+                result = call => result,
+            },
+            None => call.await,
+        };
+        match result {
             Ok(out) => {
                 let cost = cost_entry("summary", &out, bytes, endpoint(&profile), now());
                 // Only the text is used: a summary of helper reports can't start anything.
                 let reply = parse_reply(&out.text).reply;
                 self.change_assistant(&snapshot.id, |assistant| {
                     let at = now();
+                    assistant.add_cost(cost);
+                    if let Some(id) = goal { long_work::end_summary(assistant, id, Ok(&reply), at); }
                     let Some(saved) = assistant.events.iter_mut().find(|e| e.id == event.id && e.state == EventState::Processing) else { return Ok(()) };
                     saved.state = EventState::Done;
-                    assistant.add_cost(cost);
+                    if let Some(id) = goal {
+                        long_work::publish(assistant, id, &reply, at);
+                        return Ok(());
+                    }
                     let text = if reply.trim().is_empty() { "The helpers finished; their reports are above.".to_owned() } else { reply.trim().to_owned() };
                     assistant.post_outside(OutsideSource::Report, text.clone(), Some(event.id.clone()), at);
                     if !reported { notify::notify(assistant, format!("Helpers finished: {}", text.chars().take(140).collect::<String>()), None, false, format!("consolidated:{parent}"), at); }
@@ -1212,6 +1248,10 @@ impl Host {
     fn finish_event(&self, assistant_id: &str, event_id: &str, result: Result<(), String>) -> Result<(), String> {
         self.change_assistant(assistant_id, |assistant| {
             let at = now();
+            if let Err(error) = &result {
+                let goal = assistant.events.iter().find(|e| e.id == event_id).and_then(|e| long_work::owner(&e.source)).map(str::to_owned);
+                if let Some(id) = goal { long_work::end_summary(assistant, &id, Err(error), at); }
+            }
             let Some(event) = assistant.events.iter_mut().find(|e| e.id == event_id && e.state == EventState::Processing) else { return Ok(()) };
             let Err(error) = result else { event.state = EventState::Done; return Ok(()) };
             event.error = Some(error.clone());
@@ -1511,7 +1551,14 @@ impl Host {
             let forget=if ["forget","delete","remove","erase"].iter().any(|word|asked.to_lowercase().contains(word)) {prepared.forget.as_slice()} else {&[]};
             apply_memory(a,&allowed_facts,forget,event_id,at);
             let (tasks_before,schedules_before)=(a.tasks.len(),a.schedules.len());
-            if let Some(task)=proposed_task {propose_task(a,tools,&local,event_id,asked,task,room,native,routine,prepared.outside,prepared.needs_ok,at);}
+            if let Some(mut task) = proposed_task {
+                let reads = std::mem::take(&mut task.parallel_reads);
+                propose_task(a,tools,&local,event_id,asked,task,room,native,routine,prepared.outside,prepared.needs_ok,at);
+                if !reads.is_empty() && !prepared.outside && !prepared.needs_ok
+                    && a.tasks.get(tasks_before).is_some_and(|task| matches!(task.status, TaskStatus::Queued | TaskStatus::Waiting | TaskStatus::NeedsYou)) {
+                    parallel_reads::propose(a, tools, &local, event_id, asked, reads, at);
+                }
+            }
             if let Some(schedule)=proposed_schedule {propose_schedule(a,event_id,schedule,prepared.needs_ok,at);}
             // Only now is it known whether an OK is being asked for.
             let command_asks=a.tasks[tasks_before..].iter().any(|t|t.decision.as_ref().is_some_and(|d|d.kind==DecisionKind::Approve && d.status==DecisionStatus::Open));
@@ -1531,7 +1578,8 @@ impl Host {
             for assignment in &prepared.helpers {
                 let id=a.next_task_id();a.tasks.push(PersonalTask {responsibility_id:None,deleted_at:None,id,goal:format!("Helper: {}",assignment.chars().take(120).collect::<String>()),completion_criteria:vec!["a written report".into()],target_host:a.host_id.clone(),status:TaskStatus::Queued,operation:None,decision:None,receipts:vec![],from_event:event_id.into(),max_attempts:2,created_at:at,updated_at:at,last_update:Some("Waiting to start.".into()),class:ToolClass::Read,kind:TaskKind::Helper,wait:None,runs_done:0,parent:Some(event_id.into()),schedule_id:None,assignment:Some(assignment.clone())});
             }
-            if !prepared.helpers.is_empty() {let them=if prepared.helpers.len()==1 {"a helper"} else {"helpers"};a.post("system","update",format!("Sent {them} to look into this ({}). Their reports will come back here, and I'll pull them together.",prepared.helpers.len()),None,Some(event_id.into()),at);}
+            long_work::track(a, event_id, tasks_before, at);
+            if !prepared.helpers.is_empty() && a.tasks.len() == tasks_before + 1 {let them=if prepared.helpers.len()==1 {"a helper"} else {"helpers"};a.post("system","update",format!("Sent {them} to look into this ({}). Their reports will come back here, and I'll pull them together.",prepared.helpers.len()),None,Some(event_id.into()),at);}
             Ok(())
         })?;
         self.reconcile_personal_handoff_announcements()?;
@@ -1640,6 +1688,14 @@ impl Host {
         let operation = match claimed {
             None => return Ok(()),
             Some(Claimed::Helper(profile, assignment)) => return self.personal_helper(tools, assistant_id, task_id, profile, assignment, stop).await,
+            Some(Claimed::ParallelRead(op_id, operation)) => {
+                let op = operation.clone();
+                let result = tokio::task::spawn_blocking(move || parallel_reads::read(&op)).await.unwrap_or_else(|e| Err(e.to_string()));
+                return self.change_assistant(assistant_id, |a| {
+                    finish_run(a, task_id, &op_id, &operation, Some(result), now());
+                    Ok(())
+                });
+            }
             Some(Claimed::Operation(op_id, operation)) => (op_id, operation),
         };
         let (op_id, operation) = operation;
@@ -1681,27 +1737,52 @@ impl Host {
         self.change_assistant(assistant_id, |assistant| { finish_run(assistant, task_id, &op_id, &operation, result, now()); Ok(()) })
     }
 
+    fn admit_helper(&self, a: &mut PersonalAssistant, id: &str, profile: &ParticipantConfig, assignment: &str) -> bool {
+        let Some(task) = a.tasks.iter().find(|t| t.id == id && t.status == TaskStatus::Running) else { return false };
+        let Some(event) = a.events.iter().find(|e| e.id == task.from_event) else {
+            fail::<()>(a, id, "The helper's source request is missing.", now());
+            return false;
+        };
+        let request = format!("{}\nProvider attempt {}", assignment, task.receipts.len());
+        let operation = crate::personal::permissions::model_spend_operation(a, "helper", id, &event.source, &request);
+        if a.paused || a.archived_at.is_some() || task.operation.as_ref() != Some(&operation)
+            || crate::personal::permissions::model_spend_hold(a, &operation, false).is_some() {
+            if let Some(saved) = a.task_mut(id) { saved.status = TaskStatus::Queued; }
+            return false;
+        }
+        if let Some(why) = endpoint_refusal(a, profile) {
+            fail::<()>(a, id, &why, now());
+            return false;
+        }
+        if a.budget.daily_limit_micros.is_some_and(|limit| self.effective_personal_spent_today(a, now()) >= limit) {
+            if let Some(saved) = a.task_mut(id) {
+                saved.status = TaskStatus::Blocked;
+                saved.last_update = Some("Over today's spending limit, counting work in progress. Change it in Settings, Advanced to run this helper.".into());
+            }
+            return false;
+        }
+        true
+    }
+
     /// A helper: one model call with only its assignment. Its answer comes
     /// back as a quoted report; once every helper for a message is done the
     /// host pulls them together.
     async fn personal_helper(&self, tools: &WorkerTools, assistant_id: &str, task_id: &str, profile: ParticipantConfig, assignment: String, stop: &tokio::sync::Notify) -> Result<(), String> {
-        let admitted=self.change_assistant(assistant_id,|a| {
-            let Some(task)=a.tasks.iter().find(|t|t.id==task_id&&t.status==TaskStatus::Running).cloned() else {return Ok(false)};
-            let Some(source)=a.events.iter().find(|e|e.id==task.from_event).map(|e|e.source.clone()) else {return Ok(false)};
-            let operation=crate::personal::permissions::model_spend_operation(a,"helper",&task.id,&source,&format!("{}\nProvider attempt {}",assignment,task.receipts.len()));
-            if task.operation.as_ref()!=Some(&operation)||crate::personal::permissions::model_spend_hold(a,&operation,false).is_some() {
-                if let Some(saved)=a.task_mut(task_id) {saved.status=TaskStatus::Queued;}
-                return Ok(false)
+        let admitted = self.change_assistant(assistant_id, |assistant| {
+            if self.admit_helper(assistant, task_id, &profile, &assignment) { return Ok(true); }
+            if let Some(task) = assistant.task_mut(task_id) {
+                if let Some(receipt) = task.receipts.last_mut().filter(|r| r.phase == OpPhase::Attempted) {
+                    let at = now();
+                    receipt.phase = OpPhase::Failed;
+                    receipt.finished_at = Some(at);
+                    receipt.note = Some("The helper was stopped before the model call.".into());
+                    if task.status == TaskStatus::Cancelled { task.last_update = receipt.note.clone(); }
+                    task.updated_at = at;
+                }
             }
-            if a.paused||a.archived_at.is_some() {if let Some(saved)=a.task_mut(task_id){saved.status=TaskStatus::Queued;}return Ok(false)}
-            if let Some(why)=endpoint_refusal(a,&profile) {fail::<()>(a,task_id,&why,now());return Ok(false)}
-            if a.budget.daily_limit_micros.is_some_and(|limit|self.effective_personal_spent_today(a,now())>=limit) {
-                if let Some(saved)=a.task_mut(task_id) {saved.status=TaskStatus::Blocked;saved.last_update=Some("Over today's spending limit, counting work in progress. Change it in Settings, Advanced to run this helper.".into());}
-                return Ok(false)
-            }
-            Ok(true)
+            Ok(false)
         })?;
-        if !admitted {return Ok(())}
+        if !admitted { return Ok(()); }
         let system = context::helper_prompt(&assignment);
         let bytes = system.len();
         let call = self.personal_reason(tools, assistant_id, &profile, read_only_request(system), vec![]);
@@ -1739,7 +1820,11 @@ impl Host {
                 }
             };
             task.updated_at = at;
+            if cancelled {
+                task.last_update = Some(if task.receipts.last().is_some_and(|r| r.phase == OpPhase::Verified) { "The helper finished before it could be stopped." } else { "Helper stopped." }.into());
+            }
             let parent = task.parent.clone();
+            if cancelled || parent.as_ref().is_some_and(|id| id != &task.from_event) { return Ok(()); }
             if let Some(line) = line {
                 assistant.post("assistant", "helper", line, Some(task_id.into()), None, at);
             }
@@ -1766,6 +1851,7 @@ impl Host {
 /// What a claimed task turned out to be.
 enum Claimed {
     Operation(String, OperationSpec),
+    ParallelRead(String, OperationSpec),
     Helper(ParticipantConfig, String),
 }
 
@@ -1774,6 +1860,9 @@ enum Claimed {
 fn claim_run(assistant: &mut PersonalAssistant, tools: &WorkerTools, task_id: &str, local: &str, at: u64) -> Option<Claimed> {
     if assistant.archived_at.is_some(){return None;}
     let task = assistant.tasks.iter().find(|t| t.id == task_id && t.status == TaskStatus::Queued).cloned()?;
+    if task.kind == TaskKind::ParallelRead && !task.operation.as_ref().is_some_and(|op| parallel_reads::allowed(assistant, op)) {
+        return fail(assistant, task_id, "The file is no longer in the approved folder.", at);
+    }
     if task.kind == TaskKind::Helper {
         let Some(profile) = assistant.profile.clone() else { return fail(assistant, task_id, "This assistant has no model profile.", at) };
         if let Some(why) = endpoint_refusal(assistant, &profile) { return fail(assistant, task_id, &why, at); }
@@ -1926,7 +2015,11 @@ fn claim_run(assistant: &mut PersonalAssistant, tools: &WorkerTools, task_id: &s
     task.wait = None;
     task.updated_at = at;
     task.last_update = Some(format!("Running `{}`.", shown(&operation)));
-    Some(Claimed::Operation(op_id, operation))
+    if task.kind == TaskKind::ParallelRead {
+        Some(Claimed::ParallelRead(op_id, operation))
+    } else {
+        Some(Claimed::Operation(op_id, operation))
+    }
 }
 
 /// Op ids keep counting even after old receipts are pruned.
@@ -2008,8 +2101,13 @@ fn finish_run(assistant: &mut PersonalAssistant, task_id: &str, op_id: &str, ope
                     notice = Some((format!("Condition met: {}", task.goal), true, format!("met:{task_id}")));
                     Some(format!("{body}\nThe condition was met after {runs} check{}, so I've stopped checking.", if runs == 1 { "" } else { "s" }))
                 } else if runs >= max {
-                    task.status = TaskStatus::Done;
-                    task.last_update = Some(format!("Stopped after {runs} checks without the condition being met."));
+                    if plan.until.is_some() {
+                        task.status = TaskStatus::Failed;
+                        task.last_update = Some(format!("The condition was still unmet after {runs} checks."));
+                    } else {
+                        task.status = TaskStatus::Done;
+                        task.last_update = Some(format!("Completed {runs} checks."));
+                    }
                     notice = Some((format!("Finished checking: {}", task.goal), false, format!("last:{task_id}")));
                     Some(format!("{body}\nThat was the last of {runs} checks{}.", if plan.until.is_some() { " and the condition never held" } else { "" }))
                 } else {
@@ -2062,12 +2160,21 @@ fn finish_run(assistant: &mut PersonalAssistant, task_id: &str, op_id: &str, ope
         }
     };
     task.updated_at = at;
+    if cancelled {
+        task.last_update = Some(match &result {
+            None => "Stopped at your request.".into(),
+            Some(Ok(run)) => format!("The step finished with exit code {} before it could be stopped.", run.exit_code),
+            Some(Err(error)) => format!("The step returned an error during cancellation: {error}"),
+        });
+    }
     let finished=task.status;
+    let grouped = long_work::grouped(task);
     if let Some(admin)=assistant.admin_receipts.iter_mut().find(|r|r.task_id.as_deref()==Some(task_id)) {
         admin.ok=finished==TaskStatus::Done;
         admin.summary=match finished {TaskStatus::Done=>format!("Completed {}",admin.tool),TaskStatus::Cancelled=>"Action cancelled".into(),TaskStatus::Failed=>"Action failed".into(),_=>"Awaiting native task result".into()};
         if !admin.ok && finished.settled(){admin.undo=None;admin.error=Some(admin.summary.clone());}
     }
+    if grouped { return; }
     if let Some(line) = line {
         assistant.post("assistant", "result", line, Some(task_id.into()), None, at);
     }
@@ -2243,9 +2350,11 @@ fn tick_assistant(assistant: &mut PersonalAssistant, local_id: &str, at: u64) ->
             Ok(authorization)=>authorization,
             Err(why)=>{pause_schedule(assistant,&schedule.id,&why,at);continue;},
         };
-        if schedule.next_at.is_none_or(|next|next>at) {continue}
+        let Some(due) = schedule.next_at.filter(|next| *next <= at) else { continue };
         let next = next_fire(assistant, &schedule, at);
         assistant.schedules[index].next_at = next;
+        let occurrence = format!("schedule:{}:{due}", schedule.id);
+        if assistant.tasks.iter().any(|t| t.from_event == occurrence) { continue; }
         // The last run is still going: skip this one rather than pile up.
         let busy = schedule.last_task_id.as_ref().is_some_and(|id| assistant.tasks.iter().any(|t| &t.id == id && !t.status.settled()));
         if busy { continue; }
@@ -2257,7 +2366,9 @@ fn tick_assistant(assistant: &mut PersonalAssistant, local_id: &str, at: u64) ->
                 prompt: format!("Scheduled: {}", shown(&operation)), status: DecisionStatus::Approved, opened_at: at,
                 decided_at: Some(at), decided_by_event: Some(authorization.unwrap_or_else(||format!("schedule:{}",schedule.id))),
         };
-        assistant.tasks.push(scheduled_task(assistant,&schedule,operation,decision,task_id.clone(),at));
+        let mut task = scheduled_task(assistant,&schedule,operation,decision,task_id.clone(),at);
+        task.from_event = occurrence;
+        assistant.tasks.push(task);
         let entry = &mut assistant.schedules[index];
         entry.runs += 1;
         entry.last_task_id = Some(task_id);
@@ -2320,7 +2431,7 @@ fn tick_assistant(assistant: &mut PersonalAssistant, local_id: &str, at: u64) ->
 
 /// Once a chat read settles, one tool-free turn turns it into an answer.
 fn queue_report(assistant: &mut PersonalAssistant, task_id: &str, op_id: &str, at: u64) {
-    if !assistant.tasks.iter().any(|t| t.id == task_id && t.status == TaskStatus::Done) { return; }
+    if !assistant.tasks.iter().any(|t| t.id == task_id && t.status == TaskStatus::Done && !long_work::grouped(t)) { return; }
     let request = format!("internal:report:{op_id}");
     if assistant.events.iter().any(|e| e.request_id == request) { return; }
     assistant.counters.event += 1;
@@ -2877,7 +2988,7 @@ fn hold_for_spend(assistant: &mut PersonalAssistant, event_id: &str, prompt: Str
         id: task_id.clone(), goal: if operation.tool=="model.summary" {"Summarize reports"}else{"Reply to your message"}.into(), completion_criteria: vec![], target_host: assistant.host_id.clone(),
         status: TaskStatus::NeedsYou, class: ToolClass::Spend, operation: Some(operation), decision: Some(decision), receipts: vec![],
         from_event: event_id.to_owned(), max_attempts: 1, created_at: at, updated_at: at, last_update: Some("Waiting for your OK to spend.".into()),
-        kind: TaskKind::Command, wait: None, runs_done: 0, parent: None, schedule_id: None, assignment: None,
+        kind: TaskKind::Command, wait: None, runs_done: 0, parent: long_work::owner(&source.source).map(str::to_owned), schedule_id: None, assignment: None,
     });
     assistant.post("system", "approval", prompt, Some(task_id), Some(event_id.to_owned()), at);
 }
@@ -2928,18 +3039,22 @@ pub(crate) fn apply_control(assistant: &mut PersonalAssistant, event: &PersonalE
             if task.status.settled() {
                 return Err("That task already finished.".to_string());
             }
-            let running = task.status == TaskStatus::Running;
+            let goal = task.kind == TaskKind::Goal;
             let ran = task.runs_done.max(task.receipts.len() as u32);
             let ids = cascade(assistant, task_id);
+            if goal { long_work::stop_report(assistant, task_id, "Task cancelled."); }
             let mut others = 0;
             for id in &ids {
                 let Some(task) = assistant.task_mut(id) else { continue };
                 if task.status.settled() { continue; }
-                if task.status == TaskStatus::Running { stop.push(id.clone()); }
+                let stopping = task.status == TaskStatus::Running
+                    || (task.kind == TaskKind::Goal && task.receipts.last().is_some_and(|r| r.phase == OpPhase::Attempted));
+                if stopping { stop.push(id.clone()); }
                 task.status = TaskStatus::Cancelled;
                 task.wait = None;
                 task.updated_at = at;
-                task.last_update = Some(if id == task_id { "Cancelled.".into() } else { format!("Cancelled with {task_id}.") });
+                task.last_update = Some(if stopping { "Cancellation requested. Waiting for the result.".into() }
+                    else if id == task_id { "Cancelled.".into() } else { format!("Cancelled with {task_id}.") });
                 if let Some(decision) = task.decision.as_mut().filter(|d| d.status == DecisionStatus::Open) {
                     decision.status = DecisionStatus::Superseded;
                 }
@@ -2951,14 +3066,16 @@ pub(crate) fn apply_control(assistant: &mut PersonalAssistant, event: &PersonalE
                 }
                 if id != task_id { others += 1; }
             }
-            let mut line = if running {
-                "Cancelled. Stopping the command.".to_owned()
+            let mut line = if !stop.is_empty() {
+                "Cancellation requested. Waiting for the result.".to_owned()
+            } else if goal {
+                "Cancelled the remaining work. Completed steps are unchanged.".to_owned()
             } else if ran > 0 {
                 format!("Cancelled after {ran} run{}. Nothing more will run.", if ran == 1 { "" } else { "s" })
             } else {
                 "Cancelled before anything ran.".to_owned()
             };
-            if others > 0 { line.push_str(&format!(" Also stopped {others} step{} that depended on it.", if others == 1 { "" } else { "s" })); }
+            if others > 0 && stop.is_empty() { line.push_str(&format!(" Also stopped {others} step{} that depended on it.", if others == 1 { "" } else { "s" })); }
             Ok(Some((Some(task_id.clone()), line)))
         })(),
         EventSource::CancelSchedule { schedule_id } => (|| {
@@ -3109,6 +3226,8 @@ mod admin;
 pub(crate) mod reply_details;
 pub(crate) mod delegation_reports;
 pub(crate) mod gateway;
+pub(crate) mod long_work;
+mod parallel_reads;
 pub(crate) mod machine;
 pub(crate) mod notify;
 mod process;

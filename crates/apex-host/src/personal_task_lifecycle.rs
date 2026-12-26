@@ -18,6 +18,15 @@ pub struct LifecycleInput {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TaskRef { pub source: String, pub task_id: String, #[serde(default)] pub revision: Option<u64> }
 
+fn check_step_removal(record: &crate::personal::PersonalAssistant, step: &crate::personal::PersonalTask) -> Result<(), String> {
+    if let Some(goal) = step.parent.as_ref().and_then(|id| record.tasks.iter().find(|t| &t.id == id)) {
+        if goal.kind == crate::personal::TaskKind::Goal && step.from_event == goal.from_event && !goal.status.settled() {
+            return Err("This step is part of ongoing work. Cancel the parent task or let it finish before deleting the step.".into());
+        }
+    }
+    Ok(())
+}
+
 #[derive(schemars::JsonSchema, Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProjectLifecycleInput {
@@ -80,7 +89,8 @@ impl Host {
             for target in &input.tasks {
                 if target.source == "personal" {
                     let task = record.tasks.iter().find(|task| task.id == target.task_id).ok_or("Task not found for this assistant.")?;
-                    if !task.status.settled() || task.receipts.iter().any(|receipt| receipt.finished_at.is_none()) || self.personal_stops.lock().unwrap().contains_key(&format!("{assistant_id}:{}",task.id)) {
+                    check_step_removal(record, task)?;
+                    if !task.status.settled() || record.has_unfinished_receipt(task) || self.personal_stops.lock().unwrap().contains_key(&format!("{assistant_id}:{}",task.id)) {
                         return Err("Wait for the task and final receipt to settle before deleting.".into());
                     }
                     personal.push(task.id.clone());
@@ -154,7 +164,7 @@ impl Host {
                 if record.revision != input.expected_revision { return Err("Assistant changed. Refresh deleted tasks.".into()); }
                 let personal: Vec<_> = record.tasks.iter().filter(|task|task.deleted_at.is_some()).map(|task|task.id.clone()).collect();
                 // Running local/remote operations must retain receipts until settlement.
-                if record.tasks.iter().filter(|task|task.deleted_at.is_some()).any(|task|task.receipts.iter().any(|receipt|receipt.finished_at.is_none())) { return Err("Wait for cancelled operations to report their final receipt before emptying.".into()); }
+                if record.tasks.iter().filter(|task|task.deleted_at.is_some()).any(|task|record.has_unfinished_receipt(task)) { return Err("Wait for cancelled operations to report their final receipt before emptying.".into()); }
                 let delegated_tasks: Vec<_> = self.assistant_tasks.list(None).map_err(|e|e.to_string())?.into_iter().filter(|task|task.lineage.as_ref().is_some_and(|lineage|lineage.assistant == owner) && task.result_data.as_ref().is_some_and(|data|data["deletedAtMs"].is_number())).collect();
                 let delegated: Vec<_> = delegated_tasks.iter().map(|task|task.id.clone()).collect();
                 let exact: std::collections::BTreeSet<_> = personal.iter().map(|id|format!("personal:{id}")).chain(delegated.iter().map(|id|format!("delegated:{id}"))).collect();
@@ -191,6 +201,7 @@ impl Host {
                             record.task_mut(&target.task_id).unwrap().deleted_at = None;
                             return Ok(vec![]);
                         }
+                        check_step_removal(record, task)?;
                         let stop = if task.status.settled() { vec![] } else {
                             record.counters.event += 1;
                             let event = PersonalEvent { id: format!("pe-{}",record.counters.event), request_id: format!("lifecycle-delete:{}:{}",target.task_id,record.revision), source:EventSource::Cancel {task_id:target.task_id.clone()}, received_at:crate::personal::now(), state:EventState::Processing, attempts:0,error:None,spend_approved:false,computer_started:false, admin_started:false, saved_reply: None };

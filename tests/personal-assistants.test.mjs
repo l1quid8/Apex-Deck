@@ -559,3 +559,40 @@ test('a pinned Alfred follows only a verified move and disables offline sends wh
   assert.deepEqual(f.reopen().snapshot().shared.ref, target);
   assert.equal(f.calls.filter(([, name]) => ['personal_send','personal_send_checked'].includes(name)).length, 0);
 });
+
+test('checked task controls stay bound to their observed owner, operation revision and schedule', async () => {
+  const f = fixture();
+  const a = f.lists.a[0];
+  const decision = { id: 'pd-1', status: 'open', paramsHash: 'hash', openedAt: 101 };
+  a.tasks = [{ id: 'pt-1', status: 'needsYou', fromEvent: 'pe-3', updatedAt: 112, decision }];
+  a.schedules = [{ id: 's-1', status: 'proposed', everyMs: 900000, decision: { ...decision, id: 'pd-2' } }];
+  f.routes.a.supports = capability => ['alfred_task_controls_v1', 'alfred_home_v1'].includes(capability);
+  await f.collection.refresh();
+  const lane = f.collection.lane(ref('alpha'));
+  assert.equal(lane.taskControls, true);
+  f.collection.select(ref('beta'));
+  await lane.decide('pd-1', 'hash', true);
+  await lane.answerNeed({ from: 'alfred', decisionId: 'pd-2', paramsHash: 'hash' }, { approve: false });
+  await lane.cancel('pt-1');
+  const controls = f.calls.filter(([,cmd]) => /^personal_(decide|cancel)/.test(cmd));
+  assert.deepEqual(controls.map(([host, cmd]) => [host, cmd]), [
+    ['a','personal_decide_checked'], ['a','personal_decide_checked'], ['a','personal_cancel_checked'],
+  ]);
+  for (const [, , args] of controls) {
+    assert.equal(args.assistantId, a.id);
+    assert.equal(args.expectedHostId, a.hostId);
+    assert.ok(args.requestId);
+  }
+  assert.deepEqual(controls[0][2].subject, { kind: 'task', taskId: 'pt-1' });
+  assert.equal(controls[0][2].expectedOpenedAt, 101);
+  assert.equal(controls[0][2].approve, true);
+  assert.equal(controls[1][2].approve, false);
+  assert.deepEqual(controls[1][2].subject, { kind: 'schedule', scheduleId: 's-1', everyMs: 900000, dailyAt: undefined, timezone: 'UTC' });
+  assert.equal(controls[2][2].taskId, 'pt-1');
+  assert.equal(controls[2][2].expectedFromEvent, 'pe-3');
+  assert.equal(controls[2][2].expectedUpdatedAt, 112);
+  await assert.rejects(lane.decide('pd-1', 'other', true), /changed/);
+  f.routes.a.supports = () => false;
+  await assert.rejects(lane.cancel('pt-1'), /Reconnect/);
+  assert.equal(f.calls.filter(([,cmd]) => /^personal_(decide|cancel)/.test(cmd)).length, 3);
+});

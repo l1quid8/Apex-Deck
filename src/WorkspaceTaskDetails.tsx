@@ -1,3 +1,4 @@
+import { checkedCancellation, checkedDecision } from "./alfred/taskControls.ts";
 import { completeCommand, type BoundCommandArgs } from "./daemon/requests.ts";
 import { useEffect, useMemo, useState } from 'react';
 import type { Backend } from './backend.ts';
@@ -14,7 +15,7 @@ import { workspaceTaskHostMatches, guardWorkspaceTaskBackend, workspaceTaskStatu
 
 /** Both docked and popped-out details resolve the row's saved route and owner. */
 type RevisionCommand = "personal_task_lifecycle" | "personal_todo";
-type RequestIdCommand = "personal_cancel" | "personal_decide" | "personal_decide_always" | "personal_schedule_cancel" | "personal_send";
+type RequestIdCommand = "personal_cancel" | "personal_cancel_checked" | "personal_decide" | "personal_decide_checked" | "personal_decide_always" | "personal_schedule_cancel" | "personal_send";
 type TaskMutation = BoundCommandArgs<RevisionCommand, "assistantId"> | BoundCommandArgs<RequestIdCommand, "assistantId" | "requestId">;
 
 export function WorkspaceTaskDetails({ row, backend, profiles, panes = [], onOpenThread, onKeepThread, onOpenProject, onOpenNotebook, onCreateWorkerThread }: { row: WorkspaceTaskRow; backend: Backend | null; profiles: ParticipantConfig[]; panes?: Pane[]; onOpenThread?: (id: string) => void; onKeepThread?: (project: ProjectRef, id: string) => void; onOpenProject?: (project: ProjectRef) => void; onOpenNotebook?: (project: ProjectRef) => void; onCreateWorkerThread?: (project: ProjectRef, profile: ParticipantConfig) => Promise<string> }) {
@@ -50,9 +51,16 @@ export function WorkspaceTaskDetails({ row, backend, profiles, panes = [], onOpe
   if (problem) return <p role="status">{problem}</p>;
   if (!record) return <p role="status">Loading the owning assistant…</p>;
   const assistant = row.assistant;
+  const taskControls = backend.supports?.('alfred_task_controls_v1') === true;
   const act = async (...request: TaskMutation) => {
     const status = backend.host?.connection.get().status;
     if (status?.kind !== 'connected' || status.hostId !== assistant.hostId) throw new Error('The assistant machine owner changed. Reconnect before acting.');
+    if (taskControls && request[0] === 'personal_decide') {
+      const { decisionId, paramsHash, approve } = request[1];
+      request = ['personal_decide_checked', checkedDecision(record, decisionId, paramsHash, approve)];
+    } else if (taskControls && request[0] === 'personal_cancel') {
+      request = ['personal_cancel_checked', checkedCancellation(record, request[1].taskId)];
+    }
     const result = await ownerBackend!.call<{ assistant: PersonalAssistantRecord }>(...(
       request[0] === 'personal_task_lifecycle' || request[0] === 'personal_todo'
         ? completeCommand<RevisionCommand, "assistantId">(request, { assistantId: assistant.assistantId })

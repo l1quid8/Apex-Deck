@@ -60,6 +60,7 @@ const replies = (n: number) => `${n} ${n === 1 ? 'reply' : 'replies'}`;
 function waitText(wait: PersonalTask['wait']) {
   if (!wait) return '';
   if (wait.kind === 'timer') return `Next run at ${clock(wait.at)}`;
+  if (wait.kind === 'children') return 'Waiting for the remaining steps';
   if (wait.kind === 'dependency') return `After task ${wait.taskId}`;
   return `Waiting for ${wait.hostId} to connect`;
 }

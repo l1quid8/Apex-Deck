@@ -1,5 +1,6 @@
 import { useHostConnection } from './useHostConnection';
 import { PendingMessages } from './alfred/PendingMessages';
+import { cancellationPending, operationArguments } from './alfred/taskControls.ts';
 import { AlfredProvider } from './alfred/useAlfred';
 import { Rich, isRich } from './alfred/home/Home';
 import { HomePagePhone, type HomePage } from './alfred/home/Pages';
@@ -320,11 +321,11 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   const openApprovals = useMemo(() => new Set((assistant?.tasks ?? []).filter(task =>
     task.deletedAt == null && task.status === 'needsYou' && task.decision?.status === 'open'
   ).map(task => task.id)), [assistant?.tasks]);
-  const personalEntries = useMemo(() => retainedConversationMessages(assistant, clearedAt, delegatedTasks).map((item) => ({
+  const personalEntries = useMemo(() => retainedConversationMessages(assistant, clearedAt, delegatedTasks, personal?.taskControls).map((item) => ({
     workspaceId: PERSONAL, project: personalTag, personal: item,
     approvalId: item.kind === 'approval' && item.taskId && openApprovals.has(item.taskId) ? item.taskId : undefined,
     message: { id: item.id, role: item.role === 'human' ? 'human' : 'assistant', text: item.text, at: item.at, evidence: [] as MonitorEvidence[], reactions: item.reactions },
-  })), [assistant, personalTag, delegatedTasks, clearedAt, PERSONAL, openApprovals]);
+  })), [assistant, personalTag, delegatedTasks, clearedAt, PERSONAL, openApprovals, personal?.taskControls]);
   const conversationName = assistantDisplayName(personal?.name);
   const allEntries = useMemo(() => [...(embedded ? [] : mergeProjectConversations(monitors, names)), ...overviewEntries, ...personalEntries].sort((a, b) => a.message.at - b.message.at), [embedded, monitors, names, overviewEntries, personalEntries]);
   const entries = useMemo(() => allEntries.filter(entry => entry.message.at > conversationFrom && (!filterWorkspaceId || entry.workspaceId === filterWorkspaceId)), [allEntries, conversationFrom, filterWorkspaceId]);
@@ -806,8 +807,21 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       {plan.everyMs !== undefined && <><dt>Repeats</dt><dd>{everyText(plan.everyMs)}{plan.maxRuns !== undefined ? `, up to ${plan.maxRuns} runs` : ''}</dd></>}
       {until && <><dt>Stops when</dt><dd>{until}</dd></>}
       {plan.deadlineAt !== undefined && <><dt>Deadline</dt><dd>{whenText(plan.deadlineAt)}</dd></>}
+      {plan.timeoutMs !== undefined && <><dt>Timeout</dt><dd>{plan.timeoutMs / 1000} seconds</dd></>}
       {plan.after && <><dt>After</dt><dd>task {plan.after}</dd></>}
     </>;
+  };
+  const operationDetailsFor = (task: PersonalTask) => {
+    const op = task.operation;
+    if (!op) return null;
+    const command = operationArguments(op.argv);
+    return <dl className="apex-agent-operation">
+      <dt>Action</dt><dd><code>{op.tool}</code></dd>
+      {op.argv.length > 0 && <><dt>{op.tool === 'machine.search' ? 'Search' : op.tool === 'machine.read' ? 'File' : op.tool === 'host.command' ? 'Command' : 'Arguments'}</dt><dd><code>{command}</code></dd></>}
+      {op.cwd && <><dt>Folder</dt><dd><code>{op.tool.startsWith('machine.') ? 'Approved text files' : op.cwd}</code></dd></>}
+      <dt>Machine</dt><dd>{machineOf(task)}{op.host !== machineOf(task) && <> · <code>{op.host}</code></>}</dd>
+      {planRows(op.plan)}
+    </dl>;
   };
   const cadenceOf = (schedule: { everyMs?: number; dailyAt?: string }) => schedule.everyMs ? everyText(schedule.everyMs) : schedule.dailyAt ? `Daily at ${schedule.dailyAt}` : 'Scheduled';
   const taskOf = (id?: string): PersonalTask | undefined => assistant?.tasks.find((task) => task.id === id&&task.deletedAt==null);
@@ -815,11 +829,12 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   const plain = (text: string) => text.split('```').filter((_, index) => index % 2 === 0).join(' ').replace(/`/g, '').replace(/\s+/g, ' ').trim();
   // Every personal task as a Tasks row, with its owning host in the key.
   const personalRows: TaskSummary[] = !assistant ? [] : assistant.tasks.filter(task=>task.deletedAt==null).map((task) => {
+    const stopping = cancellationPending(task, assistant.tasks);
     const results = (assistant.messages ?? []).filter((line) => line.taskId === task.id && line.kind === 'result');
     return {
       key: personalTaskKey(assistant.hostId, task.id, personal?.ref?.assistantId), source: 'personal', hostId: assistant.hostId, workspaceId: '', id: task.id,
       title: task.goal, place: machineOf(task), worker: task.kind === 'helper' ? 'Helper' : personal!.name,
-      status: task.status, statusLabel: PERSONAL_STATUS[task.status] ?? task.status, group: personalTaskGroup(task),
+      status: task.status, statusLabel: stopping ? 'Cancelling…' : PERSONAL_STATUS[task.status] ?? task.status, group: stopping ? 'active' : personalTaskGroup(task),
       result: results.length ? plain(results[results.length - 1].text) : '', updatedAt: task.updatedAt,
     };
   });
@@ -837,6 +852,9 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     const stoppable = task.status === 'queued' || task.status === 'running' || task.status === 'waiting' || task.status === 'blocked';
     const latest = [...lines].reverse().find((line) => line.kind === 'result') ?? lines[lines.length - 1];
     const newest = lines[lines.length - 1];
+    const receipt = task.receipts.at(-1);
+    const stopping = cancellationPending(task, assistant?.tasks ?? []);
+    const current = task.parent || task.kind === 'goal' || task.status === 'cancelled' ? task.lastUpdate : undefined;
     const runs = task.runsDone ?? task.receipts.length;
     const plan = task.operation?.plan;
     const until = plan?.until ? [plan.until.exitCode !== undefined ? `exit code ${plan.until.exitCode}` : '', plan.until.outputContains ? `output contains “${plan.until.outputContains}”` : '', plan.until.outputLacks ? `output lacks “${plan.until.outputLacks}”` : ''].filter(Boolean).join(', ') : '';
@@ -850,16 +868,11 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     const decision = task.decision;
     const off = busy || personal!.offline;
     const answer = (approve: boolean) => () => void run(() => personal!.decide(decision!.id, decision!.paramsHash, approve));
-    const operationRows = task.operation && <dl className="apex-agent-operation">
-      <dt>{task.operation.tool === 'machine.search' ? 'Search' : task.operation.tool === 'machine.read' ? 'File' : 'Command'}</dt><dd><code>{task.operation.argv.join(' ')}</code></dd>
-      <dt>Folder</dt><dd><code>{task.operation.tool.startsWith('machine.') ? 'Approved text files' : task.operation.cwd}</code></dd>
-      <dt>Machine</dt><dd>{machineOf(task)}</dd>
-      {planRows(task.operation.plan)}
-    </dl>;
+    const operationRows = operationDetailsFor(task);
     return <article className={`apex-agent-task-card${asking ? ' apex-agent-needs-you' : ''}`} data-status={task.status} key={`task:${task.id}`}>
-      <div className="apex-agent-task-card-top"><button type="button" className="apex-agent-project-tag" onClick={() => { setFocus(PERSONAL); setDraftFallback(PERSONAL); }} title={`Reply to ${personal!.name}`}>{machineOf(task)}</button>{task.kind === 'helper' && <span className="apex-agent-helper-label">Helper</span>}<span className="apex-agent-task-chip" data-status={task.status}>{PERSONAL_STATUS[task.status] ?? task.status}</span></div>
+      <div className="apex-agent-task-card-top"><button type="button" className="apex-agent-project-tag" onClick={() => { setFocus(PERSONAL); setDraftFallback(PERSONAL); }} title={`Reply to ${personal!.name}`}>{machineOf(task)}</button>{task.kind === 'helper' && <span className="apex-agent-helper-label">Helper</span>}<span className="apex-agent-task-chip" data-status={task.status}>{stopping ? 'Cancelling…' : PERSONAL_STATUS[task.status] ?? task.status}</span></div>
       <h3 tabIndex={detail ? -1 : undefined} ref={detail ? (el) => { if (el && focusedDetail.current !== task.id) { focusedDetail.current = task.id; el.focus(); } } : undefined}>{task.goal}</h3>
-      {asking ? <p>{decision!.kind === 'handOff' ? 'Your turn: run this yourself, then tell me.' : decision!.kind === 'spend' || decision!.kind === 'uncertain' ? decision!.prompt : 'Approval needed to run this:'}</p> : latest && <p>{plain(latest.text)}</p>}
+      {asking ? <p>{decision!.kind === 'handOff' ? 'Your turn: run this yourself, then tell me.' : decision!.kind === 'spend' || decision!.kind === 'uncertain' ? decision!.prompt : 'Approval needed to run this:'}</p> : stopping ? <p>Waiting for confirmation.</p> : current ? <p>{current}</p> : latest && <p>{plain(latest.text)}</p>}
       {meta && <p className="apex-agent-task-meta">{meta}</p>}
       {detail && <PersonalTaskTiming task={task} assistant={assistant} />}
       {asking && operationRows}
@@ -878,10 +891,11 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       {asking&&<PersonalAlwaysPermission lane={personal!} task={task} disabled={off}/>}
       <div className="apex-agent-task-card-foot">
         {!detail && <button type="button" className="apex-agent-task-toggle" aria-expanded={expanded} onClick={() => setOpenTasks((ids) => expanded ? ids.filter((id) => id !== task.id) : [...ids, task.id])}>Details &amp; history {expanded ? '▴' : '▾'}</button>}
-        {stoppable && <button disabled={off} onClick={() => void run(() => personal!.cancel(task.id))}>Stop task</button>}
+        {stoppable && <button disabled={off} onClick={() => void run(() => personal!.cancel(task.id))}>{personal?.taskControls ? 'Cancel task' : 'Stop task'}</button>}
       </div>
       {expanded && <div className="apex-agent-task-history">
         {!asking && operationRows}
+        {task.parent && receipt?.outputExcerpt && !lines.some(line => line.kind === 'result' || line.kind === 'helper') && <pre>{receipt.outputExcerpt}</pre>}
         <ol>{lines.map((line) => <li key={line.id} className={`apex-agent-history-${line.role}`}><small>{line.role === 'human' ? 'You' : line.role === 'system' ? 'App' : personal!.name} · {clock(line.at)}</small>{fenced(line.text)}</li>)}</ol>
       </div>}
     </article>;
@@ -1196,8 +1210,19 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
         const item = 'personal' in entry ? entry.personal as AssistantConversationMessage : null;
         if (item) {
           const task = taskOf(item.taskId);
+          if (task && item.taskProgress) {
+            return <div className="assistant-entry-group" key={workspaceId + ':' + message.id} data-task-id={task.id} data-message-id={message.id}>
+              {dayDivider(entryIndex, item.at)}
+              <div className="apex-agent-work-update" data-state={item.taskProgress}>
+                <span role="status"><strong>{task.goal}</strong> · {item.text}</span>
+                {item.taskProblem && <button type="button" onClick={() => openTask(personalTaskKey(assistant!.hostId, task.id, personal?.ref?.assistantId))}>Review task</button>}
+                {item.taskProgress === 'active' && personal?.taskControls && <button type="button" disabled={busy || personal.offline}
+                  onClick={() => void run(() => personal.cancel(task.id))}>Cancel task</button>}
+              </div>
+            </div>;
+          }
           if (task?.decision && 'approvalId' in entry && entry.approvalId) {
-            if (!embedded) {
+            if (!embedded && !phoneTab && !personal?.taskControls) {
               return <p className="apex-agent-task-line" key={`${workspaceId}:${message.id}`}><button type="button" className="apex-agent-task-link" data-status={task.status} onClick={() => openTask(personalTaskKey(assistant!.hostId, task.id, personal?.ref?.assistantId))}>{taskLinkText(task)}</button></p>;
             }
             const decision = task.decision;
@@ -1216,13 +1241,8 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
 
             const operationDetails = task.operation && (
               <details className="dot-details">
-                <summary>Details</summary>
-                <dl className="apex-agent-operation">
-                  {task.operation.argv && <><dt>{task.operation.tool === 'machine.search' ? 'Search' : task.operation.tool === 'machine.read' ? 'File' : 'Command'}</dt><dd><code>{task.operation.argv.join(' ')}</code></dd></>}
-                  {task.operation.cwd && <><dt>Folder</dt><dd><code>{task.operation.tool.startsWith('machine.') ? 'Approved text files' : task.operation.cwd}</code></dd></>}
-                  <dt>Machine</dt><dd>{machineOf(task)}</dd>
-                  {planRows(task.operation.plan)}
-                </dl>
+                <summary>Review details</summary>
+                {operationDetailsFor(task)}
               </details>
             );
 

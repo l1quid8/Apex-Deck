@@ -1,11 +1,12 @@
+import { cancellationPending } from './alfred/taskControls.ts';
 import type { AssistantTask } from './assistantTaskModel';
 import { reconcileDelegatedTasks } from './assistantStatus.ts';
 import { taskMessageDeleted } from './assistantTaskVisibility.ts';
 import type { PersonalAssistantRecord, PersonalMessage, PersonalReceipt, PersonalTask } from './personalAssistant';
 
-export type AssistantConversationMessage = PersonalMessage & { taskProblem?: boolean };
+export type AssistantConversationMessage = PersonalMessage & { taskProblem?: boolean; taskProgress?: "active" | "stopping" | "resolved" };
 
-export function retainedConversationMessages(assistant: PersonalAssistantRecord | null | undefined, clearedAt = 0, delegated: readonly AssistantTask[] = []): AssistantConversationMessage[] {
+export function retainedConversationMessages(assistant: PersonalAssistantRecord | null | undefined, clearedAt = 0, delegated: readonly AssistantTask[] = [], taskControls = false): AssistantConversationMessage[] {
   if (!assistant) return [];
   const from = Math.max(clearedAt, assistant.conversationFrom ?? 0);
   const owner = { hostId: assistant.hostId, assistantId: assistant.id };
@@ -13,7 +14,7 @@ export function retainedConversationMessages(assistant: PersonalAssistantRecord 
   const purged = assistant.purgedDelegatedTaskIds ?? [];
   const jobs = reconcileDelegatedTasks(owner, delegated, assistant.deletedDelegatedTasks, purged);
   const messages = (assistant.messages ?? []).filter(message => !taskMessageDeleted(message, tasks, jobs, purged));
-  return assistantConversationMessages(messages, tasks, from, jobs)
+  return assistantConversationMessages(messages, tasks, from, jobs, taskControls)
     .filter(message => message.at > from && message.kind !== 'notice');
 }
 
@@ -40,9 +41,32 @@ function verifiedOutcome(task: PersonalTask, receipt: PersonalReceipt): string {
   return 'The action finished. Its output is in Tasks.';
 }
 
+function cancellationProgress(task: PersonalTask, tasks: readonly PersonalTask[]) {
+  const cancelled = tasks.filter(t => (t.id === task.id || t.parent === task.id) && t.status === 'cancelled');
+  const last = cancelled.map(t => t.receipts.at(-1));
+  if (cancellationPending(task, tasks)) {
+    return { taskProgress: 'stopping' as const, text: 'Cancellation requested. Waiting for confirmation.' };
+  }
+  const uncertain = last.some(r => r?.phase === 'uncertain');
+  const completed = cancelled.some(t => { const r = t.receipts.at(-1); return r?.phase === 'verified' && (r.finishedAt ?? 0) >= t.updatedAt; });
+  return { taskProgress: 'resolved' as const, taskProblem: uncertain || completed, text: uncertain
+    ? 'The host restarted during cancellation. Review the result before trying again.'
+    : completed ? 'A step finished before it could be stopped. No further work will run.'
+    : task.decision?.status === 'denied' ? 'Declined.' : 'Task cancelled.' };
+}
+
 /** One conversational result or decision per task. The original ledger stays in Tasks. */
-export function assistantConversationMessages(messages: readonly PersonalMessage[], tasks: readonly PersonalTask[], visibleFrom = 0, delegatedTasks: readonly AssistantTask[] = []): AssistantConversationMessage[] {
+export function assistantConversationMessages(messages: readonly PersonalMessage[], tasks: readonly PersonalTask[], visibleFrom = 0, delegatedTasks: readonly AssistantTask[] = [], taskControls = false): AssistantConversationMessage[] {
   const byId = new Map(tasks.filter(task => task.deletedAt == null).map(task => [task.id, task]));
+  const goals = new Set(tasks.filter(t => t.kind === 'goal').map(t => t.id));
+  const hidden = new Set<string>();
+  if (visibleFrom) {
+    const old = new Set(messages.filter(m => m.at <= visibleFrom && m.role === 'human').map(m => m.eventId));
+    for (const task of tasks) {
+      if ((task.kind === 'goal' || (task.parent && goals.has(task.parent)))
+        && ((task.fromEvent && old.has(task.fromEvent)) || (task.createdAt && task.createdAt <= visibleFrom))) hidden.add(task.id);
+    }
+  }
   const visibleEvents = new Set(messages.filter(message => message.at > visibleFrom && message.eventId).map(message => message.eventId));
   const inlineStepEvents = new Set(
     messages
@@ -59,6 +83,7 @@ export function assistantConversationMessages(messages: readonly PersonalMessage
   const projected = new Map<string, AssistantConversationMessage>();
   const added: AssistantConversationMessage[] = [];
   for (const [id, task] of byId) {
+    if (hidden.has(id)) continue;
     const lines = executionLines.get(id) ?? [];
     const latest = lines.at(-1);
     // A later failure must not resurrect a helper from a cleared conversation.
@@ -69,6 +94,41 @@ export function assistantConversationMessages(messages: readonly PersonalMessage
       const message: AssistantConversationMessage = { ...approval, kind: 'approval', text: task.decision.prompt || approval.text };
       if (latest) projected.set(approval.id, message); else added.push(message);
       continue;
+    }
+    const grouped = task.parent && goals.has(task.parent);
+    if (taskControls || grouped || task.kind === 'goal') {
+      const approval = [...lines].reverse().find(line => line.kind === 'approval');
+      const show = (line: PersonalMessage, progress: Pick<AssistantConversationMessage, 'text' | 'taskProgress' | 'taskProblem'>) => {
+        const message: AssistantConversationMessage = { ...line, role: 'system', kind: 'progress', ...progress };
+        if (latest) projected.set(line.id, message); else added.push(message);
+      };
+      if (grouped) {
+        if (approval && task.decision && ['denied', 'approved'].includes(task.decision.status)) {
+          show(approval, { taskProgress: 'resolved', text: task.decision.status === 'denied' ? 'Declined.' : 'Approved.' });
+        }
+        continue;
+      }
+      if (task.status === 'cancelled') {
+        show(origin, cancellationProgress(task, tasks));
+        continue;
+      }
+      if (task.kind === 'goal' && (task.status === 'done' || task.status === 'failed')) {
+        if (task.status === 'failed' && !messages.some(m => m.role === 'assistant' && m.taskId === id && m.kind === 'chat')) {
+          show(origin, { taskProgress: 'resolved', taskProblem: true, text: task.lastUpdate || 'I couldn’t finish this request.' });
+        }
+        continue;
+      }
+      if (task.wait?.kind !== 'machine' && ['queued', 'running', 'waiting', 'blocked'].includes(task.status)) {
+        const status = task.status === 'running' ? 'Running.' : task.status === 'queued' ? 'Queued.' : task.lastUpdate || 'Waiting.';
+        const decision = approval && task.decision?.status === 'approved' ? 'Approved. ' : '';
+        show(lines.find(line => line.kind === 'progress') ?? origin, {
+          taskProgress: 'active', taskProblem: task.status === 'blocked', text: decision + status,
+        });
+        continue;
+      }
+      if (approval && task.decision?.status === 'approved') {
+        show(approval, { taskProgress: 'resolved', text: 'Approved.' });
+      }
     }
     // Successful helpers already return their written report as an ordinary message.
     if (task.kind === 'helper' && task.status === 'done') continue;
@@ -108,6 +168,8 @@ export function assistantConversationMessages(messages: readonly PersonalMessage
     }
   }
   return [...messages.flatMap(message => {
+    if (message.taskId && hidden.has(message.taskId)) return [];
+    if (message.kind === 'progress' && !byId.has(message.taskId ?? '')) return [];
     if (!message.taskId || !executionLines.get(message.taskId)?.includes(message)) return [message];
     const replacement = projected.get(message.id);
     return replacement ? [replacement] : [];

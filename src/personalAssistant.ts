@@ -10,7 +10,7 @@ import type { AssistantLook, AssistantProjectBinding } from "./assistantIdentity
 import type { ProjectMemoryApi } from "./projectMemory.ts";
 
 export type PersonalLegacyMarker = { sourceSha256: string; importedAtMs: number; originalId?: string; originalStatus?: string; verified: false };
-export type PersonalMessage = { id: string; role: "human" | "assistant" | "system"; kind: "chat" | "approval" | "result" | "update" | "helper" | "notice" | "delegation_failed"; text: string; at: number; taskId?: string; eventId?: string; reactions?: string[]; legacy?: PersonalLegacyMarker; stepCount?: number; nextSteps?: string[]; /** Drawn as a card. Only the host sets it. */ card?: AlfredCard };
+export type PersonalMessage = { id: string; role: "human" | "assistant" | "system"; kind: "chat" | "approval" | "result" | "update" | "progress" | "helper" | "notice" | "delegation_failed"; text: string; at: number; taskId?: string; eventId?: string; reactions?: string[]; legacy?: PersonalLegacyMarker; stepCount?: number; nextSteps?: string[]; /** Drawn as a card. Only the host sets it. */ card?: AlfredCard };
 /** Alfred's saved policy, home and cards, as the host sends them (crates/apex-host/src/alfred). */
 export type { AlfredAsk, AlfredAttention, AlfredPolicyPatch } from "./generated/protocol";
 type AlfredAskId = import("./generated/protocol").AlfredAsk;
@@ -38,7 +38,7 @@ export type PersonalReceipt = { opId: string; phase: "attempted" | "verified" | 
 export type StopCondition = { exitCode?: number; outputContains?: string; outputLacks?: string };
 /** When and how often an approved operation runs. Part of what an approval covers. */
 export type RunPlan = { startAt?: number; everyMs?: number; maxRuns?: number; until?: StopCondition; timeoutMs?: number; deadlineAt?: number; after?: string };
-export type TaskWait = { kind: "timer"; at: number } | { kind: "dependency"; taskId: string } | { kind: "machine"; hostId: string };
+export type TaskWait = { kind: "timer"; at: number } | { kind: "dependency"; taskId: string } | { kind: "machine"; hostId: string } | { kind: "children"; taskIds: string[] };
 export type PersonalTodo = { id: string; text: string; status: 'open' | 'done'; createdAt: number; updatedAt: number; dueAt?: number; remindAt?: number };
 export type PersonalTask = {
   deletedAt?: number;
@@ -47,7 +47,7 @@ export type PersonalTask = {
   /** What kind of action it is, which decides whether it asks first. */
   class?: ToolClass;
   /** `helper`: a research job that only reads and reports back. */
-  kind?: "command" | "helper";
+  kind?: "command" | "helper" | "parallelRead" | "goal";
   operation?: { tool: string; host: string; cwd: string; argv: string[]; plan?: RunPlan };
   decision?: PersonalDecision; receipts: PersonalReceipt[]; lastUpdate?: string; updatedAt: number; createdAt?: number;
   wait?: TaskWait; runsDone?: number; parent?: string; scheduleId?: string;
@@ -181,6 +181,7 @@ export type PersonalLane = {
   cancelShip?(room: string, expected: import("./generated/protocol").WorkflowKey): Promise<{ message: string }>;
   sendRequest?(text: string, requestId: string): Promise<{eventId: string}>;
   cancelReply?(eventId: string): Promise<void>;
+  taskControls?: boolean;
   archiveAssistant?(expectedRevision: number): Promise<void>;
   react(messageId: string, emoji: string, enabled: boolean): Promise<void>;
   saveAttachment(name: string, bytes: Uint8Array): Promise<string>;
