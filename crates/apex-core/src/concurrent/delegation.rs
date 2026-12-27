@@ -8,19 +8,60 @@ type Checkout = Arc<Mutex<Option<crate::WriteLease>>>;
 /// since only the host knows how to start a provider and the machine-wide limit.
 pub type MakeCopy<'a> = dyn Fn(crate::ParticipantConfig) -> Result<Arc<dyn crate::Participant>, String> + Send + Sync + 'a;
 
+/// Handle to inspect or cancel still-running delegated children of a turn
+/// without touching unrelated agents in the room.
+#[derive(Clone, Default)]
+pub struct AssignedWorkersHandle {
+    workers: Arc<Mutex<Vec<(ParticipantId, Arc<AtomicBool>)>>>,
+}
+
+/// Completion signal for one delegated child turn. Sending or dropping marks
+/// the child finished so a later parent cancel never stops a newer turn on
+/// that participant.
+pub struct DelegationCompletion {
+    sender: Option<oneshot::Sender<Result<(), String>>>,
+    done: Arc<AtomicBool>,
+}
+
+impl DelegationCompletion {
+    pub fn send(mut self, result: Result<(), String>) -> Result<(), Result<(), String>> {
+        self.done.store(true, Ordering::SeqCst);
+        match self.sender.take() {
+            Some(sender) => sender.send(result),
+            None => Err(result),
+        }
+    }
+}
+
+impl Drop for DelegationCompletion {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+    }
+}
+
 /// All accepted children of one original post, across its concurrent speakers.
 /// Host can acknowledge each child after its final checkpoint. Dropping a
 /// child before acknowledgment interrupts the original post.
 #[derive(Clone, Default)]
 pub(super) struct AssignedWorkers {
     completions: Arc<Mutex<Vec<oneshot::Receiver<Result<(), String>>>>>,
+    tracked: AssignedWorkersHandle,
 }
 
 impl AssignedWorkers {
-    fn register(&self) -> oneshot::Sender<Result<(), String>> {
+    fn register(&self, id: ParticipantId) -> DelegationCompletion {
         let (sender, receiver) = oneshot::channel();
+        let done = Arc::new(AtomicBool::new(false));
         self.completions.lock().unwrap().push(receiver);
-        sender
+        self.tracked.workers.lock().unwrap().push((id, done.clone()));
+        DelegationCompletion {
+            sender: Some(sender),
+            done,
+        }
+    }
+
+    pub(super) fn handle(&self) -> AssignedWorkersHandle {
+        self.tracked.clone()
     }
 
     pub(super) async fn finish(&self) -> Result<(), String> {
@@ -55,7 +96,7 @@ struct ActiveTurn {
 
 pub(super) struct DelegatedAssignment {
     source_done: Ready,
-    pub(super) completion: Option<oneshot::Sender<Result<(), String>>>,
+    pub(super) completion: Option<DelegationCompletion>,
 }
 
 pub(super) struct TurnGuard {
@@ -110,11 +151,13 @@ impl ConcurrentRoom {
         effective_access: Access,
     ) -> Option<TurnGuard> {
         let cutoff = batch.input_cutoff?;
-        if !batch.human_dispatch
-            || batch.sequential
-            || batch.limit == Some(0)
+        let allowed_batch = batch.runner_delegation
+            || (batch.human_dispatch
+                && !batch.sequential
+                && batch.limit != Some(0)
+                && batch.runner_context.is_none());
+        if !allowed_batch
             || batch.access_override.is_some()
-            || batch.runner_context.is_some()
             || ticket.origin.is_some()
             || effective_access != Access::Full
             || !profile.has_deck_cli()
@@ -125,6 +168,14 @@ impl ConcurrentRoom {
         let room = self.room.lock().await;
         // A copy is a leaf: it never assigns work.
         if !room.kind().is_work() || room.configs().len() < 2 || room.is_agent_copy(&ticket.id) {
+            return None;
+        }
+        if batch.runner_delegation
+            && (room.plan_handle().load(Ordering::SeqCst)
+                || room.options().policy == TurnPolicy::RoundRobin
+                || room.options().max_bot_hops == Some(0)
+                || room.participant_holds().get(&ticket.id).is_some())
+        {
             return None;
         }
         let mut bytes = [0u8; 24];
@@ -337,7 +388,7 @@ impl ConcurrentRoom {
         batch.hop_seqs.push(message.seq);
         batch.assignment = Some(DelegatedAssignment {
             source_done: active.source_done.clone(),
-            completion: Some(active.workers.register()),
+            completion: Some(active.workers.register(id.clone())),
         });
         batch.client_message_id = active.reply_to_client_message.clone();
         batch.checkout = active.checkout.clone();
@@ -351,6 +402,21 @@ impl ConcurrentRoom {
         }
         sink(RoomEvent::MessageAdded { message });
         Ok(Some(batch))
+    }
+
+    /// Stop only delegated children of a turn that have not yet finished.
+    pub fn stop_assigned(&self, handle: &AssignedWorkersHandle) {
+        let active: Vec<ParticipantId> = handle
+            .workers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, done)| !done.load(Ordering::SeqCst))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in active {
+            self.stop(Some(&id));
+        }
     }
 
     /// Freeze the worker's normal profile and transcript together, just as a

@@ -577,6 +577,19 @@ impl RunnerService {
         key: &super::scheduler::RunnerAttemptKey,
         time: u64,
     ) -> Result<bool, String> {
+        self.reserve_helper(room, key, time, true)
+    }
+
+    /// Reserve one invocation for a teammate assisting an in-flight attempt
+    /// (checker, mentioned helper, or delegated child). Enforces spend, call,
+    /// and deadline limits without counting as an extra runner turn.
+    pub fn reserve_helper(
+        &self,
+        room: &str,
+        key: &super::scheduler::RunnerAttemptKey,
+        time: u64,
+        count_unknown_cost: bool,
+    ) -> Result<bool, String> {
         let Some(mut s) = self.store.load(room)? else {
             return Ok(false);
         };
@@ -585,19 +598,16 @@ impl RunnerService {
             || s.in_flight.as_deref() != Some(key.attempt_id.as_str())
             || s.is_terminal()
             || time >= s.deadline_at
-            || s.limits
-                .max_cost_micros
-                .zip(s.usage.cost_micros)
-                .is_some_and(|(cap, used)| used >= cap)
-            || s.limits
-                .max_invocations
-                .is_some_and(|c| s.usage.invocations >= c)
+            || s.spend_cap_reached()
+            || s.invocation_cap_reached()
         {
             return Ok(false);
         }
         let previous = s.revision;
         s.usage.invocations += 1;
-        s.usage.unknown_cost_turns += 1;
+        if count_unknown_cost {
+            s.usage.unknown_cost_turns += 1;
+        }
         s.revision += 1;
         self.save(s, previous)?;
         Ok(true)

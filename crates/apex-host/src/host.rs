@@ -164,6 +164,25 @@ impl RoomHandle {
         let live = self.live.lock().unwrap();
         !live.view.approvals.is_empty() || !live.view.questions.is_empty()
     }
+    pub(crate) fn has_pending_human_waits_for_runner(
+        &self,
+        snapshot: &crate::runner::RunnerSnapshot,
+    ) -> bool {
+        let live = self.live.lock().unwrap();
+        let matches_runner = |item: &serde_json::Value| {
+            if let Some(pending) = snapshot.pending_request_id.as_deref() {
+                if item["request"].as_str() == Some(pending) {
+                    return true;
+                }
+            }
+            item["id"].as_str().is_some_and(|id| {
+                snapshot.workers.iter().any(|w| w == id)
+                    || snapshot.checker.as_deref() == Some(id)
+            })
+        };
+        live.view.approvals.iter().any(matches_runner)
+            || live.view.questions.iter().any(matches_runner)
+    }
     pub(crate) fn waits_for(&self, request: &str) -> bool {
         let live = self.live.lock().unwrap();
         live.view.approvals.iter().chain(&live.view.questions).any(|wait| wait["request"].as_str() == Some(request))
@@ -3201,10 +3220,10 @@ impl Host {
             if previous_owns_turn
                 && (matches!(action.as_str(), "pause" | "end") || transitioned_to_paused)
             {
-                if let Ok(handle) = self.handle(&room) {
-                    handle.runtime.stop(None);
+                if let (Ok(handle), Some(prev)) = (self.handle(&room), previous.as_ref()) {
+                    self.stop_runner_participants(&handle, prev);
                     if action == "end" {
-                        handle.approvals.reject_all();
+                        self.reject_runner_approvals(&handle, prev);
                     }
                 }
             } else if action == "end" {
@@ -3906,6 +3925,14 @@ impl Host {
         let (targets, copies) = self
             .recipients_with_copies(id, handle, text, targets, false)
             .await?;
+        let resolved = match &targets {
+            Some(ids) => ids.clone(),
+            None => handle.runtime.targets(text).await,
+        };
+        if let Err(why) = self.yield_runner_for_targets(id, handle, &resolved) {
+            self.forget_agent_copies(id, handle, copies).await;
+            return Err(why);
+        }
         let (had_prior_human_prompt, participants) = {
             let room = handle.room.lock().await;
             let transcript = room.transcript();
@@ -4443,14 +4470,6 @@ impl Host {
         let gate = self.runner_gate(&id);
         let guard = gate.lock().await;
         let handle = self.handle(&id)?;
-        let yielded = self.runner_service.lock().unwrap().yield_to_human(&id)?;
-        if yielded.interrupted {
-            handle.runtime.stop(None);
-        }
-        if let Some(request) = &yielded.awaiting {
-            handle.approvals.withdraw(request);
-        }
-        self.runner_changed(&id);
         let batch = self
             .prepare_post_with_skills(&id, &handle, &text, skills, None, false)
             .await?
@@ -4557,14 +4576,6 @@ impl Host {
                 return Err("A selected agent is paused. Send to each agent separately.".into());
             }
         }
-        let yielded = self.runner_service.lock().unwrap().yield_to_human(&id)?;
-        if yielded.interrupted {
-            handle.runtime.stop(None);
-        }
-        if let Some(request) = &yielded.awaiting {
-            handle.approvals.withdraw(request);
-        }
-        self.runner_changed(&id);
         let batch = self
             .prepare_post_with_skills(&id, &handle, &text, skills, Some(targets), keep_default)
             .await?
@@ -4793,14 +4804,6 @@ impl Host {
         };
         if !known {
             self.refuse_moved_chat(&id)?;
-            let yielded = self.runner_service.lock().unwrap().yield_to_human(&id)?;
-            if yielded.interrupted {
-                handle.runtime.stop(None);
-            }
-            if let Some(request) = &yielded.awaiting {
-                handle.approvals.withdraw(request);
-            }
-            self.runner_changed(&id);
         }
         let (targets, copies) = if known {
             (targets, Default::default())
@@ -4808,6 +4811,16 @@ impl Host {
             self.recipients_with_copies(&id, &handle, &text, targets, voice)
                 .await?
         };
+        if !known {
+            let resolved = match &targets {
+                Some(ids) => ids.clone(),
+                None => handle.runtime.targets(&text).await,
+            };
+            if let Err(why) = self.yield_runner_for_targets(&id, &handle, &resolved) {
+                self.forget_agent_copies(&id, &handle, copies).await;
+                return Err(why);
+            }
+        }
         let preferred_targets = targets.clone().unwrap_or_default();
         let added_human: Mutex<Option<apex_core::Message>> = Mutex::new(None);
         // Acceptance already committed this event. Publishing it must not do
@@ -5561,17 +5574,27 @@ impl Host {
     }
 
     pub fn room_stop(&self, id: String, participant: Option<ParticipantId>) {
-        // Runner: Stop during countdown also pauses
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let _ = self.runner_service.lock().unwrap().pause_reason(
-            &id,
-            crate::runner::RunnerReason::Human,
-            now_ms,
-        );
-        self.runner_changed(&id);
+        // Runner: Stop pauses the runner only when stopping the whole room or
+        // one of the runner's own participants. Stopping an unrelated agent
+        // leaves the runner running.
+        let stops_runner = match participant.as_ref() {
+            None => true,
+            Some(target) => self
+                .runner_uses_worker(&id, target.as_str())
+                .unwrap_or(false),
+        };
+        if stops_runner {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let _ = self.runner_service.lock().unwrap().pause_reason(
+                &id,
+                crate::runner::RunnerReason::Human,
+                now_ms,
+            );
+            self.runner_changed(&id);
+        }
         if let Some(entry) = self.assistant_tasks.execution(&id).ok().flatten() {
             if let Some(run) = self.assistant_runs.lock().unwrap().get(&entry.task_id) {
                 run.stop.store(true, Ordering::SeqCst);
@@ -8582,21 +8605,44 @@ impl Host {
         {
             return Err("Task execution owns this conversation".into());
         }
-        if self
+        let goal_attempt = self
             .runner_service
             .lock()
             .unwrap()
             .state(&room)?
-            .is_some_and(|state| {
-                matches!(
-                    state.phase,
-                    crate::runner::RunnerPhase::Running
-                        | crate::runner::RunnerPhase::Waiting
-                        | crate::runner::RunnerPhase::Scheduled
-                )
-            })
-        {
-            return Err("A runner owns this thread".into());
+            .and_then(|state| {
+                if state.kind != crate::runner::RunnerKind::Goal
+                    || !matches!(
+                        state.phase,
+                        crate::runner::RunnerPhase::Running | crate::runner::RunnerPhase::Waiting
+                    )
+                {
+                    return None;
+                }
+                let attempt_id = state.in_flight.clone()?;
+                let current_worker = state
+                    .workers
+                    .get(state.worker_index % state.workers.len().max(1))?;
+                if current_worker != &bot {
+                    return None;
+                }
+                Some((
+                    crate::runner::scheduler::RunnerAttemptKey {
+                        runner_id: state.id.clone(),
+                        generation: state.generation,
+                        attempt_id,
+                    },
+                    state,
+                ))
+            });
+        if let Some((_, ref state)) = goal_attempt {
+            let now_ms = runner_runtime::now();
+            if now_ms >= state.deadline_at
+                || state.spend_cap_reached()
+                || state.invocation_cap_reached()
+            {
+                return Err("This goal reached its call, spend, or time limit.".into());
+            }
         }
         let kind = handle.checkpoint.lock().unwrap().snapshot.kind;
         let here = handle
@@ -8625,6 +8671,15 @@ impl Host {
             )
             .await?;
         if let Some(batch) = batch {
+            if let Some((ref key, _)) = goal_attempt {
+                let _ = self.runner_service.lock().unwrap().reserve_helper(
+                    &room,
+                    key,
+                    runner_runtime::now(),
+                    false,
+                );
+                self.runner_changed(&room);
+            }
             // Name the copy that took the job when the target was busy.
             let snapshot = handle.checkpoint.lock().unwrap().snapshot.clone();
             let taken = batch

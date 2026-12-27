@@ -613,3 +613,148 @@ fn agents_below_full_access_get_no_command_token() {
     start_lead(&mut pool, &runtime);
     assert!(agent.started_request(&mut pool).command_turn.is_none());
 }
+
+#[test]
+fn goal_runner_turn_can_delegate_while_plain_runner_turn_cannot() {
+    let (lead, release_lead) = HeldAgent::new("lead");
+    let (worker, release_worker) = HeldAgent::new("worker");
+    let gate = CheckoutWriteGate::new();
+    let runtime = room(vec![lead.clone(), worker.clone()], TurnPolicy::Mention, &gate);
+    let mut pool = LocalPool::new();
+
+    // A plain runner turn (loop, checker, review) never gets a delegation token.
+    let plain = runtime
+        .begin_turn(vec![lead.config.id.clone()], Some(0))
+        .now_or_never()
+        .unwrap()
+        .unwrap()
+        .with_runner_context("Loop run".into(), false);
+    start(&mut pool, &runtime, plain);
+    let first_req = lead.started_request(&mut pool);
+    assert!(
+        first_req.delegation_turn.is_none(),
+        "plain runner context must not grant delegation"
+    );
+    release_lead.send("Loop done.".into()).unwrap();
+    pool.run_until_stalled();
+
+    // A goal runner turn with `.with_runner_delegation()` gets a token and can delegate.
+    let (lead2, release_lead2) = HeldAgent::new("lead");
+    let (worker2, release_worker2) = HeldAgent::new("worker");
+    let (bystander, release_bystander) = HeldAgent::new("bystander");
+    let runtime2 = ConcurrentRoom::new(Room::new(
+        vec![lead2.clone(), worker2.clone(), bystander.clone()],
+        RoomOptions {
+            policy: TurnPolicy::Mention,
+            max_bot_hops: Some(1),
+            ..Default::default()
+        },
+    ))
+    .with_copies(Arc::new(SeparateCopies::default()));
+    let goal_batch = runtime2
+        .begin_turn(vec![lead2.config.id.clone()], Some(0))
+        .now_or_never()
+        .unwrap()
+        .unwrap()
+        .with_runner_context("Goal objective".into(), false)
+        .with_runner_delegation();
+    let assigned = goal_batch.assigned_workers_handle();
+    start(&mut pool, &runtime2, goal_batch);
+    let goal_req = lead2.started_request(&mut pool);
+    let turn = goal_req
+        .delegation_turn
+        .expect("goal runner with runner_delegation must receive a delegation token");
+
+    let ok = |_: &RoomSnapshot| Ok(());
+    let child = delegate(&runtime2, &lead2, &turn, "@worker", "Inspect edge cases", &ok)
+        .unwrap()
+        .unwrap();
+    start(&mut pool, &runtime2, child);
+    let _worker_req = worker2.started_request(&mut pool);
+
+    // Start an unrelated bystander turn concurrently.
+    let other_batch = runtime2
+        .begin_turn(vec![bystander.config.id.clone()], Some(0))
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    start(&mut pool, &runtime2, other_batch);
+    let _bystander_req = bystander.started_request(&mut pool);
+
+    // Stopping assigned children stops only the goal's delegated worker, not the bystander.
+    runtime2.stop_assigned(&assigned);
+    let _ = release_worker2.send("stopped".into());
+    release_lead2.send("Goal paused.".into()).unwrap();
+    pool.run_until_stalled();
+    assert!(!runtime2.participant_slot_busy(&worker2.config.id));
+    assert!(
+        runtime2.participant_slot_busy(&bystander.config.id),
+        "stop_assigned must leave unrelated agents untouched"
+    );
+    release_bystander.send("Bystander finished.".into()).unwrap();
+    pool.run_until_stalled();
+    assert!(!runtime2.busy());
+    drop(release_worker);
+}
+
+#[test]
+fn batch_cancel_cancels_queued_helper_without_interrupting_active_user_turn() {
+    let (helper, release_user_turn) = HeldAgent::new("helper");
+    let runtime = ConcurrentRoom::new(Room::new(vec![helper.clone()], RoomOptions::default()));
+    let mut pool = LocalPool::new();
+
+    // User starts a turn on `helper`.
+    let user_batch = runtime
+        .begin_post("@helper work on user task", None, &|_| {})
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    start(&mut pool, &runtime, user_batch);
+    let _user_req = helper.started_request(&mut pool);
+    assert!(runtime.participant_slot_busy(&helper.config.id));
+
+    // A goal queues a helper batch behind the user turn.
+    let helper_batch = runtime
+        .begin_turn(vec![helper.config.id.clone()], Some(0))
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    let cancel = helper_batch.cancel_handle();
+    let done = Arc::new(AtomicBool::new(false));
+    let done_flag = done.clone();
+    let rt = runtime.clone();
+    pool.spawner()
+        .spawn_local(async move {
+            rt.run(helper_batch, &|_| {}).await;
+            done_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    assert!(!done.load(std::sync::atomic::Ordering::SeqCst));
+
+    // Cancelling the helper batch drops it promptly without touching the active user turn.
+    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..5 {
+        pool.run_until(futures_timer::Delay::new(Duration::from_millis(30)));
+        if done.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+    }
+    assert!(
+        done.load(std::sync::atomic::Ordering::SeqCst),
+        "cancelled queued helper batch should exit without waiting for predecessor"
+    );
+    assert!(
+        runtime.participant_slot_busy(&helper.config.id),
+        "user turn must still be running uninterrupted"
+    );
+
+    release_user_turn.send("User task finished.".into()).unwrap();
+    pool.run_until_stalled();
+    assert!(!runtime.busy());
+    let transcript = runtime.room().try_lock().unwrap().transcript().to_vec();
+    assert!(
+        transcript.iter().any(|m| m.text == "User task finished."),
+        "user reply must be committed cleanly: {transcript:?}"
+    );
+}

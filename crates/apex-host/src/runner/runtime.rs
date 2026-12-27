@@ -51,6 +51,80 @@ impl Host {
         self.invalidate_runner(room, false)
     }
 
+    pub(crate) fn stop_runner_participants(
+        &self,
+        handle: &RoomHandle,
+        snapshot: &RunnerSnapshot,
+    ) {
+        for worker in &snapshot.workers {
+            handle.runtime.stop(Some(&ParticipantId::new(worker)));
+        }
+        if let Some(checker) = &snapshot.checker {
+            handle.runtime.stop(Some(&ParticipantId::new(checker)));
+        }
+    }
+
+    pub(crate) fn reject_runner_approvals(
+        &self,
+        handle: &RoomHandle,
+        snapshot: &RunnerSnapshot,
+    ) {
+        if let Some(request) = &snapshot.pending_request_id {
+            handle
+                .approvals
+                .resolve(request, apex_core::Decision::Reject);
+        }
+        for worker in &snapshot.workers {
+            handle.approvals.reject_for(&ParticipantId::new(worker));
+        }
+        if let Some(checker) = &snapshot.checker {
+            handle.approvals.reject_for(&ParticipantId::new(checker));
+        }
+    }
+
+    /// Yield an active runner only when a human post actually targets one of
+    /// its participants (workers or checker). Messaging another agent or a
+    /// newly created copy leaves the runner running uninterrupted.
+    pub(crate) fn yield_runner_for_targets(
+        &self,
+        room: &str,
+        handle: &RoomHandle,
+        recipients: &[ParticipantId],
+    ) -> Result<(), String> {
+        let active = {
+            let service = self.runner_service.lock().unwrap();
+            if !service.is_available() {
+                return Ok(());
+            }
+            service.state(room)?
+        };
+        let Some(state) = active.filter(|s| {
+            matches!(
+                s.phase,
+                RunnerPhase::Running | RunnerPhase::Scheduled | RunnerPhase::Waiting
+            )
+        }) else {
+            return Ok(());
+        };
+        let targets_runner = recipients.is_empty()
+            || recipients.iter().any(|target| {
+                state.workers.iter().any(|w| w == target.as_str())
+                    || state.checker.as_deref() == Some(target.as_str())
+            });
+        if !targets_runner {
+            return Ok(());
+        }
+        let yielded = self.runner_service.lock().unwrap().yield_to_human(room)?;
+        if yielded.interrupted {
+            self.stop_runner_participants(handle, &state);
+        }
+        if let Some(request) = &yielded.awaiting {
+            handle.approvals.withdraw(request);
+        }
+        self.runner_changed(room);
+        Ok(())
+    }
+
     fn invalidate_runner(&self, room: &str, stop_turn: bool) -> Result<(), String> {
         let service = self.runner_service.lock().unwrap();
         if !service.is_available() {
@@ -59,12 +133,12 @@ impl Host {
         let current = service.state(room)?;
         let running = current
             .as_ref()
-            .is_some_and(|s| !s.is_terminal() && s.in_flight.is_some());
+            .filter(|s| !s.is_terminal() && s.in_flight.is_some());
         service.invalidate(room, now())?;
-        if running && stop_turn {
+        if let (Some(snapshot), true) = (running, stop_turn) {
             if let Ok(handle) = self.handle(room) {
-                handle.runtime.stop(None);
-                handle.approvals.reject_all();
+                self.stop_runner_participants(&handle, snapshot);
+                self.reject_runner_approvals(&handle, snapshot);
             }
         }
         drop(service);
@@ -220,8 +294,8 @@ impl Host {
                     .pause_limit(room, time)?;
                 if was_in_flight {
                     if let Ok(handle) = self.handle(room) {
-                        handle.runtime.stop(None);
-                        handle.approvals.reject_all();
+                        self.stop_runner_participants(&handle, &snapshot);
+                        self.reject_runner_approvals(&handle, &snapshot);
                     }
                 }
                 // One line per automatic pause, and only on the tick that caused
@@ -246,7 +320,7 @@ impl Host {
         }
         if snapshot.phase == RunnerPhase::Waiting && snapshot.in_flight.is_none() {
             let handle = self.handle(room)?;
-            if !handle.has_pending_human_waits() {
+            if !handle.has_pending_human_waits_for_runner(&snapshot) {
                 self.runner_service.lock().unwrap().reissue_pending(room)?;
                 snapshot = self
                     .runner_service
@@ -267,7 +341,14 @@ impl Host {
         if handle.deleted.load(Ordering::SeqCst) {
             return Ok(false);
         }
-        if handle.busy() || handle.has_pending_human_waits() {
+        let next_worker = (!snapshot.workers.is_empty())
+            .then(|| ParticipantId::new(&snapshot.workers[snapshot.worker_index % snapshot.workers.len()]));
+        if handle.checkout_action.try_write().is_err()
+            || next_worker
+                .as_ref()
+                .is_some_and(|w| handle.runtime.participant_slot_busy(w))
+            || handle.has_pending_human_waits_for_runner(&snapshot)
+        {
             return Ok(true);
         }
         let configs = handle.room.lock().await.configs();
@@ -310,11 +391,15 @@ impl Host {
             .reserve_dispatch(&dispatch, time)?;
         let worker = &reserved.workers[reserved.worker_index % reserved.workers.len()];
         let context = runner_context(&reserved);
-        let batch = handle
+        let mut batch = handle
             .runtime
             .begin_turn(vec![ParticipantId::new(worker)], Some(0))
             .await?
             .with_runner_context(context, false);
+        if reserved.kind == RunnerKind::Goal {
+            batch = batch.with_runner_delegation();
+        }
+        let assigned_workers = batch.assigned_workers_handle();
         // Again, now the turn holds the room: see `mark_archiving`.
         if self.refuse_archived_task_thread(room).is_err() {
             drop(batch);
@@ -340,10 +425,24 @@ impl Host {
         // the gate before any provider work, approvals or cancellation waits.
         drop(guard);
         let events = Mutex::new((None, None));
+        let mentioned: Mutex<Vec<ParticipantId>> = Mutex::new(Vec::new());
         let error = Mutex::new(None);
         let sink = self.turn_sink(room, &handle, &error);
         let key = dispatch.key.clone();
+        let worker_id = ParticipantId::new(worker);
+        let is_goal = reserved.kind == RunnerKind::Goal;
         let observed = |event: RoomEvent| {
+            if is_goal {
+                if let RoomEvent::HopLimitReached { next, .. } = &event {
+                    let mut list = mentioned.lock().unwrap();
+                    for id in next {
+                        if !list.contains(id) {
+                            list.push(id.clone());
+                        }
+                    }
+                    return;
+                }
+            }
             match &event {
                 RoomEvent::Changed { change, .. } => {
                     if let Err(why) =
@@ -353,13 +452,15 @@ impl Host {
                             .note_change(room, &key, &change.path)
                     {
                         *error.lock().unwrap() = Some(why);
-                        handle.runtime.stop(None);
+                        handle.runtime.stop(Some(&worker_id));
                     }
                 }
                 RoomEvent::Usage {
                     id, cost_micros, ..
                 } => {
-                    events.lock().unwrap().0 = *cost_micros;
+                    if id == &worker_id {
+                        events.lock().unwrap().0 = *cost_micros;
+                    }
                     if let Err(why) = self.runner_service.lock().unwrap().record_usage(
                         room,
                         &key,
@@ -367,10 +468,14 @@ impl Host {
                         *cost_micros,
                     ) {
                         *error.lock().unwrap() = Some(why);
-                        handle.runtime.stop(None);
+                        handle.runtime.stop(Some(&worker_id));
                     }
                 }
-                RoomEvent::Failed { error, .. } => events.lock().unwrap().1 = Some(error.clone()),
+                RoomEvent::Failed { id, error } => {
+                    if id == &worker_id {
+                        events.lock().unwrap().1 = Some(error.clone());
+                    }
+                }
                 RoomEvent::ApprovalRequested { request, .. } => {
                     if let Err(why) = self.runner_service.lock().unwrap().waiting(
                         room,
@@ -378,7 +483,7 @@ impl Host {
                         Some((request.clone(), RunnerReason::Approval)),
                     ) {
                         *error.lock().unwrap() = Some(why);
-                        handle.runtime.stop(None);
+                        handle.runtime.stop(Some(&worker_id));
                     }
                     self.runner_changed(room);
                 }
@@ -389,7 +494,7 @@ impl Host {
                         Some((request.clone(), RunnerReason::Question)),
                     ) {
                         *error.lock().unwrap() = Some(why);
-                        handle.runtime.stop(None);
+                        handle.runtime.stop(Some(&worker_id));
                     }
                     self.runner_changed(room);
                 }
@@ -401,7 +506,7 @@ impl Host {
                         .waiting(room, &key, None)
                     {
                         *error.lock().unwrap() = Some(why);
-                        handle.runtime.stop(None);
+                        handle.runtime.stop(Some(&worker_id));
                     }
                     self.runner_changed(room);
                 }
@@ -418,6 +523,7 @@ impl Host {
                 // a human/replacement batch. Never stop that newer batch here.
                 self.expire_runner_attempt(room, &handle, &key, worker, cancelled_at)
                     .await?;
+                handle.runtime.stop_assigned(&assigned_workers);
                 run.await;
             }
         }
@@ -444,6 +550,139 @@ impl Host {
             .unwrap_or((None, String::new()));
         if let Some(error) = provider_error {
             text = error;
+        } else if is_goal
+            && crate::runner::report::parse_report(&text)
+                .is_ok_and(|r| r.disposition == "working")
+        {
+            let candidates = std::mem::take(&mut *mentioned.lock().unwrap());
+            if !candidates.is_empty()
+                && self.runner_current(room, &key)
+                && !handle.plan.load(Ordering::SeqCst)
+            {
+                let eligible = {
+                    let current = handle.room.lock().await;
+                    if current.options().max_bot_hops == Some(0) {
+                        Vec::new()
+                    } else {
+                        candidates
+                            .into_iter()
+                            .filter(|id| {
+                                id != &worker_id
+                                    && current.configs().iter().any(|p| &p.id == id)
+                                    && current.participant_holds().get(id).is_none()
+                            })
+                            .collect()
+                    }
+                };
+                let mut helpers = Vec::new();
+                for helper in eligible {
+                    if self
+                        .runner_service
+                        .lock()
+                        .unwrap()
+                        .reserve_helper(room, &key, now(), true)?
+                    {
+                        helpers.push(helper);
+                    } else {
+                        break;
+                    }
+                }
+                if !helpers.is_empty() && self.runner_current(room, &key) {
+                    if let Ok(helper_batch) = handle
+                        .runtime
+                        .begin_turn(helpers.clone(), Some(0))
+                        .await
+                    {
+                        let helper_cancel = helper_batch.cancel_handle();
+                        let helper_error = Mutex::new(None);
+                        let helper_sink = self.turn_sink(room, &handle, &helper_error);
+                        let helper_observed = |event: RoomEvent| {
+                            if matches!(event, RoomEvent::HopLimitReached { .. }) {
+                                return;
+                            }
+                            match &event {
+                                RoomEvent::Changed { change, .. } => {
+                                    if let Err(why) = self
+                                        .runner_service
+                                        .lock()
+                                        .unwrap()
+                                        .note_change(room, &key, &change.path)
+                                    {
+                                        *helper_error.lock().unwrap() = Some(why);
+                                        helper_cancel.store(true, Ordering::SeqCst);
+                                    }
+                                }
+                                RoomEvent::Usage {
+                                    id, cost_micros, ..
+                                } => {
+                                    if let Err(why) = self
+                                        .runner_service
+                                        .lock()
+                                        .unwrap()
+                                        .record_usage(room, &key, id.as_str(), *cost_micros)
+                                    {
+                                        *helper_error.lock().unwrap() = Some(why);
+                                        helper_cancel.store(true, Ordering::SeqCst);
+                                    }
+                                }
+                                RoomEvent::ApprovalRequested { request, .. } => {
+                                    if let Err(why) = self.runner_service.lock().unwrap().waiting(
+                                        room,
+                                        &key,
+                                        Some((request.clone(), RunnerReason::Approval)),
+                                    ) {
+                                        *helper_error.lock().unwrap() = Some(why);
+                                        helper_cancel.store(true, Ordering::SeqCst);
+                                    }
+                                    self.runner_changed(room);
+                                }
+                                RoomEvent::QuestionRequested { request, .. } => {
+                                    if let Err(why) = self.runner_service.lock().unwrap().waiting(
+                                        room,
+                                        &key,
+                                        Some((request.clone(), RunnerReason::Question)),
+                                    ) {
+                                        *helper_error.lock().unwrap() = Some(why);
+                                        helper_cancel.store(true, Ordering::SeqCst);
+                                    }
+                                    self.runner_changed(room);
+                                }
+                                RoomEvent::ApprovalResolved { .. }
+                                | RoomEvent::QuestionResolved { .. } => {
+                                    if let Err(why) = self
+                                        .runner_service
+                                        .lock()
+                                        .unwrap()
+                                        .waiting(room, &key, None)
+                                    {
+                                        *helper_error.lock().unwrap() = Some(why);
+                                        helper_cancel.store(true, Ordering::SeqCst);
+                                    }
+                                    self.runner_changed(room);
+                                }
+                                _ => {}
+                            }
+                            helper_sink(event);
+                        };
+                        let helper_run = handle.runtime.run(helper_batch, &helper_observed);
+                        tokio::pin!(helper_run);
+                        tokio::select! {
+                            _ = &mut helper_run => {},
+                            cancelled_at = self.runner_cancelled(room, &key) => {
+                                self.expire_runner_attempt(room, &handle, &key, worker, cancelled_at)
+                                    .await?;
+                                helper_cancel.store(true, Ordering::SeqCst);
+                                helper_run.await;
+                            }
+                        }
+                        self.checkpoint_room(&handle, room).await?;
+                        let helper_err = helper_error.lock().unwrap().clone();
+                        if let Some(error) = helper_err {
+                            return Err(error);
+                        }
+                    }
+                }
+            }
         }
         if (reserved.kind == RunnerKind::Goal
             || reserved.worker_index + 1 == reserved.workers.len())
@@ -476,7 +715,9 @@ impl Host {
             }
             self.runner_changed(room);
         }
-        self.room_event(room, RoomEvent::Idle);
+        if !handle.runtime.busy() {
+            self.room_event(room, RoomEvent::Idle);
+        }
         Ok(true)
     }
     async fn verify_runner_candidate(
@@ -809,7 +1050,12 @@ pub(crate) fn check_in_note(s: &RunnerSnapshot) -> String {
 }
 
 fn runner_context(s: &RunnerSnapshot) -> String {
-    format!("You are working on a bounded {} owned by Deck. Objective: {}\nLatest checkpoint: {}\nWork on the next concrete step. Do not start another autonomous runner or prompt other bots. Respect the room's permissions and the user's instructions. End your final reply with exactly one top-level fenced apex-runner JSON report, version 1. Required fields: version (1), disposition (working|done|blocked), done (string), next (string), blocker (string or null), criteria (array of {{id, status (pending|done|failed), evidence (string array)}}). Use real evidence; completion without independent checks is reported completion only. Example:\n```apex-runner\n{{\"version\":1,\"disposition\":\"working\",\"done\":\"one concrete result\",\"next\":\"next step\",\"blocker\":null,\"criteria\":[{{\"id\":\"objective\",\"status\":\"pending\",\"evidence\":[]}}]}}\n```", if s.kind == RunnerKind::Goal { "goal" } else { "loop run" }, s.objective.as_deref().or(s.prompt.as_deref()).unwrap_or(""), serde_json::to_string(&s.checkpoint).unwrap_or_default())
+    let collab = if s.kind == RunnerKind::Goal {
+        "Do not start another autonomous runner. You may collaborate with other agents in this thread to assist with the goal: use the turn's task delegate command (when available) to assign parallel work, or mention a teammate with @handle while disposition is \"working\" so they reply before your next turn."
+    } else {
+        "Do not start another autonomous runner or prompt other bots."
+    };
+    format!("You are working on a bounded {} owned by Deck. Objective: {}\nLatest checkpoint: {}\nWork on the next concrete step. {} Respect the room's permissions and the user's instructions. End your final reply with exactly one top-level fenced apex-runner JSON report, version 1. Required fields: version (1), disposition (working|done|blocked), done (string), next (string), blocker (string or null), criteria (array of {{id, status (pending|done|failed), evidence (string array)}}). Use real evidence; completion without independent checks is reported completion only. Example:\n```apex-runner\n{{\"version\":1,\"disposition\":\"working\",\"done\":\"one concrete result\",\"next\":\"next step\",\"blocker\":null,\"criteria\":[{{\"id\":\"objective\",\"status\":\"pending\",\"evidence\":[]}}]}}\n```", if s.kind == RunnerKind::Goal { "goal" } else { "loop run" }, s.objective.as_deref().or(s.prompt.as_deref()).unwrap_or(""), serde_json::to_string(&s.checkpoint).unwrap_or_default(), collab)
 }
 
 #[cfg(test)]
@@ -1438,6 +1684,684 @@ mod review_tests {
             .approvals
             .resolve(&req_id, apex_core::Decision::Approve));
         let _ = rx.await;
+        host.shutdown();
+        drop(host);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    struct DynamicParticipant {
+        config: apex_core::ParticipantConfig,
+        requests: Mutex<Vec<apex_core::TurnRequest>>,
+        replies: Mutex<std::collections::VecDeque<String>>,
+        on_start: Option<Arc<dyn Fn(&apex_core::TurnRequest) + Send + Sync>>,
+        gate: Option<Arc<tokio::sync::Notify>>,
+        cancelled: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl apex_core::Participant for DynamicParticipant {
+        fn config(&self) -> &apex_core::ParticipantConfig {
+            &self.config
+        }
+        async fn respond(
+            &self,
+            request: apex_core::TurnRequest,
+            _: apex_core::DeltaSink<'_>,
+        ) -> Result<apex_core::Reply, apex_core::ParticipantError> {
+            if let Some(cb) = &self.on_start {
+                cb(&request);
+            }
+            self.requests.lock().unwrap().push(request);
+            if let Some(gate) = &self.gate {
+                gate.notified().await;
+            }
+            let text = self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| "ok".into());
+            Ok(apex_core::Reply::text(text))
+        }
+        async fn cancel_active_turn(&self) -> Result<bool, String> {
+            self.cancelled.store(true, Ordering::SeqCst);
+            Ok(true)
+        }
+    }
+
+    fn install_room(
+        host: &Host,
+        room_id: &str,
+        participants: Vec<Arc<dyn apex_core::Participant>>,
+    ) -> RoomHandle {
+        let runtime = ConcurrentRoom::new(Room::new(participants, RoomOptions::default()));
+        let room = runtime.room();
+        let approvals = room.try_lock().unwrap().approvals_handle();
+        let snapshot = room.try_lock().unwrap().snapshot();
+        let saved = SavedRoom {
+            snapshot,
+            cwd: None,
+            mounts: vec![],
+        };
+        let handle = RoomHandle {
+            checkout_action: Arc::default(),
+            recovery: Arc::default(),
+            live: Arc::default(),
+            observation_revision: Arc::default(),
+            room,
+            runtime,
+            checkpoint: Arc::new(Mutex::new(saved)),
+            legacy: None,
+            deleted: Arc::new(AtomicBool::new(false)),
+            journal: None,
+            journal_hint: Arc::default(),
+            stop: Arc::new(AtomicBool::new(false)),
+            plan: Arc::new(AtomicBool::new(false)),
+            plan_runs: Arc::default(),
+            answers: Arc::new(AtomicBool::new(true)),
+            approvals,
+            context: BuildContext::default(),
+            task_run_id: Arc::default(),
+            task_error: Arc::default(),
+        };
+        host.rooms
+            .lock()
+            .unwrap()
+            .insert(room_id.into(), handle.clone());
+        handle
+    }
+
+    #[tokio::test]
+    async fn goal_worker_can_use_other_agent_via_mention_and_continue_to_completion() {
+        let (data, host, _) = test_host("goal-mention-helper");
+        let turn1 = "Checking with @helper on auth.\n```apex-runner\n{\"version\":1,\"disposition\":\"working\",\"done\":\"Started review\",\"next\":\"Use @helper findings\",\"blocker\":null,\"criteria\":[{\"id\":\"auth\",\"status\":\"pending\",\"evidence\":[]}]}\n```";
+        let turn2 = "Thanks @helper — all fixed.\n```apex-runner\n{\"version\":1,\"disposition\":\"done\",\"done\":\"Verified auth with helper\",\"next\":\"\",\"blocker\":null,\"criteria\":[{\"id\":\"auth\",\"status\":\"done\",\"evidence\":[\"Helper confirmed auth.rs is clean\"]}]}\n```";
+        let lead = Arc::new(apex_core::testing::ScriptedParticipant::new(
+            "lead",
+            &[turn1, turn2],
+        ));
+        let helper = Arc::new(apex_core::testing::ScriptedParticipant::new(
+            "helper",
+            &["auth.rs is clean and handles empty tokens."],
+        ));
+        let handle = install_room(&host, "goal-room", vec![lead.clone(), helper.clone()]);
+
+        host.room_runner_start(RunnerStartInput {
+            id: "goal-room".into(),
+            request_id: "start".into(),
+            expected_room_revision: None,
+            runner: RunnerStartPayload {
+                schema_version: 1,
+                kind: RunnerKind::Goal,
+                objective: Some("Verify auth with teammate".into()),
+                prompt: None,
+                interval_seconds: None,
+                workers: vec!["lead".into()],
+                checker: None,
+                limits: RunnerLimits::default_limits(),
+                checks: vec![],
+            },
+        })
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if host
+                    .runner_service
+                    .lock()
+                    .unwrap()
+                    .state("goal-room")
+                    .unwrap()
+                    .is_some_and(|s| s.phase == RunnerPhase::Completed)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("goal should complete after helper replies");
+
+        let lead_reqs = lead.requests();
+        assert_eq!(lead_reqs.len(), 2);
+        assert!(
+            lead_reqs[0].system.contains("collaborate with other agents"),
+            "goal prompt should allow collaborating with teammates: {}",
+            lead_reqs[0].system
+        );
+        assert!(
+            lead_reqs[1]
+                .turns
+                .iter()
+                .any(|t| t.content.contains("auth.rs is clean")),
+            "goal worker's second turn must see the helper's reply"
+        );
+
+        let helper_reqs = helper.requests();
+        assert_eq!(
+            helper_reqs.len(),
+            1,
+            "helper should run on working mention and NOT re-trigger on done mention"
+        );
+        assert!(
+            !helper_reqs[0].system.contains("apex-runner"),
+            "helper must not be given the goal's apex-runner instructions"
+        );
+
+        let state = host
+            .runner_service
+            .lock()
+            .unwrap()
+            .state("goal-room")
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.usage.turns, 2);
+        assert_eq!(state.usage.invocations, 3);
+        let transcript = handle.room.lock().await.transcript().to_vec();
+        assert!(transcript
+            .iter()
+            .any(|m| m.text.contains("auth.rs is clean")));
+
+        host.shutdown();
+        drop(host);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[tokio::test]
+    async fn goal_worker_can_delegate_mid_turn_via_task_delegate() {
+        let (data, host, _) = test_host("goal-task-delegate");
+        let turn1 = "Delegated edge-case audit.\n```apex-runner\n{\"version\":1,\"disposition\":\"working\",\"done\":\"Delegated audit\",\"next\":\"Review helper output\",\"blocker\":null,\"criteria\":[{\"id\":\"audit\",\"status\":\"pending\",\"evidence\":[]}]}\n```";
+        let turn2 = "Incorporated audit.\n```apex-runner\n{\"version\":1,\"disposition\":\"done\",\"done\":\"Completed audit\",\"next\":\"\",\"blocker\":null,\"criteria\":[{\"id\":\"audit\",\"status\":\"done\",\"evidence\":[\"Helper verified edge cases\"]}]}\n```";
+
+        let mut lead_cfg = apex_core::testing::ScriptedParticipant::new("lead", &[])
+            .config()
+            .clone();
+        lead_cfg.access = apex_core::Access::Full;
+        lead_cfg.backend = apex_core::Backend::Agent {
+            tool: apex_core::AgentTool::Codex,
+            model: None,
+        };
+        let mut helper_cfg = apex_core::testing::ScriptedParticipant::new("helper", &[])
+            .config()
+            .clone();
+        helper_cfg.access = apex_core::Access::Full;
+        helper_cfg.backend = apex_core::Backend::Agent {
+            tool: apex_core::AgentTool::Codex,
+            model: None,
+        };
+
+        let token_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<String>>>> =
+            Arc::new(Mutex::new(None));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *token_tx.lock().unwrap() = Some(tx);
+        let release_lead = Arc::new(tokio::sync::Notify::new());
+        let token_tx_cb = token_tx.clone();
+        let lead = Arc::new(DynamicParticipant {
+            config: lead_cfg,
+            requests: Mutex::new(Vec::new()),
+            replies: Mutex::new(std::collections::VecDeque::from([
+                turn1.to_string(),
+                turn2.to_string(),
+            ])),
+            on_start: Some(Arc::new(move |req| {
+                if let Some(tok) = req.delegation_turn.clone() {
+                    if let Some(tx) = token_tx_cb.lock().unwrap().take() {
+                        let _ = tx.send(tok);
+                    }
+                }
+            })),
+            gate: Some(release_lead.clone()),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        let helper = Arc::new(DynamicParticipant {
+            config: helper_cfg,
+            requests: Mutex::new(Vec::new()),
+            replies: Mutex::new(std::collections::VecDeque::from([
+                "Edge cases audited and safe.".to_string(),
+            ])),
+            on_start: None,
+            gate: None,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        install_room(&host, "goal-del", vec![lead.clone(), helper.clone()]);
+
+        host.room_runner_start(RunnerStartInput {
+            id: "goal-del".into(),
+            request_id: "start".into(),
+            expected_room_revision: None,
+            runner: RunnerStartPayload {
+                schema_version: 1,
+                kind: RunnerKind::Goal,
+                objective: Some("Audit edge cases with helper".into()),
+                prompt: None,
+                interval_seconds: None,
+                workers: vec!["lead".into()],
+                checker: None,
+                limits: RunnerLimits::default_limits(),
+                checks: vec![],
+            },
+        })
+        .await
+        .unwrap();
+
+        let token = tokio::time::timeout(Duration::from_secs(4), rx)
+            .await
+            .expect("goal worker must receive a delegation_turn token")
+            .unwrap();
+
+        // Mid-turn task_delegate must succeed during an active goal!
+        let ack = host
+            .task_delegate(
+                "goal-del".into(),
+                "lead".into(),
+                token,
+                "@helper".into(),
+                "Audit empty-input edge cases".into(),
+            )
+            .await
+            .expect("goal worker must be allowed to call task_delegate");
+        assert!(ack.contains("Assignment accepted"), "{ack}");
+
+        // Release Turn 1 and Turn 2 of lead.
+        release_lead.notify_one();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if lead.requests.lock().unwrap().len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("lead should advance to turn 2 after helper finishes");
+        release_lead.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if host
+                    .runner_service
+                    .lock()
+                    .unwrap()
+                    .state("goal-del")
+                    .unwrap()
+                    .is_some_and(|s| s.phase == RunnerPhase::Completed)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("goal should complete after delegated helper finishes");
+
+        let lead_reqs = lead.requests.lock().unwrap().clone();
+        assert!(
+            lead_reqs[1]
+                .turns
+                .iter()
+                .any(|t| t.content.contains("Edge cases audited and safe.")),
+            "turn 2 must include delegated helper's completed reply"
+        );
+        assert_eq!(helper.requests.lock().unwrap().len(), 1);
+        let state = host
+            .runner_service
+            .lock()
+            .unwrap()
+            .state("goal-del")
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.usage.turns, 2);
+        assert_eq!(state.usage.invocations, 3);
+
+        host.shutdown();
+        drop(host);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[tokio::test]
+    async fn running_another_agent_while_goal_is_in_flight_does_not_interrupt_goal() {
+        let (data, host, _) = test_host("concurrent-other-agent");
+        let turn1 = "Step 1 done.\n```apex-runner\n{\"version\":1,\"disposition\":\"working\",\"done\":\"Step 1\",\"next\":\"Step 2\",\"blocker\":null,\"criteria\":[{\"id\":\"c1\",\"status\":\"pending\",\"evidence\":[]}]}\n```";
+        let turn2 = "Step 2 done.\n```apex-runner\n{\"version\":1,\"disposition\":\"done\",\"done\":\"Step 2\",\"next\":\"\",\"blocker\":null,\"criteria\":[{\"id\":\"c1\",\"status\":\"done\",\"evidence\":[\"Verified\"]}]}\n```";
+
+        let worker_started = Arc::new(tokio::sync::Notify::new());
+        let worker_release = Arc::new(tokio::sync::Notify::new());
+        let worker_cancelled = Arc::new(AtomicBool::new(false));
+        let ws = worker_started.clone();
+        let worker = Arc::new(DynamicParticipant {
+            config: apex_core::testing::ScriptedParticipant::new("worker", &[])
+                .config()
+                .clone(),
+            requests: Mutex::new(Vec::new()),
+            replies: Mutex::new(std::collections::VecDeque::from([
+                turn1.to_string(),
+                turn2.to_string(),
+            ])),
+            on_start: Some(Arc::new(move |_| ws.notify_one())),
+            gate: Some(worker_release.clone()),
+            cancelled: worker_cancelled.clone(),
+        });
+
+        let other_started = Arc::new(tokio::sync::Notify::new());
+        let other_release = Arc::new(tokio::sync::Notify::new());
+        let os = other_started.clone();
+        let other = Arc::new(DynamicParticipant {
+            config: apex_core::testing::ScriptedParticipant::new("other", &[])
+                .config()
+                .clone(),
+            requests: Mutex::new(Vec::new()),
+            replies: Mutex::new(std::collections::VecDeque::from([
+                "Other reply 1".to_string(),
+                "Other reply 2".to_string(),
+                "Other reply 3".to_string(),
+                "Other reply 4".to_string(),
+            ])),
+            on_start: Some(Arc::new(move |_| os.notify_one())),
+            gate: Some(other_release.clone()),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        let handle = install_room(&host, "coexist", vec![worker.clone(), other.clone()]);
+
+        host.room_runner_start(RunnerStartInput {
+            id: "coexist".into(),
+            request_id: "start".into(),
+            expected_room_revision: None,
+            runner: RunnerStartPayload {
+                schema_version: 1,
+                kind: RunnerKind::Goal,
+                objective: Some("Work uninterrupted".into()),
+                prompt: None,
+                interval_seconds: None,
+                workers: vec!["worker".into()],
+                checker: None,
+                limits: RunnerLimits::default_limits(),
+                checks: vec![],
+            },
+        })
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(4), worker_started.notified())
+            .await
+            .expect("worker must start goal turn 1");
+
+        let before = host
+            .runner_service
+            .lock()
+            .unwrap()
+            .state("coexist")
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.phase, RunnerPhase::Running);
+        assert!(before.in_flight.is_some());
+
+        // 1. User runs `other` via room_post_to while `worker` is mid-goal.
+        host.room_post_to(
+            "coexist".into(),
+            "@other check status".into(),
+            vec![ParticipantId::new("other")],
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(4), other_started.notified())
+            .await
+            .expect("other must start concurrently with worker's goal");
+        other_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !handle
+                .room
+                .lock()
+                .await
+                .transcript()
+                .iter()
+                .any(|m| m.text == "Other reply 1")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("other must finish its reply while goal is still in flight");
+
+        // 2. User runs `other` via untargeted room_post with `@other` mention.
+        let post_host = host.clone();
+        let post_task = tokio::spawn(async move {
+            post_host
+                .room_post("coexist".into(), "@other second check".into())
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(4), other_started.notified())
+            .await
+            .expect("other must start from room_post mention");
+        other_release.notify_one();
+        post_task.await.unwrap().unwrap();
+
+        // 2b. User runs `other` via room_hold_post while `worker` is mid-goal.
+        host.room_hold_post(
+            "coexist".into(),
+            ParticipantId::new("other"),
+            apex_core::HeldMessage {
+                id: "work-msg-other".into(),
+                text: "third check via work post".into(),
+                interactive_answers: None,
+                keep_default: false,
+                skills: vec![],
+            },
+            apex_core::GeneratedUiCapability::Unsupported,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(4), other_started.notified())
+            .await
+            .expect("other must start from room_work_post");
+        other_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !handle
+                .room
+                .lock()
+                .await
+                .transcript()
+                .iter()
+                .any(|m| m.text == "Other reply 3")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("other must finish work post while goal stays in flight");
+
+        // 3. Stopping `other` specifically must NOT pause `worker`'s goal.
+        host.room_post_to(
+            "coexist".into(),
+            "@other long task".into(),
+            vec![ParticipantId::new("other")],
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(4), other_started.notified())
+            .await
+            .expect("other must start third task");
+        host.room_stop("coexist".into(), Some(ParticipantId::new("other")));
+        other_release.notify_one();
+
+        let during = host
+            .runner_service
+            .lock()
+            .unwrap()
+            .state("coexist")
+            .unwrap()
+            .unwrap();
+        assert_eq!(during.phase, RunnerPhase::Running);
+        assert_eq!(
+            during.generation, before.generation,
+            "running or stopping another agent must not bump goal generation"
+        );
+        assert_eq!(
+            during.in_flight, before.in_flight,
+            "worker's in-flight goal attempt must stay intact"
+        );
+        assert!(
+            !worker_cancelled.load(Ordering::SeqCst),
+            "worker must not be cancelled when running or stopping another agent"
+        );
+
+        // Release worker turns 1 and 2; goal completes cleanly.
+        worker_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(4), worker_started.notified())
+            .await
+            .expect("worker must advance to goal turn 2");
+        worker_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if host
+                    .runner_service
+                    .lock()
+                    .unwrap()
+                    .state("coexist")
+                    .unwrap()
+                    .is_some_and(|s| s.phase == RunnerPhase::Completed)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("goal should finish after both turns");
+
+        host.shutdown();
+        drop(host);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[tokio::test]
+    async fn messaging_goal_worker_directly_yields_goal_without_stopping_other_agent() {
+        let (data, host, _) = test_host("direct-yield-scoped");
+        let worker_started = Arc::new(tokio::sync::Notify::new());
+        let worker_release = Arc::new(tokio::sync::Notify::new());
+        let worker_cancelled = Arc::new(AtomicBool::new(false));
+        let ws = worker_started.clone();
+        let worker = Arc::new(DynamicParticipant {
+            config: apex_core::testing::ScriptedParticipant::new("worker", &[])
+                .config()
+                .clone(),
+            requests: Mutex::new(Vec::new()),
+            replies: Mutex::new(std::collections::VecDeque::from([
+                "goal turn".to_string(),
+                "direct answer".to_string(),
+            ])),
+            on_start: Some(Arc::new(move |_| ws.notify_one())),
+            gate: Some(worker_release.clone()),
+            cancelled: worker_cancelled.clone(),
+        });
+
+        let other_started = Arc::new(tokio::sync::Notify::new());
+        let other_release = Arc::new(tokio::sync::Notify::new());
+        let other_cancelled = Arc::new(AtomicBool::new(false));
+        let os = other_started.clone();
+        let other = Arc::new(DynamicParticipant {
+            config: apex_core::testing::ScriptedParticipant::new("other", &[])
+                .config()
+                .clone(),
+            requests: Mutex::new(Vec::new()),
+            replies: Mutex::new(std::collections::VecDeque::from(["other done".to_string()])),
+            on_start: Some(Arc::new(move |_| os.notify_one())),
+            gate: Some(other_release.clone()),
+            cancelled: other_cancelled.clone(),
+        });
+        let handle = install_room(&host, "scoped", vec![worker.clone(), other.clone()]);
+
+        host.room_runner_start(RunnerStartInput {
+            id: "scoped".into(),
+            request_id: "start".into(),
+            expected_room_revision: None,
+            runner: RunnerStartPayload {
+                schema_version: 1,
+                kind: RunnerKind::Goal,
+                objective: Some("Work".into()),
+                prompt: None,
+                interval_seconds: None,
+                workers: vec!["worker".into()],
+                checker: None,
+                limits: RunnerLimits::default_limits(),
+                checks: vec![],
+            },
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(4), worker_started.notified())
+            .await
+            .expect("worker must start goal turn");
+
+        // Start a concurrent user turn on `other`.
+        host.room_post_to(
+            "scoped".into(),
+            "@other work in parallel".into(),
+            vec![ParticipantId::new("other")],
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(4), other_started.notified())
+            .await
+            .expect("other must start concurrently");
+
+        let before = host
+            .runner_service
+            .lock()
+            .unwrap()
+            .state("scoped")
+            .unwrap()
+            .unwrap();
+
+        // Now message `worker` directly: goal must yield, but `other` must NOT be stopped!
+        host.room_post_to(
+            "scoped".into(),
+            "@worker stop and answer me".into(),
+            vec![ParticipantId::new("worker")],
+        )
+        .await
+        .unwrap();
+
+        let after = host
+            .runner_service
+            .lock()
+            .unwrap()
+            .state("scoped")
+            .unwrap()
+            .unwrap();
+        assert!(
+            after.generation > before.generation,
+            "messaging the goal worker directly must yield the goal"
+        );
+        assert!(after.in_flight.is_none());
+        assert!(
+            !other_cancelled.load(Ordering::SeqCst),
+            "yielding worker's goal must NOT stop an unrelated running agent"
+        );
+        assert!(
+            handle
+                .runtime
+                .participant_slot_busy(&ParticipantId::new("other")),
+            "other agent's slot must remain active"
+        );
+
+        other_release.notify_one();
+        worker_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !handle
+                .room
+                .lock()
+                .await
+                .transcript()
+                .iter()
+                .any(|m| m.text == "other done")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("other agent must complete its reply cleanly");
+
         host.shutdown();
         drop(host);
         let _ = std::fs::remove_dir_all(data);
