@@ -846,8 +846,9 @@ export function PhoneApp() {
   const [botChange, setBotChange] = useState<{ roomId: string; botId: string; error: string; pending: boolean } | null>(null);
   const botChangeLock = useRef(false);
   /** The agent just kicked from its card, until Undo runs out. */
-  const [kickUndo, setKickUndo] = useState<{ room: Room; chat: ChatEntry | null; config: ParticipantConfig } | null>(null);
+  const [kickUndo, setKickUndo] = useState<{ room: Room; chat: ChatEntry | null; config: ParticipantConfig; pending?: boolean; error?: string } | null>(null);
   const kickUndoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const kickSession = useRef(0);
   const [sheet, setSheet] = useState<SheetKind | null>(null);
   /** The machine whose skills are open. */
   const [skillsOn, setSkillsOn] = useState<string | null>(null);
@@ -1423,6 +1424,17 @@ export function PhoneApp() {
   const cardConnection = cardHost?.connection.get();
   const cardSession = cardConnection?.status.kind === "connected"
     ? JSON.stringify([cardConnection.status.hostId, cardConnection.seenAt, cardConnection.revision]) : undefined;
+  function clearKickTimer() {
+    if (kickUndoTimer.current !== null) clearTimeout(kickUndoTimer.current);
+    kickUndoTimer.current = null;
+  }
+  useLayoutEffect(() => {
+    setKickUndo(null);
+    return () => {
+      kickSession.current++;
+      clearKickTimer();
+    };
+  }, [openHostId, openPane?.id, openPane?.assistantTaskId, cardSession]);
   const runnerBackend=phoneHost(openHostId)?.backend;
   const [runner,setRunner,runnerHostOffset]=useRunner(runnerBackend,openPane?.id??null);
   const [runnerMode,setRunnerMode]=useState<RunnerKind|null>(null);
@@ -3196,27 +3208,39 @@ export function PhoneApp() {
   /** Kick from the agent's card: out at once, with Undo instead of a confirm box, like the desktop's ×. */
   async function kickAgent(at: Room, chat: ChatEntry | null, config: ParticipantConfig) {
     if (botChangeLock.current) return;
+    const session = kickSession.current;
     botChangeLock.current = true;
     setBotPanel(null);
     try {
-      if (!await changeRoster(at, chat, config, true)) return;
-      if (kickUndoTimer.current) clearTimeout(kickUndoTimer.current);
+      if (!await changeRoster(at, chat, config, true) || session !== kickSession.current) return;
+      clearKickTimer();
       setKickUndo({ room: at, chat, config });
-      kickUndoTimer.current = setTimeout(() => setKickUndo(null), UNDO_MS);
+      kickUndoTimer.current = setTimeout(() => {
+        kickUndoTimer.current = null;
+        setKickUndo(null);
+      }, UNDO_MS);
     } catch (error) {
-      setNotice(`Could not kick ${config.display_name}: ${words(error)}`);
+      if (session === kickSession.current) setNotice(`Could not kick ${config.display_name}: ${words(error)}`);
     } finally { botChangeLock.current = false; }
   }
 
   async function undoKick() {
     const kicked = kickUndo;
-    if (!kicked || botChangeLock.current) return;
+    if (!kicked || botChangeLock.current || kickUndoTimer.current === null) return;
+    const session = kickSession.current;
     botChangeLock.current = true;
-    if (kickUndoTimer.current) clearTimeout(kickUndoTimer.current);
-    setKickUndo(null);
-    try { await changeRoster(kicked.room, kicked.chat, kicked.config, false); }
-    catch (error) { setNotice(`Could not bring ${kicked.config.display_name} back: ${words(error)}`); }
-    finally { botChangeLock.current = false; }
+    setKickUndo({ ...kicked, pending: true, error: undefined });
+    try {
+      await changeRoster(kicked.room, kicked.chat, kicked.config, false);
+      if (session !== kickSession.current) return;
+      clearKickTimer();
+      setKickUndo(null);
+    } catch (error) {
+      if (session !== kickSession.current) return;
+      const reason = `Could not bring ${kicked.config.display_name} back: ${words(error)}`;
+      if (kickUndoTimer.current === null) setNotice(reason);
+      else setKickUndo({ ...kicked, pending: false, error: reason });
+    } finally { botChangeLock.current = false; }
   }
 
   /** Send a queued message now: its bots stop mid-turn, and it goes as soon as they have. */
@@ -4511,8 +4535,8 @@ export function PhoneApp() {
       )}
       {kickUndo && kickUndo.room.id === openPane?.id && kickUndo.room.hostId === openHostId && (
         <div className="ph-feedback ph-undo" role="status">
-          <span>{kickUndo.config.display_name} was kicked.</span>
-          <button type="button" onClick={() => void undoKick()}>Undo</button>
+          <span>{kickUndo.error ?? `${kickUndo.config.display_name} was kicked.`}</span>
+          <button type="button" disabled={kickUndo.pending} onClick={() => void undoKick()}>Undo</button>
         </div>
       )}
       {notice && (
