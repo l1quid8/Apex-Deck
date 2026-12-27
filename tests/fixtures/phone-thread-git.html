@@ -235,8 +235,8 @@ async function runSuggestions() {
     select().value = next; select().dispatchEvent(new Event('change',{bubbles:true}));
     await wait(() => mode === next && !select().disabled);
     const chip = document.querySelector('.usage-credit-chip');
-    if (chip?.textContent !== (next === 'off' ? 'No usage credits' : 'Usage credits')) throw Error('Incorrect credit badge');
-    if (chip.getBoundingClientRect().right > select().getBoundingClientRect().left) throw Error('Badge must precede the selector');
+    if ((chip?.textContent ?? '') !== (next === 'off' ? '' : 'Usage credits')) throw Error('Incorrect credit badge');
+    if (chip && chip.getBoundingClientRect().right > select().getBoundingClientRect().left) throw Error('Badge must precede the selector');
     const back = [...document.querySelectorAll('button')].find(b => b.getAttribute('aria-label')?.startsWith('Back to'));
     back.click(); await mount();
   }

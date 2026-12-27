@@ -164,7 +164,6 @@ function LocalExtensions({ backend }: { backend: Backend }) {
     <div className="xt-tools">
       <section className="xt-block" aria-labelledby="xt-servers">
         <h3 id="xt-servers">MCP servers</h3>
-        <p className="muted">These are the agent CLIs&rsquo; own files, not a copy: what you add here works in every folder, in Deck and in the terminal. Claude Code reads <code>~/.claude.json</code>; Codex reads <code>~/.codex/config.toml</code>. A server that needs an OAuth sign-in still asks the first time an agent uses it.</p>
         {problem && <p className="error" role="alert">{problem}</p>}
         {note && <p className="muted" role="status">{note}</p>}
         <div className="xt-columns">
@@ -218,7 +217,6 @@ function LocalExtensions({ backend }: { backend: Backend }) {
             <label className="xt-check"><input type="checkbox" checked={replace} onChange={(event) => setReplace(event.target.checked)} />Replace it if it&rsquo;s already there</label>
             <button type="button" className="primary" disabled={busy} onClick={() => void addServer()}>Add server</button>
           </div>
-          <p className="muted">Arguments are split on spaces; put quotes around one that has spaces. Addresses are written as typed, and nothing is sent anywhere until an agent uses the server. Passwords and headers aren&rsquo;t handled here: add those in the file itself.</p>
         </div>
       </section>
 

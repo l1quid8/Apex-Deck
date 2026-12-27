@@ -82,7 +82,7 @@ test('a batch lookup keeps one status per name and turns a failure into error ro
 
 test('KeyRow reads the status helper and offers Retry instead of Add key on failure', () => {
   has(keyRow, 'status: CredentialStatus', 'the row takes a status, not a bare state');
-  has(keyRow, 'credentialNote(status, () => note)', 'the note comes from the helper');
+  has(keyRow, 'credentialNote(status, () => "")', 'only a check in progress or a failed one says something');
   has(keyRow, "status.phase === \"ready\"", 'the state chip waits for a ready answer');
   has(keyRow, 'canOfferAddKey(status)', 'Add key is gated on a known answer');
   has(keyRow, 'status.phase === "error"', 'a failed check gets its own branch');
@@ -97,8 +97,7 @@ test('the providers section loads statuses through the batch helper and can retr
   has(source, 'setStatuses(Object.fromEntries(names.map(n=>[n,CREDENTIAL_LOADING])))', 'a refresh shows loading again');
 });
 
-test('the credential copy names the key store of the platform it runs on', () => {
-  has(source, 'const KEY_STORE_NAME = isWindows ? "Credential Manager" : "Keychain"', 'both stores are named');
-  has(source, 'Saved in your {KEY_STORE_NAME}', 'the copy uses the platform name');
+test('Settings never names a key store it might not use', () => {
+  hasNot(source, 'Credential Manager', 'Windows keeps keys in a file of its own');
   hasNot(source, "Saved in this Mac's Keychain", 'the Mac-only wording is gone');
 });

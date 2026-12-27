@@ -2,10 +2,11 @@ import { useEffect, useState } from "react";
 import type { Backend } from "./backend";
 import { autoCompactEnabled } from "./autoCompact";
 
+import { SettingsSwitch } from "./SettingsSwitch";
+
 import "./reply-suggestions-setting.css";
 
 const LABEL = "Auto-compact when context fills up";
-const HELP = "When on, if any model hits its context size limit mid-turn, Deck compacts older messages and retries instead of stopping with an error.";
 
 /** Read the selected Host's auto-compact setting and keep it current across devices. */
 function useAutoCompact(backend: Backend) {
@@ -59,17 +60,10 @@ export function AutoCompactSetting({ backend, hostName }: { backend: Backend; ho
   }
   return <>
     <div className="settings-label ph-grow"><strong>{LABEL}</strong>
-      <small>{hostName && `${hostName} · `}{HELP}</small>
+      {hostName && <small>{hostName}</small>}
     </div>
     <div className="suggestion-controls">
-      <div className="segmented" role="radiogroup" aria-label={LABEL} aria-busy={saving || enabled === null}>
-        <button type="button" role="radio" aria-checked={enabled === false}
-          className={enabled === false ? "seg on" : "seg"} disabled={saving || enabled === null}
-          onClick={() => void save(false)}>Off</button>
-        <button type="button" role="radio" aria-checked={enabled === true}
-          className={enabled === true ? "seg on" : "seg"} disabled={saving || enabled === null}
-          onClick={() => void save(true)}>On</button>
-      </div>
+      <SettingsSwitch label={LABEL} on={enabled === true} busy={saving || enabled === null} disabled={saving || enabled === null} onChange={(on) => void save(on)} />
     </div>
     {error && <span role="alert">{error} <button onClick={() => { setSaveError(""); refresh(); }}>Refresh</button></span>}
   </>;

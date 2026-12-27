@@ -2,10 +2,11 @@ import { useEffect, useState } from "react";
 import type { Backend } from "./backend";
 import { agentsOpenPullRequests } from "./gitSettings";
 
+import { SettingsSwitch } from "./SettingsSwitch";
+
 import "./reply-suggestions-setting.css";
 
 const LABEL = "Let Full-access agents open pull requests";
-const HELP = "When off, Full-access agents stop after committing so you can use the Pull Request button. This sets what agents are told to do, not a hard block. Wins over repo files like AGENTS.md.";
 
 /** Read the selected Host's setting and keep it current across devices. */
 function useAgentsOpenPullRequests(backend: Backend) {
@@ -59,17 +60,10 @@ export function AgentsOpenPullRequestsSetting({ backend, hostName }: { backend: 
   }
   return <>
     <div className="settings-label ph-grow"><strong>{LABEL}</strong>
-      <small>{hostName && `${hostName} · `}{HELP}</small>
+      {hostName && <small>{hostName}</small>}
     </div>
     <div className="suggestion-controls">
-      <div className="segmented" role="radiogroup" aria-label={LABEL} aria-busy={saving || enabled === null}>
-        <button type="button" role="radio" aria-checked={enabled === false}
-          className={enabled === false ? "seg on" : "seg"} disabled={saving || enabled === null}
-          onClick={() => void save(false)}>Off</button>
-        <button type="button" role="radio" aria-checked={enabled === true}
-          className={enabled === true ? "seg on" : "seg"} disabled={saving || enabled === null}
-          onClick={() => void save(true)}>On</button>
-      </div>
+      <SettingsSwitch label={LABEL} on={enabled === true} busy={saving || enabled === null} disabled={saving || enabled === null} onChange={(on) => void save(on)} />
     </div>
     {error && <span role="alert">{error} <button onClick={() => { setSaveError(""); refresh(); }}>Refresh</button></span>}
   </>;

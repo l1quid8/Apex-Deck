@@ -6,7 +6,6 @@ import { PairPhoneSheet } from "./PairPhoneSheet";
 import { devicesApi, lastSeenText, shortId, type PairedDevice } from "./pairedDevices";
 import { pairingApi, parseAddresses, phonesStatus, type RemoteInfo } from "./pairing";
 import { TrustHostSettings } from "./TrustHostSettings";
-import { LOCAL_HOST_REFERENCE } from "./hostFacts.ts";
 
 // Settings → Phones: Pair phone, whether phones can connect at all, each
 // paired phone with Revoke, and under Advanced the endpoint ID, UDP port and
@@ -128,7 +127,7 @@ export function PhonesSettings({ backend }: { backend: Backend }) {
       {remote && status?.action && <button className="ghost" disabled={busy} onClick={() => void turn(status.action === "Turn on")}>{busy ? (status.action === "Turn on" ? "Turning on…" : "Turning off…") : status.action}</button>}
     </div>
     <div className="settings-card paired-devices">
-      {devices?.length === 0 && <div className="settings-row"><div className="settings-label"><strong>No phones yet</strong><small className="muted">Pair phone shows a code to scan with the iPhone camera.</small></div></div>}
+      {devices?.length === 0 && <div className="settings-row"><div className="settings-label"><strong>No phones yet</strong></div></div>}
       {devices?.map((device) => (
         <div key={device.endpointId} className="settings-row">
           <div className="settings-label">
@@ -148,21 +147,18 @@ export function PhonesSettings({ backend }: { backend: Backend }) {
       <div className="settings-row">
         <div className="settings-label">
           <strong>Endpoint ID</strong>
-          <small>How phones find {LOCAL_HOST_REFERENCE}. It stays the same across restarts.</small>
           <small className="mono muted" title={info.endpoint_id ?? undefined}>{info.endpoint_id ?? "…"}</small>
         </div>
       </div>
       <div className="settings-row">
         <div className="settings-label">
           <strong>UDP port</strong>
-          <small>Picked on first start, then kept. Forward it on your router for a direct connection from outside.</small>
         </div>
         <span className="mono">{info.port ?? "Not chosen yet"}</span>
       </div>
       <div className="settings-row remote-addresses">
         <div className="settings-label">
           <strong>Advertised addresses</strong>
-          <small>Optional. A public name or address with that port forwarded to {LOCAL_HOST_REFERENCE}, like myhome.ddns.net:41641. New pairing codes carry it, and paired phones learn it when they connect.</small>
           <input aria-label="Advertised addresses" placeholder="myhome.ddns.net:41641" spellCheck={false} value={addresses} onChange={(e) => { setAddresses(e.target.value); setSavedNote(""); }} onKeyDown={(e) => { if (e.key === "Enter" && changed) saveAddresses(); }} />
           {savedNote && <small className="muted" role="status">{savedNote}</small>}
         </div>
