@@ -32,8 +32,12 @@
     "exception": { "owner": "Integrator", "target": "15", "reason": "No Android share target or shared inbox", "fallback": "Report an empty inbox and attach from inside Deck" }
   },
   "CallScreen": {
-    "ios": "CallScreenPlugin.swift", "methods": ["keepAwake"],
-    "exception": { "owner": "Push and voice availability", "target": "13", "reason": "No window wake control", "fallback": "Use normal device sleep policy" }
+    "ios": "CallScreenPlugin.swift", "methods": ["keepAwake", "available", "restoreCapture"],
+    "exception": { "owner": "Push and voice availability", "target": "13", "reason": "Android has no native call interruption, capture recovery or screen wake bridge", "fallback": "Hide voice calls on Android and use the normal device sleep policy" }
+  },
+  "PhoneActions": {
+    "ios": "PhoneActions.swift", "methods": ["review", "capabilities", "takeShortcut"],
+    "exception": { "owner": "Pairing and navigation", "target": "06", "reason": "Calendar, reminder, alarm and shortcut review uses native iPhone APIs", "fallback": "Hide iPhone actions and explain unsupported shortcuts without opening pairing" }
   },
   "SpeechRecognition": {
     "ios": "SpeechPlugin.swift", "methods": ["available", "requestPermissions", "start", "stop"],

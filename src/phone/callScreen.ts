@@ -10,8 +10,7 @@ const CallScreen = registerPlugin<{
 
 const native = () => Capacitor.getPlatform() === "ios" && Capacitor.isPluginAvailable("CallScreen");
 export function keepAwake(on: boolean, calling = on): void {
-  if (Capacitor.isPluginAvailable("CallScreen"))
-    void CallScreen.keepAwake({ on, calling }).catch(() => {});
+  if (native()) void CallScreen.keepAwake({ on, calling }).catch(() => {});
 }
 export async function callAvailable() {
   return !document.hidden && (!native() || await CallScreen.available().then(result => result.available === true, () => false));

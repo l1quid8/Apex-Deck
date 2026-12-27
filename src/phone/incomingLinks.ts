@@ -178,9 +178,10 @@ export function openIncomingLinks(
     const url = raw.trim();
     if (!url) return;
     const shortcut = actionRoute(url);
-    if (shortcut && hooks.onAlfred) {
+    if (shortcut) {
       if (!seenPairing) seenPairing = url;
-      hooks.onAlfred(shortcut);
+      if (hooks.onAlfred) hooks.onAlfred(shortcut);
+      else hooks.refuse("This shortcut requires iPhone actions. Open Alfred in Deck to chat.");
       return;
     }
     if (isShareLink(url)) {

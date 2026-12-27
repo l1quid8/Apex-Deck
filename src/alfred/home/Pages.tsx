@@ -40,7 +40,7 @@ function Watches({ home, refresh }: { home: AlfredHome; refresh(): void }) {
     <Switch label={w.title} on={w.on} disabled={busy.has(w.id) || !lane.setWatch} onChange={(on) => void work(w.id, () => lane.setWatch!(w.id, on), "")} />
   </Row>) : <div className="settings-row al-row"><Note>Nothing yet.</Note></div>}</Group>;
   return <>
-    {!lane.setWatch && <Note>Update Deck on {machineName} to change these.</Note>}
+    {!lane.setWatch && <Note>{lane.actionLimits?.watches ?? "Update Deck on " + machineName + " to change these."}</Note>}
     {group("Watching", home.watches.filter((w) => !w.repeats))}
     {group("On a schedule", schedules)}
     {!!pending?.length && <Group title="Unconfirmed schedules">{pending.map(s =>

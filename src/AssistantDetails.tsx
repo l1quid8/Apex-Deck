@@ -294,6 +294,7 @@ export function AssistantDetails({ lane, backend, profiles = [], tasks = [], out
                 {activeSchedules.length === 0 ? (
                   <p className="assistant-details-note">{draftSchedules.length > 0 ? 'One draft is waiting for you in chat.' : 'No schedules. Ask in chat to set one up.'}</p>
                 ) : null}
+                {activeSchedules.length > 0 && lane.actionLimits?.schedule && <p className="assistant-details-note">{lane.actionLimits.schedule}</p>}
                 {activeSchedules.map((schedule) => (
                   <div className="assistant-schedule" key={schedule.id}>
                     <span className="assistant-schedule-text">

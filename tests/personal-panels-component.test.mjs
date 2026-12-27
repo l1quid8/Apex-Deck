@@ -1,3 +1,4 @@
+import { desktopActionLimits } from '../src/alfred/desktopActions.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -363,4 +364,28 @@ test('document history keeps receipt identity and sends retrieved text only to t
   assert.match(textOf(tree), /verified · document-receipt/);
   assert.ok(!textOf(tree).includes('Remote page text'));
   assert.equal(find(tree, node => node.type === 'document-reader').props.task, task);
+});
+
+test('remote desktop personal notes remain searchable with visible disabled edit and schedule controls', () => {
+  const { lane } = fakeLane({ actionLimits: desktopActionLimits('remote', true), remember: undefined, correctFact: undefined, forgetFact: undefined, cancelSchedule: undefined });
+  const h = mount({ lane, initial: 'memory', embedded: true });
+  const tree = h.render();
+  assert.ok(textOf(tree).includes(lane.actionLimits.memory));
+  for (const label of ['＋ Add note', 'Edit', 'Forget']) assert.equal(button(tree, label).props.disabled, true, label);
+  assert.match(textOf(tree), /Prefers morning meetings/);
+  find(tree, node => node.props?.['aria-label'] === 'Search notes').props.onChange({ target: { value: 'missing' } });
+  assert.match(textOf(h.render()), /No notes match your search/);
+  const scheduled = mount({ lane, initial: 'scheduled' }).render();
+  assert.ok(textOf(scheduled).includes(lane.actionLimits.schedule));
+  assert.equal(button(scheduled, 'Cancel schedule').props.disabled, true);
+});
+
+test('legacy computer links display their saved folders and explain why desktop removal is unavailable', () => {
+  const { lane } = fakeLane({ localHostId: 'mac', actionLimits: desktopActionLimits('remote', true) });
+  lane.assistant.machines = [{ hostId: 'mac', name: 'Here', folder: '/synthetic' }, { hostId: 'other', name: 'Other', folder: '/another' }];
+  const tree = mount({ lane, initial: 'connections' }).render();
+  for (const text of ['/synthetic', '/another', lane.actionLimits.machine, lane.actionLimits.unlink]) assert.ok(textOf(tree).includes(text));
+  assert.equal(button(tree, 'Remove').props.disabled, true);
+  assert.equal(find(tree, node => node.type === 'button' && textOf(node).startsWith('Stop using ')).props.disabled, true);
+  assert.equal(button(tree, 'Browse…'), null);
 });

@@ -1,4 +1,5 @@
 import { AlfredOutbox, DELIVERY_CAPABILITY, type DeliveryControls, type QueuedShares } from "./alfred/delivery.ts";
+import { desktopActionLimits } from "./alfred/desktopActions.ts";
 import { watchConversation } from "./alfred/watchConversation.ts";
 import { loadSharedOwner, saveSharedOwner, sameAssistant, type DeviceStorage, type SharedOwner } from "./alfred/sharedOwner.ts";
 import { checkedCancellation, checkedDecision } from "./alfred/taskControls.ts";
@@ -514,12 +515,15 @@ export class PersonalAssistantsCollection {
     const after = async (...request: BoundCommandArgs<AssistantMutation, "assistantId">) => { await afterResult(...request); };
     return { key, row, route, need, after, afterResult, epoch };
   }
+  private actionLimits(row: Row) {
+    return desktopActionLimits(row.routeHostId, this.options.bridge === true && this.options.device !== "phone");
+  }
   lane = (ref: AssistantRef): PersonalLane | null => {
     const bound = this.captured(ref); if (!bound) return null;
     const { key, row, route, need, after, afterResult, epoch } = bound;
     const savedHost = this.options.hosts.find(entry => entry.id === row.routeHostId);
-    const settingsReadOnly = this.options.bridge && this.options.device !== "phone" && row.routeHostId !== "local"
-      ? "The desktop app can’t change protected settings on a remote host." : undefined;
+    const actionLimits = this.actionLimits(row);
+    const settingsReadOnly = actionLimits?.settings;
     const canSupplyCopy = !!savedHost?.remote && route.supports?.("alfred_machine_v2") === true
       && (!this.options.bridge || (savedHost.transport === "paired" && savedHost.tier === "full" && savedHost.daemonHostId === row.ref.hostId));
     const machineFolder = this.options.bridge
@@ -548,7 +552,7 @@ export class PersonalAssistantsCollection {
     const expectedMemoryRevision = row.assistant.revision;
     const memoryRevision = () => route.supports?.(PROJECT_MEMORY_CAPABILITY) === true ? { expectedRevision: expectedMemoryRevision } : {};
     const projectMemory = route.supports?.(PROJECT_MEMORY_CAPABILITY) !== true ? undefined : createProjectMemoryClient({
-      assistant: { ...row.ref }, route, assertAvailable: () => { need(); },
+      assistant: { ...row.ref }, route, writeProblem: actionLimits?.memory, assertAvailable: () => { need(); },
       assertBinding: project => {
         const identity = projectIdentityKey(project);
         if (!this.rows.get(key)?.assistant.projects?.some(binding => projectIdentityKey(binding.project) === identity)) throw new Error("This project is no longer assigned to this assistant. Refresh its projects before reading memory.");
@@ -693,7 +697,7 @@ export class PersonalAssistantsCollection {
         : after("personal_cancel", { requestId: request(), taskId }),
       pause: paused => after("personal_pause", { requestId: request(), paused }),
       newConversation: () => after("personal_conversation_new", {}),
-      settingsReadOnly,
+      settingsReadOnly, actionLimits,
       configure: settingsReadOnly ? undefined : settings => { this.legacySettings(settings); return after("personal_configure", { settings }); },
       configureWorkspace: settingsReadOnly || route.supports?.("assistant_workspace_v4") !== true ? undefined : configuration => {
         if (route.supports?.("assistant_workspace_v4") !== true) throw new Error("This machine no longer supports workspace settings. Reconnect and refresh.");
@@ -703,9 +707,9 @@ export class PersonalAssistantsCollection {
       setPermission: route.supports?.("assistant_permissions_v1") === true ? (capability, scope, mode, delegate) => after("personal_permission_set", { expectedRevision: row.assistant.permissions?.revision ?? 0, capability, scope, mode, delegate }) : undefined,
       addRule: (text, cls, mode) => after("personal_rule_add", { text, class: cls, mode }),
       removeRule: ruleId => after("personal_rule_remove", { ruleId }),
-      remember: text => after("personal_memory_add", { text, ...memoryRevision() }),
-      correctFact: (factId, text) => after("personal_memory_correct", { factId, text, ...memoryRevision() }),
-      forgetFact: factId => after("personal_memory_forget", { factId, ...memoryRevision() }),
+      remember: actionLimits?.memory ? undefined : text => after("personal_memory_add", { text, ...memoryRevision() }),
+      correctFact: actionLimits?.memory ? undefined : (factId, text) => after("personal_memory_correct", { factId, text, ...memoryRevision() }),
+      forgetFact: actionLimits?.memory ? undefined : factId => after("personal_memory_forget", { factId, ...memoryRevision() }),
       projectMemory, projectMemoryProblem: projectMemory ? undefined : "Update this machine's service to inspect and edit shared project memory.",
       workerHealth: route.supports?.("alfred_worker_health_v1") !== true ? undefined : async () => {
         const health = await route.call<import("./generated/protocol").PersonalWorkerHealth>("personal_worker_health", { assistantId: need() });
@@ -713,8 +717,8 @@ export class PersonalAssistantsCollection {
         return health;
       },
       home: route.supports?.("alfred_home_v1") !== true ? undefined : () => call<import("./personalAssistant").AlfredHome>("personal_home", {assistantId: need()}),
-      setWatch: route.supports?.("alfred_home_v1") !== true ? undefined : (watchId, on) => after("personal_watch_set", { requestId: request(), watchId, on }),
-      decideProposal: route.supports?.("alfred_home_v1") !== true ? undefined : (messageId, accept) => after("personal_proposal_decide", { messageId, accept }),
+      setWatch: actionLimits?.watches || route.supports?.("alfred_home_v1") !== true ? undefined : (watchId, on) => after("personal_watch_set", { requestId: request(), watchId, on }),
+      decideProposal: actionLimits?.proposal || route.supports?.("alfred_home_v1") !== true ? undefined : (messageId, accept) => after("personal_proposal_decide", { messageId, accept }),
       answerNeed: route.supports?.("alfred_home_v1") !== true ? undefined : async (item, answer) => {
         if (item.from === "alfred") {
           if (!("approve" in answer)) throw new Error("This one only takes yes or no.");
@@ -734,7 +738,7 @@ export class PersonalAssistantsCollection {
         if ("text" in answer && questions?.length !== 1) throw new Error("Open the thread to answer this one.");
         need(); await route.roomAnswer(thread, ask.request, "text" in answer ? [[answer.text]] : null);
       },
-      cancelSchedule: scheduleId => after("personal_schedule_cancel", { requestId: request(), scheduleId }),
+      cancelSchedule: actionLimits?.schedule ? undefined : scheduleId => after("personal_schedule_cancel", { requestId: request(), scheduleId }),
       seeNotices: () => after("personal_notices_seen", { upTo: Date.now() }),
       localHostId: this.localHostId,
       machineFolder,
@@ -753,7 +757,7 @@ export class PersonalAssistantsCollection {
         if (ack?.kind !== "accepted") throw new Error("The host did not confirm this copy. Check the task before trying again.");
         await this.refresh();
       },
-      linkThisMac: machineFolder ? undefined : async folder => {
+      linkThisMac: machineFolder || actionLimits?.machine ? undefined : async folder => {
         need(); const mac = this.options.hosts.find(h => !h.remote); if (!mac || this.options.offlineHost(mac.id)) throw new Error(`${LOCAL_HOST_NAME}'s Deck isn't running.`);
         const local = this.options.hostBackend(mac.id), localId = this.owner(local);
         const assertOwner = () => {
@@ -768,7 +772,7 @@ export class PersonalAssistantsCollection {
         if (current?.epoch === epoch && linked.assistant.revision > current.assistant.revision) this.rows.set(key, { ...current, assistant: updatedAssistant(current, linked.assistant), written: ++this.clock });
         this.emit();
       },
-      unlinkMachine: hostId => after("personal_machine_unlink", { hostId }),
+      unlinkMachine: actionLimits?.machine ? undefined : hostId => after("personal_machine_unlink", { hostId }),
       connectors: () => call<ConnectorState[]>("personal_connectors"),
       sendblue: () => call<SendblueStatus>("personal_sendblue_status", { assistantId: need() }),
       configureSendblue: async input => {
@@ -840,7 +844,7 @@ export class PersonalAssistantsCollection {
     try { localId = this.owner(localRoute); this.localHostId = localId; } catch { return; }
     await Promise.all([...this.rows.values()].map(async row => {
       const key = assistantIdentityKey(row.ref);
-      if (row.assistant.archivedAt!=null || this.bridges.has(key) || this.offline(row) || !row.assistant.machines?.some(m => m.hostId === localId && !m.service)) return;
+      if (this.actionLimits(row)?.machine || row.assistant.archivedAt!=null || this.bridges.has(key) || this.offline(row) || !row.assistant.machines?.some(m => m.hostId === localId && !m.service)) return;
       const bound = this.captured(row.ref); if (!bound) return;
       this.bridges.add(key);
       try {

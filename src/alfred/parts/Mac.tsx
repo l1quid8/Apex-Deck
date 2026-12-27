@@ -112,6 +112,11 @@ export default function Mac() {
 
   return <>
     {lane.machineFolder && !phone ? <MachineFolder key={JSON.stringify(lane.machineFolder.ref)} target={lane.machineFolder} name={name} offline={offline} />
+    : lane.actionLimits?.machine && !livesHere ? <Group note={lane.actionLimits.machine}>
+      <Row label={`Let ${name} work on ${here}`} note={mine ? short(mine.folder) : undefined}>
+        <Switch label={`Let ${name} work on ${here}`} on={!!mine} disabled onChange={() => {}} />
+      </Row>
+    </Group>
     : linkable ? <Group note={`Commands for ${here} run here. Nothing moves to another computer.`}>
       <div ref={top}>
         <Row label={`Let ${name} work on ${here}`} note={readOnly}>

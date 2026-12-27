@@ -153,3 +153,17 @@ test('embedded edit displays a freshly inspected saved note and keeps it searcha
   reopened.render(); await settle();
   assert.match(textOf(reopened.render()), /Reviewed release decision.*Version 4/s);
 });
+
+test('a read-only remote project notebook keeps inspection and refresh available alongside the edit restriction', async () => {
+  const f = fixture();
+  f.lane.projectMemory.writeProblem = 'Read-only connection';
+  const h = mount(f.lane);
+  h.render(); await settle(); const tree = h.render();
+  assert.match(textOf(tree), /Read-only connection/);
+  assert.match(textOf(tree), /Shared decision/);
+  for (const label of ['Correct', 'Forget project note', 'Add project note']) assert.equal(button(tree, label).props.disabled, true, label);
+  assert.equal(button(tree, 'Refresh notes').props.disabled, false);
+  button(tree, 'Refresh notes').props.onClick();
+  await settle();
+  assert.deepEqual(f.calls.map(([cmd]) => cmd), ['project_memory_list', 'project_memory_list']);
+});

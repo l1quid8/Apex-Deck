@@ -7,6 +7,8 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { transform } from 'sucrase';
 import { assistantIdentityKey } from '../src/assistantIdentity.ts';
 import { PersonalAssistantsCollection } from '../src/usePersonalAssistants.ts';
+import { needsAttestation } from '../desktop/provenance.mjs';
+import { usesPairedAlfred } from '../desktop/hostIdentity.mjs';
 import { assistantsRunning } from '../src/closing.ts';
 const defer = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 const ref = (hostId, assistantId = 'asst-1') => ({ hostId, assistantId });
@@ -684,4 +686,42 @@ test('desktop remote routes show saved Access and Model without offering protect
     assert.equal(typeof lane.configure, 'function');
     assert.doesNotMatch(render(), /desktop app|<(button|select)[^>]*disabled/);
   }
+});
+
+test('desktop remote controls follow protected command policy without losing paired machine or read actions', async () => {
+  const f = fixture();
+  Object.assign(f.options.hosts[1], { transport: 'paired', tier: 'full', daemonHostId: 'alpha' });
+  Object.assign(f.options.hosts[2], { ssh: 'other' });
+  const project = { hostId: 'alpha', workspaceId: 'notebook', cwd: '/synthetic' };
+  f.lists.a[0].projects = [{ project, tools: 'full' }];
+  f.lists.b[0].machines = [{ hostId: 'mac', name: 'Mac', folder: '/synthetic' }];
+  f.handlers['a:project_memory_list'] = () => ({ project, notes: [], sources: [], readAt: 1 });
+  for (const route of Object.values(f.routes)) route.supports = cap => ['assistant_project_memory_v1', 'alfred_home_v1', 'alfred_machine_v2', 'alfred_task_controls_v1'].includes(cap);
+  const desktop = new PersonalAssistantsCollection({ ...f.options, device: undefined, bridge: true });
+  await desktop.refresh();
+  await f.collection.refresh();
+  const paired = desktop.lane(ref('alpha'));
+  const controls = {
+    remember: 'personal_memory_add', correctFact: 'personal_memory_correct', forgetFact: 'personal_memory_forget',
+    cancelSchedule: 'personal_schedule_cancel', setWatch: 'personal_watch_set', decideProposal: 'personal_proposal_decide',
+    linkThisMac: 'personal_machine_link', unlinkMachine: 'personal_machine_unlink',
+  };
+  for (const [control, command] of Object.entries(controls)) {
+    assert.equal(needsAttestation(command, true) && !usesPairedAlfred(command), true, command);
+    for (const lane of [paired, desktop.lane(ref('beta'))]) assert.equal(lane[control], undefined, control);
+    for (const lane of [desktop.lane(ref('mac')), f.collection.lane(ref('alpha'))]) assert.equal(typeof lane[control], 'function', control);
+  }
+  assert.equal(paired.machineFolder.ref.ownerId, 'alpha');
+  assert.equal(typeof paired.copyMachineFile, 'function');
+  assert.equal(typeof paired.seeNotices, 'function');
+  assert.equal(typeof paired.browserView, 'function');
+  assert.equal(typeof paired.decide, 'function');
+  await desktop.bridge();
+  assert.equal(f.calls.some(([, cmd]) => cmd === 'personal_machine_claim'), false);
+  assert.deepEqual((await paired.projectMemory.list(project)).notes, []);
+  for (const op of ['save', 'forget', 'stage', 'promote']) {
+    await assert.rejects(paired.projectMemory[op]({ project }), { message: paired.actionLimits.memory });
+  }
+  assert.deepEqual(f.calls.filter(([,cmd]) => cmd.startsWith('project_memory_')).map(([,cmd]) => cmd), ['project_memory_list']);
+  assert.equal(f.collection.lane(ref('alpha')).projectMemory.writeProblem, undefined);
 });

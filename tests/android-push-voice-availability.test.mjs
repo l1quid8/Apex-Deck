@@ -294,3 +294,39 @@ test('createPhoneVoice hides live voice calls on Android while preserving readAl
     else globalThis.Capacitor = savedCapacitor;
   }
 });
+
+test('iPhone action and call bridges require both iOS and the registered native plugin', async () => {
+  const calls = [];
+  const device = { platform: 'android', available: true };
+  const capacitor = {
+    Capacitor: { getPlatform: () => device.platform, isPluginAvailable: () => device.available },
+    registerPlugin: name => ({
+      keepAwake: async options => calls.push([name, options]),
+      available: async () => ({ available: false }),
+      restoreCapture: async () => ({ restored: false }),
+      addListener: async event => { calls.push([name, event]); },
+    }),
+  };
+  const load = file => {
+    const source = fs.readFileSync(new URL('../src/phone/' + file, import.meta.url), 'utf8');
+    const { code } = transform(source, { transforms: ['typescript', 'jsx', 'imports'], jsxRuntime: 'classic' });
+    const exports = {};
+    new Function('require', 'exports', 'document', code)(id => id === '@capacitor/core' ? capacitor : {}, exports, { hidden: false });
+    return exports;
+  };
+  const actions = load('PhoneActions.tsx');
+  const screen = load('callScreen.ts');
+  for (const [platform, available] of [['android', true], ['web', true], ['ios', false]]) {
+    Object.assign(device, { platform, available });
+    assert.equal(actions.hasPhoneActions(), false);
+    assert.equal(actions.observeShortcuts(assert.fail), undefined);
+    screen.keepAwake(true);
+    assert.deepEqual(calls, []);
+  }
+  device.available = true;
+  assert.equal(actions.hasPhoneActions(), true);
+  screen.keepAwake(true);
+  assert.deepEqual(calls, [['CallScreen', { on: true, calling: true }]]);
+  assert.equal(await screen.callAvailable(), false);
+  assert.equal(await screen.restoreCapture(), false);
+});

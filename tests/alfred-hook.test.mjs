@@ -1,3 +1,6 @@
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { desktopActionLimits } from '../src/alfred/desktopActions.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -8,7 +11,7 @@ async function load(path, deps = {}, createElement = () => null) {
   const source = await fs.readFile(new URL(path, import.meta.url), 'utf8');
   const { code } = transform(source, { transforms: ['typescript', 'jsx', 'imports'], jsxRuntime: 'classic', production: true });
   const exports = {};
-  new Function('require', 'exports', 'React', code)(name => deps[name] ?? {}, exports, { createElement });
+  new Function('require', 'exports', 'React', code)(name => deps[name] ?? {}, exports, { createElement, Fragment: React.Fragment });
   return exports;
 }
 const react = { createContext: () => ({}), useEffect: () => {}, useSyncExternalStore: (_, get) => get() };
@@ -422,4 +425,24 @@ test('a reopened thread with different approval details never inherits the compl
   await store.refresh();
   assert.equal(store.get().done.size, 0);
   assert.deepEqual(store.get().home.needs, [next]);
+});
+
+test('desktop watches show the route restriction and preserve the watch state and native local controls', async () => {
+  let lane = { actionLimits: desktopActionLimits('remote', true) };
+  const context = { useAlfred: () => ({ lane, record: {}, name: 'Alex', machineName: 'Remote' }) };
+  const kit = await load('../src/alfred/kit.tsx', { './useAlfred.tsx': context }, React.createElement);
+  const data = { ...home(), watches: [{ id: 'watch', title: 'Daily report', repeats: true, on: true }] };
+  const { HomePageDesktop } = await load('../src/alfred/home/Pages.tsx', {
+    react: React, '../useAlfred.tsx': context, '../kit.tsx': kit,
+    './homeData.ts': { useAlfredHome: () => ({ home: data }) },
+    '../parts/Toast.tsx': () => null,
+  }, React.createElement);
+  const render = () => renderToStaticMarkup(React.createElement(HomePageDesktop, { page: 'watches' }));
+  const html = render();
+  assert.match(html, /desktop app.*remote host/);
+  assert.doesNotMatch(html, /Update Deck/);
+  assert.match(html, /<input[^>]*role="switch"[^>]*disabled[^>]*checked/);
+  assert.match(html, /<button[^>]*disabled[^>]*>Cancel</);
+  lane = { setWatch() {}, cancelSchedule() {} };
+  assert.doesNotMatch(render(), /desktop app|Update Deck|disabled/);
 });

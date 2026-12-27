@@ -200,6 +200,7 @@ export type PersonalLane = {
   /** Start fresh: earlier messages leave the view and the model's context, nothing is deleted. */
   newConversation?(): Promise<void>;
   settingsReadOnly?: string;
+  actionLimits?: ReturnType<typeof import("./alfred/desktopActions.ts").desktopActionLimits>;
   /** Change name, style, modes, quiet hours, budget or privacy. Only what's given changes. */
   configure?(settings: Partial<PersonalSettings>): Promise<void>;
   /** Only available when the authenticated route advertises assistant_workspace_v4. */

@@ -198,6 +198,7 @@ function WatchNote({ message, watchId }: { message: PersonalMessage; watchId: st
     {watch ? <div className="al-need" role="group" aria-label={watch.title}>
       <h4>{watch.title}</h4>
       <p>{watch.on ? watch.note : "Off. It is not being checked."}</p>
+      {lane.actionLimits?.watches && <small className="al-need-why">{lane.actionLimits.watches}</small>}
       <div className="al-need-actions">
         <span className="al-slot" data-toggle><Button disabled={busy || !lane.setWatch} onClick={() => void set(!watch.on)}>{watch.on ? "Stop watching" : "Watch again"}</Button></span>
         <Go onClick={() => open("watches")}>See all watches</Go>
@@ -242,7 +243,7 @@ function ProposalNote({ message, proposal: { change, accepted } }: { message: Pe
         <Button kind="main" disabled={off} onClick={() => void decide(true)}>{yes}</Button>
         <Button disabled={off} onClick={() => void decide(false)}>Not now</Button>
       </div>}
-      {!already && !lane.decideProposal && <small className="al-need-why">Update Deck on {machineName} to change this.</small>}
+      {!already && !lane.decideProposal && <small className="al-need-why">{lane.actionLimits?.proposal ?? "Update Deck on " + machineName + " to change this."}</small>}
     </div>}
   </div>;
 }

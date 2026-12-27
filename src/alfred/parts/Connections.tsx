@@ -143,9 +143,10 @@ function Computer({ computer, name }: { computer: Machine; name: string }) {
     if (asking && e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setAsking(false); }
   }}>
     <Row label={computer.name} note={computer.service ? "Search and read · " + machinePresence(computer) : short(computer.folder)}>
-      {lane.unlinkMachine && <Button label={`Remove ${computer.name}`} onClick={() => setAsking(true)}>Remove</Button>}
+      {(lane.unlinkMachine || lane.actionLimits?.unlink) && <Button disabled={!lane.unlinkMachine} label={`Remove ${computer.name}`} onClick={() => setAsking(true)}>Remove</Button>}
     </Row>
-    {asking && !offline && <div className="al-connections-ask">
+    {lane.actionLimits?.unlink && <p className="al-group-note">{lane.actionLimits.unlink}</p>}
+    {asking && !offline && lane.unlinkMachine && <div className="al-connections-ask">
       <Confirm title={`Stop using ${computer.name}?`} actions={<>
         <Button onClick={() => setAsking(false)}>Keep it</Button>
         <Button kind="danger" disabled={busy} onClick={() => void remove()}>Remove</Button>

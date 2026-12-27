@@ -318,7 +318,8 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
         <div className="personal-panels-row" key={item.id}>
           <div className="personal-panels-rowmain"><span className="personal-panels-goal">{item.goal}</span><span className="personal-panels-muted">{cadence}</span></div>
           <div className="personal-panels-muted">{item.status === 'proposed' ? 'Waiting for you to confirm it in the conversation' : item.nextAt ? `Next run ${when(item.nextAt)}` : 'No next run set'}</div>
-          {lane.cancelSchedule && <div className="personal-panels-actions"><button type="button" disabled={locked} onClick={() => void run(() => lane.cancelSchedule!(item.id))}>Cancel schedule</button></div>}
+          {lane.actionLimits?.schedule && <p className="personal-panels-muted">{lane.actionLimits.schedule}</p>}
+          {(lane.cancelSchedule || lane.actionLimits?.schedule) && <div className="personal-panels-actions"><button type="button" disabled={locked || !lane.cancelSchedule} onClick={() => void run(() => lane.cancelSchedule!(item.id))}>Cancel schedule</button></div>}
         </div>
       );
     });
@@ -326,6 +327,7 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
 
   const memoryView = (rec: PersonalAssistantRecord) => {
     const FactRecord = detailedMemory ? 'details' : 'div';
+    const readOnly = lane.actionLimits?.memory;
     const facts = rec.facts ?? [];
     const live = facts.filter((fact) => !fact.deletedAt && !fact.supersededBy && !(fact.expiresAt && fact.expiresAt <= now));
     const visible = live.filter(fact => !detailedMemory || `${fact.text} ${fact.kind}`.toLowerCase().includes(memoryQuery.trim().toLowerCase()));
@@ -345,10 +347,11 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
     const older = facts.filter((fact) => !fact.deletedAt && fact.supersededBy);
     return (
       <section className={detailedMemory ? "assistant-panel-page" : undefined}>
+        {readOnly && <p className="personal-panels-muted">{readOnly}</p>}
         {detailedMemory ? <>
           {!phoneMemory && <div className="assistant-panel-heading"><h2>{rec.name}’s memory</h2><span className="assistant-panel-tag">Personal notes</span></div>}
           <p className="assistant-panel-subtitle">Personal notes stay with the assistant. Project notebooks are shared only within that project.</p>
-          <div className="assistant-memory-controls">{notebookControl}{lane.remember && <button type="button" disabled={locked} onClick={() => setAddingMemory(before => ({ ...before, [ownerKey]: !showMemoryForm }))}>＋ Add note</button>}</div>
+          <div className="assistant-memory-controls">{notebookControl}{(lane.remember || readOnly) && <button type="button" disabled={locked || !lane.remember} onClick={() => setAddingMemory(before => ({ ...before, [ownerKey]: !showMemoryForm }))}>＋ Add note</button>}</div>
           <p className="assistant-memory-scope-info">Private to {rec.name} on {lane.hostName}. Other assistants have separate personal notes.</p>
           <input className="assistant-memory-search" type="search" aria-label="Search notes" placeholder="Search saved notes…" value={memoryQuery} onChange={event => setMemorySearches(before => ({ ...before, [ownerKey]: event.target.value }))} />
         </> : <><h4>Private assistant memory</h4><p className="personal-panels-muted">Private to {rec.name} on {lane.hostName}. Saved assistant revision {rec.revision}; these facts are separate from shared project notes.</p></>}
@@ -370,7 +373,7 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
         {!visible.length && <p className="personal-panels-muted assistant-panel-empty">{live.length ? 'No notes match your search.' : 'Nothing remembered yet. Add a note to get started.'}</p>}
         {visible.map((fact) => (
           <div className={detailedMemory ? "personal-panels-row assistant-memory-note" : "personal-panels-row"} key={fact.id}>
-            {editing?.id === fact.id ? (
+            {!readOnly && editing?.id === fact.id ? (
               <div className="personal-panels-inline">
                 <input aria-label="Corrected fact" value={editing.text} onChange={(event) => setEditing({ ...editing, text: event.target.value })} />
                 <button type="button" disabled={locked || !editing.text.trim()} onClick={() => {
@@ -383,7 +386,7 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
                 <button type="button" onClick={() => setEditing(null)}>Cancel</button>
               </div>
             ) : (
-              <div className="personal-panels-rowmain assistant-memory-title">{detailedMemory && <span aria-hidden="true">▤</span>}<span className="personal-panels-goal">{detailedMemory ? fact.kind[0].toUpperCase() + fact.kind.slice(1) : fact.text}</span>{detailedMemory && lane.correctFact && <button type="button" disabled={locked} onClick={() => { const correct = lane.correctFact!; setEditing({ id: fact.id, text: fact.text, save: text => correct(fact.id, text) }); }}>Edit</button>}</div>
+              <div className="personal-panels-rowmain assistant-memory-title">{detailedMemory && <span aria-hidden="true">▤</span>}<span className="personal-panels-goal">{detailedMemory ? fact.kind[0].toUpperCase() + fact.kind.slice(1) : fact.text}</span>{detailedMemory && (lane.correctFact || readOnly) && <button type="button" disabled={locked || !lane.correctFact} onClick={() => { const correct = lane.correctFact!; setEditing({ id: fact.id, text: fact.text, save: text => correct(fact.id, text) }); }}>Edit</button>}</div>
             )}
             {detailedMemory && <p className="assistant-memory-text">{fact.text}</p>}
             {detailedMemory && <div className="assistant-memory-meta"><span>Personal · {rec.name}</span><span>Revision {rec.revision} · {dayOf(fact.createdAt)}</span></div>}
@@ -394,13 +397,13 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
               {fact.expiresAt !== undefined && <> · expires {when(fact.expiresAt)}</>}
             </div>
             </FactRecord>
-            {editing?.id !== fact.id && (
+            {(readOnly || editing?.id !== fact.id) && (
               <div className="personal-panels-actions">
-                {!detailedMemory && lane.correctFact && <button type="button" disabled={locked} onClick={() => {
+                {!detailedMemory && (lane.correctFact || readOnly) && <button type="button" disabled={locked || !lane.correctFact} onClick={() => {
                   const correct = lane.correctFact!;
                   setEditing({ id: fact.id, text: fact.text, save: text => correct(fact.id, text) });
                 }}>Correct</button>}
-                {lane.forgetFact && <button type="button" disabled={locked} onClick={() => {
+                {(lane.forgetFact || readOnly) && <button type="button" disabled={locked || !lane.forgetFact} onClick={() => {
                   if (typeof window !== 'undefined' && !window.confirm('Forget this?')) return;
                   void run(() => lane.forgetFact!(fact.id));
                 }}>Forget</button>}
@@ -625,13 +628,17 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
           </form>
         )}
         {mine && lane.unlinkMachine && lane.localHostId && <div className="personal-panels-actions"><button type="button" disabled={locked} onClick={() => void run(() => lane.unlinkMachine!(lane.localHostId!))}>Stop using {LOCAL_HOST_REFERENCE}</button></div>}
-        <p className="personal-panels-muted">Commands for {LOCAL_HOST_REFERENCE} run here. Nothing moves to another machine.</p>
+        {lane.actionLimits?.machine ? <>
+          <p className="personal-panels-muted">{lane.actionLimits.machine}</p>
+          <button type="button" disabled>{mine ? 'Stop using' : 'Let assistant use'} {LOCAL_HOST_REFERENCE}</button>
+        </> : <p className="personal-panels-muted">Commands for {LOCAL_HOST_REFERENCE} run here. Nothing moves to another machine.</p>}
         </>}
         {others.map((machine) => (
           <div className="personal-panels-row" key={machine.hostId}>
             <div className="personal-panels-rowmain"><span className="personal-panels-goal">{machine.name}</span></div>
             <div className="personal-panels-muted">{machine.service ? 'Search and read · ' + machinePresence(machine) : machine.folder}</div>
-            {lane.unlinkMachine && <div className="personal-panels-actions"><button type="button" disabled={locked} onClick={() => void run(() => lane.unlinkMachine!(machine.hostId))}>Remove</button></div>}
+            {lane.actionLimits?.unlink && <p className="personal-panels-muted">{lane.actionLimits.unlink}</p>}
+            {(lane.unlinkMachine || lane.actionLimits?.unlink) && <div className="personal-panels-actions"><button type="button" disabled={locked || !lane.unlinkMachine} onClick={() => void run(() => lane.unlinkMachine!(machine.hostId))}>Remove</button></div>}
           </div>
         ))}
 

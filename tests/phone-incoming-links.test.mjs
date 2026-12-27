@@ -318,3 +318,25 @@ test("Alfred launcher links open only local review or chat, deduplicate cold lau
   app.emit(url);
   assert.equal(seen.length, 4);
 });
+
+test("an unsupported Alfred shortcut explains the iPhone requirement without opening pairing or the scanner", async () => {
+  const app = fakeApp();
+  const launch = app.holdLaunch();
+  const refused = [], invalid = [];
+  const opened = openIncomingLinks(app, () => assert.fail("unexpected pairing"), {
+    refuse: message => refused.push(message), invalid: message => invalid.push(message),
+  });
+  const url = "apexdeck://alfred/actions";
+  app.emit(url);
+  launch({ url });
+  assert.equal(await opened.launch, url);
+  assert.equal(shouldAutoScan(url, 0, true), false);
+  assert.equal(refused.length, 1);
+  assert.match(refused[0], /iPhone/);
+  app.emit("apexdeck-nightly://alfred");
+  assert.equal(refused.length, 2);
+  assert.deepEqual(invalid, []);
+  app.emit(url + "?title=external");
+  assert.equal(invalid.length, 1);
+  opened.close();
+});
