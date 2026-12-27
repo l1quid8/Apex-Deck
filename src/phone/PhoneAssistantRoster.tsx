@@ -1,5 +1,6 @@
 import { AlfredSettingsPhone } from "../alfred/AlfredSettings.tsx";
-import { AlfredMemory } from "./AlfredMemory";
+import { AlfredMemory, AlfredPanelScreen } from "./AlfredMemory";
+import { isPaired } from "../phoneRules";
 import { useEffect, useState } from "react";
 import { ChevronRight, Settings } from "./icons";
 import { AssistantCreationDialog } from "../AssistantCreationDialog";
@@ -68,12 +69,13 @@ export function PhoneAssistantEditor({ target, collection, hosts, onOpen, onClos
   onThread(threadId: string): void;
 }) {
   const route = collection.hosts.find(h => h.routeHostId === target.routeId && h.hostId === target.hostId);
-  const backend = hosts.find(h => h.machine.id === route?.routeHostId)?.backend;
+  const host = hosts.find(h => h.machine.id === route?.routeHostId);
+  const backend = host?.backend;
   const editing = target.assistant ? collection.lane(target.assistant) : null;
   const modern = !!editing?.home;
   const [snapshot, setSnapshot] = useState<{ backend: typeof backend; profiles: ParticipantConfig[]; projects: Workspace[] }>();
   const [problem, setProblem] = useState("");
-  const [memoryOpen, setMemoryOpen] = useState(false);
+  const [panel, setPanel] = useState<"memory" | { scheduleSession: string } | null>(null);
   useEffect(() => {
     let active = true;
     setProblem("");
@@ -95,11 +97,24 @@ export function PhoneAssistantEditor({ target, collection, hosts, onOpen, onClos
     return () => { active = false; };
   }, [backend, target, modern]);
   const available = route?.state === "ready" || route?.state === "empty";
-  if (modern && editing?.assistant && backend) return <>
-    <AlfredSettingsPhone lane={editing} backend={backend} machineName={route?.name ?? editing.hostName}
-      onClose={onClose} onRemoved={onClose} open={place => { if (place === "memory") setMemoryOpen(true); }} openThread={onThread} />
-    {memoryOpen && <AlfredMemory lane={editing} onClose={() => setMemoryOpen(false)} />}
-  </>;
+  const connection = modern && host && isPaired(host.machine) && host.tier === "full" ? host.connection.get() : null;
+  const scheduleSession = editing?.assistant && connection?.status.kind === "connected" && connection.status.hostId === target.hostId
+    && editing.routeHostId === target.routeId && editing.assistant.hostId === target.hostId
+    && editing.assistant.id === target.assistant?.assistantId && !editing.offline && editing.cancelSchedule
+    && editing.assistant.schedules?.some(item => item.status !== "cancelled")
+    ? JSON.stringify([target.routeId, target.hostId, editing.assistant.id, connection.revision, connection.seenAt]) : null;
+  useEffect(() => {
+    if (panel && panel !== "memory" && panel.scheduleSession !== scheduleSession) setPanel(null);
+  }, [panel, scheduleSession]);
+  if (modern && editing?.assistant && backend) {
+    return <>
+      <AlfredSettingsPhone lane={editing} backend={backend} machineName={route?.name ?? editing.hostName}
+        openScheduled={scheduleSession ? () => setPanel({ scheduleSession }) : undefined}
+        onClose={onClose} onRemoved={onClose} open={place => { if (place === "memory") setPanel("memory"); }} openThread={onThread} />
+      {panel === "memory" && <AlfredMemory lane={editing} onClose={() => setPanel(null)} />}
+      {panel && panel !== "memory" && panel.scheduleSession === scheduleSession && <AlfredPanelScreen lane={editing} section="scheduled" onClose={() => setPanel(null)} />}
+    </>;
+  }
   return <AssistantCreationDialog title={target.assistant ? "Assistant settings" : "Add a teammate"} onClose={onClose}>
       {!backend || !available || (target.assistant && !editing?.assistant) ? <p role="alert">Reconnect the assistant’s machine to continue.</p>
         : problem ? <p role="alert">{problem}</p>

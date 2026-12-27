@@ -32,7 +32,7 @@ class Part extends Component<{ name: string; children: ReactNode; readOnly?: str
 }
 
 function Main() {
-  const { record, policy, access, name, phone, open, go, lane } = useAlfred(), quiet = record.quietHours;
+  const { record, policy, access, name, phone, open, openScheduled, go, lane } = useAlfred(), quiet = record.quietHours;
   const always = policy.alwaysAsk.length, never = access === "ask" ? neverAsk(record).length : 0, own = limited(record, access).length;
   const exceptions = [always && `${always} always ask`, never && `${never} never ask`, policy.preferences.length && `${policy.preferences.length} preferences`, own && `${own} project${own === 1 ? "" : "s"} with a limit`].filter(Boolean).join(", ");
   return <div className="al-page">
@@ -56,6 +56,7 @@ function Main() {
       {lane.requestProject && <Part name="Linked projects"><RemoteProjects key={JSON.stringify([lane.routeHostId,record.hostId,record.id])} lane={lane} assistant={record} /></Part>}
       <LinkRow label="Connections" onClick={() => go("connections")} />
       <LinkRow label="Memory" onClick={() => open("memory")} />
+      {phone && openScheduled && <LinkRow label="Scheduled" onClick={openScheduled} />}
       {!phone && <>
         <LinkRow label="Watches and schedules" onClick={() => open("watches")} />
         <LinkRow label="Recent actions" onClick={() => open("actions")} />
