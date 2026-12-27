@@ -83,11 +83,11 @@ test('phone choices include only completed human turns in the current conversati
   assert.equal(projectResponse({state:'done'}),undefined);
 });
 
-test('pending answers are reviewed against the same task, run, revision and question before one protected write', async t => {
+async function pendingAnswer(t) {
   const f = fixture(t);
   const [{ binding }] = await candidates(f.local);
   const item = job();
-  let row = { ...ref, grantId, binding };
+  const row = { ...ref, grantId, binding };
   const input = createPreparation(row, item, f.monitor);
   row.receipt = { source: Object.fromEntries(Object.entries(item).filter(([key])=>!['revision','snapshot'].includes(key))), input, taskId:'task', threadId:'execution' };
   const task = { id:'task', revision:4, workspaceId:'w', owner:f.owner, mode:input.mode, destination:input.destination,
@@ -97,6 +97,11 @@ test('pending answers are reviewed against the same task, run, revision and ques
   f.snapshot.executions = [{ taskId:'task', workspaceId:'w', mode:input.mode, threadId:'execution' }];
   item.snapshot = taskStatus(task, binding);
   item.pending = { id:'p', control:{kind:'answer', text:'The summary'} };
+  return { f, row, item, task };
+}
+
+test('pending answers are reviewed against the same task, run, revision and question before one protected write', async t => {
+  let { f, row, item, task } = await pendingAnswer(t);
   let mode = 'changed', writes = 0, authorized = 0;
   const sessions = { ...f.local, async call(cmd, args, prepare, guard) {
     if (cmd !== 'room_answer') return f.local.call(cmd,args);
@@ -144,8 +149,7 @@ test('only the current full paired route forwards a project request, never the b
   assert.equal(send(gen),true); assert.equal(sent.length,1);
   pool.removeHost('vps'); assert.equal(send(gen),false);
 });
-test('project consent is local, encrypted and opt-in, lock ends both sockets and offline revocation retires the grant', async t => {
-  const f = fixture(t);
+function projectDesktop(t, f, { seed, poll, confirm } = {}) {
   const app = Object.assign(new EventEmitter(), { getPath:()=>f.dir, hasSingleInstanceLock:()=>true });
   const powerMonitor = Object.assign(new EventEmitter(), { getSystemIdleState:()=> 'active' });
   const safeStorage = {
@@ -154,7 +158,8 @@ test('project consent is local, encrypted and opt-in, lock ends both sockets and
     decryptString:data=>Buffer.from(String(data),'base64').toString(),
   };
   const calls = new Map(), rpc = [], sockets = new Set();
-  let response = 0, host = route;
+  if (seed) fs.writeFileSync(path.join(f.dir,'alfred-projects.v1'),safeStorage.encryptString(JSON.stringify([seed])));
+  const state = { response: 0, host: route, authorized: 0 };
   function wire(paired) {
     return async handlers => {
       const connection = {
@@ -165,6 +170,7 @@ test('project consent is local, encrypted and opt-in, lock ends both sockets and
           const ok = cmd === 'hello' ? {protocol:1, host_id: paired?'owner':'pc', access:{tier:'full'}, capabilities:[capability]}
             : !paired ? await f.local.call(cmd, args)
             : cmd === 'personal_list' ? [{ hostId:'owner',id:'asst-1',name:'Alfred' }]
+            : poll && args.request.kind === 'poll' ? await poll()
             : { kind: ({register:'accepted',poll:'idle',revoke:'revoked'})[args.request.kind] };
           handlers.onLine(JSON.stringify({id,ok}));
         },
@@ -173,21 +179,86 @@ test('project consent is local, encrypted and opt-in, lock ends both sockets and
       return connection;
     };
   }
-  const service = installProjectService({ app, safeStorage, powerMonitor, platform:'win32', route:()=>host,
-    dialog:{showMessageBox:async (_win, details)=>{assert.equal(details.defaultId,0); return {response};}},
+  const service = installProjectService({ app, safeStorage, powerMonitor, platform:'win32', route:()=>state.host,
+    authorize: frame => { state.authorized++; return frame; },
+    dialog:{showMessageBox:async (_win, details)=>{assert.equal(details.defaultId,0); return confirm ? confirm() : {response:state.response};}},
     handle:(name,run)=>calls.set(name,run), openLocal:wire(false), openPaired:(_,handlers)=>wire(true)(handlers) });
   t.after(service.shutdown);
   const win = {isDestroyed:()=>false,isFocused:()=>true};
   const invoke=(action,...args)=>calls.get('projects:'+action)({win},ref,...args);
+  return { state, invoke, service, rpc, sockets, powerMonitor };
+}
+
+test('removing a project revokes it before a pending approval returns and ignores the late decision', async t => {
+  const { f, row, item } = await pendingAnswer(t);
+  const entered = Promise.withResolvers(), choice = Promise.withResolvers();
+  const { invoke, rpc, sockets, state } = projectDesktop(t, f, {
+    seed: { ...row, hostEndpointId:route.hostEndpointId, registered:true, computerId:'pc' },
+    poll: () => ({ kind:'work', job:item }),
+    confirm: () => { entered.resolve(); return choice.promise; },
+  });
+  const review = invoke('review',grantId);
+  await Promise.race([entered.promise, review.then(() => assert.fail('missing approval'))]);
+  try {
+    await invoke('remove',grantId);
+    assert.equal(rpc.filter(r => r.args.request?.kind === 'revoke').length,1);
+    assert.deepEqual(invoke('status'),[]);
+    assert.equal(sockets.size,0);
+  } finally {
+    choice.resolve({response:1});
+    await assert.rejects(review);
+  }
+  assert.equal(state.authorized,0);
+  assert.deepEqual(invoke('status'),[]);
+});
+
+test('removing a project during a pending poll closes the old socket and rejects its late work', async t => {
+  const f = fixture(t);
+  const entered = Promise.withResolvers(), reply = Promise.withResolvers();
+  const { invoke, rpc, sockets } = projectDesktop(t, f, {
+    seed: { ...ref, grantId, hostEndpointId:route.hostEndpointId, registered:true, computerId:'pc' },
+    poll: () => { entered.resolve(); return reply.promise; },
+  });
+  await entered.promise;
+  await invoke('remove', grantId);
+  assert.equal(sockets.size,0);
+  assert.deepEqual(rpc.map(r => r.args.request.kind), ['poll','revoke']);
+  reply.resolve({ kind:'work', job:job() });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(invoke('status'),[]);
+  assert.equal(sockets.size,0);
+});
+
+test('re-pairing the same host cannot revive an open project link prompt', async t => {
+  const entered = Promise.withResolvers(), choice = Promise.withResolvers();
+  const { invoke, service, state, rpc, sockets } = projectDesktop(t, fixture(t), {
+    confirm: () => { entered.resolve(); return choice.promise; },
+  });
+  const [project] = await invoke('choices');
+  const linking = invoke('link',project);
+  await Promise.race([entered.promise, linking.then(() => assert.fail('missing confirmation'))]);
+  service.prepareRemoval(ref.routeId).commit();
+  state.host = {...route};
+  assert.equal(sockets.size,0);
+  choice.resolve({response:1});
+  await assert.rejects(linking);
+  assert.deepEqual(invoke('status'),[]);
+  assert.equal(rpc.some(r => r.cmd === 'personal_project_bridge'),false);
+});
+
+test('project consent is local, encrypted and opt-in, lock ends both sockets and offline revocation retires the grant', async t => {
+  const f = fixture(t);
+  const { state, invoke, sockets, rpc, powerMonitor, service } = projectDesktop(t, f);
   assert.deepEqual(await invoke('status'),[]);
   assert.equal(sockets.size,0);
   const [choice] = await invoke('choices');
   assert.equal(await invoke('link',choice,{isolated:true}),false);
   assert.equal(sockets.size,0);
   assert.equal(rpc.some(r=>r.cmd==='personal_project_bridge'),false);
-  response=1;
+  state.response=1;
   assert.equal(await invoke('link',choice,{isolated:true}),true);
   const [stored]=await invoke('status');
+  assert.throws(() => service.prepareRemoval(ref.routeId), /Remove this host/);
   assert.equal(stored.state,'idle');assert.equal(stored.computer,'PC');
   assert.equal(rpc.filter(r=>r.args.request?.kind==='register').length,1);
   assert.ok(!JSON.stringify(rpc).includes(f.cwd));
@@ -195,12 +266,12 @@ test('project consent is local, encrypted and opt-in, lock ends both sockets and
   powerMonitor.emit('lock-screen');
   assert.equal(sockets.size,0);
   assert.throws(() => invoke('choices'),/unlock/i);
-  host = { ...route, hostEndpointId:'other' };
+  state.host = { ...route, hostEndpointId:'other' };
   powerMonitor.emit('unlock-screen');
   await invoke('remove',stored.grantId);
   assert.equal((await invoke('status'))[0].state,'removing');
   assert.equal(rpc.some(r=>r.args.request?.kind==='revoke'),false);
-  host = route;
+  state.host = route;
   await invoke('remove',stored.grantId);
   assert.equal(rpc.filter(r=>r.args.request?.kind==='revoke').length,1);
   assert.deepEqual(await invoke('status'),[]);

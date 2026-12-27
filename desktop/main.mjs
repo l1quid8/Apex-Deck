@@ -861,11 +861,24 @@ handle('connection:remove', async (entry, id) => {
   try { session = JSON.parse(await fs.promises.readFile(file, 'utf8')); }
   catch (error) { if (error.code === 'ENOENT') session = { workspaces: [] }; else throw new Error('Could not read the saved workspace list; the server was kept.'); }
   assertHostUnused(id, session, entry.references);
-  projects?.checkRemoval(id);
   const next = { ...hosts, hosts: hosts.hosts.filter(h => h.id !== id), last: LOCAL, windows: [LOCAL] };
-  saveHosts(hostsFile(), next); hosts = next; links.removeHost(id);
-  folders?.forgetRoute(id);
-  projects?.removed(id);
+  const changes = [];
+  try {
+    changes.push(projects?.prepareRemoval(id));
+    changes.push(folders?.prepareRemoval(id));
+    saveHosts(hostsFile(), next);
+  } catch (error) {
+    let lost = false;
+    for (const change of changes) {
+      try { change?.rollback(); }
+      catch { change.commit(); lost = true; }
+    }
+    if (lost) throw new Error('The server was kept. Some Alfred links could not be restored. Check folder and project access in Alfred.');
+    throw error;
+  }
+  hosts = next;
+  for (const change of changes) change?.commit();
+  links.removeHost(id);
   Menu.setApplicationMenu(menu());
   return hostList();
 });
@@ -899,6 +912,7 @@ let projects;
 async function finishQuit() {
   if (finishing) return;
   finishing = true;
+  viewer.stop();
   folders?.shutdown();
   projects?.shutdown();
   gate.confirm();
@@ -1544,6 +1558,7 @@ app.on('before-quit', (event) => {
 let systemQuitting = false;
 app.whenReady().then(() => powerMonitor.on('shutdown', () => {
   systemQuitting = true;
+  viewer.stop();
   folders?.shutdown();
   projects?.shutdown();
   gate.confirm();

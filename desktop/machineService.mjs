@@ -8,7 +8,7 @@ const valid = value => typeof value === 'string' && value.length > 0 && value.le
 
 export function createMachineService({ store, route, connect, localId, availability, name, changed = () => {},
   execute = executeStep, schedule = setTimeout }) {
-  let grant = null, connection, work, timer, enrolling = false, loaded = false, exited = false;
+  let grant = null, connection, work, timer, enrolling, loaded = false, exited = false;
   let controller = new AbortController();
   let state = 'off';
 
@@ -149,18 +149,20 @@ export function createMachineService({ store, route, connect, localId, availabil
     else if (target.pending) patch({ pending: null });
   }
   function tick() {
-    if (work) return work;
+    if (work?.signal === controller.signal) return work.pending;
     if (exited || (!active() && !grant?.revoking)) return;
     const { signal } = controller;
-    work = pass(signal).catch(() => {
+    const pending = pass(signal).catch(() => {
       if (signal.aborted || signal !== controller.signal) return;
       reset();
       update(availability() === 'ready' ? (grant?.revoking ? 'removing' : 'disconnected') : availability());
     }).finally(() => {
+      if (work?.pending !== pending) return;
       work = undefined;
       later(state === 'disconnected' ? 12000 : 5000);
     });
-    return work;
+    work = { signal, pending };
+    return pending;
   }
 
   function status(ref) {
@@ -173,7 +175,7 @@ export function createMachineService({ store, route, connect, localId, availabil
       throw new Error('Stop and remove the current folder grant before choosing another.');
     }
     if (!loaded || ![ref?.ownerId, ref?.assistantId, ref?.routeId, ref?.hostId].every(valid)) throw new Error('Check the selected host.');
-    enrolling = true;
+    enrolling = ref.routeId;
     reset();
     const { signal } = controller;
     const target = grant ?? { ownerId: ref.ownerId, assistantId: ref.assistantId, routeId: ref.routeId, hostId: ref.hostId,
@@ -186,6 +188,7 @@ export function createMachineService({ store, route, connect, localId, availabil
       if (review.existing && !review.linked) throw new Error('Remove the old computer link first.');
       if (grant?.linked && !review.linked) throw new Error('The grant was removed. Remove this saved folder and choose it again.');
       const chosen = await confirm({ assistant: review.name, host: host.name, folder: grant?.folder?.root });
+      check(target, signal);
       if (!chosen) throw new Error('Folder selection cancelled.');
       const folder = await grantFolder(chosen.root);
       if (chosen.identity !== folder.identity || chosen.root !== folder.root || (grant && (folder.identity !== grant.folder.identity || folder.root !== grant.folder.root))) {
@@ -206,18 +209,17 @@ export function createMachineService({ store, route, connect, localId, availabil
     } catch (error) {
       if (!signal.aborted && controller.signal === signal) { reset(); update(grant ? 'stopped' : 'off'); }
       throw error;
-    } finally { enrolling = false; }
+    } finally { enrolling = undefined; }
   }
   function stop(ref, remove = false) {
     if (ref && !matches(ref, grant)) throw new Error('The selected computer changed.');
-    reset('stopped');
+    reset(remove ? undefined : 'stopped');
     if (grant) {
       grant = remove ? { ...grant, enabled: false, revoking: true, folder: null, pending: null } : { ...grant, enabled: false };
       try { store.save(grant); }
       catch {
-        grant = null;
-        update('off');
-        store.save(null);
+        try { persist(null); }
+        finally { update(grant ? 'stopped' : 'off'); }
         throw new Error('Folder access stopped. Remove the link from the paired host before choosing a folder again.');
       }
     }
@@ -242,8 +244,13 @@ export function createMachineService({ store, route, connect, localId, availabil
   return {
     active, status, start, stop, power,
     loaded: () => loaded,
-    forgetRoute(id) {
-      if (grant?.routeId === id) { reset(); persist(null); update('off'); }
+    prepareRemoval(id) {
+      if (grant?.routeId !== id && enrolling !== id) return;
+      if (grant) store.save(null);
+      return {
+        rollback() { if (grant) store.save(grant); },
+        commit() { reset(); grant = null; update('off'); },
+      };
     },
     shutdown() {
       exited = true;

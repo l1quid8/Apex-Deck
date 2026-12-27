@@ -39,7 +39,7 @@ export function installProjectService({ app, dialog, safeStorage, powerMonitor, 
   if (!['darwin','win32'].includes(platform)) return;
   const store = encryptedList(path.join(app.getPath('userData'), 'alfred-projects.v1'), safeStorage);
   const computer = platform === 'win32' ? 'PC' : 'Mac';
-  const connections = new Map(), busy = new Map(), last = new Map();
+  const connections = new Map(), busy = new Map(), last = new Map(), linking = new Map();
   let rows, quitting = false, asleep = false, inactive = false, locked = false, epoch = new AbortController();
   const awake = () => !(quitting || asleep || inactive || locked) && ['active', 'idle'].includes(powerMonitor.getSystemIdleState(60));
   const active = (win, signal) => {
@@ -61,6 +61,7 @@ export function installProjectService({ app, dialog, safeStorage, powerMonitor, 
   function disconnect() {
     epoch.abort();
     epoch = new AbortController();
+    busy.clear();
     for (const connection of connections.values()) connection.close();
     connections.clear();
   }
@@ -88,12 +89,13 @@ export function installProjectService({ app, dialog, safeStorage, powerMonitor, 
     init();
     if (busy.has(id)) {
       if (!win) return;
-      await busy.get(id).catch(() => {});
+      await busy.get(id).pending.catch(() => {});
     }
     if (busy.has(id)) throw new Error('This project is already being checked.');
     const row = read(id);
     if (!row) return;
-    const signal = epoch.signal;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([epoch.signal, controller.signal]);
     const guard = ref => {
       active(null, signal);
       if (read(id) !== ref || !match(route(ref.routeId), ref)) throw changed();
@@ -152,16 +154,18 @@ export function installProjectService({ app, dialog, safeStorage, powerMonitor, 
       else last.set(id, result);
     };
     const pending = run();
-    busy.set(id, pending);
+    busy.set(id, { pending, controller });
     try { await pending; }
     catch (error) {
       if (!signal.aborted && read(id) && !read(id).revoking) {
         last.set(id, { state: 'unavailable', summary: 'Reconnect and check the original project, thread and worker on this computer.' });
       }
       if (win) throw error;
-    } finally { busy.delete(id); }
+    } finally { if (busy.get(id)?.pending === pending) busy.delete(id); }
   }
   function closeRow(id) {
+    busy.get(id)?.controller.abort();
+    busy.delete(id);
     last.delete(id);
     for (const side of ['home','owner']) {
       const key = side + ':' + id;
@@ -175,16 +179,21 @@ export function installProjectService({ app, dialog, safeStorage, powerMonitor, 
     try { init(); } catch { return; }
     for (const row of rows) void update(row.grantId).catch(() => {});
   }
-function target(ref) {
+  function target(ref) {
     const host = route(ref?.routeId);
     const row = { assistantId: ref?.assistantId, ownerId: ref?.ownerId, routeId: ref?.routeId, hostEndpointId: host?.hostEndpointId };
     if (!match(host, row)) throw new Error('Connect to the original paired host with full access.');
     return row;
   }
-  async function withLocal(run) {
-    const signal = epoch.signal;
-    const local = await verifiedCalls({ open: openLocal, signal, capability });
-    try { return await run(local, signal); } finally { local.close(); }
+  async function withLocal(routeId, run) {
+    const controller = new AbortController();
+    const signal = AbortSignal.any([epoch.signal, controller.signal]);
+    linking.set(controller, routeId);
+    let local;
+    try {
+      local = await verifiedCalls({ open: openLocal, signal, capability });
+      return await run(local, signal);
+    } finally { linking.delete(controller); local?.close(); }
   }
   handle('projects:status', (_entry, ref) => {
     if (!rows && !fs.existsSync(path.join(app.getPath('userData'), 'alfred-projects.v1'))) return [];
@@ -194,7 +203,7 @@ function target(ref) {
   handle('projects:choices', ({ win }, ref) => {
     active(win);
     const to = target(ref);
-    return withLocal(async (local, signal) => {
+    return withLocal(to.routeId, async (local, signal) => {
       if (local.hostId === to.ownerId) throw changed();
       const list = await candidates(local);
       active(win, signal);
@@ -205,7 +214,7 @@ function target(ref) {
     active(win);
     init();
     const to = target(ref);
-    return withLocal(async (local, signal) => {
+    return withLocal(to.routeId, async (local, signal) => {
       const found = (await candidates(local)).filter(v => same(selectable(v), choice));
       if (found.length !== 1 || local.hostId === to.ownerId) throw changed();
       const { binding } = found[0];
@@ -251,6 +260,7 @@ function target(ref) {
     init();
     const row = read(id);
     if (!row || !belongs(row, ref)) throw changed();
+    if (row.revoking && busy.has(id)) return busy.get(id).pending.catch(() => {});
     const { routeId, ownerId, assistantId, hostEndpointId, computerId, grantId, project, worker } = row;
     save({ routeId, ownerId, assistantId, hostEndpointId, computerId, grantId, project, worker, revoking: true });
     closeRow(id);
@@ -269,13 +279,21 @@ function target(ref) {
   poll();
   return {
     shutdown,
-    checkRemoval(routeId) {
+    prepareRemoval(routeId) {
       if (!rows && !fs.existsSync(path.join(app.getPath('userData'), 'alfred-projects.v1'))) return;
       init();
-      if (rows.some(row => row.routeId === routeId && !row.revoking)) throw new Error('Remove this host’s project links in Alfred chat before removing it.');
-    },
-    removed(routeId) {
-      for (const row of rows?.filter(r => r.routeId === routeId && r.revoking) ?? []) { save(row, true); closeRow(row.grantId); }
+      const removed = rows.filter(row => row.routeId === routeId);
+      if (removed.some(row => !row.revoking)) throw new Error('Remove this host’s project links in Alfred chat before removing it.');
+      const next = rows.filter(row => row.routeId !== routeId);
+      if (removed.length) store.save(next);
+      return {
+        rollback() { if (removed.length) store.save(rows); },
+        commit() {
+          rows = next;
+          for (const { grantId } of removed) closeRow(grantId);
+          for (const [controller, id] of linking) if (id === routeId) controller.abort();
+        },
+      };
     },
   };
 }

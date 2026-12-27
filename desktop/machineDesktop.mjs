@@ -146,7 +146,12 @@ export function installMachineService({ app, Menu, Tray, dialog, safeStorage, po
       refresh();
     },
     background: () => !!tray && service.active(),
-    forgetRoute: service.forgetRoute,
+    prepareRemoval(id) {
+      if ((!service.loaded() && error) || (fs.existsSync(file) && (!service.loaded() || !safeStorage.isEncryptionAvailable()))) {
+        throw new Error('Check the saved folder grant in Alfred before removing this server.');
+      }
+      return service.prepareRemoval(id);
+    },
     shutdown: () => { ready = false; service.shutdown(); },
   };
 }

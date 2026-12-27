@@ -172,6 +172,7 @@ test('native confirmation, system tray stop and power events work outside a Deck
   const win = { isFocused: () => true, isDestroyed: () => false };
   await desktop.boot();
   assert.equal(handlers['machine:status']({}, ref).state, 'unreadable');
+  assert.throws(() => desktop.prepareRemoval(ref.routeId), /folder/i);
   await assert.rejects(handlers['machine:remove']({ win }, ref), /did not change/);
   confirmation = 1;
   assert.equal((await handlers['machine:remove']({ win }, ref)).state, 'off');
@@ -212,6 +213,19 @@ test('a failed save while stopping cannot leave an enabled on-disk grant', async
   assert.equal(f.service.active(), false);
   assert.equal(f.store.load(), null);
   assert.equal(f.reads, 0);
+});
+
+test('failed folder stop and deletion retain the grant for cleanup before the route can be forgotten', async t => {
+  const f = await fixture(t);
+  await f.service.start(ref, f.confirm);
+  const save = f.store.save;
+  f.store.save = () => { throw new Error('disk unavailable'); };
+  assert.throws(() => f.service.stop(ref, true), /disk unavailable/);
+  assert.equal(f.service.active(), false);
+  assert.throws(() => f.service.prepareRemoval(ref.routeId), /disk unavailable/);
+  f.store.save = save;
+  f.service.prepareRemoval(ref.routeId).commit();
+  assert.equal(f.store.load(), null);
 });
 
 test('lost start acknowledgment, invalid lease and different server clock do not cause duplicate reads', async t => {
@@ -311,12 +325,47 @@ test('locked, sleeping and stopped sessions do not execute, including after rest
   assert.equal(f.reads, 0);
 });
 
+test('re-pairing the same host cannot revive a folder consent prompt', async t => {
+  const f = await fixture(t);
+  const entered = Promise.withResolvers(), choice = Promise.withResolvers();
+  const starting = f.service.start(ref, () => { entered.resolve(); return choice.promise; });
+  await Promise.race([entered.promise, starting.then(() => assert.fail('missing confirmation'))]);
+  f.service.prepareRemoval(ref.routeId).commit();
+  f.remote = { ...f.remote };
+  choice.resolve(await f.confirm());
+  await assert.rejects(starting);
+  assert.equal(f.linked, false);
+  assert.equal(f.store.load(), null);
+});
+
+test('removal revokes immediately while an interrupted read is pending and ignores its eventual completion', async t => {
+  const f = await fixture(t);
+  await f.service.start(ref, f.confirm);
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  f.beforeRead = () => { entered.resolve(); return release.promise; };
+  const reading = f.next();
+  await entered.promise;
+  f.service.stop(ref, true);
+  const revoke = f.next();
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.linked, false);
+    assert.equal(f.store.load(), null);
+  } finally {
+    release.resolve();
+    await Promise.all([reading, revoke]);
+  }
+  assert.equal(f.steps.filter(s => s.kind === 'revoke').length, 1);
+  assert.equal(f.reads, 0);
+  assert.equal(f.results.size, 0);
+});
+
 test('locking or removing the saved host while a step is in flight prevents file access and delivery', async t => {
   for (const mode of ['locked', 'forget']) {
     const f = await fixture(t);
     await f.service.start(ref, f.confirm);
     f.beforeRead = () => {
-      if (mode === 'forget') f.service.forgetRoute(ref.routeId);
+      if (mode === 'forget') f.service.prepareRemoval(ref.routeId).commit();
       else { f.mode = 'locked'; f.service.power(); }
     };
     await f.next();
