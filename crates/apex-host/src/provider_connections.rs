@@ -314,9 +314,14 @@ fn agents_words(agents: &[String]) -> String {
 
 impl Host {
     /// Every saved agent, read as it was saved: nobody is added for a new machine.
+    /// Then the assistants, which keep a copy of their own that no move here changes:
+    /// where an assistant's messages go is the person's to say on that assistant.
     fn saved_agents(&self) -> Result<Vec<ParticipantConfig>, String> {
         let session = self.session_load()?.unwrap_or_default();
-        Ok(session["profiles"].as_array().into_iter().flatten().filter_map(|p| serde_json::from_value(p.clone()).ok()).collect())
+        let mut agents: Vec<ParticipantConfig> = session["profiles"].as_array().into_iter().flatten().filter_map(|p| serde_json::from_value(p.clone()).ok()).collect();
+        let assistants = self.store().personal()?.unwrap_or_default().assistants;
+        agents.extend(assistants.into_iter().filter_map(|a| Some(ParticipantConfig { display_name: a.name, ..a.profile? })));
+        Ok(agents)
     }
 
     fn provider_rows(&self, saved: &[Saved]) -> Result<Vec<(Saved, Vec<String>)>, String> {
@@ -641,6 +646,28 @@ mod tests {
         assert!(keys::present(made.key_name.as_deref().unwrap()));
         deck.host.provider_remove(made.id, true).unwrap();
         assert!(deck.host.provider_list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_assistant_keeps_its_provider_and_key_when_the_agents_move() {
+        let name = keys::name_for("https://llm.one.example/v1", 1).unwrap();
+        let deck = deck("assistant", json!([agent("Ana", "https://llm.one.example/v1", Some(&name))]));
+        let host = &deck.host;
+        std::fs::write(deck.data.join("host-id"), "qa").unwrap();
+        let row = host.provider_list().unwrap().remove(0);
+        host.provider_key_set(row.id.clone(), row.base_url.clone(), text("sk-one")).unwrap();
+        let input = json!({ "name": "Alfred", "style": "", "folder": deck.data.join("project"), "profile": agent("Copy", &row.base_url, Some(&name)) });
+        host.personal_create(serde_json::from_value(input).unwrap()).unwrap();
+        assert_eq!(host.provider_list().unwrap()[0].agents, ["Ana", "Alfred"]);
+
+        let moved = host.provider_save(Some(row.id.clone()), "One".into(), "https://llm.two.example/v1".into(), true).unwrap();
+        assert_eq!(moved.agents, ["Ana"]);
+        // The assistant still sends to the old address, so its key is still there, and shown.
+        assert_eq!(keys::lookup_for(&name, "https://llm.one.example/v1").as_deref(), Some("sk-one"));
+        let list = host.provider_list().unwrap();
+        let left = list.iter().find(|c| c.base_url == "https://llm.one.example/v1").unwrap();
+        assert_eq!((left.agents.as_slice(), left.key), (["Alfred".to_string()].as_slice(), Some(KeyState::Saved)));
+        assert!(host.provider_remove(left.id.clone(), true).unwrap_err().contains("Alfred uses it"));
     }
 
     #[test]
