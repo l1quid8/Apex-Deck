@@ -304,7 +304,7 @@
   color: var(--muted);
 }
 
-/* Settings → Extensions → Deck skills, and the phone's Skills sheet */
+/* Settings → Skills & extensions → Deck skills, and the phone's Skills sheet */
 .dsk-library { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 .dsk-library :is(p, h3, h4) { margin: 0; }
 .dsk-library h3 { font-size: 14px; font-weight: 600; }

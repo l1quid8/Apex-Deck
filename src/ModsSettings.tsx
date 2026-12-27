@@ -4,7 +4,7 @@ import type { Backend } from "./backend";
 import { enableBlocker, GRANTS, modHost, optionsOf, type Grant, type ModEntry, type UserConfigField } from "./mods/host";
 import { useMods } from "./ModView";
 
-// Settings → Mods: install a mod folder (Deck runs its own copy), review what it may do, turn it on.
+// Settings → Skills & extensions: install a mod folder (Deck runs its own copy), review what it may do, turn it on.
 
 export function ModsSettings({ backend }: { backend: Backend }) {
   const mods = useMods();

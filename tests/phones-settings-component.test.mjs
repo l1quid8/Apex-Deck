@@ -7,10 +7,10 @@ import electron from 'electron';
 import { createServer } from 'vite';
 import { runElectronScenario } from './helpers/electron-test.mjs';
 
-// Settings → Phones in Chromium against a fake daemon: the status line and its
+// Settings → Machines → Phones in Chromium against a fake daemon: the status line and its
 // button follow phone connections and the paired list, Advanced shows only
 // while on, and revoking the last phone asks once whether to turn them off.
-test('Settings → Phones shows connections, turns them off and on, and asks after the last revoke', { timeout: 200000 }, async () => {
+test('Settings → Machines → Phones shows connections, turns them off and on, and asks after the last revoke', { timeout: 200000 }, async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'phones-settings-'));
   const shot = process.env.PHONES_SETTINGS_SHOT ?? '';
   const html = `<html><body><div id="test-root" class="settings-column" style="padding:24px;max-width:760px"></div><script type="module">

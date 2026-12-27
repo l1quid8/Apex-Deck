@@ -98,7 +98,7 @@ test('Pair phone shows the QR without the link, renews an expired code, and appr
         await click('Approve');
         await wait(()=>document.querySelector('.pair-done'),'paired');
         assert.match(await text(),/iPhone 16 Pro is paired/);
-        assert.match(await text(),/Manage it any time in Settings → Phones\\./);
+        assert.match(await text(),/Manage it any time in Settings → Machines → Phones\\./);
         assert.doesNotMatch(await text(),/It has|Read only|Chat and approvals|All threads/);
         assert.deepEqual(await buttons(),['Done']);
         assert.equal(await run(()=>window.fixture.paired.length),1);

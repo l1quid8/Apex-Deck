@@ -304,7 +304,7 @@ export interface Backend extends ArtifactUpdateStore {
   onMenu?(cb: (action: string) => void): Promise<Unlisten>;
   /** The machines this window can run on; the Electron app only. */
   hosts?: HostsApi;
-  /** Settings → Phones' on/off for this Mac's daemon; the Electron app only. */
+  /** Settings → Machines → Phones' on/off for this Mac's daemon; the Electron app only. */
   remoteAccess?: RemoteAccessApi;
   browser?: BrowserApi;
   /** The shared simulated iPhone on this Mac. */

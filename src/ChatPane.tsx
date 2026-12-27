@@ -327,7 +327,7 @@ interface Props {
   newThread?: RoomOptions;
   /** Settings › New threads: the access the add-bot form starts at. */
   newBotAccess?: Access;
-  /** Settings › Confirm before steering. A thread can override it. */
+  /** Settings › Ask before interrupting. A thread can override it. */
   confirmSteer?: boolean;
   /** What the bot chips show (Settings). */
   chipParts?: ChipParts;
@@ -351,9 +351,9 @@ interface Props {
   /** Attach mode for pop-out windows: subscribe and read, never create or close.
    *  Sends, approvals, answers and live updates stay on; only the Deck window owns the room. */
   attach?: boolean;
-  /** Settings → General "Run buttons on code blocks". */
+  /** Settings → General "Run buttons on code". */
   codeRunButtons?: boolean;
-  /** Settings → General "Name on replies". */
+  /** Settings → General "Name above replies". */
   replyNames?: ReplyNames;
   /** Open a terminal in this thread's project with `command` typed in, not run. */
   onOpenTerminal?: (command: string) => void;
@@ -4357,7 +4357,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
             </select>
           </label>
           <div className="stepper-field" title="How many rounds of models answering each other are allowed after one of your messages. Step past 10 for unlimited (∞), which runs until you press Stop.">
-            <span id={`rounds-${pane.id}`}>Model-to-model rounds</span>
+            <span id={`rounds-${pane.id}`}>Agent-to-agent rounds</span>
             <span className="stepper">
               <button type="button" aria-label="Fewer rounds" disabled={!ready || busy || (options.max_bot_hops !== null && options.max_bot_hops <= 0)} onClick={() => changeOptions({ ...options, max_bot_hops: options.max_bot_hops === null ? 10 : Math.max(0, options.max_bot_hops - 1) })}>−</button>
               {options.max_bot_hops === null
@@ -4375,7 +4375,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
             </span>
           </div>
           <label>
-            Confirm before steering
+            Ask before interrupting
             <select value={steerChoice} onChange={(e) => chooseSteer(e.target.value as ThreadSteer)}>
               <option value="global">Use Settings ({confirmSteer ? "ask" : "don't ask"})</option>
               <option value="ask">Always ask</option>

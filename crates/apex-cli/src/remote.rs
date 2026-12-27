@@ -7,7 +7,7 @@ use serde_json::json;
 use std::{path::Path, process::Stdio};
 
 pub(crate) const SSH_SETUP: &str = "On iPhone, open Machines → Add a machine → Remote SSH. SSH uses the account’s default Apex store. Use QR for this CLI’s selected store.";
-pub(crate) const DESKTOP_SETUP: &str = "In Apex Deck for this host, open Settings → Phones → Pair phone. Scan the QR code and approve the matching code in Deck.";
+pub(crate) const DESKTOP_SETUP: &str = "In Apex Deck for this host, open Settings → Machines → Phones → Pair phone. Scan the QR code and approve the matching code in Deck.";
 
 pub(crate) fn menu_for_host() -> Result<Outcome, String> {
     let mut choices = Vec::new();

@@ -44,7 +44,7 @@ test("saved Agents travel one change at a time, and attach mode stays on", () =>
 });
 
 test("popped threads follow the chat settings and renames that came with 0.8.0", () => {
-  // Settings → General "Run buttons on code blocks": off in Deck means off in a pop-out,
+  // Settings → General "Run buttons on code": off in Deck means off in a pop-out,
   // and no Run button shows before the owner's bundle says which.
   const config = app.slice(app.indexOf("const chatConfigOf"), app.indexOf("const previewSourceOf"));
   assert.match(config, /codeRunButtons: settings\.codeRunButtons/);

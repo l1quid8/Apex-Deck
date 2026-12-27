@@ -6,7 +6,7 @@ import { SettingsSwitch } from "./SettingsSwitch";
 
 import "./reply-suggestions-setting.css";
 
-const LABEL = "Auto-compact when context fills up";
+const LABEL = "Compact long chats";
 
 /** Read the selected Host's auto-compact setting and keep it current across devices. */
 function useAutoCompact(backend: Backend) {

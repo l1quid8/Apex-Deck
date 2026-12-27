@@ -11,7 +11,7 @@ export function computerSummary(input: { name: string; profile?: ParticipantConf
   const supported = backend?.kind === "open_ai_compatible" || backend?.kind === "agent";
   if (!supported) return { state: "This model has no computer tools", notes: [`Choose a subscription or API model for ${name} to use apps.`] };
   if (available === false) return { state: input.platform === "windows" ? "Windows helper unavailable" : "Needs the installed Mac app", notes: [] };
-  if (!enabled) return { state: "Off for every agent", notes: ["Turn it on in Settings → Unified Computer Use."] };
+  if (!enabled) return { state: "Off for every agent", notes: ["Turn it on in Settings → Machines → Computer use."] };
   const handedOff = access !== "full" && (record.modes?.write === "handOff" || record.rules?.some(rule => rule.class === "write" && rule.mode === "handOff"));
   const notes: string[] = [];
   if (input.platform === "windows") notes.push(`${input.skipPrompts ? "Full-access turns take Windows apps without asking; other agents still ask." : "Windows asks for approval for each app, even with Full access."} Input uses your active window, pointer and keyboard.`);

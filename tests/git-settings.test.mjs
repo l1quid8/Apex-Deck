@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { agentsOpenPullRequests } from "../src/gitSettings.ts";
-import { CATALOG_SECTIONS, CATALOG_ENTRIES } from "../src/settingsCatalog.ts";
+import { CATALOG_ENTRIES, searchSettings } from "../src/settingsCatalog.ts";
 
 test("agentsOpenPullRequests defaults to off and only accepts true", () => {
   assert.equal(agentsOpenPullRequests(undefined), false);
@@ -12,13 +12,8 @@ test("agentsOpenPullRequests defaults to off and only accepts true", () => {
   assert.equal(agentsOpenPullRequests({ agentsOpenPullRequests: true }), true);
 });
 
-test("Git settings section exists with only the PR toggle", () => {
-  const section = CATALOG_SECTIONS.find((s) => s.id === "git");
-  assert.ok(section, "Git section should be present");
-  assert.equal(section.label, "Git");
-  const entries = CATALOG_ENTRIES.filter((e) => e.section === "git");
-  assert.deepEqual(
-    entries.map((e) => e.id),
-    ["agents-open-pull-requests"],
-  );
+test("the pull request setting is found under Agents", () => {
+  const entry = CATALOG_ENTRIES.find((e) => e.id === "agents-open-pull-requests");
+  assert.equal(entry.section, "agents");
+  assert.ok(searchSettings("git", CATALOG_ENTRIES).includes(entry));
 });

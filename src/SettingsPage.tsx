@@ -10,12 +10,13 @@ import { AgentCopiesControl } from "./AgentCopiesControl";
 import type { AppearanceStudioState } from "./useAppearanceDraft";
 import { useSystemDark } from "./useAppearance";
 import { WorktreeSettings } from "./WorktreeSettings";
-import { CATALOG_SECTIONS, CATALOG_ENTRIES, groupSections, searchSettings as catalogSearch, resolveSectionId, type SettingsSectionId, type CatalogEntry } from "./settingsCatalog";
+import { CATALOG_PAGES, CATALOG_SECTIONS, CATALOG_ENTRIES, groupSections, searchSettings as catalogSearch, resolvePlace, type SettingsPageId, type SettingsSectionId, type CatalogEntry } from "./settingsCatalog";
+import { Glyph, type GlyphName } from "./SidebarIcons";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Backend, HostEntry, KeyState } from "./backend";
 import { forgetModels, rememberedModels } from "./modelMemory";
 import { isWindows, showInFileManagerLabel } from "./paths";
-import { LOCAL_HOST_REFERENCE } from "./hostFacts.ts";
+import { LOCAL_HOST_NAME, LOCAL_HOST_REFERENCE } from "./hostFacts.ts";
 import { CREDENTIAL_LOADING, canOfferAddKey, credentialNote, statusesFromLookup, type CredentialStatus } from "./credentialStatus.ts";
 import { withFinanceTimeout } from "./moreDataStore.ts";
 import { providerEnabled } from "./providers";
@@ -39,46 +40,12 @@ import { shortcutList } from "./shortcuts";
 import { updateActions, updateNote, type UpdateStatus } from "./updates.ts";
 import type { Access, AgentInfo, ParticipantConfig, TurnPolicy } from "./types";
 
-// Back-compat + new ids
-export type SettingsSection = 'general' | 'appearance' | 'hosts' | 'phones' | 'providers' | 'gateway' | 'calls' | 'threads' | 'git' | 'worktrees' | 'terminal' | 'mods' | 'shortcuts' | 'computer' | 'models' | 'computers' | 'extensions' | 'data' | 'about';
+/** A section, a page inside one, or a name an older version used for either. */
+export type SettingsSection = SettingsSectionId | SettingsPageId | 'hosts' | 'calls' | 'threads' | 'git' | 'terminal' | 'mods' | 'models' | 'computers' | 'extensions' | 'data';
 
-const LEGACY_TO_NEW: Record<string, SettingsSectionId> = {
-  hosts: 'computers',
-  providers: 'models',
-  mods: 'extensions',
-  general: 'general',
-  appearance: 'appearance',
-  phones: 'phones',
-  gateway: 'gateway',
-  calls: 'calls',
-  threads: 'threads',
-  terminal: 'terminal',
-  shortcuts: 'shortcuts',
-  computer: 'computer',
-  models: 'models',
-  computers: 'computers',
-  extensions: 'extensions',
-  data: 'data',
-  about: 'about',
-};
-
-const ICONS: Record<SettingsSectionId, string> = {
-  general: '⚙',
-  appearance: '◐',
-  calls: '◌',
-  threads: '▤',
-  worktrees: '⑂',
-  git: '⎇',
-  terminal: '›_',
-  models: '▦',
-  computers: '▱',
-  phones: '▯',
-  computer: '⌘',
-  extensions: '◇',
-  gateway: '⇄',
-  data: '▧',
-  about: 'ⓘ',
-  shortcuts: '⌨',
+const ICONS: Record<SettingsSectionId, GlyphName> = {
+  general: 'gear', appearance: 'contrast', voice: 'mic', providers: 'plug', agents: 'bot',
+  skills: 'sparkle', code: 'code', machines: 'laptop', about: 'info',
 };
 
 interface Props {
@@ -124,11 +91,9 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
   const mainRef = useRef<HTMLElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
 
-  // Resolve incoming legacy section to new
-  const resolvedSection: SettingsSectionId = useMemo(() => {
-    const mapped = LEGACY_TO_NEW[section] ?? (resolveSectionId(section) as SettingsSectionId | null) ?? 'general';
-    return mapped;
-  }, [section]);
+  const place = resolvePlace(section);
+  const resolvedSection: SettingsSectionId = place?.section ?? 'general';
+  const page: SettingsPageId | null = place?.page ?? null;
 
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<CatalogEntry[]>([]);
@@ -140,24 +105,31 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
   const lastSettingsJson = useRef<string>('');
   const expandedAdvanced = useRef<Set<string>>(new Set());
 
-  // Visible section ids based on backend capabilities
-  const visibleSections = useMemo(() => {
-    const ids = new Set<SettingsSectionId>(CATALOG_SECTIONS.map(s=>s.id));
-    if (backend.demo || !backend.hosts) {
-      ids.delete('computers' as any);
-      ids.delete('phones' as any);
-    }
+  // What this machine and connection can show.
+  const visible = useMemo(() => {
+    const ids = new Set<SettingsSectionId | SettingsPageId>([...CATALOG_SECTIONS, ...CATALOG_PAGES].map(s=>s.id));
+    if (backend.demo || !backend.hosts) ids.delete('phones');
+    if (backend.demo || backend.host?.id !== 'local') ids.delete('print-grants');
     if (!gatewayOwner(backend)) ids.delete('gateway');
-    // Local voice runs on Apple Silicon Macs and Windows x64; other hosts still
-    // keep the Calls section for the hosted engines.
     return ids;
   }, [backend]);
+  // Search only offers a row this machine shows.
+  const entries = useMemo(() => CATALOG_ENTRIES.filter((entry) =>
+    (entry.anchorId !== 'connections' || (backend.hosts && !backend.demo))
+    && (entry.id !== 'agents-open-pull-requests' || !backend.supports || backend.supports('git_settings_v1'))), [backend]);
 
-  const grouped = useMemo(() => groupSections().map(g=>({ ...g, sections: g.sections.filter(s=>visibleSections.has(s.id))})).filter(g=>g.sections.length>0), [visibleSections]);
-
-  useEffect(() => { navFocusRef.current?.querySelector<HTMLButtonElement>("button.active")?.focus(); }, [resolvedSection]);
   // Arriving at a section means leaving the results, or the page would stay hidden behind them.
-  useEffect(() => { setSearchQuery(''); setSearchResults([]); setFocusedResultIdx(-1); }, [resolvedSection]);
+  // The scroll comes before the focus below, which brings its row back into view.
+  useEffect(() => { setSearchQuery(''); setSearchResults([]); setFocusedResultIdx(-1); mainRef.current?.scrollTo?.(0, 0); }, [resolvedSection, page]);
+  // A page takes focus on its way back; leaving it returns focus to the row that opened it.
+  const lastPage = useRef<SettingsPageId | null>(null);
+  useEffect(() => {
+    const left = lastPage.current;
+    lastPage.current = page;
+    if (page) mainRef.current?.querySelector<HTMLButtonElement>(".settings-back")?.focus();
+    else if (left && mainRef.current?.querySelector<HTMLButtonElement>(`#open-${left}`)) mainRef.current.querySelector<HTMLButtonElement>(`#open-${left}`)!.focus();
+    else navFocusRef.current?.querySelector<HTMLButtonElement>("button.active")?.focus();
+  }, [resolvedSection, page]);
 
   // Keyboard: Escape clears search before closing, Cmd+F focuses search, Arrow nav for results
   useEffect(() => {
@@ -227,24 +199,25 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
           (openDetails.querySelector('summary') as HTMLElement)?.focus();
           return;
         }
+        if (page) { event.preventDefault(); onSection(resolvedSection); return; }
         onClose();
       }
     };
     window.addEventListener('keydown', key);
     return () => window.removeEventListener('keydown', key);
-  }, [onClose, searchQuery, searchResults, focusedResultIdx]);
+  }, [onClose, onSection, page, resolvedSection, searchQuery, searchResults, focusedResultIdx]);
 
   const handleSearch = useCallback((q: string) => {
     setSearchQuery(q);
     if (!q.trim()) { setSearchResults([]); setFocusedResultIdx(-1); return; }
-    const results = catalogSearch(q, CATALOG_ENTRIES, visibleSections, isWindows ? 'windows' : mac ? 'mac' : 'linux');
+    const results = catalogSearch(q, entries, visible, isWindows ? 'windows' : mac ? 'mac' : 'linux');
     setSearchResults(results);
     setFocusedResultIdx(results.length ? 0 : -1);
-  }, [visibleSections, mac]);
+  }, [entries, visible, mac]);
 
   const navigateToResult = useCallback((entry: CatalogEntry) => {
-    const targetSection = entry.section;
-    if (targetSection !== resolvedSection) onSection(targetSection as SettingsSection);
+    const target = entry.page ?? entry.section;
+    if (target !== (page ?? resolvedSection)) onSection(target);
     setSearchQuery('');
     setSearchResults([]);
     setFocusedResultIdx(-1);
@@ -271,7 +244,7 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
         mainRef.current?.focus();
       }
     });
-  }, [onSection, resolvedSection]);
+  }, [onSection, page, resolvedSection]);
 
   // Search Deck asked for one setting: open it and mark it, once per request.
   const jumped = useRef(0);
@@ -341,6 +314,7 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
   }, []);
 
   const currentSec = CATALOG_SECTIONS.find(s=>s.id===resolvedSection) ?? CATALOG_SECTIONS[0];
+  const currentPage = page && CATALOG_PAGES.find(p=>p.id===page);
 
   const searching = searchResults.length>0 || Boolean(searchQuery.trim());
   const studio = resolvedSection==='appearance' && !searching;
@@ -358,21 +332,17 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
         {searchQuery && <button className="icon search-clear" aria-label="Clear search" onClick={()=>handleSearch('')}>×</button>}
       </div>
       <nav ref={navFocusRef} aria-label="Settings sections">
-        {grouped.map(group => (
-          <details key={group.title} open={group.sections.some(s=>s.id===resolvedSection) || group.title==='Everyday'}>
-            <summary>{group.title}</summary>
-            <div className="nav-group">
-              {group.sections.map(s => (
-                <button key={s.id} className={s.id===resolvedSection ? "active nav-item" : "nav-item"} aria-current={s.id===resolvedSection ? "page" : undefined} onClick={()=>{ setSearchQuery(''); setSearchResults([]); setFocusedResultIdx(-1); onSection(s.id as SettingsSection); }} title={s.purpose}>
-                  <span className="nav-icon" aria-hidden="true">{ICONS[s.id] ?? '•'}</span>
-                  <span className="nav-label">{s.label}</span>
-                {s.id==='appearance' && appearanceStudio.pending.length>0 && <span className="appearance-draft-count" aria-label={`${appearanceStudio.pending.length} unapplied`}>{appearanceStudio.pending.length}</span>}</button>
-              ))}
-            </div>
-          </details>
-        ))}
+        {groupSections().map(group => <div className="nav-group" key={group[0].id}>
+          {group.map(s => (
+            <button key={s.id} className={s.id===resolvedSection ? "active nav-item" : "nav-item"} aria-current={s.id===resolvedSection ? "page" : undefined} onClick={()=>{ setSearchQuery(''); setSearchResults([]); setFocusedResultIdx(-1); onSection(s.id); }}>
+              <span className="nav-icon" aria-hidden="true"><Glyph name={ICONS[s.id]} size={17} /></span>
+              <span className="nav-label">{s.label}</span>
+              {s.id==='appearance' && appearanceStudio.pending.length>0 && <span className="appearance-draft-count" aria-label={`${appearanceStudio.pending.length} unapplied`}>{appearanceStudio.pending.length}</span>}
+            </button>
+          ))}
+        </div>)}
       </nav>
-      <div className="settings-nav-foot">
+      <div className={`settings-nav-foot${saveState==='idle' ? " quiet" : ""}`}>
         <span className="save-state-inline" role="status" aria-live="polite">
           {saveState==='saving' ? 'Saving…' : saveState==='saved' ? '✓ Saved' : saveState==='error' ? 'Could not save' : ''}
         </span>
@@ -390,7 +360,7 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
               {searchResults.length ? searchResults.map((r, i)=>(
                 <button key={r.id + r.section} className={i===focusedResultIdx ? "search-result active" : "search-result"} data-result-index={i} onFocus={()=>setFocusedResultIdx(i)} onClick={()=>navigateToResult(r)}>
                   <strong>{r.label}</strong>
-                  <span>{CATALOG_SECTIONS.find(s=>s.id===r.section)?.label} · {r.scopeLabel}{r.advanced ? ' · Advanced' : ''}</span>
+                  <span>{CATALOG_SECTIONS.find(s=>s.id===r.section)?.label}{r.page && r.page!==r.id ? ` › ${CATALOG_PAGES.find(p=>p.id===r.page)?.label}` : ''}</span>
                 </button>
               )) : <div className="settings-empty"><strong>No settings found</strong><span>Try voice, dark, SSH, API key or cursor.</span></div>}
             </div>
@@ -398,34 +368,34 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
         ) : (
           <>
             <header className="settings-head">
-              <h2>{currentSec.id==='threads' ? 'Defaults for new threads' : currentSec.label}</h2>
+              {currentPage && <button type="button" className="settings-back" onClick={()=>onSection(resolvedSection)}><Glyph name="chevLeft" size={14} />{currentSec.label}</button>}
+              <h2>{currentPage ? currentPage.label : currentSec.label}</h2>
             </header>
 
-            {resolvedSection==='general' && <General settings={settings} onChange={onChange} backend={backend} />}
-            {resolvedSection==='computers' && backend.hosts && <HostsSection backend={backend} onHostsChanged={onHostsChanged} />}
-            {resolvedSection==='phones' && backend.hosts && <PhonesSection backend={backend} />}
-            {resolvedSection==='computer' && <ComputerSection backend={backend} highlightId={highlightId} />}
-            {resolvedSection==='gateway' && <GatewaySection backend={backend} highlightId={highlightId} />}
-            {resolvedSection==='models' && <ProvidersSection settings={settings} onChange={onChange} agents={agents} profiles={profiles} backend={backend} highlightId={highlightId} />}
-            {resolvedSection==='calls' && <CallsSection settings={settings} onChange={onChange} backend={backend} highlightId={highlightId} />}
-            {resolvedSection==='threads' && <ThreadsSection settings={settings} profiles={profiles} onChange={onChange} highlightId={highlightId} />}
-            {resolvedSection==='worktrees' && <WorktreeSettings backend={backend} settings={settings} onChange={onChange} />}
-            {resolvedSection==='git' && <div className="settings-card">
-              {backend.supports && !backend.supports("git_settings_v1")
-                ? <div className="settings-empty"><strong>Update this machine to use Git settings</strong><span>It runs an older version of Deck.</span></div>
-                : <div className="settings-row" id="agents-open-pull-requests" tabIndex={-1}>
-                  <AgentsOpenPullRequestsSetting backend={backend} />
-                </div>}
-            </div>}
-            {resolvedSection==='terminal' && <>
-              <TerminalSection settings={settings} onChange={onChange} highlightId={highlightId} />
-              {backend.host?.id === 'local' && !backend.demo && <PrintGrantSettings backend={backend} highlight={highlightId === 'print-grants'} />}
+            {!page && resolvedSection==='general' && <General settings={settings} onChange={onChange} backend={backend} />}
+            {!page && resolvedSection==='voice' && <CallsSection settings={settings} onChange={onChange} backend={backend} highlightId={highlightId} onKeys={()=>navigateToResult(CATALOG_ENTRIES.find(e=>e.id==='api-key')!)} />}
+            {!page && resolvedSection==='providers' && <>
+              <ProvidersSection settings={settings} onChange={onChange} agents={agents} profiles={profiles} backend={backend} highlightId={highlightId} />
+              {visible.has('gateway') && <div className="settings-card"><PageRow page="gateway" onOpen={onSection} /></div>}
             </>}
-            {resolvedSection==='extensions' && <ExtensionsSection backend={backend} highlightId={highlightId} skills={skills} profiles={profiles} disabledProviders={settings.disabledProviders ?? NO_PROVIDERS} />}
-            {resolvedSection==='shortcuts' && <ShortcutsSection highlightId={highlightId} />}
-            {resolvedSection==='data' && <DataSection settings={settings} onChange={onChange} backend={backend} onSection={onSection} />}
-            {resolvedSection==='about' && <AboutSection backend={backend} updates={updates} onRestartToUpdate={onRestartToUpdate} highlightId={highlightId} />}
+            {!page && resolvedSection==='agents' && <AgentsSection settings={settings} profiles={profiles} onChange={onChange} backend={backend} highlightId={highlightId} />}
+            {!page && resolvedSection==='skills' && <ExtensionsSection backend={backend} highlightId={highlightId} skills={skills} profiles={profiles} disabledProviders={settings.disabledProviders ?? NO_PROVIDERS} />}
+            {!page && resolvedSection==='code' && <>
+              <TerminalSection settings={settings} onChange={onChange} highlightId={highlightId} />
+              <div className="settings-card">
+                <PageRow page="worktrees" onOpen={onSection} />
+                <PageRow page="shortcuts" onOpen={onSection} />
+              </div>
+            </>}
+            {!page && resolvedSection==='machines' && <MachinesSection backend={backend} onHostsChanged={onHostsChanged} visible={visible} onOpen={onSection} />}
+            {!page && resolvedSection==='about' && <AboutSection backend={backend} updates={updates} onRestartToUpdate={onRestartToUpdate} highlightId={highlightId} />}
 
+            {page==='gateway' && <GatewaySection backend={backend} highlightId={highlightId} />}
+            {page==='worktrees' && <WorktreeSettings backend={backend} settings={settings} onChange={onChange} />}
+            {page==='shortcuts' && <ShortcutsSection highlightId={highlightId} />}
+            {page==='computer' && <ComputerSection backend={backend} highlightId={highlightId} />}
+            {page==='phones' && visible.has('phones') && <div className="settings-card" id="paired"><PhonesSettings backend={backend} /></div>}
+            {page==='print-grants' && visible.has('print-grants') && <PrintGrantSettings backend={backend} highlight={highlightId === 'print-grants'} />}
           </>
         )}
       </div>}
@@ -433,8 +403,12 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
   </div>;
 }
 
-function Advanced({ title, defaultOpen, id, children }: { title: string; defaultOpen?: boolean; id?: string; children: ReactNode }) {
-  return <details className="settings-advanced" id={id} open={defaultOpen}><summary>{title}</summary><div className="advanced-body">{children}</div></details>;
+/** A row that opens a page of its own. */
+function PageRow({ page, onOpen }: { page: SettingsPageId; onOpen: (page: SettingsPageId) => void }) {
+  return <button type="button" className="settings-row settings-page-row" id={`open-${page}`} onClick={()=>onOpen(page)}>
+    <span className="settings-label"><strong>{CATALOG_PAGES.find(p=>p.id===page)!.label}</strong></span>
+    <Glyph name="chevRight" size={15} />
+  </button>;
 }
 
 type SitePermissionRow = { origin: string; kind: string; allowed: boolean };
@@ -505,65 +479,50 @@ function errorMessage(err: unknown) {
 function General({ settings, onChange, backend: _backend }: { settings: AppSettings; onChange: (s: AppSettings)=>void; backend: Backend }) {
   const [autoOpen, setAutoOpen] = useState(artifactAutoOpen);
   return <>
-    <SitePermissions />
     <div className="settings-card">
       <Row id="user-name" label="Name">
         <input aria-label="Name" maxLength={60} value={settings.userName} onChange={e=>onChange({ ...settings, userName: e.target.value })} />
       </Row>
-      <Row id="user-nickname" label="What agents should call you">
-        <input aria-label="What agents should call you" maxLength={60} value={settings.userNickname} onChange={e=>onChange({ ...settings, userNickname: e.target.value })} />
+      <Row id="user-nickname" label="Nickname">
+        <input aria-label="Nickname" maxLength={60} value={settings.userNickname} onChange={e=>onChange({ ...settings, userNickname: e.target.value })} />
       </Row>
     </div>
     <div className="settings-card">
-      <Row id="artifacts" label="New artifacts">
-        <select aria-label="New artifacts" value={autoOpen ? "open" : "notify"} onChange={(e)=>{ const on=e.target.value==='open'; setArtifactAutoOpen(on); setAutoOpen(on); }}>
-          <option value="open">Open the pane</option>
-          <option value="notify">Just notify</option>
-        </select>
-      </Row>
       <div className="settings-row" id="reply-suggestions" tabIndex={-1}>
         <ReplySuggestionsSetting backend={_backend} />
       </div>
       <div className="settings-row" id="telemetry-layer" tabIndex={-1}>
         <TelemetryLayerSetting backend={_backend} />
       </div>
-      <div className="settings-row" id="auto-compact" tabIndex={-1}>
-        <AutoCompactSetting backend={_backend} />
-      </div>
-      <Row id="run-buttons" label="Run buttons on code blocks">
-        <SettingsSwitch label="Run buttons on code blocks" on={settings.codeRunButtons} onChange={on=>onChange({ ...settings, codeRunButtons: on })} />
+      <Row id="run-buttons" label="Run buttons on code">
+        <SettingsSwitch label="Run buttons on code" on={settings.codeRunButtons} onChange={on=>onChange({ ...settings, codeRunButtons: on })} />
       </Row>
-      <Row id="reply-names" label="Name on replies">
-        <select aria-label="Name on replies" value={settings.replyNames} onChange={e=>onChange({ ...settings, replyNames: readReplyNames(e.target.value) })}>
+      <Row id="reply-names" label="Name above replies">
+        <select aria-label="Name above replies" value={settings.replyNames} onChange={e=>onChange({ ...settings, replyNames: readReplyNames(e.target.value) })}>
           {REPLY_NAME_CHOICES.map(choice=><option key={choice.value} value={choice.value}>{choice.value==='both' ? 'Agent name and model' : choice.label}</option>)}
         </select>
+      </Row>
+      <Row id="artifacts" label="Open new files beside the chat">
+        <SettingsSwitch label="Open new files beside the chat" on={autoOpen} onChange={on=>{ setArtifactAutoOpen(on); setAutoOpen(on); }} />
       </Row>
       <Row id="thread-pulls" label="Pull requests under thread titles">
         <SettingsSwitch label="Pull requests under thread titles" on={settings.threadPulls} onChange={on=>onChange({ ...settings, threadPulls: on })} />
       </Row>
     </div>
+  </>;
+}
+
+function MachinesSection({ backend, onHostsChanged, visible, onOpen }: Pick<Props, "backend" | "onHostsChanged"> & { visible: ReadonlySet<SettingsSectionId | SettingsPageId>; onOpen: (page: SettingsPageId) => void }) {
+  return <>
+    {backend.hosts && !backend.demo && <div id="connections"><HostsSettings backend={backend} hosts={backend.hosts} onHostsChanged={onHostsChanged} /></div>}
+    <div className="settings-subhead"><h3>{LOCAL_HOST_NAME}</h3></div>
     <div className="settings-card">
-      <Row id="apex-code-mode" label="Apex Code Mode">
-        <CodeModeControl backend={_backend} />
-      </Row>
-      <Row id="agent-copies" label="Agent copies">
-        <AgentCopiesControl backend={_backend} />
-      </Row>
+      <PageRow page="computer" onOpen={onOpen} />
+      {visible.has('phones') && <PageRow page="phones" onOpen={onOpen} />}
+      {visible.has('print-grants') && <PageRow page="print-grants" onOpen={onOpen} />}
+      <SavedWorkRow backend={backend} />
     </div>
-  </>;
-}
-
-function HostsSection({ backend, onHostsChanged }: Pick<Props, "backend" | "onHostsChanged">) {
-  if (!backend.hosts) return null;
-  return <>
-    <div className="settings-card" id="connections"><HostsSettings backend={backend} hosts={backend.hosts} onHostsChanged={onHostsChanged} /></div>
-  </>;
-}
-
-function PhonesSection({ backend: _backend }: { backend: Backend }) {
-  const backend = _backend;
-  return <>
-    <div className="settings-card" id="paired"><PhonesSettings backend={backend} /></div>
+    <SitePermissions />
   </>;
 }
 
@@ -602,14 +561,12 @@ function ExtensionsSection({ backend, highlightId, skills, profiles, disabledPro
   </>;
 }
 
-function DataSection({ backend }: { backend: Backend; settings: AppSettings; onChange: (s:AppSettings)=>void; onSection: (s:SettingsSection)=>void }) {
+function SavedWorkRow({ backend }: { backend: Backend }) {
   const [folder, setFolder] = useState("");
   const [folderState, setFolderState] = useState<"loading" | "ready" | "error">("loading");
   const [folderError, setFolderError] = useState("");
   const [openError, setOpenError] = useState("");
   const [folderAttempt, setFolderAttempt] = useState(0);
-  const [remembered, setRemembered] = useState(()=>Object.values(rememberedModels()).filter((list)=>Array.isArray(list) && list.length>0).length);
-  const [importing, setImporting] = useState(false);
   useEffect(()=>{
     let alive = true;
     setFolderState("loading");
@@ -621,8 +578,7 @@ function DataSection({ backend }: { backend: Backend; settings: AppSettings; onC
     return () => { alive = false; };
   }, [backend, folderAttempt]);
   return <>
-    <div className="settings-card" id="storage-location">
-      <Row id="storage" label="Saved work location">
+      <Row id="storage" label="Saved work">
         {folderState === "loading" && <span className="mono small">Checking…</span>}
         {folderState === "error" && <button type="button" onClick={()=>setFolderAttempt((n)=>n+1)}>Retry</button>}
         {folderState === "ready" && <>
@@ -632,29 +588,25 @@ function DataSection({ backend }: { backend: Backend; settings: AppSettings; onC
       </Row>
       {folderState === "error" && <p className="settings-note" role="alert">Could not find the saved work folder. {folderError}</p>}
       {openError && <p className="settings-note" role="alert">{openError}</p>}
-      <Row id="older-records" label="Older records / Review import">
-        <button onClick={()=>setImporting(true)}>Review…</button>
-      </Row>
-      {importing && <LegacyImportPanel backend={backend} startOpen onClose={()=>setImporting(false)} />}
-    </div>
-    <Advanced title="Maintenance" id="maintenance" defaultOpen>
-      <Row id="remembered" label="Remembered models" note={remembered===0 ? undefined : `${remembered} ${remembered===1 ? "provider" : "providers"}`}>
-        <button disabled={remembered===0} onClick={()=>{ forgetModels(); setRemembered(0); }}>Clear suggestions</button>
-      </Row>
-    </Advanced>
   </>;
 }
 
-function AboutSection({ updates, onRestartToUpdate, highlightId }: { backend: Backend; updates: UpdateStatus | null; onRestartToUpdate?: ()=>void; highlightId: string | null }) {
+function AboutSection({ backend, updates, onRestartToUpdate, highlightId }: { backend: Backend; updates: UpdateStatus | null; onRestartToUpdate?: ()=>void; highlightId: string | null }) {
+  const [remembered, setRemembered] = useState(()=>Object.values(rememberedModels()).filter((list)=>Array.isArray(list) && list.length>0).length);
+  const [importing, setImporting] = useState(false);
   return <>
     <div className={`settings-card ${highlightId==='updates' ? 'search-highlight' : ''}`} id="updates">
-      {updates ? <VersionRow updates={updates} onRestart={onRestartToUpdate} /> : <Row label="Version" note={`Apex Deck ${typeof __APP_VERSION__!=='undefined' ? __APP_VERSION__ : ''}`} />}
+      {updates ? <VersionRow updates={updates} onRestart={onRestartToUpdate} /> : <Row label="Apex Deck" note={typeof __APP_VERSION__!=='undefined' ? __APP_VERSION__ : undefined} />}
     </div>
-    <Advanced title="Build details & diagnostics" id="build-details">
-      <Row label="Installed version" note={`Apex Deck ${updates?.current || (typeof __APP_VERSION__!=='undefined' ? __APP_VERSION__ : 'unknown')}`} />
-      <Row label="Update status" note={updates ? updates.state : "Not checked yet"} />
-      {updates?.state === 'disabled' && updates.disabledReason && <Row label="Update checks" note={updates.disabledReason} />}
-    </Advanced>
+    <div className="settings-card">
+      <Row id="older-records" label="Older records">
+        <button onClick={()=>setImporting(true)}>Review…</button>
+      </Row>
+      {importing && <LegacyImportPanel backend={backend} startOpen onClose={()=>setImporting(false)} />}
+      <Row id="remembered" label="Remembered models" note={remembered===0 ? undefined : `${remembered} ${remembered===1 ? "provider" : "providers"}`}>
+        <button disabled={remembered===0} onClick={()=>{ forgetModels(); setRemembered(0); }}>Clear</button>
+      </Row>
+    </div>
   </>;
 }
 
@@ -667,7 +619,8 @@ function VersionRow({ updates, onRestart, compact }: { updates: UpdateStatus; on
   </Row>;
 }
 
-const IMAGE_KEYS = [{ name: "OPENAI_API_KEY", image: "chatgpt" }, { name: "XAI_API_KEY", image: "grok" }, { name: "VENICE_API_KEY", image: "venice" }];
+/** Keys that voice calls and pictures use, listed even before an agent names them. */
+const SHARED_KEYS = ["OPENAI_API_KEY", "META_API_KEY", "XAI_API_KEY", "VENICE_API_KEY"];
 const KEY_STATE_LABEL: Record<KeyState, string> = { saved: "Saved", environment: "From environment", missing: "Missing" };
 function KeyPill({ state }: { state: KeyState }) {
   return <span className={state==="missing" ? "key-state missing" : "key-state found"}><span className="dot" aria-hidden="true"/>{KEY_STATE_LABEL[state]}</span>;
@@ -716,13 +669,7 @@ function ProvidersSection({ settings, onChange, agents, profiles, backend, highl
   const disabled=settings.disabledProviders;
   const setDisabled=(next:string[])=>onChange({ ...settings, disabledProviders: next });
   const rows: { key: string; label: string; missing?: boolean }[]=[...agents.map(a=>({ key:a.key, label:a.label, missing: !a.found })), ...EXTRAS];
-  const uses=useMemo(()=>{
-    const map=new Map<string,{ agents:number; image?:string }>();
-    for(const k of keyNamesIn(profiles)) map.set(k.name,{ agents:k.uses });
-    for(const {name,image} of IMAGE_KEYS) map.set(name,{ agents: map.get(name)?.agents ?? 0, image });
-    return map;
-  },[profiles]);
-  const names=useMemo(()=>[...uses.keys()].sort((a,b)=>a.localeCompare(b)),[uses]);
+  const names=useMemo(()=>[...new Set([...keyNamesIn(profiles).map(k=>k.name), ...SHARED_KEYS])].sort((a,b)=>a.localeCompare(b)),[profiles]);
   const [statuses,setStatuses]=useState<Record<string,CredentialStatus>>({});
   const refresh=useCallback(()=>{
     if(names.length===0){ setStatuses({}); return; }
@@ -744,7 +691,6 @@ function ProvidersSection({ settings, onChange, agents, profiles, backend, highl
     <div className="settings-subhead"><h3>API keys</h3></div>
     <div className={`settings-card ${highlightId==='api-key' ? 'search-highlight' : ''}`} id="api-key">
       {names.map(name=><KeyRow key={name} name={name} status={statuses[name] ?? CREDENTIAL_LOADING} backend={backend} onChanged={refresh} onRetry={refresh} />)}
-      {names.length===0 && <Row label="No API keys yet" />}
     </div>
     {!backend.demo && typeof backend.financeSnapshot === "function" && <PlaidSettingsCard backend={backend} highlight={highlightId==='plaid-keys'} />}
   </>;
@@ -847,27 +793,15 @@ export function PlaidSettingsCard({ backend, highlight }: { backend: Backend; hi
   </>;
 }
 
-function ThreadsSection({ settings, profiles, onChange, highlightId }: { settings: AppSettings; profiles: ParticipantConfig[]; onChange: (s:AppSettings)=>void; highlightId: string | null }) {
+function AgentsSection({ settings, profiles, onChange, backend, highlightId }: { settings: AppSettings; profiles: ParticipantConfig[]; onChange: (s:AppSettings)=>void; backend: Backend; highlightId: string | null }) {
   const thread=settings.newThread;
   // Keep the saved default and the per-thread copy in step. New threads take
   // the copy; threads already open keep what they were made with.
   const setStatusEmojis=(enabled:boolean)=>onChange({ ...settings, statusEmojis: enabled, newThread: { ...thread, status_emojis: enabled } });
-  return <div className="settings-card">
-    <Row id="answers" label="Who answers" highlight={highlightId==='answers'}>
-      <select aria-label="Who answers" value={thread.policy} onChange={e=>onChange({ ...settings, newThread: { ...thread, policy: e.target.value as TurnPolicy } })}>
-        <option value="mention">Whoever I addressed last</option>
-        <option value="everyone">Everyone at once</option>
-        <option value="round_robin">Everyone in turn</option>
-      </select>
-    </Row>
-    <Row id="rounds" label="Model-to-model rounds" highlight={highlightId==='rounds'}>
-      <span className="stepper">
-        <button type="button" aria-label="Less rounds" disabled={thread.max_bot_hops!==null && thread.max_bot_hops<=0} onClick={()=>onChange({ ...settings, newThread: { ...thread, max_bot_hops: thread.max_bot_hops===null ? MAX_ROUNDS : thread.max_bot_hops-1 } })}>−</button>
-        <output aria-label="rounds">{thread.max_bot_hops ?? "∞"}</output>
-        <button type="button" aria-label="More rounds" disabled={thread.max_bot_hops===null} onClick={()=>onChange({ ...settings, newThread: { ...thread, max_bot_hops: thread.max_bot_hops!==null && thread.max_bot_hops>=MAX_ROUNDS ? null : (thread.max_bot_hops ?? 0)+1 } })}>+</button>
-      </span>
-    </Row>
-    <Row id="access" label="Access for new agents" highlight={highlightId==='access'}>
+  return <>
+    <div className="settings-subhead"><h3>New agents</h3></div>
+    <div className="settings-card">
+    <Row id="access" label="Access" highlight={highlightId==='access'}>
       <select aria-label="Access for new agents" value={settings.newBotAccess} onChange={e=>onChange({ ...settings, newBotAccess: e.target.value as Access })}>
         <option value="read">Read only</option>
         <option value="ask">Ask first</option>
@@ -876,13 +810,46 @@ function ThreadsSection({ settings, profiles, onChange, highlightId }: { setting
       </select>
     </Row>
     {isWindows && (settings.newBotAccess==='full' || profiles.some(agent=>agent.access==='full')) && <p className="settings-note" role="note">⚠ On Windows, an agent with Full access could approve its own commands. Use it only with agents you trust.</p>}
-    <Row id="steer" label="Confirm before steering" highlight={highlightId==='steer'}>
-      <SettingsSwitch label="Confirm before steering" on={settings.confirmSteer} onChange={on=>onChange({ ...settings, confirmSteer: on })} />
+    <Row id="agent-copies" label="Copies of one agent">
+      <AgentCopiesControl backend={backend} />
     </Row>
-    <Row id="status-emojis" label="Status emojis" highlight={highlightId==='status-emojis'}>
-      <SettingsSwitch label="Status emojis" on={settings.statusEmojis} onChange={setStatusEmojis} />
+    </div>
+    <div className="settings-subhead"><h3>New threads</h3></div>
+    <div className="settings-card">
+    <Row id="answers" label="Who answers" highlight={highlightId==='answers'}>
+      <select aria-label="Who answers" value={thread.policy} onChange={e=>onChange({ ...settings, newThread: { ...thread, policy: e.target.value as TurnPolicy } })}>
+        <option value="mention">Whoever I addressed last</option>
+        <option value="everyone">Everyone at once</option>
+        <option value="round_robin">Everyone in turn</option>
+      </select>
     </Row>
-  </div>;
+    <Row id="rounds" label="Agent-to-agent rounds" highlight={highlightId==='rounds'}>
+      <span className="stepper">
+        <button type="button" aria-label="Less rounds" disabled={thread.max_bot_hops!==null && thread.max_bot_hops<=0} onClick={()=>onChange({ ...settings, newThread: { ...thread, max_bot_hops: thread.max_bot_hops===null ? MAX_ROUNDS : thread.max_bot_hops-1 } })}>−</button>
+        <output aria-label="rounds">{thread.max_bot_hops ?? "∞"}</output>
+        <button type="button" aria-label="More rounds" disabled={thread.max_bot_hops===null} onClick={()=>onChange({ ...settings, newThread: { ...thread, max_bot_hops: thread.max_bot_hops!==null && thread.max_bot_hops>=MAX_ROUNDS ? null : (thread.max_bot_hops ?? 0)+1 } })}>+</button>
+      </span>
+    </Row>
+    <Row id="steer" label="Ask before interrupting" highlight={highlightId==='steer'}>
+      <SettingsSwitch label="Ask before interrupting" on={settings.confirmSteer} onChange={on=>onChange({ ...settings, confirmSteer: on })} />
+    </Row>
+    <Row id="status-emojis" label="Status emoji" highlight={highlightId==='status-emojis'}>
+      <SettingsSwitch label="Status emoji" on={settings.statusEmojis} onChange={setStatusEmojis} />
+    </Row>
+  </div>
+    <div className="settings-subhead"><h3>Work</h3></div>
+    <div className="settings-card">
+      <div className="settings-row" id="auto-compact" tabIndex={-1}>
+        <AutoCompactSetting backend={backend} />
+      </div>
+      <Row id="apex-code-mode" label="Apex Code Mode">
+        <CodeModeControl backend={backend} />
+      </Row>
+      {(!backend.supports || backend.supports("git_settings_v1")) && <div className="settings-row" id="agents-open-pull-requests" tabIndex={-1}>
+        <AgentsOpenPullRequestsSetting backend={backend} />
+      </div>}
+    </div>
+  </>;
 }
 
 function TerminalSection({ settings, onChange, highlightId }: { settings: AppSettings; onChange: (s:AppSettings)=>void; highlightId: string | null }) {
@@ -890,10 +857,10 @@ function TerminalSection({ settings, onChange, highlightId }: { settings: AppSet
   const set=(next: Partial<AppSettings["terminal"]>)=>onChange({ ...settings, terminal: { ...terminal, ...next } });
   return <>
     <div className="settings-card">
-      <Row id="terminal-font" label="Font size" highlight={highlightId==='terminal-font'}>
+      <Row id="terminal-font" label="Terminal text size" highlight={highlightId==='terminal-font'}>
         <Stepper label="font size" unit="px" value={terminal.fontSize} min={FONT_SIZES.min} max={FONT_SIZES.max} onChange={n=>set({ fontSize: n })} />
       </Row>
-      <Row id="scrollback" label="Scrollback" highlight={highlightId==='scrollback'}>
+      <Row id="scrollback" label="Terminal scrollback" highlight={highlightId==='scrollback'}>
         <select aria-label="Scrollback" value={terminal.scrollback} onChange={e=>set({ scrollback: Number(e.target.value) })}>
           {SCROLLBACK_CHOICES.map(n=><option key={n} value={n}>{n.toLocaleString("en-US")} lines</option>)}
         </select>
@@ -902,34 +869,18 @@ function TerminalSection({ settings, onChange, highlightId }: { settings: AppSet
   </>;
 }
 
-function CallsSection({ settings, onChange, backend, highlightId }: { settings: AppSettings; onChange: (s:AppSettings)=>void; backend: Backend; highlightId: string | null }) {
+function CallsSection({ settings, onChange, backend, highlightId, onKeys }: { settings: AppSettings; onChange: (s:AppSettings)=>void; backend: Backend; highlightId: string | null; onKeys: ()=>void }) {
   const voice=readVoiceSettings(settings.voice);
   const [keyState,setKeyState]=useState<KeyState|null>(null);
   const [metaKeyState,setMetaKeyState]=useState<KeyState|null>(null);
-  const [draft,setDraft]=useState("");
-  const [draftKey,setDraftKey]=useState<"OPENAI_API_KEY"|"META_API_KEY">("OPENAI_API_KEY");
-  const [editing,setEditing]=useState(false);
-  const [busy,setBusy]=useState(false);
-  const [err,setErr]=useState("");
-  const refreshKeys=useCallback(()=>{
-    backend.apiKeyStatus(["OPENAI_API_KEY"]).then(list=>setKeyState(list[0]), ()=>setKeyState(null));
-    backend.apiKeyStatus(["META_API_KEY"]).then(list=>setMetaKeyState(list[0]), ()=>setMetaKeyState(null));
+  useEffect(()=>{
+    backend.apiKeyStatus(["OPENAI_API_KEY", "META_API_KEY"]).then(([openai, meta])=>{ setKeyState(openai); setMetaKeyState(meta); }, ()=>{ setKeyState(null); setMetaKeyState(null); });
   },[backend]);
-  useEffect(()=>{ refreshKeys(); },[refreshKeys]);
   const canRealtime=keyState==="saved" || keyState==="environment";
   const canMeta=metaKeyState==="saved" || metaKeyState==="environment";
   const setEngine=(engine:"local"|"realtime"|"live"|"meta")=>onChange({ ...settings, voice: { ...voice, engine } });
   const setRealtimeVoice=(v:string)=>onChange({ ...settings, voice: { ...voice, realtimeVoice: v } });
   const setLiveVoice=(v:string)=>onChange({ ...settings, voice: { ...voice, liveVoice: v } });
-  const saveKey=async()=>{
-    const v=draft.trim(); if(!v||busy) return;
-    setBusy(true); setErr("");
-    try{ await backend.apiKeySave(draftKey,v); setDraft(""); setEditing(false); refreshKeys(); } catch(e){ setErr(e instanceof Error ? e.message : String(e)); } finally{ setBusy(false); }
-  };
-  const removeKey=async(keyName:"OPENAI_API_KEY"|"META_API_KEY")=>{
-    setBusy(true); setErr("");
-    try{ await backend.apiKeyRemove(keyName); refreshKeys(); } catch(e){ setErr(e instanceof Error ? e.message : String(e)); } finally{ setBusy(false); }
-  };
   return <div className="settings-card">
     <Row id="engine" label="Call engine" highlight={highlightId==='engine'}>
       <span className="voice-seg" role="group" aria-label="Call engine">
@@ -964,25 +915,11 @@ function CallsSection({ settings, onChange, backend, highlightId }: { settings: 
         {META_MODELS.map(m=><option key={m.id} value={m.id}>{m.label}</option>)}
       </select>
     </Row>}
-    <Row id="api-key-call" label="OpenAI API key" note={err && draftKey==="OPENAI_API_KEY" ? err : undefined} highlight={highlightId==='api-key' || highlightId==='key-1'}>
-      {keyState && <KeyPill state={keyState} />}
-      {!editing && <>
-        <button className="ghost" disabled={busy} onClick={()=>{ setErr(""); setDraftKey("OPENAI_API_KEY"); setEditing(true); }}>{keyState==="saved" || keyState==="environment" ? "Replace" : "Add key"}</button>
-        {keyState==="saved" && <button className="ghost" disabled={busy} onClick={()=>removeKey("OPENAI_API_KEY")}>Remove</button>}
-      </>}
-    </Row>
-    <Row id="api-key-meta" label="Meta API key" note={err && draftKey==="META_API_KEY" ? err : undefined} highlight={highlightId==='api-key-meta'}>
-      {metaKeyState && <KeyPill state={metaKeyState} />}
-      {!editing && <>
-        <button className="ghost" disabled={busy} onClick={()=>{ setErr(""); setDraftKey("META_API_KEY"); setEditing(true); }}>{metaKeyState==="saved" || metaKeyState==="environment" ? "Replace" : "Add key"}</button>
-        {metaKeyState==="saved" && <button className="ghost" disabled={busy} onClick={()=>removeKey("META_API_KEY")}>Remove</button>}
-      </>}
-    </Row>
-    {editing && <Row label={draftKey==="META_API_KEY" ? "New Meta key" : "New OpenAI key"}>
-      <input type="password" aria-label={`${draftKey} value`} autoComplete="off" spellCheck={false} disabled={busy} value={draft} autoFocus onChange={e=>setDraft(e.target.value)} onKeyDown={e=>{ if(e.key==="Enter"){ e.preventDefault(); saveKey(); } else if(e.key==="Escape"){ setDraft(""); setEditing(false); } }} />
-      <button disabled={!draft.trim()||busy} onClick={saveKey}>{busy ? "Saving…" : "Save"}</button>
-      <button className="ghost" disabled={busy} onClick={()=>{ setDraft(""); setEditing(false); }}>Cancel</button>
-    </Row>}
+    <button type="button" className="settings-row settings-page-row" onClick={onKeys}>
+      <span className="settings-label"><strong>API keys</strong></span>
+      {keyState && metaKeyState && <KeyPill state={canRealtime || canMeta ? "saved" : "missing"} />}
+      <Glyph name="chevRight" size={15} />
+    </button>
     <Row id="voice" label="Default local voice" highlight={highlightId==='voice'}>
       <span className="voice-pick">
         <select aria-label="Voice for calls" value={defaultVoiceOf(voice)} onChange={e=>onChange({ ...settings, voice: { ...voice, defaultVoice: e.target.value } })}>

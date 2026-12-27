@@ -10,7 +10,7 @@ export async function saveCopyPolicy(backend: Pick<Backend, "call">, next: CopyP
   return result;
 }
 
-/** Settings → General: agent copies on or off, and how many per agent per thread. */
+/** Settings → Agents: agent copies on or off, and how many per agent per thread. */
 export function AgentCopiesControl({ backend }: { backend: Backend }) {
   const [policy, setPolicy] = useState<CopyPolicy | null>(null);
   const [busy, setBusy] = useState(false);
@@ -35,12 +35,11 @@ export function AgentCopiesControl({ backend }: { backend: Backend }) {
   }
   const off = !policy?.enabled;
   return <div className="agent-copies-control">
-    <SettingsSwitch label="Agent copies" on={policy?.enabled ?? false} disabled={busy || policy === null} onChange={on => policy && void save({ ...policy, enabled: on })} />
+    <SettingsSwitch label="Copies of one agent" on={policy?.enabled ?? false} disabled={busy || policy === null} onChange={on => policy && void save({ ...policy, enabled: on })} />
     <span className="agent-copies-stepper" role="group" aria-label="Copies per agent">
       <button type="button" className="icon small" aria-label="Fewer copies per agent" disabled={busy || off || !policy || policy.maxPerAgent <= 1} onClick={() => policy && void save({ ...policy, maxPerAgent: policy.maxPerAgent - 1 })}>−</button>
       <output aria-live="polite">{policy?.maxPerAgent ?? "–"}</output>
       <button type="button" className="icon small" aria-label="More copies per agent" disabled={busy || off || !policy || policy.maxPerAgent >= MAX_COPIES_PER_AGENT} onClick={() => policy && void save({ ...policy, maxPerAgent: policy.maxPerAgent + 1 })}>+</button>
-      <span className="muted">per agent</span>
     </span>
     <span role="status">{status}</span>
     {status.startsWith("Could not") && <button type="button" disabled={busy} onClick={() => { setStatus(""); setReload(value => value + 1); }}>Refresh</button>}

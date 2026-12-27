@@ -4,7 +4,7 @@ import { telemetryLayerMode, type TelemetryLayerMode } from "./telemetryLayer";
 
 import "./reply-suggestions-setting.css";
 
-const LABEL = "Emoji Telemetry & Simplification";
+const LABEL = "Emoji";
 const OPTIONS: { value: TelemetryLayerMode; text: string }[] = [
   { value: "off", text: "Off" },
   { value: "minimal", text: "Minimal" },

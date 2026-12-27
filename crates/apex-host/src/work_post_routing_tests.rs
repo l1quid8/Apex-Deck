@@ -205,7 +205,7 @@ fn computer_bang_is_discoverable_and_disabled_requests_explain_setup() {
             assert_eq!(count, usize::from(cfg!(any(target_os = "macos", windows))), "{backend:?}");
         }
         let error = f.call("room_post", "!unified-computer-use open TextEdit", None).await.unwrap_err();
-        assert!(error.contains("Settings → Unified Computer Use"), "{error}");
+        assert!(error.contains("Settings → Machines → Computer use"), "{error}");
         assert!(f.host.room_state("r".into()).unwrap()["active"].as_array().unwrap().is_empty());
     });
 }
