@@ -8,34 +8,25 @@ type Checkout = Arc<Mutex<Option<crate::WriteLease>>>;
 /// since only the host knows how to start a provider and the machine-wide limit.
 pub type MakeCopy<'a> = dyn Fn(crate::ParticipantConfig) -> Result<Arc<dyn crate::Participant>, String> + Send + Sync + 'a;
 
-/// Handle to inspect or cancel still-running delegated children of a turn
-/// without touching unrelated agents in the room.
+/// Handle to cancel still-running delegated children of a turn via their
+/// per-batch cancel flags without touching unrelated agents or newer turns
+/// on the same participant.
 #[derive(Clone, Default)]
 pub struct AssignedWorkersHandle {
-    workers: Arc<Mutex<Vec<(ParticipantId, Arc<AtomicBool>)>>>,
+    cancels: Arc<Mutex<Vec<Arc<AtomicBool>>>>,
 }
 
-/// Completion signal for one delegated child turn. Sending or dropping marks
-/// the child finished so a later parent cancel never stops a newer turn on
-/// that participant.
+/// Completion signal for one delegated child turn.
 pub struct DelegationCompletion {
     sender: Option<oneshot::Sender<Result<(), String>>>,
-    done: Arc<AtomicBool>,
 }
 
 impl DelegationCompletion {
     pub fn send(mut self, result: Result<(), String>) -> Result<(), Result<(), String>> {
-        self.done.store(true, Ordering::SeqCst);
         match self.sender.take() {
             Some(sender) => sender.send(result),
             None => Err(result),
         }
-    }
-}
-
-impl Drop for DelegationCompletion {
-    fn drop(&mut self) {
-        self.done.store(true, Ordering::SeqCst);
     }
 }
 
@@ -49,14 +40,12 @@ pub(super) struct AssignedWorkers {
 }
 
 impl AssignedWorkers {
-    fn register(&self, id: ParticipantId) -> DelegationCompletion {
+    fn register(&self, cancel: Arc<AtomicBool>) -> DelegationCompletion {
         let (sender, receiver) = oneshot::channel();
-        let done = Arc::new(AtomicBool::new(false));
         self.completions.lock().unwrap().push(receiver);
-        self.tracked.workers.lock().unwrap().push((id, done.clone()));
+        self.tracked.cancels.lock().unwrap().push(cancel);
         DelegationCompletion {
             sender: Some(sender),
-            done,
         }
     }
 
@@ -92,6 +81,7 @@ struct ActiveTurn {
     assigned: HashMap<ParticipantId, String>,
     workers: AssignedWorkers,
     reply_to_client_message: Option<String>,
+    runner: bool,
 }
 
 pub(super) struct DelegatedAssignment {
@@ -202,6 +192,7 @@ impl ConcurrentRoom {
                 assigned: HashMap::new(),
                 workers: batch.assigned_workers.clone(),
                 reply_to_client_message: batch.client_message_id.clone(),
+                runner: batch.runner_delegation,
             },
         );
         request.delegation_turn = Some(token.clone());
@@ -386,9 +377,10 @@ impl ConcurrentRoom {
         };
         batch.input_cutoff = Some(active.input_cutoff);
         batch.hop_seqs.push(message.seq);
+        let cancel = batch.cancel_handle();
         batch.assignment = Some(DelegatedAssignment {
             source_done: active.source_done.clone(),
-            completion: Some(active.workers.register(id.clone())),
+            completion: Some(active.workers.register(cancel)),
         });
         batch.client_message_id = active.reply_to_client_message.clone();
         batch.checkout = active.checkout.clone();
@@ -404,18 +396,23 @@ impl ConcurrentRoom {
         Ok(Some(batch))
     }
 
-    /// Stop only delegated children of a turn that have not yet finished.
+    /// Whether `(sender, turn)` is a live delegation capability belonging to a
+    /// runner turn rather than an ordinary human-dispatched turn.
+    pub fn is_runner_delegation(&self, sender: &ParticipantId, turn: &str) -> bool {
+        let turns = self.delegations.turns.lock().unwrap();
+        turns.get(sender).is_some_and(|active| {
+            active.runner
+                && active.token == turn
+                && active.source_generation == self.slot(sender).generation.load(Ordering::SeqCst)
+        })
+    }
+
+    /// Cancel only delegated children of a turn via their per-batch cancel
+    /// flags, never touching unrelated agents or newer turns on the same slot.
     pub fn stop_assigned(&self, handle: &AssignedWorkersHandle) {
-        let active: Vec<ParticipantId> = handle
-            .workers
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, done)| !done.load(Ordering::SeqCst))
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in active {
-            self.stop(Some(&id));
+        let cancels = handle.cancels.lock().unwrap().clone();
+        for cancel in cancels {
+            cancel.store(true, Ordering::SeqCst);
         }
     }
 
@@ -436,8 +433,12 @@ impl ConcurrentRoom {
         &self,
         ticket: &Ticket,
         assignment: &DelegatedAssignment,
+        cancel: &AtomicBool,
     ) -> Result<ReservedEditor, Option<String>> {
-        let stopped = || ticket.generation != ticket.slot.generation.load(Ordering::SeqCst);
+        let stopped = || {
+            cancel.load(Ordering::SeqCst)
+                || ticket.generation != ticket.slot.generation.load(Ordering::SeqCst)
+        };
         let done = assignment.source_done.clone();
         while !stopped() && done.clone().now_or_never().is_none() {
             futures::future::select(

@@ -1213,12 +1213,27 @@ impl ConcurrentRoom {
         if ticket.review_profile.is_some() || batch.checkout.lock().unwrap().is_some() || !should_admit { return false; }
         let _admission = batch.write_admission.lock().await;
         if batch.checkout.lock().unwrap().is_some() { return true; }
+        if batch.cancel.load(Ordering::SeqCst) { return true; }
         let stop = ticket.origin.as_ref().map(|(_, stop, _)| stop.clone()).unwrap_or_else(|| ticket.slot.stop.clone());
         // Cancellation while queued removes the waiter; never reduce access to Read.
-        let acquired = if batch.retained_owner {
-            gate.acquire_retained(batch.write_owner.clone(), stop).await
-        } else {
-            gate.acquire(batch.write_owner.clone(), stop).await
+        let acquire_fut = async {
+            if batch.retained_owner {
+                gate.acquire_retained(batch.write_owner.clone(), stop).await
+            } else {
+                gate.acquire(batch.write_owner.clone(), stop).await
+            }
+        }
+        .fuse();
+        let cancelled = async {
+            while !batch.cancel.load(Ordering::SeqCst) {
+                futures_timer::Delay::new(std::time::Duration::from_millis(25)).await;
+            }
+        }
+        .fuse();
+        futures::pin_mut!(acquire_fut, cancelled);
+        let acquired = futures::select_biased! {
+            res = acquire_fut => res,
+            _ = cancelled => Err(crate::WriteWaitError::Cancelled),
         };
         match acquired {
             Ok(guard) => *batch.checkout.lock().unwrap() = Some(guard),
@@ -1279,7 +1294,8 @@ impl ConcurrentRoom {
             futures::select_biased! {
                 _ = prev => None,
                 _ = cancelled => {
-                    sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
+                    // The predecessor turn still owns this slot, so do not emit
+                    // ParticipantIdle (which would falsely mark that turn idle).
                     return (Vec::new(), Vec::new());
                 }
             }
@@ -1450,7 +1466,7 @@ impl ConcurrentRoom {
             if existing_active_copy.is_none() && request.access != Some(Access::Read) && !request.plan {
                 // The source may still be writing or folding. Once it finishes,
                 // reserve the shared editor without reducing the worker's access.
-                match self.reserve_assignment_editor(&ticket, assignment).await {
+                match self.reserve_assignment_editor(&ticket, assignment, &batch.cancel).await {
                     Ok(reservation) => ticket.reserved_editor = Some(reservation),
                     Err(reason) => {
                         if let Some(error) = reason {
@@ -1559,7 +1575,8 @@ impl ConcurrentRoom {
         if let Some(hook) = &self.turn_start {
             hook.before_turn(&ticket.id).await;
             // Stopped while the host worked: the turn never starts.
-            if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst)
+            if batch.cancel.load(Ordering::SeqCst)
+                || ticket.generation != ticket.slot.generation.load(Ordering::SeqCst)
                 || (ticket.origin.is_some() && request_stop.load(Ordering::SeqCst))
             {
                 drop(editor);
@@ -1579,7 +1596,8 @@ impl ConcurrentRoom {
         let _turn_lease = if !ticket.uses_room_capabilities() { None } else if let Some(hook) = &self.turn_lifecycle {
             hook.start(&ticket.id, &mut request, effective_access).await
         } else { None };
-        if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst)
+        if batch.cancel.load(Ordering::SeqCst)
+            || ticket.generation != ticket.slot.generation.load(Ordering::SeqCst)
             || (ticket.origin.is_some() && request_stop.load(Ordering::SeqCst))
         {
             sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
@@ -1852,7 +1870,12 @@ impl ConcurrentRoom {
         // folding, so the next worker snapshots the latest main folder.
         if is_copy_turn {
             if let Some(copies) = &self.copies {
-                copies.turn_finished(&ticket.id, cancelled, request_stop.clone()).await;
+                let fold_stop = if batch.cancel.load(Ordering::SeqCst) {
+                    batch.cancel.clone()
+                } else {
+                    request_stop.clone()
+                };
+                copies.turn_finished(&ticket.id, cancelled, fold_stop).await;
             }
         }
         sink(RoomEvent::ParticipantIdle {

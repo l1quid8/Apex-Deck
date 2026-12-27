@@ -68,11 +68,19 @@ impl Host {
         &self,
         handle: &RoomHandle,
         snapshot: &RunnerSnapshot,
+        pending_request_ids: &[String],
     ) {
         if let Some(request) = &snapshot.pending_request_id {
             handle
                 .approvals
                 .resolve(request, apex_core::Decision::Reject);
+            handle.approvals.withdraw(request);
+        }
+        for request in pending_request_ids {
+            handle
+                .approvals
+                .resolve(request, apex_core::Decision::Reject);
+            handle.approvals.withdraw(request);
         }
         for worker in &snapshot.workers {
             handle.approvals.reject_for(&ParticipantId::new(worker));
@@ -118,7 +126,7 @@ impl Host {
         if yielded.interrupted {
             self.stop_runner_participants(handle, &state);
         }
-        if let Some(request) = &yielded.awaiting {
+        for request in &yielded.awaiting_all {
             handle.approvals.withdraw(request);
         }
         self.runner_changed(room);
@@ -131,6 +139,7 @@ impl Host {
             return Ok(());
         }
         let current = service.state(room)?;
+        let pending_waits = service.pending_wait_ids(room);
         let running = current
             .as_ref()
             .filter(|s| !s.is_terminal() && s.in_flight.is_some());
@@ -138,7 +147,7 @@ impl Host {
         if let (Some(snapshot), true) = (running, stop_turn) {
             if let Ok(handle) = self.handle(room) {
                 self.stop_runner_participants(&handle, snapshot);
-                self.reject_runner_approvals(&handle, snapshot);
+                self.reject_runner_approvals(&handle, snapshot, &pending_waits);
             }
         }
         drop(service);
@@ -288,6 +297,7 @@ impl Host {
                 .unwrap_or(RunnerLimitKind::CheckIn);
             if snapshot.reason != RunnerReason::Limit || snapshot.limit_kind != Some(kind) {
                 let was_in_flight = snapshot.in_flight.is_some();
+                let pending_waits = self.runner_service.lock().unwrap().pending_wait_ids(room);
                 self.runner_service
                     .lock()
                     .unwrap()
@@ -295,7 +305,7 @@ impl Host {
                 if was_in_flight {
                     if let Ok(handle) = self.handle(room) {
                         self.stop_runner_participants(&handle, &snapshot);
-                        self.reject_runner_approvals(&handle, &snapshot);
+                        self.reject_runner_approvals(&handle, &snapshot, &pending_waits);
                     }
                 }
                 // One line per automatic pause, and only on the tick that caused
@@ -320,7 +330,8 @@ impl Host {
         }
         if snapshot.phase == RunnerPhase::Waiting && snapshot.in_flight.is_none() {
             let handle = self.handle(room)?;
-            if !handle.has_pending_human_waits_for_runner(&snapshot) {
+            let pending_waits = self.runner_service.lock().unwrap().pending_wait_ids(room);
+            if !handle.has_pending_human_waits_for_runner(&snapshot, &pending_waits) {
                 self.runner_service.lock().unwrap().reissue_pending(room)?;
                 snapshot = self
                     .runner_service
@@ -343,11 +354,12 @@ impl Host {
         }
         let next_worker = (!snapshot.workers.is_empty())
             .then(|| ParticipantId::new(&snapshot.workers[snapshot.worker_index % snapshot.workers.len()]));
+        let pending_waits = self.runner_service.lock().unwrap().pending_wait_ids(room);
         if handle.checkout_action.try_write().is_err()
             || next_worker
                 .as_ref()
                 .is_some_and(|w| handle.runtime.participant_slot_busy(w))
-            || handle.has_pending_human_waits_for_runner(&snapshot)
+            || handle.has_pending_human_waits_for_runner(&snapshot, &pending_waits)
         {
             return Ok(true);
         }
@@ -498,12 +510,13 @@ impl Host {
                     }
                     self.runner_changed(room);
                 }
-                RoomEvent::ApprovalResolved { .. } | RoomEvent::QuestionResolved { .. } => {
+                RoomEvent::ApprovalResolved { request, .. }
+                | RoomEvent::QuestionResolved { request, .. } => {
                     if let Err(why) = self
                         .runner_service
                         .lock()
                         .unwrap()
-                        .waiting(room, &key, None)
+                        .resolve_waiting(room, &key, request)
                     {
                         *error.lock().unwrap() = Some(why);
                         handle.runtime.stop(Some(&worker_id));
@@ -555,11 +568,12 @@ impl Host {
                 .is_ok_and(|r| r.disposition == "working")
         {
             let candidates = std::mem::take(&mut *mentioned.lock().unwrap());
-            if !candidates.is_empty()
-                && self.runner_current(room, &key)
-                && !handle.plan.load(Ordering::SeqCst)
-            {
-                let eligible = {
+            if !candidates.is_empty() && !handle.plan.load(Ordering::SeqCst) {
+                let gate = self.runner_gate(room);
+                let helper_guard = gate.lock().await;
+                let mut helpers = if self.runner_current(room, &key)
+                    && !handle.plan.load(Ordering::SeqCst)
+                {
                     let current = handle.room.lock().await;
                     if current.options().max_bot_hops == Some(0) {
                         Vec::new()
@@ -573,113 +587,151 @@ impl Host {
                             })
                             .collect()
                     }
+                } else {
+                    Vec::new()
                 };
-                let mut helpers = Vec::new();
-                for helper in eligible {
-                    if self
-                        .runner_service
-                        .lock()
-                        .unwrap()
-                        .reserve_helper(room, &key, now(), true)?
-                    {
-                        helpers.push(helper);
-                    } else {
-                        break;
+                let capacity = self
+                    .runner_service
+                    .lock()
+                    .unwrap()
+                    .state(room)?
+                    .and_then(|s| {
+                        let time = now();
+                        if s.id != key.runner_id
+                            || s.generation != key.generation
+                            || s.in_flight.as_deref() != Some(key.attempt_id.as_str())
+                            || s.is_terminal()
+                            || time >= s.deadline_at
+                            || s.spend_cap_reached()
+                            || s.invocation_cap_reached()
+                        {
+                            return None;
+                        }
+                        Some(
+                            s.limits
+                                .max_invocations
+                                .map(|cap| cap.saturating_sub(s.usage.invocations) as usize)
+                                .unwrap_or(usize::MAX),
+                        )
+                    })
+                    .unwrap_or(0);
+                helpers.truncate(capacity);
+                let started = if !helpers.is_empty() {
+                    match handle.runtime.begin_turn(helpers.clone(), Some(0)).await {
+                        Ok(helper_batch) => {
+                            let reserved_rev = self
+                                .runner_service
+                                .lock()
+                                .unwrap()
+                                .reserve_helpers(
+                                    room,
+                                    &key,
+                                    now(),
+                                    helpers.len() as u32,
+                                    true,
+                                )?;
+                            if let Some(reservation_rev) = reserved_rev {
+                                self.runner_changed(room);
+                                Some((helper_batch, reservation_rev))
+                            } else {
+                                drop(helper_batch);
+                                None
+                            }
+                        }
+                        Err(_) => None,
                     }
-                }
-                if !helpers.is_empty() && self.runner_current(room, &key) {
-                    if let Ok(helper_batch) = handle
-                        .runtime
-                        .begin_turn(helpers.clone(), Some(0))
-                        .await
-                    {
-                        let helper_cancel = helper_batch.cancel_handle();
-                        let helper_error = Mutex::new(None);
-                        let helper_sink = self.turn_sink(room, &handle, &helper_error);
-                        let helper_observed = |event: RoomEvent| {
-                            if matches!(event, RoomEvent::HopLimitReached { .. }) {
-                                return;
-                            }
-                            match &event {
-                                RoomEvent::Changed { change, .. } => {
-                                    if let Err(why) = self
-                                        .runner_service
-                                        .lock()
-                                        .unwrap()
-                                        .note_change(room, &key, &change.path)
-                                    {
-                                        *helper_error.lock().unwrap() = Some(why);
-                                        helper_cancel.store(true, Ordering::SeqCst);
-                                    }
-                                }
-                                RoomEvent::Usage {
-                                    id, cost_micros, ..
-                                } => {
-                                    if let Err(why) = self
-                                        .runner_service
-                                        .lock()
-                                        .unwrap()
-                                        .record_usage(room, &key, id.as_str(), *cost_micros)
-                                    {
-                                        *helper_error.lock().unwrap() = Some(why);
-                                        helper_cancel.store(true, Ordering::SeqCst);
-                                    }
-                                }
-                                RoomEvent::ApprovalRequested { request, .. } => {
-                                    if let Err(why) = self.runner_service.lock().unwrap().waiting(
-                                        room,
-                                        &key,
-                                        Some((request.clone(), RunnerReason::Approval)),
-                                    ) {
-                                        *helper_error.lock().unwrap() = Some(why);
-                                        helper_cancel.store(true, Ordering::SeqCst);
-                                    }
-                                    self.runner_changed(room);
-                                }
-                                RoomEvent::QuestionRequested { request, .. } => {
-                                    if let Err(why) = self.runner_service.lock().unwrap().waiting(
-                                        room,
-                                        &key,
-                                        Some((request.clone(), RunnerReason::Question)),
-                                    ) {
-                                        *helper_error.lock().unwrap() = Some(why);
-                                        helper_cancel.store(true, Ordering::SeqCst);
-                                    }
-                                    self.runner_changed(room);
-                                }
-                                RoomEvent::ApprovalResolved { .. }
-                                | RoomEvent::QuestionResolved { .. } => {
-                                    if let Err(why) = self
-                                        .runner_service
-                                        .lock()
-                                        .unwrap()
-                                        .waiting(room, &key, None)
-                                    {
-                                        *helper_error.lock().unwrap() = Some(why);
-                                        helper_cancel.store(true, Ordering::SeqCst);
-                                    }
-                                    self.runner_changed(room);
-                                }
-                                _ => {}
-                            }
-                            helper_sink(event);
-                        };
-                        let helper_run = handle.runtime.run(helper_batch, &helper_observed);
-                        tokio::pin!(helper_run);
-                        tokio::select! {
-                            _ = &mut helper_run => {},
-                            cancelled_at = self.runner_cancelled(room, &key) => {
-                                self.expire_runner_attempt(room, &handle, &key, worker, cancelled_at)
-                                    .await?;
-                                helper_cancel.store(true, Ordering::SeqCst);
-                                helper_run.await;
-                            }
+                } else {
+                    None
+                };
+                drop(helper_guard);
+                if let Some((helper_batch, reservation_rev)) = started {
+                    let helper_cancel = helper_batch.cancel_handle();
+                    let helper_error = Mutex::new(None);
+                    let helper_sink = self.turn_sink(room, &handle, &helper_error);
+                    let helper_observed = |event: RoomEvent| {
+                        if matches!(event, RoomEvent::HopLimitReached { .. }) {
+                            return;
                         }
-                        self.checkpoint_room(&handle, room).await?;
-                        let helper_err = helper_error.lock().unwrap().clone();
-                        if let Some(error) = helper_err {
-                            return Err(error);
+                        match &event {
+                            RoomEvent::Changed { change, .. } => {
+                                if let Err(why) = self
+                                    .runner_service
+                                    .lock()
+                                    .unwrap()
+                                    .note_change(room, &key, &change.path)
+                                {
+                                    *helper_error.lock().unwrap() = Some(why);
+                                    helper_cancel.store(true, Ordering::SeqCst);
+                                }
+                            }
+                            RoomEvent::Usage {
+                                id, cost_micros, ..
+                            } if helpers.contains(id) => {
+                                let label = format!("helper:{reservation_rev}:{}", id.as_str());
+                                if let Err(why) = self
+                                    .runner_service
+                                    .lock()
+                                    .unwrap()
+                                    .record_usage(room, &key, &label, *cost_micros)
+                                {
+                                    *helper_error.lock().unwrap() = Some(why);
+                                    helper_cancel.store(true, Ordering::SeqCst);
+                                }
+                            }
+                            RoomEvent::ApprovalRequested { request, .. } => {
+                                if let Err(why) = self.runner_service.lock().unwrap().waiting(
+                                    room,
+                                    &key,
+                                    Some((request.clone(), RunnerReason::Approval)),
+                                ) {
+                                    *helper_error.lock().unwrap() = Some(why);
+                                    helper_cancel.store(true, Ordering::SeqCst);
+                                }
+                                self.runner_changed(room);
+                            }
+                            RoomEvent::QuestionRequested { request, .. } => {
+                                if let Err(why) = self.runner_service.lock().unwrap().waiting(
+                                    room,
+                                    &key,
+                                    Some((request.clone(), RunnerReason::Question)),
+                                ) {
+                                    *helper_error.lock().unwrap() = Some(why);
+                                    helper_cancel.store(true, Ordering::SeqCst);
+                                }
+                                self.runner_changed(room);
+                            }
+                            RoomEvent::ApprovalResolved { request, .. }
+                            | RoomEvent::QuestionResolved { request, .. } => {
+                                if let Err(why) = self
+                                    .runner_service
+                                    .lock()
+                                    .unwrap()
+                                    .resolve_waiting(room, &key, request)
+                                {
+                                    *helper_error.lock().unwrap() = Some(why);
+                                    helper_cancel.store(true, Ordering::SeqCst);
+                                }
+                                self.runner_changed(room);
+                            }
+                            _ => {}
                         }
+                        helper_sink(event);
+                    };
+                    let helper_run = handle.runtime.run(helper_batch, &helper_observed);
+                    tokio::pin!(helper_run);
+                    tokio::select! {
+                        _ = &mut helper_run => {},
+                        cancelled_at = self.runner_cancelled(room, &key) => {
+                            self.expire_runner_attempt(room, &handle, &key, worker, cancelled_at)
+                                .await?;
+                            helper_cancel.store(true, Ordering::SeqCst);
+                            helper_run.await;
+                        }
+                    }
+                    self.checkpoint_room(&handle, room).await?;
+                    let helper_err = helper_error.lock().unwrap().clone();
+                    if let Some(error) = helper_err {
+                        return Err(error);
                     }
                 }
             }
@@ -843,10 +895,22 @@ impl Host {
                     report.disposition = "blocked".into();
                     report.blocker = Some("Checker invocation limit reached".into());
                 } else {
-                    crate::project_process::prepare(&self.paths.data).await?;
+                    if let Err(err) = crate::project_process::prepare(&self.paths.data).await {
+                        let _ = self
+                            .runner_service
+                            .lock()
+                            .unwrap()
+                            .release_helper(room, key, 1, true);
+                        return Err(err);
+                    }
                     let gate = self.runner_gate(room);
                     let guard = gate.lock().await;
                     if !self.runner_current(room, key) {
+                        let _ = self
+                            .runner_service
+                            .lock()
+                            .unwrap()
+                            .release_helper(room, key, 1, true);
                         return Ok(text);
                     }
                     let batch = match handle
@@ -856,6 +920,11 @@ impl Host {
                     {
                         Ok(batch) => batch,
                         Err(_) => {
+                            let _ = self
+                                .runner_service
+                                .lock()
+                                .unwrap()
+                                .release_helper(room, key, 1, true);
                             if self.runner_current(room, key) {
                                 self.runner_service.lock().unwrap().pause_reason(
                                     room,
@@ -870,6 +939,11 @@ impl Host {
                     let batch=batch.with_runner_context(format!("{}\nYou are the read-only checker. Evaluate the previous worker's claim against the objective and criteria. Return done only with evidence that all criteria are met; otherwise blocked. You cannot change files or run write actions.",runner_context(snapshot)),true);
                     if !self.runner_current(room, key) {
                         drop(batch);
+                        let _ = self
+                            .runner_service
+                            .lock()
+                            .unwrap()
+                            .release_helper(room, key, 1, true);
                         return Ok(text);
                     }
                     drop(guard);
@@ -939,7 +1013,11 @@ impl Host {
         Ok(())
     }
 
-    fn runner_current(&self, room: &str, key: &crate::runner::scheduler::RunnerAttemptKey) -> bool {
+    pub(crate) fn runner_current(
+        &self,
+        room: &str,
+        key: &crate::runner::scheduler::RunnerAttemptKey,
+    ) -> bool {
         self.runner_service
             .lock()
             .unwrap()
@@ -2362,6 +2440,742 @@ mod review_tests {
         .await
         .expect("other agent must complete its reply cleanly");
 
+        host.shutdown();
+        drop(host);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[tokio::test]
+    async fn delegated_goal_helper_tracks_cost_changes_waits_and_enforces_limits() {
+        struct RichHelper {
+            config: apex_core::ParticipantConfig,
+            change_path: Option<String>,
+            ask_approval: bool,
+            cost_micros: Option<u64>,
+            reply_text: String,
+        }
+        #[async_trait::async_trait]
+        impl apex_core::Participant for RichHelper {
+            fn config(&self) -> &apex_core::ParticipantConfig {
+                &self.config
+            }
+            async fn respond(
+                &self,
+                _: apex_core::TurnRequest,
+                _: apex_core::DeltaSink<'_>,
+            ) -> Result<apex_core::Reply, apex_core::ParticipantError> {
+                unreachable!("respond_with_approvals is overridden")
+            }
+            async fn respond_with_approvals(
+                &self,
+                _: apex_core::TurnRequest,
+                progress: apex_core::ProgressSink<'_>,
+                approver: &dyn apex_core::Approver,
+            ) -> Result<apex_core::Reply, apex_core::ParticipantError> {
+                if let Some(path) = &self.change_path {
+                    progress(apex_core::Progress::Change(&apex_core::FileChange::new(
+                        path.clone(),
+                        "+audited\n",
+                    )));
+                }
+                if self.ask_approval {
+                    let decision = approver
+                        .decide(apex_core::ProposedAction {
+                            kind: apex_core::ActionKind::Command,
+                            title: "Run helper verification".into(),
+                            detail: "cargo test".into(),
+                            expires_at: None,
+                            risky: false,
+                            every_time: false,
+                        })
+                        .await;
+                    assert!(decision.approved(), "helper approval must be approved");
+                }
+                let mut reply = apex_core::Reply::text(self.reply_text.clone());
+                reply.cost_micros = self.cost_micros;
+                Ok(reply)
+            }
+        }
+
+        struct CostedLead {
+            config: apex_core::ParticipantConfig,
+            replies: Mutex<std::collections::VecDeque<(String, Option<u64>)>>,
+            token_tx: Mutex<Option<tokio::sync::oneshot::Sender<String>>>,
+            gate: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait::async_trait]
+        impl apex_core::Participant for CostedLead {
+            fn config(&self) -> &apex_core::ParticipantConfig {
+                &self.config
+            }
+            async fn respond(
+                &self,
+                request: apex_core::TurnRequest,
+                _: apex_core::DeltaSink<'_>,
+            ) -> Result<apex_core::Reply, apex_core::ParticipantError> {
+                if let Some(tok) = request.delegation_turn.clone() {
+                    if let Some(tx) = self.token_tx.lock().unwrap().take() {
+                        let _ = tx.send(tok);
+                    }
+                }
+                self.gate.notified().await;
+                let (text, cost) = self
+                    .replies
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| ("done".into(), Some(10_000)));
+                let mut reply = apex_core::Reply::text(text);
+                reply.cost_micros = cost;
+                Ok(reply)
+            }
+        }
+
+        let (data, host, _) = test_host("goal-delegate-accounting");
+        let done_turn = "All audited.\n```apex-runner\n{\"version\":1,\"disposition\":\"done\",\"done\":\"Completed audit\",\"next\":\"\",\"blocker\":null,\"criteria\":[{\"id\":\"audit\",\"status\":\"done\",\"evidence\":[\"Helper verified\"]}]}\n```";
+        let full_cfg = |id: &str| {
+            let mut cfg = apex_core::testing::ScriptedParticipant::new(id, &[])
+                .config()
+                .clone();
+            cfg.access = apex_core::Access::Full;
+            cfg.backend = apex_core::Backend::Agent {
+                tool: apex_core::AgentTool::Codex,
+                model: None,
+            };
+            cfg
+        };
+        let read_helper_cfg = |id: &str| {
+            let mut cfg = apex_core::testing::ScriptedParticipant::new(id, &[])
+                .config()
+                .clone();
+            cfg.access = apex_core::Access::Read;
+            cfg
+        };
+        let (tok_tx, tok_rx) = tokio::sync::oneshot::channel();
+        let release_lead = Arc::new(tokio::sync::Notify::new());
+        let lead = Arc::new(CostedLead {
+            config: full_cfg("lead"),
+            replies: Mutex::new(std::collections::VecDeque::from([(
+                done_turn.to_string(),
+                Some(50_000),
+            )])),
+            token_tx: Mutex::new(Some(tok_tx)),
+            gate: release_lead.clone(),
+        });
+        let helper_costed = Arc::new(RichHelper {
+            config: read_helper_cfg("helper"),
+            change_path: Some("src/audited.rs".into()),
+            ask_approval: true,
+            cost_micros: Some(400_000),
+            reply_text: "Costed helper finished.".into(),
+        });
+        let helper_unknown = Arc::new(RichHelper {
+            config: read_helper_cfg("mystery"),
+            change_path: None,
+            ask_approval: false,
+            cost_micros: None,
+            reply_text: "Unknown-cost helper finished.".into(),
+        });
+        let helper_extra = Arc::new(RichHelper {
+            config: read_helper_cfg("extra"),
+            change_path: None,
+            ask_approval: false,
+            cost_micros: Some(100_000),
+            reply_text: "Should be blocked by spend cap.".into(),
+        });
+        let handle = install_room(
+            &host,
+            "goal-acct",
+            vec![
+                lead.clone(),
+                helper_costed.clone(),
+                helper_unknown.clone(),
+                helper_extra.clone(),
+            ],
+        );
+
+        host.room_runner_start(RunnerStartInput {
+            id: "goal-acct".into(),
+            request_id: "start".into(),
+            expected_room_revision: None,
+            runner: RunnerStartPayload {
+                schema_version: 1,
+                kind: RunnerKind::Goal,
+                objective: Some("Audit with delegated helpers".into()),
+                prompt: None,
+                interval_seconds: None,
+                workers: vec!["lead".into()],
+                checker: None,
+                limits: RunnerLimits {
+                    max_cost_micros: Some(400_000),
+                    max_invocations: Some(10),
+                    ..RunnerLimits::default_limits()
+                },
+                checks: vec![],
+            },
+        })
+        .await
+        .unwrap();
+
+        let token = tokio::time::timeout(Duration::from_secs(4), tok_rx)
+            .await
+            .expect("lead must get delegation token")
+            .unwrap();
+
+        // Invalid delegation must fail AND roll back its reservation cleanly.
+        assert!(host
+            .task_delegate(
+                "goal-acct".into(),
+                "lead".into(),
+                token.clone(),
+                "@ghost".into(),
+                "No such helper".into(),
+            )
+            .await
+            .is_err());
+        let after_bad = host
+            .runner_service
+            .lock()
+            .unwrap()
+            .state("goal-acct")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_bad.usage.invocations, 1);
+        assert_eq!(after_bad.usage.unknown_cost_turns, 1);
+
+        // Delegate to `helper` (cost 400_000, edits src/audited.rs, requests approval)
+        // and `mystery` (unknown cost) before spend cap is reached.
+        host.task_delegate(
+            "goal-acct".into(),
+            "lead".into(),
+            token.clone(),
+            "@mystery".into(),
+            "Check without reported cost".into(),
+        )
+        .await
+        .unwrap();
+        // Duplicate assignment must NOT double-count invocations or unknown_cost_turns.
+        let dup = host
+            .task_delegate(
+                "goal-acct".into(),
+                "lead".into(),
+                token.clone(),
+                "@mystery".into(),
+                "Check without reported cost".into(),
+            )
+            .await
+            .unwrap();
+        assert!(dup.contains("already accepted"), "{dup}");
+        let after_dup = host
+            .runner_service
+            .lock()
+            .unwrap()
+            .state("goal-acct")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_dup.usage.invocations, 2);
+        assert_eq!(after_dup.usage.unknown_cost_turns, 2);
+
+        host.task_delegate(
+            "goal-acct".into(),
+            "lead".into(),
+            token.clone(),
+            "@helper".into(),
+            "Audit src/audited.rs".into(),
+        )
+        .await
+        .unwrap();
+
+        // Wait until `helper` requests approval and verify the goal tracks it as Waiting.
+        let req_id = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let s = host
+                    .runner_service
+                    .lock()
+                    .unwrap()
+                    .state("goal-acct")
+                    .unwrap()
+                    .unwrap();
+                if s.phase == RunnerPhase::Waiting {
+                    if let Some(id) = s.pending_request_id {
+                        return id;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("delegated helper approval must put goal in Waiting state");
+        let snap_waiting = host
+            .runner_service
+            .lock()
+            .unwrap()
+            .state("goal-acct")
+            .unwrap()
+            .unwrap();
+        let waits = host
+            .runner_service
+            .lock()
+            .unwrap()
+            .pending_wait_ids("goal-acct");
+        assert!(
+            handle.has_pending_human_waits_for_runner(&snap_waiting, &waits),
+            "has_pending_human_waits_for_runner must see delegated helper approval"
+        );
+        host.room_decide("goal-acct".into(), req_id, true, None, None)
+            .unwrap();
+
+        // Wait for `helper`'s cost (400_000 == max_cost_micros) and file change to record.
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let s = host
+                    .runner_service
+                    .lock()
+                    .unwrap()
+                    .state("goal-acct")
+                    .unwrap()
+                    .unwrap();
+                if s.usage.cost_micros == Some(400_000)
+                    && s.changed_paths.iter().any(|p| p == "src/audited.rs")
+                    && s.phase == RunnerPhase::Running
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("delegated helper cost, file change, and resolved wait must record on goal");
+
+        // Now that helper's spend reached max_cost_micros (400_000), another delegation must be refused!
+        let capped = host
+            .task_delegate(
+                "goal-acct".into(),
+                "lead".into(),
+                token,
+                "@extra".into(),
+                "Should fail spend cap".into(),
+            )
+            .await;
+        assert!(
+            capped.is_err(),
+            "delegation after delegated helper hits spend cap must be refused: {capped:?}"
+        );
+
+        // Let lead complete: total cost is 450_000, but `mystery` had unknown cost so
+        // unknown_cost_turns == 1 and the completion summary must say "Cost unavailable".
+        release_lead.notify_one();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if host
+                    .runner_service
+                    .lock()
+                    .unwrap()
+                    .state("goal-acct")
+                    .unwrap()
+                    .is_some_and(|s| s.phase == RunnerPhase::Completed)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("goal should complete");
+
+        let final_state = host
+            .runner_service
+            .lock()
+            .unwrap()
+            .state("goal-acct")
+            .unwrap()
+            .unwrap();
+        assert_eq!(final_state.usage.invocations, 3);
+        assert_eq!(final_state.usage.cost_micros, Some(450_000));
+        assert_eq!(final_state.usage.unknown_cost_turns, 1);
+        assert!(final_state.changed_paths.iter().any(|p| p == "src/audited.rs"));
+        let transcript = handle.room.lock().await.transcript().to_vec();
+        assert!(
+            transcript
+                .iter()
+                .any(|m| m.text.contains("Goal finished") && m.text.contains("Cost unavailable")),
+            "summary must report Cost unavailable when a delegated helper had unknown cost: {transcript:?}"
+        );
+
+        host.shutdown();
+        drop(host);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[tokio::test]
+    async fn concurrent_delegated_helper_waits_do_not_clobber_each_other() {
+        struct ApprovalWaiter {
+            config: apex_core::ParticipantConfig,
+        }
+        #[async_trait::async_trait]
+        impl apex_core::Participant for ApprovalWaiter {
+            fn config(&self) -> &apex_core::ParticipantConfig {
+                &self.config
+            }
+            async fn respond(
+                &self,
+                _: apex_core::TurnRequest,
+                _: apex_core::DeltaSink<'_>,
+            ) -> Result<apex_core::Reply, apex_core::ParticipantError> {
+                unreachable!()
+            }
+            async fn respond_with_approvals(
+                &self,
+                _: apex_core::TurnRequest,
+                _: apex_core::ProgressSink<'_>,
+                approver: &dyn apex_core::Approver,
+            ) -> Result<apex_core::Reply, apex_core::ParticipantError> {
+                let d = approver
+                    .decide(apex_core::ProposedAction {
+                        kind: apex_core::ActionKind::Command,
+                        title: "Approve helper A".into(),
+                        detail: "echo a".into(),
+                        expires_at: None,
+                        risky: false,
+                        every_time: false,
+                    })
+                    .await;
+                assert!(d.approved());
+                Ok(apex_core::Reply::text("Helper A done"))
+            }
+        }
+
+        struct QuestionWaiter {
+            config: apex_core::ParticipantConfig,
+        }
+        #[async_trait::async_trait]
+        impl apex_core::Participant for QuestionWaiter {
+            fn config(&self) -> &apex_core::ParticipantConfig {
+                &self.config
+            }
+            async fn respond(
+                &self,
+                _: apex_core::TurnRequest,
+                _: apex_core::DeltaSink<'_>,
+            ) -> Result<apex_core::Reply, apex_core::ParticipantError> {
+                unreachable!()
+            }
+            async fn respond_with_approvals(
+                &self,
+                _: apex_core::TurnRequest,
+                _: apex_core::ProgressSink<'_>,
+                approver: &dyn apex_core::Approver,
+            ) -> Result<apex_core::Reply, apex_core::ParticipantError> {
+                let _ = approver
+                    .ask(vec![apex_core::Question {
+                        header: "Choice".into(),
+                        question: "Which mode?".into(),
+                        options: vec![],
+                        multi_select: false,
+                    }])
+                    .await;
+                Ok(apex_core::Reply::text("Helper B done"))
+            }
+        }
+
+        let (data, host, _) = test_host("goal-concurrent-waits");
+        let full_cfg = |id: &str| {
+            let mut cfg = apex_core::testing::ScriptedParticipant::new(id, &[])
+                .config()
+                .clone();
+            cfg.access = apex_core::Access::Full;
+            cfg.backend = apex_core::Backend::Agent {
+                tool: apex_core::AgentTool::Codex,
+                model: None,
+            };
+            cfg
+        };
+        let done_turn = "Done.\n```apex-runner\n{\"version\":1,\"disposition\":\"done\",\"done\":\"Done\",\"next\":\"\",\"blocker\":null,\"criteria\":[{\"id\":\"c\",\"status\":\"done\",\"evidence\":[\"Both helpers answered\"]}]}\n```";
+        let (tok_tx, tok_rx) = tokio::sync::oneshot::channel();
+        let tok_tx = Arc::new(Mutex::new(Some(tok_tx)));
+        let tok_tx_cb = tok_tx.clone();
+        let release_lead = Arc::new(tokio::sync::Notify::new());
+        let lead = Arc::new(DynamicParticipant {
+            config: full_cfg("lead"),
+            requests: Mutex::new(Vec::new()),
+            replies: Mutex::new(std::collections::VecDeque::from([done_turn.to_string()])),
+            on_start: Some(Arc::new(move |req| {
+                if let Some(tok) = req.delegation_turn.clone() {
+                    if let Some(tx) = tok_tx_cb.lock().unwrap().take() {
+                        let _ = tx.send(tok);
+                    }
+                }
+            })),
+            gate: Some(release_lead.clone()),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        let read_cfg = |id: &str| {
+            let mut cfg = apex_core::testing::ScriptedParticipant::new(id, &[])
+                .config()
+                .clone();
+            cfg.access = apex_core::Access::Read;
+            cfg
+        };
+        let helper_a = Arc::new(ApprovalWaiter {
+            config: read_cfg("helper_a"),
+        });
+        let helper_b = Arc::new(QuestionWaiter {
+            config: read_cfg("helper_b"),
+        });
+        let handle = install_room(
+            &host,
+            "goal-waits",
+            vec![lead.clone(), helper_a.clone(), helper_b.clone()],
+        );
+
+        host.room_runner_start(RunnerStartInput {
+            id: "goal-waits".into(),
+            request_id: "start".into(),
+            expected_room_revision: None,
+            runner: RunnerStartPayload {
+                schema_version: 1,
+                kind: RunnerKind::Goal,
+                objective: Some("Wait on two helpers".into()),
+                prompt: None,
+                interval_seconds: None,
+                workers: vec!["lead".into()],
+                checker: None,
+                limits: RunnerLimits::default_limits(),
+                checks: vec![],
+            },
+        })
+        .await
+        .unwrap();
+
+        let token = tokio::time::timeout(Duration::from_secs(4), tok_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        host.task_delegate(
+            "goal-waits".into(),
+            "lead".into(),
+            token.clone(),
+            "@helper_a".into(),
+            "Ask approval".into(),
+        )
+        .await
+        .unwrap();
+        host.task_delegate(
+            "goal-waits".into(),
+            "lead".into(),
+            token,
+            "@helper_b".into(),
+            "Ask question".into(),
+        )
+        .await
+        .unwrap();
+
+        // Wait until BOTH helper_a's approval and helper_b's question are open concurrently.
+        let (approval_req, question_req) = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let (a, q) = {
+                    let live = handle.live.lock().unwrap();
+                    let a = live
+                        .view
+                        .approvals
+                        .iter()
+                        .find_map(|v| v["request"].as_str().map(str::to_owned));
+                    let q = live
+                        .view
+                        .questions
+                        .iter()
+                        .find_map(|v| v["request"].as_str().map(str::to_owned));
+                    (a, q)
+                };
+                let waits = host
+                    .runner_service
+                    .lock()
+                    .unwrap()
+                    .pending_wait_ids("goal-waits");
+                if let (Some(a), Some(q)) = (a, q) {
+                    if waits.contains(&a) && waits.contains(&q) {
+                        return (a, q);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both helper waits must be tracked concurrently");
+
+        // Resolve the approval first: the runner must stay Waiting on helper_b's question!
+        host.room_decide("goal-waits".into(), approval_req, true, None, None)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let s = host
+                    .runner_service
+                    .lock()
+                    .unwrap()
+                    .state("goal-waits")
+                    .unwrap()
+                    .unwrap();
+                if s.pending_request_id.as_deref() == Some(question_req.as_str()) {
+                    assert_eq!(s.phase, RunnerPhase::Waiting);
+                    assert_eq!(s.reason, RunnerReason::Question);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("resolving first helper wait must promote second helper wait instead of clearing");
+        let snap = host
+            .runner_service
+            .lock()
+            .unwrap()
+            .state("goal-waits")
+            .unwrap()
+            .unwrap();
+        let waits = host
+            .runner_service
+            .lock()
+            .unwrap()
+            .pending_wait_ids("goal-waits");
+        assert!(handle.has_pending_human_waits_for_runner(&snap, &waits));
+
+        // Now answer helper_b's question: runner returns to Running and finishes cleanly.
+        host.room_answer(
+            "goal-waits".into(),
+            question_req,
+            Some(vec![vec!["fast".into()]]),
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let s = host
+                    .runner_service
+                    .lock()
+                    .unwrap()
+                    .state("goal-waits")
+                    .unwrap()
+                    .unwrap();
+                if s.phase == RunnerPhase::Running && s.pending_request_id.is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("resolving final helper wait must return goal to Running");
+
+        release_lead.notify_one();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if host
+                    .runner_service
+                    .lock()
+                    .unwrap()
+                    .state("goal-waits")
+                    .unwrap()
+                    .is_some_and(|s| s.phase == RunnerPhase::Completed)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("goal should complete cleanly");
+
+        host.shutdown();
+        drop(host);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[tokio::test]
+    async fn stopped_goal_refuses_late_task_delegate() {
+        let (data, host, _) = test_host("goal-stop-refuses-delegate");
+        let full_cfg = |id: &str| {
+            let mut cfg = apex_core::testing::ScriptedParticipant::new(id, &[])
+                .config()
+                .clone();
+            cfg.access = apex_core::Access::Full;
+            cfg.backend = apex_core::Backend::Agent {
+                tool: apex_core::AgentTool::Codex,
+                model: None,
+            };
+            cfg
+        };
+        let (tok_tx, tok_rx) = tokio::sync::oneshot::channel();
+        let tok_tx = Arc::new(Mutex::new(Some(tok_tx)));
+        let tok_tx_cb = tok_tx.clone();
+        let release_lead = Arc::new(tokio::sync::Notify::new());
+        let lead = Arc::new(DynamicParticipant {
+            config: full_cfg("lead"),
+            requests: Mutex::new(Vec::new()),
+            replies: Mutex::new(std::collections::VecDeque::from(["stopped".to_string()])),
+            on_start: Some(Arc::new(move |req| {
+                if let Some(tok) = req.delegation_turn.clone() {
+                    if let Some(tx) = tok_tx_cb.lock().unwrap().take() {
+                        let _ = tx.send(tok);
+                    }
+                }
+            })),
+            gate: Some(release_lead.clone()),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        let helper = Arc::new(DynamicParticipant {
+            config: full_cfg("helper"),
+            requests: Mutex::new(Vec::new()),
+            replies: Mutex::new(std::collections::VecDeque::from(["never".to_string()])),
+            on_start: None,
+            gate: None,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        install_room(&host, "goal-stopped", vec![lead.clone(), helper.clone()]);
+
+        host.room_runner_start(RunnerStartInput {
+            id: "goal-stopped".into(),
+            request_id: "start".into(),
+            expected_room_revision: None,
+            runner: RunnerStartPayload {
+                schema_version: 1,
+                kind: RunnerKind::Goal,
+                objective: Some("Stop mid-turn".into()),
+                prompt: None,
+                interval_seconds: None,
+                workers: vec!["lead".into()],
+                checker: None,
+                limits: RunnerLimits::default_limits(),
+                checks: vec![],
+            },
+        })
+        .await
+        .unwrap();
+
+        let token = tokio::time::timeout(Duration::from_secs(4), tok_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        // Stop lead's goal; late delegation with its token must fail and never run helper.
+        host.room_stop("goal-stopped".into(), Some(ParticipantId::new("lead")));
+        let res = host
+            .task_delegate(
+                "goal-stopped".into(),
+                "lead".into(),
+                token,
+                "@helper".into(),
+                "Late work".into(),
+            )
+            .await;
+        assert!(res.is_err(), "stopped goal must refuse task_delegate: {res:?}");
+        assert!(helper.requests.lock().unwrap().is_empty());
+        let state = host
+            .runner_service
+            .lock()
+            .unwrap()
+            .state("goal-stopped")
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.usage.invocations, 1);
+
+        release_lead.notify_one();
         host.shutdown();
         drop(host);
         let _ = std::fs::remove_dir_all(data);
