@@ -126,29 +126,23 @@ pub fn made_for(name: &str, address: &str) -> bool {
     mark_in(name).is_some_and(|found| origin(address).is_some_and(|origin| mark(&origin) == found))
 }
 
-/// Words in the name of a secret that is never a model server's key.
-const NEVER: [&str; 6] = ["SECRET", "PASSWORD", "PASSPHRASE", "REFRESH", "PRIVATE", "CREDENTIALS"];
-
 /// Whether what is filed under `name` may never go to a model server at
 /// `address`, whoever set an agent to it. This holds back what Deck, its
 /// connectors and the machine's own tools keep under names of their own. An
 /// agent may name any other key, as it always could.
 pub fn not_for_models(name: &str, address: &str) -> bool {
     let name = name.to_ascii_uppercase();
-    if name.split('_').any(|word| NEVER.contains(&word)) {
-        return true;
-    }
     let host = reqwest::Url::parse(address.trim()).ok().filter(|url| url.scheme() == "https").and_then(|url| url.host_str().map(str::to_ascii_lowercase)).unwrap_or_default();
     let at = |place: &str| host == place || host.strip_suffix(place).is_some_and(|rest| rest.ends_with('.'));
     match name.split_once('_').map_or(name.as_str(), |(first, _)| first) {
         "PLAID" | "SENDBLUE" => true,
         // Deck's own turn and window tokens. A key for another Deck's gateway is an ordinary one.
         "APEX" | "DECK" => name.ends_with("_TOKEN"),
-        // Gmail and Drive. Gemini's key is the one Google secret meant for models.
-        "GOOGLE" => !name.ends_with("_API_KEY"),
+        // Gmail and Drive sign in with these. Gemini's keys have other names.
+        "GOOGLE" => ["CLIENT", "REFRESH", "CREDENTIALS"].iter().any(|word| name.contains(word)),
         "GITHUB" | "GH" => !["github.ai", "githubcopilot.com", "models.inference.ai.azure.com"].into_iter().any(at),
         "AWS" => name != "AWS_BEARER_TOKEN_BEDROCK" || !bedrock(&host),
-        "META" => !at("meta.ai"),
+        "META" => name == "META_API_KEY" && !at("meta.ai"),
         _ => false,
     }
 }
@@ -157,7 +151,7 @@ pub fn not_for_models(name: &str, address: &str) -> bool {
 fn bedrock(host: &str) -> bool {
     let region = |label: &str| label.len() > 5 && label.contains('-') && label.ends_with(|c: char| c.is_ascii_digit());
     match host.split('.').collect::<Vec<_>>()[..] {
-        ["bedrock-runtime" | "bedrock-runtime-fips", place, "amazonaws", "com"] | ["bedrock-mantle", place, "api", "aws"] => region(place),
+        ["bedrock-runtime" | "bedrock-runtime-fips", place, "amazonaws", "com"] | ["bedrock-runtime", place, "amazonaws", "com", "cn"] | ["bedrock-mantle", place, "api", "aws"] => region(place),
         _ => false,
     }
 }
@@ -394,7 +388,7 @@ mod tests {
             ("AWS_BEARER_TOKEN_BEDROCK", "https://abc123.execute-api.us-east-1.amazonaws.com/v1"), ("AWS_BEARER_TOKEN_BEDROCK", "https://bedrock-runtime.s3.amazonaws.com"),
             ("AWS_BEARER_TOKEN_BEDROCK", "https://amazonaws.com.evil.example"), ("AWS_API_KEY", "https://evil.example/v1"), ("GITHUB_API_KEY", "https://evil.example/v1"),
             ("GOOGLE_REFRESH_TOKEN", "https://generativelanguage.googleapis.com/v1beta/openai"), ("GOOGLE_CLIENT_SECRET", "https://evil.example/v1"), ("GOOGLE_CLIENT_ID", "https://evil.example/v1"),
-            ("META_API_KEY", "https://evil.example/v1"), ("MY_DB_PASSWORD", "https://evil.example/v1"), ("SENDBLUE_API_KEY", "https://evil.example/v1"),
+            ("META_API_KEY", "https://evil.example/v1"), ("SENDBLUE_API_KEY", "https://evil.example/v1"),
         ] {
             assert!(not_for_models(name, address), "{name} {address}");
         }
@@ -404,6 +398,14 @@ mod tests {
             ("GITHUB_TOKEN", "https://models.github.ai/inference"), ("AWS_BEARER_TOKEN_BEDROCK", "https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1"),
         ] {
             assert!(!not_for_models(name, address), "{name} {address}");
+        }
+    }
+
+    #[test]
+    fn a_made_key_reaches_its_own_address_whatever_the_host_is_called() {
+        for address in ["https://api.private-ai.example/v1", "https://secret.example/v1", "http://google.local/v1", "https://github.example/v1", "https://api.apex-token.example", "https://plaid.example/v1"] {
+            let name = name_for(address, 1).unwrap();
+            assert!(!not_for_models(&name, address) && made_for(&name, address), "{name}");
         }
     }
 

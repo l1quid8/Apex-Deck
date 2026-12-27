@@ -368,16 +368,18 @@ async fn lookup_key(api_key_env: Option<&str>, base_url: &str) -> Option<String>
     .flatten()
 }
 
-/// Ask the server itself next time, not what it said before: its key may have changed.
-pub fn forget_models(base_url: &str, api_key_env: Option<&str>) {
-    if let Some(cache) = CACHE.get() {
-        cache.lock().unwrap().remove(&(base_url.trim_end_matches('/').to_owned(), api_key_env.unwrap_or_default().to_owned()));
-    }
+/// What the server says now, whatever it said before: its key may have changed.
+pub async fn models_now(base_url: &str, api_key_env: Option<&str>) -> Result<Vec<ApiModel>, String> {
+    ask_models(base_url, api_key_env, false).await
 }
 
 /// The models a server offers, from its `/models` endpoint. Successful
 /// answers are kept for ten minutes per endpoint and key name.
 pub async fn models(base_url: &str, api_key_env: Option<&str>) -> Result<Vec<ApiModel>, String> {
+    ask_models(base_url, api_key_env, true).await
+}
+
+async fn ask_models(base_url: &str, api_key_env: Option<&str>, remembered: bool) -> Result<Vec<ApiModel>, String> {
     let base = base_url.trim_end_matches('/');
     let key = (base.to_owned(), api_key_env.unwrap_or_default().to_owned());
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -385,7 +387,7 @@ pub async fn models(base_url: &str, api_key_env: Option<&str>) -> Result<Vec<Api
         .lock()
         .unwrap()
         .get(&key)
-        .filter(|(at, _)| at.elapsed() < CACHE_FOR)
+        .filter(|(at, _)| remembered && at.elapsed() < CACHE_FOR)
         .map(|(_, models)| models.clone());
     if let Some(models) = cached {
         return Ok(models);

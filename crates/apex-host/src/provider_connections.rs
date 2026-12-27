@@ -403,7 +403,8 @@ impl Host {
         if let Some(old) = before.filter(|_| moved.is_ok()).filter(|c| c.key_name != after.key_name) {
             // Nobody is left to use a key that was made here for the old address.
             if let Some(name) = old.key_name.filter(|name| keys::made_for(name, &old.base_url)) {
-                if !self.used_key_names(&edit.list)?.contains(&name) && self.copies_on_key(&name)? == 0 {
+                // The move is done, so a file that can't be read now only means the old key stays.
+                if self.used_key_names(&edit.list).is_ok_and(|used| !used.contains(&name)) && self.copies_on_key(&name) == Ok(0) {
                     let _ = keys::remove(&name);
                 }
             }
@@ -500,8 +501,7 @@ impl Host {
     pub async fn provider_models(&self, id: String) -> Result<Vec<apex_adapters::ApiModel>, String> {
         // An edit can hold the list while the Keychain asks the person something.
         let (row, _) = crate::authority_reads::blocking_document_io(|| self.provider_row(&self.providers.saved()?, &id))?;
-        apex_adapters::forget_models(&row.base_url, row.key_name.as_deref());
-        apex_adapters::list_models(&row.base_url, row.key_name.as_deref()).await
+        apex_adapters::models_now(&row.base_url, row.key_name.as_deref()).await
     }
 }
 
