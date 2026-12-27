@@ -97,6 +97,16 @@ pub(super) fn scoped_read(tool: &str) -> bool {
     matches!(tool, reads::THREAD | reads::METADATA | "document.read")
 }
 
+pub(super) fn verified_read<'a>(task: &'a super::PersonalTask, host: &str) -> Option<&'a super::OperationReceipt> {
+    let op = task.operation.as_ref()?;
+    if !scoped_read(&op.tool) || op.host != host || task.target_host != host
+        || task.status != super::TaskStatus::Done || task.deleted_at.is_some() {
+        return None;
+    }
+    task.receipts.last().filter(|r| r.phase == super::OpPhase::Verified && r.params_hash == op.hash()
+        && r.exit_code == Some(0) && r.finished_at.is_some())
+}
+
 pub(super) fn validate(spec: &OperationSpec) -> Result<(), String> {
     match spec.tool.as_str() {
         reads::THREAD | reads::METADATA => reads::validate(spec),

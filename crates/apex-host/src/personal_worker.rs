@@ -2230,6 +2230,11 @@ fn finish_run(assistant: &mut PersonalAssistant, task_id: &str, op_id: &str, ope
     if let Some(line) = line {
         assistant.post("assistant", "result", line, Some(task_id.into()), None, at);
     }
+    if finished == TaskStatus::Done && connectors::scoped_read(&operation.tool)
+        && long_work::track_read(assistant, task_id, at)
+    {
+        return;
+    }
     if let Some((text, urgent, fingerprint)) = notice {
         notify::notify(assistant, text, Some(task_id.into()), urgent, fingerprint, at);
     }

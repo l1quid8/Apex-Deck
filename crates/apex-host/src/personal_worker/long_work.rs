@@ -8,15 +8,31 @@ pub(crate) fn track(a: &mut PersonalAssistant, source: &str, first_child: usize,
     if children.is_empty() || (children.len() < 2 && !remote) {
         return;
     }
+    group(a, source, first_child..a.tasks.len(), at);
+}
+
+pub(super) fn track_read(a: &mut PersonalAssistant, task_id: &str, at: u64) -> bool {
+    let Some(index) = a.tasks.iter().position(|task| task.id == task_id) else {
+        return false;
+    };
+    let read = &a.tasks[index];
+    if read.parent.is_some() || connectors::verified_read(read, &a.host_id).is_none() {
+        return false;
+    }
+    let source = read.from_event.clone();
+    group(a, &source, index..index + 1, at)
+}
+
+fn group(a: &mut PersonalAssistant, source: &str, range: std::ops::Range<usize>, at: u64) -> bool {
     let Some(goal) = a.events.iter().find(|e| e.id == source).and_then(|e| match &e.source {
         EventSource::Human { text, .. } => Some(text.trim().chars().take(300).collect()),
         _ => None,
     }) else {
-        return;
+        return false;
     };
-    let task_ids = children.iter().map(|t| t.id.clone()).collect();
+    let task_ids = a.tasks[range.clone()].iter().map(|t| t.id.clone()).collect();
     let id = a.next_task_id();
-    for task in &mut a.tasks[first_child..] {
+    for task in &mut a.tasks[range] {
         task.parent = Some(id.clone());
     }
     a.tasks.push(PersonalTask {
@@ -44,6 +60,7 @@ pub(crate) fn track(a: &mut PersonalAssistant, source: &str, first_child: usize,
         assignment: None,
     });
     a.post("system", "progress", "Working on your request.".into(), Some(id), Some(source.into()), at);
+    true
 }
 
 pub(super) fn grouped(task: &PersonalTask) -> bool {
@@ -278,27 +295,36 @@ pub(super) fn reports(a: &PersonalAssistant, id: &str) -> Option<Vec<(String, St
         return None;
     }
     let at = now();
-    Some(
-        steps
-            .iter()
-            .map(|step| {
-                let receipt = step.receipts.last();
-                let label = step.assignment.as_deref().unwrap_or(&step.goal).to_owned();
-                let evidence =
-                    receipt.filter(|r| r.phase == OpPhase::Verified).map(|r| r.output_excerpt.as_str()).unwrap_or("");
-                let observed = receipt.and_then(|r| r.finished_at).unwrap_or(step.updated_at);
-                let state = format!(
-                    "{:?} on {} {} ({}). {}",
-                    step.status,
-                    step.target_host,
-                    age(at.saturating_sub(observed)),
-                    clock(observed),
-                    step.last_update.as_deref().unwrap_or_default()
-                );
-                (label, format!("{state}\n{evidence}"))
-            })
-            .collect(),
-    )
+    steps
+        .iter()
+        .map(|step| {
+            if let Some(op) = step.operation.as_ref().filter(|op| connectors::scoped_read(&op.tool)) {
+                if step.status != TaskStatus::Done {
+                    return Some((op.tool.clone(), format!("{:?}. No verified result.", step.status)));
+                }
+                let verified = connectors::verified_read(step, &a.host_id)?;
+                let evidence = serde_json::to_string(&verified.output_excerpt).ok()?;
+                return Some((
+                    op.tool.clone(),
+                    format!("Quoted evidence at {}: {evidence}", clock(verified.finished_at?)),
+                ));
+            }
+            let receipt = step.receipts.last();
+            let label = step.assignment.as_deref().unwrap_or(&step.goal).to_owned();
+            let evidence =
+                receipt.filter(|r| r.phase == OpPhase::Verified).map(|r| r.output_excerpt.as_str()).unwrap_or("");
+            let observed = receipt.and_then(|r| r.finished_at).unwrap_or(step.updated_at);
+            let state = format!(
+                "{:?} on {} {} ({}). {}",
+                step.status,
+                step.target_host,
+                age(at.saturating_sub(observed)),
+                clock(observed),
+                step.last_update.as_deref().unwrap_or_default()
+            );
+            Some((label, format!("{state}\n{evidence}")))
+        })
+        .collect()
 }
 
 pub(super) fn publish(a: &mut PersonalAssistant, id: &str, reply: &str, at: u64) {

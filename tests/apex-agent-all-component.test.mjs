@@ -1743,10 +1743,14 @@ test('verified document text stays out of Markdown and closing the reader remove
     receipts: [{ opId: 'op', phase: 'verified', exitCode: 0, outputExcerpt: excerpt, startedAt: 3, finishedAt: 5 }],
   };
   for (const phone of [false, true]) {
-    const chat = harness({ phone, workspaces: [], monitors: [], personal: personalLane([task], [result]).lane }).render();
+    const goal = { id: 'pt-2', kind: 'goal', status: 'done', receipts: [] };
+    const read = { ...task, parent: goal.id };
+    const summary = pm('answer', 'assistant', 'chat', 6, 'Summary of the page.', goal.id);
+    const chat = harness({ phone, workspaces: [], monitors: [], personal: personalLane([read, goal], [result, summary]).lane }).render();
+    assert.match(textOf(chat), /Summary of the page/);
     assert.ok(!textOf(chat).includes(excerpt));
     assert.match(textOf(chat), /document reader/i);
-    assert.equal(collectAll(chat, node => node.type?.name === 'DocumentReader' && node.props.task === task).length, 1);
+    assert.equal(collectAll(chat, node => node.type?.name === 'DocumentReader' && node.props.task === read).length, 1);
   }
   let view;
   const reader = documentReader(() => [view, next => { view = next; }]);

@@ -106,7 +106,7 @@ export function assistantConversationMessages(messages: readonly PersonalMessage
         const message: AssistantConversationMessage = { ...line, role: 'system', kind: 'progress', ...progress };
         if (latest) projected.set(line.id, message); else added.push(message);
       };
-      if (grouped) {
+      if (grouped && !(task.operation?.tool === 'document.read' && task.status === 'done')) {
         if (approval && task.decision && ['denied', 'approved'].includes(task.decision.status)) {
           show(approval, { taskProgress: 'resolved', text: task.decision.status === 'denied' ? 'Declined.' : 'Approved.' });
         }
