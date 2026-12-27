@@ -28,7 +28,7 @@ export function HostsSettings({ backend, hosts, onHostsChanged }: {
     setProblem(null);
     setAsking({
       title: `Remove ${host.name}?`,
-      body: "Deck stops connecting to it. Nothing on that machine is deleted, and you can add it again later.",
+      body: "Deck stops connecting and removes queued Alfred messages for this machine from this device. Work already accepted can still finish. Nothing on that machine is deleted, and you can add it again later.",
       action: "Remove",
       onConfirm: () => {
         setAsking(null);

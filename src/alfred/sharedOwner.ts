@@ -1,7 +1,7 @@
 import { assistantIdentityKey, type AssistantRef } from "../assistantIdentity.ts";
 
 export type SharedOwner = { ref: AssistantRef; routeId: string; name: string; hostName: string };
-export type DeviceStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+export type DeviceStorage = Pick<Storage, "getItem" | "setItem" | "removeItem"> & Partial<Pick<Storage, "key" | "length">>;
 const key = "apex.alfred.shared-owner.v1";
 
 export function sameAssistant(a?: AssistantRef | null, b?: AssistantRef | null) {

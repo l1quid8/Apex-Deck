@@ -30,7 +30,7 @@ pub fn command_needs(command: &Command) -> Need {
         MonitorList {} | MonitorGet { .. } => Need::Paired,
         AssistantTasksList { .. } => Need::Paired,
         ProjectMemoryList { .. } | ProjectMemorySave { .. } | ProjectMemoryForget { .. } | ProjectMemoryStage { .. } | ProjectMemoryPromote { .. }
-        | PersonalAvatarOptions { .. } | PersonalAvatarGenerate { .. } | PersonalAvatarStatus { .. } | PersonalAvatarCancel { .. } | PersonalAvatarAsset { .. } | PersonalList {} | PersonalGet { .. } | PersonalCreate { .. } | PersonalSend { .. } | PersonalReact { .. } | PersonalApprovalOptions { .. } | PersonalDecideAlways { .. } | PersonalDecide { .. } | PersonalCancel { .. } | PersonalTaskLifecycle { .. } | PersonalTodo { .. } | PersonalArchive { .. } | PersonalReplyCancel { .. } | PersonalPause { .. } | PersonalConversationNew { .. }
+        | PersonalAvatarOptions { .. } | PersonalAvatarGenerate { .. } | PersonalAvatarStatus { .. } | PersonalAvatarCancel { .. } | PersonalAvatarAsset { .. } | PersonalList {} | PersonalGet { .. } | PersonalCreate { .. } | PersonalSend { .. } | PersonalSendChecked { .. } | PersonalReact { .. } | PersonalApprovalOptions { .. } | PersonalDecideAlways { .. } | PersonalDecide { .. } | PersonalCancel { .. } | PersonalTaskLifecycle { .. } | PersonalTodo { .. } | PersonalArchive { .. } | PersonalReplyCancel { .. } | PersonalPause { .. } | PersonalConversationNew { .. }
         | PersonalHandoffOptions { .. } | PersonalHandoffQuestion { .. } | PersonalHandoffSelect { .. } | PersonalHandoffControl { .. } | PersonalProjectDelegate { .. } | PersonalProjectDelegateUi { .. } | PersonalProjectProposeUi { .. } | PersonalScheduleCancel { .. } | PersonalWorkspaceConfigure { .. } | PersonalConfigure { .. } | PersonalPermissionSet { .. } | PersonalRuleAdd { .. } | PersonalRuleRemove { .. }
         | PersonalMemoryAdd { .. } | PersonalMemoryCorrect { .. } | PersonalMemoryForget { .. } | PersonalNoticesSeen { .. }
         | PersonalPushRegister { .. } | PersonalSendblueStatus { .. } | PersonalSendblueConfigure { .. } | PersonalSendblueTest { .. } | PersonalSendblueDisconnect { .. }
@@ -343,7 +343,7 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         PersonalGet { .. } => None,
         PersonalSteps { .. } => None,
         PersonalCreate { .. } => None,
-        PersonalSend { .. } => None,
+        PersonalSend { .. } | PersonalSendChecked { .. } => None,
         PersonalReact { .. } => None,
         PersonalApprovalOptions { .. } => None,
         PersonalDecideAlways { .. } => Raises,
@@ -630,6 +630,7 @@ pub(crate) mod tests {
             ("personal_avatar_asset", true, json!({"assistantId":"a","assetId":"x","sha256":"hash"})),
             ("personal_create", true, json!({ "name": "A", "folder": "/tmp/a", "profile": participant })),
             ("personal_send", true, json!({ "assistantId": "asst-1", "requestId": "r1", "text": "hi" })),
+            ("personal_send_checked", true, json!({ "assistantId": "asst-1", "expectedHostId":"owner", "afterEvent":0, "requestId":"r2", "text":"hi" })),
             ("personal_handoff_options", true, json!({"assistantId":"asst-1","draftId":"d1"})),
             ("personal_handoff_question", true, json!({"assistantId":"asst-1","taskId":"t1"})),
             ("personal_handoff_select", true, json!({"assistantId":"asst-1","requestId":"r1","draftId":"d1","expectedDraftRevision":1,"slot":"workers","selection":{"workers":{"worker_ids":["null"]}}})),

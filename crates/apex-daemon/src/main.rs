@@ -1,10 +1,6 @@
 fn main() {
     #[cfg(feature = "remote")]
-    if std::env::args().nth(1).as_deref() == Some("remote-client") {
-        if let Err(error) = remote_client::run() {
-            eprintln!("{error}");
-            std::process::exit(1);
-        }
+    if remote_client::handle_invocation() {
         return;
     }
     // Only the shipped daemon jails Linux bots below Full. The test fixture

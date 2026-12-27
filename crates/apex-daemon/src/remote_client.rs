@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::{io::{BufRead, Write}, sync::Arc, time::{SystemTime, UNIX_EPOCH}};
 use zeroize::Zeroizing;
 
-pub fn run() -> Result<(), String> {
+fn run() -> Result<(), String> {
     let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     let bridge = Bridge::new(runtime.handle().clone(), None, Arc::new(|event| {
         let mut out = std::io::stdout().lock();
@@ -36,4 +36,15 @@ pub fn run() -> Result<(), String> {
     }
     runtime.block_on(bridge.shutdown());
     Ok(())
+}
+
+pub fn handle_invocation() -> bool {
+    if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("remote-client")) {
+        return false;
+    }
+    if let Err(error) = run() {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+    true
 }

@@ -112,6 +112,7 @@ export type PersonalAssistantRecord = PersonalSettings & {
   profile: ParticipantConfig | null;
   /** Missing on older hosts; assignments do not create machine/folder grants. */
   projects?: AssistantProjectBinding[];
+  counters?: { event: number; message: number };
   messages: PersonalMessage[]; tasks: PersonalTask[];
   pendingHandoffs?: PendingHandoff[];
   handoffControlConfirmations?: PendingControlConfirmation[];
@@ -119,7 +120,7 @@ export type PersonalAssistantRecord = PersonalSettings & {
   purgedDelegatedTaskIds?: string[];
   taskLifecycleSnapshotRevision?: number;
   deletedDelegatedTasks?: import("./assistantTaskModel.ts").AssistantTask[];
-  events?: { id: string; requestId: string; state: 'received' | 'processing' | 'held' | 'done' | 'failed'; error?: string; source?: { kind: string; text?: string }; receivedAt?: number }[];
+  events?: { id: string; requestId: string; state: 'received' | 'processing' | 'held' | 'done' | 'failed'; error?: string; source?: { kind: string; text?: string; viewContext?: import("./generated/protocol.ts").PersonalViewContext }; receivedAt?: number }[];
   permissions?: {revision:number;grants:CapabilityGrant[];audit?:{actor:string;thread:string;request:string;operationHash:string;capability:AssistantCapability;grantIds:string[];revision:number;at:number;result:string}[]};
   rules?: StandingRule[]; facts?: Fact[]; schedules?: Schedule[]; notices?: Notice[]; costs?: CostEntry[];
   machines?: { hostId: string; name: string; folder: string; lastSeen?: number }[];
@@ -153,6 +154,8 @@ export type PersonalLane = {
   problem?: string;
   setUp?: () => Promise<void>;
   designRoute?: string;
+  delivery?: import("./alfred/delivery").DeliveryControls;
+  queueMessage?(text: string, design?: import("./designContext").CapturedDesign, batchIds?: string[]): Promise<void>;
   send(text: string, design?: import("./designContext").CapturedDesign): Promise<void>;
   readSteps?(eventId: string): Promise<import("./types").ReplySteps | null>;
   answerResponsibility?(messageId: string, text: string): Promise<void>;

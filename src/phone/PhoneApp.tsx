@@ -1481,10 +1481,18 @@ export function PhoneApp() {
   const assistantWorkspace = workspaces.find((workspace) => workspace.id === assistantWorkspaceId) ?? null;
   // One collection discovers all paired machines; notifications select their exact durable owner.
   const personalCollection = usePersonalAssistants({
-    hosts: hosts.map((host) => ({ id: host.machine.id, name: host.machine.name, remote: true })),
+    hosts: hosts.map((host) => ({ id: host.machine.id, name: host.machine.name, remote: true,
+      transport: isPaired(host.machine) ? "paired" : undefined, tier: host.tier })),
     hostBackend: (id) => { const host = phoneHost(id); if (!host) throw new Error("That machine isn't paired with this phone."); return host.backend; },
     offlineHost: (id) => phoneHost(id)?.connection.get().status.kind !== "connected",
     open: tab === "agents" || tab === "tasks" || tab === "alfred", device: "phone",
+    onQueuedShares: (ids, status) => {
+      if (status === "return") reofferShares((_, id) => ids.includes(id));
+      else {
+        for (const id of ids) shownShareIds.current.add(id);
+        void shareDrafts.finish(ids);
+      }
+    },
     onOpen: (_ref, question) => {
       if (sameNotificationChoice(notificationTarget.current, question)) return;
       openAlfred();
@@ -2480,7 +2488,7 @@ export function PhoneApp() {
     void shareDrafts.clearDone();
     const freshPending: SharedNote[] = [];
     let tryAgain = false;
-    const known = (id: string) => shareDrafts.isDone(id) || shownShareIds.current.has(id) || shareUndoRef.current?.batchId === id;
+    const known = (id: string) => personalCollection.hasQueuedShare(id) || shareDrafts.isDone(id) || shownShareIds.current.has(id) || shareUndoRef.current?.batchId === id;
     for (const batch of batches) {
       if (known(batch.id) || loadingShareIds.current.has(batch.id)) continue;
       loadingShareIds.current.add(batch.id);
@@ -2497,7 +2505,7 @@ export function PhoneApp() {
       shownShareIds.current.add(batch.id);
       const to = shareDrafts.destination(batch.id, batch.assigned);
       if (to && putShareBack(loaded, to)) continue;
-      if (to) void shareDrafts.takeOut((item) => item.key === to.key);
+      if (to) void shareDrafts.takeOut((_, id) => id === batch.id);
       freshPending.push(shareDrafts.remaining(loaded));
     }
     if (freshPending.length) {
@@ -2510,7 +2518,7 @@ export function PhoneApp() {
     if (tryAgain) setTimeout(() => { void syncShareInboxRef.current(); }, 1500);
   };
   /** A thread, project or machine was removed: ask again where its unsent shares should go. */
-  const reofferShares = (gone: (to: ShareDestination) => boolean) => {
+  const reofferShares = (gone: (to: ShareDestination, id: string) => boolean) => {
     void shareDrafts.takeOut(gone).then((ids) => {
       if (!ids.length) return;
       for (const id of ids) { shownShareIds.current.delete(id); waitingAlfredShares.current.delete(id); }
@@ -4498,10 +4506,15 @@ export function PhoneApp() {
               monitors={[]} personal={personal ? {
                 ...personal,
                 send: async (...args) => {
-                  const result = await personal.send(...args);
                   const sent = personal.draftKey ? heldAlfredShares.current.get(personal.draftKey) : undefined;
+                  await personal.send(...args);
                   if (sent?.length) void shareDrafts.finish(sent);
-                  return result;
+                },
+                queueMessage: !personal.queueMessage ? undefined : async (text, design) => {
+                  const key = personal.draftKey;
+                  const sent = key ? heldAlfredShares.current.get(key) : undefined;
+                  await personal.queueMessage!(text, design, sent);
+                  if (key && sent && heldAlfredShares.current.get(key) === sent) heldAlfredShares.current.delete(key);
                 },
               } : personal}
               serverStatusByLane={{ personal: 'Use Connections for integrations; direct tool commands are unavailable here.' }}
@@ -4911,7 +4924,7 @@ export function PhoneApp() {
               const gone = machines.find((machine) => machine.id === id);
               const reachedAs = phoneHost(id)?.connection.get().status;
               const owners = discardAlfredTextDraftsForMachine(id, reachedAs?.kind === "connected" ? reachedAs.hostId : undefined);
-              personalCollection.forgetRoute(id, owners);
+              if (!personalCollection.forgetRoute(id, owners)) setNotice("Some Alfred messages couldn’t be removed from this phone. Check storage before pairing this machine again.");
               if (pairedRoute === id) setPairedEndpoint(null);
               if (gone && isPaired(gone) && gone.setup) {
                 if (gone.setup.kept) void ssh?.forget(signInId(gone.setup)).catch(() => {});
