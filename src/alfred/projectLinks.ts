@@ -47,7 +47,7 @@ export function projectResponse(snapshot: RemoteProjectSnapshot) {
   switch (snapshot.state) {
     case 'review': return { kind: 'requestChanges', label: 'Request changes' } as const;
     case 'question': return { kind: 'answer', label: 'Answer worker' } as const;
-    case 'running': case 'paused': return snapshot.threadId ? { kind: 'followUp', label: 'Send follow-up' } as const : undefined;
+    case 'running': return snapshot.threadId && snapshot.runId ? { kind: 'followUp', label: 'Request follow-up' } as const : undefined;
     default: return undefined;
   }
 }

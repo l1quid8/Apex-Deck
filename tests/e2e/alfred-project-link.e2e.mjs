@@ -9,7 +9,7 @@ import { verifiedCalls } from '../../desktop/verifiedCalls.mjs';
 import { candidates, checkBinding } from '../../desktop/projectBinding.mjs';
 import { createProjectBridge } from '../../desktop/projectBridge.mjs';
 
-test('paired Alfred proposal recovery keeps the exact project and starts each local worker once', { timeout: 90000 }, async t => {
+test('paired Alfred keeps the exact project and starts each approved attempt once across reconnects', { timeout: 90000 }, async t => {
   const f = await workspaceFixture(t, 'ap-proj');
   const marker = path.join(f.root, 'attempts');
   fs.writeFileSync(path.join(f.tools, 'claude'), `#!$NODE
@@ -25,8 +25,10 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
   if (frame.type !== 'user') return;
   const index = /Work on sample ([01])/.exec(frame.message.content)?.[1];
   if (!index || !line.includes('Selected evidence ' + index)) process.exit(32);
-  fs.appendFileSync($MARKER, index + '\\n');
+  const followUp = frame.message.content.includes('Add the tax line');
+  fs.appendFileSync($MARKER, (followUp ? 'follow-up' : index) + '\\n');
   console.log('{"type":"system","subtype":"init"}');
+  if (index === '1' && !followUp) return;
   fs.writeFileSync('project-result.txt', 'result ' + index);
   console.log('{"type":"result","subtype":"success","is_error":false,"result":"File ready","usage":{"input_tokens":10,"output_tokens":4}}');
 });
@@ -68,6 +70,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
       remote: async (_, request) => {
         if (request.kind === 'poll') return { kind: 'work', job: structuredClone(job) };
         assert.equal(request.kind, 'report'); assert.equal(request.revision, job.revision);
+        if (request.resolvedControl) { assert.equal(request.resolvedControl, job.pending.id); delete job.pending; }
         assert.equal(request.jobId, job.id); job.snapshot = request.snapshot; ++job.revision;
         return { kind: 'accepted' };
       },
@@ -87,6 +90,25 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     local = await open();
     link = structuredClone(link);
     const list = () => local.call('assistant_tasks_list', { owner: binding.owner, includeDiffs: true });
+    if (i === 1) {
+      await eventually('second project worker started', async () => {
+        await bridge.sync(link);
+        return job.snapshot.state === 'running' && fs.readFileSync(marker, 'utf8').includes('1\n');
+      });
+      const running = job.snapshot;
+      job.pending = { id: 'correction', control: { kind: 'followUp', text: 'Add the tax line' } };
+      ++job.revision;
+      assert.equal((await bridge.sync(link)).review, 'Stop current turn');
+      await bridge.sync(link, true);
+      local.close(); local = await open(); link = structuredClone(link);
+      const [stopped] = (await list()).tasks;
+      assert.equal(stopped.status, 'interrupted');
+      assert.equal(stopped.attempts.length, 1);
+      assert.equal(stopped.attempts[0].runId, running.runId);
+      assert.equal(stopped.executionThreadId, running.threadId);
+      assert.equal((await bridge.sync(link)).review, 'Send follow-up');
+      await bridge.sync(link, true);
+    }
     const ready = await eventually('review in selected project', async () => {
       await bridge.sync(link, true);
       const snapshot = await list();
@@ -96,10 +118,10 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
       if (task.status === 'failed') assert.fail(task.result);
       return job.snapshot.state === 'review' && task;
     });
-    assert.equal(writes, 1);
-    assert.equal(ready.attempts.length, 1);
+    assert.equal(writes, i === 1 ? 3 : 1);
+    assert.equal(ready.attempts.length, i === 1 ? 2 : 1);
     assert.equal(job.snapshot.threadId, ready.executionThreadId);
-    assert.equal(job.snapshot.runId, ready.attempts[0].runId);
+    assert.equal(job.snapshot.runId, ready.attempts.at(-1).runId);
     assert.equal(fs.existsSync(path.join(project.path, 'project-result.txt')), false);
     assert.match(ready.resultData.reviewDiff, /project-result.txt/);
     const done = await h.client.call('assistant_task_action', { taskId: id, owner: binding.owner, revision: ready.revision, action: 'accept' });
@@ -109,5 +131,5 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     assert.equal(job.snapshot.taskId, id);
     assert.equal(fs.readFileSync(path.join(project.path, 'project-result.txt'), 'utf8'), 'result ' + i);
   }
-  assert.equal(fs.readFileSync(marker, 'utf8'), '0\n1\n');
+  assert.equal(fs.readFileSync(marker, 'utf8'), '0\n1\nfollow-up\n');
 });

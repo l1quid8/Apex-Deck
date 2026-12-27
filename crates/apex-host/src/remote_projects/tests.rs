@@ -173,6 +173,31 @@ async fn project_request_requires_an_exact_verified_source_and_the_original_endp
 }
 
 #[tokio::test]
+async fn cancellation_supersedes_only_the_exact_pending_project_reply() {
+    let f = Fixture::new();
+    f.register().await;
+    f.call(f.request()).await.unwrap();
+    let job = f.work().await;
+    f.call(report_for(&job, question())).await.unwrap();
+    let job = f.work().await;
+    let answer = json!({"kind":"control","jobId":job["id"],"revision":job["revision"],"snapshot":question(),"control":{"kind":"answer","text":"300"}});
+    f.call(answer.clone()).await.unwrap();
+    let waiting = f.work().await;
+    let mut cancel = json!({"kind":"control","jobId":job["id"],"revision":job["revision"],"snapshot":question(),"control":{"kind":"cancel"}});
+    assert!(f.call(cancel.clone()).await.is_err());
+    cancel["revision"] = waiting["revision"].clone();
+    f.call(cancel.clone()).await.unwrap();
+    f.call(cancel).await.unwrap();
+    assert!(f.call(answer).await.is_err());
+    let active = f.work().await;
+    assert_eq!(active["pending"]["control"]["kind"], "cancel");
+    let mut late = report_for(&active, question());
+    late["resolvedControl"] = waiting["pending"]["id"].clone();
+    assert!(f.call(late).await.is_err());
+    assert_eq!(f.work().await, active);
+}
+
+#[tokio::test]
 async fn phone_answer_is_bound_to_the_waiting_job_and_an_ack_lost_across_restart_is_idempotent() {
     let mut f = Fixture::new();
     f.register().await;

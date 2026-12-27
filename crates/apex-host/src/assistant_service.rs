@@ -1978,15 +1978,42 @@ impl Host {
         let Some(entry) = self.assistant_tasks.execution(id).ok().flatten() else { return false };
         let current = self.assistant_tasks.get(&entry.task_id).ok().flatten()
             .is_some_and(|task| task.attempts.len() == attempts && task.attempts.last().is_some_and(|attempt| attempt.finished_at_ms.is_none()));
-        let run = self.assistant_runs.lock().unwrap().get(&entry.task_id).cloned();
-        if let (true, Some(run), Ok(handle)) = (current, run, self.handle(id)) {
-            // With no turn left to end, the attempt already has its result.
-            if handle.runtime.busy() {
-                run.steered.store(true, Ordering::SeqCst);
-                self.stop_turns(id, None);
-            }
-        }
+        if current { self.stop_for_steering(&entry.task_id, id); }
         true
+    }
+
+    fn stop_for_steering(&self, task_id: &str, thread: &str) -> bool {
+        let Some(run) = self.assistant_runs.lock().unwrap().get(task_id).cloned() else { return false };
+        let Ok(handle) = self.handle(thread) else { return false };
+        if !handle.runtime.busy() || run.steered.swap(true, Ordering::SeqCst) { return false; }
+        self.stop_turns(thread, None);
+        true
+    }
+
+    async fn steer_running_attempt(&self, task: &AssistantTask) -> Result<AssistantTask, String> {
+        let thread = task.execution_thread_id.as_deref().ok_or(TASK_CHANGED)?;
+        let attempt = task.attempts.last().filter(|a| a.finished_at_ms.is_none()).ok_or(TASK_CHANGED)?;
+        let read = || self.assistant_tasks.get(&task.id).map_err(|e| e.to_string())?.ok_or_else(|| TASK_CHANGED.to_owned());
+        {
+            let _lock = self.assistant_apply.lock().await;
+            let current = read()?;
+            if current.revision != task.revision || current.owner != task.owner || current.status != TaskStatus::Running
+                || current.execution_thread_id != task.execution_thread_id
+                || !current.attempts.last().is_some_and(|a| a.run_id == attempt.run_id && a.finished_at_ms.is_none()) {
+                return Err(TASK_CHANGED.into());
+            }
+            self.require_current_assignment(&current)?;
+            require_no_open_wait(&current, self.handle(thread)?.has_pending_human_waits())?;
+            if !self.stop_for_steering(&task.id, thread) { return Err(TASK_CHANGED.into()); }
+        }
+        self.wait_for_run_to_settle(&task.id).await?;
+        let stopped = read()?;
+        if stopped.owner != task.owner || stopped.execution_thread_id != task.execution_thread_id
+            || stopped.status != TaskStatus::Interrupted || stopped.result.as_deref() != Some(STEERED_RESULT)
+            || !stopped.attempts.last().is_some_and(|a| a.run_id == attempt.run_id && a.finished_at_ms.is_some()) {
+            return Err("Check the original job. The worker did not confirm this stop.".into());
+        }
+        Ok(stopped)
     }
 
     /// What the service did with a message the app is unsure about: null when it never arrived.
@@ -2117,7 +2144,7 @@ impl Host {
             return Err("Task ownership or revision is stale.".into());
         }
         if crate::assistant_tasks::is_deleted(&task) { return Err(crate::assistant_tasks::DELETED_TASK.into()); }
-        if matches!(input.action.as_str(), "approve" | "retry" | "continue" | "request_changes" | "resume" | "revise_startup") {
+        if matches!(input.action.as_str(), "approve" | "retry" | "continue" | "steer" | "request_changes" | "resume" | "revise_startup") {
             if let Some(lineage) = &task.lineage {
                 self.validate_delegated_task(lineage, true)?;
                 if input.action != "approve" && input.action != "revise_startup" { self.validate_delegated_worker_profiles(lineage, &self.delegated_worker_profiles(&task)?)?; }
@@ -2127,6 +2154,7 @@ impl Host {
             if input.action != "resume" && !cancelled_retry && task.control.desired_state != crate::assistant_tasks::DesiredState::Running { return Err("Resume this task before starting work.".into()); }
         }
         match input.action.as_str() {
+            "steer" => self.steer_running_attempt(&task).await,
             "revise_startup" => {
                 let _lock=self.assistant_apply.lock().await;
                 if !matches!(task.status,TaskStatus::NeedsYou|TaskStatus::Proposed) || !task.attempts.is_empty() || task.result_data.as_ref().is_none_or(|data|data["startup"].is_null() && !data["startupPreflight"].is_object()) {return Err("Only blocked startup before execution can receive a revised plan.".into());}
@@ -5486,6 +5514,27 @@ mod tests {
         let next = wait_for_attempt(&f, &task.id, 2);
         assert_eq!(next.status, TaskStatus::Running);
         assert!(saved_transcript(&f, &room).to_string().contains("Look at the header first."));
+    }
+
+    #[test]
+    fn reviewed_steering_stops_only_the_selected_running_attempt_without_starting_another() {
+        let f = fixture();
+        let (task, _) = hung_team(&f, "reviewed-steer", &["hung"]);
+        let task = saved_task(&f, &task);
+        let mut stale = task.clone();
+        stale.revision -= 1;
+        assert!(try_act_on(&f, &stale, "steer").is_err());
+        assert!(!f.host.assistant_runs.lock().unwrap()[&task.id].steered.load(Ordering::SeqCst));
+        let stopped = act_on(&f, &task, "steer");
+        assert_eq!(stopped.status, TaskStatus::Interrupted);
+        assert_eq!(stopped.attempts.len(), 1);
+        assert_eq!(stopped.attempts[0].run_id, task.attempts[0].run_id);
+        assert_eq!(stopped.execution_thread_id, task.execution_thread_id);
+        assert!(try_act_on(&f, &stopped, "steer").is_err());
+        post_to_team(&f, stopped.execution_thread_id.as_deref().unwrap(), "Check the totals.").unwrap();
+        let next = wait_for_attempt(&f, &task.id, 2);
+        assert!(try_act_on(&f, &task, "steer").is_err());
+        assert_eq!(saved_task(&f, &next).status, TaskStatus::Running);
     }
 
     #[test]

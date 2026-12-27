@@ -80,6 +80,9 @@ test('phone choices include only completed human turns in the current conversati
   assert.deepEqual(projectSources(data).requests,[]);
   assert.equal(projectResponse({state:'review'}).kind,'requestChanges');
   assert.equal(projectResponse({state:'question'}).kind,'answer');
+  assert.equal(projectResponse({state:'running',threadId:'thread',runId:'run'}).kind,'followUp');
+  assert.equal(projectResponse({state:'running',threadId:'thread'}),undefined);
+  assert.equal(projectResponse({state:'paused',threadId:'thread',runId:'run'}),undefined);
   assert.equal(projectResponse({state:'done'}),undefined);
 });
 
@@ -130,6 +133,96 @@ test('pending answers are reviewed against the same task, run, revision and ques
   task.status='running'; task.revision++;
   await bridge.sync(row,true);
   assert.equal(item.snapshot.state,'running'); assert.equal(writes,1);
+});
+
+async function steering(t, mode) {
+  const { f, item, task, row } = await pendingAnswer(t);
+  const steps = [], approvals = [];
+  if (mode === 'complex') task.resultData.pendingQuestions[0].questions[0].multi_select = true;
+  else { task.status = 'running'; task.resultData = {}; }
+  item.snapshot = taskStatus(task, row.binding);
+  item.pending = {id:'follow', control:{kind:'followUp', text:'Check the amended quote.'}};
+  let saved = row, connected = true;
+  const home = { ...f.local, async call(cmd, args, prepare, guard) {
+    if (cmd !== 'assistant_task_action') return f.local.call(cmd, args);
+    await prepare({cmd,args}); guard();
+    assert.equal(args.revision,task.revision);
+    steps.push(args.action);
+    if (mode === 'old') throw Object.assign(new Error('unsupported'),{refused:true});
+    task.revision++;
+    if (args.action === 'steer') {
+      assert.equal(args.text,undefined);
+      task.status = 'interrupted';
+      task.attempts[0].finishedAtMs = 100;
+      if (mode === 'lost') throw new Error('lost stop acknowledgment');
+    } else if (args.action === 'continue') {
+      assert.equal(args.text,'Check the amended quote.');
+      task.status = 'running';
+      task.attempts.push({runId:'next'});
+    } else {
+      assert.equal(args.action,'cancel');
+      task.status = 'cancelled';
+    }
+    return structuredClone(task);
+  } };
+  const bridge = createProjectBridge({
+    read: () => saved, save: next => { saved = next; }, local: async () => home, connected: () => connected,
+    authorize: async frame => frame, confirm: async ({action}) => { approvals.push(action.label); return 'accept'; },
+    remote: async (_, request) => {
+      if (request.kind === 'poll') return {kind:'work',job:structuredClone(item)};
+      assert.equal(request.kind,'report');
+      if (item.pending) { assert.equal(request.resolvedControl,item.pending.id); delete item.pending; }
+      item.snapshot = request.snapshot; item.revision++;
+      return {kind:'accepted'};
+    },
+  });
+  return { steps, approvals, item, task, online: value => { connected = value; },
+    restore: () => { saved = structuredClone(saved); }, sync: review => bridge.sync(saved,review) };
+}
+
+test('a running project needs a reviewed stop, its exact receipt and a new local approval before sending a follow-up', async t => {
+  const f = await steering(t);
+  assert.equal((await f.sync()).review,'Stop current turn');
+  await f.sync(true);
+  f.restore();
+  assert.equal((await f.sync()).review,'Send follow-up');
+  f.online(false);
+  await assert.rejects(f.sync(true), /changed/);
+  assert.deepEqual(f.steps,['steer']);
+  f.online(true);
+  await f.sync(true);
+  await f.sync();
+  assert.deepEqual(f.approvals,['Stop current turn','Send follow-up']);
+  assert.deepEqual(f.steps,['steer','continue']);
+  assert.equal(f.item.snapshot.runId,'next');
+  assert.equal(f.item.pending,undefined);
+});
+
+test('unsupported, changed, unconfirmed and complex worker waits release the pending response without replaying it', async t => {
+  for (const mode of ['old','changed','lost','complex']) {
+    const f = await steering(t,mode);
+    if (mode === 'lost') await assert.rejects(f.sync(true), /lost stop/);
+    else await f.sync(true);
+    if (mode === 'changed') f.task.revision++;
+    f.restore();
+    for (let i=0;i<3;i++) await f.sync(true);
+    assert.equal(f.item.pending,undefined);
+    assert.deepEqual(f.steps,mode === 'complex' ? [] : ['steer']);
+    assert.ok(f.item.snapshot.summary);
+  }
+});
+
+test('cancelling after the stop never replays the old response or dispatches a replacement worker', async t => {
+  const f = await steering(t);
+  await f.sync(true);
+  f.item.pending = {id:'cancel',control:{kind:'cancel'}};
+  f.item.revision++;
+  assert.equal((await f.sync()).review,'Cancel this job');
+  await f.sync(true);
+  await f.sync();
+  assert.deepEqual(f.steps,['steer','cancel']);
+  assert.equal(f.item.snapshot.state,'cancelled');
+  assert.equal(f.item.pending,undefined);
 });
 
 test('only the current full paired route forwards a project request, never the background service command', async () => {

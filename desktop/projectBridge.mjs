@@ -48,11 +48,11 @@ export function taskStatus(task, binding) {
   return view;
 }
 
-function reviewAction(job, task, status) {
+function reviewAction(job, task, status, stopped) {
   const bound = { owner: task.owner, taskId: task.id, revision: task.revision };
   const act = (action, label, more = {}) => ({ cmd: 'assistant_task_action', args: { ...bound, action, ...more }, label });
   if (!job.pending && status.state === 'proposed') return act('approve', 'Approve and start', { destination: task.destination, mode: task.mode });
-  if (!job.pending || !sameTarget(job.snapshot, status)) return null;
+  if (!job.pending || (!stopped && !sameTarget(job.snapshot, status))) return null;
   const { kind, text: raw } = job.pending.control;
   const text = present(raw) ? remoteText(raw, job.pending.id, []) : raw;
   if (kind === 'cancel') return act('cancel', 'Cancel this job');
@@ -61,7 +61,12 @@ function reviewAction(job, task, status) {
     return { cmd: 'room_answer', args: { id: status.threadId, request: status.questionId, answers: [[text]] }, label: 'Send answer' };
   }
   if (kind === 'requestChanges' && status.state === 'review') return act('request_changes', 'Request changes', { text });
-  if (kind === 'followUp' && ['paused', 'running'].includes(status.state) && status.threadId) return act('continue', 'Send follow-up', { text });
+  if (kind === 'followUp' && status.threadId && status.runId) {
+    if (stopped) return act('continue', 'Send follow-up', { text });
+    if (status.state === 'running' && task.status === 'running' && !task.attempts.at(-1)?.finishedAtMs &&
+        !task.resultData?.pendingApprovals?.length && !task.resultData?.pendingQuestions?.length &&
+        !['cancelled', 'paused'].includes(task.desiredState)) return act('steer', 'Stop current turn');
+  }
   return null;
 }
 
@@ -92,6 +97,12 @@ export function createProjectBridge({ read, save, connected, local, remote, auth
       if (receipt.kind !== 'accepted') throw changed();
     }
     return { state: snapshot.state, summary: snapshot.summary };
+  }
+  async function release(link, job, status, summary) {
+    const keep = ['question','review','done'].includes(status.state) && status.summary;
+    const result = await report(link, job, keep ? status : { ...status, summary }, job.pending.id);
+    if (link.receipt.action) persist(link, { receipt: { ...link.receipt, action: null } });
+    return result;
   }
   async function sync(link, review = false) {
     guard(link);
@@ -127,7 +138,13 @@ export function createProjectBridge({ read, save, connected, local, remote, auth
     }
     let status = taskStatus(task, link.binding);
     const held = link.receipt.action;
-    if (held) {
+    const cancelling = job.pending?.control.kind === 'cancel' && held?.controlId !== job.pending.id;
+    const stopped = job.pending && held?.stopped && sameTarget(held.before, job.snapshot) && sameTarget(held.stopped, status) &&
+      task.status === 'interrupted' && (cancelling || (held.controlId === job.pending?.id && same(held.steer, job.pending.control)));
+    if (held && !stopped && !cancelling) {
+      if (held.steer && job.pending) {
+        return release(link, job, status, 'The stop wasn’t confirmed for this turn. Check the project computer. No follow-up was sent.');
+      }
       const moved = !sameTarget(status, held.before);
       if (!moved && !held.accepted) {
         status = { ...status, state: 'uncertain', summary: 'The computer did not confirm this action. Inspect the original job before continuing.' };
@@ -142,42 +159,60 @@ export function createProjectBridge({ read, save, connected, local, remote, auth
       if (moved || held.accepted) persist(link, { receipt: { ...link.receipt, action: null } });
       return result;
     }
-    if (job.pending && !sameTarget(job.snapshot, status)) {
-      return report(link, job, { ...status, summary: 'The local job changed. Check its latest status before responding again.' }, job.pending.id);
+    if (job.pending && !stopped && !sameTarget(job.snapshot, status)) {
+      return release(link, job, status, 'The local job changed. Check its latest status before responding again.');
     }
-    const action = reviewAction(job, task, status);
+    const action = reviewAction(job, task, status, stopped);
     if (job.pending && !action) {
-      return report(link, job, { ...status, summary: 'This step needs attention in the original project.' }, job.pending.id);
+      return release(link, job, status, 'This step needs attention in the original project.');
     }
-    const result = await report(link, job, status);
+    if (!job.pending && status.state === 'running' && sameTarget(status, job.snapshot) && !status.summary && job.snapshot.summary) {
+      status.summary = job.snapshot.summary;
+    }
+    const result = job.pending ? { state: status.state, summary: stopped ? 'The current turn stopped. Review the next step here.' : status.summary }
+      : await report(link, job, status);
     if (!action) return result;
     const detail = { ...result, review: action.label, text: job.pending?.control.text ?? job.request };
-    if (!review || !same(status, job.snapshot)) return detail;
+    if (!review || (!job.pending && !same(status, job.snapshot))) return detail;
     const approved = await confirm({ link, job, task, action, status });
     guard(link);
     if (approved === 'decline' && job.pending) {
-      return report(link, job, { ...status, summary: 'This response was declined on the original computer.' }, job.pending.id);
+      return release(link, job, status, 'This response was declined on the original computer.');
     }
     if (approved !== 'accept') return detail;
     const now = await checkBinding(call, link.binding);
     guard(link);
     const verified = findTask(link.receipt, now.snapshot);
     const latest = taskStatus(verified, link.binding);
-    if (!same(status, latest) || !same(action, reviewAction(job, verified, latest))) throw changed();
+    if (!same(status, latest) || !same(action, reviewAction(job, verified, latest, stopped))) throw changed();
     await current(link, job);
-    const mutation = { before: status, controlId: job.pending?.id, accepted: false };
+    let mutation = { before: status, controlId: job.pending?.id, accepted: false };
+    if (action.args.action === 'steer') mutation.steer = job.pending.control;
     link = persist(link, { receipt: { ...link.receipt, action: mutation } });
     try {
-      await call.call(action.cmd, action.args, async frame => {
+      const response = await call.call(action.cmd, action.args, async frame => {
         const authorized = await authorize(frame);
         await current(link, job);
         return authorized;
       }, () => guard(link));
+      if (mutation.steer) {
+        guard(link);
+        const receipt = validateTask(link.receipt, response);
+        const settled = taskStatus(receipt, link.binding);
+        if (receipt.status !== 'interrupted' || settled.taskId !== status.taskId || settled.threadId !== status.threadId ||
+            settled.runId !== status.runId || settled.taskRevision <= status.taskRevision ||
+            !receipt.attempts.at(-1)?.finishedAtMs) throw changed();
+        mutation = { ...mutation, stopped: settled };
+      }
     } catch (error) {
+      if (error.refused && job.pending) {
+        return release(link, job, status, 'The project computer refused this request. Check its status and version before trying again.');
+      }
       if (error.refused) persist(link, { receipt: { ...link.receipt, action: null } });
       throw error;
     }
     persist(link, { receipt: { ...link.receipt, action: { ...mutation, accepted: true } } });
+    if (mutation.stopped) return { state: 'paused', summary: 'The current turn stopped. Review your follow-up here.', review: 'Send follow-up', text: job.pending.control.text };
     return { state: 'submitted', summary: 'Waiting for confirmation from the original project.' };
   }
   return { sync };

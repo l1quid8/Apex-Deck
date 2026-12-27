@@ -463,6 +463,18 @@ export class PersonalAssistantsCollection {
       };
     }, () => this.emit());
   }
+  private followReply(row: Row, eventId: string, requestId: string) {
+    const { routeHostId, route, epoch } = row;
+    const observer = this.observers.get(routeHostId);
+    if (observer?.route !== route) return;
+    const key = assistantIdentityKey(row.ref);
+    observer.followReply(() => {
+      const current = this.rows.get(key);
+      if (!this.options.open || current?.epoch !== epoch || current.assistant.archivedAt != null || this.offline(current)) return false;
+      const event = current.assistant.events?.find(e => e.id === eventId && e.requestId === requestId);
+      return event?.source?.kind === "human" && (event.state === "received" || event.state === "processing");
+    });
+  }
   private captured(ref: AssistantRef, allowArchived=false) {
     const key = assistantIdentityKey(ref), row = this.rows.get(key);
     if (!row || (!allowArchived && row.assistant.archivedAt!=null)) return null;
@@ -487,6 +499,9 @@ export class PersonalAssistantsCollection {
           this.outbox.reconcile(assistant);
           this.choose();
           this.emit();
+        }
+        if (result.eventId && (request[0] === "personal_send" || request[0] === "personal_send_checked")) {
+          this.followReply(current, result.eventId, request[1].requestId);
         }
       }
       return result;

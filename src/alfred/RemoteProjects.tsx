@@ -21,11 +21,15 @@ function Job({ job, grant, busy, send }: { job: LinkedJob; grant?: SharedProject
     {status.taskId && <details><summary>Job details</summary><p>Job {status.taskId} · revision {status.taskRevision}</p>
       {status.threadId && <p>Thread {status.threadId}</p>}{status.runId && <p>Run {status.runId}</p>}
     </details>}
-    {job.pending ? <p role="status">Response saved. Waiting for the original computer to confirm.</p> : activeJob(job) && grant && <>
-      {response && <label>{response.label}<textarea value={text} disabled={busy} rows={3} onChange={event => setText(event.target.value)} /></label>}
-      {response && <small>Confirm this response on the project computer before the worker receives it.</small>}
+    {job.pending && <p role="status">Response saved. Waiting for the original computer to confirm.</p>}
+    {activeJob(job) && grant && <>
+      {!job.pending && response && <label>{response.label}<textarea value={text} disabled={busy} rows={3} onChange={event => setText(event.target.value)} /></label>}
+      {!job.pending && response && <small>{response.kind === 'followUp'
+        ? 'On the project computer, confirm stopping the current turn, then review and send your follow-up.'
+        : 'Confirm this response on the project computer before the worker receives it.'}</small>}
+      {confirmCancel && job.pending && <small>Requesting cancellation replaces the pending response. It won’t undo work already started.</small>}
       <div className="arp-row">
-        {response && <button type="button" className="primary" disabled={busy || !text.trim()} onClick={() => void control({ kind: response.kind, text: text.trim() })}>{response.label}</button>}
+        {!job.pending && response && <button type="button" className="primary" disabled={busy || !text.trim()} onClick={() => void control({ kind: response.kind, text: text.trim() })}>{response.label}</button>}
         {confirmCancel ? <>
           <button type="button" disabled={busy} onClick={() => void control({ kind: 'cancel' })}>Request cancellation</button>
           <button type="button" disabled={busy} onClick={() => setConfirmCancel(false)}>Keep working</button>

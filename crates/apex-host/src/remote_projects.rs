@@ -477,19 +477,20 @@ fn control(
     }
     if job.revision != revision
         || job.snapshot != snapshot
-        || job.pending.is_some()
+        || (job.pending.is_some() && receipt.control != Control::Cancel)
         || snapshot.state.terminal()
     {
         return Err("This project task changed. Review its latest status first.".into());
     }
     match &receipt.control {
+        Control::Cancel if job.pending.as_ref().is_some_and(|p| p.control == Control::Cancel) => return Ok(()),
         Control::Cancel => (),
         Control::Answer { text } if snapshot.state == State::Question && valid_note(text) => (),
         Control::RequestChanges { text } if snapshot.state == State::Review && valid_note(text) => {
             ()
         }
         Control::FollowUp { text }
-            if matches!(snapshot.state, State::Paused | State::Running) && valid_note(text) =>
+            if snapshot.state == State::Running && snapshot.thread_id.is_some() && snapshot.run_id.is_some() && valid_note(text) =>
         {
             ()
         }
