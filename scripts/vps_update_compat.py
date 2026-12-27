@@ -93,7 +93,10 @@ def _fixed_shape(text):
 # Reviewed native routes include the recorded jail verdict, the confined phone
 # entry point and the raw socket receipt gate. Never inject the legacy bypass
 # into a release with this admission architecture.
-NATIVE_PAIRED_ROUTE = "0ab8298d292308d4aad9231658dd87655b1e8e52a462957e37df2f0af0353702"
+NATIVE_PAIRED_ROUTES = {
+    "0ab8298d292308d4aad9231658dd87655b1e8e52a462957e37df2f0af0353702",
+    "a2c878a5c68ea03a94d15820ed489c6828ccc15ad4779ad552b10f3171d6da2b",
+}
 NATIVE_PAIRED_DECODER = "5e1fed9f8a50502738e89e1cb5fbecb9efa7b92af60dff71dfb035558acbaf2c"
 NATIVE_REGIONS = (
     ("pub fn local_linux_cli_surface(", "fn reply<T:", {
@@ -132,7 +135,7 @@ NATIVE_REGIONS = (
         # Refusal only; it is PROTECTED like its siblings, so the receipt gate
         # and paired-device admission are unchanged.
         "45aa405b5a9ffb173a5398f4e2b8bbc47c6bdbb7fb52e9d7dd5ec179394fdbb4",
-        NATIVE_PAIRED_ROUTE,
+        *NATIVE_PAIRED_ROUTES,
     }),
 )
 
@@ -151,7 +154,7 @@ def prepare_source(source_root: Path, *, native_only: bool = False) -> dict:
             digest = _digest(original[_one(original, begin):_one(original, end)])
             if digest not in accepted:
                 raise CompatibilityError("Unsupported native Linux admission routing")
-            if digest == NATIVE_PAIRED_ROUTE:
+            if digest in NATIVE_PAIRED_ROUTES:
                 start = _one(original, "    fn from_device_json(")
                 stop = _one(original, "    /// How the host admits this command.")
                 if _digest(original[start:stop]) != NATIVE_PAIRED_DECODER:
