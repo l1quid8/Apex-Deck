@@ -539,7 +539,9 @@ impl crate::Host {
         }
         let naming = draft.missing == HandoffSlot::Thread && draft.destination.as_ref().is_some_and(|d| d.new_thread && d.new_thread_title.is_none());
         let text = language::authored_words(text);
-        let title = if naming && !intent::requests_work(text) && !intent::confirms(text) {
+        let agents = choices.agent_names();
+        let title = if naming && !intent::requests_work(text) && !intent::confirms(text)
+            && (language::title_value(text).is_some() || intent::named_workers(text, &agents, false).is_empty()) {
             language::literal_title(text)
         } else { None };
         if intent::clearly_not_work(text) && !(title.is_some() && language::title_value(text).is_some()) {
@@ -591,7 +593,6 @@ impl crate::Host {
             changed = true;
         }
         let bare = matches!(draft.missing, HandoffSlot::Workers | HandoffSlot::Confirm);
-        let agents = choices.agent_names();
         let mut named = intent::named_workers(&route, &agents, bare);
         if !named.is_empty() && !language::clear_assignment(&route, &agents)
             && !(intent::requests_work(&route) && intent::named_workers(&route, &agents, false) == named) {

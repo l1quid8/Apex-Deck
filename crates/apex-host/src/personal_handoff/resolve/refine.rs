@@ -59,12 +59,14 @@ impl Choices {
                 }
             }
         }
-        let d = next.destination.get_or_insert(TaskDestination {
+        let empty = TaskDestination {
             thread_id: None,
             new_thread: false,
             new_thread_title: None,
             workers: vec![],
-        });
+        };
+        let mut destination = next.destination.take().unwrap_or_else(|| empty.clone());
+        let d = &mut destination;
         if let Some(id) = update.thread_id {
             if update.new_thread == Some(true) || update.new_thread_title.is_some() {
                 return None;
@@ -102,6 +104,9 @@ impl Choices {
                 }
             }
             d.workers = ids;
+        }
+        if destination != empty || current.destination.is_some() {
+            next.destination = Some(destination);
         }
         if update.read_only == Some(true) {
             next.mode = TaskMode::ReadOnly;

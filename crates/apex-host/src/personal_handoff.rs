@@ -110,7 +110,7 @@ pub struct ThreadChoice {pub id:String, pub title:String}
 pub struct WorkerChoice {pub id:String, pub name:String}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all="camelCase")]
-pub struct HandoffQuestion {pub question_id:String,pub question_revision:u64,pub run_id:String,pub worker_id:String,pub worker_name:String,pub text:String,pub can_continue:bool}
+pub struct HandoffQuestion {pub question_id:String,pub question_revision:u64,pub run_id:String,#[serde(default)]pub worker_id:String,pub worker_name:String,pub text:String,pub can_continue:bool}
 
 /// Selection payload for personal_handoff_select.
 #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1281,6 +1281,7 @@ mod host_integration_tests {
         let task=host.assistant_tasks.bind_execution(&task.id,task.revision,&task.owner,"execution".into(),TaskMode::ReadOnly,task.result_data.clone()).unwrap();
         let (task,run)=host.assistant_tasks.begin_attempt(&task.id,task.revision,&task.owner).unwrap();
         let handle=host.handle("execution").unwrap();*handle.task_run_id.lock().unwrap()=Some(run);
+        host.room_event("execution",apex_core::RoomEvent::TurnStarted { id:apex_core::ParticipantId::new("worker") });
         let (question,answer)=handle.test_approvals().open_question_for(apex_core::ParticipantId::new("worker"));
         host.room_event("execution",apex_core::RoomEvent::QuestionRequested{id:apex_core::ParticipantId::new("worker"),request:question.clone(),questions:vec![apex_core::Question{header:"Continue".into(),question:"Should I keep going?".into(),multi_select:false,options:vec![apex_core::QuestionOption{label:"Keep going".into(),description:String::new()},apex_core::QuestionOption{label:"Stop here".into(),description:String::new()}]}]});
         let task=host.assistant_tasks.get(&task.id).unwrap().unwrap();
@@ -1382,9 +1383,6 @@ mod host_integration_tests {
             a.events.last_mut().unwrap().state = EventState::Processing;
             Ok(())
         }).unwrap();
-        if tool == "room.stop" {
-            host.room_event("execution",apex_core::RoomEvent::TurnStarted { id:apex_core::ParticipantId::new("worker") });
-        }
         let prompt = host.propose_model_handoff_control("a", &source, tool, &["execution".into(), "worker".into()]).unwrap().unwrap();
         let text = if tool == "room.stop" { "stop this worker" } else { "continue this worker" };
         assert!(prompt.contains("Saved Worker") && prompt.ends_with('?'), "{prompt}");
@@ -1457,7 +1455,10 @@ mod host_integration_tests {
     #[tokio::test]
     async fn an_idle_or_unknown_participant_never_becomes_a_whole_job_stop() {
         let (host, root, task) = fixture();
-        let (before, _, mut receiver) = waiting_question(&host, task);
+        let (task, _, mut receiver) = waiting_question(&host, task);
+        host.room_event("execution",apex_core::RoomEvent::ParticipantIdle {id:apex_core::ParticipantId::new("worker")});
+        assert!(!host.handle("execution").unwrap().participant_active("worker"));
+        let before=host.assistant_tasks.get(&task.id).unwrap().unwrap();
         let id = host.personal_send("a","phone:unknown", "stop that one").unwrap().event_id;
         let reply = host.propose_model_handoff_control("a",&id,"room.stop",&["execution".into(),"someone-else".into()]).unwrap().unwrap();
         assert!(reply.contains("Which one"));

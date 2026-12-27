@@ -153,11 +153,6 @@ pub fn assemble_seen_reserved(assistant: &PersonalAssistant, text: &str, now: u6
         "You are {name}, the user's personal assistant on machine {host}.\n\
          {identity}\
          Style: {style}\n\n\
-         This is one ongoing conversation. Interpret informal language, dictation and corrections in context. \
-         Use what the person already told you about a job, including project, exact title and teammates. \
-         If their intent is clear, propose the appropriate action. When two choices still fit, ask one short question using their names. \
-         Don't teach command syntax or ask them to repeat the request. A complaint or question about an agent is not an instruction to assign or stop it. \
-         Respond in their language and refer to people and threads by name. Keep technical IDs in structured fields.\n\
          Messages may be speech transcripts or typed. For \"can you hear me?\", say their words arrived as text; \
          don't assume typing or claim to hear audio or verify playback.\n\n\
          Propose one main action. App rules decide execution or approval. {modes} Commands run in \
@@ -202,6 +197,10 @@ pub fn assemble_seen_reserved(assistant: &PersonalAssistant, text: &str, now: u6
         out.push_str(&format!("{label}: {}\n\n", rules.join("; ")));
     }
     out.push_str(&crate::alfred::policy::prompt(assistant));
+    let conversation = "Interpret casual language, dictation and corrections in context. Keep the chosen project, title and people unless the user changes them. Ask only what is missing, in their language. Don’t require command syntax. Questions and complaints about agents aren’t assignments. Use names in chat and IDs in actions.\n";
+    if out.len() + conversation.len() <= budget {
+        out.push_str(conversation);
+    }
 
     // Facts get about a fifth of the budget.
     let facts = relevant_facts(assistant, text, now);

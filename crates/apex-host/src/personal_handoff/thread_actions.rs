@@ -257,7 +257,17 @@ impl Host {
     pub(crate) fn worker_thread_context(&self, assistant: &PersonalAssistant) -> String {
         let mut entries = self.assistant_tasks.list_executions(None);
         entries.retain(|entry| !entry.is_tombstoned());
-        if entries.is_empty() || !permitted(assistant, rooms::ADD) {
+        if entries.is_empty()
+            || ![
+                rooms::ADD,
+                rooms::REMOVE,
+                rooms::TRASH,
+                rooms::RESTORE,
+                rooms::STOP,
+            ]
+            .into_iter()
+            .any(|tool| permitted(assistant, tool))
+        {
             return String::new();
         }
         let Ok(catalog) = Catalog::new(self, assistant) else {
