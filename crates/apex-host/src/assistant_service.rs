@@ -4,6 +4,7 @@
 //! session snapshots remain owned by the chat host.
 mod worker_display;
 mod worker_threads;
+pub(crate) use worker_threads::ThreadRecipients;
 
 use crate::{
     assistant_conversation::{
@@ -1508,7 +1509,7 @@ impl Host {
         require_current_execution_thread(&task, id)
             .and_then(|()| self.require_current_assignment(&task))
             .and_then(|()| require_no_open_wait(&task, live_wait))
-            .and_then(|()| self.thread_teammates(&task, id, std::slice::from_ref(bot), true).map(drop))
+            .and_then(|()| self.thread_recipients(&task, id, std::slice::from_ref(bot), true).map(drop))
             .and_then(|()| self.require_task_operation_stopped(&task.id))
             .and_then(|()| self.validate_delegated_attempt(&task))
             // `begin_attempt` refuses these after the delegation checks.
@@ -1681,7 +1682,7 @@ impl Host {
             return Err("This task has no authorized worker to continue.".into());
         }
         if selected != run.recipients { return Err(TASK_CHANGED.into()); }
-        let teammates = self.thread_teammates(&task, id, &selected, typed_here)?;
+        let recipients = self.thread_recipients(&task, id, &selected, typed_here)?;
         self.recover_worker_cleanup(id)?;
         self.recover_task_operations(&task.id)?;
         let mut content = text.clone()
@@ -1745,7 +1746,7 @@ impl Host {
         let journal = if reopening { SettledJournal::set_aside(&task)? } else { None };
         // One save holds the whole step, so whatever refuses it leaves the job
         // stopped, finished or ready for review, as it was.
-        let (next, run_id) = self.begin_thread_attempt(&task, reopening, typed_here, &teammates, |data| {
+        let (next, run_id) = self.begin_thread_attempt(&task, reopening, typed_here, recipients, |data| {
             if let Some(baseline) = baseline { data["attemptBaselineSnapshot"] = json!(baseline); }
             data["leaseHeld"] = json!(task.mode == TaskMode::InPlace);
             if over {

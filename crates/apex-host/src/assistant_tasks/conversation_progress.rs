@@ -29,12 +29,13 @@ pub struct TaskConversationEvent {
 }
 fn bounded(text: &str) -> String { text.chars().take(240).collect() }
 fn project_event(task: &mut AssistantTask, run: &str, event: &RoomEvent, seq: u64, at: u64) -> bool {
-    if task.attempts.last().is_none_or(|a| a.run_id != run || a.finished_at_ms.is_some())
-        || !matches!(task.status,TaskStatus::Running|TaskStatus::NeedsYou) { return false; }
+    let Some(attempt) = task.attempts.last().filter(|a| a.run_id == run && a.finished_at_ms.is_none()) else { return false };
+    if !matches!(task.status,TaskStatus::Running|TaskStatus::NeedsYou) { return false; }
+    let recipients = attempt.recipients(task);
     // Answers are host observations for every selected worker. They must not
     // overwrite the lead's checklist or be inferred from a worker's report.
     if let RoomEvent::QuestionResolved { id, request, end, answers } = event {
-        if !task.workers.iter().any(|worker| worker == id.as_str()) { return false; }
+        if !recipients.iter().any(|worker| worker.id == id.as_str()) { return false; }
         let event_id = format!("{run}:{seq}:question_resolved");
         if task.conversation_events.iter().any(|e| e.id == event_id) { return false; }
         let text = match end {
@@ -57,7 +58,7 @@ fn project_event(task: &mut AssistantTask, run: &str, event: &RoomEvent, seq: u6
     };
     // Project only the designated lead's checklist/activity. Peer events can be
     // inspected in the execution thread; they cannot overwrite the lead.
-    if task.workers.first().is_none_or(|lead| lead != id.as_str()) { return false; }
+    if recipients.first().is_none_or(|lead| lead.id != id.as_str()) { return false; }
     if task.conversation_progress.as_ref().is_some_and(|p| p.run_id==run && p.source_sequence>=seq) { return false; }
     let p=task.conversation_progress.get_or_insert_with(||TaskConversationProgress {
         task_id:task.id.clone(),run_id:run.into(),participant_id:id.to_string(),observed_at_ms:at,
@@ -92,7 +93,7 @@ pub(super) fn append_result(task: &mut AssistantTask, run: &str) {
         TaskStatus::NeedsYou=>"Waiting for you",
         _=>"Run interrupted",
     };
-    task.conversation_events.push(TaskConversationEvent {id,task_id:task.id.clone(),run_id:run.into(),worker_id:task.workers.first().cloned().unwrap_or_default(),at_ms:attempt.finished_at_ms.unwrap_or(0),kind:"result".into(),text:text.into()});
+    task.conversation_events.push(TaskConversationEvent {id,task_id:task.id.clone(),run_id:run.into(),worker_id:attempt.recipients(task).first().map(|worker|worker.id.clone()).unwrap_or_default(),at_ms:attempt.finished_at_ms.unwrap_or(0),kind:"result".into(),text:text.into()});
     if task.conversation_events.len()>128 {task.conversation_events.remove(0);}
 }
 
@@ -113,7 +114,7 @@ mod tests {
         let mut document = Document::default();
         let mut task = make_task(&mut document, TaskOwner {workspace_id:"w".into(),cwd:"/repo".into(),host_id:"h".into(),conversation_id:"c".into()}, None, TaskOrigin::Proposal, "work".into(), "work".into(), TaskStatus::Running);
         task.workers=vec!["lead".into(),"peer".into()];
-        task.attempts.push(TaskAttempt {result:None,number:1,run_id:"current".into(),status:TaskStatus::Running,started_at_ms:1,finished_at_ms:None,review_revision:None,usage:None});
+        task.attempts.push(TaskAttempt {recipients:vec![],result:None,number:1,run_id:"current".into(),status:TaskStatus::Running,started_at_ms:1,finished_at_ms:None,review_revision:None,usage:None});
         task
     }
     fn todo(worker: &str, status: TodoStatus) -> RoomEvent {

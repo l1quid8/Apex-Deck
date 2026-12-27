@@ -12,6 +12,11 @@ const LINKED: &str = "This linked project uses the agent approved on the origina
 const ORIGINAL: &str = "An original agent can leave a new thread once its job is finished or cancelled and no requests remain.";
 const LEFT: &str = "A selected agent has left this thread. Choose an agent who’s still here.";
 
+pub(crate) struct ThreadRecipients {
+    pub(crate) selected: Vec<crate::assistant_tasks::AttemptRecipient>,
+    pub(crate) teammates: Vec<ParticipantConfig>,
+}
+
 impl AssistantTask {
     pub(crate) fn can_remove_original_worker(&self) -> bool {
         self.allows_retired_workers()
@@ -328,17 +333,18 @@ impl Host {
         Ok(())
     }
 
-    pub(super) fn thread_teammates(
+    pub(super) fn thread_recipients(
         &self,
         task: &AssistantTask,
         thread: &str,
         targets: &[ParticipantId],
         direct: bool,
-    ) -> Result<Vec<ParticipantConfig>, String> {
-        let extra = {
+    ) -> Result<ThreadRecipients, String> {
+        let mut selected = Vec::with_capacity(targets.len());
+        let mut teammates = Vec::new();
+        {
             let handle = self.handle(thread)?;
             let saved = handle.checkpoint.lock().unwrap();
-            let mut extra = Vec::new();
             for target in targets {
                 let original = task.workers.iter().any(|id| id == target.as_str());
                 if !original && !direct {
@@ -351,16 +357,16 @@ impl Host {
                     .find(|p| p.id == *target)
                     .ok_or(if original { LEFT } else { UNSELECTED })?;
                 task.check_worker_access(profile)?;
+                selected.push(profile.into());
                 if !original {
-                    extra.push(profile.clone());
+                    teammates.push(profile.clone());
                 }
             }
-            extra
-        };
-        for profile in &extra {
+        }
+        for profile in &teammates {
             self.check_teammate(task, profile)?;
         }
-        Ok(extra)
+        Ok(ThreadRecipients { selected, teammates })
     }
 
     pub(crate) fn stop_worker_in_attempt(

@@ -144,6 +144,8 @@ pub fn budget_pause_text(result_data: Option<&serde_json::Value>, usage: Option<
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskAttempt {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipients: Vec<AttemptRecipient>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
     pub number: u64,
@@ -153,6 +155,42 @@ pub struct TaskAttempt {
     pub finished_at_ms: Option<u64>,
     pub review_revision: Option<u64>,
     pub usage: Option<TaskUsage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttemptRecipient {
+    pub id: String,
+    pub name: String,
+}
+
+impl From<&apex_core::ParticipantConfig> for AttemptRecipient {
+    fn from(profile: &apex_core::ParticipantConfig) -> Self {
+        Self { id: profile.id.to_string(), name: profile.display_name.clone() }
+    }
+}
+
+impl TaskAttempt {
+    pub(crate) fn recipients(&self, job: &AssistantTask) -> std::borrow::Cow<'_, [AttemptRecipient]> {
+        if self.recipients.is_empty() {
+            std::borrow::Cow::Owned(job.original_recipients())
+        } else {
+            std::borrow::Cow::Borrowed(&self.recipients)
+        }
+    }
+}
+
+impl AssistantTask {
+    fn original_recipients(&self) -> Vec<AttemptRecipient> {
+        let profiles = self.result_data.as_ref().and_then(|data| data["workerProfiles"].as_array());
+        self.workers.iter().map(|id| {
+            let name = profiles.and_then(|all| all.iter().find(|p| p["id"].as_str() == Some(id)))
+                .and_then(|profile| profile["display_name"].as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(id);
+            AttemptRecipient { id: id.clone(), name: name.to_owned() }
+        }).collect()
+    }
 }
 
 /// Optional only for legacy records. New personal delegations bind immutable owners.
@@ -888,7 +926,7 @@ impl AssistantTasks {
         expected_revision: u64,
         owner: &TaskOwner,
     ) -> Result<(AssistantTask, String), TaskError> {
-        self.claim_attempt(task_id, expected_revision, owner, false, |_| {})
+        self.claim_attempt(task_id, expected_revision, owner, false, Vec::new(), |_| {})
     }
 
     /// `begin_attempt`, with what that attempt starts from saved in the same
@@ -901,6 +939,7 @@ impl AssistantTasks {
         expected_revision: u64,
         owner: &TaskOwner,
         reopen: bool,
+        recipients: Vec<AttemptRecipient>,
         start: impl FnOnce(&mut serde_json::Value),
     ) -> Result<(AssistantTask, String), TaskError> {
         let mut document = self.inner.document.lock().unwrap();
@@ -911,7 +950,7 @@ impl AssistantTasks {
         } else {
             Ok(expected_revision)
         };
-        let claimed = match reopened.and_then(|revision| begin_in(&mut document, task_id, revision, owner, start)) {
+        let claimed = match reopened.and_then(|revision| begin_in(&mut document, task_id, revision, owner, recipients, start)) {
             Ok(claimed) => claimed,
             Err(error) => {
                 *document = before;
@@ -1936,7 +1975,7 @@ fn reopen_in(document: &mut Document, id: &str, revision: u64, owner: &TaskOwner
 }
 
 /// Adds one attempt in the open document, for the caller to save.
-fn begin_in(document: &mut Document, task_id: &str, expected_revision: u64, owner: &TaskOwner, start: impl FnOnce(&mut serde_json::Value)) -> Result<(AssistantTask, String), TaskError> {
+fn begin_in(document: &mut Document, task_id: &str, expected_revision: u64, owner: &TaskOwner, recipients: Vec<AttemptRecipient>, start: impl FnOnce(&mut serde_json::Value)) -> Result<(AssistantTask, String), TaskError> {
     let current = document
         .tasks
         .get(task_id)
@@ -1984,7 +2023,9 @@ fn begin_in(document: &mut Document, task_id: &str, expected_revision: u64, owne
         previous.review_revision = None;
     }
     let number = task.attempts.len() as u64 + 1;
+    let recipients = if recipients.is_empty() { task.original_recipients() } else { recipients };
     task.attempts.push(TaskAttempt {
+        recipients,
         result: None,
         number,
         run_id: run_id.clone(),
@@ -2205,7 +2246,7 @@ mod tests {
         {let mut doc=store.inner.document.lock().unwrap();let saved=doc.tasks.get_mut(&task.id).unwrap();saved.mode=TaskMode::Isolated;saved.status=TaskStatus::Interrupted;saved.result_data=Some(serde_json::json!({"integrationPlan":{},"applyJournal":"pending.json"}));}
         assert!(store.purge_exact(&[(task.id.clone(),task.revision,owner())],None).unwrap_err().message.contains("integration"));
         assert!(!can_remove(&store.get(&task.id).unwrap().unwrap(), false));
-        {let mut doc=store.inner.document.lock().unwrap();let saved=doc.tasks.get_mut(&task.id).unwrap();saved.result_data=None;saved.attempts.push(TaskAttempt{result:None,number:1,run_id:"live".into(),status:TaskStatus::Running,started_at_ms:1,finished_at_ms:None,review_revision:None,usage:None});}
+        {let mut doc=store.inner.document.lock().unwrap();let saved=doc.tasks.get_mut(&task.id).unwrap();saved.result_data=None;saved.attempts.push(TaskAttempt{recipients:vec![],result:None,number:1,run_id:"live".into(),status:TaskStatus::Running,started_at_ms:1,finished_at_ms:None,review_revision:None,usage:None});}
         assert!(store.purge_exact(&[(task.id.clone(),task.revision,owner())],None).is_err());
         assert!(!can_remove(&store.get(&task.id).unwrap().unwrap(), false));
     }
@@ -2338,7 +2379,7 @@ mod tests {
             let (_, run) = store.begin_attempt(&task.id, task.revision, &owner()).unwrap();
             store.finish_attempt(&task.id, &run, TaskOutcome {status,result:None,result_data:Some(serde_json::json!({"integrationPlan":{},"applyJournal":"apply.json","checkResults":[{"success":true}],"baselineSnapshot":{"commit":"before","root":"/project"},"resultSnapshot":{"commit":"after","root":"/worktree"}})),usage:None}).unwrap()
         };
-        let reopen = |task: &AssistantTask, revision: u64| store.claim_attempt(&task.id, revision, &owner(), true, |data| data["leaseHeld"] = serde_json::json!(true));
+        let reopen = |task: &AssistantTask, revision: u64| store.claim_attempt(&task.id, revision, &owner(), true, Vec::new(), |data| data["leaseHeld"] = serde_json::json!(true));
         let stopped = attempt("reopen-stopped", TaskStatus::Cancelled);
         assert!(stop_can_retry(&stopped));
         let (reopened, run) = reopen(&stopped, stopped.revision).unwrap();

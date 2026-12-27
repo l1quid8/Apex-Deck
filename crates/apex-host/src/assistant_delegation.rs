@@ -580,9 +580,10 @@ impl crate::host::Host {
     /// to a job that was stopped or finished: its folder, its permission and its
     /// project's coordinator can all have changed since, so they are asked
     /// again, as they are when a job first starts. Personal lock, then monitors.
-    pub(crate) fn begin_thread_attempt(&self, task: &crate::assistant_tasks::AssistantTask, reopening: bool, direct_thread_post: bool, teammates: &[apex_core::ParticipantConfig], start: impl FnOnce(&mut serde_json::Value)) -> Result<(crate::assistant_tasks::AssistantTask, String), String> {
+    pub(crate) fn begin_thread_attempt(&self, task: &crate::assistant_tasks::AssistantTask, reopening: bool, direct_thread_post: bool, recipients: crate::assistant_service::ThreadRecipients, start: impl FnOnce(&mut serde_json::Value)) -> Result<(crate::assistant_tasks::AssistantTask, String), String> {
+        let crate::assistant_service::ThreadRecipients { selected, teammates } = recipients;
         let claim = || {
-            let claim = || self.assistant_tasks.claim_attempt(&task.id, task.revision, &task.owner, reopening, start).map_err(|e| e.to_string());
+            let claim = || self.assistant_tasks.claim_attempt(&task.id, task.revision, &task.owner, reopening, selected, start).map_err(|e| e.to_string());
             if !reopening { return claim(); }
             self.holding_monitors(|monitors| {
                 crate::assistant_service::require_assigned(monitors, task)?;
@@ -596,7 +597,7 @@ impl crate::host::Host {
             if reopening || !teammates.is_empty() {
                 let assistant = assistants.iter().find(|a| a.id == lineage.assistant.assistant_id && a.host_id == lineage.assistant.host_id).ok_or("The owning assistant is unavailable.")?;
                 self.check_delegated_task(assistant, lineage, true)?;
-                for profile in teammates {
+                for profile in &teammates {
                     if let Some(reason) = crate::personal_worker::endpoint_refusal(assistant, profile) { return Err(reason); }
                 }
             }

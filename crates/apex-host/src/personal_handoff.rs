@@ -1104,10 +1104,12 @@ impl crate::Host {
         if state["runId"].as_str()!=Some(&run_id) {return Ok(None)}
         let Some(pending)=state["questions"].as_array().filter(|qs|qs.len()==1).and_then(|qs|qs.first()) else {return Ok(None)};
         let Some(question_id)=pending["request"].as_str() else {return Ok(None)};
-        let worker=pending["id"].as_str().unwrap_or("Worker");
+        let participant=pending["id"].as_str();
+        let can_continue=participant.is_some_and(|id| task.workers.iter().any(|worker| worker==id)) && continue_answer(pending).is_some();
+        let worker=participant.unwrap_or("Worker");
         let worker_name=self.store().room(room)?.and_then(|r|r.snapshot.participants.into_iter().find(|p|p.id.as_str()==worker)).map(|p|p.display_name).unwrap_or_else(||worker.into());
         let text=pending["questions"].as_array().map(|qs|qs.iter().filter_map(|q|q["question"].as_str()).collect::<Vec<_>>().join("\n")).unwrap_or_default();
-        Ok(Some(HandoffQuestion{question_id:question_id.into(),question_revision:state["roomRevision"].as_u64().ok_or("Question revision is unavailable.")?,run_id,worker_id:worker.into(),worker_name,text,can_continue:continue_answer(pending).is_some()}))
+        Ok(Some(HandoffQuestion{question_id:question_id.into(),question_revision:state["roomRevision"].as_u64().ok_or("Question revision is unavailable.")?,run_id,worker_id:worker.into(),worker_name,text,can_continue}))
     }
 
     pub(crate) async fn personal_handoff_control_impl(self: &std::sync::Arc<Self>, input: HandoffControlInput) -> Result<HandoffControlReceipt, String> {
@@ -1288,14 +1290,18 @@ mod host_integration_tests {
         (host,root,task)
     }
     fn waiting_question(host:&Arc<crate::Host>,task:crate::assistant_tasks::AssistantTask)->(crate::assistant_tasks::AssistantTask,String,futures::channel::oneshot::Receiver<apex_core::Answer>) {
-        let profile:apex_core::ParticipantConfig=serde_json::from_value(json!({"id":"worker","display_name":"Saved Worker","persona":"","backend":{"kind":"scripted","lines":[]},"access":"ask"})).unwrap();
+        waiting_question_from(host, task, "worker", "Saved Worker")
+    }
+    fn waiting_question_from(host:&Arc<crate::Host>,task:crate::assistant_tasks::AssistantTask,worker:&str,name:&str)->(crate::assistant_tasks::AssistantTask,String,futures::channel::oneshot::Receiver<apex_core::Answer>) {
+        let profile:apex_core::ParticipantConfig=serde_json::from_value(json!({"id":worker,"display_name":name,"persona":"","backend":{"kind":"scripted","lines":[]},"access":"ask"})).unwrap();
         host.room_create("execution".into(),vec![profile],apex_core::RoomOptions::default(),Some(task.owner.cwd.clone())).unwrap();
         let task=host.assistant_tasks.bind_execution(&task.id,task.revision,&task.owner,"execution".into(),TaskMode::ReadOnly,task.result_data.clone()).unwrap();
         let (task,run)=host.assistant_tasks.begin_attempt(&task.id,task.revision,&task.owner).unwrap();
         let handle=host.handle("execution").unwrap();*handle.task_run_id.lock().unwrap()=Some(run);
-        host.room_event("execution",apex_core::RoomEvent::TurnStarted { id:apex_core::ParticipantId::new("worker") });
-        let (question,answer)=handle.test_approvals().open_question_for(apex_core::ParticipantId::new("worker"));
-        host.room_event("execution",apex_core::RoomEvent::QuestionRequested{id:apex_core::ParticipantId::new("worker"),request:question.clone(),questions:vec![apex_core::Question{header:"Continue".into(),question:"Should I keep going?".into(),multi_select:false,options:vec![apex_core::QuestionOption{label:"Keep going".into(),description:String::new()},apex_core::QuestionOption{label:"Stop here".into(),description:String::new()}]}]});
+        let participant=apex_core::ParticipantId::new(worker);
+        host.room_event("execution",apex_core::RoomEvent::TurnStarted { id:participant.clone() });
+        let (question,answer)=handle.test_approvals().open_question_for(participant.clone());
+        host.room_event("execution",apex_core::RoomEvent::QuestionRequested{id:participant,request:question.clone(),questions:vec![apex_core::Question{header:"Continue".into(),question:"Should I keep going?".into(),multi_select:false,options:vec![apex_core::QuestionOption{label:"Keep going".into(),description:String::new()},apex_core::QuestionOption{label:"Stop here".into(),description:String::new()}]}]});
         let task=host.assistant_tasks.get(&task.id).unwrap().unwrap();
         (task,question,answer)
     }
@@ -1355,6 +1361,42 @@ mod host_integration_tests {
         assert!(host.personal_handoff_select_impl(HandoffSelectInput{assistant_id:"a".into(),request_id:"late-select".into(),draft_id:"pending".into(),expected_draft_revision:1,slot:HandoffSlot::Project,selection:HandoffSelection::Project{project:ProjectRef{host_id:"h".into(),workspace_id:"w".into(),cwd:"/repo".into()}},owner:None}).is_err());
         assert_eq!(host.assistant_tasks.list(None).unwrap().len(),1,"late selection never creates another task");
         drop(host);let _=std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn added_worker_question_stays_visible_without_offering_unsupported_continue() {
+        let (host, root, task) = fixture();
+        let (task, question, mut answer) = waiting_question_from(&host, task, "extra", "New teammate");
+        let q = host.personal_handoff_question_impl("a", &task.id).unwrap().unwrap();
+        assert_eq!(q.worker_id, "extra");
+        assert_eq!(q.worker_name, "New teammate");
+        assert_eq!(q.text, "Should I keep going?");
+        assert!(!q.can_continue);
+
+        let source = host.personal_send("a", "phone:extra", "Check on New teammate").unwrap().event_id;
+        host.change_assistant("a", |a| {
+            a.events.last_mut().unwrap().state = crate::personal::EventState::Processing;
+            Ok(())
+        }).unwrap();
+        let args = ["execution".into(), "extra".into()];
+        let guidance = host.propose_model_handoff_control("a", &source, "room.resume", &args).unwrap().unwrap();
+        assert!(guidance.contains("original project conversation"), "{guidance}");
+        assert!(!host.personal_get("a").unwrap().extra.contains_key("handoffControlConfirmations"));
+        let mut input = control(&task, HandoffControlAction::Continue);
+        input.question_id = Some(question);
+        input.expected_question_revision = Some(q.question_revision);
+        assert_eq!(host.personal_handoff_control_impl(input).await.unwrap_err(), "Question belongs to another worker.");
+
+        let prompt = host.propose_model_handoff_control("a", &source, "room.stop", &args).unwrap().unwrap();
+        assert!(prompt.contains("New teammate") && prompt.ends_with('?'), "{prompt}");
+        let a = host.personal_get("a").unwrap();
+        let pending: PendingControlConfirmation = serde_json::from_value(a.extra["handoffControlConfirmations"][0].clone()).unwrap();
+        assert_eq!(pending.action, HandoffControlAction::Stop);
+        assert_eq!(pending.binding.participant_id.as_deref(), Some("extra"));
+        assert!(matches!(answer.try_recv(), Ok(None)));
+        assert_eq!(host.handle("execution").unwrap().test_approvals().questions_waiting(), 1);
+        drop(host);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

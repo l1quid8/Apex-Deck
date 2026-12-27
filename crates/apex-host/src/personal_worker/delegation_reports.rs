@@ -4,14 +4,9 @@ use crate::assistant_tasks::{AssistantTask, TaskAttempt, TaskStatus as JobStatus
 
 const SINGLE_REPORT_CHARS: usize = 2_000;
 
-fn worker_name(task: &AssistantTask, id: &str) -> String {
-    task.result_data.as_ref()
-        .and_then(|data| data["workerProfiles"].as_array())
-        .and_then(|profiles| profiles.iter().find(|p| p["id"].as_str() == Some(id)))
-        .and_then(|p| p["display_name"].as_str())
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or(id)
-        .to_owned()
+fn display_name(recipients: &[crate::assistant_tasks::AttemptRecipient], id: &str) -> String {
+    recipients.iter().find(|p| p.id == id).map(|p| p.name.trim())
+        .filter(|name| !name.is_empty()).unwrap_or(id).to_owned()
 }
 
 fn report_excerpt(output: &str, limit: usize) -> (&str, bool) {
@@ -41,8 +36,9 @@ fn ready_lead(task: &AssistantTask, worker: &str) -> String {
 }
 
 pub(crate) fn factual(task: &AssistantTask, attempt: &TaskAttempt) -> String {
-    let id=task.workers.first().map(String::as_str).unwrap_or("The worker");
-    let worker=worker_name(task,id);
+    let recipients = attempt.recipients(task);
+    let id = recipients.first().map(|r| r.id.as_str()).unwrap_or("The worker");
+    let worker = display_name(&recipients, id);
     let state=match attempt.status {
         JobStatus::ReadyForReview => format!("{worker}'s result is ready for your review."),
         JobStatus::Done => format!("{worker}'s result was accepted."),
@@ -54,13 +50,13 @@ pub(crate) fn factual(task: &AssistantTask, attempt: &TaskAttempt) -> String {
         _ if attempt.result.as_deref()==Some(crate::assistant_git::SAVE_TOO_LONG) => format!("Saving {worker}'s result took too long, so I stopped that attempt. The saved work is still there to review."),
         _ => format!("{worker} couldn't finish the job."),
     };
-    let controls=task.conversation_events.iter().filter(|e|e.run_id==attempt.run_id && e.kind=="question_resolved").map(|e|format!("Host record · {}: {}",worker_name(task, &e.worker_id),e.text)).collect::<Vec<_>>().join("\n");
+    let controls=task.conversation_events.iter().filter(|e|e.run_id==attempt.run_id && e.kind=="question_resolved").map(|e|format!("Host record · {}: {}",display_name(&recipients, &e.worker_id),e.text)).collect::<Vec<_>>().join("\n");
     let output = attempt.result.as_deref().unwrap_or("").trim();
-    if !output.is_empty() && attempt.status == JobStatus::ReadyForReview && task.workers.len() == 1 && controls.is_empty() {
+    if !output.is_empty() && attempt.status == JobStatus::ReadyForReview && recipients.len() == 1 && controls.is_empty() {
         return quote_output(&ready_lead(task, &worker), output, SINGLE_REPORT_CHARS);
     }
     let state=if controls.is_empty() {state} else {format!("{state}\n{controls}")};
-    let limit=if task.workers.len()>1 {24_000} else {SINGLE_REPORT_CHARS};
+    let limit=if recipients.len()>1 {24_000} else {SINGLE_REPORT_CHARS};
     if output.is_empty() || output==crate::assistant_watchdog::RESTARTED_RESULT || output==crate::assistant_git::SAVE_TOO_LONG || output==crate::assistant_service::STEERED_RESULT { state }
     else { quote_output(&state, output, limit) }
 }
@@ -132,8 +128,9 @@ impl Host {
         let mut charge=None;
         // A peer or summarizer cannot adjudicate a real host answer. Preserve
         // factual receipts and attributed output for teams and question runs.
+        let recipients = attempt.recipients(&task);
         let summarize = attempt.status == JobStatus::ReadyForReview
-            && task.workers.len() == 1
+            && recipients.len() == 1
             && !task.conversation_events.iter().any(|e| e.run_id == run && e.kind == "question_resolved")
             && attempt.result.as_deref().is_some_and(|s| report_excerpt(s, SINGLE_REPORT_CHARS).1);
         if let Some(profile)=snapshot.profile.clone().filter(|p|summarize && endpoint_refusal(&snapshot,p).is_none()) {
@@ -146,7 +143,7 @@ impl Host {
                     if let Ok(out)=self.personal_reason(tools, &snapshot.id, &profile, read_only_request(system), vec![]).await {
                         let reply=parse_reply(&out.text).reply;
                         if !reply.trim().is_empty() {
-                            let worker = worker_name(&task, &task.workers[0]);
+                            let worker = display_name(&recipients, &recipients[0].id);
                             text = quote_output(&format!("Summary of {worker}’s reply"), &reply, 4_000);
                         }
                         charge=Some(cost_entry("summary",&out,bytes,endpoint(&profile),now()));
@@ -184,7 +181,7 @@ mod tests {
     fn task() -> AssistantTask {
         serde_json::from_value(serde_json::json!({"id":"t","workspaceId":"w","owner":{"workspaceId":"w","cwd":"/repo","hostId":"h","conversationId":"c"},"destination":null,"origin":"proposal","originalRequest":"SECRET_PROMPT_ECHO","brief":"SECRET_PROMPT_ECHO","evidence":[],"reviewCriteria":[],"parentThreadId":null,"executionThreadId":null,"workers":["Hyke"],"attempts":[],"status":"ready_for_review","result":null,"resultData":null,"revision":1,"mode":"read_only","usage":null,"createdAtMs":1,"updatedAtMs":1})).unwrap()
     }
-    fn attempt() -> TaskAttempt {TaskAttempt{result:Some("Actual saved findings".into()),number:1,run_id:"r".into(),status:JobStatus::ReadyForReview,started_at_ms:1,finished_at_ms:Some(2),review_revision:Some(1),usage:None}}
+    fn attempt() -> TaskAttempt {TaskAttempt{recipients:vec![],result:Some("Actual saved findings".into()),number:1,run_id:"r".into(),status:JobStatus::ReadyForReview,started_at_ms:1,finished_at_ms:Some(2),review_revision:Some(1),usage:None}}
     #[test]
     fn report_excerpt_preserves_short_answers_and_marks_only_real_cuts() {
         let mut task = task();

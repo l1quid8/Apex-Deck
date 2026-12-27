@@ -1262,7 +1262,7 @@ impl Host {
                     .and_then(|d| d.thread_id.as_deref())
             })
             .and_then(|id| self.store().room(id).ok().flatten());
-        let names = task
+        let mut names = task
             .workers
             .iter()
             .map(|id| {
@@ -1287,6 +1287,11 @@ impl Host {
                 (id.clone(), name)
             })
             .collect::<std::collections::BTreeMap<_, _>>();
+        for recipient in task.attempts.iter().rev().flat_map(|attempt| &attempt.recipients) {
+            if !recipient.name.trim().is_empty() {
+                names.entry(recipient.id.clone()).or_insert_with(|| recipient.name.clone());
+            }
+        }
         let mut view = serde_json::to_value(task).unwrap_or(serde_json::Value::Null);
         if let Some(object) = view.as_object_mut() {
             object.insert("availableHandoffActions".into(), serde_json::json!(actions));

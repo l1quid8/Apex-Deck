@@ -387,7 +387,7 @@ async fn approved_roster_change_rechecks_the_live_profile_and_project_after_wait
 fn completed_read_only_review(host: &Host, task: &AssistantTask) -> AssistantTask {
     let jobs = &host.assistant_tasks;
     let (running, run) = jobs
-        .claim_attempt(&task.id, task.revision, &task.owner, true, |_| {})
+        .claim_attempt(&task.id, task.revision, &task.owner, true, Vec::new(), |_| {})
         .unwrap();
     jobs
         .finish_attempt(
@@ -545,6 +545,21 @@ async fn read_only_review_survives_trash_alfred_removal_and_last_worker_replacem
     assert_eq!(next.result.as_deref(), Some("Maya checked the plan."));
     assert_eq!(next.workers, task.workers);
     assert_eq!(next.destination, task.destination);
+    let followup = next.attempts.last().unwrap();
+    let run_events = next.conversation_events.iter()
+        .filter(|e| e.run_id == followup.run_id)
+        .collect::<Vec<_>>();
+    assert!(run_events.iter().any(|e| e.kind == "result"));
+    assert!(run_events.iter().all(|e| e.worker_id == "maya"), "{run_events:?}");
+    assert_eq!(next.conversation_progress.as_ref().unwrap().participant_id, "maya");
+    assert_eq!(host.task_conversation_view(&next)["workerNames"]["maya"], "maya");
+    let notice = crate::personal_worker::delegation_reports::factual(&next, followup);
+    assert!(notice.starts_with("maya") && notice.contains("Maya checked the plan."), "{notice}");
+    let mut stopped = followup.clone();
+    stopped.status = TaskStatus::Cancelled;
+    stopped.result = None;
+    let notice = crate::personal_worker::delegation_reports::factual(&next, &stopped);
+    assert!(notice.starts_with("maya stopped"), "{notice}");
     assert_eq!(roster(), vec![teammate(Access::Read)]);
     teardown(host, root).await;
 }
