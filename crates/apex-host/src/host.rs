@@ -5534,23 +5534,43 @@ impl Host {
                     .and_then(shown)
             })
     }
-    /// The names agents go by now in `thread`, for text a person or a model
-    /// reads; an id stands in only for an agent the thread no longer has.
+    /// The names agents go by now in `thread` (falling back to former members
+    /// so kicked original workers still keep their names), for text a person or
+    /// a model reads; an id stands in only for an agent the thread never knew.
     pub(crate) fn agent_names(&self, thread: &str, ids: &[String]) -> Vec<String> {
-        let participants = self
+        let (participants, former) = self
             .handle(thread)
             .ok()
             .map(|handle| {
-                handle
-                    .checkpoint
-                    .lock()
-                    .unwrap()
-                    .snapshot
-                    .participants
-                    .clone()
+                let saved = handle.checkpoint.lock().unwrap();
+                (
+                    saved.snapshot.participants.clone(),
+                    saved.snapshot.former_participants.clone(),
+                )
+            })
+            .or_else(|| {
+                self.store()
+                    .room(thread)
+                    .ok()
+                    .flatten()
+                    .map(|saved| (saved.snapshot.participants, saved.snapshot.former_participants))
             })
             .unwrap_or_default();
-        names_of(&participants, ids)
+        ids.iter()
+            .map(|id| {
+                participants
+                    .iter()
+                    .find(|p| p.id.as_str() == id)
+                    .map(|p| p.display_name.clone())
+                    .or_else(|| {
+                        former
+                            .iter()
+                            .find(|p| p.id.as_str() == id)
+                            .map(|p| p.display_name.clone())
+                    })
+                    .unwrap_or_else(|| id.clone())
+            })
+            .collect()
     }
 
     /// Apply a saved access change now: stop `participant` and run it again under

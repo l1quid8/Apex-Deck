@@ -245,11 +245,15 @@ fn agent_at(tokens: &[(String, bool)], index: usize, agents: &[Named]) -> Option
     (by_id.len() == 1 && !shadowed).then(|| (by_id[0].id.clone(), 1))
 }
 
-/// "new thread", "call it X", or an existing thread's exact title.
+/// "new thread", "call it X", or an existing thread referenced in a thread role.
 pub fn thread_pick(text: &str, threads: &[Named]) -> Option<ThreadPick> {
-    let folded = fold(text);
-    let title = new_title(text);
-    let new = ["new thread", "new chat", "a thread called", "a thread named", "new one", "fresh thread", "separate thread"]
+    let clean = super::language::strip_quoted_speech(text);
+    if clean.trim().is_empty() {
+        return None;
+    }
+    let folded = fold(&clean);
+    let title = new_title(&clean);
+    let new = ["new thread", "new chat", "new conversation", "a thread called", "a thread named", "new one", "fresh thread", "separate thread"]
         .iter().any(|p| folded.contains(p));
     if new || title.is_some() {
         if let Some(title) = &title {
@@ -258,39 +262,125 @@ pub fn thread_pick(text: &str, threads: &[Named]) -> Option<ThreadPick> {
         }
         return Some(ThreadPick::New { title: None });
     }
-    let found = threads.iter().filter(|t| phrase_occurs(&folded, &fold(&t.name))).collect::<Vec<_>>();
+    if let Some(after) = existing_title_after_cue(&clean) {
+        return match_existing_after_cue(after, threads).map(ThreadPick::Existing);
+    }
+    let found = threads
+        .iter()
+        .filter(|t| thread_phrase_occurs(&folded, &fold(&t.name)))
+        .collect::<Vec<_>>();
     // A title inside another title ("Bug" in "Bug #4") must not pick both.
     let longest = found.iter().map(|t| t.name.len()).max()?;
     let best = found.iter().filter(|t| t.name.len() == longest).collect::<Vec<_>>();
     (best.len() == 1).then(|| ThreadPick::Existing(best[0].id.clone()))
 }
 
-/// The text names this listed thread, even beside other threads or "new
-/// thread". A title inside a longer named one, or shared by two, doesn't count.
+/// The text names this listed thread in a thread role, even beside other
+/// threads or "new thread". A title inside a longer named one, or shared by
+/// two, doesn't count.
 pub fn names_thread(text: &str, threads: &[Named], id: &str) -> bool {
-    let text = fold(text);
+    let clean = super::language::strip_quoted_speech(text);
+    let text = fold(&clean);
     let Some(title) = threads.iter().find(|t| t.id == id).map(|t| fold(&t.name)) else { return false };
-    phrase_occurs(&text, &title) && !threads.iter().any(|t| {
+    thread_phrase_occurs(&text, &title) && !threads.iter().any(|t| {
         let other = fold(&t.name);
-        t.id != id && phrase_occurs(&text, &other) && phrase_occurs(&other, &title)
+        t.id != id && thread_phrase_occurs(&text, &other) && phrase_occurs(&other, &title)
     })
 }
 
-/// The title after "call it", "called", "named" or "titled", kept as typed.
+fn match_existing_after_cue(after: &str, threads: &[Named]) -> Option<String> {
+    let trimmed = after.trim_start();
+    if let Some((quoted_name, _)) = super::language::quoted(trimmed) {
+        let want = fold(quoted_name.trim());
+        let found = threads.iter().filter(|t| fold(&t.name) == want).collect::<Vec<_>>();
+        return (found.len() == 1).then(|| found[0].id.clone());
+    }
+    let folded = fold(trimmed);
+    let found = threads
+        .iter()
+        .filter(|t| {
+            let name = fold(&t.name);
+            !name.is_empty()
+                && folded
+                    .strip_prefix(&name)
+                    .is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_alphanumeric()))
+        })
+        .collect::<Vec<_>>();
+    let longest = found.iter().map(|t| t.name.len()).max()?;
+    let best = found.iter().filter(|t| t.name.len() == longest).collect::<Vec<_>>();
+    (best.len() == 1).then(|| best[0].id.clone())
+}
+
+fn is_existing_thread_prefix(before: &str) -> bool {
+    let clause = before
+        .rsplit(['.', ';', '!', '?', '\n', ','])
+        .next()
+        .unwrap_or(before);
+    let words: Vec<String> = clause
+        .split_whitespace()
+        .map(|w| w.trim_matches(['(', ')', '"', '\'', '“', '”']).to_ascii_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let Some(noun) = words.last().map(String::as_str) else {
+        return false;
+    };
+    if !matches!(noun, "thread" | "conversation" | "chat" | "room" | "one") {
+        return false;
+    }
+    let mods = &words[words.len().saturating_sub(4)..words.len() - 1];
+    if mods
+        .iter()
+        .any(|w| matches!(w.as_str(), "new" | "fresh" | "separate" | "own" | "another" | "a" | "an"))
+    {
+        return false;
+    }
+    mods.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "existing" | "the" | "that" | "this" | "same" | "other" | "previous" | "original" | "older"
+        )
+    })
+}
+
+fn find_title_cue(text: &str, existing_only: Option<bool>) -> Option<&str> {
+    // ASCII lowercasing keeps byte offsets, so the title is cut from the text as typed.
+    let lower = text.to_ascii_lowercase();
+    let mut matches = Vec::new();
+    for cue in ["call it ", "name it ", "title it ", "called ", "named ", "titled "] {
+        let always_new = matches!(cue, "call it " | "name it " | "title it ");
+        for (at, _) in lower.match_indices(cue) {
+            if lower[..at].ends_with(|c: char| c.is_alphanumeric()) {
+                continue;
+            }
+            let existing = !always_new && is_existing_thread_prefix(&lower[..at]);
+            if existing_only.is_none_or(|want| want == existing) {
+                matches.push((at, cue.len()));
+            }
+        }
+    }
+    matches
+        .into_iter()
+        .min_by_key(|(at, _)| *at)
+        .map(|(at, len)| &text[at + len..])
+}
+
+/// The title after "call it", "called", "named" or "titled" for a new thread,
+/// kept as typed. Ignores references to an existing thread ("the existing
+/// conversation called X").
 pub fn new_title(text: &str) -> Option<String> {
     tidy_title(title_after_cue(text)?)
 }
 
 pub(super) fn title_after_cue(text: &str) -> Option<&str> {
-    // ASCII lowercasing keeps byte offsets, so the title is cut from the text as typed.
-    let lower = text.to_ascii_lowercase();
-    // A cue counts only as a whole word: "renamed", "untitled" and
-    // "recalled" don't name a thread.
-    let (at, cue) = ["call it ", "called ", "named ", "titled ", "name it ", "title it "]
-        .iter().filter_map(|cue| lower.match_indices(cue).map(|(at, _)| at)
-            .find(|&at| !lower[..at].ends_with(|c: char| c.is_alphanumeric())).map(|at| (at, cue.len())))
-        .min_by_key(|(at, _)| *at)?;
-    Some(&text[at + cue..])
+    find_title_cue(text, Some(false))
+}
+
+fn existing_title_after_cue(text: &str) -> Option<&str> {
+    find_title_cue(text, Some(true))
+}
+
+pub(super) fn any_title_after_cue(text: &str) -> Option<&str> {
+    find_title_cue(text, None)
 }
 
 /// `new_title`, with a trailing " in <project>" or " for <project>" cut when
@@ -418,6 +508,85 @@ fn phrase_occurs(text: &str, phrase: &str) -> bool {
     })
 }
 
+fn thread_framed(text: &str, mut at: usize, mut end: usize) -> bool {
+    let before_char = text[..at].chars().next_back();
+    let after_char = text[end..].chars().next();
+    let wrapped = match (before_char, after_char) {
+        (Some('"'), Some('"'))
+        | (Some('\''), Some('\''))
+        | (Some('`'), Some('`'))
+        | (Some('“'), Some('”')) => true,
+        _ => false,
+    };
+    if wrapped {
+        at -= before_char.unwrap().len_utf8();
+        end += after_char.unwrap().len_utf8();
+    }
+    let after = text[end..].trim_start();
+    if ["thread", "conversation", "chat", "room"].iter().any(|noun| {
+        after
+            .strip_prefix(noun)
+            .is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_alphanumeric()))
+    }) {
+        return true;
+    }
+    let before = text[..at].trim_end();
+    let clause = before
+        .rsplit(['.', ';', '!', '?', '\n', ','])
+        .next()
+        .unwrap_or(before);
+    let mut words: Vec<&str> = clause
+        .split_whitespace()
+        .map(|w| w.trim_matches(['(', ')', ':']))
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words
+        .last()
+        .is_some_and(|w| matches!(*w, "called" | "named" | "titled"))
+    {
+        words.pop();
+    }
+    while words.last().is_some_and(|w| {
+        matches!(
+            *w,
+            "the" | "existing" | "that" | "this" | "same" | "our" | "my" | "other" | "previous" | "original" | "older"
+        )
+    }) {
+        words.pop();
+    }
+    let Some(cue) = words.last().copied() else {
+        return false;
+    };
+    if matches!(
+        cue,
+        "in" | "into" | "inside" | "on" | "thread" | "conversation" | "chat" | "room"
+    ) {
+        return true;
+    }
+    if cue == "to" {
+        return words[..words.len() - 1]
+            .iter()
+            .rev()
+            .take(4)
+            .any(|w| matches!(*w, "add" | "adding" | "move" | "moving" | "append" | "attach" | "back"));
+    }
+    false
+}
+
+fn thread_phrase_occurs(text: &str, phrase: &str) -> bool {
+    if phrase.is_empty() {
+        return false;
+    }
+    text.match_indices(phrase).any(|(at, found)| {
+        let end = at + found.len();
+        let before = text[..at].chars().next_back();
+        let after = text[end..].chars().next();
+        before.is_none_or(|c| !c.is_alphanumeric())
+            && after.is_none_or(|c| !c.is_alphanumeric())
+            && thread_framed(text, at, end)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -532,6 +701,19 @@ mod tests {
         assert_eq!(thread_pick("Call it bug#4", &threads), Some(ThreadPick::New { title: Some("bug#4".into()) }));
         assert_eq!(thread_pick("lets get opussy on it in a new thread", &threads), Some(ThreadPick::New { title: None }));
         assert_eq!(thread_pick("get opussy on the attachment previews", &threads), None);
+        let colliding = vec![Named { id: "tm".into(), name: "Methos".into() }];
+        assert_eq!(thread_pick("Give it to Methos instead.", &colliding), None);
+        assert_eq!(thread_pick("Have Methos review the icons", &colliding), None);
+        assert_eq!(thread_pick("Methos", &colliding), None);
+        assert_eq!(thread_pick("The worker said \"put it in Methos\"", &colliding), None);
+        assert_eq!(thread_pick("Put it in the existing conversation called Methos.", &colliding), Some(ThreadPick::Existing("tm".into())));
+        assert_eq!(thread_pick("Have Methos do it in the existing thread called Methos.", &colliding), Some(ThreadPick::Existing("tm".into())));
+        assert_eq!(thread_pick("Put it in the Methos thread.", &colliding), Some(ThreadPick::Existing("tm".into())));
+        assert_eq!(thread_pick("Put it in the existing conversation called Unknown.", &colliding), None);
+        assert_eq!(new_title("Put it in the existing conversation called Methos."), None);
+        assert_eq!(new_title("Start a new thread called Methos"), Some("Methos".into()));
+        assert!(!names_thread("Have Methos review login", &colliding, "tm"));
+        assert!(names_thread("Have Methos review login in Methos", &colliding, "tm"));
         let projects = vec![Named { id: "p1".into(), name: "apex-deck".into() }, Named { id: "p2".into(), name: "hem".into() }];
         assert_eq!(project_pick("In apex-deck, start a review", &projects), Some("p1".into()));
         assert_eq!(project_pick("fix them in hem", &projects), Some("p2".into()));

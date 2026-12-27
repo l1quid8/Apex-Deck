@@ -565,6 +565,128 @@ async fn read_only_review_survives_trash_alfred_removal_and_last_worker_replacem
 }
 
 #[tokio::test]
+async fn live_replacement_worker_stop_attributes_to_replacement_not_kicked_original() {
+    use crate::personal_handoff::thread_actions::tests::{fixture_with_attempt, teardown};
+
+    let (host, root, id, task) = fixture_with_attempt("replacement-live-stop", TaskMode::ReadOnly);
+    let thread = task.execution_thread_id.as_deref().unwrap();
+    let jobs = &host.assistant_tasks;
+    let ready = completed_read_only_review(&host, &task);
+    // Reconcile the earlier Lead attempts first, just as live execution does.
+    host.reconcile_delegation_results().unwrap();
+    let before_messages = host.personal_get(&id).unwrap().messages.len();
+    let verified = |cmd| host.call_assuming_verified_ui_for_test(cmd);
+
+    // Kick original worker ("lead" / "Lead") once attempt 1 is settled.
+    verified(remove_from(thread, "lead")).await.unwrap();
+    assert!(host
+        .store()
+        .room(thread)
+        .unwrap()
+        .unwrap()
+        .snapshot
+        .participants
+        .is_empty());
+    // Former participant keeps its human name in agent_names instead of falling back to an opaque ID.
+    assert_eq!(host.agent_names(thread, &["lead".into()]), vec!["Lead".to_owned()]);
+
+    // Add a live hung replacement worker ("maya" / "Negron") read-only.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _server = std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            held.push(stream);
+        }
+    });
+    let mut replacement = profile(
+        "maya",
+        Backend::OpenAiCompatible {
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            model: "fixture".into(),
+            api_key_env: None,
+        },
+        Access::Read,
+    );
+    replacement.display_name = "Negron".into();
+    verified(Command::RoomAddParticipant {
+        id: thread.into(),
+        participant: replacement.clone(),
+    })
+    .await
+    .unwrap();
+
+    // Start a follow-up targeting ONLY the replacement worker.
+    host.room_post_to(
+        thread.into(),
+        "Double-check the pixel count".into(),
+        vec![ParticipantId::new("maya")],
+    )
+    .await
+    .unwrap();
+
+    // Wait until the live replacement turn is active.
+    let deadline = std::time::Instant::now() + TASK_WAIT;
+    loop {
+        let state = host.room_state(thread.into()).unwrap();
+        let active = state["active"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|v| v.as_str() == Some("maya")));
+        if active {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "replacement worker never entered active turn"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Stop the active replacement turn and wait for settlement.
+    verified(Command::RoomStop {
+        id: thread.into(),
+        participant: None,
+        steer_attempt: None,
+    })
+    .await
+    .unwrap();
+    host.wait_for_run_to_settle(&ready.id).await.unwrap();
+
+    let latest = jobs.get(&ready.id).unwrap().unwrap();
+    assert_eq!(latest.status, TaskStatus::Cancelled);
+    assert_eq!(latest.workers, vec!["lead"], "original authorization stays intact");
+    assert_eq!(latest.attempts.len(), ready.attempts.len() + 1);
+    let stopped_attempt = latest.attempts.last().unwrap();
+    assert_eq!(stopped_attempt.status, TaskStatus::Cancelled);
+    assert_eq!(stopped_attempt.recipients.len(), 1);
+    assert_eq!(stopped_attempt.recipients[0].id, "maya");
+    assert_eq!(stopped_attempt.recipients[0].name, "Negron");
+    // Prior attempt still attributes to the original worker.
+    assert_eq!(latest.attempts[0].recipients(&latest)[0].id, "lead");
+    assert_eq!(latest.attempts[0].recipients(&latest)[0].name, "Lead");
+
+    // Reconcile into Alfred's conversation and verify the NEW stop report names Negron, never Lead.
+    host.reconcile_delegation_results().unwrap();
+    let assistant = host.personal_get(&id).unwrap();
+    let new_reports: Vec<&str> = assistant.messages[before_messages..]
+        .iter()
+        .filter(|m| m.kind == "result" && m.task_id.as_deref() == Some(ready.id.as_str()))
+        .map(|m| m.text.as_str())
+        .collect();
+    assert_eq!(new_reports.len(), 1, "expected exactly one new report for replacement stop: {new_reports:?}");
+    let stop_report = new_reports[0];
+    assert!(
+        stop_report.starts_with("Negron stopped."),
+        "replacement stop report must name Negron: {stop_report}"
+    );
+    assert!(
+        !stop_report.contains("Lead"),
+        "replacement stop report must never name absent original Lead: {stop_report}"
+    );
+    teardown(host, root).await;
+}
+
+#[tokio::test]
 async fn settled_original_leaves_without_changing_grants_or_rejoining_on_retry() {
     use crate::personal_handoff::thread_actions::tests::fixture_with_attempt;
     let (host, root, _, task) = fixture_with_attempt("retire-worker", TaskMode::ReadOnly);

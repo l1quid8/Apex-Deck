@@ -38,14 +38,167 @@ pub(super) fn title_value(text: &str) -> Option<&str> {
         .filter(|t| !t.is_empty())
 }
 
+fn ends_with_name_or_scope_cue(before: &str) -> bool {
+    let trimmed = before.trim_end();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let clause = trimmed
+        .rsplit(['.', ';', '!', '?', '\n', ','])
+        .next()
+        .unwrap_or(trimmed);
+    let words: Vec<String> = clause
+        .split_whitespace()
+        .map(|w| w.trim_matches(['(', ')', ':']).to_ascii_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let Some(last) = words.last().map(String::as_str) else {
+        return false;
+    };
+    if matches!(
+        last,
+        "in" | "into"
+            | "inside"
+            | "under"
+            | "for"
+            | "on"
+            | "at"
+            | "from"
+            | "project"
+            | "directory"
+            | "folder"
+            | "path"
+            | "repo"
+            | "workspace"
+            | "thread"
+            | "conversation"
+            | "chat"
+            | "room"
+            | "called"
+            | "named"
+            | "titled"
+    ) {
+        return true;
+    }
+    if last == "to" {
+        return words[..words.len() - 1]
+            .iter()
+            .rev()
+            .take(4)
+            .any(|w| matches!(w.as_str(), "add" | "adding" | "move" | "moving" | "append" | "attach" | "back"));
+    }
+    words.len() >= 2
+        && last == "it"
+        && matches!(
+            words[words.len() - 2].as_str(),
+            "call" | "name" | "title"
+        )
+}
+
+/// Drop markdown blockquotes and inline quoted speech that isn't supplying a
+/// literal name or path after an authored naming/scope cue.
+pub(super) fn strip_quoted_speech(text: &str) -> String {
+    let body = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('>'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body.as_str();
+    let mut prev: Option<char> = None;
+    while let Some(ch) = rest.chars().next() {
+        let quote_end = match ch {
+            '“' => Some('”'),
+            '‘' if prev.is_none_or(|c| !c.is_alphanumeric()) => Some('’'),
+            '"' | '`' => Some(ch),
+            '\'' if prev.is_none_or(|c| !c.is_alphanumeric()) => Some('\''),
+            _ => None,
+        };
+        if let Some(end_ch) = quote_end {
+            let after_open = &rest[ch.len_utf8()..];
+            let close = if end_ch == '\'' {
+                after_open.char_indices().find_map(|(i, c)| {
+                    (c == '\''
+                        && after_open[i + 1..]
+                            .chars()
+                            .next()
+                            .is_none_or(|n| !n.is_alphanumeric()))
+                    .then_some(i)
+                })
+            } else {
+                after_open.find(end_ch)
+            };
+            if let Some(end_at) = close {
+                let inner = &after_open[..end_at];
+                let full_len = ch.len_utf8() + end_at + end_ch.len_utf8();
+                let keep = ends_with_name_or_scope_cue(&out)
+                    || (out.trim().is_empty() && is_path(inner.trim()));
+                if keep {
+                    out.push_str(&rest[..full_len]);
+                } else if !out.ends_with(char::is_whitespace) {
+                    out.push(' ');
+                }
+                rest = &rest[full_len..];
+                prev = Some(end_ch);
+                continue;
+            }
+        }
+        out.push(ch);
+        prev = Some(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
 pub(super) fn routing_words(text: &str) -> Cow<'_, str> {
-    let text = authored_words(text);
-    if let Some(rest) = intent::title_after_cue(text) {
+    let stripped = strip_quoted_speech(authored_words(text));
+    if let Some(rest) = intent::any_title_after_cue(&stripped) {
         if let Some((_, tail)) = quoted(rest.trim_start()) {
-            return Cow::Owned(format!("{} {}", &text[..text.len() - rest.len()], tail));
+            return Cow::Owned(format!(
+                "{} {}",
+                &stripped[..stripped.len() - rest.len()],
+                tail
+            ));
         }
     }
-    Cow::Borrowed(text)
+    Cow::Owned(stripped)
+}
+
+/// When a reply gives a single bare or generic ("use X" / "switch to X") name
+/// that matches both a saved agent and an existing thread, return that name so
+/// the host can ask which role the user meant instead of guessing.
+pub(super) fn ambiguous_agent_or_thread(
+    text: &str,
+    agents: &[Named],
+    threads: &[Named],
+) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.starts_with('@') {
+        return None;
+    }
+    let clean = trimmed.trim_end_matches(['.', '!']).trim();
+    let lower = clean.to_lowercase();
+    let candidate = [
+        "switch to ",
+        "change to ",
+        "use ",
+        "choose ",
+        "pick ",
+        "try ",
+    ]
+    .iter()
+    .find_map(|prefix| lower.strip_prefix(*prefix).map(|_| &clean[prefix.len()..]))
+    .unwrap_or(clean)
+    .trim();
+    if candidate.is_empty() {
+        return None;
+    }
+    let agent_id = intent::bare_choice(candidate, agents)?;
+    let _thread_id = intent::bare_choice(candidate, threads)?;
+    agents
+        .iter()
+        .find(|a| a.id == agent_id)
+        .map(|a| a.name.clone())
 }
 
 #[derive(Debug, PartialEq, Eq)]

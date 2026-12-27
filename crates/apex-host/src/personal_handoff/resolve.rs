@@ -601,6 +601,9 @@ impl crate::Host {
             Target::Unclear => None,
         };
         if next.project != selected {
+            if next.project.is_some() {
+                next.confirm_required = true;
+            }
             next.project = selected;
             // A thread from another project no longer applies; the agents you named still do.
             next.destination = next.destination.map(|d| if d.new_thread { TaskDestination { thread_id: None, ..d } }
@@ -616,6 +619,20 @@ impl crate::Host {
             intent::thread_pick(text, &threads)
                 .or_else(|| (draft.missing == HandoffSlot::Thread).then(|| intent::bare_choice(text, &threads).map(ThreadPick::Existing)).flatten())
         };
+        if !changed && pick.is_none() && draft.missing == HandoffSlot::Confirm {
+            if let Some(shared) = language::ambiguous_agent_or_thread(&route, &agents, &threads) {
+                let mut paused = draft.clone();
+                paused.revision = paused.revision.checked_add(1).ok_or("The request changed.")?;
+                paused.confirm_required = true;
+                paused.plan = None;
+                paused.selection_event_ids.push(format!("reply:{event_id}"));
+                paused.updated_at_ms = crate::personal::now();
+                self.replace_handoff_draft(&assistant.id, draft, Some(paused))?;
+                return Ok(Some(format!(
+                    "Did you mean the agent {shared} or the existing conversation “{shared}”?"
+                )));
+            }
+        }
         let workers_now = next.destination.as_ref().map(|d| d.workers.clone()).unwrap_or_default();
         match pick {
             Some(ThreadPick::Existing(id)) => {
