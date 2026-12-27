@@ -18,7 +18,7 @@ function Job({ job, grant, busy, send, renderReview }: { renderReview?: RenderPr
     <strong>{grant?.project ?? 'Previous project'} · {projectStage[status.state]}</strong>
     <small>{[grant?.worker, grant && projectLinkLabel(grant.computer, grant.id), job.mode === 'isolated' ? 'Isolated changes' : 'Read only'].filter(Boolean).join(' · ')}</small>
     {status.summary && <p className="arp-evidence">{status.summary}</p>}
-    {status.state === 'review' && (grant && renderReview ? renderReview(grant, job) :
+    {status.state === 'review' && !job.pending && (grant && renderReview ? renderReview(grant, job) :
       <p>{renderReview ? 'Summary only. This project is no longer linked.'
         : 'Review the worker’s report here. Inspect the diff and apply changes in the original project.'}</p>)}
     {status.taskId && <details><summary>Job details</summary><p>Job {status.taskId} · revision {status.taskRevision}</p>
@@ -49,6 +49,7 @@ export function RemoteProjects({ lane, assistant, phone, renderReview }: { rende
   const grants = assistant.remoteProjects?.grants ?? [];
   const jobs = assistant.remoteProjects?.jobs ?? [];
   const active = jobs.filter(activeJob);
+  const review = phone ? renderReview ?? (() => <p>Summary only. Reconnect to review this run.</p>) : undefined;
   const [open, setOpen] = useState(false);
   const [local, setLocal] = useState<LocalProject[]>([]);
   const [choices, setChoices] = useState<ProjectChoice[]>();
@@ -140,7 +141,7 @@ export function RemoteProjects({ lane, assistant, phone, renderReview }: { rende
           })}>Remove link</button>}
         </div>
       </section>)}
-      {active.map(job => <Job key={job.id + ':' + job.revision} renderReview={phone ? renderReview : undefined} job={job} grant={grants.find(g => g.id === job.grantId)} busy={disabled} send={send} />)}
+      {active.map(job => <Job key={job.id + ':' + job.revision} renderReview={review} job={job} grant={grants.find(g => g.id === job.grantId)} busy={disabled} send={send} />)}
       {!!available.length && <section>
         <strong>Request a project job</strong>
         <label>Project and worker<select disabled={disabled} value={target} onChange={e => { setTarget(e.target.value); setMode('readOnly'); }}>

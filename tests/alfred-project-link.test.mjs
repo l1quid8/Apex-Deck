@@ -306,7 +306,8 @@ async function projectTray(t, { platform = 'win32', broken, locked = false, seed
     tray.app = app;
     if (locked) powerMonitor.getSystemIdleState = () => 'locked';
     app.quit = () => tray.quit++;
-    app.getFileIcon = async () => ({ resize: () => ({ isEmpty: () => broken === 'icon' }) });
+    if (broken === 'boot') fs.writeFileSync(path.join(app.getPath('userData'), 'alfred-folder.v2'), 'saved');
+    app.getFileIcon = async () => ({ resize: () => ({ isEmpty: () => broken === 'icon' || broken === 'boot' }) });
     const service = installMachineService({
       platform, app, powerMonitor, safeStorage,
       Tray: class {
@@ -368,6 +369,13 @@ test('project-only tray restores on either desktop and holds sync until the last
     assert.equal(tray.entries, undefined);
     for (const event of ['window-all-closed','activate','second-instance']) assert.equal(tray.app.listenerCount(event), 0);
   }
+});
+
+test('a failed folder startup does not promise project sync after the icon becomes available', async t => {
+  const { folders, tray } = await projectTray(t, { broken: 'boot' });
+  tray.app.getFileIcon = async () => ({ resize: () => ({ isEmpty: () => false }) });
+  assert.equal(await folders.projectMenu.prepare(), false);
+  assert.equal(folders.background(), false);
 });
 
 test('a new project only keeps Deck alive after consent and with a visible system menu', async t => {

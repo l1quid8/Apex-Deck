@@ -134,7 +134,7 @@ function load(file, deps, document) {
 test('the phone dialog offers on-demand review, the desktop retains local review and neither loads source on render', async () => {
   const f = fixture();
   const assistant = { ...f.props.assistant, id: 'alfred', messages: [], remoteProjects: { grants: [f.grant], jobs: [f.job] } };
-  const render = async phone => {
+  const render = async (phone, connected = true) => {
     let first = true;
     const { RemoteProjects } = load('alfred/RemoteProjects.tsx', {
       react: { ...React, useState: initial => React.useState(first ? (first = false, true) : initial) },
@@ -145,9 +145,17 @@ test('the phone dialog offers on-demand review, the desktop retains local review
       react: React, './projectReview.ts': { projectReviewTarget, readProjectReview },
     });
     return renderToStaticMarkup(React.createElement(RemoteProjects, { lane: { name: 'Alfred' }, assistant, phone,
-      renderReview: (grant, job) => React.createElement(ProjectRunReview, { ...f.props, grant, job }) }));
+      renderReview: !connected ? undefined : (grant, job) => React.createElement(ProjectRunReview, { ...f.props, grant, job }) }));
   };
   assert.match(await render(true), /Review Mac changes/);
+  const offline = await render(true, false);
+  assert.match(offline, /Reconnect to review/);
+  assert.doesNotMatch(offline, /Review Mac changes|Inspect the diff/);
+  f.job.pending = true;
+  const pending = await render(true);
+  assert.match(pending, /Waiting for the original computer/);
+  assert.doesNotMatch(pending, /Review Mac changes|Summary only|Refresh|stale/i);
+  f.job.pending = false;
   assert.match(await render(false), /Inspect the diff and apply changes in the original project/);
   f.host.tier = 'chat';
   const limited = await render(true);

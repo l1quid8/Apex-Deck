@@ -109,7 +109,7 @@ export function installMachineService({ app, Menu, Tray, dialog, safeStorage, po
     icon = image;
   }
   const projectMenu = {
-    prepare: () => prepare().then(() => true, () => false),
+    prepare: () => prepare().then(() => ready, () => false),
     update(count) {
       if (projects === count) return;
       projects = count;
