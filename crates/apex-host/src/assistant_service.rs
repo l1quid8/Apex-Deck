@@ -148,6 +148,16 @@ pub(crate) struct AssistantRun {
     pub error: Mutex<Option<String>>,
 }
 impl AssistantRun {
+    fn stop_status(&self) -> Option<TaskStatus> {
+        if self.manual_pause.load(Ordering::SeqCst) || self.watchdog_stop.load(Ordering::SeqCst) {
+            Some(TaskStatus::Interrupted)
+        } else if self.stop.load(Ordering::SeqCst) {
+            Some(TaskStatus::Cancelled)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn new() -> Self {
         let (stop_tx, _) = watch::channel(false);
         Self {
@@ -3423,6 +3433,87 @@ fn initial_task_data(input: &AssistantMessageInput, workers: &[ParticipantConfig
     data
 }
 
+impl Host {
+    async fn save_worker_receipt(
+        self: &Arc<Self>,
+        task_id: &str,
+        run_id: &str,
+        thread: &str,
+        run: &Arc<AssistantRun>,
+        outcome: TaskOutcome,
+    ) -> Option<TaskStatus> {
+        let current = || self.execution_task(thread).ok().flatten().filter(|task| {
+            task.id == task_id && !crate::assistant_tasks::is_deleted(task)
+                && task.attempts.last().is_some_and(|attempt| attempt.run_id == run_id && attempt.finished_at_ms.is_none())
+                && self.assistant_runs.lock().unwrap().get(task_id).is_some_and(|active| Arc::ptr_eq(active, run))
+        });
+        let finish = |mut attempt: TaskOutcome, cancelled: bool| {
+            if cancelled {
+                attempt.status = TaskStatus::Cancelled;
+            } else if attempt.status != TaskStatus::Failed {
+                attempt.status = run.stop_status().unwrap_or(attempt.status);
+            }
+            let data = attempt.result_data.get_or_insert_with(|| json!({}));
+            let waiting = attempt.status == TaskStatus::NeedsYou;
+            data["budgetPaused"] = json!(waiting && run.budget_pause.load(Ordering::SeqCst));
+            if attempt.status == TaskStatus::Interrupted {
+                attempt.result = Some(if run.manual_pause.load(Ordering::SeqCst) {
+                    "Stopped safely for pause. This adapter cannot checkpoint; Resume then Retry starts a new attempt and retains the previous work."
+                } else if run.watchdog_stop.load(Ordering::SeqCst) {
+                    crate::assistant_watchdog::RESTARTED_RESULT
+                } else {
+                    STEERED_RESULT
+                }.into());
+            } else if data["budgetPaused"] == true {
+                let usage = self.assistant_tasks.get(task_id).ok().flatten().and_then(|task| task.usage);
+                attempt.result = Some(crate::assistant_tasks::budget_pause_text(Some(data), usage.as_ref()).into());
+            }
+            append_history(data, if waiting { "pause" } else { "result" }, attempt.result.as_deref().unwrap_or("Worker attempt completed."));
+            self.assistant_tasks.finish_attempt(task_id, run_id, attempt)
+        };
+        #[cfg(test)]
+        dispatch_step(self.data_dir(), "finish");
+        let mut failure = match finish(outcome.clone(), false) {
+            Ok(saved) => return Some(saved.status),
+            Err(error) => error,
+        };
+        if failure.kind == crate::assistant_tasks::TaskErrorKind::Storage {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            #[cfg(test)]
+            dispatch_step(self.data_dir(), "finish-retry");
+            let task = current()?;
+            failure = match finish(outcome, task.control.desired_state == crate::assistant_tasks::DesiredState::Cancelled) {
+                Ok(saved) => return Some(saved.status),
+                Err(error) => error,
+            };
+        }
+        eprintln!("Could not finish worker attempt {run_id}: {failure}");
+        *run.error.lock().unwrap() = Some(failure.to_string());
+        let task = current()?;
+        let reason = "The worker ended, but I couldn’t save the final status.";
+        if let Some(lineage) = &task.lineage {
+            let notice = self.change_assistant(&lineage.assistant.assistant_id, |assistant| {
+                if assistant.host_id == lineage.assistant.host_id && current().is_some() {
+                    let brief = task.brief.chars().take(140).collect::<String>();
+                    let text = format!("{reason} Check the thread for “{brief}”. Once saving works, ask me to stop the job to close it without repeating the work.");
+                    crate::personal_worker::delegation_reports::post(assistant, text, task.id.clone(), lineage.source_event_id.clone(), crate::personal::now());
+                }
+                Ok(())
+            });
+            if let Err(error) = notice {
+                eprintln!("Could not report worker save failure: {error}");
+            }
+        }
+        current()?;
+        let text = format!("{reason} Once saving works, stop the job to close it without repeating the work.");
+        if let Err(error) = self.deck_note(thread, text.clone()).await {
+            eprintln!("Could not save worker warning: {error}");
+            self.room_event(thread, apex_core::RoomEvent::Failed { id: ParticipantId::new("deck"), error: text });
+        }
+        None
+    }
+}
+
 // Nine parts of one attempt: what to run, where, and the handles it reports
 // through. A struct would be built here only to be taken apart again.
 #[allow(clippy::too_many_arguments)]
@@ -3472,11 +3563,8 @@ fn spawn_task_attempt(project_data: &std::path::Path,
             .clone()
             .or_else(|| run_result.err())
             .or_else(|| snapshot.as_ref().err().cloned());
-        let watchdog_stop = run.watchdog_stop.load(Ordering::SeqCst);
-        let status = if run.manual_pause.load(Ordering::SeqCst) || watchdog_stop {
-            TaskStatus::Interrupted
-        } else if run.stop.load(Ordering::SeqCst) {
-            TaskStatus::Cancelled
+        let status = if let Some(stopped) = run.stop_status() {
+            stopped
         } else if run.budget_pause.load(Ordering::SeqCst) {
             TaskStatus::NeedsYou
         } else if run.steered.load(Ordering::SeqCst) {
@@ -3534,7 +3622,6 @@ fn spawn_task_attempt(project_data: &std::path::Path,
             result_data["resultSnapshot"] = serde_json::to_value(snapshot).unwrap_or(Value::Null);
         }
         result_data["leaseHeld"] = json!(!is_isolated && !read_only);
-        result_data["budgetPaused"] = json!(status == TaskStatus::NeedsYou && run.budget_pause.load(Ordering::SeqCst));
         let worker_result = {
             let checkpoint = handle.checkpoint.lock().unwrap();
             let reply = |worker: &ParticipantId| {
@@ -3554,40 +3641,24 @@ fn spawn_task_attempt(project_data: &std::path::Path,
                 (!reports.is_empty()).then(|| reports.join("\n\n"))
             }
         };
-        let result = if watchdog_stop && !run.manual_pause.load(Ordering::SeqCst) {
-            Some(crate::assistant_watchdog::RESTARTED_RESULT.into())
-        } else if status == TaskStatus::Interrupted && !run.manual_pause.load(Ordering::SeqCst) {
-            Some(STEERED_RESULT.into())
-        } else if status == TaskStatus::Interrupted {
-            Some("Stopped safely for pause. This adapter cannot checkpoint; Resume then Retry starts a new attempt and retains the previous work.".into())
-        } else if result_data["budgetPaused"] == true {
-            let usage = host_for_task.assistant_tasks.get(&task_id).ok().flatten().and_then(|task| task.usage);
-            Some(crate::assistant_tasks::budget_pause_text(Some(&result_data), usage.as_ref()).into())
-        }
-            else { run.error.lock().unwrap().clone().or(error.clone()).or(worker_result) };
-        append_history(&mut result_data, if status == TaskStatus::NeedsYou { "pause" } else { "result" }, result.as_deref().unwrap_or("Worker attempt completed."));
+        let failure = run.error.lock().unwrap().clone();
         let outcome = TaskOutcome {
-            status: if run.error.lock().unwrap().is_some() && error.is_none() {
-                TaskStatus::Failed
-            } else {
-                status
-            },
-            result,
+            status: if failure.is_some() && error.is_none() { TaskStatus::Failed } else { status },
+            result: failure.or(error).or(worker_result),
             result_data: Some(result_data),
             usage: None,
         };
-        let _ = host_for_task
-            .assistant_tasks
-            .finish_attempt(&task_id, &run_id, outcome);
+        let saved = host_for_task.save_worker_receipt(&task_id, &run_id, &execution_id, &run, outcome).await;
         // Before the waiters wake: a follow-up attempt registers its own run.
-        host_for_task
-            .assistant_runs
-            .lock()
-            .unwrap()
-            .remove(&task_id);
+        {
+            let mut runs = host_for_task.assistant_runs.lock().unwrap();
+            if runs.get(&task_id).is_some_and(|active| Arc::ptr_eq(active, &run)) {
+                runs.remove(&task_id);
+            }
+        }
         run.finished.store(true, Ordering::SeqCst);
         run.done.notify_waiters();
-        if save_too_long && status == TaskStatus::Failed {
+        if save_too_long && saved == Some(TaskStatus::Failed) {
             if let Err(error) = host_for_task.tell_save_too_long(&task_id, &run_id) { eprintln!("Delegated work watchdog: {error}"); }
         }
         host_for_task.assistant_changed(&owner.workspace_id);
@@ -3798,6 +3869,7 @@ async fn drain_check_output(
 
 #[cfg(test)]
 mod tests {
+    mod worker_receipt_tests;
     mod worker_thread_tests;
 
     use super::*;
