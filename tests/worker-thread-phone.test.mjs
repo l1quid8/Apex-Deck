@@ -18,6 +18,7 @@ const page = `<meta name="viewport" content="width=device-width,initial-scale=1"
   import '/src/phone/phone.css';
   const monitor = location.search.includes('monitor');
   const server = location.search.includes('server');
+  const kick = new URLSearchParams(location.search).get('kick');
   const profile = (id, display_name) => ({id, display_name, persona:'', access:'read', effort:null, backend:{kind:'scripted',lines:['ok']}});
   const bots = [profile('one','Quartz'), profile('two','Cedar'), profile('new','Ash')];
   const workspace = {id:'project',name:'Lab',path:'/project'};
@@ -33,6 +34,12 @@ const page = `<meta name="viewport" content="width=device-width,initial-scale=1"
     messages:[{id:'source',kind:'chat',role:'human',text:'Study the sample',eventId:'event',at:1},
       {id:'announcement',role:'assistant',kind:'chat',text:'Quartz is working on it.',taskId:'t',eventId:'event',at:2}]};
   let active = ['one','two'], seq = 0;
+  if(kick){
+    active=[];
+    Object.assign(item,{assistantTaskStatus:'done',assistantTaskCanRemoveOriginal:true,
+      assistantTaskMode:'read_only',assistantTaskLinked:kick==='linked'});
+    participants.push({...bots[2],access:'full'});
+  }
   window.calls = [];
   window.WebSocket = class {
     listeners = {};
@@ -44,10 +51,10 @@ const page = `<meta name="viewport" content="width=device-width,initial-scale=1"
     send(line) {
       const {cmd,id,args}=JSON.parse(line);
       let ok=null;
-      const acted = ['room_set_trashed','room_delete','room_close','room_create','room_add_participant','room_remove_participant','room_stop'];
+      const acted = ['room_set_trashed','room_delete','room_close','room_create','room_add_participant','room_remove_participant','room_dismiss_agent_copy','room_stop'];
       if(acted.includes(cmd)) window.calls.push([cmd,args]);
       switch(cmd) {
-        case 'hello':ok={protocol:1,host_id:'host',boot_id:'b',last_seq:0,resumed:false,access:{tier:'full'},capabilities:['assistant_delegation','alfred_worker_threads_v1','room_trash_v1','chat_rooms']};break;
+        case 'hello':ok={protocol:1,host_id:'host',boot_id:'b',last_seq:0,resumed:false,access:{tier:kick==='limited'?'chat':'full'},capabilities:['assistant_delegation','room_trash_v1','chat_rooms',...(kick==='older'?[]:['alfred_worker_threads_v1'])]};break;
         case 'session_load':ok=server?null:session;break;
         case 'personal_list':ok=[alfred];break;
         case 'chat_list':ok={rooms:[item],projects:[{path:'/project',name:'Lab',revision:1,removed:false}]};break;
@@ -186,6 +193,42 @@ async function scenario(url) {
         ['room_stop','room','one'], ['room_stop','room',null],
         ...(monitor?[['room_remove_participant','room','one'],['room_remove_participant','room','two'],['room_add_participant','room','new']]:[]),
         ['room_set_trashed','room',true], ['room_set_trashed','room',false],
+      ]);
+    }
+    const agentCard = async () => {
+      await run(()=>document.querySelector('.ph-crew-pill[aria-label^="Quartz"]').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true})));
+      await wait(()=>[...document.querySelectorAll('.ph-sheet button')].some(b=>b.textContent==='Kick Quartz'));
+    };
+    for(const state of ['older','limited','linked','allowed']){
+      await win.loadURL(url+'?kick='+state);
+      await wait(()=>!!document.querySelector('.ph-tl-thread'));
+      await run(()=>document.querySelector('.ph-tl-thread').click());
+      await wait(()=>!!document.querySelector('.ph-crew-add'));
+      await agentCard();
+      if(state!=='allowed'){
+        assert.ok(await run(()=>[...document.querySelectorAll('.ph-sheet button')].find(b=>b.textContent==='Kick Quartz').disabled));
+        assert.deepEqual(await run(()=>window.calls),[]);
+        continue;
+      }
+      const kickOriginal = () => run(()=>[...document.querySelectorAll('.ph-sheet button')].find(b=>b.textContent==='Kick Quartz').click());
+      await run(()=>{window.confirm=text=>{window.ask=text;return false}});
+      await kickOriginal();
+      await wait(()=>!document.querySelector('.ph-sheet'));
+      assert.match(await run(()=>window.ask),/can’t add Quartz back/);
+      assert.deepEqual(await run(()=>window.calls),[]);
+      await agentCard();
+      await run(()=>{window.confirm=()=>true});
+      await kickOriginal();
+      await wait(()=>!document.querySelector('.ph-crew-pill[aria-label^="Quartz"]'));
+      assert.equal(await run(()=>!!document.querySelector('.ph-undo')),false);
+      await run(()=>document.querySelector('.ph-crew-pill[aria-label^="Ash"]').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true})));
+      await wait(()=>[...document.querySelectorAll('.ph-sheet button')].some(b=>b.textContent==='Kick Ash'));
+      await run(()=>[...document.querySelectorAll('.ph-sheet button')].find(b=>b.textContent==='Kick Ash').click());
+      await wait(()=>!!document.querySelector('.ph-undo'));
+      await run(()=>document.querySelector('.ph-undo button').click());
+      await wait(()=>!!document.querySelector('.ph-crew-pill[aria-label^="Ash"]'));
+      assert.deepEqual(await run(()=>window.calls.map(([cmd,args])=>[cmd,args.id,args.participant.id??args.participant,args.participant.access??null])),[
+        ['room_remove_participant','room','one',null],['room_remove_participant','room','new',null],['room_add_participant','room','new','read'],
       ]);
     }
     await win.loadURL(url+'?server');

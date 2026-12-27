@@ -845,6 +845,9 @@ export function PhoneApp() {
   const [assistantRegistryErrors, setAssistantRegistryErrors] = useState<Record<string, string>>({});
   const [botChange, setBotChange] = useState<{ roomId: string; botId: string; error: string; pending: boolean } | null>(null);
   const botChangeLock = useRef(false);
+  /** The agent just kicked from its card, until Undo runs out. */
+  const [kickUndo, setKickUndo] = useState<{ room: Room; chat: ChatEntry | null; config: ParticipantConfig } | null>(null);
+  const kickUndoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [sheet, setSheet] = useState<SheetKind | null>(null);
   /** The machine whose skills are open. */
   const [skillsOn, setSkillsOn] = useState<string | null>(null);
@@ -3138,6 +3141,84 @@ export function PhoneApp() {
     } else await queueFor(openPane.id, openLink.id).halt(id);
   }
 
+  function rosterState(at: Room, chat: ChatEntry | null) {
+    const host = phoneHost(at.hostId), pane = openPane;
+    const current = openRoom ?? at;
+    const worker = !!pane?.assistantTaskId || !!at.assistantTaskId;
+    const stale = !pane || !openRoom || current.stale || current.id !== at.id || current.hostId !== at.hostId ||
+      current.cardSession !== at.cardSession || current.assistantTaskId !== at.assistantTaskId ||
+      !!openChat !== !!chat || (chat && (chat.id !== at.id || chat.hostId !== at.hostId));
+    const blocked = stale ? "Reopen this thread before changing its agents."
+      : !host || toLink(host.connection.get().status) !== "online" ? "This thread's machine isn't connected. Nothing changed."
+      : worker ? workerProblem(pane, current) ?? workerMemberBlock(pane)
+      : chat && !rightsOf(at.hostId).post ? rightsOf(at.hostId).postWhy
+      : undefined;
+    const original = (id: string) => !!pane && originalAgent(pane, id);
+    const copyOf = (config: ParticipantConfig) => original(config.id) ? null : copyIn(current.configs, config.id);
+    const working = (id: string) => !!current.working[id] || (busy[queueKey(at.hostId, at.id)] ?? []).includes(id);
+    const waiting = current.approvals.length > 0 || current.asks.questions.length > 0 || current.configs.some(config => working(config.id));
+    const reasonFor = (config: ParticipantConfig, member: boolean) => blocked
+      ?? (member !== current.configs.some(c => c.id === config.id) ? "The agents in this thread changed. Open the list again." : undefined)
+      ?? (chat && member && current.configs.length < 2 ? "A chat needs at least one agent." : undefined)
+      ?? (worker && pane ? member ? workerMemberBlock(pane, config.id, waiting) : teammateBlock(pane, config) : undefined)
+      ?? botChangeGate(!!host, member && !copyOf(config) && working(config.id), !!botChange?.pending);
+    return { host, pane, worker, blocked, original, copyOf, working, reasonFor };
+  }
+
+  /** Add or remove one agent on the thread's machine, then in the open thread. A copy is dismissed, which also stops it. */
+  async function changeRoster(at: Room, chat: ChatEntry | null, config: ParticipantConfig, remove: boolean) {
+    const { host, pane, original, copyOf, reasonFor } = rosterState(at, chat);
+    const reason = reasonFor(config, remove);
+    if (!host || !pane || reason) throw new Error(reason || "Reopen this thread before changing its agents.");
+    const assigned = original(config.id);
+    if (remove && assigned && !confirmOriginalRemoval(config.display_name)) return false;
+    const dismiss = remove && copyOf(config) !== null;
+    if (dismiss) await host.backend.call("room_dismiss_agent_copy", { id: at.id, participant: config.id });
+    else if (chat && remove) await host.backend.call("chat_remove_participant", { id: at.id, participant: config.id });
+    else if (chat) {
+      const model = "model" in config.backend ? config.backend.model : null;
+      await host.backend.call("chat_add_participant", { id: at.id, participant: { profile: chat.profiles[config.id] ?? config.id, id: config.id, display_name: config.display_name, model, effort: config.effort, speed: config.speed ?? null } });
+    } else if (remove) await host.backend.roomRemoveParticipant(at.id, config.id);
+    else {
+      config = teammate(pane, config);
+      await host.backend.roomAddParticipant(at.id, config);
+    }
+    setRoom((current) => current && current.id === at.id && current.hostId === at.hostId &&
+      current.cardSession === at.cardSession && current.assistantTaskId === at.assistantTaskId ? {
+      ...current,
+      configs: remove ? current.configs.filter((item) => item.id !== config.id) : [...current.configs.filter((item) => item.id !== config.id), config],
+      participants: remove ? current.participants.filter((item) => item.id !== config.id) : [...current.participants.filter((item) => item.id !== config.id), toPerson(config)],
+    } : current);
+    if (chat) await refreshChats(at.hostId).catch(() => {});
+    return remove && !assigned && !dismiss;
+  }
+
+  /** Kick from the agent's card: out at once, with Undo instead of a confirm box, like the desktop's ×. */
+  async function kickAgent(at: Room, chat: ChatEntry | null, config: ParticipantConfig) {
+    if (botChangeLock.current) return;
+    botChangeLock.current = true;
+    setBotPanel(null);
+    try {
+      if (!await changeRoster(at, chat, config, true)) return;
+      if (kickUndoTimer.current) clearTimeout(kickUndoTimer.current);
+      setKickUndo({ room: at, chat, config });
+      kickUndoTimer.current = setTimeout(() => setKickUndo(null), UNDO_MS);
+    } catch (error) {
+      setNotice(`Could not kick ${config.display_name}: ${words(error)}`);
+    } finally { botChangeLock.current = false; }
+  }
+
+  async function undoKick() {
+    const kicked = kickUndo;
+    if (!kicked || botChangeLock.current) return;
+    botChangeLock.current = true;
+    if (kickUndoTimer.current) clearTimeout(kickUndoTimer.current);
+    setKickUndo(null);
+    try { await changeRoster(kicked.room, kicked.chat, kicked.config, false); }
+    catch (error) { setNotice(`Could not bring ${kicked.config.display_name} back: ${words(error)}`); }
+    finally { botChangeLock.current = false; }
+  }
+
   /** Send a queued message now: its bots stop mid-turn, and it goes as soon as they have. */
   function steerNow(paneId: string, item: number) {
     setSteerAsk(null);
@@ -4428,6 +4509,12 @@ export function PhoneApp() {
           <button type="button" onClick={() => undoRemoveProject()}>Undo</button>
         </div>
       )}
+      {kickUndo && kickUndo.room.id === openPane?.id && kickUndo.room.hostId === openHostId && (
+        <div className="ph-feedback ph-undo" role="status">
+          <span>{kickUndo.config.display_name} was kicked.</span>
+          <button type="button" onClick={() => void undoKick()}>Undo</button>
+        </div>
+      )}
       {notice && (
         <div className="ph-feedback">
           <span role="status">{notice}</span>
@@ -5342,6 +5429,7 @@ export function PhoneApp() {
           const asking = room.approvals.some((card) => card.id === who.id);
           const next = answerers?.paneId === room.id && answerers.ids.includes(who.id);
           const compactAgent = Capacitor.getPlatform() === "ios";
+          const { copyOf, reasonFor } = rosterState(room, openChat);
           const sharing = provider ? room.configs.filter((other) => planProvider(other) === provider && planModel(other) === planModel(config)).length : 0;
           return (
             <BotSheet key={`${room.id}:${who.id}`} compact={compactAgent} pull={botPanel.pull} who={who} config={config} reported={reported} apiModels={apiModels}
@@ -5370,6 +5458,11 @@ export function PhoneApp() {
               extra={openChat ? <TalkOnlyRow name={who.display_name} onMove={openChat.promotedTo ? undefined : () => { setBotPanel(null); setChatSheet({ kind: "move" }); }} /> : undefined}
               onMention={() => { if (openKey) setDraft(openKey, { ...draft, text: tagFromBar(draft.text, who, room.participants) }); setBotPanel(null); }}
               onStop={() => { void stopBot(who.id); setBotPanel(null); }}
+              kick={{
+                word: copyOf(config) ? "Dismiss" : "Kick",
+                blocked: reasonFor(config, true),
+                run: () => void kickAgent(room, openChat, config),
+              }}
               onClose={() => setBotPanel(null)} />
           );
         })()}
@@ -5484,34 +5577,14 @@ export function PhoneApp() {
           </Sheet>
         )}
         {menu?.kind === "bots" && menuPane && room && room.id === menuPane.id && room.hostId === sessionHost(menuPane) && (() => {
-          const host = phoneHost(room.hostId);
-          const worker = !!menuPane.assistantTaskId || !!room.assistantTaskId;
-          const blocked = worker ? workerProblem(menuPane, room) ?? workerMemberBlock(menuPane) : undefined;
-          const full = !!host && !blocked;
+          const { worker, blocked, copyOf, working, reasonFor } = rosterState(room, null);
           const absent = (rosterFor(room.hostId)?.profiles ?? []).filter((profile) => !room.configs.some((config) => config.id === profile.id));
-          const working = (id: string) => !!room.working[id] || (busy[queueKey(room.hostId, room.id)] ?? []).includes(id);
-          const waitingForAgent = room.approvals.length > 0 || room.asks.questions.length > 0 || room.configs.some(config => working(config.id));
-          const reasonFor = (config: ParticipantConfig, member: boolean) => blocked
-            ?? (member ? workerMemberBlock(menuPane, config.id, waitingForAgent) : teammateBlock(menuPane, config))
-            ?? botChangeGate(full, member && (worker || !copyOf(config)) && working(config.id), botChangeLock.current);
-          // A copy under its original: its ✕ stops it if working and dismisses it. Its branch and folder stay.
-          const copyOf = (config: ParticipantConfig) => { const original = copyOriginalId(config.id); return original && room.configs.some((item) => item.id === original) ? original : null; };
           const change = async (config: ParticipantConfig, remove: boolean) => {
-            const dismiss = !worker && remove && copyOf(config) !== null;
-            if (!host || botChangeLock.current || reasonFor(config, remove)) return;
-            if (remove && originalAgent(menuPane, config.id) && !confirmOriginalRemoval(config.display_name)) return;
-            if (!remove) config = teammate(menuPane, config);
+            if (botChangeLock.current || reasonFor(config, remove)) return;
             botChangeLock.current = true;
             setBotChange({ roomId: room.id, botId: config.id, pending: true, error: "" });
             try {
-              if (dismiss) await host.backend.call("room_dismiss_agent_copy", { id: room.id, participant: config.id });
-              else if (remove) await host.backend.roomRemoveParticipant(room.id, config.id);
-              else await host.backend.roomAddParticipant(room.id, config);
-              setRoom((current) => current && current.id === room.id && current.hostId === room.hostId ? {
-                ...current,
-                configs: remove ? current.configs.filter((item) => item.id !== config.id) : [...current.configs.filter((item) => item.id !== config.id), config],
-                participants: remove ? current.participants.filter((item) => item.id !== config.id) : [...current.participants.filter((item) => item.id !== config.id), toPerson(config)],
-              } : current);
+              await changeRoster(room, null, config, remove);
               setBotChange(null);
             } catch (error) {
               setBotChange({ roomId: room.id, botId: config.id, pending: false, error: words(error) });
@@ -5520,7 +5593,7 @@ export function PhoneApp() {
           const row = (config: ParticipantConfig, member: boolean) => {
             const who = toPerson(config);
             const state = botChange?.roomId === room.id && botChange.botId === config.id ? botChange : null;
-            const original = member && !worker ? copyOf(config) : null;
+            const original = member ? copyOf(config) : null;
             const reason = reasonFor(config, member);
             if (original) return <div className="ph-bot-entry ph-bot-copy" key={config.id}>
               <div className="ph-bot-row">
@@ -5550,7 +5623,7 @@ export function PhoneApp() {
           };
           return (
             <Sheet title="Agents" onClose={() => setMenu(null)}>
-              {(!full || worker) && <p className="ph-sheet-text">{blocked || botChangeGate(full, false, false) || teammateHint(menuPane)}</p>}
+              {(blocked || worker) && <p className="ph-sheet-text">{blocked || teammateHint(menuPane)}</p>}
               <div className="ph-section">In this thread</div>
               {room.configs.length === 0 ? <div className="ph-card"><strong>No agents yet</strong><p className="ph-meta">Add an agent below to send a message.</p></div> : <div className="ph-bot-list">{copiesUnderOriginals(room.configs).map((config) => row(config, true))}</div>}
               <div className="ph-section">Add an agent</div>
@@ -5898,6 +5971,8 @@ function BotSheet(props: {
   offline: string;
   /** `pick` is the Access pick in `change`, when it holds one. */
   onSave(change: TurnChange, pick: AccessPick | null): Promise<void>; onMention(): void; onStop(): void; onClose(): void;
+  /** Takes the agent out of this thread. `blocked` says why it can't right now; empty when it can. */
+  kick?: { word: string; blocked: string; run(): void };
   /** Shown above Mention: a chat's locked Access row. */
   extra?: ReactNode;
   /** A Work thread's bot can change Access here; a chat's Access is fixed. */
@@ -6106,6 +6181,7 @@ function BotSheet(props: {
       <div className="ph-agent-menu-actions">
         <button type="button" onClick={props.onMention}>Mention {name}</button>
         {props.working && !props.offline && <button type="button" onClick={props.onStop}>Stop {name}</button>}
+        {props.kick && <button type="button" className="ph-agent-kick" disabled={!!props.kick.blocked} title={props.kick.blocked} onClick={props.kick.run}>{props.kick.word} {name}</button>}
       </div>
     </Sheet>;
   }
@@ -6186,11 +6262,14 @@ function BotSheet(props: {
       {props.extra}
       <button type="button" className="primary ph-wide" onClick={props.onMention}>Mention {name}</button>
       {props.working && !props.offline && <button type="button" className="ph-wide" onClick={props.onStop}>Stop {name}</button>}
+      {props.kick && <button type="button" className="ph-wide ph-red" disabled={!!props.kick.blocked} title={props.kick.blocked} onClick={props.kick.run}>{props.kick.word} {name}</button>}
       <p className="ph-sheet-text ph-quiet">Add or remove agents from Agents in the thread’s ⋯ menu.</p>
     </Sheet>
   );
 }
 
+/** The original a copy came from, while that original is still in the thread. */
+const copyIn = (configs: readonly ParticipantConfig[], id: string) => { const original = copyOriginalId(id); return original && configs.some((item) => item.id === original) ? original : null; };
 const toolName = (tool: AgentTool) => TOOL_WORDS[tool] ?? tool;
 const apiModelName = (models: ApiModel[], id: string) => models.find((m) => m.id === id)?.label || undefined;
 /** One API account on one machine: its address and the name its key is saved under. */
