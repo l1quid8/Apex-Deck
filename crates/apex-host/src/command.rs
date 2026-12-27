@@ -4447,7 +4447,7 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 326);
+        assert_eq!(names.len(), 327);
         for name in [
             "personal_worker_health",
             "personal_home",

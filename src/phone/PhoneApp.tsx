@@ -6365,7 +6365,7 @@ function ThreadView(props: {
   compaction: Room["compaction"];
   /** Who the @ list offers: the roster, copies under their originals. The participants when absent. */
   mentionPeople?: ReadonlyArray<{ id: string; display_name: string; mention?: string }>;
-  participants: Person[]; working: PhoneWorking; backgroundCommands: readonly BackgroundCommand[]; backgroundHostOffset: number; progress?: TurnProgress; cut: PhoneCuts;
+  participants: Person[]; working: PhoneWorking; backgroundCommands?: readonly BackgroundCommand[]; backgroundHostOffset?: number; progress?: TurnProgress; cut: PhoneCuts;
   paneId: string; stepsIndex: import("../types").StepsIndex | null; loadedSteps: Map<number, import("../types").ReplySteps>; loadSteps(seq: number): Promise<import("../types").ReplySteps | null>; draft: Draft; imageNotice?: string; gate: { enabled: boolean; reason: string };
   /** Who a message without an @name goes to: "Null", "everyone"; null while unknown. */
   to: string | null;
@@ -6386,7 +6386,7 @@ function ThreadView(props: {
   /** Where you were reading each thread, kept by the app so it outlives this screen. */
   places: Map<string, ReadingPlace>;
   sending: boolean; attaching: boolean; onSend(): void; onDecide(request: string, approve: boolean, always: boolean): Promise<void>; onRetry(): void;
-  onStop(id: string): void; onStopBackground(id: string): void; onOpenOther(hostId: string): void; onSheet(sheet: SheetKind): void; onOpenComposer(): void; onPasteFiles(files: File[]): void;
+  onStop(id: string): void; onStopBackground?(id: string): void; onOpenOther(hostId: string): void; onSheet(sheet: SheetKind): void; onOpenComposer(): void; onPasteFiles(files: File[]): void;
   /** Messages waiting on the phone for a bot to finish, oldest first. */
   queued: QueuedView[];
   holds?: Room["holds"];
@@ -6793,8 +6793,10 @@ function ThreadView(props: {
   const lost = cut.filter(([id, part]) => !part.ended && !(id in props.working)).map(([id]) => id);
   const ended = cut.filter(([, part]) => part.ended).map(([id]) => id);
   // Count working seconds and keep message dates current while idle or after sleep.
-  const bgRunning = props.backgroundCommands.length > 0;
-  const bgBots = new Set(props.backgroundCommands.map((cmd) => cmd.bot));
+  const backgroundCommands = props.backgroundCommands ?? [];
+  const backgroundHostOffset = props.backgroundHostOffset ?? 0;
+  const bgRunning = backgroundCommands.length > 0;
+  const bgBots = new Set(backgroundCommands.map((cmd) => cmd.bot));
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const refresh = () => setNow(Date.now());
@@ -7117,11 +7119,11 @@ function ThreadView(props: {
             </PhoneWorkingTurn>
           );
         })}
-        {props.backgroundCommands.filter((cmd) => !(cmd.bot in props.working)).map((cmd) => {
+        {backgroundCommands.filter((cmd) => !(cmd.bot in props.working)).map((cmd) => {
           const name = person(cmd.bot).display_name;
           const open = Boolean(watching[`bg:${cmd.id}`]);
           const doing = paused ? "Waiting for connection" : backgroundCommandLabel(cmd);
-          const elapsedMs = Math.max(0, now + props.backgroundHostOffset - cmd.startedMs);
+          const elapsedMs = Math.max(0, now + backgroundHostOffset - cmd.startedMs);
           return (
             <PhoneWorkingTurn
               key={`bg-${cmd.id}`}
@@ -7134,7 +7136,7 @@ function ThreadView(props: {
               time={cmd.status === "delivering" ? undefined : elapsed(elapsedMs)}
               companion={null}
               runKey={`${props.paneId}:bg:${cmd.id}`}
-              onStop={!paused ? () => props.onStopBackground(cmd.bot) : undefined}
+              onStop={!paused && props.onStopBackground ? () => props.onStopBackground?.(cmd.bot) : undefined}
             >
               {open && (
                 <div id={`ph-bg-${cmd.id}`} className="ph-progress">
