@@ -82,6 +82,7 @@ export function AlfredWorkerReply({ host, target, onClose }: { onClose: Close; h
     let live = true;
     let off: (() => void) | undefined;
     const refresh = async () => {
+      if (pending.current === "sending") return;
       const interrupted = pending.current === "checking";
       const current = ++version.current;
       try {
@@ -116,6 +117,7 @@ export function AlfredWorkerReply({ host, target, onClose }: { onClose: Close; h
     if (pending.current) return;
     const current = ++version.current;
     pending.current = "checking";
+    setProblem("");
     setSending(true);
     try {
       const fresh = await read();

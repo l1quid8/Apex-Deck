@@ -128,6 +128,13 @@ const fixture = `<meta name="viewport" content="width=device-width,initial-scale
     close() { this.dispatchEvent(new Event('close')); }
     send(line) {
       const { id, cmd, args } = JSON.parse(line);
+      if (cmd === 'room_answer' && window.failWorkerReply) {
+        window.refuseReply = () => {
+          window.failWorkerReply = false;
+          this.dispatchEvent(new MessageEvent('message', { data:JSON.stringify({id, err:'The worker paused before receiving your reply.'}) }));
+        };
+        return;
+      }
       if (cmd === 'room_answer') {
         (window.workerAnswers ??= []).push(args);
         window.workerAnswer = args;
@@ -156,7 +163,7 @@ const fixture = `<meta name="viewport" content="width=device-width,initial-scale
         window.releaseSnapshot = () => { window.deferSnapshot = false; respond(); };
         window.workerIdle = () => {
           window.deferSnapshot = false;
-          this.dispatchEvent(new MessageEvent('message', {data:JSON.stringify({ seq:1, event:'room-event',
+          this.dispatchEvent(new MessageEvent('message', {data:JSON.stringify({ seq:this.seq = (this.seq ?? 0) + 1, event:'room-event',
             payload:{room:'room',event:{type:'participant_idle',id:'maya'}} })}));
         };
       }
@@ -417,6 +424,15 @@ async function scenario(url) {
     await wait(() => document.querySelector('.ph-worker-reply .ph-send:enabled'));
     assert.equal(await run(() => document.querySelector('.ph-worker-reply textarea').value), 'sqlite');
     assert.ok(await run(() => document.body.innerText.includes('Check the question before sending again.')));
+    await run(() => { window.failWorkerReply = true; });
+    await replyToMaya();
+    await wait(() => !!window.refuseReply);
+    await run(() => window.workerIdle());
+    await run(() => new Promise(resolve => requestAnimationFrame(() => resolve(true))));
+    await run(() => window.refuseReply());
+    await wait(() => document.querySelector('.ph-worker-reply .ph-send:enabled'));
+    assert.ok(await run(() => document.body.innerText.includes('The worker paused before receiving your reply.')));
+    assert.equal(await run(() => document.querySelector('.ph-worker-reply textarea').value), 'sqlite');
     assert.equal(await run(() => window.workerAnswers.length), 2);
     await run(() => { window.releaseSnapshot = null; window.deferSnapshot = true; });
     await replyToMaya();
