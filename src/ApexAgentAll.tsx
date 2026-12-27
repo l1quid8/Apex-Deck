@@ -23,7 +23,7 @@ import { observeDesignContext, captureDesignContext, type CapturedDesign } from 
 import { useComposerHistory } from "./useComposerHistory";
 import { LOCAL_HOST_REFERENCE } from "./hostFacts.ts";
 import { assistantHistoryTexts } from "./composerHistory";
-import { RemoteProjects } from './alfred/RemoteProjects';
+import { RemoteProjects, type RenderProjectReview } from './alfred/RemoteProjects';
 import { PersonalAlwaysPermission } from './PersonalApprovalActions';
 import { MachineWaiting } from './alfred/MachineWaiting';
 import { DocumentReader } from './alfred/DocumentReader';
@@ -144,7 +144,7 @@ function ReplyElapsed({ receivedAt }: { receivedAt: number }) {
   return elapsed(Math.max(0, now - receivedAt));
 }
 
-export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp, onClose, onHide, onCustomize, clearedAt = 0, onClear, fullScreen = false, onFullScreen, offlineWorkspaceIds = [], onOpenEvidence, onOverview, overviewEntries = [], tasks, taskNodes, filterWorkspaceId = null, onClearFilter, taskContext = null, onClearTaskContext, personal = null, onSubmitPersonalDraft, personalLaneId = 'personal', onNavigatePanel, embedded = false, phone = false, phoneTab = false, phoneCovered = false, phoneVoiceBusy = false, assistantAvatar, alfredAvatarActions, subscribeToAssistantSteps, phoneAssistantBackend, draftKey, onReact, saveAttachment, pickAttachmentFolder, pickFolderUnavailableReason, serversByLane = {}, serverStatusByLane = {}, onCommand, landingTexture, thinkingIndicator = DEFAULT_THINKING_INDICATOR, focusTask = null, onFocusHandled, voiceBackend, voiceSettings, onVoiceSettings, voiceHeader, phoneCall, onOpenBrowser, onVoiceFocus, onOpenProjectTask, onOpenQuestion, onAdminTarget, delegatedTasks=[], phoneTasks, onAlfredThread, onAlfredSettings }: {
+export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp, onClose, onHide, onCustomize, clearedAt = 0, onClear, fullScreen = false, onFullScreen, offlineWorkspaceIds = [], onOpenEvidence, onOverview, overviewEntries = [], tasks, taskNodes, filterWorkspaceId = null, onClearFilter, taskContext = null, onClearTaskContext, personal = null, renderProjectReview, onSubmitPersonalDraft, personalLaneId = 'personal', onNavigatePanel, embedded = false, phone = false, phoneTab = false, phoneCovered = false, phoneVoiceBusy = false, assistantAvatar, alfredAvatarActions, subscribeToAssistantSteps, phoneAssistantBackend, draftKey, onReact, saveAttachment, pickAttachmentFolder, pickFolderUnavailableReason, serversByLane = {}, serverStatusByLane = {}, onCommand, landingTexture, thinkingIndicator = DEFAULT_THINKING_INDICATOR, focusTask = null, onFocusHandled, voiceBackend, voiceSettings, onVoiceSettings, voiceHeader, phoneCall, onOpenBrowser, onVoiceFocus, onOpenProjectTask, onOpenQuestion, onAdminTarget, delegatedTasks=[], phoneTasks, onAlfredThread, onAlfredSettings }: {
   onAlfredThread?: (id: string) => void;
   onAlfredSettings?: () => void;
   /** The phone's one Tasks list across every assistant: ☰ → Tasks opens it and shows its count. */
@@ -173,6 +173,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   };
   onOpenBrowser?: () => void;
   personal?: PersonalLane | null;
+  renderProjectReview?: RenderProjectReview;
   onSubmitPersonalDraft?: PersonalLane["send"];
   personalLaneId?: string;
   onAdminTarget?: (target: import("./generated/protocol").UiTarget) => void;
@@ -1413,7 +1414,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
           </article>
         );
       })}
-      {!filterWorkspaceId && personal?.requestProject && assistant && <RemoteProjects key={JSON.stringify([personal.routeHostId, assistant.hostId, assistant.id])} lane={personal} assistant={assistant} phone={!!phone} />}
+      {!filterWorkspaceId && personal?.requestProject && assistant && <RemoteProjects key={JSON.stringify([personal.routeHostId, assistant.hostId, assistant.id])} lane={personal} assistant={assistant} phone={!!phone} renderReview={renderProjectReview} />}
       {phone && streaming && <article className="apex-agent-message-row assistant" aria-busy="true">
         <div className="assistant-chat-message assistant apex-agent-personal al-text">{streaming}</div>
       </article>}

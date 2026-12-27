@@ -1,13 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Folder as FolderOpen, X } from '../phone/icons';
 import type { PersonalAssistantRecord, PersonalLane } from '../personalAssistant';
 import type { RemoteProjectAction, RemoteProjectControl, RemoteProjectMode } from '../generated/protocol';
 import { activeJob, projectLinkLabel, projectResponse, projectSources, projectStage, type LinkedJob, type LocalProject, type ProjectChoice, type SharedProject } from './projectLinks';
 import './remote-projects.css';
 
+export type RenderProjectReview = (grant: SharedProject, job: LinkedJob) => ReactNode;
 type Submit = (grantId: string, request: RemoteProjectAction) => Promise<void>;
 
-function Job({ job, grant, busy, send }: { job: LinkedJob; grant?: SharedProject; busy: boolean; send: Submit }) {
+function Job({ job, grant, busy, send, renderReview }: { renderReview?: RenderProjectReview; job: LinkedJob; grant?: SharedProject; busy: boolean; send: Submit }) {
   const [text, setText] = useState('');
   const [confirmCancel, setConfirmCancel] = useState(false);
   const status = job.snapshot;
@@ -17,7 +18,9 @@ function Job({ job, grant, busy, send }: { job: LinkedJob; grant?: SharedProject
     <strong>{grant?.project ?? 'Previous project'} · {projectStage[status.state]}</strong>
     <small>{[grant?.worker, grant && projectLinkLabel(grant.computer, grant.id), job.mode === 'isolated' ? 'Isolated changes' : 'Read only'].filter(Boolean).join(' · ')}</small>
     {status.summary && <p className="arp-evidence">{status.summary}</p>}
-    {status.state === 'review' && <p>Review the worker’s report here. Inspect the diff and apply changes in the original project.</p>}
+    {status.state === 'review' && (grant && renderReview ? renderReview(grant, job) :
+      <p>{renderReview ? 'Summary only. This project is no longer linked.'
+        : 'Review the worker’s report here. Inspect the diff and apply changes in the original project.'}</p>)}
     {status.taskId && <details><summary>Job details</summary><p>Job {status.taskId} · revision {status.taskRevision}</p>
       {status.threadId && <p>Thread {status.threadId}</p>}{status.runId && <p>Run {status.runId}</p>}
     </details>}
@@ -39,7 +42,7 @@ function Job({ job, grant, busy, send }: { job: LinkedJob; grant?: SharedProject
   </section>;
 }
 
-export function RemoteProjects({ lane, assistant, phone }: { lane: PersonalLane; assistant: PersonalAssistantRecord; phone: boolean }) {
+export function RemoteProjects({ lane, assistant, phone, renderReview }: { renderReview?: RenderProjectReview; lane: PersonalLane; assistant: PersonalAssistantRecord; phone: boolean }) {
   const desktop = !phone && typeof window !== 'undefined' ? window.apexDeck?.projects : undefined;
   const ref = useMemo(() => ({ ownerId: assistant.hostId, assistantId: assistant.id, routeId: lane.routeHostId ?? '' }),
     [assistant.hostId, assistant.id, lane.routeHostId]);
@@ -137,7 +140,7 @@ export function RemoteProjects({ lane, assistant, phone }: { lane: PersonalLane;
           })}>Remove link</button>}
         </div>
       </section>)}
-      {active.map(job => <Job key={job.id + ':' + job.revision} job={job} grant={grants.find(g => g.id === job.grantId)} busy={disabled} send={send} />)}
+      {active.map(job => <Job key={job.id + ':' + job.revision} renderReview={phone ? renderReview : undefined} job={job} grant={grants.find(g => g.id === job.grantId)} busy={disabled} send={send} />)}
       {!!available.length && <section>
         <strong>Request a project job</strong>
         <label>Project and worker<select disabled={disabled} value={target} onChange={e => { setTarget(e.target.value); setMode('readOnly'); }}>

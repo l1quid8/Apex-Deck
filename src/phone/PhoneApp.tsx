@@ -68,6 +68,7 @@ import { PairedAlfred, UnavailableAlfred } from "../alfred/SharedAlfred";
 import { sameAssistant } from "../alfred/sharedOwner";
 import { usePersonalAssistants } from "../usePersonalAssistants.ts";
 import { PhoneTasks } from "./PhoneTasks";
+import { ProjectRunReview } from "./ProjectRunReview";
 import { formatAppBuildLine, formatDevServerLine } from "./buildSummary";
 import { collectPhoneTasks, phoneTaskBackend, phoneTasksNeedAttention, phonePersonalTaskSources, phoneHandoffTasks, handoffQuestionThread, onAlfredThreadRoute, backReturnsToAlfred, type AlfredThreadRoute } from "./taskFeed.ts";
 import { currentAssistantRegistry, emptyAssistantRegistry, jobThreadProps, mergeAssistantPanes, reduceAssistantSnapshot, type AssistantRegistryState, type AssistantVisiblePane } from "../assistantRegistry";
@@ -4500,6 +4501,8 @@ export function PhoneApp() {
             : showAlfredConversation ? <ApexAgentAll
               thinkingIndicator={thinkingIndicator}
               onAlfredThread={openAlfredThread} onAlfredSettings={openAlfredEditor}
+              renderProjectReview={personalRef && !personal?.offline && !covered ? (grant, job) =>
+                <ProjectRunReview assistant={personalRef} grant={grant} job={job} hosts={taskHosts} rows={taskRows} registry={visibleAssistantRegistry} /> : undefined}
               phone phoneTab phoneCovered={covered} phoneVoiceBusy={Boolean(activeCall)} key={personal?.draftKey ?? 'legacy'} draftKey={personal?.draftKey} assistantAvatar={alfredAvatar}
               alfredAvatarActions={{ onPhoneActions: hasPhoneActions() ? () => setPhoneActionsOpen(true) : undefined, modern: !!personal?.home, computers: links.map(link => {
                 const assistant = personal?.assistant;

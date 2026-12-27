@@ -81,3 +81,11 @@
   .arp dialog textarea, .arp dialog select { font-size: 16px; }
   .arp dialog { font-size: 15px; }
 }
+
+.arp-review { display: grid; gap: 6px; min-width: 0; }
+.arp-review button { justify-self: start; }
+.arp-review ul { margin: 0; padding-left: 18px; }
+.arp-review pre {
+  margin: 0; min-width: 0; padding: 10px; max-height: 45vh; overflow: auto; white-space: pre;
+  background: var(--bg); border-radius: 8px; font-size: 12px; user-select: text;
+}
