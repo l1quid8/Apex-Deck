@@ -27,7 +27,9 @@ case "$channel" in
     helper_id="dev.apexdeck.unified-computer-use.dev"
     helper_name="Unified Computer Use Dev"
     scratch_path=".build-dev"
-    swift_flags=(-Xswiftc -DAPEX_DEV_HMR)
+    # The dev helper always serves ApexDriver Dev (desktop/driverDev.mjs). Its identity,
+    # folder and peers are the dev ones, so it never answers the installed ApexDriver.
+    swift_flags=(-Xswiftc -DAPEX_DEV_HMR -Xswiftc -DAPEXDRIVER_PREVIEW)
     ;;
   *)
     echo "Invalid APEX_CHANNEL: $channel (expected stable, nightly, or dev)" >&2
@@ -52,6 +54,10 @@ fi
 cp ../../branding/macos/Assets.xcassets/ApexDeckMenuBar.imageset/ApexDeckMenuBar@1x.png "$bundle/Contents/Resources/MenuBarTemplate.png"
 cp ../../branding/macos/Assets.xcassets/ApexDeckMenuBar.imageset/ApexDeckMenuBar@2x.png "$bundle/Contents/Resources/MenuBarTemplate@2x.png"
 git rev-parse HEAD > "$bundle/Contents/Resources/source-commit.txt"
+# What desktop:dev compares, to rebuild the dev helper only when its sources change.
+if [[ "$channel" == "dev" && -n "${APEX_SOURCE_DIGEST:-}" ]]; then
+  printf '%s\n' "$APEX_SOURCE_DIGEST" > "$bundle/Contents/Resources/source-digest.txt"
+fi
 cp "${scratch_path}/release/SpikeApp" "$bundle/Contents/MacOS/SpikeApp"
 cp "${scratch_path}/release/SpikeMCP" "$bundle/Contents/Helpers/SpikeMCP"
 sign_opts=(--force --options runtime)

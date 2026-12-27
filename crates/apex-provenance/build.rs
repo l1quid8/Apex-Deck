@@ -11,6 +11,10 @@ fn main() {
         assert_eq!(std::env::var("PROFILE").as_deref(), Ok("debug"));
     }
     let channel = if dev_test { "stable" } else { channel };
+    if std::env::var_os("CARGO_FEATURE_APEXDRIVER_DEV").is_some() {
+        assert_eq!(std::env::var("PROFILE").as_deref(), Ok("debug"), "apexdriver-dev is debug-only and must never be in a release build");
+        assert_eq!(channel, "stable", "apexdriver-dev has its own identities and takes no release channel");
+    }
     assert!(matches!(channel, "stable" | "nightly"), "Invalid APEX_CHANNEL");
     println!("cargo:rerun-if-changed=../../desktop/channels.json");
     let table: serde_json::Value = serde_json::from_str(include_str!("../../desktop/channels.json")).unwrap();
@@ -49,8 +53,10 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=native/peer.m");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        let dev = std::env::var_os("CARGO_FEATURE_APEXDRIVER_DEV").is_some();
         cc::Build::new()
             .file("native/peer.m")
+            .define("APEXDRIVER_DEV", if dev { "1" } else { "0" })
             .define("APEXDRIVER_PREVIEW", if std::env::var_os("CARGO_FEATURE_APEXDRIVER_PREVIEW").is_some() { "1" } else { "0" })
             .flag("-fobjc-arc")
             .compile("provenance_peer");

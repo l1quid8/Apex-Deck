@@ -2457,11 +2457,63 @@ mod write_cost_bench {
 }
 
 /// Only for Preview Unix streams. No broker permission or receipt is produced.
-#[cfg(all(target_os = "macos", feature = "apexdriver-preview"))]
+#[cfg(all(target_os = "macos", feature = "apexdriver-preview", not(feature = "apexdriver-dev")))]
 pub fn preview_peer(stream: &impl std::os::fd::AsRawFd, helper: bool) -> bool {
     extern "C" {
         fn apex_driver_preview_peer(fd: i32, helper: i32) -> i32;
     }
     // SAFETY: the borrowed socket remains open throughout audit token validation.
     unsafe { apex_driver_preview_peer(stream.as_raw_fd(), i32::from(helper)) == 1 }
+}
+
+/// The debug build's other end: ApexDriver Dev and the dev helper, never the installed pair.
+#[cfg(all(target_os = "macos", feature = "apexdriver-dev"))]
+pub fn preview_peer(stream: &impl std::os::fd::AsRawFd, helper: bool) -> bool {
+    extern "C" {
+        fn apex_driver_dev_peer(fd: i32, helper: i32, executable: *const libc::c_char) -> i32;
+    }
+    let path = if helper {
+        std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(DEV_HELPER))
+    } else {
+        std::env::current_exe().ok().and_then(|exe| exe.canonicalize().ok()).and_then(|exe| dev_driver_app(&exe))
+    };
+    let Some(path) = path.and_then(|path| std::ffi::CString::new(path.into_os_string().into_encoded_bytes()).ok()) else {
+        return false;
+    };
+    // SAFETY: the borrowed socket and the path both outlive the call.
+    unsafe { apex_driver_dev_peer(stream.as_raw_fd(), i32::from(helper), path.as_ptr()) == 1 }
+}
+
+#[cfg(all(target_os = "macos", feature = "apexdriver-dev"))]
+const DEV_HELPER: &str = "Library/Application Support/Apex Unified Computer Use Dev/Unified Computer Use Dev.app/Contents/MacOS/SpikeApp";
+
+/// `<checkout>/target/debug/<daemon>` answers `<checkout>/target/driver-dev/ApexDriver Dev.app` and no other.
+#[cfg(all(feature = "apexdriver-dev", any(target_os = "macos", test)))]
+fn dev_driver_app(daemon: &std::path::Path) -> Option<std::path::PathBuf> {
+    let debug = daemon.parent()?;
+    let target = debug.parent()?;
+    (debug.file_name()? == "debug" && target.file_name()? == "target")
+        .then(|| target.join("driver-dev/ApexDriver Dev.app/Contents/MacOS/ApexDriverApp"))
+}
+
+#[cfg(all(test, feature = "apexdriver-dev"))]
+mod dev_driver_tests {
+    use super::*;
+
+    #[test]
+    fn the_dev_daemon_names_the_app_in_its_own_checkout() {
+        let app = |daemon: &str| dev_driver_app(std::path::Path::new(daemon));
+        assert_eq!(app("/r/deck/target/debug/apex-daemon-dev").unwrap(),
+            std::path::Path::new("/r/deck/target/driver-dev/ApexDriver Dev.app/Contents/MacOS/ApexDriverApp"));
+        assert_eq!(app("/r/deck/target/release/apex-daemon-dev"), None);
+        assert_eq!(app("/usr/local/bin/apex-daemon-dev"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_unsigned_peer_is_neither_the_dev_app_nor_the_dev_helper() {
+        let (here, _there) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(!preview_peer(&here, false));
+        assert!(!preview_peer(&here, true));
+    }
 }
