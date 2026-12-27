@@ -123,7 +123,7 @@ export function PairPhoneSheet({ backend, onClose, onPaired }: { backend: Backen
         {state.kind === "paired" && <div className="pair-claim">
           <span className="pair-done" aria-hidden="true">✓</span>
           <span className="pair-claim-phone"><strong>{state.device.label}</strong> is paired</span>
-          <p className="muted">Manage it any time in Settings → Phones.</p>
+          <p className="muted">Manage it any time in Settings → Machines → Phones.</p>
         </div>}
 
         {state.kind === "ended" && <p className="pair-note bad" role="alert">{state.words}</p>}

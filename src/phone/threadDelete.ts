@@ -38,7 +38,7 @@ export function deleteThreadWords(title: string, childCount = 0): { title: strin
 export function deleteThreadGate(input: { paired: boolean; online: boolean; full: boolean; machine: string }): string {
   if (!input.paired) return "This thread's machine isn't paired with this phone.";
   if (!input.online) return `Connect ${input.machine} before deleting this thread.`;
-  if (!input.full) return `Deleting a thread needs Full access on ${input.machine}. Change this phone's level in that machine's Settings → Phones.`;
+  if (!input.full) return `Deleting a thread needs Full access on ${input.machine}. Change this phone's level in that machine's Settings → Machines → Phones.`;
   return "";
 }
 

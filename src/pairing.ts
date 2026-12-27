@@ -1,4 +1,4 @@
-// Pairing a phone from Settings → Phones → Pair phone, and that section's
+// Pairing a phone from Settings → Machines → Phones → Pair phone, and that section's
 // phone-connections status. The daemon's pairing commands are local-only; it
 // refuses them from a phone. Its refusals carry a `reason` word, and this
 // file switches on that word, never on the text.
@@ -73,7 +73,7 @@ export function endedWords(reason: string | null, err: string): string {
     case "stale_claim":
     case "changed": return "This phone was removed or let back in elsewhere while you were deciding, so nothing was changed. Start again.";
     case "used": return "This pairing code was already used. Start again for a new one.";
-    case "not_remote": return "Phone connections are off. Turn them on in Settings → Phones.";
+    case "not_remote": return "Phone connections are off. Turn them on in Settings → Machines → Phones.";
     default: return err;
   }
 }
@@ -98,10 +98,10 @@ export async function ensureRemoteAccess(remote: RemoteAccessApi | undefined, tu
   }
 }
 
-/** Settings → Phones' status line, with the button beside it and the line under it. */
+/** Settings → Machines → Phones' status line, with the button beside it and the line under it. */
 export interface PhonesStatus { line: string; action: "Turn off" | "Turn on" | null; note: string | null }
 
-/** What Settings → Phones says about phone connections. `phones`: how many are paired. */
+/** What Settings → Machines → Phones says about phone connections. `phones`: how many are paired. */
 export function phonesStatus(on: boolean, phones: number, relayStatus?: RemoteRelayStatus | null): PhonesStatus {
   if (on) {
     const direct = "Pairing on the same network or through a direct address can still work.";

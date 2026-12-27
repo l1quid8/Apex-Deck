@@ -37,7 +37,7 @@ export function defaultAddHow(pairing: boolean): "qr" | "address" {
   return pairing ? "qr" : "address";
 }
 
-export const PAIR_MACHINE_HINT = "On the machine, open Settings → Phones → Pair phone.";
+export const PAIR_MACHINE_HINT = "On the machine, open Settings → Machines → Phones → Pair phone.";
 
 /**
  * Connect or pair only after Automatic setup has finished. A failed setup

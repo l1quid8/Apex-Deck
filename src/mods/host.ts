@@ -1,5 +1,5 @@
 // The window's side of mods: which are installed and enabled, one worker per
-// enabled mod, and what they've drawn. Settings → Mods edits the list; chat
+// enabled mod, and what they've drawn. Settings → Skills & extensions edits the list; chat
 // panes draw the panes; App draws modal panes, toasts and status chips.
 
 import { getBackend } from "../backend";
@@ -369,7 +369,7 @@ const needs: Record<string, Grant | null> = {
 async function serve(mod: ModEntry, method: string, args: any): Promise<unknown> {
   if (!(method in needs)) throw new Error(`Deck has no ${method}`);
   const grant = needs[method];
-  if (grant && !mod.grants.includes(grant)) throw new Error(`${mod.name} wasn't allowed to ${GRANTS.find((g) => g.id === grant)!.label.toLowerCase()}; turn it on in Settings → Mods`);
+  if (grant && !mod.grants.includes(grant)) throw new Error(`${mod.name} wasn't allowed to ${GRANTS.find((g) => g.id === grant)!.label.toLowerCase()}; turn it on in Settings → Skills & extensions`);
   const storeKey = `deck.mod.${mod.name}.${args?.key}`;
   switch (method) {
     case "process.run": return invoke("mod_process_run", { argv: args.argv, cwd: args.cwd, stdin: args.stdin, timeoutMs: args.timeoutMs });

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { CATALOG_ENTRIES, CATALOG_SECTIONS, searchSettings, resolveSectionId, groupSections , STUDIO_ANCHORS} from '../src/settingsCatalog.ts';
+import { CATALOG_ENTRIES, CATALOG_SECTIONS, entryPlace, searchSettings, CATALOG_PAGES, resolvePlace, groupSections, STUDIO_ANCHORS} from '../src/settingsCatalog.ts';
 
 test('catalog preserves every existing feature from README coverage', () => {
   // Representative coverage from mockup README
@@ -16,21 +16,33 @@ test('catalog preserves every existing feature from README coverage', () => {
   }
 });
 
-test('groupSections returns 5 groups with expected titles', () => {
-  const groups = groupSections();
-  assert.equal(groups.length, 5);
-  assert.deepEqual(groups.map(g=>g.title), ['Everyday','Work','Connections','Capabilities','Maintenance']);
-  const everyday = groups.find(g=>g.title==='Everyday');
-  assert.ok(everyday.sections.some(s=>s.id==='appearance'));
-  assert.ok(everyday.sections.some(s=>s.id==='general'));
+test('the sidebar has nine sections in three groups', () => {
+  assert.deepEqual(groupSections().map(group => group.map(s => s.label)), [
+    ['General', 'Appearance', 'Voice'],
+    ['Providers', 'Agents', 'Skills & extensions', 'Code'],
+    ['Machines', 'About'],
+  ]);
+  assert.equal(groupSections().flat().length, CATALOG_SECTIONS.length);
 });
 
-test('resolveSectionId handles legacy aliases', () => {
-  assert.equal(resolveSectionId('hosts'), 'computers');
-  assert.equal(resolveSectionId('providers'), 'models');
-  assert.equal(resolveSectionId('mods'), 'extensions');
-  assert.equal(resolveSectionId('appearance'), 'appearance');
-  assert.equal(resolveSectionId('unknown'), null);
+test('names from older versions still lead to where their settings are now', () => {
+  const at = (name) => { const place = resolvePlace(name); return place && (place.page ? `${place.section}/${place.page}` : place.section); };
+  assert.deepEqual(Object.fromEntries(['hosts','computers','models','mods','extensions','calls','threads','git','terminal','data','phones','computer','gateway','worktrees','shortcuts','providers','appearance'].map(name => [name, at(name)])), {
+    hosts: 'machines', computers: 'machines', models: 'providers', mods: 'skills', extensions: 'skills', calls: 'voice', threads: 'agents', git: 'agents', terminal: 'code', data: 'about',
+    phones: 'machines/phones', computer: 'machines/computer', gateway: 'providers/gateway', worktrees: 'code/worktrees', shortcuts: 'code/shortcuts', providers: 'providers', appearance: 'appearance',
+  });
+  assert.equal(resolvePlace('unknown'), null);
+});
+
+test('every result on a page names the section that page belongs to', () => {
+  for (const entry of CATALOG_ENTRIES.filter(e => e.page)) assert.equal(CATALOG_PAGES.find(p => p.id === entry.page).section, entry.section, entry.id);
+});
+
+test('a page this machine cannot show stays out of the results', () => {
+  const all = new Set([...CATALOG_SECTIONS, ...CATALOG_PAGES].map(s => s.id));
+  assert.ok(searchSettings('paired', CATALOG_ENTRIES, all).some(e => e.id === 'paired'));
+  all.delete('phones');
+  assert.ok(!searchSettings('paired', CATALOG_ENTRIES, all).some(e => e.page === 'phones'));
 });
 
 test('searchSettings ranks exact label before keyword and respects visible filter', () => {
@@ -39,9 +51,9 @@ test('searchSettings ranks exact label before keyword and respects visible filte
   assert.ok(results[0].id==='mode' || results[0].label.toLowerCase().includes('dark'));
 
   const results2 = searchSettings('SSH', CATALOG_ENTRIES);
-  assert.ok(results2.some(r=>r.section==='computers'));
+  assert.ok(results2.some(r=>r.section==='machines'));
 
-  // Visibility filtering: hide computers
+  // Visibility filtering: hide Machines
   const visible = new Set(['general','appearance']);
   const filtered = searchSettings('SSH', CATALOG_ENTRIES, visible);
   assert.equal(filtered.length, 0, 'should not return hidden section results');
@@ -78,9 +90,8 @@ test('Mac-only entries drop out of Windows search results', () => {
   assert.ok(!win.some(r => r.id === 'ucu-status'), 'Windows search hides Mac permissions');
 });
 
-test('General entries point at the section that really holds them', () => {
-  // These rows no longer live in General: their anchors are on Data & storage and About.
-  const homes = { storage: 'data', remembered: 'data', import: 'data', version: 'about', 'theme-shortcut': 'appearance' };
+test('entries point at the section that really holds them', () => {
+  const homes = { storage: 'machines', remembered: 'about', import: 'about', version: 'about', 'theme-shortcut': 'appearance' };
   for (const [id, section] of Object.entries(homes)) {
     const entry = CATALOG_ENTRIES.find(e => e.id === id);
     assert.equal(entry.section, section, `${id} should live in ${section}`);
@@ -94,13 +105,23 @@ test('new Studio words can be searched, and skin still finds it', () => {
   for (const word of ['preset', 'reply', 'panel edges', 'skin']) assert.ok(searchSettings(word, CATALOG_ENTRIES, visible).some(r => r.section === 'appearance'), word);
 });
 
-test('status emojis is searchable under New threads', () => {
-  const visible = new Set(['threads']);
+test('status emojis is searchable under Agents', () => {
+  const visible = new Set(['agents']);
   for (const word of ['emoji', 'status', 'formatting', 'prettier']) {
     const result = searchSettings(word, CATALOG_ENTRIES, visible).find(r => r.id === 'status-emojis');
     assert.ok(result, word);
-    assert.equal(result.section, 'threads');
+    assert.equal(result.section, 'agents');
     assert.equal(result.scope, 'new-thread');
     assert.equal(result.anchorId, 'status-emojis');
   }
+});
+
+test('words from the old pages still find their settings, and old recents still open', () => {
+  const finds = (word) => searchSettings(word, CATALOG_ENTRIES).map((entry) => entry.id);
+  for (const [word, id] of [['suggestions', 'reply-suggestions'], ['unified', 'ucu-enable'], ['model-to-model', 'rounds'], ['threads', 'answers'], ['threads', 'steer'], ['extensions', 'extension-mcp'], ['calls', 'pause'], ['computers', 'computer-add'], ['phones', 'phone-tier'], ['data', 'import'], ['terminal', 'print-grants'], ['keys', 'plaid-keys']]) {
+    assert.ok(finds(word).includes(id), `${word} finds ${id}`);
+  }
+  assert.deepEqual(entryPlace('storage-location'), { id: 'storage', place: 'machines' });
+  assert.deepEqual(entryPlace('cursor-size'), { id: 'cursor-size', place: 'computer' });
+  assert.equal(entryPlace('nothing'), null);
 });

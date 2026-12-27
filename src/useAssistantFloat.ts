@@ -27,6 +27,7 @@ export function useAssistantFloat({ float, setFloat, lane, appearance, onDetails
   const bridge = window.apexDeck?.popout;
   const voice = useSyncExternalStore(voiceController.subscribe, voiceController.getState);
   const [error, setError] = useState("");
+  const [receipt, setReceipt] = useState<{token: string; requestId: string; saved: boolean} | null>(null);
   const [alwaysOnTop, setAlwaysOnTop] = useState(false);
   const [visible,setVisible]=useState(true);
   const [presentation,setPresentation]=useState<AssistantFloatPresentation>('pill');
@@ -50,7 +51,11 @@ export function useAssistantFloat({ float, setFloat, lane, appearance, onDetails
     return () => { listeners.delete(update); };
   }, [key]);
 
-  const state = float && lane ? {...assistantFloatState({ lane, ref: float.ref, draft, error, alwaysOnTop, voice }),presentation,context:threadContext,avatarImageUrl,creatingThread} : null;
+  const state = float ? {
+    ...assistantFloatState({ lane, ref: float.ref, draft, error, alwaysOnTop, voice }),
+    receipt: receipt?.token === float.token ? {requestId: receipt.requestId, saved: receipt.saved} : undefined,
+    presentation, context: lane ? threadContext : undefined, avatarImageUrl: lane ? avatarImageUrl : undefined, creatingThread,
+  } : null;
   const sent = useRef("");
   useEffect(() => {
     if (!float || !state || !bridge) return;
@@ -60,8 +65,9 @@ export function useAssistantFloat({ float, setFloat, lane, appearance, onDetails
     void bridge.update(float.token, { float: state, appearance } as any).catch(() => {});
   });
 
-  const live = useRef({ float, lane, onDetails, setFloat, threadContext,onFollowThreads,onActiveThread,onNewThread });
-  live.current = { float, lane, onDetails, setFloat,threadContext,onFollowThreads,onActiveThread,onNewThread };
+  const current = {float, lane, onDetails, setFloat, threadContext, onFollowThreads, onActiveThread, onNewThread, call: state?.call};
+  const live = useRef(current);
+  live.current = current;
   useEffect(() => {
     if (!bridge) return;
     const offClosed = bridge.onClosed((token) => {
@@ -70,21 +76,47 @@ export function useAssistantFloat({ float, setFloat, lane, appearance, onDetails
     });
     const offAction = bridge.onAction((token, action: unknown) => {
       const { float, lane } = live.current;
-      if (!float || token !== float.token || !lane || !validFloatAction(action)) return;
+      if (!float || token !== float.token || !validFloatAction(action)) return;
+      if (action.type === "assistant-mute" || action.type === "assistant-end") {
+        if (!live.current.call) return;
+        if (action.type === "assistant-mute") voiceController.mute(action.muted);
+        else void voiceController.end("ended by user");
+        return;
+      }
+      if (!lane) {
+        if (action.type === "assistant-send") setReceipt({token, requestId: action.requestId, saved: false});
+        if (action.type === "assistant-return") void bridge.close(token).catch(() => {});
+        return;
+      }
       const key = lane.draftKey ?? assistantIdentityKey(float.ref);
       const fail = (cause: unknown) => setError(String(cause instanceof Error ? cause.message : cause));
       setError("");
       switch (action.type) {
         case "assistant-draft": setAssistantComposerField(key, "text", action.text); break;
-        case "assistant-send":
-          if (!lane.sendRequest) { setError("This assistant can't take messages right now."); break; }
-          setAssistantComposerField(key, "text", "");
-          // The request id is fixed by the float, so a repeat can't reach the host as a new message.
-          void lane.sendRequest(action.text, action.requestId).catch((cause) => { setAssistantComposerField(key, "text", action.text); fail(cause); });
+        case "assistant-send": {
+          const {text, requestId} = action;
+          setReceipt(null);
+          const composer = assistantComposerDraftFor(key);
+          const revision = composer?.textRevision;
+          const submit = async () => {
+            if (lane.queueMessage) await lane.queueMessage(text, undefined, undefined, requestId);
+            else if (lane.shared?.blockedReason) throw new Error(lane.shared.blockedReason);
+            else if (!lane.offline && lane.sendRequest) await lane.sendRequest(text, requestId);
+            else throw new Error("This assistant can't take messages right now.");
+          };
+          void submit().then(() => {
+            const current = composer?.fields.get("text");
+            if (composer?.textRevision === revision && typeof current === "string" && current.trim() === text)
+              setAssistantComposerField(key, "text", "");
+            if (live.current.float?.token === token) setReceipt({token, requestId, saved: true});
+          }, cause => {
+            if (live.current.float?.token !== token) return;
+            setReceipt({token, requestId, saved: false});
+            fail(cause);
+          });
           break;
+        }
         case "assistant-call": void voiceController.start(assistantCallCandidate(lane, float.ref)); break;
-        case "assistant-mute": voiceController.mute(action.muted); break;
-        case "assistant-end": void voiceController.end("ended by user"); break;
         case "assistant-new":
           if(!live.current.threadContext?.canCreateThread||!live.current.onNewThread){setError("Choose an available project before creating a thread.");break;}
           setCreatingThread(true);void live.current.onNewThread().catch(fail).finally(()=>setCreatingThread(false));break;

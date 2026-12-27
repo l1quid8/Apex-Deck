@@ -5,7 +5,7 @@ import type { HostEntry, HostsApi } from "./backend";
 import { classifyIdentity, LOCAL_HOST_REFERENCE } from "./hostFacts.ts";
 import { ipcWords as words } from "./electronShell";
 
-// Edit connection… and Add a server: the same fields as Settings › Hosts.
+// Edit connection… and Add a server: the same fields as Settings › Machines.
 // A server stays one machine. Changing how Deck reaches it is checked
 // against the host ID its apex-daemon reports, so no thread ever moves;
 // a different machine can only be added as a new server.
@@ -130,7 +130,7 @@ export function ConnectionDialog({ mode: start, hosts: known, api, uses = "", on
       <div className="confirm connection-dialog" role="dialog" aria-modal="true" aria-labelledby="paired-connection-title">
         <strong id="paired-connection-title">Paired connection · {editing.name}</strong>
         <p className="muted">Deck reaches this host over an encrypted paired link. Access and visible threads are managed on the host.</p>
-        <p className="muted">If this desktop’s access was removed, request a new invitation from the host. Remove this saved connection in Settings › Hosts before pairing again.</p>
+        <p className="muted">If this desktop’s access was removed, request a new invitation from the host. Remove this saved connection in Settings › Machines before pairing again.</p>
         <div className="confirm-actions"><button autoFocus className="primary" onClick={onClose}>Done</button></div>
       </div>
     </div>, document.body,

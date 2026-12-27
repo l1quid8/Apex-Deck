@@ -1,4 +1,4 @@
-#if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+#if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
 import AppKit
 import XCTest
 import SpikeCore
@@ -190,10 +190,27 @@ final class DriverRegistryTests: XCTestCase {
   func testAdmissionRejectsUnknownPeersAndMalformedRequests() {
     XCTAssertFalse(DriverRegistry.authenticApp(sockets[0]))
     XCTAssertFalse(Policy.target("dev.apexdeck.driver", fullAccess: true))
+    XCTAssertFalse(Policy.target("dev.apexdeck.driver.dev", fullAccess: true))
     XCTAssertEqual(DriverRegistry.session(["version": 1, "session": session]), session)
     XCTAssertNil(DriverRegistry.session(["version": true, "session": session]))
     XCTAssertNil(DriverRegistry.session(["version": 1, "session": session.uppercased()]))
     XCTAssertNil(DriverRegistry.session(["version": 1, "session": session, "turnToken": other]))
+  }
+
+  /// Each helper takes Stop from its own ApexDriver only, never from the one beside it.
+  func testEachHelperNamesOnlyItsOwnApp() {
+    let installed = "/Applications/ApexDriver.app/Contents/MacOS/ApexDriverApp"
+    let dev = "/Users/me/apex-deck/target/driver-dev/ApexDriver Dev.app/Contents/MacOS/ApexDriverApp"
+    #if APEX_DEV_HMR
+    XCTAssertEqual(DriverRegistry.appIdentifier, "dev.apexdeck.driver.dev")
+    XCTAssertTrue(DriverRegistry.appPath(dev))
+    XCTAssertFalse(DriverRegistry.appPath(installed))
+    XCTAssertFalse(DriverRegistry.appPath("/tmp/ApexDriver Dev.app/Contents/MacOS/ApexDriverApp"))
+    #else
+    XCTAssertEqual(DriverRegistry.appIdentifier, "dev.apexdeck.driver")
+    XCTAssertTrue(DriverRegistry.appPath(installed))
+    XCTAssertFalse(DriverRegistry.appPath(dev))
+    #endif
   }
 }
 #endif

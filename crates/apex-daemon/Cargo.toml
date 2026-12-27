@@ -80,6 +80,9 @@ dev-computer-use = ["apex-host/dev-computer-use"]
 # Debug-only unprivileged Dev HMR backend. Compiling it opts nothing in: only
 # the apex-daemon-dev binary's own main enables it.
 dev-hmr = ["apex-host/dev-hmr"]
+# ApexDriver Dev's endpoint in apex-daemon-dev (macOS), and the dev computer-use helper.
+# Debug-only, through dev-hmr.
+apexdriver-dev = ["apexdriver-preview", "dev-hmr", "apex-host/apexdriver-dev"]
 remote = ["dep:iroh", "dep:apex-pairing", "dep:qrcode", "dep:apex-iroh-mobile"]
 
 [dev-dependencies]

@@ -87,6 +87,10 @@ export class ShareDrafts {
     for (const key of Object.keys(this.book.starts)) if (!used.has(key)) delete this.book.starts[key];
   }
 
+  hasDraftFor(key: string): boolean {
+    return Object.values(this.book.shares).some(share => !share.done && share.to?.key === key);
+  }
+
   isDone(id: string): boolean { return this.book.shares[id]?.done === true; }
 
   /** Where a share was put, by this phone's own record first. */
@@ -224,8 +228,8 @@ export class ShareDrafts {
   }
 
   /** The place is gone. Its shares go back to being asked about; returns the ones to ask about. */
-  async takeOut(gone: (to: ShareDestination) => boolean): Promise<string[]> {
-    const ids = Object.entries(this.book.shares).flatMap(([id, share]) => !share.done && share.to && gone(share.to) ? [id] : []);
+  async takeOut(gone: (to: ShareDestination, id: string) => boolean): Promise<string[]> {
+    const ids = Object.entries(this.book.shares).flatMap(([id, share]) => !share.done && share.to && gone(share.to, id) ? [id] : []);
     if (!ids.length) return ids;
     for (const id of ids) {
       const share = this.entry(id);

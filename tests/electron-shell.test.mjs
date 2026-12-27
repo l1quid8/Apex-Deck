@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { bridgeConnect, toBase64, fromBase64, daemonTransport } from '../src/electronShell.ts';
+import { bridgeConnect, electronBackend, toBase64, fromBase64, daemonTransport } from '../src/electronShell.ts';
 
 test('versioned assistant configuration requires the current advertised capability before transport send', async () => {
   const advertised = new Set();
@@ -51,6 +51,54 @@ function fakeBridge() {
     },
   };
 }
+
+function desktopWithSetup(connection) {
+  const bridge = fakeBridge();
+  bridge.daemon.send = (host, gen, line) => {
+    const { id, cmd } = JSON.parse(line);
+    assert.equal(host, 'local');
+    assert.equal(cmd, 'hello');
+    bridge.emitLine(gen, JSON.stringify({ id, ok: { host_id: 'local', boot_id: 'b1', protocol: 1, last_seq: 0, resumed: false } }));
+  };
+  bridge.shell = {};
+  bridge.browser = { onShortcut() {} };
+  bridge.connection = { current: async () => ({ id: 'local', name: 'Mac', remote: false, owned: true }), ...connection };
+  return electronBackend(bridge);
+}
+
+test('desktop pairing registers the saved host immediately and a repeated poll cannot restore a removed host', async () => {
+  const vps = { id: 'vps', name: 'VPS', remote: true, transport: 'paired', tier: 'read_only' };
+  let saved = [];
+  let state = { kind: 'verifying' };
+  const setup = Object.freeze({ pairStatus: async () => state, pairCancel: async () => {} });
+  const { hosts, machines } = await desktopWithSetup({
+    setup, list: async () => saved, remove: async id => (saved = saved.filter(host => host.id !== id)),
+  });
+  assert.equal(hosts.setup.pairCancel, setup.pairCancel);
+  assert.deepEqual(await hosts.setup.pairStatus(), state);
+  assert.throws(() => machines.connection('vps'), /no such host/);
+  saved = [vps];
+  state = { kind: 'done', hosts: saved };
+  assert.deepEqual(await hosts.setup.pairStatus(), state);
+  assert.equal(machines.connection('vps').get().name, vps.name);
+  await hosts.remove('vps');
+  assert.deepEqual(await hosts.setup.pairStatus(), { kind: 'done', hosts: [] });
+  assert.throws(() => machines.connection('vps'), /no such host/);
+});
+
+test('desktop SSH setup registers a machine only after a successful finish', async () => {
+  const ssh = { id: 'ssh', name: 'Linux', remote: true, ssh: 'dev' };
+  let saved = [];
+  const setup = Object.freeze({ finish: async ticket => {
+    if (ticket !== 'valid') throw new Error('Expired ticket');
+    return saved = [ssh];
+  } });
+  const { hosts, machines } = await desktopWithSetup({ setup, list: async () => saved });
+  await assert.rejects(hosts.setup.finish('expired'), /Expired ticket/);
+  assert.throws(() => machines.connection('ssh'), /no such host/);
+  assert.deepEqual(await hosts.setup.finish('valid'), [ssh]);
+  assert.equal(machines.connection('ssh').get().name, ssh.name);
+});
 
 test('a link hears only its own generation, and sends and closes as itself', async () => {
   const bridge = fakeBridge();

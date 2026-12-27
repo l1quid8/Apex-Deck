@@ -82,7 +82,7 @@ pub fn prompt_section(text: &str) -> String {
   } else {
    section.push_str("For websites, request dev.apexdeck.assistant-browser and use navigate: it is Deck's own background browser, which leaves the user's windows, pointer and focus alone. ");
   }
-  section.push_str("If unavailable, ask the user to enable Settings → Unified Computer Use. Existing app permissions, Plan mode and Stop still apply.\n");
+  section.push_str("If unavailable, ask the user to enable Settings → Machines → Computer use. Existing app permissions, Plan mode and Stop still apply.\n");
  }
  section
 }

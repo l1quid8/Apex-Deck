@@ -30,7 +30,7 @@ import {
 import type { ServerKey, SetupEvent, SshRequest } from "./sshSetup.ts";
 
 export const REPO_RELEASES = "https://github.com/l1quid8/Apex-Deck/releases";
-const DESKTOP_PAIRING = "Install the Deck desktop app on that machine if needed. Open Deck → Settings → Phones → Pair phone, scan its QR code here, and approve the matching code in Deck.";
+const DESKTOP_PAIRING = "Install the Deck desktop app on that machine if needed. Open Deck → Settings → Machines → Phones → Pair phone, scan its QR code here, and approve the matching code in Deck.";
 
 export interface ExecResult { code: number; stdout: string; stderr: string }
 

@@ -389,8 +389,12 @@ mod tests {
         assistant.paused = true;
         assert!(matches!(reach(&assistant, &profile, true, false), Reach::Off(_)));
         assistant.paused = false;
-        let gemini: ParticipantConfig = serde_json::from_value(serde_json::json!({"id":"p","display_name":"P","backend":{"kind":"agent","tool":"gemini"}})).unwrap();
-        assert_eq!(reach(&assistant, &gemini, true, false), Reach::Off("this model has no computer tools"));
+        for tool in ["gemini", "grok"] {
+            let profile: ParticipantConfig = serde_json::from_value(serde_json::json!({"id":"p","display_name":"P","backend":{"kind":"agent","tool":tool}})).unwrap();
+            assert_eq!(reach(&assistant, &profile, true, false), Reach::Tools(Access::Read), "{tool}");
+        }
+        let custom = ParticipantConfig { backend: apex_core::Backend::Cli { program: "test".into(), args: vec![] }, ..profile };
+        assert_eq!(reach(&assistant, &custom, true, false), Reach::Off("this model has no computer tools"));
     }
 
     #[test]

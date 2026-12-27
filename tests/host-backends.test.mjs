@@ -244,3 +244,16 @@ test('permanent project task deletion refuses offline writes without queueing', 
   await assert.rejects(backend.call('project_task_lifecycle',{taskId:'task-1',revision:3,action:'purge',owner:{hostId:'remote',workspaceId:'p',cwd:'/p',conversationId:'m'}}),/nothing was queued/);
   assert.equal(called,0);
 });
+
+test('a missed startup import reports the connection at startup without promising a second retry', async () => {
+  const connection = store.hostConnectionStore('server','Server');
+  const registry = mod.createHostBackends({
+    local:{}, hosts:[{id:'server',name:'Server',remote:true}],
+    make:()=>({ backend:{sessionLoad:async()=>({legacy:true})},connection,start:async()=>{},close(){} })
+  });
+  const loading = registry.legacySession('server');
+  connection.setStatus({kind:'reconnecting',attempt:1});
+  await assert.rejects(loading, {message:'The machine was unavailable when Deck opened.'});
+  connection.setStatus({kind:'connected',hostId:'server'});
+  assert.deepEqual(await registry.legacySession('server'), {legacy:true});
+});

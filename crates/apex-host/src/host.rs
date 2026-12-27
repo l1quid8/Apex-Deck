@@ -290,6 +290,7 @@ pub struct Host {
     pub(crate) personal_wake: Arc<tokio::sync::Notify>,
     pub(crate) responsibility_clock: Mutex<crate::personal_responsibilities::ResponsibilityClock>,
     pub(crate) personal_worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    pub(crate) personal_health: Mutex<crate::personal_worker::health::Monitor>,
     /// One stop signal per running personal-assistant operation, keyed `<assistant>:<task>`.
     pub(crate) personal_stops: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     /// Each bot's work steps during its turn, saved beside the thread with its reply.
@@ -631,6 +632,7 @@ impl Host {
             monitor_clock: Mutex::new(None),
             personal_wake: Arc::new(tokio::sync::Notify::new()),
             personal_worker: Mutex::new(None),
+            personal_health: Mutex::default(),
             responsibility_clock: Mutex::default(),
             personal_stops: Mutex::default(),
             steps: Default::default(),
@@ -7004,8 +7006,17 @@ impl Host {
         &self,
         participant: &ParticipantId,
     ) -> Result<Vec<apex_adapters::ApiModel>, String> {
+        // A provider Deck knows, offered to an assistant without an agent for it.
+        if let Some((base_url, key)) = apex_adapters::known_apis::found(&participant.0) {
+            if key.is_some_and(|name| apex_adapters::keys::lookup(name).is_none()) {
+                return Err("This provider’s credential is missing on this host.".into());
+            }
+            return apex_adapters::list_models(base_url, key).await;
+        }
         let (base_url, api_key_env) = {
-            let saved = self.chat_saved_profiles()?;
+            let mut saved = self.chat_saved_profiles()?;
+            // An assistant keeps its own copy, which can outlast the agent it came from.
+            saved.extend(self.personal_list()?.into_iter().filter_map(|assistant| assistant.profile));
             let config = saved
                 .iter()
                 .find(|p| &p.id == participant)
@@ -19226,9 +19237,16 @@ done
         let at = job.result_oid.clone().unwrap()[..8].to_owned();
         t.runtime
             .block_on(t.host.advance_thread_merge("r".into(), job));
-        let saved = t.host.store.room("r").unwrap().unwrap();
+        // The background merge worker can also take the saved workflow. If it
+        // wins the transition to Merged, our advance can return before that
+        // worker finishes saving the note. Poll the durable transcript (not a
+        // reopened room) for the same exact note, as the other merge tests do.
         let deck = apex_core::Speaker::Bot(ParticipantId::new("deck"));
-        assert!(saved.snapshot.transcript.iter().any(|m| m.speaker == deck && m.text == format!("**PR #42 is merged.**\n\nThe project folder on your Mac is up to date. It's ready for you to test.\n\nMerge commit {at}")), "{:?}", saved.snapshot.transcript);
+        let expected = format!("**PR #42 is merged.**\n\nThe project folder on your Mac is up to date. It's ready for you to test.\n\nMerge commit {at}");
+        t.until(|| {
+            let saved = t.host.store.room("r").unwrap().unwrap();
+            saved.snapshot.transcript.iter().any(|m| m.speaker == deck && m.text == expected)
+        });
         t.finish();
     }
 
@@ -20541,6 +20559,12 @@ done
             .block_on(host.agent_bot_models(&ParticipantId::new("nobody")))
             .unwrap_err()
             .contains("no saved agent"));
+        if apex_adapters::keys::lookup("GROQ_API_KEY").is_none() {
+            assert!(runtime
+                .block_on(host.agent_bot_models(&ParticipantId::new("assistant-provider-GROQ_API_KEY")))
+                .unwrap_err()
+                .contains("credential is missing"));
+        }
         let _ = std::fs::remove_dir_all(data);
     }
 

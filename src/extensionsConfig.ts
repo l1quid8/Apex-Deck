@@ -1,5 +1,5 @@
 // The files the agent CLIs on this machine load MCP servers and skills from,
-// read and changed by hand from Settings → Extensions. Text in, text out, so
+// read and changed by hand from Settings → Skills & extensions. Text in, text out, so
 // what the panel writes is exactly what the person could type themselves.
 
 export type ServerKind = "url" | "command" | "sse" | "other";

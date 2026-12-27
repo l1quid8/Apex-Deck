@@ -1,3 +1,4 @@
+import { SettingsSwitch } from "./SettingsSwitch";
 import { nextSettingsSaveSequence } from "./settingsSaveSequence";
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Backend } from './backend';
@@ -72,7 +73,6 @@ export function ComputerUseSettings({ backend }: { backend: Backend }) {
   const [confirmSkip, setConfirmSkip] = useState(false);
   // Kept apart from `error`: a later look at the host must not hide that Ask was not saved.
   const [promptsError, setPromptsError] = useState('');
-  const [customOpen, setCustomOpen] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const refresh = useCallback(async () => {
@@ -271,17 +271,13 @@ export function ComputerUseSettings({ backend }: { backend: Backend }) {
   return <>
     <div className="settings-card">
       <div className="settings-row">
-        <div className="settings-label"><strong>Enable Unified Computer Use</strong><small>{skip
-          ? `Let supported agents use ${windows ? 'Windows' : 'Mac'} apps. Full-access agents skip app prompts. Other agents ask before each app.`
-          : `Let supported agents request access to ${windows ? 'Windows' : 'Mac'} apps. Each app needs your permission before an agent can read or control it.`}</small>
+        <div className="settings-label"><strong>Enable Unified Computer Use</strong>
           {unavailable && <small role="status">{unavailable}</small>}</div>
-        <input type="checkbox" aria-label="Enable Unified Computer Use" checked={status?.enabled ?? false} disabled={busy || backend.demo || !status?.available} onChange={e => { void act('computer_set_enabled', { enabled: e.target.checked }); }} />
+        <SettingsSwitch label="Enable Unified Computer Use" on={status?.enabled ?? false} disabled={busy || backend.demo || !status?.available} onChange={on => { void act('computer_set_enabled', { enabled: on }); }} />
       </div>
       <div className="settings-row stacked" id="ucu-app-prompts">
         <div className="settings-row-top">
-          <div className="settings-label"><strong>App permissions</strong><small>{!status?.enabled && status?.available
-            ? 'Turn on Unified Computer Use to change this.'
-            : `When agents ask before opening or controlling a ${windows ? 'Windows' : 'Mac'} app. Agents below Full access always ask.`}</small></div>
+          <div className="settings-label"><strong>App permissions</strong>{!status?.enabled && status?.available && <small role="status">Unified Computer Use is off</small>}</div>
           <div className="inline-options" role="group" aria-label="App permissions">
             <button type="button" aria-pressed={!skip} disabled={promptsLocked} onClick={() => { if (skip) void setAppPrompts(false); else setConfirmSkip(false); }}>Ask for each app</button>
             <button type="button" aria-pressed={skip} disabled={promptsLocked} onClick={() => { if (!skip) setConfirmSkip(true); }}>Skip prompts for Full-access agents</button>
@@ -307,7 +303,7 @@ export function ComputerUseSettings({ backend }: { backend: Backend }) {
     <div className="section-title">Cursor indicator</div>
     <div className="settings-card" id="cursor">
       <div className="settings-row">
-        <div className="settings-label"><strong>Cursor style</strong><small>Visual overlay only — does not change your OS mouse. Click ring only displays click ripple and highlight rings without drawing an arrow pointer.</small></div>
+        <div className="settings-label"><strong>Cursor style</strong></div>
         <div className="inline-options" role="group" aria-label="Cursor preset">
           <button aria-pressed={prefs.preset==='default'} onClick={()=>handlePreset('default')} disabled={busy}>Default</button>
           <button aria-pressed={prefs.preset==='simple'} onClick={()=>handlePreset('simple')} disabled={busy}>Simple pointer</button>
@@ -318,12 +314,12 @@ export function ComputerUseSettings({ backend }: { backend: Backend }) {
 
       <div className="settings-row">
         <div className="settings-label"><strong>Preview</strong><small><span style={previewStyle} aria-hidden="true" /> <span style={{ marginLeft: 8 }}>{prefs.size.toFixed(1)}× · {prefs.accent} · {prefs.preset}</span>{prefs.customImage && <><br />Custom: {prefs.customImage.path.split('/').pop()}</>}</small></div>
-        <div className="settings-label"><strong>Size</strong><small>Upstream range {0.5}–{4.0}</small></div>
+        <div className="settings-label"><strong>Size</strong></div>
         <input type="range" aria-label="Cursor size" aria-valuetext={`${prefs.size.toFixed(1)}×`} min={0.5} max={4.0} step={0.1} value={prefs.size} disabled={busy} onChange={e=>{ const v=parseFloat(e.target.value); void commitPrefs({ ...prefs, size: v }); }} />
       </div>
 
       <div className="settings-row">
-        <div className="settings-label"><strong>Colors</strong><small>Fill (body) falls back to accent. Upstream validates hex #FFF or #FFFFFF.</small></div>
+        <div className="settings-label"><strong>Colors</strong></div>
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
           <label>Fill <input type="color" value={toHexColor(prefs.fill, '#ffffff')} disabled={busy} onChange={e=>void commitPrefs({ ...prefs, fill: e.target.value })} /></label>
           <label>Accent <input type="color" value={toHexColor(prefs.accent, '#4299ff')} disabled={busy} onChange={e=>void commitPrefs({ ...prefs, accent: e.target.value })} /></label>
@@ -333,7 +329,7 @@ export function ComputerUseSettings({ backend }: { backend: Backend }) {
       </div>
 
       <div className="settings-row">
-        <div className="settings-label"><strong>Effects</strong><small>Ripple on click, target highlight box.</small></div>
+        <div className="settings-label"><strong>Effects</strong></div>
         <div style={{ display: 'flex', gap: 16 }}>
           <label><input type="checkbox" checked={prefs.ripple} disabled={busy} onChange={e=>void commitPrefs({ ...prefs, ripple: e.target.checked })} /> Ripple</label>
           <label><input type="checkbox" checked={prefs.highlight} disabled={busy} onChange={e=>void commitPrefs({ ...prefs, highlight: e.target.checked })} /> Target highlight</label>
@@ -341,12 +337,12 @@ export function ComputerUseSettings({ backend }: { backend: Backend }) {
       </div>
 
       <div className="settings-row">
-        <div className="settings-label"><strong>Show action labels</strong><small>Optional description beside cursor. Off by default; pointer and ripple remain.</small></div>
-        <input type="checkbox" aria-label="Show action labels" checked={prefs.labelsEnabled} disabled={busy || backend.demo || !status?.available} onChange={e => { void setActionLabels(e.target.checked); }} />
+        <div className="settings-label"><strong>Show action labels</strong></div>
+        <SettingsSwitch label="Show action labels" on={prefs.labelsEnabled} disabled={busy || backend.demo || !status?.available} onChange={on => { void setActionLabels(on); }} />
       </div>
 
       <div className="settings-row">
-        <div className="settings-label"><strong>Custom PNG cursor</strong><small>PNG, ≤2 MiB, ≤1024 per side (upstream limits). Stored in app data / computer-cursor/, not temp path. Degrades to default if missing.</small></div>
+        <div className="settings-label"><strong>Custom PNG cursor</strong></div>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
           <input ref={fileRef} type="file" accept=".png,image/png" style={{ display: 'none' }} onChange={e=>{ const f=e.target.files?.[0]; if (f) void handleImage(f); if (fileRef.current) fileRef.current.value=''; }} />
           <button disabled={busy} onClick={()=>fileRef.current?.click()}>Choose PNG…</button>
@@ -355,47 +351,20 @@ export function ComputerUseSettings({ backend }: { backend: Backend }) {
         </div>
       </div>
 
-      <details open={customOpen} onToggle={e=>setCustomOpen((e.target as HTMLDetailsElement).open)} className="settings-advanced" id="cursor-customize">
-        <summary>Customize cursor — motion & dwell</summary>
-        <div className="advanced-body">
-          <div className="settings-row">
-            <div className="settings-label"><strong>Linger timing</strong><small>How long the overlay lingers after an action lands (0–300 ms).</small></div>
-            <div style={{ display: 'grid', gap: 8 }}>
-              <label>Dwell ms <input type="range" min={0} max={300} step={5} value={prefs.motion.dwellMs} disabled={busy} onChange={e=>void commitPrefs({ ...prefs, motion: { ...prefs.motion, dwellMs: parseInt(e.target.value) } })} /> <output>{prefs.motion.dwellMs} ms</output></label>
-            </div>
-          </div>
-          <div className="settings-row" style={{ opacity: 0.65 }}>
-            <div className="settings-label"><strong>Travel timing (unavailable in landing-only overlay)</strong><small>Travel path animation across the screen is not active in the landing-only overlay; the indicator displays directly at the action point.</small></div>
-            <div style={{ display: 'grid', gap: 8 }}>
-              <label>Travel min ms <input type="range" min={30} max={320} step={5} value={prefs.motion.travelMinMs} disabled={true} title="Unavailable in landing-only overlay" /> <output>{prefs.motion.travelMinMs} ms</output></label>
-              <label>Travel max ms <input type="range" min={30} max={600} step={5} value={prefs.motion.travelMaxMs} disabled={true} title="Unavailable in landing-only overlay" /> <output>{prefs.motion.travelMaxMs} ms</output></label>
-            </div>
-          </div>
-          <div className="settings-row" style={{ opacity: 0.65 }}>
-            <div className="settings-label"><strong>Path shape (unavailable in landing-only overlay)</strong><small>Trajectory curve, overshoot, and tremor are not active in the landing-only overlay.</small></div>
-            <div style={{ display: 'grid', gap: 8 }}>
-              <label>Bow <input type="range" min={0} max={3} step={0.1} value={prefs.motion.bow} disabled={true} title="Unavailable in landing-only overlay" /> <output>{prefs.motion.bow.toFixed(1)}</output></label>
-              <label>Overshoot <input type="range" min={0} max={0.15} step={0.005} value={prefs.motion.overshoot} disabled={true} title="Unavailable in landing-only overlay" /> <output>{prefs.motion.overshoot.toFixed(3)}</output></label>
-              <label>Tremor <input type="range" min={0} max={4} step={0.1} value={prefs.motion.tremor} disabled={true} title="Unavailable in landing-only overlay" /> <output>{prefs.motion.tremor.toFixed(1)}</output></label>
-            </div>
-          </div>
-          <p className="settings-note">Note: The overlay indicator displays directly at the action coordinates with spring pop, pulse, and ripple animations. Travel path tracing across the screen is not rendered. Dwell ms controls how long the indicator lingers before fading.</p>
-        </div>
-      </details>
+      <div className="settings-row" id="cursor-customize" tabIndex={-1}>
+        <div className="settings-label"><strong>Linger after an action</strong></div>
+        <input type="range" aria-label="Linger after an action" min={0} max={300} step={5} value={prefs.motion.dwellMs} disabled={busy} onChange={e=>void commitPrefs({ ...prefs, motion: { ...prefs.motion, dwellMs: parseInt(e.target.value) } })} />
+        <output>{prefs.motion.dwellMs} ms</output>
+      </div>
     </div>
 
-    <div className="settings-card">
-      {status?.available && status.awayMode && <div className="settings-row" id="ucu-away"><div className="settings-label"><strong>Keep working while I&rsquo;m away</strong><small>{status?.awayMode?.enabled
-        ? `On. While a Full-access agent works with app prompts skipped, this Mac won't idle-lock. After ${Math.round((status.awayMode.shieldDelaySeconds || 300) / 60)} minutes without input a shield covers the screens, and any keyboard or mouse input locks the Mac.${status.awayMode.shielded ? ' Shield is up now.' : status.awayMode.holding ? ' Holding the Mac awake now.' : ''}`
-        : 'Off. Agents stop using the computer when this Mac locks. Turn it on from the Unified Computer Use menu bar icon; it can’t be switched on remotely.'}</small></div></div>}
-    </div>
+    {status?.available && status.awayMode && <div className="settings-card">
+      <div className="settings-row" id="ucu-away" tabIndex={-1}><div className="settings-label"><strong>Keep working while I&rsquo;m away</strong></div>
+        <span className="mono small">{!status.awayMode.enabled ? 'Off' : status.awayMode.shielded ? 'On · Shield is up' : status.awayMode.holding ? 'On · Keeping this Mac awake' : 'On'}</span>
+        <button disabled={busy} onClick={() => { void act('computer_setup'); }}>Change…</button>
+      </div>
+    </div>}
     </>}
-
-    <div className="settings-card">
-      <div className="settings-row"><div className="settings-label"><strong>Models and screenshots</strong><small>Use your existing API, Claude Code or Codex agent in a Work thread. Deck sends approved screenshots when the API provider reports that the model accepts images.</small></div></div>
-      <div className="settings-row"><div className="settings-label"><strong>Text-only models</strong><small>This model can’t read screenshots and relies on accessibility text. Some controls may be missing or interpreted incorrectly, making computer use less reliable.</small></div></div>
-      <div className="settings-row"><div className="settings-label"><strong>Privacy</strong><small>Granted app content goes to the model you chose, including its cloud provider. Deck hides computer tool content from its work feed and diagnostics. Providers, CLI transcripts and an agent’s own replies may retain content. Only one agent controls the desktop at a time; using your mouse or keyboard interrupts its next action.</small></div></div>
-    </div>
 
     {error && <p role="alert" className="danger-text">{error}</p>}
   </>;

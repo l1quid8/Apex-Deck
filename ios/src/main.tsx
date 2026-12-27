@@ -549,7 +549,7 @@ function App() {
                   <>
                     <h2>Scan to pair</h2>
                     <p className="intro">
-                      On your host, open Settings → Devices
+                      On your host, open Settings → Machines → Phones
                       <br />
                       or run <code>apex-daemon pair</code>.
                     </p>

@@ -319,7 +319,7 @@ private final class FakeScreen: ScreenFeed, @unchecked Sendable {
 
     @Test func filterAndConsent() {
         for forbidden in ["", "com.1password.app", "com.apple.Passwords", "com.apple.SecurityAgent",
-                          "dev.apexdeck.driver.practice", "com.bitwarden.desktop", "com.apple.loginwindow"] {
+                          "dev.apexdeck.driver.dev", "com.bitwarden.desktop", "com.apple.loginwindow"] {
             #expect(!LiveScreen.allowed(forbidden))
         }
         #expect(LiveScreen.allowed("com.apple.TextEdit"))

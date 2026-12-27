@@ -258,6 +258,7 @@ const links = createHostLinks({
     knownHost(hostId);
     const remote = remoteHost(hostId);
     return verifiedLink({
+      remote,
       open: callbacks => remote ? openRemoteHost(remote, callbacks) : ensureLocal().then(d => socketLink(d.socket, callbacks)),
       handlers,
       accept: welcome => {
@@ -380,9 +381,10 @@ ipcMain.on('daemon:send', async (event, hostId, gen, line) => {
     return;
   }
   if (hostId === LOCAL && linuxSaves?.outgoing(event.sender.id, gen, frame)) return;
-  // Remote coding rooms and phone-grant management use authenticated SSH;
-  // the destination host enforces its own grant boundary. Remote assistant
-  // authority is unavailable until its own broker is deployed.
+  if (hostId !== LOCAL && frame.cmd === 'personal_send_checked') {
+    links.sendPairedMessage(event.sender.id, hostId, gen, frame, remoteHost(hostId));
+    return;
+  }
   if (needsAttestation(frame.cmd, hostId !== LOCAL)) {
     try {
       if (hostId === LOCAL && plan.protectedSubmissionError) throw new Error(plan.protectedSubmissionError);
@@ -442,6 +444,18 @@ const windows = new Map();
 installApexDriver({
   ipcMain, deckWindow, windows,
   enabled: process.platform === 'darwin' && app.isPackaged && channel.name === 'stable' && !devUrl && !dataDir,
+  // `npm run desktop:dev` opens the ApexDriver built from this checkout. The file isn't in a packaged app.
+  ...(process.platform === 'darwin' && !app.isPackaged && devUrl ? (await import('./driverDev.mjs')).devLauncher({
+    repo, page: devUrl, dataDir, binary: bin,
+    ask: async entry => (await dialog.showMessageBox(entry.win, {
+      type: 'question',
+      message: 'Restart the dev backend?',
+      detail: 'ApexDriver Dev needs the backend built from your newest code. Agents working in this dev build stop. The installed Apex Deck keeps running.',
+      buttons: ['Restart and Open', 'Not Now'], defaultId: 0, cancelId: 1,
+    })).response === 0,
+    // A window that reconnected first may have started one while the old backend still held the data.
+    restart: () => ensureLocal().catch(() => ensureLocal()),
+  }) : {}),
 });
 
 // Generated code lives in a dedicated host/session, never in the chat renderer.
@@ -561,7 +575,7 @@ handle('connection:current', async ({ host }) => {
   return { id: LOCAL, name: LOCAL_NAME, remote: false, owned: daemon?.owned ?? true };
 });
 
-/** Settings → Phones: the daemon's live phone-connection switch. */
+/** Settings → Machines → Phones: the daemon's live phone-connection switch. */
 handle('remote:get', async () => {
   const daemon = await ensureLocal();
   const info = await callDaemon(daemon.socket, 'remote_info', {});

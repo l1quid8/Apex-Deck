@@ -16,7 +16,8 @@ test("Settings opens Worktrees and saves the cleanup preference", {timeout: 1800
     await until('!!document.querySelector(".rail-controls [aria-label=Settings]")');
     await run('document.querySelector(".rail-controls [aria-label=Settings]").click()');
     await until('!!document.querySelector(".settings .nav-item")');
-    await run('[...document.querySelectorAll(".settings .nav-item")].find(el=>el.textContent.includes("Worktrees")).click()');
+    await run('[...document.querySelectorAll(".settings .nav-item")].find(el=>el.textContent.includes("Code")).click()');
+    await until('!!document.getElementById("open-worktrees")'); await run('document.getElementById("open-worktrees").click()');
     await until('!!document.querySelector(".wt-settings input[type=number]")');
     assert.equal(await run('document.querySelector(".wt-settings input[type=number]").value'), '15');
     assert.deepEqual(await run('[...document.querySelectorAll(".wt-settings [role=switch]")].map(el=>el.checked)'), [false,true,true]);

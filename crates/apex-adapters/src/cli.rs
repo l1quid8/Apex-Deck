@@ -26,6 +26,8 @@ use crate::phone_env::{self, DeckEnv};
 use crate::{claude_session, report, BuildContext, Utf8Chunks};
 use crate::owned_process::{OwnedChild, Registry};
 
+mod computer_bridge;
+
 /// How long a turn may go without any sign of life before the tool is
 /// killed. Every update the tool sends restarts the clock, so long turns
 /// that keep working are never cut off; the person can still press Stop.
@@ -229,11 +231,23 @@ impl CliParticipant {
     /// deny-all settings + protocol-level native-action guard, matching
     /// Claude's own-login `/compact` route).
     fn own_login_agy(&self) -> bool {
-        self.own_login
+        (self.own_login || (self.computer_only && self.computer_on()))
             && self.tools_disabled
             && matches!(self.config.backend, Backend::Agent { tool: AgentTool::Gemini, .. })
             && (self.prefer_agy || !crate::has_executable_on_path("gemini", self.path.as_deref()))
             && crate::has_executable_on_path("agy", self.path.as_deref())
+    }
+
+    /// Before another `agy` start in the same turn: its private copy of the sign-in can't renew itself.
+    async fn renew_agy(&self) -> Result<(), ParticipantError> {
+        let Some(isolation) = self.isolation.as_ref().filter(|_| self.own_login_agy()) else { return Ok(()) };
+        match isolation.restage_agy() {
+            Err(error) if crate::gateway_sandbox::Isolation::blames_sign_in(&error) => {
+                crate::catalog::ask_agy("agy", self.path.as_deref()).await;
+                isolation.restage_agy()
+            }
+            done => done,
+        }
     }
 
     /// Whether this turn runs in the Linux jail with Deck's own logins.
@@ -540,7 +554,7 @@ impl CliParticipant {
         command.env_remove("APEX_CODE_MODE_TOKEN");
         if let Some(launch) = &self.code_mode { command.envs(launch.env()); }
         for key in crate::computer::ENV_KEYS { command.env_remove(key); }
-        if self.computer_on() {
+        if self.computer_on() && !self.bridges_computer() {
             if let Some(computer)=&self.computer {command.envs(crate::computer::env(computer));}
             if self.computer_only { command.env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"); }
         }
@@ -871,6 +885,71 @@ fn random_token() -> String {
         }
     }
 
+    /// The returned guard owns private staged inputs until this invocation ends.
+    fn stage_inputs(&self, program: &str, args: &mut Vec<String>, prompt: &mut String, images: &[crate::attachments::Image]) -> Result<Option<crate::attachments::Staged>, ParticipantError> {
+        if images.is_empty() { return Ok(None); }
+        let mut staged = None;
+        match &self.config.backend {
+            Backend::Agent { tool: AgentTool::Grok, .. } => {
+                let files = self.isolation.as_ref().map_or_else(crate::attachments::Staged::new, |isolation| isolation.stage_images())?;
+                let path = files.grok(prompt, images)?;
+                // Replace /dev/stdin with a .json file so Grok parses ACP blocks.
+                if let Some(index) = args.iter().position(|arg| arg == "--prompt-file") {
+                    args[index + 1] = path.to_string_lossy().into_owned();
+                }
+                staged = Some(files);
+            }
+            Backend::Agent { tool: AgentTool::Gemini, .. } => {
+                let files = self.isolation.as_ref().map_or_else(crate::attachments::Staged::new, |isolation| isolation.stage_images())?;
+                *prompt = files.gemini(prompt, images)?;
+                let directory = files.dir.to_string_lossy().into_owned();
+                if let Some(index) = args.iter().position(|arg| arg == "--include-directories") {
+                    args[index + 1].push(',');
+                    args[index + 1].push_str(&directory);
+                } else if program == "gemini" {
+                    args.extend(["--include-directories".into(), directory]);
+                } else {
+                    args.extend(["--add-dir".into(), directory]);
+                }
+                staged = Some(files);
+            }
+            Backend::Cli { .. } => return Err(ParticipantError::Failed("This custom command has no image input protocol. Use Claude, Codex, Gemini, Grok or a vision-capable API agent for attached images.".into())),
+            _ => {}
+        }
+        Ok(staged)
+    }
+
+    async fn run_one_shot(&self, program: &str, #[allow(unused_mut)] mut args: Vec<String>, format: OutputFormat, prompt: String, on_progress: ProgressSink<'_>, approver: &dyn Approver) -> Result<Reply, ParticipantError> {
+        // Grok's pictures are saved to disk, so the ones this turn made
+        // are found by comparing the folder before and after.
+        if matches!(&self.config.backend, Backend::Agent { tool: AgentTool::Grok, .. }) {
+            // Windows has no `/dev/stdin`, so there the prompt is a file.
+            #[cfg(windows)]
+            let _prompt = match args.iter().position(|arg| arg == "/dev/stdin") {
+                Some(at) => {
+                    let files = crate::attachments::Staged::new()?;
+                    let path = files.dir.join("prompt.txt");
+                    std::fs::write(&path, &prompt).map_err(|e| ParticipantError::Failed(format!("Couldn't write the message for Grok: {e}")))?;
+                    args[at] = path.to_string_lossy().into_owned();
+                    Some(files)
+                }
+                None => None,
+            };
+            let root = self.cwd.as_deref().and_then(grok_images::session_root);
+            let before = root.as_deref().map(grok_images::pictures_in).unwrap_or_default();
+            let mut reply = self.run(program, &args, format, prompt, on_progress, approver).await?;
+            if let Some(root) = &root {
+                let pictures = grok_images::new_pictures(&before, &grok_images::pictures_in(root));
+                events::attach_images(&mut reply.text, &pictures);
+            }
+            return Ok(reply);
+        }
+        if matches!(&self.config.backend, Backend::Agent { tool: AgentTool::Gemini, .. }) && program != "gemini" {
+            return self.run(program, &args, format, crate::presets::agy_stdin_line(&prompt), on_progress, approver).await;
+        }
+        self.run(program, &args, format, prompt, on_progress, approver).await
+    }
+
     async fn run(
         &self,
         program: &str,
@@ -1050,8 +1129,13 @@ fn random_token() -> String {
         let private=self.computer.is_some() || reader.has_computer_content();
         let shown = if private {"[computer content hidden]".into()} else {reader.streamed().to_string()};
         let private_summary = private.then(|| reader.private_failure_summary());
+        let incomplete = self.bridges_computer() && !reader.complete_response();
         let outcome = reader.outcome();
         if !success || outcome.error.is_some() {
+            if self.bridges_computer() && (outcome.error.as_deref().is_some_and(|e| crate::openai::refuses_images(&e.to_lowercase()))
+                || crate::openai::refuses_images(&stderr_text.to_lowercase())) {
+                return Err(ParticipantError::Failed(crate::api_tools::NO_SCREENSHOTS.into()));
+            }
             let detail = if private {"[computer content hidden]".into()} else {AnsiStripper::default().push(stderr_text.trim())};
             // The full output can run to pages; keep it in the app's log
             // and show the chat only the part that says what went wrong.
@@ -1066,9 +1150,20 @@ fn random_token() -> String {
                 .as_deref()
                 .and_then(last_lines)
                 .unwrap_or_else(|| failure_summary(&detail, &shown)));
-            let hint = self.sign_in_hint(program, &summary).map(|h| format!(" {h}")).unwrap_or_default();
+            // Private errors can still give sign-in guidance. Only the
+            // fixed local hint is displayed, never provider diagnostics.
+            let hint = self.sign_in_hint(program, &summary)
+                .or_else(|| {
+                    if !self.bridges_computer() { return None; }
+                    outcome.error.as_deref().and_then(|error| self.sign_in_hint(program, error))
+                        .or_else(|| self.sign_in_hint(program, stderr_text))
+                })
+                .map(|h| format!(" {h}")).unwrap_or_default();
             let how = if success { "reported an error".to_string() } else { format!("exited with {status}") };
             return Err(ParticipantError::Failed(format!("`{program}` {how}: {summary}{hint}")));
+        }
+        if incomplete && outcome.text.contains(computer_bridge::PREFIX) {
+            return Err(ParticipantError::Failed("Incomplete computer tool response. No call was made.".into()));
         }
         Ok(Reply {
             cached_input_tokens: outcome.cached_input_tokens,
@@ -1302,6 +1397,7 @@ pub(crate) fn sign_in_hint(program: &str, summary: &str) -> Option<&'static str>
         "401 unauthorized",
         "missing bearer",
         "muse login",
+        "grok login",
         "no credentials",
     ]
         .iter()
@@ -1464,7 +1560,9 @@ impl Participant for CliParticipant {
             }
             return result.unwrap_or_else(||Err(ParticipantError::Failed("Model-only native action guard stopped the turn".into())));
         }
-        let computer = request.computer.clone().filter(|_| !self.review_scoped && (self.computer_only || (!self.tools_disabled && !self.mcp_disabled)));
+        let computer = request.computer.clone().filter(|_| !self.review_scoped
+            && crate::computer_backend_supported(&self.config.backend)
+            && (self.computer_only || (!self.tools_disabled && !self.mcp_disabled)));
         if computer != self.computer {
             let mut scoped=self.clone(); scoped.computer=computer;
             return scoped.respond_with_approvals(request,on_progress,approver).await;
@@ -1521,9 +1619,18 @@ impl Participant for CliParticipant {
             let path = self.path.clone();
             let prefer_agy = self.own_login_agy();
             // Credential lookup may wait on Keychain; keep it off the async worker.
-            let isolation = tokio::task::spawn_blocking(move || crate::gateway_sandbox::Isolation::new_with_path_for_agy(&backend, path.as_deref(), prefer_agy))
-                .await.map_err(|_| ParticipantError::Failed("Gateway isolation setup failed".into()))??
-                .with_computer(self.computer.as_ref().filter(|_| self.computer_on()).map(|turn| turn.relay.clone()));
+            let prepare = || {
+                let (backend, path) = (backend.clone(), path.clone());
+                tokio::task::spawn_blocking(move || crate::gateway_sandbox::Isolation::new_with_path_for_agy(&backend, path.as_deref(), prefer_agy))
+            };
+            let mut prepared = prepare().await.map_err(|_| ParticipantError::Failed("Gateway isolation setup failed".into()))?;
+            if prefer_agy && prepared.as_ref().is_err_and(crate::gateway_sandbox::Isolation::blames_sign_in) {
+                // The private copy can't renew the sign-in, so let `agy` do that in its own home, then look once more.
+                crate::catalog::ask_agy("agy", path.as_deref()).await;
+                prepared = prepare().await.map_err(|_| ParticipantError::Failed("Gateway isolation setup failed".into()))?;
+            }
+            let isolation = prepared?
+                .with_computer(self.computer.as_ref().filter(|_| self.computer_on() && !self.bridges_computer()).map(|turn| turn.relay.clone()));
             let isolation = std::sync::Arc::new(isolation);
             let scoped = Self {
                 cwd: None,
@@ -1563,6 +1670,10 @@ impl Participant for CliParticipant {
         phone_env::add_delegation_hint(&mut request, self.deck.as_ref().filter(|_| !self.tools_disabled && !self.mcp_disabled), &self.config);
         phone_env::add_command_hint(&mut request, self.deck.as_ref().filter(|_| !self.tools_disabled && !self.mcp_disabled), &self.config);
         let loaded = crate::attachments::for_request(&request, &self.attachment_roots)?;
+        if program == "agy" && self.tools_disabled && !loaded.images.is_empty() {
+            // `agy` can only open a picture with its file tool, which this turn denies.
+            return Err(ParticipantError::Failed("Antigravity can't see pictures in this kind of chat. Pick another model, or send the message without the picture.".into()));
+        }
         let mut system = phone_env::with_hint(&request.system_with_notes(), self.deck.as_ref().filter(|_| !self.tools_disabled), &self.config);
         if format == OutputFormat::AntigravityStream && !self.tools_disabled {
             system.push_str(apex_core::ANTIGRAVITY_PROGRESS_INSTRUCTIONS);
@@ -1570,38 +1681,13 @@ impl Participant for CliParticipant {
         let mut prompt = render_prompt(&system, &loaded.with_note(&request.turns));
         let skipped_image = !loaded.skipped.is_empty();
         let images = loaded.images;
-        let mut staged = None;
-        if !images.is_empty() {
-            match &self.config.backend {
-                Backend::Agent { tool: AgentTool::Grok, .. } => {
-                    let files = self.isolation.as_ref().map_or_else(crate::attachments::Staged::new, |isolation| isolation.stage_images())?;
-                    let path = files.grok(&prompt, &images)?;
-                    // Replace /dev/stdin with a .json file so Grok parses ACP blocks.
-                    if let Some(index) = args.iter().position(|arg| arg == "--prompt-file") {
-                        args[index + 1] = path.to_string_lossy().into_owned();
-                    }
-                    staged = Some(files);
-                }
-                Backend::Agent { tool: AgentTool::Gemini, .. } => {
-                    let files = self.isolation.as_ref().map_or_else(crate::attachments::Staged::new, |isolation| isolation.stage_images())?;
-                    prompt = files.gemini(&prompt, &images)?;
-                    let directory = files.dir.to_string_lossy().into_owned();
-                    if let Some(index) = args.iter().position(|arg| arg == "--include-directories") {
-                        args[index + 1].push(',');
-                        args[index + 1].push_str(&directory);
-                    } else if program == "gemini" {
-                        args.extend(["--include-directories".into(), directory]);
-                    } else {
-                        args.extend(["--add-dir".into(), directory]);
-                    }
-                    staged = Some(files);
-                }
-                Backend::Cli { .. } => return Err(ParticipantError::Failed("This custom command has no image input protocol. Use Claude, Codex, Gemini, Grok or a vision-capable API agent for attached images.".into())),
-                _ => {}
-            }
-        }
-        // This guard owns staged inputs through completion and cancellation.
-        let _staged = staged;
+        // The bridge stages each round after adding its tool results.
+        let _staged = if self.bridges_computer() {
+            self.code_mode_cancel.reset();
+            None
+        } else {
+            self.stage_inputs(program, &mut args, &mut prompt, &images)?
+        };
         let last_heard = Mutex::new(Instant::now());
         let asking = AtomicBool::new(false);
         let approver = Timed { retire_session: AtomicBool::new(false), inner: approver, last_heard: &last_heard, asking: &asking };
@@ -1694,34 +1780,10 @@ impl Participant for CliParticipant {
                 finish(live, &reply);
                 return Ok(reply);
             }
-            // Grok's pictures are saved to disk, so the ones this turn made
-            // are found by comparing the folder before and after.
-            if matches!(&self.config.backend, Backend::Agent { tool: AgentTool::Grok, .. }) {
-                // Windows has no `/dev/stdin`, so there the prompt is a file.
-                #[cfg(windows)]
-                let _prompt = match args.iter().position(|arg| arg == "/dev/stdin") {
-                    Some(at) => {
-                        let files = crate::attachments::Staged::new()?;
-                        let path = files.dir.join("prompt.txt");
-                        std::fs::write(&path, &prompt).map_err(|e| ParticipantError::Failed(format!("Couldn't write the message for Grok: {e}")))?;
-                        args[at] = path.to_string_lossy().into_owned();
-                        Some(files)
-                    }
-                    None => None,
-                };
-                let root = self.cwd.as_deref().and_then(grok_images::session_root);
-                let before = root.as_deref().map(grok_images::pictures_in).unwrap_or_default();
-                let mut reply = self.run(program, &args, format, prompt, on_progress, &approver).await?;
-                if let Some(root) = &root {
-                    let pictures = grok_images::new_pictures(&before, &grok_images::pictures_in(root));
-                    events::attach_images(&mut reply.text, &pictures);
-                }
-                return Ok(reply);
+            if self.bridges_computer() {
+                return self.run_computer_bridge(program, &args, format, prompt, images, on_progress, &approver).await;
             }
-            if matches!(&self.config.backend, Backend::Agent { tool: AgentTool::Gemini, .. }) && program != "gemini" {
-                return self.run(program, &args, format, crate::presets::agy_stdin_line(&prompt), on_progress, &approver).await;
-            }
-            self.run(program, &args, format, prompt, on_progress, &approver).await
+            self.run_one_shot(program, args, format, prompt, on_progress, &approver).await
         });
         let turn = async {
             if let Some(bridge) = &bridge {
@@ -2027,6 +2089,33 @@ exit 1
                 AgentTool::Muse => assert!(args.windows(2).any(|a| a == ["--preset", "empty"])),
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_assistant_runs_antigravity_with_every_tool_denied_only_without_the_gemini_cli() {
+        use std::os::unix::fs::PermissionsExt;
+        let files = crate::attachments::Staged::new().unwrap();
+        let config: apex_core::ParticipantConfig = serde_json::from_value(serde_json::json!({"id":"a","display_name":"A","backend":{"kind":"agent","tool":"gemini","model":"gemini-helium"},"access":"full","effort":"low"})).unwrap();
+        let context = crate::BuildContext { path: Some(files.dir.display().to_string()), ..Default::default() };
+        let add = |name: &str| {
+            std::fs::write(files.dir.join(name), "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(files.dir.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let line = || {
+            // As `build_assistant` makes it.
+            let mut bot = CliParticipant::new(config.clone()).with_context(&context).with_own_login();
+            assert!(bot.command_line().is_err(), "never outside its private home");
+            bot.isolation = Some(std::sync::Arc::new(crate::gateway_sandbox::Isolation::new(&apex_core::Backend::Scripted { lines: vec![] }).unwrap()));
+            bot.command_line().unwrap()
+        };
+        add("agy");
+        let (program, args, _) = line();
+        assert_eq!(program, "agy");
+        assert!(args.iter().any(|a| a.contains("\"toolPermission\":\"strict\"") && a.contains("command(*)") && a.contains("mcp(*)")));
+        assert!(args.windows(2).any(|a| a == ["--model", "gemini-helium"]) && args.windows(2).any(|a| a == ["--effort", "low"]));
+        add("gemini");
+        assert_eq!(line().0, "gemini");
     }
 
     #[test]

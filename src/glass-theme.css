@@ -406,7 +406,6 @@
 }
 :where(:root[data-deck-theme="glass"]) .chip-add:hover:not(:disabled),
 :where(:root[data-deck-theme="glass"]) .chip-add[aria-expanded="true"],
-:where(:root[data-deck-theme="glass"]) .provider-grid label:hover,
 :where(:root[data-deck-theme="glass"]) .preview-servers button:hover,
 :where(:root[data-deck-theme="glass"]) .artifacts-list button:hover,
 :where(:root[data-deck-theme="glass"]) .mod-status-menu button:hover,
