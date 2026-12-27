@@ -383,8 +383,8 @@ pub(super) fn any_title_after_cue(text: &str) -> Option<&str> {
     find_title_cue(text, None)
 }
 
-/// `new_title`, with a trailing " in <project>" or " for <project>" cut when
-/// one of `projects` is named at the end of the title.
+/// `new_title`, with a trailing " in <project>", " for <project>" or
+/// " under <project>" cut when one of `projects` is named at the end.
 pub fn new_title_in(text: &str, projects: &[Named]) -> Option<String> {
     if let Some(title) = title_after_cue(text).and_then(super::language::title_value) {
         return Some(title.to_owned());

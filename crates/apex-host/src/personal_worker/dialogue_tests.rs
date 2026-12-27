@@ -1643,3 +1643,88 @@ async fn initial_request_naming_worker_does_not_pick_same_name_thread() {
     // Now pick slice: should ask which thread in slice, NOT pick the Methos thread in hem.
     let _ = project;
 }
+
+#[tokio::test]
+async fn handoff_dialogue_exposes_separate_copy_capabilities_and_never_offers_in_place_edits() {
+    let f = Fixture::new();
+    let project = phone_agents(&f);
+    // Make Negron an isolated-incapable saved agent alongside Opussy (claude_code, separateCopy: true).
+    let mut session = f.host.store().session().unwrap().unwrap();
+    for profile in session["profiles"].as_array_mut().unwrap() {
+        if profile["id"] == "forge" {
+            profile["backend"] = serde_json::json!({
+                "kind": "open_ai_compatible",
+                "base_url": "http://127.0.0.1:9/v1",
+                "model": "text"
+            });
+        }
+    }
+    f.host.store().save_session(&session).unwrap();
+    let fake = Fake::new(true);
+    alfred_says(
+        &fake,
+        serde_json::json!({
+            "reply": "Checking.",
+            "handoffDraft": {
+                "brief": "Fix the model picker in slice",
+                "project": project,
+                "destination": {"newThread": true, "newThreadTitle": "Model picker", "workers": ["forge"]},
+                "mode": "isolated"
+            }
+        }),
+    );
+    let refused = say(
+        &f,
+        &fake,
+        "edit-with-negron",
+        "Have Negron fix the model picker in a new thread called “Model picker” in slice.",
+    )
+    .await;
+    assert!(refused.contains("separate copy"), "{refused}");
+    let draft = f.get().pending_handoffs[0].clone();
+    assert_eq!(draft.missing, HandoffSlot::Confirm);
+    assert_eq!(draft.mode, TaskMode::Isolated);
+    assert_eq!(draft.destination.as_ref().unwrap().workers, ["jigga"]);
+
+    // Ask to avoid a separate copy: verify the dialogue prompt exposes separateCopy per worker
+    // and instructs the model never to offer editing without a separate copy.
+    alfred_says(
+        &fake,
+        serde_json::json!({
+            "reply": "",
+            "handoffUpdate": {"draftId": draft.id, "revision": draft.revision, "workers": ["forge"], "readOnly": true}
+        }),
+    );
+    let plan = say(
+        &f,
+        &fake,
+        "avoid-separate-copy",
+        "Can Negron just inspect it without creating a separate copy?",
+    )
+    .await;
+    let prompt = fake.prompts.lock().unwrap().last().cloned().unwrap();
+    assert!(
+        prompt.contains("Never offer to edit a project without a separate copy")
+            && prompt.contains("always runs in a separate copy"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains(r#""id":"jigga""#) && prompt.contains(r#""separateCopy":true"#),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains(r#""id":"forge""#) && prompt.contains(r#""separateCopy":false"#),
+        "{prompt}"
+    );
+    assert!(
+        plan.contains("Negron") && plan.contains("read-only") && plan.ends_with('?'),
+        "{plan}"
+    );
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    // Confirming that coherent plan starts the single read-only Negron task without contradicting Alfred.
+    let started = say(&f, &fake, "confirm-readonly", "Yes").await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 1, "{started}");
+    assert_eq!(tasks[0].workers, ["forge"]);
+    assert_eq!(tasks[0].mode, TaskMode::ReadOnly);
+}

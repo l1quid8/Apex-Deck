@@ -538,9 +538,15 @@ async fn isolated_thread_uses_canonical_project_only_for_scoped_actions() {
     assert_eq!(assistant.projects.len(), 1);
     assert_eq!(assistant.projects[0].project.workspace_id, "w");
     assert!(host.personal_room_target(&assistant, "thread").is_err());
-    assert!(host
+    let (read_target, _) = host
         .personal_room_read_snapshot(&assistant, "thread")
-        .is_err());
+        .unwrap();
+    assert_eq!(read_target.project, assistant.projects[0].project);
+    assert_eq!(read_target.tools, ProjectTools::Off);
+    assert!(read_target.bound_project().is_none());
+    for write_tool in [rooms::SEND, rooms::RENAME, rooms::TRASH, rooms::DELETE, rooms::READ_FILE, rooms::EDIT_FILE] {
+        assert!(host.personal_room_operation_target(&assistant, "thread", write_tool).is_err());
+    }
     let context = host.worker_thread_context(&assistant);
     assert!(context.contains("Copper") && context.contains(rooms::ADD));
     assert!(context.contains("\"removable\":false"));

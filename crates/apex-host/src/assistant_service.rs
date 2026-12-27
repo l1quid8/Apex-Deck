@@ -6850,6 +6850,165 @@ mod tests {
     }
 
     #[test]
+    fn isolated_task_threads_allow_status_and_transcript_reads_without_granting_write_access() {
+        use crate::personal_worker::rooms::{
+            ADD, EDIT_FILE, READ, READ_FILE, REMOVE, RENAME, SEND, STATUS, TRASH,
+        };
+        use crate::personal_workspace::ProjectTools;
+
+        let f = fixture();
+        let task = isolated_task(&f, "isolated-read-only-status");
+        let thread = task.execution_thread_id.as_deref().unwrap();
+        let mut saved = f.host.store().room(thread).unwrap().unwrap();
+        saved.snapshot.former_participants.push(apex_core::FormerParticipant {
+            id: apex_core::ParticipantId::new("kicked-lead"),
+            display_name: "Opussy".into(),
+            mention: "opussy".into(),
+        });
+        saved.snapshot.transcript.push(apex_core::Message {
+            origin_seq: None,
+            origin: None,
+            client_message_id: None,
+            reply_to_client_message_id: None,
+            late_reply_from: None,
+            model: None,
+            servers: vec![],
+            skills: vec![],
+            dropped_skills: vec![],
+            seq: 42,
+            speaker: apex_core::Speaker::Bot(apex_core::ParticipantId::new("kicked-lead")),
+            text: "Committed 1086799cd on fix/apex-agent-all-providers.".into(),
+            at: Some(1_000),
+        });
+        f.host.store().save_room(thread, &saved).unwrap();
+        std::fs::write(f.data.join("host-id"), "owner-host").unwrap();
+        let canonical_cwd = std::fs::canonicalize(&f.owner.cwd)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        f.host
+            .store()
+            .save_session(&json!({
+                "version": 1,
+                "workspaces": [{"id": "workspace", "name": "Apex Deck", "path": &canonical_cwd}],
+                "panes": []
+            }))
+            .unwrap();
+        let mut assistant: crate::personal::PersonalAssistant = serde_json::from_value(json!({
+            "id": "a", "name": "Alfred", "style": "", "hostId": "owner-host", "profile": null,
+            "allowedFolders": [&canonical_cwd], "paused": false, "revision": 1, "createdAt": 0,
+            "counters": {"message": 0, "event": 0, "task": 0, "decision": 0},
+            "messages": [], "events": [], "tasks": [],
+            "projects": [{"project": {"hostId": "owner-host", "workspaceId": "workspace", "cwd": &canonical_cwd}, "tools": "full"}]
+        }))
+        .unwrap();
+        // Write/manage lookup stays blocked; board stays status-only.
+        assert!(f.host.personal_room_target(&assistant, thread).is_err());
+        assert!(f
+            .host
+            .personal_rooms(&assistant)
+            .unwrap()
+            .iter()
+            .all(|room| room.thread != thread));
+        let board = f.host.thread_board(&assistant).unwrap();
+        let status = board.iter().find(|row| row.thread_id == thread).unwrap();
+        assert_eq!(status.project.as_ref(), Some(&assistant.projects[0].project));
+        assert!(status.latest.is_none());
+
+        // Read and status lookups resolve back to the owning project with ProjectTools::Off.
+        for tool in [READ, STATUS] {
+            let target = f
+                .host
+                .personal_room_operation_target(&assistant, thread, tool)
+                .expect("isolated task thread should be readable when its project is bound");
+            assert_eq!(target.project, assistant.projects[0].project);
+            assert_eq!(target.tools, ProjectTools::Off);
+            assert!(target.bound_project().is_none());
+            assert!(target.refusal(tool, &[thread.to_owned()], false, false).is_none());
+            for write_tool in [SEND, RENAME, TRASH, ADD, REMOVE, READ_FILE, EDIT_FILE] {
+                assert!(
+                    f.host
+                        .personal_room_operation_target(&assistant, thread, write_tool)
+                        .is_err(),
+                    "{write_tool} must remain refused"
+                );
+                assert!(
+                    target
+                        .refusal(write_tool, &[thread.to_owned()], false, false)
+                        .is_some(),
+                    "{write_tool} must be refused by Target::refusal"
+                );
+            }
+        }
+
+        // Discovery context lists the isolated task read-only; room_read shows kicked worker's name.
+        let (catalog, _) = f
+            .host
+            .personal_room_context(&assistant, "Status update?", None, 8_000)
+            .unwrap();
+        assert!(catalog.contains(thread) && catalog.contains(r#""readOnly":true"#), "{catalog}");
+        let (read_target, snapshot) = f.host.personal_room_read_snapshot(&assistant, thread).unwrap();
+        assert!(read_target.bound_project().is_none());
+        let read_out = f
+            .host
+            .room_read(&read_target, &snapshot, None, true)
+            .unwrap();
+        assert!(
+            read_out.output.contains("[Opussy] Committed 1086799cd"),
+            "{}",
+            read_out.output
+        );
+
+        // Removing project access or trashing a settled thread revokes reads immediately.
+        assert!(f.host.room_set_trashed(thread.to_owned(), true).is_err());
+        let latest = f.host.assistant_tasks.get(&task.id).unwrap().unwrap();
+        f.runtime
+            .block_on(f.host.assistant_task_action(AssistantActionInput {
+                task_id: latest.id,
+                revision: latest.revision,
+                owner: f.owner.clone(),
+                action: "accept".into(),
+                mode: None,
+                text: None,
+                destination: None,
+                new_worker_profiles: vec![],
+                checks: None,
+                spend_limit_micros: None,
+            }))
+            .unwrap();
+        let archived = f
+            .runtime
+            .block_on(f.host.assistant_task_action(archive_action(&f, &task)))
+            .unwrap();
+        assert!(
+            f.host.checkout_owners().is_empty(),
+            "checkout_owners={:?} archived={:?}",
+            f.host.checkout_owners(),
+            archived.result_data
+        );
+        assert_eq!(archived.result_data.as_ref().unwrap()["leaseHeld"], false);
+        f.host.room_set_trashed(thread.to_owned(), true).unwrap();
+        assert!(f
+            .host
+            .personal_room_operation_target(&assistant, thread, READ)
+            .is_err());
+        f.host.room_set_trashed(thread.to_owned(), false).unwrap();
+        assert!(f
+            .host
+            .personal_room_operation_target(&assistant, thread, READ)
+            .is_ok());
+        assistant.projects[0].tools = ProjectTools::Off;
+        assert!(f
+            .host
+            .personal_room_operation_target(&assistant, thread, READ)
+            .is_err());
+        assert!(f
+            .host
+            .personal_room_operation_target(&assistant, thread, STATUS)
+            .is_err());
+    }
+
+    #[test]
     fn interrupted_isolated_apply_reconciles_after_host_restart() {
         let f = fixture();
         let task = isolated_task(&f, "req-interrupted-apply");

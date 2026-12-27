@@ -2966,9 +2966,14 @@ impl Host {
             );
             runtime = runtime.with_copies(bot_copies);
             // Only ApexAgent task threads share the checkout gate; ordinary chat
-            // threads in the same folder run their turns concurrently.
+            // threads in the same folder run their turns concurrently. Only
+            // in-place tasks retain a lifecycle-owned checkout hold; isolated
+            // worktrees use transient per-turn serialization so settled jobs
+            // don't leak a permanent hold in `checkout_owners`.
             if let Some(task) = worker_task {
-                runtime = runtime.with_write_gate(self.checkout_gate(cwd), Some(task.id));
+                let owner =
+                    (task.mode == crate::assistant_tasks::TaskMode::InPlace).then_some(task.id);
+                runtime = runtime.with_write_gate(self.checkout_gate(cwd), owner);
             }
         }
         self.tool_inventory.clear_room(&id);

@@ -325,6 +325,38 @@ impl Host {
         Ok(rooms.into_iter().map(|room| room.target).collect())
     }
 
+    /// Isolated task worktrees live outside the project's canonical folder, so
+    /// write/manage lookups intentionally reject them. Read-only discovery and
+    /// status/transcript reads (`READ` / `STATUS`) still map them back to their
+    /// bound project with `ProjectTools::Off`, keeping mutations blocked.
+    fn isolated_task_read_binding(
+        &self,
+        assistant: &PersonalAssistant,
+        bindings: &[AssistantProjectBinding],
+        thread: &str,
+        cwd: Option<&str>,
+        meta: Option<&crate::storage::ChatRoomMeta>,
+    ) -> Option<(AssistantProjectBinding, Option<String>)> {
+        let (owner, chosen) = self.assistant_tasks.for_execution_room(thread, cwd, |task| {
+            (task.owner.clone(), task.new_thread_title())
+        })?;
+        let matched = bindings.iter().find(|b| {
+            b.tools != ProjectTools::Off
+                && b.project.host_id == assistant.host_id
+                && (owner.host_id == "local" || owner.host_id == assistant.host_id)
+                && b.project.workspace_id == owner.workspace_id
+                && crate::assistant_delegation::same_project_path(&b.project.cwd, &owner.cwd)
+        })?;
+        let title = chosen.filter(|_| meta.is_none_or(|m| m.can_name_task_thread()));
+        Some((
+            AssistantProjectBinding {
+                project: matched.project.clone(),
+                tools: ProjectTools::Off,
+            },
+            title,
+        ))
+    }
+
     /// One manifest and one set of live bindings per listing. Check each saved
     /// thread once, including closed panes, even when there are no workspaces.
     fn room_catalog(&self, assistant: &PersonalAssistant, include_standalone: bool, include_trash: bool) -> Result<(Vec<ListedRoom>, bool), String> {
@@ -360,12 +392,20 @@ impl Host {
                 Err(error) => return Err(error),
             };
             let location = RoomLocation::from_room(&reader, &thread, &saved)?;
-            let Some(binding) = location.resolve(&assistant.host_id, &bindings, include_standalone) else { continue };
+            let (binding, task_title) = match location.resolve(&assistant.host_id, &bindings, include_standalone) {
+                Some(binding) => (binding, None),
+                None if include_standalone => {
+                    let Some(resolved) = self.isolated_task_read_binding(assistant, &bindings, &thread, saved.cwd.as_deref(), meta) else { continue };
+                    resolved
+                }
+                None => continue,
+            };
             if binding.tools == ProjectTools::Off && meta.is_some_and(|m| m.trashed_at.is_some()) { continue; }
             let workers = saved.snapshot.participants.iter().filter(|p| crate::assistant_service::task_worker_eligible(p))
                 .map(|p| (p.id.to_string(), p.display_name.clone())).collect();
-            let title = meta.map(|m| m.title.trim()).filter(|t| !t.is_empty())
+            let mut title = meta.map(|m| m.title.trim()).filter(|t| !t.is_empty())
                 .or_else(|| titles.get(thread.as_str()).copied()).unwrap_or(&thread).to_owned();
+            if let Some(chosen) = task_title { title = chosen; }
             let target = Target { project: binding.project, thread, title, workers, tools: binding.tools };
             out.push(ListedRoom { target, summary, meta: meta.cloned() });
         }
@@ -514,11 +554,18 @@ impl Host {
         // not every transcript and authority manifest in the discovery catalog.
         let saved = reader.room(thread)?.ok_or_else(unavailable)?;
         let location = RoomLocation::from_room(&reader, thread, &saved)?;
-        let binding = location.resolve(&assistant.host_id, &bindings, reading).ok_or_else(unavailable)?;
-        let title = meta.map(|meta| meta.title).filter(|title| !title.trim().is_empty()).or_else(|| {
+        let (binding, task_title) = match location.resolve(&assistant.host_id, &bindings, reading) {
+            Some(binding) => (binding, None),
+            None if reading => self
+                .isolated_task_read_binding(assistant, &bindings, thread, saved.cwd.as_deref(), meta.as_ref())
+                .ok_or_else(unavailable)?,
+            None => return Err(unavailable()),
+        };
+        let mut title = meta.map(|meta| meta.title).filter(|title| !title.trim().is_empty()).or_else(|| {
             panes.into_iter().flatten().filter(|pane| pane["kind"] == "chat" && pane["archived"] != true && pane["id"].as_str() == Some(thread))
                 .filter_map(|pane| pane["title"].as_str().map(str::trim)).filter(|title| !title.is_empty()).last().map(str::to_owned)
         }).unwrap_or_else(|| thread.to_owned());
+        if let Some(chosen) = task_title { title = chosen; }
         let workers = saved.snapshot.participants.iter().filter(|profile| crate::assistant_service::task_worker_eligible(profile))
             .map(|profile| (profile.id.to_string(), profile.display_name.clone())).collect();
         Ok((Target { project: binding.project, thread: thread.to_owned(), title, workers, tools: binding.tools },saved.snapshot))
@@ -726,9 +773,10 @@ impl Host {
         })
     }
 
-    fn room_read(&self, room: &Target, snapshot: &apex_core::RoomSnapshot, options: Option<&String>, show_status: bool) -> Result<ToolRun, String> {
+    pub(crate) fn room_read(&self, room: &Target, snapshot: &apex_core::RoomSnapshot, options: Option<&String>, show_status: bool) -> Result<ToolRun, String> {
         let options = read_options(options)?;
-        let names: HashMap<String, String> = snapshot.participants.iter().map(|p| (p.id.to_string(), p.display_name.clone())).collect();
+        let mut names: HashMap<String, String> = snapshot.former_participants.iter().map(|p| (p.id.to_string(), p.display_name.clone())).collect();
+        names.extend(snapshot.participants.iter().map(|p| (p.id.to_string(), p.display_name.clone())));
         let transcript = &snapshot.transcript;
         let who = |message: &apex_core::Message| match &message.speaker {
             apex_core::Speaker::Human => "Human".to_owned(),
