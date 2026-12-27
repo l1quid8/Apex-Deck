@@ -93,6 +93,8 @@ def _fixed_shape(text):
 # Reviewed native routes include the recorded jail verdict, the confined phone
 # entry point and the raw socket receipt gate. Never inject the legacy bypass
 # into a release with this admission architecture.
+NATIVE_PAIRED_ROUTE = "0ab8298d292308d4aad9231658dd87655b1e8e52a462957e37df2f0af0353702"
+NATIVE_PAIRED_DECODER = "5e1fed9f8a50502738e89e1cb5fbecb9efa7b92af60dff71dfb035558acbaf2c"
 NATIVE_REGIONS = (
     ("pub fn local_linux_cli_surface(", "fn reply<T:", {
         "a3704e5a993f7614d5fd51420b2feb06d6cfd341870031bb66a24a6641aa2bf3",
@@ -130,6 +132,7 @@ NATIVE_REGIONS = (
         # Refusal only; it is PROTECTED like its siblings, so the receipt gate
         # and paired-device admission are unchanged.
         "45aa405b5a9ffb173a5398f4e2b8bbc47c6bdbb7fb52e9d7dd5ec179394fdbb4",
+        NATIVE_PAIRED_ROUTE,
     }),
 )
 
@@ -145,8 +148,14 @@ def prepare_source(source_root: Path, *, native_only: bool = False) -> dict:
     original = command.read_text()
     if "call_from_local_linux_cli" in original:
         for begin, end, accepted in NATIVE_REGIONS:
-            if _digest(original[_one(original, begin):_one(original, end)]) not in accepted:
+            digest = _digest(original[_one(original, begin):_one(original, end)])
+            if digest not in accepted:
                 raise CompatibilityError("Unsupported native Linux admission routing")
+            if digest == NATIVE_PAIRED_ROUTE:
+                start = _one(original, "    fn from_device_json(")
+                stop = _one(original, "    /// How the host admits this command.")
+                if _digest(original[start:stop]) != NATIVE_PAIRED_DECODER:
+                    raise CompatibilityError("Unsupported paired device command decoder")
         for module in ("apex-host", "apex-daemon"):
             if not (Path(source_root) / "crates" / module / "src/maintenance.rs").is_file():
                 raise CompatibilityError("Native maintenance implementation missing")

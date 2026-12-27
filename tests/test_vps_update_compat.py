@@ -54,6 +54,16 @@ class SourceCompatibilityTests(unittest.TestCase):
             self.compat.prepare_source(self.source)
         self.assertEqual(self.command.read_bytes(), modified)
 
+    def test_native_paired_route_requires_its_reviewed_decoder(self):
+        self.stage_native()
+        source = self.command.read_text()
+        changed = source.replace("let mut command = Self::from_json(intent)?;", "let mut renamed = Self::from_json(intent)?;", 1)
+        self.assertNotEqual(changed, source)
+        self.command.write_text(changed)
+        with self.assertRaisesRegex(self.compat.CompatibilityError, "paired device command decoder"):
+            self.compat.prepare_source(self.source, native_only=True)
+        self.assertEqual(self.command.read_text(), changed)
+
     def test_native_retired_full_access_route_remains_read_only(self):
         self.stage_native()
         previous = (ROOT / "tests/fixtures/vps-update/37c401e-routing.rs.txt").read_text()
