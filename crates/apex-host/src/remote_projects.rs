@@ -21,6 +21,60 @@ pub struct Book {
 struct Binding {
     endpoint: String,
     grant: Grant,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    posted: Option<Posted>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Posted {
+    job_id: String,
+    revision: u64,
+    message_id: String,
+}
+
+impl Binding {
+    fn posted_message<'a>(
+        &self,
+        a: &'a PersonalAssistant,
+        job: &Job,
+    ) -> Option<&'a crate::personal::PersonalMessage> {
+        let posted = self.posted.as_ref()?;
+        if posted.job_id != job.id || posted.revision != job.revision {
+            return None;
+        }
+        a.messages.iter().rev().find(|m| {
+            m.id == posted.message_id
+                && m.role == "assistant"
+                && m.kind == "chat"
+                && m.at > a.conversation_from
+                && m.legacy.is_none()
+                && m.card.is_none()
+        })
+    }
+}
+
+fn remember_post(a: &mut PersonalAssistant, grant: &Grant) {
+    let Some(job) = a.remote_projects.active(&grant.id) else {
+        return;
+    };
+    let Some(message) = a.messages.last() else {
+        return;
+    };
+    let posted = Posted {
+        job_id: job.id.clone(),
+        revision: job.revision,
+        message_id: message.id.clone(),
+    };
+    if let Some(link) = a
+        .remote_projects
+        .grants
+        .iter_mut()
+        .find(|b| b.grant.id == grant.id)
+    {
+        link.posted = Some(posted);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -279,19 +333,33 @@ impl Book {
         &'a self,
         owner: &'a str,
     ) -> impl Iterator<Item = (State, bool)> + 'a {
+        self.summary_statuses(owner, None)
+    }
+
+    pub(crate) fn summary_statuses<'a>(
+        &'a self,
+        owner: &'a str,
+        brief: Option<(&'a PersonalAssistant, u64)>,
+    ) -> impl Iterator<Item = (State, bool)> + 'a {
         self.active_links(owner)
+            .filter(move |(link, job)| {
+                !brief.is_some_and(|(a, since)| {
+                    link.posted_message(a, job).is_some_and(|m| m.at >= since)
+                })
+            })
             .map(|(_, job)| (job.snapshot.state, job.pending.is_some()))
     }
 
     fn active_links<'a>(
         &'a self,
         owner: &'a str,
-    ) -> impl Iterator<Item = (&'a Grant, &'a Job)> + 'a {
+    ) -> impl Iterator<Item = (&'a Binding, &'a Job)> + 'a {
         self.grants
             .iter()
-            .map(|binding| &binding.grant)
-            .filter(move |grant| grant.computer_id != owner && !self.revoked.contains(&grant.id))
-            .filter_map(|grant| self.active(&grant.id).map(|job| (grant, job)))
+            .filter(move |link| {
+                link.grant.computer_id != owner && !self.revoked.contains(&link.grant.id)
+            })
+            .filter_map(|link| self.active(&link.grant.id).map(|job| (link, job)))
     }
 
     fn active(&self, grant: &str) -> Option<&Job> {
@@ -348,6 +416,7 @@ impl Book {
         self.grants.push(Binding {
             endpoint: endpoint.into(),
             grant,
+            posted: None,
         });
         Ok(())
     }
@@ -636,34 +705,38 @@ fn review_hint(grant: &Grant, target: Option<&str>, purpose: &str) -> String {
     }
 }
 
-fn answer_hint(target: &str, summary: &str) -> String {
-    let mut lines = summary.lines();
-    let first = lines
-        .next()
-        .filter(|line| line.ends_with('?'))
-        .and_then(|_| lines.next());
-    match first {
-        Some(label)
-            if lines.next().is_some()
-                && !label.is_empty()
-                && label.len() <= 24
-                && label.chars().all(char::is_alphanumeric) =>
-        {
-            format!("Name the project in your answer, for example “Tell {target} {label}”.")
-        }
-        _ => format!("Say “Tell {target}” followed by your answer."),
-    }
+fn short_choices(summary: &str) -> bool {
+    let Some((question, choices)) = summary.split_once('\n') else {
+        return false;
+    };
+    question.ends_with('?')
+        && choices.contains('\n')
+        && choices.split('\n').all(|choice| {
+            !choice.trim().is_empty()
+                && choice.len() <= 50
+                && choice.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'_' | b'-'))
+        })
 }
 
-fn question_intro(grant: &Grant, target: Option<&str>, summary: Option<&str>) -> String {
-    let hint = match (target, summary) {
-        (Some(name), Some(summary)) => answer_hint(name, summary),
-        _ => format!("Check the question on your {}.", grant.computer),
-    };
-    format!(
-        "{} has a question about {}. {hint}",
-        grant.worker, grant.project
-    )
+fn question_intro(
+    grant: &Grant,
+    target: Option<&str>,
+    summary: Option<&str>,
+    direct: bool,
+) -> String {
+    match (target, summary) {
+        (Some(_), Some(words)) if direct && short_choices(words) => {
+            format!("{} has a question.", grant.worker)
+        }
+        (Some(name), Some(_)) => format!(
+            "To answer {}, say “Tell {name}” followed by your reply.",
+            grant.worker
+        ),
+        _ => format!(
+            "Check the question about {} on your {}.",
+            grant.project, grant.computer
+        ),
+    }
 }
 
 pub(crate) fn question_review(a: &PersonalAssistant) -> Option<String> {
@@ -674,7 +747,8 @@ pub(crate) fn question_review(a: &PersonalAssistant) -> Option<String> {
         .remote_projects
         .active_links(&a.host_id)
         .filter(|(_, j)| j.snapshot.state == State::Question && j.pending.is_none());
-    let (grant, job) = waiting.next()?;
+    let (link, job) = waiting.next()?;
+    let grant = &link.grant;
     if waiting.next().is_some()
         || !a.messages.iter().any(|m| {
             m.id == job.message_id
@@ -689,7 +763,7 @@ pub(crate) fn question_review(a: &PersonalAssistant) -> Option<String> {
     }
     let summary = job.snapshot.summary.as_deref().filter(|s| valid_note(s))?;
     let target = address(&a.remote_projects, grant)?;
-    let intro = question_intro(grant, Some(&target), Some(summary));
+    let intro = question_intro(grant, Some(&target), Some(summary), false);
     Some(format!("{intro}\n{summary}"))
 }
 
@@ -718,12 +792,11 @@ fn chat(
     let computer = &grant.computer;
     match action {
         ChatAction::Queue { mode } => {
-            let scope = if mode == Mode::Isolated {
-                "an isolated copy"
+            let reply = if mode == Mode::Isolated {
+                format!("I’ve queued a request for an isolated copy on your {computer}.")
             } else {
-                "read-only access"
+                format!("I’ve queued a read-only request for your {computer}.")
             };
-            let reply = format!("I’ve requested {scope} for this work. Approve the proposal on your {computer} before it starts.");
             let event = record_chat_turn(a, request, marker, text, reply, now());
             let message = a
                 .messages
@@ -739,7 +812,9 @@ fn chat(
                 mode,
                 text.to_owned(),
                 vec![],
-            )
+            )?;
+            remember_post(a, grant);
+            Ok(())
         }
         ChatAction::Control {
             job_id,
@@ -800,6 +875,7 @@ fn chat(
             if let Some(row) = a.messages.last_mut() {
                 row.outside = Some(OutsideSource::Report);
             }
+            remember_post(a, grant);
             Ok(())
         }
     }
@@ -814,6 +890,24 @@ fn report(
     resolved: Option<String>,
 ) -> Result<(), String> {
     let target = address(&a.remote_projects, grant);
+    let direct = a.remote_projects.active_links(&a.host_id).count() == 1;
+    let already_shown = next.state == State::Done
+        && next.summary.as_deref().is_some_and(|summary| {
+            a.remote_projects.active_links(&a.host_id).any(|(link, j)| {
+                j.id == job_id
+                    && j.snapshot.state == State::Review
+                    && j.pending.is_none()
+                    && j.snapshot.run_id == next.run_id
+                    && j.snapshot.summary == next.summary
+                    && link.posted_message(a, j).is_some_and(|m| {
+                        m.outside == Some(OutsideSource::Report)
+                            && m.event_id.as_ref() == Some(&j.event_id)
+                            && m.text
+                                .strip_suffix(summary)
+                                .is_some_and(|prefix| prefix.ends_with('\n'))
+                    })
+            })
+        });
     let job = a
         .remote_projects
         .jobs
@@ -893,21 +987,24 @@ fn report(
         } = grant;
         let mut message = match job.snapshot.state {
             _ if unresolved => format!("I couldn’t verify a change in {project}. Check your {computer} before responding again."),
-            State::Done => format!("{worker} finished the work on {project}."),
+            State::Done => format!("{project} is complete."),
             State::Cancelled => format!("The work on {project} was cancelled."),
             State::Failed => format!("{worker} couldn’t finish the work on {project}. Check your {computer} for details."),
             State::Review => {
-                let mut body = format!("{worker}’s work on {project} is ready for review.");
+                let mut body = format!("{project} is ready for review on your {computer}.");
                 if let Some(name) = &target {
                     if job.mode == Mode::Isolated {
                         body.push_str(&format!(" On iPhone, say “Show changes for {name}” to inspect the changes."));
                     }
-                    body.push_str(&format!(" Say “Request changes to {name}” followed by your feedback."));
+                    body.push_str(&format!(" Say “Request changes to {name}” with feedback."));
                 }
                 body
             }
-            State::Question => question_intro(grant, target.as_deref(), job.snapshot.summary.as_deref()),
-            State::Proposed => format!("The proposal for {project} is ready. {}", review_hint(grant, target.as_deref(), "to check it before work starts")),
+            State::Question => question_intro(grant, target.as_deref(), job.snapshot.summary.as_deref(), direct),
+            State::Proposed if target.is_none() => {
+                format!("The proposal for {project} is ready. Check the project link in Settings on your {computer}.")
+            }
+            State::Proposed => review_hint(grant, target.as_deref(), "to check the proposal before starting"),
             State::Running => match job.snapshot.summary.as_deref() {
                 Some(summary) => format!("An update from {worker} on {project}.\n{summary}"),
                 None => format!("{worker} is working on {project}."),
@@ -916,6 +1013,7 @@ fn report(
             _ => return Ok(()),
         };
         if !unresolved
+            && !already_shown
             && matches!(
                 job.snapshot.state,
                 State::Question | State::Review | State::Done
@@ -927,6 +1025,7 @@ fn report(
             }
         }
         a.post_outside(OutsideSource::Report, message, event, at);
+        remember_post(a, grant);
     }
     Ok(())
 }

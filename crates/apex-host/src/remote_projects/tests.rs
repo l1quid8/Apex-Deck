@@ -132,6 +132,17 @@ fn question() -> Value {
 }
 
 #[tokio::test]
+async fn questions_without_short_choices_keep_the_addressed_reply_hint() {
+    let f = Fixture::new();
+    f.register().await;
+    let a = f.saved();
+    let grant = &a.remote_projects.grants[0].grant;
+    for summary in ["Which label?", "Label\nBlue\nGreen", "Which label?\nBlue / Green\nRed", "Which label?\nBlue\n"] {
+        assert!(question_intro(grant, Some("Design"), Some(summary), true).contains("“Tell Design”"));
+    }
+}
+
+#[tokio::test]
 async fn project_request_requires_an_exact_verified_source_and_the_original_endpoint() {
     let f = Fixture::new();
     assert!(f.call(f.request()).await.is_err());
@@ -287,7 +298,10 @@ async fn a_checked_project_conversation_survives_restarts_without_repeating_work
     assert_eq!(saved.messages[2].text, text);
     assert_eq!(saved.messages[2].role, "human");
     assert_eq!(saved.messages[3].role, "assistant");
-    assert!(saved.messages[3].text.contains("Approve"));
+    assert_eq!(
+        saved.messages[3].text,
+        "I’ve queued a read-only request for your Mac."
+    );
     assert!(saved.events.iter().all(|e| e.state == EventState::Done));
     assert_eq!(saved.events.len(), 2);
     assert_eq!(saved.remote_projects.jobs.len(), 1);
@@ -309,7 +323,7 @@ async fn a_checked_project_conversation_survives_restarts_without_repeating_work
     let a = f.saved();
     let last = a.messages.last().unwrap();
     assert_eq!(last.outside, Some(OutsideSource::Report));
-    assert!(last.text.contains("Tell Design Blue"));
+    assert_eq!(last.text, "Maya has a question.\nWhich label?\nBlue\nGreen");
     assert!(last.text.ends_with("\nWhich label?\nBlue\nGreen"));
     assert_eq!(last.event_id.as_deref(), job["eventId"].as_str());
     assert_eq!(a.messages.len(), 6);
@@ -405,7 +419,8 @@ async fn checked_status_shows_one_legacy_question_as_outside_evidence_only() {
     assert_eq!(saved.messages.len(), before.messages.len() + 2);
     let last = saved.messages.last().unwrap();
     assert_eq!(last.outside, Some(OutsideSource::Report));
-    assert!(last.text.contains("Tell Design Blue"));
+    assert!(last.text.contains("“Tell Design”"));
+    assert_eq!(last.text.matches("Blue").count(), 1);
     assert!(last.text.ends_with("Which label?\nBlue\nGreen"));
     assert_ne!(last.event_id.as_ref(), Some(&f.event));
     let view = PersonalAssistantView::from(&saved);
@@ -469,6 +484,110 @@ async fn rejected_chat_does_not_store_a_turn_or_grant_more_scope() {
     assert_eq!(after.messages, before.messages);
     assert_eq!(after.events.len(), before.events.len());
     assert!(after.remote_projects.jobs.is_empty());
+}
+
+fn check_deferred_brief(f: &Fixture, topic: &str) {
+    let mut a = f.saved();
+    let at = a.messages.last().unwrap().at;
+    let minutes = a.local_minutes(at);
+    let policy = a.policy.get_or_insert_with(Default::default);
+    policy.brief.at = format!("{:02}:{:02}", minutes / 60, minutes % 60);
+    let messages = a.messages.clone();
+    let projects = std::mem::take(&mut a.remote_projects);
+    f.host.tick_brief(&mut a, at);
+    a.remote_projects = projects;
+    f.host.tick_brief(&mut a, at);
+    assert_eq!(a.messages, messages);
+    assert!(f
+        .host
+        .personal_home("a")
+        .unwrap()
+        .activity
+        .unwrap()
+        .text
+        .contains(topic));
+    f.host.tick_brief(&mut a, at + 86_400_000);
+    assert_eq!(a.messages.len(), messages.len() + 1);
+    assert!(a.messages.last().unwrap().text.contains(topic));
+}
+
+#[tokio::test]
+async fn a_specific_project_update_stays_last_without_a_second_automatic_brief() {
+    let mut f = Fixture::new();
+    f.register().await;
+    f.call(f.chat(
+        "phone:job",
+        "Ask Design to check the label",
+        json!({"kind":"queue","mode":"readOnly"}),
+    ))
+    .await
+    .unwrap();
+    let proposed = json!({"state":"proposed","taskId":"task","taskRevision":2});
+    f.call(report_for(&f.work().await, proposed)).await.unwrap();
+    f.host = Fixture::open(&f.root);
+    assert!(f
+        .saved()
+        .messages
+        .last()
+        .unwrap()
+        .text
+        .contains("review Design"));
+    check_deferred_brief(&f, "project proposal");
+    f.call(report_for(&f.work().await, question()))
+        .await
+        .unwrap();
+    check_deferred_brief(&f, "project question");
+    let job = f.work().await;
+    let reply = f.chat("phone:answer", "Tell Design blue", json!({"kind":"control",
+        "jobId":job["id"],"revision":job["revision"],"snapshot":job["snapshot"],"control":{"kind":"answer","text":"blue"}}));
+    f.call(reply).await.unwrap();
+    check_deferred_brief(&f, "project action");
+}
+
+#[tokio::test]
+async fn completing_a_review_repeats_only_changed_or_unseen_results() {
+    for case in ["unchanged", "changed", "cleared", "new run"] {
+        let mut f = Fixture::new();
+        f.register().await;
+        f.call(f.request()).await.unwrap();
+        let mut snapshot = json!({"state":"review","taskId":"t","threadId":"thread","runId":"r",
+            "taskRevision":2,"summary":"Label verified."});
+        f.call(report_for(&f.work().await, snapshot.clone()))
+            .await
+            .unwrap();
+        f.host = Fixture::open(&f.root);
+        check_deferred_brief(&f, "project review");
+        if case == "cleared" {
+            f.host
+                .change_assistant("a", |a| {
+                    a.conversation_from = a.messages.last().unwrap().at;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let before = f.saved().messages;
+        assert!(before.last().unwrap().text.ends_with("\nLabel verified."));
+        snapshot["state"] = json!("done");
+        snapshot["taskRevision"] = json!(3);
+        if case == "changed" {
+            snapshot["summary"] = json!("Different label.");
+        }
+        if case == "new run" {
+            snapshot["runId"] = json!("r2");
+        }
+        f.call(report_for(&f.work().await, snapshot.clone()))
+            .await
+            .unwrap();
+        let saved = f.saved();
+        assert_eq!(&saved.messages[..before.len()], before.as_slice());
+        let last = saved.messages.last().unwrap();
+        assert_eq!(last.outside, Some(OutsideSource::Report));
+        if case == "unchanged" {
+            assert_eq!(last.text, "Design is complete.");
+        } else {
+            assert!(last.text.ends_with(snapshot["summary"].as_str().unwrap()));
+        }
+    }
 }
 
 #[tokio::test]

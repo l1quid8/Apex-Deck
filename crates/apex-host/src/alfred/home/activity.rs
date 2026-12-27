@@ -95,7 +95,7 @@ fn goal(a: &PersonalAssistant, task: &PersonalTask, at: u64) -> Option<Status> {
     }
 }
 
-pub(super) fn summary(host: &crate::Host, a: &PersonalAssistant, at: u64) -> Option<Activity> {
+pub(super) fn summary(host: &crate::Host, a: &PersonalAssistant, at: u64, brief_since: Option<u64>) -> Option<Activity> {
     if a.archived_at.is_some()
         || (a.remote_projects.is_empty() && !a.tasks.iter().any(|t| t.kind == TaskKind::Goal))
         || !host.local_host_id().is_ok_and(|id| id == a.host_id)
@@ -104,7 +104,7 @@ pub(super) fn summary(host: &crate::Host, a: &PersonalAssistant, at: u64) -> Opt
     }
     let projects = a
         .remote_projects
-        .active_statuses(&a.host_id)
+        .summary_statuses(&a.host_id, brief_since.map(|since| (a, since)))
         .filter(|_| !a.privacy.local_only)
         .filter_map(project);
     let mut groups = BTreeMap::new();

@@ -179,22 +179,22 @@ fn a_quiet_morning_leaves_the_brief_for_the_first_thing_that_needs_the_user() {
     let mut a = holding("approved", "x");
     a.policy = Some(Policy::default());
     let at = NOW + 9 * 3_600_000;
-    let next = brief::tick(&mut a, at, |a| Ok(home_from(&[], a, at))).unwrap();
+    let next = brief::tick(&mut a, at, |a, _| Ok(home_from(&[], a, at))).unwrap();
     assert!(next <= at + 5 * 60_000, "it looks again soon");
     assert!(a.messages.is_empty() && a.policy.as_ref().unwrap().last_brief_day == 0);
     // Work that only runs is no reason to write in the middle of the day.
     let later = at + 3_600_000;
-    brief::tick(&mut a, later, |a| Ok(home_from(&[thread("run", ThreadState::Working, later)], a, later)));
+    brief::tick(&mut a, later, |a, _| Ok(home_from(&[thread("run", ThreadState::Working, later)], a, later)));
     assert!(a.messages.is_empty());
     // Nor is a card he put in the chat himself.
     a.schedules = holding("open", "x").schedules;
-    brief::tick(&mut a, later, |a| { let home = home_from(&[], a, later); assert_eq!(home.needs.len(), 1); Ok(home) });
+    brief::tick(&mut a, later, |a, _| { let home = home_from(&[], a, later); assert_eq!(home.needs.len(), 1); Ok(home) });
     assert!(a.messages.is_empty());
-    brief::tick(&mut a, later, |a| Ok(home_from(&[approval("ask", later, false)], a, later)));
+    brief::tick(&mut a, later, |a, _| Ok(home_from(&[approval("ask", later, false)], a, later)));
     assert_eq!(a.messages.last().unwrap().card, Some(Card::Brief));
     assert!(a.notices.is_empty(), "the ask sends its own notice");
     assert_eq!(a.policy.as_ref().unwrap().last_brief_day, NOW);
-    assert!(brief::tick(&mut a, later + 60_000, |_| panic!("one brief a day")).unwrap() > later);
+    assert!(brief::tick(&mut a, later + 60_000, |_, _| panic!("one brief a day")).unwrap() > later);
 }
 
 fn projects(a: &mut PersonalAssistant, states: &[&str]) {
@@ -390,4 +390,24 @@ async fn quiet_brief_waits_for_a_remote_question_and_posts_once() {
     assert_eq!(a.messages[0].card, Some(Card::Brief));
     assert!(a.messages[0].text.starts_with("One thing needs you: 1 project question"));
     assert!(a.notices.is_empty());
+}
+
+#[tokio::test]
+async fn a_daily_brief_omits_only_the_current_project_update_already_in_chat() {
+    let (_root, host) = owner_host();
+    let mut a = assistant();
+    a.policy = Some(Policy::default());
+    let at = NOW + 9 * 3_600_000;
+    host.tick_brief(&mut a, at);
+    projects(&mut a, &["question", "proposed"]);
+    a.post_outside(crate::personal::OutsideSource::Report, "Which label?".into(), Some("e".into()), at);
+    let mut book = serde_json::to_value(&a.remote_projects).unwrap();
+    book["grants"][0]["posted"] = json!({"jobId":"private-job-0","revision":1,"messageId":a.messages[0].id});
+    a.remote_projects = serde_json::from_value(book).unwrap();
+    let full = host.home_with_jobs(&[], &a, at);
+    assert_eq!(full.activity.unwrap().needs_you, 2);
+    host.tick_brief(&mut a, at + 300_000);
+    assert_eq!(a.messages.len(), 2);
+    assert_eq!(a.messages[1].card, Some(Card::Brief));
+    assert_eq!(a.messages[1].text, "One thing needs you: 1 project proposal to approve on the computer.");
 }

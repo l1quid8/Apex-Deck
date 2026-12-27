@@ -132,7 +132,7 @@ const LOOK_AGAIN_MS: u64 = 5 * 60_000;
 pub(super) fn tick(
     assistant: &mut PersonalAssistant,
     at: u64,
-    board: impl FnOnce(&PersonalAssistant) -> Result<Home, String>,
+    board: impl FnOnce(&PersonalAssistant, u64) -> Result<Home, String>,
 ) -> Option<u64> {
     if assistant.paused || assistant.archived_at.is_some() {
         return None;
@@ -151,7 +151,7 @@ pub(super) fn tick(
         return Some(next);
     }
     let attention = policy.attention;
-    let Ok(home) = board(assistant) else { return Some(at + 60_000) };
+    let Ok(home) = board(assistant, due.saturating_sub(LOOK_AGAIN_MS)) else { return Some(at + 60_000) };
     let quiet = assistant.extra.get(QUIET_DAY).and_then(serde_json::Value::as_u64) == Some(today);
     let nothing = if quiet {
         // What he asks for himself is already in the chat, where he asked it.
