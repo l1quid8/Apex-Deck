@@ -4,6 +4,7 @@
 mod authority_file;
 mod authority_reads;
 mod computer;
+pub use computer::textedit;
 mod helper_channel;
 #[cfg(all(target_os = "macos", feature = "apexdriver-preview", not(feature = "dev-computer-use")))]
 mod apex_driver;

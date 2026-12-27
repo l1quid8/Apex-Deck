@@ -1,7 +1,7 @@
 import { checkWelcome, verifiedLink } from './hostIdentity.mjs';
 
 export async function verifiedCalls({ open, hostId, capability, paired = false, signal, timeoutMs = 15000 }) {
-  let wire, identity, ended = false, serial = 0;
+  let wire, identity, features, ended = false, serial = 0;
   const pending = new Map();
   const disconnected = () => new Error('The host disconnected. Check its connection and try again.');
   function close() {
@@ -34,6 +34,7 @@ export async function verifiedCalls({ open, hostId, capability, paired = false, 
       open,
       accept(welcome) {
         identity = checkWelcome(hostId, welcome);
+        features = new Set(Array.isArray(welcome.capabilities) ? welcome.capabilities : []);
         if (paired && (!hostId || welcome.access?.tier !== 'full')) throw new Error('Use a paired host with full access.');
         if (capability && (!Array.isArray(welcome.capabilities) || !welcome.capabilities.includes(capability))) {
           throw new Error('Update this host to use this feature.');
@@ -55,7 +56,7 @@ export async function verifiedCalls({ open, hostId, capability, paired = false, 
     if (ended) wire.close();
     await call('hello', { protocol: 1 });
     if (!identity || ended) throw disconnected();
-    return { call, close, hostId: identity, get connected() { return !ended; } };
+    return { call, close, hostId: identity, supports: name => features.has(name), get connected() { return !ended; } };
   } catch (error) {
     close();
     throw error;

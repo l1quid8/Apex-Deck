@@ -29,7 +29,7 @@ export function machineStore(file, safeStorage) {
   };
 }
 
-export function installMachineService({ app, Menu, Tray, dialog, safeStorage, powerMonitor, handle, route, open, localId, showWindow, onIdle }) {
+export function installMachineService({ app, Menu, Tray, dialog, safeStorage, powerMonitor, handle, route, open, localId, selection, showWindow, onIdle }) {
   if (!['darwin', 'win32'].includes(process.platform)) return null;
   const file = path.join(app.getPath('userData'), 'alfred-folder.v2');
   let asleep = false, locked = false, inactive = false, tray, ready = false, error;
@@ -57,8 +57,10 @@ export function installMachineService({ app, Menu, Tray, dialog, safeStorage, po
       app.on('activate', showWindow);
       app.on('second-instance', showWindow);
     }
-    tray.setToolTip('Alfred folder access · ' + state);
+    const sharing = state === 'reviewing';
+    tray.setToolTip(sharing ? 'Alfred · Review TextEdit selection' : 'Alfred folder access · ' + state);
     tray.setContextMenu(Menu.buildFromTemplate([
+      ...(sharing ? [{ label: 'Stop TextEdit sharing', click: () => service.stopSelection() }] : []),
       { label: 'Alfred folder access · ' + state, enabled: false },
       { label: 'Open Apex Deck', click: showWindow },
       { label: 'Stop folder access', click: () => {
@@ -72,7 +74,7 @@ export function installMachineService({ app, Menu, Tray, dialog, safeStorage, po
   let icon;
   const store = machineStore(file, safeStorage);
   const service = createMachineService({
-    store, route, availability, localId, changed: show,
+    store, route, availability, localId, selection, changed: show,
     name: process.platform === 'darwin' ? 'Mac' : 'PC',
     connect: (host, signal) => machineLink({ open: handlers => open(host, handlers, signal), ownerId: host.daemonHostId, signal }),
   });

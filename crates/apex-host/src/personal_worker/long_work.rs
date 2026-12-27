@@ -3,7 +3,7 @@ use super::*;
 pub(crate) fn track(a: &mut PersonalAssistant, source: &str, first_child: usize, at: u64) {
     let children = &a.tasks[first_child..];
     let remote = children.iter().any(|child| {
-        child.operation.as_ref().is_some_and(|op| matches!(op.tool.as_str(), "machine.read" | "machine.search"))
+        child.operation.as_ref().is_some_and(|op| machine::service::known(&op.tool))
     });
     if children.is_empty() || (children.len() < 2 && !remote) {
         return;
@@ -196,6 +196,13 @@ pub(crate) fn reconcile(a: &mut PersonalAssistant, at: u64) {
             };
             update(a, id, TaskStatus::Waiting, format!("{done} of {count} steps finished. {next}"), at);
             continue;
+        }
+        if let [step] = steps.as_slice() {
+            if let Some(note) = machine::service::selection_failure(step) {
+                let text = note.to_owned();
+                post_result(a, id, goal.from_event.clone(), TaskStatus::Failed, text.clone(), text, at);
+                continue;
+            }
         }
         let next = if a.paused { "Summary paused." } else { "Preparing an answer." };
         let pending = format!("{done} of {count} steps finished. {next}");

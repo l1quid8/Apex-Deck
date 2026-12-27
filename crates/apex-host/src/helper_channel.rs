@@ -152,6 +152,15 @@ pub(crate) async fn rpc<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>
     method: &str,
     params: Value,
 ) -> Result<Value, String> {
+    rpc_with_deadline(stream, method, params, POLICY_DEADLINE).await
+}
+#[cfg(any(unix, windows))]
+pub(crate) async fn rpc_with_deadline<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    stream: &mut tokio::io::BufReader<S>,
+    method: &str,
+    params: Value,
+    deadline: Duration,
+) -> Result<Value, String> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     let transaction = async {
         stream
@@ -179,7 +188,7 @@ pub(crate) async fn rpc<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>
         }
         Ok(message["result"].clone())
     };
-    tokio::time::timeout(POLICY_DEADLINE, transaction)
+    tokio::time::timeout(deadline, transaction)
         .await
         .map_err(|_| "Unified Computer Use policy acknowledgement timed out".to_string())?
         .map_err(str::to_string)

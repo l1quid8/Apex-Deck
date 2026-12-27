@@ -3,6 +3,7 @@ import { LOCAL_HOST_REFERENCE } from '../hostFacts.ts';
 import type { MachineStatus, MachineTarget } from '../machineFolder.ts';
 
 const labels = {
+  reviewing: 'Review your TextEdit selection on this Mac',
   running: 'Running', connecting: 'Connecting…', disconnected: 'Disconnected', blocked: 'Paused by the assistant',
   stopped: 'Stopped', removing: 'Access removed here. Waiting for the host.', other: 'Another Alfred has this computer’s folder grant.',
   locked: 'Locked', asleep: 'Asleep', off: 'Off',
@@ -55,6 +56,7 @@ export function MachineFolder({ target, name, offline }: { target: MachineTarget
       </div>
     </div>
     {problem && <p className="al-group-note" role="alert">{problem}</p>}
+    {status?.textEdit && <p className="al-group-note">Select text in TextEdit and ask {name} about it. Review each excerpt on this Mac before sending.</p>}
     <p className="al-group-note">{name} can receive text excerpts from one folder. Close the window to keep sharing. Lock, sleep or quit Deck to pause.</p>
   </section>;
 }

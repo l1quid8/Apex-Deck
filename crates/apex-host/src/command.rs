@@ -43,6 +43,7 @@ pub enum Command {
         receipt: apex_provenance::Signed,
     },
     SessionLoad {},
+    AlfredSelection { request: crate::textedit::Request },
     DeckViewerOffer { id: String },
     DeckViewerDesktop { request: crate::deck_viewer::DesktopRequest },
     DeckViewerPhone {
@@ -1659,7 +1660,7 @@ impl Command {
             // receipt. The same-user terminal/jail exception is insufficient.
             PrintGrantCreate { .. } | PrintGrantRevoke { .. } => Policy::PROTECTED,
             PrintGrantList {} => Policy::OPEN,
-            DeckViewerOffer { .. } => Policy::PROTECTED,
+            AlfredSelection { .. } | DeckViewerOffer { .. } => Policy::PROTECTED,
             DeckViewerDesktop { .. } | DeckViewerPhone { .. } => Policy::OPEN,
             // Protected, and the Linux terminal app may submit them (room-scoped,
             // see `local_linux_cli_room`).
@@ -2429,6 +2430,7 @@ impl Host {
                 return Err("Nested provenance commands are forbidden".into())
             }
             SessionLoad {} => reply(self.session_load()?),
+            AlfredSelection { request } => self.alfred_selection(request, caller.cancel.ok_or("Use the local Mac app.")?).await,
             DeckViewerOffer { id } => self.deck_viewer.open(caller.session.as_deref().ok_or("Open a Deck window.")?, id, std::time::Instant::now()),
             DeckViewerDesktop { request } => self.deck_viewer.desktop(caller.session.as_deref().ok_or("Open a Deck window.")?, request, std::time::Instant::now()),
             DeckViewerPhone { expected_host_id, request, endpoint } => {
@@ -3944,6 +3946,10 @@ mod tests {
                 probe("computer_set_enabled", json!({"enabled":true})),
                 Policy::PROTECTED,
             ),
+            (
+                probe("alfred_selection", json!({"request":{"kind":"check"}})),
+                Policy::PROTECTED,
+            ),
             // An agent's tool path must never switch app prompts off for itself.
             (
                 probe("computer_set_app_prompts", json!({"skip":true})),
@@ -4534,8 +4540,9 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 336);
+        assert_eq!(names.len(), 337);
         for name in [
+            "alfred_selection",
             "deck_viewer_offer",
             "deck_viewer_desktop",
             "deck_viewer_phone",

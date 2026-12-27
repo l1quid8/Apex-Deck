@@ -25,6 +25,7 @@ function verifiedOutcome(task: PersonalTask, receipt: PersonalReceipt): string {
   const operation = task.operation;
   const argv = operation?.argv ?? [];
   switch (operation?.tool) {
+    case 'machine.selection': return receipt.note || 'You shared the selected TextEdit text from your Mac.';
     case 'machine.read': case 'machine.search': return receipt.note || 'The paired computer returned the requested file information.';
     case 'document.read': return 'The document reader saved a text excerpt.';
     case 'gmail.thread': return 'Read the email conversation. Its saved text is in Tasks.';

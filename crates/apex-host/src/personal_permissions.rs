@@ -172,6 +172,7 @@ pub fn delegated_operation(room:&OperationSpec,pending:&serde_json::Value)->Resu
 }
 /// Classified from native operation names, never supplied by the model.
 pub fn capability(op:&OperationSpec)->Capability { match op.tool.as_str() {
+    crate::personal_worker::machine::service::SELECTION => Capability::ComputerUse,
     t if crate::personal_worker::machine::service::known(t) => Capability::FileRead,
     "room.status"=>Capability::StatusRead,
     "room.readFile"=>Capability::FileRead,"room.editFile"=>Capability::FileEdit,

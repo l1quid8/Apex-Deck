@@ -15,6 +15,16 @@ The helper asks before a bot first uses an app. **Allow Once** ends with that bo
 
 The helper ships inside `Apex Deck.app/Contents/Resources/Unified Computer Use.app`. Approve the copy inside the installed Deck application, rather than an older prototype or a source-tree build. The macOS permission-list name is **Unified Computer Use**. Changing from the earlier Spike app requires new grants; the old app's grants do not establish permission for this one.
 
+## Share selected TextEdit text with a paired Alfred
+
+On a Mac already linked through Alfred’s folder settings, keep the packaged Deck app and Unified Computer Use helper running with Accessibility enabled. Compatible versions show a TextEdit tip in the folder settings. The link routes requests to this Mac. Each selection needs separate approval, even if you enabled **Skip prompts for Full-access agents**.
+
+1. In the paired Alfred chat, ask “Summarize the text I selected in TextEdit on my Mac.” Check the machine and choose **Allow once**. You have 30 seconds to finish on that Mac.
+2. Bring TextEdit to the front, select one short excerpt of up to 512 UTF-8 bytes, then choose **Preview on this Mac**. The helper reads the selection locally. Large or unsupported selections may require a shorter excerpt.
+3. Check the exact text, assistant and paired host. **Send once** saves the excerpt with the task on that host. Its configured AI provider may process it. Use **Stop** to cancel before sending.
+
+A changed selection or window, a locked Mac, a lost link or an expired review ends the request. Ask again to try a new selection. This action never opens an app, edits a document, takes a screenshot or uses the clipboard.
+
 ## App permissions
 
 **Settings → Unified Computer Use → App permissions** is one choice for the whole Mac:

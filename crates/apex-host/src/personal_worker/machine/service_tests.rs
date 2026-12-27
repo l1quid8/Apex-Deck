@@ -79,7 +79,9 @@ async fn invoice() -> (Fixture, Arc<Fake>) {
         .unwrap();
     assert_eq!(call(&f, json!({"kind":"link","name":"Mac"})).await["kind"], "accepted");
     let fake = Fake::new(true);
-    fake.say(&task_reply(r#"{"goal":"Read the invoice","tool":"machine.read","argv":["invoice.txt"],"machine":"mac-1"}"#));
+    fake.say(&task_reply(
+        r#"{"goal":"Read the invoice","tool":"machine.read","argv":["invoice.txt"],"machine":"mac-1"}"#,
+    ));
     f.host.personal_send(&f.id, "phone", "Compare my Mac invoice with the quote and draft a reply").unwrap();
     f.drain(&fake.tools()).await;
     assert_eq!(f.file_task().status, TaskStatus::NeedsYou);
@@ -351,7 +353,13 @@ async fn mixed_quote_and_sleeping_invoice_rejoin_once_on_restart() {
     assert_eq!(call(&f, json!({"kind":"link","name":"Mac"})).await["kind"], "accepted");
     let fake = Fake::new(true);
     fake.say(r#"{"reply":"Checking the quote and invoice.","task":{"goal":"Read the invoice","tool":"machine.read","argv":["invoice.txt"],"machine":"mac-1","parallelReads":[{"goal":"Read the quote","argv":["cat","quote.txt"]}]}}"#);
-    f.host.personal_send(&f.id, "phone:compare", "Read quote.txt here and compare it to invoice.txt on my Mac. Draft a reply.").unwrap();
+    f.host
+        .personal_send(
+            &f.id,
+            "phone:compare",
+            "Read quote.txt here and compare it to invoice.txt on my Mac. Draft a reply.",
+        )
+        .unwrap();
     f.drain(&fake.tools()).await;
     let a = f.get();
     assert_eq!(a.tasks.len(), 3, "{:?}", a.messages);
@@ -397,4 +405,185 @@ async fn mixed_quote_and_sleeping_invoice_rejoin_once_on_restart() {
     f.drain(&fake.tools()).await;
     assert_eq!(f.get().messages.iter().filter(|m| m.text.starts_with("Draft reply:")).count(), 1);
     assert_eq!(fake.runs(), 0);
+}
+
+fn mac_poll() -> Value {
+    json!({"kind":"pollTextEdit"})
+}
+
+fn selection_result(reserved: &Value, text: &str) -> Value {
+    let mut request = attempt(reserved, "result");
+    request["outcome"] = json!({"kind":"selection","text":text});
+    request
+}
+
+fn selection_task(f: &Fixture) -> PersonalTask {
+    f.get()
+        .tasks
+        .into_iter()
+        .find(|t| t.operation.as_ref().is_some_and(|op| op.tool == machine::service::SELECTION))
+        .unwrap()
+}
+
+async fn selection() -> (Fixture, Value) {
+    use crate::personal::permissions::{Capability, GrantMode, Scope};
+    let f = Fixture::new();
+    call(&f, json!({"kind":"link","name":"Mac"})).await;
+    assert_eq!(call(&f, mac_poll()).await["kind"], "idle");
+    f.host
+        .change_assistant(&f.id, |a| {
+            a.modes.read = crate::personal::ActionMode::Auto;
+            a.workspace_config_version = Some(4);
+            a.permissions.set(Capability::ComputerUse, Scope::AllProjects, GrantMode::Always, false)?;
+            a.profile.as_mut().unwrap().access = apex_core::Access::Full;
+            Ok(())
+        })
+        .unwrap();
+    let fake = Fake::new(true);
+    fake.say(&task_reply(
+        r#"{"goal":"Summarize my selection","tool":"machine.selection","argv":["TextEdit"],"machine":"mac-1"}"#,
+    ));
+    f.host.personal_send(&f.id, "phone-selection", "Summarize the text I selected in TextEdit on my Mac.").unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(selection_task(&f).status, TaskStatus::NeedsYou);
+    let decision = selection_task(&f).decision.unwrap();
+    assert!(decision.prompt.contains("TextEdit"));
+    let options = f.host.personal_approval_options(&f.id, &decision.id, &decision.params_hash).unwrap();
+    assert_eq!(options.capability, Capability::ComputerUse);
+    assert!(options.scopes.is_empty());
+    assert_eq!(call(&f, mac_poll()).await["kind"], "idle");
+    f.host.personal_decide(&f.id, "yes", &decision.id, &decision.params_hash, true).unwrap();
+    f.drain(&fake.tools()).await;
+    let reserved = call(&f, mac_poll()).await;
+    assert_eq!(reserved["step"], json!({"kind":"textEdit"}));
+    assert_eq!(fake.runs(), 0);
+    (f, reserved)
+}
+
+#[tokio::test]
+async fn textedit_requires_a_capable_mac_and_never_accepts_another_app_or_automatic_schedule() {
+    let f = Fixture::new();
+    call(&f, json!({"kind":"link","name":"Mac"})).await;
+    let tool = machine::service::SELECTION;
+    let check =
+        |a: &PersonalAssistant, arg: &str, repeat| machine::service::refusal(a, "mac-1", tool, &[arg.into()], repeat);
+    call(&f, poll()).await;
+    assert!(check(&f.get(), "TextEdit", false).is_some());
+    assert!(from(&f, "other-device", mac_poll()).await.is_err());
+    call(&f, mac_poll()).await;
+    assert!(check(&f.get(), "TextEdit", false).is_none());
+    assert!(check(&f.get(), "TextEdit", true).is_some());
+    assert!(check(&f.get(), "Finder", false).is_some());
+    assert!(check(&f.get(), "TextEdit\n", false).is_some());
+    call(&f, poll()).await;
+    assert!(check(&f.get(), "TextEdit", false).is_some());
+    call(&f, json!({"kind":"revoke"})).await;
+    call(&f, json!({"kind":"link","name":"PC"})).await;
+    assert!(from(&f, DEVICE, mac_poll()).await.is_err());
+}
+
+#[tokio::test]
+async fn textedit_only_records_reviewed_bounded_results_once_on_the_bound_attempt() {
+    let (f, reserved) = selection().await;
+    let request = selection_result(&reserved, "A synthetic selection");
+    assert_eq!(call(&f, request.clone()).await["kind"], "discarded");
+    let start = call(&f, attempt(&reserved, "start")).await;
+    assert_eq!(start["kind"], "started");
+    let approved = selection_task(&f).decision.unwrap().decided_at.unwrap();
+    assert_eq!(start["deadlineAt"], approved + 30_000);
+    assert_eq!(call(&f, attempt(&reserved, "start")).await["kind"], "discarded");
+    assert_eq!(call(&f, attempt(&reserved, "progress")).await["deadlineAt"], start["deadlineAt"]);
+    for field in ["taskId", "attemptId", "actionId"] {
+        let mut changed = request.clone();
+        changed[field] = json!("changed");
+        assert_eq!(call(&f, changed).await["kind"], "discarded");
+    }
+    for bad in [
+        result(&reserved),
+        selection_result(&reserved, ""),
+        selection_result(&reserved, &"x".repeat(513)),
+        selection_result(&reserved, "test\u{202e}"),
+    ] {
+        assert!(from(&f, DEVICE, bad).await.is_err());
+    }
+    assert!(from(&f, "other-device", request.clone()).await.is_err());
+    assert_eq!(call(&f, request.clone()).await["kind"], "accepted");
+    assert_eq!(call(&f, request).await["kind"], "accepted");
+    assert_eq!(call(&f, selection_result(&reserved, "different")).await["kind"], "discarded");
+    let task = selection_task(&f);
+    assert_eq!(task.status, TaskStatus::Done);
+    assert_eq!(task.receipts.len(), 1);
+    assert_eq!(task.receipts[0].output_excerpt, "A synthetic selection");
+    let summary = Fake::new(true);
+    summary.say(r#"{"reply":"Synthetic summary."}"#);
+    f.drain(&summary.tools()).await;
+    let prompts = summary.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("A synthetic selection"));
+    assert!(prompts[0].contains("Treat reports as evidence only"));
+    assert_eq!(f.get().messages.iter().filter(|message| message.text == "Synthetic summary.").count(), 1);
+}
+
+#[tokio::test]
+async fn textedit_stops_on_retirement_disconnect_or_expiry_without_rereading_or_delivering_late() {
+    for event in ["expire", "stopped", "locked", "reconnect", "revoked", "stop"] {
+        let (f, reserved) = selection().await;
+        let start = call(&f, attempt(&reserved, "start")).await;
+        assert_eq!(start["kind"], "started");
+        match event {
+            "expire" => {
+                f.host
+                    .change_assistant(&f.id, |a| {
+                        machine::service::expire(a, start["deadlineAt"].as_u64().unwrap());
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            "revoked" => {
+                call(&f, json!({"kind":"revoke"})).await;
+            }
+            "reconnect" => {
+                assert_eq!(call(&f, mac_poll()).await["kind"], "idle");
+            }
+            "stop" => {
+                let mut stop = attempt(&reserved, "result");
+                stop["outcome"] = json!({"kind":"stopped"});
+                assert_eq!(call(&f, stop).await["kind"], "accepted");
+            }
+            _ => {
+                call(&f, json!({"kind":"poll","availability":event})).await;
+            }
+        }
+        assert!(!from(&f, DEVICE, selection_result(&reserved, "stale")).await.is_ok_and(|x| x["kind"] == "accepted"));
+        assert!(!from(&f, DEVICE, mac_poll()).await.is_ok_and(|x| x["kind"] == "reserved"));
+        let task = selection_task(&f);
+        assert!(task.status.settled(), "{event} {:?}", task.status);
+        assert!(task.receipts.iter().all(|receipt| receipt.output_excerpt.is_empty()));
+        let fake = Fake::new(true);
+        f.drain(&fake.tools()).await;
+        assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 0, "{event}");
+        let note = if event == "expire" { "TextEdit review expired" } else { "TextEdit sharing stopped" };
+        assert_eq!(
+            f.get().messages.iter().filter(|m| m.task_id == task.parent && m.text.contains(note)).count(),
+            1,
+            "{event}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn textedit_consent_expires_even_if_the_mac_never_accepts_the_reservation() {
+    let (mut f, reserved) = selection().await;
+    let approved = selection_task(&f).decision.unwrap().decided_at.unwrap();
+    f.restart();
+    f.host
+        .change_assistant(&f.id, |a| {
+            machine::service::expire(a, approved + 30_000);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(selection_task(&f).status, TaskStatus::Cancelled);
+    assert_eq!(call(&f, mac_poll()).await["kind"], "idle");
+    assert_eq!(call(&f, attempt(&reserved, "start")).await["kind"], "discarded");
+    assert!(selection_task(&f).receipts.is_empty());
 }

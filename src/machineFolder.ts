@@ -4,7 +4,8 @@ import type { PersonalAssistantRecord } from './personalAssistant';
 export type MachineRef = { ownerId: string; assistantId: string; hostId: string; routeId: string };
 export type MachineTarget = { ref: MachineRef; problem?: string };
 export type MachineStatus = {
-  state: 'off' | 'other' | 'running' | 'connecting' | 'disconnected' | 'blocked' | 'stopped' | 'removing' | 'locked' | 'asleep' | 'unreadable';
+  state: 'off' | 'other' | 'running' | 'connecting' | 'disconnected' | 'blocked' | 'stopped' | 'removing' | 'locked' | 'asleep' | 'unreadable' | 'reviewing';
+  textEdit?: boolean;
   folder?: string;
 };
 export type MachineApi = Record<'status' | 'start' | 'stop' | 'remove', (ref: MachineRef) => Promise<MachineStatus>>;

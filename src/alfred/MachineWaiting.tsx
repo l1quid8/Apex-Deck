@@ -10,7 +10,8 @@ function WaitingStep({ lane, task, machine, revision }: { lane: PersonalLane; ta
   const [preview, setPreview] = useState<{ text: string; revision: number }>();
   const [pending, setPending] = useState('');
   const [problem, setProblem] = useState('');
-  const off = !!pending || lane.offline || !lane.copyMachineFile;
+  const selection = task.operation?.tool === 'machine.selection';
+  const off = !!pending || lane.offline || (!selection && !lane.copyMachineFile);
   const review = async (copy: File) => {
     setProblem('');
     setPending('Checking the copy…');
@@ -37,6 +38,7 @@ function WaitingStep({ lane, task, machine, revision }: { lane: PersonalLane; ta
   return <article className="assistant-chat-message assistant apex-agent-personal" data-waiting-machine={task.id}>
     <strong>Waiting for your {machine.name}</strong> · {machinePresence(machine)}
     <p>{task.goal}</p>
+    {selection && <p>Select text in TextEdit on your Mac and review it there. Only Send once shares the text.</p>}
     {pending && <p role="status">{pending}</p>}
     {problem && <p role="alert">{problem}</p>}
     {preview ? <>
@@ -49,7 +51,7 @@ function WaitingStep({ lane, task, machine, revision }: { lane: PersonalLane; ta
       </div>
     </> : <div className="apex-agent-buttons">
       <button type="button" disabled={off} onClick={() => void apply(false)}>{task.parent ? 'Cancel step' : 'Cancel task'}</button>
-      {lane.copyMachineFile && !lane.assistant?.privacy.localOnly && <>
+      {!selection && lane.copyMachineFile && !lane.assistant?.privacy.localOnly && <>
         <button type="button" disabled={off} onClick={() => { pickedAt.current = revision; file.current?.click(); }}>Attach a copy</button>
         <input hidden type="file" ref={file} accept=".txt,.md,.csv,.tsv" onChange={event => {
           const copy = event.currentTarget.files?.[0];
@@ -65,9 +67,11 @@ export function MachineWaiting({ lane, visibleFrom }: { lane: PersonalLane; visi
   const assistant = lane.assistant;
   if (!assistant?.machines?.length) return null;
   return <>{assistant.tasks.map(task => {
-    if (task.deletedAt != null || task.status !== 'waiting' || task.wait?.kind !== 'machine' ||
-      !task.operation || !['machine.read', 'machine.search'].includes(task.operation.tool) ||
-      (task.createdAt ?? task.updatedAt) <= visibleFrom || task.operation.host !== task.wait.hostId) return null;
+    const selection = task.operation?.tool === 'machine.selection';
+    const waiting = task.status === 'waiting' && task.wait?.kind === 'machine' && task.wait.hostId === task.operation?.host;
+    if (task.deletedAt != null || !(waiting || (selection && task.status === 'running')) ||
+      !task.operation || (!selection && !['machine.read', 'machine.search'].includes(task.operation.tool)) ||
+      (task.createdAt ?? task.updatedAt) <= visibleFrom) return null;
     const machine = assistant.machines?.find(m => m.hostId === task.operation?.host && m.service);
     if (!machine) return null;
     return <WaitingStep key={JSON.stringify([assistant.hostId, assistant.id, task.id, machine.hostId, task.decision?.paramsHash])}

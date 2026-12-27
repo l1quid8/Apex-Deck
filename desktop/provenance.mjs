@@ -21,6 +21,7 @@ export const protectedCommands=new Set(['agent_profile_save','provider_setup_beg
 export const printGrantMutations = new Set(['print_grant_create', 'print_grant_revoke']);
 for (const name of printGrantMutations) protectedCommands.add(name);
 protectedCommands.add('deck_viewer_offer');
+protectedCommands.add('alfred_selection');
 
 // Open on the Mac. On Linux the engine refuses them from the local socket
 // (they can raise access), so the broker-launched window proves them with a

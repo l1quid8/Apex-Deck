@@ -26,3 +26,9 @@ test('same task ID on another assistant never exposes its approval controls',()=
  const controls=buttons(Detail({row,lane:{assistant:{hostId:'owner',id:'asst-2',tasks:[task]},offline:false}}));
  assert.equal(controls.length,0);
 });
+test('selection review identifies TextEdit on the intended Mac without claiming folder access', () => {
+  const operation = { host: 'mac-1', tool: 'machine.selection', argv: ['TextEdit'], cwd: '/linked-folder' };
+  const lane = { assistant: { hostId: 'owner', id: 'asst-1', machines: [{hostId: 'mac-1', name: 'Work Mac'}], tasks: [{...task, operation}] } };
+  const scope = Detail({row, lane}).props.children.props.children.find(child => child?.type === 'dl');
+  assert.deepEqual(scope.props.children.map(field => field.props.children.map(item => item.props.children)), [['Machine', 'Work Mac'], ['App','TextEdit']]);
+});

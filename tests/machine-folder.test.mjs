@@ -98,3 +98,19 @@ test('preview rejects oversized, invalid and hidden text and machine presence ex
   assert.equal(files.machinePresence(recent, 101), 'Running');
   assert.equal(files.machinePresence(recent, 80_000), 'Disconnected');
 });
+
+test('a running TextEdit step always offers Stop, with no file alternative on either client', async () => {
+  const render = await component('MachineWaiting', {});
+  const task = { id:'text', status:'running', operation:{ tool:'machine.selection', host:'mac' }, parent:'goal', createdAt:2 };
+  const assistant = { id:'a', tasks:[task], machines:[{ hostId:'mac',name:'Mac',service:{availability:'ready'} }] };
+  let cancelled;
+  const lane = { assistant, cancel:async id => { cancelled=id; }, copyMachineFile:async () => assert.fail('must not substitute a file') };
+  const view=()=>render({ lane,visibleFrom:0 });
+  assert.equal(view()('Attach a copy'),undefined);
+  assert.equal(view()('input'),undefined);
+  assert.ok(view()('Select text in TextEdit on your Mac and review it there. Only Send once shares the text.'));
+  view()('Cancel step').onClick();
+  assert.equal(cancelled,'text');
+  task.status='cancelled';
+  assert.equal(view()('article'),undefined);
+});

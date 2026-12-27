@@ -834,8 +834,8 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     const command = operationArguments(op.argv);
     return <dl className="apex-agent-operation">
       <dt>Action</dt><dd><code>{op.tool}</code></dd>
-      {op.argv.length > 0 && <><dt>{op.tool === 'machine.search' ? 'Search' : op.tool === 'machine.read' ? 'File' : op.tool === 'host.command' ? 'Command' : 'Arguments'}</dt><dd><code>{command}</code></dd></>}
-      {op.cwd && <><dt>Folder</dt><dd><code>{op.tool.startsWith('machine.') ? 'Approved text files' : op.cwd}</code></dd></>}
+      {op.argv.length > 0 && <><dt>{op.tool === 'machine.selection' ? 'App' : op.tool === 'machine.search' ? 'Search' : op.tool === 'machine.read' ? 'File' : op.tool === 'host.command' ? 'Command' : 'Arguments'}</dt><dd><code>{command}</code></dd></>}
+      {op.tool !== 'machine.selection' && op.cwd && <><dt>Folder</dt><dd><code>{op.tool.startsWith('machine.') ? 'Approved text files' : op.cwd}</code></dd></>}
       <dt>Machine</dt><dd>{machineOf(task)}{op.host !== machineOf(task) && <> · <code>{op.host}</code></>}</dd>
       {planRows(op.plan)}
     </dl>;

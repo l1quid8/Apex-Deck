@@ -123,7 +123,7 @@ impl WorkerTools {
 
 /// Chat operations run on the host itself, so every worker knows them.
 fn tool_repeatable(tools: &WorkerTools, op: &OperationSpec) -> Option<bool> {
-    if machine::service::known(&op.tool) { return Some(true); }
+    if machine::service::known(&op.tool) { return Some(op.tool != machine::service::SELECTION); }
     // Bulk deletion resumes through its durable per-ID journal; it never
     // replays an in-flight deletion whose outcome remains uncertain.
     if op.tool.starts_with("app.") { return Some(false); }
@@ -2118,7 +2118,9 @@ fn finish_run(assistant: &mut PersonalAssistant, task_id: &str, op_id: &str, ope
             let rerun = if receipt.rerun_after_restart { " It ran again after a restart left the first run unfinished." } else { "" };
             let printed = receipt.output_excerpt.trim_end();
             let body = if machine::service::known(&operation.tool) {
-                let note = "The paired computer returned the requested file information. See Tasks for the excerpt.";
+                let note = if operation.tool == machine::service::SELECTION {
+                    "You shared the selected TextEdit text from your Mac. See Tasks for the excerpt."
+                } else { "The paired computer returned the requested file information. See Tasks for the excerpt." };
                 receipt.note = Some(note.into());
                 note.to_owned()
             } else if operation.tool == "document.read" {
@@ -2614,7 +2616,9 @@ fn propose_task(assistant: &mut PersonalAssistant, tools: &WorkerTools, local: &
         }
         gateway::Gate::HandOff => {
             let mut decision = open_decision(assistant, DecisionKind::HandOff, &operation, at);
-            decision.prompt = if machine::service::known(&operation.tool) {
+            decision.prompt = if operation.tool == machine::service::SELECTION {
+                "Attach the selected text from TextEdit yourself.".into()
+            } else if machine::service::known(&operation.tool) {
                 format!("Find “{}” in the approved folder on your {} and let me know when you're done.", operation.argv.join(" "), machine_name(assistant, &operation.host))
             } else {
                 format!("Your turn: run `{}` in {} on {} yourself{plan}, then tell me it's done.", shown(&operation), operation.cwd, machine_name(assistant, &operation.host))
@@ -2647,7 +2651,9 @@ fn task_check(assistant: &PersonalAssistant, tools: &WorkerTools, proposed: &Pro
         Some(name) => machine::service::target(assistant, name),
     };
     let mut probe = OperationSpec { tool: tool.clone(), host: assistant.host_id.clone(), cwd: String::new(), argv: proposed.argv.clone(), plan: None };
-    let problem = if tool.starts_with("app.") {
+    let problem = if tool == machine::service::SELECTION && (proposed.start_in_minutes.is_some() || proposed.after.is_some() || proposed.every_minutes.is_some() || proposed.max_runs.is_some() || proposed.until.is_some()) {
+        Some("TextEdit needs one immediate request for the current selection".into())
+    } else if tool.starts_with("app.") {
         Some("Use an appCall for Deck actions.".to_owned())
     } else if tool == COMMAND_TOOL && proposed.argv.first().is_some_and(|name| rooms::known(name)) {
         Some("native room actions are not command-line programs; set task.tool to the room action and omit it from argv, for example {\"tool\":\"room.assign\",\"argv\":[\"thread\",\"worker\",\"message\"]}".to_owned())
@@ -3002,7 +3008,9 @@ fn open_decision(assistant: &mut PersonalAssistant, kind: DecisionKind, operatio
         } else if machine::service::known(&operation.tool) {
             let name = machine_name(assistant, &operation.host);
             let query = operation.argv.join(" ");
-            if operation.tool == "machine.read" {
+            if operation.tool == machine::service::SELECTION {
+                format!("Ask your {name} to share selected text from TextEdit? You’ll have 30 seconds to preview it there and choose Send once.")
+            } else if operation.tool == "machine.read" {
                 format!("Read up to 4 KB from “{query}” in the approved folder on your {name}?")
             } else {
                 format!("Search the approved folder on your {name} for “{query}” and read up to 4 KB if one file matches?")

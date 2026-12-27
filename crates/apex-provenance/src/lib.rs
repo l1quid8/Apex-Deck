@@ -916,7 +916,7 @@ pub fn protected(name: &str) -> bool {
             // one-use and bound to a fresh delivery id; the host ties the
             // grant to the connection that executes it.
             | "search_open" | "refresh_tool_servers"
-            | "deck_viewer_offer"
+            | "deck_viewer_offer" | "alfred_selection"
             // Open on the Mac; on Linux the local window proves them with a
             // receipt because they can raise access (apex-host
             // `attested_on_linux`). Keyed by a fresh delivery id like rooms.

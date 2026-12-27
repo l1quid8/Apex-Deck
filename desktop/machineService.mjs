@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { executeStep, grantFolder } from './machineFiles.mjs';
+import { runTextEditSelection } from './textEditSelection.mjs';
 
 const matches = (a, b) => a && b && a.ownerId === b.ownerId && a.assistantId === b.assistantId &&
   a.routeId === b.routeId && a.hostId === b.hostId;
@@ -7,9 +8,9 @@ const ids = ({ taskId, attemptId, actionId }) => ({ taskId, attemptId, actionId 
 const valid = value => typeof value === 'string' && value.length > 0 && value.length <= 256;
 
 export function createMachineService({ store, route, connect, localId, availability, name, changed = () => {},
-  execute = executeStep, schedule = setTimeout }) {
+  selection, execute = executeStep, schedule = setTimeout }) {
   let grant = null, connection, work, timer, enrolling, loaded = false, exited = false;
-  let controller = new AbortController();
+  let controller = new AbortController(), sharing, canReview = false;
   let state = 'off';
 
   const active = () => !!grant?.enabled && !exited;
@@ -42,6 +43,8 @@ export function createMachineService({ store, route, connect, localId, availabil
     return connection;
   }
   function reset(availability) {
+    sharing?.abort();
+    canReview = false;
     clearTimeout(timer);
     const prior = connection;
     connection = undefined;
@@ -139,13 +142,34 @@ export function createMachineService({ store, route, connect, localId, availabil
       }
       if (!review.allowed) { update('blocked'); return; }
     }
-    const next = await session.request(target, { kind: 'poll', availability: 'ready' });
+    const textEdit = name === 'Mac' && session.selection && selection && await selection.available(target, signal);
     ensure();
+    const next = await session.request(target, textEdit ? { kind: 'pollTextEdit' } : { kind: 'poll', availability: 'ready' });
+    ensure();
+    canReview = !!textEdit && next?.kind !== 'blocked';
     if (next?.kind === 'blocked') { update('blocked'); return; }
     if (!['idle', 'reserved'].includes(next?.kind)) throw new Error('Unexpected machine status.');
     update('running');
     if (target.pending?.outcome) return deliver(session, ensure);
-    if (next.kind === 'reserved') await runStep(session, next, ensure);
+    if (next.kind === 'reserved' && next.step?.kind === 'textEdit') {
+      const attempt = ids(next);
+      if (!textEdit || Object.keys(next.step).length !== 1 || !Object.values(attempt).every(valid)) {
+        throw new Error('TextEdit sharing is not available.');
+      }
+      sharing = new AbortController();
+      try {
+        const resume = target.pending?.selection && target.pending.actionId === attempt.actionId;
+        patch({ pending: { ...attempt, selection: true, startedAt: Date.now() } });
+        await runTextEditSelection({ session, attempt, target, selection, controller: sharing,
+          ensure, resume, ownerName: route(target.routeId)?.name, show: () => update('reviewing') });
+        ensure();
+        patch({ pending: null });
+      } finally {
+        sharing.abort();
+        sharing = undefined;
+        if (controller.signal === signal && active()) update('running');
+      }
+    } else if (next.kind === 'reserved') await runStep(session, next, ensure);
     else if (target.pending) patch({ pending: null });
   }
   function tick() {
@@ -168,7 +192,7 @@ export function createMachineService({ store, route, connect, localId, availabil
   function status(ref) {
     if (!grant) return { state: 'off' };
     if (!matches(ref, grant)) return { state: 'other' };
-    return { state, folder: grant.folder?.root };
+    return { state, folder: grant.folder?.root, ...(canReview ? { textEdit: true } : {}) };
   }
   async function start(ref, confirm) {
     if (enrolling || (grant && (!matches(ref, grant) || grant.enabled || grant.revoking))) {
@@ -243,6 +267,7 @@ export function createMachineService({ store, route, connect, localId, availabil
   }
   return {
     active, status, start, stop, power,
+    stopSelection: () => sharing?.abort(),
     loaded: () => loaded,
     prepareRemoval(id) {
       if (grant?.routeId !== id && enrolling !== id) return;

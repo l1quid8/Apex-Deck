@@ -9,6 +9,7 @@ import { installApexDriver } from './apexDriver.mjs';
 
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, powerMonitor, protocol, safeStorage, screen, session, shell, systemPreferences, Tray, WebContentsView, webContents } from 'electron';
 import { installMachineService } from './machineDesktop.mjs';
+import { createTextEditSelection } from './textEditSelection.mjs';
 import { VoiceRuntimeManager } from './voiceRuntime.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -413,7 +414,7 @@ ipcMain.on('daemon:send', async (event, hostId, gen, line) => {
     event.sender.send('daemon:line', hostId, gen, JSON.stringify({ id: frame.id, err: 'Start sharing from the View menu.' }));
     return;
   }
-  if (frame.cmd === 'personal_machine_service') {
+  if (frame.cmd === 'alfred_selection' || frame.cmd === 'personal_machine_service') {
     event.sender.send('daemon:line', hostId, gen, JSON.stringify({ id: frame.id, err: 'Use the folder service on this computer.' }));
     return;
   }
@@ -742,6 +743,10 @@ const openRemoteHost = (host, handlers) => host.transport === 'paired'
   ? pairedLink(bin, remoteKey(), host, handlers)
   : savedSshLink({ ...host, knownHostsFile: connectionKnownHosts() }, handlers);
 const folders = installMachineService({
+  selection: process.platform === 'darwin' && app.isPackaged ? createTextEditSelection({
+    open: async handlers => socketLink((await ensureLocal()).socket, handlers),
+    attest: authorizeLocal,
+  }) : null,
   app, Menu, Tray, dialog, safeStorage, powerMonitor, handle, route: remoteHost,
   open: (host, handlers, signal) => pairedLink(bin, remoteKey(), host, handlers, signal),
   localId: async signal => checkWelcome(undefined, await probeWelcome(
