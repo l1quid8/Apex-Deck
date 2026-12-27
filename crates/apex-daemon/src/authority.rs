@@ -160,6 +160,8 @@ pub fn command_needs(command: &Command) -> Need {
         LibraryList {} | LibraryRemove { .. } | LibraryRename { .. } => Need::Paired,
         // Search reads every thread; a paired device has full access.
         SearchOpen {} | Search { .. } | SearchCancel { .. } => Need::Paired,
+        DeckViewerOffer { .. } | DeckViewerDesktop { .. } => Need::Never,
+        DeckViewerPhone { .. } => Need::Paired,
         ArtifactExport { .. } => Need::Paired,
         ExportThread { .. } => Need::Paired,
 
@@ -554,6 +556,8 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         FileFind { .. } => None,
         FileSearch { .. } => None,
         SearchOpen { .. } => None,
+        DeckViewerOffer { .. } => Raises,
+        DeckViewerDesktop { .. } | DeckViewerPhone { .. } => None,
         Search { .. } => None,
         SearchCancel { .. } => None,
         FileCreate { .. } => None,
@@ -835,6 +839,9 @@ pub(crate) mod tests {
             ("file_find", true, json!({ "root": "/project", "query": "readme" })),
             ("file_search", true, json!({ "root": "/project", "query": "TODO", "caseSensitive": false, "folder": null })),
             ("search_open", true, json!({})),
+            ("deck_viewer_offer", false, json!({"id":"offer"})),
+            ("deck_viewer_desktop", false, json!({"request":{"kind":"tick"}})),
+            ("deck_viewer_phone", true, json!({"expectedHostId":"owner","request":{"kind":"ask"}})),
             ("search", true, json!({ "lane": "content", "query": "installer" })),
             ("search_cancel", true, json!({ "lane": "content" })),
             ("file_create", true, json!({ "root": "/project", "parent": "/project", "name": "new.txt", "folder": false })),

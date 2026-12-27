@@ -31,6 +31,7 @@ mod low_disk;
 pub mod merged_task_folders;
 mod plain_file;
 pub mod search;
+pub mod deck_viewer;
 pub mod checkpoints;
 pub mod export;
 pub mod images;

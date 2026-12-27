@@ -6,7 +6,7 @@
 export const PROTOCOL = 1 as const;
 
 /** What a daemon may list in its welcome; clients gate features on these. */
-export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "alfred_home_v1", "alfred_delivery_v1", "alfred_worker_health_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "auto_compact_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "auto_resets_v1", "finance_v1", "skills_v1", "alfred_machine_v2", "alfred_task_controls_v1", "alfred_remote_projects_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1", "alfred_owner_transfer_v1"] as const;
+export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "alfred_home_v1", "alfred_delivery_v1", "alfred_worker_health_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "auto_compact_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "auto_resets_v1", "finance_v1", "skills_v1", "alfred_machine_v2", "alfred_task_controls_v1", "alfred_remote_projects_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1", "alfred_owner_transfer_v1", "deck_viewer_v1"] as const;
 export type Capability = (typeof CAPABILITIES)[number];
 
 /** What a participant is allowed to do to the workspace it runs in. */
@@ -526,6 +526,20 @@ export type DesignContext = {
   selection?: unknown;
 };
 
+export type DesktopRequest = {
+  kind: "tick";
+} | {
+  allow: boolean;
+  controls: boolean;
+  kind: "decide";
+} | {
+  frame: number;
+  jpeg: string;
+  kind: "frame";
+} | {
+  kind: "stop";
+};
+
 /**
  * Wire tolerance: installed iPhone builds hide the Tasks tab without this.
  * Delete once every iPhone is on a TestFlight build containing Task 4.
@@ -983,6 +997,24 @@ export type PersonalViewContext = {
 export type PersonalWorkerStatus = "starting" | "ready" | "stale" | "unavailable";
 
 export type Phase = "syncing" | "ready" | "preparing" | "checks" | "submitting" | "cancelling" | "cancelled" | "superseded" | "failed" | "blocked" | "merged";
+
+export type PhoneRequest = {
+  kind: "ask";
+} | {
+  id: string;
+  kind: "poll";
+} | {
+  id: string;
+  kind: "controls";
+} | {
+  action: ViewAction;
+  frame: number;
+  id: string;
+  kind: "act";
+} | {
+  id: string;
+  kind: "stop";
+};
 
 export type PlanRun = {
   by: ParticipantId;
@@ -1718,6 +1750,8 @@ export type UndoPatch = {
   removed: boolean;
 };
 
+export type ViewAction = "chat" | "tasks" | "scrollUp" | "scrollDown";
+
 /** A Work room can use complete desktop configs or selections from this host's phone roster. */
 export type WorkParticipants = Array<ParticipantConfig> | {
   profiles: Array<string>;
@@ -1840,6 +1874,22 @@ export type Command = {
 } | {
   args: Record<string, never>;
   cmd: "session_load";
+} | {
+  args: {
+    id: string;
+  };
+  cmd: "deck_viewer_offer";
+} | {
+  args: {
+    request: DesktopRequest;
+  };
+  cmd: "deck_viewer_desktop";
+} | {
+  args: {
+    expectedHostId: string;
+    request: PhoneRequest;
+  };
+  cmd: "deck_viewer_phone";
 } | {
   args: Record<string, never>;
   cmd: "agent_profile_list";
@@ -4862,6 +4912,16 @@ export interface Commands {
     room: string;
   };
   data_folder: Record<string, never>;
+  deck_viewer_desktop: {
+    request: DesktopRequest;
+  };
+  deck_viewer_offer: {
+    id: string;
+  };
+  deck_viewer_phone: {
+    expectedHostId: string;
+    request: PhoneRequest;
+  };
   design_read: {
     cwd: string;
     path: string;

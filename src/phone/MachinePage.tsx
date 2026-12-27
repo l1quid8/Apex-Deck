@@ -4,6 +4,7 @@ import { downLine, isPaired, type LinkView, type Machine, type PairedMachine } f
 import type { Route } from "./remotePlugin";
 import { CodeModeSettings } from "./CodeModeSettings";
 import { AgentCopiesSettings } from "./AgentCopiesSettings";
+import { DeckViewer } from "./DeckViewer";
 import { formatDaemonBuildLine } from "./buildSummary";
 import type { PhoneComputerStatus } from "./ComputerUseSettings";
 import { ChevronRight } from "./icons";
@@ -140,6 +141,9 @@ export function MachinePage({
         </form>
       ) : (
         <>
+          {!covered && paired && online && host && conn?.status.kind === "connected" && host.supports?.("deck_viewer_v1") &&
+            isPaired(host.machine) && host.machine.hostEndpointId === machine.hostEndpointId &&
+            <DeckViewer key={machine.hostEndpointId} host={host} hostId={conn.status.hostId} />}
           {showUcu && (
             <div className="ph-list">
               <button type="button" className="ph-srow ph-preference" onClick={onOpenComputerUse}>

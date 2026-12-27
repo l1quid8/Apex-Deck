@@ -43,6 +43,14 @@ pub enum Command {
         receipt: apex_provenance::Signed,
     },
     SessionLoad {},
+    DeckViewerOffer { id: String },
+    DeckViewerDesktop { request: crate::deck_viewer::DesktopRequest },
+    DeckViewerPhone {
+        expected_host_id: String,
+        request: crate::deck_viewer::PhoneRequest,
+        #[serde(skip)]
+        endpoint: Option<String>,
+    },
     AgentProfileList {},
     ProviderSetupBegin {
         provider: String,
@@ -1632,7 +1640,8 @@ impl Command {
     fn from_device_json(intent: Value, peer: &str) -> Result<Self, String> {
         let mut command = Self::from_json(intent)?;
         if let Self::PersonalMachineService { endpoint, .. } | Self::PersonalMachineCopy { endpoint, .. }
-            | Self::PersonalProjectBridge { endpoint, .. } | Self::PersonalProjectRequest { endpoint, .. } = &mut command {
+            | Self::PersonalProjectBridge { endpoint, .. } | Self::PersonalProjectRequest { endpoint, .. }
+            | Self::DeckViewerPhone { endpoint, .. } = &mut command {
             *endpoint = Some(peer.to_owned());
         }
         Ok(command)
@@ -1650,6 +1659,8 @@ impl Command {
             // receipt. The same-user terminal/jail exception is insufficient.
             PrintGrantCreate { .. } | PrintGrantRevoke { .. } => Policy::PROTECTED,
             PrintGrantList {} => Policy::OPEN,
+            DeckViewerOffer { .. } => Policy::PROTECTED,
+            DeckViewerDesktop { .. } | DeckViewerPhone { .. } => Policy::OPEN,
             // Protected, and the Linux terminal app may submit them (room-scoped,
             // see `local_linux_cli_room`).
             ProviderSetupBegin { .. }
@@ -2418,6 +2429,12 @@ impl Host {
                 return Err("Nested provenance commands are forbidden".into())
             }
             SessionLoad {} => reply(self.session_load()?),
+            DeckViewerOffer { id } => self.deck_viewer.open(caller.session.as_deref().ok_or("Open a Deck window.")?, id, std::time::Instant::now()),
+            DeckViewerDesktop { request } => self.deck_viewer.desktop(caller.session.as_deref().ok_or("Open a Deck window.")?, request, std::time::Instant::now()),
+            DeckViewerPhone { expected_host_id, request, endpoint } => {
+                if self.local_host_id()? != expected_host_id { return Err("The paired computer changed.".into()); }
+                self.deck_viewer.phone(caller.session.as_deref().ok_or("Pair this device.")?, endpoint.as_deref().ok_or("Pair this device.")?, request, std::time::Instant::now())
+            }
             SessionSave { session } => reply(self.session_save(session)?),
             SessionSaveLayout { session } => reply(self.session_save_layout(session)?),
             AgentProfileList {} => self.agent_profile_list(),
@@ -4517,8 +4534,11 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 333);
+        assert_eq!(names.len(), 336);
         for name in [
+            "deck_viewer_offer",
+            "deck_viewer_desktop",
+            "deck_viewer_phone",
             "personal_worker_health",
             "personal_send_checked",
             "personal_machine_service",

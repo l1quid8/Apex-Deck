@@ -43,7 +43,7 @@ pub const PROTOCOL: u64 = 1;
 /// runtime where the platform supports local voice (see `OPTIONAL_CAPABILITIES`).
 pub const CAPABILITIES: &[&str] = &["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "alfred_home_v1", "alfred_delivery_v1", "alfred_worker_health_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "auto_compact_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "auto_resets_v1", "finance_v1", "skills_v1", "alfred_machine_v2", "alfred_task_controls_v1", "alfred_remote_projects_v1"];
 /// Capabilities a daemon lists only when it has them.
-pub const OPTIONAL_CAPABILITIES: &[&str] = &["voice_server_v1", "maintenance_v1", "phone_thread_git_v1", "alfred_owner_transfer_v1"];
+pub const OPTIONAL_CAPABILITIES: &[&str] = &["voice_server_v1", "maintenance_v1", "phone_thread_git_v1", "alfred_owner_transfer_v1", "deck_viewer_v1"];
 
 /// The answer to `hello`. `apex-protocol-schema` prints its schema and
 /// `scripts/gen-protocol-types.mjs` gives the clients the matching type.
@@ -561,6 +561,7 @@ where
     let device = guard.as_ref().and_then(Guard::device);
     if device.is_some() && cfg!(any(target_os = "macos", target_os = "windows")) {
         capabilities.push("phone_thread_git_v1");
+        capabilities.push("deck_viewer_v1");
     }
     let welcome = Welcome {
         max_frame_bytes: if guard.is_some() { DEVICE_MAX_FRAME } else { MAX_FRAME },
@@ -661,6 +662,7 @@ where
                         // Treat this local relay frame exactly like input EOF:
                         // stop reading and drain replies already in flight.
                         daemon.host.search().close_session(&session);
+                        daemon.host.close_deck_viewer_session(&session);
                         session_cancel.cancel();
                         voice.close_all("connection closed");
                         reading = false;
@@ -922,6 +924,12 @@ where
                             None if matches!(&*command, Command::PersonalProjectBridge { .. } | Command::PersonalProjectRequest { .. }) => {
                                 Err("Remote project work requires a paired device.".into())
                             }
+                            _ if trust != Trust::Local && matches!(&*command, Command::DeckViewerOffer { .. } | Command::DeckViewerDesktop { .. }) => {
+                                Err("Start sharing from the Deck window on the computer.".into())
+                            }
+                            _ if matches!(&*command, Command::DeckViewerPhone { .. }) && (guard.is_none() || !cfg!(any(target_os = "macos", target_os = "windows"))) => {
+                                Err("Viewing requires a device paired with this Mac or PC.".into())
+                            }
                             _ if trust != Trust::Local && matches!(&*command, Command::PrintTurn { .. }
                                 | Command::PrintGrantCreate { .. } | Command::PrintGrantRevoke { .. } | Command::PrintGrantList {}) => {
                                 Err("Print mode requires a local terminal connection.".into())
@@ -993,6 +1001,7 @@ where
                 None => {
                     tracing::debug!(in_flight, waiting = waiting.len(), "the client stopped sending; draining replies");
                     daemon.host.search().close_session(&session);
+                    daemon.host.close_deck_viewer_session(&session);
                     session_cancel.cancel();
                     voice.close_all("connection closed");
                     reading = false;
@@ -1103,6 +1112,7 @@ impl Drop for SearchSession {
     fn drop(&mut self) {
         self.host.search().close_session(&self.session);
         self.cancel.cancel();
+        self.host.close_deck_viewer_session(&self.session);
     }
 }
 
@@ -2017,6 +2027,61 @@ mod tests {
         phone.hello().await;
         phone.send(link).await;
         assert!(phone.until_reply(1).await.last().unwrap()["err"].as_str().unwrap().contains("old computer link"));
+    }
+
+    #[tokio::test]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    async fn deck_viewer_stays_on_the_presenting_socket_and_one_current_paired_session() {
+        let (daemon, data) = daemon();
+        std::fs::write(data.0.join("host-id"), &daemon.host_id).unwrap();
+        let peer = add(&daemon, 1);
+        let mut local = connect_to(&daemon, Trust::Local);
+        let (mut phone, connection) = connect_device(&daemon, &peer, 1 << 16);
+        local.hello().await;
+        let welcome = phone.hello().await;
+        assert!(welcome["ok"]["capabilities"].as_array().unwrap().contains(&json!("deck_viewer_v1")));
+        let id = "15f291b6-6759-41b3-a87c-dd5722e78305";
+        let offer = json!({"id":1,"cmd":"deck_viewer_offer","args":{"id":id}});
+        let ask = json!({"id":2,"cmd":"deck_viewer_phone","args":{"expectedHostId":"host-1","request":{"kind":"ask"}}});
+        let tick = json!({"id":3,"cmd":"deck_viewer_desktop","args":{"request":{"kind":"tick"}}});
+        let poll = json!({"id":4,"cmd":"deck_viewer_phone","args":{"expectedHostId":"host-1","request":{"kind":"poll","id":id}}});
+        let mut token = connect_to(&daemon, Trust::Token);
+        token.send(json!({"id":0,"cmd":"hello","args":{"protocol":1,"token":"secret"}})).await;
+        token.next().await.unwrap();
+        for client in [&mut token, &mut phone] {
+            client.send(offer.clone()).await;
+            assert!(client.next().await.unwrap()["err"].is_string());
+            client.send(tick.clone()).await;
+            assert!(client.next().await.unwrap()["err"].is_string());
+        }
+        local.send(offer).await;
+        assert_eq!(local.next().await.unwrap()["ok"]["opened"], true);
+        for client in [&mut token, &mut local] {
+            client.send(ask.clone()).await;
+            assert!(client.next().await.unwrap()["err"].is_string());
+        }
+        phone.send(ask).await;
+        assert_eq!(phone.next().await.unwrap()["ok"]["id"], id);
+        let mut other = connect_to(&daemon, Trust::Local);
+        other.hello().await;
+        other.send(tick.clone()).await;
+        assert!(other.next().await.unwrap()["err"].is_string());
+        local.send(tick.clone()).await;
+        assert_eq!(local.next().await.unwrap()["ok"]["endpoint"], peer);
+        local.send(json!({"id":5,"cmd":"deck_viewer_desktop","args":{"request":{"kind":"decide","controls":false,"allow":true}}})).await;
+        assert_eq!(local.next().await.unwrap()["ok"]["accepted"], true);
+        local.send(json!({"id":6,"cmd":"deck_viewer_desktop","args":{"request":{"kind":"frame","frame":1,"jpeg":"/9j/2v/Z"}}})).await;
+        assert_eq!(local.next().await.unwrap()["ok"]["accepted"], true);
+        let (mut second, _) = connect_device(&daemon, &peer, 1 << 16);
+        second.hello().await;
+        second.send(poll.clone()).await;
+        assert!(second.next().await.unwrap()["err"].is_string());
+        phone.send(poll).await;
+        assert_eq!(phone.next().await.unwrap()["ok"]["jpeg"], "/9j/2v/Z");
+        daemon.devices.revoke(&peer).unwrap();
+        assert_eq!(ended_within(connection, Duration::from_secs(1)).await, Ended::Revoked);
+        local.send(tick).await;
+        assert!(local.until_reply(3).await.last().unwrap()["err"].is_string());
     }
 
     #[tokio::test]

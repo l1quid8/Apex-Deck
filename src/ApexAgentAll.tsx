@@ -626,6 +626,21 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     }
     setView(next); setSelectedKey(null);
   };
+  const shareOwner = embedded && !phone && !phoneTab && !personal?.offline && assistant?.id && assistant.hostId &&
+    !assistant.privacy?.localOnly && !panelOpen && !calling && !filterWorkspaceId && !selectedKey && (view === 'chat' || view === 'tasks')
+    ? JSON.stringify([assistant.hostId, assistant.id, assistant.conversationFrom ?? 0]) : undefined;
+  useEffect(() => {
+    const panel = scroller.current;
+    if (!panel || !shareOwner) return;
+    const chat = () => switchView('chat');
+    const tasks = () => switchView('tasks');
+    panel.addEventListener('deck-viewer-chat', chat);
+    panel.addEventListener('deck-viewer-tasks', tasks);
+    return () => {
+      panel.removeEventListener('deck-viewer-chat', chat);
+      panel.removeEventListener('deck-viewer-tasks', tasks);
+    };
+  }, [shareOwner, view]);
   const [detailOrigin,setDetailOrigin]=useState<'chat'|'work'>('chat');
   const openTask = useCallback((key: string) => {
     if(onOpenProjectTask?.(key))return;setDetailOrigin('chat');
@@ -1174,7 +1189,8 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       <textarea readOnly aria-label="Unsent draft on the previous machine" value={priorDraft}/>
       <button type="button" onClick={() => dismissPriorDraft(priorKey)}>Dismiss for this session</button>
     </details>}
-    <div className="apex-agent-tabpanel" ref={scroller} onTouchMove={phoneTab ? markPhoneScrollGesture : undefined} onWheel={phoneTab ? markPhoneScrollGesture : undefined} onScroll={(event) => {
+    <div className="apex-agent-tabpanel" ref={scroller} data-deck-viewer={shareOwner} data-deck-view={shareOwner ? view : undefined}
+      onTouchMove={phoneTab ? markPhoneScrollGesture : undefined} onWheel={phoneTab ? markPhoneScrollGesture : undefined} onScroll={(event) => {
       const el = event.currentTarget;
       const current = stateRef.current;
       if (current.view === 'tasks' && current.selectedKey) return;

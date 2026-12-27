@@ -303,6 +303,33 @@ const personalLane = (tasks = [], messages = [], extras = {}) => {
     send: async (text) => { calls.push(['send', text]); }, decide: async (...args) => { calls.push(['decide', ...args]); }, cancel: async (id) => { calls.push(['cancel', id]); }, ...extras } };
 };
 const pm = (id, role, kind, at, text, taskId) => ({ id, role, kind, at, text, ...(taskId ? { taskId } : {}) });
+test('only the eligible embedded desktop conversation lets a viewer navigate between chat and tasks', () => {
+  const { lane, calls } = personalLane([personalTask('needs_you')]);
+  const h = harness({ embedded: true, workspaces: [], monitors: [], personal: lane }, { effects: true });
+  const panel = () => find(h.render(), node => node.props?.className === 'apex-agent-tabpanel').props;
+  const dom = Object.assign(new EventTarget(), { scrollTop: 0 });
+  panel().ref.current = dom;
+  h.flushEffects();
+  assert.equal(panel()['data-deck-view'], 'chat');
+  dom.dispatchEvent(new Event('deck-viewer-tasks'));
+  assert.equal(panel()['data-deck-view'], 'tasks');
+  assert.ok(find(h.render(), node => node.props?.className === 'assistant-chat-transcript'));
+  assert.equal(find(h.render(), node => node.type === 'form' && node.props.className.includes('assistant-thread-composer')).props.hidden, false);
+  dom.dispatchEvent(new Event('deck-viewer-chat'));
+  assert.equal(panel()['data-deck-view'], 'chat');
+  assert.deepEqual(calls, []);
+  const owner = panel()['data-deck-viewer'];
+  lane.assistant.conversationFrom = 100;
+  assert.notEqual(panel()['data-deck-viewer'], owner);
+  lane.offline = true;
+  assert.equal(panel()['data-deck-viewer'], undefined);
+  lane.offline = false;
+  h.props.phone = true;
+  assert.equal(panel()['data-deck-viewer'], undefined);
+  h.props.phone = false;
+  lane.assistant.privacy = { localOnly: true };
+  assert.equal(panel()['data-deck-viewer'], undefined);
+});
 // Routine execution details remain reachable through Tasks after leaving chat.
 const openFirstTaskLink = (h) => {
   const link = find(h.render(), node => node.props?.className === 'apex-agent-task-link');

@@ -250,6 +250,7 @@ pub struct Host {
     pub(crate) ship_relay: crate::ship_relay::ShipRelay,
     pub(crate) alfred_projects: crate::alfred::projects::State,
     pub(crate) search: crate::search::Search,
+    pub(crate) deck_viewer: crate::deck_viewer::DeckViewer,
     snapshots: Arc<checkpoints::Snapshots>,
     quit: QuitGate,
     pub(crate) tool_inventory: crate::tool_inventory::ToolInventoryStore,
@@ -573,6 +574,7 @@ impl Host {
             ship_relay: Default::default(),
             alfred_projects: Default::default(),
             search: Default::default(),
+            deck_viewer: Default::default(),
             #[cfg(all(
                 target_os = "macos",
                 feature = "apexdriver-preview",

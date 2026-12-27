@@ -59,7 +59,8 @@ export function openPhoneHost(machine: Machine, connect: Connect, shell: Shell, 
       return tier === "read_only" || tier === "chat" || tier === "full" ? tier : undefined;
     },
     voice: serverVoiceLink(client),
-    supports: capability => client.hasCapability(capability),
+    supports: capability => client.hasCapability(capability) && (capability !== "deck_viewer_v1" ||
+      (isPaired(machine) && connection.get().status.kind === "connected" && client.welcome?.access?.tier === "full")),
     backend,
     connection,
     start: () => client.start(),

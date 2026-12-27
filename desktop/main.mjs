@@ -34,6 +34,7 @@ import { callDaemon, hasRemoteAccessKey, importSavedRemoteAccess, setPhoneConnec
 import { renderDesignExport } from './designExport.mjs';
 import { beginPdfExport, pdfPageSize, pdfRequestAllowed } from './pdfExport.mjs';
 import * as devTest from './dev-test/profile.mjs';
+import { createDeckViewer } from './deckViewer.mjs';
 import { assertTrustedStartup, attestFrame, needsAttestation, printGrantMutations, protectWindowsProcess, requestUpdate } from './provenance.mjs';
 import { printGrantConfirmation } from './printGrantConfirmation.mjs';
 import { createLinuxSaves } from './linuxSaves.mjs';
@@ -385,9 +386,33 @@ async function localSubmission(frame) {
   return { folder, hmr: false, ordinary };
 }
 
+async function authorizeLocal(frame) {
+  const { folder, ordinary } = await localSubmission(frame);
+  return ordinary ? frame : attestFrame(frame, { dataDir: folder });
+}
+
+const viewerBlocks = new Set();
+const viewer = createDeckViewer({
+  open: async handlers => socketLink((await ensureLocal()).socket, handlers),
+  unlocked: () => !viewerBlocks.size && powerMonitor.getSystemIdleState(300) === 'active',
+  confirm: (win, options) => dialog.showMessageBox(win, options),
+  changed: () => Menu.setApplicationMenu(menu()),
+  report: (win, message) => void dialog.showMessageBox(win, { type: 'info', message }),
+  attest: authorizeLocal,
+});
+ipcMain.on('viewer:region', (event, token, value) => {
+  if (fromUi(event)) viewer.region(event.sender, token, value);
+});
+ipcMain.on('viewer:stop', event => viewer.takeover(event.sender));
+app.on('will-quit', viewer.stop);
+
 ipcMain.on('daemon:send', async (event, hostId, gen, line) => {
   if (!fromUi(event) || typeof line !== 'string') return;
   let frame; try { frame = JSON.parse(line); } catch { return; }
+  if (['deck_viewer_offer', 'deck_viewer_desktop', 'deck_viewer_phone'].includes(frame.cmd)) {
+    event.sender.send('daemon:line', hostId, gen, JSON.stringify({ id: frame.id, err: 'Start sharing from the View menu.' }));
+    return;
+  }
   if (frame.cmd === 'personal_machine_service') {
     event.sender.send('daemon:line', hostId, gen, JSON.stringify({ id: frame.id, err: 'Use the folder service on this computer.' }));
     return;
@@ -505,6 +530,10 @@ app.on('web-contents-created', (_event, contents) => {
   });
 });
 app.whenReady().then(() => {
+  for (const [blocked, restored] of [['suspend', 'resume'], ['lock-screen', 'unlock-screen'], ['user-did-resign-active', 'user-did-become-active']]) {
+    powerMonitor.on(blocked, () => { viewerBlocks.add(blocked); viewer.stop(); });
+    powerMonitor.on(restored, () => viewerBlocks.delete(blocked));
+  }
   powerMonitor.on('suspend', () => {
     for (const {win} of windows.values()) win.webContents.send('voice:suspend');
     void localVoice.shutdown();
@@ -1082,6 +1111,10 @@ function menu() {
     {
       label: 'View',
       submenu: [
+        ...(mac || process.platform === 'win32' ? [{
+          label: viewer.active() ? 'Stop sharing Alfred' : 'Share Alfred…',
+          click: () => viewer.active() ? viewer.stop() : void viewer.start(windows.get(BrowserWindow.getFocusedWindow()?.id)?.win),
+        }, { type: 'separator' }] : []),
         { role: 'reload' }, ...(!app.isPackaged ? [{ role: 'toggleDevTools' }] : []), { type: 'separator' },
         { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { type: 'separator' }, { role: 'togglefullscreen' },
       ],
@@ -1467,10 +1500,7 @@ app.whenReady().then(async () => {
     app, dialog, safeStorage, powerMonitor, handle, route: remoteHost,
     openLocal: async handlers => socketLink((await ensureLocal()).socket, handlers),
     openPaired: (host, handlers, signal) => pairedLink(bin, remoteKey(), host, handlers, signal),
-    authorize: async frame => {
-      const { folder, ordinary } = await localSubmission(frame);
-      return ordinary ? frame : attestFrame(frame, { dataDir: folder });
-    },
+    authorize: authorizeLocal,
   });
   warnings.forEach((warning) => console.warn(`hosts: ${warning}`));
   await folders?.boot();
