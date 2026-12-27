@@ -31,6 +31,7 @@ impl Host {
         primary: &ReasonOut,
         parsed: &ModelReply,
         seen: bool,
+        routing: Option<&crate::personal_handoff::InitialHandoff>,
     ) -> Result<Option<Interpretation>, String> {
         let choices = parsed.delegations.len() + usize::from(parsed.handoff_draft.is_some());
         let helper = !parsed.helpers.is_empty();
@@ -47,7 +48,7 @@ impl Host {
         {
             return Ok(None);
         }
-        let Some(system) = self.initial_handoff_prompt(a, event_id, choices == 1, helper, seen)
+        let Some(system) = routing.and_then(|c| c.prompt(a, event_id, choices == 1, helper, seen))
         else {
             return Ok(None);
         };

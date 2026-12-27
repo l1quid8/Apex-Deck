@@ -10,6 +10,7 @@ use super::intent::{self, Named, ThreadPick};
 use super::language::{self, Target};
 mod refine;
 mod initial;
+pub(crate) use initial::InitialHandoff;
 mod start;
 use super::{HandoffSlot, PendingHandoff};
 use crate::assistant_tasks::{TaskDestination, TaskMode};

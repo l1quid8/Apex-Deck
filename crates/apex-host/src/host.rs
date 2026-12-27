@@ -1063,15 +1063,17 @@ impl Host {
     fn emit_room_event(
         &self,
         room: &str,
-        event: RoomEvent,
+        mut event: RoomEvent,
         handle: Option<&RoomHandle>,
         recovery_seq: Option<u64>,
     ) {
         let completed_steps = self.steps.observe(room, &event);
         // Approving a "Start the work?" card ends planning for the thread.
         let plan_off = handle.is_some_and(|handle| handle.live.lock().unwrap().observe(&event));
+        let mut opening_request = None;
         if let Some(handle) = handle {
-            self.observe_assistant_event(room, handle, &event, recovery_seq.unwrap_or(0));
+            opening_request =
+                self.observe_assistant_event(room, handle, &event, recovery_seq.unwrap_or(0));
             self.interruptions_room_event(room, &event);
         }
         self.watch_room_event(room, &event);
@@ -1133,6 +1135,9 @@ impl Host {
             } else if let Err(why) = self.store.save_ended_steps(room, &record) {
                 eprintln!("[apex-deck] could not save the steps of a turn that ended without a reply: {why}");
             }
+        }
+        if let (RoomEvent::MessageAdded { message }, Some(request)) = (&mut event, opening_request) {
+            message.text = request;
         }
         self.emit(HostEvent::Room {
             room: room.to_string(),
@@ -1296,18 +1301,12 @@ impl Host {
         handle: &RoomHandle,
         event: &RoomEvent,
         sequence: u64,
-    ) {
-        let Some(entry) = self.assistant_tasks.execution(room).ok().flatten() else {
-            return;
-        };
-        let Some(run_id) = handle.task_run_id.lock().unwrap().clone() else {
-            return;
-        };
-        let Some(task) = self.assistant_tasks.get(&entry.task_id).ok().flatten() else {
-            return;
-        };
+    ) -> Option<String> {
+        let entry = self.assistant_tasks.execution(room).ok()??;
+        let run_id = handle.task_run_id.lock().unwrap().clone()?;
+        let task = self.assistant_tasks.get(&entry.task_id).ok()??;
         if task.attempts.last().is_none_or(|a| a.run_id != run_id) {
-            return;
+            return None;
         }
         let mut changed = self
             .assistant_tasks
@@ -1412,6 +1411,13 @@ impl Host {
         }
         if changed {
             self.assistant_changed(&entry.workspace_id);
+        }
+        match event {
+            RoomEvent::MessageAdded { message } if handle.legacy.is_none() => {
+                let cwd = handle.context.cwd.as_deref().and_then(Path::to_str);
+                task.worker_opening_request(&entry, room, cwd, message)
+            }
+            _ => None,
         }
     }
 
@@ -3023,10 +3029,15 @@ impl Host {
             .assistant_tasks
             .execution(&id)
             .map_err(|e| e.to_string())?;
-        let assistant_owner = execution
-            .as_ref()
-            .and_then(|entry| self.assistant_tasks.get(&entry.task_id).ok().flatten())
-            .and_then(|task| task.lineage.map(|lineage| lineage.assistant));
+        let assistant_owner = execution.as_ref().and_then(|entry| {
+            let task = self.assistant_tasks.get(&entry.task_id).ok()??;
+            if let Some(message) = snapshot.transcript.first_mut().filter(|_| handle.legacy.is_none()) {
+                if let Some(request) = task.worker_opening_request(entry, &id, saved.cwd.as_deref(), message) {
+                    message.text = request;
+                }
+            }
+            task.lineage.map(|lineage| lineage.assistant)
+        });
         let runner = self
             .runner_service
             .lock()

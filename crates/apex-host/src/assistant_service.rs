@@ -2,6 +2,7 @@
 //!
 //! This service intentionally writes only the task and conversation ledgers;
 //! session snapshots remain owned by the chat host.
+mod worker_display;
 mod worker_threads;
 
 use crate::{

@@ -6507,3 +6507,5 @@ async fn full_access_asks_in_a_project_set_to_ask_first_and_a_yes_runs_it_once()
 mod followup_tests;
 #[path = "start_recovery_tests.rs"]
 mod start_recovery_tests;
+#[path = "streaming_tests.rs"]
+mod streaming_tests;

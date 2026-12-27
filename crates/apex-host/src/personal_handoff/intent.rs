@@ -39,13 +39,14 @@ const DESIRE: &[&str] = &[
     "i want ", "i'd like ", "i would like ",
 ];
 
-/// Openers that make the message a question, a quote, a negation or a status
-/// ask. These never start work, however the rest reads.
-const NOT_WORK: &[&str] = &[
+const QUESTION: &[&str] = &[
     "tell me ", "explain ", "summarize ", "describe ", "what ", "what's ", "why ", "how ", "when ", "where ",
-    "who ", "which ", "is ", "are ", "was ", "were ", "did ", "does ", "do you ", "have you ", "has ", "if ",
-    "suppose ", "imagine ", "don't ", "do not ", "never ", "wait", "stop", "cancel", "update me ", "thanks",
-    "thank you", "get me ", "give me ", "show me ", "remind me ", "no ", "not ", "looks ",
+    "who ", "which ", "is ", "are ", "was ", "were ", "did ", "does ", "do you ", "have you ", "has ",
+    "get me ", "give me ", "show me ", "remind me ",
+];
+const EXCLUDED: &[&str] = &[
+    "if ", "suppose ", "imagine ", "don't ", "do not ", "never ", "wait", "stop", "cancel", "update me ",
+    "thanks", "thank you", "no ", "not ", "looks ",
 ];
 
 /// The request verbs and "get/put X on" frames that mean "start this".
@@ -81,14 +82,14 @@ pub fn requests_work(text: &str) -> bool {
 
 fn framed_work(text: &str) -> bool {
     let mut rest = text.trim_start().to_owned();
-    if NOT_WORK.iter().any(|p| rest.starts_with(p)) {
+    if EXCLUDED.iter().chain(QUESTION).any(|p| rest.starts_with(p)) {
         return false;
     }
     let mut framed = false;
     while let Some((frame, next)) = FRAMES.iter().find_map(|p| rest.strip_prefix(p).map(|n| (*p, n))) {
         framed |= DESIRE.contains(&frame);
         rest = next.trim_start().to_owned();
-        if NOT_WORK.iter().any(|p| rest.starts_with(p)) {
+        if EXCLUDED.iter().chain(QUESTION).any(|p| rest.starts_with(p)) {
             return false;
         }
     }
@@ -97,18 +98,41 @@ fn framed_work(text: &str) -> bool {
     WORK.iter().any(|p| rest.starts_with(p) && (framed || !matches!(*p, "a " | "an " | "a new " | "an new " | "another ")))
 }
 
-/// A question, quote, thanks or negation: never a reason to offer Start,
-/// whatever Alfred proposed.
-pub fn clearly_not_work(text: &str) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RequestKind {
+    Excluded,
+    Question,
+    Possible,
+}
+
+pub(super) fn request_kind(text: &str) -> RequestKind {
     let scoped = fold(crate::assistant_conversation::strip_leading_scope(text).trim());
     let mut rest = scoped.as_str();
     while let Some(next) = FRAMES.iter().find_map(|p| rest.strip_prefix(p)) {
         rest = next.trim_start();
     }
-    scoped.is_empty() || scoped.starts_with(['"', '\'', '`', '“', '>'])
-        || (scoped.trim_end().ends_with('?') && !asks_for_action(&scoped))
-        || NOT_WORK.iter().any(|p| scoped.starts_with(p) || rest.starts_with(p))
+    if scoped.is_empty() || scoped.starts_with(['"', '\'', '`', '“', '>'])
+        || rest.starts_with(['"', '\'', '`', '“', '>'])
+        || EXCLUDED.iter().any(|p| scoped.starts_with(p) || rest.starts_with(p))
         || matches!(scoped.trim_end_matches(['.', '!']), "ok" | "okay" | "cool" | "nice" | "great" | "got it" | "lol" | "hmm")
+    {
+        RequestKind::Excluded
+    } else if (scoped.trim_end().ends_with('?') && !asks_for_action(&scoped))
+        || QUESTION.iter().any(|p| scoped.starts_with(p) || rest.starts_with(p))
+    {
+        RequestKind::Question
+    } else {
+        RequestKind::Possible
+    }
+}
+
+pub fn clearly_not_work(text: &str) -> bool {
+    request_kind(text) != RequestKind::Possible
+}
+
+pub(super) fn mentions_worker(text: &str, agents: &[Named]) -> bool {
+    let text = fold(text);
+    agents.iter().any(|a| phrase_occurs(&text, &fold(&a.name)) || phrase_occurs(&text, &fold(&a.id)))
 }
 
 /// "Can you…/could we…?" asks for action even with a question mark.

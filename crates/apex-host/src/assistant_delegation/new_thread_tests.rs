@@ -15,10 +15,34 @@ fn new_thread(f: &Fixture) -> DelegationInput {
     input
 }
 
+fn assert_worker_opening(f: &Fixture, task: &AssistantTask, since: u64, policy: &str) {
+    let id = task.execution_thread_id.as_ref().unwrap();
+    let state = f.host.room_state(id.clone()).unwrap();
+    let saved = f.host.store().room(id).unwrap().unwrap();
+    let mut expected = saved.snapshot.transcript[0].clone();
+    assert_eq!(expected.speaker, apex_core::Speaker::Human);
+    assert!(expected.text.contains(policy));
+    assert!(expected.text.contains(&task.brief));
+    assert_eq!(task.original_request, "Please fix login in this project");
+    expected.text = task.original_request.clone();
+    assert_eq!(state["snapshot"]["transcript"][0], json!(expected));
+    let events = f.host.events().since(since).unwrap();
+    let opening = events.iter().find_map(|envelope| match &envelope.event {
+        crate::events::HostEvent::Room {
+            room,
+            event: apex_core::RoomEvent::MessageAdded { message },
+            ..
+        } if room == id && message.seq == 0 => Some(message),
+        _ => None,
+    });
+    assert_eq!(opening, Some(&expected));
+}
+
 #[test]
 fn personal_new_thread_uses_selected_profiles_once() {
     let f = fixture(Access::Full, ProjectTools::Full, Some(4));
     let input = new_thread(&f);
+    let since = f.host.events().last_seq();
     let receipt = f.host.prepare_personal_delegation(input.clone()).unwrap();
     let queued = task(&f, &receipt);
     assert_eq!(queued.workers, vec!["lead", "first"]);
@@ -26,6 +50,7 @@ fn personal_new_thread_uses_selected_profiles_once() {
     f.host.redispatch_recovered_queued().unwrap();
     let finished = wait_for(&f, &queued.id);
     assert_eq!(finished.status, TaskStatus::ReadyForReview, "{:?}", finished.result);
+    assert_worker_opening(&f, &finished, since, "saved Full access");
     let execution = f.host.store().room(finished.execution_thread_id.as_deref().unwrap()).unwrap().unwrap();
     assert_eq!(execution.snapshot.participants.iter().map(|p| p.id.to_string()).collect::<Vec<_>>(), vec!["lead", "first"]);
     assert!(execution.snapshot.participants.iter().all(|p| p.access == Access::Read));
@@ -110,11 +135,13 @@ fn personal_new_thread_full_runs_in_one_isolated_execution() {
     let f = fixture(Access::Full, ProjectTools::Full, Some(4));
     let mut input = new_thread(&f);
     input.mode = TaskMode::Isolated;
+    let since = f.host.events().last_seq();
     let receipt = f.host.prepare_personal_delegation(input.clone()).unwrap();
     let queued = task(&f, &receipt);
     f.host.redispatch_recovered_queued().unwrap();
     let finished = wait_for(&f, &queued.id);
     assert_eq!(finished.status, TaskStatus::ReadyForReview, "{:?}", finished.result);
+    assert_worker_opening(&f, &finished, since, "saved Full access");
     let execution = f.host.store().room(finished.execution_thread_id.as_deref().unwrap()).unwrap().unwrap();
     assert_ne!(execution.cwd.as_deref(), Some(input.project.cwd.as_str()));
     assert_eq!(execution.snapshot.participants.iter().map(|p|p.id.to_string()).collect::<Vec<_>>(), vec!["lead", "first"]);
@@ -129,6 +156,7 @@ fn personal_new_thread_full_runs_in_one_isolated_execution() {
 fn ask_new_thread_approval_resolves_saved_profiles_without_client_authority() {
     let f = fixture(Access::Ask, ProjectTools::Full, Some(4));
     let input = new_thread(&f);
+    let since = f.host.events().last_seq();
     let receipt = f.host.prepare_personal_delegation(input).unwrap();
     let proposed = task(&f, &receipt);
     assert_eq!(proposed.status, TaskStatus::Proposed);
@@ -139,6 +167,7 @@ fn ask_new_thread_approval_resolves_saved_profiles_without_client_authority() {
     })).unwrap();
     let finished = wait_for(&f, &approved.id);
     assert_eq!(finished.status, TaskStatus::ReadyForReview, "{:?}", finished.result);
+    assert_worker_opening(&f, &finished, since, "explicitly approved this task proposal");
     assert_eq!(finished.workers, vec!["lead", "first"]);
     assert_eq!(finished.attempts.len(), 1);
 }

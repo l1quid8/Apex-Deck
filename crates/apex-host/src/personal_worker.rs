@@ -1101,7 +1101,11 @@ impl Host {
             request.system.push_str(reply_details::NEXT_STEPS_PROMPT);
         }
         let bytes = request.system.len();
-        let (progress, collected, draft) = reply_details::listen(self, &snapshot.id, &event.id, !dialogue && !computing && reply_details::may_stream(&current, &text));
+        let routing = (!dialogue && !computing && !voice_reply && !board_words)
+            .then(|| self.initial_handoff(&snapshot, &event.id)).flatten();
+        let stream = !dialogue && !computing && reply_details::may_stream(&current, &text)
+            && !routing.as_ref().is_some_and(|candidate| candidate.has_destination());
+        let (progress, collected, draft) = reply_details::listen(self, &snapshot.id, &event.id, stream);
         request.admin = Some(progress);
         let drafting = draft.wrap(tools);
         let _timing = draft.timing(event.received_at, started);
@@ -1117,7 +1121,7 @@ impl Host {
                 let raw=if dialogue {None}else{Some(parse_reply(&out.text))};
                 let interpretation=match &raw {
                     Some(parsed) if !voice_reply && !computing && !turn.acted && !turn.read_outside && !turn.tried_change && !board_words =>
-                        self.interpret_work_request(tools,&snapshot,&event.id,&profile,&out,parsed,seen.any()).await
+                        self.interpret_work_request(tools,&snapshot,&event.id,&profile,&out,parsed,seen.any(),routing.as_ref()).await
                             .unwrap_or_else(|_|interpret::Interpretation::unavailable(parsed)),
                     _=>None,
                 };

@@ -21,7 +21,7 @@ pub(crate) mod thread_actions;
 mod chat;
 mod resolve;
 pub(crate) use chat::{current_handoff_draft, verified_handoff_prompt};
-pub(crate) use resolve::HandoffResolution;
+pub(crate) use resolve::{HandoffResolution, InitialHandoff};
 
 /// What Alfred proposed, for `resolve_personal_handoff`.
 /// Alfred's proposed job. His project is never used: the human names it, or he asks.
