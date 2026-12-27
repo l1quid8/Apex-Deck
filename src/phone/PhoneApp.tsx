@@ -27,7 +27,7 @@ import { curateNotice, failedNotice, undoNotice } from "../curationNotes";
 import { exportFileName, exportJson, exportMarkdown, type ThreadExport } from "../exportThread";
 import { shareThreadFile } from "./threadShare";
 import { discardAlfredTextDraftsForMachine, moveAlfredDraftMachine, rememberAlfredDraftHost } from "./alfredTextDraft";
-import { createPhoneVoice, type PhoneVoice } from './phoneVoice.ts';
+import { createPhoneVoice, personalVoiceLane, type PhoneVoice } from './phoneVoice.ts';
 import { setMachineReader } from '../voice/coordinator.ts';
 import { PhoneInterruptedWorkReply, PhoneParticipantHold, type PhoneHoldAction } from "./PhoneParticipantHold";
 import { interruptedWorkReplies } from "../workParticipantHolds";
@@ -58,6 +58,7 @@ import type { PhoneLaunch } from "./phonePlan";
 import { AlfredQuestionSheet } from "./AlfredQuestionSheet";
 import { linkedQuestionForm, missingQuestionThread, missingThreadNotice, notificationDecision, sameNotificationChoice, taskQuestionLinks, type AlfredQuestionLink } from "./alfredQuestion";
 import { assistantIdentityKey } from "../assistantIdentity";
+import { retainedConversationMessages } from "../assistantConversation";
 import { assistantDisplayName } from "../assistantName";
 import { ApexAgentSources } from "../ApexAgentSources";
 import { ApexAgentAll } from "../ApexAgentAll";
@@ -2029,14 +2030,8 @@ export function PhoneApp() {
   voiceRoomsRef.current = { panes, workspaces };
   const jobsRef = useRef(visibleAssistantRegistry);
   jobsRef.current = visibleAssistantRegistry;
-  const resolvePersonalVoiceRoute = (hostId: string, roomId: string) => {
-    const owner = personalCollection.hosts.find(home => home.routeHostId === hostId)?.hostId;
-    const connection = phoneHost(hostId)?.connection.get().status;
-    if (!owner || !connection || (connection.kind === "connected" && connection.hostId !== owner)) return null;
-    const assistantId = roomId.slice("assistant:".length);
-    const lane = assistantId ? personalCollection.lane({ hostId: owner, assistantId }) : null;
-    return lane?.routeHostId === hostId ? lane : null;
-  };
+  const resolvePersonalVoiceRoute = (hostId: string, roomId: string) =>
+    personalVoiceLane(personalCollection.lane, hostId, roomId, phoneHost(hostId)?.connection.get().status);
   const personalVoiceRoute = useRef(resolvePersonalVoiceRoute);
   personalVoiceRoute.current = resolvePersonalVoiceRoute;
   const participantsRef = useRef(new Map<string, {id:string;display_name:string;media?:unknown}[]>());
@@ -5075,7 +5070,9 @@ export function PhoneApp() {
             <AlfredQuestionSheet host={linkedWorkerHost} target={questionLink} onBack={() => setQuestionLink(null)} />
           </Sheet>}
         {phoneActionsOpen && <Sheet title="iPhone actions" onClose={() => setPhoneActionsOpen(false)}>
-          <PhoneActions messages={personal?.assistant?.messages ?? []} close={() => setPhoneActionsOpen(false)}/>
+          <PhoneActions owner={personalRef ? assistantIdentityKey(personalRef) : ""}
+            messages={retainedConversationMessages(personal?.assistant, 0, handoffTasks, personal?.taskControls)}
+            close={() => setPhoneActionsOpen(false)}/>
         </Sheet>}
         {tab === "alfred" && alfredEditor && <PhoneAssistantEditor target={alfredEditor} collection={personalCollection} hosts={hosts}
           onThread={id => openAlfredThread(id, alfredEditor)}

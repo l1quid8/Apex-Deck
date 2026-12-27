@@ -29,7 +29,10 @@ test("iPhone actions require a reviewed local request, preserve waiting input an
             { id: "m1", kind: "chat", role: "assistant", text: "Review estimate\\nPrivate detail" },
             { id: "m2", kind: "chat", role: "human", text: "Plan trip" }
           ];
-          createRoot(document.getElementById("root")).render(<PhoneActions messages={messages} close={() => window.done = true}/>);
+          const root = createRoot(document.getElementById("root"));
+          window.renderActions = (owner, ids) => root.render(<PhoneActions owner={owner}
+            messages={messages.filter(item => ids.includes(item.id))} close={() => window.done = true}/>);
+          window.renderActions("mac", []);
         `;
     await build({
       configFile: false, logLevel: "error",
@@ -81,6 +84,18 @@ test("iPhone actions require a reviewed local request, preserve waiting input an
           assert.equal(await run('document.body.scrollWidth <= innerWidth'), true);
           assert.equal(await run('submit.disabled && kindButtons[2].disabled'), true);
           assert.equal(await run('requests.length'),0);
+          assert.equal(await run('choice'), null);
+          await run('renderActions("mac", ["m1","m2"])');
+          await wait('!!document.querySelector("select")');
+          await run('window.choice=document.querySelector("select"); choice.value="m1"; choice.dispatchEvent(new Event("change",{bubbles:true}))');
+          await wait('!submit.disabled');
+          await run('renderActions("mac", ["m2"])');
+          await wait('submit.disabled && document.querySelector("input").value === ""');
+          await run('choice.value="m2";choice.dispatchEvent(new Event("change",{bubbles:true}))');
+          await wait('!submit.disabled');
+          await run('renderActions("vps", ["m1","m2"])');
+          await wait('submit.disabled && document.querySelector("input").value === ""');
+          assert.equal(await run('requests.length'),0);
           await run('choice.value="m1";choice.dispatchEvent(new Event("change",{bubbles:true}));kindButtons[1].click()');
           await wait('!submit.disabled');
           await run('submit.click();submit.click()');
@@ -106,7 +121,8 @@ test("iPhone actions require a reviewed local request, preserve waiting input an
           await run('document.querySelector(".ph-local-plan button.primary").click()');
           assert.equal(await run('window.done && requests.length === 3'),true);
           await win.loadFile(${JSON.stringify(join(web,"index.html"))},{hash:"alarms",query:{second:"1"}});
-          await wait('document.querySelectorAll("[role=group] button")[2]?.disabled === false');
+          await run('renderActions("mac", ["m1","m2"])');
+          await wait('!!document.querySelector("select") && document.querySelectorAll("[role=group] button")[2]?.disabled === false');
           await run(\`
             Object.defineProperty(document,"hidden",{value:false});
             document.querySelectorAll("[role=group] button")[2].click();

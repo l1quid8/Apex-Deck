@@ -467,15 +467,17 @@ test('capabilities are optional and missing features fail with an update instruc
   legacy.close();
 });
 
-test('a copy needs a current full-access machine service welcome', async () => {
+test('folder and project commands require a full-access welcome and offline projects keep their status', async () => {
   const daemon = fakeDaemon(), timers = fakeTimers();
   const client = new DaemonClient(daemon.connect, { timers });
-  const capability = 'alfred_machine_v2';
+  const machine = 'alfred_machine_v2', projects = 'alfred_remote_projects_v1';
+  const both = [machine, projects];
   const started = client.start();
   for (const [access, capabilities, allowed] of [
-    [undefined, [capability], false],
-    [{ tier: 'read_only' }, [capability], false],
-    [{ tier: 'full' }, [capability], true],
+    [undefined, both, false],
+    [{ tier: 'full' }, both, true],
+    [{ tier: 'read_only' }, both, false],
+    [{ tier: 'chat' }, both, false],
     [{ tier: 'full' }, [], false],
   ]) {
     await tick();
@@ -483,9 +485,15 @@ test('a copy needs a current full-access machine service welcome', async () => {
     link.receive({ id: link.sent[0].id, ok: welcome({ access, capabilities }) });
     await started;
     await tick();
-    assert.equal(client.hasCapability(capability), allowed);
+    const transport = daemonTransport(client);
+    assert.equal(client.hasCapability(machine), allowed);
+    assert.equal(transport.supports(projects), allowed);
+    if (!allowed) assert.throws(() => transport.call('personal_project_request', {}), /project work/);
     link.drop('offline');
-    assert.equal(client.hasCapability(capability), false);
+    assert.equal(client.hasCapability(machine), false);
+    assert.equal(transport.supports(projects), allowed);
+    if (allowed) await assert.rejects(transport.call('personal_project_request', {}));
+    assert.equal(link.sent.length, 1);
     timers.advance(1000);
   }
   client.close();

@@ -1,7 +1,7 @@
 import type { VoiceController } from "../voice/controller.ts";
 import type { CallScope, ServerVoiceRuntime, VoiceState } from "../voice/types.ts";
 
-export type PhoneCallEvent = "background" | "foreground" | "locked" | "interrupt" | "interruptionEnded" | "deviceChanged";
+export type PhoneCallEvent = "background" | "foreground" | "locked" | "interrupt" | "interruptionEnded" | "deviceChanged" | "mediaReset";
 type Reason = "offline" | "locked" | "interrupt" | "deviceChanged" | "background";
 type Voice = VoiceController<ServerVoiceRuntime>;
 type Owner = { scope: CallScope; identity: string };
@@ -150,7 +150,8 @@ export function phoneCallContinuity(raw: Voice, options: Options) {
     else {
       if (event === "background" || event === "locked") hidden = true;
       if (event === "interrupt") interrupted = true;
-      pause(event);
+      if (event === "mediaReset") interrupted = false;
+      pause(event === "mediaReset" ? "deviceChanged" : event);
     }
     check();
     update();

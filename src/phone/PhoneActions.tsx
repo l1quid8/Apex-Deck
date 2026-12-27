@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
 import type { PersonalMessage } from "../personalAssistant";
 import {
-  actionMessage, localMinute, planFor, resultOf, titleChoices,
-  type ActionKind, type ActionResult, type PhoneLaunch, type PhonePlan,
+  actionMessage, currentTitleDraft, localMinute, planFor, resultOf, titleChoices,
+  type ActionKind, type ActionResult, type PhoneLaunch, type PhonePlan, type TitleDraft,
 } from "./phonePlan.ts";
 import "./phone-actions.css";
 
@@ -39,10 +39,13 @@ export function observeShortcuts(onOpen: (route: PhoneLaunch) => void) {
 
 const labels: Record<ActionKind, string> = { calendar: "Calendar", reminder: "Reminder", alarm: "Alarm" };
 
-export function PhoneActions({ messages, close }: { messages: readonly PersonalMessage[]; close(): void }) {
-  const [choices] = useState(() => titleChoices(messages));
+export function PhoneActions({ owner, messages, close }: { owner: string; messages: readonly PersonalMessage[]; close(): void }) {
+  const choices = titleChoices(messages);
   const [kind, setKind] = useState<ActionKind>("calendar");
-  const [title, setTitle] = useState("");
+  const [draft, setDraft] = useState<TitleDraft>({ owner, text: "" });
+  const current = currentTitleDraft(draft, owner, messages);
+  if (current !== draft) setDraft(current);
+  const title = current.text;
   const [minute, setMinute] = useState(() => localMinute(new Date(Date.now() + 3600000)));
   const [alarm, setAlarm] = useState(false);
   const [outcome, setOutcome] = useState<ActionResult>();
@@ -88,13 +91,16 @@ export function PhoneActions({ messages, close }: { messages: readonly PersonalM
       {!!choices.length && <label>Use a chat message
         <select value="" onChange={event => {
           const item = choices.find(choice => choice.id === event.currentTarget.value);
-          if (item) setTitle(item.title);
+          if (item) setDraft({ owner, messageId: item.id, text: item.title });
         }}>
           <option value="">Choose a recent message…</option>
           {choices.map(item => <option key={item.id} value={item.id}>{item.title}</option>)}
         </select>
       </label>}
-      <label>Title<input value={title} maxLength={120} onChange={event => setTitle(event.currentTarget.value)} placeholder="What’s happening?"/></label>
+      <label>Title<input value={title} maxLength={120} onChange={event => {
+        const text = event.currentTarget.value;
+        setDraft(text ? { ...current, text } : { owner, text });
+      }} placeholder="What’s happening?"/></label>
       <label>Local date and time<input type="datetime-local" value={minute} onChange={event => setMinute(event.currentTarget.value)}/></label>
     </fieldset>
     {display && <strong>{display}{kind === "calendar" ? " · 30 minutes" : ""}</strong>}

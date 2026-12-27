@@ -24,8 +24,18 @@ export function planFor(kind: ActionKind, input: string, minute: string, now: nu
   return { kind, title, timestamp: date.getTime(), utcOffsetMinutes: -date.getTimezoneOffset() || 0 };
 }
 
+export type TitleDraft = { owner: string; text: string; messageId?: string };
+const isChat = (message: PersonalMessage) => message.kind === "chat" && (message.role === "human" || message.role === "assistant");
+
+export function currentTitleDraft(draft: TitleDraft, owner: string, messages: readonly PersonalMessage[]): TitleDraft {
+  if (draft.owner !== owner || (draft.messageId && !messages.some(message => message.id === draft.messageId && isChat(message)))) {
+    return { owner, text: "" };
+  }
+  return draft;
+}
+
 export function titleChoices(messages: readonly PersonalMessage[]) {
-  return messages.filter(message => message.kind === "chat" && (message.role === "human" || message.role === "assistant"))
+  return messages.filter(isChat)
     .map(message => ({ id: message.id, title: message.text.split(/\n|\r/).find(line => !!line.trim() && !line.startsWith("Attached "))?.trim() }))
     .filter((item): item is {id: string; title: string} => !!item.title)
     .slice(-12).reverse().map(item => ({ ...item, title: item.title.slice(0,120).replace(/[\uD800-\uDBFF]$/, "") }));

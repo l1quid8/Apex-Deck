@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { actionMessage, localMinute, planFor, resultOf, titleChoices } from "../src/phone/phonePlan.ts";
+import { actionMessage, currentTitleDraft, localMinute, planFor, resultOf, titleChoices } from "../src/phone/phonePlan.ts";
+import { retainedConversationMessages } from "../src/assistantConversation.ts";
+import { assistantIdentityKey } from "../src/assistantIdentity.ts";
 
 test("phone review binds a local wall-clock minute to one future instant, including DST transitions", () => {
   const original = process.env.TZ;
@@ -35,6 +37,33 @@ test("only an explicit chat text choice can prefill the review title", () => {
     {id:"reply",role:"assistant",kind:"chat",text:"Draft headline\nMore context"},
   ]);
   assert.deepEqual(choices,[{id:"reply",title:"Draft headline"},{id:"recent",title:"Project planning"}]);
+});
+
+test("a phone title stays with its owner and visible chat source through refreshes", () => {
+  const owner = assistantIdentityKey({hostId:"mac",assistantId:"a"});
+  const other = assistantIdentityKey({hostId:"vps",assistantId:"a"});
+  const record = {
+    hostId: "mac", id: "a", conversationFrom: 1,
+    tasks: [{id:"gone", deletedAt: 4}], purgedDelegatedTaskIds: ["purged"],
+    messages: [
+      {id:"earlier",at:1,text:"Old chat"},
+      {id:"deleted",at:2,text:"Deleted",taskId:"gone"},
+      {id:"hidden",at:3,text:"Purged",taskId:"purged"},
+      {id:"chosen",at:4,text:"Meeting"},
+    ].map(message => ({role:"human",kind:"chat",...message})),
+  };
+  const visible = retainedConversationMessages(record);
+  assert.deepEqual(titleChoices(visible), [{id:"chosen", title:"Meeting"}]);
+  const draft = {owner, messageId:"chosen", text:"My edited meeting"};
+  const later = visible.concat(Array.from({length:13}, (_,i) => ({...visible[0],id:"new"+i})));
+  assert.equal(titleChoices(later).some(item => item.id === draft.messageId), false);
+  assert.equal(currentTitleDraft(draft, owner, later), draft);
+  assert.deepEqual(currentTitleDraft(draft, other, visible), {owner:other,text:""});
+  const cleared = retainedConversationMessages({...record, conversationFrom:4});
+  assert.deepEqual(currentTitleDraft(draft, owner, cleared), {owner,text:""});
+  const manual = { owner, text: "Typed on iPhone" };
+  assert.equal(currentTitleDraft(manual, owner, cleared), manual);
+  assert.deepEqual(currentTitleDraft(manual, other, visible), {owner:other,text:""});
 });
 
 test("a denial, locked phone or ambiguous native response cannot claim success", () => {

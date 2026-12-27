@@ -31,6 +31,7 @@ pub(super) fn allowed(a: &PersonalAssistant, operation: &OperationSpec) -> bool 
         && gateway::classify(operation, std::slice::from_ref(&operation.cwd)) == (ToolClass::Read, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn propose(
     a: &mut PersonalAssistant,
     tools: &WorkerTools,
@@ -38,9 +39,18 @@ pub(super) fn propose(
     source: &str,
     asked: &str,
     reads: Vec<serde_json::Value>,
+    needs_review: bool,
     at: u64,
 ) {
     let Some(cwd) = a.allowed_folders.first().cloned() else {
+        a.post(
+            "system",
+            "update",
+            "I couldn't check the other files. Choose a folder on this host first.".into(),
+            None,
+            Some(source.into()),
+            at,
+        );
         return;
     };
     let mut refused = reads.len() > 2;
@@ -71,8 +81,8 @@ pub(super) fn propose(
             None,
             None,
             None,
-            false,
-            false,
+            needs_review,
+            needs_review,
             at,
         );
         if let Some(task) = a.tasks.get_mut(before) {

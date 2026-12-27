@@ -472,3 +472,87 @@ test("a different authenticated owner during startup cannot acquire the mic or a
   assert.deepEqual(f.sent,[]);
   await f.voice.controller.end();
 });
+
+test("an iOS media reset clears an interrupted call only for an explicit, unlocked resume", async () => {
+  let unlocked = true;
+  const f = fixture(new Map(), { callAvailable: async () => unlocked });
+  await f.voice.controller.start(f.scope);
+  f.event({ type: "ready", voices: ["am_adam", "am_michael"] });
+  const starts = () => f.sent.filter(e => e.type === "start").length;
+  f.voice.signal("interrupt");
+  f.voice.signal("deviceChanged");
+  assert.equal(f.voice.view().hold.ready, false, "a normal route change cannot end an interruption");
+  unlocked = false;
+  f.voice.signal("locked");
+  f.voice.signal("mediaReset");
+  assert.equal(f.voice.view().hold.ready, false);
+  f.voice.signal("foreground");
+  assert.equal(f.voice.view().hold.ready, true);
+  await f.voice.resume();
+  assert.equal(starts(), 1);
+  unlocked = true;
+  assert.equal(f.voice.controller.getState().muted, true);
+  await f.voice.resume();
+  assert.equal(starts(), 2);
+  await f.voice.controller.end();
+  f.voice.signal("interrupt");
+  f.voice.signal("mediaReset");
+  await f.voice.controller.start(f.scope);
+  assert.equal(starts(), 3);
+  await f.voice.controller.end();
+});
+
+test("reconnecting a paired Alfred waits for its fresh roster and the original assistant", async () => {
+  const { PersonalAssistantsCollection } = await import("../src/usePersonalAssistants.ts");
+  const { personalVoiceLane } = await import("../src/phone/phoneVoice.ts");
+  let status = {kind:"connected", hostId:"server"};
+  const original = {id:"alfred", hostId:"server", revision:1, name:"Alfred", tasks:[], messages:[], timezone:"UTC", utcOffsetMinutes:-new Date().getTimezoneOffset()};
+  const listeners = new Set();
+  let list = [original];
+  const route = {
+    host:{connection:{get: () => ({status}), subscribe: fn => {listeners.add(fn); return () => listeners.delete(fn);}}},
+    supports: cap => cap === "assistant_voice_v1",
+    call: async command => { assert.equal(command,"personal_list"); return list; },
+  };
+  const collection = new PersonalAssistantsCollection({
+    hosts:[{id:"h",name:"Laptop",remote:true,transport:"paired",tier:"full"}],
+    hostBackend: () => route, offlineHost: () => status.kind !== "connected", device:"phone",
+  });
+  const f = fixture(new Map(), {
+    personalAssistant: (host,room) => personalVoiceLane(collection.lane,host,room,status),
+  });
+  f.host.connectedOwner = () => status.hostId;
+  const reconnect = next => {
+    status = next;
+    f.voice.checkPersonalScope();
+    for (const fn of listeners) fn();
+  };
+  const stop = collection.watch();
+  const off = collection.subscribe(f.voice.checkPersonalScope);
+  try {
+    await tick();
+    const [candidate] = f.voice.candidates("h","assistant:alfred");
+    assert.equal(personalVoiceLane(collection.lane,"different-route","assistant:alfred",status), null);
+    assert.equal(personalVoiceLane(collection.lane,"h","assistant:alfred",{...status,hostId:"other"}), null);
+    await f.voice.controller.start(candidate);
+    for (const removed of [false,true]) {
+      reconnect({kind:"reconnecting"});
+      assert.equal(f.voice.view().hold.ready,false);
+      let resolve;
+      list = new Promise(done => { resolve = done; });
+      reconnect({kind:"connected",hostId:"server"});
+      assert.equal(f.voice.view().hold?.ready,false);
+      assert.deepEqual(f.voice.candidates("h","assistant:alfred"),[]);
+      await f.voice.resume();
+      assert.equal(f.sent.filter(e=>e.type==="start").length,removed ? 2 : 1);
+      resolve(removed ? [] : [original]);
+      await tick();
+      if (!removed) {
+        assert.equal(f.voice.view().hold.ready,true);
+        await f.voice.resume();
+      }
+    }
+    assert.equal(f.voice.controller.getState().status,"off");
+    assert.equal(f.sent.filter(e=>e.type==="start").length,2);
+  } finally { off(); stop(); await f.voice.controller.end(); }
+});

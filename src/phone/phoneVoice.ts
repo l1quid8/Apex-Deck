@@ -1,5 +1,7 @@
 import { phoneCallContinuity, type PhoneCallEvent } from "./callContinuity.ts";
 import type { Backend } from "../backend.ts";
+import type { AssistantRef } from "../assistantIdentity.ts";
+import type { HostConnection } from "../hostConnections.ts";
 import type { PersonalAssistantRecord, PersonalLane } from "../personalAssistant.ts";
 import type { ParticipantQueues } from "../turnQueue.ts";
 import {
@@ -94,6 +96,15 @@ export interface PhoneVoice {
 }
 /** How long Read aloud waits for a sleeping or offline machine before the phone reads it instead. */
 export const READ_ALOUD_CONNECT_MS = 1500;
+export function personalVoiceLane(
+  laneFor: (ref: AssistantRef) => PersonalLane | null,
+  hostId: string, roomId: string, connection?: HostConnection["status"],
+) {
+  if (connection?.kind !== "connected" || !connection.hostId || !roomId.startsWith("assistant:")) return null;
+  const assistantId = roomId.slice("assistant:".length);
+  const lane = assistantId ? laneFor({ hostId: connection.hostId, assistantId }) : null;
+  return lane?.routeHostId === hostId ? lane : null;
+}
 export function createPhoneVoice(deps: PhoneVoiceDeps): PhoneVoice {
   const read = (key: string) => {
     try {

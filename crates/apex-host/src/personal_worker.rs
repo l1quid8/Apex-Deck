@@ -1566,9 +1566,16 @@ impl Host {
             if let Some(mut task) = proposed_task {
                 let reads = std::mem::take(&mut task.parallel_reads);
                 propose_task(a,tools,&local,event_id,asked,task,room,native,routine,prepared.outside,prepared.needs_ok,at);
-                if !reads.is_empty() && !prepared.outside && !prepared.needs_ok
+                if a.tasks.len() == tasks_before && refused.is_none() && admitted.is_empty() && failures.is_empty() && !prepared.handoff_failed {
+                    if let Some(message) = a.messages.iter_mut().find(|m| m.id == message_id) {
+                        message.text = noted("I couldn't start that step.".to_owned());
+                        message.kind = "delegation_failed".into();
+                        message.next_steps.clear();
+                    }
+                }
+                if !reads.is_empty()
                     && a.tasks.get(tasks_before).is_some_and(|task| matches!(task.status, TaskStatus::Queued | TaskStatus::Waiting | TaskStatus::NeedsYou)) {
-                    parallel_reads::propose(a, tools, &local, event_id, asked, reads, at);
+                    parallel_reads::propose(a, tools, &local, event_id, asked, reads, prepared.outside || prepared.needs_ok, at);
                 }
             }
             if let Some(schedule)=proposed_schedule {propose_schedule(a,event_id,schedule,prepared.needs_ok,at);}
@@ -2659,8 +2666,8 @@ fn task_check(assistant: &PersonalAssistant, tools: &WorkerTools, proposed: &Pro
     } else {
         match &place_on {
             Err(why) => Some(why.clone()),
-            Ok((_, None)) => Some("the assistant has no folder on that machine".to_owned()),
             Ok(_) if sandbox_mail::known(&tool) => sandbox_mail::prepare(assistant, &mut probe).err(),
+            Ok((_, None)) if !connectors::scoped_read(&tool) => Some("the assistant has no folder on that machine".to_owned()),
             Ok((host, _)) => machine::service::refusal(assistant, host, &tool, &proposed.argv, proposed.every_minutes.is_some()),
         }
     };

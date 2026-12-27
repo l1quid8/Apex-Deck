@@ -32,7 +32,7 @@ export function daemonTransport(client: Pick<DaemonClient, "call" | "on"> & Part
       if ((cmd === "personal_decide_checked" || cmd === "personal_cancel_checked") && client.hasCapability?.("alfred_task_controls_v1") !== true)
         throw new Error("Reconnect to the machine that owns this task and refresh its approval.");
       if (cmd === "personal_project_request" && client.hasCapability?.("alfred_remote_projects_v1") !== true)
-        throw new Error("Connect to an updated assistant host before requesting project work.");
+        throw new Error("Connect to an updated, paired host with full access to request project work.");
       if (cmd.startsWith("personal_handoff_") && client.hasCapability?.("assistant_conversation_handoff_v1") !== true)
         throw new Error("Update the assistant machine's service to use conversational handoffs.");
       if (cmd.startsWith("personal_avatar_") && client.hasCapability?.("assistant_avatar_generation_v1") !== true)

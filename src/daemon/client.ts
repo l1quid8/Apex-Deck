@@ -100,6 +100,7 @@ export class DaemonClient {
   }
   hasCapability(capability: string): boolean {
     if (capability === "alfred_machine_v2" && (!this.ready || this.latest?.access?.tier !== "full")) return false;
+    if (capability === "alfred_remote_projects_v1" && this.latest?.access?.tier !== "full") return false;
     return this.capabilities.includes(capability);
   }
   requireCapability(capability: string, feature = capability.replaceAll("_", " ")): void {

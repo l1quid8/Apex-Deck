@@ -195,6 +195,31 @@ async fn cancellation_during_sandbox_send_reports_whether_the_mailbox_already_ac
 }
 
 #[tokio::test]
+async fn local_sandbox_uses_no_folder_and_never_advertises_a_rejected_draft() {
+    let f = Fixture::new();
+    let fake = Fake::new(true);
+    f.host.change_assistant(&f.id, |a| { a.allowed_folders.clear(); Ok(()) }).unwrap();
+    let id = draft(&f, &fake).await;
+    let a = f.get();
+    assert_eq!(a.tasks[0].id, id);
+    assert!(a.tasks[0].operation.as_ref().unwrap().cwd.is_empty());
+
+    let f = Fixture::new();
+    f.host.change_assistant(&f.id, |a| {
+        a.workspace_config_version = Some(4);
+        a.profile.as_mut().unwrap().access = apex_core::Access::Read;
+        Ok(())
+    }).unwrap();
+    propose(&fake, "sandbox.draft", &["fixture@example.invalid", "Subject", "Sample body"]);
+    f.host.personal_send(&f.id, "refused", "Please draft this.").unwrap();
+    f.drain(&fake.tools()).await;
+    let a = f.get();
+    assert!(a.tasks.is_empty());
+    assert!(a.messages.iter().any(|m| m.text.contains("only allows reading")));
+    assert!(!a.messages.iter().any(|m| m.text.contains("This draft stays") || m.text.contains("MODEL CLAIMED")));
+}
+
+#[tokio::test]
 async fn no_inline_send_duplicate_address_or_deferred_mail_work_can_be_admitted() {
     for task in [
         json!({"tool":"sandbox.send","argv":["somebody@example.invalid","Direct","No draft"]}),
@@ -221,6 +246,7 @@ async fn isolated_reader_waits_for_approval_and_can_be_cancelled_without_interru
     let fake = Fake::new(true);
     let mut tools = fake.tools();
     tools.tool = Arc::new(|op| connectors::known(&op.tool).then_some(true));
+    f.host.change_assistant(&f.id, |a| { a.allowed_folders.clear(); Ok(()) }).unwrap();
     propose(&fake, "document.read", &["https://docs.example.invalid/article"]);
     f.host.personal_send(&f.id, "read", "Read this document.").unwrap();
     f.drain(&tools).await;

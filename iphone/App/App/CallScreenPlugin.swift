@@ -63,7 +63,7 @@ public class CallScreenPlugin: CAPPlugin, CAPBridgedPlugin {
             signal = "deviceChanged"
         case AVAudioSession.mediaServicesWereResetNotification:
             interrupted = false
-            signal = "deviceChanged"
+            signal = "mediaReset"
         default:
             guard PhoneAvailability.active else { return }
             signal = "foreground"
