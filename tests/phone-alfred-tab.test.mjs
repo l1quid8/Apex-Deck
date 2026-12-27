@@ -24,7 +24,9 @@ const fixture = `<meta name="viewport" content="width=device-width,initial-scale
   import '/src/phone/phone-themes.css';
   const assistant = {
     id: 'alfred', name: 'Alfred', hostId: 'fixture-host', revision: 1,
-    allowedFolders: [], projects: [], tasks: [], messages: [
+    allowedFolders: ['/Users/test/apex-assistant', '/Users/test/Downloads/apex-deck'],
+    machines: [{ hostId: 'linked-work-mac', name: 'Work Mac', folder: '/Users/test/work' }],
+    projects: [], tasks: [], messages: [
       { id: 'first', role: 'assistant', kind: 'message', at: 1, text: 'Good morning.', eventId: 'first-event', stepCount: 1 },
     ],
   };
@@ -434,9 +436,19 @@ async function scenario(url) {
     win.setContentSize(...upright);
     while (await run(() => innerWidth) !== upright[0]) await new Promise(resolve => setTimeout(resolve, 20));
     await selectOption('Computers');
-    assert.match(await run(() => document.querySelector('.alfred-avatar-menu').textContent), /Alfred runs on\s*Test Mac\s*Online/);
-    assert.match(await run(() => document.querySelector('.alfred-avatar-menu').textContent), /Backup Server\s*(?:Offline|Connecting)/);
-    assert.equal(await run(() => document.querySelector('.alfred-avatar-menu').textContent.includes('Delete')), false);
+    const computersView = await run(() => {
+      const menu = document.querySelector('.alfred-avatar-menu');
+      return { text: menu.textContent, overflows: menu.scrollWidth > menu.clientWidth };
+    });
+    assert.equal(computersView.overflows, false, 'Computers cards fit the narrow popover without horizontal overflow');
+    assert.match(computersView.text, /Test Mac\s*Host\s*Online/);
+    assert.match(computersView.text, /Work Mac\s*Linked/);
+    assert.equal(computersView.text.includes('Backup Server'), false, 'unlinked paired computers stay out of Alfred Computers');
+    assert.equal(computersView.text.includes('apex-assistant'), false, 'host folders stay out of Alfred Computers');
+    assert.equal(computersView.text.includes('apex-deck'), false, 'host folders stay out of Alfred Computers');
+    assert.equal(computersView.text.includes('/Users/test/work'), false, 'linked machine folders stay out of Alfred Computers');
+    assert.equal(computersView.text.includes('Edit project access'), false, 'duplicate Edit project access button stays out of Alfred Computers');
+    assert.equal(computersView.text.includes('Delete'), false);
     await run(() => document.querySelector('[aria-label="Alfred options"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
     assert.equal(await run(() => document.querySelector('.alfred-avatar-menu').hidden === false), false);
 

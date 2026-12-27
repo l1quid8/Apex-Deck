@@ -2,15 +2,16 @@ import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { useBackLayer } from '../backLayers.ts';
 import { PersonalBrowser } from '../PersonalBrowser';
 import type { PersonalLane } from '../personalAssistant';
-import type { LinkView } from '../phoneRules';
+import type { AlfredComputerStatus, AlfredMenuComputer } from './alfredComputers.ts';
 import { Check, ChevronRight, Files, Laptop, Settings } from './icons';
 import './alfred-avatar-menu.css';
 
-export type AlfredMenuComputer = Pick<LinkView, 'id' | 'name' | 'status'> & { folders?: string[] };
+export type { AlfredComputerStatus, AlfredMenuComputer };
 
 export type AlfredAvatarActions = {
   computers: AlfredMenuComputer[];
   homeRouteId?: string;
+  showHostName?: boolean;
   modern?: boolean;
   startsOnAlfred: boolean;
   onToggleStartScreen: () => void;
@@ -27,9 +28,14 @@ type Props = AlfredAvatarActions & {
   onOpen: () => void;
 };
 
-const reachability = { online: 'Online', connecting: 'Connecting', offline: 'Offline' } as const;
+const reachability: Record<AlfredComputerStatus, string> = {
+  online: 'Online',
+  connecting: 'Connecting',
+  offline: 'Offline',
+  linked: 'Linked',
+};
 
-export function AlfredAvatarMenu({ name, avatar, computers, homeRouteId, modern, startsOnAlfred, paused,
+export function AlfredAvatarMenu({ name, avatar, computers, homeRouteId, showHostName, modern, startsOnAlfred, paused,
   onToggleStartScreen, onEdit, onTogglePause, onOpenBrowser, onOpenMemory, onOpen }: Props) {
   const [open, setOpen] = useState(false);
   const [computersOpen, setComputersOpen] = useState(false);
@@ -37,8 +43,8 @@ export function AlfredAvatarMenu({ name, avatar, computers, homeRouteId, modern,
   const trigger = useRef<HTMLButtonElement>(null);
   const menuId = useId();
   const computersId = useId();
-  const home = computers.find(computer => computer.id === homeRouteId);
-  const homeLabel = computers.length > 1 ? home?.name : undefined;
+  const home = computers.find(computer => computer.isHost) ?? (homeRouteId ? computers.find(computer => computer.id === homeRouteId) : undefined);
+  const homeLabel = (showHostName ?? computers.length > 1) ? home?.name : undefined;
   const homeLabelId = useId();
   const orderedComputers = home ? [home, ...computers.filter(computer => computer !== home)] : computers;
 
@@ -94,14 +100,13 @@ export function AlfredAvatarMenu({ name, avatar, computers, homeRouteId, modern,
         <Laptop size={22}/><span>Computers</span><ChevronRight size={16}/>
       </button>
       <div id={computersId} className="alfred-avatar-computers" hidden={!computersOpen}>
-        {orderedComputers.length ? <ul>{orderedComputers.map(computer => <li key={computer.id}>
-          {computer === home && <small>{name} runs on</small>}
-          <span>{computer.name}</span>
-          <small data-reachability={computer.status}>{reachability[computer.status]}</small>
-          {computer.folders?.length ? <ul aria-label="Allowed folders">{[...new Set(computer.folders)].map(folder =>
-            <li key={folder}>{folder}</li>)}</ul> : null}
-          {!modern && computer === home && onEdit && <button type="button" onClick={() => choose(onEdit)}>Edit project access</button>}
-        </li>)}</ul> : <small>No paired computers</small>}
+        {orderedComputers.length ? <ul>{orderedComputers.map(computer => <li key={computer.id} className="alfred-avatar-computer">
+          <div className="alfred-avatar-computer-head">
+            <span className="alfred-avatar-computer-name">{computer.name}</span>
+            {computer === home && <span className="alfred-avatar-computer-host">Host</span>}
+          </div>
+          <small className="alfred-avatar-computer-status" data-reachability={computer.status}>{reachability[computer.status]}</small>
+        </li>)}</ul> : <small className="alfred-avatar-computers-empty">No computers</small>}
       </div>
       <button type="button" disabled={!onEdit} onClick={() => onEdit && choose(onEdit)}>
         {modern ? <><Settings size={22}/><span>Settings</span></> : <><MenuIcon><path d="m4 20 4-1L19 8l-3-3L5 16z"/></MenuIcon><span>Edit {name}</span></>}
