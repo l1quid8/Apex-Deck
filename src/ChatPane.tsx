@@ -206,6 +206,7 @@ import { composeWire } from "./wireText";
 import { Unsent } from "./turnQueue";
 import type { AssistantVisiblePane } from "./assistantRegistry";
 import { WORKER_THREADS, confirmOriginalRemoval, originalAgent, teammate, teammateBlock, teammateHint, workerControlBlock, workerMemberBlock } from "./workerThread";
+import { openWorkerPicker, workerProfileChoices, type WorkerProfiles } from "./workerProfiles";
 import { interruptedWorkReplies } from "./workParticipantHolds";
 import { HostHeldRow, InterruptedReply } from "./HostHeldRow";
 import type { ParticipantHold, SubThreadSeed } from "./generated/protocol";
@@ -989,6 +990,25 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   const controlsBlocked = worker ? workerControlBlock(ready, backend.supports?.(WORKER_THREADS) === true, !workerTier || workerTier === 'full')
     ?? (workerChanged ? 'Waiting for the current worker thread.' : undefined) : undefined;
   const membersBlocked = controlsBlocked ?? workerMemberBlock(pane);
+  const remoteWorker = worker && !talkOnly && !profileMode && !!backend.host && backend.host.id !== "local";
+  const [workerPicker, setWorkerPicker] = useState<ReturnType<typeof openWorkerPicker>>(null);
+  const [ownerProfiles, setOwnerProfiles] = useState<WorkerProfiles | null>();
+  const [addingCrew, setAddingCrew] = useState(false);
+  useLayoutEffect(() => {
+    if (!quickAdd) {
+      setWorkerPicker(null);
+      setOwnerProfiles(undefined);
+      setAddingCrew(false);
+    } else if (remoteWorker !== !!workerPicker || (workerPicker && (membersBlocked || !workerPicker.current(backend, pane)))) {
+      setQuickAdd(null);
+      setPickedAgents(new Set());
+    }
+  }, [quickAdd, workerPicker, remoteWorker, membersBlocked, backend, pane, hostConnection.status, hostConnection.revision]);
+  useLayoutEffect(() => {
+    if (!workerPicker) return;
+    void workerPicker.read().then(list => { if (workerPicker.current()) setOwnerProfiles(list); });
+    return workerPicker.close;
+  }, [workerPicker]);
   const [loadError, setLoadError] = useState("");
   /** Structured attach-mode waiting state: the owner hasn't opened the room yet. Drives the retry loop. */
   const [waitingForOwner, setWaitingForOwner] = useState(false);
@@ -1232,7 +1252,10 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   const lowContext = useRef(new Set<string>());
   const pendingLow = useRef(new Map<string, number>());
 
-  const availableProfiles = profiles.filter((p) => !originalAgent(pane, p.id) && providerEnabled(providerForConfig(p), disabledProviders));
+  const choices = !remoteWorker ? profiles : ownerProfiles === undefined ? [] : workerProfileChoices(profiles, ownerProfiles);
+  const availableProfiles = choices.filter((p) => !originalAgent(pane, p.id) && providerEnabled(providerForConfig(p), disabledProviders)
+    && (!remoteWorker || !teammateBlock(pane, p)));
+  const noAddChoices = !remoteWorker && availablePresets.length === 0 && availableProfiles.length === 0;
 
   const names = useMemo(() => new Map(participants.map((p) => [p.id, p.display_name])), [participants]);
   const namesRef = useRef(names);
@@ -1243,7 +1266,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   for (const p of [...profiles, ...participants]) lastNames.current.set(p.id, p.display_name);
   const agentName = (id: string) => namesRef.current.get(id) ?? lastNames.current.get(id) ?? agentLabel(id, [...participants, ...profiles]);
   const identities = useRef(new Map<string, AgentAppearance>());
-  for (const p of [...participants, ...profiles]) {
+  for (const p of remoteWorker ? participants : [...participants, ...profiles]) {
     identities.current.set(p.id, p.appearance ?? legacyAppearance(p.id));
   }
   const appearance = (id: string) => identities.current.get(id) ?? legacyAppearance(id);
@@ -1950,7 +1973,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
         if (!saved && attach) return setFormError("This chat isn't open in Deck right now. Return it to Deck and try again.");
         const actual = saved || (await backend.roomCreate(pane.id, [], { policy: "mention", max_bot_hops: 0, status_emojis: false }, "")).participants.find(p => p.id === config.id) || config;
         if (!saved) setParticipants((list) => list.map((p) => (p.id === editing ? actual : p)));
-        if (profiles.some(p => p.id === editing)) onProfilesChange(profiles.map(p => p.id === editing ? { ...p, appearance: config.appearance } : p));
+        if (!remoteWorker && profiles.some(p => p.id === editing)) onProfilesChange(profiles.map(p => p.id === editing ? { ...p, appearance: config.appearance } : p));
       } else {
         const reason = membersBlocked ?? teammateBlock(pane, config);
         if (reason) return setFormError(reason);
@@ -3505,7 +3528,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     if (providerAt(baseUrl) !== providerAt(draft.baseUrl)) { listing.current++; setApiModels([]); setModelNote(""); }
     setDraft((d) => atAddress(d, baseUrl));
   };
-  const keyName = (adding || quickAdd) && takesKey(draft.preset) ? keyOf(draft) : "";
+  const keyName = (adding || quickAdd) && takesKey(draft.preset) && (!remoteWorker || adding || editorOpen) ? keyOf(draft) : "";
   useEffect(() => {
     setKeyState(null);
     if (!keyName || backend.demo) return;
@@ -4136,6 +4159,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   const newNames = [...queuedBots.map((d) => d.name), ...(editorOpen ? [draft.name] : [])];
   const submitBatch = async (): Promise<boolean> => {
     setFormError("");
+    if (remoteWorker && (!workerPicker?.current(backend, pane) || membersBlocked || ownerProfiles === undefined)) return false;
     if (editorOpen && !providerEnabled(draft.preset, disabledProviders)) {
       setFormError("This provider is disabled. Enable it in Providers to add an agent.");
       return false;
@@ -4173,7 +4197,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     const problem = membersBlocked ?? items.map(profile => teammateBlock(pane, profile)).find(Boolean);
     if (problem) { setFormError(problem); return false; }
     if (items.length === 0) return false;
-    const checked = checkBatch(items, { others: participants, agents: profiles });
+    const checked = checkBatch(items, { others: participants, agents: workerPicker ? saved : profiles });
     if ("error" in checked) {
       if (checked.index < saved.length) {
         notify(checked.error, "error");
@@ -4182,10 +4206,15 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
       }
       return false;
     }
-    const result = await addInOrder(checked.ok, (config) => backend.roomAddParticipant(pane.id, config));
+    if (workerPicker && !(await workerPicker.verify(ownerProfiles ?? null, saved))) {
+      if (workerPicker.current()) setFormError("The saved agents changed or couldn’t be checked. Reopen Add agent to try again.");
+      return false;
+    }
+    const result = await addInOrder(checked.ok, workerPicker?.add ?? ((config) => backend.roomAddParticipant(pane.id, config)));
+    if (workerPicker && !workerPicker.current()) return false;
     setParticipants((list) => [...list, ...result.added.filter((c) => !list.some((p) => p.id === c.id))]);
     for (const c of result.added) {
-      if (c.backend.kind === "agent" && c.backend.model) {
+      if (c.backend.kind === "agent" && c.backend.model && !ownerProfiles?.profiles.some(p => p.id === c.id)) {
         rememberModel(c.backend.tool, c.backend.model);
       }
     }
@@ -4205,46 +4234,68 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   };
   /** Saved agents not already in this thread, offered as tiles in the add menu. */
   const pickableAgents = availableProfiles.filter((p) => !participants.some((own) => own.id === p.id));
+  const profileGroups = remoteWorker ? [
+    { label: hostConnection.name, rows: pickableAgents.filter(p => ownerProfiles?.profiles.includes(p)) },
+    { label: LOCAL_HOST_NAME, rows: pickableAgents.filter(p => !ownerProfiles?.profiles.includes(p)) },
+  ] : [{ label: "Saved agents", rows: pickableAgents }];
   const openQuickAdd = (where: "dock" | "details", opener?: HTMLElement) => {
     if (talkOnly) return onChatAddBot?.();
     if (quickAdd === where) return setQuickAdd(null);
+    const picker = remoteWorker ? openWorkerPicker(backend, pane) : null;
+    if (remoteWorker && (!picker || membersBlocked)) return;
+    setWorkerPicker(picker);
+    setOwnerProfiles(undefined);
+    setAddingCrew(false);
     quickAddOpener.current = opener ?? null;
     nameTouched.current = false;
     setPickedAgents(new Set());
     setQueuedBots([]);
     setQuickPersonaId((id) => id + 1);
     // Saved agents to pick: start with no new bot. None: start with one open.
-    setEditorOpen(pickableAgents.length === 0);
+    if (picker) setEditorOpen(false);
+    else setEditorOpen(pickableAgents.length === 0);
     setEditing(null);
     setAdding(false);
     setFormError("");
     const start = providerEnabled(draft.preset, disabledProviders) && installed(preset) ? draft.preset : firstPreset;
     setDraft({ ...emptyDraft(start), access: pane.assistantTaskMode === "read_only" ? "read" : draft.access });
     const startPreset = PRESETS.find((p) => p.key === start);
-    if (startPreset?.api?.autoLoad) loadModels({ ...emptyDraft(start), keyEnv: startPreset.api.key ? keyNameFor(startPreset.api.baseUrl) : "" });
+    if (!picker && startPreset?.api?.autoLoad) loadModels({ ...emptyDraft(start), keyEnv: startPreset.api.key ? keyNameFor(startPreset.api.baseUrl) : "" });
     setQuickAdd(where);
   };
   /** Up to three tools for the quick menu: installed coding agents, then local models. */
   const quickTools = availablePresets.filter((p) => (p.agent && installed(p)) || p.key === "ollama").slice(0, 3);
   const quickAddMenu = (
-    <form ref={quickAddForm} className="quick-add" role="dialog" aria-label="Add an agent" onSubmit={async (e) => { e.preventDefault(); if (await submitBatch()) { closeForm(draft.preset); setQuickAdd(null); } }}>
+    <form ref={quickAddForm} className="quick-add" role="dialog" aria-label="Add an agent" onSubmit={async (e) => {
+      e.preventDefault();
+      if (addingCrew) return;
+      if (workerPicker) setAddingCrew(true);
+      try {
+        if (await submitBatch()) { closeForm(draft.preset); setQuickAdd(null); }
+      } finally {
+        if (workerPicker?.current()) setAddingCrew(false);
+      }
+    }}>
       <header className="quick-add-head">
         <h3>Who's in this thread?</h3>
         <p>{worker ? teammateHint(pane) : "Pick saved agents, or set up new ones below."}</p>
         <button type="button" className="quick-add-close" aria-label="Close menu" onClick={() => setQuickAdd(null)}>×</button>
       </header>
       <div className="quick-add-scroll">
-      {pickableAgents.length > 0 && <>
-        <div className="quick-add-section"><span className="quick-add-label">Saved agents</span><span className="quick-add-count">{savedToAdd.length} picked</span></div>
+      {workerPicker && !ownerProfiles && <p role="status" className="muted">{ownerProfiles === undefined
+        ? `Loading agents from ${hostConnection.name}…`
+        : `Couldn’t load agents from ${hostConnection.name}. Reopen Add agent to try again.`}</p>}
+      {profileGroups.map(({ label, rows }, index) => rows.length > 0 && <Fragment key={index}>
+        <div className="quick-add-section"><span className="quick-add-label">{label}</span><span className="quick-add-count">{rows.filter(p => pickedAgents.has(p.id)).length} picked</span></div>
         <div className="quick-add-saved">
-          {pickableAgents.map((p) => {
+          {rows.map((p) => {
             const look = p.appearance ?? legacyAppearance(p.id);
             return (
               <AgentTile key={p.id} name={p.display_name} seed={look.seed} color={look.color} picked={pickedAgents.has(p.id)} onToggle={() => togglePicked(p.id)} />
             );
           })}
         </div>
-      </>}
+      </Fragment>)}
       <div className="quick-add-section"><span className="quick-add-label">New agents</span><span className="quick-add-count">Up to {MAX_NEW_BOTS}</span></div>
       {queuedBots.map((d, i) => (
         <div className="quick-add-row" key={`${d.name}-${i}`}>
@@ -4358,13 +4409,13 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
         </span>
         <span className="quick-add-say">{!formError && lineupText([...savedToAdd.map((p) => p.display_name), ...newNames])}<span role="status">{formError && <span className="form-error">{formError}</span>}</span></span>
         <button type="button" className="ghost" onClick={() => { setQuickAdd(null); openNewForm(); }}>More options</button>
-        <button className="primary" type="submit" disabled={batchTotal === 0}>{batchLabel(batchTotal)}</button>
+        <button className="primary" type="submit" disabled={batchTotal === 0 || addingCrew || (remoteWorker && ownerProfiles === undefined)}>{batchLabel(batchTotal)}</button>
       </div>
     </form>
   );
   const quickAddButton = (where: "details", primary: boolean) => (
     <span className={`quick-add-wrap ${where}`}>
-      <button className={primary ? "primary" : "ghost"} disabled={!ready || !!membersBlocked || (availablePresets.length === 0 && availableProfiles.length === 0)} title={membersBlocked} aria-haspopup="dialog" aria-expanded={quickAdd === where} onClick={(e) => openQuickAdd(where, e.currentTarget)}>+ Add agent</button>
+      <button className={primary ? "primary" : "ghost"} disabled={!ready || !!membersBlocked || noAddChoices} title={membersBlocked} aria-haspopup="dialog" aria-expanded={quickAdd === where} onClick={(e) => openQuickAdd(where, e.currentTarget)}>+ Add agent</button>
       {quickAdd === where && quickAddMenu}
     </span>
   );
@@ -4557,7 +4608,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
           this seat an empty thread would have no way to add a bot back. */}
       {(participants.length > 0 || entries.length > 0) && (
         <span className="quick-add-wrap roster">
-          <button className="chip-add" onPointerDown={(event) => event.preventDefault()} disabled={!ready || chatReadOnly || !!membersBlocked || (talkOnly && !onChatAddBot)} aria-label="Add agent" title={membersBlocked ?? "Add agent"} aria-haspopup="dialog" aria-expanded={quickAdd === "dock"} onClick={(e) => { if (talkOnly) return onChatAddBot?.(); if (availablePresets.length === 0 && availableProfiles.length === 0) openNewForm(); else openQuickAdd("dock", e.currentTarget); }}>
+          <button className="chip-add" onPointerDown={(event) => event.preventDefault()} disabled={!ready || chatReadOnly || !!membersBlocked || (talkOnly && !onChatAddBot)} aria-label="Add agent" title={membersBlocked ?? "Add agent"} aria-haspopup="dialog" aria-expanded={quickAdd === "dock"} onClick={(e) => { if (talkOnly) return onChatAddBot?.(); if (noAddChoices) openNewForm(); else openQuickAdd("dock", e.currentTarget); }}>
             <PersonPlus /><span className="chip-add-label">Add agent</span>
           </button>
         </span>
@@ -4695,7 +4746,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
                   ? "Add two or more models, then ask them something. Each one sees the whole conversation."
                   : "Type a message below. Use @name to pick who answers, or @all for everyone."}
               </p>
-              {participants.length === 0 && <button className="primary" disabled={!ready || !!membersBlocked || (availablePresets.length === 0 && availableProfiles.length === 0)} title={membersBlocked} aria-haspopup="dialog" aria-expanded={quickAdd === "dock"} onClick={(e) => openQuickAdd("dock", e.currentTarget)}>+ Add agents</button>}
+              {participants.length === 0 && <button className="primary" disabled={!ready || !!membersBlocked || noAddChoices} title={membersBlocked} aria-haspopup="dialog" aria-expanded={quickAdd === "dock"} onClick={(e) => openQuickAdd("dock", e.currentTarget)}>+ Add agents</button>}
               {participants.length > 0 && <div className="example-rows" aria-label="Examples">
                 {exampleRows(participants).map((row) => (
                   <button key={row.text} type="button" className="example-row" onClick={() => insertExample(row.text)}>{row.label}</button>
