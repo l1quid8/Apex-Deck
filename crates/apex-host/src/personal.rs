@@ -1026,17 +1026,24 @@ impl PersonalAssistant {
         referenced.extend(self.events.iter().filter(|event|event.saved_reply.as_ref().is_some_and(|saved|!saved.delegations.is_empty())).map(|event|event.id.clone()));
         let stops:Vec<_>=self.events.iter().filter_map(|event|match &event.source {EventSource::Internal {what}=>what.strip_prefix("reply-stop:").filter(|source|referenced.contains(*source)).map(|_|event.id.clone()),_=>None}).collect();
         referenced.extend(stops);
-        controls::draft::keep_active_proofs(self, &mut referenced);
-        let settled = self.events.iter().filter(|e| !referenced.contains(&e.id) && matches!(e.state, EventState::Done | EventState::Failed)).count();
-        let mut extra = settled.saturating_sub(MAX_SETTLED_EVENTS);
-        self.events.retain(|e| {
-            if extra > 0 && !referenced.contains(&e.id) && matches!(e.state, EventState::Done | EventState::Failed) {
-                extra -= 1;
-                false
-            } else {
+        let mut slots = MAX_SETTLED_EVENTS;
+        let mut keep = Vec::with_capacity(self.events.len());
+        let mut next_human = None;
+        for event in self.events.iter().rev() {
+            let retained = if let Some((human, _)) = controls::draft::proof(event) {
+                next_human == Some(human)
+            } else if !matches!(event.state, EventState::Done | EventState::Failed) || referenced.contains(&event.id) {
                 true
-            }
-        });
+            } else if slots > 0 {
+                slots -= 1;
+                true
+            } else {
+                false
+            };
+            next_human = (retained && matches!(event.source, EventSource::Human { .. })).then_some(event.id.as_str());
+            keep.push(retained);
+        }
+        self.events.retain(|_| keep.pop().expect("one retention decision per event"));
     }
 
     /// After a restart: a claimed event goes back to be processed again, and
@@ -1795,6 +1802,84 @@ pub(crate) mod tests {
         edited.focused_thread_id = Some("changed".into());
         assert!(send("request",edited).is_err());
         assert_eq!(host.personal_get(&id).unwrap().events.len(),1);
+        drop(host);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn checked_draft_proof_lives_exactly_as_long_as_its_human_reply() {
+        let (host, root, id) = delivery_machine("draft-window");
+        let source = host.personal_send(&id, "mac:source", "Review the quote.").unwrap().event_id;
+        host.change_assistant(&id, |a| {
+            a.events.last_mut().unwrap().state = EventState::Done;
+            a.pending_handoffs.push(serde_json::from_value(serde_json::json!({
+                "id":"handoff", "revision":1, "sourceEventId":source, "originalRequest":"Review the quote.",
+                "brief":"Review the quote.", "missing":"confirm", "plan":"Review the quote",
+                "assistantId":a.id, "hostId":a.host_id
+            })).unwrap());
+            a.post("assistant", "chat", "Review the quote. Say go to start.".into(), None, Some(source), now());
+            Ok(())
+        }).unwrap();
+        let a = host.personal_get(&id).unwrap();
+        let input = controls::CheckedChatReply {
+            expected_host_id: a.host_id.clone(),
+            assistant_id: id.clone(),
+            request_id: "phone:go".into(),
+            text: "go".into(),
+            expected_after_event: a.counters.event,
+            expected_after_message: a.counters.message,
+            target: PersonalAssistantView::from(&a).chat_reply_target.unwrap(),
+        };
+        let human = host.personal_chat_reply_checked(input.clone()).unwrap().event_id;
+        let retry = || {
+            let receipt = host.personal_chat_reply_checked(input.clone()).unwrap();
+            assert!(receipt.duplicate);
+            assert_eq!(receipt.event_id, human);
+        };
+        let append = |a: &mut PersonalAssistant| {
+            a.counters.event += 1;
+            let mut event = a.events.last().unwrap().clone();
+            event.id = format!("pe-{}", a.counters.event);
+            event.request_id = format!("ordinary-{}", a.counters.event);
+            event.state = EventState::Done;
+            a.events.push(event);
+        };
+        host.change_assistant(&id, |a| {
+            for _ in 1..MAX_SETTLED_EVENTS { append(a); }
+            a.prune_events();
+            Ok(())
+        }).unwrap();
+        retry();
+        assert_eq!(host.personal_get(&id).unwrap().events.len(), MAX_SETTLED_EVENTS + 2);
+        host.change_assistant(&id, |a| {
+            a.events.iter_mut().find(|e| e.id == human).unwrap().state = EventState::Done;
+            a.pending_handoffs.clear();
+            a.prune_events();
+            Ok(())
+        }).unwrap();
+        retry();
+        assert_eq!(host.personal_get(&id).unwrap().events.len(), MAX_SETTLED_EVENTS + 1);
+        assert!(host.personal_send(&id, &input.request_id, &input.text).is_err());
+        host.change_assistant(&id, |a| {
+            a.tasks.push(serde_json::from_value(serde_json::json!({
+                "id":"pt-1", "goal":"Review", "completionCriteria":[], "targetHost":"original",
+                "status":"cancelled", "fromEvent":human, "maxAttempts":3, "createdAt":0, "updatedAt":0, "deletedAt":1
+            })).unwrap());
+            append(a);
+            a.prune_events();
+            Ok(())
+        }).unwrap();
+        retry();
+        assert_eq!(host.personal_get(&id).unwrap().events.len(), MAX_SETTLED_EVENTS + 2);
+        host.change_assistant(&id, |a| {
+            a.tasks.clear();
+            a.prune_events();
+            Ok(())
+        }).unwrap();
+        let kept = host.personal_get(&id).unwrap();
+        assert_eq!(kept.events.len(), MAX_SETTLED_EVENTS);
+        assert!(kept.events.iter().all(|e| e.request_id.starts_with("ordinary-")));
+        assert!(host.personal_chat_reply_checked(input).unwrap_err().contains("Review"));
         drop(host);
         std::fs::remove_dir_all(root).unwrap();
     }

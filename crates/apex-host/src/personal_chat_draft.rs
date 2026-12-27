@@ -134,27 +134,22 @@ pub(crate) fn unbound(a: &PersonalAssistant, source: &EventSource) -> Option<&'s
         .then_some("That reply wasn’t tied to a handoff, so I didn’t apply it.")
 }
 
-fn receipt<'a>(a: &'a PersonalAssistant, event: &PersonalEvent) -> Option<&'a str> {
-    let id = format!("{PREFIX}{}", event.id);
-    let saved = a
-        .events
-        .iter()
-        .find(|e| e.request_id == id && e.state == EventState::Done)?;
-    let EventSource::Internal { what } = &saved.source else {
+pub(in crate::personal) fn proof(event: &PersonalEvent) -> Option<(&str, &str)> {
+    let human = event.request_id.strip_prefix(PREFIX)?;
+    if event.state != EventState::Done {
+        return None;
+    }
+    let EventSource::Internal { what } = &event.source else {
         return None;
     };
-    what.strip_prefix("draft:")
+    Some((human, what.strip_prefix("draft:")?))
 }
 
-pub(crate) fn keep_active_proofs(a: &PersonalAssistant, retained: &mut std::collections::BTreeSet<String>) {
-    for pair in a.events.windows(2) {
-        let [proof, human] = pair else { continue };
-        if proof.request_id.strip_prefix(PREFIX) == Some(human.id.as_str())
-            && !matches!(human.state, EventState::Done | EventState::Failed)
-        {
-            retained.insert(proof.id.clone());
-        }
-    }
+fn receipt<'a>(a: &'a PersonalAssistant, event: &PersonalEvent) -> Option<&'a str> {
+    a.events.iter().find_map(|candidate| {
+        let (human, fingerprint) = proof(candidate)?;
+        (human == event.id).then_some(fingerprint)
+    })
 }
 
 pub(crate) fn same_reply(a: &PersonalAssistant, event: &PersonalEvent, input: Option<&CheckedChatReply>) -> bool {
