@@ -365,15 +365,17 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
           f.flushSync(f.render);
           await frame();
           const notice=document.querySelector('.al-home-toast .al-toast-box[data-problem]');
+          const [model,access]=document.querySelectorAll('.al-pill > span');
           const status={writes,notice:!!notice,undo:!!notice?.querySelector('.al-toast-undo'),
-            saved:f.personal.assistant.profile.access,shown:document.querySelector('.al-pill span:last-of-type').textContent};
+            saved:f.personal.assistant.profile.access,shown:access.textContent,
+            separated:access.getBoundingClientRect().left-model.getBoundingClientRect().right>=8};
           Object.assign(f.personal,{assistant:saved,home:undefined,configureWorkspace:undefined});
           f.online=false;
           f.flushSync(f.render);
           await frame();
           return status;
         });
-        assert.deepEqual(saving,{writes:['read'],notice:true,undo:false,saved:'read',shown:'Read only'},'an interrupted setting prompts a check and never replays the queued change');
+        assert.deepEqual(saving,{writes:['read'],notice:true,undo:false,saved:'read',shown:'Read only',separated:true},'an interrupted setting prompts a check and never replays the queued change');
 
         // Landscape Alfred + menu stays inside the viewport, clear of the header, and does not raise the keyboard on tap.
         await resize(874,402);
