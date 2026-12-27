@@ -60,6 +60,8 @@ import { ApexAgentSources } from "../ApexAgentSources";
 import { ApexAgentAll } from "../ApexAgentAll";
 import "../apex-agent-dock.css";
 import { PhoneAssistantEditor, PhoneAssistantRoster, type EditorTarget } from "./PhoneAssistantRoster";
+import { PairedAlfred, UnavailableAlfred } from "../alfred/SharedAlfred";
+import { sameAssistant } from "../alfred/sharedOwner";
 import { usePersonalAssistants } from "../usePersonalAssistants.ts";
 import { PhoneTasks } from "./PhoneTasks";
 import { formatAppBuildLine, formatDevServerLine } from "./buildSummary";
@@ -587,6 +589,8 @@ export function PhoneApp() {
   };
   const [machines, setMachines] = useState<Machine[]>(() => loadMachines(typeof localStorage === "undefined" ? null : localStorage.getItem(machinesKey())));
   const [hosts, setHosts] = useState<PhoneHost[]>([]);
+  const [pairedEndpoint, setPairedEndpoint] = useState<string | null>(null);
+  const pairedRoute = pairedEndpoint && machines.find(m => isPaired(m) && m.hostEndpointId === pairedEndpoint)?.id;
   const plugin = useMemo(() => remotePlugin(), []);
   /** One Automatic setup for this launch. The old Direct only key is deleted, not read. */
   const automaticReady = useRef<Promise<void> | null>(null);
@@ -620,6 +624,7 @@ export function PhoneApp() {
       return { done, cancel() { stopped = true; attempt?.cancel(); settle.reject(new Error("Setup was stopped.")); } };
     },
     save(paired, request, os) {
+      setPairedEndpoint(paired.hostEndpointId);
       setMachines((list) => {
         const made: PairedMachine = { ...identityFor(list, { name: request.label || paired.name, host: paired.hostEndpointId, os }), transport: "iroh", hostEndpointId: paired.hostEndpointId, addrs: paired.addrs, pairedAt: Date.now(), setup: { host: request.host, port: request.port, user: request.user, kept: request.keep, ...(request.channel ? { channel: request.channel } : {}) } };
         try { return withPairedMachine(list, made); } catch (error) { setNotice(words(error)); return list; }
@@ -1487,6 +1492,7 @@ export function PhoneApp() {
     },
   });
   const personal = personalCollection.pendingLane() ?? (personalCollection.selected ? personalCollection.lane(personalCollection.selected) : personalCollection.emptyLane());
+  const sharedUnavailable = !personal && sameAssistant(personalCollection.selected, personalCollection.shared?.ref);
   const setupHomes = personalCollection.hosts.flatMap(home => {
     if (home.state !== "empty" || !home.hostId) return [];
     const host = phoneHost(home.routeHostId);
@@ -4464,7 +4470,9 @@ export function PhoneApp() {
             {questionLink && !linkedWorkerHost && <div className="ph-question-route" role="status">
               Connecting to the worker thread… <button type="button" onClick={() => setQuestionLink(null)}>Dismiss</button>
             </div>}
-            {showAlfredConversation ? <ApexAgentAll
+            {sharedUnavailable ? <UnavailableAlfred collection={personalCollection}
+              onOpen={ref => { personalCollection.select(ref); openAlfred(); }} onClose={() => setTab("agents")} />
+            : showAlfredConversation ? <ApexAgentAll
               thinkingIndicator={thinkingIndicator}
               onAlfredThread={openAlfredThread} onAlfredSettings={openAlfredEditor}
               phone phoneTab phoneCovered={covered} phoneVoiceBusy={Boolean(activeCall)} key={personal?.draftKey ?? 'legacy'} draftKey={personal?.draftKey} assistantAvatar={alfredAvatar}
@@ -4902,7 +4910,9 @@ export function PhoneApp() {
             onUnpair={(id) => {
               const gone = machines.find((machine) => machine.id === id);
               const reachedAs = phoneHost(id)?.connection.get().status;
-              discardAlfredTextDraftsForMachine(id, reachedAs?.kind === "connected" ? reachedAs.hostId : undefined);
+              const owners = discardAlfredTextDraftsForMachine(id, reachedAs?.kind === "connected" ? reachedAs.hostId : undefined);
+              personalCollection.forgetRoute(id, owners);
+              if (pairedRoute === id) setPairedEndpoint(null);
               if (gone && isPaired(gone) && gone.setup) {
                 if (gone.setup.kept) void ssh?.forget(signInId(gone.setup)).catch(() => {});
                 try {
@@ -5149,11 +5159,13 @@ export function PhoneApp() {
             onBack={() => setAssistantWorkspaceId(null)}
             onClose={() => setAssistantWorkspaceId(null)}
           /></div>)}
+        {pairedRoute && <PairedAlfred collection={personalCollection} routeId={pairedRoute} onOpen={openAlfred} onClose={() => setPairedEndpoint(null)} />}
         {pairing && plugin && (
           <Sheet title={`Pair ${pairing.name}`} onClose={() => endLink("cancelled")}>
             <PairSheet key={pairing.attempt} plugin={plugin} link={pairing.link} label={deviceLabel} ready={ready} onFailed={() => settle("failed", false)} onClose={(why) => endLink(why === "failed" ? "failed" : "cancelled")} onPaired={(paired) => {
               const made: PairedMachine = { id: pairing.id, name: pairing.name, kind: pairing.kind, transport: "iroh", hostEndpointId: paired.hostEndpointId, addrs: paired.addrs, pairedAt: Date.now() };
               setMachines((list) => { try { return withPairedMachine(list, made); } catch (error) { setNotice(words(error)); return list; } });
+              setPairedEndpoint(paired.hostEndpointId);
               settle("paired", false);
             }} />
           </Sheet>

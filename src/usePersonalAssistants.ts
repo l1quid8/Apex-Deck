@@ -1,3 +1,4 @@
+import { loadSharedOwner, saveSharedOwner, sameAssistant, type DeviceStorage, type SharedOwner } from "./alfred/sharedOwner.ts";
 import { isPushAvailable, phonePlatform } from "./phone/capabilities.ts";
 import { readAlfredQuestion, readNotificationChoice } from "./phone/alfredQuestion.ts";
 import { stageDesignContext, type CapturedDesign } from "./designContext.ts";
@@ -39,9 +40,10 @@ export type PersonalAssistantsOptions = {
   viewContext?: (routeHostId: string, hostId: string, owner: AssistantRef) => PersonalViewContext | undefined;
   currentThread?: (routeHostId: string, hostId: string, owner: AssistantRef) => PersonalLane["currentThread"];
   storage?: Pick<Storage, "getItem" | "setItem">;
+  deviceStorage?: DeviceStorage;
 };
 export type PersonalAssistantSummary = {
-  ref: AssistantRef; name: string; hostName: string; look?: AssistantLook;
+  ref: AssistantRef; name: string; hostName: string; look?: AssistantLook; shared?: boolean;
   offline: boolean; revision: number; archivedAt?:number; lastSeen: number; legacy?: PersonalAssistantRecord["legacy"];
   paused: boolean; personalTasks: PersonalTask[]; taskManagerTodos?: PersonalTodo[]; schedules?: PersonalAssistantRecord["schedules"]; projects: AssistantProjectBinding[];
   /** Its service is this Mac's, so restarting that service stops its work. */
@@ -73,6 +75,7 @@ export class PersonalAssistantsCollection {
   private hosts = new Map<string, HostState>();
   private selected: AssistantRef | null = null;
   private saved: AssistantRef | null = null;
+  private shared: SharedOwner | null;
   private pendingNotification: AssistantRef | null = null;
   private pendingAfter = 0;
   private listeners = new Set<() => void>();
@@ -87,6 +90,8 @@ export class PersonalAssistantsCollection {
 
   constructor(options: PersonalAssistantsOptions) {
     this.options = options;
+    this.shared = loadSharedOwner(options.deviceStorage);
+    this.selected = this.shared?.ref ?? null;
     try {
       const value = this.storage()?.getItem(selectionKey);
       if (value) { const ref = JSON.parse(value); assistantIdentityKey(ref); this.saved = ref; }
@@ -100,7 +105,7 @@ export class PersonalAssistantsCollection {
     // Keep freshness timestamps for offline displays, but don't wake the entire
     // desktop for a heartbeat. newerAssistant gates content on these revisions.
     const key = JSON.stringify([
-      this.selected, this.pendingNotification, this.localHostId,
+      this.selected, this.shared, this.pendingNotification, this.localHostId,
       [...this.hosts.values()].map(h => [h.routeHostId, h.hostId, h.name, h.state, h.problem]),
       [...this.rows.values()].map(row => [row.epoch, row.assistant.revision,
         row.assistant.taskLifecycleSnapshotRevision, this.offline(row)]),
@@ -109,7 +114,22 @@ export class PersonalAssistantsCollection {
     this.published = key;
     for (const listener of this.listeners) listener();
   }
+  private clearShared() {
+    try { saveSharedOwner(null, this.options.deviceStorage); } catch {}
+    this.shared = null;
+  }
   private choose() {
+    if (this.shared) {
+      const pinned = this.rows.get(assistantIdentityKey(this.shared.ref));
+      if (pinned?.assistant.archivedAt != null) this.clearShared();
+      else if (pinned && !this.offline(pinned)) {
+        const name = pinned.assistant.name, hostName = this.hosts.get(pinned.routeHostId)?.name ?? pinned.routeHostId;
+        if (this.shared.routeId !== pinned.routeHostId || this.shared.name !== name || this.shared.hostName !== hostName) {
+          this.shared = { ref: { ...pinned.ref }, name, hostName, routeId: pinned.routeHostId };
+          try { saveSharedOwner(this.shared, this.options.deviceStorage); } catch {}
+        }
+      }
+    }
     if (this.pendingNotification) {
       const pending = this.rows.get(assistantIdentityKey(this.pendingNotification));
       if (pending?.assistant.archivedAt!=null) { this.pendingNotification=null; }
@@ -122,13 +142,42 @@ export class PersonalAssistantsCollection {
       }
     }
     if (this.selected && this.rows.get(assistantIdentityKey(this.selected))?.assistant.archivedAt==null && this.rows.has(assistantIdentityKey(this.selected))) return;
+    if (this.shared) { this.selected = this.shared.ref; return; }
     const desired = this.saved && this.rows.get(assistantIdentityKey(this.saved));
     this.selected = (desired?.assistant.archivedAt==null?desired?.ref:undefined) ?? [...this.rows.values()].find(row=>row.assistant.archivedAt==null)?.ref ?? null;
     if (this.selected) this.persist(this.selected);
   }
   private persist(ref: AssistantRef) { this.saved = { ...ref }; try { this.storage()?.setItem(selectionKey, JSON.stringify(ref)); } catch { /* Optional session persistence. */ } }
+  forgetRoute = (routeId: string, knownOwners: readonly string[] = []) => {
+    this.polls.set(routeId, (this.polls.get(routeId) ?? 0) + 1);
+    if (this.shared) {
+      const other = [...this.hosts.values()].some(h => h.routeHostId !== routeId && h.hostId === this.shared?.ref.hostId
+        && this.options.hosts.some(candidate => candidate.id === h.routeHostId));
+      if (!other && (this.shared.routeId === routeId || knownOwners.includes(this.shared.ref.hostId))) this.clearShared();
+    }
+    if (this.pendingNotification && knownOwners.includes(this.pendingNotification.hostId)) this.pendingNotification = null;
+    this.hosts.delete(routeId);
+    for (const [key, row] of this.rows) {
+      if (row.routeHostId === routeId || (knownOwners.includes(row.ref.hostId) && !this.options.hosts.some(h => h.id === row.routeHostId))) this.rows.delete(key);
+    }
+    this.choose();
+    this.emit();
+  };
+  unshare = (ref: AssistantRef) => {
+    if (!sameAssistant(ref, this.shared?.ref)) throw new Error("The default assistant has changed. Reopen its settings.");
+    saveSharedOwner(null, this.options.deviceStorage);
+    this.shared = null;
+    this.choose();
+    this.emit();
+  };
   select = (ref: AssistantRef) => {
     const row = this.rows.get(assistantIdentityKey(ref));
+    if (!row && sameAssistant(ref, this.shared?.ref)) {
+      this.selected = { ...ref };
+      this.pendingNotification = null;
+      this.emit();
+      return;
+    }
     if (!row || row.assistant.archivedAt!=null) throw new Error("That assistant is removed. Restore it from Archived assistants first.");
     this.pendingNotification = null; this.selected = { ...row.ref }; this.persist(this.selected); this.emit();
   };
@@ -140,14 +189,23 @@ export class PersonalAssistantsCollection {
     } catch { return true; }
   }
   private summary(row:Row):PersonalAssistantSummary { return {ref:{...row.ref},name:row.assistant.name,legacy:row.assistant.legacy,look:row.assistant.look,revision:row.assistant.revision,archivedAt:row.assistant.archivedAt,hostName:this.hosts.get(row.routeHostId)?.name??row.routeHostId,offline:this.offline(row),paused:!!row.assistant.paused,personalTasks:row.assistant.tasks,taskManagerTodos:row.assistant.taskManagerTodos,schedules:row.assistant.schedules,projects:row.assistant.projects??[],onThisMac:this.options.hosts.some(h=>h.id===row.routeHostId&&!h.remote),events:row.assistant.events??[],lastSeen:row.lastSeen}; }
-  snapshot = () => ({
-    assistants: [...this.rows.values()].filter(row=>row.assistant.archivedAt==null).map(row=>this.summary(row)),
-    archivedAssistants: [...this.rows.values()].filter(row=>row.assistant.archivedAt!=null).map(row=>this.summary(row)),
-    selected: this.selected ? { ...this.selected } : null,
-    hosts: [...this.hosts.values()],
-    /** This Mac's host id once its service has answered; an assistant elsewhere runs commands here under it. */
-    localHostId: this.localHostId,
-  });
+  snapshot = () => {
+    const assistants = [...this.rows.values()].filter(row => row.assistant.archivedAt == null).map(row => this.summary(row));
+    const shared = this.shared && { ...this.shared, ref: { ...this.shared.ref } };
+    const roster = assistants.map(row => ({ ...row, shared: sameAssistant(shared?.ref, row.ref) }));
+    if (shared && !roster.some(row => row.shared)) {
+      roster.unshift({ ref: shared.ref, name: shared.name, hostName: shared.hostName, shared: true,
+        offline: true, revision: 0, lastSeen: 0, paused: false, onThisMac: false,
+        personalTasks: [], projects: [], events: [] });
+    }
+    return {
+      assistants, shared, roster,
+      archivedAssistants: [...this.rows.values()].filter(row => row.assistant.archivedAt != null).map(row => this.summary(row)),
+      selected: this.selected ? { ...this.selected } : null,
+      hosts: [...this.hosts.values()],
+      localHostId: this.localHostId,
+    };
+  };
   /** Only authenticated welcome identity can bind a transport alias such as `local`. */
   private owner(route: Backend): string {
     const status = route.host?.connection.get().status;
@@ -274,6 +332,20 @@ export class PersonalAssistantsCollection {
     return {
       ref: { ...row.ref }, routeHostId: row.routeHostId, draftKey: key, attachmentKey: key,
       currentThread: permittedThread && currentThread ? {...currentThread,project:currentThread.project && {...currentThread.project}} : undefined,
+      shared: route.supports?.("alfred_home_v1") ? {
+        enabled: sameAssistant(row.ref, this.shared?.ref),
+        set: enabled => {
+          if (!enabled) return this.unshare(row.ref);
+          need();
+          if (!route.supports?.("alfred_home_v1")) throw new Error("Update Deck on this machine first.");
+          const current = this.rows.get(key)!;
+          const shared = { ref: { ...current.ref }, name: current.assistant.name, routeId: current.routeHostId,
+            hostName: this.hosts.get(current.routeHostId)?.name ?? current.routeHostId };
+          saveSharedOwner(shared, this.options.deviceStorage);
+          this.shared = shared;
+          this.select(current.ref);
+        },
+      } : undefined,
       name: row.assistant.name, assistant: row.assistant, hostName: this.hosts.get(row.routeHostId)?.name ?? row.routeHostId, offline: this.offline(row), problem: this.hosts.get(row.routeHostId)?.problem,
       designRoute: route.supports?.("design_context_v1") && route.supports?.("assistant_live_context_v1") ? row.routeHostId : undefined,
       send: async (text, design) => after("personal_send", { requestId: request(), text, ...await sendContext(design) }),
@@ -581,5 +653,5 @@ export function usePersonalAssistants(options: PersonalAssistantsOptions) {
     pushStarted.current = true;
     void plugin.requestPermissions().then(permission => permission.receive === "granted" ? plugin.register() : undefined).catch(error => console.warn(`Notifications: ${message(error)}`));
   }, [options.device, snapshot.assistants.length]);
-  return { ...snapshot, select: collection.select, lane: collection.lane, refresh: collection.refresh, create: collection.create, restoreAssistant: collection.restoreAssistant, emptyLane: collection.emptyLane, pendingLane: collection.pendingLane };
+  return { ...snapshot, forgetRoute: collection.forgetRoute, unshare: collection.unshare, select: collection.select, lane: collection.lane, refresh: collection.refresh, create: collection.create, restoreAssistant: collection.restoreAssistant, emptyLane: collection.emptyLane, pendingLane: collection.pendingLane };
 }

@@ -29,14 +29,14 @@ export function PhoneAssistantRoster({ collection, hosts, onOpen, onThread }: {
   return <>
     <div className="ph-section">Your assistants</div>
     <div className="ph-list">
-      {collection.assistants.map(row => {
+      {collection.roster.map(row => {
         const home = collection.hosts.find(h => h.hostId === row.ref.hostId);
         const waiting = row.personalTasks.filter(t => t.status === "needsYou" && t.decision?.status === "open").length;
         const unseen = collection.lane(row.ref)?.assistant?.notices?.filter(n => n.deliveredAt && !n.seenAt).length ?? 0;
         const needed = waiting + unseen;
         return <div className="ph-assistant-row" key={assistantIdentityKey(row.ref)}>
-          <button type="button" className="ph-srow" disabled={row.offline} onClick={() => open(row.ref)}>
-            <span className="ph-grow"><strong>{row.name}</strong><small>{row.hostName} · {row.offline ? "Offline" : needed ? `${needed} waiting for you` : "Open conversation"}</small></span><ChevronRight size={15}/>
+          <button type="button" className="ph-srow" disabled={row.offline && !row.shared} onClick={() => open(row.ref)}>
+            <span className="ph-grow"><strong>{row.name}</strong><small>{row.hostName} · {row.shared && "Default · "}{row.offline ? "Offline" : needed ? `${needed} waiting for you` : "Open conversation"}</small></span><ChevronRight size={15}/>
           </button>
           {home && <button type="button" className="ph-assistant-settings" aria-label={`${row.name} settings on ${row.hostName}`} disabled={row.offline} onClick={() => setTarget({ routeId: home.routeHostId, hostId: row.ref.hostId, assistant: row.ref })}><Settings size={17}/></button>}
         </div>;

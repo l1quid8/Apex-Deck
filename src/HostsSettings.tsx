@@ -12,7 +12,9 @@ import { DOT_WORDS, hostLine } from "./hostFacts.ts";
 
 const time = (at: number) => new Date(at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 
-export function HostsSettings({ backend, hosts }: { backend: Backend; hosts: HostsApi }) {
+export function HostsSettings({ backend, hosts, onHostsChanged }: {
+  backend: Backend; hosts: HostsApi; onHostsChanged?: (list: HostEntry[], removedId?: string) => void;
+}) {
   const [list, setList] = useState<HostEntry[]>([]);
   /** The add or edit window, when one is open. */
   const [dialog, setDialog] = useState<ConnectionMode | null>(null);
@@ -30,7 +32,7 @@ export function HostsSettings({ backend, hosts }: { backend: Backend; hosts: Hos
       action: "Remove",
       onConfirm: () => {
         setAsking(null);
-        hosts.remove(host.id).then(setList, (error) => setProblem({ hostId: host.id, words: words(error) }));
+        hosts.remove(host.id).then(next => { setList(next); onHostsChanged?.(next, host.id); }, (error) => setProblem({ hostId: host.id, words: words(error) }));
       },
     });
   };
@@ -57,7 +59,7 @@ export function HostsSettings({ backend, hosts }: { backend: Backend; hosts: Hos
         </div>
       )}
     </div>
-    {dialog && <ConnectionDialog mode={dialog} hosts={list} api={hosts} onClose={() => setDialog(null)} onSaved={(next) => { setList(next); setDialog(null); }} />}
+    {dialog && <ConnectionDialog mode={dialog} hosts={list} api={hosts} onClose={() => setDialog(null)} onSaved={(next) => { setList(next); setDialog(null); onHostsChanged?.(next); }} />}
     {asking && <ConfirmDialog question={asking} onCancel={() => setAsking(null)} />}
   </>);
 }

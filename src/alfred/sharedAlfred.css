@@ -1,0 +1,25 @@
+.al-shared-choice, .al-shared-picker, .al-shared-unavailable {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.al-shared-picker, .al-shared-unavailable { gap: 16px; font-size: 14px; }
+.al-shared-unavailable { max-width: 32rem; padding: 24px; margin: auto; max-height: 100%; overflow: auto; }
+.al-shared-picker .al-shared-choice { padding-bottom: 16px; border-bottom: 1px solid var(--line); }
+.al-shared-choice > span, .al-shared-id, .al-shared-unavailable > span { color: var(--muted); }
+.al-shared-id { font-size: .92em; max-width: 100%; }
+.al-shared-id summary { cursor: pointer; }
+.al-shared-id span { display: block; padding-top: 6px; }
+.al-shared-id code { user-select: text; -webkit-user-select: text; }
+:is(.al-shared-choice, .al-shared-picker, .al-shared-unavailable) > button {
+  color: var(--text); border: 1px solid var(--line); border-radius: 8px; background: transparent;
+  padding: 8px 12px; max-width: 100%; text-align: left; font: inherit; cursor: pointer;
+}
+:is(.al-shared-choice, .al-shared-picker, .al-shared-unavailable) > button:hover { background: color-mix(in srgb, currentColor 6%, transparent); }
+.ph-app :is(.al-shared-choice, .al-shared-picker, .al-shared-unavailable) > button { min-height: 44px; }
+:is(.al-shared-choice, .al-shared-unavailable) > [role="alert"] { color: var(--danger, #e76767); }

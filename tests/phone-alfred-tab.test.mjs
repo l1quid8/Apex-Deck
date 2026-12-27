@@ -88,6 +88,10 @@ const fixture = `<meta name="viewport" content="width=device-width,initial-scale
   const params = new URLSearchParams(location.search);
   const second = { ...backup, id: 'studio', name: 'Studio Mac', url: 'ws://studio' };
   if (params.has('setup')) replies.personal_list = [];
+  if (params.has('shared')) {
+    replies.hello.capabilities.push('alfred_home_v1');
+    if (params.has('away')) second.url = 'ws://unreachable';
+  }
   window.WebSocket = class extends EventTarget {
     constructor(url) {
       super();
@@ -117,7 +121,10 @@ const fixture = `<meta name="viewport" content="width=device-width,initial-scale
         replies.personal_steps = {by:'alfred',seq:1,todo:[],dropped:0,steps:[{key:'assistant-model-request',kind:'other',label:'Generate reply',detail:'',status:'done',parent:null,folder:null,output:null,exit_code:null,duration_ms:null}]};
       }
       const respond = () => this.dispatchEvent(new MessageEvent('message', {
-        data: JSON.stringify({ id, ok: cmd === 'hello' && this.studio ? { ...replies.hello, host_id: 'studio-host' } : cmd === 'personal_pause' ? { assistant } : replies[cmd] ?? null }),
+        data: JSON.stringify({ id, ok: cmd === 'hello' && this.studio ? { ...replies.hello, host_id: 'studio-host' }
+          : cmd === 'personal_list' && this.studio && params.has('shared')
+            ? [{ ...assistant, hostId: 'studio-host', messages: [{ ...assistant.messages[0], text: 'Studio only.' }] }]
+          : cmd === 'personal_pause' ? { assistant } : replies[cmd] ?? null }),
       }));
       if (cmd === "room_state" && window.deferSnapshot) window.releaseSnapshot = () => { window.deferSnapshot = false; respond(); };
       else if (cmd === "room_answer" && window.deferAnswer) window.releaseAnswer = () => { window.deferAnswer = false; respond(); };
@@ -484,6 +491,28 @@ async function scenario(url) {
     await wait(() => [...document.querySelectorAll('button')].some(button => button.textContent === 'Pair a machine'));
     await run(() => [...document.querySelectorAll('button')].find(button => button.textContent === 'Pair a machine').click());
     await wait(() => document.querySelector('[aria-label="Back to Alfred"]'));
+    await win.loadURL(url + '?shared&multi');
+    await wait(() => document.querySelector('.ph-tabs [aria-label="Alfred"]'));
+    await openFromMore('Agents');
+    await wait(() => document.querySelector('[aria-label="Alfred settings on Studio Mac"]'));
+    await run(() => document.querySelector('[aria-label="Alfred settings on Studio Mac"]').click());
+    await wait(() => document.querySelector('.al-shared-choice button'));
+    assert.deepEqual(await run(() => [...document.querySelectorAll('.al-shared-choice code')].map(el => el.textContent)), ['studio-host','alfred']);
+    await run(() => document.querySelector('.al-shared-choice button').click());
+    await wait(() => document.querySelector('.al-shared-choice button')?.textContent === 'Stop using as default');
+    await win.loadURL(url + '?shared&multi&away');
+    await wait(() => document.querySelector('.ph-tabs [aria-label="Alfred"]'));
+    await run(() => document.querySelector('.ph-tabs [aria-label="Alfred"]').click());
+    await wait(() => document.querySelector('.al-shared-unavailable')?.innerText.includes('Open Alfred on Test Mac'));
+    assert.match(await run(() => document.querySelector('.al-shared-unavailable').innerText), /Alfred · Studio Mac/);
+    assert.equal(await run(() => !!document.querySelector('[aria-label="Message Alfred"]')), false);
+    await run(() => [...document.querySelectorAll('.al-shared-unavailable button')].find(b => b.innerText === 'Open Alfred on Test Mac').click());
+    await wait(() => document.querySelector('.ph-alfred')?.innerText.includes('Good morning.'));
+    await win.loadURL(url + '?shared&multi');
+    await wait(() => document.querySelector('.ph-tabs [aria-label="Alfred"]'));
+    await run(() => document.querySelector('.ph-tabs [aria-label="Alfred"]').click());
+    await wait(() => document.querySelector('.ph-alfred')?.innerText.includes('Studio only.'));
+    assert.equal(await run(() => document.querySelector('.ph-alfred').innerText.includes('Good morning.')), false);
     app.exit(0);
   } catch (error) {
     console.error(error);
