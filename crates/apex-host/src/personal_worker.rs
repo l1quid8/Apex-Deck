@@ -1565,11 +1565,19 @@ impl Host {
             let is_human = matches!(event.source, EventSource::Human { .. });
             event.state=EventState::Done;event.error=None;
             let at=now();
-            if recovered_control {a.post("system","update","The worker is still waiting. Use its explicit Stop or Continue control.".into(),None,Some(event_id.into()),at);}
+            let control_notice = "I didn’t send that instruction to the worker. Check the original project conversation for the latest update.";
             if prepared.cost.purpose!="handoff" {a.add_cost(prepared.cost.clone());}
             // A host line in place of the reply keeps what was left out of it.
             let noted=|line:String|if prepared.dropped_notice.is_empty() {line} else {format!("{}\n\n{line}",prepared.dropped_notice)};
             let text=if failures.is_empty() {prepared.reply.clone()} else if admitted.is_empty() {noted(failures.join("\n"))} else {format!("{}\n{}",prepared.reply,failures.join("\n"))};
+            let text=if !recovered_control {
+                text
+            } else if prepared.delegations.is_empty() && prepared.step_count.is_none() && !prepared.screen && !prepared.read_outside {
+                noted(control_notice.into())
+            } else {
+                let original = if text.starts_with(&prepared.dropped_notice) { text } else { noted(text) };
+                format!("{control_notice}\n\nMy earlier draft may be out of date.\n{original}")
+            };
             // The publication referenced by gates always has a real message id.
             let text=if text.trim().is_empty() {"The project work is ready.".into()} else {text};
             // The model wrote its reply expecting the task to start. If the app
@@ -1627,13 +1635,13 @@ impl Host {
             let schedule_asks=a.schedules[schedules_before..].iter().any(|s|s.status==ScheduleStatus::Proposed);
             if prepared.needs_ok && (command_asks || schedule_asks) {
                 let lead=match (command_asks,schedule_asks) {
-                    (true,true)=>"These need your OK first, in the requests below. The schedule is also under Notifications.",
-                    (true,false)=>"This needs your OK first, in the request below.",
-                    _=>"This needs your OK first, in the request below or under Notifications.",
+                    (true,true)=>"I need separate approvals for this step and the schedule.",
+                    (true,false)=>"I need your approval before I do that.",
+                    _=>"I need your approval before setting up this schedule.",
                 };
                 if let Some(message)=a.messages.iter_mut().find(|m|m.id==message_id) {
                     // A refused command keeps its line; the schedule beside it still waits.
-                    if refused.is_some() {message.text.push_str(" The schedule needs your OK first, in the request below or under Notifications.");}
+                    if refused.is_some() || recovered_control {message.text.push(' ');message.text.push_str(lead);}
                     else {message.text=format!("{}\n\n{}",format!("{lead} {}",prepared.dropped_notice).trim_end(),prepared.waiting_reply).trim_end().to_owned();}
                 }
             }

@@ -3569,6 +3569,42 @@ fn delegated_report_publish_fixture(f: &Fixture) -> crate::assistant_tasks::Assi
     task
 }
 
+#[tokio::test]
+async fn recovered_worker_controls_never_claim_an_outcome_or_offer_a_missing_control() {
+    let mut f = Fixture::new();
+    let task = delegated_report_publish_fixture(&f);
+    let task = f.host.assistant_tasks.bind_execution(&task.id, task.revision, &task.owner, THREAD.into(), task.mode, None).unwrap();
+    let fake = Fake::new(true);
+    let notice = "I didn’t send that instruction to the worker. Check the original project conversation for the latest update.";
+    for (request, tool, text, steps) in [("stop", "room.stop", "The worker stopped.", None), ("resume", "room.resume", "I finished the lookup.", Some(1))] {
+        let sent = f.host.personal_send(&f.id, request, "Check the worker").unwrap();
+        let mut saved = saved_reply_fixture(text);
+        saved.helpers.clear();
+        saved.remember.clear();
+        saved.proposed_schedule = None;
+        saved.step_count = steps;
+        if steps.is_some() { saved.dropped_notice = "The other action did not start.".into(); }
+        saved.proposed_task = Some(serde_json::json!({"tool":tool,"argv":[THREAD,"jigga"]}));
+        f.host.change_assistant(&f.id, |a| {
+            let event = a.events.iter_mut().find(|e| e.id == sent.event_id).unwrap();
+            event.state = EventState::Processing;
+            event.saved_reply = Some(saved.clone());
+            Ok(())
+        }).unwrap();
+        f.restart();
+        for _ in 0..2 {
+            f.host.recover_saved_reply(&fake.tools(), &f.id, &sent.event_id, "Check the worker", saved.clone(), context::Seen::default()).unwrap();
+        }
+        let a = f.get();
+        let lines: Vec<_> = a.messages.iter().filter(|m| m.event_id.as_ref() == Some(&sent.event_id) && m.role != "human").map(|m| m.text.as_str()).collect();
+        let expected = if steps.is_some() { format!("{notice}\n\nMy earlier draft may be out of date.\nThe other action did not start.\n\n{text}") } else { notice.to_owned() };
+        assert_eq!(lines, vec![expected.as_str()]);
+        assert!(a.tasks.is_empty());
+        assert_eq!(f.host.assistant_tasks.get(&task.id).unwrap().as_ref(), Some(&task));
+        assert_eq!(fake.runs(), 0);
+    }
+}
+
 async fn delegated_report_publish_after_change(change: &str) {
     use crate::assistant_tasks::TaskStatus as DelegatedStatus;
     let f=Fixture::new();
@@ -5991,7 +6027,7 @@ async fn a_command_after_a_lookup_and_older_outside_text_waits_for_an_ok() {
         assert_eq!(f.task().decision.unwrap().status, DecisionStatus::Open);
         assert_eq!(fake.runs(), 0);
         assert!(f.get().messages.iter().any(|m| m.kind == "approval"));
-        assert_eq!(last_chat(&f), "This needs your OK first, in the request below.\n\nMy original reply:\nRunning it now.", "restarted={restarted}");
+        assert_eq!(last_chat(&f), "I need your approval before I do that.\n\nMy original reply:\nRunning it now.", "restarted={restarted}");
     }
     assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 2, "recovery makes no model call");
     let decision = f.task().decision.unwrap();
@@ -6012,7 +6048,7 @@ async fn a_schedule_after_a_lookup_and_older_outside_text_waits_for_an_ok() {
         if restarted { back_to_saved_reply(&mut f, &sent.event_id); f.drain(&fake.tools()).await; }
         let schedule = f.get().schedules.pop().unwrap();
         assert_eq!((schedule.status, schedule.next_at), (ScheduleStatus::Proposed, None), "restarted={restarted}");
-        assert_eq!(last_chat(&f), "This needs your OK first, in the request below or under Notifications.\n\nMy original reply:\nScheduled.", "restarted={restarted}");
+        assert_eq!(last_chat(&f), "I need your approval before setting up this schedule.\n\nMy original reply:\nScheduled.", "restarted={restarted}");
     }
     let decision = f.get().schedules[0].decision.clone().unwrap();
     f.host.personal_decide(&f.id, "ok-schedule", &decision.id, &decision.params_hash, true).unwrap();
@@ -6039,7 +6075,7 @@ async fn a_schedule_after_a_change_and_older_outside_text_waits_for_an_ok() {
 async fn helpers_after_a_lookup_and_older_outside_text_are_dropped_and_said() {
     const NOTICE: &str = "I didn't start the helpers, because outside content is earlier in this conversation. Ask me for just that and I'll do it.";
     // With a command that is kept, and with one Deck refuses.
-    for (argv, lead, rest) in [(serde_json::json!(["df", "-h"]), "This needs your OK first, in the request below. ", "My original reply:\nOn it."), (serde_json::json!([]), "", "I couldn't start that, so nothing is running.")] {
+    for (argv, lead, rest) in [(serde_json::json!(["df", "-h"]), "I need your approval before I do that. ", "My original reply:\nOn it."), (serde_json::json!([]), "", "I couldn't start that, so nothing is running.")] {
         let f = Fixture::new(); older_outside_text(&f);
         let fake = Fake::new(true);
         alfred_says(&fake, app_call("app.agent.list", serde_json::json!({})));
@@ -6055,8 +6091,8 @@ async fn helpers_after_a_lookup_and_older_outside_text_are_dropped_and_said() {
 #[tokio::test]
 async fn a_reply_with_a_command_and_a_schedule_says_what_needs_an_ok() {
     for (argv, tasks, said) in [
-        (serde_json::json!(["df", "-h"]), 1, "These need your OK first, in the requests below. The schedule is also under Notifications.\n\nMy original reply:\nAll set."),
-        (serde_json::json!([]), 0, "I couldn't start that, so nothing is running. The schedule needs your OK first, in the request below or under Notifications."),
+        (serde_json::json!(["df", "-h"]), 1, "I need separate approvals for this step and the schedule.\n\nMy original reply:\nAll set."),
+        (serde_json::json!([]), 0, "I couldn't start that, so nothing is running. I need your approval before setting up this schedule."),
     ] {
         let mut f = Fixture::new(); older_outside_text(&f);
         let fake = Fake::new(true);
