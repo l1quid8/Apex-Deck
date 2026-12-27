@@ -10,6 +10,54 @@ struct ReadProposal {
     argv: Vec<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LinkedRead {
+    goal: String,
+    machine: String,
+    tool: String,
+    argv: [String; 1],
+}
+
+pub(super) fn normalize_group(task: &mut ProposedTask) {
+    if !(2..=3).contains(&task.parallel_reads.len())
+        || task.tool.is_some()
+        || !task.argv.is_empty()
+        || task.machine.is_some()
+        || task.after.is_some()
+        || task.start_in_minutes.is_some()
+        || task.every_minutes.is_some()
+        || task.max_runs.is_some()
+        || task.until.is_some()
+        || task.timeout_seconds.is_some()
+        || task.deadline_minutes.is_some()
+    {
+        return;
+    }
+    let mut linked = None;
+    for (index, value) in task.parallel_reads.iter().enumerate() {
+        if let Ok(read) = ReadProposal::deserialize(value) {
+            if path(&read.argv).is_none() {
+                return;
+            }
+            continue;
+        }
+        let Ok(read) = LinkedRead::deserialize(value) else { return };
+        if linked.is_some() || !matches!(read.tool.as_str(), "machine.read" | "machine.search") || read.machine.trim().is_empty() {
+            return;
+        }
+        linked = Some((index, read));
+    }
+    let Some((index, read)) = linked else { return };
+    task.parallel_reads.remove(index);
+    if task.goal.trim().is_empty() {
+        task.goal = read.goal;
+    }
+    task.machine = Some(read.machine);
+    task.tool = Some(read.tool);
+    task.argv = Vec::from(read.argv);
+}
+
 fn path(argv: &[String]) -> Option<&str> {
     let [program, path] = argv else { return None };
     if program != "cat"

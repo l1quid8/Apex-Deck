@@ -41,6 +41,7 @@ test('Alfred reviews one exact draft across two clients and a restart, then repo
   await ask(mac, 'mac:draft', 'Draft the quote for the sandbox.');
   const draft = (await wait('draft for review', a => a.tasks[0]?.status === 'needsYou')).tasks[0];
   assert.deepEqual(draft.operation.argv, fields);
+  assert.ok(draft.decision.prompt.endsWith(fields[2]));
   assert.match(prompts[0], /sandbox\.draft/);
   await answer(phone, 'phone:save', draft, true);
   const saved = await wait('draft saved', a => a.tasks[0]?.status === 'done');
@@ -59,6 +60,7 @@ test('Alfred reviews one exact draft across two clients and a restart, then repo
   const held = (await wait('fresh review', a => a.tasks[2]?.status === 'needsYou')).tasks[2];
   assert.notEqual(held.decision.id, declined.decision.id);
   assert.ok(fields.every(field => held.decision.prompt.includes(field)));
+  assert.ok(held.decision.prompt.endsWith(fields[2]));
   assert.deepEqual(held.operation.argv, [draft.id, ...fields]);
   await host.stop();
   await host.start();

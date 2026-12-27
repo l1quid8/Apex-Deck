@@ -348,11 +348,51 @@ async fn a_late_machine_read_and_user_copy_race_to_resolve_one_original_task() {
 }
 #[tokio::test]
 async fn mixed_quote_and_sleeping_invoice_rejoin_once_on_restart() {
+    mixed_comparison(json!({
+        "goal":"Read the invoice","tool":"machine.read","argv":["invoice.txt"],"machine":"mac-1",
+        "parallelReads":[{"goal":"Read the quote","argv":["cat","quote.txt"]}]
+    })).await;
+}
+
+#[tokio::test]
+async fn mixed_reads_grouped_together_keep_both_decisions_and_one_result() {
+    mixed_comparison(json!({
+        "goal":"Compare the two files",
+        "parallelReads":[
+            {"goal":"Read the quote","argv":["cat","quote.txt"]},
+            {"goal":"Read the invoice","tool":"machine.read","argv":["invoice.txt"],"machine":"mac-1"}
+        ]
+    })).await;
+}
+
+#[test]
+fn a_group_of_reads_never_infers_an_action_or_changes_an_existing_one() {
+    let local = json!({"goal":"Quote","argv":["cat","quote.txt"]});
+    let mac = json!({"goal":"Invoice","tool":"machine.read","machine":"mac-1","argv":["invoice.txt"]});
+    for task in [
+        json!({"parallelReads":[local]}),
+        json!({"parallelReads":[local,mac,mac]}),
+        json!({"parallelReads":[local,{"goal":"Invoice","tool":"machine.read","argv":["invoice.txt"]}]}),
+        json!({"parallelReads":[local,{"goal":"Invoice","tool":"host.command","machine":"mac-1","argv":["cat","invoice.txt"]}]}),
+        json!({"parallelReads":[local,{"goal":"Invoice","tool":"machine.read","machine":"mac-1","argv":["invoice.txt"],"after":"pt-1"}]}),
+        json!({"parallelReads":[mac,{"goal":"Other","argv":["cat","../other.txt"]}]}),
+        json!({"everyMinutes":1,"parallelReads":[local,mac]}),
+        json!({"argv":["df"],"parallelReads":[local,mac]}),
+    ] {
+        let expected = task.get("argv").cloned().unwrap_or_else(|| json!([]));
+        let parsed = parse_reply(&json!({"reply":"Checking.","task":task}).to_string()).task.unwrap();
+        assert!(parsed.tool.is_none() && parsed.machine.is_none());
+        assert_eq!(json!(parsed.argv), expected);
+        assert_eq!(json!(parsed.parallel_reads), task["parallelReads"]);
+    }
+}
+
+async fn mixed_comparison(task: Value) {
     let mut f = Fixture::new();
     std::fs::write(f.root.join("slice/quote.txt"), "Quote 231: $150").unwrap();
     assert_eq!(call(&f, json!({"kind":"link","name":"Mac"})).await["kind"], "accepted");
     let fake = Fake::new(true);
-    fake.say(r#"{"reply":"Checking the quote and invoice.","task":{"goal":"Read the invoice","tool":"machine.read","argv":["invoice.txt"],"machine":"mac-1","parallelReads":[{"goal":"Read the quote","argv":["cat","quote.txt"]}]}}"#);
+    fake.say(&json!({"reply":"Checking the quote and invoice.","task":task}).to_string());
     f.host
         .personal_send(
             &f.id,

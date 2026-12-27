@@ -385,7 +385,10 @@ fn parse_reply(text: &str) -> ModelReply {
     let outermost = || { let (start, end) = (text.find('{')?, text.rfind('}')?); text.get(start..=end) };
     let parsed = reply_json(text.trim()).or_else(|| reply_json(outermost()?));
     let mut reply = parsed.unwrap_or_else(|| ModelReply::plain(text));
-    if let Some(task) = reply.task.as_mut() { normalize_room_task(task); }
+    if let Some(task) = reply.task.as_mut() {
+        normalize_room_task(task);
+        parallel_reads::normalize_group(task);
+    }
     reply
 }
 
@@ -3029,7 +3032,13 @@ fn open_decision(assistant: &mut PersonalAssistant, kind: DecisionKind, operatio
         decided_at: None,
         decided_by_event: None,
     };
-    if !held.is_empty() { decision.prompt = format!("{} {held}", decision.prompt); }
+    if !held.is_empty() {
+        decision.prompt = if sandbox_mail::known(&operation.tool) || operation.tool == "document.read" {
+            format!("{held}\n\n{}", decision.prompt)
+        } else {
+            format!("{} {held}", decision.prompt)
+        };
+    }
     decision
 }
 
