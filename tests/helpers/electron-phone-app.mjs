@@ -45,6 +45,7 @@ function machineInPage(address, welcome, saved, extra) {
       },
     });
     host.hear = (frame) => socket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(frame) }));
+    host.drop = () => socket.dispatchEvent(new Event('close'));
     setTimeout(() => socket.dispatchEvent(new Event('open')));
     return socket;
   }, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });

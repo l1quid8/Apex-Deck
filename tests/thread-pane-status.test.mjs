@@ -12,8 +12,8 @@ const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
 const declaration = app.match(/const statusOf = \(pane: Pane\): PaneStatus => \{[\s\S]*?\n  \};/)[0];
 const compiled = transform(declaration, { transforms: ['typescript'], disableESTransforms: true }).code;
 const selectStatus = ({ threads = {}, attention = {}, output = new Map(), runs = {}, bg = {}, hostId = 'local' } = {}) =>
-  new Function('threadStatus', 'attention', 'lastOutput', 'runs', 'WORKING_WINDOW_MS', 'terminalStatus', 'threadPaneStatus', 'roomBackgroundCommands', 'hostOfPane', `${compiled}\nreturn statusOf;`)(
-    threads, attention, { current: output }, runs, 1500, terminalStatus, composerStatus.threadPaneStatus, bg, () => ({ hostId }),
+  new Function('threadStatus', 'attention', 'lastOutput', 'runs', 'WORKING_WINDOW_MS', 'terminalStatus', 'threadPaneStatus', 'roomBackgroundCommands', 'hostOfPane', 'hostRoomKey', `${compiled}\nreturn statusOf;`)(
+    threads, attention, { current: output }, runs, 1500, terminalStatus, composerStatus.threadPaneStatus, bg, () => ({ hostId }), composerStatus.hostRoomKey,
   );
 const pane = { id: 'thread', kind: 'chat' };
 const status = (extra = {}) => ({ busy: false, text: '', replying: [], waiting: [], ...extra });
@@ -98,7 +98,7 @@ test('terminal output heuristics and stopped/exited states keep their existing b
 
 test('background watchers mark open and closed threads working without overriding blocking waits', () => {
   const closedWatching = selectStatus({
-    bg: { 'local:thread': [{ id: 'cw-1', bot: 'negron', command: 'cargo test', startedMs: 1000, status: 'running' }] },
+    bg: { [composerStatus.hostRoomKey('local', 'thread')]: [{ id: 'cw-1', bot: 'negron', command: 'cargo test', startedMs: 1000, status: 'running' }] },
   });
   assert.equal(closedWatching(pane), 'working', 'closed threads with no ChatPane status still show working');
 

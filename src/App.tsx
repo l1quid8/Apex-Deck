@@ -128,7 +128,7 @@ import { discardQuestion, unsavedEditName } from "./unsavedEdits";
 import { PathPrompt } from "./PathPrompt";
 import { SidebarHandle } from "./SidebarHandle";
 import { SIDEBAR_DEFAULT, loadWidths, saveWidths, type Sidebar, type SidebarWidths } from "./sidebars";
-import { threadPaneStatus, workingFor } from "./composerStatus";
+import { hostOfRoomKey, hostRoomKey, replaceHostBackgroundCommands, threadPaneStatus, workingFor } from "./composerStatus";
 import { approvalSnapshot, dueEscalations, escalationKey, openCards, subscribeApprovals } from "./approvals";
 import { AutoResetNotices } from "./AutoResetNotices";
 import { UNDO_MS, closeAllPlan, closeNeedsConfirm, closeQuestion, loadedPanes, paneSection, quitQuestions, reconnectedCloseQuestion, removeCounts, removeProjectQuestion, removeQuestion, restoredArrangements, savedArrangements, savedPanes, stayedOpen, stillRunning, assistantsRunning, unreachableCloseQuestion } from "./closing";
@@ -954,25 +954,16 @@ export function App() {
       let changed = false;
       const next: Record<string, BackgroundCommand[]> = {};
       for (const [key, value] of Object.entries(all)) {
-        const hostId = key.slice(0, key.indexOf(":"));
-        if (activeSet.has(hostId)) next[key] = value;
+        const hostId = hostOfRoomKey(key);
+        if (hostId !== null && activeSet.has(hostId)) next[key] = value;
         else changed = true;
       }
       return changed ? next : all;
     });
-    const setHostAll = (hostId: string, byRoom: Record<string, BackgroundCommand[]>) => setRoomBackgroundCommands((all) => {
-      const next: Record<string, BackgroundCommand[]> = {};
-      const prefix = `${hostId}:`;
-      for (const [key, value] of Object.entries(all)) {
-        if (!key.startsWith(prefix)) next[key] = value;
-      }
-      for (const [room, commands] of Object.entries(byRoom)) {
-        if (commands.length > 0) next[`${prefix}${room}`] = commands;
-      }
-      return next;
-    });
+    const setHostAll = (hostId: string, byRoom: Record<string, BackgroundCommand[]>) =>
+      setRoomBackgroundCommands((all) => replaceHostBackgroundCommands(all, hostId, byRoom));
     const putRoom = (hostId: string, room: string, commands: BackgroundCommand[]) => setRoomBackgroundCommands((all) => {
-      const key = `${hostId}:${room}`;
+      const key = hostRoomKey(hostId, room);
       if (commands.length === 0) {
         if (!(key in all)) return all;
         const { [key]: _gone, ...rest } = all;
@@ -1155,7 +1146,7 @@ export function App() {
       return terminalStatus(runs[pane.id], attention[pane.id]?.kind ?? null, working);
     }
     const base = threadStatus[pane.id];
-    const bg = roomBackgroundCommands[`${hostOfPane(pane).hostId}:${pane.id}`];
+    const bg = roomBackgroundCommands[hostRoomKey(hostOfPane(pane).hostId, pane.id)];
     const effective = bg?.length && !base?.watching?.length
       ? { ...(base ?? { text: "", replying: [], waiting: [] }), watching: bg.map((cmd) => cmd.bot) }
       : base;
@@ -2739,7 +2730,7 @@ export function App() {
     const routeHostId=host?.routeHostId??'';
     return deriveCompanionCatalog({owner,assistant:{id:owner.assistantId,hostId:summary?.ref.hostId??'',projects:summary?.projects??[]},routeHostId,authenticatedHostId:authenticatedProjectHost(routeHostId),catalog:chats.catalog,panes:viewPanes,workspaces,focusedPane,excluded:deleting,authenticatedHostForRoute:authenticatedProjectHost,canonicalProjectForWorkspace,threadStatus:(route,id)=>{
       const pane=viewPanes.find(p=>p.id===id&&workspaceHost(workspaces.find(w=>w.id===p.workspaceId)??{id:'',name:'',path:''})===route);
-      const state=pane&&threadStatus[pane.id];const bg=pane&&roomBackgroundCommands[`${hostOfPane(pane).hostId}:${pane.id}`];return state?.waiting?.length?'Waiting for you':state?.busy?'Working':(state?.watching?.length||bg?.length)?'Watching':state?'Idle':undefined;
+      const state=pane&&threadStatus[pane.id];const bg=pane&&roomBackgroundCommands[hostRoomKey(hostOfPane(pane).hostId,pane.id)];return state?.waiting?.length?'Waiting for you':state?.busy?'Working':(state?.watching?.length||bg?.length)?'Watching':state?'Idle':undefined;
     }});
   }
   function companionChoiceFor(owner:AssistantRef,catalog:CompanionCatalog):CompanionSelection {

@@ -70,7 +70,7 @@ import { SPEED_OPTIONS, speedHint } from "../speed";
 import { accessOptions, followHeldAccess, heldAccess, holdAccess, readHeldAccess, rejoinHeldAccess, replyMark, saveHeldAccess, type HeldAccess } from "../accessChange";
 import { latestSaveQueue } from "../settingsSave";
 import { accessPick, turnSaver, type AccessPick, type TurnSave } from "./turnSave";
-import { backgroundCommandLabel, elapsed, phoneQueueCopy } from "../composerStatus";
+import { backgroundCommandLabel, elapsed, phoneQueueCopy, replaceHostBackgroundCommands } from "../composerStatus";
 import { legacyAppearance } from "../identicon";
 import { Markdown } from "../Markdown";
 import { SavedSteps, WorkSteps, InterruptedSteps } from "../WorkSteps.tsx";
@@ -1184,17 +1184,7 @@ export function PhoneApp() {
       if (host?.backend.roomBackgroundCommandsList) {
         void host.backend.roomBackgroundCommandsList().then(({ commands, hostNow }) => {
           if (!live) return;
-          setBgCommands((all) => {
-            const next: Record<string, readonly BackgroundCommand[]> = {};
-            const prefix = `${hostId}:`;
-            for (const [key, value] of Object.entries(all)) {
-              if (!key.startsWith(prefix)) next[key] = value;
-            }
-            for (const [roomId, list] of Object.entries(commands)) {
-              if (list.length > 0) next[queueKey(hostId, roomId)] = list;
-            }
-            return next;
-          });
+          setBgCommands((all) => replaceHostBackgroundCommands(all, hostId, commands));
           setBgHostOffset((all) => ({ ...all, [hostId]: hostNow - Date.now() }));
         }).catch(() => {});
       }

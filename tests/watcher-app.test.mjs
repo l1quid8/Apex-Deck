@@ -179,3 +179,22 @@ test('phone: ThreadList shows watching status and PhoneWorkingTurn stops via roo
     assert.deepEqual(await calls(), [['room_stop', 'room', 'claude']]);
   `);
 });
+
+test('phone: reconnect drops stale background watchers that finished while offline', { timeout: 150000 }, async () => {
+  await withPhoneApp('watcher-phone-reconnect', phoneMachine, phoneCommands, String.raw`
+    await until('document.body.innerText.includes("Claude is watching")', 'initial watching status');
+    assert.equal(await run('!!document.querySelector(".ph-tl-dot.work")'), true);
+
+    // Command finishes on the host while the phone is disconnected (no live event delivered).
+    await run('delete window.host.bg.room; window.host.drop();');
+    await until('document.body.innerText.includes("Offline") || document.body.innerText.includes("Paused")', 'phone noticed disconnect');
+
+    // After automatic reconnect, room_background_commands_list returns empty and clears the stale watcher row.
+    await until('!document.body.innerText.includes("Offline") && !document.body.innerText.includes("Paused")', 'phone reconnected');
+    await until('!document.body.innerText.includes("Claude is watching") && !document.querySelector(".ph-tl-dot.work")', 'stale watcher cleared after reconnect');
+
+    // Opening the thread confirms PhoneWorkingTurn is also gone.
+    await open('Watcher thread');
+    assert.equal(await run('!!document.querySelector(".ph-working")'), false);
+  `);
+});

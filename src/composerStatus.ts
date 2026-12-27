@@ -45,6 +45,37 @@ export function backgroundCommandLabel(cmd: Pick<BackgroundCommand, "command" | 
   return shown ? `${prefix}: ${shown}` : prefix;
 }
 
+/** Tuple key for host-scoped thread state (`[hostId, roomId]`), safe for arbitrary characters in either id. */
+export const hostRoomKey = (hostId: string, roomId: string): string => JSON.stringify([hostId, roomId]);
+
+/** Extract the `hostId` from a `hostRoomKey`, or `null` if malformed. */
+export function hostOfRoomKey(key: string): string | null {
+  try {
+    const parsed = JSON.parse(key);
+    return Array.isArray(parsed) && parsed.length === 2 && typeof parsed[0] === "string" && typeof parsed[1] === "string"
+      ? parsed[0]
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Replace one host's background-command entries while leaving every other host's entries intact. */
+export function replaceHostBackgroundCommands<T extends readonly BackgroundCommand[]>(
+  all: Readonly<Record<string, T>>,
+  hostId: string,
+  byRoom: Readonly<Record<string, T>>,
+): Record<string, T> {
+  const next: Record<string, T> = {};
+  for (const [key, value] of Object.entries(all)) {
+    if (hostOfRoomKey(key) !== hostId) next[key] = value;
+  }
+  for (const [roomId, commands] of Object.entries(byRoom)) {
+    if (commands.length > 0) next[hostRoomKey(hostId, roomId)] = commands;
+  }
+  return next;
+}
+
 /**
  * What a thread tells App: the pane head's words, and who is replying,
  * watching a background command, or stopped on a card. `working` holds every

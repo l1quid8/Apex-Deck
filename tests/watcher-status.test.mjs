@@ -4,8 +4,9 @@ import fs from 'node:fs';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { transform } from 'sucrase';
-import { backgroundCommandLabel, headLine, threadStatusOf } from '../src/composerStatus.ts';
+import { backgroundCommandLabel, headLine, hostOfRoomKey, hostRoomKey, replaceHostBackgroundCommands, threadStatusOf } from '../src/composerStatus.ts';
 import { prWatchStatus } from '../src/gitChanges.ts';
+import { machineThreadHost, machineThreadKey } from '../src/phone/chatRoutes.ts';
 
 function loadTsx(relativePath, bindings) {
   const source = fs.readFileSync(new URL(relativePath, import.meta.url), 'utf8');
@@ -113,4 +114,32 @@ test('AssistantProjects watchLine reports Checking… when monitor.activeCheck i
   assert.equal(makeWatchLine({ 'ws-1': { checksOff: false, paused: false, profileId: 'p-1', activeCheck: null } }, profiles)(item), 'Watching · Opus');
   assert.equal(makeWatchLine({ 'ws-1': { checksOff: false, paused: true, profileId: 'p-1', activeCheck: { id: 'c1', revision: 1, startedAt: 100 } } }, profiles)(item), 'Paused · Opus');
   assert.equal(makeWatchLine({ 'ws-1': { checksOff: true, paused: false, profileId: 'p-1', activeCheck: null } }, profiles)(item), 'Not watching');
+});
+
+test('replaceHostBackgroundCommands drops finished commands on reconnect and preserves other hosts', () => {
+  const cmdA = { id: 'cw-a', bot: 'negron', command: 'cargo test', startedMs: 1000, status: 'running' };
+  const cmdB = { id: 'cw-b', bot: 'helius', command: 'npm test', startedMs: 2000, status: 'running' };
+  const cmdNew = { id: 'cw-new', bot: 'negron', command: 'npm run build', startedMs: 3000, status: 'running' };
+
+  assert.equal(machineThreadKey('ssh:box-1', 'room-1'), hostRoomKey('ssh:box-1', 'room-1'));
+  assert.equal(machineThreadHost(machineThreadKey('ssh:box-1', 'room-1')), 'ssh:box-1');
+  assert.equal(hostOfRoomKey('not-json'), null);
+  assert.equal(hostOfRoomKey('["only-one"]'), null);
+
+  const initial = {
+    [machineThreadKey('local', 'room-1')]: [cmdA],
+    [machineThreadKey('ssh:box-1', 'room-1')]: [cmdB],
+  };
+
+  // Reconnecting `local` after `room-1` finished drops the stale `local` entry without touching `ssh:box-1`.
+  const afterFinish = replaceHostBackgroundCommands(initial, 'local', {});
+  assert.deepEqual(afterFinish, {
+    [machineThreadKey('ssh:box-1', 'room-1')]: [cmdB],
+  });
+
+  // Reconnecting a host whose id contains a colon replaces only its own rooms.
+  const afterColonHostUpdate = replaceHostBackgroundCommands(afterFinish, 'ssh:box-1', { 'room-2': [cmdNew], 'room-1': [] });
+  assert.deepEqual(afterColonHostUpdate, {
+    [machineThreadKey('ssh:box-1', 'room-2')]: [cmdNew],
+  });
 });
