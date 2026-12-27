@@ -22,7 +22,8 @@ export interface ThreadListProps {
   draft: { id: string; workspaceId: string; text: string } | null;
   waiting: Record<string, string[]>;
   busy: Record<string, readonly string[]>;
-  nameOf(botId: string): string;
+  watching?: Record<string, readonly string[]>;
+  nameOf(botId: string, hostId?: string | null): string;
   /** False until the saved threads have been read, so "No threads yet" doesn't flash. */
   loaded: boolean;
   /** Whether a thread's pull request shows under its title, from Settings on this phone. */
@@ -96,7 +97,7 @@ export function WithPull({ pull, children }: { pull?: ThreadPull; children: Reac
   );
 }
 
-export function ThreadList({ sections, workspaces, links, folded, draft, waiting, busy, nameOf, loaded, showPulls, covered, now, machineIcon, onToggle, onOpen, onNew, onPick, onThreadMenu, onProjectMenu, onMachines, onRetry, archived, onArchived, chats, fromChats = [] }: ThreadListProps) {
+export function ThreadList({ sections, workspaces, links, folded, draft, waiting, busy, watching, nameOf, loaded, showPulls, covered, now, machineIcon, onToggle, onOpen, onNew, onPick, onThreadMenu, onProjectMenu, onMachines, onRetry, archived, onArchived, chats, fromChats = [] }: ThreadListProps) {
   const press = useLongPress();
   const workspaceOf = (pane: Pane) => workspaces.find((item) => item.id === pane.workspaceId);
   const linkOf = (hostId: string) => links.find((link) => link.id === hostId) ?? null;
@@ -105,10 +106,12 @@ export function ThreadList({ sections, workspaces, links, folded, draft, waiting
     const hostId = pane.hostId ?? (workspace ? workspaceHost(workspace) : null);
     // Live state is kept by machine and thread, so a same-id thread on another machine never lights this row.
     const at = hostId === null ? null : machineThreadKey(hostId, pane.id);
+    const active = at === null ? [] : busy[at] ?? [];
     return threadState({
       down: machineNote(hostId === null ? null : linkOf(hostId)).down,
       waiting: at !== null && (waiting[at]?.length ?? 0) > 0,
-      working: (at === null ? [] : busy[at] ?? []).map(nameOf),
+      working: active.map((id) => nameOf(id, hostId)),
+      watching: (at === null ? [] : watching?.[at] ?? []).filter((id) => !active.includes(id)).map((id) => nameOf(id, hostId)),
       unread: Boolean(pane.unread),
     });
   };

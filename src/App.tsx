@@ -151,7 +151,7 @@ import { isWindows, pathBase, pathParts } from "./paths";
 import { activate, closeTab, closePanel, defaultPanel, designPlaceOf, loadPanel, openTab, parsePanel, savePanel, setFull, sideTerminalProject, type RightPanelState, type SideProject } from "./rightPanelModel";
 import { publishDesignContext } from "./designContext";
 import { DesignPanel } from "./DesignPanel";
-import type { AgentInfo, AppSection, AppSession, Pane, PaneStatus, ParticipantConfig, ThreadStatus, ToolServer, Workspace } from "./types";
+import type { AgentInfo, AppSection, AppSession, BackgroundCommand, Pane, PaneStatus, ParticipantConfig, ThreadStatus, ToolServer, Workspace } from "./types";
 import { restartQuestions, updateActions, useUpdates } from "./updates.ts";
 import { UpdateNotices } from "./UpdateNotices.tsx";
 import { ipcWords } from "./electronShell";
@@ -686,6 +686,7 @@ export function App() {
   const [loopSlot, setLoopSlot] = useState<HTMLElement | null>(null);
   /** Every thread's goal or loop, by thread id, for the Goal and Loop tabs and the Scheduled rail section. */
   const [roomRunners, setRoomRunners] = useState<Record<string, RunnerSnapshot>>({});
+  const [roomBackgroundCommands, setRoomBackgroundCommands] = useState<Record<string, BackgroundCommand[]>>({});
   /** The same for threads on screen, as each chat reads it from its own machine. */
   const [openRunners, setOpenRunners] = useState<Record<string, RunnerSnapshot | null>>({});
   const onRunner = useCallback((id: string, snapshot: RunnerSnapshot | null) => setOpenRunners((all) => (all[id] ?? null) === snapshot ? all : { ...all, [id]: snapshot }), []);
@@ -933,6 +934,72 @@ export function App() {
     return () => { alive = false; off?.(); };
   }, [backend]);
 
+  // Every thread's active `task run` background commands, read once on connect
+  // and kept current by host events so closed threads also light up in the sidebar.
+  const backgroundCommandHostsKey = useMemo(() => {
+    const ids = new Set<string>(["local"]);
+    for (const workspace of savedWorkspaces) {
+      const hostId = workspaceHost(workspace);
+      if (hostId !== "local" && hostList.some((host) => host.id === hostId && host.remote)) ids.add(hostId);
+    }
+    return [...ids].sort().join("\n");
+  }, [savedWorkspaces, hostList]);
+  useEffect(() => {
+    if (!backend) { setRoomBackgroundCommands({}); return; }
+    let alive = true;
+    const stops: (() => void)[] = [];
+    const hostIds = backgroundCommandHostsKey ? backgroundCommandHostsKey.split("\n") : ["local"];
+    const activeSet = new Set(hostIds);
+    setRoomBackgroundCommands((all) => {
+      let changed = false;
+      const next: Record<string, BackgroundCommand[]> = {};
+      for (const [key, value] of Object.entries(all)) {
+        const hostId = key.slice(0, key.indexOf(":"));
+        if (activeSet.has(hostId)) next[key] = value;
+        else changed = true;
+      }
+      return changed ? next : all;
+    });
+    const setHostAll = (hostId: string, byRoom: Record<string, BackgroundCommand[]>) => setRoomBackgroundCommands((all) => {
+      const next: Record<string, BackgroundCommand[]> = {};
+      const prefix = `${hostId}:`;
+      for (const [key, value] of Object.entries(all)) {
+        if (!key.startsWith(prefix)) next[key] = value;
+      }
+      for (const [room, commands] of Object.entries(byRoom)) {
+        if (commands.length > 0) next[`${prefix}${room}`] = commands;
+      }
+      return next;
+    });
+    const putRoom = (hostId: string, room: string, commands: BackgroundCommand[]) => setRoomBackgroundCommands((all) => {
+      const key = `${hostId}:${room}`;
+      if (commands.length === 0) {
+        if (!(key in all)) return all;
+        const { [key]: _gone, ...rest } = all;
+        return rest;
+      }
+      return { ...all, [key]: commands };
+    });
+    for (const hostId of hostIds) {
+      let route: Backend | null = null;
+      try { route = hostId === "local" ? backend : backend.machines?.get(hostId) ?? null; } catch { route = null; }
+      if (!route) continue;
+      const load = async () => {
+        try {
+          const list = await route!.roomBackgroundCommandsList?.();
+          if (alive && list) setHostAll(hostId, list.commands);
+        } catch { /* older host or disconnected */ }
+      };
+      void load();
+      void route.onRoomBackgroundCommandsChanged?.((room, commands) => {
+        if (alive) putRoom(hostId, room, commands);
+      }).then((stop) => { if (alive) stops.push(stop); else stop(); }).catch(() => {});
+      const offRecover = route.host?.connection.recover?.(load);
+      if (offRecover) stops.push(offRecover);
+    }
+    return () => { alive = false; stops.forEach((stop) => stop()); };
+  }, [backend, backgroundCommandHostsKey]);
+
   useEffect(() => {
     if (!backend) return;
     void backend.hosts?.references?.(savedWorkspaces.map(workspaceHost)).catch(() => {});
@@ -1074,6 +1141,12 @@ export function App() {
     setPreviewStatus((all) => (all[paneId] === text ? all : { ...all, [paneId]: text }));
   }, []);
 
+  /** The workspace and machine of a pane, for its status and menus. */
+  const hostOfPane = (pane: Pane) => {
+    const workspace = workspaces.find((w) => w.id === pane.workspaceId);
+    return { workspace, hostId: (pane as Pane & { hostId?: string }).hostId ?? (workspace ? workspaceHost(workspace) : "local") };
+  };
+
   const statusOf = (pane: Pane): PaneStatus => {
     if (pane.kind === "preview") return "idle";
     // A stopped or exited terminal reads "exited": it never asks before closing.
@@ -1081,7 +1154,12 @@ export function App() {
       const working = Date.now() - (lastOutput.current.get(pane.id) ?? 0) < WORKING_WINDOW_MS;
       return terminalStatus(runs[pane.id], attention[pane.id]?.kind ?? null, working);
     }
-    return threadPaneStatus(threadStatus[pane.id], attention[pane.id]);
+    const base = threadStatus[pane.id];
+    const bg = roomBackgroundCommands[`${hostOfPane(pane).hostId}:${pane.id}`];
+    const effective = bg?.length && !base?.watching?.length
+      ? { ...(base ?? { text: "", replying: [], waiting: [] }), watching: bg.map((cmd) => cmd.bot) }
+      : base;
+    return threadPaneStatus(effective, attention[pane.id]);
   };
 
   const priorWorkCatalog=useRef(chats.catalog);
@@ -1937,11 +2015,6 @@ export function App() {
     } catch (error) { setStorageError(String(error)); }
   };
 
-  /** The workspace and machine of a pane, for its menus. */
-  const hostOfPane = (pane: Pane) => {
-    const workspace = workspaces.find((w) => w.id === pane.workspaceId);
-    return { workspace, hostId: (pane as Pane & { hostId?: string }).hostId ?? (workspace ? workspaceHost(workspace) : "local") };
-  };
   /** Agents found on a pane's machine; a server's never borrow the Mac's. */
   const agentsOn = (hostId: string): AgentInfo[] => {
     if (hostId === "local" || !backend?.machines) return agents;
@@ -2666,7 +2739,7 @@ export function App() {
     const routeHostId=host?.routeHostId??'';
     return deriveCompanionCatalog({owner,assistant:{id:owner.assistantId,hostId:summary?.ref.hostId??'',projects:summary?.projects??[]},routeHostId,authenticatedHostId:authenticatedProjectHost(routeHostId),catalog:chats.catalog,panes:viewPanes,workspaces,focusedPane,excluded:deleting,authenticatedHostForRoute:authenticatedProjectHost,canonicalProjectForWorkspace,threadStatus:(route,id)=>{
       const pane=viewPanes.find(p=>p.id===id&&workspaceHost(workspaces.find(w=>w.id===p.workspaceId)??{id:'',name:'',path:''})===route);
-      const state=pane&&threadStatus[pane.id];return state?.waiting?.length?'Waiting for you':state?.busy?'Working':state?'Idle':undefined;
+      const state=pane&&threadStatus[pane.id];const bg=pane&&roomBackgroundCommands[`${hostOfPane(pane).hostId}:${pane.id}`];return state?.waiting?.length?'Waiting for you':state?.busy?'Working':(state?.watching?.length||bg?.length)?'Watching':state?'Idle':undefined;
     }});
   }
   function companionChoiceFor(owner:AssistantRef,catalog:CompanionCatalog):CompanionSelection {
@@ -3878,7 +3951,7 @@ export function App() {
                     if (pane.unread && !(pane as Pane & { assistantTaskId?: string }).assistantTaskId) setPanes(list => setUnread(list, pane.id, false));
                   }}
                 >
-                  <PaneHead pane={pane} workspace={workspace} status={status} attention={attention[pane.id]?.note === runnerNews ? undefined : attention[pane.id]}
+                  <PaneHead pane={pane} workspace={workspace} status={status} attention={attention[pane.id]?.note === runnerNews || (status === "working" && !attention[pane.id]?.blocking) ? undefined : attention[pane.id]}
                     route={routeFor(pane.id)}
                     statusText={pane.kind === "chat" ? threadStatus[pane.id]?.text ?? "" : pane.kind === "preview" ? previewStatus[pane.id] ?? "" : status === "working" ? workingFor(runStart.current.get(pane.id) ?? Date.now(), Date.now()) : stateWord(runs[pane.id], false)}
                     server={servers[pane.id]} host={paneBackend?.host ?? null} maximized={maximized === pane.id}

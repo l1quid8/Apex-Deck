@@ -103,6 +103,7 @@ impl Host {
         {
             return Ok(());
         }
+        self.pr_watch.note_observation(room, w, now);
         let snapshot = self.pr_room_snapshot(room)?;
         let owner = if self.handle(room).is_ok_and(|h| h.busy()) {
             OwnerState::Busy

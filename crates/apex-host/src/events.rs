@@ -53,6 +53,14 @@ pub enum HostEvent {
     PersonalChanged { #[serde(rename = "assistantId")] assistant_id: String, revision: u64 },
     #[serde(rename = "room-runner-changed")]
     RoomRunnerChanged { room: String, snapshot: Option<crate::runner::RunnerSnapshot> },
+    /// Active `task run` background commands for a thread changed.
+    #[serde(rename = "room-background-commands-changed")]
+    RoomBackgroundCommandsChanged {
+        room: String,
+        commands: Vec<crate::command_wake::BackgroundCommandView>,
+        #[serde(rename = "hostNow")]
+        host_now: u64,
+    },
     /// Something happened in a group chat.
     #[serde(rename = "room-event")]
     Room { room: String, event: RoomEvent, #[serde(skip_serializing_if = "Option::is_none")] recovery_seq: Option<u64> },
@@ -95,6 +103,7 @@ impl HostEvent {
             HostEvent::AssistantTasksChanged { .. } => "assistant-tasks-changed",
             HostEvent::PersonalChanged { .. } => "personal-changed",
             HostEvent::RoomRunnerChanged { .. } => "room-runner-changed",
+            HostEvent::RoomBackgroundCommandsChanged { .. } => "room-background-commands-changed",
             HostEvent::Room { .. } => "room-event",
             HostEvent::PtyData { .. } => "pty-data",
             HostEvent::PtyExit { .. } => "pty-exit",
@@ -264,6 +273,23 @@ mod tests {
         assert_eq!((session.name(), session.payload()), ("session-changed", json!({ "version": 1 })));
         let settings = HostEvent::SettingsChanged(json!({}));
         assert_eq!(settings.name(), "settings-changed");
+        let bg = HostEvent::RoomBackgroundCommandsChanged {
+            room: "r1".into(),
+            commands: vec![crate::command_wake::BackgroundCommandView {
+                id: "cw-1".into(),
+                bot: "negron".into(),
+                command: "npm test".into(),
+                started_ms: 42,
+                status: crate::command_wake::BackgroundCommandStatus::Running,
+            }],
+            host_now: 100,
+        };
+        assert_eq!(bg.name(), "room-background-commands-changed");
+        assert_eq!(bg.payload(), json!({
+            "room": "r1",
+            "commands": [{ "id": "cw-1", "bot": "negron", "command": "npm test", "startedMs": 42, "status": "running" }],
+            "hostNow": 100,
+        }));
     }
 
     #[test]

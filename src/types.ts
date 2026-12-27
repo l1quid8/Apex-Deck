@@ -152,6 +152,15 @@ export type CurateReply = { by: string; unchecked?: number } & (
   | { status: "stopped" }
 );
 
+export type BackgroundCommandStatus = "running" | "delivering";
+export interface BackgroundCommand {
+  id: string;
+  bot: string;
+  command: string;
+  startedMs: number;
+  status: BackgroundCommandStatus;
+}
+
 export type AppSection = "agents" | "code" | "threads" | "library";
 export interface RoomState {
   /** Execution rooms belong to an assistant task and use their own admission rules. */
@@ -179,6 +188,7 @@ export interface RoomState {
   plan?: boolean;
   live?: boolean;
   runner?: import("./runner/types.ts").RunnerSnapshot | null;
+  backgroundCommands?: BackgroundCommand[];
 }
 
 export interface AppSession {
@@ -339,6 +349,8 @@ export interface ThreadStatus {
   replying: string[];
   /** Display names of bots stopped on an open approval card. */
   waiting: string[];
+  /** Display names of bots running a background command (`task run`). */
+  watching?: string[];
   /** Display names of every bot in the thread, for its hover card. */
   who?: string[];
   /** A bot has replied at least once, so Copy last reply has something to copy. */

@@ -11,9 +11,9 @@ import { ParticipantQueues } from '../src/turnQueue.ts';
 const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
 const declaration = app.match(/const statusOf = \(pane: Pane\): PaneStatus => \{[\s\S]*?\n  \};/)[0];
 const compiled = transform(declaration, { transforms: ['typescript'], disableESTransforms: true }).code;
-const selectStatus = ({ threads = {}, attention = {}, output = new Map(), runs = {} } = {}) =>
-  new Function('threadStatus', 'attention', 'lastOutput', 'runs', 'WORKING_WINDOW_MS', 'terminalStatus', 'threadPaneStatus', `${compiled}\nreturn statusOf;`)(
-    threads, attention, { current: output }, runs, 1500, terminalStatus, composerStatus.threadPaneStatus,
+const selectStatus = ({ threads = {}, attention = {}, output = new Map(), runs = {}, bg = {}, hostId = 'local' } = {}) =>
+  new Function('threadStatus', 'attention', 'lastOutput', 'runs', 'WORKING_WINDOW_MS', 'terminalStatus', 'threadPaneStatus', 'roomBackgroundCommands', 'hostOfPane', `${compiled}\nreturn statusOf;`)(
+    threads, attention, { current: output }, runs, 1500, terminalStatus, composerStatus.threadPaneStatus, bg, () => ({ hostId }),
   );
 const pane = { id: 'thread', kind: 'chat' };
 const status = (extra = {}) => ({ busy: false, text: '', replying: [], waiting: [], ...extra });
@@ -94,4 +94,23 @@ test('terminal output heuristics and stopped/exited states keep their existing b
   }
   assert.equal(selectStatus({ runs: { term: { state: 'running' } }, attention: { term: { kind: 'needs_input', note: '', at: 1 } } })(terminal), 'needs_input');
   assert.equal(selectStatus()({ id: 'preview', kind: 'preview' }), 'idle');
+});
+
+test('background watchers mark open and closed threads working without overriding blocking waits', () => {
+  const closedWatching = selectStatus({
+    bg: { 'local:thread': [{ id: 'cw-1', bot: 'negron', command: 'cargo test', startedMs: 1000, status: 'running' }] },
+  });
+  assert.equal(closedWatching(pane), 'working', 'closed threads with no ChatPane status still show working');
+
+  const supersedesDone = selectStatus({
+    threads: { thread: status({ watching: ['Negron'] }) },
+    attention: { thread: { kind: 'done', note: 'Finished turn', at: 1 } },
+  });
+  assert.equal(supersedesDone(pane), 'working', 'active background command supersedes prior done flag');
+
+  const waitingWins = selectStatus({
+    threads: { thread: status({ watching: ['Negron'] }) },
+    attention: { thread: { kind: 'needs_input', note: 'Approve', at: 1, blocking: true } },
+  });
+  assert.equal(waitingWins(pane), 'needs_input');
 });

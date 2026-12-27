@@ -1523,6 +1523,8 @@ pub enum Command {
         id: String,
     },
     RoomRunnersList {},
+    /// Every thread's active `task run` background commands, keyed by room id.
+    RoomBackgroundCommandsList {},
     QuitHeard {
         request: u64,
     },
@@ -1760,6 +1762,7 @@ impl Command {
             | RoomPlanReset { .. }
             | RoomRunnerState { .. }
             | RoomRunnersList {}
+            | RoomBackgroundCommandsList {}
             | RoomDismissAgentCopy { .. }
             | UsageSnapshot { .. }
             | UsagePlanReset { .. }
@@ -3706,6 +3709,7 @@ impl Host {
             RoomRunnerAction { input } => reply(self.room_runner_action(input).await?),
             RoomRunnerState { id } => reply(self.room_runner_state(id)?),
             RoomRunnersList {} => reply(self.room_runners_list()?),
+            RoomBackgroundCommandsList {} => reply(self.room_background_commands_list()),
             QuitHeard { request } => {
                 self.quit_heard(request);
                 reply(())
@@ -4520,6 +4524,7 @@ mod tests {
         }
         assert!(names.contains(&"room_plan_reset".to_string()));
         assert!(names.contains(&"room_runners_list".to_string()));
+        assert!(names.contains(&"room_background_commands_list".to_string()));
         assert!(names.contains(&"voice_capabilities".to_string()));
         assert!(names.contains(&"post_capabilities".to_string()));
         assert!(names.contains(&"room_stop_request".to_string()));

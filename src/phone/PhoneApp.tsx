@@ -70,7 +70,7 @@ import { SPEED_OPTIONS, speedHint } from "../speed";
 import { accessOptions, followHeldAccess, heldAccess, holdAccess, readHeldAccess, rejoinHeldAccess, replyMark, saveHeldAccess, type HeldAccess } from "../accessChange";
 import { latestSaveQueue } from "../settingsSave";
 import { accessPick, turnSaver, type AccessPick, type TurnSave } from "./turnSave";
-import { elapsed, phoneQueueCopy } from "../composerStatus";
+import { backgroundCommandLabel, elapsed, phoneQueueCopy } from "../composerStatus";
 import { legacyAppearance } from "../identicon";
 import { Markdown } from "../Markdown";
 import { SavedSteps, WorkSteps, InterruptedSteps } from "../WorkSteps.tsx";
@@ -210,7 +210,7 @@ import { historyHasAttachments, placeThread, MoveRefused } from "../threadMove";
 import { mergePlan, percent } from "../battery";
 import { planKey, planOf, planRefreshEvery } from "../plans";
 import { DEFAULT_REPLY_NAMES, modelSetting, modelWords, replyHeading, REPLY_NAME_CHOICES, type ReplyNames } from "../replyNames";
-import type { Access, AgentTool, ApiModel, AppSession, FolderListing, Message, ModelChoice, NextStep, Pane, ParticipantConfig, PlanWindow, ResetCredits, RoomEvent, RoomOptions, RoomSnapshot, RoomState, Speed, TokenTotals, ToolServer, TurnPolicy, Workspace, Worktree } from "../types";
+import type { Access, AgentTool, ApiModel, AppSession, BackgroundCommand, FolderListing, Message, ModelChoice, NextStep, Pane, ParticipantConfig, PlanWindow, ResetCredits, RoomEvent, RoomOptions, RoomSnapshot, RoomState, Speed, TokenTotals, ToolServer, TurnPolicy, Workspace, Worktree } from "../types";
 import { createFolderUnsupported, folderRows, plainListing, plainPath } from "../typedPath";
 import { addFolders } from "../workspaces";
 import {
@@ -934,6 +934,14 @@ export function PhoneApp() {
   const [seen, setSeen] = useState<Record<string, number>>({});
   /** Bots working in each thread, by thread id, from every machine's events. */
   const [busy, setBusy] = useState<Record<string, readonly string[]>>({});
+  /** Active `task run` background commands per machine and thread. */
+  const [bgCommands, setBgCommands] = useState<Record<string, readonly BackgroundCommand[]>>({});
+  /** Per-machine `hostNow - Date.now()` clock offset for background command timers. */
+  const [bgHostOffset, setBgHostOffset] = useState<Record<string, number>>({});
+  const watchingBots = useMemo(
+    () => Object.fromEntries(Object.entries(bgCommands).map(([at, commands]) => [at, commands.map((cmd) => cmd.bot)])),
+    [bgCommands],
+  );
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
   /** Each thread's messages waiting for a bot to finish, as on the desktop. They live on the phone while the app is open. */
@@ -1053,6 +1061,19 @@ export function PhoneApp() {
         if (event.type === "approval_requested") setWaiting((all) => ({ ...all, [at]: [...(all[at] ?? []).filter((request) => request !== event.request), event.request] }));
         if (event.type === "approval_resolved") setWaiting((all) => ({ ...all, [at]: (all[at] ?? []).filter((request) => request !== event.request) }));
       }).then((stop) => { if (live) stops.push(stop); else stop(); }).catch(() => {});
+      host.backend.onRoomBackgroundCommandsChanged?.((id, commands, hostNow) => {
+        if (!live) return;
+        const at = queueKey(host.machine.id, id);
+        setBgCommands((all) => {
+          if (commands.length === 0) {
+            if (!(at in all)) return all;
+            const { [at]: _gone, ...rest } = all;
+            return rest;
+          }
+          return { ...all, [at]: commands };
+        });
+        if (typeof hostNow === "number") setBgHostOffset((all) => ({ ...all, [host.machine.id]: hostNow - Date.now() }));
+      }).then((stop) => { if (live) stops.push(stop); else stop(); }).catch(() => {});
     });
     return () => { live = false; stops.forEach((stop) => stop()); };
   }, [hosts]);
@@ -1160,6 +1181,23 @@ export function PhoneApp() {
     let live = true;
     for (const hostId of back) {
       const host = phoneHost(hostId);
+      if (host?.backend.roomBackgroundCommandsList) {
+        void host.backend.roomBackgroundCommandsList().then(({ commands, hostNow }) => {
+          if (!live) return;
+          setBgCommands((all) => {
+            const next: Record<string, readonly BackgroundCommand[]> = {};
+            const prefix = `${hostId}:`;
+            for (const [key, value] of Object.entries(all)) {
+              if (!key.startsWith(prefix)) next[key] = value;
+            }
+            for (const [roomId, list] of Object.entries(commands)) {
+              if (list.length > 0) next[queueKey(hostId, roomId)] = list;
+            }
+            return next;
+          });
+          setBgHostOffset((all) => ({ ...all, [hostId]: hostNow - Date.now() }));
+        }).catch(() => {});
+      }
       if (!host?.backend.roomState) continue;
       const there = (session?.panes ?? []).filter((pane) => linkOfPane(pane)?.id === hostId && ((busy[queueKey(hostId, pane.id)]?.length ?? 0) > 0 || (queued[queueKey(hostId, pane.id)]?.items.length ?? 0) > 0));
       for (const pane of there) {
@@ -2656,6 +2694,20 @@ export function PhoneApp() {
       const at = queueKey(openHostId, openPane.id);
       setWaiting((all) => ({ ...all, [at]: state.approvals.map((card) => card.request) }));
       setBusy((all) => ({ ...all, [at]: state.active }));
+      if (Array.isArray(state.backgroundCommands)) {
+        const list = state.backgroundCommands;
+        setBgCommands((all) => {
+          if (list.length === 0) {
+            if (!(at in all)) return all;
+            const { [at]: _gone, ...rest } = all;
+            return rest;
+          }
+          return { ...all, [at]: list };
+        });
+      }
+      if (typeof state.hostNow === "number") {
+        setBgHostOffset((all) => ({ ...all, [openHostId]: state.hostNow! - Date.now() }));
+      }
       const queue = queues.current.get(at);
       if (queue) {
         queue.syncHostHolds(Object.keys(state.snapshot.participantHolds?.participants ?? {}));
@@ -3158,6 +3210,13 @@ export function PhoneApp() {
       try { await host.backend.call("room_hold_pause", { id: openPane.id, participant: id }); }
       catch (error) { setNotice(words(error)); }
     } else await queueFor(openPane.id, openLink.id).halt(id);
+  }
+
+  async function stopBackground(id: string) {
+    if (!openPane || !openLink) return;
+    const host = phoneHost(openLink.id);
+    if (!host || openLink.status !== "online") { setNotice(downLine(openLink)); return; }
+    await host.backend.roomStop(openPane.id, id).catch((error) => setNotice(words(error)));
   }
 
   /** Send a queued message now: its bots stop mid-turn, and it goes as soon as they have. */
@@ -3933,10 +3992,12 @@ export function PhoneApp() {
   const swipeRow = (pane: AssistantVisiblePane): SwipeRow => {
     const hostId = sessionHost(pane);
     const at = queueKey(hostId, pane.id);
+    const active = busy[at] ?? [];
     const state = threadState({
       down: machineNote(linkOf(hostId) ?? null).down,
       waiting: (waiting[at]?.length ?? 0) > 0,
-      working: (busy[at] ?? []).map((id) => agentLabel(id, rosterFor(hostId)?.profiles ?? [])),
+      working: active.map((id) => agentLabel(id, rosterFor(hostId)?.profiles ?? [])),
+      watching: (watchingBots[at] ?? []).filter((id) => !active.includes(id)).map((id) => agentLabel(id, rosterFor(hostId)?.profiles ?? [])),
       unread: Boolean((pane as Pane).unread),
     });
     return {
@@ -3954,7 +4015,7 @@ export function PhoneApp() {
     }
     return rows;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sections, chatPlaces, workspaces, links, waiting, busy, session]);
+  }, [sections, chatPlaces, workspaces, links, waiting, busy, watchingBots, session]);
   // Open threads in opening order, minus any whose list this phone hasn't loaded yet: there is no
   // title or machine to show for those, so they wait rather than being swiped onto.
   const swipeKeys = useMemo(() => openStrip(openThreads, (key) => swipeRows.has(key)), [openThreads, swipeRows]);
@@ -4605,7 +4666,10 @@ export function PhoneApp() {
               return reply;
             }}
             cut={(openKey && cuts[openKey]) || NO_CUTS}
+            backgroundCommands={openKey ? bgCommands[openKey] ?? [] : []}
+            backgroundHostOffset={bgHostOffset[openHostId] ?? 0}
             onStop={(id) => { void stopBot(id); }}
+            onStopBackground={(id) => { void stopBackground(id); }}
             holds={openRoom?.holds}
             interrupted={openRoom?.interrupted}
             onRetryInterrupted={async message => {
@@ -4756,7 +4820,8 @@ export function PhoneApp() {
             draft={pending && draftVisible(draftFor(pending.id).text, draftFor(pending.id).files.length) ? { ...pending, text: draftFor(pending.id).text } : null}
             waiting={waiting}
             busy={busy}
-            nameOf={(id) => rosterFor(openHostId)?.profiles.find((profile) => profile.id === id)?.display_name ?? id}
+            watching={watchingBots}
+            nameOf={(id, hostId) => agentLabel(id, rosterFor(hostId ?? openHostId)?.profiles ?? [])}
             loaded={session !== null}
             showPulls={threadPulls}
             covered={covered}
@@ -5119,10 +5184,12 @@ export function PhoneApp() {
                 stateOf={(pane) => {
                   const hostId = sessionHost(pane);
                   const at = machineThreadKey(hostId, pane.id);
+                  const active = busy[at] ?? [];
                   return threadState({
                     down: machineNote(linkOf(hostId)).down,
                     waiting: (waiting[at]?.length ?? 0) > 0,
-                    working: (busy[at] ?? []).map((id) => rosterFor(hostId)?.profiles.find((profile) => profile.id === id)?.display_name ?? id),
+                    working: active.map((id) => rosterFor(hostId)?.profiles.find((profile) => profile.id === id)?.display_name ?? id),
+                    watching: (watchingBots[at] ?? []).filter((id) => !active.includes(id)).map((id) => rosterFor(hostId)?.profiles.find((profile) => profile.id === id)?.display_name ?? id),
                     unread: Boolean(pane.unread),
                   });
                 }}
@@ -6180,7 +6247,7 @@ function ThreadView(props: {
   compaction: Room["compaction"];
   /** Who the @ list offers: the roster, copies under their originals. The participants when absent. */
   mentionPeople?: ReadonlyArray<{ id: string; display_name: string; mention?: string }>;
-  participants: Person[]; working: PhoneWorking; progress?: TurnProgress; cut: PhoneCuts;
+  participants: Person[]; working: PhoneWorking; backgroundCommands: readonly BackgroundCommand[]; backgroundHostOffset: number; progress?: TurnProgress; cut: PhoneCuts;
   paneId: string; stepsIndex: import("../types").StepsIndex | null; loadedSteps: Map<number, import("../types").ReplySteps>; loadSteps(seq: number): Promise<import("../types").ReplySteps | null>; draft: Draft; imageNotice?: string; gate: { enabled: boolean; reason: string };
   /** Who a message without an @name goes to: "Null", "everyone"; null while unknown. */
   to: string | null;
@@ -6201,7 +6268,7 @@ function ThreadView(props: {
   /** Where you were reading each thread, kept by the app so it outlives this screen. */
   places: Map<string, ReadingPlace>;
   sending: boolean; attaching: boolean; onSend(): void; onDecide(request: string, approve: boolean, always: boolean): Promise<void>; onRetry(): void;
-  onStop(id: string): void; onOpenOther(hostId: string): void; onSheet(sheet: SheetKind): void; onOpenComposer(): void; onPasteFiles(files: File[]): void;
+  onStop(id: string): void; onStopBackground(id: string): void; onOpenOther(hostId: string): void; onSheet(sheet: SheetKind): void; onOpenComposer(): void; onPasteFiles(files: File[]): void;
   /** Messages waiting on the phone for a bot to finish, oldest first. */
   queued: QueuedView[];
   holds?: Room["holds"];
@@ -6610,14 +6677,16 @@ function ThreadView(props: {
   const lost = cut.filter(([id, part]) => !part.ended && !(id in props.working)).map(([id]) => id);
   const ended = cut.filter(([, part]) => part.ended).map(([id]) => id);
   // Count working seconds and keep message dates current while idle or after sleep.
+  const bgRunning = props.backgroundCommands.length > 0;
+  const bgBots = new Set(props.backgroundCommands.map((cmd) => cmd.bot));
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const refresh = () => setNow(Date.now());
     refresh();
-    const timer = setInterval(refresh, working.length > 0 ? 1000 : 60000);
+    const timer = setInterval(refresh, working.length > 0 || bgRunning ? 1000 : 60000);
     document.addEventListener("visibilitychange", refresh);
     return () => { clearInterval(timer); document.removeEventListener("visibilitychange", refresh); };
-  }, [working.length > 0]);
+  }, [working.length > 0, bgRunning]);
   // Each bot's working line is one line until its chevron opens it: then its steps and the reply so far
   // show as they come in. Remembered per bot while the app is open, so a bot you watch stays open.
   const [watching, setWatching] = useState<Record<string, boolean>>({});
@@ -6681,7 +6750,7 @@ function ThreadView(props: {
         {!crew && props.participants.length > 0 && (
           <button type="button" className="ph-cluster" aria-label={`Show the agents: ${props.participants.map((p) => p.display_name).join(", ")}`} onClick={() => { inputRef.current?.blur(); foldCrew(false); }}>
             {props.participants.slice(0, 3).map((participant) => (
-              <Avatar key={participant.id} seed={participant.look.seed} color={participant.look.color} size="sm" working={participant.id in props.working && !asking(participant.id)} />
+              <Avatar key={participant.id} seed={participant.look.seed} color={participant.look.color} size="sm" working={(participant.id in props.working || bgBots.has(participant.id)) && !asking(participant.id)} />
             ))}
             {props.participants.length > 3 && <b>+{props.participants.length - 3}</b>}
           </button>
@@ -6708,16 +6777,17 @@ function ThreadView(props: {
             {props.participants.map((participant) => {
               const next = !everyone && props.toIds?.includes(participant.id);
               const live = participant.id in props.working;
+              const watchingBg = !live && bgBots.has(participant.id);
               const meter = props.meters[participant.id];
               const left = meter?.context ?? null;
               return (
                 <button key={participant.id} type="button" className={`ph-crew-pill${next ? " to" : ""}${asking(participant.id) ? " asking" : ""}`} style={{ "--who": participant.look.color } as CSSProperties}
-                  aria-label={`${participant.display_name}${asking(participant.id) ? ", waiting for you" : live ? ", working" : next ? ", answers your next message" : ""}${left !== null ? `, ${percent(left)}% context left` : ""}${meter?.planLow ? ", plan nearly used up" : ""}. Tap to tag. Hold or pull down for details and settings`}
+                  aria-label={`${participant.display_name}${asking(participant.id) ? ", waiting for you" : live ? ", working" : watchingBg ? ", watching" : next ? ", answers your next message" : ""}${left !== null ? `, ${percent(left)}% context left` : ""}${meter?.planLow ? ", plan nearly used up" : ""}. Tap to tag. Hold or pull down for details and settings`}
                   aria-expanded={props.botOpen === participant.id}
                   {...pill.bind(participant.id, (placement) => props.onBot(participant.id, placement), () => tag(participant.id))}>
                   <span className={`ph-crew-chip chip chip-name${next ? " to" : ""}`}>
                     <span className="ph-crew-face">
-                      <Avatar seed={participant.look.seed} color={participant.look.color} size="sm" working={live && !asking(participant.id)} />
+                      <Avatar seed={participant.look.seed} color={participant.look.color} size="sm" working={(live || watchingBg) && !asking(participant.id)} />
                       {meter?.planLow && <i className="ph-crew-plan" />}
                     </span>
                     <span className="chip-copy">
@@ -6725,7 +6795,7 @@ function ThreadView(props: {
                         {participant.display_name}
                         {left !== null && <i className={`ph-crew-meter${meter.low ? " low" : ""}`} style={{ "--left": `${percent(left)}%` } as CSSProperties} />}
                       </span>
-                      {(props.chipStyle === "ledger" || props.chipStyle === "two-line") && <span className="chip-details"><span className="chip-phase">{asking(participant.id) ? "Waiting for you" : live ? "Working" : "Idle"}</span></span>}
+                      {(props.chipStyle === "ledger" || props.chipStyle === "two-line") && <span className="chip-details"><span className="chip-phase">{asking(participant.id) ? "Waiting for you" : live ? "Working" : watchingBg ? "Watching" : "Idle"}</span></span>}
                     </span>
                     <span className="ph-crew-chevron" aria-hidden="true"><ChevronDown size={12} /></span>
                   </span>
@@ -6926,6 +6996,33 @@ function ThreadView(props: {
                   {turn.text && !(structured && turn.work.timeline?.length)
                     ? <div className="ph-md ph-draft"><Markdown text={turn.text} onOpen={openMarkdownLink} fence={(code) => (code.language === CARD_LANGUAGE ? <PreparingCard author={name} /> : undefined)} /></div>
                     : turn.steps.length === 0 && !turn.work.structured && <p className="ph-progress-none">Nothing to show yet. Steps and the reply appear here as {name} works.</p>}
+                </div>
+              )}
+            </PhoneWorkingTurn>
+          );
+        })}
+        {props.backgroundCommands.filter((cmd) => !(cmd.bot in props.working)).map((cmd) => {
+          const name = person(cmd.bot).display_name;
+          const open = Boolean(watching[`bg:${cmd.id}`]);
+          const doing = paused ? "Waiting for connection" : backgroundCommandLabel(cmd);
+          const elapsedMs = Math.max(0, now + props.backgroundHostOffset - cmd.startedMs);
+          return (
+            <PhoneWorkingTurn
+              key={`bg-${cmd.id}`}
+              name={name}
+              doing={doing}
+              header={by(cmd.bot, true)}
+              open={open}
+              progressId={`ph-bg-${cmd.id}`}
+              onToggle={() => watch(`bg:${cmd.id}`)}
+              time={cmd.status === "delivering" ? undefined : elapsed(elapsedMs)}
+              companion={null}
+              runKey={`${props.paneId}:bg:${cmd.id}`}
+              onStop={!paused ? () => props.onStopBackground(cmd.bot) : undefined}
+            >
+              {open && (
+                <div id={`ph-bg-${cmd.id}`} className="ph-progress">
+                  <p className="ph-progress-none"><code>{cmd.command}</code></p>
                 </div>
               )}
             </PhoneWorkingTurn>

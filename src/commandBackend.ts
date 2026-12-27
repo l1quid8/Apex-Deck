@@ -221,6 +221,13 @@ export function commandBackend(transport: Transport, shell: Shell): Backend {
     roomRunnersList: () => (call as <T>(...request: [string, Record<string, never>]) => Promise<T>)<{ runners?: Record<string, import("./runner/types.ts").RunnerSnapshot> } | Record<string, import("./runner/types.ts").RunnerSnapshot>>("room_runners_list", {})
       .then((res) => (res && typeof res === "object" && "runners" in res && res.runners && typeof res.runners === "object" ? res.runners as Record<string, import("./runner/types.ts").RunnerSnapshot> : {}))
       .catch(() => ({})),
+    onRoomBackgroundCommandsChanged: (cb) => transport.listen<{ room: string; commands: import("./types").BackgroundCommand[]; hostNow?: number }>("room-background-commands-changed", (p) => cb(p.room, Array.isArray(p.commands) ? p.commands : [], typeof p.hostNow === "number" ? p.hostNow : Date.now())),
+    roomBackgroundCommandsList: () => (call as <T>(...request: [string, Record<string, never>]) => Promise<T>)<{ commands?: Record<string, import("./types").BackgroundCommand[]>; hostNow?: number }>("room_background_commands_list", {})
+      .then((res) => ({
+        commands: res && typeof res === "object" && res.commands && typeof res.commands === "object" ? res.commands : {},
+        hostNow: res && typeof res === "object" && typeof res.hostNow === "number" ? res.hostNow : Date.now(),
+      }))
+      .catch(() => ({ commands: {}, hostNow: Date.now() })),
     roomRunnerStart: (roomId, _runnerId, revision, requestId, payload) => call("room_runner_start", { id: roomId, requestId, expectedRoomRevision:revision, runner: payload }),
     roomRunnerAction: (roomId, runnerId, revision, requestId, action) => call("room_runner_action", { id: roomId, runnerId, expectedRevision: revision, requestId, action }),
     onRoomEvent: (cb) => transport.listen<{ room: string; event: RoomEvent; recovery_seq?: number }>("room-event", (p) => cb(p.room, p.recovery_seq == null ? p.event : { ...p.event, recovery_seq: p.recovery_seq })),
