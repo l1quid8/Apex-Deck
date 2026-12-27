@@ -105,3 +105,75 @@ test('phone: a picture agent can be copied, but not after its provider changed u
     assert.equal((await saved()).length,3);
   `);
 });
+
+
+/** Runs in the page: a machine that adds and removes agents, in a Work thread and in a talk-only chat. */
+const rosterCommands = (host) => {
+  const change = (id, next) => { const room = host.rooms[id]; room.participants = next(room.participants); host.emit('room-event', { room: id, event: { type: 'participants_changed', participants: room.participants } }); };
+  const without = (participant) => (list) => list.filter((agent) => agent.id !== participant);
+  return {
+    room_state: ({ id }) => ({ snapshot: host.rooms[id], active: [], approvals: [], questions: [], plan: false, cwd: '/sample' }),
+    room_remove_participant: ({ id, participant }) => {
+      host.calls.push(['remove', id, participant]);
+      if (host.refuse) throw new Error('Deliver or remove held messages first.');
+      change(id, without(participant));
+    },
+    room_add_participant: ({ id, participant }) => { host.calls.push(['add', id, participant]); change(id, (list) => [...list, participant]); },
+    room_dismiss_agent_copy: ({ id, participant }) => { host.calls.push(['dismiss', id, participant]); change(id, without(participant)); },
+    chat_list: () => ({ rooms: [{ id: 'talk', kind: 'chat', title: 'My chat', updatedAt: 1, archived: false, participants: host.rooms.talk.participants, profiles: { claude: 'claude', nova: 'saved-nova' } }] }),
+    chat_remove_participant: ({ id, participant }) => { host.calls.push(['chat remove', id, participant]); change(id, without(participant)); },
+    chat_add_participant: ({ id, participant }) => { host.calls.push(['chat add', id, participant]); change(id, (list) => [...list, { ...host.nova, id: participant.id }]); },
+    detect_agents: () => [], agent_models: () => [], agent_bot_models: () => [], room_bot_models: () => [],
+  };
+};
+
+test('phone: an agent is kicked from its own card, and Undo brings it back as it was', { timeout: 150000 }, async () => {
+  const nova = { ...claude, id: 'nova', display_name: 'Nova', effort: 'high' };
+  const copy = { ...claude, id: 'claude-copy2-abc123', display_name: 'Claude 2' };
+  const room = (participants) => ({ participants, options: { policy: 'mention', max_bot_hops: 2 }, transcript: [], pins: [], compaction: null, usage: {} });
+  const roster = { ...machine, capabilities: ['chat_rooms', 'chat_delivery_v1'], nova, rooms: { room: room([claude, nova, copy]), talk: { ...room([claude, nova]), kind: 'chat' } } };
+  await withPhoneApp('phone-kick', roster, rosterCommands, String.raw`
+    const here=(name)=>'[...document.querySelectorAll(".ph-crew-pill")].some(b=>b.innerText.includes('+JSON.stringify(name)+'))';
+    const card=async(name)=>{ await until(here(name),name); await run('[...document.querySelectorAll(".ph-crew-pill")].find(b=>b.innerText.split("\\n").some(t=>t.trim()==='+JSON.stringify(name)+')).dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true}))'); await until('!!document.querySelector(".ph-sheet")','the card'); };
+    await open('My thread');
+    await card('Nova');
+    await shot('kick-card');
+    await press('.ph-sheet','Kick Nova');
+    await until('!'+here('Nova'),'Nova to leave');
+    assert.deepEqual(await calls(),[['remove','room','nova']]);
+    assert.ok(!await run('!!document.querySelector(".ph-sheet")'),'the card closes');
+    await shot('kick-undo');
+    await press('.ph-undo','Undo');
+    await until(here('Nova'),'Nova to come back');
+    assert.deepEqual(await calls(),[['add','room',await run('window.host.nova')]]);
+    assert.ok(!await run('!!document.querySelector(".ph-undo")'),'Undo is used once');
+
+    // Refused: the agent stays and the reason shows, with nothing to undo.
+    await run('window.host.refuse=true;0');
+    await card('Nova'); await press('.ph-sheet','Kick Nova');
+    await until('document.body.innerText.includes("Could not kick Nova")','the reason');
+    assert.ok(await run(here('Nova')));
+    assert.ok(!await run('!!document.querySelector(".ph-undo")'));
+    await calls();
+
+    // A copy is dismissed, not kicked, and can't be undone.
+    await card('Claude 2'); await press('.ph-sheet','Dismiss Claude 2');
+    await until('!'+here('Claude 2'),'the copy to leave');
+    assert.deepEqual(await calls(),[['dismiss','room','claude-copy2-abc123']]);
+    assert.ok(!await run('!!document.querySelector(".ph-undo")'));
+
+    // A talk-only chat has its own commands, takes the agent back from its saved profile, and keeps its last agent.
+    await run('document.querySelector(".ph-back, [aria-label^=Back]").click()');
+    await open('My chat');
+    await card('Nova'); await press('.ph-sheet','Kick Nova');
+    await until('!'+here('Nova'),'Nova to leave the chat');
+    await card('Claude');
+    assert.ok(await run('[...document.querySelectorAll(".ph-sheet button")].find(b=>b.textContent.trim()==="Kick Claude").disabled'),'the last agent stays');
+    await run('document.querySelector(".ph-sheet [aria-label=Close]").click()');
+    await press('.ph-undo','Undo');
+    await until(here('Nova'),'Nova back in the chat');
+    const asked=await calls();
+    assert.deepEqual(asked.map(c=>c[0]),['chat remove','chat add']);
+    assert.equal(asked[1][2].profile,'saved-nova'); assert.equal(asked[1][2].id,'nova'); assert.equal(asked[1][2].effort,'high');
+  `);
+});

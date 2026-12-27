@@ -840,6 +840,9 @@ export function PhoneApp() {
   const [assistantRegistryErrors, setAssistantRegistryErrors] = useState<Record<string, string>>({});
   const [botChange, setBotChange] = useState<{ roomId: string; botId: string; error: string; pending: boolean } | null>(null);
   const botChangeLock = useRef(false);
+  /** The agent just kicked from its card, until Undo runs out. */
+  const [kickUndo, setKickUndo] = useState<{ room: Room; chat: ChatEntry | null; config: ParticipantConfig } | null>(null);
+  const kickUndoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [sheet, setSheet] = useState<SheetKind | null>(null);
   /** The machine whose skills are open. */
   const [skillsOn, setSkillsOn] = useState<string | null>(null);
@@ -3176,6 +3179,53 @@ export function PhoneApp() {
     } else await queueFor(openPane.id, openLink.id).halt(id);
   }
 
+  /** Add or remove one agent on the thread's machine, then in the open thread. A copy is dismissed, which also stops it. */
+  async function changeRoster(at: Room, chat: ChatEntry | null, config: ParticipantConfig, remove: boolean) {
+    const host = phoneHost(at.hostId);
+    if (!host || toLink(host.connection.get().status) !== "online") throw new Error("This thread's machine isn't connected. Nothing changed.");
+    if (remove && copyIn(at.configs, config.id)) await host.backend.call("room_dismiss_agent_copy", { id: at.id, participant: config.id });
+    else if (chat && remove) await host.backend.call("chat_remove_participant", { id: at.id, participant: config.id });
+    else if (chat) {
+      const model = "model" in config.backend ? config.backend.model : null;
+      await host.backend.call("chat_add_participant", { id: at.id, participant: { profile: chat.profiles[config.id] ?? config.id, id: config.id, display_name: config.display_name, model, effort: config.effort, speed: config.speed ?? null } });
+    } else if (remove) await host.backend.roomRemoveParticipant(at.id, config.id);
+    else await host.backend.roomAddParticipant(at.id, config);
+    setRoom((current) => current && current.id === at.id && current.hostId === at.hostId ? {
+      ...current,
+      configs: remove ? current.configs.filter((item) => item.id !== config.id) : [...current.configs.filter((item) => item.id !== config.id), config],
+      participants: remove ? current.participants.filter((item) => item.id !== config.id) : [...current.participants.filter((item) => item.id !== config.id), toPerson(config)],
+    } : current);
+    if (chat) await refreshChats(at.hostId).catch(() => {});
+  }
+
+  /** Kick from the agent's card: out at once, with Undo instead of a confirm box, like the desktop's ×. */
+  async function kickAgent(at: Room, chat: ChatEntry | null, config: ParticipantConfig) {
+    if (botChangeLock.current) return;
+    botChangeLock.current = true;
+    setBotPanel(null);
+    try {
+      await changeRoster(at, chat, config, true);
+      // A dismissed copy can't be added back, so it has no Undo.
+      if (copyIn(at.configs, config.id)) return;
+      if (kickUndoTimer.current) clearTimeout(kickUndoTimer.current);
+      setKickUndo({ room: at, chat, config });
+      kickUndoTimer.current = setTimeout(() => setKickUndo(null), UNDO_MS);
+    } catch (error) {
+      setNotice(`Could not kick ${config.display_name}: ${words(error)}`);
+    } finally { botChangeLock.current = false; }
+  }
+
+  async function undoKick() {
+    const kicked = kickUndo;
+    if (!kicked || botChangeLock.current) return;
+    botChangeLock.current = true;
+    if (kickUndoTimer.current) clearTimeout(kickUndoTimer.current);
+    setKickUndo(null);
+    try { await changeRoster(kicked.room, kicked.chat, kicked.config, false); }
+    catch (error) { setNotice(`Could not bring ${kicked.config.display_name} back: ${words(error)}`); }
+    finally { botChangeLock.current = false; }
+  }
+
   /** Send a queued message now: its bots stop mid-turn, and it goes as soon as they have. */
   function steerNow(paneId: string, item: number) {
     setSteerAsk(null);
@@ -4432,6 +4482,12 @@ export function PhoneApp() {
           <button type="button" onClick={() => undoRemoveProject()}>Undo</button>
         </div>
       )}
+      {kickUndo && kickUndo.room.id === openPane?.id && kickUndo.room.hostId === openHostId && (
+        <div className="ph-feedback ph-undo" role="status">
+          <span>{kickUndo.config.display_name} was kicked.</span>
+          <button type="button" onClick={() => void undoKick()}>Undo</button>
+        </div>
+      )}
       {notice && (
         <div className="ph-feedback">
           <span role="status">{notice}</span>
@@ -5382,6 +5438,15 @@ export function PhoneApp() {
               extra={openChat ? <TalkOnlyRow name={who.display_name} onMove={openChat.promotedTo ? undefined : () => { setBotPanel(null); setChatSheet({ kind: "move" }); }} /> : undefined}
               onMention={() => { if (openKey) setDraft(openKey, { ...draft, text: tagFromBar(draft.text, who, room.participants) }); setBotPanel(null); }}
               onStop={() => { void stopBot(who.id); setBotPanel(null); }}
+              kick={{
+                word: copyIn(room.configs, who.id) ? "Dismiss" : "Kick",
+                // The machine refuses to remove an agent mid-reply; a copy is stopped as it is dismissed.
+                blocked: openLink.status !== "online" ? downLine(openLink)
+                  : openChat && !rightsOf(openLink.id).post ? rightsOf(openLink.id).postWhy
+                  : openChat && room.configs.length < 2 ? "A chat needs at least one agent."
+                  : turn && !copyIn(room.configs, who.id) ? botChangeGate(true, true, false) : "",
+                run: () => void kickAgent(room, openChat, config),
+              }}
               onClose={() => setBotPanel(null)} />
           );
         })()}
@@ -5478,21 +5543,14 @@ export function PhoneApp() {
           const absent = (rosterFor(openHostId)?.profiles ?? []).filter((profile) => !room.configs.some((config) => config.id === profile.id));
           const working = (id: string) => (busy[queueKey(room.hostId, room.id)] ?? []).includes(id);
           // A copy under its original: its ✕ stops it if working and dismisses it. Its branch and folder stay.
-          const copyOf = (config: ParticipantConfig) => { const original = copyOriginalId(config.id); return original && room.configs.some((item) => item.id === original) ? original : null; };
+          const copyOf = (config: ParticipantConfig) => copyIn(room.configs, config.id);
           const change = async (config: ParticipantConfig, remove: boolean) => {
             const dismiss = remove && copyOf(config) !== null;
             if (!host || botChangeLock.current || botChangeGate(full, remove && !dismiss && working(config.id), false)) return;
             botChangeLock.current = true;
             setBotChange({ roomId: room.id, botId: config.id, pending: true, error: "" });
             try {
-              if (dismiss) await host.backend.call("room_dismiss_agent_copy", { id: room.id, participant: config.id });
-              else if (remove) await host.backend.roomRemoveParticipant(room.id, config.id);
-              else await host.backend.roomAddParticipant(room.id, config);
-              setRoom((current) => current && current.id === room.id ? {
-                ...current,
-                configs: remove ? current.configs.filter((item) => item.id !== config.id) : [...current.configs.filter((item) => item.id !== config.id), config],
-                participants: remove ? current.participants.filter((item) => item.id !== config.id) : [...current.participants.filter((item) => item.id !== config.id), toPerson(config)],
-              } : current);
+              await changeRoster(room, null, config, remove);
               setBotChange(null);
             } catch (error) {
               setBotChange({ roomId: room.id, botId: config.id, pending: false, error: words(error) });
@@ -5868,6 +5926,8 @@ function BotSheet(props: {
   offline: string;
   /** `pick` is the Access pick in `change`, when it holds one. */
   onSave(change: TurnChange, pick: AccessPick | null): Promise<void>; onMention(): void; onStop(): void; onClose(): void;
+  /** Takes the agent out of this thread. `blocked` says why it can't right now; empty when it can. */
+  kick?: { word: string; blocked: string; run(): void };
   /** Shown above Mention: a chat's locked Access row. */
   extra?: ReactNode;
   /** A Work thread's bot can change Access here; a chat's Access is fixed. */
@@ -6076,6 +6136,7 @@ function BotSheet(props: {
       <div className="ph-agent-menu-actions">
         <button type="button" onClick={props.onMention}>Mention {name}</button>
         {props.working && !props.offline && <button type="button" onClick={props.onStop}>Stop {name}</button>}
+        {props.kick && <button type="button" className="ph-agent-kick" disabled={!!props.kick.blocked} title={props.kick.blocked} onClick={props.kick.run}>{props.kick.word} {name}</button>}
       </div>
     </Sheet>;
   }
@@ -6156,11 +6217,14 @@ function BotSheet(props: {
       {props.extra}
       <button type="button" className="primary ph-wide" onClick={props.onMention}>Mention {name}</button>
       {props.working && !props.offline && <button type="button" className="ph-wide" onClick={props.onStop}>Stop {name}</button>}
+      {props.kick && <button type="button" className="ph-wide ph-red" disabled={!!props.kick.blocked} title={props.kick.blocked} onClick={props.kick.run}>{props.kick.word} {name}</button>}
       <p className="ph-sheet-text ph-quiet">Add or remove agents from Agents in the thread’s ⋯ menu.</p>
     </Sheet>
   );
 }
 
+/** The original a copy came from, while that original is still in the thread. */
+const copyIn = (configs: readonly ParticipantConfig[], id: string) => { const original = copyOriginalId(id); return original && configs.some((item) => item.id === original) ? original : null; };
 const toolName = (tool: AgentTool) => TOOL_WORDS[tool] ?? tool;
 const apiModelName = (models: ApiModel[], id: string) => models.find((m) => m.id === id)?.label || undefined;
 /** One API account on one machine: its address and the name its key is saved under. */
