@@ -24,6 +24,20 @@ fn unmigrated_assistant_holds_send_and_delete_but_reads_threads() {
 }
 
 #[test]
+fn paired_folder_reads_do_not_blame_sending_or_publishing_for_their_approval() {
+    let mut a = assistant();
+    for tool in ["machine.read", "machine.search"] {
+        let op = operation(tool);
+        a.policy = Some(Policy { always_ask: vec![Ask::Send, Ask::Delete], ..Default::default() });
+        assert_eq!(asks_first(&a, &op), None);
+        a.policy.as_mut().unwrap().always_ask.push(Ask::Reading);
+        assert_eq!(asks_first(&a, &op), Some(Ask::Reading));
+        assert!(needs_person(&a, &op, "full-access").is_some());
+        assert!(needs_person(&a, &op, "pe-1").is_none());
+    }
+}
+
+#[test]
 fn only_a_human_once_marker_passes_an_always_ask() {
     let a = assistant();
     let delete = operation("room.delete");

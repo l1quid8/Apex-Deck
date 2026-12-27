@@ -81,6 +81,7 @@ function NeedCard({ need, acts }: { need: AlfredHomeNeed; acts: ReturnType<typeo
   const title = need.from === "thread" ? need.need.title : need.title;
   const who = ask?.who ?? name;
   const detail = need.from === "alfred" ? need.detail : need.need.kind === "approval" ? need.need.detail : "";
+  const payload = need.from === "thread" ? <code>{detail}</code> : <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{detail}</p>;
   const kind = need.from === "alfred" ? need.decisionKind : undefined;
   const yes = kind === "handOff" ? "I did it" : kind === "uncertain" ? "Run again" : kind === "schedule" ? "Confirm schedule" : "Approve";
   const no = kind === "handOff" ? "Skip" : "Decline";
@@ -102,7 +103,7 @@ function NeedCard({ need, acts }: { need: AlfredHomeNeed; acts: ReturnType<typeo
       {thread ? <button type="button" className="al-from" onClick={() => openThread(thread)}>{who} in {place}</button> : <span className="al-need-why">{who}</span>}
     </div>
     {question && question.question !== title && <p>{question.question}</p>}
-    {kind === "handOff" ? <p>{detail}</p> : detail && <details className="al-need-facts"><summary>What happens</summary>{need.from === "thread" ? <code>{detail}</code> : <p>{detail}</p>}</details>}
+    {kind === "handOff" || (need.from === "alfred" && risky && sure) ? payload : detail && <details className="al-need-facts"><summary>What happens</summary>{payload}</details>}
     {meanings.length > 0 && <details className="al-need-facts"><summary>What these mean</summary><ul>{meanings.map(option => <li key={option.label}><strong>{option.label}:</strong> {option.description}</li>)}</ul></details>}
     {sure ? <div onKeyDown={e => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); back("[data-yes] button", () => setSure(false)); } }}>
       <Confirm danger title={kind === "uncertain" ? "Run this again?" : "Approve this?"} actions={<>

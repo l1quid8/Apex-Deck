@@ -25,6 +25,7 @@ tokio-tungstenite = "0.28"
 trash = "5"
 cap-std = "4"
 cap-fs-ext = "4"
+quick-xml = "=0.42.0"
 
 
 [target.'cfg(unix)'.dependencies]

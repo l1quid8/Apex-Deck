@@ -26,6 +26,9 @@ function verifiedOutcome(task: PersonalTask, receipt: PersonalReceipt): string {
   const argv = operation?.argv ?? [];
   switch (operation?.tool) {
     case 'machine.read': case 'machine.search': return receipt.note || 'The paired computer returned the requested file information.';
+    case 'document.read': return 'The document reader saved a text excerpt.';
+    case 'gmail.thread': return 'Read the email conversation. Its saved text is in Tasks.';
+    case 'drive.metadata': return 'Read the Drive file details. They’re in Tasks.';
     case 'room.create': return argv[2] ? `Created the chat “${argv[2]}”.` : 'Created the chat.';
     case 'room.rename': return argv[1] ? `Renamed the chat to “${argv[1]}”.` : 'Renamed the chat.';
     case 'room.addParticipant': return 'Added the participant to the chat.';

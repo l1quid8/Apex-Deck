@@ -30,6 +30,9 @@ const { transform } = require('sucrase');
 const source = ['alfred/useRetainedHistory.ts','ApexAgentAll.tsx'].map(file => fs.readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8')).join('\n');
 const compiled = transform(source.replace(/^import .*;\n/gm, '').replace(/^export /gm, ''), { transforms: ['typescript', 'jsx'], jsxRuntime: 'classic' }).code;
 const { React, ThreadComposerBox, ComposerModeControls } = sharedComposerSurface();
+const readerSource = fs.readFileSync(new URL('../src/alfred/DocumentReader.tsx', import.meta.url), 'utf8');
+const readerCompiled = transform(readerSource.replace(/^import .*;\n/gm, '').replace(/^export /gm, ''), { transforms: ['typescript', 'jsx'], jsxRuntime: 'classic' }).code;
+const documentReader = useState => new Function('React', 'useState', readerCompiled + '\nreturn DocumentReader;')(React, useState);
 const textOf = node => node?.type === LegacyBadgeStub ? 'Imported · unverified' : typeof node === 'string' || typeof node === 'number' ? String(node) : node?.type === MarkdownStub ? node.props.text : node?.children?.map(textOf).join('') ?? '';
 const find = (node, predicate) => !node || typeof node !== 'object' ? null : predicate(node) ? node : (node.type === ApexAgentComposerToolsStub && node.props?.render && !node.props.phone ? [node.props.render(null, null)] : (node.children ?? [])).map(child => find(child, predicate)).find(Boolean) ?? null;
 const evidence = { sourceId: 'file:test-report.md', label: 'test-report.md', observedAt: 1, excerpt: 'Login tests failed.' };
@@ -74,7 +77,7 @@ function harness(props, { effects = false, voice = {} } = {}) {
     const settings = readVoiceSettings(input.settings);
     return { settings, candidates: [], slot: { live: false, look: settings.look }, hint: undefined, who: () => undefined, ...voice };
   };
-  const bindings = { cancellationPending, operationArguments, observeDesignContext, captureDesignContext, HandoffPillView: HandoffPillStub, HandoffDraftView: HandoffDraftStub, HandoffTaskQuestion: HandoffQuestionStub, HandoffControlConfirmationView: () => null, useShipOffers: () => ({ offers: [], refresh() {} }), ShipOfferCard: () => null, projectTaskKey, useComposerHistory: historyHookFor(hooks), assistantHistoryTexts, PersonalTaskTiming: () => null, retainedConversationMessages, PersonalAlwaysPermission: () => null, assistantComposerDraftFor, useAssistantComposerDraftState: draftHookFor(hooks), React, Markdown: MarkdownStub, LegacyBadge: LegacyBadgeStub, ...hooks, mergeProjectConversations, replyTarget, laneMentions, mentionedLane, mentionsAll, withoutLaneMentions, PersonalPanels: PersonalPanelsStub, PersonalCall: PersonalCallStub, TaskViewContext, personalTaskGroup, personalTaskKey, ApexAgentMessageActions: ApexAgentMessageActionsStub, ApexAgentReplyQuote: ApexAgentReplyQuoteStub, ApexAgentComposerTools: ApexAgentComposerToolsStub, findTrigger, mentionFor, parseComposer, assistantDisplayName, formatApexAgentQuote, messageStateKey, retryMessageText, LandingTexture: LandingTextureStub, useAssistantVoice, composerButton, withTldr, ThreadComposerBox, ComposerModeControls, VoiceCallBar: VoiceCallBarStub, VoiceCallControls: VoiceCallControlsStub, VoiceCallCapsule: VoiceCallCapsuleStub, VoiceSessionStrip: VoiceSessionStripStub, createPortal: children => children };
+  const bindings = { DocumentReader: documentReader(hooks.useState), cancellationPending, operationArguments, observeDesignContext, captureDesignContext, HandoffPillView: HandoffPillStub, HandoffDraftView: HandoffDraftStub, HandoffTaskQuestion: HandoffQuestionStub, HandoffControlConfirmationView: () => null, useShipOffers: () => ({ offers: [], refresh() {} }), ShipOfferCard: () => null, projectTaskKey, useComposerHistory: historyHookFor(hooks), assistantHistoryTexts, PersonalTaskTiming: () => null, retainedConversationMessages, PersonalAlwaysPermission: () => null, assistantComposerDraftFor, useAssistantComposerDraftState: draftHookFor(hooks), React, Markdown: MarkdownStub, LegacyBadge: LegacyBadgeStub, ...hooks, mergeProjectConversations, replyTarget, laneMentions, mentionedLane, mentionsAll, withoutLaneMentions, PersonalPanels: PersonalPanelsStub, PersonalCall: PersonalCallStub, TaskViewContext, personalTaskGroup, personalTaskKey, ApexAgentMessageActions: ApexAgentMessageActionsStub, ApexAgentReplyQuote: ApexAgentReplyQuoteStub, ApexAgentComposerTools: ApexAgentComposerToolsStub, findTrigger, mentionFor, parseComposer, assistantDisplayName, formatApexAgentQuote, messageStateKey, retryMessageText, LandingTexture: LandingTextureStub, useAssistantVoice, composerButton, withTldr, ThreadComposerBox, ComposerModeControls, VoiceCallBar: VoiceCallBarStub, VoiceCallControls: VoiceCallControlsStub, VoiceCallCapsule: VoiceCallCapsuleStub, VoiceSessionStrip: VoiceSessionStripStub, createPortal: children => children };
   Object.assign(bindings, { PhoneComposerRow: 'phone-composer-row', PhoneHandset: 'phone-handset', CompactMenu: 'compact-menu', ArrowUp: 'arrow-up', Plan: 'plan-icon', Bell: 'bell-icon', Clock: 'clock-icon', Coins: 'coins-icon', useSuggestionsMode: () => ({ mode: null }), getSpeech, mergeDictatedDraft });
   Object.assign(bindings, { AlfredProvider: 'alfred-provider', AssistantWorkspaceAvatar: 'assistant-avatar', workspaceAvatarLook: () => ({look:{color:'#123456'}}), DEFAULT_THINKING_INDICATOR, WorkingReplyActions: 'working-reply-actions', ParticleActivity: 'particle-activity' });
   bindings.MachineWaiting = 'machine-waiting';
@@ -1729,5 +1732,62 @@ test('Mac and phone both answer an exact operation in chat and cancel the separa
     assert.equal(button(stopping, 'Cancel task'), null);
     command.receipts[0] = { phase: 'failed', finishedAt: 7 };
     assert.match(textOf(render()), /Task cancelled/);
+  }
+});
+
+test('verified document text stays out of Markdown and closing the reader removes its inert frame', () => {
+  const excerpt = 'Visit https://example.invalid/offer';
+  const result = pm('result', 'assistant', 'result', 5, 'Document ready.', 'pt-1');
+  const task = {
+    ...personalTask('done', 'approved'), operation: { ...operation, tool: 'document.read', argv: ['https://docs.example.invalid/source'] },
+    receipts: [{ opId: 'op', phase: 'verified', exitCode: 0, outputExcerpt: excerpt, startedAt: 3, finishedAt: 5 }],
+  };
+  for (const phone of [false, true]) {
+    const chat = harness({ phone, workspaces: [], monitors: [], personal: personalLane([task], [result]).lane }).render();
+    assert.ok(!textOf(chat).includes(excerpt));
+    assert.match(textOf(chat), /document reader/i);
+    assert.equal(collectAll(chat, node => node.type?.name === 'DocumentReader' && node.props.task === task).length, 1);
+  }
+  let view;
+  const reader = documentReader(() => [view, next => { view = next; }]);
+  const show = () => reader({ task });
+  const frame = () => find(show(), node => node.type === 'iframe');
+  const toggle = () => find(show(), node => node.type === 'button').props.onClick();
+  assert.equal(frame(), null);
+  task.receipts[0].outputExcerpt = '</body><form><script>alert(1)</script><a href="https://example.invalid">Open</a>&amp;';
+  toggle();
+  const { sandbox, referrerPolicy, srcDoc, src } = frame().props;
+  assert.equal(sandbox, '');
+  assert.equal(referrerPolicy, 'no-referrer');
+  assert.equal(src, undefined);
+  assert.match(srcDoc, /default-src 'none'/);
+  assert.match(srcDoc, /form-action 'none'/);
+  assert.match(srcDoc, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.doesNotMatch(srcDoc, /<(script|form|a |iframe|img)/i);
+  assert.equal(reader({ task: { ...task, deletedAt: 7 } }), null);
+  assert.equal(reader({ task: { ...task, status: 'cancelled' } }), null);
+  for (const changed of [{ phase: 'failed' }, { exitCode: 1 }, { outputExcerpt: '' }]) {
+    const unavailable = reader({ task: { ...task, receipts: [{ ...task.receipts[0], ...changed }] } });
+    assert.equal(find(unavailable, node => node.type === 'iframe'), null);
+    assert.match(textOf(unavailable), /No verified document text/);
+  }
+  assert.equal(find(reader({ task: { ...task, id: 'another' } }), node => node.type === 'iframe'), null);
+  toggle();
+  assert.equal(frame(), null);
+});
+
+test('mail review shows the exact text on phone and desktop and only submits its decision hash', async () => {
+  const fields = ['fixture@example.invalid', 'Quote', 'Hi Sam,\nUSD  510.\nThank you.'];
+  const prompt = 'Send a local sandbox copy?\nTo: ' + fields[0] + '\nSubject: ' + fields[1] + '\n\n' + fields[2];
+  const base = personalTask('needsYou');
+  const task = { ...base, operation: { ...operation, tool: 'sandbox.send', argv: ['draft', ...fields] }, decision: { ...base.decision, prompt } };
+  for (const phone of [false, true]) {
+    const { calls, lane } = personalLane([task], [pm('approval', 'system', 'approval', 2, 'Review', task.id)]);
+    const chat = harness({ phone, embedded: true, workspaces: [], monitors: [], personal: lane }).render();
+    const review = find(chat, node => node.type === 'p' && textOf(node) === prompt);
+    assert.equal(review.props.style.whiteSpace, 'pre-wrap');
+    find(chat, node => node.type === 'button' && textOf(node) === 'Allow once').props.onClick();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, [['decide', task.decision.id, task.decision.paramsHash, true]]);
   }
 });

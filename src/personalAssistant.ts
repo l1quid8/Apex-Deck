@@ -235,7 +235,7 @@ export type PersonalLane = {
   /** The shared browser on this assistant's machine. */
   browserCall?: import("./backend").Backend["call"];
 };
-export type ConnectorState = { kind: "github" | "gmail" | "drive" | "browser"; connected: boolean; keys: string[] };
+export type ConnectorState = { kind: "github" | "gmail" | "drive" | "browser" | "document" | "sandbox"; connected: boolean; keys: string[] };
 /** What the Sendblue panel shows. Never the keys themselves. */
 export type SendblueStatus = {
   configured: boolean;

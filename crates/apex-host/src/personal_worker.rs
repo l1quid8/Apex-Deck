@@ -127,6 +127,7 @@ fn tool_repeatable(tools: &WorkerTools, op: &OperationSpec) -> Option<bool> {
     // Bulk deletion resumes through its durable per-ID journal; it never
     // replays an in-flight deletion whose outcome remains uncertain.
     if op.tool.starts_with("app.") { return Some(false); }
+    if sandbox_mail::known(&op.tool) { return Some(op.tool == sandbox_mail::DRAFT); }
     if rooms::known(&op.tool) { Some(matches!(op.tool.as_str(),rooms::READ|rooms::READ_FILE|rooms::STATUS|rooms::DELETE_MANY)) } else { (tools.tool)(op) }
 }
 
@@ -443,6 +444,9 @@ fn output_hash(text: &str) -> String {
 }
 
 pub(crate) fn shown(op: &OperationSpec) -> String {
+    if op.tool == sandbox_mail::DRAFT { return "Save a local sandbox draft".into(); }
+    if op.tool == sandbox_mail::SEND { return "Send a copy to the local sandbox".into(); }
+    if op.tool == "document.read" { return "Read public document".into(); }
     if op.tool == COMMAND_TOOL { op.argv.join(" ") } else { format!("{} {}", op.tool, op.argv.join(" ")) }
 }
 
@@ -768,6 +772,7 @@ impl Host {
                     receipt.note = Some(format!("The service restarted before this finished; {found}."));
                     changed = true;
                 }
+                changed |= sandbox_mail::recover(assistant, now());
                 if assistant.recover() | changed { assistant.revision += 1; }
             }
             Ok(())
@@ -952,7 +957,8 @@ impl Host {
             && self.change_assistant(&snapshot.id, |assistant| Ok(computer::hold_for_permission(assistant, event, at)))? {
             return Ok(());
         }
-        let tools_on = if snapshot.privacy.local_only { vec![] } else { connectors::available() };
+        let mut tools_on = if snapshot.privacy.local_only { vec![] } else { connectors::available() };
+        tools_on.extend_from_slice(sandbox_mail::TOOLS);
         // Small contexts must leave room for fixed instructions and private task context.
         let room_budget = (snapshot.context_budget_chars as usize / 3).clamp(1_000, 12_000);
         let view = match &event.source { EventSource::Human { view_context, .. } => view_context.as_ref(), _ => None };
@@ -1401,6 +1407,12 @@ impl Host {
             });
         }
         let mut text=reply.reply.trim().to_owned();
+        if let Some(tool) = reply.task.as_ref().and_then(|t| t.tool.as_deref()).filter(|t| sandbox_mail::known(t)) {
+            text = if tool == sandbox_mail::SEND {
+                "Only the sandbox on this host can receive this copy. Review the exact draft before sending.".into()
+            } else { "This draft stays on this host. No external email will be sent.".into() };
+            host_written = true;
+        }
         let unread=reply.bad_delegations;
         if !refusals.is_empty() || unread>0 {
             let mut reasons=refusals.clone();
@@ -1699,6 +1711,9 @@ impl Host {
             Some(Claimed::Operation(op_id, operation)) => (op_id, operation),
         };
         let (op_id, operation) = operation;
+        if sandbox_mail::known(&operation.tool) {
+            return self.run_sandbox_mail(assistant_id, task_id, &op_id, &operation);
+        }
         if operation.tool.starts_with("app.") { return self.run_held_admin(assistant_id, task_id, &op_id, &operation).await; }
         // Chat operations are short and own their stop check: dropping one
         // mid-post could call a delivered message stopped.
@@ -1901,6 +1916,10 @@ fn claim_run(assistant: &mut PersonalAssistant, tools: &WorkerTools, task_id: &s
     let (Some(operation), Some(decision)) = (task.operation.clone(), task.decision.clone()) else {
         return fail(assistant, task_id, "The task has no approved operation.", at);
     };
+    if (sandbox_mail::known(&operation.tool) || connectors::scoped_read(&operation.tool))
+        && (operation.host != local || operation.host != host_id || operation.plan.is_some() || task.schedule_id.is_some()) {
+        return fail(assistant, task_id, "This connector belongs to one immediate step on this assistant's host.", at);
+    }
     let Some(idempotent) = tool_repeatable(tools, &operation) else {
         return fail(assistant, task_id, &format!("{} isn't a tool this machine knows.", operation.tool), at);
     };
@@ -1955,6 +1974,11 @@ fn claim_run(assistant: &mut PersonalAssistant, tools: &WorkerTools, task_id: &s
         return None;
     }
     let human_approval = by.starts_with("pe-") || crate::personal::permissions::authorization_is_human_once(&by);
+    if matches!(operation.tool.as_str(), sandbox_mail::SEND | "document.read")
+        && !reviewed_once(assistant, &decision) {
+        reask(assistant, task_id, &operation, "This action needs a fresh approval.", at);
+        return None;
+    }
     match gateway::gate(assistant, &task, None) {
         gateway::Gate::Refuse(why) => return fail(assistant, task_id, why, at),
         gateway::Gate::HandOff if !human_approval => {
@@ -2051,6 +2075,14 @@ fn reask(assistant: &mut PersonalAssistant, task_id: &str, operation: &Operation
     notify::notify(assistant, format!("Approval needed: {}", shown(operation)), Some(task_id.into()), true, format!("decision:{decision_id}"), at);
 }
 
+fn reviewed_once(assistant: &PersonalAssistant, decision: &PendingDecision) -> bool {
+    decision.kind == DecisionKind::Approve && decision.status == DecisionStatus::Approved
+        && decision.decided_by_event.as_deref().is_some_and(crate::personal::permissions::authorization_is_human_once)
+        && assistant.events.iter().any(|event| event.state == EventState::Done
+            && matches!(&event.source, EventSource::Decision { decision_id, params_hash, approve: true }
+                if decision_id == &decision.id && params_hash == &decision.params_hash))
+}
+
 /// Save what an operation did and decide what happens to its task next.
 fn finish_run(assistant: &mut PersonalAssistant, task_id: &str, op_id: &str, operation: &OperationSpec, result: Option<Result<ToolRun, String>>, at: u64) {
     let later = assistant.task_mut(task_id).is_some_and(|t| t.schedule_id.is_some() || t.created_at + 5 * 60_000 < at);
@@ -2082,6 +2114,14 @@ fn finish_run(assistant: &mut PersonalAssistant, task_id: &str, op_id: &str, ope
                 let note = "The paired computer returned the requested file information. See Tasks for the excerpt.";
                 receipt.note = Some(note.into());
                 note.to_owned()
+            } else if operation.tool == "document.read" {
+                "The document reader saved a text excerpt.".into()
+            } else if operation.tool == "gmail.thread" {
+                "Read the email conversation. Its saved text is in Tasks.".into()
+            } else if operation.tool == "drive.metadata" {
+                "Read the Drive file details. They’re in Tasks.".into()
+            } else if sandbox_mail::known(&operation.tool) {
+                printed.to_owned()
             } else if printed.trim().is_empty() {
                 format!("`{what}` exited with {}.{rerun} It printed nothing.", run.exit_code)
             } else {
@@ -2478,9 +2518,15 @@ fn propose_task(assistant: &mut PersonalAssistant, tools: &WorkerTools, local: &
         return;
     }
     let (host, cwd) = place_on.map(|(h, c)| (h, c.unwrap_or_default())).unwrap_or_default();
-    let operation = OperationSpec { tool, host, cwd, argv: proposed.argv.clone(), plan: plan_from(&proposed, at) };
+    let mut operation = OperationSpec { tool, host, cwd, argv: proposed.argv.clone(), plan: plan_from(&proposed, at) };
+    if sandbox_mail::known(&operation.tool) {
+        if let Err(error) = sandbox_mail::prepare(assistant, &mut operation) {
+            assistant.post("system","update",error,None,Some(event_id.to_owned()),at);
+            return;
+        }
+    }
     let task_id = assistant.next_task_id();
-    let goal = proposed.goal.trim().chars().take(300).collect::<String>();
+    let goal = if sandbox_mail::known(&operation.tool) { shown(&operation) } else { proposed.goal.trim().chars().take(300).collect() };
     let mut task = PersonalTask {
         responsibility_id: None,
         deleted_at: None,
@@ -2593,21 +2639,28 @@ fn task_check(assistant: &PersonalAssistant, tools: &WorkerTools, proposed: &Pro
         None => Ok((assistant.host_id.clone(), assistant.allowed_folders.first().cloned())),
         Some(name) => machine::service::target(assistant, name),
     };
-    let probe = OperationSpec { tool: tool.clone(), host: String::new(), cwd: String::new(), argv: proposed.argv.clone(), plan: None };
+    let mut probe = OperationSpec { tool: tool.clone(), host: assistant.host_id.clone(), cwd: String::new(), argv: proposed.argv.clone(), plan: None };
     let problem = if tool.starts_with("app.") {
         Some("Use an appCall for Deck actions.".to_owned())
     } else if tool == COMMAND_TOOL && proposed.argv.first().is_some_and(|name| rooms::known(name)) {
         Some("native room actions are not command-line programs; set task.tool to the room action and omit it from argv, for example {\"tool\":\"room.assign\",\"argv\":[\"thread\",\"worker\",\"message\"]}".to_owned())
+    } else if (sandbox_mail::known(&tool) || connectors::scoped_read(&tool)) && (
+        proposed.machine.is_some() || plan_from(proposed, 0).is_some() || proposed.max_runs.is_some() || proposed.until.is_some()
+    ) {
+        Some("Choose one immediate connector step on this assistant's host".into())
     } else if tool_repeatable(tools, &probe).is_none() {
         Some(format!("{tool} isn't something this machine can run for the assistant"))
     } else if let Some(why) = room.as_ref().and_then(|target| target.refusal(&tool, &proposed.argv, proposed.every_minutes.is_some() || proposed.start_in_minutes.is_some() || proposed.after.is_some(), proposed.machine.is_some())) {
         Some(why)
     } else if let Err(why) = valid_argv(&proposed.argv) {
         Some(why)
+    } else if let Err(why) = connectors::validate(&probe) {
+        Some(why)
     } else {
         match &place_on {
             Err(why) => Some(why.clone()),
             Ok((_, None)) => Some("the assistant has no folder on that machine".to_owned()),
+            Ok(_) if sandbox_mail::known(&tool) => sandbox_mail::prepare(assistant, &mut probe).err(),
             Ok((host, _)) => machine::service::refusal(assistant, host, &tool, &proposed.argv, proposed.every_minutes.is_some()),
         }
     };
@@ -2947,6 +3000,10 @@ fn open_decision(assistant: &mut PersonalAssistant, kind: DecisionKind, operatio
             } else {
                 format!("Search the approved folder on your {name} for “{query}” and read up to 4 KB if one file matches?")
             }
+        } else if let Some(prompt) = sandbox_mail::prompt(operation) {
+            prompt
+        } else if operation.tool == "document.read" {
+            format!("Read this public HTTPS document? The site receives a request for this address. Scripts and links stay inactive.\n{}", operation.argv.first().map(String::as_str).unwrap_or_default())
         } else if let Some(prompt) = rooms::bulk_delete_prompt(operation) {
             prompt
         } else {
@@ -3220,6 +3277,7 @@ pub(crate) fn decide(assistant: &mut PersonalAssistant, decision_id: &str, param
 pub(crate) mod browser;
 pub(crate) mod computer;
 pub(crate) mod connectors;
+mod sandbox_mail;
 mod context;
 pub mod health;
 mod admin;

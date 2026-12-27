@@ -25,6 +25,7 @@ import { assistantHistoryTexts } from "./composerHistory";
 import { RemoteProjects } from './alfred/RemoteProjects';
 import { PersonalAlwaysPermission } from './PersonalApprovalActions';
 import { MachineWaiting } from './alfred/MachineWaiting';
+import { DocumentReader } from './alfred/DocumentReader';
 import { PersonalTaskTiming } from './PersonalTaskTiming';
 import { ReplyNextSteps } from './ReplyNextSteps';
 import { stepDraft } from './phone/stepDraft';
@@ -884,14 +885,17 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     const decision = task.decision;
     const off = busy || personal!.offline;
     const answer = (approve: boolean) => () => void run(() => personal!.decide(decision!.id, decision!.paramsHash, approve));
+    const mail = task.operation?.tool?.startsWith('sandbox.');
+    const showPrompt = mail || task.operation?.tool === 'document.read' || task.operation?.tool?.startsWith('machine.') || decision?.kind === 'spend' || decision?.kind === 'uncertain';
     const operationRows = operationDetailsFor(task);
     return <article className={`apex-agent-task-card${asking ? ' apex-agent-needs-you' : ''}`} data-status={task.status} key={`task:${task.id}`}>
       <div className="apex-agent-task-card-top"><button type="button" className="apex-agent-project-tag" onClick={() => { setFocus(PERSONAL); setDraftFallback(PERSONAL); }} title={`Reply to ${personal!.name}`}>{machineOf(task)}</button>{task.kind === 'helper' && <span className="apex-agent-helper-label">Helper</span>}<span className="apex-agent-task-chip" data-status={task.status}>{stopping ? 'Cancelling…' : PERSONAL_STATUS[task.status] ?? task.status}</span></div>
       <h3 tabIndex={detail ? -1 : undefined} ref={detail ? (el) => { if (el && focusedDetail.current !== task.id) { focusedDetail.current = task.id; el.focus(); } } : undefined}>{task.goal}</h3>
-      {asking ? <p>{decision!.kind === 'handOff' ? 'Your turn: run this yourself, then tell me.' : decision!.kind === 'spend' || decision!.kind === 'uncertain' ? decision!.prompt : 'Approval needed to run this:'}</p> : stopping ? <p>Waiting for confirmation.</p> : current ? <p>{current}</p> : latest && <p>{plain(latest.text)}</p>}
+      {asking ? <p style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{decision!.kind === 'handOff' ? 'Your turn: run this yourself, then tell me.' : showPrompt ? decision!.prompt : 'Approval needed to run this:'}</p> : stopping ? <p>Waiting for confirmation.</p> : current ? <p>{current}</p> : latest && <p>{plain(latest.text)}</p>}
+      {task.operation?.tool === 'document.read' && <DocumentReader task={task}/>}
       {meta && <p className="apex-agent-task-meta">{meta}</p>}
       {detail && <PersonalTaskTiming task={task} assistant={assistant} />}
-      {asking && operationRows}
+      {asking && !mail && operationRows}
       {asking && <div className="apex-agent-buttons apex-agent-task-decide">
         {decision!.kind === 'handOff' ? <>
           <button className="primary" disabled={off} onClick={answer(true)}>I did it</button>
@@ -1269,7 +1273,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
                 <article className="apex-agent-message-row assistant">
                   <div className="assistant-chat-message assistant apex-agent-personal">
                     <small className="apex-agent-message-meta">{assistantAvatar}{personal!.name}<time>{clock(task.updatedAt)}</time></small>
-                    <p>{promptText}</p>
+                    <p style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{promptText}</p>
                     <div className="dot-actions">
                       <button type="button" className="primary" disabled={off} onClick={answer(true)}>{primaryLabel}</button>
                       <button type="button" disabled={off} onClick={answer(false)}>{secondaryLabel}</button>
@@ -1307,6 +1311,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
               {(!attachedHandoffs.length || Boolean(message.text?.trim())) && <div className={`apex-agent-message-body${phone ? " ph-md" : ""}`}><Markdown text={message.text} onOpen={openMessageLink} /></div>}
               {attachedHandoffs.map((job, index) => <div className="assistant-handoff-attached" key={job.id}>{handoffPill(job, message.text?.trim() ? '' : index === 0 ? undefined : '')}<HandoffTaskQuestion task={job} lane={personal!} onOpenQuestion={onOpenQuestion} /></div>)}
             </>}
+            {item.kind === 'update' && item.role === 'assistant' && task?.operation?.tool === 'document.read' && <DocumentReader task={task}/>}
             {item.taskProblem && task && <button type="button" className="apex-agent-task-link plain dot-link" onClick={() => openTask(personalTaskKey(assistant!.hostId, task.id, personal?.ref?.assistantId))}>Review task</button>}
             {plannedJob && <button type="button" className="assistant-chat-action" onClick={() => onOpenProjectTask?.(projectTaskKey(plannedJob.owner.hostId, plannedJob.owner.workspaceId, plannedJob.id))}>{plannedJob.status === 'proposed' ? 'Review plan' : 'Open task'}</button>}
             {watchDecision && personal?.answerResponsibility && <div className="dot-actions">

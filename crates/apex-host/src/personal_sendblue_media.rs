@@ -623,30 +623,54 @@ async fn download_bounded(raw_url: &str, api_base: &str) -> Result<Downloaded, M
         .map_err(|_| MediaError::DownloadFailed("Attachment download timed out.".into()))?
 }
 
+async fn pinned_client(
+    current: &reqwest::Url,
+    literal_ip: Option<IpAddr>,
+    allow_loopback: bool,
+) -> Result<reqwest::Client, MediaError> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(DOWNLOAD_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .user_agent("apex-deck-assistant");
+
+    if literal_ip.is_none() {
+        let exact_host = current.host_str().unwrap_or_default().to_owned();
+        let port = current.port_or_known_default().unwrap_or(443);
+        let vetted = resolve_and_vet(&exact_host, port, allow_loopback, |host, p| async move {
+            Ok(tokio::net::lookup_host((host.as_str(), p)).await?.collect())
+        })
+        .await?;
+        // Connect to the exact vetted SocketAddrs we just checked (prevents DNS rebinding).
+        builder = builder.resolve_to_addrs(&exact_host, &vetted);
+    }
+
+    builder
+        .build()
+        .map_err(|error| MediaError::DownloadFailed(format!("Could not create HTTP client: {error}")))
+}
+
+pub(crate) struct PublicDocument(reqwest::Url, Option<IpAddr>);
+
+impl PublicDocument {
+    pub(crate) fn parse(raw: &str) -> Result<Self, MediaError> {
+        let (url, ip) = validate_media_url(raw, "")?;
+        if url.scheme() != "https" || url.port_or_known_default() != Some(443) {
+            return Err(MediaError::UnsafeUrl("Choose a public HTTPS document.".into()));
+        }
+        Ok(Self(url, ip))
+    }
+
+    pub(crate) async fn request(self) -> Result<reqwest::RequestBuilder, MediaError> {
+        Ok(pinned_client(&self.0, self.1, false).await?.get(self.0))
+    }
+}
+
 async fn download_inner(raw_url: &str, api_base: &str) -> Result<Downloaded, MediaError> {
     let (mut current, mut literal_ip) = validate_media_url(raw_url, api_base)?;
     for hop in 0..=MAX_REDIRECTS {
         let allow_loopback = loopback_permitted_for(&current, api_base);
-        let mut builder = reqwest::Client::builder()
-            .timeout(DOWNLOAD_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .user_agent("apex-deck-assistant");
-
-        if literal_ip.is_none() {
-            let exact_host = current.host_str().unwrap_or_default().to_owned();
-            let port = current.port_or_known_default().unwrap_or(443);
-            let vetted = resolve_and_vet(&exact_host, port, allow_loopback, |host, p| async move {
-                Ok(tokio::net::lookup_host((host.as_str(), p)).await?.collect())
-            })
-            .await?;
-            // Connect to the exact vetted SocketAddrs we just checked (prevents DNS rebinding).
-            builder = builder.resolve_to_addrs(&exact_host, &vetted);
-        }
-
-        let client = builder
-            .build()
-            .map_err(|error| MediaError::DownloadFailed(format!("Could not create HTTP client: {error}")))?;
+        let client = pinned_client(&current, literal_ip, allow_loopback).await?;
         let mut response = client
             .get(current.clone())
             .send()

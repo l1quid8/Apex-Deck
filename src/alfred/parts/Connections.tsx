@@ -85,6 +85,10 @@ export default function Connections() {
     </Group>
     {(failed || texting === "failed") && <Failed onRetry={() => { setTexting(undefined); setAsked(asked + 1); void reload(); }} />}
     {lane.browserView && <Browser available={on("browser")} known={!!list} failed={failed} />}
+    {(on("document") || on("sandbox")) && <Group>
+      {on("document") && <Row label="Document reader" note={local ? "Paused while Local only is on." : "Reads public HTTPS pages as text after approval. No sign-in or interactive sites."} />}
+      {on("sandbox") && <Row label="Sandbox mail" note="Draft a message and approve one copy on this machine. No external email is sent." />}
+    </Group>}
     {others.length > 0 && <Group title="Other computers">
       {others.map((computer) => <Computer key={computer.hostId} computer={computer} name={name} />)}
     </Group>}

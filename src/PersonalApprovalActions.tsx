@@ -6,7 +6,8 @@ type ApprovalLane = Pick<PersonalLane, 'assistant' | 'offline' | 'approvalOption
 export function PersonalAlwaysPermission({lane,task,disabled=false}:{lane:ApprovalLane;task:PersonalTask;disabled?:boolean}) {
   const decision=task.decision;
   const key=JSON.stringify([lane.assistant?.hostId,lane.assistant?.id,decision?.id,decision?.paramsHash,lane.assistant?.permissions?.revision]);
-  const supported=Boolean(lane.approvalOptions&&lane.decideAlways&&decision?.status==='open'&&['approve','spend'].includes(decision.kind));
+  const oneOff=task.operation?.tool==='document.read'||task.operation?.tool==='sandbox.send'||task.operation?.tool==='sandbox.draft';
+  const supported=Boolean(!oneOff&&lane.approvalOptions&&lane.decideAlways&&decision?.status==='open'&&['approve','spend'].includes(decision.kind));
   const [result,setResult]=useState<{key:string;options?:PersonalApprovalOptions;error?:string}|null>(null);
   const [showing,setShowing]=useState<string|null>(null);
   const [selection,setSelection]=useState<{key:string;index:number}|null>(null);

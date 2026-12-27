@@ -183,7 +183,7 @@ pub fn capability(op:&OperationSpec)->Capability { match op.tool.as_str() {
     "room.assign"=>Capability::AgentAssign,"room.send"=>Capability::AgentMessage,
     "room.stop"=>Capability::WorkPause,"room.resume"=>Capability::WorkResume,
     t if t.starts_with("model.")=>Capability::Spend,
-    t if t.starts_with("browser.")=>Capability::BrowserUse,
+    t if t.starts_with("browser.") || t == "document.read"=>Capability::BrowserUse,
     t if t.starts_with("computer.")=>Capability::ComputerUse,
     t if t.ends_with(".publish")||t.ends_with(".send")=>Capability::Publish,
     t if t.starts_with("file.")=>if t.ends_with(".read") {Capability::FileRead} else {Capability::FileEdit},

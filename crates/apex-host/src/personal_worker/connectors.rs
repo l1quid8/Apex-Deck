@@ -8,6 +8,8 @@
 //! `GITHUB_TOKEN` for GitHub, and `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`
 //! and `GOOGLE_REFRESH_TOKEN` (read-only scopes) for Gmail and Drive.
 
+pub(super) mod reads;
+
 use serde::Serialize;
 use serde_json::Value;
 
@@ -17,9 +19,12 @@ use crate::personal::OperationSpec;
 pub const TOOLS: &[(&str, &str)] = &[
     ("github.get", "GitHub REST GET, read-only. argv: [\"/repos/OWNER/REPO/pulls?state=open\"]"),
     ("gmail.search", "Search Gmail, read-only. argv: [\"from:alice newer_than:7d\"]"),
+    (reads::THREAD, "Read a Gmail conversation. argv: [\"THREAD_ID\"]"),
     ("gmail.read", "Read one Gmail message as text. argv: [\"MESSAGE_ID\"]"),
     ("drive.search", "Search Google Drive by text, read-only. argv: [\"quarterly report\"]"),
+    (reads::METADATA, "Drive file details only. argv: [\"FILE_ID\"]"),
     ("drive.read", "Read one Drive file as text. argv: [\"FILE_ID\"]"),
+    ("document.read", "Isolated static document reader. argv: [\"https://example.com\"]"),
     ("browser.open", "Open a web page in your own browser and read its text; follows saved assistant access. argv: [\"https://example.com\"]"),
 ];
 const MAX_TEXT: usize = 48 * 1024;
@@ -48,6 +53,8 @@ pub fn status() -> Vec<Connector> {
         Connector { kind: "github".into(), connected: key("GITHUB_TOKEN").is_some(), keys: vec!["GITHUB_TOKEN".into()] },
         Connector { kind: "gmail".into(), connected: google_ok, keys: google.iter().map(|s| s.to_string()).collect() },
         Connector { kind: "drive".into(), connected: google_ok, keys: google.iter().map(|s| s.to_string()).collect() },
+        Connector { kind: "document".into(), connected: true, keys: vec![] },
+        Connector { kind: "sandbox".into(), connected: true, keys: vec![] },
         Connector { kind: "browser".into(), connected: super::browser::available(), keys: vec![] },
     ]
 }
@@ -86,11 +93,25 @@ fn arg(spec: &OperationSpec) -> Result<&str, String> {
     spec.argv.first().map(String::as_str).filter(|a| !a.trim().is_empty()).ok_or_else(|| "It needs one argument.".into())
 }
 
+pub(super) fn scoped_read(tool: &str) -> bool {
+    matches!(tool, reads::THREAD | reads::METADATA | "document.read")
+}
+
+pub(super) fn validate(spec: &OperationSpec) -> Result<(), String> {
+    match spec.tool.as_str() {
+        reads::THREAD | reads::METADATA => reads::validate(spec),
+        "document.read" => super::browser::reader::validate(spec).map(|_| ()),
+        _ => Ok(()),
+    }
+}
+
 pub async fn run(spec: &OperationSpec) -> Result<ToolRun, String> {
     let (code, text) = match spec.tool.as_str() {
         "github.get" => github(arg(spec)?).await?,
         "gmail.search" => gmail_search(arg(spec)?).await?,
         "gmail.read" => gmail_read(arg(spec)?).await?,
+        reads::THREAD | reads::METADATA => reads::run(spec).await?,
+        "document.read" => super::browser::reader::run(spec).await?,
         "drive.search" => drive_search(arg(spec)?).await?,
         "drive.read" => drive_read(arg(spec)?).await?,
         "browser.open" => super::browser::open_text(arg(spec)?).await?,
@@ -138,6 +159,12 @@ async fn google_token() -> Result<String, String> {
     body["access_token"].as_str().map(str::to_owned).ok_or_else(|| "Google didn't return an access token.".into())
 }
 
+fn header<'a>(message: &'a Value, name: &str) -> &'a str {
+    message["payload"]["headers"].as_array().into_iter().flatten()
+        .find(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+        .and_then(|h| h["value"].as_str()).unwrap_or("")
+}
+
 async fn gmail_search(query: &str) -> Result<(i32, String), String> {
     let token = google_token().await?;
     let http = client()?;
@@ -150,10 +177,9 @@ async fn gmail_search(query: &str) -> Result<(i32, String), String> {
     for id in list["messages"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str()).take(10) {
         let (_, message) = get_json(http.get(format!("https://gmail.googleapis.com/gmail/v1/users/me/messages/{id}"))
             .bearer_auth(&token).query(&[("format", "metadata"), ("metadataHeaders", "From"), ("metadataHeaders", "Subject"), ("metadataHeaders", "Date")])).await?;
-        let header = |name: &str| message["payload"]["headers"].as_array().into_iter().flatten()
-            .find(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))
-            .and_then(|h| h["value"].as_str()).unwrap_or("").to_owned();
-        out.push(format!("id {id}\nFrom: {}\nDate: {}\nSubject: {}\n{}\n", header("From"), header("Date"), header("Subject"), message["snippet"].as_str().unwrap_or("")));
+        out.push(format!("id {id}  thread {}\nFrom: {}\nDate: {}\nSubject: {}\n{}\n",
+            message["threadId"].as_str().unwrap_or("unavailable"), header(&message,"From"), header(&message,"Date"),
+            header(&message,"Subject"), message["snippet"].as_str().unwrap_or("")));
     }
     Ok((0, if out.is_empty() { "No messages matched.".into() } else { out.join("\n") }))
 }
@@ -195,11 +221,8 @@ async fn gmail_read(id: &str) -> Result<(i32, String), String> {
     if status >= 300 {
         return Ok((i32::from(status), message.to_string()));
     }
-    let header = |name: &str| message["payload"]["headers"].as_array().into_iter().flatten()
-        .find(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))
-        .and_then(|h| h["value"].as_str()).unwrap_or("").to_owned();
     let body = body_text(&message["payload"]).unwrap_or_else(|| message["snippet"].as_str().unwrap_or("").to_owned());
-    Ok((0, format!("From: {}\nTo: {}\nDate: {}\nSubject: {}\n\n{body}", header("From"), header("To"), header("Date"), header("Subject"))))
+    Ok((0, format!("From: {}\nTo: {}\nDate: {}\nSubject: {}\n\n{body}", header(&message,"From"), header(&message,"To"), header(&message,"Date"), header(&message,"Subject"))))
 }
 
 async fn drive_search(text: &str) -> Result<(i32, String), String> {

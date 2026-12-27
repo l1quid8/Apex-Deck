@@ -68,7 +68,7 @@ function mount(props) {
   };
   const useEffect = (effect) => { cursor++; effect(); };
   const useRef = initial => { const i = cursor++; return states[i] ??= { current: initial }; };
-  const component = new Function('React', 'useState', 'useEffect', 'useRef', 'useId', 'PersonalBrowser', 'ProjectMemoryPanel', 'AssistantPermissions', 'TASK_STATUS', 'CLASS_LABEL', 'MODE_LABEL', 'LOCAL_HOST_NAME', 'LOCAL_HOST_REFERENCE', 'taskStatusLabel', `${compiled}\nreturn PersonalPanels;`)(React, useState, useEffect, useRef, () => 'panel', () => null, () => null, () => null, TASK_STATUS, CLASS_LABEL, MODE_LABEL, LOCAL_HOST_NAME, LOCAL_HOST_REFERENCE, taskStatusLabel);
+  const component = new Function('React', 'useState', 'useEffect', 'useRef', 'useId', 'PersonalBrowser', 'ProjectMemoryPanel', 'AssistantPermissions', 'TASK_STATUS', 'CLASS_LABEL', 'MODE_LABEL', 'LOCAL_HOST_NAME', 'LOCAL_HOST_REFERENCE', 'taskStatusLabel', 'DocumentReader', `${compiled}\nreturn PersonalPanels;`)(React, useState, useEffect, useRef, () => 'panel', () => null, () => null, () => null, TASK_STATUS, CLASS_LABEL, MODE_LABEL, LOCAL_HOST_NAME, LOCAL_HOST_REFERENCE, taskStatusLabel, 'document-reader');
   return { render() { cursor = 0; return component({ onClose() {}, ...props }); } };
 }
 
@@ -346,4 +346,21 @@ test('Connections shows the live Sendblue stream, a line alert and the last deli
   tree = fallback.render();
   assert.match(textOf(tree), /Polling fallback on /);
   assert.ok(!findAll(tree, node => node.props?.role === 'alert').some(node => textOf(node).includes('blocked')));
+});
+
+test('document history keeps receipt identity and sends retrieved text only to the isolated viewer', () => {
+  const { lane } = fakeLane();
+  const task = {
+    ...lane.assistant.tasks[1], status: 'done', goal: 'Read public document',
+    operation: { tool: 'document.read', host: 'vps-1', argv: ['https://docs.example.invalid/guide'] },
+    receipts: [{ opId: 'document-receipt', phase: 'verified', outputExcerpt: 'Remote page text', startedAt: now - 1, finishedAt: now }],
+  };
+  lane.assistant.tasks = [task];
+  const h = mount({ lane, embedded: true });
+  const row = find(h.render(), node => node.props?.className === 'personal-panels-row assistant-activity-item');
+  find(row, node => node.type === 'button' && node.props['aria-expanded'] === false).props.onClick();
+  const tree = h.render();
+  assert.match(textOf(tree), /verified · document-receipt/);
+  assert.ok(!textOf(tree).includes('Remote page text'));
+  assert.equal(find(tree, node => node.type === 'document-reader').props.task, task);
 });

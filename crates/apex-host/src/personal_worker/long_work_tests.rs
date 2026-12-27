@@ -548,6 +548,28 @@ async fn in_flight_summary_lost_to_restart_or_failed_transport_is_never_billed_a
 }
 
 #[tokio::test]
+async fn interrupted_report_keeps_saved_document_and_device_excerpts_in_tasks() {
+    let (f, fake, command, goal) = start().await;
+    f.host.personal_decide_checked(answer(&f, &command, "mac:yes", true)).unwrap();
+    assert!(f.host.personal_step(&fake.tools()).await.unwrap());
+    for tool in ["document.read", "gmail.thread", "drive.metadata", "machine.read", "machine.search"] {
+        let mut a = f.get();
+        let step = a.task_mut(&command.id).unwrap();
+        step.operation.as_mut().unwrap().tool = tool.to_owned();
+        step.receipts[0].output_excerpt = "Private excerpt".to_owned();
+        long_work::reconcile(&mut a, now());
+        long_work::begin_summary(&mut a, &goal.id, "report".into(), now()).unwrap();
+        long_work::end_summary(&mut a, &goal.id, Err("Connection lost."), now());
+        long_work::reconcile(&mut a, now());
+        let saved = a.messages.last().unwrap();
+        assert_eq!(saved.task_id.as_ref(), Some(&goal.id));
+        assert!(saved.text.contains("Saved text is available in Tasks.") && saved.text.contains("Allow 30 GB"));
+        assert!(!saved.text.contains("Private excerpt"));
+        assert_eq!(a.task_mut(&command.id).unwrap().receipts[0].output_excerpt, "Private excerpt");
+    }
+}
+
+#[tokio::test]
 async fn a_required_step_stays_attached_until_the_parent_settles() {
     let (mut f, fake, command, goal) = start().await;
     let done = f.get().tasks[1].clone();

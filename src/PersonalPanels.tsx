@@ -11,6 +11,7 @@ import { pathPrompt } from './typedPath.ts';
 import { LOCAL_HOST_NAME, LOCAL_HOST_REFERENCE } from './hostFacts.ts';
 import { ProjectMemoryPanel } from './ProjectMemoryPanel.tsx';
 import { costDays, costProvider, costPurpose } from './phone/alfredCosts.ts';
+import { DocumentReader } from './alfred/DocumentReader';
 import { CLASS_LABEL, MODE_LABEL, TASK_STATUS, type ActionMode, type ConnectorState, type CostEntry, type PersonalAssistantRecord, type PersonalLane, type PersonalSettings, type PersonalTask, type SendblueInput, type SendblueStatus, type ToolClass } from './personalAssistant.ts';
 
 export type PanelName = 'activity' | 'scheduled' | 'memory' | 'rules' | 'settings' | 'costs' | 'notices' | 'connections';
@@ -245,6 +246,7 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
     const receipt = task.receipts[task.receipts.length - 1];
     const unsettled = !SETTLED.includes(task.status);
     const wait = waitText(task.wait);
+    const isDocument = task.operation?.tool === 'document.read' && task.status === 'done';
     return (
       <div className={embedded ? 'personal-panels-row assistant-activity-item' : 'personal-panels-row'} key={task.id}>
         {embedded && <time dateTime={new Date(task.updatedAt).toISOString()}>{when(task.updatedAt)}</time>}
@@ -261,8 +263,8 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
         {unsettled && <div className="personal-panels-actions"><button type="button" disabled={locked} onClick={() => void run(() => lane.cancel(task.id))}>Stop task</button></div>}
         {expanded && <>
           {embedded && <p className="personal-panels-muted">{lane.name} · {task.targetHost} · Task {task.id}</p>}
-          <pre>{receipt?.outputExcerpt.trim() ? receipt.outputExcerpt : receipt?.finishedAt ? 'It printed nothing.' : 'No output yet.'}</pre>
-          {embedded && task.receipts.length > 0 && <details><summary>Run history · {task.receipts.length}</summary>{task.receipts.map((run, index) => <div className="assistant-activity-receipt" key={`${run.opId}-${index}`}><time>{when(run.finishedAt ?? run.startedAt)}</time><span>{run.phase} · {run.opId}</span><pre>{run.outputExcerpt || 'No output recorded.'}</pre></div>)}</details>}
+          {isDocument ? <DocumentReader task={task}/> : <pre>{receipt?.outputExcerpt.trim() ? receipt.outputExcerpt : receipt?.finishedAt ? 'It printed nothing.' : 'No output yet.'}</pre>}
+          {embedded && task.receipts.length > 0 && <details><summary>Run history · {task.receipts.length}</summary>{task.receipts.map((run, index) => <div className="assistant-activity-receipt" key={`${run.opId}-${index}`}><time>{when(run.finishedAt ?? run.startedAt)}</time><span>{run.phase} · {run.opId}</span>{isDocument ? run.note && <p>{run.note}</p> : <pre>{run.outputExcerpt || 'No output recorded.'}</pre>}</div>)}</details>}
         </>}
       </div>
     );
@@ -669,6 +671,15 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
             </div>
           </form>
         )}
+
+        {connectors.some(item => item.kind === 'document' && item.connected) && <>
+          <h4>Document reader</h4>
+          <p className="personal-panels-muted">{rec.privacy?.localOnly ? 'Paused while Local only is on.' : 'Reads public HTTPS pages as text after approval. No sign-in or interactive sites.'}</p>
+        </>}
+        {connectors.some(item => item.kind === 'sandbox' && item.connected) && <>
+          <h4>Sandbox mail</h4>
+          <p className="personal-panels-muted">Draft a message and approve one copy on this machine. No external email is sent.</p>
+        </>}
 
         <h4>Sendblue (iMessage)</h4>
         {sendblueNote && <p role="alert" className="personal-panels-alert">{sendblueNote}</p>}

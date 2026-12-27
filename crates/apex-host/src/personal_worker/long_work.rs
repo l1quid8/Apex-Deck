@@ -215,7 +215,14 @@ pub(crate) fn reconcile(a: &mut PersonalAssistant, at: u64) {
                         .map(|r| r.output_excerpt.as_str())
                         .unwrap_or_default();
                     text.push_str(&format!("\n\nStep {} · {:?}", i + 1, step.status));
-                    if !result.trim().is_empty() {
+                    if result.trim().is_empty() {
+                        continue;
+                    }
+                    if step.operation.as_ref().is_some_and(|op| {
+                        connectors::scoped_read(&op.tool) || machine::service::known(&op.tool)
+                    }) {
+                        text.push_str(" · Saved text is available in Tasks.");
+                    } else {
                         let excerpt = result.chars().take(250).collect::<String>();
                         text.push_str(&format!("\n\n    {}", excerpt.lines().collect::<Vec<_>>().join("\n    ")));
                     }

@@ -147,7 +147,8 @@ pub fn classify(op: &OperationSpec, folders: &[String]) -> (ToolClass, bool) {
             (ToolClass::Read, private)
         }
         // Opening any address the model picks can carry data to that site.
-        "browser.open" => (ToolClass::Send, false),
+        "browser.open" | "document.read" | super::sandbox_mail::SEND => (ToolClass::Send, false),
+        "gmail.thread" | "drive.metadata" => (ToolClass::Read, false),
         tool if super::machine::service::known(tool) => (ToolClass::Read, false),
         crate::personal_worker::rooms::READ | crate::personal_worker::rooms::READ_FILE | crate::personal_worker::rooms::STATUS => (ToolClass::Read, false),
         crate::personal_worker::rooms::SEND | crate::personal_worker::rooms::RESUME | crate::personal_worker::rooms::ASSIGN => (ToolClass::Send, false),
@@ -160,6 +161,7 @@ pub fn classify(op: &OperationSpec, folders: &[String]) -> (ToolClass, bool) {
 }
 
 pub fn uses_network(op: &OperationSpec) -> bool {
+    if super::sandbox_mail::known(&op.tool) { return false; }
     // Reading or stopping a chat stays here; a message reaches its bots' models.
     if matches!(op.tool.as_str(), crate::personal_worker::rooms::READ | crate::personal_worker::rooms::STATUS | crate::personal_worker::rooms::STOP | crate::personal_worker::rooms::READ_FILE | crate::personal_worker::rooms::EDIT_FILE | crate::personal_worker::rooms::CREATE | crate::personal_worker::rooms::RENAME | crate::personal_worker::rooms::ARCHIVE | crate::personal_worker::rooms::TRASH | crate::personal_worker::rooms::RESTORE | crate::personal_worker::rooms::DELETE | "room.deleteMany" | crate::personal_worker::rooms::ADD | crate::personal_worker::rooms::REMOVE) { return false; }
     op.tool != crate::personal_worker::COMMAND_TOOL || NETWORK.contains(&program(&op.argv))
@@ -225,6 +227,12 @@ pub fn gate(assistant: &PersonalAssistant, task: &PersonalTask, asked: Option<&s
     // A helper only ever reads (Dot's "research only reads").
     if task.kind == TaskKind::Helper && class != ToolClass::Read {
         return Gate::Refuse("A helper can only read, so it can't do that.");
+    }
+    if matches!(op.tool.as_str(), super::sandbox_mail::SEND | "document.read") {
+        if operation_mode(assistant,op,class) == ActionMode::HandOff {
+            return Gate::Refuse("This host is set to hand this step to you. No request was sent.");
+        }
+        return Gate::Ask;
     }
     let held = crate::alfred::policy::asks_first(assistant, op).is_some();
     if crate::personal::permissions::full_access_operation(assistant,op) {
