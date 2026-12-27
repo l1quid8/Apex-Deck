@@ -359,6 +359,31 @@ test('explicit creation persists on its captured authenticated machine and selec
  const creating=f.collection.create('a',input);f.collection.select(ref('beta'));pending.resolve({...record('alpha','new'),name:input.name,profile:input.profile,look:input.look});
  assert.deepEqual(await creating,ref('alpha','new'));assert.deepEqual(f.collection.snapshot().selected,ref('alpha','new'));assert.equal(f.collection.lane(ref('alpha','new')).assistant.profile.access,'full');assert.deepEqual(f.calls.find(([,cmd])=>cmd==='personal_create'),['a','personal_create',input]);
 });
+test('only a full verified desktop pairing can create on the selected host, with a checked identity', async () => {
+ const f=fixture();
+ const target=f.options.hosts[1];
+ Object.assign(target,{transport:'paired',tier:'full',daemonHostId:'alpha',hostEndpointId:'endpoint'});
+ const desktop=new PersonalAssistantsCollection({...f.options,device:'mac'});
+ f.routes.a.supports=cap=>cap==='assistant_workspace_v4';
+ await desktop.refresh();
+ const input={workspaceVersion:4,name:'Guest',folder:'/work',profile:{},look:{},projects:[]};
+ f.handlers['a:personal_create']=()=>record('alpha','new');
+ assert.match(desktop.creationProblem('a','alpha'), /update/i);
+ await assert.rejects(desktop.create('a',input,'alpha'),/update/i);
+ f.routes.a.supports=cap=>['assistant_workspace_v4','alfred_paired_setup_v1'].includes(cap);
+ for(const change of [{transport:undefined,ssh:'host'},{tier:'read_only'},{tier:'chat'},{daemonHostId:'other'},{hostEndpointId:undefined}]) {
+  const before={...target};Object.assign(target,change);
+  assert.match(desktop.creationProblem('a','alpha'), /pair|identity|access/i);
+  await assert.rejects(desktop.create('a',input,'alpha'),/pair|identity|access/i);
+  Object.assign(target,before);
+ }
+ assert.equal(f.calls.filter(([,cmd])=>cmd==='personal_create').length,0);
+ assert.equal(desktop.creationProblem('a','alpha'), undefined);
+ assert.match(desktop.creationProblem('a','beta'), /identity/i);
+ assert.deepEqual(await desktop.create('a',input,'alpha'),ref('alpha','new'));
+ assert.deepEqual(f.calls.find(([,cmd])=>cmd==='personal_create'),['a','personal_create',{...input,expectedHostId:'alpha'}]);
+});
+
 test('creation rejects a route rebound to another authenticated owner before completion',async()=>{
  const f=fixture();await f.collection.refresh();f.routes.a.supports=()=>true;const pending=defer();f.handlers['a:personal_create']=()=>pending.promise;
  const creating=f.collection.create('a',{workspaceVersion:4,name:'A',folder:'/work',profile:{},look:{},projects:[]});
@@ -373,6 +398,39 @@ test('archive disappears only after the owning host confirms and restore retains
  assert.equal(f.collection.snapshot().assistants.some(row=>row.ref.hostId==='alpha'&&row.ref.assistantId==='asst-1'),false);assert.equal(f.collection.snapshot().archivedAssistants[0].archivedAt,123);assert.equal(f.collection.lane(ref('alpha')),null);assert.throws(()=>f.collection.select(ref('alpha')),/archiv|removed/i);await assert.rejects(lane.send('stale composer'),/archiv|removed/i);
  f.handlers['a:personal_archive']=args=>{assert.deepEqual(args,{assistantId:'asst-1',expectedRevision:2,archived:false});return {assistant:{...record('alpha','asst-1',3),paused:true}};};
  await f.collection.restoreAssistant(ref('alpha'),2);assert.equal(f.collection.snapshot().archivedAssistants.length,0);assert.equal(f.collection.lane(ref('alpha')).assistant.paused,true);assert.deepEqual(f.calls.find(([,cmd])=>cmd==='personal_archive'),['a','personal_archive',{assistantId:'asst-1',expectedRevision:1,archived:true}]);
+});
+test('phone archives distinguish read-only transfer copies from owners that can still be restored', async () => {
+  const source = readFileSync(new URL('../src/phone/PhoneAssistantRoster.tsx', import.meta.url), 'utf8');
+  const code = transform(source.replace(/^import .*;$/gm, '').replace(/^export /gm, ''), {
+    transforms: ['typescript', 'jsx', 'imports'], jsxRuntime: 'automatic', production: true,
+  }).code;
+  const Roster = new Function('require', 'useState', 'assistantIdentityKey', code + '\nreturn PhoneAssistantRoster;')(
+    createRequire(import.meta.url), React.useState, assistantIdentityKey);
+  for (const phase of ['frozen', 'released', 'active', 'restored']) {
+    const f = fixture(), owner = ref('mac');
+    const saved = { ...record('mac','asst-1',3), archivedAt:42, paused:true,
+      ownerTransfer:{ phase, attempt:'move', peer:ref('alpha') } };
+    f.lists.local = [saved];
+    f.routes.local.supports = capability => capability === 'assistant_archive_v1';
+    await f.collection.refresh();
+    const { archivedAssistants } = f.collection.snapshot();
+    const html = renderToStaticMarkup(React.createElement(Roster, { collection:{ roster:[], hosts:[], archivedAssistants }, hosts:[] }));
+    if (phase === 'frozen' || phase === 'released') {
+      assert.match(html, /mac\/asst-1.*Mac.*Read-only transfer copy/);
+      assert.doesNotMatch(html, /<button/);
+      assert.throws(() => f.collection.select(owner), /read-only transfer copy/i);
+      await assert.rejects(f.collection.restoreAssistant(owner, 3), /read-only transfer copy/i);
+      assert.equal(f.calls.some(([,cmd]) => cmd === 'personal_archive'), false);
+    } else {
+      assert.match(html, /<button[^>]*>Restore mac\/asst-1 on Mac<\/button>/);
+      f.handlers['local:personal_archive'] = args => {
+        assert.deepEqual(args, { assistantId:'asst-1', expectedRevision:3, archived:false });
+        return { assistant:{ ...saved, revision:4, archivedAt:null } };
+      };
+      await f.collection.restoreAssistant(owner, 3);
+      assert.equal(f.collection.lane(owner).assistant.paused, true);
+    }
+  }
 });
 test('archived assistants stay out of restored selection, notifications, machine bridges and active roster after restart',async()=>{
  const f=fixture();f.lists.local[0]={...f.lists.local[0],archivedAt:10,paused:true,machines:[{hostId:'mac',name:'Mac',folder:'/folder'}]};f.storage.value=JSON.stringify(ref('mac'));await f.collection.refresh();assert.deepEqual(f.collection.snapshot().selected,ref('alpha'));assert.equal(f.collection.snapshot().archivedAssistants.length,1);

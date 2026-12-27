@@ -125,10 +125,21 @@ test('the desktop and daemon client carry paired link changes as retryable and S
   assert.equal(received,1);
 });
 
-test('task responses require the live paired full connection, verified host and a matching generation', async () => {
-  const { verifiedLink, checkWelcome } = await import('../desktop/hostIdentity.mjs');
+test('task responses, moves and setup require the live full pairing, verified host and matching generation', async () => {
+  const { needsAttestation } = await import('../desktop/provenance.mjs');
+  const { verifiedLink, checkWelcome, usesPairedAlfred } = await import('../desktop/hostIdentity.mjs');
   const remote = { id: 'home', transport: 'paired', tier: 'full', hostEndpointId: 'peer-1', daemonHostId: 'host' };
-  const welcome = { protocol: 1, host_id: 'host', capabilities: ['alfred_task_controls_v1','alfred_reply_stop_v1','alfred_chat_work_v1'], access: { tier: 'full' } };
+  const welcome = { protocol: 1, host_id: 'host', capabilities: ['alfred_task_controls_v1','alfred_reply_stop_v1','alfred_chat_work_v1','alfred_owner_transfer_v1','assistant_workspace_v4','alfred_paired_setup_v1'], access: { tier: 'full' } };
+  const create = { id: 6, cmd: 'personal_create', args: { expectedHostId: 'host', workspaceVersion: 4, name: 'Alfred' } };
+  const inspect = { id: 7, cmd: 'personal_transfer', args: { expectedHostId: 'host', request: { step: 'inspect' } } };
+  const stage = (extra = {}) => ({ ...inspect, id: 8, args: { ...inspect.args, request: { step: 'stage', approval: {
+    route: { destinationHostId: 'host', destinationEndpointId: 'peer-1', ...extra }
+  } } } });
+  const setup = [create, inspect, stage()];
+  for (const {cmd} of setup) {
+    assert.ok(usesPairedAlfred(cmd), cmd);
+    assert.ok(needsAttestation(cmd, false), cmd);
+  }
   const chat = { id: 5, cmd: 'personal_chat_reply_checked', args: { expectedHostId: 'host', text: 'what needs approval?', target: { kind: 'review' } } };
   const answer = { id: 2, cmd: 'personal_decide_checked', args: { expectedHostId: 'host', approve: true } };
   const cancel = { id: 3, cmd: 'personal_cancel_checked', args: { expectedHostId: 'host', taskId: 'pt-1' } };
@@ -159,6 +170,12 @@ test('task responses require the live paired full connection, verified host and 
     assert.equal(trySend(gen), false);
     assert.equal(trySend(gen,stop), false);
     assert.equal(trySend(gen,chat), false);
+    for (const frame of setup) assert.equal(trySend(gen,frame), false);
+  }
+  for (const [missing, frames] of [['alfred_paired_setup_v1', setup], ['assistant_workspace_v4', [create]], ['alfred_owner_transfer_v1', [inspect, stage()]]]) {
+    const gen = await connect();
+    handshake({ ...welcome, capabilities: welcome.capabilities.filter(name => name !== missing) });
+    for (const frame of frames) assert.equal(trySend(gen, frame), false);
   }
   for (const invalid of [{ transport: 'ssh' }, { hostEndpointId: '' }, { daemonHostId: null }]) {
     const gen = await connect({ ...remote, ...invalid });
@@ -184,14 +201,24 @@ test('task responses require the live paired full connection, verified host and 
     assert.equal(trySend(gen, cancel, { ...remote, ...changed }), false);
     assert.equal(trySend(gen, stop, { ...remote, ...changed }), false);
     assert.equal(trySend(gen, chat, { ...remote, ...changed }), false);
+    for (const frame of setup) assert.equal(trySend(gen, frame, { ...remote, ...changed }), false);
   }
+  for (const frame of setup) {
+    assert.equal(trySend(old, frame), false);
+    assert.equal(trySend(gen, { ...frame, args: { ...frame.args, expectedHostId: 'another' } }), false);
+  }
+  assert.equal(trySend(gen, { ...create, args: { expectedHostId: 'host' } }), false);
+  assert.equal(trySend(gen, stage({ destinationHostId: 'another' })), false);
+  assert.equal(trySend(gen, stage({ destinationEndpointId: 'other' })), false);
+  assert.equal(trySend(gen, { ...inspect, args: { ...inspect.args, request: { step: 'release' } } }), false);
   assert.ok(events.some(event => String(event.at(-1)).includes('full access')));
   assert.deepEqual(sent, []);
   assert.equal(trySend(gen, { ...answer, extra: 'ignored' }), true);
   assert.equal(trySend(gen, cancel), true);
   assert.equal(trySend(gen, stop), true);
   assert.equal(trySend(gen, chat), true);
+  for (const frame of setup) assert.equal(trySend(gen, frame), true);
   pool.close(1, 'home', gen);
   assert.equal(trySend(gen, cancel), false);
-  assert.deepEqual(sent, [answer, cancel, stop, chat]);
+  assert.deepEqual(sent, [answer, cancel, stop, chat, ...setup]);
 });

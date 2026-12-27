@@ -1948,7 +1948,7 @@ impl Host {
     fn checkout_in_use(&self, gate: &apex_core::CheckoutWriteGate) -> String {
         let job = gate.owner().is_some_and(|owner| self.assistant_tasks.get(&owner).is_ok_and(|task| task.is_some()));
         if job {
-            "Another job is using this project's files. Accept or cancel it in Tasks, then try again.".into()
+            "Another job is using this project's files. Open Tasks in the desktop workspace to accept or cancel it, then try again.".into()
         } else {
             "Another chat is using this project's files. Try again when it finishes.".into()
         }
@@ -5307,7 +5307,7 @@ mod tests {
             let over = act_on(&f, &first, finish);
             let (second, _) = reviewable_task_in(&f, "req-second", TaskMode::InPlace);
             let refused = if finish == "cancel" { try_act_on(&f, &over, "retry").map(|_| ()) } else { reopen_in_thread(&f, &over, "One more thing.") };
-            assert!(refused.as_ref().is_err_and(|error| error.contains("Another job is using this project's files")), "{finish}: {refused:?}");
+            assert!(refused.as_ref().is_err_and(|error| error.contains("Another job is using this project's files") && error.contains("Open Tasks in the desktop workspace")), "{finish}: {refused:?}");
             assert_eq!(saved_task(&f, &first), over, "{finish}: refused, so it is still over");
 
             let second = act_on(&f, &saved_task(&f, &second), finish);

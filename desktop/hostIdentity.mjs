@@ -6,6 +6,8 @@ const pairedAlfredCommands = new Map([
   ['personal_cancel_checked', 'alfred_task_controls_v1'],
   ['personal_send_checked', 'alfred_delivery_v1'],
   ['personal_reply_cancel', 'alfred_reply_stop_v1'],
+  ['personal_create', 'assistant_workspace_v4'],
+  ['personal_transfer', 'alfred_owner_transfer_v1'],
   ['personal_machine_copy', 'alfred_machine_v2'],
   ['personal_project_request', 'alfred_remote_projects_v1'],
 ]);
@@ -70,6 +72,14 @@ export async function verifiedLink({ open, handlers, accept, remote }) {
         || (frame.cmd === 'personal_reply_cancel' && (typeof frame.args.expectedRequestId !== 'string' || !frame.args.expectedRequestId))
         || current.daemonHostId !== pairedId || current.hostEndpointId !== endpoint
         || (frame.cmd === 'personal_send_checked' ? !chatAccess || current.tier === 'read_only' : !fullAccess || current.tier !== 'full')) return false;
+      if (frame.cmd === 'personal_create' || frame.cmd === 'personal_transfer') {
+        if (!pairedCapabilities.has('alfred_paired_setup_v1')) return false;
+        if (frame.cmd === 'personal_create' && frame.args.workspaceVersion !== 4) return false;
+        if (frame.cmd === 'personal_transfer' && frame.args.request?.step !== 'inspect') {
+          const route = frame.args.request?.approval?.route;
+          if (route?.destinationHostId !== pairedId || route.destinationEndpointId !== endpoint) return false;
+        }
+      }
       link.send(JSON.stringify({ id: frame.id, cmd: frame.cmd, args: frame.args }));
       return true;
     },

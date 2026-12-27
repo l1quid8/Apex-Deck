@@ -199,6 +199,8 @@ pub enum Command {
         event_id: String,
     },
     PersonalCreate {
+        #[serde(default)]
+        expected_host_id: Option<String>,
         #[serde(flatten)]
         input: crate::personal::CreateInput,
     },
@@ -266,7 +268,11 @@ pub enum Command {
         params_hash: String,
         approve: bool,
     },
-    PersonalTransfer { request: crate::owner_transfer::Request },
+    PersonalTransfer {
+        #[serde(default)]
+        expected_host_id: Option<String>,
+        request: crate::owner_transfer::Request,
+    },
     PersonalArchive {
         assistant_id: String,
         expected_revision: u64,
@@ -2549,7 +2555,11 @@ impl Host {
                 let host = Arc::clone(self);
                 reply(blocking(move || host.personal_steps(&assistant_id, &event_id)).await?)
             }
-            PersonalCreate { mut input } => {
+            PersonalCreate { mut input, expected_host_id } => {
+                if let Some(expected) = expected_host_id {
+                    if self.local_host_id()? != expected { return Err("The paired machine changed. Reopen setup.".into()); }
+                    if input.workspace_version != Some(4) { return Err("Use workspace setup to create on a paired machine.".into()); }
+                }
                 if input.workspace_version == Some(4) {
                     // Validate the complete runtime selection before any durable insertion.
                     let snapshot: crate::personal::PersonalAssistant = serde_json::from_value(serde_json::json!({"id":"creation-validation","hostId":self.local_host_id()?,"name":input.name,"style":"","profile":null,"allowedFolders":[],"paused":false,"revision":0,"createdAt":0,"counters":{"message":0,"event":0,"task":0,"decision":0},"messages":[],"events":[],"tasks":[]})).map_err(|e|e.to_string())?;
@@ -2644,7 +2654,12 @@ impl Host {
                 &params_hash,
                 approve,
             )?),
-            PersonalTransfer { request } => reply(self.personal_transfer(request)?),
+            PersonalTransfer { request, expected_host_id } => {
+                if let Some(expected) = expected_host_id {
+                    if self.local_host_id()? != expected { return Err("The paired machine changed. Reopen setup.".into()); }
+                }
+                reply(self.personal_transfer(request)?)
+            }
             PersonalArchive {
                 assistant_id,
                 expected_revision,

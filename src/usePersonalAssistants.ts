@@ -40,7 +40,7 @@ type AssistantMutation =
   | "personal_send" | "personal_send_checked" | "personal_task_lifecycle" | "personal_workspace_configure";
 
 export type PersonalAssistantsOptions = {
-  hosts: Pick<HostEntry, "id" | "name" | "remote" | "transport" | "ssh" | "tier" | "daemonHostId">[];
+  hosts: Pick<HostEntry, "id" | "name" | "remote" | "transport" | "ssh" | "tier" | "daemonHostId" | "hostEndpointId">[];
   hostBackend: (routeHostId: string) => Backend;
   offlineHost: (routeHostId: string) => boolean;
   open?: boolean; device?: string; bridge?: boolean;
@@ -64,6 +64,10 @@ type HostState = { routeHostId: string; hostId?: string; name: string; state: "r
 type Row = { delivery?: boolean; ref: AssistantRef; routeHostId: string; route: Backend; assistant: PersonalAssistantRecord; epoch: number; written: number; lastSeen: number };
 const selectionKey = "apex.personal-assistant.selection.v1";
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+function transferLocked(assistant: PersonalAssistantRecord) {
+  return assistant.ownerTransfer?.phase === "frozen" || assistant.ownerTransfer?.phase === "released";
+}
 
 function updatedAssistant(row: Row, result: PersonalAssistantRecord): PersonalAssistantRecord {
   const ownerTransfer = row.assistant.ownerTransfer;
@@ -205,7 +209,7 @@ export class PersonalAssistantsCollection {
       return;
     }
     const desired = this.saved && this.rows.get(assistantIdentityKey(this.saved));
-    if (desired?.assistant.archivedAt != null && ["frozen", "released"].includes(desired.assistant.ownerTransfer?.phase ?? "")) {
+    if (desired?.assistant.archivedAt != null && transferLocked(desired.assistant)) {
       this.selected = this.transferPeer(desired)?.ref ?? null;
       if (this.selected) this.persist(this.selected);
       return;
@@ -252,6 +256,7 @@ export class PersonalAssistantsCollection {
       this.emit();
       return;
     }
+    if (row && transferLocked(row.assistant)) throw new Error("This is a read-only transfer copy.");
     if (!row || row.assistant.archivedAt!=null) throw new Error("That assistant is removed. Restore it from Archived assistants first.");
     this.pendingNotification = null; this.selected = { ...row.ref }; this.persist(this.selected); this.emit();
   };
@@ -262,7 +267,7 @@ export class PersonalAssistantsCollection {
         || this.hosts.get(row.routeHostId)?.state === "offline" || this.hosts.get(row.routeHostId)?.state === "error" || this.hosts.get(row.routeHostId)?.state === "unsupported";
     } catch { return true; }
   }
-  private summary(row:Row):PersonalAssistantSummary { return {ref:{...row.ref},name:row.assistant.name,legacy:row.assistant.legacy,look:row.assistant.look,revision:row.assistant.revision,archivedAt:row.assistant.archivedAt,transferLocked:row.assistant.ownerTransfer?.phase==="frozen"||row.assistant.ownerTransfer?.phase==="released",hostName:this.hosts.get(row.routeHostId)?.name??row.routeHostId,offline:this.offline(row),paused:!!row.assistant.paused,personalTasks:row.assistant.tasks,taskManagerTodos:row.assistant.taskManagerTodos,schedules:row.assistant.schedules,projects:row.assistant.projects??[],onThisMac:this.options.hosts.some(h=>h.id===row.routeHostId&&!h.remote),events:row.assistant.events??[],lastSeen:row.lastSeen}; }
+  private summary(row:Row):PersonalAssistantSummary { return {ref:{...row.ref},name:row.assistant.name,legacy:row.assistant.legacy,look:row.assistant.look,revision:row.assistant.revision,archivedAt:row.assistant.archivedAt,transferLocked:transferLocked(row.assistant),hostName:this.hosts.get(row.routeHostId)?.name??row.routeHostId,offline:this.offline(row),paused:!!row.assistant.paused,personalTasks:row.assistant.tasks,taskManagerTodos:row.assistant.taskManagerTodos,schedules:row.assistant.schedules,projects:row.assistant.projects??[],onThisMac:this.options.hosts.some(h=>h.id===row.routeHostId&&!h.remote),events:row.assistant.events??[],lastSeen:row.lastSeen}; }
   private offlineTarget(owner: SharedOwner) {
     const { ref, routeId } = owner;
     if (this.stopped || !sameAssistant(this.selected, ref) || !sameAssistant(this.shared?.ref, ref)
@@ -930,13 +935,30 @@ export class PersonalAssistantsCollection {
     if (Object.keys(settings).some(key => !fields.has(key))) throw new Error("Update this host and use supported workspace configuration to change runtime or projects.");
     if (settings.look && Object.keys(settings.look).some(key => key !== "color" && key !== "shape")) throw new Error("This host's legacy settings cannot save extended assistant appearance. Workspace configuration support is required.");
   }
-  /** Captures the authenticated host before any creation await. Never follows selection. */
-  create = async (routeHostId: string, input: import('./AssistantWorkspace').AssistantCreation, expectedHostId?: string): Promise<AssistantRef> => {
-    if (this.options.offlineHost(routeHostId)) throw new Error("This machine is offline.");
+  private creationRoute(routeHostId: string, expectedHostId?: string) {
+    const saved = this.options.hosts.find(entry => entry.id === routeHostId);
+    if (!saved || this.options.offlineHost(routeHostId)) throw new Error("This machine is offline.");
     const route = this.options.hostBackend(routeHostId), hostId = this.owner(route);
     if (expectedHostId != null && hostId !== expectedHostId) throw new Error("The machine identity changed. Reopen setup on the intended machine.");
     if (route.supports?.('assistant_workspace_v4') !== true) throw new Error("Update this machine’s service to create workspace assistants.");
-    const assistant = await route.call<PersonalAssistantRecord>('personal_create', { ...input, look: { ...input.look } });
+    const pairedDesktop = saved.remote && this.options.device !== "phone";
+    if (pairedDesktop) {
+      if (saved.transport !== "paired" || saved.tier !== "full" || !saved.hostEndpointId?.trim() || saved.daemonHostId !== hostId)
+        throw new Error("Pair this computer with full access to the intended machine.");
+      if (route.supports?.("alfred_paired_setup_v1") !== true)
+        throw new Error("Update Deck on the paired machine to create an assistant there.");
+    }
+    return { route, hostId, pairedDesktop };
+  }
+  creationProblem = (routeHostId: string, expectedHostId: string): string | undefined => {
+    try { this.creationRoute(routeHostId, expectedHostId); }
+    catch (error) { return error instanceof Error ? error.message : "Reconnect the intended machine."; }
+  };
+  create = async (routeHostId: string, input: import('./AssistantWorkspace').AssistantCreation, expectedHostId?: string): Promise<AssistantRef> => {
+    const { route, hostId, pairedDesktop } = this.creationRoute(routeHostId, expectedHostId);
+    const assistant = await route.call<PersonalAssistantRecord>('personal_create', {
+      ...input, look: { ...input.look }, ...(pairedDesktop ? { expectedHostId: hostId } : {}),
+    });
     if (this.options.hostBackend(routeHostId) !== route || this.owner(route) !== hostId) throw new Error("The machine identity changed during creation. Refresh this machine before continuing.");
     this.validate(assistant, hostId);
     const ref = {hostId, assistantId:assistant.id}, key = assistantIdentityKey(ref);
@@ -949,7 +971,7 @@ export class PersonalAssistantsCollection {
     const unavailable = async (): Promise<never> => { throw new Error(host.problem ?? "Set up an assistant first."); };
     return { name: "Assistant", hostName: host.name, assistant: null, offline: host.state === "offline", problem: host.problem,
       send: unavailable, react: unavailable, saveAttachment: unavailable, pickFolder: unavailable, decide: unavailable, cancel: unavailable,
-      setUp: host.state !== "empty" ? undefined : async () => {
+      setUp: host.state !== "empty" || (this.options.device !== "phone" && host.routeHostId !== "local") ? undefined : async () => {
         if (this.options.offlineHost(host.routeHostId)) throw new Error("This machine is offline.");
         const route = this.options.hostBackend(host.routeHostId), hostId = this.owner(route);
         const assistant = await route.call<PersonalAssistantRecord>("personal_create", { name: "Assistant", folder: ASSISTANT_FOLDER, profile: ASSISTANT_PROFILE });
@@ -962,6 +984,7 @@ export class PersonalAssistantsCollection {
   restoreAssistant = async (ref:AssistantRef,expectedRevision:number):Promise<void> => {
     const bound=this.captured(ref,true);
     if(!bound || bound.row.assistant.archivedAt==null)throw new Error("This assistant is not archived. Refresh the assistant list.");
+    if (transferLocked(bound.row.assistant)) throw new Error("This is a read-only transfer copy.");
     if(bound.route.supports?.("assistant_archive_v1")!==true)throw new Error("Update this machine’s service to restore assistants.");
     if(!Number.isSafeInteger(expectedRevision)||expectedRevision<0)throw new Error("Restore requires the saved assistant revision.");
     const result=await bound.afterResult("personal_archive",{expectedRevision,archived:false});
@@ -1047,7 +1070,7 @@ export class PersonalAssistantsCollection {
   pendingLane = (): PersonalLane | null => {
     const previous = this.shared?.ref ?? this.saved;
     const saved = !this.selected && previous ? this.rows.get(assistantIdentityKey(previous)) : undefined;
-    const moving = saved?.assistant.archivedAt != null && ["frozen", "released"].includes(saved.assistant.ownerTransfer?.phase ?? "");
+    const moving = saved?.assistant.archivedAt != null && transferLocked(saved.assistant);
     const ref = this.pendingNotification ?? (moving ? saved?.ref : null);
     if (!ref) return null;
     const problem = this.pendingNotification ? "Waiting for the assistant from this notification. Its machine has not confirmed this identity yet."
@@ -1108,5 +1131,5 @@ export function usePersonalAssistants(options: PersonalAssistantsOptions) {
     pushStarted.current = true;
     void plugin.requestPermissions().then(permission => permission.receive === "granted" ? plugin.register() : undefined).catch(error => console.warn(`Notifications: ${message(error)}`));
   }, [options.device, snapshot.assistants.length]);
-  return { ...snapshot, hasQueuedShare: collection.hasQueuedShare, forgetRoute: collection.forgetRoute, unshare: collection.unshare, select: collection.select, lane: collection.lane, refresh: collection.refresh, create: collection.create, restoreAssistant: collection.restoreAssistant, emptyLane: collection.emptyLane, pendingLane: collection.pendingLane };
+  return { ...snapshot, hasQueuedShare: collection.hasQueuedShare, forgetRoute: collection.forgetRoute, unshare: collection.unshare, select: collection.select, lane: collection.lane, refresh: collection.refresh, create: collection.create, creationProblem: collection.creationProblem, restoreAssistant: collection.restoreAssistant, emptyLane: collection.emptyLane, pendingLane: collection.pendingLane };
 }

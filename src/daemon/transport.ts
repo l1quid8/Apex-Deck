@@ -25,6 +25,10 @@ export function daemonTransport(client: Pick<DaemonClient, "call" | "on"> & Part
     call: (...request) => {
       const [cmd] = request;
       const args: Record<string, unknown> | undefined = request[1];
+      if ((cmd === "personal_transfer" || cmd === "personal_create") && args?.expectedHostId !== undefined &&
+          (!args.expectedHostId || client.hasCapability?.("alfred_paired_setup_v1") !== true ||
+           client.hasCapability?.(cmd === "personal_transfer" ? "alfred_owner_transfer_v1" : "assistant_workspace_v4") !== true))
+        throw new RequestNotSent("Update and reconnect to the paired machine before continuing setup.");
       if (cmd === "personal_send_checked" && client.hasCapability?.("alfred_delivery_v1") !== true)
         throw new RequestNotSent("Update the assistant’s machine before retrying queued messages.");
       if (cmd === "personal_reply_cancel" && (args?.expectedHostId !== undefined || args?.expectedRequestId !== undefined) &&

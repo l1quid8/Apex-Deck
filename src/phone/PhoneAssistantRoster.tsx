@@ -49,7 +49,9 @@ export function PhoneAssistantRoster({ collection, hosts, onOpen, onThread }: {
     </div>
     {collection.archivedAssistants.length > 0 && <details className="ph-list">
       <summary>Archived assistants</summary>
-      {collection.archivedAssistants.map(row => <button key={assistantIdentityKey(row.ref)} type="button" className="ph-srow" disabled={row.offline} onClick={async () => {
+      {collection.archivedAssistants.map(row => row.transferLocked ? <div key={assistantIdentityKey(row.ref)} className="ph-srow">
+        <span className="ph-grow"><strong>{row.name}</strong><small>{row.hostName}{row.offline && " · Offline"} · Read-only transfer copy</small></span>
+      </div> : <button key={assistantIdentityKey(row.ref)} type="button" className="ph-srow" disabled={row.offline} onClick={async () => {
         setRestoreError("");
         try { await collection.restoreAssistant(row.ref, row.revision); }
         catch (error) { setRestoreError(String(error)); }

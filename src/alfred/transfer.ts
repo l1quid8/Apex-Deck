@@ -20,8 +20,8 @@ function owner(backend: Backend): string {
 
 function destination(connections: Connections, route: Route) {
   const matches = connections.hosts.filter(entry => entry.remote && entry.transport === "paired"
-    && entry.hostEndpointId === route.destinationEndpointId && (!entry.daemonHostId || entry.daemonHostId === route.destinationHostId));
-  if (matches.length !== 1) throw new Error("Reconnect the paired destination. An active local assistant can keep working. A frozen one stays read-only.");
+    && entry.tier === "full" && entry.hostEndpointId === route.destinationEndpointId && entry.daemonHostId === route.destinationHostId);
+  if (matches.length !== 1) throw new Error("Reconnect the paired destination with full access. An active local assistant can keep working. A frozen one stays read-only.");
   return matches[0];
 }
 
@@ -35,6 +35,7 @@ function sameRoute(a: Route, b: Route): boolean {
 function check(connections: Connections, move: Pick<Move, "source" | "local" | "remote">) {
   const route = move.source.approval.route;
   const entry = destination(connections, route);
+  if (!move.remote.supports?.("alfred_paired_setup_v1")) throw new Error("Update the paired destination before moving Alfred.");
   if (connections.backend("local") !== move.local || connections.backend(entry.id) !== move.remote
       || owner(move.local) !== route.sourceHostId || owner(move.remote) !== route.destinationHostId) {
     throw new Error("The connected machine changed. Review the move again.");
@@ -50,7 +51,7 @@ export async function inspectMove(live: () => Connections): Promise<Move> {
   const remote = live().backend(entry.id);
   const pair = { source, local, remote };
   check(live(), pair);
-  const other = await remote.call<Report>("personal_transfer", { request: { step: "inspect" } });
+  const other = await call(pair, "destination", { step: "inspect" });
   check(live(), pair);
   if (other.role !== "destination" || !sameRoute(source.approval.route, other.approval.route)) {
     throw new Error("The two machines disagree about which assistant to move. Review both settings.");
@@ -75,23 +76,25 @@ export function availableSteps(move: Move): Step[] {
   return !from.blocker && to.ready && ["ready", "restored", "discarded"].includes(local) ? ["offer"] : [];
 }
 
-function call(backend: Backend, request: Request) {
-  return backend.call<Report>("personal_transfer", { request });
+function call(move: Pick<Move, "local" | "remote" | "source">, side: Report["role"], request: Request) {
+  if (side === "source") return move.local.call<Report>("personal_transfer", { request });
+  const expectedHostId = move.source.approval.route.destinationHostId;
+  return move.remote.call<Report>("personal_transfer", { request, expectedHostId });
 }
 
 async function relay(live: () => Connections, move: Move, returning: boolean) {
-  const { source, destination, local, remote } = move;
+  const { source, destination } = move;
   const [from, to] = returning ? [destination, source] : [source, destination];
   const manifest = from.proof!;
   const start = to.receivedBatch === manifest.body ? to.received : 0;
   for (let index = start; index < manifest.count; index++) {
     check(live(), move);
-    const { proof } = await call(returning ? remote : local, { step: "readPiece", approval: from.approval, index });
+    const { proof } = await call(move, from.role, { step: "readPiece", approval: from.approval, index });
     check(live(), move);
     if (proof?.body !== manifest.body || proof.count !== manifest.count || !proof.part) {
       throw new Error("The copy changed during transfer. Check both machines again.");
     }
-    const result = await call(returning ? local : remote, { step: "acceptPiece", approval: to.approval, proof, index });
+    const result = await call(move, to.role, { step: "acceptPiece", approval: to.approval, proof, index });
     if (result.receivedBatch !== manifest.body || result.received !== index + 1) {
       throw new Error("The receiving machine could not verify the copy.");
     }
@@ -107,7 +110,7 @@ export async function reviewSchedule(live: () => Connections, move: Move, schedu
       || target.bindings.some(binding => binding.attempt === target.approval.attempt && binding.sourceId === schedule.sourceId)) {
     throw new Error("Review this schedule and the new folder before continuing.");
   }
-  await call(move.remote, { step: "reviewSchedule", approval: target.approval, schedule, folder, argv, confirmReplacement: true });
+  await call(move, "destination", { step: "reviewSchedule", approval: target.approval, schedule, folder, argv, confirmReplacement: true });
   check(live(), move);
   return inspectMove(live);
 }
@@ -115,23 +118,23 @@ export async function reviewSchedule(live: () => Connections, move: Move, schedu
 export async function advanceMove(live: () => Connections, move: Move, step: Step, files: AlfredTransferAsset[] = []): Promise<Move> {
   check(live(), move);
   if (!availableSteps(move).includes(step)) throw new Error("Review the current transfer step first.");
-  const { source, destination: target, local, remote } = move;
+  const { source, destination: target } = move;
   if (step === "stage" || step === "restore") {
     await relay(live, move, step === "restore");
     check(live(), move);
   }
   if (step === "discard" && target.received > 0) {
-    await call(remote, { step: "clearPieces", approval: target.approval });
+    await call(move, "destination", { step: "clearPieces", approval: target.approval });
     check(live(), move);
   }
   switch (step) {
-    case "offer": await call(local, { step, approval: source.approval, ready: target.ready!, files, confirmCopy: true }); break;
-    case "stage": await call(remote, { step, approval: target.approval, offer: source.proof! }); break;
-    case "discard": await call(local, { step, approval: source.approval }); break;
-    case "freeze": await call(local, { step, approval: source.approval, staged: target.proof!, confirmReadOnly: true }); break;
-    case "activate": await call(remote, { step, approval: target.approval, frozen: source.proof!, confirmProvider: true, confirmNewAccess: true }); break;
-    case "release": await call(remote, { step, files, approval: target.approval, confirmReadOnly: true }); break;
-    case "restore": await call(local, { step, approval: source.approval, released: target.proof!, confirmRestore: true }); break;
+    case "offer": await call(move, "source", { step, approval: source.approval, ready: target.ready!, files, confirmCopy: true }); break;
+    case "stage": await call(move, "destination", { step, approval: target.approval, offer: source.proof! }); break;
+    case "discard": await call(move, "source", { step, approval: source.approval }); break;
+    case "freeze": await call(move, "source", { step, approval: source.approval, staged: target.proof!, confirmReadOnly: true }); break;
+    case "activate": await call(move, "destination", { step, approval: target.approval, frozen: source.proof!, confirmProvider: true, confirmNewAccess: true }); break;
+    case "release": await call(move, "destination", { step, files, approval: target.approval, confirmReadOnly: true }); break;
+    case "restore": await call(move, "source", { step, approval: source.approval, released: target.proof!, confirmRestore: true }); break;
   }
   check(live(), move);
   return inspectMove(live);

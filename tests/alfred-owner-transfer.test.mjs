@@ -12,11 +12,12 @@ function fixture() {
   const calls = [];
   const state = { ...phases };
   const connections = { local: 'desktop', server: 'vps' };
-  const hosts = [{ id: 'server', remote: true, name: 'VPS', transport: 'paired', hostEndpointId: 'vps-key', daemonHostId: 'vps' }];
+  const hosts = [{ id: 'server', remote: true, name: 'VPS', transport: 'paired', tier: 'full', hostEndpointId: 'vps-key', daemonHostId: 'vps' }];
   const machine = (id, role) => ({
     host: { name: id, connection: {get: () => ({status: {kind: 'connected', hostId: connections[id]}})} },
-    supports: cap => cap === 'alfred_owner_transfer_v1',
-    async call(cmd, {request}) {
+    supports: cap => cap === 'alfred_owner_transfer_v1' || (id === 'server' && cap === 'alfred_paired_setup_v1'),
+    async call(cmd, {request,expectedHostId}) {
+      assert.equal(expectedHostId, role === 'destination' ? route.destinationHostId : undefined);
       assert.equal(cmd, 'personal_transfer');
       const step = request.step;
       if (step !== 'inspect') {
@@ -49,6 +50,18 @@ test('each step can be resumed from a fresh inspection without automatically act
     assert.equal(calls.length, count + 1);
   }
   assert.deepEqual(calls, [['source','offer'],['destination','stage'],['source','freeze'],['destination','activate'],['destination','release'],['source','restore']]);
+});
+
+test('a destination must be a full verified pairing with checked setup support before inspection', async () => {
+  for (const invalid of [{tier:'chat'}, {tier:'read_only'}, {daemonHostId:undefined}, {old:true}]) {
+    const f = fixture();
+    Object.assign(f.hosts[0], invalid);
+    if (invalid.old) f.backends.server.supports = cap => cap === 'alfred_owner_transfer_v1';
+    let sent = false;
+    f.backends.server.call = async () => { sent = true; };
+    await assert.rejects(inspectMove(f.live), /full access|paired|update/i);
+    assert.equal(sent,false);
+  }
 });
 
 test('a changed route, capability, identity, stage or manifest cannot dispatch a move', async () => {
@@ -86,7 +99,7 @@ test('a partial copy resumes after the last verified page without re-sending ear
     const indices = [];
     let interrupt = true;
     sender.call = async (cmd, input) => {
-      const status = await read(cmd, {request:{step:'inspect'}});
+      const status = await read(cmd, {...input,request:{step:'inspect'}});
       status.proof.count = 3;
       if (input.request.step === 'readPiece') {
         indices.push(input.request.index);
@@ -107,7 +120,7 @@ test('a partial copy resumes after the last verified page without re-sending ear
         assert.equal(received.length, 3);
         return write(cmd,input);
       }
-      const status = await write(cmd,{request:{step:'inspect'}});
+      const status = await write(cmd,{...input,request:{step:'inspect'}});
       return {...status, received:received.length, receivedBatch:received.length ? 'peer proof' : null};
     };
     const step = returning ? 'restore' : 'stage';
