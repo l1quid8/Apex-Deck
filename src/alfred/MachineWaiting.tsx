@@ -4,14 +4,16 @@ import { machinePresence, previewCopy } from '../machineFolder.ts';
 
 type Machine = NonNullable<PersonalAssistantRecord['machines']>[number];
 
-function WaitingStep({ lane, task, machine, revision }: { lane: PersonalLane; task: PersonalTask; machine: Machine; revision: number }) {
+function WaitingStep({ lane, task, machine, revision, cancel }: {
+  lane: PersonalLane; task: PersonalTask; machine: Machine; revision: number; cancel?: PersonalTask;
+}) {
   const file = useRef<HTMLInputElement>(null);
   const pickedAt = useRef(0);
   const [preview, setPreview] = useState<{ text: string; revision: number }>();
   const [pending, setPending] = useState('');
   const [problem, setProblem] = useState('');
   const selection = task.operation?.tool === 'machine.selection';
-  const off = !!pending || lane.offline || (!selection && !lane.copyMachineFile);
+  const off = !!pending || lane.offline;
   const review = async (copy: File) => {
     setProblem('');
     setPending('Checking the copy…');
@@ -20,7 +22,7 @@ function WaitingStep({ lane, task, machine, revision }: { lane: PersonalLane; ta
     finally { setPending(''); }
   };
   const apply = async (copy: boolean) => {
-    if (off) return;
+    if (off || (!copy && !lane.taskControls)) return;
     setProblem('');
     setPending(copy ? 'Sending your copy…' : 'Cancelling…');
     try {
@@ -29,7 +31,7 @@ function WaitingStep({ lane, task, machine, revision }: { lane: PersonalLane; ta
         await lane.copyMachineFile(task.id, preview.revision, preview.text);
         setPreview(undefined);
         setPending('Copy received');
-      } else await lane.cancel(task.id);
+      } else if (cancel) await lane.cancel(cancel.id);
     } catch (error) {
       setPending('');
       setProblem(error instanceof Error ? error.message : 'Check the latest task before trying again.');
@@ -50,7 +52,7 @@ function WaitingStep({ lane, task, machine, revision }: { lane: PersonalLane; ta
         <button type="button" className="primary" disabled={off || !lane.copyMachineFile || preview.revision !== revision} onClick={() => void apply(true)}>Use this copy</button>
       </div>
     </> : <div className="apex-agent-buttons">
-      <button type="button" disabled={off} onClick={() => void apply(false)}>{task.parent ? 'Cancel step' : 'Cancel task'}</button>
+      {cancel && <button type="button" disabled={off || !lane.taskControls} onClick={() => void apply(false)}>{cancel.parent ? 'Cancel step' : 'Cancel task'}</button>}
       {!selection && lane.copyMachineFile && !lane.assistant?.privacy.localOnly && <>
         <button type="button" disabled={off} onClick={() => { pickedAt.current = revision; file.current?.click(); }}>Attach a copy</button>
         <input hidden type="file" ref={file} accept=".txt,.md,.csv,.tsv" onChange={event => {
@@ -63,7 +65,7 @@ function WaitingStep({ lane, task, machine, revision }: { lane: PersonalLane; ta
   </article>;
 }
 
-export function MachineWaiting({ lane, visibleFrom }: { lane: PersonalLane; visibleFrom: number }) {
+export function MachineWaiting({ lane, visibleFrom, hasCancel }: { lane: PersonalLane; visibleFrom: number; hasCancel: (id: string) => boolean }) {
   const assistant = lane.assistant;
   if (!assistant?.machines?.length) return null;
   return <>{assistant.tasks.map(task => {
@@ -74,7 +76,10 @@ export function MachineWaiting({ lane, visibleFrom }: { lane: PersonalLane; visi
       (task.createdAt ?? task.updatedAt) <= visibleFrom) return null;
     const machine = assistant.machines?.find(m => m.hostId === task.operation?.host && m.service);
     if (!machine) return null;
+    const parent = task.parent && assistant.tasks.find(t => t.id === task.parent && t.kind === 'goal' && t.deletedAt == null);
+    const target = parent && parent.wait?.kind === 'children' && parent.wait.taskIds.length === 1 && parent.wait.taskIds[0] === task.id
+      ? parent : task;
     return <WaitingStep key={JSON.stringify([assistant.hostId, assistant.id, task.id, machine.hostId, task.decision?.paramsHash])}
-      lane={lane} task={task} machine={machine} revision={assistant.revision} />;
+      lane={lane} task={task} machine={machine} revision={assistant.revision} cancel={lane.taskControls && hasCancel(target.id) ? undefined : target} />;
   })}</>;
 }

@@ -1391,7 +1391,8 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       {handoffTasks.filter(task => !handoffMessageIds.has(task.id)).map(dt => <article className="assistant-chat-message assistant apex-agent-personal apex-agent-handoff" key={`handoff:${dt.id}`}>{handoffPill(dt, dt.brief)}<HandoffTaskQuestion task={dt} lane={personal!} /></article>)}
       {personal?.handoffControl && personal.assistant?.handoffControlConfirmations?.map(pending => <HandoffControlConfirmationView key={`${pending.eventId}:${pending.binding.runId}`} pending={pending} lane={personal} />)}
       {personal?.handoffSelect && personal.assistant?.pendingHandoffs?.map(draft => <HandoffDraftView key={draft.id} draft={draft} lane={personal} />)}
-      {personal && !filterWorkspaceId && <MachineWaiting lane={personal} visibleFrom={Math.max(clearedAt, assistant?.conversationFrom ?? 0)} />}
+      {personal && !filterWorkspaceId && <MachineWaiting lane={personal} visibleFrom={conversationFrom}
+        hasCancel={id => history.shown.some(entry => 'personal' in entry && entry.personal.taskId === id && entry.personal.taskProgress === 'active')} />}
       {embedded && visibleSchedules.map((schedule) => {
         const decision = schedule.decision!;
         const off = busy || personal!.offline;

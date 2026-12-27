@@ -60,14 +60,19 @@ test('shared chat previews a bounded copy, rejects stale confirmation and sends 
   const assistant = { id: 'a', hostId: 'server', revision: 4, tasks: [task], privacy: { localOnly: false },
     machines: [{ hostId: 'mac', name: 'Mac', service: { availability: 'asleep' } }] };
   const lane = { assistant, hostName: 'Home', name: 'Alfred', offline: false };
-  const view = (visibleFrom = 0) => render({ lane, visibleFrom });
+  const view = (visibleFrom = 0) => render({ lane, visibleFrom, hasCancel: () => false });
   assert.equal(view(100)('article'), undefined);
   assert.ok(view()('Waiting for your Mac'));
   assert.equal(view()('article').text, ' · Asleep');
   assert.equal(view()('Cancel step').disabled, true);
   assert.equal(view()('Attach a copy'), undefined);
-  lane.copyMachineFile = async (...args) => calls.push(args);
+  lane.taskControls = true;
   assert.equal(view()('Cancel step').disabled, false);
+  assert.equal(view()('Attach a copy'), undefined);
+  lane.taskControls = false;
+  lane.copyMachineFile = async (...args) => calls.push(args);
+  assert.equal(view()('Cancel step').disabled, true);
+  assert.equal(view()('Attach a copy').disabled, false);
   const pick = async () => {
     view()('Attach a copy').onClick();
     view()('input').onChange({ currentTarget: { files: [new File(['Invoice 503'], 'invoice.txt')] } });
@@ -99,18 +104,37 @@ test('preview rejects oversized, invalid and hidden text and machine presence ex
   assert.equal(files.machinePresence(recent, 80_000), 'Disconnected');
 });
 
-test('a running TextEdit step always offers Stop, with no file alternative on either client', async () => {
+test('a running TextEdit step requires task controls, with no file alternative on either client', async () => {
   const render = await component('MachineWaiting', {});
   const task = { id:'text', status:'running', operation:{ tool:'machine.selection', host:'mac' }, parent:'goal', createdAt:2 };
   const assistant = { id:'a', tasks:[task], machines:[{ hostId:'mac',name:'Mac',service:{availability:'ready'} }] };
   let cancelled;
   const lane = { assistant, cancel:async id => { cancelled=id; }, copyMachineFile:async () => assert.fail('must not substitute a file') };
-  const view=()=>render({ lane,visibleFrom:0 });
+  const view=()=>render({ lane,visibleFrom:0, hasCancel: () => false });
   assert.equal(view()('Attach a copy'),undefined);
   assert.equal(view()('input'),undefined);
   assert.ok(view()('Select text in TextEdit on your Mac and review it there. Only Send once shares the text.'));
+  assert.equal(view()('Cancel step').disabled, true);
+  lane.taskControls = true;
   view()('Cancel step').onClick();
   assert.equal(cancelled,'text');
   task.status='cancelled';
   assert.equal(view()('article'),undefined);
+});
+
+test('an owner can cancel a single waiting goal once even when its progress is outside retained chat', async () => {
+  const render = await component('MachineWaiting');
+  const task = { id: 'file', parent: 'goal', createdAt: 1, status: 'waiting', operation: { tool: 'machine.read', host: 'mac' },
+    wait: { kind: 'machine', hostId: 'mac' } };
+  const parent = { id: 'goal', kind: 'goal', wait: { kind: 'children', taskIds: ['file'] } };
+  const assistant = { id: 'a', tasks: [task, parent], machines: [{ hostId: 'mac', name: 'Mac', service: {} }] };
+  const calls = [];
+  const lane = { assistant, taskControls: true, cancel: async id => calls.push(id) };
+  const view = visible => render({ lane, visibleFrom: 0, hasCancel: id => visible && id === 'goal' });
+  assert.equal(view(true)('button'), undefined);
+  parent.wait.taskIds.push('quote');
+  assert.equal(view(true)('Cancel step').disabled, false);
+  parent.wait.taskIds.pop();
+  view(false)('Cancel task').onClick();
+  assert.deepEqual(calls, ['goal']);
 });

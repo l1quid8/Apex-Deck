@@ -1708,6 +1708,9 @@ test('Mac and phone both answer an exact operation in chat and cancel the separa
     const { lane, calls } = personalLane([command, parent], messages, { taskControls: true });
     const render = () => harness({ ...surface, personal: lane, workspaces: [], monitors: [] }).render();
     const tree = render();
+    const waiting = find(tree, n => n.type === 'machine-waiting');
+    assert.equal(waiting.props.hasCancel(parent.id), true);
+    assert.equal(waiting.props.hasCancel(command.id), false);
     const details = find(tree, n => n.type === 'details' && n.props?.className === 'dot-details');
     assert.match(textOf(details), /host\.command/);
     assert.match(textOf(details), /cat "backup note\.txt"/);

@@ -700,6 +700,7 @@ test('a pinned Alfred follows only a verified move and disables offline sends wh
 
 test('checked task controls stay bound to their observed owner, operation revision and schedule', async () => {
   const f = fixture();
+  Object.assign(f.options.hosts[1], { transport: 'paired', tier: 'full' });
   const a = f.lists.a[0];
   const decision = { id: 'pd-1', status: 'open', paramsHash: 'hash', openedAt: 101 };
   a.tasks = [{ id: 'pt-1', status: 'needsYou', fromEvent: 'pe-3', updatedAt: 112, decision }];
@@ -712,6 +713,10 @@ test('checked task controls stay bound to their observed owner, operation revisi
   await lane.decide('pd-1', 'hash', true);
   await lane.answerNeed({ from: 'alfred', decisionId: 'pd-2', paramsHash: 'hash' }, { approve: false });
   await lane.cancel('pt-1');
+  f.options.hosts[1].tier = 'chat';
+  assert.equal(f.collection.lane(ref('alpha')).taskControls, false);
+  await assert.rejects(lane.cancel('pt-1'));
+  f.options.hosts[1].tier = 'full';
   const controls = f.calls.filter(([,cmd]) => /^personal_(decide|cancel)/.test(cmd));
   assert.deepEqual(controls.map(([host, cmd]) => [host, cmd]), [
     ['a','personal_decide_checked'], ['a','personal_decide_checked'], ['a','personal_cancel_checked'],
@@ -797,6 +802,11 @@ test('desktop remote controls follow protected command policy without losing pai
   await desktop.refresh();
   await f.collection.refresh();
   const paired = desktop.lane(ref('alpha'));
+  assert.equal(paired.taskControls, true);
+  assert.equal(desktop.lane(ref('mac')).taskControls, true);
+  assert.equal(desktop.lane(ref('mac')).copyMachineFile, undefined);
+  assert.equal(desktop.lane(ref('beta')).taskControls, false);
+  assert.equal(f.collection.lane(ref('beta')).copyMachineFile, undefined);
   const controls = {
     remember: 'personal_memory_add', correctFact: 'personal_memory_correct', forgetFact: 'personal_memory_forget',
     cancelSchedule: 'personal_schedule_cancel', setWatch: 'personal_watch_set', decideProposal: 'personal_proposal_decide',

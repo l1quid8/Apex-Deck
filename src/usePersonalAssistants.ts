@@ -537,8 +537,12 @@ export class PersonalAssistantsCollection {
     const savedHost = this.options.hosts.find(entry => entry.id === row.routeHostId);
     const actionLimits = this.actionLimits(row);
     const settingsReadOnly = actionLimits?.settings;
-    const canSupplyCopy = !!savedHost?.remote && route.supports?.("alfred_machine_v2") === true
-      && (!this.options.bridge || (savedHost.transport === "paired" && savedHost.tier === "full" && savedHost.daemonHostId === row.ref.hostId));
+    const canControlTasks = () => {
+      const host = this.options.hosts.find(entry => entry.id === row.routeHostId);
+      return !!host && (!host.remote || (host.transport === "paired" && host.tier === "full"
+        && (this.options.device === "phone" || host.daemonHostId === row.ref.hostId)));
+    };
+    const canSupplyCopy = !!savedHost?.remote && route.supports?.("alfred_machine_v2") === true && canControlTasks();
     const machineFolder = this.options.bridge
       ? machineTarget(savedHost, this.localHostId, row.assistant, route.supports?.("alfred_machine_v2") === true)
       : undefined;
@@ -548,18 +552,19 @@ export class PersonalAssistantsCollection {
     const sendProblem = this.sendProblem(row);
     const call = <T,>(...request: HostCommandArgs): Promise<T> => { need(); return route.call<T>(...request); };
     const attachment = async (work: () => Promise<string>) => { need(); const result = await work(); if (this.rows.get(key)?.epoch !== epoch) throw new Error("The attachment's assistant was removed while saving."); return result; };
-    const taskControls = route.supports?.("alfred_task_controls_v1") === true;
+    const checkedTasks = route.supports?.("alfred_task_controls_v1") === true;
+    const taskControls = checkedTasks && canControlTasks();
     const actOnTask = async (send: () => Promise<void>) => {
       try {
         need();
-        if (route.supports?.("alfred_task_controls_v1") !== true) throw new Error("Reconnect and review the current task.");
+        if (!taskControls || !canControlTasks() || route.supports?.("alfred_task_controls_v1") !== true) throw new Error("Reconnect and review the current task.");
         await send();
       } catch (error) {
         void this.refresh();
         throw error;
       }
     };
-    const decide = (decisionId: string, paramsHash: string, approve: boolean) => taskControls
+    const decide = (decisionId: string, paramsHash: string, approve: boolean) => checkedTasks
       ? actOnTask(() => after("personal_decide_checked", { requestId: request(), ...checkedDecision(row.assistant, decisionId, paramsHash, approve) }))
       : after("personal_decide", { requestId: request(), decisionId, paramsHash, approve });
     const expectedMemoryRevision = row.assistant.revision;
@@ -745,7 +750,7 @@ export class PersonalAssistantsCollection {
       },
       decideAlways: route.supports?.("assistant_approval_grants_v1") !== true ? undefined : (options,scope) => after("personal_decide_always",{requestId:request(),decisionId:options.decisionId,paramsHash:options.paramsHash,expectedRevision:options.permissionRevision,capability:options.capability,scope}),
       taskControls, decide,
-      cancel: taskId => taskControls
+      cancel: taskId => checkedTasks
         ? actOnTask(() => after("personal_cancel_checked", { requestId: request(), ...checkedCancellation(row.assistant, taskId) }))
         : after("personal_cancel", { requestId: request(), taskId }),
       pause: paused => after("personal_pause", { requestId: request(), paused }),
@@ -799,7 +804,7 @@ export class PersonalAssistantsCollection {
         const assistantId = need();
         const current = this.rows.get(key)?.assistant;
         const task = current?.tasks.find(t => t.id === taskId);
-        if (route.supports?.("alfred_machine_v2") !== true || current?.revision !== expectedRevision || current.privacy.localOnly ||
+        if (!canControlTasks() || route.supports?.("alfred_machine_v2") !== true || current?.revision !== expectedRevision || current.privacy.localOnly ||
           !task || task.status !== "waiting" || task.wait?.kind !== "machine" || task.decision?.status !== "approved" ||
           !task.operation || !["machine.read", "machine.search"].includes(task.operation.tool) || task.wait.hostId !== task.operation.host) {
           throw new Error("This read changed. Refresh and review the task again.");
