@@ -94,7 +94,7 @@ test('Antigravity lists its own models, and an older machine is told to update',
 test('an API with a saved key and Ollama are offered without an agent, once each and after saved agents',async()=>{
  const saved={id:'ds',display_name:'My DeepSeek',backend:{kind:'open_ai_compatible',base_url:'https://api.deepseek.com/',api_key_env:'DEEPSEEK_API_KEY',model:'deepseek-flash'}};
  const have=new Set(['DEEPSEEK_API_KEY','OPENAI_API_KEY']);
- const backend={supports:()=>true,sessionLoad:async()=>({profiles:[saved]}),apiKeyStatus:async names=>names.map(name=>have.has(name)?'saved':'missing')};
+ const backend={supports:()=>true,sessionLoad:async()=>({profiles:[saved]}),apiKeyStatus:async names=>names.map(name=>have.has(name)?'saved':'missing'),apiModels:async()=>[{id:'llama'}]};
  const rows=await runtime.loadAssistantRuntimeProviders(backend);
  assert.deepEqual(rows.map(p=>p.display_name),['My DeepSeek','OpenAI API','Ollama']);
  assert.deepEqual(rows.map(runtime.foundProvider),[false,true,true]);
@@ -105,14 +105,23 @@ test('an API with a saved key and Ollama are offered without an agent, once each
  assert.deepEqual(older.map(p=>p.id),['ds'],'an older machine would refuse the others');
 });
 
+test('Ollama is offered only while it is running with a text model',async()=>{
+ const offered=async over=>(await runtime.loadAssistantRuntimeProviders({supports:()=>true,sessionLoad:async()=>({profiles:[]}),apiKeyStatus:async names=>names.map(()=>'missing'),...over})).map(p=>p.display_name);
+ assert.deepEqual(await offered({apiModels:async()=>[{id:'llama'}]}),['Ollama']);
+ assert.deepEqual(await offered({apiModels:async()=>{throw Error('connection refused');}}),[]);
+ assert.deepEqual(await offered({apiModels:async()=>[]}),[],'running with nothing installed');
+ assert.deepEqual(await offered({apiModels:async()=>[{id:'draw',kind:'image'}]}),[]);
+ assert.deepEqual(await offered({apiModels:async()=>{throw Error('not allowed from this device');},agentBotModels:async id=>{if(id==='assistant-provider-ollama')return[{id:'llama'}];throw Error('credential is missing');}}),['Ollama'],'a paired device asks by id');
+});
+
 test('a paired device, refused addresses and key names, still lists API models by id',async()=>{
  const refused=async()=>{throw Error('not allowed from this device');};
  const saved={id:'side',display_name:'Sidecar',backend:{kind:'open_ai_compatible',base_url:'https://side.test/v1',api_key_env:'SIDE_KEY',model:'m'}};
  const backend={supports:()=>true,sessionLoad:async()=>({profiles:[saved]}),apiKeyStatus:refused,apiModels:refused,agentBotModels:async id=>{if(id==='side'||id==='assistant-provider-VENICE_API_KEY')return[{id:`${id}-model`}];throw Error('credential is missing');}};
  const rows=await runtime.loadAssistantRuntimeProviders(backend);
- assert.deepEqual(rows.map(p=>p.display_name),['Sidecar','Venice','Ollama']);
+ assert.deepEqual(rows.map(p=>p.display_name),['Sidecar','Venice'],'Ollama is not running there');
  assert.deepEqual(await runtime.assistantRuntimeModels(backend,rows[0]),[{id:'side-model'}]);
- await assert.rejects(runtime.assistantRuntimeModels(backend,rows[2]),/credential/);
+ await assert.rejects(runtime.assistantRuntimeModels(backend,{...saved,id:'gone'}),/credential/);
 });
 
 test('the interface and the host agree on the known APIs',async()=>{
