@@ -35,7 +35,7 @@ import { VoiceCall, PhoneCallBar, usePhoneCallSlot, type PhoneVoiceWho } from '.
 import { composerButton } from '../voice/callView.ts';
 import { Capacitor } from "@capacitor/core";
 import { App } from "@capacitor/app";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from "react";
 
 import { botChangeGate, botSendGate } from "../phoneBots";
 import { AppearanceSettings } from "../AppearanceSettings";
@@ -53,8 +53,8 @@ import { Avatar } from "../Avatar";
 import { createAssistantAvatarApi } from "../assistantAvatar";
 import { hasPhoneActions, observeShortcuts, PhoneActions } from "./PhoneActions";
 import type { PhoneLaunch } from "./phonePlan";
-import { AlfredQuestionSheet } from "./AlfredQuestionSheet";
-import { linkedQuestionForm, missingQuestionThread, missingThreadNotice, notificationDecision, sameNotificationChoice, type AlfredQuestionLink } from "./alfredQuestion";
+import { AlfredWorkerReply } from "./AlfredWorkerReply";
+import { missingQuestionThread, notificationDecision, sameNotificationChoice, type AlfredQuestionLink } from "./alfredQuestion";
 import { assistantIdentityKey } from "../assistantIdentity";
 import { retainedConversationMessages } from "../assistantConversation";
 import { assistantDisplayName } from "../assistantName";
@@ -695,7 +695,7 @@ export function PhoneApp() {
   const [alfredEditor, setAlfredEditor] = useState<EditorTarget | null>(null);
   const [chooseAlfredHome, setChooseAlfredHome] = useState(false);
   const [phoneActionsOpen, setPhoneActionsOpen] = useState(false);
-  const [phoneLaunch, setPhoneLaunch] = useState<PhoneLaunch | null>(null);
+  const [phoneLaunch, setPhoneLaunch] = useState<PhoneLaunch | "blocked" | null>(null);
   useEffect(() => observeShortcuts(setPhoneLaunch), []);
   const [alfredCallVisible, setAlfredCallVisible] = useState(false);
   const [alfredCallReturn, setAlfredCallReturn] = useState<string | null>(null);
@@ -704,12 +704,12 @@ export function PhoneApp() {
   // A thread opened from Alfred's home or a handoff goes Back to Alfred.
   // Holds that exact thread, so a different thread opened afterwards never inherits the route.
   const threadFromAlfred = useRef<AlfredThreadRoute | null>(null);
-  const openAlfred = () => {
+  const openAlfred = useCallback(() => {
     setAlfredEditor(null);
     setQuestionLink(null);
     if (tab !== "alfred") alfredReturn.current = tab;
     setTab("alfred");
-  };
+  }, [tab]);
   const linkResolve = useRef<((outcome: LinkOutcome) => void) | null>(null);
   const linkSeq = useRef(0);
   const [incomingLink, setIncomingLink] = useState<{ id: number; url: string; adding: true } | null>(null);
@@ -1601,17 +1601,6 @@ export function PhoneApp() {
       else { setQuestionLink(null); setNotice(words(error)); }
     });
   }, [questionLink, linkedWorkerHost]);
-  const linkedWorkerPane = linkedWorkerHost && questionLink && handoffTasks.some(job => job.id === questionLink.taskId
-    && job.executionThreadId === questionLink.roomId && job.lineage?.project.hostId === questionLink.hostId)
-    && panes.some(pane => pane.id === questionLink.roomId && pane.assistantTaskId === questionLink.taskId
-      && sessionHost(pane) === linkedWorkerHost.machine.id);
-  useEffect(() => {
-    if (!questionLink || questionLink.choice || tab !== "alfred" || !linkedWorkerHost || !linkedWorkerPane) return;
-    threadFromAlfred.current = { hostId: linkedWorkerHost.machine.id, id: questionLink.roomId };
-    setOpenHost(linkedWorkerHost.machine.id);
-    setOpenId(questionLink.roomId);
-    setTab("threads");
-  }, [questionLink, tab, linkedWorkerHost, linkedWorkerPane]);
   // Leaving that thread any other way ends the Back-to-Alfred route.
   useEffect(() => {
     if (!onAlfredThreadRoute(threadFromAlfred.current, openId, openHost)) threadFromAlfred.current = null;
@@ -2740,18 +2729,13 @@ export function PhoneApp() {
         const began = Date.now();
         trace.add(`${traceName}: loading`);
         try {
-          const state = await whenSlow(chatHost || (questionLink?.roomId === paneId && questionLink.taskId === openPane.assistantTaskId)
+          const state = await whenSlow(chatHost
             ? (async () => ({ ...await (host.backend.roomState ? host.backend.roomState(paneId) : host.backend.call<RoomState>("room_state", { id: paneId })), live: true }))()
             : loadRoomState(host.backend, openPane.id, [], NEW_THREAD, openPath), SLOW_LOAD_MS, () => {
             if (!live) return;
             trace.add(`${traceName}: still loading after ${SLOW_LOAD_MS / 1000} s; waiting for it`);
             setThreadLoad({ key: copyKey, failed: null, slow: true });
           });
-          if (questionLink?.roomId === paneId && (state.assistantTaskId !== questionLink.taskId
-            || state.assistantOwner?.hostId !== questionLink.assistant.hostId
-            || state.assistantOwner.assistantId !== questionLink.assistant.assistantId)) {
-            throw new Error("This worker thread is no longer available for this assistant.");
-          }
           trace.add(`${traceName}: loaded ${state.snapshot.transcript.length} messages (~${roughKb(state.snapshot.transcript)} KB of text) in ${Date.now() - began} ms${live ? "" : ", but this thread was already closed"}`);
           return state;
         } catch (error) {
@@ -2766,10 +2750,6 @@ export function PhoneApp() {
         if (!live) return;
         // A lost connection is put right by reconnecting, which loads the thread again: keep saying Loading.
         const lost = error instanceof Error && error.message === LOST;
-        if (questionLink?.roomId === openPane.id && missingQuestionThread(words(error), openPane.id)) {
-          setThreadLoad({ key: copyKey, failed: missingThreadNotice });
-          return;
-        }
         setThreadLoad({ key: copyKey, failed: lost ? null : words(error) });
         tries += 1;
         if (tries > 6) { phoneTrace().add(`${traceName}: stopped trying; Try again loads it`); return; }
@@ -2799,7 +2779,7 @@ export function PhoneApp() {
     return () => { live = false; if (retryTimer) clearTimeout(retryTimer); holdRefresh.dispose(); recovery.dispose(); stop(); refreshSteps.current = () => {}; retryThreadLoad.current = () => {}; };
     // Reloading follows the open thread and that machine's connection, not every keystroke.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [openPane?.id, openWorkspace?.id, openLink?.status, openHostId, openPath, cardSession, questionLink]);
+  }, [openPane?.id, openWorkspace?.id, openLink?.status, openHostId, openPath, cardSession]);
 
   // The thread itself doesn't carry its agents' plans, so ask for them: once it has loaded, on coming
   // back to the app, and every so often while it is on screen. The answers arrive as plan_usage events.
@@ -3088,16 +3068,6 @@ export function PhoneApp() {
     if (!openPane || !openLink || !stillShown(from)) return;
     const host = phoneHost(openLink.id);
     if (!host || openLink.status !== "online") { setNotice(downLine(openLink)); return; }
-    const state = roomRef.current;
-    if (questionLink && state?.id === questionLink.roomId) {
-      const identity = host.connection.get().status;
-      if (identity.kind !== "connected" || identity.hostId !== questionLink.hostId || state.stale
-        || linkedQuestionForm(state.asks, state.runId, questionLink).kind !== "question" || request !== questionLink.request) {
-        setNotice("This question is no longer waiting for an answer.");
-        return;
-      }
-      if (questionLink.choice) return;
-    }
     try { await host.backend.roomAnswer(openPane.id, request, answers); }
     catch (error) { setNotice(words(error)); }
   }
@@ -4159,25 +4129,30 @@ export function PhoneApp() {
   const started = Boolean(openPane && (openPane.assistantTaskId || (room && room.id === openPane.id ? room.messages.length : 0) > (openPane.fork?.at ?? 0) || openPane.activeAt));
   const inChat = tab === "threads" && openId !== null && (openPane !== null || viewingPending) && openWorkspace !== null && openLink !== null;
   const fromAlfred = backReturnsToAlfred(threadFromAlfred.current, openId, openHost, openPane?.id);
-  const linkedQuestion = questionLink && fromAlfred && inChat && openId === questionLink.roomId
-    && openPane?.assistantTaskId === questionLink.taskId ? questionLink : null;
-  const targetedForm = linkedQuestion && linkedWorkerHost && openRoom && !openRoom.stale
-    ? linkedQuestionForm(openRoom.asks, openRoom.runId, linkedQuestion) : { kind: "none" as const };
   const showAlfredConversation = tab === "alfred" && Boolean(personal?.assistant || personal?.problem);
   const projectChanges = usePhoneProjectChanges({
     active: showAlfredConversation && !alfredEditor && !personal?.offline && !phoneActionsOpen && !questionLink,
     record:personal?.assistant, hosts:() => hostsRef.current, rows: taskRows, registry:visibleAssistantRegistry,
   });
-  const showQuestionSheet = tab === "alfred" && !!questionLink && !questionLink.choice && !!linkedWorkerHost && !linkedWorkerPane;
-  const covered = phoneActionsOpen || shared !== null || showQuestionSheet || chatSheet !== null || composerOpen || sheet !== null || menu !== null || ask !== null || browse !== null || botSheet !== null || pairing !== null || assistantWorkspaceId !== null || agentSheet !== null || worktreesOpen || subThreadPick !== null;
+  const replyingToWorker = tab === "alfred" && !!questionLink && !questionLink.choice;
+  useBackLayer(() => setQuestionLink(null), replyingToWorker && !alfredEditor);
+  const covered = phoneActionsOpen || shared !== null || chatSheet !== null || composerOpen || sheet !== null || menu !== null || ask !== null || browse !== null || botSheet !== null || pairing !== null || assistantWorkspaceId !== null || agentSheet !== null || worktreesOpen || subThreadPick !== null;
   useEffect(() => {
     if (!phoneLaunch) return;
+    if (covered || alfredEditor || replyingToWorker) {
+      if (phoneLaunch !== "blocked") setPhoneLaunch(phoneLaunch === "actions" && phoneActionsOpen ? null : "blocked");
+      return;
+    }
+    if (phoneLaunch === "blocked") {
+      if (notice) return;
+      setPhoneLaunch(null);
+      setNotice("Another screen was open, so Deck didn’t switch views. Try the shortcut or widget again.");
+      return;
+    }
     setPhoneLaunch(null);
-    if (covered || alfredEditor) return;
     openAlfred();
     if (phoneLaunch === "actions") setPhoneActionsOpen(true);
-  }, [phoneLaunch, covered, alfredEditor]);
-  // These two aren't Sheets, so they join Back's layers here.
+  }, [phoneLaunch, covered, alfredEditor, replyingToWorker, phoneActionsOpen, notice, setNotice, openAlfred]);
   useBackLayer(() => setRunnerDiff(null), runnerDiff !== null);
   useBackLayer(() => setAssistantWorkspaceId(null), Boolean(assistantWorkspace && assistantWorkspaceHost));
   const backHandlerRef = useRef<() => void>(() => {});
@@ -4202,7 +4177,6 @@ export function PhoneApp() {
         setQuestionLink(null);
         threadFromAlfred.current = null;
         if (returnToAlfred) {
-          if (questionLink) personalCollection.select(questionLink.assistant);
           setTab("alfred");
         }
         return;
@@ -4457,7 +4431,14 @@ export function PhoneApp() {
             : showAlfredConversation ? <ApexAgentAll localExchange={projectChanges.exchange}
               thinkingIndicator={thinkingIndicator}
               onAlfredThread={openAlfredThread} onAlfredSettings={openAlfredEditor}
-              phone phoneTab phoneCovered={covered} phoneVoiceBusy={Boolean(activeCall)} key={personal?.draftKey ?? 'legacy'} draftKey={personal?.draftKey} assistantAvatar={alfredAvatar}
+              phoneReply={replyingToWorker && questionLink && linkedWorkerHost && !alfredEditor ? <AlfredWorkerReply
+                key={JSON.stringify([linkedWorkerHost.machine.id, linkedWorkerHost.connection.get().revision, linkedWorkerHost.connection.get().seenAt, questionLink])}
+                host={linkedWorkerHost} target={questionLink} onClose={message => {
+                  if (notificationTarget.current !== questionLink) return;
+                  setQuestionLink(null);
+                  if (message) setNotice(message);
+                }} /> : null}
+              phone phoneTab phoneCovered={covered || replyingToWorker} phoneVoiceBusy={Boolean(activeCall)} key={personal?.draftKey ?? 'legacy'} draftKey={personal?.draftKey} assistantAvatar={alfredAvatar}
               alfredAvatarActions={{ onPhoneActions: hasPhoneActions() ? () => setPhoneActionsOpen(true) : undefined, modern: !!personal?.home, computers: links.map(link => {
                 const assistant = personal?.assistant;
                 const status = phoneHost(link.id)?.connection.get().status;
@@ -4654,7 +4635,6 @@ export function PhoneApp() {
               setQuestionLink(null);
               threadFromAlfred.current = null;
               if (fromAlfred) {
-                if (questionLink) personalCollection.select(questionLink.assistant);
                 setTab("alfred");
               }
             }}
@@ -4698,9 +4678,7 @@ export function PhoneApp() {
               const view = formView(openRoom?.asks, 3);
               return view.kind === "steps" && openRoom ? { offer: view.offer, onStep: (step: NextStep, by: string) => { void sendStep(step, by, { id: openRoom.id, hostId: openRoom.hostId }); } } : null;
             })()}
-            form={linkedQuestion && targetedForm.kind === "none" ? <div className="ph-question-route" role="status">
-              {!linkedWorkerHost || !openRoom || openRoom.stale ? "Connecting to the worker thread…" : "This question is no longer waiting for an answer."}
-            </div> : <QuestionForm key={linkedQuestion?.request} phone view={linkedQuestion ? targetedForm : questionOnly(formView(openRoom?.asks))} nameOf={(pid) => openRoom?.participants.find((p) => p.id === pid)?.display_name ?? pid}
+            form={<QuestionForm phone view={questionOnly(formView(openRoom?.asks))} nameOf={(pid) => openRoom?.participants.find((p) => p.id === pid)?.display_name ?? pid}
               highlighted={-1} collapsed={false} notice={null} onHighlight={() => {}} onExpand={() => {}}
               onAnswer={(request, answers) => { if (openRoom) void answer(request, answers, { id: openRoom.id, hostId: openRoom.hostId }); }}
               onStep={(step, by) => { if (openRoom) void sendStep(step, by, { id: openRoom.id, hostId: openRoom.hostId }); }}
@@ -5013,10 +4991,6 @@ export function PhoneApp() {
             agentStatus={agentOwner?.problem || (!agentOwner?.ready ? "Loading agents…" : "")}
             onMachine={setAgentMachine} />
         )}
-        {showQuestionSheet && questionLink && linkedWorkerHost &&
-          <Sheet title="Worker question" onClose={() => setQuestionLink(null)}>
-            <AlfredQuestionSheet host={linkedWorkerHost} target={questionLink} onBack={() => setQuestionLink(null)} />
-          </Sheet>}
         {phoneActionsOpen && <Sheet title="iPhone actions" onClose={() => setPhoneActionsOpen(false)}>
           <PhoneActions owner={personalRef ? assistantIdentityKey(personalRef) : ""}
             messages={retainedConversationMessages(personal?.assistant, 0, handoffTasks, personal?.taskControls, personal ?? undefined)}

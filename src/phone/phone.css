@@ -813,6 +813,12 @@
 .ph-sheet-title-app-permissions h3 { white-space: normal; overflow-wrap: anywhere; }
 .ph-sheet-text { font-size: 14px; color: var(--muted); line-height: 1.5; margin-bottom: 10px !important; }
 .ph-sheet-text svg { vertical-align: -2px; }
+.ph-worker-caption, .ph-worker-actions { display: flex; align-items: center; gap: 4px; }
+.ph-worker-caption span { flex: 1; min-width: 0; padding-left: 6px; color: var(--muted); font-size: 14px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ph-worker-caption button, .ph-worker-actions button { display: grid; place-items: center; min-height: 44px; min-width: 44px; padding: 0 8px; color: var(--mint); border: 0; background: transparent; }
+.ph-worker-text { max-height: min(26dvh, 180px); overflow: auto; overscroll-behavior: contain; padding: 0 6px; margin-bottom: 10px; }
+.ph-worker-text p { margin: 0; line-height: 1.4; overflow-wrap: anywhere; white-space: pre-wrap; }
+.ph-worker-text p.ph-worker-choice { margin-top: 4px; color: var(--muted); font-size: 15px; }
 
 .ph-srow.ph-srow {
   width: 100%;

@@ -86,7 +86,7 @@ function evidenceList(items: MonitorEvidence[], open?: (item: MonitorEvidence) =
   return <ul className="apex-agent-all-evidence">{items.map((item, index) => <li key={index}><button type="button" onClick={() => open?.(item)} disabled={!open}><strong>{item.label}</strong></button>{item.excerpt && <span> · “{item.excerpt}”</span>}</li>)}</ul>;
 }
 
-export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp, onClose, onHide, onCustomize, clearedAt = 0, onClear, fullScreen = false, onFullScreen, offlineWorkspaceIds = [], onOpenEvidence, onOverview, overviewEntries = [], tasks, taskNodes, filterWorkspaceId = null, onClearFilter, taskContext = null, onClearTaskContext, personal = null, localExchange: projectExchange, onSubmitPersonalDraft, personalLaneId = 'personal', onNavigatePanel, embedded = false, phone = false, phoneTab = false, phoneCovered = false, phoneVoiceBusy = false, assistantAvatar, alfredAvatarActions, phoneAssistantBackend, draftKey, onReact, saveAttachment, pickAttachmentFolder, pickFolderUnavailableReason, serversByLane = {}, serverStatusByLane = {}, onCommand, landingTexture, thinkingIndicator = DEFAULT_THINKING_INDICATOR, focusTask = null, onFocusHandled, voiceBackend, voiceSettings, onVoiceSettings, voiceHeader, phoneCall, onOpenBrowser, onVoiceFocus, delegatedTasks=[], onAlfredThread, onAlfredSettings }: {
+export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp, onClose, onHide, onCustomize, clearedAt = 0, onClear, fullScreen = false, onFullScreen, offlineWorkspaceIds = [], onOpenEvidence, onOverview, overviewEntries = [], tasks, taskNodes, filterWorkspaceId = null, onClearFilter, taskContext = null, onClearTaskContext, personal = null, localExchange: projectExchange, onSubmitPersonalDraft, personalLaneId = 'personal', onNavigatePanel, embedded = false, phone = false, phoneTab = false, phoneReply, phoneCovered = false, phoneVoiceBusy = false, assistantAvatar, alfredAvatarActions, phoneAssistantBackend, draftKey, onReact, saveAttachment, pickAttachmentFolder, pickFolderUnavailableReason, serversByLane = {}, serverStatusByLane = {}, onCommand, landingTexture, thinkingIndicator = DEFAULT_THINKING_INDICATOR, focusTask = null, onFocusHandled, voiceBackend, voiceSettings, onVoiceSettings, voiceHeader, phoneCall, onOpenBrowser, onVoiceFocus, delegatedTasks=[], onAlfredThread, onAlfredSettings }: {
   onAlfredThread?: (id: string) => void;
   onAlfredSettings?: () => void;
   /** The personal assistant on its durable host, shown as one more lane in this conversation. */
@@ -119,6 +119,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   /** Compact touch layout used by the iOS assistant overlay. */
   phone?: boolean;
   phoneTab?: boolean;
+  phoneReply?: ReactNode;
   phoneCovered?: boolean;
   phoneVoiceBusy?: boolean;
   assistantAvatar?: ReactNode;
@@ -578,7 +579,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     event.preventDefault();
     stopDictation(true);
     setDictationError('');
-    if (busy || sending.current || attachmentState.pending || attachmentState.hasErrors) return;
+    if (phoneReply || busy || sending.current || attachmentState.pending || attachmentState.hasErrors) return;
     const raw = text.trim();
     const parsed = parseComposer(raw);
     if ('command' in parsed) {
@@ -1045,7 +1046,8 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       : <div className="apex-agent-panels-sheet">
       <PersonalPanels onOpenBrowser={onOpenBrowser ? () => { setPanelOpen(null); onOpenBrowser(); } : undefined} key={panelOpen} lane={personal} initial={panelOpen} onClose={() => setPanelOpen(null)} />
     </div>)}
-    {hasComposer && <form ref={composerShell} className={embedded?`composer assistant-thread-composer${tldr?' tldr':''}${planOn?' plan':''}`:`apex-agent-all-composer${phone ? ` ph-composer${tldr?' tldr':''}${planOn?' plan':''}` : ''}`} onSubmit={send} hidden={!embedded && view !== 'chat'}>
+    {phoneReply}
+    {hasComposer && <form ref={composerShell} className={embedded?`composer assistant-thread-composer${tldr?' tldr':''}${planOn?' plan':''}`:`apex-agent-all-composer${phone ? ` ph-composer${tldr?' tldr':''}${planOn?' plan':''}` : ''}`} onSubmit={send} hidden={!!phoneReply || (!embedded && view !== 'chat')} inert={!!phoneReply}>
       {embedded&&<VoiceCallBar settings={voice.settings} candidates={voice.candidates} who={voice.who}/>}
       {selectedTaskContext && <div className="assistant-composer-heading"><strong>{selectedTaskContext.project} · {selectedTaskContext.label}</strong><button type="button" onClick={() => { setDraftTaskContext(null); setFocus(null); setDraftFallback(null); onClearTaskContext?.(); }}>New message</button></div>}
       <ApexAgentReplyQuote quotes={replyQuotes} onClear={() => setReplyQuotes([])} onRemove={(index) => setReplyQuotes((list) => list.filter((_, i) => i !== index))} />
