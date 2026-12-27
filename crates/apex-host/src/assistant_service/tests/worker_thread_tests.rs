@@ -475,6 +475,115 @@ async fn settled_original_leaves_without_changing_grants_or_rejoining_on_retry()
     crate::personal_handoff::thread_actions::tests::teardown(host, root).await;
 }
 
+fn bound_worker(f: &Fixture, thread: &str, new_thread: bool) -> AssistantTask {
+    let jobs = &f.host.assistant_tasks;
+    let proposed = jobs
+        .create_proposal(f.owner.clone(), "Review".into(), "Review".into())
+        .unwrap();
+    let destination = TaskDestination {
+        thread_id: (!new_thread).then(|| "parent".into()),
+        workers: vec!["null".into()],
+        new_thread,
+        new_thread_title: None,
+    };
+    let queued = jobs
+        .set_destination(
+            &proposed.id,
+            proposed.revision,
+            &f.owner,
+            destination,
+            proposed.brief,
+        )
+        .unwrap();
+    jobs.bind_execution(
+        &queued.id,
+        queued.revision,
+        &f.owner,
+        thread.into(),
+        TaskMode::ReadOnly,
+        Some(json!({"executionPath": f.owner.cwd})),
+    )
+    .unwrap()
+}
+
+#[test]
+fn saved_worker_access_is_enforced_before_adapters_and_persisted() {
+    let f = fixture();
+    let store = f.host.store();
+    let thread = "saved-guard";
+    let task = bound_worker(&f, thread, true);
+    let mut saved = store.room("parent").unwrap().unwrap();
+    saved.snapshot.participants[0].access = Access::Full;
+    store.save_room(thread, &saved).unwrap();
+    let plan = f
+        .host
+        .execution_room_plan(&task, thread, &f.owner.cwd, None, &task.workers, vec![])
+        .unwrap();
+    assert!(matches!(&plan, ExecutionRoom::Saved));
+    f.host
+        .open_execution_room(&task, thread, &f.owner.cwd, plan)
+        .unwrap();
+    let handle = f.host.handle(thread).unwrap();
+    let current = || f.runtime.block_on(handle.room.lock()).configs();
+    let stored = || store.room(thread).unwrap().unwrap().snapshot.participants;
+    let mut expected = saved.snapshot.participants.clone();
+    expected[0].access = Access::Read;
+    assert_eq!(current(), expected);
+    assert_eq!(stored(), expected);
+    let custom = profile(
+        "null",
+        Backend::Cli {
+            program: "not-executed".into(),
+            args: vec![],
+        },
+        Access::Read,
+    );
+    let reason = f
+        .runtime
+        .block_on(
+            f.host
+                .room_update_participant(thread.into(), custom.clone()),
+        )
+        .unwrap_err();
+    assert!(reason.contains("cannot enforce read-only"), "{reason}");
+    assert_eq!(current(), expected);
+    assert_eq!(stored(), expected);
+    let invalid = "saved-custom";
+    bound_worker(&f, invalid, false);
+    saved.snapshot.participants = vec![custom];
+    store.save_room(invalid, &saved).unwrap();
+    let reason = f.host.open_saved_room(invalid).unwrap_err();
+    assert!(reason.contains("cannot enforce read-only"), "{reason}");
+    assert!(f.host.handle(invalid).is_err());
+}
+
+#[tokio::test]
+async fn standing_worker_resume_preserves_reductions_and_never_grants_new_teammates() {
+    use crate::personal_handoff::thread_actions::tests::{fixture_with_attempt, teardown};
+    let (host, root, _, mut task) =
+        fixture_with_attempt("standing-resume-guard", TaskMode::Isolated);
+    let lead = profile("lead", Backend::Scripted { lines: vec![] }, Access::Edits);
+    task.result_data.as_mut().unwrap()["standingTrust"] = json!(true);
+    task.result_data.as_mut().unwrap()["alwaysAsk"] = json!([crate::alfred::policy::Ask::Files]);
+    let mut profiles = vec![lead.clone(), teammate(Access::Read)];
+    assert!(task.check_worker_access(&lead).is_err());
+    task.restore_worker_access(&mut profiles).unwrap();
+    assert_eq!(profiles[0].access, Access::Ask);
+    assert_eq!(profiles[1].access, Access::Read);
+    task.check_worker_access(&profiles[0]).unwrap();
+    task.result_data.as_mut().unwrap()["alwaysAsk"] = json!([]);
+    let mut initial = vec![lead];
+    enforce_task_access(&task, &mut initial);
+    assert_eq!(initial[0].access, Access::Full);
+    task.restore_worker_access(&mut profiles).unwrap();
+    assert_eq!(profiles[0].access, Access::Ask);
+    assert_eq!(profiles[1].access, Access::Read);
+    profiles[0].access = Access::Read;
+    task.restore_worker_access(&mut profiles).unwrap();
+    assert_eq!(profiles[0].access, Access::Read);
+    teardown(host, root).await;
+}
+
 #[test]
 fn binding_recovery_never_recreates_a_previously_saved_worker_thread() {
     let f = fixture();
@@ -483,35 +592,7 @@ fn binding_recovery_never_recreates_a_previously_saved_worker_thread() {
     let mut saved = store.room("parent").unwrap().unwrap();
     saved.snapshot.participants[0].access = Access::Read;
     for (thread, new_thread) in [("bound-fork", false), ("bound-new", true)] {
-        let jobs = &f.host.assistant_tasks;
-        let proposed = jobs
-            .create_proposal(f.owner.clone(), "Review".into(), "Review".into())
-            .unwrap();
-        let destination = TaskDestination {
-            thread_id: (!new_thread).then(|| "parent".into()),
-            workers: vec!["null".into()],
-            new_thread,
-            new_thread_title: None,
-        };
-        let queued = jobs
-            .set_destination(
-                &proposed.id,
-                proposed.revision,
-                &f.owner,
-                destination,
-                proposed.brief,
-            )
-            .unwrap();
-        let bound = jobs
-            .bind_execution(
-                &queued.id,
-                queued.revision,
-                &f.owner,
-                thread.into(),
-                TaskMode::ReadOnly,
-                Some(json!({"executionPath": f.owner.cwd})),
-            )
-            .unwrap();
+        let bound = bound_worker(&f, thread, new_thread);
         let plan = || {
             f.host.execution_room_plan(
                 &bound,

@@ -232,12 +232,9 @@ impl Host {
         Ok(response)
     }
 
-    pub(crate) fn ensure_task_read_access(&self, id: &str, participant: &ParticipantConfig) -> Result<(), String> {
-        if participant.access == apex_core::Access::Read { return Ok(()); }
-        if let Some(entry) = self.assistant_tasks.execution(id).map_err(|e| e.to_string())? {
-            if self.assistant_tasks.get(&entry.task_id).map_err(|e| e.to_string())?
-                .is_some_and(|task| task.mode == TaskMode::ReadOnly)
-            { return Err("Read-only assistant tasks cannot grant workers editing access.".into()); }
+    pub(crate) fn ensure_task_worker_access(&self, id: &str, participant: &ParticipantConfig) -> Result<(), String> {
+        if let Some(task) = self.execution_task(id)? {
+            task.check_worker_access(participant)?;
         }
         Ok(())
     }
@@ -1644,11 +1641,7 @@ impl Host {
         let handle = match self.handle(id) {
             Ok(handle) => handle,
             Err(_) => {
-                let saved = self.store().room(id)?.ok_or("The task's saved execution chat is missing.")?;
-                let mut participants = saved.snapshot.participants;
-                enforce_task_access(&task, &mut participants);
-                verify_read_only_workers(task.mode, &participants)?;
-                self.room_create(id.to_string(), participants, saved.snapshot.options, saved.cwd)?;
+                self.open_saved_room(id)?;
                 self.handle(id)?
             }
         };
@@ -3061,10 +3054,44 @@ fn execution_title(task: &AssistantTask, meta: Option<&crate::storage::ChatRoomM
 }
 
 fn enforce_task_access(task: &AssistantTask, profiles: &mut [ParticipantConfig]) {
-    enforce_read_only(task.mode, profiles);
-    if task.mode != TaskMode::ReadOnly && task.lineage.is_some() && task.legacy.is_none() && task.result_data.as_ref().is_some_and(|data|data["standingTrust"]==true) {
-        let held = standing_asks(task);
-        for profile in profiles {profile.access=standing_worker_access(profile.access, held.as_deref());}
+    for profile in profiles {
+        profile.access = task.worker_access(profile, true);
+    }
+}
+
+impl AssistantTask {
+    fn worker_access(&self, profile: &ParticipantConfig, initial: bool) -> apex_core::Access {
+        use apex_core::Access;
+        if self.mode == TaskMode::ReadOnly {
+            return Access::Read;
+        }
+        if self.lineage.is_none() || self.legacy.is_some()
+            || !self.result_data.as_ref().is_some_and(|data| data["standingTrust"] == true)
+            || !initial && !self.workers.iter().any(|id| id == profile.id.as_str())
+        {
+            return profile.access;
+        }
+        standing_worker_access(profile.access, standing_asks(self).as_deref(), initial)
+    }
+
+    pub(crate) fn restore_worker_access(&self, profiles: &mut [ParticipantConfig]) -> Result<(), String> {
+        verify_read_only_workers(self.mode, profiles)?;
+        for profile in profiles {
+            profile.access = self.worker_access(profile, false);
+        }
+        Ok(())
+    }
+
+    fn check_worker_access(&self, profile: &ParticipantConfig) -> Result<(), String> {
+        verify_read_only_workers(self.mode, std::slice::from_ref(profile))?;
+        if self.worker_access(profile, false) != profile.access {
+            return Err(if self.mode == TaskMode::ReadOnly {
+                "Read-only assistant tasks cannot grant workers editing access."
+            } else {
+                "This worker needs approval before changing files."
+            }.into());
+        }
+        Ok(())
     }
 }
 
@@ -3077,13 +3104,15 @@ fn standing_asks(task: &AssistantTask) -> Option<Vec<crate::alfred::policy::Ask>
 /// Always ask list could be done there. Otherwise the worker keeps the access the
 /// user gave it, and one with less than Edits may edit its own copy but asks
 /// before each command.
-fn standing_worker_access(own: apex_core::Access, held: Option<&[crate::alfred::policy::Ask]>) -> apex_core::Access {
+fn standing_worker_access(own: apex_core::Access, held: Option<&[crate::alfred::policy::Ask]>, initial: bool) -> apex_core::Access {
     use crate::alfred::policy::Ask;
+    use apex_core::Access;
     match held {
-        Some([]) => apex_core::Access::Full,
-        _ if own == apex_core::Access::Full => own,
-        Some(held) if held.contains(&Ask::Files) => apex_core::Access::Ask,
-        _ => apex_core::Access::Edits,
+        Some([]) => if initial { Access::Full } else { own },
+        _ if own == Access::Full => own,
+        _ if !initial && matches!(own, Access::Read | Access::Ask) => own,
+        Some(held) if held.contains(&Ask::Files) => Access::Ask,
+        _ => Access::Edits,
     }
 }
 

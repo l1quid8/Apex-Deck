@@ -57,7 +57,7 @@ impl AssistantTask {
 }
 
 impl Host {
-    fn execution_task(&self, thread: &str) -> Result<Option<AssistantTask>, String> {
+    pub(crate) fn execution_task(&self, thread: &str) -> Result<Option<AssistantTask>, String> {
         let Some(entry) = self
             .assistant_tasks
             .execution(thread)
@@ -338,6 +338,7 @@ impl Host {
                     .iter()
                     .find(|p| p.id == *target)
                     .ok_or(if original { LEFT } else { UNSELECTED })?;
+                task.check_worker_access(profile)?;
                 if !original {
                     extra.push(profile.clone());
                 }

@@ -252,15 +252,17 @@ impl Host {
                     }
                     let _lock=self.assistant_apply.lock().await;
                     let restore = input.action == "restore";
-                    let update = || self.assistant_tasks.lifecycle(&task.id, task.revision, &task.owner, restore).map_err(|e|e.to_string());
+                    let update = || {
+                        self.require_task_operation_stopped(&task.id)?;
+                        if !restore && !crate::assistant_tasks::can_remove(&task, self.checkout_owners().contains(&task.id)) {
+                            return Err("Wait for this job to finish and release its project before deleting it.".into());
+                        }
+                        self.assistant_tasks.lifecycle(&task.id, task.revision, &task.owner, restore).map_err(|e| e.to_string())
+                    };
                     if input.expected_host_id.is_none() { update()?; }
                     self.change_assistant(&assistant.id, |record| {
                         if let Some(expected) = input.expected_host_id.as_deref() {
                             self.check_paired_task_owner(record, &task, expected, input.expected_revision)?;
-                            self.require_task_operation_stopped(&task.id)?;
-                            if !restore && !crate::assistant_tasks::can_remove(&task, self.checkout_owners().contains(&task.id)) {
-                                return Err("Wait for this job to finish and release its project before deleting it.".into());
-                            }
                             update()?;
                         }
                         let revision=record.extra.get("taskLifecycleRevision").and_then(Value::as_u64).unwrap_or(0);

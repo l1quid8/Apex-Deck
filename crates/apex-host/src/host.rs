@@ -2786,29 +2786,14 @@ impl Host {
             saved.as_ref().and_then(|s| s.cwd.clone()).or(cwd)
         };
         self.recover_worker_cleanup(&id)?;
-        let cargo_target_dir = if kind.is_chat() {
-            None
-        } else {
-            self.assistant_tasks
-                .execution(&id)
-                .map_err(|e| e.to_string())?
-                .and_then(|entry| self.assistant_tasks.get(&entry.task_id).ok().flatten())
-                .and_then(|task| task.result_data)
-                .and_then(|data| data["cargoTargetDir"].as_str().map(PathBuf::from))
-        };
+        let worker_task = if kind.is_chat() { None } else { self.execution_task(&id)? };
+        let cargo_target_dir = worker_task.as_ref()
+            .and_then(|task| task.result_data.as_ref())
+            .and_then(|data| data["cargoTargetDir"].as_str().map(PathBuf::from));
         let context = BuildContext {
             live_sessions: std::env::var_os("APEX_DECK_ONE_SHOT_BOTS").as_deref()
                 != Some(std::ffi::OsStr::new("1")),
-            watchdog_managed: !kind.is_chat()
-                && self
-                    .assistant_tasks
-                    .execution(&id)
-                    .map_err(|e| e.to_string())?
-                    .and_then(|entry| self.assistant_tasks.get(&entry.task_id).ok().flatten())
-                    .is_some_and(|task| {
-                        task.lineage.is_some()
-                            && task.execution_thread_id.as_deref() == Some(id.as_str())
-                    }),
+            watchdog_managed: worker_task.as_ref().is_some_and(|task| task.lineage.is_some()),
             codex_hook: if !kind.is_chat() && cfg!(unix) {
                 std::env::current_exe().ok()
             } else {
@@ -2862,6 +2847,9 @@ impl Host {
                 p.access = Access::Read;
                 p.media = None;
             }
+        }
+        if let Some(task) = worker_task.as_ref() {
+            task.restore_worker_access(&mut participants)?;
         }
         self.read_plans(&id, &participants, &context);
         let roster = participants
@@ -2968,13 +2956,8 @@ impl Host {
             runtime = runtime.with_copies(bot_copies);
             // Only ApexAgent task threads share the checkout gate; ordinary chat
             // threads in the same folder run their turns concurrently.
-            if let Some(owner) = self
-                .assistant_tasks
-                .execution(&id)
-                .map_err(|e| e.to_string())?
-                .map(|entry| entry.task_id)
-            {
-                runtime = runtime.with_write_gate(self.checkout_gate(cwd), Some(owner));
+            if let Some(task) = worker_task {
+                runtime = runtime.with_write_gate(self.checkout_gate(cwd), Some(task.id));
             }
         }
         self.tool_inventory.clear_room(&id);
@@ -6100,7 +6083,7 @@ impl Host {
     ) -> Result<(), String> {
         let _execution = self.execution_change(&id)?;
         self.check_execution_roster(&id, direct, &participant.id, Some(&participant))?;
-        self.ensure_task_read_access(&id, &participant)?;
+        self.ensure_task_worker_access(&id, &participant)?;
         let handle = self.handle(&id)?;
         if handle.checkpoint.lock().unwrap().snapshot.kind.is_chat() {
             return Err("Use chat_add_participant for talk-only chat rooms.".into());
@@ -6326,7 +6309,7 @@ impl Host {
                 return Err(why);
             }
         }
-        self.ensure_task_read_access(&id, &next)?;
+        self.ensure_task_worker_access(&id, &next)?;
         handle.observation_revision.fetch_add(1, Ordering::SeqCst);
         let replacement = apex_adapters::participant_for_room(room.kind(), next.clone(), &context);
         let access_changed = next.access != current.access;

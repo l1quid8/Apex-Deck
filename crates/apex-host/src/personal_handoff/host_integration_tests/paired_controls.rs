@@ -163,15 +163,30 @@ async fn paired_delete_is_single_settled_reversible_and_checks_inside_both_locks
     ] {
         assert!(host.personal_task_lifecycle(wrong).await.is_err());
     }
-    host.assistant_runs.lock().unwrap().insert(
-        task.id.clone(),
-        Arc::new(crate::assistant_service::AssistantRun::new()),
-    );
-    assert!(host.personal_task_lifecycle(input.clone()).await.is_err());
+    let local = LifecycleInput {
+        expected_host_id: None,
+        ..input.clone()
+    };
+    let active = Arc::new(crate::assistant_service::AssistantRun::new());
+    host.assistant_runs
+        .lock()
+        .unwrap()
+        .insert(task.id.clone(), active);
+    for target in [input.clone(), local.clone()] {
+        let reason = host.personal_task_lifecycle(target).await.unwrap_err();
+        assert!(reason.contains("active task operation"), "{reason}");
+    }
     host.assistant_runs.lock().unwrap().remove(&task.id);
     let gate = host.checkout_gate(std::path::Path::new(&task.owner.cwd));
     let lease = gate.acquire(task.id.clone(), Arc::default()).await.unwrap();
-    assert!(host.personal_task_lifecycle(input.clone()).await.is_err());
+    for target in [input.clone(), local] {
+        let reason = host.personal_task_lifecycle(target).await.unwrap_err();
+        assert!(reason.contains("release its project"), "{reason}");
+    }
+    assert_eq!(
+        host.assistant_tasks.get(&task.id).unwrap().unwrap(),
+        stopped
+    );
     drop(lease);
     let guard = host.assistant_apply.lock().await;
     let mut waiting = Box::pin(host.personal_task_lifecycle(input));
@@ -207,6 +222,16 @@ async fn paired_delete_is_single_settled_reversible_and_checks_inside_both_locks
     assert_eq!(restored.attempts, stopped.attempts);
     assert_eq!(restored.control, stopped.control);
     assert!(!host.assistant_runs.lock().unwrap().contains_key(&task.id));
+    let mut local = request(
+        &restored,
+        host.personal_get("a").unwrap().revision,
+        "delete",
+    );
+    local.expected_host_id = None;
+    host.personal_task_lifecycle(local).await.unwrap();
+    assert!(is_deleted(
+        &host.assistant_tasks.get(&task.id).unwrap().unwrap()
+    ));
     drop(host);
     let _ = std::fs::remove_dir_all(root);
 }
