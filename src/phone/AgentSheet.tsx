@@ -196,10 +196,10 @@ export function AgentSheet(props: {
     const ready = agentSources(props.others, props.templates);
     const waiting = props.others.length === 0;
     return <>
-      <p className="ph-sheet-text">An agent starts from a saved agent its machine already knows. Pick one, then name it and adjust what it does.</p>
+      <p className="ph-sheet-text">Pick an agent or tool on this machine, then name your new agent and adjust what it does.</p>
       {waiting && !props.templates && !props.templatesProblem && <p className="ph-sheet-text">Asking for this machine's agents…</p>}
       {waiting && props.templatesProblem && <p className="ph-sheet-text ph-amber">{props.templatesProblem}</p>}
-      {props.templates && ready.length === 0 && <p className="ph-sheet-text">This machine has no agents to start from. Set one up on the Mac first.</p>}
+      {props.templates && ready.length === 0 && <p className="ph-sheet-text">No agents are available on this machine. Set up or sign in to an agent tool there first.</p>}
       <div className="ph-list">{ready.map((item) => (
         <button key={item.id} type="button" className="ph-srow ph-project-assistant" onClick={() => { const start = agentStart(item, props.others); setTemplate(start.template); setInitial(start.initial); setDraft(start.draft); }}>
           <span className="ph-grow"><strong>{item.display_name}</strong><small>{profileLine(item)}</small></span>

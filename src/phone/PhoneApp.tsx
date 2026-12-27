@@ -162,7 +162,7 @@ import { deleteThreadGate, deleteThreadWords, removeThreadFrom } from "./threadD
 import { canNavigateThreadCitation, isThreadCitationUrl, messageAtOrigin, noteStartedHere, ONE_LEVEL_MAX, originRef, parentThread, type ParentThread, type ParsedThreadCitationLink, parseOriginRef, parseThreadCitationLink, placeSubThreads, startedAtPlace, type StartedHere, SUB_THREADS_ANCHOR_CAPABILITY, START_NEW_SUB_THREAD, SUB_THREADS_CAPABILITY, subThreadAnchor, subThreadKey, subThreadTargets, subThreadUsed, type SubThreadAnchor, type SubThreadDeletePreview, type SubThreadRequest, type SubThreadRow, type SubThreadTarget } from "../subThreads";
 import { ParentThreadLink, SubThreadLinks } from "../SubThreadLinks";
 import { AgentSheet } from "./AgentSheet";
-import { cacheLayout, layoutOnly, LiveAgents, watchAgents, loadSheetTemplates } from "./liveAgents";
+import { cacheLayout, layoutOnly, LiveAgents, watchAgents, loadSheetTemplates, threadAgentOptions } from "./liveAgents";
 import { draftAgents, resolveDraftRoster, workDraftRoster, removeAgent, saveAgentDraft, type AgentSave } from "./agentEdit";
 import { createPhoneChatDelivery } from "./phoneChatDelivery";
 import { carriedEntry } from "../threadState";
@@ -5615,7 +5615,7 @@ export function PhoneApp() {
         )}
         {menu?.kind === "bots" && menuPane && room && room.id === menuPane.id && room.hostId === sessionHost(menuPane) && (() => {
           const { worker, blocked, copyOf, working, reasonFor } = rosterState(room, null);
-          const absent = (rosterFor(room.hostId)?.profiles ?? []).filter((profile) => !room.configs.some((config) => config.id === profile.id));
+          const { available, status, retry } = threadAgentOptions(rosterFor(room.hostId), room.configs);
           const change = async (config: ParticipantConfig, remove: boolean) => {
             if (botChangeLock.current || reasonFor(config, remove)) return;
             botChangeLock.current = true;
@@ -5662,10 +5662,11 @@ export function PhoneApp() {
             <Sheet title="Agents" onClose={() => setMenu(null)}>
               {(blocked || worker) && <p className="ph-sheet-text">{blocked || teammateHint(menuPane)}</p>}
               <div className="ph-section">In this thread</div>
-              {room.configs.length === 0 ? <div className="ph-card"><strong>No agents yet</strong><p className="ph-meta">Add an agent below to send a message.</p></div> : <div className="ph-bot-list">{copiesUnderOriginals(room.configs).map((config) => row(config, true))}</div>}
+              {room.configs.length === 0 ? <div className="ph-card"><strong>No agents yet</strong>{!blocked && available.length > 0 && <p className="ph-meta">Add an agent below to send a message.</p>}</div> : <div className="ph-bot-list">{copiesUnderOriginals(room.configs).map((config) => row(config, true))}</div>}
               <div className="ph-section">Add an agent</div>
-              <div className="ph-bot-list">{absent.map((profile) => row(profile, false))}</div>
-              {absent.length === 0 && <p className="ph-meta">Every saved agent is already here. Make new ones on the Mac.</p>}
+              {available.length > 0 && <div className="ph-bot-list">{available.map((profile) => row(profile, false))}</div>}
+              {retry ? <p className="ph-bot-error" role="alert">{status} <button type="button" onClick={() => void retry()}>Retry</button></p>
+                : status && <p className="ph-meta" role="status">{status}</p>}
             </Sheet>
           );
         })()}
@@ -7541,7 +7542,7 @@ function SideTab({ tab, link, codeMachineId, onCodeMachine, hosts, terminalCwd, 
         <div className="ph-list">
           {/* Making one comes first, so the agent you want is never hidden behind a scroll of the ones you have. */}
           <button type="button" className="ph-srow ph-project-assistant" disabled={!canEditAgents} onClick={onNewAgent}>
-            <span className="ph-grow"><strong>+ New agent</strong><small>Start from a saved agent on this machine, then name it.</small></span>
+            <span className="ph-grow"><strong>+ New agent</strong><small>Start from an agent or tool on this machine.</small></span>
             {canEditAgents && <ChevronRight size={15} />}
           </button>
           {bots.map((bot) => {
