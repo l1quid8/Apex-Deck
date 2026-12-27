@@ -4,7 +4,7 @@ Unified Computer Use lets Deck bots read and control granted Mac applications th
 
 ## Setup
 
-1. Open **Settings → Unified Computer Use** and enable it.
+1. Open **Settings → Machines → Computer use** and enable it.
 2. Choose **Open Unified Computer Use**. Grant that exact helper Accessibility and Input Monitoring in macOS when requested. Screenshots also need Screen Recording. macOS may require quitting and reopening the helper after a grant.
 3. Use an API, Claude Code or Codex bot with tools enabled in a Work thread. Ask it to use `apex-computer`, request an app by its bundle identifier, read the screen, and act on a fresh observation. Approve the requested app in the helper's native dialog. For a first task: “Open TextEdit, create a new document and type Hello Tyler. Do not save it.”
 4. There is no per-bot switch: every supported bot in a Work thread can ask for these tools, including API, Claude, Codex and Muse bots. For API models, Deck sends approved screenshots unless the provider’s model list says the model takes no images, the same rule as an attached image. If the server then refuses a picture, Deck swaps it for a note, retries once, and keeps screenshots off for the rest of that reply. A bot without image support shows a notice in its work steps when it uses these tools, and carries on with accessibility text.
@@ -17,7 +17,7 @@ The helper ships inside `Apex Deck.app/Contents/Resources/Unified Computer Use.a
 
 ## App permissions
 
-**Settings → Unified Computer Use → App permissions** is one choice for the whole Mac:
+**Settings → Machines → Computer use → App permissions** is one choice for the whole Mac:
 
 - **Ask for each app** (the default): the helper shows its approval card before an agent first uses an app.
 - **Skip prompts for Full-access agents**: asks you to confirm once. After that, an agent on Full access:

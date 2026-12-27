@@ -105,7 +105,7 @@ test("QR stays the default and the selector shows, with no Remote access card", 
   const { defaultAddHow, PAIR_MACHINE_HINT } = await import("../src/phone/automatic.ts");
   assert.equal(defaultAddHow(true), "qr");
   assert.equal(defaultAddHow(false), "address");
-  assert.match(PAIR_MACHINE_HINT, /Settings → Phones → Pair phone/);
+  assert.match(PAIR_MACHINE_HINT, /Settings → Machines → Phones → Pair phone/);
 
   const source = fs.readFileSync(new URL("../src/phone/AddHow.tsx", import.meta.url), "utf8");
   const code = transform(source.replace(/^import .*;\n/gm, "").replace(/^export /gm, ""), {

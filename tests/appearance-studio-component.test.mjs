@@ -8,18 +8,13 @@ test('every theme shows only controls that do something', { timeout: 200000 }, a
   await withAppearanceApp('appearance-studio', `${STUDIO_HELPERS}
     await seed(${JSON.stringify(onSkin('clay', BUILTIN_SKINS))});
     await openAppearance();
-    assert.ok((await text()).includes('Cards and composer only. Columns stay flush.'),'Corners keeps its Clay scope note');
-    const foot=await run("document.querySelector('.settings-nav-foot').innerText");
-    assert.ok(!foot.includes('Changes save as you make them'),'the sidebar does not promise instant changes here');
-    assert.ok(foot.includes('Apply'),'it says Apply decides');
     await tab('material');
-    assert.deepEqual(await labels(),['Panel edges'],'Clay Material has Panel edges and no glass control');
-    assert.ok((await text()).includes('Frost, glow and backgrounds need glass'),'Clay says why');
+    assert.deepEqual(await labels(),['Panel edges','Glass, glow and backgrounds'],'Clay Material has Panel edges, and one row to reach glass');
+    assert.ok((await text()).includes('Switch to Liquid'),'Clay offers the theme that has glass');
     await pickTheme('liquid');
     const liquid=await labels();
     for(const l of ['Solid panels','Frost','Opacity','Glow','Backdrop']) assert.ok(liquid.includes(l),l+' in '+liquid);
     await tab('customize');
-    assert.ok(!(await text()).includes('Columns stay flush'),'the Clay note leaves with Clay');
   `);
 });
 
@@ -48,7 +43,11 @@ test('Chips & effects and Share follow the draft rules', { timeout: 200000 }, as
     await seed(start);
     await openAppearance();
     await tab('details');
-    assert.ok((await text()).includes('Not part of a preset'),'the note is on the tab');
+    // The shared controls are drawn as the Studio's own rows: name on the left, control on the right edge.
+    const ends=await run("[...document.querySelectorAll('.studio-panel .appearance-option')].filter(r=>r.children.length===2).map(r=>Math.round(r.getBoundingClientRect().right-r.lastElementChild.getBoundingClientRect().right))");
+    assert.ok(ends.length>=5,'the field and thinking rows are there');
+    assert.deepEqual(ends.filter(gap=>gap!==0),[],'every control ends on the same edge');
+    assert.equal(await run("document.querySelectorAll('.studio-panel small').length"),0,'no notes beside the controls');
     await run("document.querySelector('#studio-chip-effort').click()"); await frame();
     await run("[...document.querySelectorAll('.chip-style-name')].find(b=>b.textContent.includes('Stamp')).click()"); await frame();
     await run("document.querySelector('#studio-field-on').click()"); await frame();
@@ -101,7 +100,7 @@ test('Chips & effects and Share follow the draft rules', { timeout: 200000 }, as
   `);
 });
 
-test('a search result opens the right tab, and glass results explain themselves on Clay', { timeout: 200000 }, async () => {
+test('a search result opens the right tab, and glass results offer Liquid on Clay', { timeout: 200000 }, async () => {
   await withAppearanceApp('appearance-search', `${STUDIO_HELPERS}
     await seed(${JSON.stringify(onSkin('clay', BUILTIN_SKINS))});
     await openAppearance();
@@ -109,7 +108,7 @@ test('a search result opens the right tab, and glass results explain themselves 
     const selected=()=>run("document.querySelector('.studio-tabs [aria-selected=true]').dataset.tab");
     await search('Frost blur');
     assert.equal(await selected(),'material');
-    assert.ok((await text()).includes('need glass'),'Clay says why, and stays Clay');
+    assert.ok((await text()).includes('Switch to Liquid'),'Clay offers Liquid, and stays Clay');
     assert.equal(await run("document.querySelector('input[name=studio-theme]:checked').value"),'clay');
     await search('Show effort');
     assert.equal(await selected(),'details');

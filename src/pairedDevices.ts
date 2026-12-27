@@ -1,4 +1,4 @@
-// Settings → Phones: phones the daemon lets in from outside this
+// Settings → Machines → Phones: phones the daemon lets in from outside this
 // network, and Revoke. These commands are local-only: the daemon refuses them
 // from a phone.
 

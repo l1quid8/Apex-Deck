@@ -228,7 +228,7 @@ for (const { os, arch, platform, home, target, bin, asset, probe } of desktopRes
     const { failed, events, ask } = await run(box, dependency, request({ keep: true }));
     assert.equal(failed, undefined);
     assert.equal(events.at(-1)?.kind, "qr");
-    assert.match(events.at(-1).message, /Settings → Phones → Pair phone/);
+    assert.match(events.at(-1).message, /Settings → Machines → Phones → Pair phone/);
     assert.ok(events.some(event => event.id === "install" && event.text.includes("daemon installed")));
     const commands = box.invocations.map(({ command, stdin }) => {
       if (!stdin) return decodedCommand(command);

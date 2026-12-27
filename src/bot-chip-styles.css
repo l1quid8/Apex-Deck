@@ -118,7 +118,6 @@
 .chip-style-preview { display: block; height: auto; min-height: 0; padding: 14px 16px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); pointer-events: none; overflow: hidden; }
 .chip-style-preview .chips.composer-bots { position: static; margin: 0; }
 .chip-style-preview-composer { height: 14px; padding: 0; min-height: 0; margin: 0 0 0; border: 1px solid var(--line); background: var(--panel); }
-.chip-style-caption { margin: 0; font-size: 12px; color: var(--muted); }
 .chip-style-names { display: flex; flex-wrap: wrap; gap: 4px 6px; }
 .chip-style-name { padding: 4px 10px; border: 1px solid var(--line); border-radius: 999px; background: transparent; color: var(--text); font-size: 12px; cursor: pointer; }
 .chip-style-name:hover, .chip-style-name:focus-visible { border-color: var(--muted); }

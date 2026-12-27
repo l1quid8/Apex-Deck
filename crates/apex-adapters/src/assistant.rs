@@ -1,6 +1,6 @@
 //! Tool-free assistant inference, including explicitly attached images, separate from workspace workers and monitors.
 use std::sync::Arc;
-use apex_core::{Backend, Participant, ParticipantConfig};
+use apex_core::{AgentTool, Backend, Participant, ParticipantConfig};
 use crate::{BuildContext, CliParticipant, OpenAiCompatParticipant};
 
 pub fn assistant_profile_ok(config: &ParticipantConfig) -> Result<(), String> {
@@ -18,6 +18,8 @@ pub fn build_assistant(config: ParticipantConfig, context: &BuildContext) -> Res
     assistant_profile_ok(&config)?;
     Ok(match config.backend {
         Backend::OpenAiCompatible { .. } => Arc::new(OpenAiCompatParticipant::new(config).with_attachment_roots(context.attachment_roots.clone())),
+        // Without the standalone Gemini CLI this runs `agy` with every tool denied, in its own private home.
+        Backend::Agent { tool: AgentTool::Gemini, .. } => Arc::new(CliParticipant::new(config).with_context(context).with_own_login()),
         Backend::Agent { .. } => Arc::new(CliParticipant::new(config).with_context(context).with_tools_disabled()),
         _ => unreachable!("validated above"),
     })

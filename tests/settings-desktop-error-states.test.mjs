@@ -15,7 +15,7 @@ function block(startMarker, endMarker) {
 }
 
 const sitePermissions = block('function SitePermissions()', 'function errorMessage(');
-const dataSection = block('function DataSection(', 'function AboutSection(');
+const dataSection = block('function SavedWorkRow(', 'function AboutSection(');
 
 const has = (text, needle, label) => assert.ok(text.includes(needle), `${label}: expected ${needle}`);
 const hasNot = (text, needle, label) => assert.ok(!text.includes(needle), `${label}: unexpected ${needle}`);

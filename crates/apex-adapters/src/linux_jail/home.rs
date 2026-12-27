@@ -432,7 +432,7 @@ pub fn prepare(data_dir: &Path, room: &str, bot: &str, backend: &Backend, values
                 &tree,
                 &login("gemini").join(".gemini/antigravity-cli/antigravity-oauth-token"),
                 ".gemini/antigravity-cli/antigravity-oauth-token",
-                |bytes| crate::gateway_sandbox::antigravity_auth_document(bytes, now()),
+                |bytes| crate::gateway_sandbox::antigravity_auth_document(bytes, now(), 1200),
             );
             // If one CLI's saved credential is stale/malformed while the other
             // CLI has a valid credential, delete the stale copy (already done

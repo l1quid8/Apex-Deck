@@ -113,10 +113,10 @@ export function AddHostSheet({ api, hosts, fill, onClose, onSaved }: {
         <p className="muted">Connect this desktop to a Mac, Windows PC, or Linux server.</p>
         <button type="button" className="conn-route" onClick={() => reset("ssh")}><strong>Remote SSH →</strong><small>Use your SSH key to connect and set up Deck.</small></button>
         <button type="button" className="conn-route" onClick={() => reset("pair")}><strong>QR code / pairing link →</strong><small>Deck already running there? Pair from its invitation.</small></button>
-        <p className="muted">Connecting your iPhone? Keep using Pair a phone in Settings › Phones.</p>
+        <p className="muted">Connecting your iPhone? Keep using Pair a phone in Settings › Machines › Phones.</p>
       </>}
       {page === "pair" && <>
-        <p className="muted">On the other machine, open Deck’s pairing invitation and copy its link here. Pair a phone in Settings › Phones also creates invitations for desktops. For a server, use <code>apex-daemon pair</code>.</p>
+        <p className="muted">On the other machine, open Deck’s pairing invitation and copy its link here. Pair a phone in Settings › Machines › Phones also creates invitations for desktops. For a server, use <code>apex-daemon pair</code>.</p>
         <label>Pairing link<input value={invitation} disabled={!!busy || pairActive} onChange={event => { setInvitation(event.target.value); setPair({ kind: "idle" }); setProblem(""); }} placeholder="apexdeck://pair?p=…" autoComplete="off" spellCheck={false} autoCapitalize="off" /></label>
         <p className="muted">The host chooses this desktop’s access and which threads it can see. This flow uses a pasted link; it does not open a camera.</p>
         {pair.kind === "code" && <div className="conn-review" role="status"><strong>{pair.hostName} wants to pair</strong><p>Compare code <b className="mono">{pair.code.replace(/(.{3})(?=.)/g, "$1 ")}</b> on the other machine, then approve this desktop there.</p></div>}

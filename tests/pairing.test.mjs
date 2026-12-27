@@ -85,7 +85,7 @@ test("refusals are told apart by their reason word, never their text", () => {
   assert.equal(reasonOf("text"), null);
   assert.match(endedWords("expired", "x"), /expired/i);
   assert.match(endedWords("phone_left", "x"), /disconnected/i);
-  assert.equal(endedWords("not_remote", "x"), "Phone connections are off. Turn them on in Settings → Phones.");
+  assert.equal(endedWords("not_remote", "x"), "Phone connections are off. Turn them on in Settings → Machines → Phones.");
   assert.equal(endedWords("registry", "The daemon's own words."), "The daemon's own words.");
 });
 
@@ -276,7 +276,7 @@ test("Pair phone turns phone connections on when they're off, and says why when 
   assert.equal(await ensureRemoteAccess(undefined, turningOn), null, "no switch in this app: nothing to turn on");
 });
 
-test("Settings → Phones says whether phones can connect, with the button that changes it", () => {
+test("Settings → Machines → Phones says whether phones can connect, with the button that changes it", () => {
   assert.deepEqual(phonesStatus(true, 1), { line: "Phone connections are on.", action: "Turn off", note: null });
   assert.deepEqual(phonesStatus(true, 0), { line: "Phone connections are on.", action: "Turn off", note: null });
   assert.deepEqual(phonesStatus(false, 2), {

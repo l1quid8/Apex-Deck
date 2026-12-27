@@ -116,7 +116,7 @@ import { badgeCount, clearReady, label, seenFlags, summarize, urgency, withAppro
 import { cyclePane, shortcutFor } from "./shortcuts";
 import { SearchDeck } from "./SearchDeck.tsx";
 import type { MessageTarget, RecentPlace, SearchPort } from "./globalSearch.ts";
-import { CATALOG_ENTRIES, CATALOG_SECTIONS, searchSettings } from "./settingsCatalog.ts";
+import { CATALOG_ENTRIES, CATALOG_SECTIONS, entryPlace, searchSettings } from "./settingsCatalog.ts";
 import { monitorAttentionEntries, reconcileMonitorHost, withMonitorSnapshot, type MonitorAttentionState } from "./monitorAttention.ts";
 import { assistantTaskAttentionCount, assistantTaskAttentionSignal } from "./monitorAttention.ts";
 import { currentAssistantRegistry as selectCurrentAssistantRegistry, emptyAssistantRegistry, jobThreadProps, mergeAssistantPanes, reduceAssistantSnapshot, type AssistantRegistryState } from "./assistantRegistry.ts";
@@ -292,7 +292,7 @@ export function App() {
   const settingsRead = useRef(false);
   const settingsQueue = useRef<Promise<void>>(Promise.resolve());
   const closeSettings = useCallback(() => setSettingsOpen(null), []);
-  // The mod panel's Options button opens Settings → Mods.
+  // The mod panel's Options button opens Settings → Skills & extensions.
   useEffect(() => {
     const open = (e: Event) => setSettingsOpen((e as CustomEvent<SettingsSection>).detail);
     window.addEventListener(OPEN_SETTINGS_EVENT, open);
@@ -3283,8 +3283,9 @@ export function App() {
   const openSearchPlace = (place: RecentPlace) => {
     const target = place.target, hostId = place.machineId;
     if (target.type === "setting") {
-      setSettingsOpen(target.section as SettingsSection);
-      setSettingsJump({ id: target.id, nonce: Date.now() });
+      const found = entryPlace(target.id);
+      setSettingsOpen((found?.place ?? target.section) as SettingsSection);
+      setSettingsJump({ id: found?.id ?? target.id, nonce: Date.now() });
       return;
     }
     setSettingsOpen(null);
@@ -3597,7 +3598,7 @@ export function App() {
     backend.onMenu((action) => {
       if (action === "settings") setSettingsOpen((open) => (open ? null : "general"));
       if (action === "hosts") setSettingsOpen("hosts");
-      if (action === "updates") setSettingsOpen("general");
+      if (action === "updates") setSettingsOpen("about");
     }).then((unlisten) => (live ? (stop = unlisten) : unlisten()));
     return () => { live = false; stop?.(); };
   }, [backend]);

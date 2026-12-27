@@ -80,7 +80,7 @@ function onPlatform(platform) {
     };
     let linked;
     await personal.linkThisMacOn({ local: { call: async () => ({ hostId: 'actual-local-id', folder: 'allowed-folder' }) }, vps: { call: async (_command, args) => { linked = args; return { assistant: { id: 'a1' } }; } }, assistantId: 'a1', assistantHostId: 'server', folder: 'requested-folder' });
-    console.log(JSON.stringify({ local: hosts.LOCAL, name: hosts.LOCAL_NAME, rendererName: facts.LOCAL_HOST_NAME, backendHost: { id: backend.host.id, name: backend.host.name }, backendConnectionName: backend.machines.connection().get().name, fallbackConnectionName: fallback.connection().get().name, namedConnectionName: namedLocal.connection().get().name, remoteConnectionName: fallback.connection('remote').get().name, loadingHost: connectionStore().get().host, removal, saved, dialogs, localCard: card(false), remoteCard: card(true), panels, scopes: catalog.CATALOG_SECTIONS.filter(item => item.scope === 'host').map(item => item.scopeLabel), searchScopes: catalog.searchSettings('SSH', catalog.CATALOG_ENTRIES).map(item => item.scopeLabel), purpose: catalog.CATALOG_SECTIONS.find(item => item.id === 'computer').purpose, localNotice: facts.helperNotice(hosts.LOCAL_NAME, '0.9.9', '0.9.8', true), remoteNotice: facts.helperNotice('This PC', '0.9.9', '0.9.8', false), linked }));
+    console.log(JSON.stringify({ local: hosts.LOCAL, name: hosts.LOCAL_NAME, rendererName: facts.LOCAL_HOST_NAME, backendHost: { id: backend.host.id, name: backend.host.name }, backendConnectionName: backend.machines.connection().get().name, fallbackConnectionName: fallback.connection().get().name, namedConnectionName: namedLocal.connection().get().name, remoteConnectionName: fallback.connection('remote').get().name, loadingHost: connectionStore().get().host, removal, saved, dialogs, localCard: card(false), remoteCard: card(true), panels, searchScopes: catalog.searchSettings('SSH', catalog.CATALOG_ENTRIES).map(item => item.scopeLabel), localNotice: facts.helperNotice(hosts.LOCAL_NAME, '0.9.9', '0.9.8', true), remoteNotice: facts.helperNotice('This PC', '0.9.9', '0.9.8', false), linked }));
   `], { cwd, encoding: 'utf8', env: { ...process.env, NODE_ENV: 'production' } });
   assert.equal(result.status, 0, result.stderr);
   return JSON.parse(result.stdout);
@@ -132,9 +132,7 @@ for (const [platform, label, reference, machine] of [['win32', 'This PC', 'this 
     assert.ok(result.panels.includes(`<h4>${label}</h4>`));
     assert.ok(result.panels.includes(`aria-label="Folder on ${reference}"`));
     assert.ok(result.panels.includes(`Let assistant use ${reference}`));
-    assert.ok(result.scopes.length > 0 && result.scopes.every(scope => scope === label));
     assert.ok(result.searchScopes.length > 0 && result.searchScopes.every(scope => scope === label));
-    assert.equal(result.purpose, `Let agents work with apps on ${reference}`);
     assert.match(result.localNotice, /Reinstall the app/);
     assert.doesNotMatch(result.remoteNotice, /Reinstall the app/);
     assert.match(result.remoteNotice, /This PC runs apex-daemon/);
