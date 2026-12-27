@@ -110,6 +110,7 @@ export function WorktreesPane(props: {
   options: RoomOptions;
   onClose(): void;
   /** The phone's one-line notice at the bottom, for "Pathname copied" and the like. */
+  feedback?: ReactNode;
   onNotice(text: string): void;
 }) {
   const { listing, mounted, error, load, mountedTo } = props.state;
@@ -207,6 +208,7 @@ export function WorktreesPane(props: {
           <button type="button" className="ph-icon" aria-label="Refresh" onClick={() => void load()}><RefreshCw size={18} /></button>
           <button type="button" className="ph-icon" aria-label="Close Worktrees" onClick={props.onClose}><X size={20} /></button>
         </header>
+        {props.feedback}
         <div className="ph-wt-body">
           {error && <p className="ph-wt-error" role="alert">{error}</p>}
           {!listing && !error && <p className="ph-list-note ph-wt-first">Loading worktrees…</p>}

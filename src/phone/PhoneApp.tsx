@@ -2,6 +2,7 @@ import { MAX_STEPS_SHOWN, PhoneActivitySteps, PhoneWorkingTurn } from './PhoneWo
 import { phoneCompanionMode } from './phoneCompanion';
 import { LinkedMedia } from '../media/LinkedMedia';
 import { PhoneComposerRow } from '../ThreadComposer';
+import { fitPhoneComposer } from '../fit';
 import { WorkspaceTaskDetails } from '../WorkspaceTaskDetails';
 import { projectTaskKey } from '../apexAgentTaskView.ts';
 import { addTokenUsage } from "../tokenUsage";
@@ -25,6 +26,7 @@ import { CLEAR_BUSY, CLEARED, chatCommandRefusal, commandRefusal, imageLabel, im
 import { curateNotice, failedNotice, undoNotice } from "../curationNotes";
 import { exportFileName, exportJson, exportMarkdown, type ThreadExport } from "../exportThread";
 import { shareThreadFile } from "./threadShare";
+import { EMPTY_FEEDBACK_NOTICE, FEEDBACK_NOTICE_MS, expireFeedbackNotice, nextFeedbackNotice, type FeedbackNotice } from "./feedbackNotice";
 import { discardAlfredTextDraftsForMachine, moveAlfredDraftMachine, rememberAlfredDraftHost } from "./alfredTextDraft";
 import { createPhoneVoice, type PhoneVoice } from './phoneVoice.ts';
 import { setMachineReader } from '../voice/coordinator.ts';
@@ -60,6 +62,8 @@ import { ApexAgentSources } from "../ApexAgentSources";
 import { ApexAgentAll } from "../ApexAgentAll";
 import "../apex-agent-dock.css";
 import { PhoneAssistantEditor, PhoneAssistantRoster, type EditorTarget } from "./PhoneAssistantRoster";
+import { PairedAlfred, UnavailableAlfred } from "../alfred/SharedAlfred";
+import { sameAssistant } from "../alfred/sharedOwner";
 import { usePersonalAssistants } from "../usePersonalAssistants.ts";
 import { PhoneTasks } from "./PhoneTasks";
 import { formatAppBuildLine, formatDevServerLine } from "./buildSummary";
@@ -587,6 +591,9 @@ export function PhoneApp() {
   };
   const [machines, setMachines] = useState<Machine[]>(() => loadMachines(typeof localStorage === "undefined" ? null : localStorage.getItem(machinesKey())));
   const [hosts, setHosts] = useState<PhoneHost[]>([]);
+  const [pairedEndpoint, setPairedEndpoint] = useState<string | null>(null);
+  const pairedMachineFor = (endpoint: string) => machines.find(m => isPaired(m) && m.hostEndpointId === endpoint);
+  const pairedRoute = pairedEndpoint && pairedMachineFor(pairedEndpoint)?.id;
   const plugin = useMemo(() => remotePlugin(), []);
   /** One Automatic setup for this launch. The old Direct only key is deleted, not read. */
   const automaticReady = useRef<Promise<void> | null>(null);
@@ -620,6 +627,7 @@ export function PhoneApp() {
       return { done, cancel() { stopped = true; attempt?.cancel(); settle.reject(new Error("Setup was stopped.")); } };
     },
     save(paired, request, os) {
+      setPairedEndpoint(paired.hostEndpointId);
       setMachines((list) => {
         const made: PairedMachine = { ...identityFor(list, { name: request.label || paired.name, host: paired.hostEndpointId, os }), transport: "iroh", hostEndpointId: paired.hostEndpointId, addrs: paired.addrs, pairedAt: Date.now(), setup: { host: request.host, port: request.port, user: request.user, kept: request.keep, ...(request.channel ? { channel: request.channel } : {}) } };
         try { return withPairedMachine(list, made); } catch (error) { setNotice(words(error)); return list; }
@@ -788,7 +796,19 @@ export function PhoneApp() {
   useEffect(() => {
     try { localStorage.setItem(OPEN_KEY, writeOpenThreads(openThreads)); } catch { /* the set lasts for this session */ }
   }, [openThreads]);
-  const [notice, setNotice] = useState("");
+  const [noticeState, setNoticeState] = useState<FeedbackNotice>(EMPTY_FEEDBACK_NOTICE);
+  const notice = noticeState.text;
+  const setNotice = useCallback((message: string) => {
+    setNoticeState((current) => nextFeedbackNotice(current, message));
+  }, []);
+  useEffect(() => {
+    if (!noticeState.text) return;
+    const id = noticeState.id;
+    const timer = setTimeout(() => {
+      setNoticeState((current) => expireFeedbackNotice(current, id));
+    }, FEEDBACK_NOTICE_MS);
+    return () => clearTimeout(timer);
+  }, [noticeState.id, noticeState.text]);
   noticeRef.current = setNotice;
   if (gateRef.current === null) gateRef.current = createPairingGate((message) => noticeRef.current(message));
   // Release the slot now. `close` is false when the error should stay on screen.
@@ -833,6 +853,9 @@ export function PhoneApp() {
   const [assistantRegistryErrors, setAssistantRegistryErrors] = useState<Record<string, string>>({});
   const [botChange, setBotChange] = useState<{ roomId: string; botId: string; error: string; pending: boolean } | null>(null);
   const botChangeLock = useRef(false);
+  /** The agent just kicked from its card, until Undo runs out. */
+  const [kickUndo, setKickUndo] = useState<{ room: Room; chat: ChatEntry | null; config: ParticipantConfig } | null>(null);
+  const kickUndoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [sheet, setSheet] = useState<SheetKind | null>(null);
   /** The machine whose skills are open. */
   const [skillsOn, setSkillsOn] = useState<string | null>(null);
@@ -1476,10 +1499,18 @@ export function PhoneApp() {
   const assistantWorkspace = workspaces.find((workspace) => workspace.id === assistantWorkspaceId) ?? null;
   // One collection discovers all paired machines; notifications select their exact durable owner.
   const personalCollection = usePersonalAssistants({
-    hosts: hosts.map((host) => ({ id: host.machine.id, name: host.machine.name, remote: true })),
+    hosts: hosts.map((host) => ({ id: host.machine.id, name: host.machine.name, remote: true,
+      transport: isPaired(host.machine) ? "paired" : undefined, tier: host.tier })),
     hostBackend: (id) => { const host = phoneHost(id); if (!host) throw new Error("That machine isn't paired with this phone."); return host.backend; },
-    offlineHost: (id) => linkOf(id)?.status !== "online",
+    offlineHost: (id) => phoneHost(id)?.connection.get().status.kind !== "connected",
     open: tab === "agents" || tab === "tasks" || tab === "alfred", device: "phone",
+    onQueuedShares: (ids, status) => {
+      if (status === "return") reofferShares((_, id) => ids.includes(id));
+      else {
+        for (const id of ids) shownShareIds.current.add(id);
+        void shareDrafts.finish(ids);
+      }
+    },
     onOpen: (_ref, question) => {
       if (sameNotificationChoice(notificationTarget.current, question)) return;
       openAlfred();
@@ -1487,6 +1518,7 @@ export function PhoneApp() {
     },
   });
   const personal = personalCollection.pendingLane() ?? (personalCollection.selected ? personalCollection.lane(personalCollection.selected) : personalCollection.emptyLane());
+  const sharedUnavailable = !personal && sameAssistant(personalCollection.selected, personalCollection.shared?.ref);
   const setupHomes = personalCollection.hosts.flatMap(home => {
     if (home.state !== "empty" || !home.hostId) return [];
     const host = phoneHost(home.routeHostId);
@@ -1577,7 +1609,7 @@ export function PhoneApp() {
         return;
       }
       await host.backend.roomAnswer(target.roomId, target.request, decision.answers);
-      if (notificationTarget.current === target) { setQuestionLink(null); setNotice("Answer sent."); }
+      if (notificationTarget.current === target) setQuestionLink(null);
     })().catch(error => {
       if (notificationTarget.current !== target) return;
       if (missingQuestionThread(words(error), target.roomId)) setQuestionLink({ ...target, choice: undefined });
@@ -2474,7 +2506,7 @@ export function PhoneApp() {
     void shareDrafts.clearDone();
     const freshPending: SharedNote[] = [];
     let tryAgain = false;
-    const known = (id: string) => shareDrafts.isDone(id) || shownShareIds.current.has(id) || shareUndoRef.current?.batchId === id;
+    const known = (id: string) => personalCollection.hasQueuedShare(id) || shareDrafts.isDone(id) || shownShareIds.current.has(id) || shareUndoRef.current?.batchId === id;
     for (const batch of batches) {
       if (known(batch.id) || loadingShareIds.current.has(batch.id)) continue;
       loadingShareIds.current.add(batch.id);
@@ -2491,7 +2523,7 @@ export function PhoneApp() {
       shownShareIds.current.add(batch.id);
       const to = shareDrafts.destination(batch.id, batch.assigned);
       if (to && putShareBack(loaded, to)) continue;
-      if (to) void shareDrafts.takeOut((item) => item.key === to.key);
+      if (to) void shareDrafts.takeOut((_, id) => id === batch.id);
       freshPending.push(shareDrafts.remaining(loaded));
     }
     if (freshPending.length) {
@@ -2504,7 +2536,7 @@ export function PhoneApp() {
     if (tryAgain) setTimeout(() => { void syncShareInboxRef.current(); }, 1500);
   };
   /** A thread, project or machine was removed: ask again where its unsent shares should go. */
-  const reofferShares = (gone: (to: ShareDestination) => boolean) => {
+  const reofferShares = (gone: (to: ShareDestination, id: string) => boolean) => {
     void shareDrafts.takeOut(gone).then((ids) => {
       if (!ids.length) return;
       for (const id of ids) { shownShareIds.current.delete(id); waitingAlfredShares.current.delete(id); }
@@ -3158,6 +3190,53 @@ export function PhoneApp() {
       try { await host.backend.call("room_hold_pause", { id: openPane.id, participant: id }); }
       catch (error) { setNotice(words(error)); }
     } else await queueFor(openPane.id, openLink.id).halt(id);
+  }
+
+  /** Add or remove one agent on the thread's machine, then in the open thread. A copy is dismissed, which also stops it. */
+  async function changeRoster(at: Room, chat: ChatEntry | null, config: ParticipantConfig, remove: boolean) {
+    const host = phoneHost(at.hostId);
+    if (!host || toLink(host.connection.get().status) !== "online") throw new Error("This thread's machine isn't connected. Nothing changed.");
+    if (remove && copyIn(at.configs, config.id)) await host.backend.call("room_dismiss_agent_copy", { id: at.id, participant: config.id });
+    else if (chat && remove) await host.backend.call("chat_remove_participant", { id: at.id, participant: config.id });
+    else if (chat) {
+      const model = "model" in config.backend ? config.backend.model : null;
+      await host.backend.call("chat_add_participant", { id: at.id, participant: { profile: chat.profiles[config.id] ?? config.id, id: config.id, display_name: config.display_name, model, effort: config.effort, speed: config.speed ?? null } });
+    } else if (remove) await host.backend.roomRemoveParticipant(at.id, config.id);
+    else await host.backend.roomAddParticipant(at.id, config);
+    setRoom((current) => current && current.id === at.id && current.hostId === at.hostId ? {
+      ...current,
+      configs: remove ? current.configs.filter((item) => item.id !== config.id) : [...current.configs.filter((item) => item.id !== config.id), config],
+      participants: remove ? current.participants.filter((item) => item.id !== config.id) : [...current.participants.filter((item) => item.id !== config.id), toPerson(config)],
+    } : current);
+    if (chat) await refreshChats(at.hostId).catch(() => {});
+  }
+
+  /** Kick from the agent's card: out at once, with Undo instead of a confirm box, like the desktop's ×. */
+  async function kickAgent(at: Room, chat: ChatEntry | null, config: ParticipantConfig) {
+    if (botChangeLock.current) return;
+    botChangeLock.current = true;
+    setBotPanel(null);
+    try {
+      await changeRoster(at, chat, config, true);
+      // A dismissed copy can't be added back, so it has no Undo.
+      if (copyIn(at.configs, config.id)) return;
+      if (kickUndoTimer.current) clearTimeout(kickUndoTimer.current);
+      setKickUndo({ room: at, chat, config });
+      kickUndoTimer.current = setTimeout(() => setKickUndo(null), UNDO_MS);
+    } catch (error) {
+      setNotice(`Could not kick ${config.display_name}: ${words(error)}`);
+    } finally { botChangeLock.current = false; }
+  }
+
+  async function undoKick() {
+    const kicked = kickUndo;
+    if (!kicked || botChangeLock.current) return;
+    botChangeLock.current = true;
+    if (kickUndoTimer.current) clearTimeout(kickUndoTimer.current);
+    setKickUndo(null);
+    try { await changeRoster(kicked.room, kicked.chat, kicked.config, false); }
+    catch (error) { setNotice(`Could not bring ${kicked.config.display_name} back: ${words(error)}`); }
+    finally { botChangeLock.current = false; }
   }
 
   /** Send a queued message now: its bots stop mid-turn, and it goes as soon as they have. */
@@ -4401,6 +4480,35 @@ export function PhoneApp() {
     }
     delivery.send(chatId, messageId).catch((error) => setNotice(words(error)));
   }
+  // Give feedback space in the active view so it never floats over messages or Send.
+  const feedback = (
+    <>
+      {shareUndo && !shared && (
+        <div className="ph-feedback ph-undo" role="status">
+          <span>Shared note removed.</span>
+          <button type="button" onClick={undoDropShared}>Undo</button>
+        </div>
+      )}
+      {projectUndo && (
+        <div className="ph-feedback ph-undo" role="status">
+          <span>{projectUndo.name} removed.</span>
+          <button type="button" onClick={() => undoRemoveProject()}>Undo</button>
+        </div>
+      )}
+      {kickUndo && kickUndo.room.id === openPane?.id && kickUndo.room.hostId === openHostId && (
+        <div className="ph-feedback ph-undo" role="status">
+          <span>{kickUndo.config.display_name} was kicked.</span>
+          <button type="button" onClick={() => void undoKick()}>Undo</button>
+        </div>
+      )}
+      {notice && (
+        <div className="ph-feedback">
+          <span role="status">{notice}</span>
+          <button type="button" className="ph-icon" aria-label="Dismiss" onClick={() => setNotice("")}><X size={16} /></button>
+        </div>
+      )}
+    </>
+  );
   return (
     <div className="ph-app" data-rev={tick} data-chip-style={chipStyle}>
       <div className="phone-frame">
@@ -4441,7 +4549,9 @@ export function PhoneApp() {
             {questionLink && !linkedWorkerHost && <div className="ph-question-route" role="status">
               Connecting to the worker thread… <button type="button" onClick={() => setQuestionLink(null)}>Dismiss</button>
             </div>}
-            {showAlfredConversation ? <ApexAgentAll
+            {sharedUnavailable ? <UnavailableAlfred collection={personalCollection} phone hasSharedItems={key => shareDrafts.hasDraftFor(key)}
+              onOpen={ref => { personalCollection.select(ref); openAlfred(); }} onClose={() => setTab("agents")} />
+            : showAlfredConversation ? <ApexAgentAll
               thinkingIndicator={thinkingIndicator}
               onAlfredThread={openAlfredThread} onAlfredSettings={openAlfredEditor}
               phone phoneTab phoneCovered={covered} phoneVoiceBusy={Boolean(activeCall)} key={personal?.draftKey ?? 'legacy'} draftKey={personal?.draftKey} assistantAvatar={alfredAvatar}
@@ -4464,15 +4574,17 @@ export function PhoneApp() {
               phoneTasks={{ count: waitingTaskCount, onOpen: () => { tasksReturn.current = "alfred"; setOpenId(null); setTab("tasks"); } }}
               onOpenQuestion={personalRef ? target => setQuestionLink({ ...target, assistant: personalRef }) : undefined}
               offlineWorkspaceIds={assistantProjects.filter(project => project.link?.status !== 'online' || !project.allowed || !!assistantRegistryErrors[project.workspace.id]).map(project => project.workspace.id)}
-              monitors={[]} personal={personal ? {
-                ...personal,
-                send: async (...args) => {
-                  const result = await personal.send(...args);
-                  const sent = personal.draftKey ? heldAlfredShares.current.get(personal.draftKey) : undefined;
+              monitors={[]} personal={personal}
+              onSubmitPersonalDraft={!personal ? undefined : async (text, design) => {
+                const key = personal.draftKey;
+                const sent = key ? heldAlfredShares.current.get(key) : undefined;
+                if (personal.queueMessage) await personal.queueMessage(text, design, sent);
+                else {
+                  await personal.send(text, design);
                   if (sent?.length) void shareDrafts.finish(sent);
-                  return result;
-                },
-              } : personal}
+                }
+                if (key && sent && heldAlfredShares.current.get(key) === sent) heldAlfredShares.current.delete(key);
+              }}
               serverStatusByLane={{ personal: 'Use Connections for integrations; direct tool commands are unavailable here.' }}
               onReply={async () => {}} onMutate={async () => {}}
               onReact={(laneId, messageId, emoji, enabled) => laneId === 'personal' && personal ? personal.react(messageId, emoji, enabled) : Promise.reject(new Error('That assistant lane is unavailable.'))}
@@ -4508,6 +4620,7 @@ export function PhoneApp() {
           <ThreadView
             call={!openChat && openPane && phoneVoice.canCall(openHostId) && phoneHost(openHostId) ? (button: boolean) => <VoiceCall voice={phoneVoice} hostId={openHostId} roomId={openPane.id} who={callWho} button={button} addressed={answerers?.paneId===openPane.id?answerers.ids:null} machine={openLink.name} link={phoneHost(openHostId)!.voice} canSetUp={true} disabled={openLink.status!=='online'} Sheet={Sheet} /> : undefined}
             suggestionHost={supportsSuggestions && !viewingPending ? suggestionHost : null}
+            feedback={!worktreesOpen && feedback}
             onDecisionResult={setNotice}
             gitActions={!supportsSuggestions && gitHost && openPane && openLink.status === "online" && gitHost.supports("phone_thread_git_v1") &&
               <PhoneThreadGit key={queueKey(openHostId, openPane.id)} cacheKey={queueKey(openHostId, openPane.id)} backend={gitHost.backend} room={openPane.id} onReceipt={seq => { const key = queueKey(openHostId, openPane.id); setGitReceipt(old => old?.key === key && old.seq === seq ? old : seq === null ? null : {key, seq}); }} />}
@@ -4878,7 +4991,9 @@ export function PhoneApp() {
             onUnpair={(id) => {
               const gone = machines.find((machine) => machine.id === id);
               const reachedAs = phoneHost(id)?.connection.get().status;
-              discardAlfredTextDraftsForMachine(id, reachedAs?.kind === "connected" ? reachedAs.hostId : undefined);
+              const owners = discardAlfredTextDraftsForMachine(id, reachedAs?.kind === "connected" ? reachedAs.hostId : undefined);
+              if (!personalCollection.forgetRoute(id, owners)) setNotice("Some Alfred messages couldn’t be removed from this phone. Check storage before pairing this machine again.");
+              if (pairedRoute === id) setPairedEndpoint(null);
               if (gone && isPaired(gone) && gone.setup) {
                 if (gone.setup.kept) void ssh?.forget(signInId(gone.setup)).catch(() => {});
                 try {
@@ -5032,6 +5147,7 @@ export function PhoneApp() {
             setTab("threads"); setOpenHost(host); setOpenId(room);
           }} />
         <ReviewAttentionWatch hosts={hosts.filter(host => linkOf(host.machine.id)?.status === "online")} workspaces={workspaces} onAttention={setReviewAttention} />
+        {!inChat && feedback}
         {!inChat && tab !== "review" && <nav className="ph-tabs" aria-label="Sections" inert={covered}>
           {([["alfred", "Alfred"], ["threads", "Threads"], ["more", "More"]] as const).map(([item, label]) => {
             const selected = item === "more" ? inMore : litTab === item;
@@ -5110,24 +5226,6 @@ export function PhoneApp() {
             </Sheet>
           );
         })()}
-        {shareUndo && !shared && (
-          <div className={`ph-undo${notice ? " ph-undo-up" : ""}`} role="status">
-            <span>Shared note removed.</span>
-            <button type="button" onClick={undoDropShared}>Undo</button>
-          </div>
-        )}
-        {projectUndo && (
-          <div className={`ph-undo${notice ? " ph-undo-up" : ""}`} role="status">
-            <span>{projectUndo.name} removed.</span>
-            <button type="button" onClick={() => undoRemoveProject()}>Undo</button>
-          </div>
-        )}
-        {notice && (
-          <div className="ph-toast" role="status">
-            <span>{notice}</span>
-            <button type="button" aria-label="Dismiss" onClick={() => setNotice("")}><X size={16} /></button>
-          </div>
-        )}
         {showAlfredConversation && handoffDetail && <Sheet title={handoffDetail.title} onClose={() => setHandoffDetailKey(null)}>
           <WorkspaceTaskDetails row={handoffDetail} backend={taskBackend(handoffDetail)} profiles={rosterFor(handoffDetail.routeHostId)?.profiles ?? []} panes={panes} onOpenThread={id => { setOpenHost(handoffDetail.routeHostId); setOpenId(id); setTab("threads"); setHandoffDetailKey(null); }} />
         </Sheet>}
@@ -5142,11 +5240,13 @@ export function PhoneApp() {
             onBack={() => setAssistantWorkspaceId(null)}
             onClose={() => setAssistantWorkspaceId(null)}
           /></div>)}
+        {!pairing && pairedRoute && <PairedAlfred collection={personalCollection} routeId={pairedRoute} onOpen={openAlfred} onClose={() => setPairedEndpoint(null)} />}
         {pairing && plugin && (
           <Sheet title={`Pair ${pairing.name}`} onClose={() => endLink("cancelled")}>
-            <PairSheet key={pairing.attempt} plugin={plugin} link={pairing.link} label={deviceLabel} ready={ready} onFailed={() => settle("failed", false)} onClose={(why) => endLink(why === "failed" ? "failed" : "cancelled")} onPaired={(paired) => {
+            <PairSheet key={pairing.attempt} plugin={plugin} link={pairing.link} label={deviceLabel} nameForEndpoint={endpoint => pairedMachineFor(endpoint)?.name} ready={ready} onFailed={() => settle("failed", false)} onClose={(why) => endLink(why === "failed" ? "failed" : "cancelled")} onPaired={(paired) => {
               const made: PairedMachine = { id: pairing.id, name: pairing.name, kind: pairing.kind, transport: "iroh", hostEndpointId: paired.hostEndpointId, addrs: paired.addrs, pairedAt: Date.now() };
               setMachines((list) => { try { return withPairedMachine(list, made); } catch (error) { setNotice(words(error)); return list; } });
+              setPairedEndpoint(paired.hostEndpointId);
               settle("paired", false);
             }} />
           </Sheet>
@@ -5189,7 +5289,7 @@ export function PhoneApp() {
         {worktreesOpen && worktreesShown && worktreeHost && openPane && openWorkspace && openLink && (
           <WorktreesPane backend={worktreeHost.backend} root={openWorkspace.path} thread={openPane.id} threadTitle={openPane.title} project={openWorkspace.name} machine={openLink.name}
             state={threadTrees} busyTurn={Object.keys(openRoom?.working ?? {}).length > 0} options={NEW_THREAD}
-            onClose={() => setWorktreesOpen(false)} onNotice={setNotice} />
+            feedback={feedback} onClose={() => setWorktreesOpen(false)} onNotice={setNotice} />
         )}
         {agentSheet && agentSheet.owner === agentOwner && (() => {
           // The agent this sheet changes. Gone from the list while the sheet was open means nothing to change.
@@ -5351,6 +5451,15 @@ export function PhoneApp() {
               extra={openChat ? <TalkOnlyRow name={who.display_name} onMove={openChat.promotedTo ? undefined : () => { setBotPanel(null); setChatSheet({ kind: "move" }); }} /> : undefined}
               onMention={() => { if (openKey) setDraft(openKey, { ...draft, text: tagFromBar(draft.text, who, room.participants) }); setBotPanel(null); }}
               onStop={() => { void stopBot(who.id); setBotPanel(null); }}
+              kick={{
+                word: copyIn(room.configs, who.id) ? "Dismiss" : "Kick",
+                // The machine refuses to remove an agent mid-reply; a copy is stopped as it is dismissed.
+                blocked: openLink.status !== "online" ? downLine(openLink)
+                  : openChat && !rightsOf(openLink.id).post ? rightsOf(openLink.id).postWhy
+                  : openChat && room.configs.length < 2 ? "A chat needs at least one agent."
+                  : turn && !copyIn(room.configs, who.id) ? botChangeGate(true, true, false) : "",
+                run: () => void kickAgent(room, openChat, config),
+              }}
               onClose={() => setBotPanel(null)} />
           );
         })()}
@@ -5447,21 +5556,14 @@ export function PhoneApp() {
           const absent = (rosterFor(openHostId)?.profiles ?? []).filter((profile) => !room.configs.some((config) => config.id === profile.id));
           const working = (id: string) => (busy[queueKey(room.hostId, room.id)] ?? []).includes(id);
           // A copy under its original: its ✕ stops it if working and dismisses it. Its branch and folder stay.
-          const copyOf = (config: ParticipantConfig) => { const original = copyOriginalId(config.id); return original && room.configs.some((item) => item.id === original) ? original : null; };
+          const copyOf = (config: ParticipantConfig) => copyIn(room.configs, config.id);
           const change = async (config: ParticipantConfig, remove: boolean) => {
             const dismiss = remove && copyOf(config) !== null;
             if (!host || botChangeLock.current || botChangeGate(full, remove && !dismiss && working(config.id), false)) return;
             botChangeLock.current = true;
             setBotChange({ roomId: room.id, botId: config.id, pending: true, error: "" });
             try {
-              if (dismiss) await host.backend.call("room_dismiss_agent_copy", { id: room.id, participant: config.id });
-              else if (remove) await host.backend.roomRemoveParticipant(room.id, config.id);
-              else await host.backend.roomAddParticipant(room.id, config);
-              setRoom((current) => current && current.id === room.id ? {
-                ...current,
-                configs: remove ? current.configs.filter((item) => item.id !== config.id) : [...current.configs.filter((item) => item.id !== config.id), config],
-                participants: remove ? current.participants.filter((item) => item.id !== config.id) : [...current.participants.filter((item) => item.id !== config.id), toPerson(config)],
-              } : current);
+              await changeRoster(room, null, config, remove);
               setBotChange(null);
             } catch (error) {
               setBotChange({ roomId: room.id, botId: config.id, pending: false, error: words(error) });
@@ -5837,6 +5939,8 @@ function BotSheet(props: {
   offline: string;
   /** `pick` is the Access pick in `change`, when it holds one. */
   onSave(change: TurnChange, pick: AccessPick | null): Promise<void>; onMention(): void; onStop(): void; onClose(): void;
+  /** Takes the agent out of this thread. `blocked` says why it can't right now; empty when it can. */
+  kick?: { word: string; blocked: string; run(): void };
   /** Shown above Mention: a chat's locked Access row. */
   extra?: ReactNode;
   /** A Work thread's bot can change Access here; a chat's Access is fixed. */
@@ -6045,6 +6149,7 @@ function BotSheet(props: {
       <div className="ph-agent-menu-actions">
         <button type="button" onClick={props.onMention}>Mention {name}</button>
         {props.working && !props.offline && <button type="button" onClick={props.onStop}>Stop {name}</button>}
+        {props.kick && <button type="button" className="ph-agent-kick" disabled={!!props.kick.blocked} title={props.kick.blocked} onClick={props.kick.run}>{props.kick.word} {name}</button>}
       </div>
     </Sheet>;
   }
@@ -6125,11 +6230,14 @@ function BotSheet(props: {
       {props.extra}
       <button type="button" className="primary ph-wide" onClick={props.onMention}>Mention {name}</button>
       {props.working && !props.offline && <button type="button" className="ph-wide" onClick={props.onStop}>Stop {name}</button>}
+      {props.kick && <button type="button" className="ph-wide ph-red" disabled={!!props.kick.blocked} title={props.kick.blocked} onClick={props.kick.run}>{props.kick.word} {name}</button>}
       <p className="ph-sheet-text ph-quiet">Add or remove agents from Agents in the thread’s ⋯ menu.</p>
     </Sheet>
   );
 }
 
+/** The original a copy came from, while that original is still in the thread. */
+const copyIn = (configs: readonly ParticipantConfig[], id: string) => { const original = copyOriginalId(id); return original && configs.some((item) => item.id === original) ? original : null; };
 const toolName = (tool: AgentTool) => TOOL_WORDS[tool] ?? tool;
 const apiModelName = (models: ApiModel[], id: string) => models.find((m) => m.id === id)?.label || undefined;
 /** One API account on one machine: its address and the name its key is saved under. */
@@ -6151,6 +6259,7 @@ function ThreadView(props: {
   /** The reply whose receipt the host accepted: the Git actions sit under it when it's shown. */
   gitReceiptSeq?: number | null;
   suggestionHost: PhoneHost | null;
+  feedback: ReactNode;
   onDecisionResult(message: string): void;
   /** The mic beside Send and the call's sheet; `button` is false while the box shows Send in its place. */
   call?: (button: boolean) => ReactNode;
@@ -6412,9 +6521,7 @@ function ThreadView(props: {
   // Size the box to its text whenever the draft loads or changes, not only while typing.
   useLayoutEffect(() => {
     const input = inputRef.current;
-    if (!input) return;
-    input.style.height = "auto";
-    input.style.height = `${Math.min(input.scrollHeight, 140)}px`;
+    if (input) fitPhoneComposer(input);
   }, [props.draft.text]);
   const working = Object.entries(props.working);
   const cut = Object.entries(props.cut);
@@ -6731,6 +6838,7 @@ function ThreadView(props: {
           <button type="button" className="ph-icon ph-crew-fold" aria-label="Fold the agents into the title bar" onClick={() => foldCrew(true)}><ChevronUp size={18} /></button>
         </div>
       )}
+      {props.feedback}
       {/* Pinned for every model, folded to one line; a pin from a message jumps to it. */}
       {props.pins.length > 0 && (
         <details className="pins ph-pins" aria-label="Pinned for every model" inert={props.covered}>

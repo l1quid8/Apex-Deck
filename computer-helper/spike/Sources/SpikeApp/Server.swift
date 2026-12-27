@@ -48,7 +48,7 @@ final class Server {
   let queue = DispatchQueue(label: "unified-computer.actions")
   let lease = ActionLease()
   let output = NSLock()
-  #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+  #if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
   let driver = DriverRegistry()
   #endif
   let activeLock = NSLock()
@@ -73,7 +73,7 @@ final class Server {
   func startIsolatedRun() -> Bool { false } // Session authority always comes from the signed daemon.
   /// `takeover` also holds new turns back until the away-mode lock is confirmed.
   func stopIsolatedRun(takeover: Bool = false, screenLocked: Bool = false) {
-    #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+    #if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
     driver.stop(reason: takeover || screenLocked ? .screenLockOrAway : .sessionEnded)
     #endif
     // End the turns before letting go of anything they hold (review of a40dba3c). An action already past its
@@ -96,7 +96,7 @@ final class Server {
   func start() {
     // Set before any connection is accepted, so every thread sees it.
     electron.isLive = { [unowned self] token in (try? self.turns.check(token)) != nil }
-    #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+    #if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
     driver.setAway(AwayMode.shared.enabled)
     driver.backendFactory = { [unowned self] in LiveHelperBackend(activity: self.activity, electron: self.electron) }
     activity.onEscape = { [weak self] in self?.driver.escape(at: ProcessInfo.processInfo.systemUptime) }
@@ -159,13 +159,13 @@ final class Server {
     let listener = activity.add(state.latch)
     var controlToken: String?
     let authenticated = TurnRegistry.authenticatedDaemon(client)
-    #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+    #if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
     let stopOnly = !authenticated && DriverRegistry.authenticApp(client)
     var reservation: String?
     #endif
     var protocolStarted = false
     defer {
-      #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+      #if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
       if let reservation { driver.stop(reservation, reason: .socketClosed) }
       #endif
       if let token = controlToken { turns.end(token); electron.release(token); if lease.release(token) { activity.invalidateObservations() } }
@@ -177,12 +177,12 @@ final class Server {
     }
     // Only the daemon sends frames as large as a screenshot.
     Wire.lines(fd: client, limit: authenticated ? Wire.screenshotResponseLineLimit : Wire.requestLineLimit) { data in
-      #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+      #if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
       if let reservation { self.driver.receive(reservation, data); return }
       #endif
       guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], let method = object["method"] as? String else { return }
       let params = object["params"] as? [String: Any] ?? [:]
-      #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+      #if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
       if stopOnly || method.hasPrefix("driver/") {
         guard !protocolStarted, controlToken == nil, state.token == nil,
           object["jsonrpc"] as? String == "2.0", object["id"] as? Int == 1,
@@ -319,7 +319,7 @@ final class Server {
       guard method == "tools/call", controlToken == nil else { self.fail(id, "unsupported_method", client); return }
       let tool = params["name"] as? String ?? "", toolArguments = params["arguments"] as? [String: Any] ?? [:]
       self.activeLock.lock()
-      #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+      #if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
       guard self.driver.admitOperation() else {
         self.activeLock.unlock()
         self.fail(id, "desktop_reserved", client)
@@ -330,7 +330,7 @@ final class Server {
       self.activeLock.unlock()
       if brokered {
         DispatchQueue.global().async {
-          #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+          #if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
           defer { self.driver.finishOperation() }
           #endif
           self.browserCall(id, tool, toolArguments, state: state, client: client)
@@ -353,7 +353,7 @@ final class Server {
         Thread.sleep(forTimeInterval: 0.05)
       }
       if busy {
-        #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+        #if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
         self.driver.finishOperation()
         #endif
         trace?.finish(.busy)
@@ -362,7 +362,7 @@ final class Server {
       }
       trace?.mark(.admitted)
       self.queue.async {
-        #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+        #if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
         defer { self.driver.finishOperation() }
         #endif
         trace?.mark(.queue)

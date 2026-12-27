@@ -112,9 +112,9 @@ test('a typed answer goes as the person\'s own message, and only an offered labe
   let live = decision;
   const backend = {call:async(cmd,args)=>{ if(cmd==='room_reply_decision') return {decision:live}; calls.push(args); return {}; }};
   const act = answer => actOnDecision(backend,'r',{decision},false,answer);
-  await act({choice:'Columns'});
+  assert.equal(await act({choice:'Columns'}), '', 'the posted answer is its own confirmation');
   assert.deepEqual(calls.pop(),{id:'r',targets:['bot'],text:'Columns',decisionKey:'k'});
-  await act({typed:'  Rows, but tighter '});
+  assert.equal(await act({typed:'  Rows, but tighter '}), '', 'the posted answer is its own confirmation');
   const {clientMessageId,...typed} = calls.pop();
   assert.ok(clientMessageId);
   assert.deepEqual(typed,{id:'r',targets:['bot'],text:'Rows, but tighter',maxBotHops:0,keepDefault:true});

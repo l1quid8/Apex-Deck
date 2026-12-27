@@ -113,6 +113,9 @@ struct State {
     key: Ed25519KeyPair,
     journal: Journal,
     path: PathBuf,
+    head: PathBuf,
+    saved: bool,
+    noted: bool,
 }
 impl State {
     fn open(sid: &str) -> Result<Self, String> {
@@ -123,9 +126,12 @@ impl State {
         let key_path = private.join("private-key");
         let public = user.join("public-key");
         let path = private.join("journal.json");
-        if !key_path.exists() {
-            if public.exists() || path.exists() {
-                return Err("Missing established signing key; refusing authority reset".into());
+        let head = private.join(journal_head::FILE);
+        if !journal_head::present(&key_path)? {
+            for path in [&public, &path, &head] {
+                if journal_head::present(path)? {
+                    return Err("Missing established signing key; refusing authority reset".into());
+                }
             }
             let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
                 .map_err(|_| "Cannot create authority key")?;
@@ -134,22 +140,38 @@ impl State {
         win::private_handle(&win::open_protected(&key_path)?)?;
         let key = Ed25519KeyPair::from_pkcs8(&win::root_file(&key_path, 4096)?)
             .map_err(|_| "Invalid authority key")?;
-        if public.exists() {
+        if journal_head::present(&public)? {
             if win::root_file(&public, 32)? != key.public_key().as_ref() {
                 return Err("Authority key mismatch".into());
             }
         } else {
             win::atomic(&public, key.public_key().as_ref())?;
         }
-        let journal = if path.exists() {
-            Journal::open(
-                &win::root_file(&path, JOURNAL_BYTES)?,
-                key.public_key().as_ref(),
-            )?
-        } else {
-            Journal::new()
+        // Each file is looked for once: one that is there but cannot be read is
+        // an error, never a new installation.
+        let file = |path: &Path, limit| {
+            journal_head::present(path)?
+                .then(|| win::root_file(path, limit))
+                .transpose()
         };
-        Ok(Self { key, journal, path })
+        let note = file(&head, 4096)?;
+        let saved = file(&path, JOURNAL_BYTES)?;
+        let journal = match &saved {
+            Some(bytes) => Journal::open(bytes, key.public_key().as_ref())?,
+            None => Journal::new(),
+        };
+        // Windows saves the whole journal each time, without a log or a count,
+        // so here the note only says that there is one.
+        let found = saved.as_deref().map(|bytes| (journal.generation(), bytes));
+        journal_head::check(note.as_deref(), found, false)?;
+        Ok(Self {
+            key,
+            journal,
+            path,
+            head,
+            saved: saved.is_some(),
+            noted: note.is_some(),
+        })
     }
     fn apply(
         &mut self,
@@ -210,9 +232,13 @@ impl State {
         let (next, signed) =
             broker::transaction(&self.journal, &self.key, folder, request, ui, daemon)?;
         if request["op"] != "read" {
-            win::atomic(
-                &self.path,
-                &serde_json::to_vec(&next).map_err(|e| e.to_string())?,
+            let bytes = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
+            let note = journal_head::note(next.generation(), None)?;
+            journal_head::save(
+                self.saved,
+                self.noted,
+                || win::atomic(&self.path, &bytes),
+                || win::atomic(&self.head, &note),
             )?;
             self.journal = next;
         }

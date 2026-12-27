@@ -90,7 +90,7 @@ impl Events {
 
 async fn bridge(mode: Mode) -> (Bridge, Events, String) {
     let events = Events::default();
-    let b = Bridge::new(tokio::runtime::Handle::current(), None, events.sink());
+    let b = Bridge::with_relay(tokio::runtime::Handle::current(), None, events.sink());
     let key = SecretKey::generate();
     let id = b.set_mode(Zeroizing::new(key.to_bytes()), mode).await.unwrap();
     assert_eq!(id, key.public().to_string());
@@ -261,7 +261,7 @@ async fn a_slow_app_overflows_and_closes() {
         std::thread::sleep(Duration::from_millis(20));
         record(e)
     });
-    let b = Bridge::new(tokio::runtime::Handle::current(), None, slow);
+    let b = Bridge::with_relay(tokio::runtime::Handle::current(), None, slow);
     b.set_mode(Zeroizing::new(SecretKey::generate().to_bytes()), Mode::Automatic).await.unwrap();
     let h = b.connect(&host_key.public().to_string(), &[format!("127.0.0.1:{port}")]).unwrap();
     events.wait(h, "opened", Duration::from_secs(10)).await;
@@ -498,6 +498,17 @@ async fn direct_only_connects_without_a_relay() {
     events.wait(h, "opened", Duration::from_secs(10)).await;
     events.wait_route(h, "direct", Duration::from_secs(10)).await;
     b.shutdown().await;
+}
+
+#[tokio::test]
+async fn paired_clients_can_reconnect_without_direct_hints_in_automatic_mode() {
+    let bridge = Bridge::new(tokio::runtime::Handle::current(), Events::default().sink());
+    let host = SecretKey::generate().public();
+    let relay = bridge.0.relay.as_ref();
+    let address = target(host, &[], Mode::Automatic, relay).unwrap();
+    assert_eq!(address.ip_addrs().count(), 0);
+    assert_eq!(address.relay_urls().collect::<Vec<_>>(), vec![&RELAY.parse::<RelayUrl>().unwrap()]);
+    assert!(target(host, &[], Mode::DirectOnly, relay).is_err());
 }
 
 #[test]

@@ -1,0 +1,42 @@
+.al-delivery {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 8px;
+  align-self: flex-end;
+  width: min(90%, 32rem);
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.al-delivery article {
+  display: grid;
+  gap: 4px;
+  border: 1px dashed var(--line);
+  background: color-mix(in srgb, var(--text) 3%, var(--bg));
+  color: var(--text);
+  border-radius: 16px;
+  padding: 10px 14px;
+}
+.al-delivery p {
+  margin: 0 0 4px;
+  white-space: pre-wrap;
+  user-select: text;
+  -webkit-user-select: text;
+  max-height: 9rem;
+  overflow: auto;
+  font-size: 15px;
+}
+.al-delivery span { color: var(--muted); }
+.al-delivery div { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.al-delivery button {
+  border: 1px solid var(--line);
+  padding: 5px 10px;
+  font: inherit;
+  color: var(--text);
+  background: transparent;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.ph-app .al-delivery button { min-height: 44px; }

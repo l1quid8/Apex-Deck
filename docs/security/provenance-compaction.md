@@ -103,9 +103,43 @@ beyond the archive cap needs a separate storage/retention design, not silent
 claim eviction. Whole-file root rollback protection needs an external monotonic
 anchor and remains outside the same-UID worker threat boundary.
 
-The preexisting atomic writer can rename successfully and then fail directory
-fsync, leaving disk and running memory inconsistent. This patch does not claim
-to resolve that native activation/recovery concern. Native installation,
+### Missing or older files
+
+`journal-head` notes that a journal exists. Each file is looked for once, and
+only the system's "not found" counts as missing: a file that cannot be read stops
+the broker with an error. If `journal.json` is missing while the note or a log is
+there, the broker refuses instead of beginning with an empty one. Windows checks
+this at every request, before it answers.
+
+On Mac and Linux every full save writes three files in this order: `journal.json`,
+an empty `journal.log`, then the note with the SHA-256 of that `journal.json`. No
+change is acknowledged from it, and nothing is appended to the log, until all
+three are on disk. If any step fails, the change is refused and the next change
+starts with a full save; reads, and repeats that change nothing, are still
+answered. If the log is missing beside the exact `journal.json` the note names,
+the broker refuses to start. An older copy than the last one saved loads, with a
+line in the service's log that is written before anything is saved. It is not
+refused, because a failed update restores the journal from its backup, without a
+log if it had none.
+
+Windows has no log and does not count its saves, so there the note only says that
+a journal exists, and an older copy is not noticed. A first save counts once both
+the journal and the note are on disk.
+
+Not covered: a journal lost together with the note and the log, one lost on a
+computer that has not saved anything since it got this version, a crash after a
+first save that was never acknowledged, and files changed by an administrator.
+To go on without a lost log on purpose, an administrator has to remove
+`journal-head`, which forgets what only that log recorded.
+
+### One broker
+
+The Mac and Linux broker holds `broker.lock` while it runs. It takes the lock
+after reading its configuration and before it reads or changes the key or the
+journal, so two brokers from this version on cannot both write. A broker from
+before the lock is noticed only while its socket answers.
+
+Native installation,
 positive trusted-client acceptance, crash/reboot testing, project-memory ledger
 protection and legacy migration remain outstanding.
 

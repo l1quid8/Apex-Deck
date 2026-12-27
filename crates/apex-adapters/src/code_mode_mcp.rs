@@ -28,7 +28,7 @@ impl Cancellation {
         self.stopped.store(true, Ordering::SeqCst);
         self.wake.notify_waiters();
     }
-    async fn cancelled(&self) {
+    pub(crate) async fn cancelled(&self) {
         let wake = self.wake.notified();
         tokio::pin!(wake);
         wake.as_mut().enable();

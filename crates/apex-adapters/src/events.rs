@@ -232,10 +232,11 @@ impl EventReader {
 
     /// Only the structured HTTP status may leave a private failed turn.
     pub(crate) fn private_failure_summary(&self) -> String {
+        let provider = if self.format == OutputFormat::GrokStream { "Grok" } else { "Claude" };
         match self.claude_error_status {
-            Some(401) => "Claude API returned HTTP 401 Unauthorized.".into(),
-            Some(429) => "Claude API returned HTTP 429 (rate limit). Try again later.".into(),
-            Some(status) => format!("Claude API returned HTTP {status}."),
+            Some(401) => format!("{provider} API returned HTTP 401 Unauthorized."),
+            Some(429) => format!("{provider} API returned HTTP 429 (rate limit). Try again later."),
+            Some(status) => format!("{provider} API returned HTTP {status}."),
             None => "The provider did not return a reply. Private error details are hidden.".into(),
         }
     }
@@ -331,6 +332,12 @@ impl EventReader {
     /// Everything shown as reply text so far.
     pub(crate) fn has_computer_content(&self)->bool {self.computer_content}
     pub(crate) fn has_native_action(&self)->bool {self.native_action}
+
+    /// Streaming deltas alone never authorize a computer call. Plain Gemini
+    /// prints its final answer directly and is checked at successful exit.
+    pub(crate) fn complete_response(&self) -> bool {
+        self.format == OutputFormat::Text || (self.turn_over && self.final_text.as_deref().is_some_and(|s| !s.trim().is_empty()))
+    }
 
     pub(crate) fn streamed(&self) -> &str {
         &self.streamed

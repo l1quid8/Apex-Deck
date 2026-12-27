@@ -158,10 +158,10 @@ export function scansAtLaunch(machineCount: number, canScan: boolean): boolean {
  */
 export function identityFor(list: Machine[], preview: Pick<PairingPreview, "name" | "host" | "os">): { kind: MachineKind; id: string; name: string } {
   const kind: MachineKind = preview.os === "linux" || list.some((machine) => machine.kind === "mac") ? "server" : "mac";
-  const others = list.filter((machine) => !isPaired(machine) || machine.hostEndpointId !== preview.host);
-  const taken = (name: string) => others.some((machine) => machine.name.trim().toLowerCase() === name.trim().toLowerCase());
-  let name = preview.name;
-  for (let at = list.length + 1; taken(name); at += 1) name = `${preview.name} ${at}`;
+  const saved = list.find(machine => isPaired(machine) && machine.hostEndpointId === preview.host);
+  let name = saved?.name ?? preview.name;
+  const taken = (candidate: string) => list.some(machine => machine.name.trim().toLowerCase() === candidate.trim().toLowerCase());
+  for (let at = list.length + 1; !saved && taken(name); at += 1) name = `${preview.name} ${at}`;
   return { kind, id: kind === "mac" ? "local" : `h-${preview.host.slice(0, 12)}`, name };
 }
 

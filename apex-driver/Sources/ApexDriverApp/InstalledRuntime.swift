@@ -4,9 +4,12 @@ import Security
 
 /// Only the installed stable channel participates in the preview. No command-line,
 /// renderer, environment or launch URL can supply a binary, socket or service name.
+/// `APEX_DRIVER_DEV` compiles in the other end instead (DevRuntime.swift): a build has one or
+/// the other, never both, and only a debug build can have the dev one.
 enum InstalledRuntime {
     enum Failure: Error { case unavailable, untrusted, disconnected, invalidInput, invalidReply, busy, cancelled, disabled, saveFailed }
 
+    #if !APEX_DRIVER_DEV
     enum Peer: String, Sendable {
         case service = "apex-daemon"
         case helper = "dev.apexdeck.unified-computer-use"
@@ -18,6 +21,10 @@ enum InstalledRuntime {
             case .helper: return resources + "Unified Computer Use.app/Contents/MacOS/SpikeApp"
             }
         }
+    }
+
+    static func helperSocket(home: URL) -> URL {
+        home.appendingPathComponent("Library/Application Support/Apex Unified Computer Use/control.sock")
     }
 
     static func serviceSocket(home: URL) throws -> URL {
@@ -61,6 +68,7 @@ enum InstalledRuntime {
         job.standardError = FileHandle.nullDevice
         try runActivation(job)
     }
+    #endif
 
     static func runActivation(_ job: Process) throws {
         let finished = DispatchSemaphore(value: 0)
@@ -92,7 +100,11 @@ enum InstalledRuntime {
     }
 
     static func verify(_ fd: Int32, as peer: Peer) throws {
+        #if APEX_DRIVER_DEV
+        if peer == .service { return try verifyDevDaemon(fd, executable: peer.executable) }
+        #else
         try checkLocation(peer.executable)
+        #endif
         var token = audit_token_t()
         var size = socklen_t(MemoryLayout.size(ofValue: token))
         guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &size) == 0,

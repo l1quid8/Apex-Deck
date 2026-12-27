@@ -12,7 +12,7 @@ import { useSystemDark } from "./useAppearance";
 import { WorktreeSettings } from "./WorktreeSettings";
 import { CATALOG_SECTIONS, CATALOG_ENTRIES, groupSections, searchSettings as catalogSearch, resolveSectionId, type SettingsSectionId, type CatalogEntry } from "./settingsCatalog";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import type { Backend, KeyState } from "./backend";
+import type { Backend, HostEntry, KeyState } from "./backend";
 import { forgetModels, rememberedModels } from "./modelMemory";
 import { isWindows, showInFileManagerLabel } from "./paths";
 import { LOCAL_HOST_REFERENCE } from "./hostFacts.ts";
@@ -90,6 +90,7 @@ interface Props {
   agents: AgentInfo[];
   profiles: ParticipantConfig[];
   backend: Backend;
+  onHostsChanged?: (list: HostEntry[], removedId?: string) => void;
   updates?: UpdateStatus | null;
   onRestartToUpdate?: () => void;
   onClose: () => void;
@@ -116,7 +117,7 @@ function Stepper({ value, min, max, unit, label, onChange }: { value: number; mi
   </span>;
 }
 
-export function SettingsPage({ section, onSection, settings, onChange, appearanceStudio, agents, profiles, backend, updates = null, onRestartToUpdate, onClose, jump, skills }: Props) {
+export function SettingsPage({ section, onSection, settings, onChange, appearanceStudio, agents, profiles, backend, onHostsChanged, updates = null, onRestartToUpdate, onClose, jump, skills }: Props) {
   const mac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
   const systemDark = useSystemDark();
   const navFocusRef = useRef<HTMLElement>(null);
@@ -401,7 +402,7 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
             </header>
 
             {resolvedSection==='general' && <General settings={settings} onChange={onChange} backend={backend} />}
-            {resolvedSection==='computers' && backend.hosts && <HostsSection backend={backend} />}
+            {resolvedSection==='computers' && backend.hosts && <HostsSection backend={backend} onHostsChanged={onHostsChanged} />}
             {resolvedSection==='phones' && backend.hosts && <PhonesSection backend={backend} />}
             {resolvedSection==='computer' && <ComputerSection backend={backend} highlightId={highlightId} />}
             {resolvedSection==='gateway' && <GatewaySection backend={backend} highlightId={highlightId} />}
@@ -552,10 +553,10 @@ function General({ settings, onChange, backend: _backend }: { settings: AppSetti
   </>;
 }
 
-function HostsSection({ backend }: { backend: Backend }) {
+function HostsSection({ backend, onHostsChanged }: Pick<Props, "backend" | "onHostsChanged">) {
   if (!backend.hosts) return null;
   return <>
-    <div className="settings-card" id="connections"><HostsSettings backend={backend} hosts={backend.hosts} /></div>
+    <div className="settings-card" id="connections"><HostsSettings backend={backend} hosts={backend.hosts} onHostsChanged={onHostsChanged} /></div>
   </>;
 }
 

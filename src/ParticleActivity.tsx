@@ -1,3 +1,4 @@
+import { stageFor } from "./particleShapes";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { CompanionDirector, createCompanionRng } from "./liveCompanionEngine";
 import { ThinkingGlyph } from "./ThinkingGlyph";
@@ -42,7 +43,7 @@ function WorkingPhrase({ phrases, activity }: PhraseContext) {
 }
 
 /**
- * One particle for the whole turn. Only the words beside it change with the mode:
+ * One particle for the whole turn. Motion follows the work. The line shows
  * rotating phrases for ordinary work, the real status for everything else. The
  * status is announced from one place, so the visible words stay decorative.
  */
@@ -59,7 +60,7 @@ export function ParticleActivity({ runKey, prefs, mode = "full", status, phrases
   const ink = { "--lc-ink": prefs.hex } as CSSProperties;
   return (
     <span ref={shell} key={runKey} className="lc" data-mode={mode} data-cycle={prefs.cycle ? "true" : undefined} style={ink}>
-      <ThinkingGlyph runKey={runKey} prefs={prefs} shell={shell} still={mode === "waiting"} />
+      <ThinkingGlyph runKey={runKey} prefs={prefs} shell={shell} stage={stageFor(mode === "waiting", status, activity)} />
       {mode === "full"
         ? <WorkingPhrase key={phrases?.join("|")} phrases={phrases} activity={activity} />
         : <span className="lc-phrase" aria-hidden="true">{status}</span>}

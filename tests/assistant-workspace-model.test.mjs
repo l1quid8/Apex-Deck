@@ -145,7 +145,16 @@ test("the capability note tells the truth about each limit, with no switch of it
   const record = { modes: { write: "ask" }, rules: [] };
   const base = { name: "Alfred", record, enabled: true, available: true };
   assert.equal(computerSummary({ ...base, profile: claude }).state, "On");
-  assert.equal(computerSummary({ ...base, profile: { backend: { kind: "agent", tool: "gemini" } } }).state, "This model has no computer tools");
+  for (const tool of ["claude_code", "codex", "muse", "gemini", "grok"]) {
+    const profile = { backend: { kind: "agent", tool }, can_read_images: false };
+    const summary = computerSummary({ ...base, profile });
+    assert.equal(summary.state, "On", tool);
+    if (tool === "gemini") assert.match(summary.notes.join(" "), /accessibility text/);
+    assert.equal(computerSummary({ ...base, profile, access: "read" }).state, "On · read only", tool);
+  }
+  for (const kind of ["cli", "scripted"]) {
+    assert.equal(computerSummary({ ...base, profile: { backend: { kind } } }).state, "This model has no computer tools");
+  }
   assert.equal(computerSummary({ ...base, profile: claude, enabled: false }).state, "Off for every agent");
   assert.equal(computerSummary({ ...base, profile: claude, access: "read" }).state, "On · read only");
   assert.equal(computerSummary({ ...base, profile: claude, record: { ...record, rules: [{ class: "write", mode: "handOff" }] } }).state, "On · read only");

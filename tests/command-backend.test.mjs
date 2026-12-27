@@ -358,7 +358,7 @@ test('settings changes reach subscribers without altering their payload', async 
 test('every method is accounted for in this file', () => {
   const backend = commandBackend(recording(), stubShell());
   const known = new Set([...COMMANDS.map(c => c[0]), ...SHELL_KEYS, 'onPtyData', 'onPtyExit', 'onRoomEvent', 'onRoomRunnerChanged', 'onSessionChanged', 'onSettingsChanged', 'onThreadCatalogChanged', 'onAssistantTasksChanged',
-    'onAssistantNavigate', 'onAssistantStream', 'onFinanceChanged', 'onSkillsChanged', 'onAutoResetsChanged',
+    'onAssistantNavigate', 'onAssistantStream', 'onAssistantChanged', 'onFinanceChanged', 'onSkillsChanged', 'onAutoResetsChanged',
     'saveAttachment', 'readAttachment', 'call', 'demo', 'supports', 'quitStopsWork', 'apiModels', 'apiBalance', 'apiQuote', 'modelMetrics', 'roomBotModels', 'agentBotModels', 'roomBotBalance', 'roomPlanReset', 'ptyList', 'ptyAttach', 'ptyRename', 'onPtyRenamed', 'phone', 'roomRunnersList']);
   assert.deepEqual(Object.keys(backend).filter(k => !known.has(k)), []);
 });
@@ -382,10 +382,13 @@ test('Assistant navigation and streamed receipts preserve their conversation tar
   const received = [];
   await backend.onAssistantNavigate(event => received.push(event));
   await backend.onAssistantStream(event => received.push(event));
-  assert.deepEqual(transport.listens.map(x => x.event), ['ui-navigate', 'personal-stream']);
+  await backend.onAssistantChanged(event => received.push(event));
+  const saved = { assistantId: 'alfred', revision: 34 };
+  assert.deepEqual(transport.listens.map(x => x.event), ['ui-navigate', 'personal-stream', 'personal-changed']);
   transport.listens[0].cb(navigation);
   transport.listens[1].cb(stream);
-  assert.deepEqual(received, [navigation, stream]);
+  transport.listens[2].cb(saved);
+  assert.deepEqual(received, [navigation, stream, saved]);
 });
 
 test('simulator catalog, controls and gesture geometry use the shared phone API', async () => {

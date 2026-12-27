@@ -216,7 +216,7 @@ test('closing the add menu puts focus back where it was opened', () => {
 });
 
 test('the composer floats only on the empty landing screen', () => {
-  assert.match(source, /const landing = entries\.length === 0 && Object\.keys\(drafts\)\.length === 0;/);
+  assert.match(source, /const landing = !entries\.some\(\(entry\) => entry\.kind !== "notice" && entry\.kind !== "low"\) && Object\.keys\(drafts\)\.length === 0;/);
   assert.match(source, /landing \? " thread-landing" : ""/);
   assert.match(source, /root\.current\?\.style\.setProperty\("--composer-h", `\$\{[^`]*\}px`\)/, 'the composer height is measured live');
   const css = fs.readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8');

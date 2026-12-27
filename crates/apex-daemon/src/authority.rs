@@ -30,7 +30,7 @@ pub fn command_needs(command: &Command) -> Need {
         MonitorList {} | MonitorGet { .. } => Need::Paired,
         AssistantTasksList { .. } => Need::Paired,
         ProjectMemoryList { .. } | ProjectMemorySave { .. } | ProjectMemoryForget { .. } | ProjectMemoryStage { .. } | ProjectMemoryPromote { .. }
-        | PersonalAvatarOptions { .. } | PersonalAvatarGenerate { .. } | PersonalAvatarStatus { .. } | PersonalAvatarCancel { .. } | PersonalAvatarAsset { .. } | PersonalList {} | PersonalGet { .. } | PersonalCreate { .. } | PersonalSend { .. } | PersonalReact { .. } | PersonalApprovalOptions { .. } | PersonalDecideAlways { .. } | PersonalDecide { .. } | PersonalCancel { .. } | PersonalTaskLifecycle { .. } | PersonalTodo { .. } | PersonalArchive { .. } | PersonalReplyCancel { .. } | PersonalPause { .. } | PersonalConversationNew { .. }
+        | PersonalAvatarOptions { .. } | PersonalAvatarGenerate { .. } | PersonalAvatarStatus { .. } | PersonalAvatarCancel { .. } | PersonalAvatarAsset { .. } | PersonalList {} | PersonalGet { .. } | PersonalWorkerHealth { .. } | PersonalCreate { .. } | PersonalSend { .. } | PersonalSendChecked { .. } | PersonalReact { .. } | PersonalApprovalOptions { .. } | PersonalDecideAlways { .. } | PersonalDecide { .. } | PersonalCancel { .. } | PersonalTaskLifecycle { .. } | PersonalTodo { .. } | PersonalArchive { .. } | PersonalReplyCancel { .. } | PersonalPause { .. } | PersonalConversationNew { .. }
         | PersonalHandoffOptions { .. } | PersonalHandoffQuestion { .. } | PersonalHandoffSelect { .. } | PersonalHandoffControl { .. } | PersonalProjectDelegate { .. } | PersonalProjectDelegateUi { .. } | PersonalProjectProposeUi { .. } | PersonalScheduleCancel { .. } | PersonalWorkspaceConfigure { .. } | PersonalConfigure { .. } | PersonalPermissionSet { .. } | PersonalRuleAdd { .. } | PersonalRuleRemove { .. }
         | PersonalMemoryAdd { .. } | PersonalMemoryCorrect { .. } | PersonalMemoryForget { .. } | PersonalNoticesSeen { .. }
         | PersonalPushRegister { .. } | PersonalSendblueStatus { .. } | PersonalSendblueConfigure { .. } | PersonalSendblueTest { .. } | PersonalSendblueDisconnect { .. }
@@ -340,10 +340,10 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         ProjectMemoryStage { .. } => None,
         ProjectMemoryPromote { .. } => None,
         PersonalList {} => None,
-        PersonalGet { .. } => None,
+        PersonalGet { .. } | PersonalWorkerHealth { .. } => None,
         PersonalSteps { .. } => None,
         PersonalCreate { .. } => None,
-        PersonalSend { .. } => None,
+        PersonalSend { .. } | PersonalSendChecked { .. } => None,
         PersonalReact { .. } => None,
         PersonalApprovalOptions { .. } => None,
         PersonalDecideAlways { .. } => Raises,
@@ -623,6 +623,7 @@ pub(crate) mod tests {
             ("personal_list", true, json!({})),
             ("personal_steps", true, json!({ "assistantId": "asst-1", "eventId": "pe-1" })),
             ("personal_get", true, json!({ "assistantId": "asst-1" })),
+            ("personal_worker_health", true, json!({ "assistantId": "asst-1" })),
             ("personal_avatar_options", true, json!({"owner":{"kind":"creation","hostId":"h","draftId":"d"}})),
             ("personal_avatar_generate", true, json!({"owner":{"kind":"creation","hostId":"h","draftId":"d"},"generationId":"g","editorToken":"e","providerProfileId":"p","modelId":"m","prompt":"robot"})),
             ("personal_avatar_status", true, json!({"owner":{"kind":"creation","hostId":"h","draftId":"d"},"generationId":"g"})),
@@ -630,6 +631,7 @@ pub(crate) mod tests {
             ("personal_avatar_asset", true, json!({"assistantId":"a","assetId":"x","sha256":"hash"})),
             ("personal_create", true, json!({ "name": "A", "folder": "/tmp/a", "profile": participant })),
             ("personal_send", true, json!({ "assistantId": "asst-1", "requestId": "r1", "text": "hi" })),
+            ("personal_send_checked", true, json!({ "assistantId": "asst-1", "expectedHostId":"owner", "afterEvent":0, "requestId":"r2", "text":"hi" })),
             ("personal_handoff_options", true, json!({"assistantId":"asst-1","draftId":"d1"})),
             ("personal_handoff_question", true, json!({"assistantId":"asst-1","taskId":"t1"})),
             ("personal_handoff_select", true, json!({"assistantId":"asst-1","requestId":"r1","draftId":"d1","expectedDraftRevision":1,"slot":"workers","selection":{"workers":{"worker_ids":["null"]}}})),
