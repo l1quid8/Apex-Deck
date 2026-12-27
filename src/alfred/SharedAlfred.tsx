@@ -123,12 +123,15 @@ export function UnavailableAlfred({ collection, onOpen, onClose, phone, hasShare
   const [error, setError] = useState("");
   const owner = collection.shared;
   if (!owner) return null;
+  const waiting = collection.pendingLane();
+  const move = waiting?.transferReviews && sameAssistant(waiting.ref, owner.ref) ? waiting : undefined;
   const confirmed = collection.hosts.some(h => h.hostId === owner.ref.hostId && (h.state === "ready" || h.state === "empty"));
   return <div className="al-shared-unavailable">
     <strong>{owner.name} · {owner.hostName}</strong>
-    <span role="status">{confirmed ? "This machine no longer lists the selected assistant." : "Offline. Reconnect this machine to open the shared chat."}</span>
+    <span role="status">{move?.problem ?? (confirmed ? "This machine no longer lists the selected assistant." : "Offline. Reconnect this machine to open the shared chat.")}</span>
     <Identity owner={owner.ref} />
-    {!confirmed && <OfflineDraft key={assistantIdentityKey(owner.ref)} collection={collection} phone={phone} hasSharedItems={hasSharedItems} />}
+    {!confirmed && !move && <OfflineDraft key={assistantIdentityKey(owner.ref)} collection={collection} phone={phone} hasSharedItems={hasSharedItems} />}
+    {move?.transferReviews?.map(review => <PendingMessages key={assistantIdentityKey(review.owner)} delivery={review} offline />)}
     {!!collection.sharedDelivery?.pending.length && <PendingMessages delivery={collection.sharedDelivery} offline />}
     <button type="button" onClick={() => void collection.refresh()}>Check again</button>
     {collection.assistants.filter(row => !row.offline).map(row =>

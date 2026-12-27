@@ -141,6 +141,7 @@ export type PersonalWorkspaceConfigure = {
 /** What the ApexAgent conversation needs to show and talk to the personal assistant. */
 export type PersonalLane = {
   previousDraftKey?: string;
+  transferReviews?: import("./alfred/delivery").TransferReview[];
   requestProject?(grantId: string, request: import('./generated/protocol').RemoteProjectAction): Promise<void>;
   /** Host-qualified keys for composer drafts and attachment ownership. */
   ref?: import("./assistantIdentity.ts").AssistantRef;

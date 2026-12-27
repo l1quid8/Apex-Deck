@@ -1,5 +1,6 @@
 import { useHostConnection } from './useHostConnection';
 import { PendingMessages } from './alfred/PendingMessages';
+import { assistantIdentityKey } from './assistantIdentity.ts';
 import { cancellationPending, operationArguments } from './alfred/taskControls.ts';
 import { AlfredProvider } from './alfred/useAlfred';
 import { Rich, isRich } from './alfred/home/Home';
@@ -1055,6 +1056,13 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   const personalReplyInProgress = phoneTab && !personal?.offline && assistant?.events?.some(event =>
     event.state === 'processing' && (event.source?.kind === 'human' || event.source?.kind === 'internal'));
   const personalDraft = !selectedTaskContext && !globalReply && composerLane === PERSONAL;
+  const appendHeldText = assistant && personalDraft && !replyQuotes.length && !hasFiles && !attachedDesign && !busy && !dictating
+    ? (value: string) => {
+        setText(current => current ? `${current}\n\n${value}` : value);
+        if (!text.trim()) setDraftFallback(PERSONAL);
+        composerInput.current?.focus();
+      }
+    : undefined;
   const phoneMessage = phoneTab && personalDraft && !('command' in parseComposer(text.trim()));
   const queueCopy = personalReplyInProgress && phoneMessage && composerDestination === PERSONAL
     ? phoneQueueCopy(conversationName) : null;
@@ -1187,6 +1195,11 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     {phoneTab && assistant && personal && view === 'chat' && phoneCall && <div className="alfred-dot-call-banner-slot" ref={setPhoneCallBanner} />}
     {filterWorkspaceId && <div className="apex-agent-filter-bar" role="status"><span>Showing {filterName} only</span><button type="button" onClick={() => onClearFilter?.()}>Show all</button></div>}
     {error && <div className="apex-agent-error" role="alert">{error}</div>}
+    {view === 'chat' && personal?.transferReviews?.map(review => <details className="al-transfer-review" key={assistantIdentityKey(review.owner)}>
+      <summary>Review unsent messages from {review.hostName}</summary>
+      <p>These won’t send automatically. Add text to a draft, then reattach any files. Remove each saved copy when you’re done.</p>
+      <PendingMessages delivery={review} offline onAppend={appendHeldText} />
+    </details>)}
     {priorKey && dismissedOwner !== priorKey && typeof priorDraft === 'string' && priorDraft.trim() && <details className="assistant-prior-draft">
       <summary>Review unsent text from the previous machine</summary>
       <p>Copy anything you still want to send. Attach files again here.</p>

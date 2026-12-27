@@ -19,6 +19,9 @@ mock.method(React, 'useCallback', fn => fn);
 mock.method(React, 'useSyncExternalStore', (_, get) => get());
 register(new URL('./helpers/tsx-loader.mjs', import.meta.url), {parentURL: import.meta.url});
 const { ApexAgentAll } = await import('../src/ApexAgentAll.tsx');
+const { PendingMessages } = await import('../src/alfred/PendingMessages.tsx');
+const { assistantComposerDraftFor, setAssistantComposerField } = await import('../src/assistantComposerDrafts.ts');
+const { alfredTextDraftFor } = await import('../src/phone/alfredTextDraft.ts');
 const { HandoffTaskQuestion, PausedQuestion } = await import('../src/AssistantHandoff.tsx');
 const { PersonalAssistantsCollection } = await import('../src/usePersonalAssistants.ts');
 const { hostConnectionStore } = await import('../src/hostConnections.ts');
@@ -85,7 +88,7 @@ async function fixture(checked = true, device = 'mac') {
   const form = mount(PausedQuestion, ask);
   const input = () => find(form.render(), el => el.type === 'input').props;
   const submit = () => find(form.render(), el => el.type === 'button' && el.props.children === 'Send').props.onClick();
-  return {calls, storage, collection, retry, ask, handoff, input, submit, connect,
+  return {calls, storage, collection, assistant, retry, ask, handoff, input, submit, connect,
     disconnect:() => connection.setStatus({kind:'reconnecting'})};
 }
 
@@ -93,6 +96,40 @@ const actions = [
   ['Retry answer', f => f.retry(), retryMessageText('Original answer')],
   ['Ask', f => f.ask.onAsk('Explain step two'), 'Explain step two'],
 ];
+for (const device of ['mac','phone']) test(device + ' can recover old text into a newer draft without submitting a file path or sending', async () => {
+  const f = await fixture(true, device);
+  f.disconnect();
+  await f.collection.lane(ref).queueMessage('Earlier text\n\nAttached file: /old/private.pdf\nAttached image: C:\\old\\cat.jpg');
+  f.assistant.ownerTransfer = {phase:'restored', attempt:'move', peer:{hostId:'other',assistantId:'destination'}};
+  f.assistant.revision++;
+  f.connect();
+  await f.collection.refresh();
+  const personal = f.collection.lane(ref);
+  const draftKey = personal.draftKey;
+  const phone = device === 'phone';
+  setAssistantComposerField(draftKey,'text','Existing draft');
+  const chat = mount(ApexAgentAll, {personal, draftKey, phone, phoneTab:phone, embedded:!phone, workspaces:[], monitors:[]});
+  const review = find(chat.render(), el => el.type === 'details' && el.props.className === 'al-transfer-review');
+  assert.ok(review);
+  const pending = find(review, el => el.type === PendingMessages);
+  const controls = mount(PendingMessages, pending.props);
+  assert.ok(find(controls.render(), el => el.type === 'span' && el.props.children?.[1] === 'private.pdf, cat.jpg'));
+  const button = label => find(controls.render(), el => el.type === 'button' && el.props.children === label);
+  assert.equal(button('Retry same request'), undefined);
+  const append = button('Append to draft').props.onClick;
+  setAssistantComposerField(draftKey,'text','Newer edit');
+  append();
+  const expected = 'Newer edit\n\nEarlier text';
+  assert.equal(assistantComposerDraftFor(draftKey).fields.get('text'), expected);
+  if (phone) assert.equal(alfredTextDraftFor(draftKey).text, expected);
+  assert.equal(f.collection.lane(ref).transferReviews.length,1);
+  button('Remove…').props.onClick();
+  button('Remove from queue').props.onClick();
+  assert.equal(f.collection.lane(ref).transferReviews.length,0);
+  assert.equal(assistantComposerDraftFor(draftKey).fields.get('text'), expected);
+  assert.deepEqual(f.calls,[]);
+});
+
 for (const [name, act, text] of actions) {
   test(name + ' survives disconnect after render and sends once on its original paired machine', async () => {
     const f = await fixture();
