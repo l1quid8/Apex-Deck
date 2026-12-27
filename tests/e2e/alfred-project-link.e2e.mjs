@@ -23,18 +23,19 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     return;
   }
   if (frame.type !== 'user') return;
-  const index = /Work on sample ([01])/.exec(frame.message.content)?.[1];
+  const index = /Work on sample ([012])/.exec(frame.message.content)?.[1];
   if (!index || !line.includes('Selected evidence ' + index)) process.exit(32);
   const followUp = frame.message.content.includes('Add the tax line');
   fs.appendFileSync($MARKER, (followUp ? 'follow-up' : index) + '\\n');
   console.log('{"type":"system","subtype":"init"}');
   if (index === '1' && !followUp) return;
-  fs.writeFileSync('project-result.txt', 'result ' + index);
-  console.log('{"type":"result","subtype":"success","is_error":false,"result":"File ready","usage":{"input_tokens":10,"output_tokens":4}}');
+  if (index !== '2') fs.writeFileSync('project-result.txt', 'result ' + index);
+  const result = index === '2' ? fs.readFileSync('README.md', 'utf8').trim() : 'File ready';
+  console.log(JSON.stringify({ type:'result', subtype:'success', is_error:false, result, usage:{input_tokens:10, output_tokens:4} }));
 });
 `.replace('$NODE', process.execPath).replace('$MARKER', JSON.stringify(marker)), { mode: 0o755 });
   const h = await f.host('computer');
-  const projects = [0, 1].map(index => ({ id: 'sample-' + index, hostId: h.hostId, name: 'Sample ' + index, path: f.project('sample-' + index) }));
+  const projects = [0, 1, 2].map(index => ({ id: 'sample-' + index, hostId: h.hostId, name: 'Sample ' + index, path: f.project('sample-' + index) }));
   const panes = projects.map((p, index) => ({ id: 'room-' + index, kind: 'chat', workspaceId: p.id, title: 'Thread ' + index }));
   await h.client.call('session_save', { session: { version: 1, profiles: [f.profile], workspaces: projects, panes } });
   for (const [i, project] of projects.entries()) {
@@ -49,14 +50,14 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
   let local = await open();
   t.after(() => local.close());
   const offered = await candidates(local);
-  assert.equal(offered.length, 2);
+  assert.equal(offered.length, projects.length);
   for (const [i, project] of projects.entries()) {
     const binding = offered.find(v => v.binding.owner.workspaceId === project.id).binding;
     assert.equal(binding.threadId, panes[i].id);
     const grantId = randomUUID();
     let link = { grantId, ownerId: 'owner', assistantId: 'assistant', binding, isolated: true };
     const job = { id: 'job:' + grantId + ':e', grantId, eventId: 'e', messageId: 'm', revision: 1, request: 'Work on sample ' + i,
-      context: [{ messageId: 'm2', role: 'assistant', text: 'Selected evidence ' + i }], mode: 'isolated', snapshot: { state: 'waiting' } };
+      context: [{ messageId: 'm2', role: 'assistant', text: 'Selected evidence ' + i }], mode: i === 2 ? 'readOnly' : 'isolated', snapshot: { state: 'waiting' } };
     let connected = true, dropProposal = true, writes = 0, dropWrite = true;
     const bridge = createProjectBridge({
       read: () => link, save: row => { link = row; }, connected: () => connected, confirm: async () => 'accept', authorize: async frame => frame,
@@ -85,7 +86,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     connected = false;
     await assert.rejects(bridge.sync(link, true), /changed/);
     connected = true;
-    await assert.rejects(checkBinding(local, { ...binding, threadId: panes[1 - i].id }), /changed/);
+    await assert.rejects(checkBinding(local, { ...binding, threadId: panes[(i + 1) % projects.length].id }), /changed/);
     await assert.rejects(bridge.sync(link, true), /lost action/);
     local = await open();
     link = structuredClone(link);
@@ -123,6 +124,25 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     assert.equal(job.snapshot.threadId, ready.executionThreadId);
     assert.equal(job.snapshot.runId, ready.attempts.at(-1).runId);
     assert.equal(fs.existsSync(path.join(project.path, 'project-result.txt')), false);
+    const expected = { jobId: job.id, revision: job.revision, pending: false };
+    if (job.mode === 'readOnly') {
+      assert.equal(ready.mode, 'read_only');
+      assert.equal(job.snapshot.summary, 'base');
+      assert.equal((await bridge.sync(link, true)).review, 'Mark reviewed');
+      assert.equal(writes, 1);
+      dropWrite = true;
+      await assert.rejects(bridge.sync(link, true, expected), /lost action/);
+      local = await open();
+      link = structuredClone(link);
+      await bridge.sync(link);
+      assert.equal(job.snapshot.state, 'done');
+      assert.equal(job.snapshot.taskId, id);
+      assert.equal(job.snapshot.runId, ready.attempts[0].runId);
+      assert.equal(writes, 2);
+      assert.equal(fs.existsSync(path.join(project.path, 'project-result.txt')), false);
+      continue;
+    }
+    assert.equal((await bridge.sync(link, true, expected)).state, 'review');
     assert.match(ready.resultData.reviewDiff, /project-result.txt/);
     const done = await h.client.call('assistant_task_action', { taskId: id, owner: binding.owner, revision: ready.revision, action: 'accept' });
     assert.equal(done.status, 'done');
@@ -131,5 +151,5 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     assert.equal(job.snapshot.taskId, id);
     assert.equal(fs.readFileSync(path.join(project.path, 'project-result.txt'), 'utf8'), 'result ' + i);
   }
-  assert.equal(fs.readFileSync(marker, 'utf8'), '0\n1\nfollow-up\n');
+  assert.equal(fs.readFileSync(marker, 'utf8'), '0\n1\nfollow-up\n2\n');
 });

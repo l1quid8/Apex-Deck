@@ -566,7 +566,9 @@ async fn completing_a_review_repeats_only_changed_or_unseen_results() {
                 .unwrap();
         }
         let before = f.saved().messages;
-        assert!(before.last().unwrap().text.ends_with("\nLabel verified."));
+        let review = &before.last().unwrap().text;
+        assert!(review.contains("On your Mac, say “Mark Design reviewed”"));
+        assert!(review.ends_with("\nLabel verified."));
         snapshot["state"] = json!("done");
         snapshot["taskRevision"] = json!(3);
         if case == "changed" {
@@ -617,6 +619,7 @@ async fn project_progress_and_review_prompts_show_only_the_public_address() {
         .await
         .unwrap();
     assert!(last().contains("Show changes for link PROJECT-"));
+    assert!(!last().contains("Mark link PROJECT- reviewed"));
     assert!(last().contains("Request changes to link PROJECT-"));
     let job = f.work().await;
     let note = f.chat("phone:two", "Request changes to link PROJECT-: check it", json!({"kind":"control",

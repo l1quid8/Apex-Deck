@@ -25,6 +25,12 @@ const clean = (value, binding) => {
   }
   return result;
 };
+function reviewableReport(task) {
+  const attempt = task.attempts.at(-1);
+  return task.mode === 'read_only' && task.status === 'ready_for_review' && task.executionThreadId && attempt?.runId &&
+    attempt.finishedAtMs && attempt.reviewRevision === task.revision && present(task.result) && attempt.result === task.result &&
+    !task.resultData?.pendingApprovals?.length && !task.resultData?.pendingQuestions?.length;
+}
 export function taskStatus(task, binding) {
   let state = stages[task.status];
   if (!state) throw changed();
@@ -45,6 +51,7 @@ export function taskStatus(task, binding) {
     view.questionId = ask.request;
     view.summary = clean([first.question, ...(first.options ?? []).map(o => o.label)].join('\n'), binding);
   } else if (state === 'review' || state === 'done') {
+    if (state === 'review' && task.mode === 'read_only' && !reviewableReport(task)) return view;
     const summary = clean(task.result ?? attempt?.result, binding);
     if (summary) view.summary = summary;
   } else if (state === 'paused') view.summary = 'Open this job on the original computer to review the next step.';
@@ -55,6 +62,9 @@ function reviewAction(job, task, status, stopped) {
   const bound = { owner: task.owner, taskId: task.id, revision: task.revision };
   const act = (action, label, more = {}) => ({ cmd: 'assistant_task_action', args: { ...bound, action, ...more }, label });
   if (!job.pending && status.state === 'proposed') return act('approve', 'Approve and start', { destination: task.destination, mode: task.mode });
+  if (!job.pending && status.state === 'review' && job.mode === 'readOnly' && reviewableReport(task)) {
+    return { ...act('review', 'Mark reviewed'), report: task.result };
+  }
   if (!job.pending) return null;
   const { kind, text: raw } = job.pending.control;
   const text = present(raw) ? remoteText(raw, job.pending.id, []) : raw;
@@ -170,6 +180,7 @@ export function createProjectBridge({ read, save, connected, local, remote, auth
       return release(link, job, status, 'The local job changed. Check its latest status before responding again.');
     }
     const action = reviewAction(job, task, status, stopped);
+    if (expected && !job.pending && !action) throw changed();
     if (job.pending && !action) {
       return release(link, job, status, 'This step needs attention in the original project.');
     }
@@ -180,7 +191,7 @@ export function createProjectBridge({ read, save, connected, local, remote, auth
       : await report(link, job, status);
     if (!action) return result;
     const detail = { ...result, review: action.label, text: job.pending?.control.text ?? job.request };
-    if (!review || (!job.pending && !same(status, job.snapshot))) return detail;
+    if (!review || (!expected && action.args.action === 'review') || (!job.pending && !same(status, job.snapshot))) return detail;
     const approved = await confirm({ link, job, task, action, status });
     guard(link);
     if (approved === 'decline' && job.pending) {

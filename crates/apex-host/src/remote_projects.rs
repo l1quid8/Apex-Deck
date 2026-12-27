@@ -995,6 +995,8 @@ fn report(
                 if let Some(name) = &target {
                     if job.mode == Mode::Isolated {
                         body.push_str(&format!(" On iPhone, say “Show changes for {name}” to inspect the changes."));
+                    } else if job.snapshot.summary.is_some() {
+                        body = format!("{project} is ready. On your {computer}, say “Mark {name} reviewed” to finish.");
                     }
                     body.push_str(&format!(" Say “Request changes to {name}” with feedback."));
                 }

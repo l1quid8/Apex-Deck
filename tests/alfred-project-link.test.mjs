@@ -292,7 +292,7 @@ function projectDesktop(t, f, { seed, poll, confirm, menu, platform = 'win32' } 
   const service = installProjectService({ app, safeStorage, powerMonitor, platform, route:()=>state.host,
     projectMenu: folders?.projectMenu,
     authorize: frame => { state.authorized++; return frame; },
-    dialog:{showMessageBox:async (_win, details)=>{assert.equal(details.defaultId,0); return confirm ? confirm() : {response:state.response};}},
+    dialog:{showMessageBox:async (_win, details)=>{assert.equal(details.defaultId,0); return confirm ? confirm(details) : {response:state.response};}},
     handle:(name,run)=>calls.set(name,run), openLocal:wire(false), openPaired:(_,handlers)=>wire(true)(handlers) });
   t.after(service.shutdown);
   const win = {isDestroyed:()=>false,isFocused:()=>true};
@@ -410,6 +410,71 @@ test('a locked startup waits to inspect links until unlock and a pending removal
   const removing = await projectTray(t, { seed: { ...seed, revoking:true } });
   assert.equal(removing.folders.background(), false);
   assert.equal(removing.tray.created, 0);
+});
+
+test('the Mac can confirm the exact read-only report without ever applying it or approving a changed attempt', async t => {
+  const { f, row, item, task } = await pendingAnswer(t);
+  delete item.pending;
+  const text = 'Report '.repeat(650) + 'Only the local reviewer sees this end.';
+  Object.assign(task,{status:'ready_for_review',result:text,resultData:{},attempts:[{runId:'run',finishedAtMs:10,reviewRevision:task.revision,result:text}]});
+  item.snapshot = taskStatus(task,row.binding);
+  assert.ok(!item.snapshot.summary.includes('this end'));
+  const current = {jobId:item.id,revision:item.revision,pending:false};
+  const original = f.local.call, sent = [];
+  f.local.call = async (cmd,args) => {
+    if (cmd !== 'assistant_task_action') return original(cmd,args);
+    sent.push(args);
+    return task;
+  };
+  let prompts = 0;
+  let decide = () => 0;
+  const { invoke, state } = projectDesktop(t, f, {
+    seed:{...row,project:f.work.name,worker:f.worker.display_name,assistant:'Alfred',hostEndpointId:route.hostEndpointId,registered:true,computerId:'pc'},
+    poll:()=>({kind:'work',job:item}),
+    confirm: details => {
+      prompts++;
+      assert.deepEqual(details.buttons,['Go back','Mark reviewed']);
+      assert.ok(details.detail.includes(item.snapshot.summary));
+      assert.match(details.detail,/preview.*full report/i);
+      assert.equal(details.detail.includes('this end'),false);
+      return {response:decide()};
+    },
+  });
+  for (const patch of [
+    { result: undefined }, { result: 'different' }, { resultData: { pendingQuestions: [{}] } },
+    { resultData: { pendingApprovals: [{}] } }, { attempts: [{ ...task.attempts[0], reviewRevision: task.revision - 1 }] },
+    { attempts: [{ ...task.attempts[0], finishedAtMs:null }] }
+  ]) {
+    const status = taskStatus({ ...task, ...patch }, row.binding);
+    assert.equal(status.state,'review');
+    assert.equal(status.summary,undefined);
+  }
+  task.attempts[0].reviewRevision--;
+  await assert.rejects(invoke('review',grantId,current),/changed/);
+  task.attempts[0].reviewRevision++;
+  task.resultData.pendingApprovals = [{}];
+  await assert.rejects(invoke('review',grantId,current),/changed/);
+  delete task.resultData.pendingApprovals;
+  assert.equal(prompts,0);
+  await invoke('review',grantId,current);
+  assert.equal(prompts,1);
+  assert.equal(state.authorized,0);
+  decide = () => { task.attempts[0].runId='next'; return 1; };
+  await assert.rejects(invoke('review',grantId,current),/changed/);
+  task.attempts[0].runId='run';
+  decide = () => {
+    task.result += ' Changed.';
+    task.attempts[0].result = task.result;
+    return 1;
+  };
+  await assert.rejects(invoke('review',grantId,current),/changed/);
+  assert.equal(state.authorized,0);
+  task.result = text;
+  task.attempts[0].result = text;
+  decide = () => 1;
+  await invoke('review',grantId,current);
+  assert.equal(state.authorized,1);
+  assert.deepEqual(sent,[{taskId:task.id,owner:task.owner,revision:task.revision,action:'review'}]);
 });
 
 test('a typed Mac review cannot open a replacement proposal even on the same project', async t => {

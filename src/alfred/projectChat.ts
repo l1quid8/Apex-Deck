@@ -70,17 +70,21 @@ export function projectChat(record: PersonalAssistantRecord, text: string): Proj
   const active = book.jobs.filter(activeJob);
   const words = text.trim().replace(/^(?:(?:can|could|would) you\s+)?(?:please\s+)?/iu, '');
   const review = words.match(/^(review|show changes for)\s+([^\n]+)$/iu);
-  if (review && !words.endsWith('?')) {
-    const name = plain(review[2]);
+  const mark = words.match(/^mark\s+([^\n]+)\s+reviewed[.!]*$/iu);
+  const targetName = mark?.[1] ?? review?.[2];
+  if (targetName && !words.endsWith('?')) {
+    const name = plain(targetName);
     const grants = book.grants.filter(g => equal(name, identifier(g)) || equal(name, g.project) || equal(plain(g.project), name));
     if (grants.length > 1) return clarify('Which project do you mean? Use the link name from Settings.');
     const grant = grants[0];
     if (grant) {
       const jobs = active.filter(j => j.grantId === grant.id);
       const job = jobs[0];
-      const changes = review[1].toLowerCase() === 'show changes for';
-      if (jobs.length !== 1 || (changes ? job.pending || job.snapshot.state !== 'review'
-          : !job.pending && job.snapshot.state !== 'proposed'))
+      const changes = review?.[1].toLowerCase() === 'show changes for';
+      const ready = job && !job.pending && job.snapshot.state === 'review';
+      const available = changes ? ready && job.mode === 'isolated'
+        : (ready && job.mode === 'readOnly' && job.snapshot.summary && job.snapshot.threadId && job.snapshot.runId) || (!mark && (job?.pending || job?.snapshot.state === 'proposed'));
+      if (jobs.length !== 1 || !available)
         return clarify('There’s nothing ready to review for ' + grant.project + ' right now.');
       return {kind: changes ? 'showChanges' : 'reviewProject', grant, job};
     }

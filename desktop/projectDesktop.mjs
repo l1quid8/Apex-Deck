@@ -97,7 +97,9 @@ export function installProjectService({ app, dialog, safeStorage, powerMonitor, 
     }
     if (busy.has(id)) throw new Error('This project is already being checked.');
     const row = read(id);
+    if (!row && expected) throw changed();
     if (!row) return;
+    let prompted = false;
     const controller = new AbortController();
     const signal = AbortSignal.any([epoch.signal, controller.signal]);
     const guard = ref => {
@@ -139,11 +141,14 @@ export function installProjectService({ app, dialog, safeStorage, powerMonitor, 
           active(win, signal);
           if (!win || !expected || job.id !== expected.jobId || job.revision !== expected.revision ||
               Boolean(job.pending) !== expected.pending) throw changed();
+          const report = action.report && Buffer.byteLength(action.report) > 4000
+            ? 'Preview only. Check the full report on this computer before marking it reviewed.\n\n' + status.summary
+            : action.report ?? status.summary;
           const preview = [link.project + ' · ' + link.worker + ' · ' + link.binding.thread, link.binding.identity.real,
             job.mode === 'isolated' ? 'Isolated changes. Review and apply the result here.' : 'Read only.',
             'Requested via ' + route(link.routeId).name,
             action.args?.action === 'steer' ? 'This stops the current worker turn. Review the follow-up separately before sending it.' : '',
-            'Request\n' + link.receipt.input.originalRequest, status.summary, action.args?.text ?? action.args?.answers?.[0]?.[0],
+            'Request\n' + link.receipt.input.originalRequest, report, action.args?.text ?? action.args?.answers?.[0]?.[0],
             action.args?.action === 'steer' ? job.pending.control.text : '',
             !job.pending && job.context.length ? 'Selected messages\n' + link.receipt.input.context.filter(c => c.source === 'selectedMessage').map(q => q.role + ' · ' + q.text).join('\n') : '',
             !job.pending && link.receipt.input.context.some(c => c.source === 'ownerAttachmentReference') ? 'Attachments stay on the assistant host. Only their names are included.' : '',
@@ -152,6 +157,7 @@ export function installProjectService({ app, dialog, safeStorage, powerMonitor, 
           const choice = await dialog.showMessageBox(win, { type: 'question', buttons: ['Go back', action.label, ...(job.pending ? ['Decline response'] : [])],
             defaultId: 0, cancelId: 0, message: action.label + ' for ' + link.assistant + '?', detail: preview });
           active(win, signal);
+          prompted = true;
           return ['back','accept','decline'][choice.response];
         },
       });
@@ -169,6 +175,7 @@ export function installProjectService({ app, dialog, safeStorage, powerMonitor, 
       }
       if (win) throw error;
     } finally { if (busy.get(id)?.pending === pending) busy.delete(id); }
+    if (expected && !prompted) throw changed();
   }
   function closeRow(id) {
     busy.get(id)?.controller.abort();

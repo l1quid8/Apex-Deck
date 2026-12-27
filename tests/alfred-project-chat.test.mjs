@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { draftTurn, editDraft, draftProblem } from '../src/alfred/draftTurn.ts';
 import { chatWork } from '../src/alfred/chatWork.ts';
 import { projectChat } from '../src/alfred/projectChat.ts';
 
@@ -111,4 +112,26 @@ test('typed review and show changes select only the exact current project and st
   assert.equal(chatWork(chat([ready]), 'Review Quartz QA').kind, 'clarify');
   const other = {...grant, id:'bbbbcccc-2222-3333'};
   assert.equal(chatWork(chat([proposed],[grant, other]), 'Review Quartz QA').kind, 'clarify');
+});
+
+test('mark reviewed is only a local review of this read-only result and cannot reuse a stale draft', () => {
+  const ready = {...job, mode:'readOnly', snapshot:{state:'review',taskId:'task',threadId:'thread',runId:'run1',taskRevision:5,summary:'42'}};
+  const row = chat([ready]);
+  const mark = 'Mark Quartz QA reviewed';
+  for (const text of ['Review Quartz QA',mark,'Please mark link 0123ABCD reviewed.']) {
+    assert.deepEqual(chatWork(row,text), {kind:'reviewProject',grant,job:ready});
+    const turn = draftTurn({assistant:row}, false);
+    const edit = editDraft(null,turn,'',text);
+    assert.equal(draftProblem(edit, turn, text, undefined, text),undefined);
+    for (const next of [{revision:5}, {pending:true}, {snapshot:{...ready.snapshot,runId:'run2'}}]) {
+      const changed = draftTurn({assistant:chat([{...ready,...next}])},false);
+      assert.match(draftProblem(edit, changed, text, undefined, text),/retype/);
+    }
+  }
+  for (const change of [{pending:true},{mode:'isolated'},{snapshot:{state:'done'}},{snapshot:{state:'proposed'}},
+    {snapshot:{...ready.snapshot,summary:undefined}},{snapshot:{...ready.snapshot,runId:undefined}}])
+    assert.equal(submit(mark,chat([{...ready,...change}])).kind,'clarify');
+  assert.equal(submit(mark,chat([ready],[grant,{...grant,id:'other'}])).kind,'clarify');
+  for (const text of ['Mark Quartz QA reviewed?', 'Should I mark Quartz QA reviewed?', '“Mark Quartz QA reviewed”', 'I reviewed Quartz QA'])
+    assert.equal(submit(text,row),undefined);
 });
