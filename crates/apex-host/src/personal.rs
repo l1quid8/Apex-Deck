@@ -63,6 +63,22 @@ pub struct PersonalDocument {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+impl PersonalDocument {
+    const WORK_VIEWS: [&'static str; 4] = [
+        "delegatedWork", "deletedDelegatedTasks", "purgedDelegatedTaskIds", "taskLifecycleSnapshotRevision",
+    ];
+
+    pub(crate) fn has_work_views(&self) -> bool {
+        self.assistants.iter().any(|a| Self::WORK_VIEWS.iter().any(|key| a.extra.contains_key(*key)))
+    }
+
+    pub(crate) fn clear_work_views(&mut self) {
+        for assistant in &mut self.assistants {
+            for key in Self::WORK_VIEWS { assistant.extra.remove(key); }
+        }
+    }
+}
+
 #[derive(schemars::JsonSchema, Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Counters {
@@ -1472,25 +1488,12 @@ impl crate::Host {
         let mut doc = self.store().personal()?.unwrap_or_default();
         crate::owner_transfer::annotate(&mut doc)?;
         let mut assistants = doc.assistants;
-        let mut tasks = self.assistant_tasks.list(None).map_err(|error|error.to_string())?;
-        // This polled lifecycle list carries the same summary data as
-        // assistant_tasks_list without include_diffs. Keep patches in the
-        // authoritative task ledger for explicit review and restoration.
-        for task in &mut tasks {
-            if let Some(data) = task.result_data.as_mut().and_then(serde_json::Value::as_object_mut) {
-                data.remove("diff");
-                data.remove("reviewDiff");
-            }
-        }
-        for assistant in &mut assistants {
-            let deleted: Vec<_> = tasks.iter().filter(|task|task.lineage.as_ref().is_some_and(|lineage|lineage.assistant.assistant_id==assistant.id && lineage.assistant.host_id==assistant.host_id) && task.result_data.as_ref().is_some_and(|data|data["deletedAtMs"].is_number())).collect();
-            // Derived from the authoritative ledger, including projects no longer
-            // assigned. Never save a second copy of execution authority here.
-            let purged=self.assistant_tasks.purged_for_assistant(&crate::personal_workspace::AssistantRef{host_id:assistant.host_id.clone(),assistant_id:assistant.id.clone()});
-            if !deleted.is_empty() || !purged.is_empty() || assistant.extra.contains_key("taskLifecycleRevision") { assistant.extra.insert("taskLifecycleSnapshotRevision".into(),serde_json::json!(self.assistant_tasks.snapshot_revision())); }
-            if deleted.is_empty() { assistant.extra.remove("deletedDelegatedTasks"); } else { assistant.extra.insert("deletedDelegatedTasks".into(), serde_json::to_value(deleted).map_err(|error|error.to_string())?); }
-            if purged.is_empty() { assistant.extra.remove("purgedDelegatedTaskIds"); } else { assistant.extra.insert("purgedDelegatedTaskIds".into(),serde_json::json!(purged)); }
-        }
+        let mut active = self.checkout_owners();
+        let runs = self.assistant_runs.lock().unwrap();
+        active.extend(runs.iter().filter(|(_, run)| !run.finished.load(std::sync::atomic::Ordering::SeqCst))
+            .map(|(id, _)| id.clone()));
+        drop(runs);
+        self.assistant_tasks.attach_personal_work(&mut assistants, self.local_host_id().ok().as_deref(), &active)?;
         Ok(assistants)
     }
 
@@ -1806,7 +1809,7 @@ pub(crate) mod tests {
         drop(host); let _=std::fs::remove_dir_all(root);
     }
 
-    fn delivery_machine(label: &str) -> (std::sync::Arc<crate::Host>, std::path::PathBuf, String) {
+    pub(crate) fn delivery_machine(label: &str) -> (std::sync::Arc<crate::Host>, std::path::PathBuf, String) {
         let root = std::env::temp_dir().join(format!("assistant-{label}-{}-{}", std::process::id(), now()));
         let host = crate::Host::new(crate::HostPaths { data: root.clone(), downloads: None }, tokio::runtime::Handle::current());
         std::fs::write(root.join("host-id"), "original").unwrap();

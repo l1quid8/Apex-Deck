@@ -4,6 +4,7 @@
 //! small, serialized updates and cannot be overwritten by a stale UI session.
 
 mod conversation_progress;
+mod personal_links;
 pub use conversation_progress::{TaskConversationProgress, TaskConversationEvent};
 
 use crate::authority_file::VersionedDocument;
@@ -31,6 +32,17 @@ pub struct TaskDestination {
     pub new_thread: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_thread_title: Option<String>,
+}
+
+impl TaskDestination {
+    pub(crate) fn validate_thread_title(&self) -> Result<(), String> {
+        let Some(title) = self.new_thread_title.as_deref() else { return Ok(()) };
+        if !self.new_thread { return Err("A saved destination cannot have a new-thread title.".into()); }
+        if title.trim().is_empty() || title.len() > 200 || title.chars().any(char::is_control) {
+            return Err("Give the new thread a short, single-line title.".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,6 +248,14 @@ pub struct AssistantTask {
     pub legacy: Option<crate::legacy_import::LegacyMarker>,
 }
 
+impl AssistantTask {
+    pub(crate) fn new_thread_title(&self) -> Option<String> {
+        let destination = self.destination.as_ref()?;
+        destination.validate_thread_title().ok()?;
+        Some(destination.new_thread_title.as_deref()?.trim().to_owned())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskOrigin {
@@ -256,6 +276,23 @@ pub struct ExecutionEntry {
 impl ExecutionEntry {
     pub fn is_tombstoned(&self) -> bool {
         self.tombstoned_at_ms.is_some()
+    }
+
+    pub(crate) fn matches_task(&self, task: &AssistantTask, thread: &str) -> bool {
+        !self.is_tombstoned() && self.thread_id == thread
+            && self.task_id == task.id && self.mode == task.mode
+            && task.execution_thread_id.as_deref() == Some(thread)
+            && self.workspace_id == task.workspace_id && self.workspace_id == task.owner.workspace_id
+    }
+
+    pub(crate) fn matches_room(&self, task: &AssistantTask, thread: &str, cwd: Option<&str>) -> bool {
+        let Some(cwd) = cwd else { return false };
+        let path = task.result_data.as_ref().and_then(|data| data["executionPath"].as_str());
+        self.matches_task(task, thread) && task.legacy.is_none() && Path::new(&task.owner.cwd).is_absolute()
+            && match self.mode {
+                TaskMode::Isolated => path == Some(cwd) && cwd != task.owner.cwd && Path::new(cwd).is_absolute(),
+                TaskMode::ReadOnly | TaskMode::InPlace => cwd == task.owner.cwd && path.is_none_or(|p| p == cwd),
+            }
     }
 }
 
@@ -506,10 +543,6 @@ impl AssistantTasks {
             entry.tombstoned_at_ms.get_or_insert(now_ms());
         }
         save_mutation(&self.inner, &mut document, before)
-    }
-
-    pub(crate) fn purged_for_assistant(&self, assistant: &crate::personal_workspace::AssistantRef) -> Vec<String> {
-        self.inner.document.lock().unwrap().purged_tasks.iter().filter(|(_,lineage)|&lineage.assistant==assistant).map(|(id,_)|id.clone()).collect()
     }
 
     /// Keep the source revision stable until a notebook snapshot/receipt is durable.
@@ -1409,6 +1442,13 @@ impl AssistantTasks {
             .cloned())
     }
 
+    pub(crate) fn for_execution_room<T>(&self, thread: &str, cwd: Option<&str>, select: impl FnOnce(&AssistantTask) -> T) -> Option<T> {
+        let document = self.inner.document.lock().unwrap();
+        let entry = document.executions.get(thread)?;
+        let task = document.tasks.get(&entry.task_id)?;
+        entry.matches_room(task, thread, cwd).then(|| select(task))
+    }
+
     pub fn list_executions(&self, workspace_id: Option<&str>) -> Vec<ExecutionEntry> {
         self.inner
             .document
@@ -1573,6 +1613,26 @@ pub(crate) const DELETED_TASK: &str = "Restore this deleted task before acting."
 
 pub(crate) fn is_deleted(task: &AssistantTask) -> bool {
     task.result_data.as_ref().is_some_and(|data| data["deletedAtMs"].is_number())
+}
+
+pub(crate) fn can_stop(task: &AssistantTask) -> bool {
+    !is_deleted(task)
+        && matches!(task.status, TaskStatus::Proposed | TaskStatus::Queued | TaskStatus::Running | TaskStatus::NeedsYou)
+        && task.control.desired_state != DesiredState::Cancelled
+}
+
+pub(crate) fn can_remove(task: &AssistantTask, active: bool) -> bool {
+    !active && !is_deleted(task) && ensure_purge_settled(task).is_ok()
+}
+
+pub(crate) fn owned_by_assistant(task: &AssistantTask, assistant_id: &str, host_id: &str) -> bool {
+    task.legacy.is_none()
+        && task.workspace_id == task.owner.workspace_id
+        && (task.owner.host_id == "local" || task.owner.host_id == host_id)
+        && task.lineage.as_ref().is_some_and(|lineage| {
+            lineage.assistant.assistant_id == assistant_id && lineage.assistant.host_id == host_id
+                && lineage.project.host_id == host_id && lineage.project.workspace_id == task.workspace_id
+        })
 }
 
 fn check_owner_revision(
@@ -2034,6 +2094,7 @@ mod tests {
         let selected=make("selected");let untouched=make("untouched");
         for data in [serde_json::json!({"leaseHeld":true}),serde_json::json!({"leaseHeld":false})] {
             let task=store.set_result_data(&selected.id,store.get(&selected.id).unwrap().unwrap().revision,&owner(),Some(data.clone())).unwrap();
+            assert_eq!(can_remove(&task, false), data["leaseHeld"] == false);
             if data["leaseHeld"]==true { assert!(store.purge_exact(&[(task.id.clone(),task.revision,owner())],None).is_err()); }
         }
         let selected=store.get(&selected.id).unwrap().unwrap();
@@ -2055,9 +2116,10 @@ mod tests {
         let task=store.transition(&task.id,task.revision,&owner(),TaskStatus::Cancelled,None).unwrap();
         {let mut doc=store.inner.document.lock().unwrap();let saved=doc.tasks.get_mut(&task.id).unwrap();saved.mode=TaskMode::Isolated;saved.status=TaskStatus::Interrupted;saved.result_data=Some(serde_json::json!({"integrationPlan":{},"applyJournal":"pending.json"}));}
         assert!(store.purge_exact(&[(task.id.clone(),task.revision,owner())],None).unwrap_err().message.contains("integration"));
+        assert!(!can_remove(&store.get(&task.id).unwrap().unwrap(), false));
         {let mut doc=store.inner.document.lock().unwrap();let saved=doc.tasks.get_mut(&task.id).unwrap();saved.result_data=None;saved.attempts.push(TaskAttempt{result:None,number:1,run_id:"live".into(),status:TaskStatus::Running,started_at_ms:1,finished_at_ms:None,review_revision:None,usage:None});}
         assert!(store.purge_exact(&[(task.id.clone(),task.revision,owner())],None).is_err());
-        assert!(store.get(&task.id).unwrap().is_some());
+        assert!(!can_remove(&store.get(&task.id).unwrap().unwrap(), false));
     }
 
     fn folder() -> PathBuf {

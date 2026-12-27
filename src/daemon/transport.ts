@@ -44,6 +44,10 @@ export function daemonTransport(client: Pick<DaemonClient, "call" | "on"> & Part
         throw new Error("Reconnect to the machine that owns this task and refresh its approval.");
       if (cmd === "personal_project_request" && client.hasCapability?.("alfred_remote_projects_v1") !== true)
         throw new Error("Connect to an updated, paired host with full access to request project work.");
+      if ((cmd === "personal_handoff_control" || cmd === "personal_task_lifecycle") && args?.expectedHostId !== undefined &&
+          (!args.expectedHostId || client.hasCapability?.("alfred_worker_threads_v1") !== true ||
+            (cmd === "personal_task_lifecycle" && client.hasCapability?.("assistant_task_lifecycle_v1") !== true)))
+        throw new RequestNotSent("Reconnect to the updated machine that owns this conversation before changing the work.");
       if (cmd.startsWith("personal_handoff_") && client.hasCapability?.("assistant_conversation_handoff_v1") !== true)
         throw new Error("Update the assistant machine's service to use conversational handoffs.");
       if (cmd.startsWith("personal_avatar_") && client.hasCapability?.("assistant_avatar_generation_v1") !== true)

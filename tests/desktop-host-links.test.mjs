@@ -129,14 +129,19 @@ test('task responses, moves and setup require the live full pairing, verified ho
   const { needsAttestation } = await import('../desktop/provenance.mjs');
   const { verifiedLink, checkWelcome, usesPairedAlfred } = await import('../desktop/hostIdentity.mjs');
   const remote = { id: 'home', transport: 'paired', tier: 'full', hostEndpointId: 'peer-1', daemonHostId: 'host' };
-  const welcome = { protocol: 1, host_id: 'host', capabilities: ['alfred_task_controls_v1','alfred_reply_stop_v1','alfred_chat_work_v1','alfred_owner_transfer_v1','alfred_return_preview_v1','assistant_workspace_v4','alfred_paired_setup_v1'], access: { tier: 'full' } };
+  const welcome = { protocol: 1, host_id: 'host', capabilities: ['alfred_task_controls_v1','alfred_reply_stop_v1','alfred_chat_work_v1','alfred_owner_transfer_v1','alfred_return_preview_v1','assistant_workspace_v4','alfred_paired_setup_v1','alfred_worker_threads_v1','assistant_task_lifecycle_v1','assistant_conversation_handoff_v1'], access: { tier: 'full' } };
   const create = { id: 6, cmd: 'personal_create', args: { expectedHostId: 'host', workspaceVersion: 4, name: 'Alfred' } };
   const inspect = { id: 7, cmd: 'personal_transfer', args: { expectedHostId: 'host', request: { step: 'inspect' } } };
   const stage = (extra = {}) => ({ ...inspect, id: 8, args: { ...inspect.args, request: { step: 'stage', approval: {
     route: { destinationHostId: 'host', destinationEndpointId: 'peer-1', ...extra }
   } } } });
+  const common = { expectedHostId:'host', assistantId:'a', expectedRevision:3 };
+  const stopWork = { id:9, cmd:'personal_handoff_control', args:{...common, action:'stop', requestId:'r', taskId:'t', expectedTaskRevision:4} };
+  const removeWork = { id:10, cmd:'personal_task_lifecycle', args:{...common, action:'delete', task:{source:'delegated', taskId:'t', revision:4}} };
+  const restoreWork = { ...removeWork, id:11, args:{...removeWork.args, action:'restore'} };
+  const workActions = [stopWork, removeWork, restoreWork];
   const setup = [create, inspect, stage()];
-  for (const {cmd} of setup) {
+  for (const {cmd} of [...setup, ...workActions]) {
     assert.ok(usesPairedAlfred(cmd), cmd);
     assert.ok(needsAttestation(cmd, false), cmd);
   }
@@ -170,9 +175,9 @@ test('task responses, moves and setup require the live full pairing, verified ho
     assert.equal(trySend(gen), false);
     assert.equal(trySend(gen,stop), false);
     assert.equal(trySend(gen,chat), false);
-    for (const frame of setup) assert.equal(trySend(gen,frame), false);
+    for (const frame of [...setup, ...workActions]) assert.equal(trySend(gen,frame), false);
   }
-  for (const [missing, frames] of [['alfred_paired_setup_v1', setup], ['assistant_workspace_v4', [create]], ['alfred_owner_transfer_v1', [inspect, stage()]], ['alfred_return_preview_v1', [inspect, stage()]]]) {
+  for (const [missing, frames] of [['alfred_worker_threads_v1',workActions], ['assistant_task_lifecycle_v1',[removeWork,restoreWork]], ['assistant_conversation_handoff_v1',[stopWork]], ['alfred_paired_setup_v1', setup], ['assistant_workspace_v4', [create]], ['alfred_owner_transfer_v1', [inspect, stage()]], ['alfred_return_preview_v1', [inspect, stage()]]]) {
     const gen = await connect();
     handshake({ ...welcome, capabilities: welcome.capabilities.filter(name => name !== missing) });
     for (const frame of frames) assert.equal(trySend(gen, frame), false);
@@ -201,9 +206,18 @@ test('task responses, moves and setup require the live full pairing, verified ho
     assert.equal(trySend(gen, cancel, { ...remote, ...changed }), false);
     assert.equal(trySend(gen, stop, { ...remote, ...changed }), false);
     assert.equal(trySend(gen, chat, { ...remote, ...changed }), false);
-    for (const frame of setup) assert.equal(trySend(gen, frame, { ...remote, ...changed }), false);
+    for (const frame of [...setup,...workActions]) assert.equal(trySend(gen, frame, { ...remote, ...changed }), false);
   }
-  for (const frame of setup) {
+  for (const extra of [{ action:'retry' }, { action:'continue' }, { confirmation:{} }, { requestId:'' }, { expectedTaskRevision:-1 }]) {
+    assert.equal(trySend(gen, {...stopWork, args:{...stopWork.args,...extra}}),false);
+  }
+  for (const extra of [{ action:'empty' }, { tasks:[removeWork.args.task] }, { expectedDeleted:['t'] },
+    { task:{...removeWork.args.task,source:'personal'} }, { task:{...removeWork.args.task,revision:undefined} }]) {
+    assert.equal(trySend(gen, {...removeWork, args:{...removeWork.args,...extra}}),false);
+  }
+  for (const frame of [...setup, ...workActions]) {
+    if (workActions.includes(frame)) for (const extra of [{expectedRevision:undefined},{assistantId:' '}])
+      assert.equal(trySend(gen,{...frame,args:{...frame.args,...extra}}),false);
     assert.equal(trySend(old, frame), false);
     assert.equal(trySend(gen, { ...frame, args: { ...frame.args, expectedHostId: 'another' } }), false);
   }
@@ -217,8 +231,8 @@ test('task responses, moves and setup require the live full pairing, verified ho
   assert.equal(trySend(gen, cancel), true);
   assert.equal(trySend(gen, stop), true);
   assert.equal(trySend(gen, chat), true);
-  for (const frame of setup) assert.equal(trySend(gen, frame), true);
+  for (const frame of [...setup,...workActions]) assert.equal(trySend(gen, frame), true);
   pool.close(1, 'home', gen);
   assert.equal(trySend(gen, cancel), false);
-  assert.deepEqual(sent, [answer, cancel, stop, chat, ...setup]);
+  assert.deepEqual(sent, [answer, cancel, stop, chat, ...setup, ...workActions]);
 });

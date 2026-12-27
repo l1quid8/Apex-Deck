@@ -1,6 +1,8 @@
 import { validHost } from './hosts.mjs';
 
 const pairedAlfredCommands = new Map([
+  ['personal_handoff_control', 'assistant_conversation_handoff_v1'],
+  ['personal_task_lifecycle', 'assistant_task_lifecycle_v1'],
   ['personal_chat_reply_checked', 'alfred_chat_work_v1'],
   ['personal_decide_checked', 'alfred_task_controls_v1'],
   ['personal_cancel_checked', 'alfred_task_controls_v1'],
@@ -12,6 +14,22 @@ const pairedAlfredCommands = new Map([
   ['personal_project_request', 'alfred_remote_projects_v1'],
 ]);
 export const usesPairedAlfred = cmd => pairedAlfredCommands.has(cmd);
+
+const revision = value => Number.isSafeInteger(value) && value >= 0;
+const identifier = value => typeof value === 'string' && !!value.trim();
+function pairedWorkAction({ cmd, args }) {
+  if (!identifier(args.assistantId) || !revision(args.expectedRevision)) return false;
+  const common = ['expectedHostId', 'assistantId', 'expectedRevision', 'action'];
+  if (cmd === 'personal_handoff_control') {
+    const fields = [...common, 'requestId', 'taskId', 'expectedTaskRevision'];
+    return args.action === 'stop' && identifier(args.requestId) && identifier(args.taskId)
+      && revision(args.expectedTaskRevision) && Object.keys(args).every(key => fields.includes(key));
+  }
+  const task = args.task;
+  return ['delete', 'restore'].includes(args.action) && task?.source === 'delegated'
+    && identifier(task.taskId) && revision(task.revision) && Object.keys(task).every(key => ['source', 'taskId', 'revision'].includes(key))
+    && Object.keys(args).every(key => key === 'task' || common.includes(key));
+}
 
 export function checkWelcome(expectedId, welcome) {
   if (!welcome || welcome.protocol !== 1) throw new Error('The host protocol is incompatible.');
@@ -72,6 +90,8 @@ export async function verifiedLink({ open, handlers, accept, remote }) {
         || (frame.cmd === 'personal_reply_cancel' && (typeof frame.args.expectedRequestId !== 'string' || !frame.args.expectedRequestId))
         || current.daemonHostId !== pairedId || current.hostEndpointId !== endpoint
         || (frame.cmd === 'personal_send_checked' ? !chatAccess || current.tier === 'read_only' : !fullAccess || current.tier !== 'full')) return false;
+      if ((frame.cmd === 'personal_handoff_control' || frame.cmd === 'personal_task_lifecycle')
+          && (!pairedCapabilities.has('alfred_worker_threads_v1') || !pairedWorkAction(frame))) return false;
       if (frame.cmd === 'personal_create' || frame.cmd === 'personal_transfer') {
         if (!pairedCapabilities.has('alfred_paired_setup_v1')) return false;
         if (frame.cmd === 'personal_create' && frame.args.workspaceVersion !== 4) return false;

@@ -2,10 +2,13 @@
 //!
 //! This service intentionally writes only the task and conversation ledgers;
 //! session snapshots remain owned by the chat host.
+mod worker_threads;
+
 use crate::{
     assistant_conversation::{
         self, ConversationEvidence, ConversationRequest, ConversationStatus, ThreadChoice,
     },
+    assistant_delegation::same_project_path as same_project_folder,
     assistant_git,
     assistant_tasks::{
         AssistantTask, HumanRequest, TaskDestination, TaskMode, TaskOutcome, TaskOwner, TaskStatus,
@@ -126,6 +129,7 @@ pub struct AssistantActionInput {
 }
 
 pub(crate) struct AssistantRun {
+    recipients: Vec<ParticipantId>,
     pub stop: Arc<AtomicBool>,
     pub stop_tx: watch::Sender<bool>,
     pub done: Arc<Notify>,
@@ -147,6 +151,7 @@ impl AssistantRun {
     pub(crate) fn new() -> Self {
         let (stop_tx, _) = watch::channel(false);
         Self {
+            recipients: vec![],
             stop: Arc::new(AtomicBool::new(false)),
             stop_tx,
             done: Arc::new(Notify::new()),
@@ -260,6 +265,9 @@ impl Host {
             return Err("Read-only tasks cannot run verification commands. Choose an editing mode to run checks.".into());
         }
         verify_task_workers(&input.new_worker_profiles)?;
+        if let Some(destination) = input.destination.as_ref() {
+            destination.validate_thread_title()?;
+        }
         let owner = TaskOwner {
             workspace_id: input.workspace_id.clone(),
             cwd: input.cwd.clone(),
@@ -415,6 +423,9 @@ impl Host {
                                 }
                                 if let Some(child) = task.execution_thread_id.as_deref() {
                                     response["pane"]["id"] = json!(child);
+                                    if let Ok(meta) = self.store().chat_meta(child) {
+                                        response["pane"]["title"] = json!(execution_title(&task, meta.as_ref()));
+                                    }
                                 }
                                 if let Some(path) = task
                                     .result_data
@@ -586,7 +597,8 @@ impl Host {
                     thread_id: (!new_thread).then_some(thread_id.clone()),
                     workers: workers.clone(),
                     new_thread,
-                    new_thread_title: None,
+                    new_thread_title: input.destination.as_ref().filter(|d| new_thread && d.new_thread)
+                        .and_then(|d| d.new_thread_title.clone()),
                 };
                 let mut task = self
                     .assistant_tasks
@@ -668,7 +680,7 @@ impl Host {
                 } else {
                     owner.cwd.clone()
                 };
-                let pane = json!({"id":child_id,"workspaceId":owner.workspace_id,"kind":"chat","title":format!("Assistant task {}",task.id),"participants":pane_participants,"options":pane_options,"started":false,"assistantTaskId":task.id,"hostId":owner.host_id,"executionPath":pane_path});
+                let pane = json!({"id":child_id,"workspaceId":owner.workspace_id,"kind":"chat","title":execution_title(&task, None),"participants":pane_participants,"options":pane_options,"started":false,"assistantTaskId":task.id,"hostId":owner.host_id,"executionPath":pane_path});
                 json!({"message":message,"task":task,"taskMonitor":task_monitor(Some(&task)),"pane":pane})
             }
         };
@@ -749,7 +761,10 @@ impl Host {
             return child_id;
         }
         let Ok(maintenance) = self.maintenance.enter() else { return child_id; };
-        let run = Arc::new(AssistantRun::new());
+        let run = Arc::new(AssistantRun {
+            recipients: workers.iter().map(ParticipantId::new).collect(),
+            ..AssistantRun::new()
+        });
         {
             use std::collections::hash_map::Entry;
             let mut runs = self.assistant_runs.lock().unwrap();
@@ -911,93 +926,7 @@ impl Host {
             .assistant_tasks
             .set_result_data(&task.id, task.revision, owner, Some(baseline_data.clone()))
             .map_err(|e| e.to_string())?;
-        let already_bound = task.execution_thread_id.as_deref() == Some(child_id.as_str());
-        if task
-            .execution_thread_id
-            .as_ref()
-            .is_some_and(|bound| bound != &child_id)
-        {
-            return Err("This task is already bound to another execution thread.".into());
-        }
-        if self
-            .assistant_tasks
-            .execution(&child_id)
-            .map_err(|e| e.to_string())?
-            .is_some_and(|entry| entry.is_tombstoned())
-        {
-            return Err("This execution chat was deleted and cannot be reused.".into());
-        }
-        let restored_child = if already_bound {
-            self.store().room(&child_id)?
-        } else {
-            None
-        };
-        if restored_child
-            .as_ref()
-            .is_some_and(|saved| saved.cwd.as_deref() != Some(owner.cwd.as_str()))
-        {
-            return Err("Saved execution chat belongs to a different project.".into());
-        }
-        let (child_snapshot, new_room) = if let Some(saved) = restored_child {
-            (Some(saved.snapshot), None)
-        } else if already_bound && is_new_thread {
-            let profile_ids: std::collections::HashSet<_> = profiles
-                .iter()
-                .map(|profile| profile.id.to_string())
-                .collect();
-            let worker_ids: std::collections::HashSet<_> = workers.iter().cloned().collect();
-            if profiles.is_empty() || profile_ids != worker_ids {
-                return Err(
-                    "A new execution chat needs an explicitly selected profile for each worker."
-                        .into(),
-                );
-            }
-            let options = apex_core::RoomOptions {
-                policy: apex_core::TurnPolicy::RoundRobin,
-                max_bot_hops: Some(0),
-                ..Default::default()
-            };
-            (None, Some((profiles, options)))
-        } else if already_bound {
-            return Err("The saved execution chat for this task is missing.".into());
-        } else if let Some(parent) = &parent {
-            let parent_snapshot = parent.checkpoint.lock().unwrap().snapshot.clone();
-            let mut child_snapshot = brief_only_fork(&parent_snapshot);
-            child_snapshot
-                .participants
-                .retain(|p| workers.contains(&p.id.to_string()));
-            enforce_task_access(&task, &mut child_snapshot.participants);
-            if child_snapshot.participants.is_empty() {
-                return Err("No selected worker is available in the saved thread.".into());
-            }
-            if self.store().room(&child_id)?.is_none() {
-                self.room_import(
-                    child_id.clone(),
-                    child_snapshot.clone(),
-                    Some(owner.cwd.clone()),
-                    false,
-                )?;
-            }
-            (Some(child_snapshot), None)
-        } else {
-            let profile_ids: std::collections::HashSet<_> = profiles
-                .iter()
-                .map(|profile| profile.id.to_string())
-                .collect();
-            let worker_ids: std::collections::HashSet<_> = workers.iter().cloned().collect();
-            if profiles.is_empty() || profile_ids != worker_ids {
-                return Err(
-                    "A new execution chat needs an explicitly selected profile for each worker."
-                        .into(),
-                );
-            }
-            let options = apex_core::RoomOptions {
-                policy: apex_core::TurnPolicy::RoundRobin,
-                max_bot_hops: Some(0),
-                ..Default::default()
-            };
-            (None, Some((profiles, options)))
-        };
+        let child = self.execution_room_plan(&task, &child_id, &owner.cwd, parent.as_ref(), &workers, profiles)?;
         // Opening the rooms takes time; keep what was saved meanwhile.
         #[cfg(test)]
         dispatch_step(self.data_dir(), "bind");
@@ -1016,22 +945,7 @@ impl Host {
                 Some(baseline_data),
             )
             .map_err(|e| e.to_string())?;
-        if let Some(mut snapshot) = child_snapshot {
-            enforce_task_access(&task, &mut snapshot.participants);
-            verify_read_only_workers(input.mode, &snapshot.participants)?;
-            self.room_create(
-                child_id.clone(),
-                snapshot.participants.clone(),
-                snapshot.options,
-                Some(owner.cwd.clone()),
-            )?;
-        }
-        if let Some((mut profiles, options)) = new_room {
-            enforce_task_access(&task, &mut profiles);
-            verify_read_only_workers(input.mode, &profiles)?;
-            self.room_create(child_id.clone(), profiles, options, Some(owner.cwd.clone()))?;
-            self.name_new_task_thread(&task, &child_id)?;
-        }
+        self.open_execution_room(&task, &child_id, &owner.cwd, child)?;
         let design_files = self.design_worker_files(&task, &child_id)?;
         #[cfg(test)]
         dispatch_step(self.data_dir(), "begin");
@@ -1113,7 +1027,9 @@ impl Host {
         startup_data["checks"] = json!(input.checks);
         startup_data["workerProfiles"] =
             serde_json::to_value(&profiles).map_err(|e| e.to_string())?;
-        startup_data["executionPath"] = json!(owner.cwd);
+        if task.execution_thread_id.is_none() {
+            startup_data["executionPath"] = json!(owner.cwd);
+        }
         startup_data["baselineSnapshot"] =
             serde_json::to_value(&baseline).map_err(|e| e.to_string())?;
         startup_data["leaseHeld"] = json!(false);
@@ -1161,7 +1077,9 @@ impl Host {
                 data["baselineSnapshot"] =
                     serde_json::to_value(&baseline).map_err(|e| e.to_string())?;
                 data["checks"] = json!(input.checks);
-                data["executionPath"] = json!(owner.cwd);
+                if task.execution_thread_id.is_none() {
+                    data["executionPath"] = json!(owner.cwd);
+                }
                 data["leaseHeld"] = json!(false);
                 let handed_out = task.lineage.is_some();
                 if handed_out {
@@ -1218,39 +1136,7 @@ impl Host {
                 .map_err(|e| e.to_string())?;
         }
         task = self.fresh_queued_task(&task.id)?;
-        let parent_thread = parent
-            .as_ref()
-            .map(|room| room.checkpoint.lock().unwrap().snapshot.clone());
-        let (participants, options) = if let Some(snapshot) = parent_thread {
-            let mut fork = brief_only_fork(&snapshot);
-            fork.participants
-                .retain(|profile| workers.contains(&profile.id.to_string()));
-            enforce_task_access(&task, &mut fork.participants);
-            if fork.participants.is_empty() {
-                return Err("No selected worker is available in the destination chat.".into());
-            }
-            if self.store().room(&child_id)?.is_none() {
-                self.room_import(
-                    child_id.clone(),
-                    fork.clone(),
-                    Some(worktree.clone()),
-                    false,
-                )?;
-            }
-            (fork.participants, fork.options)
-        } else {
-            if selected_profiles.is_empty() {
-                return Err(
-                    "Choose at least one worker before starting isolated execution.".into(),
-                );
-            }
-            let options = apex_core::RoomOptions {
-                policy: apex_core::TurnPolicy::RoundRobin,
-                max_bot_hops: Some(0),
-                ..Default::default()
-            };
-            (selected_profiles, options)
-        };
+        let child = self.execution_room_plan(&task, &child_id, &worktree, parent.as_ref(), &workers, selected_profiles)?;
         // Opening the rooms takes time; keep what was saved meanwhile.
         #[cfg(test)]
         dispatch_step(self.data_dir(), "bind");
@@ -1269,11 +1155,7 @@ impl Host {
                 Some(result_data),
             )
             .map_err(|e| e.to_string())?;
-        self.room_create(child_id.clone(), participants, options, Some(worktree))
-            .map_err(|e| e.to_string())?;
-        if parent.is_none() {
-            self.name_new_task_thread(&task, &child_id)?;
-        }
+        self.open_execution_room(&task, &child_id, &worktree, child)?;
         let design_files = self.design_worker_files(&task, &child_id)?;
         #[cfg(test)]
         dispatch_step(self.data_dir(), "begin");
@@ -1618,7 +1500,7 @@ impl Host {
         require_current_execution_thread(&task, id)
             .and_then(|()| self.require_current_assignment(&task))
             .and_then(|()| require_no_open_wait(&task, live_wait))
-            .and_then(|()| require_task_workers(&task, std::slice::from_ref(bot)))
+            .and_then(|()| self.thread_teammates(&task, id, std::slice::from_ref(bot), true).map(drop))
             .and_then(|()| self.require_task_operation_stopped(&task.id))
             .and_then(|()| self.validate_delegated_attempt(&task))
             // `begin_attempt` refuses these after the delegation checks.
@@ -1715,7 +1597,13 @@ impl Host {
         // A task action names the revision it was made on. Without one, this
         // is the person writing in the thread.
         let typed_here = expected_revision.is_none();
-        let run = Arc::new(AssistantRun::new());
+        let recipients = if targets.is_empty() {
+            self.assistant_tasks.get(&entry.task_id).map_err(|e| e.to_string())?.ok_or(TASK_CHANGED)?
+                .workers.into_iter().map(ParticipantId::new).collect()
+        } else {
+            targets.clone()
+        };
+        let run = Arc::new(AssistantRun { recipients, ..AssistantRun::new() });
         // Stop in the thread reaches this message from here on, while it waits.
         let _starting = StartingRun::new(self, id, &run);
         if typed_here {
@@ -1776,7 +1664,6 @@ impl Host {
         if !over || handle.has_pending_human_waits() {
             require_no_open_wait(&current, handle.has_pending_human_waits())?;
         }
-        require_task_workers(&task, &targets)?;
         let selected = if targets.is_empty() {
             task.workers
                 .iter()
@@ -1789,6 +1676,8 @@ impl Host {
         if selected.is_empty() {
             return Err("This task has no authorized worker to continue.".into());
         }
+        if selected != run.recipients { return Err(TASK_CHANGED.into()); }
+        let teammates = self.thread_teammates(&task, id, &selected, typed_here)?;
         self.recover_worker_cleanup(id)?;
         self.recover_task_operations(&task.id)?;
         let mut content = text.clone()
@@ -1852,7 +1741,7 @@ impl Host {
         let journal = if reopening { SettledJournal::set_aside(&task)? } else { None };
         // One save holds the whole step, so whatever refuses it leaves the job
         // stopped, finished or ready for review, as it was.
-        let (next, run_id) = self.begin_thread_attempt(&task, reopening, |data| {
+        let (next, run_id) = self.begin_thread_attempt(&task, reopening, typed_here, &teammates, |data| {
             if let Some(baseline) = baseline { data["attemptBaselineSnapshot"] = json!(baseline); }
             data["leaseHeld"] = json!(task.mode == TaskMode::InPlace);
             if over {
@@ -2056,13 +1945,14 @@ impl Host {
                 }
             }
         }
+        let metas = self.store().chat_metas_held().unwrap_or_default();
         let executions: Vec<Value> = self.assistant_tasks.list_executions(Some(&owner.workspace_id)).into_iter().filter_map(|entry| {
             let task = tasks.iter().find(|task| task.id == entry.task_id)?;
             let saved = self.store().room(&entry.thread_id).ok().flatten();
             let pane = match saved {
-                Some(saved) if !entry.is_tombstoned() => {
-                    let execution_path = task.result_data.as_ref().and_then(|data|data["executionPath"].as_str()).unwrap_or(&task.owner.cwd);
-                    let title = task.destination.as_ref().and_then(|destination| destination.new_thread_title.clone()).unwrap_or_else(|| format!("Assistant task {}",task.id));
+                Some(saved) if entry.matches_room(task, &entry.thread_id, saved.cwd.as_deref()) => {
+                    let execution_path = saved.cwd;
+                    let title = execution_title(task, metas.get(&entry.thread_id));
                     json!({"id":entry.thread_id,"workspaceId":owner.workspace_id,"kind":"chat","title":title,"participants":saved.snapshot.participants,"options":saved.snapshot.options,"started":true,"assistantTaskId":task.id,"hostId":task.owner.host_id,"executionPath":execution_path})
                 }
                 _ => Value::Null,
@@ -2073,11 +1963,7 @@ impl Host {
         for task in &mut tasks {
             let thread = task.execution_thread_id.as_deref();
             let open = executions.iter().any(|entry: &Value| entry["threadId"].as_str() == thread && !entry["pane"].is_null());
-            let stopped = task.status != TaskStatus::Cancelled || crate::assistant_tasks::stop_can_retry(task);
-            if open && stopped && is_reopenable(task) && archived_refusal(task).is_none() && !crate::assistant_tasks::is_deleted(task) {
-                // Nothing on a job that is over can raise its limit, so one
-                // that used it up says so instead of offering to reopen.
-                let offer = if budget_exceeded(task) { "reopenBlocked" } else { "reopenable" };
+            if let Some(offer) = reopen_offer(task).filter(|_| open) {
                 task.result_data.get_or_insert_with(|| json!({}))[offer] = json!(true);
             }
         }
@@ -2131,6 +2017,105 @@ impl Host {
         Ok(())
     }
 
+    pub(crate) async fn cancel_assistant_task(
+        &self,
+        input: &AssistantTask,
+        paired: Option<(&str, u64)>,
+    ) -> Result<AssistantTask, String> {
+        // Serialize terminal cancellation with human acceptance so a
+        // Done task cannot race back to Cancelled during verification.
+        let _apply_lock = self.assistant_apply.lock().await;
+        let task = self
+            .assistant_tasks
+            .get(&input.id)
+            .map_err(|e| e.to_string())?
+            .ok_or("Task not found.")?;
+        if task.owner != input.owner || task.revision != input.revision {
+            return Err("Task ownership or revision is stale.".into());
+        }
+        if has_pending_integration(&task) {
+            return Err("Reconcile the interrupted project integration before cancelling this task.".into());
+        }
+        let stop = || self.assistant_tasks.control(&task.id, task.revision, &input.owner, crate::assistant_tasks::DesiredState::Cancelled, None).map_err(|e|e.to_string());
+        let task = if let Some((host, revision)) = paired {
+            let owner = &input.lineage.as_ref().ok_or("This job is not delegated.")?.assistant;
+            self.change_assistant(&owner.assistant_id, |record| {
+                self.check_paired_task_owner(record, &task, host, revision)?;
+                if !crate::assistant_tasks::can_stop(&task) { return Err("This job can no longer be stopped.".into()); }
+                stop()
+            })?
+        } else {
+            stop()?
+        };
+        let active_run = { self.assistant_runs.lock().unwrap().get(&task.id).cloned() };
+        if let Some(run) = active_run {
+            run.cancel();
+            if let Some(child) = &task.execution_thread_id {
+                if let Ok(handle) = self.handle(child) {
+                    handle.runtime.stop(None);
+                }
+            }
+            let notified = run.done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !run.finished.load(Ordering::SeqCst) {
+                tokio::time::timeout(std::time::Duration::from_secs(30), notified).await.map_err(|_|"Cancellation timed out while the worker was shutting down; the checkout remains reserved.".to_string())?;
+            }
+        } else if let Some(child) = &task.execution_thread_id {
+            if let Ok(handle) = self.handle(child) {
+                handle.runtime.stop(None);
+            }
+        }
+        if let Some(child) = &task.execution_thread_id {
+            self.recover_worker_cleanup(child)?;
+        }
+        self.recover_task_operations(&task.id)?;
+        let latest = self
+            .assistant_tasks
+            .get(&task.id)
+            .map_err(|e| e.to_string())?
+            .ok_or("Task not found.")?;
+        let mut cancelled = if latest.status == TaskStatus::Cancelled {
+            latest
+        } else {
+            self.assistant_tasks
+                .transition(
+                    &task.id,
+                    latest.revision,
+                    &input.owner,
+                    TaskStatus::Cancelled,
+                    Some("Cancelled by the project owner.".into()),
+                )
+                .map_err(|e| e.to_string())?
+        };
+        if cancelled
+            .result_data
+            .as_ref()
+            .is_some_and(|data| data["leaseHeld"] == true)
+        {
+            if !self
+                .checkout_gate(Path::new(&input.owner.cwd))
+                .release(&task.id)
+            {
+                return Err("Cancellation finished, but the task's checkout reservation could not be released.".into());
+            }
+            if let Some(mut data) = cancelled.result_data.clone() {
+                data["leaseHeld"] = json!(false);
+                cancelled = self
+                    .assistant_tasks
+                    .set_result_data(
+                        &cancelled.id,
+                        cancelled.revision,
+                        &input.owner,
+                        Some(data),
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        self.assistant_changed(&input.owner.workspace_id);
+        Ok(cancelled)
+    }
+
     pub(crate) async fn assistant_task_action(
         self: &Arc<Self>,
         input: AssistantActionInput,
@@ -2161,6 +2146,7 @@ impl Host {
                 if input.mode.is_some_and(|mode|mode!=task.mode) {return Err("A revised startup plan must retain its approved access mode. No automatic downgrade is allowed.".into());}
                 if input.checks.is_some() || !input.new_worker_profiles.is_empty() {return Err("Keep the existing checks and select a saved worker configuration.".into());}
                 let destination=input.destination.clone().ok_or("Choose a configured worker before checking a revised plan.")?;
+                destination.validate_thread_title()?;
                 if destination.new_thread || destination.workers.len()!=1 {return Err("Choose one configured worker in a saved project chat.".into());}
                 let parent=destination.thread_id.as_deref().ok_or("Choose a saved project worker chat.")?;
                 let saved=self.store().room(parent)?.ok_or("Worker configuration is unavailable.")?;
@@ -2360,91 +2346,7 @@ impl Host {
                     .map_err(|e| e.to_string())?
                     .ok_or("Task record was not retained after archive.".into())
             }
-            "cancel" => {
-                // Serialize terminal cancellation with human acceptance so a
-                // Done task cannot race back to Cancelled during verification.
-                let _apply_lock = self.assistant_apply.lock().await;
-                let task = self
-                    .assistant_tasks
-                    .get(&input.task_id)
-                    .map_err(|e| e.to_string())?
-                    .ok_or("Task not found.")?;
-                if task.owner != input.owner || task.revision != input.revision {
-                    return Err("Task ownership or revision is stale.".into());
-                }
-                if has_pending_integration(&task) {
-                    return Err("Reconcile the interrupted project integration before cancelling this task.".into());
-                }
-                let task = self.assistant_tasks.control(&task.id, task.revision, &input.owner, crate::assistant_tasks::DesiredState::Cancelled, None).map_err(|e|e.to_string())?;
-                let active_run = { self.assistant_runs.lock().unwrap().get(&task.id).cloned() };
-                if let Some(run) = active_run {
-                    run.stop.store(true, Ordering::SeqCst);
-                    run.stop_tx.send_replace(true);
-                    if let Some(child) = &task.execution_thread_id {
-                        if let Ok(handle) = self.handle(child) {
-                            handle.runtime.stop(None);
-                        }
-                    }
-                    let notified = run.done.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if !run.finished.load(Ordering::SeqCst) {
-                        tokio::time::timeout(std::time::Duration::from_secs(30), notified).await.map_err(|_|"Cancellation timed out while the worker was shutting down; the checkout remains reserved.".to_string())?;
-                    }
-                } else if let Some(child) = &task.execution_thread_id {
-                    if let Ok(handle) = self.handle(child) {
-                        handle.runtime.stop(None);
-                    }
-                }
-                if let Some(child) = &task.execution_thread_id {
-                    self.recover_worker_cleanup(child)?;
-                }
-                self.recover_task_operations(&task.id)?;
-                let latest = self
-                    .assistant_tasks
-                    .get(&task.id)
-                    .map_err(|e| e.to_string())?
-                    .ok_or("Task not found.")?;
-                let mut cancelled = if latest.status == TaskStatus::Cancelled {
-                    latest
-                } else {
-                    self.assistant_tasks
-                        .transition(
-                            &task.id,
-                            latest.revision,
-                            &input.owner,
-                            TaskStatus::Cancelled,
-                            Some("Cancelled by the project owner.".into()),
-                        )
-                        .map_err(|e| e.to_string())?
-                };
-                if cancelled
-                    .result_data
-                    .as_ref()
-                    .is_some_and(|data| data["leaseHeld"] == true)
-                {
-                    if !self
-                        .checkout_gate(Path::new(&input.owner.cwd))
-                        .release(&task.id)
-                    {
-                        return Err("Cancellation finished, but the task's checkout reservation could not be released.".into());
-                    }
-                    if let Some(mut data) = cancelled.result_data.clone() {
-                        data["leaseHeld"] = json!(false);
-                        cancelled = self
-                            .assistant_tasks
-                            .set_result_data(
-                                &cancelled.id,
-                                cancelled.revision,
-                                &input.owner,
-                                Some(data),
-                            )
-                            .map_err(|e| e.to_string())?;
-                    }
-                }
-                self.assistant_changed(&input.owner.workspace_id);
-                Ok(cancelled)
-            }
+            "cancel" => self.cancel_assistant_task(&task, None).await,
             "accept" | "review" => {
                 if input.action == "review" && task.mode != TaskMode::ReadOnly { return Err("Only read-only results can be marked reviewed.".into()); }
                 let _lock = self.assistant_apply.lock().await;
@@ -2895,6 +2797,7 @@ impl Host {
                     .destination
                     .clone()
                     .ok_or("Select a destination and worker before approving this task.")?;
+                destination.validate_thread_title()?;
                 if destination.workers.is_empty() {
                     return Err("Select at least one worker before approving this task.".into());
                 }
@@ -3047,21 +2950,114 @@ fn enforce_read_only(mode: TaskMode, profiles: &mut [ParticipantConfig]) {
     if mode == TaskMode::ReadOnly { for profile in profiles { profile.access = apex_core::Access::Read; } }
 }
 
+enum ExecutionRoom {
+    Saved,
+    Fork(Box<apex_core::RoomSnapshot>),
+    New(Vec<ParticipantConfig>),
+}
+
 impl Host {
+    fn execution_room_plan(
+        &self,
+        task: &AssistantTask,
+        id: &str,
+        cwd: &str,
+        parent: Option<&crate::host::RoomHandle>,
+        workers: &[String],
+        profiles: Vec<ParticipantConfig>,
+    ) -> Result<ExecutionRoom, String> {
+        self.store().require_room_not_deleted(id)?;
+        let entry = self.assistant_tasks.execution(id).map_err(|e| e.to_string())?;
+        if entry.as_ref().is_some_and(|e| e.is_tombstoned()) {
+            return Err("This execution chat was deleted and cannot be reused.".into());
+        }
+        if (task.execution_thread_id.is_some() || entry.is_some())
+            && !entry.as_ref().is_some_and(|e| e.matches_room(task, id, Some(cwd))) {
+            return Err("This task is already bound to another execution thread.".into());
+        }
+        if let Some(saved) = self.store().room(id)? {
+            if entry.is_none() || saved.snapshot.kind.is_chat() || saved.cwd.as_deref() != Some(cwd) {
+                return Err("The saved thread is not this worker's execution room in the assigned project.".into());
+            }
+            verify_read_only_workers(task.mode, &saved.snapshot.participants)?;
+            return Ok(ExecutionRoom::Saved);
+        }
+        if entry.is_some()
+            && (task.status != TaskStatus::Queued || !task.attempts.is_empty()
+                || self.handle(id).is_ok() || self.store().room_reader()?.has_room_record(id)?) {
+            return Err("The saved execution chat for this task is missing.".into());
+        }
+        if let Some(parent) = parent {
+            let mut fork = brief_only_fork(&parent.checkpoint.lock().unwrap().snapshot);
+            fork.participants.retain(|p| workers.contains(&p.id.to_string()));
+            if fork.participants.is_empty() || workers.iter().any(|id| !fork.participants.iter().any(|p| p.id.as_str() == id)) {
+                return Err("Every selected worker must belong to the destination chat.".into());
+            }
+            return Ok(ExecutionRoom::Fork(Box::new(fork)));
+        }
+        let selected: std::collections::HashSet<_> = profiles.iter().map(|p| p.id.as_str()).collect();
+        let requested: std::collections::HashSet<_> = workers.iter().map(String::as_str).collect();
+        if profiles.is_empty() || selected != requested {
+            return Err("A new execution chat needs an explicitly selected profile for each worker.".into());
+        }
+        Ok(ExecutionRoom::New(profiles))
+    }
+
+    fn open_execution_room(
+        self: &Arc<Self>,
+        task: &AssistantTask,
+        id: &str,
+        cwd: &str,
+        child: ExecutionRoom,
+    ) -> Result<(), String> {
+        let cwd = Some(cwd.to_owned());
+        let created = matches!(child, ExecutionRoom::New(_));
+        match child {
+            ExecutionRoom::New(mut profiles) => {
+                enforce_task_access(task, &mut profiles);
+                verify_read_only_workers(task.mode, &profiles)?;
+                let options = apex_core::RoomOptions {
+                    policy: apex_core::TurnPolicy::RoundRobin,
+                    max_bot_hops: Some(0),
+                    ..Default::default()
+                };
+                self.room_open_with_kind(id.into(), apex_core::RoomKind::Work, profiles, options, cwd, false, true, None)?;
+            }
+            existing => {
+                if let ExecutionRoom::Fork(mut fork) = existing {
+                    enforce_task_access(task, &mut fork.participants);
+                    verify_read_only_workers(task.mode, &fork.participants)?;
+                    self.room_import(id.into(), *fork, cwd.clone(), false)?;
+                }
+                self.room_open(id.into(), Vec::new(), Default::default(), cwd, true)?;
+            }
+        }
+        self.name_new_task_thread(task, id, created)
+    }
+
     /// A new thread gets the title the human chose. A later rename in Deck
     /// wins, so only a still-unnamed thread is labelled.
-    fn name_new_task_thread(&self, task: &AssistantTask, thread_id: &str) -> Result<(), String> {
-        let Some(title) = task.destination.as_ref().filter(|d| d.new_thread)
-            .and_then(|d| d.new_thread_title.as_deref()).map(str::trim).filter(|t| !t.is_empty()) else { return Ok(()) };
-        let title: String = title.chars().take(100).collect();
-        self.store().update_chat_meta(thread_id, |meta| {
-            if !meta.title_managed && (meta.title.trim().is_empty() || meta.title == "New chat") {
-                meta.title = title.clone();
+    fn name_new_task_thread(&self, task: &AssistantTask, thread_id: &str, created: bool) -> Result<(), String> {
+        let update = match task.new_thread_title() {
+            Some(title) => self.store().try_update_chat_meta(thread_id, |meta| {
+                if !meta.can_name_task_thread() { return false; }
+                meta.title = title;
                 meta.title_managed = true;
                 meta.title_auto = false;
-            }
-        }).map(|_| ())
+                true
+            }),
+            None => Ok(None),
+        };
+        if created || matches!(update, Ok(Some(_))) {
+            self.emit(crate::events::HostEvent::ThreadCatalogChanged {});
+        }
+        update.map(|_| ())
     }
+}
+
+fn execution_title(task: &AssistantTask, meta: Option<&crate::storage::ChatRoomMeta>) -> String {
+    meta.filter(|m| !m.can_name_task_thread() && !m.title.trim().is_empty()).map(|m| m.title.clone())
+        .or_else(|| task.new_thread_title()).unwrap_or_else(|| format!("Assistant task {}", task.id))
 }
 
 fn enforce_task_access(task: &AssistantTask, profiles: &mut [ParticipantConfig]) {
@@ -3100,10 +3096,6 @@ fn verify_task_workers(profiles: &[ParticipantConfig]) -> Result<(), String> {
         return Err("Choose a text worker for assistant tasks. Image and video workers remain available in shared chats.".into());
     }
     Ok(())
-}
-
-fn same_project_folder(left: &str, right: &str) -> bool {
-    left == right || Path::new(left).canonicalize().ok().zip(Path::new(right).canonicalize().ok()).is_some_and(|(a,b)|a == b)
 }
 
 /// The one line a source thread gets when a task starts in its worker room.
@@ -3162,8 +3154,8 @@ fn routing_done_line(task: &AssistantTask) -> Option<String> {
     let profiles = task.result_data.as_ref().and_then(|data| data["workerProfiles"].as_array()).cloned().unwrap_or_default();
     let workers = workers.iter().map(|id| profiles.iter().find(|p| p["id"].as_str() == Some(id)).and_then(|p| p["display_name"].as_str()).unwrap_or(id).to_owned()).collect::<Vec<_>>();
     let (lead, rest) = workers.split_first()?;
-    let place = match destination.new_thread_title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        Some(title) if destination.new_thread => format!("this new thread, \"{title}\""),
+    let place = match task.new_thread_title() {
+        Some(title) => format!("this new thread, \"{title}\""),
         _ if destination.new_thread => "this new thread".to_owned(),
         _ => "this thread".to_owned(),
     };
@@ -3239,13 +3231,6 @@ fn require_no_open_wait(task: &AssistantTask, live: bool) -> Result<(), String> 
     });
     if live || saved {
         return Err("Answer the worker's open question or approval first, or cancel the current attempt.".into());
-    }
-    Ok(())
-}
-
-fn require_task_workers(task: &AssistantTask, targets: &[ParticipantId]) -> Result<(), String> {
-    if targets.iter().any(|target| !task.workers.iter().any(|worker| worker == target.as_str())) {
-        return Err("A continuation can only target workers selected for this task.".into());
     }
     Ok(())
 }
@@ -3330,6 +3315,12 @@ pub(crate) fn require_assigned(monitors: &[crate::monitor::ProjectMonitor], task
 /// can start it again.
 fn is_reopenable(task: &AssistantTask) -> bool {
     matches!(task.status, TaskStatus::Cancelled | TaskStatus::Done) && !task.attempts.is_empty()
+}
+
+pub(crate) fn reopen_offer(task: &AssistantTask) -> Option<&'static str> {
+    let stopped = task.status != TaskStatus::Cancelled || crate::assistant_tasks::stop_can_retry(task);
+    (stopped && is_reopenable(task) && archived_refusal(task).is_none() && !crate::assistant_tasks::is_deleted(task))
+        .then(|| if budget_exceeded(task) { "reopenBlocked" } else { "reopenable" })
 }
 
 /// Whether a message sent after `reopen_after` attempts starts this job again.
@@ -3423,6 +3414,8 @@ fn spawn_task_attempt(project_data: &std::path::Path,
     host.runtime().spawn(async move {
         let _maintenance = maintenance;
         let _isolated_permit = isolated_permit;
+        let input_seq = batch.input_cutoff();
+        let batch = batch.limit_hops_to_recipients();
         let run_result = host_for_task.run_batch(&execution_id, &handle, batch).await;
         let task_before = host_for_task.assistant_tasks.get(&task_id).ok().flatten();
         let result_path = task_before
@@ -3515,19 +3508,21 @@ fn spawn_task_attempt(project_data: &std::path::Path,
         result_data["budgetPaused"] = json!(status == TaskStatus::NeedsYou && run.budget_pause.load(Ordering::SeqCst));
         let worker_result = {
             let checkpoint = handle.checkpoint.lock().unwrap();
-            let transcript = &checkpoint.snapshot.transcript;
-            if let Some(task) = task_before.as_ref().filter(|task| task.workers.len() > 1) {
-                let started = task.attempts.last().map(|a| a.started_at_ms).unwrap_or(u64::MAX);
-                let names = crate::host::names_of(&checkpoint.snapshot.participants, &task.workers);
-                let reports = task.workers.iter().zip(&names).filter_map(|(worker, name)| {
-                    transcript.iter().rev().find(|message| {
-                        matches!(&message.speaker, apex_core::Speaker::Bot(id) if id.as_str() == worker)
-                            && message.at.is_some_and(|at| at >= started)
-                    }).map(|message| format!("{name}: {}", message.text.chars().take(2000).collect::<String>()))
+            let reply = |worker: &ParticipantId| {
+                checkpoint.snapshot.transcript.iter().rev().find(|message| {
+                    input_seq.is_some_and(|seq| message.seq > seq)
+                        && matches!(&message.speaker, apex_core::Speaker::Bot(id) if id == worker)
+                })
+            };
+            if let [worker] = run.recipients.as_slice() {
+                reply(worker).map(|message| message.text.clone())
+            } else {
+                let workers = run.recipients.iter().map(ToString::to_string).collect::<Vec<_>>();
+                let names = crate::host::names_of(&checkpoint.snapshot.participants, &workers);
+                let reports = run.recipients.iter().zip(&names).filter_map(|(worker, name)| {
+                    reply(worker).map(|message| format!("{name}: {}", message.text.chars().take(2000).collect::<String>()))
                 }).collect::<Vec<_>>();
                 (!reports.is_empty()).then(|| reports.join("\n\n"))
-            } else {
-                transcript.iter().rev().find(|message| matches!(message.speaker, apex_core::Speaker::Bot(_))).map(|message| message.text.clone())
             }
         };
         let result = if watchdog_stop && !run.manual_pause.load(Ordering::SeqCst) {
@@ -3774,6 +3769,8 @@ async fn drain_check_output(
 
 #[cfg(test)]
 mod tests {
+    mod worker_thread_tests;
+
     use super::*;
     use crate::{assistant_tasks::TaskStatus, host::HostPaths};
     use apex_core::{Access, Backend, ParticipantConfig, ParticipantId, RoomEvent, RoomOptions};
@@ -6656,11 +6653,97 @@ mod tests {
             let thread = ready.execution_thread_id.clone().expect("new thread bound");
             let meta = f.host.store().chat_meta(&thread).unwrap().unwrap_or_default();
             assert_eq!(meta.title, "Login QA", "{mode:?} thread must carry the chosen title");
+            let row = || f.host.chat_list().unwrap()["rooms"].as_array().unwrap().iter().find(|r| r["id"] == thread).unwrap().clone();
+            let initial = row();
+            assert_eq!(initial["projectCwd"], json!(f.root.canonicalize().unwrap()));
+            assert_eq!(initial["folderName"], "repo");
+            assert_eq!(initial["cwd"], ready.result_data.as_ref().unwrap()["executionPath"]);
+            assert_eq!(initial["assistantTaskId"], ready.id);
+            assert_eq!(initial["assistantTaskMode"], json!(mode));
+            assert_eq!(initial["assistantTaskAttempts"], 1);
+            assert!(initial["assistantTaskHidden"].is_null());
+            let mut unfinished = meta.clone();
+            unfinished.title.clear();
+            unfinished.title_managed = false;
+            f.host.store().save_chat_meta(&thread, &unfinished).unwrap();
+            assert_eq!(row()["title"], "Login QA");
+            let mut events = f.host.events().subscribe();
+            f.host.name_new_task_thread(&ready, &thread, false).unwrap();
+            assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(event.event, crate::events::HostEvent::ThreadCatalogChanged {})));
+            assert_eq!(f.host.store().chat_meta(&thread).unwrap().unwrap().title, "Login QA");
             // A rename in Deck is the human's; relabelling must not undo it.
             f.host.chat_update_meta(thread.clone(), Some("Renamed".into()), None, None).unwrap();
-            f.host.name_new_task_thread(&ready, &thread).unwrap();
+            let revision = row()["metadataRevision"].clone();
+            f.host.name_new_task_thread(&ready, &thread, false).unwrap();
+            assert_eq!(row()["metadataRevision"], revision);
             assert_eq!(f.host.store().chat_meta(&thread).unwrap().unwrap_or_default().title, "Renamed");
+            let listed = f.host.assistant_tasks_list(f.owner.clone(), false).unwrap();
+            assert_eq!(listed["executions"][0]["pane"]["title"], "Renamed");
+            assert_eq!(listed["executions"][0]["pane"]["executionPath"], initial["cwd"]);
+            if mode == TaskMode::Isolated {
+                let private = initial["cwd"].as_str().unwrap();
+                let added = f.host.store().change_project(private.to_owned(), None, "add").unwrap();
+                assert!(f.host.store().project_list().unwrap().contains(&added));
+            }
         }
+    }
+
+    #[test]
+    fn catalog_recovers_old_isolated_worktree_without_changing_saved_rooms_or_user_projects() {
+        let f = fixture();
+        let task = isolated_task(&f, "catalog-recovery");
+        let thread = task.execution_thread_id.as_deref().unwrap();
+        let saved = f.host.store().room(thread).unwrap().unwrap();
+        let worktree = saved.cwd.as_deref().unwrap();
+        assert_ne!(worktree, f.owner.cwd);
+        assert!(saved.mounts.is_empty());
+        let before = crate::storage::Store::new(f.data.join("saved-chats-v1"));
+        assert!(before.project_list().unwrap().iter().any(|p| p.path == worktree));
+        std::fs::write(f.data.join("host-id"), "owner-host").unwrap();
+        f.host.store().save_session(&json!({
+            "version":1,
+            "workspaces":[
+                {"id":"workspace","name":"Original","path":f.owner.cwd},
+                {"id":"old-worker","name":"worktree","family":"worktree","hostProjectRevision":1,"path":worktree}
+            ],
+            "panes":[{"id":thread,"workspaceId":"old-worker","kind":"chat"}]
+        })).unwrap();
+        let mut assistant: crate::personal::PersonalAssistant = serde_json::from_value(json!({
+            "id":"a","name":"Alfred","style":"","hostId":"owner-host","profile":null,"allowedFolders":[],
+            "paused":false,"revision":1,"createdAt":0,"counters":{"message":0,"event":0,"task":0,"decision":0},
+            "messages":[],"events":[],"tasks":[],
+            "projects":[{"project":{"hostId":"owner-host","workspaceId":"old-worker","cwd":worktree},"tools":"full"}]
+        })).unwrap();
+        f.host.sync_alfred_projects(&mut assistant).unwrap();
+        assert_eq!(assistant.projects.len(), 1);
+        assert_eq!(assistant.projects[0].project.workspace_id, "workspace");
+        assert!(assistant.allowed_folders.is_empty());
+        assert!(f.host.personal_room_target(&assistant, thread).is_err());
+        let board = f.host.thread_board(&assistant).unwrap();
+        let status = board.iter().find(|row| row.thread_id == thread).unwrap();
+        assert_eq!(status.project.as_ref(), Some(&assistant.projects[0].project));
+        assert!(status.latest.is_none());
+        let catalog = f.host.chat_list().unwrap();
+        let row = catalog["rooms"].as_array().unwrap().iter().find(|r| r["id"] == thread).unwrap();
+        assert_eq!(row["projectCwd"], json!(f.root.canonicalize().unwrap()));
+        assert_eq!(row["cwd"], worktree);
+        assert!(catalog["projects"].as_array().unwrap().iter().all(|p| p["path"] != worktree));
+        assert!(f.host.store().project_list().unwrap().iter().all(|p| p.path != worktree));
+        assert!(before.projects_on_record().unwrap().iter().any(|p| p.path == worktree));
+        assert_eq!(f.host.store().session().unwrap().unwrap()["panes"][0]["workspaceId"], "old-worker");
+        let after = f.host.store().room(thread).unwrap().unwrap();
+        assert_eq!(after.cwd, saved.cwd);
+        assert!(after.mounts.is_empty());
+        assert!(f.host.execution_room_plan(&task, thread, &f.owner.cwd, None, &task.workers, vec![]).is_err());
+        let mut wrong = task.clone();
+        wrong.owner.workspace_id = "other".into();
+        assert!(f.host.execution_room_plan(&wrong, thread, worktree, None, &task.workers, vec![]).is_err());
+        wrong.execution_thread_id = None;
+        assert!(f.host.execution_room_plan(&wrong, "parent", &f.owner.cwd, None, &task.workers, vec![]).is_err());
+        f.host.store().change_project(worktree.into(), Some("My project".into()), "rename").unwrap();
+        assert!(f.host.store().project_list().unwrap().iter().any(|p| p.path == worktree && p.name == "My project"));
+        f.host.sync_alfred_projects(&mut assistant).unwrap();
+        assert!(assistant.projects.iter().any(|b| b.project.workspace_id == "old-worker"));
     }
 
     #[test]
@@ -7020,10 +7103,11 @@ mod tests {
         let f = fixture();
         let mut request = input(&f, "new-thread");
         request.text = "Please create a new chat and ask @null to fix this".into();
+        let title = format!("Avatar v2.0 and QA {}", "a".repeat(105));
         request.destination = Some(TaskDestination {
             thread_id: None,
             workers: vec!["null".into()],
-            new_thread: true, new_thread_title: None,
+            new_thread: true, new_thread_title: Some(title.clone()),
         });
         request.new_worker_profiles = vec![profile(
             "null",
@@ -7034,12 +7118,19 @@ mod tests {
         )];
         let response = f
             .runtime
-            .block_on(f.host.assistant_message_with(request, handoff))
+            .block_on(f.host.assistant_message_with(request.clone(), handoff))
             .unwrap();
+        assert_eq!(response["pane"]["title"], title);
         let initial: AssistantTask = serde_json::from_value(response["task"].clone()).unwrap();
         let task = wait_for(&f, &initial.id);
         assert_eq!(task.status, TaskStatus::ReadyForReview);
         assert!(task.parent_thread_id.is_none());
+        let id = task.execution_thread_id.clone().unwrap();
+        assert_eq!(f.host.store().chat_meta(&id).unwrap().unwrap().title, title);
+        f.host.chat_update_meta(id.clone(), Some("Edited by me".into()), None, None).unwrap();
+        let replay = f.runtime.block_on(f.host.assistant_message_with(request, handoff)).unwrap();
+        assert_eq!(replay["pane"]["title"], "Edited by me");
+        assert_eq!(replay["pane"]["id"], id);
         let execution = f
             .host
             .assistant_tasks

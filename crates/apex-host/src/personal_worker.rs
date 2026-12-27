@@ -227,6 +227,8 @@ struct ModelReply {
     #[serde(default)]
     handoff_draft: Option<crate::personal_handoff::HandoffDraftProposal>,
     #[serde(default)]
+    handoff_update: Option<serde_json::Value>,
+    #[serde(default)]
     delegations: Vec<ProposedDelegation>,
     #[serde(default)]
     task: Option<ProposedTask>,
@@ -252,11 +254,11 @@ struct ModelReply {
 
 impl ModelReply {
     fn proposes_anything(&self) -> bool {
-        !self.delegations.is_empty() || self.task.is_some() || self.schedule.is_some() || !self.helpers.is_empty() || !self.remember.is_empty() || !self.forget.is_empty()
+        self.handoff_draft.is_some() || !self.delegations.is_empty() || self.task.is_some() || self.schedule.is_some() || !self.helpers.is_empty() || !self.remember.is_empty() || !self.forget.is_empty()
     }
 
     fn plain(text: &str) -> Self {
-        ModelReply { reply: text.trim().to_owned(), handoff_draft: None, delegations: vec![], task: None, schedule: None, helpers: vec![], remember: vec![], forget: vec![], reply_metadata: Default::default(), bad_delegations: 0, bad_delegation_reasons: vec![] }
+        ModelReply { reply: text.trim().to_owned(), handoff_draft: None, handoff_update: None, delegations: vec![], task: None, schedule: None, helpers: vec![], remember: vec![], forget: vec![], reply_metadata: Default::default(), bad_delegations: 0, bad_delegation_reasons: vec![] }
     }
 }
 
@@ -994,11 +996,16 @@ impl Host {
         if let Some(prompt) = spend_hold(&snapshot, &profile, event, self.effective_personal_spent_today(&snapshot,at)) {
             return self.change_assistant(&snapshot.id, |assistant| { hold_for_spend(assistant, &event.id, prompt, at); Ok(()) });
         }
-        if matches!(self.personal_computer_reach(&snapshot, &profile, false), computer::Reach::Tools(_))
+        let routing_prompt = self.handoff_dialogue(&snapshot,&event.id)?;
+        let dialogue = routing_prompt.is_some();
+        if !dialogue && matches!(self.personal_computer_reach(&snapshot, &profile, false), computer::Reach::Tools(_))
             && computer::may_hold(&snapshot, event)
             && self.change_assistant(&snapshot.id, |assistant| Ok(computer::hold_for_permission(assistant, event, at)))? {
             return Ok(());
         }
+        let (system,mut seen,turn_outside,board_words) = if let Some(prompt)=routing_prompt {
+            (prompt,context::Seen::default(),false,false)
+        } else {
         let mut tools_on = if snapshot.privacy.local_only { vec![] } else { connectors::available() };
         tools_on.extend_from_slice(sandbox_mail::TOOLS);
         // Small contexts must leave room for fixed instructions and private task context.
@@ -1014,7 +1021,8 @@ impl Host {
         // Facts are always there; agents' words only when the message asks how things stand.
         let (board, board_words) = self.thread_board_prompt(&snapshot, &text, crate::alfred::board::asks_for_status(&text), crate::alfred::board::prompt_limit(&snapshot))
             .unwrap_or_else(|error| { eprintln!("Personal assistant thread board: {error}"); Default::default() });
-        let (jobs, job_words) = self.job_context(&snapshot, at, crate::alfred::board::asks_for_status(&text));
+        let (mut jobs, job_words) = self.job_context(&snapshot, at, crate::alfred::board::asks_for_status(&text));
+        jobs.push_str(&self.worker_thread_context(&snapshot));
         let board_words = board_words || job_words;
         let reserved = jobs.chars().count() + catalog.chars().count() + board.chars().count() + preview.as_ref().map_or(0, |p| p.chars().count());
         let (mut system, mut seen) = context::assemble_seen_reserved(&snapshot, &text, at, &tools_on, reserved, Some(&event.id));
@@ -1035,12 +1043,14 @@ impl Host {
         }
         // Last of the context, so a refresh replaces exactly this.
         system.push_str(&board);
+            (system,seen,turn_outside,board_words)
+        };
 
         let mut request = read_only_request(system);
         request.turns.push(apex_core::ViewTurn { role: apex_core::Role::User, content: text.clone() });
         // The composer saves attachments using the assistant's stable id as its room key.
-        let attachment_roots = vec![self.attachment_dir(&snapshot.id)?.canonicalize()
-            .map_err(|error| format!("Could not resolve assistant attachments: {error}"))?];
+        let attachment_roots = if dialogue {vec![]} else {vec![self.attachment_dir(&snapshot.id)?.canonicalize()
+            .map_err(|error| format!("Could not resolve assistant attachments: {error}"))?]};
         let voice_reply = reply_details::is_voice_request(&event.request_id);
         // Heard or texted: short, and with as little thinking as the model allows.
         if voice_reply || event.request_id.starts_with("sendblue:") {
@@ -1058,7 +1068,9 @@ impl Host {
         let active=current.events.iter().any(|e|e.id==event.id&&e.state==EventState::Processing);
         if !active { self.personal_stops.lock().unwrap().remove(&key); return Ok(()); }
         // The saved record, not this event's snapshot: a pause may have landed since.
-        let reach=computer::apply_permission_reach(&current,event,seen.report,self.personal_computer_reach(&current,current.profile.as_ref().unwrap_or(&profile),seen.report));
+        let reach=if dialogue {computer::Reach::Off("This reply only clarifies the open request")} else {
+            computer::apply_permission_reach(&current,event,seen.report,self.personal_computer_reach(&current,current.profile.as_ref().unwrap_or(&profile),seen.report))
+        };
         let ended=Arc::new(tokio::sync::Notify::new());
         let (lease,computer_failure)=match reach {
             computer::Reach::Tools(access)=>match self.personal_computer_turn(&snapshot.id,&profile,access,&mut request,&ended).await {
@@ -1084,13 +1096,13 @@ impl Host {
         let admission=self.personal_model_event_admission(&snapshot.id,&event.id,&profile)?;
         if !admission {drop(lease);self.computer.revoke(Some(&computer::thread(&snapshot.id)),None);self.personal_stops.lock().unwrap().remove(&key);return Ok(())}
         // Chips are sent as the user's own words, so outside text must not shape them.
-        let wants_next_steps = !voice_reply && !computing && !seen.any()
+        let wants_next_steps = !dialogue && !voice_reply && !computing && !seen.any()
             && self.reply_suggestions.mode() == crate::reply_suggestions::Mode::NextSteps;
         if wants_next_steps {
             request.system.push_str(reply_details::NEXT_STEPS_PROMPT);
         }
         let bytes = request.system.len();
-        let (progress, collected, draft) = reply_details::listen(self, &snapshot.id, &event.id, !computing && reply_details::may_stream(&current, &text));
+        let (progress, collected, draft) = reply_details::listen(self, &snapshot.id, &event.id, !dialogue && !computing && reply_details::may_stream(&current, &text));
         request.admin = Some(progress);
         let drafting = draft.wrap(tools);
         let _timing = draft.timing(event.received_at, started);
@@ -1100,7 +1112,7 @@ impl Host {
             _=stop.notified()=>None,
             _=ended.notified(),if computing=>Some(Err(computer::STOPPED.to_owned())),
             output=async {
-                if !computing && snapshot.workspace_config_version==Some(4) {
+                if !dialogue && !computing && snapshot.workspace_config_version==Some(4) {
                     self.admin_conversation(&drafting,&snapshot.id,&event.id,&text,profile.clone(),request,attachment_roots,turn_outside).await
                 } else {self.personal_reason(&drafting, &snapshot.id, &profile, request, attachment_roots).await.map(|out| (out, admin::AdminTurn::default()))}
             }=>Some(output),
@@ -1121,7 +1133,35 @@ impl Host {
                 #[cfg(test)]
                 tests::reply_boundary(self, &snapshot.id, &event.id, "provider-returned");
                 let cost = cost_entry("reply", &out, bytes, endpoint(&profile), now());
-                let mut raw = parse_reply(&out.text);
+                let mut raw = if dialogue {
+                    let latest=self.personal_get(&snapshot.id)?;
+                    let words=if latest.pending_handoffs!=snapshot.pending_handoffs {
+                        Some("Your request changed. I haven’t started anything.".to_owned())
+                    } else {
+                        self.answer_handoff_question(&latest,&event.id,&out.text)
+                            .unwrap_or_else(|_|Some("I couldn’t verify that change. I’ve left the work alone.".into()))
+                    };
+                    let Some(words) = words else {
+                        let queued = self.change_assistant(&snapshot.id, |a| {
+                            if a.pending_handoffs!=snapshot.pending_handoffs || Self::current_handoff_question(a,&event.id).is_none() || reply_stopped(a,&event.id) {
+                                return Ok(false);
+                            }
+                            a.add_cost(cost.clone());
+                            a.pending_handoffs.clear();
+                            let saved=a.events.last_mut().ok_or("That message is no longer current.")?;
+                            saved.state=EventState::Received;
+                            saved.attempts=saved.attempts.saturating_sub(1);
+                            Ok(true)
+                        })?;
+                        if queued {
+                            draft.clear();
+                            self.personal_wake.notify_one();
+                            return Ok(());
+                        }
+                        return self.finish_event(&snapshot.id, &event.id, Err("The request changed. I haven’t started anything.".into()));
+                    };
+                    ModelReply::plain(&words)
+                } else {parse_reply(&out.text)};
                 let next_steps = reply_details::take_next_steps(
                     &mut raw,
                     wants_next_steps && !admin_acted && !out.computer_used && !out.text_only_computer,
@@ -1135,8 +1175,8 @@ impl Host {
                 };
                 // Only a reply that followed a tool step is held back here.
                 let dropped = why.filter(|_| admin_acted).map(|why| drop_unreviewed_actions(&mut reply, why)).unwrap_or_default();
-                let mut host_written = false;
-                if let Some(proposed)=reply.task.as_ref() {
+                let mut host_written = dialogue;
+                if let Some(proposed)=reply.task.as_ref().filter(|_|reply.handoff_update.is_none()) {
                     if let Some(tool)=proposed.tool.as_deref() {
                         if let Some(prompt)=self.propose_model_handoff_control(&snapshot.id,&event.id,tool,&proposed.argv)? {
                             reply.task=None; reply.reply=prompt; host_written=true;
@@ -1375,7 +1415,19 @@ impl Host {
         let several=reply.delegations.len()>1 && !seen.any();
         let mut resolved=None;
         let mut handoff_failed=false;
-        if wants_work && (human_turn || seen.any()) && !several {
+        let amendment = reply.handoff_update.take().is_some();
+        let open_question = human_turn && !initial.pending_handoffs.is_empty();
+        let unfinished_reply = wants_work && !crate::personal_handoff::intent::requests_work(asked);
+        if amendment && !open_question && (reply.proposes_anything() || wants_work) {
+            reply=ModelReply::plain("I couldn’t verify the request for that change. I haven’t started any work.");
+            next_steps.clear();
+            host_written=true;
+        } else if open_question && (amendment || unfinished_reply) {
+            let words = self.clarify_pending_handoff(&initial).unwrap_or_else(|_| "I couldn’t verify that change. Can you check my last question?".into());
+            reply=ModelReply::plain(&words);
+            next_steps.clear();
+            host_written=true;
+        } else if wants_work && (human_turn || seen.any()) && !several {
             #[cfg(test)]
             tests::reply_boundary(self, assistant_id, event_id, "before-handoff-draft");
             let proposal=reply.delegations.first().map(|d|crate::personal_handoff::resolve_proposal(Some(d.destination.clone()),d.brief.clone(),d.mode))
@@ -1395,7 +1447,7 @@ impl Host {
                 Err(error)=>{handoff_failed=true;reply.reply=format!("I couldn't set that up: {error}");}
             }
             host_written=true;
-        } else if !wants_work && human_turn && reply.task.is_none() && reply.schedule.is_none()
+        } else if !host_written && !wants_work && human_turn && reply.task.is_none() && reply.schedule.is_none()
             && reply.helpers.is_empty() && !screen && !details.tried_change && dropped.is_empty() {
             // Alfred asked his own question about a job you clearly asked for:
             // Deck keeps the job so your answer can finish it. If he already

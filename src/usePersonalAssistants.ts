@@ -4,6 +4,7 @@ import { watchConversation } from "./alfred/watchConversation.ts";
 import { TransferDrafts } from "./alfred/transferDraft.ts";
 import { loadSharedOwner, saveSharedOwner, sameAssistant, type DeviceStorage, type SharedOwner } from "./alfred/sharedOwner.ts";
 import { watchChat } from "./alfred/watchChat.ts";
+import { WORKER_THREADS } from "./workerThread.ts";
 import { chatWork, CHAT_WORK_CAPABILITY, isWorkStatus, workQuestion } from "./alfred/chatWork.ts";
 import { checkedCancellation, checkedDecision } from "./alfred/taskControls.ts";
 import { isPushAvailable, phonePlatform } from "./phone/capabilities.ts";
@@ -65,7 +66,7 @@ type HostState = { routeHostId: string; hostId?: string; name: string; state: "r
 function assistantCapabilities(route: Backend) {
   return { delivery: route.supports?.(DELIVERY_CAPABILITY), chatWork: route.supports?.(CHAT_WORK_CAPABILITY) };
 }
-type Row = { delivery?: boolean; chatWork?: boolean; ref: AssistantRef; routeHostId: string; route: Backend; assistant: PersonalAssistantRecord; epoch: number; written: number; lastSeen: number };
+type Row = { delivery?: boolean; chatWork?: boolean; ref: AssistantRef; routeHostId: string; route: Backend; assistant: PersonalAssistantRecord; epoch: number; written: number; liveStarted?: number; lastSeen: number };
 const selectionKey = "apex.personal-assistant.selection.v1";
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 
@@ -73,20 +74,21 @@ function transferLocked(assistant: PersonalAssistantRecord) {
   return assistant.ownerTransfer?.phase === "frozen" || assistant.ownerTransfer?.phase === "released";
 }
 
-function updatedAssistant(row: Row, result: PersonalAssistantRecord): PersonalAssistantRecord {
-  const ownerTransfer = row.assistant.ownerTransfer;
-  return ownerTransfer && !result.ownerTransfer ? { ...result, ownerTransfer } : result;
-}
-
 /** Task tombstones live in a separate protected ledger. Adopt newer derived
  * lifecycle data without letting an equal-revision list replace editor settings. */
-function newerAssistant(previous: PersonalAssistantRecord | undefined, next: PersonalAssistantRecord): PersonalAssistantRecord {
-  if (!previous) return next;
+function newerAssistant(row: Row | undefined, next: PersonalAssistantRecord, started: number) {
+  const liveStarted = Math.max(started, row?.liveStarted ?? row?.written ?? 0);
+  if (!row) return { assistant: next, liveStarted };
+  const previous = row.assistant;
   const oldLifecycle = previous.taskLifecycleSnapshotRevision ?? 0, newLifecycle = next.taskLifecycleSnapshotRevision ?? 0;
-  if (next.revision <= previous.revision && newLifecycle <= oldLifecycle) return previous;
+  const live = newLifecycle === oldLifecycle && started === liveStarted;
+  const liveChanged = live && next.revision === previous.revision &&
+    JSON.stringify(next.delegatedWork) !== JSON.stringify(previous.delegatedWork);
+  if (next.revision <= previous.revision && newLifecycle <= oldLifecycle && !liveChanged) return { assistant: previous, liveStarted };
   const base = next.revision > previous.revision ? next : previous;
-  const lifecycle = newLifecycle >= oldLifecycle ? next : previous;
-  return { ...base, deletedDelegatedTasks: lifecycle.deletedDelegatedTasks, purgedDelegatedTaskIds: lifecycle.purgedDelegatedTaskIds, taskLifecycleSnapshotRevision: lifecycle.taskLifecycleSnapshotRevision };
+  const lifecycle = newLifecycle > oldLifecycle || live ? next : previous;
+  const assistant = { ...base, delegatedWork: lifecycle.delegatedWork, deletedDelegatedTasks: lifecycle.deletedDelegatedTasks, purgedDelegatedTaskIds: lifecycle.purgedDelegatedTaskIds, taskLifecycleSnapshotRevision: lifecycle.taskLifecycleSnapshotRevision };
+  return { assistant, liveStarted };
 }
 
 /** A single store owns all host routes. View selection is never an execution owner. */
@@ -138,7 +140,7 @@ export class PersonalAssistantsCollection {
       this.selected, this.shared, this.pendingNotification, this.localHostId, this.outbox.revision,
       [...this.hosts.values()].map(h => [h.routeHostId, h.hostId, h.name, h.state, h.problem]),
       [...this.rows.values()].map(row => [row.epoch, row.delivery, row.assistant.revision,
-        row.assistant.taskLifecycleSnapshotRevision, this.offline(row)]),
+        row.assistant.taskLifecycleSnapshotRevision, row.assistant.delegatedWork, this.offline(row)]),
     ]);
     if (poll && key === this.published) return;
     this.published = key;
@@ -438,9 +440,9 @@ export class PersonalAssistantsCollection {
           const changedMove = prior?.attempt !== move?.attempt || prior?.phase !== move?.phase
             || (prior && move && !sameAssistant(prior.peer, move.peer));
           const rebound = old && (old.route !== route || old.routeHostId !== host.id || changedMove);
-          const merged = newerAssistant(old?.assistant, assistant);
+          const { assistant: merged, liveStarted } = newerAssistant(old, assistant, started);
           const latest = changedMove && old?.assistant.revision === assistant.revision ? { ...merged, ownerTransfer: move } : merged;
-          this.rows.set(key, { ref, routeHostId: host.id, route, ...assistantCapabilities(route), assistant: latest, epoch: !rebound && old ? old.epoch : ++this.clock, written: old?.written ?? 0, lastSeen: Date.now() });
+          this.rows.set(key, { ref, routeHostId: host.id, route, ...assistantCapabilities(route), assistant: latest, liveStarted, epoch: !rebound && old ? old.epoch : ++this.clock, written: old?.written ?? 0, lastSeen: Date.now() });
         }
         this.hosts.set(host.id, { routeHostId: host.id, hostId, name: host.name, state: list.length ? "ready" : "empty", listedAfter: started });
         if (!host.remote) this.localHostId = hostId;
@@ -516,6 +518,14 @@ export class PersonalAssistantsCollection {
       return event?.source?.kind === "human" && (event.state === "received" || event.state === "processing");
     });
   }
+  private acceptMutation(key: string, current: Row, result: PersonalAssistantRecord, started: number) {
+    const ownerTransfer = current.assistant.ownerTransfer;
+    const next = ownerTransfer && !result.ownerTransfer ? { ...result, ownerTransfer } : result;
+    const update = newerAssistant(current, next, started);
+    const written = update.assistant === current.assistant ? current.written : ++this.clock;
+    this.rows.set(key, { ...current, ...update, written });
+    return update.assistant;
+  }
   private captured(ref: AssistantRef, allowArchived=false) {
     const key = assistantIdentityKey(ref), row = this.rows.get(key);
     if (!row || (!allowArchived && row.assistant.archivedAt!=null)) return null;
@@ -529,14 +539,14 @@ export class PersonalAssistantsCollection {
     };
     const afterResult = async (...request: BoundCommandArgs<AssistantMutation, "assistantId">) => {
       const assistantId = need();
+      const started = ++this.clock;
       const result = await route.call<{ assistant: PersonalAssistantRecord; eventId?: string }>(...completeCommand<AssistantMutation, "assistantId">(request, { assistantId }));
       this.validate(result?.assistant, row.ref.hostId);
       if (result.assistant.id !== assistantId) throw new Error("The host returned a different assistant owner.");
       const current = this.rows.get(key);
       if (current?.epoch === epoch) {
-        const assistant = newerAssistant(current.assistant, updatedAssistant(current, result.assistant));
+        const assistant = this.acceptMutation(key, current, result.assistant, started);
         if (assistant !== current.assistant) {
-          this.rows.set(key, { ...current, assistant, written: ++this.clock });
           this.outbox.reconcile(assistant, this.hosts.get(current.routeHostId)?.name);
           this.choose();
           this.emit();
@@ -658,6 +668,41 @@ export class PersonalAssistantsCollection {
       need(); await this.refresh();
     };
     const supportsChatWork = () => route.supports?.(CHAT_WORK_CAPABILITY) === true && canControlTasks();
+    const supportsWorkActions = () => canControlTasks() && route.supports?.(WORKER_THREADS) === true
+      && route.supports?.("assistant_conversation_handoff_v1") === true && route.supports?.("assistant_task_lifecycle_v1") === true;
+    const manageChatWork: NonNullable<PersonalLane["manageChatWork"]> = async (action, work) => {
+      const assistantId = need();
+      const current = this.rows.get(key)!;
+      const assistant = current.assistant;
+      const matches = assistant.delegatedWork?.filter(link => link.taskId === work.taskId);
+      const live = matches?.length === 1 ? matches[0] : undefined;
+      if (!live || !supportsWorkActions() || this.stopped || transferLocked(assistant) || current.route !== route ||
+          assistant.revision !== row.assistant.revision || live.sourceEventId !== work.sourceEventId ||
+          live.revision !== work.revision || live.executionThreadId !== work.executionThreadId ||
+          live.deleted !== work.deleted || !Number.isSafeInteger(live.revision) || live.revision < 0 ||
+          !(action === "stop" ? live.canStop && !live.deleted :
+            action === "delete" ? live.canRemove && !live.deleted : action === "restore" && live.deleted)) {
+        throw new Error("Refresh this conversation and check the latest work before trying again.");
+      }
+      const expected = { expectedHostId: row.ref.hostId, expectedRevision: assistant.revision };
+      if (action === "stop") {
+        const result = await call<import('./personalAssistant').HandoffControlReceipt>("personal_handoff_control", {
+          ...expected, assistantId, requestId: request(), taskId: live.taskId, expectedTaskRevision: live.revision, action,
+        });
+        need();
+        await this.refresh();
+        if (result?.taskId !== live.taskId || !["stopping", "stopped", "already_settled"].includes(result.outcome))
+          throw new Error("I couldn’t confirm the stop. Check the original conversation.");
+      } else {
+        const result = await afterResult("personal_task_lifecycle", {
+          ...expected, action, task: { source: "delegated", taskId: live.taskId, revision: live.revision },
+        });
+        const receipt = result.assistant.delegatedWork?.filter(link => link.taskId === live.taskId);
+        if (receipt?.length !== 1 || receipt[0].sourceEventId !== live.sourceEventId ||
+            receipt[0].revision <= live.revision || receipt[0].deleted !== (action === "delete"))
+          throw new Error("I couldn’t confirm that change. Refresh this conversation to check.");
+      }
+    };
     const canAnswerWork = supportsChatWork() && !!row.assistant.counters;
     const answerInChat = async (text: string, requestId: string) => {
       let restoreWatch: (() => void) | undefined;
@@ -784,6 +829,7 @@ export class PersonalAssistantsCollection {
       },
       handoffOptions: route.supports?.("assistant_conversation_handoff_v1") !== true ? undefined : draftId => call("personal_handoff_options", {assistantId: need(), draftId}),
       handoffQuestion: route.supports?.("assistant_conversation_handoff_v1") !== true ? undefined : taskId => call("personal_handoff_question", {assistantId: need(), taskId}),
+      manageChatWork: !this.offline(row) && !transferLocked(row.assistant) && supportsWorkActions() ? manageChatWork : undefined,
       handoffControl: route.supports?.("assistant_conversation_handoff_v1") !== true ? undefined : async input => {
         const result = await call<import('./personalAssistant').HandoffControlReceipt>("personal_handoff_control", {assistantId: need(), requestId: request(), ...input});
         if (result.taskId !== input.taskId) throw new Error("The host returned a control for a different task.");
@@ -904,12 +950,13 @@ export class PersonalAssistantsCollection {
           need();
           if (this.options.hostBackend(mac.id) !== local || this.owner(local) !== localId || this.options.offlineHost(mac.id)) throw new Error(`${LOCAL_HOST_NAME}'s identity changed while linking.`);
         };
+        const started = ++this.clock;
         const linked = await linkThisMacOn({ local, vps: route, assistantId: need(), assistantHostId: row.ref.hostId, folder, assertOwner });
         this.localHostId = linked.hostId;
         this.validate(linked.assistant, row.ref.hostId);
         if (linked.assistant.id !== row.ref.assistantId) throw new Error("The machine link returned a different assistant.");
         const current = this.rows.get(key);
-        if (current?.epoch === epoch && linked.assistant.revision > current.assistant.revision) this.rows.set(key, { ...current, assistant: updatedAssistant(current, linked.assistant), written: ++this.clock });
+        if (current?.epoch === epoch) this.acceptMutation(key, current, linked.assistant, started);
         this.emit();
       },
       unlinkMachine: actionLimits?.machine ? undefined : hostId => after("personal_machine_unlink", { hostId }),

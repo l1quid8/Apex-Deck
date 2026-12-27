@@ -7,6 +7,8 @@ use std::sync::Arc;
 #[derive(schemars::JsonSchema, Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LifecycleInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_host_id: Option<String>,
     pub assistant_id: String,
     pub expected_revision: u64,
     pub action: String,
@@ -37,6 +39,21 @@ pub struct ProjectLifecycleInput {
 }
 
 impl Host {
+    pub(crate) fn check_paired_task_owner(
+        &self,
+        record: &crate::personal::PersonalAssistant,
+        task: &crate::assistant_tasks::AssistantTask,
+        expected_host: &str,
+        revision: u64,
+    ) -> Result<(), String> {
+        if !crate::assistant_tasks::owned_by_assistant(task, &record.id, expected_host)
+            || record.revision != revision || record.host_id != expected_host || self.local_host_id()? != expected_host
+        {
+            return Err("The assistant or project owner changed. Refresh before acting.".into());
+        }
+        Ok(())
+    }
+
     pub(crate) async fn project_task_lifecycle(self: &Arc<Self>, input: ProjectLifecycleInput) -> Result<Value, String> {
         if input.action != "purge" { return Err("Unknown project task lifecycle action.".into()); }
         let task = self.assistant_tasks.get(&input.task_id).map_err(|e| e.to_string())?.ok_or("Task not found.")?;
@@ -49,6 +66,7 @@ impl Host {
         if let Some(lineage) = &task.lineage {
             if let Some(assistant) = self.personal_list()?.into_iter().find(|assistant| assistant.id == lineage.assistant.assistant_id && assistant.host_id == lineage.assistant.host_id) {
                 self.personal_task_lifecycle(LifecycleInput {
+                    expected_host_id: None,
                     assistant_id: assistant.id, expected_revision: assistant.revision,
                     action: "purge".into(), task: None, expected_deleted: vec![],
                     tasks: vec![TaskRef { source: "delegated".into(), task_id: input.task_id.clone(), revision: Some(input.revision) }],
@@ -153,6 +171,14 @@ impl Host {
         let assistant = self.personal_get(&input.assistant_id)?;
         if assistant.host_id != self.local_host_id()? || assistant.revision != input.expected_revision { return Err("Assistant owner or revision changed. Refresh before acting.".into()); }
         let owner = crate::personal_workspace::AssistantRef {host_id: assistant.host_id.clone(), assistant_id: assistant.id.clone()};
+        if let Some(expected) = &input.expected_host_id {
+            if *expected != assistant.host_id || !matches!(input.action.as_str(), "delete" | "restore")
+                || !input.tasks.is_empty() || !input.expected_deleted.is_empty()
+                || input.task.as_ref().is_none_or(|target| target.source != "delegated" || target.revision.is_none())
+            {
+                return Err("Choose one delegated job on its original machine to delete or restore.".into());
+            }
+        }
         if input.action == "purge" {
             return self.purge_personal_tasks(&assistant.id, &owner, &input).await;
         }
@@ -221,12 +247,22 @@ impl Host {
                     if !task.lineage.as_ref().is_some_and(|lineage|lineage.assistant == owner) { return Err("Task belongs to a different assistant or machine.".into()); }
                     if target.revision != Some(task.revision) { return Err("Task changed. Reopen it before deleting or restoring.".into()); }
                     if crate::assistant_service::has_pending_integration(&task) { return Err("Reconcile the interrupted project integration before deleting this task.".into()); }
-                    if input.action == "delete" && !matches!(task.status, DelegatedStatus::Done | DelegatedStatus::Cancelled) && !(matches!(task.status, DelegatedStatus::Failed | DelegatedStatus::Interrupted) && !task.result_data.as_ref().is_some_and(|data|data["leaseHeld"] == true)) {
+                    if input.expected_host_id.is_none() && input.action == "delete" && !matches!(task.status, DelegatedStatus::Done | DelegatedStatus::Cancelled) && !(matches!(task.status, DelegatedStatus::Failed | DelegatedStatus::Interrupted) && !task.result_data.as_ref().is_some_and(|data|data["leaseHeld"] == true)) {
                         task = self.assistant_task_action(crate::assistant_service::AssistantActionInput {task_id:task.id.clone(),revision:task.revision,owner:task.owner.clone(),action:"cancel".into(),mode:None,text:None,destination:None,new_worker_profiles:vec![],checks:None,spend_limit_micros:None}).await?;
                     }
                     let _lock=self.assistant_apply.lock().await;
-                    self.assistant_tasks.lifecycle(&task.id,task.revision,&task.owner,input.action=="restore").map_err(|e|e.to_string())?;
+                    let restore = input.action == "restore";
+                    let update = || self.assistant_tasks.lifecycle(&task.id, task.revision, &task.owner, restore).map_err(|e|e.to_string());
+                    if input.expected_host_id.is_none() { update()?; }
                     self.change_assistant(&assistant.id, |record| {
+                        if let Some(expected) = input.expected_host_id.as_deref() {
+                            self.check_paired_task_owner(record, &task, expected, input.expected_revision)?;
+                            self.require_task_operation_stopped(&task.id)?;
+                            if !restore && !crate::assistant_tasks::can_remove(&task, self.checkout_owners().contains(&task.id)) {
+                                return Err("Wait for this job to finish and release its project before deleting it.".into());
+                            }
+                            update()?;
+                        }
                         let revision=record.extra.get("taskLifecycleRevision").and_then(Value::as_u64).unwrap_or(0);
                         record.extra.insert("taskLifecycleRevision".into(),json!(revision.saturating_add(1))); Ok(())
                     })?;

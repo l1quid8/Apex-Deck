@@ -1,0 +1,537 @@
+use super::*;
+use crate::Command;
+
+fn direct(f: &Fixture, command: Command) -> Result<Value, String> {
+    f.runtime
+        .block_on(f.host.call_assuming_verified_ui_for_test(command))
+}
+
+fn teammate(access: Access) -> ParticipantConfig {
+    profile(
+        "maya",
+        Backend::Scripted {
+            lines: vec!["Maya checked the plan.".into()],
+        },
+        access,
+    )
+}
+
+fn add_to(thread: &str, access: Access) -> Command {
+    Command::RoomAddParticipant {
+        id: thread.into(),
+        participant: teammate(access),
+    }
+}
+
+fn remove_from(thread: &str, worker: &str) -> Command {
+    Command::RoomRemoveParticipant {
+        id: thread.into(),
+        participant: ParticipantId::new(worker),
+    }
+}
+
+fn trash(thread: &str, trashed: bool) -> Command {
+    Command::RoomSetTrashed {
+        id: thread.into(),
+        trashed,
+    }
+}
+
+#[test]
+fn protected_human_add_is_usable_in_the_same_thread_without_changing_the_original_assignment() {
+    let f = fixture();
+    let (task, thread) = reviewable_task(&f, "manual-worker");
+    let maya = ParticipantId::new("maya");
+    assert!(f
+        .runtime
+        .block_on(
+            f.host
+                .room_add_participant(thread.clone(), teammate(Access::Read))
+        )
+        .is_err());
+    assert!(direct(&f, add_to(&thread, Access::Full)).is_err());
+    direct(&f, add_to(&thread, Access::Read)).unwrap();
+    assert!(direct(&f, remove_from(&thread, "null")).is_err());
+    assert!(f
+        .runtime
+        .block_on(f.host.continue_thread_expected(
+            &thread,
+            Some("Try again".into()),
+            vec![maya.clone()],
+            Some(task.revision)
+        ))
+        .is_err());
+    assert_eq!(saved_task(&f, &task), task);
+
+    direct(
+        &f,
+        Command::RoomPostTo {
+            id: thread.clone(),
+            text: "Check the plan".into(),
+            targets: vec![maya.clone()],
+            respect_participant_holds: false,
+            decision_key: None,
+            interactive_answers: None,
+            client_turn_id: None,
+            max_bot_hops: None,
+            client_message_id: None,
+            keep_default: false,
+            skills: vec![],
+            reopen_after_attempts: None,
+        },
+    )
+    .unwrap();
+    let next = end_of_attempt(&f, &task.id, 2);
+    settled(&f, &next);
+    assert_eq!(next.workers, task.workers);
+    assert_eq!(next.destination, task.destination);
+    assert_eq!(next.execution_thread_id, task.execution_thread_id);
+    assert_eq!(next.result.as_deref(), Some("Maya checked the plan."));
+    assert!(f
+        .runtime
+        .block_on(f.host.room_remove_participant(thread.clone(), maya.clone()))
+        .is_err());
+    direct(&f, remove_from(&thread, "maya")).unwrap();
+    assert!(f
+        .runtime
+        .block_on(
+            f.host
+                .room_post_to(thread.clone(), "Stale target".into(), vec![maya])
+        )
+        .is_err());
+    assert_eq!(saved_task(&f, &task).attempts.len(), 2);
+    assert_eq!(
+        f.host
+            .store()
+            .room(&thread)
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .participants
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn isolated_agent_stays_in_its_copy_and_a_linked_grant_cannot_expand() {
+    let f = fixture();
+    let (task, thread) = reviewable_task_in(&f, "isolated-teammate", TaskMode::Isolated);
+    let cwd = f.host.store().room(&thread).unwrap().unwrap().cwd;
+    let api = profile(
+        "other",
+        Backend::OpenAiCompatible {
+            base_url: "http://127.0.0.1:1".into(),
+            model: "fixture".into(),
+            api_key_env: None,
+        },
+        Access::Read,
+    );
+    assert!(direct(
+        &f,
+        Command::RoomAddParticipant {
+            id: thread.clone(),
+            participant: api
+        }
+    )
+    .is_err());
+    direct(&f, add_to(&thread, Access::Edits)).unwrap();
+    assert_ne!(cwd.as_deref(), Some(f.owner.cwd.as_str()));
+    f.runtime
+        .block_on(f.host.room_post_to(
+            thread.clone(),
+            "Check our copy".into(),
+            vec![ParticipantId::new("maya")],
+        ))
+        .unwrap();
+    let next = end_of_attempt(&f, &task.id, 2);
+    settled(&f, &next);
+    assert_eq!(next.status, TaskStatus::ReadyForReview);
+    assert_eq!(f.host.store().room(&thread).unwrap().unwrap().cwd, cwd);
+    direct(&f, remove_from(&thread, "maya")).unwrap();
+    let mut data = next.result_data.clone().unwrap();
+    data["delegationContext"] = json!([{"source":"projectRequest"}]);
+    f.host
+        .assistant_tasks
+        .set_result_data(&next.id, next.revision, &next.owner, Some(data))
+        .unwrap();
+    assert!(direct(&f, add_to(&thread, Access::Read))
+        .unwrap_err()
+        .contains("linked project"));
+    assert_eq!(saved_task(&f, &task).workers, task.workers);
+}
+
+#[test]
+fn stopping_a_single_delegated_worker_does_not_cancel_other_replies() {
+    let f = fixture();
+    let (task, _) = hung_team(&f, "stop-a-worker", &["hung", "second"]);
+    let thread = task.execution_thread_id.as_deref().unwrap();
+    let attempt = task.attempts.last().unwrap();
+    assert!(direct(&f, trash(thread, true)).is_err());
+    direct(&f, add_to(thread, Access::Read)).unwrap();
+    assert!(f
+        .host
+        .stop_worker_in_attempt(thread, &task.id, "older", "hung")
+        .is_err());
+    assert!(f
+        .host
+        .stop_worker_in_attempt(thread, &task.id, &attempt.run_id, "maya")
+        .is_err());
+    f.host
+        .stop_worker_in_attempt(thread, &task.id, &attempt.run_id, "hung")
+        .unwrap();
+    let handle = f.host.handle(thread).unwrap();
+    let deadline = std::time::Instant::now() + TASK_WAIT;
+    while handle
+        .runtime
+        .participant_slot_busy(&ParticipantId::new("hung"))
+    {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(handle
+        .runtime
+        .participant_slot_busy(&ParticipantId::new("second")));
+    assert!(!f.host.assistant_runs.lock().unwrap()[&task.id]
+        .stop
+        .load(Ordering::SeqCst));
+    assert!(f
+        .host
+        .stop_worker_in_attempt(thread, &task.id, &attempt.run_id, "hung")
+        .is_err());
+    direct(
+        &f,
+        Command::RoomStop {
+            id: thread.into(),
+            participant: None,
+            steer_attempt: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        end_of_attempt(&f, &task.id, 1).status,
+        TaskStatus::Cancelled
+    );
+}
+
+#[test]
+fn stop_then_recoverable_trash_keeps_the_attempt_history_and_requires_restore_before_reopen() {
+    let f = fixture();
+    let (task, _) = hung_delegation(&f, "stop-to-trash");
+    let thread = task.execution_thread_id.as_deref().unwrap();
+    direct(
+        &f,
+        Command::RoomStop {
+            id: thread.into(),
+            participant: Some(ParticipantId::new("hung")),
+            steer_attempt: None,
+        },
+    )
+    .unwrap();
+    let stopped = end_of_attempt(&f, &task.id, 1);
+    settled(&f, &stopped);
+    assert_eq!(stopped.status, TaskStatus::Cancelled);
+    let before = saved_transcript(&f, thread);
+    direct(&f, trash(thread, true)).unwrap();
+    let post = |worker: &str| {
+        f.runtime.block_on(f.host.room_post_to_with_skills(
+            thread.into(),
+            "Check again".into(),
+            vec![],
+            vec![ParticipantId::new(worker)],
+            None,
+            apex_core::GeneratedUiCapability::Unsupported,
+            false,
+            false,
+            Some(1),
+        ))
+    };
+    assert!(post("hung").unwrap_err().contains("Trash"));
+    assert_eq!(saved_task(&f, &task), stopped);
+    assert_eq!(saved_transcript(&f, thread), before);
+    assert!(!f
+        .host
+        .assistant_tasks
+        .execution(thread)
+        .unwrap()
+        .unwrap()
+        .is_tombstoned());
+    direct(&f, trash(thread, false)).unwrap();
+    direct(&f, add_to(thread, Access::Read)).unwrap();
+    post("maya").unwrap();
+    let second = end_of_attempt(&f, &task.id, 2);
+    settled(&f, &second);
+    assert_eq!(second.result.as_deref(), Some("Maya checked the plan."));
+    f.runtime
+        .block_on(f.host.room_post_to(
+            thread.into(),
+            "Check independently".into(),
+            vec![ParticipantId::new("hung")],
+        ))
+        .unwrap();
+    wait_for_attempt(&f, &task.id, 3);
+    f.host.room_stop(thread.into(), None);
+    let third = end_of_attempt(&f, &task.id, 3);
+    assert_eq!(third.status, TaskStatus::Cancelled);
+    assert_ne!(third.result, second.result);
+}
+
+#[tokio::test]
+async fn approved_roster_change_rechecks_the_live_profile_and_project_after_waiting_for_checkout() {
+    use crate::personal_handoff::thread_actions::tests::fixture as worker_fixture;
+    use crate::personal_worker::rooms::{ADD, REMOVE};
+
+    let (host, root, assistant_id, task) = worker_fixture("final-authority", TaskMode::ReadOnly);
+    let thread = task.execution_thread_id.as_deref().unwrap();
+    let action = |tool| {
+        host.resolve_thread_action(
+            &host.personal_get(&assistant_id).unwrap(),
+            tool,
+            &[thread.into(), "partner".into()],
+        )
+        .unwrap()
+        .unwrap()
+        .0
+    };
+    let handle = host.handle(thread).unwrap();
+    let roster = || {
+        host.store()
+            .room(thread)
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .participants
+    };
+    let before = roster();
+    let first = action(ADD);
+    let blocked = handle.lock_checkout_exclusive().await;
+    let mut pending = Box::pin(host.confirm_thread_action(&first));
+    assert!(futures::poll!(&mut pending).is_pending());
+    let mut session = host.store().session().unwrap().unwrap();
+    let profile = session["profiles"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|p| p["id"] == "partner")
+        .unwrap();
+    profile["persona"] = json!("A different saved profile");
+    host.session_save(session).unwrap();
+    drop(blocked);
+    assert!(pending.await.is_err());
+    assert_eq!(roster(), before);
+    let fresh = action(ADD);
+    assert_ne!(first.fingerprint, fresh.fingerprint);
+    host.confirm_thread_action(&fresh).await.unwrap();
+    let added = roster();
+    let partner = added.iter().find(|p| p.id.as_str() == "partner").unwrap();
+    assert_eq!(partner.persona, "A different saved profile");
+    assert_eq!(partner.access, Access::Read);
+
+    let request = format!("@{}-2", apex_core::mention_for(partner));
+    let copies = host
+        .add_requested_copies(thread, &handle, &request)
+        .await
+        .unwrap();
+    assert_eq!(copies.ids.len(), 1);
+    let with_copy = roster();
+    let remove = action(REMOVE);
+    assert!(host
+        .confirm_thread_action(&remove)
+        .await
+        .unwrap_err()
+        .contains("copies"));
+    assert_eq!(roster(), with_copy);
+    host.forget_agent_copies(thread, &handle, copies).await;
+    assert_eq!(roster(), added);
+    let remove = action(REMOVE);
+    let blocked = handle.lock_checkout_exclusive().await;
+    let mut waiting = Box::pin(host.confirm_thread_action(&remove));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    host.change_assistant(&assistant_id, |a| {
+        a.allowed_folders.clear();
+        Ok(())
+    })
+    .unwrap();
+    drop(blocked);
+    assert!(waiting.await.is_err());
+    assert_eq!(roster(), added);
+    drop(handle);
+    crate::personal_handoff::thread_actions::tests::teardown(host, root).await;
+}
+
+#[tokio::test]
+async fn settled_original_leaves_without_changing_grants_or_rejoining_on_retry() {
+    use crate::personal_handoff::thread_actions::tests::fixture_with_attempt;
+    let (host, root, _, task) = fixture_with_attempt("retire-worker", TaskMode::ReadOnly);
+    let thread = task.execution_thread_id.as_deref().unwrap();
+    let roster = || {
+        host.store()
+            .room(thread)
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .participants
+    };
+    let ledger = || host.assistant_tasks.get(&task.id).unwrap().unwrap();
+    let original = roster().pop().unwrap();
+    let verified = |cmd| host.call_assuming_verified_ui_for_test(cmd);
+    let post = |targets: Vec<ParticipantId>| {
+        host.room_post_to_with_skills(
+            thread.to_owned(),
+            "Read the plan".into(),
+            vec![],
+            targets,
+            None,
+            apex_core::GeneratedUiCapability::Unsupported,
+            false,
+            false,
+            Some(1),
+        )
+    };
+    assert!(task.can_remove_original_worker());
+    let mut done = task.clone();
+    done.status = TaskStatus::Done;
+    assert!(done.can_remove_original_worker());
+    for key in [
+        "pendingQuestions",
+        "pendingApprovals",
+        "leaseHeld",
+        "deletedAtMs",
+        "workerProfiles",
+    ] {
+        let mut blocked = task.clone();
+        blocked.result_data.as_mut().unwrap()[key] = match key {
+            "leaseHeld" => json!(true),
+            "deletedAtMs" => json!(9),
+            "workerProfiles" => json!([]),
+            _ => json!([{"request":"pending"}]),
+        };
+        assert!(!blocked.can_remove_original_worker(), "{key}");
+    }
+    let mut blocked = task.clone();
+    blocked.attempts.clear();
+    assert!(!blocked.can_remove_original_worker());
+    let mut blocked = task.clone();
+    blocked.destination.as_mut().unwrap().new_thread = false;
+    assert!(!blocked.can_remove_original_worker());
+    let mut linked = task.clone();
+    linked.result_data.as_mut().unwrap()["delegationContext"] =
+        json!([{"source":"projectRequest"}]);
+    assert!(!linked.can_remove_original_worker());
+    assert!(host
+        .room_remove_participant(thread.into(), original.id.clone())
+        .await
+        .is_err());
+    verified(remove_from(thread, "lead")).await.unwrap();
+    assert_eq!(ledger(), task);
+    assert!(roster().is_empty());
+    assert_eq!(
+        host.store()
+            .room(thread)
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .former_participants[0]
+            .id,
+        original.id
+    );
+    assert!(verified(Command::RoomAddParticipant {
+        id: thread.into(),
+        participant: original.clone()
+    })
+    .await
+    .is_err());
+    assert!(verified(remove_from(thread, "lead")).await.is_err());
+    verified(add_to(thread, Access::Read)).await.unwrap();
+    let retry = AssistantActionInput {
+        task_id: task.id.clone(),
+        revision: task.revision,
+        owner: task.owner.clone(),
+        action: "retry".into(),
+        mode: None,
+        text: None,
+        destination: None,
+        new_worker_profiles: vec![],
+        checks: None,
+        spend_limit_micros: None,
+    };
+    assert!(host.assistant_task_action(retry).await.is_err());
+    assert!(post(vec![]).await.is_err());
+    assert!(post(vec![original.id.clone()]).await.is_err());
+    assert!(post(vec![ParticipantId::new("maya"), original.id])
+        .await
+        .is_err());
+    assert_eq!(ledger(), task);
+    assert_eq!(roster(), vec![teammate(Access::Read)]);
+    post(vec![ParticipantId::new("maya")]).await.unwrap();
+    host.wait_for_run_to_settle(&task.id).await.unwrap();
+    let next = ledger();
+    assert_eq!(next.result.as_deref(), Some("Maya checked the plan."));
+    assert_eq!(next.workers, task.workers);
+    assert_eq!(next.destination, task.destination);
+    assert_eq!(next.attempts.len(), 2);
+    assert_eq!(next.attempts[0], task.attempts[0]);
+    assert_eq!(roster(), vec![teammate(Access::Read)]);
+    crate::personal_handoff::thread_actions::tests::teardown(host, root).await;
+}
+
+#[test]
+fn binding_recovery_never_recreates_a_previously_saved_worker_thread() {
+    let f = fixture();
+    let parent = f.host.handle("parent").unwrap();
+    let store = f.host.store();
+    let mut saved = store.room("parent").unwrap().unwrap();
+    saved.snapshot.participants[0].access = Access::Read;
+    for (thread, new_thread) in [("bound-fork", false), ("bound-new", true)] {
+        let jobs = &f.host.assistant_tasks;
+        let proposed = jobs
+            .create_proposal(f.owner.clone(), "Review".into(), "Review".into())
+            .unwrap();
+        let destination = TaskDestination {
+            thread_id: (!new_thread).then(|| "parent".into()),
+            workers: vec!["null".into()],
+            new_thread,
+            new_thread_title: None,
+        };
+        let queued = jobs
+            .set_destination(
+                &proposed.id,
+                proposed.revision,
+                &f.owner,
+                destination,
+                proposed.brief,
+            )
+            .unwrap();
+        let bound = jobs
+            .bind_execution(
+                &queued.id,
+                queued.revision,
+                &f.owner,
+                thread.into(),
+                TaskMode::ReadOnly,
+                Some(json!({"executionPath": f.owner.cwd})),
+            )
+            .unwrap();
+        let plan = || {
+            f.host.execution_room_plan(
+                &bound,
+                thread,
+                &f.owner.cwd,
+                (!new_thread).then_some(&parent),
+                &bound.workers,
+                saved.snapshot.participants.clone(),
+            )
+        };
+        if new_thread {
+            assert!(matches!(plan(), Ok(ExecutionRoom::New(_))))
+        } else {
+            assert!(matches!(plan(), Ok(ExecutionRoom::Fork(_))))
+        }
+        store.save_room(thread, &saved).unwrap();
+        assert!(matches!(plan(), Ok(ExecutionRoom::Saved)));
+        let file = store.room_reader().unwrap().file(thread);
+        std::fs::remove_file(&file).unwrap();
+        assert!(matches!(plan(),Err(reason) if reason.contains("missing")));
+        assert!(!file.exists());
+    }
+}

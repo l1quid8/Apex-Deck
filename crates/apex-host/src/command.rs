@@ -2341,7 +2341,7 @@ impl Host {
             }
             Command::RoomAddParticipant { id, participant } => {
                 let authorize = || { check()?; Ok(None) };
-                reply(self.room_add_participant_checked(id, participant, &authorize).await?)
+                reply(self.room_add_participant_from(id, participant, true, &authorize).await?)
             }
             command => {
                 // Folder picks retain the machine's explicit allowed-root
@@ -3677,7 +3677,7 @@ impl Host {
             ),
             RoomStop { id, participant, steer_attempt } => {
                 if !steer_attempt.is_some_and(|attempts| self.steer_task(&id, attempts)) {
-                    self.room_stop(id, participant);
+                    self.room_stop_checked(id, participant)?;
                 }
                 reply(())
             }
@@ -3697,7 +3697,7 @@ impl Host {
             RoomForgetAllowed { id, rule } => reply(self.room_forget_allowed(id, rule)?),
             RoomSetOptions { id, options } => reply(self.room_set_options(id, options).await?),
             RoomAddParticipant { id, participant } => {
-                reply(self.room_add_participant(id, participant).await?)
+                reply(self.room_add_participant_from(id, participant, true, &|| Ok(None)).await?)
             }
             RoomUpdateParticipant {
                 id,
@@ -3709,7 +3709,7 @@ impl Host {
                     .await?,
             ),
             RoomRemoveParticipant { id, participant } => {
-                reply(self.room_remove_participant(id, participant).await?)
+                reply(self.room_remove_participant_from(id, participant, true, &|| Ok(None)).await?)
             }
             RoomDismissAgentCopy { id, participant } => {
                 reply(self.room_dismiss_agent_copy(id, participant).await?)

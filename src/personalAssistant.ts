@@ -88,11 +88,22 @@ export type PendingHandoff = {
 export type HandoffSelection = "back" | "confirm" | "cancel" | { project: { project: HandoffProjectRef } } | { thread: { thread_id: string } } | { newThread: { title: string } } | { workers: { worker_ids: string[] } };
 export type HandoffSelectReceipt = { draft?: PendingHandoff | null; taskId?: string | null; taskRevision?: number | null; duplicate: boolean };
 export type HandoffOptions = { projects: { project: HandoffProjectRef; label: string }[]; threads: { id: string; title: string }[]; workers: { id: string; name: string }[] };
-export type ControlConfirmation = {assistantId:string;taskId:string;runId:string;questionId:string;questionRevision:number;controlRevision:number};
-export type PendingControlConfirmation = {eventId:string;action:"stop"|"continue";expectedTaskRevision:number;binding:ControlConfirmation;label:string;questionText?:string};
+export type ControlConfirmation = {assistantId:string;taskId:string;runId:string;questionId:string;questionRevision:number;controlRevision:number;participantId?:string};
+export type PendingControlConfirmation = {eventId:string;action:"stop"|"continue";expectedTaskRevision:number;binding:ControlConfirmation;label:string;natural?:boolean;questionText?:string};
 export type HandoffControlInput = { taskId: string; expectedTaskRevision: number; action: 'stop' | 'continue' | 'retry'; confirmation?: ControlConfirmation; questionId?: string; expectedQuestionRevision?: number };
 export type HandoffControlReceipt = { taskId: string; controlRevision: number; runId?: string | null; outcome: 'stopping' | 'stopped' | 'continued' | 'needs_you' | 'failed' | 'retried' | 'already_settled'; observedProgress?: string };
 export type HandoffQuestion = { questionId: string; questionRevision: number; runId: string; workerName: string; text: string; canContinue: boolean };
+
+export type DelegatedWorkLink = {
+  taskId: string;
+  sourceEventId: string;
+  revision: number;
+  executionThreadId?: string | null;
+  status: string;
+  canStop: boolean;
+  canRemove: boolean;
+  deleted: boolean;
+};
 
 export type PersonalAssistantRecord = PersonalSettings & {
   ownerTransfer?: { phase: "frozen" | "active" | "released" | "restored"; attempt: string; peer: import("./assistantIdentity.ts").AssistantRef };
@@ -122,9 +133,15 @@ export type PersonalAssistantRecord = PersonalSettings & {
   messages: PersonalMessage[]; tasks: PersonalTask[];
   pendingHandoffs?: PendingHandoff[];
   handoffControlConfirmations?: PendingControlConfirmation[];
+  threadActionConfirmation?: {
+    eventId: string;
+    label: string;
+    binding: { assistantId: string; hostId: string; taskId: string; tool: string };
+  };
   taskManagerTodos?: PersonalTodo[];
   purgedDelegatedTaskIds?: string[];
   taskLifecycleSnapshotRevision?: number;
+  delegatedWork?: DelegatedWorkLink[];
   deletedDelegatedTasks?: import("./assistantTaskModel.ts").AssistantTask[];
   events?: { id: string; requestId: string; state: 'received' | 'processing' | 'held' | 'done' | 'failed'; error?: string; source?: { kind: string; text?: string; viewContext?: import("./generated/protocol.ts").PersonalViewContext }; receivedAt?: number }[];
   permissions?: {revision:number;grants:CapabilityGrant[];audit?:{actor:string;thread:string;request:string;operationHash:string;capability:AssistantCapability;grantIds:string[];revision:number;at:number;result:string}[]};
@@ -172,6 +189,7 @@ export type PersonalLane = {
   handoffSelect?(draft: PendingHandoff, selection: HandoffSelection): Promise<HandoffSelectReceipt>;
   handoffOptions?(draftId: string): Promise<HandoffOptions>;
   handoffQuestion?(taskId: string): Promise<HandoffQuestion | null>;
+  manageChatWork?(action: 'stop' | 'delete' | 'restore', work: DelegatedWorkLink): Promise<void>;
   handoffControl?(input: HandoffControlInput): Promise<HandoffControlReceipt>;
   undoAdmin?(receiptId: string): Promise<unknown>;
   /** Missing on hosts without `alfred_home_v1`; those keep a plain chat. */

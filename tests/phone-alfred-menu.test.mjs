@@ -11,9 +11,9 @@ test('phone chat keeps the name centered and the call reachable without a Tasks 
   const temp=fs.mkdtempSync(path.join(os.tmpdir(),'phone-alfred-menu-'));
   const html=`<html><meta name="viewport" content="width=device-width,initial-scale=1"><body><div id="root"></div><script type="module">
     import React from 'react';import {createRoot} from 'react-dom/client';
-    import '/src/styles.css';import {ApexAgentAll} from '/src/ApexAgentAll.tsx';import '/src/phone/phone.css';
+    import '/src/styles.css';import '/src/assistant-workspace.css';import {ApexAgentAll} from '/src/ApexAgentAll.tsx';import '/src/phone/phone.css';
     const now=Date.now();
-    const f=window.fixture={phone:true};
+    const f=window.fixture={phone:true,calls:[]};
     const personal={name:'Alfred',hostName:'Mac',offline:false,cancelSchedule:async()=>{},
       assistant:{id:'a',name:'Alfred',hostId:'mac',revision:1,allowedFolders:[],tasks:[],rules:[],
         schedules:[{id:'s1',goal:'Run the tests',status:'active',dailyAt:'08:00',nextAt:now+3600000},{id:'s2',goal:'Old',status:'cancelled'}],
@@ -23,8 +23,16 @@ test('phone chat keeps the name centered and the call reachable without a Tasks 
         messages:[{id:'m1',role:'assistant',kind:'message',at:now,text:'Hello'}]},
       send:async()=>{},decide:async()=>{},cancel:async()=>{}};
     const root=createRoot(document.getElementById('root'));
-    f.render=()=>root.render(React.createElement('div',{className:f.phone?'ph-app':''},React.createElement('div',{className:'apex-agent-backdrop'},React.createElement(ApexAgentAll,{phone:f.phone,phoneTab:f.phone,draftKey:'menu-test',workspaces:[{id:'w',name:'Proj',path:'/p'}],monitors:[],personal,
+    f.render=()=>root.render(React.createElement('div',{className:f.phone?'ph-app':f.embedded?'assistant-workspace':''},React.createElement('div',{className:'apex-agent-backdrop'},React.createElement(ApexAgentAll,{embedded:f.embedded,phone:f.phone,phoneTab:f.phone,onAlfredThread:id=>f.calls.push(['open',id]),draftKey:'menu-test',workspaces:[{id:'w',name:'Proj',path:'/p'}],monitors:[],personal,
       onReply:async()=>{},onMutate:async()=>{},onSetUp(){},onClose(){}}))));
+    f.job=(revision=1,deleted=false)=>{
+      const work={taskId:'job',sourceEventId:'request',revision,status:'done',canStop:false,canRemove:!deleted,executionThreadId:'worker',deleted};
+      personal.ref={hostId:'mac',assistantId:'a'};
+      personal.manageChatWork=async(action,current)=>{f.calls.push([action,current.revision]);f.job(current.revision+1,action==='delete')};
+      personal.workQuestion=undefined;
+      personal.assistant={...personal.assistant,delegatedWork:[work],messages:[{id:'history',role:'assistant',kind:'chat',at:now+1,text:'An earlier message. '.repeat(310)},{id:'source',eventId:'request',role:'human',kind:'chat',text:'Study the sample',at:now+2}]};
+      f.render();
+    };
     f.ask=()=>{
       const text='May I read “invoice3.txt” on your Mac?'+String.fromCharCode(10)+'[literal](https://example.invalid) '+ 'x'.repeat(420);
       f.question=text;
@@ -66,10 +74,54 @@ test('phone chat keeps the name centered and the call reachable without a Tasks 
           };
         });
         assert.deepEqual(result,{centered:true,menu:false,callable:true,overflow:false,literal:true,controls:false,work:false});
+        async function checkWork(){
+          await run(()=>{fixture.calls=[];fixture.job()});
+          await wait(()=>!!document.querySelector('[data-message-id="source"] .action-disclosure'));
+          const open=async()=>{
+            await run(()=>{
+              const button=document.querySelector('[data-message-id="source"] .action-disclosure');
+              button.scrollIntoView({block:'nearest'});
+              button.click();
+            });
+            await wait(()=>!!document.querySelector('.alfred-message-work'));
+          };
+          const remove=()=>run(()=>[...document.querySelectorAll('.alfred-message-work button')].find(b=>b.innerText.includes('Remove from Alfred')).click());
+          const bounds=()=>run(()=>{
+            const box=document.querySelector('.alfred-message-work').getBoundingClientRect();
+            const composer=document.querySelector('textarea')?.getBoundingClientRect();
+            return [box.left>=0,box.right<=innerWidth+1,box.top>=0,box.bottom<=Math.min(innerHeight,composer?.top||innerHeight)+1];
+          });
+          assert.equal(await run(()=>!!document.querySelector('.alfred-message-work')),false);
+          await open();
+          assert.deepEqual(await bounds(),[true,true,true,true]);
+          await run(()=>document.querySelector('.alfred-message-work button').click());
+          await wait(()=>fixture.calls.length===1);
+          assert.deepEqual(await run(()=>fixture.calls),[['open','worker']]);
+          await open();
+          await remove();
+          await wait(()=>!!document.querySelector('.alfred-message-work .danger-text'));
+          assert.deepEqual(await bounds(),[true,true,true,true]);
+          await run(()=>fixture.job(2));
+          await wait(()=>!document.querySelector('.alfred-message-work .danger-text'));
+          assert.equal(await run(()=>fixture.calls.length),1);
+          await remove();
+          await wait(()=>!!document.querySelector('.alfred-message-work .danger-text'));
+          await run(()=>document.querySelector('.alfred-message-work .danger-text').click());
+          await wait(()=>fixture.calls.length===2);
+          await open();
+          assert.equal(await run(()=>document.querySelector('.alfred-message-work button').innerText),'Restore to Alfred');
+          await run(()=>document.querySelector('.alfred-message-work button').click());
+          await wait(()=>fixture.calls.length===3);
+          assert.deepEqual(await run(()=>fixture.calls),[['open','worker'],['delete',2],['restore',3]]);
+        }
+        await checkWork();
         await run(()=>{window.fixture.phone=false;window.fixture.render()});
         await wait(()=>!!document.querySelector('.apex-agent-head'));
         const desktop=await run(()=>[...document.querySelectorAll('.apex-agent-head [role="menuitem"]')].map(b=>b.textContent));
         assert.deepEqual(desktop,['Memory','Assistant settings']);
+        win.setSize(1100,800);
+        await run(()=>{fixture.embedded=true;fixture.render()});
+        await checkWork();
         win.destroy();app.exit(0);
       }catch(error){console.error(error.stack);app.exit(1);}});
     `);

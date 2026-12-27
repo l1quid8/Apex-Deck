@@ -5,7 +5,7 @@ use crate::{personal_worker::apply_control, Host};
 mod chat_reply;
 pub use chat_reply::{ChatDecision, ChatPrompt, ChatReplyTarget, CheckedChatReply};
 pub(super) use chat_reply::chat_actions;
-pub(crate) use chat_reply::{competing_non_handoff, unbound_clarification};
+pub(crate) use chat_reply::{competing_non_handoff, unbound_clarification, worker_reply};
 pub(crate) use chat_reply::draft::{self, checked_draft_confirmation};
 
 pub(crate) fn post_clarification(a: &mut PersonalAssistant, words: &str, event_id: &str, at: u64) {

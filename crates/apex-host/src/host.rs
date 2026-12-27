@@ -157,6 +157,9 @@ impl RoomHandle {
     pub(crate) async fn lock_checkout_exclusive(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
         self.checkout_action.write().await
     }
+    pub(crate) fn participant_active(&self, worker: &str) -> bool {
+        self.live.lock().unwrap().view.active.contains(worker)
+    }
     pub(crate) fn has_open_questions(&self) -> bool {
         !self.live.lock().unwrap().view.questions.is_empty()
     }
@@ -500,7 +503,7 @@ impl Host {
                 "[apex-deck] protected ledgers unavailable ({reason}); starting with empty ledgers. Install or re-pin the provenance broker for this build."
             );
         }
-        let store = Store::new(paths.data.join("saved-chats-v1"));
+        let store = Store::new(paths.data.join("saved-chats-v1")).with_assistant_tasks(&assistant_tasks);
         let agent_instances = agent_instances::AgentInstances::new(store.settings().ok().flatten().as_ref());
         let telemetry_layer = telemetry_layer::TelemetryLayer::new(store.settings().ok().flatten().as_ref());
         let git_settings = git_settings::GitSettings::new(store.settings().ok().flatten().as_ref());
@@ -893,6 +896,11 @@ impl Host {
         &self.paths.data
     }
 
+    pub(crate) fn checkout_owners(&self) -> std::collections::HashSet<String> {
+        let gates = self.write_gates.lock().unwrap().values().cloned().collect::<Vec<_>>();
+        gates.iter().filter_map(apex_core::CheckoutWriteGate::owner).collect()
+    }
+
     pub(crate) fn checkout_gate(&self, cwd: &Path) -> apex_core::CheckoutWriteGate {
         let key = crate::assistant_git::checkout_root(&self.paths.data, cwd)
             .unwrap_or_else(|_| std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf()));
@@ -1204,7 +1212,7 @@ impl Host {
         &self,
         task: &crate::assistant_tasks::AssistantTask,
     ) -> serde_json::Value {
-        use crate::assistant_tasks::{DesiredState, TaskStatus as S};
+        use crate::assistant_tasks::TaskStatus as S;
         let active = self
             .assistant_runs
             .lock()
@@ -1223,11 +1231,7 @@ impl Host {
                 || (d["leaseHeld"] == true && task.status != S::Cancelled)
         });
         let mut actions = vec!["open"];
-        if matches!(
-            task.status,
-            S::Proposed | S::Queued | S::Running | S::NeedsYou
-        ) && task.control.desired_state != DesiredState::Cancelled
-        {
+        if crate::assistant_tasks::can_stop(task) {
             actions.insert(0, "stop");
         }
         if !active
@@ -2129,7 +2133,7 @@ impl Host {
         trashed: bool,
         expected: Option<u64>,
     ) -> Result<crate::storage::ChatRoomMeta, String> {
-        self.room_set_trashed_checked(id, trashed, expected, None)
+        self.room_set_trashed_checked(id, trashed, expected, None, None)
     }
 
     pub(crate) fn trash_unchanged_created_thread(
@@ -2138,7 +2142,7 @@ impl Host {
         signature: &str,
         revision: u64,
     ) -> Result<(), String> {
-        self.room_set_trashed_checked(id.to_owned(), true, Some(revision), Some(signature))
+        self.room_set_trashed_checked(id.to_owned(), true, Some(revision), Some(signature), None)
             .map(|_| ())
     }
 
@@ -2351,7 +2355,7 @@ impl Host {
     /// mode, gets the Deck CLI. `idle` and `limited` say why another is refused.
     pub(crate) fn check_full_agent(&self, room: &str, bot: &str, idle: &str, limited: &str) -> Result<(), String> {
         let handle = self.handle(room).map_err(|_| idle.to_string())?;
-        if !handle.live.lock().unwrap().view.active.contains(bot) {
+        if !handle.participant_active(bot) {
             return Err(idle.into());
         }
         let access = handle.checkpoint.lock().unwrap().snapshot.participants.iter()
@@ -2386,7 +2390,18 @@ impl Host {
         Ok(read(&parent_id, title, meta.branch_origin_seq, &parent.snapshot, pick))
     }
 
-    fn room_set_trashed_checked(&self, id: String, trashed: bool, expected: Option<u64>, created_room: Option<&str>) -> Result<crate::storage::ChatRoomMeta, String> {
+    pub(crate) fn room_set_trashed_checked(
+        &self,
+        id: String,
+        trashed: bool,
+        expected: Option<u64>,
+        created_room: Option<&str>,
+        check_one: Option<&dyn Fn() -> Result<(), String>>,
+    ) -> Result<crate::storage::ChatRoomMeta, String> {
+        let _execution = self.execution_change(&id)?;
+        if trashed && _execution.is_some() {
+            self.check_execution_trash(&id)?;
+        }
         let _lifecycle=self.room_lifecycle.lock().unwrap();
         let handle=self.handle(&id).ok();
         let _action=match &handle {Some(h)=>Some(h.checkout_action.try_write().map_err(|_|"Wait for the current room action to finish.")?),None=>None};
@@ -2479,6 +2494,12 @@ impl Host {
                 })
                 .collect()
         };
+        if let Some(check) = check_one {
+            if !child_updates.is_empty() {
+                return Err("Open the project to move this thread with its sub-threads.".into());
+            }
+            check()?;
+        }
         let (meta, applied_children) = self.store.update_chat_metas_atomic(
             &id,
             expected,
@@ -5569,6 +5590,15 @@ impl Host {
     }
 
     pub fn room_stop(&self, id: String, participant: Option<ParticipantId>) {
+        let _ = self.room_stop_checked(id, participant);
+    }
+
+    pub(crate) fn room_stop_checked(&self, id: String, participant: Option<ParticipantId>) -> Result<(), String> {
+        if let Some(worker) = &participant {
+            if self.stop_execution_agent(&id, worker, None)? {
+                return Ok(());
+            }
+        }
         // Runner: Stop during countdown also pauses
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -5580,17 +5610,17 @@ impl Host {
             now_ms,
         );
         self.runner_changed(&id);
-        if let Some(entry) = self.assistant_tasks.execution(&id).ok().flatten() {
+        if let Some(entry) = self.assistant_tasks.execution(&id).map_err(|e| e.to_string())? {
             if let Some(run) = self.assistant_runs.lock().unwrap().get(&entry.task_id) {
-                run.stop.store(true, Ordering::SeqCst);
+                run.cancel();
             }
             // A message still waiting to start an attempt here is stopped too.
             for (_, run) in self.assistant_starting.lock().unwrap().iter().filter(|(thread, _)| *thread == id) {
-                run.stop.store(true, Ordering::SeqCst);
-                run.stop_tx.send_replace(true);
+                run.cancel();
             }
         }
         self.stop_turns(&id, participant.as_ref());
+        Ok(())
     }
 
     /// End the turns running in a thread, or one agent's, and what they were
@@ -6056,6 +6086,20 @@ impl Host {
               + Send
               + Sync),
     ) -> Result<(), String> {
+        self.room_add_participant_from(id, participant, false, check).await
+    }
+
+    pub(crate) async fn room_add_participant_from(
+        self: &Arc<Self>,
+        id: String,
+        participant: ParticipantConfig,
+        direct: bool,
+        check: &(dyn Fn() -> Result<Option<std::sync::MutexGuard<'static, ()>>, String>
+              + Send
+              + Sync),
+    ) -> Result<(), String> {
+        let _execution = self.execution_change(&id)?;
+        self.check_execution_roster(&id, direct, &participant.id, Some(&participant))?;
         self.ensure_task_read_access(&id, &participant)?;
         let handle = self.handle(&id)?;
         if handle.checkpoint.lock().unwrap().snapshot.kind.is_chat() {
@@ -6220,6 +6264,7 @@ impl Host {
         binding: Option<(Option<Access>, Option<String>)>,
         check: &(dyn Fn() -> Result<(), String> + Send + Sync),
     ) -> Result<ParticipantConfig, String> {
+        let _execution = self.execution_change(&id)?;
         let handle = self.handle(&id)?;
         if handle.checkpoint.lock().unwrap().snapshot.kind.is_chat() {
             return Err("Use chat_update_participant for talk-only chat rooms.".into());
@@ -6452,6 +6497,20 @@ impl Host {
               + Send
               + Sync),
     ) -> Result<(), String> {
+        self.room_remove_participant_from(id, participant, false, check).await
+    }
+
+    pub(crate) async fn room_remove_participant_from(
+        &self,
+        id: String,
+        participant: ParticipantId,
+        direct: bool,
+        check: &(dyn Fn() -> Result<Option<std::sync::MutexGuard<'static, ()>>, String>
+              + Send
+              + Sync),
+    ) -> Result<(), String> {
+        let _execution = self.execution_change(&id)?;
+        self.check_execution_roster(&id, direct, &participant, None)?;
         drop(check()?);
         let handle = self.handle(&id)?;
         if handle.checkpoint.lock().unwrap().snapshot.kind.is_chat() {
@@ -6465,6 +6524,9 @@ impl Host {
         self.require_removable(&id, &handle, &participant)?;
         let room = self.room(&id)?;
         let mut room = room.lock().await;
+        if _execution.is_some() {
+            self.check_execution_roster(&id, direct, &participant, None)?;
+        }
         let _authority = check()?;
         self.require_removable(&id, &handle, &participant)?;
         if room

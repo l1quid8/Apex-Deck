@@ -46,6 +46,21 @@ async function connected(t, { tier, capabilities = [] } = {}) {
   return { backend: host.backend, sent, native };
 }
 
+test('checked work in a conversation never falls back to older task controls on reconnect', async t => {
+  const features = ['assistant_conversation_handoff_v1', 'assistant_task_lifecycle_v1'];
+  const args = {assistantId:'a',expectedHostId:machine.id,expectedRevision:3};
+  const calls = [
+    ['personal_handoff_control',{...args,action:'stop',taskId:'t',requestId:'r',expectedTaskRevision:5}],
+    ['personal_task_lifecycle',{...args,action:'delete',task:{source:'delegated',taskId:'t',revision:5}}],
+  ];
+  const old = await connected(t, {tier:'full',capabilities:features});
+  for (const [cmd, input] of calls) await assert.rejects(old.backend.call(cmd,input),/updated machine/);
+  assert.deepEqual(old.sent,[]);
+  const current = await connected(t, {tier:'full',capabilities:[...features,'alfred_worker_threads_v1']});
+  for (const [cmd,input] of calls) assert.equal(await current.backend.call(cmd,input),'done');
+  assert.deepEqual(current.sent.map(({cmd,args})=>[cmd,args]),calls);
+});
+
 // Every command the daemon treats as able to carry access, read from the daemon itself. Typed routes
 // are exercised where the phone has one, because the guard and the typed method both end at the wire.
 const raising = [

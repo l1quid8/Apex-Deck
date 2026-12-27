@@ -16,6 +16,8 @@ use crate::personal::PersonalAssistant;
 pub use crate::assistant_handoff_reply::{classify_plain_reply, PlainReply};
 
 pub(crate) mod intent;
+mod language;
+pub(crate) mod thread_actions;
 mod chat;
 mod resolve;
 pub(crate) use chat::{current_handoff_draft, verified_handoff_prompt};
@@ -77,6 +79,12 @@ pub struct PendingHandoff {
     pub updated_at_ms: u64,
 }
 
+impl PendingHandoff {
+    pub(crate) fn ready_for_consent(&self) -> bool {
+        self.missing == HandoffSlot::Confirm && self.plan.as_deref().is_some_and(|p| !p.trim().is_empty())
+    }
+}
+
 fn draft_mode() -> crate::assistant_tasks::TaskMode { crate::assistant_tasks::TaskMode::Isolated }
 
 /// Structured clarification from the reasoner; original human authority is always rechecked.
@@ -102,7 +110,7 @@ pub struct ThreadChoice {pub id:String, pub title:String}
 pub struct WorkerChoice {pub id:String, pub name:String}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all="camelCase")]
-pub struct HandoffQuestion {pub question_id:String,pub question_revision:u64,pub run_id:String,pub worker_name:String,pub text:String,pub can_continue:bool}
+pub struct HandoffQuestion {pub question_id:String,pub question_revision:u64,pub run_id:String,pub worker_id:String,pub worker_name:String,pub text:String,pub can_continue:bool}
 
 /// Selection payload for personal_handoff_select.
 #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +161,10 @@ pub enum HandoffControlAction {
 #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HandoffControlInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
     pub assistant_id: String,
     pub request_id: String,
     pub task_id: String,
@@ -171,6 +183,8 @@ pub struct HandoffControlInput {
 #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ControlConfirmation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub participant_id: Option<String>,
     pub assistant_id: String,
     pub task_id: String,
     pub run_id: String,
@@ -207,6 +221,8 @@ pub enum ControlOutcome {
 pub struct PendingControlConfirmation {
     pub event_id:String, pub action:HandoffControlAction, pub expected_task_revision:u64,
     pub binding:ControlConfirmation, pub label:String,
+    #[serde(default)]
+    pub natural: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question_text:Option<String>,
 }
@@ -735,12 +751,18 @@ impl crate::Host {
     }
 
     pub(crate) fn propose_model_handoff_control(self:&std::sync::Arc<Self>,assistant_id:&str,event_id:&str,tool:&str,argv:&[String])->Result<Option<String>,String> {
+        if let Some(prompt)=self.offer_thread_action(assistant_id,event_id,tool,argv)? {return Ok(Some(prompt))}
         if !self.is_task_owned_handoff_control(assistant_id,tool,argv)? {return Ok(None)}
         let assistant=self.personal_get(assistant_id)?;
         if !assistant.events.iter().any(|e|e.id==event_id&&matches!(e.source,crate::personal::EventSource::Human{..})) {return Err("A control proposal requires a human conversation source.".into())}
         let task=self.assistant_tasks.list(None).map_err(|e|e.to_string())?.into_iter().find(|t|t.execution_thread_id.as_ref()==argv.first()&&t.lineage.as_ref().is_some_and(|l|l.assistant.assistant_id==assistant.id&&l.assistant.host_id==assistant.host_id)).ok_or("Task is unavailable.")?;
         let action=if tool=="room.stop"{HandoffControlAction::Stop}else{HandoffControlAction::Continue};
-        let offer = self.offer_handoff_control(&assistant, event_id, &task, action)?;
+        if (action == HandoffControlAction::Stop && argv.len() > 2)
+            || argv.get(1).is_some_and(|id| id.trim().is_empty() || id.contains(','))
+        {
+            return Ok(Some("Which agent should I ask about? I haven’t changed anything.".into()));
+        }
+        let offer = self.offer_handoff_control(&assistant, event_id, &task, action, argv.get(1).map(String::as_str))?;
         Ok(Some(offer.unwrap_or_else(|| "Check the worker’s current question in the original project conversation.".into())))
     }
 
@@ -750,6 +772,7 @@ impl crate::Host {
         event_id: &str,
         task: &crate::assistant_tasks::AssistantTask,
         action: HandoffControlAction,
+        selected: Option<&str>,
     ) -> Result<Option<String>, String> {
         let question=self.personal_handoff_question_impl(&assistant.id,&task.id)?;
         if action == HandoffControlAction::Continue && question.as_ref().is_none_or(|q| !q.can_continue) {
@@ -759,9 +782,32 @@ impl crate::Host {
             return Ok(Some("This worker has no active turn. Check the original project before making changes.".into()));
         };
         let Some(run)=task.attempts.last().filter(|a|a.finished_at_ms.is_none()) else {return Ok(Some("That attempt has already finished. Ask me for the result.".into()))};
-        let worker=self.store().room(thread)?.and_then(|r|r.snapshot.participants.into_iter().find(|p|task.workers.iter().any(|w|w==p.id.as_str()))).map(|p|p.display_name).unwrap_or_else(||"the worker".into());
-        let label=if action==HandoffControlAction::Stop {format!("Stop {worker}?")}else{format!("Keep {worker} going?")};
-        let pending=PendingControlConfirmation{event_id:event_id.into(),action,expected_task_revision:task.revision,binding:ControlConfirmation{assistant_id:assistant.id.clone(),task_id:task.id.clone(),run_id:run.run_id.clone(),question_id:question.as_ref().map(|q|q.question_id.clone()).unwrap_or_default(),question_revision:question.as_ref().map(|q|q.question_revision).unwrap_or(0),control_revision:task.control.control_revision},label:label.clone(),question_text:question.as_ref().map(|q| q.text.clone())};
+        let Some(room) = self.store().room(thread)? else { return Ok(None) };
+        let roster = &room.snapshot.participants;
+        let selected = if let Some(id) = selected {
+            let Some(person) = roster.iter().find(|p| p.id.as_str() == id) else {
+                return Ok(Some("I couldn’t match that agent to this conversation. Which one did you mean?".into()));
+            };
+            Some(person)
+        } else { None };
+        let title = self.store().chat_meta(thread)?.map(|m| m.title)
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| task.destination.as_ref()?.new_thread_title.clone());
+        let place = title.map(|t| format!(" in “{t}”")).unwrap_or_default();
+        let (participant_id, label) = if action == HandoffControlAction::Stop {
+            if let Some(agent) = selected {
+                if !self.handle(thread).is_ok_and(|handle| handle.participant_active(agent.id.as_str())) {
+                    return Ok(Some(format!("{} isn’t working{place} right now. I’ve left everyone else alone.", agent.display_name)));
+                }
+            }
+            let worker = selected.map_or("work", |p| p.display_name.as_str());
+            (selected.map(|p|p.id.to_string()), format!("Stop {worker}{place}?"))
+        } else {
+            let Some(q) = &question else { return Ok(None) };
+            if selected.is_some_and(|p| p.id.as_str() != q.worker_id) { return Ok(None) }
+            (None, format!("Keep {} going{place}?", q.worker_name))
+        };
+        let pending=PendingControlConfirmation{event_id:event_id.into(),action,expected_task_revision:task.revision,natural:true,binding:ControlConfirmation{participant_id,assistant_id:assistant.id.clone(),task_id:task.id.clone(),run_id:run.run_id.clone(),question_id:question.as_ref().map(|q|q.question_id.clone()).unwrap_or_default(),question_revision:question.as_ref().map(|q|q.question_revision).unwrap_or(0),control_revision:task.control.control_revision},label:label.clone(),question_text:question.as_ref().filter(|_| action == HandoffControlAction::Continue).map(|q| q.text.clone())};
         let saved = self.change_assistant(&assistant.id, |a| {
             if a.archived_at.is_some() || !a.events.iter().any(|event| {
                 event.id == event_id && event.state == crate::personal::EventState::Processing
@@ -831,14 +877,15 @@ impl crate::Host {
             } else if tasks.len()!=1 {Some("Choose which task you mean before stopping or continuing it.".into())}
             else {
                 let action = if kind == PlainReply::Stop { HandoffControlAction::Stop } else { HandoffControlAction::Continue };
-                self.offer_handoff_control(assistant, &event.id, &tasks[0], action)?
+                self.offer_handoff_control(assistant, &event.id, &tasks[0], action, None)?
             }
         } else if pending {
             let draft=&assistant.pending_handoffs[0];
             // A new job replaces the open one, and a plan waiting for Start
             // expires on any other message, so a later "yes" can't fire it.
             // A question still being asked stays open while Alfred answers.
-            if intent::requests_work(text) || draft.missing==HandoffSlot::Confirm {
+            if (intent::requests_work(text) || draft.missing==HandoffSlot::Confirm)
+                && Self::current_handoff_question(assistant,&event.id).is_none() {
                 let id=draft.id.clone();
                 self.change_assistant(&assistant.id,|a|{
                     if a.pending_handoffs.iter().any(|d|d.id==id) {
@@ -1048,7 +1095,7 @@ impl crate::Host {
         let worker=pending["id"].as_str().unwrap_or("Worker");
         let worker_name=self.store().room(room)?.and_then(|r|r.snapshot.participants.into_iter().find(|p|p.id.as_str()==worker)).map(|p|p.display_name).unwrap_or_else(||worker.into());
         let text=pending["questions"].as_array().map(|qs|qs.iter().filter_map(|q|q["question"].as_str()).collect::<Vec<_>>().join("\n")).unwrap_or_default();
-        Ok(Some(HandoffQuestion{question_id:question_id.into(),question_revision:state["roomRevision"].as_u64().ok_or("Question revision is unavailable.")?,run_id,worker_name,text,can_continue:continue_answer(pending).is_some()}))
+        Ok(Some(HandoffQuestion{question_id:question_id.into(),question_revision:state["roomRevision"].as_u64().ok_or("Question revision is unavailable.")?,run_id,worker_id:worker.into(),worker_name,text,can_continue:continue_answer(pending).is_some()}))
     }
 
     pub(crate) async fn personal_handoff_control_impl(self: &std::sync::Arc<Self>, input: HandoffControlInput) -> Result<HandoffControlReceipt, String> {
@@ -1067,6 +1114,15 @@ impl crate::Host {
         if lineage.assistant.assistant_id != assistant.id || lineage.assistant.host_id != assistant.host_id {
             return Err("Task belongs to a different assistant or machine.".into());
         }
+        let paired = if let Some(host) = input.expected_host_id.as_deref() {
+            if host != self.local_host_id()? || host != assistant.host_id || input.action != HandoffControlAction::Stop
+                || input.destination.is_some() || input.confirmation.is_some() || input.question_id.is_some()
+                || input.expected_question_revision.is_some()
+            {
+                return Err("Choose a running job on its original machine to stop it.".into());
+            }
+            Some((host, input.expected_revision.ok_or("Refresh this assistant before stopping the job.")?))
+        } else { None };
         let receipt_key = format!("handoff-control:{}", input.request_id);
         if let Some(saved) = assistant.extra.get("handoffControlReceipts").and_then(|v|v.get(&receipt_key)) {
             let (previous, receipt): (HandoffControlInput, HandoffControlReceipt) = serde_json::from_value(saved.clone()).map_err(|e|e.to_string())?;
@@ -1078,6 +1134,10 @@ impl crate::Host {
                 })?;
             }
             return Ok(receipt);
+        }
+        if let Some((host, revision)) = paired {
+            self.check_paired_task_owner(&assistant, &task, host, revision)?;
+            if !crate::assistant_tasks::can_stop(&task) { return Err("This job can no longer be stopped.".into()); }
         }
         if task.revision != input.expected_task_revision { return Err("Task revision is stale.".into()); }
         if task.result_data.as_ref().is_some_and(|d|d["deletedAtMs"].is_number()) { return Err("Restore this task before acting.".into()); }
@@ -1118,6 +1178,17 @@ impl crate::Host {
                 // The live room answer is the receipt. Never manufacture a task transition or control revision.
                 (task.clone(), ControlOutcome::Continued)
             }
+            HandoffControlAction::Stop if input.confirmation.as_ref().is_some_and(|c| c.participant_id.is_some()) => {
+                let conf = input.confirmation.as_ref().ok_or("Missing worker confirmation.")?;
+                let worker = conf.participant_id.as_deref().ok_or("Missing worker.")?;
+                let room = task.execution_thread_id.as_deref().ok_or("This worker is no longer running.")?;
+                self.stop_worker_in_attempt(room, &task.id, &conf.run_id, worker)?;
+                let latest = self.assistant_tasks.get(&task.id).map_err(|e|e.to_string())?.ok_or("I couldn’t check the worker.")?;
+                let live = self.room_state(room.to_owned())?;
+                let settled = live["runId"].as_str() != Some(&conf.run_id)
+                    || live["active"].as_array().is_some_and(|active| !active.iter().any(|p| p.as_str() == Some(worker)));
+                (latest, if settled {ControlOutcome::Stopped} else {ControlOutcome::Stopping})
+            }
             HandoffControlAction::Stop | HandoffControlAction::Retry => {
                 use crate::assistant_tasks::TaskStatus;
                 if input.action == HandoffControlAction::Retry && !crate::assistant_tasks::stop_can_retry(&task) {
@@ -1131,7 +1202,12 @@ impl crate::Host {
                         action:if input.action == HandoffControlAction::Stop {"cancel"} else {"retry"}.into(),
                         mode:None,text:None,destination:None,new_worker_profiles:vec![],checks:None,spend_limit_micros:None,
                     };
-                    match self.assistant_task_action(action).await {
+                    let result = if paired.is_some() {
+                        self.cancel_assistant_task(&task, paired).await
+                    } else {
+                        self.assistant_task_action(action).await
+                    };
+                    match result {
                         Ok(updated) => {
                             let outcome = if input.action == HandoffControlAction::Retry {ControlOutcome::Retried}
                                 else if updated.status == TaskStatus::Cancelled {ControlOutcome::Stopped}
@@ -1139,6 +1215,7 @@ impl crate::Host {
                                 else {ControlOutcome::AlreadySettled};
                             (updated,outcome)
                         }
+                        Err(error) if paired.is_some() => return Err(error),
                         Err(error) => {
                             let latest = self.assistant_tasks.get(&task.id).map_err(|e|e.to_string())?.ok_or("Task disappeared while stopping.")?;
                             if input.action == HandoffControlAction::Stop && latest.control.desired_state == crate::assistant_tasks::DesiredState::Cancelled {
@@ -1175,6 +1252,7 @@ impl crate::Host {
 
 #[cfg(test)]
 mod host_integration_tests {
+    mod paired_controls;
     use super::*;
     use crate::assistant_tasks::{AssistantLineage, HandoffPreparation, TaskMode, TaskStatus};
     use crate::personal::{PersonalDocument, PersonalAssistant};
@@ -1209,7 +1287,7 @@ mod host_integration_tests {
         (task,question,answer)
     }
     fn control(task: &crate::assistant_tasks::AssistantTask, action: HandoffControlAction) -> HandoffControlInput {
-        HandoffControlInput{assistant_id:"a".into(),request_id:"control-1".into(),task_id:task.id.clone(),expected_task_revision:task.revision,action,question_id:None,expected_question_revision:None,destination:None,confirmation:None}
+        HandoffControlInput{expected_host_id:None,expected_revision:None,assistant_id:"a".into(),request_id:"control-1".into(),task_id:task.id.clone(),expected_task_revision:task.revision,action,question_id:None,expected_question_revision:None,destination:None,confirmation:None}
     }
 
     #[tokio::test]
@@ -1304,9 +1382,12 @@ mod host_integration_tests {
             a.events.last_mut().unwrap().state = EventState::Processing;
             Ok(())
         }).unwrap();
+        if tool == "room.stop" {
+            host.room_event("execution",apex_core::RoomEvent::TurnStarted { id:apex_core::ParticipantId::new("worker") });
+        }
         let prompt = host.propose_model_handoff_control("a", &source, tool, &["execution".into(), "worker".into()]).unwrap().unwrap();
         let text = if tool == "room.stop" { "stop this worker" } else { "continue this worker" };
-        assert!(prompt.contains(text));
+        assert!(prompt.contains("Saved Worker") && prompt.ends_with('?'), "{prompt}");
         host.change_assistant("a", |a| {
             a.events.last_mut().unwrap().state = EventState::Done;
             a.post("assistant", "chat", prompt, None, Some(source.clone()), now());
@@ -1326,7 +1407,7 @@ mod host_integration_tests {
         let saved = host.personal_get("a").unwrap();
         assert_eq!(saved.extra["handoffControlConfirmations"][0]["questionText"], "Should I keep going?");
         assert!(!saved.messages.last().unwrap().text.contains("Should I keep going?"));
-        for text in ["yes", "stop this worker", "“continue this worker”", "continue this worker\nAttached file: x"] {
+        for text in ["yes, but wait", "stop this worker", "“continue this worker”", "continue this worker\nAttached file: x"] {
             let mut other = input.clone();
             other.text = text.into();
             assert!(host.personal_handoff_chat_checked(other).await.is_err());
@@ -1345,6 +1426,46 @@ mod host_integration_tests {
         let turn = a.messages.iter().filter(|m| m.event_id.as_ref() == Some(&sent.event_id))
             .map(|m| m.text.as_str()).collect::<Vec<_>>();
         assert_eq!(turn, ["continue this worker", "The worker received your answer."]);
+        drop(host);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_bound_yes_or_no_answers_only_the_offered_worker_action() {
+        for text in ["yes, please", "no thanks"] {
+            let (host, root, task) = fixture();
+            let (original, _, mut receiver) = waiting_question(&host, task);
+            let mut input = offer_chat_control(&host, "room.resume");
+            input.text = text.into();
+            let first = host.personal_handoff_chat_checked(input.clone()).await.unwrap();
+            assert!(!first.duplicate);
+            let replay = host.personal_handoff_chat_checked(input).await.unwrap();
+            assert!(replay.duplicate);
+            assert_eq!(first.event_id, replay.event_id);
+            if text.starts_with("yes") {
+                assert_eq!(receiver.await.unwrap(), apex_core::Answer::Answered(vec![vec!["Keep going".into()]]));
+            } else {
+                assert_eq!(host.assistant_tasks.get(&original.id).unwrap().unwrap(), original);
+                assert!(matches!(receiver.try_recv(), Ok(None)));
+            }
+            assert_eq!(host.personal_get("a").unwrap().extra["handoffControlConfirmations"],json!([]));
+            drop(host);
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_idle_or_unknown_participant_never_becomes_a_whole_job_stop() {
+        let (host, root, task) = fixture();
+        let (before, _, mut receiver) = waiting_question(&host, task);
+        let id = host.personal_send("a","phone:unknown", "stop that one").unwrap().event_id;
+        let reply = host.propose_model_handoff_control("a",&id,"room.stop",&["execution".into(),"someone-else".into()]).unwrap().unwrap();
+        assert!(reply.contains("Which one"));
+        let idle = host.propose_model_handoff_control("a",&id,"room.stop",&["execution".into(),"worker".into()]).unwrap().unwrap();
+        assert!(idle.contains("Saved Worker") && idle.contains("isn’t working"),"{idle}");
+        assert!(!host.personal_get("a").unwrap().extra.contains_key("handoffControlConfirmations"));
+        assert_eq!(host.assistant_tasks.get(&before.id).unwrap().unwrap(), before);
+        assert!(matches!(receiver.try_recv(), Ok(None)));
         drop(host);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1458,8 +1579,10 @@ mod host_integration_tests {
             assert!(ordinary_reply(&host, text).await);
             let a = host.personal_get("a").unwrap();
             let prompt = a.messages.last().unwrap();
-            let phrase = format!("{text} this worker");
-            assert!(prompt.text.contains(&phrase));
+            let expected = if text == "stop" { "Stop work" } else { "Keep " };
+            assert!(prompt.text.starts_with(expected) && prompt.text.ends_with('?'), "{}", prompt.text);
+            assert!(!prompt.text.contains("To confirm"));
+            let phrase = "yes, please".to_owned();
             assert_eq!(host.assistant_tasks.get(&task.id).unwrap().unwrap(), task);
             assert!(matches!(answer.try_recv(), Ok(None)));
             let input = CheckedChatReply {
@@ -1532,9 +1655,9 @@ mod host_integration_tests {
         let state = host.personal_get("a").unwrap();
         let resolution = host.resolve_personal_handoff(&state, &sent.event_id, None, false).unwrap();
         let resolve::HandoffResolution::Reply(reply) = resolution else { panic!("expected Negron swap question") };
-        assert_eq!(reply, "Negron can't work in a separate copy of apex-deck. Use Opussy instead?");
+        assert_eq!(reply, "Negron can’t work in a separate copy of apex-deck. Should I start “WDA bug 6” with Opussy in a separate copy of apex-deck?");
         let draft = host.personal_get("a").unwrap().pending_handoffs[0].clone();
-        assert_eq!(draft.plan.as_deref(), Some("Start WDA bug 6 in apex-deck with Opussy · can edit files"));
+        assert_eq!(draft.plan.as_deref(), Some("Should I start “WDA bug 6” with Opussy in a separate copy of apex-deck"));
         assert_eq!(draft.destination.as_ref().and_then(|d| d.new_thread_title.as_deref()), Some("WDA bug 6"));
 
         let text2 = "put opussy on a new thread called WDA bug 7 FOR APEX-DECK, no file changes";
@@ -1543,7 +1666,7 @@ mod host_integration_tests {
         let resolution2 = host.resolve_personal_handoff(&state2, &sent2.event_id, None, false).unwrap();
         let resolve::HandoffResolution::Start { destination, sentence, .. } = resolution2 else { panic!("expected immediate start") };
         assert_eq!(destination.new_thread_title.as_deref(), Some("WDA bug 7"));
-        assert_eq!(sentence, "Starting **WDA bug 7** in apex-deck with Opussy · read-only");
+        assert_eq!(sentence, "I’m starting **WDA bug 7** with Opussy in apex-deck with read-only access.");
         drop(host); let _ = std::fs::remove_dir_all(root);
     }
 }

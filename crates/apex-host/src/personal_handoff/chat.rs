@@ -12,10 +12,152 @@ use crate::personal::{
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
+use super::thread_actions::ThreadAction;
+use crate::personal_worker::rooms;
+use serde::{Deserialize, Serialize};
+
+const THREAD_OFFER: &str = "threadActionConfirmation";
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadOffer {
+    event_id: String,
+    label: String,
+    binding: ThreadAction,
+}
+
+impl ThreadOffer {
+    fn description(action: &ThreadAction, done: bool) -> Result<String, String> {
+        let place = format!("“{}” in {}", action.title, action.project_name);
+        let agent = || {
+            action
+                .agent_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or(STALE)
+        };
+        Ok(match (action.tool.as_str(), done) {
+            (rooms::ADD, false) => {
+                let scope = match action.agent_access.ok_or(STALE)? {
+                    apex_core::Access::Read => "read-only access",
+                    apex_core::Access::Ask => "approval required for changes",
+                    apex_core::Access::Edits => "permission to edit files",
+                    apex_core::Access::Full => "permission to edit files and run commands",
+                };
+                format!("Add {} to {place} with {scope}?", agent()?)
+            }
+            (rooms::REMOVE, false) if action.removes_original => {
+                let name = agent()?;
+                format!("Remove {name} from {place}? Messages stay here. You can’t add {name} back to this thread.")
+            }
+            (rooms::REMOVE, false) => format!("Remove {} from {place}?", agent()?),
+            (rooms::TRASH, false) => {
+                format!("Move {place} to Trash? Your files will stay where they are.")
+            }
+            (rooms::RESTORE, false) => format!("Restore {place} from Trash?"),
+            (rooms::ADD, true) => format!("I added {} to {place}.", agent()?),
+            (rooms::REMOVE, true) => format!("I removed {} from {place}.", agent()?),
+            (rooms::TRASH, true) => {
+                format!("I moved {place} to Trash. Your files are still there.")
+            }
+            (rooms::RESTORE, true) => format!("I restored {place}."),
+            _ => return Err(STALE.into()),
+        })
+    }
+}
+
+impl crate::Host {
+    pub(super) fn offer_thread_action(
+        &self,
+        assistant_id: &str,
+        event_id: &str,
+        tool: &str,
+        argv: &[String],
+    ) -> Result<Option<String>, String> {
+        if !matches!(
+            tool,
+            rooms::ADD | rooms::REMOVE | rooms::TRASH | rooms::RESTORE
+        ) {
+            return Ok(None);
+        }
+        let binding = match self.propose_thread_action(assistant_id, event_id, tool, argv) {
+            Ok(Some(action)) => action,
+            Ok(None) => return Ok(None),
+            Err(reason) => return Ok(Some(format!("I couldn’t make that change. {reason}"))),
+        };
+        let label = ThreadOffer::description(&binding, false)?;
+        self.change_assistant(assistant_id, |a| {
+            if a.archived_at.is_some()
+                || a.paused
+                || binding.assistant_id != a.id
+                || binding.host_id != a.host_id
+                || a.events.last().is_none_or(|e| {
+                    e.id != event_id
+                        || e.state != EventState::Processing
+                        || !matches!(e.source, EventSource::Human { .. })
+                })
+                || a.messages.last().is_none_or(|m| {
+                    m.role != "human"
+                        || m.event_id.as_deref() != Some(event_id)
+                        || m.outside.is_some()
+                        || m.legacy.is_some()
+                })
+                || competing(a)
+                || !a.pending_handoffs.is_empty()
+            {
+                return Ok(Some(
+                    "I’ve left the thread alone. Let’s settle the earlier question first.".into(),
+                ));
+            }
+            let pending = ThreadOffer {
+                event_id: event_id.to_owned(),
+                label: label.clone(),
+                binding,
+            };
+            a.extra.insert(
+                THREAD_OFFER.to_owned(),
+                serde_json::to_value(pending).map_err(|e| e.to_string())?,
+            );
+            Ok(Some(label))
+        })
+    }
+}
+
+enum BoundCommand {
+    Worker(HandoffControlInput),
+    Thread(ThreadAction),
+}
+
+fn thread_offer(a: &PersonalAssistant, event: &str) -> Option<ThreadOffer> {
+    let value = a.extra.get(THREAD_OFFER)?;
+    if value["eventId"].as_str() != Some(event) {
+        return None;
+    }
+    serde_json::from_value(value.clone()).ok()
+}
+
+fn has_offer(a: &PersonalAssistant, event: &str) -> bool {
+    pending(a, event).is_some() || thread_offer(a, event).is_some()
+}
+
 const STALE: &str = "The worker or conversation changed. Check the latest message before replying.";
 const UNCONFIRMED: &str = "I couldn’t confirm that change. I won’t send it again. Check the worker in the original project.";
 
 pub(super) fn finish(a: &mut PersonalAssistant, id: &str, marker: &str, outcome: ControlOutcome) {
+    let (text, confirmed) = match outcome {
+        ControlOutcome::Continued => ("The worker received your answer.", true),
+        ControlOutcome::Stopped => ("The worker has stopped.", true),
+        ControlOutcome::AlreadySettled => ("That turn had already ended.", true),
+        ControlOutcome::Stopping => (
+            "A stop was requested. The worker may still be running. Check the original project.",
+            false,
+        ),
+        _ => (UNCONFIRMED, false),
+    };
+    finish_reply(a, id, marker, text, confirmed)
+}
+
+fn finish_reply(a: &mut PersonalAssistant, id: &str, marker: &str, text: &str, confirmed: bool) {
     let Some(event) = a.events.iter_mut().find(|e| e.id == id) else {
         return;
     };
@@ -33,16 +175,6 @@ pub(super) fn finish(a: &mut PersonalAssistant, id: &str, marker: &str, outcome:
             && m.outside.is_none()
     }) else {
         return;
-    };
-    let (text, confirmed) = match outcome {
-        ControlOutcome::Continued => ("The worker received your answer.", true),
-        ControlOutcome::Stopped => ("The worker has stopped.", true),
-        ControlOutcome::AlreadySettled => ("That turn had already ended.", true),
-        ControlOutcome::Stopping => (
-            "A stop was requested. The worker may still be running. Check the original project.",
-            false,
-        ),
-        _ => (UNCONFIRMED, false),
     };
     reply.text = text.to_owned();
     if confirmed {
@@ -66,6 +198,9 @@ fn phrase(text: &str) -> Option<HandoffControlAction> {
 
 impl PendingControlConfirmation {
     pub(super) fn prompt(&self) -> String {
+        if self.natural {
+            return self.label.clone();
+        }
         let action = if self.action == HandoffControlAction::Stop {
             "stop"
         } else {
@@ -122,7 +257,7 @@ fn presented_draft<'a>(
         || m.card.is_some()
         || m.at <= a.conversation_from
         || m.event_id.as_deref() != Some(source)
-        || pending(a, source).is_some()
+        || has_offer(a, source)
         || (m.outside.is_some()
             && draft
                 .plan
@@ -206,12 +341,12 @@ pub(super) fn blocked(
     }
     let previous = rows.next();
     if confirm {
-        return previous.and_then(|m| presented_draft(a, m)).is_none();
+        let prior = a.messages.iter().rev().nth(1);
+        return previous != prior || previous.and_then(|m| presented_draft(a, m)).is_none();
     }
     if previous
         .and_then(|m| m.event_id.as_deref())
-        .and_then(|id| pending(a, id))
-        .is_some()
+        .is_some_and(|id| has_offer(a, id))
     {
         return true;
     }
@@ -226,10 +361,9 @@ impl crate::Host {
         let ChatReplyTarget::Handoff { event_id: source } = &input.target else {
             return Err(STALE.into());
         };
-        let action = phrase(&input.text).ok_or(STALE)?;
         let payload = serde_json::to_vec(&input).map_err(|_| STALE)?;
         let marker = format!("handoff-chat:{:x}", Sha256::digest(payload));
-        let (event_id, command) = self.change_assistant(&input.assistant_id, |a| {
+        let (event_id, command, duplicate) = self.change_assistant(&input.assistant_id, |a| {
             if self.local_host_id()? != input.expected_host_id
                 || a.host_id != input.expected_host_id
             {
@@ -247,20 +381,36 @@ impl crate::Host {
                 input.expected_after_message,
             )? {
                 if !complete { return Err(UNCONFIRMED.into()); }
-                return Ok((id, None));
+                return Ok((id, None, true));
             }
-            let offer = pending(a, source).ok_or(STALE)?;
+            let offer = pending(a,source);
+            let edit = thread_offer(a,source);
             let last = a.messages.last().ok_or(STALE)?;
-            if offer.action != action
-                || offer.binding.assistant_id != a.id
-                || last.event_id.as_ref() != Some(source)
+            let (confirm,label) = match (&offer,&edit) {
+                (Some(worker),None) if worker.binding.assistant_id==a.id => {
+                    let yes=match phrase(&input.text) {
+                        Some(explicit) if worker.action == explicit => true,
+                        None if worker.natural => crate::personal::controls::worker_reply(
+                            &input.text, Some(worker.action==HandoffControlAction::Stop),
+                        ).ok_or(STALE)?,
+                        _=>return Err(STALE.into()),
+                    };
+                    (yes,worker.prompt())
+                }
+                (None,Some(edit)) if edit.binding.host_id==a.host_id && edit.binding.assistant_id==a.id
+                    && edit.label == ThreadOffer::description(&edit.binding,false)? && !a.paused => {
+                    (crate::personal::controls::worker_reply(&input.text,None).ok_or(STALE)?,edit.label.clone())
+                }
+                _=>return Err(STALE.into()),
+            };
+            if last.event_id.as_ref() != Some(source)
                 || last.role != "assistant"
                 || last.kind != "chat"
                 || last.legacy.is_some()
                 || last.card.is_some()
                 || last.outside.is_some()
                 || last.at <= a.conversation_from
-                || last.text != offer.prompt()
+                || last.text != label
                 || a.events.last().is_none_or(|e| {
                     &e.id != source
                         || e.state != EventState::Done
@@ -271,6 +421,28 @@ impl crate::Host {
             {
                 return Err(STALE.into());
             }
+            if edit.is_some(){ a.extra.remove(THREAD_OFFER); }
+            if !confirm {
+                if let Some(values) = a.extra.get_mut("handoffControlConfirmations").and_then(|v| v.as_array_mut()) {
+                    values.retain(|v| v["eventId"].as_str() != Some(source));
+                }
+                let id = record_chat_turn(
+                    a, &input.request_id, confirmed, &input.text,
+                    "Okay, I left it as it was.".into(), now(),
+                );
+                return Ok((id, None, false));
+            }
+            if let Some(edit)=edit {
+                let proposed=edit.binding;
+                if self.resolve_thread_action(a,&proposed.tool,&proposed.argv)?.is_none_or(|(now,_)|now!=proposed) {
+                    return Err(STALE.into());
+                }
+                let id=record_chat_turn(a,&input.request_id,marker.clone(),&input.text,
+                    "I’m checking the thread. I haven’t confirmed the change yet.".into(), now());
+                return Ok((id,Some(BoundCommand::Thread(proposed)),false));
+            }
+            let offer=offer.ok_or(STALE)?;
+            let action=offer.action;
             let bound = offer.binding;
             let question = !bound.question_id.is_empty();
             let ack = if action == HandoffControlAction::Stop {
@@ -280,6 +452,8 @@ impl crate::Host {
             };
             let id = record_chat_turn(a, &input.request_id, marker.clone(), &input.text, ack.to_owned(), now());
             let command = HandoffControlInput {
+                expected_host_id: None,
+                expected_revision: None,
                 assistant_id: a.id.clone(),
                 request_id: format!("bound:{id}"),
                 task_id: bound.task_id.clone(),
@@ -290,10 +464,22 @@ impl crate::Host {
                 confirmation: Some(bound),
                 destination: None,
             };
-            Ok((id, Some(command)))
+            Ok((id, Some(BoundCommand::Worker(command)), false))
         })?;
-        let duplicate = command.is_none();
-        if let Some(command) = command {
+        if let Some(BoundCommand::Thread(action)) = command {
+            let result = self.confirm_thread_action(&action).await;
+            let text = match &result {
+                Ok(()) => ThreadOffer::description(&action, true)?,
+                Err(reason) => format!(
+                    "I couldn’t confirm the change to “{}”. {reason}",
+                    action.title
+                ),
+            };
+            self.change_assistant(&input.assistant_id, |a| {
+                finish_reply(a, &event_id, &marker, &text, result.is_ok());
+                Ok(())
+            })?;
+        } else if let Some(BoundCommand::Worker(command)) = command {
             let result = self
                 .apply_handoff_control(command, Some((&event_id, &marker)))
                 .await;

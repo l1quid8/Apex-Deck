@@ -138,7 +138,7 @@ impl DraftState {
             Ok(out) => {
                 let reply = super::parse_reply(&out.text);
                 out.computer_used || reply.task.is_some() || reply.schedule.is_some() || !reply.helpers.is_empty()
-                    || !reply.delegations.is_empty() || reply.handoff_draft.is_some() || reply.bad_delegations > 0
+                    || !reply.delegations.is_empty() || reply.handoff_draft.is_some() || reply.handoff_update.is_some() || reply.bad_delegations > 0
             }
             Err(_) => true,
         };
@@ -293,6 +293,7 @@ pub(super) fn take_next_steps(reply: &mut ModelReply, eligible_turn: bool) -> Ve
         && reply.delegations.is_empty()
         && reply.bad_delegations == 0
         && reply.handoff_draft.is_none()
+        && reply.handoff_update.is_none()
         && reply.task.is_none()
         && reply.schedule.is_none()
         && reply.helpers.is_empty()

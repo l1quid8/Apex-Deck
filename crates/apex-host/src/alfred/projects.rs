@@ -283,9 +283,11 @@ impl crate::Host {
         self.alfred_projects.sweeps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let local = self.local_host_id()?;
         let (mut recorded, mut removed, mut shown, mut hidden) = (HashSet::new(), HashSet::new(), HashSet::new(), HashSet::new());
+        let mut independent = HashSet::new();
         let mut folders = Folders::new();
-        for row in self.store().projects_on_record()? {
+        for (row, implicit) in self.store().project_discovery()? {
             for cwd in std::iter::once(&row.path).chain(&row.aliases).filter_map(|path| folder(path)) {
+                if !implicit { independent.insert(cwd.clone()); }
                 if row.removed {
                     removed.insert(cwd);
                 } else {
@@ -301,6 +303,13 @@ impl crate::Host {
         workspaces.sort_by_key(|w| w["hidden"] == true);
         for workspace in workspaces {
             let Some(cwd) = workspace["path"].as_str().and_then(folder) else { continue };
+            let leaf = Path::new(&cwd).file_name().and_then(|n| n.to_str());
+            if ["name", "family"].iter().any(|key| workspace[*key].as_str().is_some_and(|name| !name.is_empty() && leaf != Some(name)))
+                || workspace["hostProjectRevision"].as_u64().is_some_and(|revision| revision != 1)
+                || workspace["pinned"] == true || workspace["collapsed"] == true
+                || !workspace["sidebarOrder"].is_null() {
+                independent.insert(cwd.clone());
+            }
             if workspace["hidden"] == true { hidden.insert(cwd.clone()); } else { shown.insert(cwd.clone()); }
             let ids = folders.entry(cwd).or_default();
             if let Some(id) = workspace["id"].as_str() {
@@ -310,6 +319,7 @@ impl crate::Host {
         for monitor in self.monitor_list()? {
             if monitor.host_id != local && monitor.host_id != "local" { continue; }
             let Some(cwd) = folder(&monitor.cwd) else { continue };
+            independent.insert(cwd.clone());
             let ids = folders.entry(cwd).or_default();
             if !ids.contains(&monitor.workspace_id) {
                 ids.push(monitor.workspace_id);
@@ -317,17 +327,28 @@ impl crate::Host {
         }
         let reader = self.store().room_reader()?;
         let mut seen = HashSet::new();
+        let mut isolated = HashSet::new();
         for thread in self.store().room_ids()? {
             // An unreadable thread names no folder here; listing threads reports it.
             let Ok(Some((saved, _))) = self.alfred_room(&reader, &thread) else { continue };
+            if self.assistant_tasks.for_execution_room(&thread, saved.cwd.as_deref(), |task| task.mode)
+                == Some(crate::assistant_tasks::TaskMode::Isolated) {
+                if let Some(cwd) = saved.cwd.as_deref().and_then(folder) { isolated.insert(cwd); }
+                continue;
+            }
+            if !saved.mounts.is_empty() {
+                if let Some(cwd) = saved.cwd.as_deref().and_then(folder) { independent.insert(cwd); }
+            }
             let Some(path) = saved.mounts.first().map(|m| m.from.clone()).or(saved.cwd) else { continue };
             if seen.insert(path.clone()) {
                 if let Some(cwd) = folder(&path) {
+                    independent.insert(cwd.clone());
                     folders.entry(cwd).or_default();
                 }
             }
         }
-        folders.retain(|cwd, _| !removed.contains(cwd) && (recorded.contains(cwd) || shown.contains(cwd) || !hidden.contains(cwd)));
+        folders.retain(|cwd, _| !removed.contains(cwd) && (recorded.contains(cwd) || shown.contains(cwd) || !hidden.contains(cwd))
+            && (!isolated.contains(cwd) || independent.contains(cwd)));
         // An unchanged sweep keeps the same map, so no assistant is compared again.
         let folders = match cached.take() {
             Some(old) if *old.folders == folders => old.folders,

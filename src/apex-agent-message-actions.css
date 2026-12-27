@@ -115,3 +115,25 @@ article.message-menu-host { position: relative; z-index: 41; }
 .admin-notes .work-steps-toggle { white-space: normal; text-align: left; }
 .admin-note-buttons { display: inline-flex; gap: 6px; }
 .admin-note-buttons:empty { display: none; }
+
+.apex-agent-message-actions.expanded:has(.alfred-message-work) { max-width: 100%; flex-wrap: wrap; }
+.assistant-workspace .apex-agent-message-actions.expanded:has(.alfred-message-work) { opacity: 1; }
+.assistant-workspace .alfred-message-work { scroll-margin-bottom: calc(var(--assistant-browser-bottom, 112px) + 8px); }
+.alfred-message-work {
+  flex: 1 0 100%; display: flex; align-items: center; flex-wrap: wrap; gap: 4px;
+  color: var(--muted); font-size: 12px; line-height: 1.4;
+}
+.human .alfred-message-work { justify-content: flex-end; }
+.alfred-message-work span { flex: 1 0 100%; max-width: 32em; }
+.alfred-message-work button {
+  color: var(--text); background: transparent; font: inherit; font-weight: 500;
+  padding: 6px 9px; border: 0; border-radius: 8px; cursor: pointer;
+}
+.alfred-message-work button:hover:not(:disabled), .alfred-message-work button:focus-visible { background: var(--raised); }
+.alfred-message-work button.danger-text { color: var(--danger); }
+.alfred-message-work button:disabled { opacity: .45; cursor: default; }
+.message-menu .alfred-message-work {
+  flex: none; padding: 4px 8px; justify-content: space-evenly; border-top: 1px solid var(--line);
+}
+.message-menu .alfred-message-work span { padding: 6px; box-sizing: border-box; }
+.message-menu .alfred-message-work button { min-height: 44px; }

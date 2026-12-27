@@ -54,7 +54,7 @@ pub fn delegation_request_id(assistant: &AssistantRef, delegation_id: &str) -> S
     format!("delegation:{:x}", Sha256::digest(serde_json::to_vec(&(assistant, delegation_id)).expect("serializable identity")))
 }
 
-fn same_project_path(left: &str, right: &str) -> bool {
+pub(crate) fn same_project_path(left: &str, right: &str) -> bool {
     left == right || std::path::Path::new(left).canonicalize().ok().zip(std::path::Path::new(right).canonicalize().ok()).is_some_and(|(a,b)| a == b)
 }
 
@@ -339,14 +339,11 @@ impl crate::host::Host {
             || destination.workers.iter().collect::<std::collections::HashSet<_>>().len() != destination.workers.len() {
             return Err("Choose between 1 and 10 distinct saved workers.".into());
         }
+        destination.validate_thread_title()?;
         let available = if destination.new_thread {
             if destination.thread_id.is_some() { return Err("A new thread cannot also select an existing chat.".into()); }
-            if destination.new_thread_title.as_ref().is_some_and(|title| title.trim().is_empty() || title.len() > 200 || title.chars().any(char::is_control)) {
-                return Err("Give the new thread a title of up to 200 characters.".into());
-            }
             self.saved_handoff_profiles()?
         } else {
-            if destination.new_thread_title.is_some() { return Err("A saved destination cannot have a new-thread title.".into()); }
             let id = destination.thread_id.as_deref().filter(|id| bounded_identifier(id)).ok_or("Choose a saved project chat.")?;
             let room = self.store().room(id)?.ok_or("The destination chat is unavailable.")?;
             if !room.cwd.as_deref().is_some_and(|cwd| same_project_path(cwd, &owner.cwd)) {
@@ -489,15 +486,35 @@ impl crate::host::Host {
     }
 
     pub(crate) fn delegated_worker_profiles(&self, task: &crate::assistant_tasks::AssistantTask) -> Result<Vec<apex_core::ParticipantConfig>, String> {
+        self.delegated_profiles_for_check(task, false)
+    }
+
+    fn delegated_profiles_for_check(
+        &self,
+        task: &crate::assistant_tasks::AssistantTask,
+        direct_thread_post: bool,
+    ) -> Result<Vec<apex_core::ParticipantConfig>, String> {
         if task.attempts.is_empty() && task.destination.as_ref().is_some_and(|destination| destination.new_thread) {
             return self.selected_handoff_profiles(task.destination.as_ref().unwrap(), &task.owner);
         }
         let id = task.execution_thread_id.as_deref().or_else(|| task.destination.as_ref().and_then(|d|d.thread_id.as_deref())).ok_or("Delegated worker destination is unavailable.")?;
-        let profiles = match self.handle(id) {
-            Ok(handle) => handle.checkpoint.lock().unwrap().snapshot.participants.clone(),
-            Err(_) => self.store().room(id)?.ok_or("Delegated worker destination is unavailable.")?.snapshot.participants,
+        let check = |room: &apex_core::RoomSnapshot| {
+            let originals = (direct_thread_post && task.allows_retired_workers())
+                .then(|| task.result_data.as_ref()?.get("workerProfiles")?.as_array()).flatten();
+            task.workers.iter().map(|id| {
+                if let Some(live) = room.participants.iter().find(|p| p.id.as_str() == id) {
+                    return Ok(live.clone());
+                }
+                originals.filter(|_| room.former_participants.iter().any(|p| p.id.as_str() == id))
+                    .and_then(|saved| saved.iter().find(|p| p["id"].as_str() == Some(id.as_str())))
+                    .and_then(|profile| serde_json::from_value(profile.clone()).ok())
+                    .ok_or_else(|| "An original agent is no longer available. Send a new message to a current agent in the thread.".to_owned())
+            }).collect()
         };
-        task.workers.iter().map(|id| profiles.iter().find(|profile|profile.id.to_string()==*id).cloned().ok_or_else(||"A delegated worker is no longer available.".to_owned())).collect()
+        match self.handle(id) {
+            Ok(handle) => check(&handle.checkpoint.lock().unwrap().snapshot),
+            Err(_) => check(&self.store().room(id)?.ok_or("Delegated worker destination is unavailable.")?.snapshot),
+        }
     }
 
     pub(crate) fn validate_delegated_worker_profiles(&self, lineage: &AssistantLineage, profiles: &[apex_core::ParticipantConfig]) -> Result<(), String> {
@@ -563,7 +580,7 @@ impl crate::host::Host {
     /// to a job that was stopped or finished: its folder, its permission and its
     /// project's coordinator can all have changed since, so they are asked
     /// again, as they are when a job first starts. Personal lock, then monitors.
-    pub(crate) fn begin_thread_attempt(&self, task: &crate::assistant_tasks::AssistantTask, reopening: bool, start: impl FnOnce(&mut serde_json::Value)) -> Result<(crate::assistant_tasks::AssistantTask, String), String> {
+    pub(crate) fn begin_thread_attempt(&self, task: &crate::assistant_tasks::AssistantTask, reopening: bool, direct_thread_post: bool, teammates: &[apex_core::ParticipantConfig], start: impl FnOnce(&mut serde_json::Value)) -> Result<(crate::assistant_tasks::AssistantTask, String), String> {
         let claim = || {
             let claim = || self.assistant_tasks.claim_attempt(&task.id, task.revision, &task.owner, reopening, start).map_err(|e| e.to_string());
             if !reopening { return claim(); }
@@ -573,12 +590,15 @@ impl crate::host::Host {
             })
         };
         let Some(lineage) = &task.lineage else { return claim() };
-        let profiles = self.delegated_worker_profiles(task)?;
+        let profiles = self.delegated_profiles_for_check(task, direct_thread_post)?;
         self.change_personal(|assistants| {
             check_delegated_attempt(self, assistants, lineage, task, &profiles)?;
-            if reopening {
+            if reopening || !teammates.is_empty() {
                 let assistant = assistants.iter().find(|a| a.id == lineage.assistant.assistant_id && a.host_id == lineage.assistant.host_id).ok_or("The owning assistant is unavailable.")?;
                 self.check_delegated_task(assistant, lineage, true)?;
+                for profile in teammates {
+                    if let Some(reason) = crate::personal_worker::endpoint_refusal(assistant, profile) { return Err(reason); }
+                }
             }
             claim()
         })

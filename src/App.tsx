@@ -120,7 +120,7 @@ import type { MessageTarget, RecentPlace, SearchPort } from "./globalSearch.ts";
 import { CATALOG_ENTRIES, CATALOG_SECTIONS, searchSettings } from "./settingsCatalog.ts";
 import { monitorAttentionEntries, reconcileMonitorHost, withMonitorSnapshot, type MonitorAttentionState } from "./monitorAttention.ts";
 import { assistantTaskAttentionCount, assistantTaskAttentionSignal } from "./monitorAttention.ts";
-import { currentAssistantRegistry as selectCurrentAssistantRegistry, emptyAssistantRegistry, jobThreadProps, mergeAssistantPanes, reduceAssistantSnapshot, type AssistantRegistryState } from "./assistantRegistry.ts";
+import { currentAssistantRegistry as selectCurrentAssistantRegistry, emptyAssistantRegistry, assistantTaskOfPane, jobThreadProps, mergeAssistantPanes, reduceAssistantSnapshot, type AssistantRegistryState, type AssistantVisiblePane } from "./assistantRegistry.ts";
 import { assistantMessageArgs, clearPendingRequest, loadPendingRequest, savePendingRequest, type AssistantTaskOwner, type AssistantTaskSnapshot, type PendingAssistantRequest, taskChatRemovalBlock } from "./assistantTaskModel.ts";
 import { assistantStatus, delegatedTasksForAssistant } from "./assistantStatus";
 import { prefillAssistantComposer } from "./assistantComposerDrafts";
@@ -161,6 +161,7 @@ import { readOpenChat, restoredChat, saveOpenChat, useDesktopChats, chatKey, wor
 import { ChatRail, NewChatDialog } from "./DesktopChatsUI.tsx";
 import { TalkOnlyChat } from "./TalkOnlyChat.tsx";
 import { ThreadTrash } from "./ThreadTrashPanel";
+import { WORKER_THREADS, matchesAlfredThread, workerControlBlock, workerTrashBlock } from "./workerThread.ts";
 import { closeTrashedPanes, withoutTrashedPanes } from "./threadTrash.ts";
 import { findRoom, type ChatEntry } from "./chatCatalog.ts";
 import { pullUrl } from "./pullRequest.ts";
@@ -343,7 +344,6 @@ export function App() {
   const [, setAssistantTaskNeedsDetails] = useState<Record<string, string[]>>({});
   const [, setAssistantTaskCounts] = useState<Record<string, number>>({});
   // Why each project task's worker chat can't be deleted yet (null when it can), keyed by project and task, for its menu.
-  const [taskChatBlocks, setTaskChatBlocks] = useState<Record<string, string | null>>({});
   const [assistantTaskErrors, setAssistantTaskErrors] = useState<Record<string, string>>({});
   const currentAssistantRegistry = useMemo(() => selectCurrentAssistantRegistry(
     assistantRegistry,
@@ -354,12 +354,16 @@ export function App() {
   ), [assistantRegistry, assistantOwners, workspaces]);
   // Task worker panes are host-owned, so × is remembered here on this Mac.
   const [closedTaskPanes, setClosedTaskPanes] = useState<string[]>(() => { try { const ids = JSON.parse(localStorage.getItem("apex-agent-closed-task-panes") ?? "[]"); return Array.isArray(ids) ? ids.filter((id) => typeof id === "string") : []; } catch { return []; } });
-  const setTaskPaneClosed = (id: string, closed: boolean) => setClosedTaskPanes((ids) => {
-    if (ids.includes(id) === closed) return ids;
-    const next = closed ? [...ids, id] : ids.filter((other) => other !== id);
-    try { localStorage.setItem("apex-agent-closed-task-panes", JSON.stringify(next)); } catch { /* Lasts for this window. */ }
-    return next;
-  });
+  const [openedTaskPanes, setOpenedTaskPanes] = useState<ReadonlySet<string>>(() => new Set());
+  const setTaskPaneClosed = (id: string, closed: boolean) => {
+    if (!closed) setOpenedTaskPanes(ids => ids.has(id) ? ids : new Set(ids).add(id));
+    setClosedTaskPanes((ids) => {
+      if (ids.includes(id) === closed) return ids;
+      const next = closed ? [...ids, id] : ids.filter(other => other !== id);
+      try { localStorage.setItem("apex-agent-closed-task-panes", JSON.stringify(next)); } catch {}
+      return next;
+    });
+  };
   // A task pane's name is also this Mac's own; the task keeps its name on the host.
   const [taskPaneTitles, setTaskPaneTitles] = useState<Record<string, string>>(() => { try { const saved = JSON.parse(localStorage.getItem("apex-agent-task-pane-titles") ?? "{}"); return saved && typeof saved === "object" && !Array.isArray(saved) ? Object.fromEntries(Object.entries(saved).filter(([, title]) => typeof title === "string")) as Record<string, string> : {}; } catch { return {}; } });
   const setTaskPaneTitle = (id: string, title: string) => setTaskPaneTitles((all) => {
@@ -373,12 +377,12 @@ export function App() {
   const keepAssistantThread=(pane:Pane&{hostId?:string})=>setKeptAssistantThreads(old=>{const next=new Set(old);next.add(assistantThreadKey(pane));localStorage.setItem('apex-assistant-kept-threads',JSON.stringify([...next]));return next;});
   const allViewPanes = useMemo(() => {
     const closed = new Set(closedTaskPanes);
-    return mergeAssistantPanes(presentation.panes, currentAssistantRegistry).map((pane) => {
+    return mergeAssistantPanes(presentation.panes, currentAssistantRegistry, workspaces, chats.catalog).map((pane) => {
       if (!pane.assistantTaskId) return pane;
       const title = taskPaneTitles[pane.id];
-      return { ...pane, ...(title ? { title } : {}), ...(closed.has(pane.id) ? { closed: true } : {}) };
+      return { ...pane, ...(title ? { title } : {}), closed: closed.has(pane.id) || (pane.closed === true && !openedTaskPanes.has(pane.id)) };
     });
-  }, [presentation.panes, currentAssistantRegistry, closedTaskPanes, taskPaneTitles]);
+  }, [presentation.panes, currentAssistantRegistry, workspaces, chats.catalog, closedTaskPanes, openedTaskPanes, taskPaneTitles]);
   /** The newest lists, for work that finishes after a folder picker or a host call. */
   const latest = useRef({ workspaces: savedWorkspaces, panes });
   const saveTag = useRef(Math.random().toString(36).slice(2));
@@ -1888,25 +1892,26 @@ export function App() {
     })();
   };
 
-  /** Delete a task's worker chat. The task and its result stay in Tasks; the host marks the chat deleted so it can't come back. */
-  const deleteTaskThread = (pane: Pane) => {
+  const deleteTaskThread = (pane: AssistantVisiblePane) => {
     setQuestion({
       title: `Delete ${pane.title}?`,
-      body: "The worker's chat is removed from every device and won't come back. The task and its result stay in Tasks. This can't be undone.",
+      body: "This permanently deletes the thread from every device. It keeps the work result. To keep the option to restore the thread, move it to Trash instead.",
       action: "Delete chat",
       onConfirm: () => {
         setDeleting((set) => new Set(set).add(pane.id));
-        takeOff(pane.id);
         void (async () => {
           try {
             await backendFor(pane).roomDelete(pane.id);
+            takeOff(pane.id);
             setTaskPaneClosed(pane.id, false);
             setTaskPaneTitle(pane.id, "");
             setAssistantRegistry((state) => ({ owners: Object.fromEntries(Object.entries(state.owners).map(([key, entry]) => {
+              if (entry.owner.hostId !== pane.hostId || entry.owner.workspaceId !== pane.workspaceId ||
+                  entry.panes[pane.id]?.assistantTaskId !== pane.assistantTaskId) return [key, entry];
               const { [pane.id]: _gone, ...rest } = entry.panes;
               return [key, { ...entry, panes: rest, tombstonedChildIds: [...new Set([...entry.tombstonedChildIds, pane.id])] }];
             })) }));
-            toast(`Deleted ${pane.title}. Its task is still in Tasks.`);
+            toast(`Deleted ${pane.title}.`);
           } catch (error) {
             setStorageError(`Could not delete ${pane.title}: ${String(error)}`);
           }
@@ -2362,19 +2367,23 @@ export function App() {
   };
 
   /** A pane's ⋯ menu, on its head or its sidebar row. */
-  const paneMenuEntries = (pane: Pane, from: "rail" | "head"): MenuEntry[] => {
-    const taskId = (pane as Pane & { assistantTaskId?: string }).assistantTaskId;
-    if (taskId) {
-      const key = `${pane.workspaceId}\u0000${taskId}`;
-      const blocked = (key in taskChatBlocks ? taskChatBlocks[key] : taskChatRemovalBlock(undefined)) ?? undefined;
+  const paneMenuEntries = (pane: AssistantVisiblePane, from: "rail" | "head"): MenuEntry[] => {
+    if (pane.assistantTaskId) {
+      const {hostId} = hostOfPane(pane);
+      const tier = hostList.find(host => host.id === hostId)?.tier;
+      const supported = chats.backendOf(hostId)?.supports?.(WORKER_THREADS) === true;
+      const unavailable = workerControlBlock(!offlineHost(hostId), supported, !tier || tier === "full");
+      const blocked = unavailable ?? taskChatRemovalBlock(assistantTaskOfPane(currentAssistantRegistry, pane)) ?? undefined;
+      const trash = unavailable ?? workerTrashBlock(pane, threadStatus[pane.id]?.busy)
+        ?? (findRoom(chats.catalog, hostId, pane.id)?.assistantTaskId !== pane.assistantTaskId ? "Waiting for this machine’s thread list." : undefined);
       return [
         pane.closed
           ? { key: "open", label: "Reopen", onSelect: () => runPaneMenu(pane, "open", from) }
           : { key: "close", label: "Close", onSelect: () => runPaneMenu(pane, "close", from) },
         { key: "rename", label: "Rename", onSelect: () => runPaneMenu(pane, "rename", from) },
-        { key: "delete", label: "Delete", danger: true, separated: true, disabled: !!blocked, reason: blocked,
+        ...threadTrashEntries(pane, trash),
+        { key: "delete", label: "Delete permanently…", danger: true, disabled: !!blocked, reason: blocked,
           onSelect: () => runPaneMenu(pane, "delete", from) },
-        ...threadTrashEntries(pane, blocked),
       ];
     }
     const { workspace, hostId } = hostOfPane(pane);
@@ -2499,11 +2508,6 @@ export function App() {
         const snapshot = await route.call<AssistantTaskSnapshot>("assistant_tasks_list", { owner, includeDiffs: true });
         if (!current()) return;
         setAssistantRegistry((state) => reduceAssistantSnapshot(state, owner, snapshot, Date.now(), authenticatedHostId));
-        setTaskChatBlocks((all) => {
-          const next = Object.fromEntries(Object.entries(all).filter(([key]) => !key.startsWith(`${workspaceId}\u0000`)));
-          for (const task of snapshot.tasks) next[`${workspaceId}\u0000${task.id}`] = taskChatRemovalBlock(task);
-          return JSON.stringify(next) === JSON.stringify(all) ? all : next;
-        });
         const signal = assistantTaskAttentionSignal(snapshot.tasks, owner);
         setAssistantTaskNeedsDetails((all) => {
           const details = snapshot.tasks
@@ -2821,6 +2825,11 @@ export function App() {
     const owner = selectedAssistant?.assistant;
     if (!owner || !assistantHost || authenticatedProjectHost(assistantHost.routeHostId) !== owner.hostId) {
       toast("Reconnect the assistant’s machine to open this thread.");
+      return;
+    }
+    const pane = viewPanes.find(p => p.id === id && p.kind === 'chat' && hostOfPane(p).hostId === assistantHost.routeHostId);
+    if (!matchesAlfredThread(id, pane, { hostId: owner.hostId, assistantId: owner.id }, selectedDelegatedTasks, owner.delegatedWork)) {
+      toast("This worker thread is unavailable. Refresh the project on its machine.");
       return;
     }
     try { openListedThread(assistantHost.routeHostId, id); }
@@ -3726,7 +3735,7 @@ export function App() {
             scheduled={scheduled}
             onOpenScheduled={(roomId) => { const pane = viewPanes.find((p) => p.id === roomId && p.kind === "chat"); if (pane) { setOpenChat(null); setMainView({ kind: "workspace" }); focusPane(pane); } }}
             section={section}
-            panes={assistantSidebarPanes(viewPanes,currentAssistantRegistry,keptAssistantThreads)}
+            panes={assistantSidebarPanes(viewPanes, keptAssistantThreads)}
             workspaces={workspaces}
             deleting={deleting}
             activeWorkspace={reviewProject?.id ?? activeWorkspace}
@@ -3890,7 +3899,7 @@ export function App() {
                         visible, focusedPane, picking, settingsOpen, panel, detailsTarget, artifactsSlot, overlayDetails, goalSlot, loopSlot,
                         multiOn, multiWaiting, multiAllowed, batches.failed.length, composerTarget?.id, composerSlot, apiRevision,
                         threadRequests[pane.id], reveal, citationReveal,
-                      ]} draw={() => <ChatPane {...subThreadPaneProps(pane, paneBackend)} {...jobThreadProps(currentAssistantRegistry, pane)} goalSlot={goalSlot} loopSlot={loopSlot} onOpenRunnerControls={(kind) => openRunnerControls(pane.id, kind)} onRunner={onRunner} onRunnerStarted={(objective) => { const name = runThreadName(pane.title, objective); if (name) renamePane(pane.id, name); }} onManageSkills={() => openSkills(hostOfPane(pane).hostId)} onCreateSkill={skillCreator(hostOfPane(pane).hostId)} tagThreads={(multiAllowed ? [...multiThreads.values()] : []).map(t => ({paneId:t.paneId,hostId:t.hostId,title:t.title,project:t.project??"",outside:!t.open}))} onTagThread={onTagThread} multiWaiting={multiWaiting} onOpenMulti={openMulti} multiBlocked={batches.failed.length > 0} onSendApi={sendApis.register} dock={{ target: !multiOn && composerTarget?.id === pane.id, slot: composerSlot, since: dockSince.current, multi: multiOn }} onWantComposer={onWantComposer} onPlanRuns={onPlanRuns} onOpenPlan={openPlan} voiceSettings={settings.voice} onVoiceSettings={voice => setSettings(s => ({...s,voice}))} onVoiceFocus={id => { const target=viewPanes.find(p=>p.id===id); if(target)focusPane(target); }} visible={visible && section !== "agents"} onStatus={onThreadStatus} onCopy={onThreadCopy} menuRequest={(pane as Pane & { assistantTaskId?: string }).assistantTaskId ? undefined : threadRequests[pane.id]} onMenuDone={(id) => setThreadRequests((all) => all[pane.id]?.id === id ? { ...all, [pane.id]: undefined } : all)} reveal={reveal && reveal.room === pane.id && reveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? reveal : undefined} onRevealed={onRevealed} citationReveal={citationReveal && citationReveal.room === pane.id && citationReveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? citationReveal : undefined} onCitationRevealed={onCitationRevealed} onOpenThreadCitation={(target) => openThreadCitation(workspace ? workspaceHost(workspace) : "local", pane.id, target)} onSeen={onThreadSeen} details={detailsHost} artifactsHost={artifactsHost} onOpenDesign={(path, originCwd) => {
+                      ]} draw={() => <ChatPane {...subThreadPaneProps(pane, paneBackend)} {...jobThreadProps(currentAssistantRegistry, pane)} workerTier={hostList.find(host => host.id === paneBackend.host?.id)?.tier} goalSlot={goalSlot} loopSlot={loopSlot} onOpenRunnerControls={(kind) => openRunnerControls(pane.id, kind)} onRunner={onRunner} onRunnerStarted={(objective) => { const name = runThreadName(pane.title, objective); if (name) renamePane(pane.id, name); }} onManageSkills={() => openSkills(hostOfPane(pane).hostId)} onCreateSkill={skillCreator(hostOfPane(pane).hostId)} tagThreads={(multiAllowed ? [...multiThreads.values()] : []).map(t => ({paneId:t.paneId,hostId:t.hostId,title:t.title,project:t.project??"",outside:!t.open}))} onTagThread={onTagThread} multiWaiting={multiWaiting} onOpenMulti={openMulti} multiBlocked={batches.failed.length > 0} onSendApi={sendApis.register} dock={{ target: !multiOn && composerTarget?.id === pane.id, slot: composerSlot, since: dockSince.current, multi: multiOn }} onWantComposer={onWantComposer} onPlanRuns={onPlanRuns} onOpenPlan={openPlan} voiceSettings={settings.voice} onVoiceSettings={voice => setSettings(s => ({...s,voice}))} onVoiceFocus={id => { const target=viewPanes.find(p=>p.id===id); if(target)focusPane(target); }} visible={visible && section !== "agents"} onStatus={onThreadStatus} onCopy={onThreadCopy} menuRequest={(pane as Pane & { assistantTaskId?: string }).assistantTaskId ? undefined : threadRequests[pane.id]} onMenuDone={(id) => setThreadRequests((all) => all[pane.id]?.id === id ? { ...all, [pane.id]: undefined } : all)} reveal={reveal && reveal.room === pane.id && reveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? reveal : undefined} onRevealed={onRevealed} citationReveal={citationReveal && citationReveal.room === pane.id && citationReveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? citationReveal : undefined} onCitationRevealed={onCitationRevealed} onOpenThreadCitation={(target) => openThreadCitation(workspace ? workspaceHost(workspace) : "local", pane.id, target)} onSeen={onThreadSeen} details={detailsHost} artifactsHost={artifactsHost} onOpenDesign={(path, originCwd) => {
                         const origin = designOrigin(pane, workspace);
                         openDesign(path, { ...origin, cwd: originCwd ?? origin.cwd });
                       }} onFork={(title, upto, at) => (pane as Pane & { assistantTaskId?: string }).assistantTaskId ? Promise.resolve("") : forkThread(pane, title, upto, at)} moveAsk={askFor(pane)} work={workFor(pane)} pane={pane} cwd={chatFolder(pane, workspace)} onFolder={cwd => setChatFolder(pane.id, cwd)} onWorktrees={() => setPanel(p => openTab({...p, open:true}, "worktrees", Date.now()))} workspaceName={workspace?.name ?? ""} agents={hostAgents} backend={paneBackend} profiles={profiles} copyRenames={copyRenames} onCopyRenamed={onCopyRenamed} disabledProviders={disabledProviders} newThread={settings.newThread} newBotAccess={settings.newBotAccess} confirmSteer={settings.confirmSteer} chipParts={settings.botChips} thinkingIndicator={settings.thinkingIndicator} workingPhrases={findRoom(chats.catalog, hostOfPane(pane).hostId, pane.id)?.workingPhrases} codeRunButtons={settings.codeRunButtons} replyNames={settings.replyNames} onOpenTerminal={(command) => openTerminalWith(pane.workspaceId, command)} landingTexture={effectiveLandingTexture(settings.landingTexture ?? DEFAULT_LANDING_TEXTURE, appearance)} onConfirmSteer={(confirmSteer) => setSettings((s) => ({ ...s, confirmSteer }))} onProfilesChange={saveAgents} focused={pane.id === focusedPane && visible && !picking && !settingsOpen} onActivity={onActivity} onSignal={onSignal} onApprovals={onApprovals} onServer={onServer} onPreview={(address, auto) => openPreview(address, pane.id, auto)} />} />

@@ -529,6 +529,98 @@ test('a checked reply never downgrades after disconnect, tier change, restart, s
   }
 });
 
+test('plain replies bind only to a fresh host-authored worker question', async () => {
+  for (const device of ['phone', 'mac']) {
+    for (const text of ['yes', 'sure', 'yes, please!', 'do it', 'please do', 'okay', 'no thanks', 'cancel', 'cancel it', 'stop it']) {
+      const state = {chatPrompt:null, chatReplyTarget:null, chatCancelTarget:null,
+        messages:[{id:'pm-4',eventId:'pe-3',role:'assistant',kind:'chat',at:100,text:'Stop Maya in “West”?'}],
+        events:[{id:'pe-3',state:'done',source:{kind:'human'}}],
+        handoffControlConfirmations:[{eventId:'pe-3',action:'stop',natural:true,label:'Stop Maya in “West”?',binding:{assistantId:'asst-1'}}]};
+      const f=await pairedChat(device,state);
+      await f.lane().send(text);
+      assert.equal(f.sends().length,1);
+      assert.equal(f.sends()[0][1],'personal_chat_reply_checked');
+      assert.deepEqual(f.sends()[0][2].target,{kind:'handoff',eventId:'pe-3'});
+      const {chatWork}=await import('../src/alfred/chatWork.ts');
+      for (const stale of [{events:[]}, {messages:[{...state.messages[0],text:'Stop Maya in “North”?'}]},
+        {handoffControlConfirmations:[{...state.handoffControlConfirmations[0],natural:false}]}]) {
+        assert.notEqual(chatWork({...state,...stale,id:'asst-1'},text)?.target?.kind,'handoff');
+      }
+    }
+  }
+});
+
+function threadOffer(tool='room.addParticipant') {
+  const label='Add Maya to “West”?';
+  return {chatPrompt:null, chatReplyTarget:null, chatCancelTarget:null,
+    messages:[{id:'pm-4',eventId:'pe-3',role:'assistant',kind:'chat',at:100,text:label}],
+    events:[{id:'pe-3',state:'done',source:{kind:'human'}}],
+    threadActionConfirmation:{label,eventId:'pe-3',binding:{assistantId:'asst-1',hostId:'alpha',taskId:'job',tool}}};
+}
+
+test('public thread confirmations use only the current checked chat on desktop and phone', async()=>{
+  for (const device of ['phone','mac']) {
+    for (const tool of ['room.addParticipant','room.removeParticipant','room.trash','room.restore']) {
+      const f=await pairedChat(device,threadOffer(tool));
+      assert.equal(f.lane().workQuestion?.text,'Add Maya to “West”?');
+      const replies=['yes','yes, please!','do it','please do','Okay','no thanks','cancel','cancel it','cancel that'];
+      for (const text of replies) await f.lane().queueMessage(text);
+      assert.deepEqual(f.sends().map(([host,cmd,a])=>[host,cmd,a.assistantId,a.expectedHostId,a.expectedAfterEvent,a.expectedAfterMessage,a.target,a.text]),
+        replies.map(text=>['a','personal_chat_reply_checked','asst-1','alpha',3,4,{kind:'handoff',eventId:'pe-3'},text]));
+      assert.deepEqual(f.lane().delivery?.pending??[],[]);
+      await assert.rejects(f.lane().send('stop this worker'),/Which worker|latest question/);
+      assert.equal(f.sends().length,replies.length);
+    }
+  }
+});
+
+test('thread permissions never accept another owner, an ambiguous, deleted or stale task, or a worker instruction',async()=>{
+  const {chatWork, workQuestion}=await import('../src/alfred/chatWork.ts');
+  const original={...record('alpha'),...threadOffer()};
+  const offer=original.threadActionConfirmation;
+  const last=original.messages[0];
+  const worker={eventId:'pe-3',action:'stop',natural:true,label:last.text,binding:{assistantId:'asst-1',taskId:'job'}};
+  const changedBinding=patch=>({threadActionConfirmation:{...offer,binding:{...offer.binding,...patch}}});
+  for (const change of [{messages:[]},{events:[]},{conversationFrom:100},{archivedAt:101},
+    {events:[{...original.events[0],state:'received'}]},{events:[{...original.events[0],source:{kind:'internal'}}]},
+    ...[{legacy:{}},{text:'Changed?'},{eventId:'later'},{role:'human'},{kind:'result'},{card:{}},{outside:'report'}].map(patch=>({messages:[{...last,...patch}]})),
+    ...[{assistantId:'other'},{hostId:'another'},{taskId:''},{tool:'room.delete'}].map(changedBinding),
+    {handoffControlConfirmations:[worker]}, {deletedDelegatedTasks:[{id:'job',resultData:{deletedAtMs:101}}]},
+    {delegatedWork:[{taskId:'job',deleted:true}]},{purgedDelegatedTaskIds:['job']}]) {
+    const stale={...original,...change};
+    assert.equal(workQuestion(stale),undefined);
+    for(const text of ['yes','cancel','stop this worker']) assert.notEqual(chatWork(stale,text)?.target?.kind,'handoff');
+  }
+  const stop={...original,threadActionConfirmation:undefined,handoffControlConfirmations:[worker]};
+  for (const state of [
+    {...original, handoffControlConfirmations:[{...worker,eventId:'previous'}]},
+    {...stop,threadActionConfirmation:{...offer,eventId:'previous'}},
+  ]) assert.deepEqual(chatWork(state,'yes')?.target,{kind:'handoff',eventId:'pe-3'});
+  const conflicting={...original,handoffControlConfirmations:[worker],chatCancelTarget:{kind:'cancel',taskId:'other'}};
+  assert.equal(chatWork(conflicting,'cancel')?.kind,'clarify');
+  for(const text of ['start','start it','go','ship it','okay?','“yes”','yes and then remove Kim']) {
+    for(const row of [original,stop]) assert.notEqual(chatWork(row,text)?.target?.kind,'handoff');
+  }
+  for(const text of ['stop','stop this worker','continue this worker','continue','keep going']) {
+    assert.notEqual(chatWork(original,text)?.target?.kind,'handoff');
+  }
+});
+
+test('a drafted thread answer cannot survive a replacement prompt or an unseen question',async()=>{
+  const {draftTurn,editDraft,draftProblem}=await import('../src/alfred/draftTurn.ts');
+  const f=await pairedChat('phone',threadOffer());
+  const lane=f.lane(), turn=draftTurn(lane,true);
+  for(const text of ['okay','please do','cancel it']) {
+    const draft=editDraft(null,turn,'',text,undefined,1);
+    assert.equal(draftProblem(draft,turn,text,1,text),undefined);
+    assert.match(draftProblem(draft,draftTurn(lane,false),text,1,text),/latest question/);
+    for (const action of [threadOffer('room.trash').threadActionConfirmation,undefined]) {
+      const next={...lane,assistant:{...lane.assistant,threadActionConfirmation:action}};
+      assert.match(draftProblem(draft,draftTurn(next,true),text,1,text),/retype/);
+    }
+  }
+});
+
 test('an explicit worker command binds to the visible question and shows worker text only in the conversation', async () => {
   const {retainedConversationMessages}=await import('../src/assistantConversation.ts');
   const text = 'Keep Maya going? To confirm, say “continue this worker”.';
@@ -622,6 +714,137 @@ test('a linked project request is one checked human turn on the paired owner',as
   f.caps.delete('alfred_remote_projects_v1');
   await assert.rejects(lane.send(text));
   assert.equal(f.sends().length,1);
+});
+
+for (const device of ['mac','phone']) test(device + ' controls the linked work from chat only on the original current full pairing', async () => {
+  const running = {taskId:'t',sourceEventId:'pe-2',revision:5,executionThreadId:'thread',status:'running',canStop:true,canRemove:false,deleted:false};
+  const f = await pairedChat(device, {taskLifecycleSnapshotRevision:5,delegatedWork:[running]});
+  const lane = () => f.collection.lane(ref('alpha'));
+  const features = ['assistant_conversation_handoff_v1','assistant_task_lifecycle_v1','alfred_worker_threads_v1'];
+  features.forEach(cap=>f.caps.add(cap));
+  const initial = lane();
+  assert.equal(typeof initial.manageChatWork,'function');
+  for (const feature of features) {
+    f.caps.delete(feature);
+    assert.equal(lane().manageChatWork,undefined);
+    await assert.rejects(initial.manageChatWork('stop',running),/refresh|reconnect/i);
+    f.caps.add(feature);
+  }
+  for (const tier of ['chat','read_only']) {
+    f.host.tier=tier;
+    assert.equal(lane().manageChatWork,undefined);
+    await assert.rejects(initial.manageChatWork('stop',running),/refresh|reconnect/i);
+  }
+  f.host.tier='full';
+  for (const action of ['delete','restore']) await assert.rejects(initial.manageChatWork(action,running));
+  for (const changed of [{sourceEventId:'other'}, {taskId:'other'}, {revision:2}, {executionThreadId:'elsewhere'}])
+    await assert.rejects(initial.manageChatWork('stop',{...running,...changed}));
+  const calls = () => f.calls.filter(([,cmd])=>['personal_task_lifecycle','personal_handoff_control'].includes(cmd));
+  assert.deepEqual(calls(),[]);
+  const settled = {...running,status:'cancelled',canStop:false,canRemove:true,revision:6};
+  const common = {assistantId:'asst-1',expectedHostId:'alpha',expectedRevision:2};
+  f.handlers['a:personal_handoff_control']=args=>{
+    assert.ok(args.requestId);
+    assert.deepEqual(args,{...common,requestId:args.requestId,taskId:'t',expectedTaskRevision:5,action:'stop'});
+    f.lists.a[0] = {...f.lists.a[0],taskLifecycleSnapshotRevision:6,delegatedWork:[settled]};
+    return {taskId:'t',controlRevision:1,outcome:'stopped'};
+  };
+  await initial.manageChatWork('stop',running);
+  await assert.rejects(initial.manageChatWork('stop',running));
+  assert.deepEqual(lane().assistant.delegatedWork,[settled]);
+  f.handlers['a:personal_task_lifecycle']=args=>{
+    const state = f.lists.a[0], work=state.delegatedWork[0];
+    assert.deepEqual(args,{...common,expectedRevision:state.revision,action:work.deleted?'restore':'delete',task:{source:'delegated',taskId:'t',revision:work.revision}});
+    const replacement = {...work,revision:work.revision+1,deleted:!work.deleted,canRemove:work.deleted};
+    f.lists.a[0] = {...state,revision:state.revision+1,taskLifecycleSnapshotRevision:replacement.revision,delegatedWork:[replacement]};
+    return {assistant:structuredClone(f.lists.a[0])};
+  };
+  await lane().manageChatWork('delete',settled);
+  const deleted=lane().assistant.delegatedWork[0];
+  assert.equal(deleted.deleted,true);
+  await lane().manageChatWork('restore',deleted);
+  assert.equal(lane().assistant.delegatedWork[0].deleted,false);
+  assert.equal(calls().length,3);
+  assert.deepEqual(f.sends(),[]);
+});
+
+test('an overtaken equal-revision poll cannot restore Stop after the current list removed it',async()=>{
+  const running={taskId:'t',sourceEventId:'pe-2',revision:5,status:'running',canStop:true,canRemove:false,deleted:false};
+  const f=await pairedChat('phone',{taskLifecycleSnapshotRevision:7,delegatedWork:[running]});
+  for(const cap of ['assistant_conversation_handoff_v1','assistant_task_lifecycle_v1','alfred_worker_threads_v1']) f.caps.add(cap);
+  const old=f.lane(), stale=structuredClone(f.lists.a), held=defer();
+  f.calls.length=0;
+  f.handlers['a:personal_list']=()=>held.promise;
+  const late=f.collection.refresh();
+  delete f.handlers['a:personal_list'];
+  f.lists.a[0]={...f.lists.a[0],delegatedWork:[]};
+  await f.collection.refresh();
+  held.resolve(stale);
+  await late;
+  assert.deepEqual(f.lane().assistant.delegatedWork,[]);
+  await assert.rejects(old.manageChatWork('stop',running),/refresh/i);
+  assert.deepEqual(f.calls.filter(([host])=>host==='a').map(([,cmd])=>cmd),['personal_list','personal_list']);
+});
+
+for(const slow of ['personal_list','personal_react']) test('a late '+slow+' cannot override a newer live removal decision at equal revisions',async()=>{
+  const work={taskId:'t',sourceEventId:'pe-2',revision:5,status:'done',canStop:false,canRemove:false,deleted:false};
+  const f=await pairedChat('phone',{taskLifecycleSnapshotRevision:7,delegatedWork:[work],
+    messages:[{id:'pm-4',role:'assistant',kind:'chat',text:'Done',at:100,reactions:['👍']}]});
+  const react=()=>f.lane().react('pm-4','👍',true);
+  const held=defer(), stale=structuredClone(f.lists.a);
+  f.calls.length=0;
+  f.handlers['a:'+slow]=()=>held.promise;
+  const late=slow==='personal_list'?f.collection.refresh():react();
+  f.lists.a[0]={...f.lists.a[0],delegatedWork:[{...work,canRemove:true}]};
+  if(slow==='personal_list'){
+    f.handlers['a:personal_react']=()=>({assistant:structuredClone(f.lists.a[0])});
+    await react();
+  } else await f.collection.refresh();
+  assert.equal(f.lane().assistant.delegatedWork[0].canRemove,true);
+  held.resolve(slow==='personal_list'?stale:{assistant:stale[0]});
+  await late;
+  assert.equal(f.lane().assistant.delegatedWork[0].canRemove,true);
+  assert.deepEqual(f.calls.filter(([host])=>host==='a').map(([,cmd])=>cmd).sort(),['personal_list','personal_react']);
+});
+
+test('a delayed machine link and independent task snapshot keep the newest settings and ledger separately',async()=>{
+  const f=fixture(), held=defer(), started=defer();
+  const work={taskId:'t',sourceEventId:'pe-2',revision:5,status:'running',canStop:true,canRemove:false,deleted:false};
+  f.lists.a[0]={...f.lists.a[0],taskLifecycleSnapshotRevision:7,delegatedWork:[work]};
+  await f.collection.refresh();
+  const read=()=>f.collection.lane(ref('alpha')).assistant;
+  f.handlers['local:personal_machine_allow']=()=>({hostId:'mac',folder:'/folder'});
+  f.handlers['a:personal_machine_link']=()=>{started.resolve();return held.promise;};
+  const linked={...f.lists.a[0],revision:2,machines:[{hostId:'mac',folder:'/folder'}]};
+  const pending=f.collection.lane(ref('alpha')).linkThisMac('/folder');
+  await started.promise;
+  const done={...work,status:'done',revision:6,canStop:false,canRemove:true};
+  f.lists.a[0]={...f.lists.a[0],taskLifecycleSnapshotRevision:8,delegatedWork:[done]};
+  await f.collection.refresh();
+  held.resolve({assistant:linked});
+  await pending;
+  assert.deepEqual(read().machines,linked.machines);
+  assert.deepEqual(read().delegatedWork,[done]);
+  const deleted={...done,revision:7,canRemove:false,deleted:true};
+  f.lists.a[0]={...f.lists.a[0],taskLifecycleSnapshotRevision:9,delegatedWork:[deleted]};
+  await f.collection.refresh();
+  assert.deepEqual(read().delegatedWork,[deleted]);
+  assert.equal(read().taskLifecycleSnapshotRevision,9);
+  assert.deepEqual(read().machines,linked.machines);
+});
+
+test('equal ledger revision can update live Stop status without replacing saved settings or reviving stale work',async()=>{
+  const work = {taskId:'t',sourceEventId:'pe-2',revision:5,status:'running',canStop:true,canRemove:false,deleted:false};
+  const f = await pairedChat('phone',{taskLifecycleSnapshotRevision:7,delegatedWork:[work]});
+  const read=()=>f.collection.lane(ref('alpha')).assistant;
+  const name=read().name;
+  f.lists.a[0]={...f.lists.a[0],name:'older settings',delegatedWork:[{...work,canStop:false}]};
+  await f.collection.refresh();
+  assert.equal(read().delegatedWork[0].canStop,false);
+  assert.equal(read().name,name);
+  f.lists.a[0]={...f.lists.a[0],taskLifecycleSnapshotRevision:6,revision:3,delegatedWork:[work]};
+  await f.collection.refresh();
+  assert.equal(read().delegatedWork[0].canStop,false);
 });
 
 async function pairedVoice(device) {

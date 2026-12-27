@@ -98,7 +98,7 @@ pub(super) fn review(
     let repeated = matches!(&earlier.source, EventSource::Internal { what } if what.starts_with("chat-reply:") && what.ends_with(":draft-reviewed"));
     let revision = draft.revision.checked_add(1)?;
     let plan = draft.plan.as_deref().filter(|p| !p.trim().is_empty())?;
-    let words = format!("{plan}. Say “go” to start or “no” to cancel.");
+    let words = format!("{plan}?");
     if words.len() > MAX_TEXT_BYTES {
         return None;
     }

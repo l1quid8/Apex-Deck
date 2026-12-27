@@ -7,7 +7,18 @@ import type { Message, ParticipantConfig } from "./types.ts";
 
 export interface ChatBot { id: string; name: string }
 export interface ProjectEntry { path: string; name: string; removed: boolean; revision: number; aliases?: string[] }
-export interface ChatEntry {
+export interface WorkerRoom {
+  assistantTaskId?: string;
+  assistantTaskMode?: 'read_only' | 'isolated' | 'in_place';
+  assistantTaskStatus?: string;
+  assistantTaskHidden?: boolean;
+  assistantTaskLinked?: boolean;
+  assistantTaskWorkers?: string[];
+  assistantTaskCanRemoveOriginal?: true;
+  assistantTaskAttempts?: number;
+  assistantTaskReopenable?: boolean;
+}
+export interface ChatEntry extends WorkerRoom {
   hostId: string;
   id: string;
   kind: "chat" | "work";
@@ -63,7 +74,7 @@ export const emptyCatalog = (): ChatCatalog => ({ version: 1, hosts: {}, last: n
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 const text = (value: unknown): string | null => typeof value === "string" && value.length > 0 ? value : null;
 
-function entry(hostId: string, raw: unknown): ChatEntry | null {
+function entry(hostId: string, raw: unknown, source: "host" | "cache" = "host"): ChatEntry | null {
   if (!record(raw) || typeof raw.id !== "string" || !raw.id || (raw.kind !== "chat" && raw.kind !== "work")) return null;
   // A machine sends participants; the phone's saved copy keeps only each bot's id and name.
   const listed = Array.isArray(raw.participants) ? raw.participants : Array.isArray(raw.bots) ? raw.bots : [];
@@ -85,6 +96,17 @@ function entry(hostId: string, raw: unknown): ChatEntry | null {
     hostId,
     id: raw.id,
     kind: raw.kind,
+    ...(raw.kind === "work" && text(raw.assistantTaskId) ? {
+      assistantTaskId: raw.assistantTaskId as string,
+      ...((raw.assistantTaskMode === "read_only" || raw.assistantTaskMode === "isolated" || raw.assistantTaskMode === "in_place") && { assistantTaskMode: raw.assistantTaskMode }),
+      ...(typeof raw.assistantTaskStatus === "string" && { assistantTaskStatus: raw.assistantTaskStatus }),
+      ...(raw.assistantTaskHidden === true && { assistantTaskHidden: true }),
+      ...(raw.assistantTaskLinked === true && { assistantTaskLinked: true }),
+      ...(Array.isArray(raw.assistantTaskWorkers) && raw.assistantTaskWorkers.every(id => typeof id === "string") && { assistantTaskWorkers: raw.assistantTaskWorkers }),
+      ...(source === "host" && raw.assistantTaskCanRemoveOriginal === true && { assistantTaskCanRemoveOriginal: true }),
+      ...(typeof raw.assistantTaskAttempts === "number" && Number.isSafeInteger(raw.assistantTaskAttempts) && raw.assistantTaskAttempts >= 0 && { assistantTaskAttempts: raw.assistantTaskAttempts }),
+      ...(raw.assistantTaskReopenable === true && { assistantTaskReopenable: true }),
+    } : {}),
     ...(workingPhrases.length ? { workingPhrases } : {}),
     title: typeof raw.title === "string" && raw.title.trim() ? raw.title : raw.kind === "chat" ? "New chat" : "Work thread",
     bots,
@@ -167,7 +189,7 @@ export function readCatalog(raw: string | null): ChatCatalog {
     const hosts: ChatCatalog["hosts"] = {};
     for (const [hostId, host] of Object.entries(value.hosts)) {
       if (!record(host) || !Array.isArray(host.rooms)) continue;
-      hosts[hostId] = { name: typeof host.name === "string" ? host.name : hostId, rooms: host.rooms.flatMap((item) => { const row = entry(hostId, item); return row ? [row] : []; }) };
+      hosts[hostId] = { name: typeof host.name === "string" ? host.name : hostId, rooms: host.rooms.flatMap((item) => { const row = entry(hostId, item, "cache"); return row ? [row] : []; }) };
       if (typeof host.listedAt === "number" && Number.isFinite(host.listedAt)) hosts[hostId].listedAt = host.listedAt;
     }
     const last = record(value.last) && typeof value.last.hostId === "string" && Array.isArray(value.last.profiles)

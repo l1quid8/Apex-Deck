@@ -1,3 +1,4 @@
+import { messageWork } from '../src/alfred/messageWork.ts';
 import { draftTurn, editDraft, draftProblem } from '../src/alfred/draftTurn.ts';
 import { cancellationPending, operationArguments } from '../src/alfred/taskControls.ts';
 import { DEFAULT_THINKING_INDICATOR } from '../src/thinkingMotion.ts';
@@ -78,7 +79,7 @@ function harness(props, { effects = false, voice = {} } = {}) {
     const settings = readVoiceSettings(input.settings);
     return { settings, candidates: [], slot: { live: false, look: settings.look }, hint: undefined, who: () => undefined, ...voice };
   };
-  const bindings = { useMachineCopy: () => ({ submit: () => undefined }), draftTurn,editDraft,draftProblem, DocumentReader: documentReader(hooks.useState), cancellationPending, operationArguments, observeDesignContext, captureDesignContext, HandoffPillView: HandoffPillStub, HandoffDraftView: HandoffDraftStub, HandoffTaskQuestion: HandoffQuestionStub, HandoffControlConfirmationView: () => null, useShipOffers: () => ({ offers: [], refresh() {} }), ShipOfferCard: () => null, projectTaskKey, useComposerHistory: historyHookFor(hooks), assistantHistoryTexts, PersonalTaskTiming: () => null, retainedConversationMessages, PersonalAlwaysPermission: () => null, assistantComposerDraftFor, useAssistantComposerDraftState: draftHookFor(hooks), React, Markdown: MarkdownStub, LegacyBadge: LegacyBadgeStub, ...hooks, mergeProjectConversations, replyTarget, laneMentions, mentionedLane, mentionsAll, withoutLaneMentions, PersonalPanels: PersonalPanelsStub, PersonalCall: PersonalCallStub, TaskViewContext, personalTaskGroup, personalTaskKey, ApexAgentMessageActions: ApexAgentMessageActionsStub, ApexAgentReplyQuote: ApexAgentReplyQuoteStub, ApexAgentComposerTools: ApexAgentComposerToolsStub, findTrigger, mentionFor, parseComposer, assistantDisplayName, formatApexAgentQuote, messageStateKey, retryMessageText, LandingTexture: LandingTextureStub, useAssistantVoice, composerButton, withTldr, ThreadComposerBox, ComposerModeControls, VoiceCallBar: VoiceCallBarStub, VoiceCallControls: VoiceCallControlsStub, VoiceCallCapsule: VoiceCallCapsuleStub, VoiceSessionStrip: VoiceSessionStripStub, createPortal: children => children };
+  const bindings = { messageWork, useMachineCopy: () => ({ submit: () => undefined }), draftTurn,editDraft,draftProblem, DocumentReader: documentReader(hooks.useState), cancellationPending, operationArguments, observeDesignContext, captureDesignContext, HandoffPillView: HandoffPillStub, HandoffDraftView: HandoffDraftStub, HandoffTaskQuestion: HandoffQuestionStub, HandoffControlConfirmationView: () => null, useShipOffers: () => ({ offers: [], refresh() {} }), ShipOfferCard: () => null, projectTaskKey, useComposerHistory: historyHookFor(hooks), assistantHistoryTexts, PersonalTaskTiming: () => null, retainedConversationMessages, PersonalAlwaysPermission: () => null, assistantComposerDraftFor, useAssistantComposerDraftState: draftHookFor(hooks), React, Markdown: MarkdownStub, LegacyBadge: LegacyBadgeStub, ...hooks, mergeProjectConversations, replyTarget, laneMentions, mentionedLane, mentionsAll, withoutLaneMentions, PersonalPanels: PersonalPanelsStub, PersonalCall: PersonalCallStub, TaskViewContext, personalTaskGroup, personalTaskKey, ApexAgentMessageActions: ApexAgentMessageActionsStub, ApexAgentReplyQuote: ApexAgentReplyQuoteStub, ApexAgentComposerTools: ApexAgentComposerToolsStub, findTrigger, mentionFor, parseComposer, assistantDisplayName, formatApexAgentQuote, messageStateKey, retryMessageText, LandingTexture: LandingTextureStub, useAssistantVoice, composerButton, withTldr, ThreadComposerBox, ComposerModeControls, VoiceCallBar: VoiceCallBarStub, VoiceCallControls: VoiceCallControlsStub, VoiceCallCapsule: VoiceCallCapsuleStub, VoiceSessionStrip: VoiceSessionStripStub, createPortal: children => children };
   Object.assign(bindings, { PhoneComposerRow: 'phone-composer-row', PhoneHandset: 'phone-handset', CompactMenu: 'compact-menu', ArrowUp: 'arrow-up', Plan: 'plan-icon', Bell: 'bell-icon', Clock: 'clock-icon', Coins: 'coins-icon', useSuggestionsMode: () => ({ mode: null }), getSpeech, mergeDictatedDraft });
   Object.assign(bindings, { AlfredProvider: 'alfred-provider', AssistantWorkspaceAvatar: 'assistant-avatar', workspaceAvatarLook: () => ({look:{color:'#123456'}}), DEFAULT_THINKING_INDICATOR, WorkingReplyActions: 'working-reply-actions', ParticleActivity: 'particle-activity' });
   bindings.MachineWaiting = 'machine-waiting';
@@ -1676,4 +1677,81 @@ test('a renamed linked project never turns a drafted project command into an ord
  await new Promise(resolve=>setImmediate(resolve));
  assert.deepEqual(calls,[]);
  assert.match(textOf(h.render()),/clear and retype/);
+});
+
+test('only exact host-linked requests and answers expose worker actions on both chat surfaces', async () => {
+  for (const mode of [{ embedded: true }, { phone: true, phoneTab: true }]) {
+    const request = { ...pm('ask', 'human', 'chat', 1, 'Study the sample'), eventId: 'event' };
+    const report = { ...pm('result', 'assistant', 'result', 2, 'Ready', 'job'), eventId: 'event', outside: 'report' };
+    const work = { taskId: 'job', sourceEventId: 'event', revision: 4, executionThreadId: 'worker', status: 'running', canStop: true, canRemove: false, deleted: false };
+    const { lane, calls } = personalLane([], [request, report, { ...request, id: 'other', eventId: 'other', at: 3 }], {
+      ref: { hostId: 'vps', assistantId: 'asst-1' },
+      manageChatWork: async (action, current) => { calls.push([action, current]); },
+    });
+    lane.assistant.delegatedWork = [work];
+    const h = harness({workspaces:[], monitors:[], personal:lane, ...mode, onAlfredThread: id => calls.push(['open',id])}, {effects:true});
+    const actions = () => collectAll(h.render(), node => node.type === ApexAgentMessageActionsStub).map(node => node.props.work);
+    const [first, result, other] = actions();
+    assert.equal(other, undefined);
+    assert.equal(first.remove, undefined);
+    result.open();
+    first.stop();
+    await Promise.resolve();
+    assert.deepEqual(calls,[['open','worker'],['stop',work]]);
+    const settled = {...work, status:'done', revision:5, canStop:false, canRemove:true};
+    lane.assistant = {...lane.assistant, delegatedWork:[settled]};
+    const [finished] = actions();
+    assert.equal(finished.stop, undefined);
+    first.stop();
+    result.open();
+    assert.equal(calls.length,2,'callbacks drawn before a new revision are stale');
+    finished.remove();
+    await Promise.resolve();
+    assert.deepEqual(calls.at(-1),['delete',settled]);
+    const removed = {...settled,revision:6,deleted:true,canRemove:false};
+    lane.assistant = {...lane.assistant, delegatedWork:[removed]};
+    const [original,oldResult] = actions();
+    assert.equal(oldResult,undefined);
+    assert.equal(original.open,undefined);
+    original.restore();
+    await Promise.resolve();
+    assert.deepEqual(calls.at(-1),['restore',removed]);
+    h.props.personal = {...lane,offline:true};
+    assert.ok(actions().every(work=>!work));
+    original.restore();
+    assert.equal(calls.length,4);
+  }
+});
+
+test('a message menu cannot infer work from text, conflicting links, screen output, or old identity', () => {
+  const request = {...pm('request','human','chat',1,'Stop this work'),eventId:'event'};
+  const {lane} = personalLane([], [request], {ref:{hostId:'vps',assistantId:'asst-1'}});
+  const link = {taskId:'job',sourceEventId:'event',revision:4,status:'running',executionThreadId:'worker',canStop:true,canRemove:false,deleted:false};
+  const menu = (item=request) => messageWork(item, {current:{personal:lane, onAlfredThread(){}, from:0}});
+  assert.equal(menu(),undefined);
+  lane.assistant.delegatedWork=[link];
+  assert.ok(menu().open);
+  assert.equal(menu().stop,undefined,'read-only view');
+  const report={role:'assistant',kind:'result',outside:'report',id:'outcome',at:3,taskId:'job'};
+  assert.ok(menu(report).open);
+  assert.ok(menu({...report,eventId:'later'}).open);
+  lane.manageChatWork=async()=>{};
+  link.canRemove=true;
+  assert.ok(menu(report).remove);
+  lane.assistant.messages=[report];
+  assert.equal(menu(report).remove,undefined,'no surviving restore point after clearing the source');
+  lane.assistant.messages=[request,{...request,id:'second'}];
+  assert.equal(menu(),undefined);
+  lane.assistant.messages=[request];
+  assert.equal(menu({...request,legacy:{}}),undefined);
+  assert.equal(menu({...request,role:'assistant',outside:'screen',taskId:'job'}),undefined);
+  assert.equal(menu({...request,role:'assistant',taskId:'other'}),undefined);
+  lane.assistant.delegatedWork=[link,{...link,taskId:'second'}];
+  assert.equal(menu(),undefined);
+  lane.assistant.delegatedWork=[link];
+  lane.assistant.archivedAt=1;
+  assert.equal(menu(),undefined);
+  delete lane.assistant.archivedAt;
+  lane.ref.hostId='other';
+  assert.equal(menu(),undefined);
 });

@@ -46,6 +46,7 @@ export interface ThreadListProps {
   archived: number;
   /** Opens the Archived sheet. */
   onArchived?(): void;
+  trash?: ReactNode;
   /** The flat Chats list, above Projects. */
   chats?: ReactNode;
   /** Work threads made from chats, by the machine they run on. They aren't in the Mac's saved projects. */
@@ -96,7 +97,7 @@ export function WithPull({ pull, children }: { pull?: ThreadPull; children: Reac
   );
 }
 
-export function ThreadList({ sections, workspaces, links, folded, draft, waiting, busy, nameOf, loaded, showPulls, covered, now, machineIcon, onToggle, onOpen, onNew, onPick, onThreadMenu, onProjectMenu, onMachines, onRetry, archived, onArchived, chats, fromChats = [] }: ThreadListProps) {
+export function ThreadList({ sections, workspaces, links, folded, draft, waiting, busy, nameOf, loaded, showPulls, covered, now, machineIcon, onToggle, onOpen, onNew, onPick, onThreadMenu, onProjectMenu, onMachines, onRetry, archived, onArchived, trash, chats, fromChats = [] }: ThreadListProps) {
   const press = useLongPress();
   const workspaceOf = (pane: Pane) => workspaces.find((item) => item.id === pane.workspaceId);
   const linkOf = (hostId: string) => links.find((link) => link.id === hostId) ?? null;
@@ -143,7 +144,7 @@ export function ThreadList({ sections, workspaces, links, folded, draft, waiting
         )}
       </button>
     );
-    const row = <WithPull key={pane.id} pull={pull}>{rowBtn}</WithPull>;
+    const row = <WithPull key={machineThreadKey(hostId, pane.id)} pull={pull}>{rowBtn}</WithPull>;
     if (!sub?.childCount || !sub.foldKey) return row;
     // The disclosure hangs in the margin before the dot, so the parent's title stays in line with its siblings.
     return (
@@ -268,6 +269,7 @@ export function ThreadList({ sections, workspaces, links, folded, draft, waiting
         );
       })}
       {archivedLink}
+      {trash}
     </main>
   );
 }

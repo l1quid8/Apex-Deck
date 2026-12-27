@@ -52,6 +52,7 @@ import { AlfredMemory, AlfredPanelScreen } from './phone/AlfredMemory';
 import './personal-panels.css';
 import { PersonalCall } from './PersonalCall.tsx';
 import './personal-call.css';
+import { messageWork } from './alfred/messageWork.ts';
 import { ApexAgentMessageActions, ApexAgentReplyQuote } from './ApexAgentMessageActions.tsx';
 import type { MessageQuote, MessageReaction } from './apexAgentModel.ts';
 import { messageStateKey, retryMessageText } from './apexAgentMessageControls.ts';
@@ -552,6 +553,9 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     setBusy(true); setError('');
     try { await work(); } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); } finally { setBusy(false); }
   };
+  const menuContext = { personal, onAlfredThread, run, busy, from: conversationFrom, connection: streamScope };
+  const currentMenu = useRef(menuContext);
+  currentMenu.current = menuContext;
   const sendPersonal = personal?.queueMessage ?? personal?.send;
   const exportConversation = (format: 'markdown' | 'json') => {
     const payload = format === 'json'
@@ -962,7 +966,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
               ? <div className={`apex-agent-message-body${phone ? " ph-md" : ""}`}><Markdown text={message.text} onOpen={openMessageLink} /></div>
               : <p style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{message.text}</p>}
           </>;
-          const personalActions = (item.role === 'human' || item.role === 'assistant') ? <ApexAgentMessageActions compact={phone} mine={item.role === 'human'} text={item.text} at={item.at} stateKey={messageStateKey(assistant!.hostId, PERSONAL, item.id)} onRetry={item.role === 'assistant' && sendPersonal ? () => sendPersonal(retryMessageText(item.text)) : undefined} onRevert={item.role === 'human' ? () => restoreMessage(PERSONAL, item.text) : undefined} reactions={item.reactions} disabled={busy || !!personal?.offline} onReply={!attachmentLane || attachmentLane === PERSONAL ? () => {
+          const personalActions = (item.role === 'human' || item.role === 'assistant') ? <ApexAgentMessageActions work={messageWork(item, currentMenu)} compact={phone} mine={item.role === 'human'} text={item.text} at={item.at} stateKey={messageStateKey(assistant!.hostId, PERSONAL, item.id)} onRetry={item.role === 'assistant' && sendPersonal ? () => sendPersonal(retryMessageText(item.text)) : undefined} onRevert={item.role === 'human' ? () => restoreMessage(PERSONAL, item.text) : undefined} reactions={item.reactions} disabled={busy || !!personal?.offline} onReply={!attachmentLane || attachmentLane === PERSONAL ? () => {
             addReplyQuote({ messageId: item.id, author: item.role === 'human' ? 'You' : personal!.name, text: item.text, laneId: PERSONAL });
           } : undefined} onToggleReaction={onReact ? (emoji, enabled) => run(() => onReact(PERSONAL, item.id, emoji, enabled)) : undefined} /> : null;
           const row=personalActions

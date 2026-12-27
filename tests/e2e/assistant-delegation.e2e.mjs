@@ -113,6 +113,13 @@ cat >/dev/null
   const waiting = await Promise.all(projects.map(p => eventually(`project ${p.index} human approval`, async () => { const task = await p.read(); return task.status === 'needs_you' && task.resultData.pendingApprovals?.length ? task : false; })));
   assert.equal(new Set(waiting.map(task => task.resultData.executionPath)).size, 3);
   for (const p of projects) {
+    const catalog = await p.host.client.call('chat_list', {});
+    const task = waiting.find(t => t.workspaceId === p.workspaceId && t.owner.cwd === p.owner.cwd);
+    const child = catalog.rooms.find(r => r.id === task.executionThreadId);
+    assert.equal(child.assistantTaskHidden, true, 'the private fork stays out of the normal thread list');
+    assert.equal(child.cwd, task.resultData.executionPath);
+    assert.equal(child.projectCwd, fs.realpathSync(p.cwd));
+    assert.ok(!catalog.projects.some(row => row.path === child.cwd));
     const prompt = fs.readFileSync(path.join(f.root, `prompt-${p.index}`), 'utf8');
     assert.match(prompt, new RegExp(`PROJECT_${p.index}_ONLY`));
     assert.doesNotMatch(prompt, /PRIVATE_Alpha_ONLY|PRIVATE_Beta_ONLY/);
@@ -414,7 +421,7 @@ cat >/dev/null
   const owner = { workspaceId: 'project', cwd, hostId: 'local', conversationId: monitor.conversationId };
   await desktop.call('monitor_pause', { ...owner, paused: true });
   const worker = { id: 'claude', display_name: 'Claude fixture', access: 'ask', backend: { kind: 'agent', tool: 'claude_code', model: null } };
-  const request = (word, filename) => ({ ...owner, requestId: `isolated-${word}`, text: `Please create the file for task ${word}`, destination: { threadId: null, newThread: true, workers: ['claude'] }, newWorkerProfiles: [worker], threadLabels: [], mode: 'isolated', checks: [['sh', '-c', `test -f ${filename}`]] });
+  const request = (word, filename) => ({ ...owner, requestId: `isolated-${word}`, text: `Please create the file for task ${word}`, destination: { threadId: null, newThread: true, newThreadTitle: `Plan v2.0 and task ${word}`, workers: ['claude'] }, newWorkerProfiles: [worker], threadLabels: [], mode: 'isolated', checks: [['sh', '-c', `test -f ${filename}`]] });
   const [first, second] = await Promise.all([
     desktop.call('assistant_message', request('one', 'task-one.txt')),
     desktop.call('assistant_message', request('two', 'task-two.txt')),
@@ -425,7 +432,30 @@ cat >/dev/null
     return tasks.length === 2 && tasks.every(task => task.status === 'needs_you' && task.resultData.pendingApprovals?.length) ? tasks : null;
   }).catch(async error => { error.message += `: ${JSON.stringify(await list())}`; throw error; });
   assert.notEqual(waiting[0].resultData.executionPath, waiting[1].resultData.executionPath);
+  const catalog = await phone.call('chat_list', {});
+  const projects = await desktop.call('project_list', {});
+  const { executions } = await desktop.call('assistant_tasks_list', { owner });
   for (const task of waiting) {
+    const initial = task.id === first.task.id ? first : second;
+    const title = task.id === first.task.id ? 'Plan v2.0 and task one' : 'Plan v2.0 and task two';
+    assert.equal(initial.pane.title, title);
+    const room = catalog.rooms.find(r => r.id === task.executionThreadId);
+    assert.equal(room.title, title);
+    assert.equal(room.titleExplicit, true);
+    assert.equal(room.assistantTaskHidden, undefined);
+    assert.equal(room.assistantTaskId, task.id);
+    assert.equal(room.assistantTaskMode, 'isolated');
+    assert.equal(room.assistantTaskStatus, 'needs_you');
+    assert.deepEqual(room.assistantTaskWorkers, ['claude']);
+    assert.equal(room.cwd, task.resultData.executionPath);
+    assert.equal(room.projectCwd, cwd);
+    assert.equal(room.folderName, path.basename(cwd));
+    assert.ok(catalog.projects.some(p => p.path === cwd));
+    assert.ok(!projects.projects.some(p => p.path === room.cwd));
+    const pane = executions.find(e => e.threadId === room.id).pane;
+    assert.equal(pane.executionPath, room.cwd);
+    assert.equal(pane.workspaceId, owner.workspaceId);
+    assert.equal(pane.title, title);
     assert.equal(task.mode, 'isolated'); assert.equal(task.resultData.leaseHeld, false);
     assert.notEqual(task.resultData.executionPath, cwd);
     assert.equal(fs.existsSync(path.join(cwd, 'task-one.txt')), false);
@@ -643,6 +673,20 @@ while :; do sleep 0.05; done
     return jobs[0];
   };
   const waiting=await until('real worker waiting',async()=>{const job=await read();return job?.status==='needs_you'&&job.resultData?.pendingQuestions?.length?job:null;});
+  const assertThread = async job => {
+    const { rooms } = await h.client.call('chat_list', {});
+    const room = rooms.find(r => r.id === job.executionThreadId);
+    assert.equal(room.title, 'Round one');
+    assert.equal(room.assistantTaskHidden, undefined);
+    assert.equal(room.assistantTaskId, job.id);
+    assert.equal(room.assistantTaskStatus, job.status);
+    assert.equal(room.assistantTaskMode, 'read_only');
+    assert.equal(room.cwd, cwd);
+    assert.equal(room.projectCwd, fs.realpathSync(cwd));
+    const { executions } = await h.client.call('assistant_tasks_list', { owner });
+    assert.equal(executions.find(e => e.taskId === job.id).pane.title, room.title);
+  };
+  await assertThread(waiting);
   assert.deepEqual(waiting.workers,['Hyke']);
   assert.equal(fs.readFileSync(startupProof,'utf8'),waiting.id+'\n','worker saw its durable announcement before starting');
   assert.equal(fs.readFileSync(runLog,'utf8'),'run\n');
@@ -666,7 +710,7 @@ while :; do sleep 0.05; done
   assert.equal(ask.questionText,'Should I keep going?');
   assert.equal(ask.binding.taskId,waiting.id);
   assert.equal(ask.action,'continue');
-  assert.match(pending.messages.at(-1).text,/continue this worker/);
+  assert.equal(pending.messages.at(-1).text,'Keep Hyke going in “Round one”?');
   const confirmation = {assistantId:assistant.id,expectedHostId:h.hostId,requestId:'confirm-worker',text:'continue this worker',
     expectedAfterEvent:pending.counters.event,expectedAfterMessage:pending.counters.message,target:{kind:'handoff',eventId:ask.eventId}};
   await assert.rejects(h.client.call('personal_chat_reply_checked',{...confirmation,expectedAfterMessage:pending.counters.message-1}));
@@ -682,10 +726,10 @@ while :; do sleep 0.05; done
     const a = await readAssistant(h);
     return a.events.some(e=>e.id===stop.eventId && e.state==='done') ? a : null;
   });
-  assert.match(stopping.messages.at(-1).text,/stop this worker/);
+  assert.match(stopping.messages.at(-1).text,/Stop .*\?/i);
   assert.ok(!(await read()).attempts.at(-1).finishedAtMs);
   await h.client.call('personal_chat_reply_checked',{assistantId:assistant.id,expectedHostId:h.hostId,requestId:'confirm-stop',
-    text:'stop this worker',expectedAfterEvent:stopping.counters.event,expectedAfterMessage:stopping.counters.message,
+    text:'yes',expectedAfterEvent:stopping.counters.event,expectedAfterMessage:stopping.counters.message,
     target:{kind:'handoff',eventId:stop.eventId}});
   const settled=await until('worker stop settles',async()=>{const job=await read();return job.status==='cancelled'&&job.attempts.at(-1).finishedAtMs?job:null;});
   assert.equal(settled.attempts.length,1);
@@ -693,6 +737,7 @@ while :; do sleep 0.05; done
   await h.stop(); await h.start();
   const restored=await read();
   assert.equal(restored.status,'cancelled');assert.equal(restored.id,settled.id);
+  await assertThread(restored);
   assert.equal(restored.executionThreadId,settled.executionThreadId);assert.equal(restored.attempts.length,1);
   assert.equal(fs.readFileSync(runLog,'utf8'),'run\n','cold relaunch never reruns the worker');
   const replay=await h.client.call('personal_send',{assistantId:assistant.id,requestId:'round1-source',text:'Please inspect the project with Hyke in a new thread named Round one.'});

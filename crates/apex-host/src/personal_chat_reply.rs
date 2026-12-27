@@ -141,6 +141,20 @@ fn intent(text: &str) -> Option<Intent> {
     }
 }
 
+pub(crate) fn worker_reply(text: &str, stop: Option<bool>) -> Option<bool> {
+    match intent(text) {
+        Some(Intent::No | Intent::Skip) => Some(false),
+        Some(Intent::Yes) => Some(true),
+        _ => match text.trim().trim_end_matches(['.', '!']).trim().to_ascii_lowercase().as_str() {
+            "y" | "yep" | "yeah" | "yup" | "ok" | "okay" | "do it" | "please do" | "sounds good" | "go for it" | "👍" => Some(true),
+            "stop" | "stop it" | "stop that" | "stop working on that" | "please stop" if stop==Some(true) => Some(true),
+            "cancel" | "cancel that" | "cancel it" => Some(false),
+            "continue" | "keep going" if stop==Some(false) => Some(true),
+            _ => None,
+        },
+    }
+}
+
 pub(crate) fn unbound_clarification(a: &PersonalAssistant, source: &EventSource) -> Option<&'static str> {
     let EventSource::Human { text, .. } = source else {
         return None;

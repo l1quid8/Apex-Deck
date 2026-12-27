@@ -1,5 +1,7 @@
 import { assistantTasksForOwner, reopenAfterAttempts, taskThreadHint, type AssistantExecutionPane, type AssistantTask, type AssistantTaskOwner, type AssistantTaskSnapshot } from './assistantTaskModel.ts';
-import type { Pane } from './types.ts';
+import type { ChatCatalog, ChatEntry, WorkerRoom } from './chatCatalog.ts';
+import type { Pane, Workspace } from './types.ts';
+import { workspaceHost } from './hostSession.ts';
 
 export interface AssistantOwnerRegistry {
   owner: AssistantTaskOwner;
@@ -12,7 +14,7 @@ export interface AssistantOwnerRegistry {
   authenticatedHostId?: string;
 }
 export interface AssistantRegistryState { owners: Record<string, AssistantOwnerRegistry> }
-export type AssistantVisiblePane = Pane & Partial<Pick<AssistantExecutionPane, 'participants' | 'options' | 'started' | 'assistantTaskId' | 'hostId' | 'executionPath'>>;
+export type AssistantVisiblePane = Pane & WorkerRoom & Partial<Pick<AssistantExecutionPane, 'participants' | 'options' | 'started' | 'assistantTaskId' | 'hostId' | 'executionPath'>>;
 
 export function emptyAssistantRegistry(): AssistantRegistryState { return { owners: {} }; }
 
@@ -70,7 +72,7 @@ export function reduceAssistantSnapshot(
     if (execution.workspaceId !== owner.workspaceId) throw new Error('The assistant returned a child thread for a different project.');
     const pane = execution.pane;
     if (pane) {
-      if (!validPane(pane, execution, owner.workspaceId)) throw new Error('The assistant returned an invalid child thread descriptor.');
+      if (!validPane(pane, execution, owner.workspaceId) || pane.hostId !== owner.hostId) throw new Error('The assistant returned an invalid child thread descriptor.');
       registered.add(pane.id);
     }
     if (execution.tombstonedAtMs != null) {
@@ -93,31 +95,90 @@ export function reduceAssistantSnapshot(
   };
 }
 
-/** The job a worker pane belongs to, as its machine last listed it. */
-export function assistantTaskOfPane(state: AssistantRegistryState, pane: Pick<AssistantVisiblePane, 'id' | 'assistantTaskId'>): AssistantTask | undefined {
-  if (!pane.assistantTaskId) return undefined;
-  const entry = Object.values(state.owners).find((owner) => pane.id in owner.panes);
-  return entry?.snapshot?.tasks.find((task) => task.id === pane.assistantTaskId);
+type WorkerPane = Pick<AssistantVisiblePane, 'id' | 'workspaceId' | 'hostId'> & WorkerRoom;
+
+function taskFor(entry: AssistantOwnerRegistry, pane: WorkerPane) {
+  return entry.snapshot?.tasks.find(task => task.id === pane.assistantTaskId && (!task.executionThreadId || task.executionThreadId === pane.id));
 }
 
-/** What a job's own thread needs to know about it. Empty for an ordinary thread. */
-export function jobThreadProps(state: AssistantRegistryState, pane: Pick<AssistantVisiblePane, 'id' | 'assistantTaskId'>): { composerHint?: string | null; jobReopenAfter?: number | null; jobAttempt?: number } {
+export function assistantTaskOfPane(state: AssistantRegistryState, pane: WorkerPane): AssistantTask | undefined {
+  if (!pane.assistantTaskId) return undefined;
+  const entry = Object.values(state.owners).find(({owner, panes}) => owner.hostId === pane.hostId && owner.workspaceId === pane.workspaceId &&
+    panes[pane.id]?.assistantTaskId === pane.assistantTaskId);
+  return entry && taskFor(entry, pane);
+}
+
+export function jobThreadProps(state: AssistantRegistryState, pane: WorkerPane): { composerHint?: string | null; jobReopenAfter?: number | null; jobAttempt?: number } {
   if (!pane.assistantTaskId) return {};
   const task = assistantTaskOfPane(state, pane);
-  return { composerHint: taskThreadHint(task), jobReopenAfter: reopenAfterAttempts(task), jobAttempt: task?.attempts?.length ?? 0 };
+  const attempt = task?.attempts?.length ?? pane.assistantTaskAttempts ?? 0;
+  const reopen = task ? reopenAfterAttempts(task) : pane.assistantTaskReopenable && attempt > 0 ? attempt : null;
+  return { composerHint: taskThreadHint(task), jobReopenAfter: reopen, jobAttempt: attempt };
 }
 
-/** Make a view-only pane list. It never mutates or persists the Mac-owned human session. */
-export function mergeAssistantPanes(humanPanes: readonly Pane[], state: AssistantRegistryState): AssistantVisiblePane[] {
-  const visible: AssistantVisiblePane[] = [...humanPanes];
-  const humanIds = new Set(humanPanes.map((pane) => pane.id));
-  const childIds = new Set<string>();
-  for (const owner of Object.values(state.owners)) {
-    for (const pane of Object.values(owner.panes)) {
-      if (humanIds.has(pane.id) || childIds.has(pane.id)) continue;
-      childIds.add(pane.id);
-      visible.push(pane);
+function removableOriginal(row: ChatEntry, task?: AssistantTask) {
+  if (row.assistantTaskCanRemoveOriginal !== true || row.archived || row.trashedAt || row.assistantTaskLinked || row.assistantTaskHidden) return;
+  if (task && (row.assistantTaskId !== task.id || row.assistantTaskStatus !== task.status ||
+    task.resultData?.deletedAtMs != null || task.resultData?.archivedAtMs != null)) return;
+  return true as const;
+}
+
+function listedWorker(row: ChatEntry): WorkerRoom {
+  const {assistantTaskId, assistantTaskMode, assistantTaskStatus, assistantTaskWorkers, assistantTaskHidden, assistantTaskLinked, assistantTaskAttempts, assistantTaskReopenable} = row;
+  return {assistantTaskId, assistantTaskMode, assistantTaskStatus, assistantTaskWorkers, assistantTaskHidden, assistantTaskLinked, assistantTaskAttempts, assistantTaskReopenable,
+    assistantTaskCanRemoveOriginal: removableOriginal(row)};
+}
+
+export function mergeAssistantPanes(
+  humanPanes: readonly AssistantVisiblePane[], state: AssistantRegistryState, workspaces: readonly Workspace[] = [],
+  catalog?: ChatCatalog, allowOtherMachines = false,
+): AssistantVisiblePane[] {
+  const routes = new Map(workspaces.map(workspace => [workspace.id, workspaceHost(workspace)]));
+  const key = (host: string, id: string) => JSON.stringify([host, id]);
+  const workers = new Map<string, AssistantVisiblePane>();
+  const listed = new Map<string, ChatEntry>();
+  const deleted = new Set<string>();
+  const registered = new Set<string>();
+  for (const [host, list] of Object.entries(catalog?.hosts ?? {})) {
+    for (const row of list.rooms) if (row.kind === 'work') listed.set(key(host, row.id), row);
+    for (const id of list.deletedThreads ?? []) deleted.add(key(host, id));
+  }
+  for (const entry of Object.values(state.owners)) {
+    for (const id of entry.tombstonedChildIds) deleted.add(key(entry.owner.hostId, id));
+    for (const id of entry.registeredChildIds) registered.add(key(entry.owner.hostId, id));
+    for (const pane of Object.values(entry.panes)) {
+      const task = taskFor(entry, pane);
+      const route = key(pane.hostId, pane.id);
+      const row = listed.get(route);
+      workers.set(route, task ? {
+        ...pane, assistantTaskMode: task.mode, assistantTaskStatus: task.status, assistantTaskWorkers: task.workers,
+        assistantTaskCanRemoveOriginal: row && removableOriginal(row, task),
+        assistantTaskHidden: !!task.lineage?.assistant && task.destination?.newThread === false,
+      } : pane);
     }
+  }
+  const visible: AssistantVisiblePane[] = [];
+  const seen = new Set<string>();
+  for (const base of humanPanes) {
+    const host = base.hostId ?? routes.get(base.workspaceId);
+    const route = host && key(host, base.id);
+    const row = route ? listed.get(route) : undefined;
+    const worker = route ? workers.get(route) : undefined;
+    if (base.kind === 'chat' && host && route && (worker || row?.assistantTaskId || registered.has(route))) {
+      if (deleted.has(route) || (!worker && !row?.assistantTaskId)) continue;
+      if (worker && (!row?.assistantTaskId || row.assistantTaskId === worker.assistantTaskId)) {
+        visible.push({...base, ...worker, ...(row?.assistantTaskLinked && { assistantTaskLinked: true }), ...(row?.titleExplicit && { title: row.title })});
+      } else if (row) {
+        visible.push({...base, ...listedWorker(row), hostId: host, executionPath: row.cwd ?? base.mount, started: true});
+      }
+      workers.delete(route);
+    } else visible.push(base);
+    seen.add(base.id);
+  }
+  for (const pane of workers.values()) {
+    if ((!allowOtherMachines && seen.has(pane.id)) || (pane.hostId && deleted.has(key(pane.hostId, pane.id)))) continue;
+    visible.push(pane);
+    seen.add(pane.id);
   }
   return visible;
 }

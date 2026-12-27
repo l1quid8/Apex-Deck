@@ -204,13 +204,16 @@ fn agent_at(tokens: &[(String, bool)], index: usize, agents: &[Named]) -> Option
         let name = tokenize(&fold(&agent.name)).into_iter().map(|(w, _)| w).collect::<Vec<_>>();
         if !name.is_empty() && tokens.len() >= index + name.len()
             && tokens[index..index + name.len()].iter().map(|(w, _)| w).eq(name.iter())
-            && best.as_ref().is_none_or(|(_, used)| name.len() > *used)
         {
+            if best.as_ref().is_some_and(|(_, used)| name.len() < *used) {continue}
+            if let Some((id, used)) = &mut best {
+                if *used == name.len() && *id != agent.id { id.clear(); continue; }
+            }
             best = Some((agent.id.clone(), name.len()));
         }
     }
     if best.is_some() {
-        return best;
+        return best.filter(|(id,_)| !id.is_empty());
     }
     let word = &tokens[index].0;
     let by_id = agents.iter().filter(|a| fold(&a.id) == *word).collect::<Vec<_>>();
@@ -251,6 +254,10 @@ pub fn names_thread(text: &str, threads: &[Named], id: &str) -> bool {
 
 /// The title after "call it", "called", "named" or "titled", kept as typed.
 pub fn new_title(text: &str) -> Option<String> {
+    tidy_title(title_after_cue(text)?)
+}
+
+pub(super) fn title_after_cue(text: &str) -> Option<&str> {
     // ASCII lowercasing keeps byte offsets, so the title is cut from the text as typed.
     let lower = text.to_ascii_lowercase();
     // A cue counts only as a whole word: "renamed", "untitled" and
@@ -259,12 +266,15 @@ pub fn new_title(text: &str) -> Option<String> {
         .iter().filter_map(|cue| lower.match_indices(cue).map(|(at, _)| at)
             .find(|&at| !lower[..at].ends_with(|c: char| c.is_alphanumeric())).map(|at| (at, cue.len())))
         .min_by_key(|(at, _)| *at)?;
-    tidy_title(&text[at + cue..])
+    Some(&text[at + cue..])
 }
 
 /// `new_title`, with a trailing " in <project>" or " for <project>" cut when
 /// one of `projects` is named at the end of the title.
 pub fn new_title_in(text: &str, projects: &[Named]) -> Option<String> {
+    if let Some(title) = title_after_cue(text).and_then(super::language::title_value) {
+        return Some(title.to_owned());
+    }
     new_title(text).and_then(|title| trim_project_tail(&title, projects))
 }
 
@@ -316,14 +326,17 @@ pub fn topic_title(text: &str) -> Option<String> {
 }
 
 fn tidy_title(raw: &str) -> Option<String> {
-    let end = raw.find(['.', ',', ';', '\n', '!', '?']).unwrap_or(raw.len());
+    if let Some(title) = super::language::title_value(raw) { return Some(title.to_owned()); }
+    let end = raw.char_indices().find(|(i,c)| matches!(c, ',' | ';' | '\n' | '!' | '?') ||
+        *c == '.' && raw[i+1..].chars().next().is_none_or(char::is_whitespace))
+        .map(|(i,_)|i).unwrap_or(raw.len());
     let mut title = raw[..end].trim().trim_matches(['"', '\'', '“', '”', '`']).trim().to_owned();
-    for stop in [" and ", " with ", " for ", " then "] {
+    for stop in [" and ", " with ", " for ", " then ", " in /", " in ~/", " under /", " at /"] {
         if let Some(cut) = title.to_ascii_lowercase().find(stop) {
             title.truncate(cut);
         }
     }
-    let title = title.trim().trim_matches(['"', '\'', '“', '”', '`']).trim().chars().take(100).collect::<String>();
+    let title = title.trim().trim_matches(['"', '\'', '“', '”', '`']).trim().to_owned();
     (!title.is_empty()).then_some(title)
 }
 
@@ -332,7 +345,7 @@ pub fn project_pick(text: &str, projects: &[Named]) -> Option<String> {
     let folded = fold(text);
     let found = projects.iter().filter(|p| {
         let name = fold(&p.name);
-        ["in ", "for ", "on ", "to ", "at "].iter().any(|cue| phrase_occurs(&folded, &format!("{cue}{name}")))
+        ["in ", "for ", "on ", "to ", "at ", "in project ", "in the project ", "project ", "under ", "inside "].iter().any(|cue| phrase_occurs(&folded, &format!("{cue}{name}")))
             || folded.trim_start().starts_with(&format!("{name},")) || folded.trim_start().starts_with(&format!("{name}:"))
             || folded.contains(&format!("{name}/"))
     }).collect::<Vec<_>>();
@@ -351,7 +364,7 @@ pub fn bare_choice(text: &str, choices: &[Named]) -> Option<String> {
 pub fn confirms(text: &str) -> bool {
     let answer = fold(text).trim().trim_end_matches(['.', '!']).trim().to_owned();
     matches!(answer.as_str(), "yes" | "y" | "yep" | "yeah" | "yup" | "sure" | "ok" | "okay" | "go" | "go ahead" | "start"
-        | "start it" | "do it" | "yes please" | "please do" | "sounds good" | "go for it" | "ship it" | "👍")
+        | "start it" | "do it" | "yes please" | "yes, please" | "yes go ahead" | "yes, go ahead" | "please do" | "sounds good" | "go for it" | "ship it" | "👍")
 }
 
 fn phrase_occurs(text: &str, phrase: &str) -> bool {
