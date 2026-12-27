@@ -258,6 +258,7 @@ const links = createHostLinks({
     knownHost(hostId);
     const remote = remoteHost(hostId);
     return verifiedLink({
+      remote,
       open: callbacks => remote ? openRemoteHost(remote, callbacks) : ensureLocal().then(d => socketLink(d.socket, callbacks)),
       handlers,
       accept: welcome => {
@@ -381,6 +382,10 @@ ipcMain.on('daemon:send', async (event, hostId, gen, line) => {
   }
   if (hostId === LOCAL && linuxSaves?.outgoing(event.sender.id, gen, frame)) return;
   const remote = hostId === LOCAL ? null : remoteHost(hostId);
+  if (remote && frame.cmd === 'personal_send_checked') {
+    links.sendPairedMessage(event.sender.id, hostId, gen, frame, remote);
+    return;
+  }
   // Remote coding rooms, phone-grant management, and explicitly allowlisted
   // Alfred commands (when this desktop's own saved host record is paired with
   // tier 'full'; the receiving daemon no longer stores a per-device tier) are
@@ -445,6 +450,18 @@ const windows = new Map();
 installApexDriver({
   ipcMain, deckWindow, windows,
   enabled: process.platform === 'darwin' && app.isPackaged && channel.name === 'stable' && !devUrl && !dataDir,
+  // `npm run desktop:dev` opens the ApexDriver built from this checkout. The file isn't in a packaged app.
+  ...(process.platform === 'darwin' && !app.isPackaged && devUrl ? (await import('./driverDev.mjs')).devLauncher({
+    repo, page: devUrl, dataDir, binary: bin,
+    ask: async entry => (await dialog.showMessageBox(entry.win, {
+      type: 'question',
+      message: 'Restart the dev backend?',
+      detail: 'ApexDriver Dev needs the backend built from your newest code. Agents working in this dev build stop. The installed Apex Deck keeps running.',
+      buttons: ['Restart and Open', 'Not Now'], defaultId: 0, cancelId: 1,
+    })).response === 0,
+    // A window that reconnected first may have started one while the old backend still held the data.
+    restart: () => ensureLocal().catch(() => ensureLocal()),
+  }) : {}),
 });
 
 // Generated code lives in a dedicated host/session, never in the chat renderer.

@@ -124,6 +124,7 @@ export type PersonalAssistantRecord = PersonalSettings & {
   profile: ParticipantConfig | null;
   /** Missing on older hosts; assignments do not create machine/folder grants. */
   projects?: AssistantProjectBinding[];
+  counters?: { event: number; message: number };
   messages: PersonalMessage[]; tasks: PersonalTask[];
   pendingHandoffs?: PendingHandoff[];
   handoffControlConfirmations?: PendingControlConfirmation[];
@@ -131,7 +132,7 @@ export type PersonalAssistantRecord = PersonalSettings & {
   purgedDelegatedTaskIds?: string[];
   taskLifecycleSnapshotRevision?: number;
   deletedDelegatedTasks?: import("./assistantTaskModel.ts").AssistantTask[];
-  events?: { id: string; requestId: string; state: 'received' | 'processing' | 'held' | 'done' | 'failed'; error?: string; source?: { kind: string; text?: string }; receivedAt?: number }[];
+  events?: { id: string; requestId: string; state: 'received' | 'processing' | 'held' | 'done' | 'failed'; error?: string; source?: { kind: string; text?: string; viewContext?: import("./generated/protocol.ts").PersonalViewContext }; receivedAt?: number }[];
   permissions?: {revision:number;grants:CapabilityGrant[];audit?:{actor:string;thread:string;request:string;operationHash:string;capability:AssistantCapability;grantIds:string[];revision:number;at:number;result:string}[]};
   rules?: StandingRule[]; facts?: Fact[]; schedules?: Schedule[]; notices?: Notice[]; costs?: CostEntry[];
   machines?: { hostId: string; name: string; folder: string; lastSeen?: number; linkId?: string; os?: string; projects?: import("./generated/protocol").RemoteProjectInfo[]; threadsCapable?: boolean }[];
@@ -155,6 +156,7 @@ export type PersonalLane = {
   routeHostId?: string;
   draftKey?: string;
   attachmentKey?: string;
+  shared?: { enabled: boolean; blockedReason?: string; set(enabled: boolean): void };
   currentThread?: { id: string; title: string; project?: {hostId:string;cwd:string} };
   name: string;
   hostName: string;
@@ -164,6 +166,8 @@ export type PersonalLane = {
   problem?: string;
   setUp?: () => Promise<void>;
   designRoute?: string;
+  delivery?: import("./alfred/delivery").DeliveryControls;
+  queueMessage?(text: string, design?: import("./designContext").CapturedDesign, batchIds?: string[], requestId?: string): Promise<void>;
   send(text: string, design?: import("./designContext").CapturedDesign): Promise<void>;
   readSteps?(eventId: string): Promise<import("./types").ReplySteps | null>;
   answerResponsibility?(messageId: string, text: string): Promise<void>;
@@ -174,6 +178,7 @@ export type PersonalLane = {
   undoAdmin?(receiptId: string): Promise<unknown>;
   /** Missing on hosts without `alfred_home_v1`; those keep a plain chat. */
   home?(): Promise<AlfredHome>;
+  workerHealth?(): Promise<import("./generated/protocol").PersonalWorkerHealth>;
   setWatch?(watchId: string, on: boolean): Promise<void>;
   decideProposal?(messageId: string, accept: boolean): Promise<void>;
   /** Answer an agent's own approval or question in its thread, as the person. */

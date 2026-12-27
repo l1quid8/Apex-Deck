@@ -1,252 +1,320 @@
-# Apex Deck
+<p align="center">
+  <img src="branding/social/repository-open-graph.png" alt="Apex Deck — Run coding agents side by side" width="840" />
+</p>
 
-A desktop workspace for running coding agents side by side, with group chats
-where several models share one conversation, a team of named assistants that
-hand work to them, and an iPhone app to follow along from anywhere.
+<h1 align="center">Apex Deck</h1>
 
-Apex Deck is open source (MIT) and runs on your own machines. It does not
-include any model usage: you bring your own command-line agents and API keys.
+<p align="center">
+  A workspace for running coding agents side by side, with multi-model group chats, named assistants that delegate work, real terminals, and mobile companions.
+</p>
 
-**Status: early, moving fast.** Current release: **0.9.0** (Mac app, Linux
-daemon). iPhone: TestFlight **1.1 (16)**. Expect rough edges. Release notes are
-in [docs/releases](docs/releases).
+<p align="center">
+  <a href="https://apexdeck.ai">Website</a> ·
+  <a href="https://github.com/l1quid8/Apex-Deck/releases/tag/v0.9.23">Latest Release (v0.9.23)</a> ·
+  <a href="https://github.com/l1quid8/Apex-Deck/releases">All Releases</a> ·
+  <a href="docs/releases">Release Notes</a> ·
+  <a href="LICENSE">MIT License</a>
+</p>
+
+Apex Deck is open source (MIT) and runs on your own machines. It does not include model usage: you bring your own command-line agents, subscriptions, and API keys.
+
+> **Status: early, moving fast.**
+> - Latest stable release: **v0.9.23** (macOS Apple silicon, Windows 11 x64, Linux x86_64/ARM64, standalone CLI tarballs, and headless daemons).
+> - Source `main` is at **0.9.24** with rolling nightly pre-releases on [Releases](https://github.com/l1quid8/Apex-Deck/releases).
+> - Mobile: **iPhone** is on TestFlight (version **1.1**; no public App Store listing yet) and can be built from source with Xcode. **Android** is in active development with unsigned debug CI builds ([docs/android.md](docs/android.md)).
+> - **Named assistants (ApexAgent)** and **ApexDriver** are still under active development; expect rough edges.
+
+---
 
 ## What's in it
 
-**Group chats with many models.** One thread, any number of participants:
-Claude Code, Codex, Gemini CLI, Ollama, any OpenAI-compatible API (Venice and
-the like), a custom command, or scripted test bots. `@name` picks who answers,
-`@all` asks everyone. Replies stream in with the steps each bot is taking.
-Quote, react, pin, fork, retry and revert messages. Each bot's avatar shows
-context left and tokens used.
+- **Multi-model group chats.** Put any mix of participants in one thread: Claude Code, Codex, Antigravity / Gemini, Grok, Muse Code (Meta), DeepSeek, Ollama, any OpenAI-compatible API, custom commands, or scripted test bots. Tag `@name` to pick who replies or `@all` to ask everyone. Replies stream live with tool steps, token counts, and context usage. Quote, react, pin, fork, retry, and revert messages.
+- **Terminals, code, and preview.** Real terminal panes in your project folders alongside a docked Chromium preview pane for `localhost`. Rearrange and resize panes however you like; layouts are saved. Press `⌘J` (`Ctrl+Shift+J` elsewhere) to jump straight to whatever needs you.
+- **Projects on any machine.** Work in folders on your own computer or on a remote server over SSH. Because `apex-daemon` owns the chats, terminals, and running turns, a Linux server keeps working while your laptop sleeps.
+- **Safe by default.** Four access levels per bot (`Read only`, `Ask first`, `Can edit files`, `Full access`) enforced by supported CLIs and by Deck itself for API bots. Actions that can spend money or publish always ask first, even at Full access, unless you approve them for that thread.
+- **Named assistants (ApexAgent, in active development).** Add teammates under **Team** with their own conversation, memory, rules, schedules, and projects. Brief an assistant in **Chat** and it plans work, delegates to agents in Work threads (including isolated Git worktrees), enforces optional USD cost pauses where reported, waits for approval, and returns review cards with diffs and check results. See [docs/apexagent-delegation.md](docs/apexagent-delegation.md).
+- **Unified Computer Use (macOS and Windows).** Let supported bots read and control granted desktop apps through Deck's bundled signed helper, with per-app approval cards by default or optional prompt skipping for Full-access agents. On macOS, actions run in the background by default and **Keep Working While I'm Away** can shield displays and lock on return. Type `!unified-computer-use` in a Work thread to request it. See [docs/unified-computer-use.md](docs/unified-computer-use.md).
+- **Voice calls.** Click the microphone beside Send to talk with a bot, with per-bot voices and mute. Speech runs locally after an optional download on Apple silicon Macs and Windows 11 x64 PCs (CPU only; no GPU needed).
+- **Phone apps.** Pair a phone from **Settings → Phones → Pair phone** by scanning a QR code and approving it on the host. Connect over Wi-Fi or cellular with no VPN, port forwarding, or account via an encrypted [iroh](https://www.iroh.computer/) link (direct when possible, relayed via `apex-terminal.xyz` when not). Chats, assistants, push notifications, and voice calls work on the phone.
+- **Library and media.** Pictures and videos generated by your bots live in one shared Library across paired machines, on desktop and phone. Use `/image` to generate images with ChatGPT, Grok, or Venice using your own API key.
+- **Skills and themes.** Ships with 15 built-in skills in `public/skills/` (and Skill Creator on `main`). Customize the look in **Settings → Appearance** with **Classic**, **Liquid** glass presets (Smoked, Tide, Dusk, Rose, Frost, Full glass), or **Clay** (Warm, Black, with serif replies) in light or dark, plus backdrop patterns, glow, and accent colors.
+- **Standalone terminal CLI (`apex`).** Full terminal client sharing the exact same store as the desktop app, plus SSH auto-connect (`apex connect`), non-interactive print mode (`apex -p`), and signed print grants. See [docs/apex-cli.md](docs/apex-cli.md).
 
-**Terminals and preview.** Real terminal panes in your project folders, and a
-Chromium preview pane for `localhost`. Arrange panes any way you like; the
-layout is saved. ⌘J jumps to whatever needs you.
-
-**Projects on any machine.** Add folders on this Mac or on a server you reach
-over SSH. Every thread shows where it runs. The work lives in `apex-daemon`,
-so a Linux server keeps working while your Mac sleeps.
-
-**Safe by default.** Four access levels per bot (Read only, Ask first, Can
-edit files, Full access), enforced by Claude Code and Codex themselves, and by
-Apex Deck for bots reached through an API.
-Tools that can spend money or publish ask every time, even at Full access,
-unless you choose Always allow for that tool in that thread.
-
-**Your team of assistants.** Add named teammates under **Team** in the
-sidebar. Each has its own conversation, memory, projects and avatar. Brief a
-teammate in **Chat** and it plans the work, hands it to your agents in its
-projects, waits for your Approve where needed, and brings the result back as a
-card you review in one step. **Work** lists what needs you, what is running,
-its projects and what finished. Teammates keep memory, rules and schedules,
-and one status (Waiting for you, Failed, Working, Paused, Offline) shows the same
-everywhere. See [docs/apexagent-delegation.md](docs/apexagent-delegation.md).
-
-**Voice calls.** The microphone beside Send starts a call with a bot in the
-thread, with a voice per bot and mute. Speech runs locally on this machine
-after an optional download, on Apple Silicon Macs and Windows x64 PCs.
-
-**iPhone app.** Pair a phone by scanning a QR code in Settings → Remote
-access and approving it on the Mac. The phone then reaches your machines on
-Wi-Fi or cellular with no VPN, port forwarding or account, over an encrypted
-[iroh](https://www.iroh.computer/) connection (direct when possible, relayed
-when not). Pair each machine on its own. Chats, ApexAgent, push notifications
-and a voice call are on the phone.
-
-**Library.** Every picture and video your bots make is kept in one place,
-across every paired machine, on Mac and phone. Image and video models from
-custom providers can join a thread and are woken only when you tag them.
-
-**Your look.** Classic, glass skins (Smoked, Tide, Dusk, Rose, Frost,
-Liquid) and the warm Clay theme in light or dark, plus background patterns,
-glow and accent colours, in Settings → Appearance. Every screen, the team
-included, follows the theme you pick.
-
-## Requirements
-
-- macOS on Apple Silicon for the desktop app
-- Local voice calls also run on Windows 11 x64, CPU only; no GPU is needed
-- [Rust](https://rustup.rs) (stable) and [Node.js](https://nodejs.org) 22.13
-  or newer to build from source
-- The command-line agents you want to use (`claude`, `codex`, `gemini`, ...),
-  installed and signed in
+---
 
 ## Install
 
-**Desktop app:** Download the DMG from the latest
-[release](https://github.com/l1quid8/Apex-Deck/releases), move **Apex Deck**
-to Applications and open it. The app is Developer ID signed but not
-notarized; if macOS blocks it, use System Settings → Privacy & Security →
-**Open Anyway**.
+Download verified installers and binaries (with `.sha256` checksums) from the [v0.9.23 release](https://github.com/l1quid8/Apex-Deck/releases/tag/v0.9.23):
 
-**Standalone CLI (Apple Silicon):**
+| Platform | Asset | Notes |
+| --- | --- | --- |
+| macOS (Apple silicon) | `Apex-Deck_0.9.23_arm64.dmg` (or `Apex-Deck-0.9.23-arm64.pkg`) | Developer ID signed and notarized. Use the `.pkg` installer to upgrade an existing protected install, backend, and provenance service together. |
+| Windows 11 (x64) | `Apex-Deck-0.9.23-x64-Setup.exe` | Signed with Microsoft Trusted Signing. |
+| Linux (x86_64) | `Apex-Deck_0.9.23_x86_64.AppImage` | Portable AppImage. See [docs/linux-stable.md](docs/linux-stable.md) and [docs/linux-nightly.md](docs/linux-nightly.md) for signed installer and channel limits. |
+| Linux (ARM64) | `Apex-Deck_0.9.23_arm64.AppImage` | Portable AppImage. |
+| Headless daemons | `apex-daemon-darwin-arm64`, `apex-daemon-linux-x86_64`, `apex-daemon-linux-arm64`, `apex-daemon-windows-x86_64.exe` | Server/background backend without a GUI. Ubuntu setup guide: [docs/daemon-ubuntu.md](docs/daemon-ubuntu.md). |
+| Standalone CLI | `Apex-CLI_0.9.23_arm64.tar.gz`, `apex-deck-cli-0.9.23.tgz`, `apex-deck-cli-darwin-arm64-0.9.23.tgz`, `apex-deck-cli-linux-x64-0.9.23.tgz` | **Not published to the npm registry yet.** Install from the downloaded `.tgz` files below. |
+
+### Standalone CLI (`apex`)
+
+Install from the release tarballs (not yet on npmjs.org):
 
 ```sh
-npm i -g @apex-deck/cli
+# macOS (Apple silicon)
+npm i -g ./apex-deck-cli-darwin-arm64-0.9.23.tgz ./apex-deck-cli-0.9.23.tgz
+apex
+
+# Linux (x64)
+npm i -g ./apex-deck-cli-linux-x64-0.9.23.tgz ./apex-deck-cli-0.9.23.tgz
 apex
 ```
 
-On first launch, `apex` prints a one-time setup command — run the
-`sudo "<path>" setup` line it shows and enter your admin password. After that,
-`apex` opens directly and shares agents/threads with the desktop app. See
-[docs/apex-cli.md](docs/apex-cli.md) for upgrade (`npm i -g @apex-deck/cli`
-then `sudo … setup`), uninstall, and direct-archive install.
+On macOS, the first run prints a one-time setup command (`sudo "<path>" setup`) to install the provenance authority and enroll the exact binary. Linux needs no admin setup. You can also extract `Apex-CLI_0.9.23_arm64.tar.gz` and run `sudo /bin/bash ./install-cli-provenance.sh "$PWD"`.
 
-**Linux daemon:** To run the daemon on a Linux server and use it from your Mac
-or phone, take the Linux binary from the same release and follow
-[docs/daemon-ubuntu.md](docs/daemon-ubuntu.md).
+Common CLI workflows:
+
+```sh
+apex                                # open the interactive terminal UI
+apex connect build-box              # attach to or install Apex on an SSH host
+apex -p "Review this folder"        # one-shot Read-only print turn
+apex grants list                    # inspect signed print grants
+apex backend status                 # check the shared daemon
+```
+
+See [docs/apex-cli.md](docs/apex-cli.md) and [docs/cli-grant-management.md](docs/cli-grant-management.md) for upgrades, uninstall, print-mode exit codes, and signed grant rules.
+
+### Linux server daemon
+
+Copy `apex-daemon-linux-x86_64` or `apex-daemon-linux-arm64` from the release onto your server, install it to `/usr/local/bin/apex-daemon`, sign in to your agent CLIs, and enable `packaging/systemd/apex-daemon@.service`. Full guide: [docs/daemon-ubuntu.md](docs/daemon-ubuntu.md).
+
+### Mobile companions
+
+- **iPhone:** Install through TestFlight (version **1.1**; see [docs/releases](docs/releases)) or build from source with Xcode (`npm run iphone:open`). There is no public App Store listing yet.
+- **Android (in development):** Build from source (`npm run android:run`) or use the unsigned debug APK from `.github/workflows/android-build.yml` for internal testing. See [docs/android.md](docs/android.md).
+
+---
+
+## Requirements
+
+- **Desktop runtime:** macOS on Apple silicon, Windows 11 x64, or Linux (`x86_64` / `arm64`).
+- **Local voice calls:** Apple silicon Mac or Windows 11 x64 (CPU only).
+- **Building from source:** [Rust](https://rustup.rs) (stable) and [Node.js](https://nodejs.org) 22.13+ (CI builds with Node 24).
+- **Agents:** Any command-line agents you want to run (`claude`, `codex`, `agy` / `gemini`, `grok`, `muse`), installed and signed in, or API keys for OpenAI-compatible providers / local Ollama.
+- **Android builds:** JDK 21, Android SDK platform 36, Build Tools 35.0.0, NDK, `cargo-ndk`, and Android Rust targets ([docs/android.md](docs/android.md)).
+
+---
 
 ## Build from source
 
 ```sh
 npm install
-npx install-electron       # fetches Electron's binary now rather than on first use
-npm run desktop:dev        # Vite with hot reload, and Electron pointed at it
+npx install-electron       # downloads Electron upfront instead of on first launch
+npm run desktop:dev        # Vite with hot reload + dev Electron + dev daemon
 ```
 
-`npm run desktop:dev` uses the same data folder as an installed Apex Deck.
-To keep a dev build apart, set `APEX_DECK_DATA_DIR` to a folder of its own.
+Leave `APEX_DECK_DATA_DIR` unset with `npm run desktop:dev` to use its isolated dev data folder, or set `APEX_DECK_DATA_DIR` explicitly to point at another folder.
 
 | Command | What it does |
-|---|---|
-| `npm run desktop:package` | Builds `release/mac-arm64/Apex Deck.app` |
-| `npm run desktop:dmg` | Builds `release/Apex-Deck_<version>_arm64.dmg` |
-| `npm run iphone:open` | Builds the phone app and opens it in Xcode |
-| `npm run android:run` | Builds the phone app and runs it on an Android device |
-| `npm run dev` | The interface alone in a browser, with a stand-in backend |
+| --- | --- |
+| `npm run desktop` | Builds the daemon (`--features remote`) and UI, then launches Electron |
+| `npm run desktop:package` | Builds `release/mac-arm64/Apex Deck.app` and the macOS `.pkg` upgrade package |
+| `npm run desktop:dmg` | Builds the macOS app, upgrade `.pkg`, and `.dmg` |
+| `npm run desktop:win` | Builds `release/Apex-Deck-Setup.exe` (Windows x64) |
+| `npm run desktop:linux` | Builds the Linux AppImage (run on Linux) |
+| `npm run iphone:sync` / `iphone:open` | Builds the phone web app and `iroh-mobile` bridge, then syncs / opens Xcode |
+| `npm run android:sync` / `android:open` / `android:run` | Builds the phone web app and Android `.so` bridge, then syncs / opens / runs |
+| `npm run dev` | Runs the UI alone in a browser with a stand-in backend |
+| `npm run build` | Type-checks (`tsc --noEmit`) and bundles the UI |
 
-Builds use a Developer ID certificate when your keychain has one, so macOS
-keeps permissions such as Full Disk Access across rebuilds; otherwise they are
-signed ad hoc (`APEX_DECK_SIGN_IDENTITY=-` forces ad hoc). See
-[docs/desktop.md](docs/desktop.md) for how the app, daemon and browser fit
-together.
+macOS builds use a Developer ID certificate from your keychain when present (keeping TCC permissions across rebuilds), or ad hoc signing otherwise (`APEX_DECK_SIGN_IDENTITY=-` forces ad hoc). Developer ID builds are notarized when Apple credentials are configured. See [docs/desktop.md](docs/desktop.md), [docs/notarization.md](docs/notarization.md), and [docs/trusted-development.md](docs/trusted-development.md).
+
+---
 
 ## Using Apex Deck
 
-**Start a thread.** **+ New thread**, then **+ Add model**. Pick how to reach
-the bot under **Connect through**, and optionally a model and reasoning
-level. Save a bot you like to **Agents** to reuse it. No models yet? **Try a
-sample thread** opens one with two scripted bots.
+### 1. Start a thread and add models
 
-| Preset | What it runs |
-|---|---|
-| Claude Code | `claude -p` in its event mode, once per turn |
+Click **+ New thread**, then **+ Add model**. Pick a connection under **Connect through**, choose a model and reasoning level, and save favorites to **Agents** for reuse. No keys yet? **Try a sample thread** opens a chat with two scripted bots.
+
+| Preset | How it connects |
+| --- | --- |
+| Claude Code | `claude -p` (stream-json with two-way permission channel) |
 | Codex | `codex app-server` (falls back to `codex exec --json`) |
-| Gemini CLI | `gemini -p`, once per turn |
-| Ollama | Your local Ollama server |
-| Other API | Any OpenAI-compatible endpoint, with tools Apex Deck runs for it (below); model list, reasoning, context and balance shown where the provider reports them |
-| Custom command | A command you enter |
-| Scripted | Canned lines for testing |
+| Antigravity / Gemini | `agy` / `antigravity` (stream-json) if found on `PATH`, otherwise `gemini -p` |
+| Grok | `grok --prompt-file /dev/stdin` (streaming JSON) |
+| Muse Code (Meta) | `muse serve` session host (uses your Muse subscription; strips `META_API_KEY`) |
+| DeepSeek | DeepSeek's OpenAI-compatible API, with Deck-run tools |
+| Ollama (local models) | Local Ollama server (`http://localhost:11434/v1`), with Deck-run tools |
+| Other API (OpenAI-compatible) | Any OpenAI-compatible endpoint (Venice, OpenRouter, custom servers), with Deck-run tools |
+| Custom command | Any command you supply |
+| Scripted | Canned replies for testing |
 
-Agents run in the project folder with the same PATH as your terminal. Exact
-flags are in `crates/apex-adapters/src/presets.rs`. Each reply is a separate
-run of that tool and counts against your subscription or credits.
+CLI agents run in the thread's project folder with your terminal's `PATH`. Exact command lines live in [`crates/apex-adapters/src/presets.rs`](crates/apex-adapters/src/presets.rs).
 
-**API keys.** Paste a key in the bot form. Apex Deck keeps it in the macOS
-Keychain (or a file only you can read on Linux) and never shows it again.
+**API keys.** Paste provider keys in the bot form or pipe them via `apex-daemon keys set <NAME>`. Keys are stored in the macOS Keychain (or a user-only file on Linux) and are never displayed again.
 
-**Access levels.**
+### 2. Access levels and safety
 
 | Level | What the bot may do |
-|---|---|
+| --- | --- |
 | Read only | Read files. No edits, no commands. |
 | Ask first | Propose each edit and command, and wait for Approve or Reject. |
-| Can edit files | Edit files in the project without asking. |
+| Can edit files | Edit files inside the project without asking. |
 | Full access | Edit files and run commands without asking. |
 
-For Claude Code and Codex the level becomes the tool's own permission
-settings. For a custom command it is an instruction to the model.
+- For **Claude Code**, **Codex**, **Antigravity (`agy` / `antigravity`)**, **Grok**, and **Muse Code**, the access level maps to the tool's own permission flags/modes. Where a CLI has no interactive prompt (`codex exec` fallback, `agy`, Grok, Muse), `Ask first` fails closed to read-only.
+- For **Custom command** bots, the level is advisory instructions to the model.
+- For **API bots** (DeepSeek, Ollama, Other API), Deck runs built-in tools for them in the project folder: read/find/search files, write/edit files, shell commands (including background commands for the reply), web fetch, to-do list, ask you questions, and your configured MCP servers (from `~/.claude.json`, plus `.mcp.json` entries you approved in that project).
 
-**Tools for API bots.** Ollama and Other API bots get tools that Apex Deck
-runs for them in the thread's folder: read, find and search files, write and
-edit files, run shell commands (also in the background for the rest of the
-reply), fetch web pages, keep a to-do list, ask you questions, and use your MCP
-servers. The MCP servers are the ones Claude Code is set up with: user-wide and
-per-project entries in `~/.claude.json`, and a project's `.mcp.json` only for
-servers you approved there. A server starts the first time a bot uses it.
-The access level decides what each tool may do:
-
-| Level | Read and search | Edit files | Run commands |
-|---|---|---|---|
+| API bot level | Read and search | Edit files | Run commands |
+| --- | --- | --- | --- |
 | Read only | Yes | No | No |
 | Ask first | Yes | Asks | Asks |
-| Can edit files | Yes | Yes (outside the project: asks) | Asks |
+| Can edit files | Yes | Yes (outside project: asks) | Asks |
 | Full access | Yes | Yes | Yes |
 
-At every level, reading outside the project and fetching a web page ask unless
-the bot has Full access, and so do edits to files that can start programs
-(`.mcp.json`, `.claude/`, `.git/`, `.codex/`, `.vscode/`), and MCP tools that can spend money or publish always
-ask. Plan mode allows reading only, until you approve the bot's plan. A model
-that doesn't take tools answers without them and is told it has none.
+At every level below Full access, reading outside the project and fetching web pages ask first. Edits to startup/config paths (`.mcp.json`, `.claude/`, `.git/`, `.codex/`, `.vscode/`) and MCP tools that can spend money or publish ask every time. **Plan** mode keeps bots read-only until you approve their plan.
 
-**Thread commands.**
+### 3. Thread commands and attachments
 
-- `/pin <fact>` puts a fact in every bot's instructions on every turn.
-- `/compact` summarizes earlier turns; `/clear` empties the chat but keeps
-  bots and pins.
-- `/curate` hides selected older messages from bots in desktop Work threads,
-  preserving originals for journal lookup; `/curate undo` restores those newer
-  than the latest `/compact`. [Live-provider acceptance is pending](docs/reviews/2026-10-30-curate-lookups.md).
-- `/diff` shows changes in the project since the thread started.
-- `/fork [name]` copies the conversation into a new thread.
-- `/export` saves Markdown to Downloads; `/export json` saves JSON.
-- `!` suggests the addressed bot's tool servers, e.g. `@bot !x-mcp read my posts`.
-- Start a message with `//` to send a literal `/`.
+| Command | What it does |
+| --- | --- |
+| `/goal <objective>` | Keep working toward a goal within finite run/time/cost limits |
+| `/loop <interval> <prompt>` | Repeat a prompt on a schedule (e.g. `/loop 10m check build`) |
+| `/compact` | Summarize earlier turns to free up context |
+| `/curate` / `/curate undo` | Hide older messages from bots in Work threads without deleting them (originals stay in the journal; undo restores those newer than the latest `/compact`). [Live-provider acceptance status](docs/reviews/2026-10-30-curate-lookups.md). |
+| `/clear` | Empty the chat while keeping participants |
+| `/diff` | Show changes in the project folder |
+| `/fork [name]` | Copy the conversation into a new thread |
+| `/export` / `/export json` | Save the chat as Markdown or raw JSON |
+| `/image [chatgpt\|grok\|venice] <prompt>` | Generate an image using your configured API key |
+| `/plan` | Toggle Plan mode on or off (read-only until approved) |
 
-Paste, drop or attach photos and files (20 MB each). Bots get a path to the
-file and open it with their own tools.
+- Type `!` to suggest the addressed bot's tool servers or `!unified-computer-use` (for example `@bot !x-mcp read my posts`).
+- Prefix a message with `//` to send a literal `/` command as plain text.
+- Paste, drop, or attach photos and files up to **20 MB** each.
+- The standalone CLI adds terminal commands such as `/login`, `/agents`, `/threads`, `/new`, `/rename`, `/add`, `/remove`, `/stop`, `/model`, `/access`, `/usage`, `/remote` (`/rc`), `/attach`, `/detach`, `/projects`, `/delete`, `/archive`, `/progress`, and `/folder` ([docs/apex-cli.md](docs/apex-cli.md#commands)).
 
-**Shortcuts** (Ctrl+Shift instead of ⌘ on Windows and Linux):
+### 4. Keyboard shortcuts
 
-| Keys | Action |
-|---|---|
-| ⌘1 ⌘2 ⌘3 | Agents, Code, Threads |
-| ⌘T / ⌘N | New terminal / New thread |
-| ⌘J | Go to what most needs you |
-| ⌘[ ⌘] | Previous or next pane |
-| ⌘⇧Enter | Maximize or restore the focused pane |
-| ⌘, | Settings |
+On macOS shortcuts use `⌘`; on Windows and Linux they use `Ctrl+Shift` (except where noted). This matches [`src/shortcuts.ts`](src/shortcuts.ts):
+
+| macOS | Windows / Linux | Action |
+| --- | --- | --- |
+| `⌘1` `⌘2` `⌘3` | `Ctrl+Shift+1` `2` `3` | Agents, Code, Threads |
+| `⌘T` | `Ctrl+Shift+T` | New terminal |
+| `⌘N` | `Ctrl+Shift+N` | New thread |
+| `⌘J` | `Ctrl+Shift+J` | Next thing that needs you |
+| `⌘K` | `Ctrl+Shift+K` | Open Assistant |
+| `⌘P` | `Ctrl+Shift+P` | Search Deck |
+| `⌘[` / `⌘]` | `Ctrl+Shift+[` / `]` | Previous / next pane |
+| `⇧⌘↩` | `Ctrl+Shift+Enter` | Maximize or restore pane |
+| `⇧⌘\` | `Ctrl+Shift+\` | Full-screen side panel |
+| `` ⇧⌘` `` | `` Ctrl+Shift+` `` | Toggle terminal tool |
+| `⌘,` | `Ctrl+Shift+,` | Settings |
+| `⌥⌘R` | `Ctrl+Alt+Shift+R` | Rename thread |
+| `⌥⌘P` | `Ctrl+Alt+Shift+P` | Pin or unpin thread |
+| `⇧⌘U` | `Ctrl+Shift+U` | Mark thread unread |
+| `⇧⌘A` | `Ctrl+Shift+A` | Archive thread |
+| `⌥⇧⌘O` | `Ctrl+Alt+Shift+O` | Change the thread's project |
+| `⌘↩` | `Ctrl+Enter` | Steer a working agent (in composer) |
+
+---
+
+## Daemon CLI (`apex-daemon`)
+
+`apex-daemon` runs the host backend with or without the desktop app:
+
+| Command | Purpose |
+| --- | --- |
+| `apex-daemon serve` | Start the host backend (supports `--remote`, `--port`, `--gateway-port`, `--data-dir`) |
+| `apex-daemon --stdio [--attach]` | Speak the protocol over stdin/stdout (used for SSH) |
+| `apex-daemon doctor` | Print version, protocol, data folder, running state, and recent log lines |
+| `apex-daemon data-dir` / `endpoint` | Print the resolved data folder or local socket / Windows pipe |
+| `apex-daemon pair [--json]` | Show a pairing QR code and approve a phone (requires `--remote`) |
+| `apex-daemon devices list\|add\|revoke` | Manage paired remote devices |
+| `apex-daemon keys set\|remove` / `keys provider list\|set\|remove` | Manage provider API keys (reads key from stdin) |
+| `apex-daemon keys list\|issue\|update\|revoke` | Manage local model-gateway bearer keys (`apx_sk_...`) |
+| `apex-daemon allow-root <folder>\|list\|remove` | Allow folders for a phone's "Move to a Work thread" |
+| `apex-daemon remote info\|advertise` | Inspect or advertise direct remote addresses |
+| `apex-daemon trust-host [--no-reboot]` | Mark a Linux host as trusted |
+
+Run `apex-daemon --help` for all flags. With `--gateway-port N`, the daemon also serves an OpenAI-compatible HTTP gateway (`/v1/models`, `/v1/chat/completions`) authenticated with `apx_sk_...` keys.
+
+---
 
 ## Saved data
 
-Everything is saved automatically by `apex-daemon`. On a Mac that is
-`~/Library/Application Support/dev.apexdeck.app/`. Running bot turns and
-terminal processes are not restarted after a quit: terminals come back
-Stopped until you start them. Restarting the daemon interrupts replies in
-progress.
+Everything is saved automatically by `apex-daemon`:
+
+- **macOS:** `~/Library/Application Support/dev.apexdeck.app/`
+- **Windows:** `%APPDATA%\Apex Deck\` (fallback `~/AppData/Roaming/Apex Deck`)
+- **Linux:** `$XDG_DATA_HOME/dev.apexdeck.app/` (fallback `~/.local/share/dev.apexdeck.app/`)
+
+Run `apex-daemon data-dir` to see the exact folder, or override it with `--data-dir PATH` or `APEX_DECK_DATA_DIR`. Running turns and terminal processes are not restarted after a quit; terminals return as Stopped until started again.
+
+---
 
 ## Project layout
 
 | Path | What it is |
-|---|---|
+| --- | --- |
 | `crates/apex-core` | Group chat logic: participants, transcripts, turn taking |
-| `crates/apex-adapters` | Backends: command-line agents and HTTP providers |
-| `crates/apex-host` | Threads, terminals, ApexAgent, saved data, the commands the interface calls |
-| `crates/apex-daemon` | The service that runs a host on a Mac or Linux server |
-| `crates/apex-pairing`, `crates/iroh-mobile` | Phone pairing and the phone's iroh connection |
-| `desktop` | The Electron app |
-| `src` | The interface (React, TypeScript, xterm.js); `src/phone` is the phone app |
-| `iphone` | The iPhone (Capacitor) project |
-| `android` | The Android (Capacitor) project — see `docs/android.md` |
-| `docs` | Design notes, setup guides and release notes |
+| `crates/apex-adapters` | Backends: CLI agents, MCP, and OpenAI-compatible HTTP providers |
+| `crates/apex-host` | Threads, terminals, ApexAgent, skills, storage, and host commands |
+| `crates/apex-daemon` | Background service for macOS, Windows, and Linux |
+| `crates/apex-cli` | Standalone terminal client (`apex`), SSH connect, print mode, and grants |
+| `crates/apex-pairing` | Device pairing and relay configuration |
+| `crates/apex-provenance` | Signing, channel identity, and protected-command authority |
+| `crates/apex-computer-helper-windows` | Windows Unified Computer Use helper |
+| `crates/apex-host-production-check` | Feature-off forged-storage verification crate (run alone) |
+| `crates/apex-ipc-check` | IPC security and contract check crate |
+| `crates/iroh-mobile` | Mobile Rust bridge for iroh connections (iOS and Android) |
+| `desktop` | Electron desktop shell and smoke tests |
+| `computer-helper` | macOS Unified Computer Use helper |
+| `apex-driver` | macOS ApexDriver desktop app (internal / dev engine) |
+| `voice-sidecar` | Local voice speech-to-text / text-to-speech runtime |
+| `src` | React + TypeScript UI (desktop and `src/phone`) |
+| `shared` | Shared command registry (`composer-commands.json`) and constants |
+| `public/skills` | 15 built-in agent skills |
+| `iphone` / `ios` | iPhone Capacitor project |
+| `android` | Android Capacitor project |
+| `npm` | Launcher and platform packages for `@apex-deck/cli` |
+| `docs` | Setup guides, design notes, audits, and release notes |
+
+---
 
 ## Tests
 
 ```sh
-cargo test               # chat logic, adapters, terminals, the daemon (same as `cargo test --workspace --exclude apex-host-production-check`)
-cargo test -p apex-host-production-check   # forged-storage checks; must run alone (feature-off build)
-npm test                 # interface and desktop shell logic
-npm run build            # type-check and bundle the interface
-npm run test:e2e         # the protocol client against a real apex-daemon
-npm run desktop:smoke    # the Electron app, driven end to end
+cargo test                                # workspace tests (excludes apex-host-production-check)
+cargo test -p apex-host-production-check  # forged-storage checks; must run alone
+npm test                                  # UI and desktop shell tests
+npm run build                             # type-check and bundle the interface
+npm run test:e2e                          # protocol client against a real apex-daemon fixture
+npm run desktop:smoke                     # Electron app end-to-end smoke test
+npm run desktop:smoke:answers             # interactive answers smoke test
+npm run desktop:smoke:multi-host          # multi-host smoke test
+npm run driver:test                       # ApexDriver checks
 ```
 
-Adapter tests use a local mock server and need no API key.
+Adapter tests run against a local mock server and require no API keys.
 
-## Roadmap
+---
 
-See [SPEC.md](SPEC.md).
+## Documentation
+
+- [Desktop app and SSH hosts](docs/desktop.md)
+- [Standalone CLI (`apex`)](docs/apex-cli.md) and [CLI grant management](docs/cli-grant-management.md)
+- [Ubuntu server daemon setup](docs/daemon-ubuntu.md)
+- [ApexAgent delegation](docs/apexagent-delegation.md)
+- [Unified Computer Use](docs/unified-computer-use.md) and [ApexDriver dev build](docs/apexdriver/dev-build.md)
+- [Android app and emulator](docs/android.md) and [Android parity spec](docs/android-parity.md)
+- [Linux Stable signing](docs/linux-stable.md) and [Linux Nightly](docs/linux-nightly.md)
+- [macOS notarization](docs/notarization.md) and [Trusted development](docs/trusted-development.md)
+- [Release notes](docs/releases) and [Roadmap (`SPEC.md`)](SPEC.md)
+
+---
 
 ## License
 

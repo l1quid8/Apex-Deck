@@ -291,6 +291,7 @@ pub struct Host {
     pub(crate) personal_remote: crate::personal_remote::PersonalRemoteState,
     pub(crate) responsibility_clock: Mutex<crate::personal_responsibilities::ResponsibilityClock>,
     pub(crate) personal_worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    pub(crate) personal_health: Mutex<crate::personal_worker::health::Monitor>,
     /// One stop signal per running personal-assistant operation, keyed `<assistant>:<task>`.
     pub(crate) personal_stops: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     /// Each bot's work steps during its turn, saved beside the thread with its reply.
@@ -633,6 +634,7 @@ impl Host {
             personal_wake: Arc::new(tokio::sync::Notify::new()),
             personal_remote: Default::default(),
             personal_worker: Mutex::new(None),
+            personal_health: Mutex::default(),
             responsibility_clock: Mutex::default(),
             personal_stops: Mutex::default(),
             steps: Default::default(),
@@ -19142,9 +19144,16 @@ done
         let at = job.result_oid.clone().unwrap()[..8].to_owned();
         t.runtime
             .block_on(t.host.advance_thread_merge("r".into(), job));
-        let saved = t.host.store.room("r").unwrap().unwrap();
+        // The background merge worker can also take the saved workflow. If it
+        // wins the transition to Merged, our advance can return before that
+        // worker finishes saving the note. Poll the durable transcript (not a
+        // reopened room) for the same exact note, as the other merge tests do.
         let deck = apex_core::Speaker::Bot(ParticipantId::new("deck"));
-        assert!(saved.snapshot.transcript.iter().any(|m| m.speaker == deck && m.text == format!("**PR #42 is merged.**\n\nThe project folder on your Mac is up to date. It's ready for you to test.\n\nMerge commit {at}")), "{:?}", saved.snapshot.transcript);
+        let expected = format!("**PR #42 is merged.**\n\nThe project folder on your Mac is up to date. It's ready for you to test.\n\nMerge commit {at}");
+        t.until(|| {
+            let saved = t.host.store.room("r").unwrap().unwrap();
+            saved.snapshot.transcript.iter().any(|m| m.speaker == deck && m.text == expected)
+        });
         t.finish();
     }
 

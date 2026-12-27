@@ -181,6 +181,9 @@ pub enum Command {
     PersonalGet {
         assistant_id: String,
     },
+    PersonalWorkerHealth {
+        assistant_id: String,
+    },
     /// The work steps behind a published personal assistant reply.
     PersonalSteps {
         assistant_id: String,
@@ -205,6 +208,15 @@ pub enum Command {
     },
     PersonalSend {
         assistant_id: String,
+        request_id: String,
+        text: String,
+        #[serde(default)]
+        view_context: Option<crate::personal::PersonalViewContext>,
+    },
+    PersonalSendChecked {
+        assistant_id: String,
+        expected_host_id: String,
+        after_event: u64,
         request_id: String,
         text: String,
         #[serde(default)]
@@ -1673,6 +1685,7 @@ impl Command {
             | PersonalProjectDelegateUi { .. }
             | PersonalProjectProposeUi { .. }
             | PersonalSend { .. }
+            | PersonalSendChecked { .. }
             | PersonalDecideAlways { .. }
             | PersonalDecide { .. }
             | PersonalArchive { .. }
@@ -1853,6 +1866,7 @@ impl Command {
             // Personal
             PersonalList { .. }
             | PersonalGet { .. }
+            | PersonalWorkerHealth { .. }
             | PersonalSteps { .. }
             | PersonalReact { .. }
             | PersonalApprovalOptions { .. }
@@ -2436,6 +2450,21 @@ impl Host {
         )
         .await
     }
+    fn send_assistant_message(
+        self: &Arc<Self>,
+        assistant_id: &str,
+        request_id: &str,
+        text: &str,
+        view_context: Option<crate::personal::PersonalViewContext>,
+        window: Option<crate::personal::DeliveryWindow>,
+    ) -> Result<Value, String> {
+        let accepted = self.personal_send_guarded(assistant_id, request_id, text, view_context, window)?;
+        if !accepted.duplicate {
+            self.relay_ship_later(assistant_id, &accepted.event_id, text);
+        }
+        reply(accepted)
+    }
+
     async fn dispatch_command(
         self: &Arc<Self>,
         command: Command,
@@ -2529,6 +2558,10 @@ impl Host {
                     .collect();
                 reply(views)
             }
+            PersonalWorkerHealth { assistant_id } => {
+                let host = Arc::clone(self);
+                reply(blocking(move || host.personal_worker_health(&assistant_id)).await?)
+            }
             PersonalGet { assistant_id } => {
                 let a = self.personal_get(&assistant_id)?;
                 reply(crate::personal::PersonalAssistantView::from(&a))
@@ -2567,19 +2600,18 @@ impl Host {
                 request_id,
                 text,
                 view_context,
-            } => {
-                let accepted = self.personal_send_with_context(
-                    &assistant_id,
-                    &request_id,
-                    &text,
-                    view_context,
-                )?;
-                // "Ship PR 84" in the person's own message is Deck's to act on, once.
-                if !accepted.duplicate {
-                    self.relay_ship_later(&assistant_id, &accepted.event_id, &text);
-                }
-                reply(accepted)
-            }
+            } => self.send_assistant_message(&assistant_id, &request_id, &text, view_context, None),
+            PersonalSendChecked {
+                assistant_id,
+                expected_host_id,
+                after_event,
+                request_id,
+                text,
+                view_context,
+            } => self.send_assistant_message(
+                &assistant_id, &request_id, &text, view_context,
+                Some(crate::personal::DeliveryWindow { expected_host_id, after_event }),
+            ),
             PersonalReact {
                 assistant_id,
                 message_id,
@@ -4015,6 +4047,13 @@ mod tests {
                 Policy::PROTECTED,
             ),
             (
+                probe(
+                    "personal_send_checked",
+                    json!({"assistantId":"p","expectedHostId":"owner","afterEvent":1,"requestId":"q","text":"hi"}),
+                ),
+                Policy::PROTECTED,
+            ),
+            (
                 probe("computer_set_enabled", json!({"enabled":true})),
                 Policy::PROTECTED,
             ),
@@ -4608,11 +4647,12 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 328);
+        assert_eq!(names.len(), 330);
         for name in [
             "personal_remote_projects_set",
             "personal_machine_disallow",
             "personal_link_key",
+            "personal_worker_health",
             "personal_home",
             "personal_watch_set",
             "personal_proposal_decide",
@@ -4742,6 +4782,7 @@ mod tests {
         assert!(names.contains(&"personal_steps".to_string()));
         assert!(names.contains(&"personal_workspace_configure".to_string()));
         assert!(names.contains(&"personal_send".to_string()));
+        assert!(names.contains(&"personal_send_checked".to_string()));
         assert!(names.contains(&"personal_react".to_string()));
         assert!(names.contains(&"monitor_react".to_string()));
         assert!(names.contains(&"assistant_overview".to_string()));

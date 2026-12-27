@@ -11,6 +11,9 @@ use std::sync::Mutex as StdMutex;
 #[path = "routine_request_tests.rs"]
 mod routine_request_tests;
 
+#[path = "health_tests.rs"]
+mod health_tests;
+
 static FIXTURE: AtomicUsize = AtomicUsize::new(0);
 /// Marks taken for test orphans right after they start.
 static MARKS: std::sync::LazyLock<StdMutex<std::collections::HashMap<u32, Option<crate::personal::ProcessMark>>>> = std::sync::LazyLock::new(Default::default);
@@ -2088,6 +2091,7 @@ async fn an_unknown_cost_under_a_budget_waits_for_the_human() {
     fixture.host.personal_send(&fixture.id, "p1", "hello").unwrap();
     fixture.drain(&fake.tools()).await;
     assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 0, "no model call before the OK");
+    assert_eq!(fixture.host.personal_worker_health(&fixture.id).unwrap().provider, health::PersonalProviderStatus::Unverified);
     let task = fixture.task();
     assert_eq!(task.decision.as_ref().unwrap().kind, DecisionKind::Spend);
     fixture.decide("m1", true);
@@ -3293,6 +3297,7 @@ async fn restart_before_announcement_does_not_rerun_model() {
     assert!(f.host.personal_step(&fake.tools()).await.unwrap());
     let a=f.get();
     assert_eq!(fake.reason_calls.load(Ordering::SeqCst),0,"recovery consumes the saved reply before model invocation");
+    assert_eq!(f.host.personal_worker_health(&f.id).unwrap().provider, health::PersonalProviderStatus::Unverified);
     assert_eq!(a.messages.iter().filter(|m|m.text=="The exact saved sentence.").count(),1);
     assert_eq!(a.costs.iter().filter(|c|c.micros==Some(123)).count(),1);
     assert_eq!(a.tasks.iter().filter(|t|t.kind==TaskKind::Helper).count(),1);

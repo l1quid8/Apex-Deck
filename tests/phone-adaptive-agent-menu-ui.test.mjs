@@ -47,7 +47,7 @@ function render(){
     meters:botMeters(provider,{used:64000,window:200000},windows,new Date()),shared:'',tokens:'12k in · 3k out · 4 turns in this thread',
     resets:variant==='full'?e(PhoneResets,{compact:true,credits,windows,provider:'Claude',tool:provider,backend,offline:offline?'Offline':'',use:async credit=>{calls.push(['reset',credit?.id]);return 'reset';}}):null,
     offline:offline?'Offline':'',accessEditable:true,
-    onSave:async change=>{calls.push(change);config=withPhoneChange(config,change,reported,apiModels);render();},onMention(){calls.push('mention');},onStop(){calls.push('stop');},onClose(){}
+    onSave:async change=>{calls.push(change);config=withPhoneChange(config,change,reported,apiModels);render();},onMention(){calls.push('mention');},onStop(){calls.push('stop');},kick:{word:'Kick',blocked:working?'Stop this agent’s reply before removing it.':'',run(){calls.push('kick');}},onClose(){}
   }));
 }
 const $=s=>document.querySelector(s);
@@ -110,6 +110,14 @@ window.runMenuTest=async()=>{
   all('[role=menuitemradio]').find(b=>b.textContent.includes('Haiku')).click();
   await wait(()=>$('.ph-sheet-agent-compact')&&!$('[aria-label=Reasoning]'),'model without reasoning');
   check(!$('.ph-agent-bolt'),'non-Opus speed hidden');
+  check(button('Kick Opussy').disabled&&button('Kick Opussy').title.startsWith('Stop'),'no kick mid-reply');
+  working=false;render();
+  await wait(()=>!button('Kick Opussy').disabled,'kick once idle');
+  const mention=button('Mention Opussy').getBoundingClientRect(), kick=button('Kick Opussy').getBoundingClientRect();
+  check(kick.top===mention.top&&kick.left>mention.right&&kick.right<=innerWidth,'Kick sits beside Mention');
+  button('Kick Opussy').click();
+  check(calls.at(-1)==='kick','kick asked once');
+  working=true;
   select('reduced');
   await wait(()=>$('.ph-sheet-agent-compact')&&!$('.ph-reset-bank-summary')&&$('[aria-label=Reasoning]')?.max==='2','reduced capability variant');
   check(all('.ph-agent-meter').length===2,'no phantom five hour meter');

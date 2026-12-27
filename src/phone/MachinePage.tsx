@@ -196,7 +196,7 @@ export function MachinePage({
 
           {confirmUnpair && (
             <div className="ph-group ph-padded">
-              <p className="ph-muted">Its threads stay on {machine.name}. You can pair it again later.</p>
+              <p className="ph-muted">Its threads stay on {machine.name}. This removes Alfred drafts and queued messages from this phone, including shared copies being sent. Work already accepted can still finish. You can pair it again later.</p>
               <button type="button" className="danger ph-wide" onClick={() => onUnpair(machine.id)}>Unpair {machine.name}</button>
               <button type="button" className="ph-plain ph-wide" onClick={() => setConfirmUnpair(false)}>Cancel</button>
             </div>

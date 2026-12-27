@@ -17,7 +17,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use apex_host::personal_remote::{MachineChange, MachineSyncResponse};
 use apex_host::personal_settings::{AllowedRemoteProject, MachineAllow};
 use apex_remote::{Bridge, Mode};
-use iroh::RelayUrl;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
@@ -84,27 +83,22 @@ impl CarrierTiming {
 /// Configuration for `MachineCarrier`.
 #[derive(Clone)]
 pub struct CarrierConfig {
-    /// Relay URL (`Some(apex_pairing::RELAY)` in production; `None` in local loopback tests).
-    pub relay: Option<RelayUrl>,
+    /// Our relay when a direct path is blocked (production), or direct only (local loopback tests).
+    pub mode: Mode,
     pub timing: CarrierTiming,
 }
 
 impl CarrierConfig {
     pub fn production() -> Self {
-        let relay = Some(
-            apex_pairing::RELAY
-                .parse::<RelayUrl>()
-                .expect("our relay URL parses"),
-        );
         Self {
-            relay,
+            mode: Mode::Automatic,
             timing: CarrierTiming::production(),
         }
     }
 
     pub fn direct_only(timing: CarrierTiming) -> Self {
         Self {
-            relay: None,
+            mode: Mode::DirectOnly,
             timing,
         }
     }
@@ -482,11 +476,7 @@ async fn run_link_worker(
         worker_id,
     };
 
-    let mode = if inner.config.relay.is_some() {
-        Mode::Automatic
-    } else {
-        Mode::DirectOnly
-    };
+    let mode = inner.config.mode;
     let timing = &inner.config.timing;
     let mut backoff = timing.backoff_initial;
     let mut bridge: Option<(Bridge, mpsc::UnboundedReceiver<Value>)> = None;
@@ -522,7 +512,6 @@ async fn run_link_worker(
             let (ev_tx, ev_rx) = mpsc::unbounded_channel::<Value>();
             let candidate = Bridge::new(
                 tokio::runtime::Handle::current(),
-                inner.config.relay.clone(),
                 Arc::new(move |raw| {
                     if let Ok(value) = serde_json::from_str::<Value>(raw) {
                         let _ = ev_tx.send(value);

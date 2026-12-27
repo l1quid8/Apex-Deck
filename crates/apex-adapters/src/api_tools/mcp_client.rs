@@ -662,6 +662,11 @@ pub struct Pool {
 }
 
 impl Pool {
+    /// A per-turn pool whose relay must stop with the CLI that requested it.
+    pub(crate) fn with_registry(registry: Registry) -> Self {
+        Self { registry, ..Self::default() }
+    }
+
     /// The servers a chat in `cwd` may use. Read again only when a
     /// settings file has changed. When access is below Full, HTTP MCP servers
     /// are omitted.

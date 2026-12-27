@@ -216,6 +216,18 @@ jobs:
           fi
           cargo test --locked -p apex-host --lib --features apexdriver-preview apex_driver::
           cargo check --locked -p apex-daemon --bin apex-daemon --features apexdriver-preview
+      # `npm run desktop:dev` opens the real ApexDriver with dev identities. Test both dev ends,
+      # then prove that release builds hold none of them.
+      - name: Test ApexDriver Dev and what release builds trust
+        if: runner.os == 'macOS' && matrix.suite == 'preview'
+        run: |
+          scratch="${SWIFT_SCRATCH_BASE:-$RUNNER_TEMP/swift-build}"
+          swift test --package-path apex-driver --scratch-path "$scratch/apex-driver-dev" --no-parallel -Xswiftc -DAPEXDRIVER_PREVIEW -Xswiftc -DAPEX_DRIVER_DEV --filter DriverBuildTests
+          swift test --package-path computer-helper/spike --scratch-path "$scratch/computer-helper-spike-dev" -Xswiftc -DAPEXDRIVER_PREVIEW -Xswiftc -DAPEX_DEV_HMR --filter 'DriverRegistryTests|ValidationTests'
+          cargo test --locked -p apex-provenance --lib --features apexdriver-dev dev_driver_tests::
+          cargo test --locked -p apex-daemon --lib --features remote,apexdriver-dev driver_preview::
+          cargo check --locked -p apex-daemon --bin apex-daemon-dev --features remote,apexdriver-dev
+          scripts/check-driver-release.sh
       - if: matrix.suite == 'daemon'
         run: cargo test --locked -p apex-daemon --features remote
       - name: Test provenance platform boundary

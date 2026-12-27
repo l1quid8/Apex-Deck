@@ -107,6 +107,16 @@ test('provenance wrapper binds actual command and rejects a substituted signed r
   }
   const result=await mod.attestFrame(frame,{dataDir:'/data',uid:501,publicKey:raw,issue:async()=>response({cmd:frame.cmd,args:frame.args})});
   assert.equal(result.cmd,'provenance_execute');assert.equal(result.id,5);
+  const checked = {...frame, cmd:'personal_send_checked', args:{...frame.args,expectedHostId:'owner',afterEvent:8}};
+  const guarded = await mod.attestFrame(checked,{dataDir:'/data',uid:501,publicKey:raw,issue:async request=>{
+    assert.deepEqual(request.command,{cmd:checked.cmd,args:checked.args});
+    return response(request.command);
+  }});
+  assert.equal(guarded.cmd,'provenance_execute');
+  for (const replacement of [{expectedHostId:'other'}, {afterEvent:12}]) {
+    await assert.rejects(mod.attestFrame(checked,{dataDir:'/data',uid:501,publicKey:raw,issue:async request=>
+      response({...request.command,args:{...request.command.args,...replacement}})}));
+  }
   await assert.rejects(mod.attestFrame(frame,{dataDir:'/data',uid:501,publicKey:raw,issue:async()=>response({cmd:'personal_send',args:{...frame.args,text:'other'}})}));
 });
 test('ordinary commands retain Full access transport and are not signed',async()=>{

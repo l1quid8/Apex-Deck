@@ -32,7 +32,7 @@ for (const command of ["settings_code_mode_set", "settings_reply_suggestions_set
 for (const command of ["monitor_assign", "monitor_connect", "monitor_watch_save", "monitor_watch_stop", "monitor_message", "monitor_react", "monitor_pause", "monitor_check_now", "monitor_resolve",
   "chat_create", "sub_thread_create", "chat_update_meta", "chat_add_participant", "chat_update_participant", "chat_remove_participant",
   "chat_import", "chat_message_claim", "chat_merge_history", "chat_promote", "chat_promote_abandon",
-  "personal_handoff_select", "personal_handoff_control", "personal_create", "personal_conversation_new", "personal_send", "personal_ship", "personal_admin_trust_set", "personal_admin_execute", "personal_admin_undo", "personal_react", "personal_decide_always", "personal_decide", "personal_cancel", "personal_task_lifecycle", "project_task_lifecycle", "personal_todo", "personal_archive", "personal_reply_cancel", "personal_pause", "personal_schedule_cancel", "personal_watch_set", "personal_proposal_decide",
+  "personal_handoff_select", "personal_handoff_control", "personal_create", "personal_conversation_new", "personal_send", "personal_send_checked", "personal_ship", "personal_admin_trust_set", "personal_admin_execute", "personal_admin_undo", "personal_react", "personal_decide_always", "personal_decide", "personal_cancel", "personal_task_lifecycle", "project_task_lifecycle", "personal_todo", "personal_archive", "personal_reply_cancel", "personal_pause", "personal_schedule_cancel", "personal_watch_set", "personal_proposal_decide",
   "personal_configure", "personal_workspace_configure", "personal_project_delegate", "personal_avatar_generate", "personal_avatar_cancel", "personal_permission_set", "personal_rule_add", "personal_rule_remove", "personal_memory_add", "personal_memory_correct",
   "personal_memory_forget", "personal_notices_seen", "personal_push_register", "personal_machine_link", "personal_machine_unlink",
   "personal_machine_claim", "personal_machine_result", "personal_machine_allow", "personal_remote_projects_set", "personal_machine_disallow", "personal_link_key", "personal_machine_sync", "personal_execute_local",
@@ -82,11 +82,12 @@ export function createHostBackends({ local, hosts, make }: { local: Backend; hos
     if (r.connection.get().status.kind === "connected") return r;
     await new Promise<void>((resolve, reject) => {
       let off = () => {};
-      const timer = setTimeout(() => { off(); reject(new Error("The host is unavailable; migration will retry at next launch.")); }, 20000);
+      const unavailable = () => { off(); reject(new Error("The machine was unavailable when Deck opened.")); };
+      const timer = setTimeout(unavailable, 20000);
       const check = () => {
         const status = r.connection.get().status;
         if (status.kind === "connected") { clearTimeout(timer); off(); resolve(); }
-        else if (status.kind === "failed" || status.kind === "reconnecting") { clearTimeout(timer); off(); reject(new Error("The host is unavailable; migration will retry at next launch.")); }
+        else if (status.kind === "failed" || status.kind === "reconnecting") { clearTimeout(timer); unavailable(); }
       };
       off = r.connection.subscribe(check); check();
     });
