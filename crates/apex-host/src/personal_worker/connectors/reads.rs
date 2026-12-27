@@ -1,4 +1,4 @@
-use super::{body_text, google_token, header, OperationSpec, Value};
+use super::{gmail_content, google_token, header, OperationSpec, Value};
 use reqwest::{Client, RequestBuilder, Response};
 use std::time::Duration;
 
@@ -64,14 +64,12 @@ fn present(tool: &str, id: &str, body: Value) -> Result<String, String> {
     }
     let messages =
         body["messages"].as_array().filter(|m| !m.is_empty()).ok_or("No messages were returned in this thread.")?;
-    let mut text =
-        format!("Gmail thread {id}. Newest {} of {} messages first.\n", messages.len().min(20), messages.len());
+    let mut text = format!("Gmail thread {id}. {} messages in total, newest first.\n", messages.len());
     for message in messages.iter().rev().take(20) {
         if message["threadId"].as_str() != Some(id) {
             return Err("A message did not belong to the requested thread.".into());
         }
-        let body =
-            body_text(&message["payload"]).unwrap_or_else(|| message["snippet"].as_str().unwrap_or("").to_owned());
+        let body = gmail_content(message);
         text.push_str(&format!(
             "\nMessage {}\nFrom: {}\nDate: {}\nSubject: {}\n\n{}\n",
             message["id"].as_str().unwrap_or("unknown"),
@@ -83,6 +81,9 @@ fn present(tool: &str, id: &str, body: Value) -> Result<String, String> {
         if text.len() > super::MAX_TEXT {
             break;
         }
+    }
+    if messages.len() > 20 || text.len() > super::super::EXCERPT_BYTES {
+        text.insert_str(0, "Partial thread. Some text or older messages omitted.\n");
     }
     Ok(text)
 }
@@ -159,6 +160,39 @@ mod tests {
         )
         .unwrap();
         assert!(thread.contains("Quote") && thread.contains("Hello") && thread.find("Latest") < thread.find("Hello"));
+        assert!(thread.contains("Snippet only. Message body unavailable.\nLatest"));
+        assert_eq!(thread.matches("Snippet only.").count(), 1);
         assert!(present(THREAD, "f123", json!({"id":"f123","messages":[{"threadId":"other"}]})).is_err());
+    }
+
+    #[test]
+    fn partial_thread_label_survives_the_actual_receipt_cutoff() {
+        use crate::personal_worker::{excerpt, EXCERPT_BYTES};
+        let evidence = |size| {
+            let value = json!({"id":"t","messages":[{"threadId":"t","snippet":"x".repeat(size)}]});
+            present(THREAD, "t", value).unwrap()
+        };
+        let exact = EXCERPT_BYTES - evidence(1).len() + 1;
+        let full = evidence(exact);
+        assert_eq!(full.len(), EXCERPT_BYTES);
+        assert!(!full.contains("Partial thread."));
+        let saved = excerpt(&evidence(exact + 1));
+        assert!(saved.starts_with("Partial thread.") && saved.ends_with("… (cut)"));
+        assert!(saved.contains("Snippet only."));
+    }
+
+    #[test]
+    fn thread_reports_missing_bodies_and_distinguishes_total_count_from_visible_evidence() {
+        let messages: Vec<_> = (0..21).map(|i| json!({"id":format!("msg{i}"),"threadId":"t"})).collect();
+        let thread = present(THREAD, "t", json!({"id":"t","messages":messages})).unwrap();
+        assert!(thread.starts_with("Partial thread.") && thread.contains("21 messages in total"));
+        assert_eq!(thread.matches("Message body unavailable.").count(), 20);
+        assert!(thread.contains("Message msg20") && !thread.contains("Message msg0"));
+        let long = json!({"id":"t","messages":[{"threadId":"t","id":"old"},
+            {"threadId":"t","id":"new","snippet":"€".repeat(super::super::MAX_TEXT)}]});
+        let clipped = super::super::cut(present(THREAD, "t", long).unwrap());
+        assert!(clipped.starts_with("Partial thread.") && clipped.ends_with("… (cut)"));
+        assert!(clipped.contains("Message new") && !clipped.contains("Message old"));
+        assert!(!clipped.contains('�'));
     }
 }
