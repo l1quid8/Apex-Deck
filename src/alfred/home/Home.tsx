@@ -164,8 +164,9 @@ function Brief({ message }: { message: PersonalMessage }) {
   const jobs = home.jobs ?? [];
   const watching = home.watches.filter(watch => watch.on).length;
   return <div className="al-brief" ref={box}>
-    <h3>{hello()}. {needing(home.needs.filter(need => !acts.done.has(need.id)).length + jobs.filter(job => job.needsYou && !job.listedInNeeds).length)}</h3>
+    <h3>{hello()}. {needing(home.needs.filter(need => !acts.done.has(need.id)).length + jobs.filter(job => job.needsYou && !job.listedInNeeds).length + (home.activity?.needsYou ?? 0))}</h3>
     {offline ? <p className="al-offline" role="status">{machineName} is offline. This is from before it went offline, and you can answer when it is back.</p> : error && problem("Couldn't refresh. This may be out of date.")}
+    {home.activity && <p className="al-text">{home.activity.text}</p>}
     {home.needs.length > 0 && <div className="al-needs">{home.needs.map(need => <NeedCard key={JSON.stringify([need.id, need.from === "thread" ? need.need : need.from === "alfred" ? [need.decisionId, need.paramsHash] : need.from])} need={need} acts={acts} />)}</div>}
     {!!jobs.length && <section className="al-work" aria-label="Delegated tasks">
       <h4>Delegated tasks</h4>

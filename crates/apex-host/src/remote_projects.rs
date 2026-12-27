@@ -248,6 +248,15 @@ impl Book {
         self.jobs.iter().any(|j| !j.snapshot.state.terminal())
     }
 
+    pub(crate) fn active_statuses<'a>(&'a self, owner: &'a str) -> impl Iterator<Item = (State, bool)> + 'a {
+        self.grants
+            .iter()
+            .map(|binding| &binding.grant)
+            .filter(move |grant| grant.computer_id != owner && !self.revoked.contains(&grant.id))
+            .filter_map(|grant| self.active(&grant.id))
+            .map(|job| (job.snapshot.state, job.pending.is_some()))
+    }
+
     fn active(&self, grant: &str) -> Option<&Job> {
         self.jobs
             .iter()

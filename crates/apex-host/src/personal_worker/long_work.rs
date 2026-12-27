@@ -128,14 +128,14 @@ pub(super) fn end_summary(a: &mut PersonalAssistant, id: &str, result: Result<&s
     }
 }
 
-pub(super) fn owner(source: &EventSource) -> Option<&str> {
+pub(crate) fn owner(source: &EventSource) -> Option<&str> {
     match source {
         EventSource::Internal { what } => what.strip_prefix("goal:"),
         _ => None,
     }
 }
 
-fn children<'a>(a: &'a PersonalAssistant, goal: &PersonalTask) -> Option<Vec<&'a PersonalTask>> {
+pub(crate) fn children<'a>(a: &'a PersonalAssistant, goal: &PersonalTask) -> Option<Vec<&'a PersonalTask>> {
     let Some(TaskWait::Children { task_ids }) = &goal.wait else {
         return None;
     };

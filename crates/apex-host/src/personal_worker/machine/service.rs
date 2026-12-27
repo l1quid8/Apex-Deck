@@ -189,10 +189,15 @@ pub(crate) fn target(assistant: &PersonalAssistant, name: &str) -> Result<(Strin
     Ok((found.host_id.clone(), Some(found.folder.clone())))
 }
 
+pub(crate) fn current_availability(link: &MachineLink, at: u64) -> Option<Availability> {
+    let seen = link.last_seen?;
+    (seen <= at && at - seen < 2 * LEASE_MS).then_some(link.service.as_ref()?.availability)
+}
+
 pub(crate) fn offers_selection(link: &MachineLink, at: u64) -> bool {
     link.name == "Mac"
-        && link.last_seen.is_some_and(|seen| seen <= at && at - seen < 2 * LEASE_MS)
-        && link.service.as_ref().is_some_and(|s| s.selection && s.availability == Availability::Ready)
+        && current_availability(link, at) == Some(Availability::Ready)
+        && link.service.as_ref().is_some_and(|s| s.selection)
 }
 
 pub(crate) fn refusal(

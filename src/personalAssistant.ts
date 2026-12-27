@@ -29,7 +29,7 @@ export type AlfredHomeWork = { threadId: string; title: string; who: string[]; p
 export type AlfredHomeWatch = { id: string; title: string; note: string; on: boolean; repeats: boolean; threadId: string | null };
 export type AlfredHomeAction = { id: string; text: string; place: string; at: number; undo: string | null; undone: boolean; fixed: string | null };
 export type AlfredHomeJob = { id: string; workspace: string; thread: string | null; title: string; status: string; needsYou: boolean; listedInNeeds?: boolean; at: number };
-export type AlfredHome = { at: number; jobs?: AlfredHomeJob[]; needs: AlfredHomeNeed[]; finished: AlfredHomeWork[]; running: AlfredHomeWork[]; watches: AlfredHomeWatch[]; actions: AlfredHomeAction[] };
+export type AlfredHome = { at: number; jobs?: AlfredHomeJob[]; activity?: { needsYou: number; text: string }; needs: AlfredHomeNeed[]; finished: AlfredHomeWork[]; running: AlfredHomeWork[]; watches: AlfredHomeWatch[]; actions: AlfredHomeAction[] };
 export type ToolClass = "read" | "write" | "send" | "spend";
 /** Dot's four rule choices: do it without asking, only when I say so, ask first, hand it to me. */
 export type ActionMode = "auto" | "onRequest" | "ask" | "handOff";
