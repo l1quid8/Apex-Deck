@@ -177,10 +177,30 @@ fn stopping_a_single_delegated_worker_does_not_cancel_other_replies() {
         .host
         .stop_worker_in_attempt(thread, &task.id, &attempt.run_id, "maya")
         .is_err());
+    let handle = f.host.handle(thread).unwrap();
+    f.host.room_event(
+        thread,
+        RoomEvent::WorkStep {
+            id: ParticipantId::new("hung"),
+            step: apex_core::work_steps::WorkStep {
+                key: "build".into(),
+                parent: None,
+                kind: apex_core::work_steps::StepKind::Command,
+                label: "build".into(),
+                folder: None,
+                detail: String::new(),
+                output: None,
+                status: apex_core::work_steps::StepStatus::Running,
+                exit_code: None,
+                duration_ms: None,
+                output_cut: false,
+            },
+        },
+    );
+    assert!(handle.worker_activity().1);
     f.host
         .stop_worker_in_attempt(thread, &task.id, &attempt.run_id, "hung")
         .unwrap();
-    let handle = f.host.handle(thread).unwrap();
     let deadline = std::time::Instant::now() + TASK_WAIT;
     while handle
         .runtime
@@ -189,6 +209,10 @@ fn stopping_a_single_delegated_worker_does_not_cancel_other_replies() {
         assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    assert!(
+        !handle.worker_activity().1,
+        "stopped command cannot extend its sibling's watchdog"
+    );
     assert!(handle
         .runtime
         .participant_slot_busy(&ParticipantId::new("second")));
