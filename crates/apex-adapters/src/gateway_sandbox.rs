@@ -258,7 +258,8 @@ impl Isolation {
     pub(crate) fn restage_agy(&self) -> Result<(), ParticipantError> {
         const TOKEN: &str = ".gemini/antigravity-cli/antigravity-oauth-token";
         let Some(home) = std::env::var_os("APEX_GATEWAY_AGY_HOME").or_else(|| std::env::var_os("HOME")) else { return Ok(()) };
-        self.copy_auth(&PathBuf::from(home).join(TOKEN), &format!("home/{TOKEN}"))
+        // The turn is under way, so stop it only when the sign-in is about to run out.
+        self.copy_auth_lasting(&PathBuf::from(home).join(TOKEN), &format!("home/{TOKEN}"), OWN_AGY_SPARE_SECONDS)
     }
 
     pub(crate) fn with_computer(mut self, relay: Option<PathBuf>) -> Self {
@@ -440,6 +441,14 @@ impl Isolation {
     }
 
     fn copy_auth(&self, source: &Path, relative: &str) -> Result<(), ParticipantError> {
+        // The gateway's own login is renewed ahead of time. The person's is renewed by `agy` itself, in its
+        // last five minutes, so asking for more would refuse replies for part of every hour.
+        let spare = if std::env::var_os("APEX_GATEWAY_AGY_HOME").is_some() {1200} else {OWN_AGY_SPARE_SECONDS};
+        self.copy_auth_lasting(source, relative, spare)
+    }
+
+    /// `agy_spare` is how long an Antigravity sign-in must still last.
+    fn copy_auth_lasting(&self, source: &Path, relative: &str, agy_spare: u64) -> Result<(), ParticipantError> {
         let mut bytes = match std::fs::read(source) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -447,10 +456,7 @@ impl Isolation {
         };
         if relative == "home/.gemini/antigravity-cli/antigravity-oauth-token" {
             let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_|failed("cannot verify credential lifetime"))?.as_secs();
-            // The gateway's own login is renewed ahead of time. The person's is renewed by `agy` itself, in its
-            // last five minutes, so asking for more would refuse replies for part of every hour.
-            let spare=if std::env::var_os("APEX_GATEWAY_AGY_HOME").is_some() {1200} else {OWN_AGY_SPARE_SECONDS};
-            bytes=antigravity_auth_document(&bytes,now,spare)?;
+            bytes=antigravity_auth_document(&bytes,now,agy_spare)?;
         }
         if relative == "home/.codex/auth.json" {
             let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_|failed("cannot verify Codex credential lifetime"))?.as_secs();
