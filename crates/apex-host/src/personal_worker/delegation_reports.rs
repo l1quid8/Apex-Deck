@@ -104,7 +104,7 @@ impl Host {
                 let system=context::consolidate_prompt(&snapshot,&question,&reports,now());
                 let bytes=system.len();
                 if self.personal_model_event_admission(&snapshot.id,&event.id,&profile)? {
-                    if let Ok(out)=(tools.reason)(profile.clone(),read_only_request(system),vec![]).await {
+                    if let Ok(out)=self.personal_reason(tools, &snapshot.id, &profile, read_only_request(system), vec![]).await {
                         let reply=parse_reply(&out.text).reply;
                         if !reply.trim().is_empty() {text=reply.trim().chars().take(4000).collect();}
                         charge=Some(cost_entry("summary",&out,bytes,endpoint(&profile),now()));

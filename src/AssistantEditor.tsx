@@ -235,6 +235,7 @@ function AssistantCreator({backend,profiles,disabledProviders=[],lane,hostId,pro
  if(original) return <div className="assistant-editor assistant-editor-settings">
   <div className="assistant-settings-main" hidden={settingsView!==null}>
   <section className="assistant-settings-section"><h3>General</h3>
+   {!lane?.workerHealth && <p className="assistant-control-note">{machineName??lane?.hostName??hostId} · {lane?.offline ? 'Offline' : 'Update Deck on this machine to see background worker status.'}</p>}
    <div className="assistant-general-row"><Avatar seed={appearance.seed} color={appearance.color} size="lg" image={appearance.kind==='image'?appearance.image:undefined} assistant={original?ref:undefined} avatarApi={api} draftImage={draftImage}/><label className="assistant-setting-row"><span>Name</span><input aria-label="Assistant name" value={name} maxLength={64} placeholder="Choose a name" autoComplete="off" onChange={e=>setName(e.target.value)}/></label></div>
    <details className="assistant-avatar-details"><summary>Change avatar</summary><AssistantAvatarEditor key={avatarEpoch} owner={owner} api={api} appearance={appearance} onAppearanceChange={next=>setAppearance(before=>({...before,...next}))} onApply={setAvatar} disabled={busy||lane?.offline} pixelControls={<HexColorPicker label="Avatar color" value={appearance.color} presets={AGENT_COLORS} onChange={color=>setAppearance(before=>({...before,color}))} onValidityChange={setHexValid}/>}/></details>
   </section>
