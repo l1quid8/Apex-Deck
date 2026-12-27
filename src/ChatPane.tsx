@@ -175,6 +175,7 @@ import { saveTldr, splitTldr, tldrFor, wiggle, withTldr } from "./tldr";
 import { applyReadingPlace, cardsOutOfView, firstUnseen, isAtBottom, nestedScrollTakesWheelUp, stillFollowing, newPill, owners, placeToRestore, readReadingPlace, seenList, seenMark, unseenCount, waitingLine, type CardBox, type ReadingPlace } from "./transcriptPlace";
 import { exampleRows, recipientName, pickLead, namedIn, keptNames, hasMention, asksOnlyNewCopyOf } from "./recipients";
 import { askerOf, hopNotice, letLabel, liveActions, retryFor, stillHere, type NoticeAction } from "./noticeActions";
+import { FEEDBACK_NOTICE_MS, appendInlineNotice, earliestInlineNotice, expireInlineNotices, removeInlineNotice } from "./feedbackNotice";
 import { parseComposer, parseQueueEdit, postable, type Command } from "./commands";
 import type {
   Access,
@@ -358,12 +359,12 @@ interface Props {
   onOpenTerminal?: (command: string) => void;
 }
 
-/** A line in the transcript from the app. `action` adds Try again or Let them answer. */
-type Notice = { key: number; text: string; tone: "info" | "error"; action?: NoticeAction; source?: "room-load" | "mount" };
+/** A line from the app, shown below the agent picker and auto-dismissed by default. `action` adds Try again, Let them answer, or Undo. */
+type Notice = { key: number; text: string; tone: "info" | "error"; action?: NoticeAction; source?: "room-load" | "mount"; at?: number };
 /** Where `/compact` cut in: the models see `summary` instead of the messages above it. */
 type Summary = { by: string | null; summary: string; upto: number };
-/** An agent's context has just dropped to the low mark; shown once under its reply. */
-type LowContext = { key: number; id: string; left: number };
+/** An agent's context has just dropped to the low mark; shown below the agent picker. */
+type LowContext = { key: number; id: string; left: number; at?: number };
 type Entry =
   | { kind: "message"; message: Message }
   | { kind: "notice"; notice: Notice }
@@ -1265,7 +1266,25 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   const messageNumbers = useRef(messageDedup(logMessageCollision(`chat ${pane.id}`))).current;
 
   const notify = useCallback((message: string, tone: Notice["tone"] = "info", action?: NoticeAction, source?: Notice["source"]) =>
-    setEntries((list) => [...list, { kind: "notice", notice: { key: noticeKey.current++, text: message, tone, ...(source ? { source } : {}), ...(action ? { action } : {}) } }]), []);
+    setEntries((list) => appendInlineNotice(list, { kind: "notice", notice: { key: noticeKey.current++, text: message, tone, at: Date.now(), ...(source ? { source } : {}), ...(action ? { action } : {}) } })), []);
+
+  const dismissInlineNotice = useCallback((key: number) => {
+    setEntries((list) => removeInlineNotice(list, key));
+  }, []);
+
+  const inlineNoticeEntries = useMemo(
+    () => entries.filter((entry): entry is Extract<Entry, { kind: "notice" | "low" }> => entry.kind === "notice" || entry.kind === "low"),
+    [entries],
+  );
+  const nextInlineNotice = earliestInlineNotice(inlineNoticeEntries);
+  useEffect(() => {
+    if (!nextInlineNotice) return;
+    const delay = Math.max(0, nextInlineNotice.at + FEEDBACK_NOTICE_MS - Date.now());
+    const timer = setTimeout(() => {
+      setEntries((list) => expireInlineNotices(list, nextInlineNotice.key, Date.now()));
+    }, delay);
+    return () => clearTimeout(timer);
+  }, [nextInlineNotice?.key, nextInlineNotice?.at]);
 
   useEffect(() => {
     if (profileMode) return;
@@ -1372,8 +1391,8 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
             const left = pendingLow.current.get(id);
             pendingLow.current.delete(id);
             if (left !== undefined) {
-              const low: Entry = { kind: "low", low: { key: noticeKey.current++, id, left } };
-              setEntries((list) => [...list, { kind: "message", message: event.message }, low]);
+              const low: Entry = { kind: "low", low: { key: noticeKey.current++, id, left, at: Date.now() } };
+              setEntries((list) => appendInlineNotice([...list, { kind: "message", message: event.message }], low));
               break;
             }
           } else {
@@ -1454,7 +1473,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
           setAllowed(event.allowed);
           break;
         case "access_changed":
-          setAccessNotes((notes) => [...notes, { key: Date.now(), text: `${nameOf(event.id)}: Access changed to ${accessLabel(event.access)} at ${new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` }]);
+          setAccessNotes((notes) => [...notes, { key: Math.max(Date.now(), (notes.at(-1)?.key ?? 0) + 1), text: `${nameOf(event.id)}: Access changed to ${accessLabel(event.access)} at ${new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` }]);
           break;
         case "plan_changed":
           setPlanOn(event.on);
@@ -1508,7 +1527,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
           setEntries((list) => {
             const asker = askerOf(messagesOf(list), event.next, roster);
             const text = hopNotice(event.limit, asker && nameOf(asker), event.next.map(nameOf));
-            return [...list, { kind: "notice", notice: { key: noticeKey.current++, text, tone: "info", ...(action ? { action } : {}) } }];
+            return appendInlineNotice(list, { kind: "notice", notice: { key: noticeKey.current++, text, tone: "info", at: Date.now(), ...(action ? { action } : {}) } });
           });
           break;
         }
@@ -1628,7 +1647,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
         if (saved.compaction) transcript.splice(Math.min(saved.compaction.upto, transcript.length), 0, { kind: "summary", summary: { by: null, ...saved.compaction } });
         const restored = withCurationNotes(transcript, saved.curations ?? []);
         const mounted = state.mounts?.at(-1);
-        const mountNotice: Entry[] = mounted ? [{kind:"notice", notice:{key:noticeKey.current++, text:mounted.note ?? `Now working in ${mounted.to.split(/[\\/]/).filter(Boolean).at(-1)}.`, tone:"info", source:"mount"}}] : [];
+        const mountNotice: Entry[] = mounted ? [{kind:"notice", notice:{key:noticeKey.current++, text:mounted.note ?? `Now working in ${mounted.to.split(/[\\/]/).filter(Boolean).at(-1)}.`, tone:"info", source:"mount", at:Date.now()}}] : [];
         setEntries(old => [...restored, ...mountNotice, ...old.filter(e => e.kind === "notice" && e.notice.source !== "room-load" && e.notice.source !== "mount")]);
         // Open at "New since you looked" when replies came in after you last looked.
         const seen = seenList(saved.transcript);
@@ -2233,6 +2252,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
         if (usedActions.current.has(key)) return;
         usedActions.current.add(key);
         setUsedKeys(new Set(usedActions.current));
+        dismissInlineNotice(key);
         backend.roomAddParticipant(pane.id, action.config)
           .then(() => setParticipants((list) => list.some((p) => p.id === action.config.id) ? list : [...list, action.config]))
           .catch((error) => notify(`Could not bring ${action.config.display_name} back: ${String(error)}`, "error"));
@@ -2245,6 +2265,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
       if (usedActions.current.has(key)) return;
       usedActions.current.add(key);
       setUsedKeys(new Set(usedActions.current));
+      dismissInlineNotice(key);
       // Let them answer buys exactly one reply each; Try again keeps the room's round limit.
       turnQueue.turn(ids, action.kind === "let" ? 0 : null);
     }}>{label}</button>;
@@ -4439,7 +4460,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
       {artifacts.artifacts.length > 0 && <button key={artifactGlow || undefined} className={`ghost small${liveView ? " on" : ""}${artifactGlow ? " artifact-glow" : ""}`} aria-pressed={liveView !== null} aria-label={`Artifacts · ${artifacts.artifacts.length}${newArtifacts ? `, ${unseenArtifacts} new` : ""}`} title="Artifacts" onClick={toggleArtifacts}>
         <ArtifactsIcon /><span className="count-label">Artifacts · </span>{artifacts.artifacts.length}{newArtifacts && <span className="new-dot" aria-hidden="true" />}
       </button>}
-      {!profileMode && cwd && <GitChangesMenu key={`${pane.id}:${cwd}:${backend.host?.id ?? "local"}`} backend={backend} room={pane.id} cwd={cwd} active={focused} ready={ready} revision={changes.length + entries.length} request={gitMenuRequest} target={gitCardTarget} canOpen={true} onOpen={() => { if (latestGitSeq !== null) openGitCard(latestGitSeq, null); else openStandaloneGitCard(); }} onClose={closeGitCard} onWorktrees={onWorktrees} onChanged={() => { if (showChangesRef.current) loadDiff(); }} onReceipt={setReceiptSeq} branchActions={gitCardBranchActions(gitCardSeq, latestGitSeq)} onReview={() => { setTurnPaths(null); setFocusPath(null); details?.show("changes"); loadDiff(); }} />}
+      {!profileMode && cwd && <GitChangesMenu key={`${pane.id}:${cwd}:${backend.host?.id ?? "local"}`} backend={backend} room={pane.id} cwd={cwd} active={focused} ready={ready} revision={changes.length + messagesOf(entries).length} request={gitMenuRequest} target={gitCardTarget} canOpen={true} onOpen={() => { if (latestGitSeq !== null) openGitCard(latestGitSeq, null); else openStandaloneGitCard(); }} onClose={closeGitCard} onWorktrees={onWorktrees} onChanged={() => { if (showChangesRef.current) loadDiff(); }} onReceipt={setReceiptSeq} branchActions={gitCardBranchActions(gitCardSeq, latestGitSeq)} onReview={() => { setTurnPaths(null); setFocusPath(null); details?.show("changes"); loadDiff(); }} />}
     </div>
   );
   // The bots sit in their own row under the message box.
@@ -4527,7 +4548,32 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     </div>
   );
 
+  const inlineNotices = (inlineNoticeEntries.length > 0 || accessNotes.length > 0) ? (
+    <div className="composer-notices" data-dock-extra aria-label="Thread alerts">
+      {inlineNoticeEntries.map((entry) => entry.kind === "notice" ? (
+        <p key={`n${entry.notice.key}`} role={entry.notice.tone === "error" ? "alert" : "status"} className={`notice ${entry.notice.tone}${entry.notice.action ? " with-action" : ""}`}>
+          <span>{entry.notice.text}</span>
+          {entry.notice.action && noticeButton(entry.notice.key, entry.notice.action)}
+          <button type="button" className="notice-dismiss" aria-label="Dismiss alert" title="Dismiss" onClick={() => dismissInlineNotice(entry.notice.key)}>×</button>
+        </p>
+      ) : (
+        <p key={`l${entry.low.key}`} role="status" className="notice low-context">
+          <span>{agentName(entry.low.id)} is down to {entry.low.left}% context. Compacting summarizes earlier turns and refills it.</span>
+          <button type="button" className="ghost small" onClick={() => { dismissInlineNotice(entry.low.key); compactChat(); }} disabled={!canCompact}>Compact</button>
+          <button type="button" className="notice-dismiss" aria-label="Dismiss alert" title="Dismiss" onClick={() => dismissInlineNotice(entry.low.key)}>×</button>
+        </p>
+      ))}
+      {accessNotes.map((note) => (
+        <div key={`a${note.key}`} className="access-note muted" role="status">
+          <span>{note.text}</span>
+          <button type="button" className="notice-dismiss" aria-label="Dismiss alert" title="Dismiss" onClick={() => setAccessNotes((notes) => notes.filter((n) => n.key !== note.key))}>×</button>
+        </div>
+      ))}
+    </div>
+  ) : null;
+
   const landing = entries.length === 0 && Object.keys(drafts).length === 0;
+  const emptyTranscript = !entries.some((entry) => entry.kind !== "notice" && entry.kind !== "low") && Object.keys(drafts).length === 0;
 
   const threadTrigger = findTrigger(text, caret);
   const threadBlock = multiBlocked ? "Retry or discard the failed batch first. Your own draft is kept."
@@ -4611,7 +4657,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
         {parentThread && roomReady && onOpenThreadCitation && <ParentThreadLink parent={parentThread} seed={startedFrom} onQuote={onStartedFrom}
           onOpen={() => onOpenThreadCitation({ roomId: parentThread.id, messageRef: startedFrom?.parentId === parentThread.id ? originRef(startedFrom.branchOriginSeq) : null })} />}
         {subThreadLinks("sub-links-first", placedSubThreads?.first)}
-        {landing && (
+        {emptyTranscript && (
           <div className={`empty${quickAdd === "dock" ? " away" : ""}`}>
             <LandingTexture settings={landingTexture} visible={visible} />
             <div className="empty-copy">
@@ -4640,6 +4686,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
         )}
         {pane.fork && pane.fork.at === 0 && forkLine}
         {transcriptMounted.current && <StillWhileTyping typing={typing} now={shownWithMessages} draw={() => entries.flatMap((entry) => {
+          if (entry.kind === "notice" || entry.kind === "low") return [];
           const note = entry.kind === "message" ? runnerNote(entry.message, participants) : null;
           const renderEntry = () => {
             // The words that started a goal or loop are the person's own, so they read as theirs.
@@ -4652,17 +4699,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
               <RunnerNoteLine note={note} onReviewChanges={note.event !== "checked_in" && runner?.id === note.id && runner.changedPaths?.length && details ? reviewRunnerChanges : undefined} />
             </div>
           );
-            return entry.kind === "notice" ? (
-            <p key={`n${entry.notice.key}`} className={`notice ${entry.notice.tone}${entry.notice.action ? " with-action" : ""}`}>
-              <span>{entry.notice.text}</span>
-              {entry.notice.action && noticeButton(entry.notice.key, entry.notice.action)}
-            </p>
-          ) : entry.kind === "low" ? (
-            <p key={`l${entry.low.key}`} className="notice low-context">
-              <span>{agentName(entry.low.id)} is down to {entry.low.left}% context. Compacting summarizes earlier turns and refills it.</span>
-              <button className="ghost" onClick={compactChat} disabled={!canCompact}>Compact</button>
-            </p>
-          ) : entry.kind === "summary" ? (
+            return entry.kind === "summary" ? (
             <details key={`s${entry.summary.upto}`} className="compacted">
               <summary>
                 {entry.summary.by ? `Summarized by ${agentName(entry.summary.by)}` : "Summarized"} · the models see this instead of the messages above
@@ -4853,7 +4890,6 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
           </div>
         </div>}
         {runner && !runner.dismissed && <RunnerProgressLine key={`runner-line-${runner.id}`} snapshot={runner} hostNowOffsetMs={runnerHostOffset} nameOf={agentName} onOpenControls={onOpenRunnerControls && (() => onOpenRunnerControls(runner.kind))} />}
-        {accessNotes.map((note) => <div key={note.key} className="access-note muted" role="status">{note.text}</div>)}
         {transcriptMounted.current && planChipRun && <PlanChip key={planChipRun.request} run={planChipRun} onOpen={() => onOpenPlan?.(pane.id, planChipRun.request)} />}
         {hostHoldsEnabled && Object.entries(hostHolds).map(([id, hold]) => <Fragment key={id}>
           {hold.error && <div role="alert" className="access-note">{agentName(id)} · {hold.error}</div>}
@@ -4963,6 +4999,8 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
         />, artifactsHost.slot)}
       {!profileMode && !talkOnly && !(panel && !artifactsHost) && modDock.length > 0 && <ModDock panes={modDock} overlay={narrow} />}
       </div>}
+
+      {!profileMode && !composerMounted && inlineNotices}
 
       {!profileMode && composerMounted && renderComposer(<div data-bot-chip-style={chipParts.style ?? "classic"} data-room-ready={roomReady ? "" : undefined} className={`composer${tldr ? " tldr" : ""}${planOn ? " plan" : ""}`} ref={composer}
         onDragOver={(e) => { if (e.dataTransfer.types.includes("Files")) e.preventDefault(); }}
@@ -5136,6 +5174,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
         {unknownServers.length > 0 && <div className="server-error">{unknownServers.map(name => <u key={name}>!{name} </u>)} — unknown server, app or plugin</div>}
         {chatDelivery}
         {botChips}
+        {inlineNotices}
         </div>
       </div>)}
     </div>
