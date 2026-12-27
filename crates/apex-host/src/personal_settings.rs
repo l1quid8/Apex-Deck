@@ -304,10 +304,7 @@ impl crate::Host {
     /// On this machine: let a remote assistant run commands here, in one
     /// folder. The remote host's approval is necessary but not enough.
     pub fn personal_machine_allow(&self, assistant_id: &str, assistant_host_id: &str, folder: &str) -> Result<MachineAllow, String> {
-        let folder = match folder.trim().strip_prefix("~/") {
-            Some(rest) => std::path::PathBuf::from(std::env::var_os("HOME").ok_or("This machine has no home folder set.")?).join(rest),
-            None => std::path::PathBuf::from(folder.trim()),
-        };
+        let folder = crate::personal::expand_assistant_folder(folder, |name| std::env::var_os(name))?;
         if !folder.is_absolute() { return Err("The folder must be a full path on this machine.".into()); }
         std::fs::create_dir_all(&folder).map_err(|e| format!("Could not make the folder: {e}"))?;
         let folder = folder.canonicalize().map_err(|e| format!("Could not open the folder: {e}"))?.to_string_lossy().into_owned();

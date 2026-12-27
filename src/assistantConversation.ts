@@ -243,6 +243,11 @@ export function assistantConversationMessages(messages: readonly PersonalMessage
   return [...messages.flatMap(message => {
     if (message.taskId && hidden.has(message.taskId)) return [];
     if (message.kind === 'progress' && !byId.has(message.taskId ?? '')) return [];
+    if (message.kind === 'delegation_failed' && message.role === 'assistant' && message.eventId && !message.taskId &&
+      !message.legacy && !message.outside && !message.card &&
+      message.text === "I didn't start anything: no project is assigned to me yet. Assign one in Tasks first.") {
+      return [{ ...message, text:'I haven’t started yet. Assign me a project in my settings on your computer, then ask again.' }];
+    }
     if (!message.taskId || !executionLines.get(message.taskId)?.includes(message)) return [message];
     const replacement = projected.get(message.id);
     return replacement ? [replacement] : [];

@@ -1390,7 +1390,8 @@ impl Host {
             }
             match resolution {
                 Ok(crate::personal_handoff::HandoffResolution::Start{project,destination,brief,mode,sentence})=>{reply.reply=sentence;resolved=Some((project,destination,brief,mode));}
-                Ok(crate::personal_handoff::HandoffResolution::Reply(text))=>{handoff_failed=text.starts_with("I didn't start");reply.reply=text;}
+                Ok(crate::personal_handoff::HandoffResolution::Reply(text))=>reply.reply=text,
+                Ok(crate::personal_handoff::HandoffResolution::Refuse(text))=>{handoff_failed=true;reply.reply=text;}
                 Err(error)=>{handoff_failed=true;reply.reply=format!("I couldn't set that up: {error}");}
             }
             host_written=true;

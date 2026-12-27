@@ -55,13 +55,17 @@ export type PersonalAssistantsOptions = {
 export type PersonalAssistantSummary = {
   ref: AssistantRef; name: string; hostName: string; look?: AssistantLook; shared?: boolean;
   transferLocked?: boolean;
+  conversationOnly?: boolean;
   offline: boolean; revision: number; archivedAt?:number; lastSeen: number; legacy?: PersonalAssistantRecord["legacy"];
   paused: boolean; personalTasks: PersonalTask[]; taskManagerTodos?: PersonalTodo[]; schedules?: PersonalAssistantRecord["schedules"]; projects: AssistantProjectBinding[];
   /** Its service is this Mac's, so restarting that service stops its work. */
   onThisMac: boolean; events: NonNullable<PersonalAssistantRecord["events"]>;
 };
 type HostState = { routeHostId: string; hostId?: string; name: string; state: "ready" | "empty" | "offline" | "unsupported" | "error"; listedAfter?: number; problem?: string };
-type Row = { delivery?: boolean; ref: AssistantRef; routeHostId: string; route: Backend; assistant: PersonalAssistantRecord; epoch: number; written: number; lastSeen: number };
+function assistantCapabilities(route: Backend) {
+  return { delivery: route.supports?.(DELIVERY_CAPABILITY), chatWork: route.supports?.(CHAT_WORK_CAPABILITY) };
+}
+type Row = { delivery?: boolean; chatWork?: boolean; ref: AssistantRef; routeHostId: string; route: Backend; assistant: PersonalAssistantRecord; epoch: number; written: number; lastSeen: number };
 const selectionKey = "apex.personal-assistant.selection.v1";
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 
@@ -267,7 +271,7 @@ export class PersonalAssistantsCollection {
         || this.hosts.get(row.routeHostId)?.state === "offline" || this.hosts.get(row.routeHostId)?.state === "error" || this.hosts.get(row.routeHostId)?.state === "unsupported";
     } catch { return true; }
   }
-  private summary(row:Row):PersonalAssistantSummary { return {ref:{...row.ref},name:row.assistant.name,legacy:row.assistant.legacy,look:row.assistant.look,revision:row.assistant.revision,archivedAt:row.assistant.archivedAt,transferLocked:transferLocked(row.assistant),hostName:this.hosts.get(row.routeHostId)?.name??row.routeHostId,offline:this.offline(row),paused:!!row.assistant.paused,personalTasks:row.assistant.tasks,taskManagerTodos:row.assistant.taskManagerTodos,schedules:row.assistant.schedules,projects:row.assistant.projects??[],onThisMac:this.options.hosts.some(h=>h.id===row.routeHostId&&!h.remote),events:row.assistant.events??[],lastSeen:row.lastSeen}; }
+  private summary(row:Row):PersonalAssistantSummary { return {ref:{...row.ref},name:row.assistant.name,legacy:row.assistant.legacy,look:row.assistant.look,revision:row.assistant.revision,archivedAt:row.assistant.archivedAt,transferLocked:transferLocked(row.assistant),conversationOnly:!!row.chatWork && !!row.assistant.counters,hostName:this.hosts.get(row.routeHostId)?.name??row.routeHostId,offline:this.offline(row),paused:!!row.assistant.paused,personalTasks:row.assistant.tasks,taskManagerTodos:row.assistant.taskManagerTodos,schedules:row.assistant.schedules,projects:row.assistant.projects??[],onThisMac:this.options.hosts.some(h=>h.id===row.routeHostId&&!h.remote),events:row.assistant.events??[],lastSeen:row.lastSeen}; }
   private offlineTarget(owner: SharedOwner) {
     const { ref, routeId } = owner;
     if (this.stopped || !sameAssistant(this.selected, ref) || !sameAssistant(this.shared?.ref, ref)
@@ -436,7 +440,7 @@ export class PersonalAssistantsCollection {
           const rebound = old && (old.route !== route || old.routeHostId !== host.id || changedMove);
           const merged = newerAssistant(old?.assistant, assistant);
           const latest = changedMove && old?.assistant.revision === assistant.revision ? { ...merged, ownerTransfer: move } : merged;
-          this.rows.set(key, { ref, routeHostId: host.id, route, delivery: route.supports?.(DELIVERY_CAPABILITY), assistant: latest, epoch: !rebound && old ? old.epoch : ++this.clock, written: old?.written ?? 0, lastSeen: Date.now() });
+          this.rows.set(key, { ref, routeHostId: host.id, route, ...assistantCapabilities(route), assistant: latest, epoch: !rebound && old ? old.epoch : ++this.clock, written: old?.written ?? 0, lastSeen: Date.now() });
         }
         this.hosts.set(host.id, { routeHostId: host.id, hostId, name: host.name, state: list.length ? "ready" : "empty", listedAfter: started });
         if (!host.remote) this.localHostId = hostId;
@@ -962,7 +966,7 @@ export class PersonalAssistantsCollection {
     if (this.options.hostBackend(routeHostId) !== route || this.owner(route) !== hostId) throw new Error("The machine identity changed during creation. Refresh this machine before continuing.");
     this.validate(assistant, hostId);
     const ref = {hostId, assistantId:assistant.id}, key = assistantIdentityKey(ref);
-    this.rows.set(key, {ref,routeHostId,route,assistant,delivery:route.supports?.(DELIVERY_CAPABILITY),epoch:++this.clock,written:this.clock,lastSeen:Date.now()});
+    this.rows.set(key, {ref,routeHostId,route,assistant,...assistantCapabilities(route),epoch:++this.clock,written:this.clock,lastSeen:Date.now()});
     this.select(ref); return ref;
   };
   emptyLane = (): PersonalLane | null => {
@@ -977,7 +981,7 @@ export class PersonalAssistantsCollection {
         const assistant = await route.call<PersonalAssistantRecord>("personal_create", { name: "Assistant", folder: ASSISTANT_FOLDER, profile: ASSISTANT_PROFILE });
         this.validate(assistant, hostId);
         const ref = { hostId, assistantId: assistant.id }, key = assistantIdentityKey(ref);
-        this.rows.set(key, { ref, routeHostId: host.routeHostId, route, assistant, delivery: route.supports?.(DELIVERY_CAPABILITY), epoch: ++this.clock, written: this.clock, lastSeen: Date.now() });
+        this.rows.set(key, { ref, routeHostId: host.routeHostId, route, assistant, ...assistantCapabilities(route), epoch: ++this.clock, written: this.clock, lastSeen: Date.now() });
         this.select(ref);
       } };
   };

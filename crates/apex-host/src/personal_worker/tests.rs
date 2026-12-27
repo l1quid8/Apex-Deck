@@ -2405,6 +2405,23 @@ fn a_bad_delegation_is_counted_and_the_rest_of_the_reply_survives() {
 }
 
 #[tokio::test]
+async fn handoff_without_a_project_is_a_refusal_not_a_question() {
+    let f = Fixture::new();
+    let fake = Fake::new(true);
+    fake.say(r#"{"reply":"I started the job.","handoffDraft":{"brief":"Fix login"}}"#);
+    let sent = f.host.personal_send(&f.id, "no-project", "Delegate the login fix").unwrap();
+    f.drain(&fake.tools()).await;
+    let assistant = f.get();
+    let replies: Vec<_> = assistant.messages.iter()
+        .filter(|m| m.event_id.as_deref() == Some(sent.event_id.as_str()) && m.role == "assistant")
+        .map(|m| (m.kind.as_str(), m.text.as_str()))
+        .collect();
+    assert_eq!(replies, [("delegation_failed", "I haven’t started yet. Assign me a project in my settings on your computer, then ask again.")]);
+    assert!(assistant.pending_handoffs.is_empty());
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_bad_delegation_gets_one_plain_failure_instead_of_raw_json() {
     let f=Fixture::new();f.project_chat(crate::personal_workspace::ProjectTools::Ask);
     let fake=Fake::new(true);
@@ -2415,7 +2432,7 @@ async fn a_bad_delegation_gets_one_plain_failure_instead_of_raw_json() {
     assert!(!a.messages.iter().any(|m|m.text.contains("\"delegations\"")||m.text=="…"),"{:?}",a.messages.iter().map(|m|&m.text).collect::<Vec<_>>());
     // The unreadable job doesn't fail the request: Alfred asks the one thing
     // your words didn't say, in a sentence.
-    assert!(a.messages.iter().any(|m|m.role=="assistant"&&m.text=="New thread, or add it to Checkout fix?"),"{:?}",a.messages.iter().map(|m|&m.text).collect::<Vec<_>>());
+    assert!(a.messages.iter().any(|m|m.role=="assistant"&&m.kind=="chat"&&m.text=="New thread, or add it to Checkout fix?"),"{:?}",a.messages.iter().map(|m|&m.text).collect::<Vec<_>>());
     assert_eq!(a.pending_handoffs.len(),1);
     assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
 }

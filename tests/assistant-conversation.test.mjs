@@ -7,6 +7,21 @@ const task = { id:'task', goal:'Rename this chat', status:'done', completionCrit
 const result = { id:'result', role:'assistant', kind:'result', text:'room.rename exited with 0.', at:9, taskId:'task' };
 const update = { id:'update', role:'system', kind:'update', text:'Running without asking.', at:3, taskId:'task' };
 
+test('only the old host no-project refusal directs the user to current settings in retained chat', () => {
+  const text = "I didn't start anything: no project is assigned to me yet. Assign one in Tasks first.";
+  const refusal = { id:'m', eventId:'e', role:'assistant', kind:'delegation_failed', text, at:4 };
+  const show = message => retainedConversationMessages({ hostId:'h', id:'a', messages:[message] });
+  assert.deepEqual(show(refusal), [{ ...refusal, text:'I haven’t started yet. Assign me a project in my settings on your computer, then ask again.' }]);
+  assert.equal(refusal.text, text);
+  for (const change of [
+    { role:'human' }, { kind:'chat' }, { outside:'report' }, { legacy:{} }, { card:{} },
+    { eventId:undefined }, { taskId:'other' }, { text:text + ' More.' },
+  ]) {
+    const message = { ...refusal, ...change };
+    assert.deepEqual(show(message), [message]);
+  }
+});
+
 test('native outcomes use verified operation metadata instead of executing receipts or restating an unproved goal', () => {
   const cases = [
     ['room.create',['thread','created-id','Planning'],'Created the chat “Planning”.'],

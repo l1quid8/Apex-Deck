@@ -2745,19 +2745,20 @@ export function App() {
   const personal = assistants.pendingLane() ?? (assistants.selected ? assistants.lane(assistants.selected) : assistants.emptyLane());
   const taskRouteStatus = (id: string) => { try { return hostBackend(id).host?.connection.get().status; } catch { return undefined; } };
   const workspaceTaskProblems = Object.entries(assistantTaskErrors).filter(([id]) => workspaces.some(workspace => workspace.id === id && !workspace.hidden)).map(([id, error]) => `${workspaces.find(workspace => workspace.id === id)?.name ?? id}: ${error}`);
-  const workspacePersonalSources = assistants.assistants.flatMap(summary => {
+  const workspaceAssistantSources = assistants.assistants.flatMap(summary => {
     const lane = assistants.lane(summary.ref);
     const host = assistants.hosts.find(host => host.hostId === summary.ref.hostId);
-    return lane?.assistant ? [{assistant:summary.ref,name:summary.name,hostName:summary.hostName,tasks:lane.assistant.tasks,todos:lane.assistant.taskManagerTodos,schedules:lane.assistant.schedules,revision:lane.assistant.revision,offline:summary.offline,observedAt:summary.lastSeen,routeHostId:host?.routeHostId}] : [];
+    return lane?.assistant ? [{
+      assistant: summary.ref, name: summary.name, hostName: summary.hostName, conversationOnly: summary.conversationOnly,
+      tasks: lane.assistant.tasks, todos: lane.assistant.taskManagerTodos, schedules: lane.assistant.schedules,
+      revision: lane.assistant.revision, offline: summary.offline, observedAt: summary.lastSeen, routeHostId: host?.routeHostId,
+    }] : [];
   });
+  const workspacePersonalSources = workspaceAssistantSources.map(source => source.conversationOnly ? { ...source, tasks: [] } : source);
   const workspaceDelegationTargets = assistants.assistants.flatMap(summary => (assistants.lane(summary.ref)?.assistant?.projects ?? []).filter(binding => binding.tools !== 'off').map(binding => ({assistant:summary.ref,project:binding.project,name:workspaces.find(workspace => workspace.id === binding.project.workspaceId)?.name ?? binding.project.cwd})));
   let workspaceTaskRows: WorkspaceTaskRow[] = [];
   try {
-    workspaceTaskRows = collectWorkspaceTasks(assistants.assistants.flatMap(summary => {
-      const lane = assistants.lane(summary.ref);
-      const host = assistants.hosts.find(host => host.hostId === summary.ref.hostId);
-      return lane?.assistant ? [{ assistant: summary.ref, name: summary.name, hostName: summary.hostName, tasks: lane.assistant.tasks, todos: lane.assistant.taskManagerTodos, schedules: lane.assistant.schedules, revision: lane.assistant.revision, offline: summary.offline, observedAt: summary.lastSeen, routeHostId: host?.routeHostId }] : [];
-    }), Object.values(currentAssistantRegistry.owners).flatMap(entry => entry.snapshot ? [{
+    workspaceTaskRows = collectWorkspaceTasks(workspaceAssistantSources, Object.values(currentAssistantRegistry.owners).flatMap(entry => entry.snapshot ? [{
       project: entry.snapshot.project ?? { hostId: entry.authenticatedHostId ?? entry.owner.hostId, workspaceId: entry.owner.workspaceId, cwd: entry.owner.cwd }, owner: entry.owner, authenticatedHostId: entry.authenticatedHostId,
       name: workspaces.find(workspace => workspace.id === entry.owner.workspaceId)?.name ?? entry.owner.workspaceId, hostName: entry.owner.hostId === 'local' ? LOCAL_HOST_NAME : hostNameFor(entry.owner.hostId),
       snapshot: entry.snapshot, offline: offlineHost(entry.owner.hostId) || !!assistantTaskErrors[entry.owner.workspaceId] || !workspaceTaskHostMatches({ verifiedHostId: entry.snapshot.project?.hostId ?? entry.authenticatedHostId ?? null }, taskRouteStatus(entry.owner.hostId)), observedAt: entry.observedAt ?? 0,

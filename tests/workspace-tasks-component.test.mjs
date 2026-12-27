@@ -48,6 +48,34 @@ test('quick add sends authoritative todo payload without lifecycle-unsupported r
  const handoff=calls.find(call=>call.command==='personal_send');assert.equal(handoff.args.text,'research milk');assert.equal(typeof handoff.args.requestId,'string');assert.equal(handoff.args.expectedRevision,undefined);
  assert.ok(!elements(view.render()).some(node=>node.props?.role==='alert'));
 });
+test('a workspace handoff into Alfred chat leaves a receipt instead of a personal task row', async()=>{
+ const record={id:'asst',hostId:'host',revision:8,tasks:[{id:'worker',status:'needsYou',goal:'Private request',updatedAt:5}],taskManagerTodos:[]};
+ const backend={supports:()=>true,host:{connection:{get:()=>({status:{kind:'connected',hostId:'host'}})}},call:async command=>command==='personal_get'?record:{eventId:'e'}};
+ const view=harness({rows:[],personalSources:[{assistant:{hostId:'host',assistantId:'asst'},conversationOnly:true,name:'Alfred',revision:7,tasks:[],offline:false,observedAt:100,routeHostId:'local'}],backendForRow:()=>backend});
+ const input=()=>elements(view.render()).find(node=>node.props?.['aria-label']==='Add a to-do or hand off a task');
+ input().props.onChange({target:{value:'@alfred research milk'}});
+ elements(view.render()).find(node=>node.type==='form').props.onSubmit({preventDefault(){}});
+ await settle();
+ const rendered=elements(view.render());
+ assert.ok(rendered.some(node=>node.props?.role==='status' && /Sent to Alfred.*conversation/.test(node.props.children)));
+ assert.ok(!rendered.some(node=>node.props?.children==='Private request'));
+ input().props.onChange({target:{value:'Next'}});
+ assert.ok(!elements(view.render()).some(node=>node.props?.role==='status' && /Sent to Alfred/.test(node.props.children)));
+});
+
+test('a paired conversation keeps the unsent quick-add text and points to the exact chat', async()=>{
+ const calls=[];
+ const backend={supports:()=>true,host:{connection:{get:()=>({status:{kind:'connected',hostId:'host'}})}},call:async command=>calls.push(command)};
+ const view=harness({rows:[],personalSources:[{assistant:{hostId:'host',assistantId:'asst'},conversationOnly:true,name:'Alfred',hostName:'Office',revision:7,tasks:[],offline:false,observedAt:100,routeHostId:'paired'}],backendForRow:()=>backend});
+ const input=()=>elements(view.render()).find(node=>node.props?.['aria-label']==='Add a to-do or hand off a task');
+ input().props.onChange({target:{value:'@alfred research milk'}});
+ elements(view.render()).find(node=>node.type==='form').props.onSubmit({preventDefault(){}});
+ await settle();
+ assert.deepEqual(calls,[]);
+ assert.equal(input().props.value,'@alfred research milk');
+ assert.ok(elements(view.render()).some(node=>node.props?.role==='alert' && /conversation with Alfred on Office/.test(node.props.children)));
+});
+
 test('delete confirmation captures exact rows, focuses Cancel and keeps Clear finished hidden during search',()=>{
  const target={...row,key:'complete',status:'done',group:'done',offline:false,verifiedHostId:'host',routeHostId:'local'};
  const view=harness({rows:[target],backendForRow:()=>({supports:()=>true}),renderDetail:()=>null});

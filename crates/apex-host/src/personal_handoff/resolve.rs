@@ -22,8 +22,8 @@ pub(crate) struct Proposal {
 pub(crate) enum HandoffResolution {
     /// Admit now through ordinary delegation admission.
     Start { project: ProjectRef, destination: TaskDestination, brief: String, mode: TaskMode, sentence: String },
-    /// A draft was saved (question or plan) or nothing starts; this is Alfred's reply.
     Reply(String),
+    Refuse(String),
 }
 
 /// What `settle` decided for a draft.
@@ -176,6 +176,7 @@ impl crate::Host {
                 let held = self.personal_get(&assistant.id)?.pending_handoffs.iter().any(|d| d.source_event_id == event_id);
                 Ok(held.then_some(reply))
             }
+            HandoffResolution::Refuse(_) => Ok(None),
             // Unreachable: a held job always waits for Start.
             HandoffResolution::Start { .. } => Ok(None),
         }
@@ -184,14 +185,14 @@ impl crate::Host {
     fn resolve_handoff(&self, assistant: &PersonalAssistant, event_id: &str, proposal: Option<Proposal>, seen_outside: bool, hold: bool) -> Result<HandoffResolution, String> {
         let (text, focused) = match Self::handoff_human_text(assistant, event_id) {
             Ok(found) => found,
-            Err(why) => return Ok(HandoffResolution::Reply(format!("I didn't start anything. {why}"))),
+            Err(why) => return Ok(HandoffResolution::Refuse(format!("I didn't start anything. {why}"))),
         };
         if assistant.paused || assistant.archived_at.is_some() {
-            return Ok(HandoffResolution::Reply("I didn't start anything: I'm paused.".into()));
+            return Ok(HandoffResolution::Refuse("I didn't start anything: I'm paused.".into()));
         }
         let work = intent::requests_work(&text);
         if !work && (seen_outside || proposal.is_none() || intent::clearly_not_work(&text)) {
-            return Ok(HandoffResolution::Reply("I didn't start anything. Tell me what to start, and who should do it.".into()));
+            return Ok(HandoffResolution::Refuse("I didn't start anything. Tell me what to start, and who should do it.".into()));
         }
         // Alfred's own fields count only with no outside text in context, and
         // a request that wasn't clearly for work always waits for Start.
@@ -283,7 +284,7 @@ impl crate::Host {
                 })?;
                 Ok(HandoffResolution::Reply(reply))
             }
-            Settled::Refuse(why) => Ok(HandoffResolution::Reply(why)),
+            Settled::Refuse(why) => Ok(HandoffResolution::Refuse(why)),
         }
     }
 

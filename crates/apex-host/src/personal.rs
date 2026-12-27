@@ -1346,6 +1346,21 @@ pub struct CreateInput {
     #[serde(default)] pub avatar_asset_id: Option<String>,
 }
 
+pub(crate) fn expand_assistant_folder(
+    input: &str,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<std::path::PathBuf, String> {
+    let path = input.trim();
+    let Some(rest) = path.strip_prefix("~/") else {
+        return Ok(path.into());
+    };
+    let home = ["HOME", "USERPROFILE"]
+        .into_iter()
+        .find_map(|name| env(name).filter(|value| !value.to_string_lossy().trim().is_empty()))
+        .ok_or("This machine has no home folder set.")?;
+    Ok(std::path::PathBuf::from(home).join(rest))
+}
+
 pub(crate) struct DeliveryWindow {
     pub expected_host_id: String,
     pub after_event: u64,
@@ -1494,10 +1509,7 @@ impl crate::Host {
         if input.style.len() > 2_000 {
             return Err("That style is too long.".into());
         }
-        let folder = match input.folder.trim().strip_prefix("~/") {
-            Some(rest) => std::path::PathBuf::from(std::env::var_os("HOME").ok_or("This machine has no home folder set.")?).join(rest),
-            None => std::path::PathBuf::from(input.folder.trim()),
-        };
+        let folder = expand_assistant_folder(&input.folder, |name| std::env::var_os(name))?;
         let folder = folder.as_path();
         if !folder.is_absolute() {
             return Err("The assistant's folder must be a full path on this machine.".into());
@@ -1693,6 +1705,36 @@ impl crate::Host {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn assistant_folder_uses_userprofile_when_home_is_missing_or_blank() {
+        let profile = if cfg!(windows) { r"C:\Users\Deck User" } else { "/Users/Deck User" };
+        let home = std::path::Path::new(profile).join("custom home");
+        let expand = |home: Option<&str>, profile: Option<&str>| {
+            expand_assistant_folder("~/apex-assistant", |key| match key {
+                "HOME" => home.map(Into::into),
+                "USERPROFILE" => profile.map(Into::into),
+                _ => None,
+            })
+        };
+        for missing in [None, Some(""), Some("  ")] {
+            let path = expand(missing, Some(profile)).unwrap();
+            assert!(path.is_absolute());
+            assert_eq!(path, std::path::Path::new(profile).join("apex-assistant"));
+        }
+        assert_eq!(expand(home.to_str(), Some(profile)).unwrap(), home.join("apex-assistant"));
+        assert!(expand(None, None).is_err());
+        assert!(expand(Some(""), Some(" ")).is_err());
+    }
+
+    #[test]
+    fn assistant_folder_leaves_explicit_paths_to_the_existing_absolute_path_check() {
+        let path = if cfg!(windows) { r"D:\Projects\My files" } else { "/Projects/My files" };
+        let resolve = |path: &str| expand_assistant_folder(path, |_| panic!("unexpected env lookup")).unwrap();
+        assert_eq!(resolve(path), std::path::Path::new(path));
+        assert!(!resolve("relative/folder").is_absolute());
+        assert!(!resolve(" ").is_absolute());
+    }
 
     #[test]
     fn human_event_retains_send_time_view_context() {
