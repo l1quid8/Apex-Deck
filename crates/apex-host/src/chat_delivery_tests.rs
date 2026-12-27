@@ -139,6 +139,7 @@ fn fence_is_durable_and_refuses_a_delayed_group_post() {
         assert!(result.unwrap_err().contains("moved to another machine"));
     });
     drop(host);
+    drop(runtime);
     std::fs::remove_dir_all(path).unwrap();
 }
 
@@ -159,6 +160,7 @@ fn duplicate_group_posts_including_bot_hops_never_run_twice() {
         assert_eq!(host.store.room("r").unwrap().unwrap().snapshot.transcript, before);
     });
     drop(host);
+    drop(runtime);
     std::fs::remove_dir_all(path).unwrap();
 }
 
@@ -191,13 +193,17 @@ fn running_post_owns_the_id_against_claims_and_concurrent_replays() {
         }).await.unwrap();
     });
     drop(host);
+    drop(runtime);
     std::fs::remove_dir_all(path).unwrap();
 }
 
-fn assert_recovered_boundary(runtime: &tokio::runtime::Runtime, saved: SavedRoom, expected_state: &str, reply_seqs: &[usize], suffix: &str) {
+fn assert_recovered_boundary(saved: SavedRoom, expected_state: &str, reply_seqs: &[usize], suffix: &str) {
     let path = std::env::temp_dir().join(format!("apex-chat-boundary-{suffix}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&path);
     Store::new(path.join("saved-chats-v1")).save_room("r", &saved).unwrap();
+    // A finished reply still saves a little after it. Stopping this runtime
+    // waits for that, or the cleanup below finds the folder not empty.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
     let recovered = Host::new(HostPaths { data: path.clone(), downloads: None }, runtime.handle().clone());
     // Startup recovery is already on disk, before any room has been opened.
     assert!(recovered.rooms.lock().unwrap().is_empty());
@@ -217,6 +223,7 @@ fn assert_recovered_boundary(runtime: &tokio::runtime::Runtime, saved: SavedRoom
         assert_eq!(retry.client_messages["retry-new-id"].state, apex_core::ClientMessageState::Done);
     });
     drop(recovered);
+    drop(runtime);
     std::fs::remove_dir_all(path).unwrap();
 }
 
@@ -253,15 +260,16 @@ fn restart_at_each_two_bot_durable_boundary_never_resumes_an_old_id() {
         assert_eq!(both.snapshot.client_messages["m"].state, apex_core::ClientMessageState::Running);
         (accepted, first, both)
     });
-    assert_recovered_boundary(&runtime, accepted, "interrupted", &[], "accepted");
-    assert_recovered_boundary(&runtime, first, "interrupted", &[1], "first");
-    assert_recovered_boundary(&runtime, both, "interrupted", &[1, 2], "both");
+    assert_recovered_boundary(accepted, "interrupted", &[], "accepted");
+    assert_recovered_boundary(first, "interrupted", &[1], "first");
+    assert_recovered_boundary(both, "interrupted", &[1, 2], "both");
     runtime.block_on(async {
         host.handle("r").unwrap().room.lock().await.finish_client_message("m");
         host.save_room("r").await.unwrap();
     });
-    assert_recovered_boundary(&runtime, host.store.room("r").unwrap().unwrap(), "done", &[1, 2], "done");
+    assert_recovered_boundary(host.store.room("r").unwrap().unwrap(), "done", &[1, 2], "done");
     drop(host);
+    drop(runtime);
     std::fs::remove_dir_all(path).unwrap();
 }
 
@@ -286,6 +294,7 @@ fn failed_claim_write_leaves_no_human_message_and_can_be_retried_once() {
         assert_eq!(host.store.room("r").unwrap().unwrap().snapshot.transcript.iter().filter(|message| matches!(message.speaker, apex_core::Speaker::Human)).count(), 1);
     });
     drop(host);
+    drop(runtime);
     std::fs::remove_dir_all(path).unwrap();
 }
 
@@ -396,6 +405,7 @@ fn import_refuses_phone_selected_credentials_and_resolves_target_profiles() {
         assert_eq!(repeated["room"], result["room"]);
     });
     drop(host);
+    drop(runtime);
     std::fs::remove_dir_all(path).unwrap();
 }
 
@@ -432,6 +442,7 @@ fn imported_profile_mapping_tracks_alias_reuse_without_catalog_access() {
         assert_eq!(recovered.chat_list().unwrap()["rooms"].as_array().unwrap().iter().find(|r| r["id"] == "imported").unwrap()["profiles"], json!({"x":"b","new-bot":"a"}));
     });
     drop(recovered);
+    drop(runtime);
     std::fs::remove_dir_all(path).unwrap();
 }
 
@@ -465,6 +476,7 @@ fn import_is_folderless_idempotent_and_merge_preserves_new_history() {
         assert!(host.store.room("different-id").unwrap().is_none());
     });
     drop(host);
+    drop(runtime);
     std::fs::remove_dir_all(path).unwrap();
 }
 
@@ -485,6 +497,7 @@ fn imported_chat_is_aged_by_its_history_instead_of_called_new() {
     assert!(timeless > 0, "an imported chat is never new: {timeless}");
     assert_eq!(row("dated")["updatedAt"], json!(1_600_000_500_000u64));
     drop(host);
+    drop(runtime);
     std::fs::remove_dir_all(path).unwrap();
 }
 
@@ -539,6 +552,7 @@ fn closed_handle_cannot_fence_or_post_after_reopening_the_same_room() {
         assert!(call(&host, json!({"command":"room_post","id":"r","text":"delayed","clientMessageId":"fence-before-close"})).await.unwrap_err().contains("moved to another machine"));
     });
     drop(host);
+    drop(runtime);
     std::fs::remove_dir_all(path).unwrap();
 }
 
@@ -567,6 +581,7 @@ fn close_waits_for_durable_finalization_after_core_execution_finishes() {
     assert_eq!(final_snapshot.client_messages["m"].state, apex_core::ClientMessageState::Done);
     assert_eq!(final_snapshot.client_messages["m"].reply_seqs, vec![1, 2]);
     drop(host);
+    drop(runtime);
     std::fs::remove_dir_all(path).unwrap();
 }
 
@@ -610,6 +625,7 @@ fn import_sanitizes_profiles_and_keeps_move_identity_across_metadata_failure() {
         assert_eq!(host.store.room("imported").unwrap().unwrap().snapshot.transcript, before);
     });
     drop(host);
+    drop(runtime);
     std::fs::remove_dir_all(path).unwrap();
 }
 
@@ -640,6 +656,7 @@ fn voice_requests_use_the_same_durable_ledger_and_retain_content_binding() {
         assert_eq!(host.store.room("r").unwrap().unwrap().snapshot.transcript, before);
     });
     drop(host);
+    drop(runtime);
     std::fs::remove_dir_all(path).unwrap();
 }
 
