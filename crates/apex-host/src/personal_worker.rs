@@ -2167,16 +2167,16 @@ fn finish_run(assistant: &mut PersonalAssistant, task_id: &str, op_id: &str, ope
             let printed = receipt.output_excerpt.trim_end();
             let body = if machine::service::known(&operation.tool) {
                 let note = if operation.tool == machine::service::SELECTION {
-                    "You shared the selected TextEdit text from your Mac. See Tasks for the excerpt."
-                } else { "The paired computer returned the requested file information. See Tasks for the excerpt." };
+                    "I received the text you selected in TextEdit on your Mac."
+                } else { "I received the file information from your paired computer." };
                 receipt.note = Some(note.into());
                 note.to_owned()
             } else if operation.tool == "document.read" {
                 "The document reader saved a text excerpt.".into()
             } else if operation.tool == "gmail.thread" {
-                "Read the email conversation. Its saved text is in Tasks.".into()
+                "I read the email conversation.".into()
             } else if operation.tool == "drive.metadata" {
-                "Read the Drive file details. They’re in Tasks.".into()
+                "I checked the Drive file details.".into()
             } else if sandbox_mail::known(&operation.tool) {
                 printed.to_owned()
             } else if printed.trim().is_empty() {

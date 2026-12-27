@@ -230,23 +230,29 @@ pub(crate) fn reconcile(a: &mut PersonalAssistant, at: u64) {
                 } else {
                     "I couldn't finish the summary."
                 };
-                let mut text = format!("{why} I won't repeat the call. Here are the saved results.");
-                for (i, step) in steps.iter().enumerate() {
+                let mut text = format!("{why} I won’t try again automatically.");
+                for step in &steps {
                     let result = step
                         .receipts
                         .last()
                         .filter(|r| r.phase == OpPhase::Verified)
-                        .map(|r| r.output_excerpt.as_str())
-                        .unwrap_or_default();
-                    text.push_str(&format!("\n\nStep {} · {:?}", i + 1, step.status));
-                    if result.trim().is_empty() {
-                        continue;
-                    }
-                    if step.operation.as_ref().is_some_and(|op| {
-                        connectors::scoped_read(&op.tool) || machine::service::known(&op.tool)
-                    }) {
-                        text.push_str(" · Saved text is available in Tasks.");
-                    } else {
+                        .map(|r| r.output_excerpt.as_str());
+                    let private_read = step.kind == TaskKind::ParallelRead
+                        || step.operation.as_ref().is_some_and(|op| {
+                            connectors::scoped_read(&op.tool) || machine::service::known(&op.tool)
+                        });
+                    let note = match (step.status, result) {
+                        (TaskStatus::Cancelled, _) => "Part of your request was cancelled.",
+                        (TaskStatus::Failed, _) => "I couldn’t finish part of your request.",
+                        (TaskStatus::Done, Some(value)) if value.trim().is_empty() => "That part finished without returning any text.",
+                        (TaskStatus::Done, Some(_)) if step.kind == TaskKind::ParallelRead => "I read the local file and kept its contents out of this reply.",
+                        (TaskStatus::Done, Some(_)) if private_read => "I finished reading it and kept the contents out of this reply.",
+                        (TaskStatus::Done, Some(_)) if step.kind == TaskKind::Helper => "Here’s the helper’s reply.",
+                        (TaskStatus::Done, Some(_)) => "Here’s what I saved.",
+                        _ => "I couldn’t verify the result.",
+                    };
+                    text.push_str(&format!("\n\n{note}"));
+                    if let Some(result) = result.filter(|s| !private_read && !s.trim().is_empty()) {
                         let excerpt = result.chars().take(250).collect::<String>();
                         text.push_str(&format!("\n\n    {}", excerpt.lines().collect::<Vec<_>>().join("\n    ")));
                     }
@@ -344,7 +350,7 @@ pub(super) fn publish(a: &mut PersonalAssistant, id: &str, reply: &str, at: u64)
     let missing = steps.iter().filter(|t| t.status != TaskStatus::Done).count();
     let source = goal.from_event.clone();
     let (status, text) = if reply.trim().is_empty() {
-        (TaskStatus::Failed, "I couldn't put the results into an answer. You can review each step in Tasks.".to_owned())
+        (TaskStatus::Failed, "I couldn’t summarize the results. Try asking me about one part of your request.".to_owned())
     } else if missing != 0 {
         (TaskStatus::Failed, format!("I couldn't complete {missing} of {} steps.\n\n{}", steps.len(), reply.trim()))
     } else {

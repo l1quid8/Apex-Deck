@@ -91,8 +91,12 @@ function verifiedOutcome(task: PersonalTask, receipt: PersonalReceipt): string {
   const operation = task.operation;
   const argv = operation?.argv ?? [];
   switch (operation?.tool) {
-    case 'machine.selection': return receipt.note || 'You shared the selected TextEdit text from your Mac.';
-    case 'machine.read': case 'machine.search': return receipt.note || 'The paired computer returned the requested file information.';
+    case 'machine.selection': case 'machine.read': case 'machine.search': {
+      const note = receipt.note?.replace(/ See Tasks for the excerpt\.$/, '');
+      return note || (operation.tool === 'machine.selection'
+        ? 'You shared the selected TextEdit text from your Mac.'
+        : 'The paired computer returned the requested file information.');
+    }
     case 'document.read': return 'I saved an excerpt from the document.';
     case 'gmail.thread': return 'I read the email conversation.';
     case 'drive.metadata': return 'I checked the Drive file details.';

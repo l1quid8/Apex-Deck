@@ -295,6 +295,7 @@ async fn scoped_reads_return_only_fresh_quoted_evidence_and_keep_untrusted_text_
         assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 1);
         let before = f.get();
         assert_eq!(before.tasks.len(), 2);
+        assert!(!before.messages.iter().any(|m| m.text.contains("in Tasks")));
         let goal = &before.tasks[1];
         assert_eq!(goal.kind, TaskKind::Goal);
         assert_eq!(goal.from_event, accepted.event_id);
@@ -386,7 +387,7 @@ async fn a_lost_document_summary_never_repeats_the_read_or_exposes_the_excerpt()
     assert_eq!(a.tasks[1].status, TaskStatus::Failed);
     assert_eq!(a.tasks[1].receipts.len(), 1);
     assert!(!a.messages.iter().any(|m| m.text.contains("Private text")));
-    assert!(a.messages.last().unwrap().text.contains("Saved text is available in Tasks."));
+    assert!(a.messages.last().unwrap().text.contains("kept the contents out of this reply"));
 }
 
 #[tokio::test]

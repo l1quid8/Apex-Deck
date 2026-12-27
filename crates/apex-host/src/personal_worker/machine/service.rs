@@ -653,7 +653,7 @@ pub struct MachineCopy {
 
 impl Host {
     pub(crate) fn personal_machine_copy(&self, endpoint: &str, input: MachineCopy) -> Result<MachineReply, String> {
-        const STALE: &str = "This read changed. Refresh Alfred and review the task again.";
+        const STALE: &str = "The file request changed. Check my latest message before sharing a copy.";
         if endpoint.is_empty() || self.local_host_id()? != input.expected_host_id {
             return Err(STALE.into());
         }

@@ -363,7 +363,7 @@ impl crate::Host {
             draft.missing = HandoffSlot::Project;
             let labels = choices.projects.iter().map(|(_, l)| l.clone()).take(4).collect::<Vec<_>>();
             if labels.is_empty() {
-                return Settled::Refuse("I didn't start anything: no project is assigned to me yet. Assign one in Tasks first.".into());
+                return Settled::Refuse("I haven’t started yet. Assign me a project in my settings on your computer, then ask again.".into());
             }
             return Settled::Wait(draft, format!("Which project: {}?", join_names(&labels, "or")));
         };

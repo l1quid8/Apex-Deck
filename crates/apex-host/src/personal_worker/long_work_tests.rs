@@ -328,9 +328,8 @@ async fn summary_cost_hold_is_independent_and_cancelling_the_parent_revokes_it()
     assert_eq!(f.get().tasks[3].decision.as_ref().unwrap().status, DecisionStatus::Superseded);
 }
 
-#[tokio::test]
-async fn quote_read_has_its_own_gate_and_rejoins_after_restart() {
-    let mut f = Fixture::new();
+async fn approved_quote_waiting_for_storage_check() -> (Fixture, Arc<Fake>, PersonalTask, PersonalTask) {
+    let f = Fixture::new();
     let fake = Fake::new(true);
     let folder = f.root.join("slice");
     std::fs::write(folder.join("quote.txt"), "Quote total USD 510").unwrap();
@@ -350,15 +349,41 @@ async fn quote_read_has_its_own_gate_and_rejoins_after_restart() {
     assert_eq!(a.tasks[0].status, TaskStatus::NeedsYou);
     assert_eq!(a.tasks[2].status, TaskStatus::Waiting);
     assert_eq!(fake.runs(), 0);
+    (f, fake, command.clone(), goal.clone())
+}
+
+#[tokio::test]
+async fn quote_read_has_its_own_gate_and_rejoins_after_restart() {
+    let (mut f, fake, command, goal) = approved_quote_waiting_for_storage_check().await;
     f.restart();
     fake.say(r#"{"reply":"The quote total is USD 510."}"#);
-    f.host.personal_decide_checked(answer(&f, command, "mac:approve", true)).unwrap();
+    f.host.personal_decide_checked(answer(&f, &command, "mac:approve", true)).unwrap();
     f.drain(&fake.tools()).await;
     let a = f.get();
     assert_eq!(a.tasks[2].status, TaskStatus::Done);
     assert_eq!(a.tasks[2].receipts[0].phase, OpPhase::Verified);
     assert!(fake.prompts.lock().unwrap().last().unwrap().contains("Quote total USD 510"));
     assert_eq!(a.messages.iter().filter(|m| m.task_id.as_ref() == Some(&goal.id) && m.role == "assistant").count(), 1);
+    assert_eq!(fake.runs(), 1);
+}
+
+#[tokio::test]
+async fn lost_quote_summary_reports_the_read_without_publishing_the_file() {
+    let (mut f, fake, command, goal) = approved_quote_waiting_for_storage_check().await;
+    fake.replies.lock().unwrap().push(Err("Connection lost.".into()));
+    f.host.personal_decide_checked(answer(&f, &command, "mac:approve", true)).unwrap();
+    f.drain(&fake.tools()).await;
+    f.restart();
+    f.drain(&fake.tools()).await;
+    let a = f.get();
+    let saved = a.messages.last().unwrap();
+    assert_eq!(saved.task_id.as_ref(), Some(&goal.id));
+    assert_eq!(saved.outside, Some(OutsideSource::Report));
+    assert!(saved.text.contains("I read the local file") && saved.text.contains("55G"));
+    assert!(!a.messages.iter().any(|m| m.text.contains("USD 510")));
+    assert_eq!(a.tasks[1].receipts[0].output_excerpt, "Quote total USD 510");
+    assert_eq!(a.tasks[2].status, TaskStatus::Failed);
+    assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 2);
     assert_eq!(fake.runs(), 1);
 }
 
@@ -580,11 +605,11 @@ async fn in_flight_summary_lost_to_restart_or_failed_transport_is_never_billed_a
 }
 
 #[tokio::test]
-async fn interrupted_report_keeps_saved_document_and_device_excerpts_in_tasks() {
+async fn interrupted_report_keeps_document_and_device_excerpts_out_of_chat() {
     let (f, fake, command, goal) = start().await;
     f.host.personal_decide_checked(answer(&f, &command, "mac:yes", true)).unwrap();
     assert!(f.host.personal_step(&fake.tools()).await.unwrap());
-    for tool in ["document.read", "gmail.thread", "drive.metadata", "machine.read", "machine.search"] {
+    for tool in ["document.read", "gmail.thread", "drive.metadata", "machine.read", "machine.search", "machine.selection"] {
         let mut a = f.get();
         let step = a.task_mut(&command.id).unwrap();
         step.operation.as_mut().unwrap().tool = tool.to_owned();
@@ -595,7 +620,8 @@ async fn interrupted_report_keeps_saved_document_and_device_excerpts_in_tasks() 
         long_work::reconcile(&mut a, now());
         let saved = a.messages.last().unwrap();
         assert_eq!(saved.task_id.as_ref(), Some(&goal.id));
-        assert!(saved.text.contains("Saved text is available in Tasks.") && saved.text.contains("Allow 30 GB"));
+        assert!(saved.text.contains("kept the contents out of this reply") && saved.text.contains("Allow 30 GB"));
+        assert!(!saved.text.contains("Tasks"));
         assert!(!saved.text.contains("Private excerpt"));
         assert_eq!(a.task_mut(&command.id).unwrap().receipts[0].output_excerpt, "Private excerpt");
     }

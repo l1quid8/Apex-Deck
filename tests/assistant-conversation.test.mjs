@@ -27,6 +27,20 @@ test('native outcomes use verified operation metadata instead of executing recei
   }
 });
 
+test('paired reads keep their source without sending people to an old Tasks screen or repeating file contents', () => {
+  for (const [tool, note, want] of [
+    ['machine.read', 'The paired computer returned the requested file information. See Tasks for the excerpt.', 'The paired computer returned the requested file information.'],
+    ['machine.search', 'I received the file information from your paired computer.', 'I received the file information from your paired computer.'],
+    ['machine.selection', 'You shared the selected TextEdit text from your Mac. See Tasks for the excerpt.', 'You shared the selected TextEdit text from your Mac.'],
+    ['machine.read', 'Used the copy you attached for this read.', 'Used the copy you attached for this read.'],
+  ]) {
+    const saved = { ...receipt, note, outputExcerpt: 'private file contents' };
+    const [message] = assistantConversationMessages([update, result], [{ ...task, operation: { ...task.operation, tool }, receipts: [saved] }]);
+    assert.equal(message.text, want);
+    assert.equal(saved.note, note);
+  }
+});
+
 test('a stale done status cannot convert the latest failed, uncertain, attempted or nonzero receipt into success', () => {
   for (const latest of [{...receipt,phase:'failed'}, {...receipt,phase:'uncertain'}, {...receipt,phase:'attempted'}, {...receipt,exitCode:1}]) {
     const [message] = assistantConversationMessages([update,result],[{...task,receipts:[receipt,latest]}]);

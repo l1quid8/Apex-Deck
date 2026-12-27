@@ -64,7 +64,7 @@ pub(crate) fn start_report(task:&AssistantTask,reason:&str) -> String {
     let title=task.destination.as_ref().and_then(|d|d.new_thread_title.as_deref()).map(str::trim).filter(|t|!t.is_empty()).map(str::to_owned)
         .unwrap_or_else(||task.original_request.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect());
     match task.status {
-        JobStatus::NeedsYou => format!("**{title}** needs you before it can start. {reason} Open the task to continue."),
+        JobStatus::NeedsYou => format!("**{title}** needs you before it can start. {reason} Once that’s resolved, ask me to try again."),
         JobStatus::Cancelled => format!("I didn't start **{title}**. {reason}"),
         JobStatus::Queued => format!("**{title}** can't start yet. {reason}"),
         _ => format!("I couldn't start **{title}**. {reason}"),
