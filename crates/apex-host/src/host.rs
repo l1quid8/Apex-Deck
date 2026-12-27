@@ -7088,8 +7088,17 @@ impl Host {
         &self,
         participant: &ParticipantId,
     ) -> Result<Vec<apex_adapters::ApiModel>, String> {
+        // A provider Deck knows, offered to an assistant without an agent for it.
+        if let Some((base_url, key)) = apex_adapters::known_apis::found(&participant.0) {
+            if key.is_some_and(|name| apex_adapters::keys::lookup(name).is_none()) {
+                return Err("This provider’s credential is missing on this host.".into());
+            }
+            return apex_adapters::list_models(base_url, key).await;
+        }
         let (base_url, api_key_env) = {
-            let saved = self.chat_saved_profiles()?;
+            let mut saved = self.chat_saved_profiles()?;
+            // An assistant keeps its own copy, which can outlast the agent it came from.
+            saved.extend(self.personal_list()?.into_iter().filter_map(|assistant| assistant.profile));
             let config = saved
                 .iter()
                 .find(|p| &p.id == participant)
@@ -20557,6 +20566,12 @@ done
             .block_on(host.agent_bot_models(&ParticipantId::new("nobody")))
             .unwrap_err()
             .contains("no saved agent"));
+        if apex_adapters::keys::lookup("GROQ_API_KEY").is_none() {
+            assert!(runtime
+                .block_on(host.agent_bot_models(&ParticipantId::new("assistant-provider-GROQ_API_KEY")))
+                .unwrap_err()
+                .contains("credential is missing"));
+        }
         let _ = std::fs::remove_dir_all(data);
     }
 

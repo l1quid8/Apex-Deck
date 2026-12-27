@@ -1,3 +1,4 @@
+import { SettingsSwitch } from "./SettingsSwitch";
 import { useEffect, useId, useState, useSyncExternalStore, type ChangeEvent, type ReactNode } from "react";
 import type { Backend } from "./backend";
 import { deckSkillCategory, searchDeckSkills, type DeckSkillCategory } from "./deckSkills";
@@ -87,10 +88,6 @@ function Library({ studio, state, messages, available, machine, phone }: { studi
   const visible = searchDeckSkills(query, state.skills).filter((skill) => category === "All" || deckSkillCategory(skill.id) === category);
   const busy = state.busy !== "";
   return <>
-    <p className="muted dsk-lead">
-      Guides an agent reads before it works. Pick them from <strong>Tools → Skills</strong>; each pick applies to that message only.
-      Skill folders in <code>~/.claude/skills</code> and <code>~/.codex/skills</code> are left untouched.
-    </p>
     {state.draft && <div className="dsk-resume">
       <span><strong>{state.draft.title || "Untitled skill"}</strong> <span className="dsk-pill warn">Draft · not saved</span></span>
       <button type="button" className="dsk-btn" onClick={() => studio.show("draft")}>Continue</button>
@@ -131,8 +128,8 @@ function Library({ studio, state, messages, available, machine, phone }: { studi
     {available && <div className="dsk-panel">
       <div className="dsk-panel-head"><h3>Preferences</h3></div>
       <label className="dsk-row">
-        <span className="dsk-row-copy"><strong>Let agents load skills themselves</strong><small>An agent can look up and read a skill that fits its work. Each one shows in its steps. A skill never gives an agent more access.</small></span>
-        <input type="checkbox" role="switch" checked={state.agentsLoad ?? false} disabled={state.agentsLoad === null || busy} onChange={(event) => void studio.setAgentsLoad(event.target.checked)} />
+        <span className="dsk-row-copy"><strong>Let agents load skills themselves</strong></span>
+        <SettingsSwitch label="Let agents load skills themselves" on={state.agentsLoad ?? false} disabled={state.agentsLoad === null || busy} onChange={(on) => void studio.setAgentsLoad(on)} />
       </label>
     </div>}
   </>;
@@ -206,7 +203,7 @@ function Creator({ studio, state, messages, writers, writer, onWriter, loading, 
       </ul>}
       {writers.length > 0
         ? <WriterSelect label="Written by" writers={writers} value={writer?.key ?? ""} onChange={onWriter} disabled={busy} />
-        : <p className="muted">{loading ? "Looking for your AIs…" : "Install or turn on an AI in Models & providers to have a draft written. You can still write one yourself."}</p>}
+        : <p className="muted">{loading ? "Looking for your AIs…" : "Install or turn on an AI in Settings → Providers to have a draft written. You can still write one yourself."}</p>}
       {state.draft?.dirty && <p className="muted">This replaces your current draft, “{state.draft.title || "Untitled"}”.</p>}
       <div className="dsk-foot">
         {state.busy === "draft"

@@ -10,7 +10,7 @@ test("worktree defaults and malformed settings are safe", () => {
   assert.equal(preferredFolder(readWorktrees(null), "/repo", "topic"), "~/.deck/worktrees/repo/topic");
   assert.equal(folderOverride(readWorktrees(null), "/repo", "topic", null), null);
   assert.equal(folderOverride(readWorktrees(null), "/repo", "topic", "/chosen"), "/chosen");
-  assert.ok(searchSettings("cleanup", CATALOG_ENTRIES).some(row => row.section === "worktrees"));
+  assert.ok(searchSettings("cleanup", CATALOG_ENTRIES).some(row => row.page === "worktrees"));
 });
 
 test("saved project roots override the machine root and preserve branch folders", () => {

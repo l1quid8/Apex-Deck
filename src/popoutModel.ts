@@ -47,9 +47,9 @@ export interface ChatBundle {
   landingTexture: LandingTextureSettings;
   thinkingIndicator: ThinkingIndicator;
   workingPhrases?: readonly string[];
-  /** Settings → General "Run buttons on code blocks". */
+  /** Settings → General "Run buttons on code". */
   codeRunButtons: boolean;
-  /** Settings → General "Name on replies". */
+  /** Settings → General "Name above replies". */
   replyNames: ReplyNames;
   /** Call look, pause and voices, so a popped thread's call matches the owner's. */
   voice?: VoiceSettings;

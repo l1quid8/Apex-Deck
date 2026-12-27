@@ -1,6 +1,6 @@
 // Which model the assistant uses, and how hard it thinks.
 import { useEffect, useState } from "react";
-import { assistantProviderProfile, assistantRuntimeModels, loadAssistantRuntimeProviders } from "../../assistantRuntime.ts";
+import { assistantProviderProfile, assistantRuntimeModels, foundProvider, loadAssistantRuntimeProviders } from "../../assistantRuntime.ts";
 import type { Backend } from "../../backend.ts";
 import type { ModelChoice, ParticipantConfig } from "../../types.ts";
 import { Row, Select } from "../kit.tsx";
@@ -10,11 +10,13 @@ import "./Model.css";
 type Runtime = ParticipantConfig["backend"];
 export type Offer = { key: string; profile: ParticipantConfig; models: ModelChoice[] };
 /** `failed` holds the keys that didn't answer; "" means nothing could be asked. */
-export type Lists = { offers: Offer[]; failed: string[] };
+export type Lists = { offers: Offer[]; failed: string[]; problems?: Problem[] };
+/** A provider with nothing to pick, and why, so it doesn't just go missing from the list. */
+export type Problem = { key: string; group: string; why: string };
 export type Choice = { value: string; group: string; label: string; offer?: Offer; model?: ModelChoice };
 
 const TOOLS: Record<string, [name: string, address: string]> = { claude_code: ["Claude", "api.anthropic.com"], codex: ["Codex", "api.openai.com"], gemini: ["Gemini", "generativelanguage.googleapis.com"], grok: ["Grok", "api.x.ai"], muse: ["Muse", "api.meta.ai"] };
-const APIS: Record<string, string> = { "api.openai.com": "OpenAI", "api.deepseek.com": "DeepSeek", "openrouter.ai": "OpenRouter", "api.venice.ai": "Venice" };
+const APIS: Record<string, string> = { "api.openai.com": "OpenAI", "api.deepseek.com": "DeepSeek", "openrouter.ai": "OpenRouter", "api.venice.ai": "Venice", "api.x.ai": "xAI", "api.groq.com": "Groq" };
 const LOCAL = "On your computers";
 
 export const providerKey = ({ backend: b }: ParticipantConfig) => JSON.stringify(b.kind === "agent" ? [b.kind, b.tool] : b.kind === "open_ai_compatible" ? [b.kind, b.base_url, b.api_key_env ?? null] : [b.kind]);
@@ -38,6 +40,14 @@ export function groupName(b: Runtime): string {
 }
 export const word = (level: string) => level === "xhigh" ? "Extra high" : level.charAt(0).toUpperCase() + level.slice(1);
 
+export function whyNot(cause: unknown): string {
+  const text = cause instanceof Error ? cause.message : String(cause);
+  if (/not installed/.test(text)) return "Not installed on this machine";
+  if (/credential is missing/.test(text)) return "API key missing on this machine";
+  if (/^Update /.test(text)) return "Update Deck on this machine to use it";
+  return "Couldn't load its models";
+}
+
 const cache = new WeakMap<object, Lists>(), pending = new WeakMap<object, Map<string, Promise<Lists>>>();
 async function discover(backend: Backend, saved: ParticipantConfig | null): Promise<Lists> {
   let found: ParticipantConfig[];
@@ -50,8 +60,11 @@ async function discover(backend: Backend, saved: ParticipantConfig | null): Prom
   const all = new Map<string, ParticipantConfig>();
   // The saved one goes first, so its own model and sign-in details are what gets asked.
   for (const profile of saved ? [saved, ...found] : found) if (!all.has(providerKey(profile))) all.set(providerKey(profile), profile);
-  const rows = await Promise.all([...all].map(([key, profile]) => assistantRuntimeModels(backend, profile).then((models) => ({ key, profile, models }), () => ({ key, profile, models: null }))));
-  const lists: Lists = { offers: rows.filter((row): row is Offer => !!row.models), failed: rows.filter((row) => !row.models).map((row) => row.key) };
+  // A paired device asks for an API's models by id, and the saved agent's id is the one sure to match.
+  const ask = (key: string, profile: ParticipantConfig) => profile.backend.kind === "open_ai_compatible" ? found.find((row) => providerKey(row) === key) ?? profile : profile;
+  const rows = await Promise.all([...all].map(([key, profile]) => assistantRuntimeModels(backend, ask(key, profile)).then((models) => ({ key, profile, models, why: "" }), (cause) => ({ key, profile, models: null, why: whyNot(cause) }))));
+  // Ollama is only a guess until it answers, so one that isn't running is no problem to report.
+  const lists: Lists = { offers: rows.flatMap(({ key, profile, models }) => models ? [{ key, profile, models }] : []), failed: rows.filter((row) => !row.models).map((row) => row.key), problems: rows.filter((row) => !row.models && !(foundProvider(row.profile) && address(row.profile.backend) === "localhost")).map(({ key, profile, why }) => ({ key, group: groupName(profile.backend), why })) };
   cache.set(backend, lists);
   return lists;
 }
@@ -136,7 +149,9 @@ export default function Model({ quick }: { quick?: boolean }) {
   const note = stuck ? <>{stuck === "local" ? "Local only is on, so this model can't answer." : "This model isn't on your allowed list, so it can't answer."}{" "}
     {lane.settingsReadOnly ? null : quick ? "Pick another one or open All settings." : <>Pick another one or <button type="button" className="al-inline-link al-model-link" onClick={() => go("advanced")}>open Advanced</button>.</>}</>
     : failed || undefined;
-  const groups = [...new Set(choices.map((choice) => choice.group))];
+  // The saved provider's own trouble is in the note below the list.
+  const problems = offline ? [] : (lists?.problems ?? []).filter((problem) => problem.key !== key);
+  const groups = [...new Set([...choices, ...problems].map((row) => row.group))];
 
   return <>
     {quick && lane.settingsReadOnly && <p className="al-group-note">{lane.settingsReadOnly}</p>}
@@ -145,6 +160,7 @@ export default function Model({ quick }: { quick?: boolean }) {
         {!value && <option value="" disabled>Choose a model</option>}
         {groups.map((group) => <optgroup key={group} label={group}>
           {choices.filter((choice) => choice.group === group).map((choice) => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
+          {problems.filter((problem) => problem.group === group).map((problem) => <option key={problem.key} value={`problem:${problem.key}`} disabled>{problem.why}</option>)}
         </optgroup>)}
         {!lists && !offline && <option value="loading" disabled>Loading other models</option>}
       </Select>

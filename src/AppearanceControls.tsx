@@ -14,11 +14,6 @@ import {
 
 type Key = keyof AppearanceValues;
 export const HUES: [string, number][] = [["Terracotta", 38], ["Sage", 152], ["Slate", 252], ["Teal", 172], ["Violet", 290], ["Rose", 15]];
-const CORNERS: Record<ThemeId, string> = { clay: "Cards and composer only. Columns stay flush.", classic: "Every panel and control.", liquid: "Every glass panel and control." };
-const THEME_NOTE: Record<"clay" | "classic", string> = {
-  clay: "Clay is solid. Flush columns, straight dividers, opaque surfaces.",
-  classic: "Classic is solid. Rounded, separated panels on opaque surfaces.",
-};
 const swatch = (hue: number) => `oklch(.72 .1 ${hue})`;
 
 interface Ctx { draft: AppearanceDraft; saved: SkinFile[]; onEdit: (next: AppearanceDraft) => void; patch: (change: Partial<AppearanceValues>) => void }
@@ -44,13 +39,12 @@ function Ctl({ ctx, id, name, keys, className = "", label, children }: { ctx: Ct
   </div>;
 }
 
-function RangeRow({ ctx, id, name, field, min, max, suffix, keys, note }: { ctx: Ctx; id?: string; name: string; field: "radius" | "blur" | "opacity" | "glow" | "backdrop"; min: number; max: number; suffix: string; keys?: Key[]; note?: string }) {
+function RangeRow({ ctx, id, name, field, min, max, suffix, keys }: { ctx: Ctx; id?: string; name: string; field: "radius" | "blur" | "opacity" | "glow" | "backdrop"; min: number; max: number; suffix: string; keys?: Key[] }) {
   const inputId = `studio-${field}`;
   const value = ctx.draft.values[field];
   return <Ctl ctx={ctx} id={id} name={name} keys={keys ?? [field]} className="studio-line" label={inputId}>
-    <input id={inputId} type="range" min={min} max={max} step={1} value={value} aria-describedby={note ? `${inputId}-note` : undefined} onChange={(event) => ctx.patch({ [field]: event.currentTarget.valueAsNumber })} />
+    <input id={inputId} type="range" min={min} max={max} step={1} value={value} onChange={(event) => ctx.patch({ [field]: event.currentTarget.valueAsNumber })} />
     <output htmlFor={inputId}>{value}{suffix}</output>
-    {note && <p className="studio-hint studio-full" id={`${inputId}-note`}>{note}</p>}
   </Ctl>;
 }
 
@@ -103,7 +97,6 @@ function AccentControl({ ctx, light }: { ctx: Ctx; light: boolean }) {
         <label className="studio-range-row"><span className="studio-vh">Hue</span><input type="range" min={0} max={360} value={values.hue} onChange={(event) => ctx.patch({ hue: event.currentTarget.valueAsNumber })} /><output>{hueName}</output></label>
       </>}
     </div>
-    <p className="studio-hint">{exact ? "Used as-is in both modes. Check how it reads:" : "Tuned for Light and Dark so it stays readable."}</p>
     <div className="studio-result">
       {(["Dark", "Light"] as const).map((mode) => {
         const bg = palette[mode === "Dark" ? "dark" : "light"].bg;
@@ -129,7 +122,7 @@ export function CustomizePanel({ ctx, theme, light }: { ctx: Ctx; theme: ThemeId
     <Ctl ctx={ctx} id="density" name="Density" keys={["density"]} className="studio-line-seg">
       <Segmented name="studio-density" label="Density" options={[["0.72", "Compact"], ["1", "Roomy"]]} value={String(values.density) as "0.72" | "1"} onChange={(density) => ctx.patch({ density: Number(density) as 0.72 | 1 })} />
     </Ctl>
-    <RangeRow ctx={ctx} id="corners" name="Corners" field="radius" min={4} max={30} suffix="px" note={CORNERS[theme]} />
+    <RangeRow ctx={ctx} id="corners" name="Corners" field="radius" min={4} max={30} suffix="px" />
   </>;
 }
 
@@ -176,10 +169,9 @@ function GlowDetails({ ctx, light }: { ctx: Ctx; light: boolean }) {
 export function MaterialPanel({ ctx, theme, light, onUseLiquid }: { ctx: Ctx; theme: ThemeId; light: boolean; onUseLiquid: () => void }) {
   const { values } = ctx.draft;
   if (theme !== "liquid") return <>
-    <p className="studio-cap-line">{THEME_NOTE[theme]}</p>
     <PanelEdges ctx={ctx} />
-    <div className="studio-cap-note">
-      <p>Frost, glow and backgrounds need glass, so they aren't here.</p>
+    <div className="studio-ctl studio-line-seg" data-ctl="glass">
+      <div className="studio-ctl-head"><span className="studio-ctl-name">Glass, glow and backgrounds</span></div>
       <button type="button" className="studio-btn studio-small" onClick={onUseLiquid}>Switch to Liquid</button>
     </div>
   </>;
@@ -187,12 +179,7 @@ export function MaterialPanel({ ctx, theme, light, onUseLiquid }: { ctx: Ctx; th
     <Ctl ctx={ctx} id="flat" name="Solid panels" keys={["flat"]} className="studio-line-seg studio-switch-row" label="studio-flat">
       <input id="studio-flat" type="checkbox" role="switch" checked={values.flat} onChange={(event) => ctx.patch({ flat: event.currentTarget.checked })} />
     </Ctl>
-    {values.flat
-      ? <div className="studio-cap-note">
-          <p><strong>Glass is off.</strong> Frost, glow and the background are hidden. Your settings are kept.</p>
-          <button type="button" className="studio-btn studio-small" onClick={() => ctx.patch({ flat: false })}>Turn glass on</button>
-        </div>
-      : <>
+    {!values.flat && <>
           <RangeRow ctx={ctx} id="frost" name="Frost" field="blur" min={0} max={40} suffix="px" />
           <RangeRow ctx={ctx} id="surface" name="Opacity" field="opacity" min={30} max={100} suffix="%" />
           <RangeRow ctx={ctx} id="glow" name="Glow" field="glow" min={0} max={100} suffix="%" />

@@ -712,7 +712,7 @@ impl<'a> Turn<'a> {
                 let step = self.step(call, StepKind::Tool, "Run Code Mode batch", "Bounded file-tool plan");
                 let policy = self.tools.code_mode_policy.clone();
                 let mut stopped = policy.subscribe();
-                let disabled = "Apex Code Mode is Off in Settings → General. No further batch operations will run; completed writes are unchanged.";
+                let disabled = "Apex Code Mode is Off in Settings → Agents. No further batch operations will run; completed writes are unchanged.";
                 if !policy.enabled() { return (step, Err(disabled.into())); }
                 (self.progress)(Progress::Work(&step));
                 let outcome = tokio::select! {

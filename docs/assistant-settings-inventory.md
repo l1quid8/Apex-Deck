@@ -8,7 +8,7 @@ Where every assistant setting lives after the Alfred upgrade. All save through t
 | Provider, model, reasoning | Model | Assistant-owned snapshot. |
 | Project tools, per-project access, folder grants | Projects & access | Folder grants save at once. |
 | Browser and take over | Projects & access | The existing assistant browser and profile. |
-| Unified Computer Use status | Capabilities | Explained only. Enabling, permissions, cursor and labels stay in Settings → Unified Computer Use. App access is granted per conversation. |
+| Unified Computer Use status | Capabilities | Explained only. Enabling, permissions, cursor and labels stay in Settings → Machines → Computer use. App access is granted per conversation. |
 | Floating window | Capabilities, ⋯ menu | Keep on top is set inside the window and remembered with its place. |
 | Reply style, timezone, quiet hours | Preferences | |
 | Daily limit, unknown costs, local only, endpoints, context budget | Costs & privacy | Cost history opens from here. |

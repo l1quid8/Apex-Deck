@@ -16,7 +16,7 @@ export function dotState(status: HostStatus): DotState {
   return status.kind === "connecting" || status.kind === "resync" ? "wait" : "off";
 }
 
-/** The words for each dot, shared by the sidebar and Settings › Hosts. */
+/** The words for each dot, shared by the sidebar and Settings › Machines. */
 export const DOT_WORDS = { on: "Connected", wait: "Connecting", off: "Can't be reached", idle: "Not connected yet" } as const;
 
 /** The local computer's display name; host IDs determine whether it is local. */
@@ -82,7 +82,7 @@ export interface HostLine {
   action: "connect" | "retry" | null;
 }
 
-/** Everything Settings › Hosts says about one machine, from the same helpers as the sidebar. */
+/** Everything Settings › Machines says about one machine, from the same helpers as the sidebar. */
 export function hostLine(name: string, state: HostConnection | null, app: { version: string; build: Build }, time: (at: number) => string, local = name === LOCAL_HOST_NAME): HostLine {
   const status = state?.status ?? { kind: "idle" as const };
   const dot = dotState(status);

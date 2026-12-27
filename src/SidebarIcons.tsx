@@ -23,6 +23,13 @@ const PATHS = {
   image: <><rect x="3" y="4" width="18" height="16" rx="2" /><circle cx="9" cy="10" r="2" /><path d="m21 16-5-5-9 9" /></>,
   doc: <><path d="M14 3H6v18h12V7Z" /><path d="M14 3v4h4M9 13h6M9 17h4" /></>,
   folderPlus: <><path d="M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9H3V7Z" /><path d="M12 11v6M9 14h6" /></>,
+  chevLeft: <path d="m15 6-6 6 6 6" />,
+  gear: <><circle cx="12" cy="12" r="3.2" /><path d="M12 3v2.6M12 18.4V21M3 12h2.6M18.4 12H21M5.6 5.6l1.9 1.9M16.5 16.5l1.9 1.9M18.4 5.6l-1.9 1.9M7.5 16.5l-1.9 1.9" /></>,
+  contrast: <><circle cx="12" cy="12" r="9" /><path d="M12 3v18" /></>,
+  mic: <><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3" /></>,
+  bot: <><rect x="4" y="8" width="16" height="11" rx="3" /><path d="M12 4.5V8M9 12.5v2M15 12.5v2" /></>,
+  sparkle: <path d="M12 3c.8 5.4 3.6 8.2 9 9-5.4.8-8.2 3.6-9 9-.8-5.4-3.6-8.2-9-9 5.4-.8 8.2-3.6 9-9Z" />,
+  code: <path d="m8 7-5 5 5 5M16 7l5 5-5 5" />,
   plug: <><path d="M9 3v5M15 3v5" /><path d="M6 8h12v3a6 6 0 0 1-12 0V8Z" /><path d="M12 17v4" /></>,
 } as const;
 

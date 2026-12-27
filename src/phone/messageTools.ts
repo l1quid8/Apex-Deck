@@ -51,7 +51,7 @@ export function cutBack<T extends { messages: Message[]; pins: string[] }>(room:
 
 /** Why an action that changes the thread can't run on this phone's level. */
 export function needsFull(what: string, machine: string): string {
-  return `${what} needs Full access on ${machine}. Change this phone's level in that machine's Settings → Phones.`;
+  return `${what} needs Full access on ${machine}. Change this phone's level in that machine's Settings → Machines → Phones.`;
 }
 
 /** The line after files went back: "Put back src/a.ts." or "Put back 3 files." */

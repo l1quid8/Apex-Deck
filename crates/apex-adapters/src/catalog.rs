@@ -81,24 +81,7 @@ async fn agy_models(path: Option<&str>) -> Vec<ModelChoice> {
     if program != "agy" && program != "antigravity" {
         return Vec::new();
     }
-    let asked = async {
-        let mut command = tokio::process::Command::new(crate::executable::program(program, path));
-        command.arg("models").env("NO_COLOR", "1").env("TERM", "dumb").current_dir(std::env::temp_dir());
-        if let Some(path) = path {
-            command.env("PATH", path);
-        }
-        if let Some(home) = std::env::var_os("APEX_GATEWAY_AGY_HOME") {
-            command.env("HOME", home);
-        }
-        command.kill_on_drop(true).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
-        let output = tokio::time::timeout(Duration::from_secs(15), command.output()).await.ok()?.ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let models = agy_models_from_list(&String::from_utf8_lossy(&output.stdout));
-        (!models.is_empty()).then_some(models)
-    };
-    let answer = asked.await;
+    let answer = ask_agy(program, path).await;
     let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
     match answer {
         Some(models) => {
@@ -107,6 +90,25 @@ async fn agy_models(path: Option<&str>) -> Vec<ModelChoice> {
         }
         None => saved.as_ref().map(|(_, models)| models.clone()).unwrap_or_default(),
     }
+}
+
+/// Run `agy models` now. `agy` also renews its own sign-in here when that has run out.
+pub(crate) async fn ask_agy(program: &str, path: Option<&str>) -> Option<Vec<ModelChoice>> {
+    let mut command = tokio::process::Command::new(crate::executable::program(program, path));
+    command.arg("models").env("NO_COLOR", "1").env("TERM", "dumb").current_dir(std::env::temp_dir());
+    if let Some(path) = path {
+        command.env("PATH", path);
+    }
+    if let Some(home) = std::env::var_os("APEX_GATEWAY_AGY_HOME") {
+        command.env("HOME", home);
+    }
+    command.kill_on_drop(true).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    let output = tokio::time::timeout(std::time::Duration::from_secs(15), command.output()).await.ok()?.ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let models = agy_models_from_list(&String::from_utf8_lossy(&output.stdout));
+    (!models.is_empty()).then_some(models)
 }
 
 /// Read `agy models`: one `id<TAB>name` line per model, with a line per

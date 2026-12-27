@@ -115,7 +115,6 @@ export function AppearancePresetRow({ theme, saved, selected, light, onPick }: {
           {card.yours && <span className="studio-yours-tag">Yours</span>}
         </label>;
       })}
-      {!yours && <p className="studio-preset-empty">Presets you save appear here.</p>}
     </div>
   </div>;
 }

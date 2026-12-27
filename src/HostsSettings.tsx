@@ -6,7 +6,7 @@ import { ConfirmDialog, type Question } from "./ConfirmDialog";
 import { ConnectionDialog, type ConnectionMode } from "./ConnectionDialog";
 import { DOT_WORDS, hostLine } from "./hostFacts.ts";
 
-// Settings → Hosts: this Mac, and other machines running apex-daemon that
+// Settings → Machines: this Mac, and other machines running apex-daemon that
 // Deck reaches with ssh. Each server's threads stay on it; Edit… changes how
 // Deck reaches a server, never which machine it is. Add host guides setup.
 
@@ -41,7 +41,6 @@ export function HostsSettings({ backend, hosts, onHostsChanged }: {
   return (<>
     <div className="settings-actions">
       <button disabled={backend.demo} onClick={() => open({ kind: "add" })}>+ Add host</button>
-      <span>Deck reaches other machines over SSH. It never asks for a password.</span>
     </div>
     <div className="settings-card hosts">
       {list.map((host) => (
@@ -53,7 +52,6 @@ export function HostsSettings({ backend, hosts, onHostsChanged }: {
           <span className="hdot blank" />
           <div className="hosts-text">
             <strong>No other machines yet</strong>
-            <small>Add a Linux server with guided setup, or connect another Mac running Deck.</small>
           </div>
           <button className="sm" disabled={backend.demo} onClick={() => open({ kind: "add" })}>+ Add host</button>
         </div>

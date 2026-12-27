@@ -175,11 +175,18 @@
 .ph-app .apex-agent-all.apex-agent-dot .ph-msg.human {
   align-self: flex-end;
   max-width: 100%;
+}
+
+/* The bright fill and its dark ink go together. Glass and Clay paint your bubble themselves
+   (phone-themes.css), so there it keeps the skin's own text color. */
+:root:not([data-deck-theme="glass"], [data-deck-theme="clay"]) .ph-app .apex-agent-all.apex-agent-dot .ph-msg.human {
   background: linear-gradient(135deg, #57efab, #37d7ef);
   color: #082621;
 }
+:root:not([data-deck-theme="glass"], [data-deck-theme="clay"]) .ph-app .apex-agent-all.apex-agent-dot .ph-msg.human :is(small, .ph-picture-missing, .ph-picture-missing strong) { color: inherit; }
+.ph-app .apex-agent-all.apex-agent-dot .ph-msg.human .ph-picture-missing button { color: var(--text); }
 
-.ph-app .apex-agent-all.apex-agent-dot .human .ph-msg .apex-agent-project-tag { color: inherit; }
+.ph-app .apex-agent-all.apex-agent-dot .ph-msg.human .apex-agent-project-tag { color: inherit; }
 .ph-app .apex-agent-dot .ph-msg > p,
 .ph-app .apex-agent-dot .ph-msg .apex-agent-message-body > .md { margin: 0; }
 

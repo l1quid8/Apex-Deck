@@ -150,6 +150,66 @@ fn a_lease_is_granted_while_the_image_keeps_starting_processes() {
     }
 }
 
+// Deck ends its helper programs with SIGKILL. One that was stopped at a traced
+// event at that moment used to end the whole launch. Every helper started on the
+// way, also by a killed parent, must still end with the launch.
+#[test]
+fn killing_busy_helpers_keeps_the_image_and_loses_no_descendant() {
+    let marker = format!("/tmp/apex-killed-helpers-{}", std::process::id());
+    let _ = std::fs::remove_file(&marker);
+    let tag = format!("APEX_KILLED_HELPERS={marker}");
+    let descendants = || {
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                std::fs::read(entry.path().join("environ")).is_ok_and(|environment| {
+                    environment
+                        .split(|byte| *byte == 0)
+                        .any(|value| value == tag.as_bytes())
+                })
+            })
+            .count()
+    };
+    let mut command = Command::new("/bin/sh");
+    command
+        .args([
+            "-c",
+            "round=0
+            while [ $round -lt 300 ]; do
+                helpers=
+                for helper in 1 2 3 4 5 6; do
+                    (sleep 300 & while :; do ( : ); done) &
+                    helpers=\"$helpers $!\"
+                done
+                kill -9 $helpers
+                wait
+                round=$((round + 1))
+            done
+            echo done > \"$APEX_KILLED_HELPERS\"
+            while :; do sleep 1; done",
+        ])
+        .env("APEX_KILLED_HELPERS", &marker);
+    let guard = ExecGuard::spawn(command).unwrap();
+    let start = Instant::now();
+    while guard.is_live()
+        && !std::path::Path::new(&marker).exists()
+        && start.elapsed() < Duration::from_secs(60)
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(guard.is_live(), "a killed helper ended the whole launch");
+    assert!(std::path::Path::new(&marker).exists(), "helpers got stuck");
+    std::fs::remove_file(&marker).unwrap();
+    assert!(descendants() > 0);
+    drop(guard);
+    let start = Instant::now();
+    while descendants() > 0 && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(descendants(), 0, "a helper outlived the launch");
+}
+
 #[test]
 fn tracer_death_kills_owned_image_and_descendants() {
     if let Some(marker) = std::env::var_os("APEX_TRACER_DEATH_MARKER") {

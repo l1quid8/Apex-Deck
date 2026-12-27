@@ -83,10 +83,46 @@ test('assistant runtimes use actual discovery wire keys and fail closed for miss
  assert.equal(rows[0].id,'api');assert.deepEqual(rows.slice(1).map(p=>p.backend.tool),['claude_code','codex','gemini','grok','muse']);
  assert.equal(new Set(rows.map(p=>p.id)).size,rows.length);
  });
- test('Antigravity remains visible but shared background service cannot be selected as isolated Gemini inference',async()=>{
+test('Antigravity lists its own models, and an older machine is told to update',async()=>{
  const candidate={...profile,backend:{kind:'agent',tool:'gemini'}};
- await assert.rejects(runtime.assistantRuntimeModels({detectAgents:async()=>[{key:'gemini',program:'agy',found:true}],agentModels:async()=>{throw Error('must not discover shared service');}},candidate),/Antigravity.*Gemini CLI/);
- });
+ const backend={detectAgents:async()=>[{key:'gemini',program:'agy',found:true}],agentModels:async tool=>[{id:`${tool}-helium`,efforts:['low']}]};
+ assert.deepEqual(await runtime.assistantRuntimeModels(backend,candidate),[{id:'gemini-helium',efforts:['low']}]);
+ const older={...backend,supports:name=>name!=='assistant_all_providers_v1'};
+ await assert.rejects(runtime.assistantRuntimeModels(older,candidate),/Update Deck.*Antigravity/);
+});
+
+test('an API with a saved key and Ollama are offered without an agent, once each and after saved agents',async()=>{
+ const saved={id:'ds',display_name:'My DeepSeek',backend:{kind:'open_ai_compatible',base_url:'https://api.deepseek.com/',api_key_env:'DEEPSEEK_API_KEY',model:'deepseek-flash'}};
+ const have=new Set(['DEEPSEEK_API_KEY','OPENAI_API_KEY']);
+ const backend={supports:()=>true,sessionLoad:async()=>({profiles:[saved]}),apiKeyStatus:async names=>names.map(name=>have.has(name)?'saved':'missing')};
+ const rows=await runtime.loadAssistantRuntimeProviders(backend);
+ assert.deepEqual(rows.map(p=>p.display_name),['My DeepSeek','OpenAI API','Ollama']);
+ assert.deepEqual(rows.map(runtime.foundProvider),[false,true,true]);
+ assert.deepEqual(rows[1].backend,{kind:'open_ai_compatible',base_url:'https://api.openai.com/v1',model:'',api_key_env:'OPENAI_API_KEY'});
+ const stopped=await runtime.loadAssistantRuntimeProviders({...backend,apiKeyStatus:async()=>{throw Error('locked');}});
+ assert.deepEqual(stopped.map(p=>p.display_name),['My DeepSeek','Ollama'],'a failed check never hides the saved agents');
+ const older=await runtime.loadAssistantRuntimeProviders({...backend,supports:()=>false});
+ assert.deepEqual(older.map(p=>p.id),['ds'],'an older machine would refuse the others');
+});
+
+test('a paired device, refused addresses and key names, still lists API models by id',async()=>{
+ const refused=async()=>{throw Error('not allowed from this device');};
+ const saved={id:'side',display_name:'Sidecar',backend:{kind:'open_ai_compatible',base_url:'https://side.test/v1',api_key_env:'SIDE_KEY',model:'m'}};
+ const backend={supports:()=>true,sessionLoad:async()=>({profiles:[saved]}),apiKeyStatus:refused,apiModels:refused,agentBotModels:async id=>{if(id==='side'||id==='assistant-provider-VENICE_API_KEY')return[{id:`${id}-model`}];throw Error('credential is missing');}};
+ const rows=await runtime.loadAssistantRuntimeProviders(backend);
+ assert.deepEqual(rows.map(p=>p.display_name),['Sidecar','Venice','Ollama']);
+ assert.deepEqual(await runtime.assistantRuntimeModels(backend,rows[0]),[{id:'side-model'}]);
+ await assert.rejects(runtime.assistantRuntimeModels(backend,rows[2]),/credential/);
+});
+
+test('the interface and the host agree on the known APIs',async()=>{
+ const {readFileSync}=await import('node:fs');
+ const {KNOWN_APIS,OLLAMA_BASE_URL}=await import('../src/providers.ts');
+ const rust=readFileSync(new URL('../crates/apex-adapters/src/known_apis.rs',import.meta.url),'utf8');
+ const host=[...rust.matchAll(/base_url: "([^"]+)",\s+key_env: "([^"]+)"/g)].map(([,url,key])=>[url,key]);
+ assert.ok(host.length);assert.deepEqual(KNOWN_APIS.map(api=>[api.baseUrl,api.keyEnv]),host);
+ assert.ok(rust.includes(`OLLAMA_BASE_URL: &str = "${OLLAMA_BASE_URL}"`));
+});
 
 test('an older owning host keeps providers visible but refuses new agent runtimes with an update explanation',async()=>{
  const codex={...profile,backend:{kind:'agent',tool:'codex'}};
