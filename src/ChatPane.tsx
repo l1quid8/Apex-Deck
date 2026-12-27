@@ -206,7 +206,7 @@ import { composeWire } from "./wireText";
 import { Unsent } from "./turnQueue";
 import type { AssistantVisiblePane } from "./assistantRegistry";
 import { WORKER_THREADS, confirmOriginalRemoval, originalAgent, teammate, teammateBlock, teammateHint, workerControlBlock, workerMemberBlock } from "./workerThread";
-import { openWorkerPicker, workerProfileChoices, type WorkerProfiles } from "./workerProfiles";
+import { filterRemoteWorkerProfiles, openWorkerPicker, type WorkerProfiles } from "./workerProfiles";
 import { interruptedWorkReplies } from "./workParticipantHolds";
 import { HostHeldRow, InterruptedReply } from "./HostHeldRow";
 import type { ParticipantHold, SubThreadSeed } from "./generated/protocol";
@@ -1252,9 +1252,16 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   const lowContext = useRef(new Set<string>());
   const pendingLow = useRef(new Map<string, number>());
 
-  const choices = !remoteWorker ? profiles : ownerProfiles === undefined ? [] : workerProfileChoices(profiles, ownerProfiles);
-  const availableProfiles = choices.filter((p) => !originalAgent(pane, p.id) && providerEnabled(providerForConfig(p), disabledProviders)
-    && (!remoteWorker || !teammateBlock(pane, p)));
+  const availableProfiles = !remoteWorker
+    ? profiles.filter((p) => !originalAgent(pane, p.id) && providerEnabled(providerForConfig(p), disabledProviders))
+    : ownerProfiles === undefined
+      ? []
+      : filterRemoteWorkerProfiles(
+        profiles,
+        ownerProfiles,
+        (p) => providerEnabled(providerForConfig(p), disabledProviders),
+        (p) => !originalAgent(pane, p.id) && !teammateBlock(pane, p),
+      );
   const noAddChoices = !remoteWorker && availablePresets.length === 0 && availableProfiles.length === 0;
 
   const names = useMemo(() => new Map(participants.map((p) => [p.id, p.display_name])), [participants]);

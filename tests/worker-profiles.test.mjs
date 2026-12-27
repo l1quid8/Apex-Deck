@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { hostConnectionStore } from '../src/hostConnections.ts';
-import { openWorkerPicker, workerProfileChoices } from '../src/workerProfiles.ts';
+import { filterRemoteWorkerProfiles, openWorkerPicker, workerProfileChoices } from '../src/workerProfiles.ts';
 import { teammate, teammateBlock } from '../src/workerThread.ts';
 import { addInOrder, checkBatch } from '../src/batchAdd.ts';
 
@@ -97,4 +97,22 @@ test('local, ordinary, linked and offline threads do not start a remote picker',
   connection.setStatus({kind:'reconnecting'});
   assert.equal(openWorkerPicker(backend,pane),null);
   assert.deepEqual(reads,[]);
+});
+
+test('local disabledProviders do not hide the remote owner’s own saved agents', () => {
+  const vpsOnly = agent('agent-vps-model', 'VPS model');
+  const localDisabled = agent('agent-local-disabled', 'Local Codex');
+  const localAllowed = {
+    id: 'agent-local-claude',
+    display_name: 'Local Claude',
+    access: 'full',
+    backend: { kind: 'agent', tool: 'claude_code' },
+    persona: '',
+    effort: null,
+  };
+  const ownerList = { revision: 3, profiles: [vpsOnly] };
+  const localEnabled = (p) => !(p.backend.kind === 'agent' && p.backend.tool === 'codex');
+  const allowed = (p) => !teammateBlock(pane, p);
+  const shown = filterRemoteWorkerProfiles([localDisabled, localAllowed], ownerList, localEnabled, allowed);
+  assert.deepEqual(shown, [vpsOnly, localAllowed]);
 });

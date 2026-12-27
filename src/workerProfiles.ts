@@ -10,6 +10,19 @@ export function workerProfileChoices(local: ParticipantConfig[], owner: WorkerPr
   return [...saved, ...local.filter(profile => !ids.has(profile.id))];
 }
 
+/** Remote owner profiles run on the owner, so local disabledProviders only filter local fallbacks. */
+export function filterRemoteWorkerProfiles(
+  local: ParticipantConfig[],
+  owner: WorkerProfiles | null,
+  localEnabled: (profile: ParticipantConfig) => boolean,
+  allowed: (profile: ParticipantConfig) => boolean,
+) {
+  const saved = new Set(owner?.profiles ?? []);
+  return workerProfileChoices(local, owner).filter(
+    profile => (saved.has(profile) || localEnabled(profile)) && allowed(profile),
+  );
+}
+
 export function openWorkerPicker(backend: Backend, pane: WorkerRoom & { id: string }) {
   const host = backend.host;
   const { id, assistantTaskId, assistantTaskMode } = pane;
