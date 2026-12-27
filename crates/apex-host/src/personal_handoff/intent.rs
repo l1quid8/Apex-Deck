@@ -392,8 +392,9 @@ pub fn new_title_in(text: &str, projects: &[Named]) -> Option<String> {
     new_title(text).and_then(|title| trim_project_tail(&title, projects))
 }
 
-/// Cut a trailing " in <project>" or " for <project>" (case-insensitive) from a
-/// thread title so "called WDA bug 6 in apex-deck" doesn't repeat the project.
+/// Cut a trailing " in <project>", " for <project>" or " under <project>"
+/// (case-insensitive) from a thread title so "called Avatar under apex-deck"
+/// doesn't repeat the project.
 pub fn trim_project_tail(title: &str, projects: &[Named]) -> Option<String> {
     let trimmed = title.trim().trim_matches(['"', '\'', '“', '”', '`']).trim();
     if trimmed.is_empty() {
@@ -411,7 +412,10 @@ pub fn trim_project_tail(title: &str, projects: &[Named]) -> Option<String> {
         let tail = fold(&trimmed[at..]);
         let matches_project = projects.iter().any(|p| {
             let name = fold(p.name.trim());
-            !name.is_empty() && (tail == format!(" in {name}") || tail == format!(" for {name}"))
+            !name.is_empty()
+                && (tail == format!(" in {name}")
+                    || tail == format!(" for {name}")
+                    || tail == format!(" under {name}"))
         });
         if matches_project {
             best = Some(head);
@@ -715,6 +719,9 @@ mod tests {
         assert!(!names_thread("Have Methos review login", &colliding, "tm"));
         assert!(names_thread("Have Methos review login in Methos", &colliding, "tm"));
         let projects = vec![Named { id: "p1".into(), name: "apex-deck".into() }, Named { id: "p2".into(), name: "hem".into() }];
+        assert_eq!(new_title_in("Start a new conversation called Avatar under apex-deck.", &projects), Some("Avatar".into()));
+        assert_eq!(new_title_in("Start a new conversation called QA Beta in apex-deck.", &projects), Some("QA Beta".into()));
+        assert_eq!(new_title_in("Start a new conversation called QA Beta for hem.", &projects), Some("QA Beta".into()));
         assert_eq!(project_pick("In apex-deck, start a review", &projects), Some("p1".into()));
         assert_eq!(project_pick("fix them in hem", &projects), Some("p2".into()));
         assert_eq!(project_pick("get opussy on the previews", &projects), None);
