@@ -180,7 +180,7 @@ export function createProjectBridge({ read, save, connected, local, remote, auth
       return release(link, job, status, 'The local job changed. Check its latest status before responding again.');
     }
     const action = reviewAction(job, task, status, stopped);
-    if (expected && !job.pending && !action) throw changed();
+    if (expected && job.mode === 'readOnly' && job.snapshot.state === 'review' && !job.pending && !action) throw changed();
     if (job.pending && !action) {
       return release(link, job, status, 'This step needs attention in the original project.');
     }
