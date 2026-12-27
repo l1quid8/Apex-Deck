@@ -216,6 +216,9 @@ For one call replace list_tools with the exact tool name and supply its JSON arg
             if format == OutputFormat::AntigravityStream && round > 0 && !images.is_empty() {
                 input.push_str("\nUse your read_file tool on the supplied image path below to view the screenshot. Do not infer its contents from its filename.\n");
             }
+            if round > 0 {
+                self.renew_agy().await?;
+            }
             let mut flags = args.to_vec();
             let stream = Mutex::new(Stream::default());
             let filter = |event: Progress<'_>| match event {

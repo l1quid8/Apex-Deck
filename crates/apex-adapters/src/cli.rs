@@ -238,6 +238,18 @@ impl CliParticipant {
             && crate::has_executable_on_path("agy", self.path.as_deref())
     }
 
+    /// Before another `agy` start in the same turn: its private copy of the sign-in can't renew itself.
+    async fn renew_agy(&self) -> Result<(), ParticipantError> {
+        let Some(isolation) = self.isolation.as_ref().filter(|_| self.own_login_agy()) else { return Ok(()) };
+        match isolation.restage_agy() {
+            Err(error) if crate::gateway_sandbox::Isolation::blames_sign_in(&error) => {
+                crate::catalog::ask_agy("agy", self.path.as_deref()).await;
+                isolation.restage_agy()
+            }
+            done => done,
+        }
+    }
+
     /// Whether this turn runs in the Linux jail with Deck's own logins.
     #[cfg(unix)]
     fn jailed(&self) -> bool {
@@ -1658,6 +1670,10 @@ impl Participant for CliParticipant {
         phone_env::add_delegation_hint(&mut request, self.deck.as_ref().filter(|_| !self.tools_disabled && !self.mcp_disabled), &self.config);
         phone_env::add_command_hint(&mut request, self.deck.as_ref().filter(|_| !self.tools_disabled && !self.mcp_disabled), &self.config);
         let loaded = crate::attachments::for_request(&request, &self.attachment_roots)?;
+        if program == "agy" && self.tools_disabled && !loaded.images.is_empty() {
+            // `agy` can only open a picture with its file tool, which this turn denies.
+            return Err(ParticipantError::Failed("Antigravity can't see pictures in this kind of chat. Pick another model, or send the message without the picture.".into()));
+        }
         let mut system = phone_env::with_hint(&request.system_with_notes(), self.deck.as_ref().filter(|_| !self.tools_disabled), &self.config);
         if format == OutputFormat::AntigravityStream && !self.tools_disabled {
             system.push_str(apex_core::ANTIGRAVITY_PROGRESS_INSTRUCTIONS);

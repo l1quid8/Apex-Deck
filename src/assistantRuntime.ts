@@ -67,8 +67,18 @@ const ALL_PROVIDERS = 'assistant_all_providers_v1';
 const FOUND = 'assistant-provider-';
 export const foundProvider = (profile: ParticipantConfig) => profile.id.startsWith(FOUND);
 
+/** A phone or another computer may not name an address or a key, so it asks for a provider the host already knows, by id. */
+async function apiModelsOf(backend: Pick<Backend, 'apiKeyStatus' | 'apiModels'> & Partial<Pick<Backend, 'agentBotModels'>>, id: string, baseUrl: string, keyEnv: string | null) {
+  const known = (cause: unknown) => { if (!backend.agentBotModels) throw cause; return backend.agentBotModels(id); };
+  if (!keyEnv) return backend.apiModels(baseUrl, null).catch(known);
+  let status;
+  try { [status] = await backend.apiKeyStatus([keyEnv]); } catch (cause) { return known(cause); }
+  if (!status || status === 'missing') throw new Error('This provider’s credential is missing on this host. Open Settings to connect it.');
+  return backend.apiModels(baseUrl, keyEnv);
+}
+
 /** Capability discovery stays on the owning machine. It does not verify a CLI's sign-in. */
-export async function assistantRuntimeModels(backend: Pick<Backend, 'detectAgents' | 'agentModels' | 'apiKeyStatus' | 'apiModels'> & Partial<Pick<Backend,'supports'>>, profile: ParticipantConfig): Promise<ModelChoice[]> {
+export async function assistantRuntimeModels(backend: Pick<Backend, 'detectAgents' | 'agentModels' | 'apiKeyStatus' | 'apiModels'> & Partial<Pick<Backend,'supports'|'agentBotModels'>>, profile: ParticipantConfig): Promise<ModelChoice[]> {
   const provider = profile.backend;
   let models: ModelChoice[];
   if (provider.kind === 'agent') {
@@ -83,11 +93,7 @@ export async function assistantRuntimeModels(backend: Pick<Backend, 'detectAgent
       return [{id:'',label:'Provider default',efforts:[]}];
     }
   } else if (provider.kind === 'open_ai_compatible') {
-    if (provider.api_key_env) {
-      const [status] = await backend.apiKeyStatus([provider.api_key_env]);
-      if (!status || status === 'missing') throw new Error('This provider’s credential is missing on this host. Open Settings to connect it.');
-    }
-    models = (await backend.apiModels(provider.base_url, provider.api_key_env)).filter(model => !model.kind || model.kind === 'text');
+    models = (await apiModelsOf(backend, profile.id, provider.base_url, provider.api_key_env ?? null)).filter(model => !model.kind || model.kind === 'text');
   } else throw new Error('Open Settings to choose a compatible text provider.');
   if (!models.length) throw new Error('No offered text models are available. Check the provider connection in Settings.');
   return models;
@@ -99,7 +105,7 @@ export const ASSISTANT_AGENT_TOOLS: readonly AgentTool[] = ['claude_code','codex
 export function assistantTextProvider(profile: ParticipantConfig): boolean {
  return !profile.media && (profile.backend.kind==='open_ai_compatible'||profile.backend.kind==='agent'&&ASSISTANT_AGENT_TOOLS.includes(profile.backend.tool));
 }
-export async function loadAssistantRuntimeProviders(backend: Pick<Backend,'sessionLoad'> & Partial<Pick<Backend,'detectAgents'|'supports'|'apiKeyStatus'>>): Promise<ParticipantConfig[]> {
+export async function loadAssistantRuntimeProviders(backend: Pick<Backend,'sessionLoad'> & Partial<Pick<Backend,'detectAgents'|'supports'|'apiKeyStatus'|'agentBotModels'>>): Promise<ParticipantConfig[]> {
  const [session, detected, apis]=await Promise.all([backend.sessionLoad(),backend.detectAgents?.().catch(()=>[])??Promise.resolve([]),foundApis(backend)]);
  const profiles=(session?.profiles??[]).filter(assistantTextProvider);
  for(const agent of detected){
@@ -113,9 +119,12 @@ export async function loadAssistantRuntimeProviders(backend: Pick<Backend,'sessi
  return [...profiles,...apis.filter(api=>!saved.has(at(api)))];
 }
 /** Known APIs whose key is saved on the machine, and Ollama, which is asked for its models only when a list is wanted. */
-async function foundApis(backend: Partial<Pick<Backend,'supports'|'apiKeyStatus'>>): Promise<ParticipantConfig[]> {
+async function foundApis(backend: Partial<Pick<Backend,'supports'|'apiKeyStatus'|'agentBotModels'>>): Promise<ParticipantConfig[]> {
  if(backend.supports?.(ALL_PROVIDERS)!==true)return [];
  const row=(label:string,baseUrl:string,keyEnv:string|null):ParticipantConfig=>({id:`${FOUND}${keyEnv??'ollama'}`,display_name:label,persona:'',access:'ask',effort:null,backend:{kind:'open_ai_compatible',base_url:baseUrl,model:'',api_key_env:keyEnv}});
- const keys=await (backend.apiKeyStatus?.(KNOWN_APIS.map(api=>api.keyEnv)).catch(()=>[])??[]);
- return [...KNOWN_APIS.filter((_,i)=>keys[i]&&keys[i]!=='missing').map(api=>row(api.label,api.baseUrl,api.keyEnv)),row('Ollama',OLLAMA_BASE_URL,null)];
+ const rows=KNOWN_APIS.map(api=>row(api.label,api.baseUrl,api.keyEnv));
+ // A paired device can't ask which keys are saved, so there a provider counts once it lists models.
+ const ready=await (backend.apiKeyStatus?.(KNOWN_APIS.map(api=>api.keyEnv)).then(keys=>rows.map((_,i)=>!!keys[i]&&keys[i]!=='missing'),
+  ()=>Promise.all(rows.map(api=>backend.agentBotModels?.(api.id).then(models=>models.length>0,()=>false)??false)))??[]);
+ return [...rows.filter((_,i)=>ready[i]),row('Ollama',OLLAMA_BASE_URL,null)];
 }

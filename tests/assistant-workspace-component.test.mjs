@@ -157,6 +157,8 @@ test('creation never starts on an API known only by its saved key while a subscr
  const h=mount({lane:undefined,backend:{supports:()=>true,sessionLoad:async()=>({profiles:[profile]}),apiKeyStatus:async names=>names.map(()=>'saved'),apiModels:async url=>{asked.push(url);return[{id:'paid'}];}}});
  const tree=await h.ready();assert.equal(input(tree,'Assistant provider').props.value,0);assert.equal(input(tree,'Assistant model').props.value,'old');assert.deepEqual(asked,[]);
  assert.ok(all(input(tree,'Assistant provider'),n=>n.type==='option').map(text).includes('OpenAI API · api'));
+ const none=mount({lane:undefined,backend:{supports:()=>true,sessionLoad:async()=>({profiles:[profile]}),detectAgents:async()=>[],apiKeyStatus:async names=>names.map(()=>'saved'),apiModels:async url=>{if(!url.includes('11434'))asked.push(url);throw Error('refused');}}});
+ await none.ready();assert.deepEqual(asked,[],'not even when no subscription works');
 });
 test('creation skips missing API credentials and image-only catalogs before using an installed Claude provider',async()=>{
  const missing={...textApi,id:'missing',backend:{...textApi.backend,base_url:'https://missing.test/v1',api_key_env:'MISSING'}};

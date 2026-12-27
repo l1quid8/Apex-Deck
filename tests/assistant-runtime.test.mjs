@@ -105,6 +105,16 @@ test('an API with a saved key and Ollama are offered without an agent, once each
  assert.deepEqual(older.map(p=>p.id),['ds'],'an older machine would refuse the others');
 });
 
+test('a paired device, refused addresses and key names, still lists API models by id',async()=>{
+ const refused=async()=>{throw Error('not allowed from this device');};
+ const saved={id:'side',display_name:'Sidecar',backend:{kind:'open_ai_compatible',base_url:'https://side.test/v1',api_key_env:'SIDE_KEY',model:'m'}};
+ const backend={supports:()=>true,sessionLoad:async()=>({profiles:[saved]}),apiKeyStatus:refused,apiModels:refused,agentBotModels:async id=>{if(id==='side'||id==='assistant-provider-VENICE_API_KEY')return[{id:`${id}-model`}];throw Error('credential is missing');}};
+ const rows=await runtime.loadAssistantRuntimeProviders(backend);
+ assert.deepEqual(rows.map(p=>p.display_name),['Sidecar','Venice','Ollama']);
+ assert.deepEqual(await runtime.assistantRuntimeModels(backend,rows[0]),[{id:'side-model'}]);
+ await assert.rejects(runtime.assistantRuntimeModels(backend,rows[2]),/credential/);
+});
+
 test('the interface and the host agree on the known APIs',async()=>{
  const {readFileSync}=await import('node:fs');
  const {KNOWN_APIS,OLLAMA_BASE_URL}=await import('../src/providers.ts');

@@ -54,6 +54,16 @@ pub fn usable_without_agent(base_url: &str, key_env: Option<&str>) -> bool {
     }
 }
 
+/// The address and key name behind the id the interface gives a provider it found
+/// (`FOUND` in src/assistantRuntime.ts), for devices that may not name an address.
+pub fn found(id: &str) -> Option<(&'static str, Option<&'static str>)> {
+    let name = id.strip_prefix("assistant-provider-")?;
+    if name == "ollama" {
+        return Some((OLLAMA_BASE_URL, None));
+    }
+    KNOWN_API_PROVIDERS.iter().find(|known| known.key_env == name).map(|known| (known.base_url, Some(known.key_env)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,5 +76,9 @@ mod tests {
         assert!(!usable_without_agent("https://api.openai.com/v1", Some("DEEPSEEK_API_KEY")));
         assert!(!usable_without_agent("https://api.openai.com/v1", None));
         assert!(!usable_without_agent("http://127.0.0.1:8/v1", None));
+        assert_eq!(found("assistant-provider-VENICE_API_KEY"), Some(("https://api.venice.ai/api/v1", Some("VENICE_API_KEY"))));
+        assert_eq!(found("assistant-provider-ollama"), Some((OLLAMA_BASE_URL, None)));
+        assert_eq!(found("assistant-provider-PLAID_SECRET"), None);
+        assert_eq!(found("VENICE_API_KEY"), None);
     }
 }
