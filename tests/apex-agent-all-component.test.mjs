@@ -4,8 +4,7 @@ import { historyHookFor } from './helpers/composer-history-hook.mjs';
 import { assistantHistoryTexts } from '../src/composerHistory.ts';
 import { setAssistantComposerField } from '../src/assistantComposerDrafts.ts';
 import { sharedComposerSurface } from './helpers/shared-composer-surface.mjs';
-import { taskMessageDeleted } from '../src/assistantTaskVisibility.ts';
-import { assistantConversationMessages } from '../src/assistantConversation.ts';
+import { retainedConversationMessages } from '../src/assistantConversation.ts';
 import { composerButton } from '../src/voice/callView.ts';
 import { readVoiceSettings } from '../src/voice/settings.ts';
 import { withTldr, TLDR_LINE } from '../src/tldr.ts';
@@ -27,7 +26,7 @@ import { parseInline } from '../src/markdownText.ts';
 
 const require = createRequire(import.meta.url);
 const { transform } = require('sucrase');
-const source = fs.readFileSync(new URL('../src/ApexAgentAll.tsx', import.meta.url), 'utf8');
+const source = ['alfred/useRetainedHistory.ts','ApexAgentAll.tsx'].map(file => fs.readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8')).join('\n');
 const compiled = transform(source.replace(/^import .*;\n/gm, '').replace(/^export /gm, ''), { transforms: ['typescript', 'jsx'], jsxRuntime: 'classic' }).code;
 const { React, ThreadComposerBox, ComposerModeControls } = sharedComposerSurface();
 const textOf = node => node?.type === LegacyBadgeStub ? 'Imported · unverified' : typeof node === 'string' || typeof node === 'number' ? String(node) : node?.type === MarkdownStub ? node.props.text : node?.children?.map(textOf).join('') ?? '';
@@ -74,7 +73,7 @@ function harness(props, { effects = false, voice = {} } = {}) {
     const settings = readVoiceSettings(input.settings);
     return { settings, candidates: [], slot: { live: false, look: settings.look }, hint: undefined, who: () => undefined, ...voice };
   };
-  const bindings = { observeDesignContext, captureDesignContext, HandoffPillView: HandoffPillStub, HandoffDraftView: HandoffDraftStub, HandoffTaskQuestion: HandoffQuestionStub, HandoffControlConfirmationView: () => null, useShipOffers: () => ({ offers: [], refresh() {} }), ShipOfferCard: () => null, projectTaskKey, useComposerHistory: historyHookFor(hooks), assistantHistoryTexts, PersonalTaskTiming: () => null, assistantConversationMessages, PersonalAlwaysPermission: () => null, taskMessageDeleted, assistantComposerDraftFor, useAssistantComposerDraftState: draftHookFor(hooks), React, Markdown: MarkdownStub, LegacyBadge: LegacyBadgeStub, ...hooks, mergeProjectConversations, replyTarget, laneMentions, mentionedLane, mentionsAll, withoutLaneMentions, PersonalPanels: PersonalPanelsStub, PersonalCall: PersonalCallStub, TaskViewContext, personalTaskGroup, personalTaskKey, ApexAgentMessageActions: ApexAgentMessageActionsStub, ApexAgentReplyQuote: ApexAgentReplyQuoteStub, ApexAgentComposerTools: ApexAgentComposerToolsStub, findTrigger, mentionFor, parseComposer, assistantDisplayName, formatApexAgentQuote, messageStateKey, retryMessageText, LandingTexture: LandingTextureStub, useAssistantVoice, composerButton, withTldr, ThreadComposerBox, ComposerModeControls, VoiceCallBar: VoiceCallBarStub, VoiceCallControls: VoiceCallControlsStub, VoiceCallCapsule: VoiceCallCapsuleStub, VoiceSessionStrip: VoiceSessionStripStub, createPortal: children => children };
+  const bindings = { observeDesignContext, captureDesignContext, HandoffPillView: HandoffPillStub, HandoffDraftView: HandoffDraftStub, HandoffTaskQuestion: HandoffQuestionStub, HandoffControlConfirmationView: () => null, useShipOffers: () => ({ offers: [], refresh() {} }), ShipOfferCard: () => null, projectTaskKey, useComposerHistory: historyHookFor(hooks), assistantHistoryTexts, PersonalTaskTiming: () => null, retainedConversationMessages, PersonalAlwaysPermission: () => null, assistantComposerDraftFor, useAssistantComposerDraftState: draftHookFor(hooks), React, Markdown: MarkdownStub, LegacyBadge: LegacyBadgeStub, ...hooks, mergeProjectConversations, replyTarget, laneMentions, mentionedLane, mentionsAll, withoutLaneMentions, PersonalPanels: PersonalPanelsStub, PersonalCall: PersonalCallStub, TaskViewContext, personalTaskGroup, personalTaskKey, ApexAgentMessageActions: ApexAgentMessageActionsStub, ApexAgentReplyQuote: ApexAgentReplyQuoteStub, ApexAgentComposerTools: ApexAgentComposerToolsStub, findTrigger, mentionFor, parseComposer, assistantDisplayName, formatApexAgentQuote, messageStateKey, retryMessageText, LandingTexture: LandingTextureStub, useAssistantVoice, composerButton, withTldr, ThreadComposerBox, ComposerModeControls, VoiceCallBar: VoiceCallBarStub, VoiceCallControls: VoiceCallControlsStub, VoiceCallCapsule: VoiceCallCapsuleStub, VoiceSessionStrip: VoiceSessionStripStub, createPortal: children => children };
   Object.assign(bindings, { PhoneComposerRow: 'phone-composer-row', PhoneHandset: 'phone-handset', CompactMenu: 'compact-menu', ArrowUp: 'arrow-up', Plan: 'plan-icon', Bell: 'bell-icon', Clock: 'clock-icon', Coins: 'coins-icon', useSuggestionsMode: () => ({ mode: null }), getSpeech, mergeDictatedDraft });
   Object.assign(bindings, { AssistantWorkspaceAvatar: 'assistant-avatar', workspaceAvatarLook: () => ({look:{color:'#123456'}}), DEFAULT_THINKING_INDICATOR, WorkingReplyActions: 'working-reply-actions', ParticleActivity: 'particle-activity' });
   const component = new Function(...Object.keys(bindings), `${compiled}\nreturn ApexAgentAll;`)(...Object.values(bindings));

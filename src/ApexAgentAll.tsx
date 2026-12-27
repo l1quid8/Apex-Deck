@@ -27,8 +27,9 @@ import { ReplyNextSteps } from './ReplyNextSteps';
 import { stepDraft } from './phone/stepDraft';
 import { useSuggestionsMode } from './useSuggestionsMode';
 import { SavedSteps } from './WorkSteps.tsx';
-import { assistantConversationMessages, type AssistantConversationMessage } from './assistantConversation';
-import { taskMessageDeleted } from './assistantTaskVisibility';
+import { retainedConversationMessages, type AssistantConversationMessage } from './assistantConversation';
+import { RETAINED_MESSAGES, useRetainedHistory, type HistoryCursor } from './alfred/useRetainedHistory';
+import './alfred/retainedHistory.css';
 import { HandoffPillView, HandoffDraftView, HandoffTaskQuestion, HandoffControlConfirmationView } from './AssistantHandoff';
 import './assistant-handoff.css';
 import type { AssistantTask } from './assistantTaskModel';
@@ -312,13 +313,21 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   // Projects plus the personal assistant: a reply goes to whichever is named, or the last one discussed.
   const lanes = [...watched.map((workspace) => ({ id: workspace.id, name: workspace.name })), ...(assistant ? [{ id: PERSONAL, name: personal!.name }] : [])];
   const laneNames: Record<string, string> = assistant ? { ...names, [PERSONAL]: personalTag } : names;
-  const personalEntries = useMemo(() => assistantConversationMessages((assistant?.messages ?? []).filter(m=>!taskMessageDeleted(m,assistant?.tasks??[],delegatedTasks,assistant?.purgedDelegatedTaskIds??[])), assistant?.tasks ?? [], Math.max(clearedAt, assistant?.conversationFrom ?? 0), delegatedTasks.filter(job => job.lineage?.assistant.assistantId === assistant?.id && job.lineage?.assistant.hostId === assistant?.hostId)).map((item) => ({
+  const conversationFrom = Math.max(clearedAt, assistant?.conversationFrom ?? 0);
+  const openApprovals = useMemo(() => new Set((assistant?.tasks ?? []).filter(task =>
+    task.deletedAt == null && task.status === 'needsYou' && task.decision?.status === 'open'
+  ).map(task => task.id)), [assistant?.tasks]);
+  const personalEntries = useMemo(() => retainedConversationMessages(assistant, clearedAt, delegatedTasks).map((item) => ({
     workspaceId: PERSONAL, project: personalTag, personal: item,
+    approvalId: item.kind === 'approval' && item.taskId && openApprovals.has(item.taskId) ? item.taskId : undefined,
     message: { id: item.id, role: item.role === 'human' ? 'human' : 'assistant', text: item.text, at: item.at, evidence: [] as MonitorEvidence[], reactions: item.reactions },
-  })), [assistant, personalTag, delegatedTasks, clearedAt]);
+  })), [assistant, personalTag, delegatedTasks, clearedAt, PERSONAL, openApprovals]);
   const conversationName = assistantDisplayName(personal?.name);
   const allEntries = useMemo(() => [...(embedded ? [] : mergeProjectConversations(monitors, names)), ...overviewEntries, ...personalEntries].sort((a, b) => a.message.at - b.message.at), [embedded, monitors, names, overviewEntries, personalEntries]);
-  const entries = useMemo(() => allEntries.filter((entry) => entry.message.at > Math.max(clearedAt, assistant?.conversationFrom ?? 0) && (!filterWorkspaceId || entry.workspaceId === filterWorkspaceId) && !('personal' in entry && entry.personal.kind === 'notice')), [allEntries, clearedAt, filterWorkspaceId]);
+  const entries = useMemo(() => allEntries.filter(entry => entry.message.at > conversationFrom && (!filterWorkspaceId || entry.workspaceId === filterWorkspaceId)), [allEntries, conversationFrom, filterWorkspaceId]);
+  const waitingForHistory = !assistant && !!personal?.ref && (embedded || phoneTab);
+  const historyScope = assistant && (embedded || phoneTab) && !filterWorkspaceId && entries.every(entry => 'personal' in entry)
+    ? JSON.stringify([assistant.hostId, assistant.id, conversationFrom]) : null;
   // Direct replies retain their original kind and timestamp in the transcript.
   const newestAssistantReply = suggestionsMode === 'next_steps'
     ? entries.filter(entry => 'personal' in entry && entry.personal.role === 'assistant' &&
@@ -437,13 +446,15 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   const composerMenu = useRef<ComposerMenuHandle | null>(null);
   const composerTools = useRef<ApexAgentComposerToolsHandle | null>(null);
   const [caret, setCaret] = useState(0);
-  const scrollDraft = assistantComposerDraftFor(draftKey);
-  if (scrollDraft && !scrollDraft.fields.has('scroll')) scrollDraft.fields.set('scroll', { chat: null, tasks: 0, notifications: 0 });
-  const savedScroll = scrollDraft?.fields.get('scroll') as { chat: number | null; tasks: number; notifications: number } | undefined;
-  const chatScroll = useRef<number | null>(savedScroll?.chat ?? null);
-  const restoringScroll = useRef(savedScroll?.chat ?? null);
-  const tasksScroll = useRef(savedScroll?.tasks ?? 0);
-  const notificationsScroll = useRef(savedScroll?.notifications ?? 0);
+  const savedScroll = useMemo(() => {
+    type ScrollPosition = { chat: number | null; tasks: number; notifications: number; history?: HistoryCursor };
+    const draft = assistantComposerDraftFor(draftKey);
+    const saved = draft?.fields.get('scroll') as ScrollPosition | undefined;
+    if (saved) return saved;
+    const initial: ScrollPosition = { chat: null, tasks: 0, notifications: 0 };
+    draft?.fields.set('scroll', initial);
+    return initial;
+  }, [draftKey]);
   const stateRef = useRef<{ view: 'chat' | 'tasks' | 'notifications'; selectedKey: string | null }>({ view: 'chat', selectedKey: null });
   stateRef.current = { view, selectedKey };
   const openPanel = (name: PanelName, event?: { currentTarget: EventTarget | null }) => {
@@ -532,7 +543,14 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     }
   };
   const bottom = useRef<HTMLDivElement | null>(null);
-  const isPinnedToBottom = useRef(true);
+  const isPinnedToBottom = useRef(savedScroll.chat === null);
+  const focusId = embedded && assistant && focusTask ? personalEntries.find(entry =>
+    entry.message.id === focusTask.key || (entry.approvalId && (
+      entry.approvalId === focusTask.key ||
+      personalTaskKey(assistant.hostId, entry.approvalId, personal?.ref?.assistantId) === focusTask.key
+    ))
+  )?.message.id : undefined;
+  const history = useRetainedHistory(entries, waitingForHistory ? undefined : historyScope, focusId && focusTask ? { id: focusId, nonce: focusTask.nonce } : null, scroller, isPinnedToBottom, savedScroll);
   const phoneScrollGesture = useRef(false);
   const markPhoneScrollGesture = () => {
     if (stateRef.current.view === 'chat') phoneScrollGesture.current = true;
@@ -541,20 +559,11 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   const sending = useRef(false);
   useEffect(() => {
     if (stateRef.current.view !== 'chat') return;
-    if (restoringScroll.current !== null) {
-      if (scroller.current) {
-        scroller.current.scrollTop = restoringScroll.current;
-        if (phoneTab) {
-          const el = scroller.current;
-          isPinnedToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 40;
-        }
-      }
-      restoringScroll.current = null;
-    } else if (isPinnedToBottom.current) {
+    if (isPinnedToBottom.current) {
       if (scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
       if (!phoneTab) bottom.current?.scrollIntoView?.({ block: 'end' });
     }
-  }, [entries.length, findings.length, assistant?.messages?.length, assistant?.tasks?.length, pendingReply?.id, pendingReplies.length, pendingCount, seenMessageId, phoneTab, streaming]);
+  }, [historyScope, entries.length, entries.at(-1)?.message.id, findings.length, assistant?.messages?.length, assistant?.tasks?.length, pendingReply?.id, pendingReplies.length, pendingCount, seenMessageId, phoneTab, streaming]);
   useEffect(() => {
     const el = scroller.current;
     if (!phoneTab || !el || typeof ResizeObserver === 'undefined') return;
@@ -566,19 +575,25 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     return () => observer.disconnect();
   }, [phoneTab]);
   // Returning to a view puts its list back where it was; a detail always starts at the top.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = scroller.current;
     if (!el) return;
-    if (view === 'chat') el.scrollTop = chatScroll.current ?? el.scrollHeight;
-    else if (view === 'tasks') el.scrollTop = selectedKey ? 0 : tasksScroll.current;
-    else el.scrollTop = notificationsScroll.current;
-  }, [view, selectedKey]);
+    if (view === 'chat') {
+      if (waitingForHistory) return;
+      el.scrollTop = savedScroll.chat ?? el.scrollHeight;
+      if (phoneTab) isPinnedToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 40;
+    } else if (view === 'tasks') el.scrollTop = selectedKey ? 0 : savedScroll.tasks;
+    else el.scrollTop = savedScroll.notifications;
+  }, [view, selectedKey, savedScroll, phoneTab, waitingForHistory]);
+  const rememberScroll = useCallback((top = scroller.current?.scrollTop ?? 0) => {
+    const current = stateRef.current;
+    if (current.view === 'chat' && !waitingForHistory) savedScroll.chat = isPinnedToBottom.current ? null : top;
+    else if (current.view === 'tasks' && !current.selectedKey) savedScroll.tasks = top;
+    else if (current.view === 'notifications') savedScroll.notifications = top;
+  }, [savedScroll, waitingForHistory]);
   const switchView = (next: 'chat' | 'tasks' | 'notifications') => {
     const current = stateRef.current;
-    const top = scroller.current?.scrollTop ?? 0;
-    if (current.view === 'chat') chatScroll.current = isPinnedToBottom.current ? null : top;
-    else if (current.view === 'tasks' && !current.selectedKey) tasksScroll.current = top;
-    else if (current.view === 'notifications') notificationsScroll.current = top;
+    rememberScroll();
     if (next === 'notifications' && current.view !== 'notifications' && !filterWorkspaceId && personal?.seeNotices && (assistant?.notices ?? []).some((notice) => notice.deliveredAt && !notice.seenAt)) {
       const cutoff = Date.now();
       void run(async () => { await personal.seeNotices!(); setNoticesSeenThrough(cutoff); });
@@ -588,19 +603,13 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   const [detailOrigin,setDetailOrigin]=useState<'chat'|'work'>('chat');
   const openTask = useCallback((key: string) => {
     if(onOpenProjectTask?.(key))return;setDetailOrigin('chat');
-    const current = stateRef.current;
-    const top = scroller.current?.scrollTop ?? 0;
-    if (current.view === 'chat') chatScroll.current = isPinnedToBottom.current ? null : top;
-    else if (current.view === 'tasks' && !current.selectedKey) tasksScroll.current = top;
-    else if (current.view === 'notifications') notificationsScroll.current = top;
+    rememberScroll();
     setView('tasks'); setSelectedKey(key);
-  }, [onOpenProjectTask]);
+  }, [onOpenProjectTask, rememberScroll]);
   useEffect(() => {
     if (!focusTask) return;
-    if (embedded) {
-      const taskKey = focusTask.key;
-      const rawId = taskKey.includes(':') ? taskKey.split(':').pop()! : taskKey;
-      const el = scroller.current?.querySelector<HTMLElement>(`[data-task-id="${CSS.escape(rawId)}"], [data-task-id="${CSS.escape(taskKey)}"], [data-message-id="${CSS.escape(taskKey)}"]`);
+    if (focusId) {
+      const el = scroller.current?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(focusId)}"] > article`);
       if (el) {
         el.scrollIntoView({ behavior: 'smooth', block: 'center' });
         el.classList.add('is-highlighted');
@@ -752,7 +761,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     failed.length ? `${failed.length} check${failed.length === 1 ? '' : 's'} failed` : '',
     findings.length ? `${findings.length} need${findings.length === 1 ? 's' : ''} you` : '',
   ].filter(Boolean).join(' · ');
-  const personalWaiting = (assistant?.tasks ?? []).filter((task) => task.deletedAt==null&&task.status === 'needsYou' && task.decision?.status === 'open').length;
+  const personalWaiting = openApprovals.size;
   const proposedSchedules = (assistant?.schedules ?? []).filter((schedule) => schedule.status === 'proposed' && schedule.decision?.status === 'open');
   const personalStatus = !personal || filterWorkspaceId ? '' : personal.offline ? `${personal.name} on ${personal.hostName} · Offline` : assistant ? `${personal.name} on ${personal.hostName}${assistant.paused ? ' · Paused' : ''}${personalWaiting ? ` · ${personalWaiting} waiting for you` : ''}` : '';
   const headline = [monitors.length || !personalStatus ? status : '', personalStatus].filter(Boolean).join(' · ');
@@ -1058,7 +1067,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   </>;
   const dayDivider = (index: number, at: number) => {
     const date = new Date(at);
-    if (!Number.isFinite(date.getTime()) || (index > 0 && new Date(entries[index - 1].message.at).toDateString() === date.toDateString())) return null;
+    if (!Number.isFinite(date.getTime()) || (index > 0 && new Date(history.shown[index - 1].message.at).toDateString() === date.toDateString())) return null;
     const day = date.toDateString() === new Date().toDateString() ? 'Today' : date.toLocaleDateString(undefined, { month: 'long', day: 'numeric' });
     return phoneTab
       ? <time className="alfred-dot-day" dateTime={date.toISOString()}>{day} {clock(at)}</time>
@@ -1116,18 +1125,16 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       const el = event.currentTarget;
       const current = stateRef.current;
       if (current.view === 'tasks' && current.selectedKey) return;
-      if (savedScroll && current.view !== 'chat') savedScroll[current.view] = el.scrollTop;
       if (current.view === 'chat') {
+        if (waitingForHistory) return;
         const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 40;
         // WKWebView also scrolls when the composer resizes or the transcript grows.
         // Keep following the reply until a scroll gesture actually leaves the bottom.
         if (!phoneTab || phoneScrollGesture.current || nearBottom) isPinnedToBottom.current = nearBottom;
         if (nearBottom) phoneScrollGesture.current = false;
-        chatScroll.current = isPinnedToBottom.current ? null : el.scrollTop;
-        if (savedScroll) savedScroll.chat = chatScroll.current;
       }
-      else if (current.view === 'tasks') tasksScroll.current = el.scrollTop;
-      else notificationsScroll.current = el.scrollTop;
+      rememberScroll(el.scrollTop);
+      if (current.view === 'chat') history.onScroll();
     }}><div className="assistant-chat-transcript" data-view={phoneTab ? view : undefined} aria-live="polite">
       {embedded && view !== 'chat' && !selectedKey && <button type="button" className="assistant-chat-back" onClick={() => switchView('chat')}>‹ Chat</button>}
       {view === 'chat' ? <>
@@ -1141,11 +1148,17 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
           <div className="assistant-first-run-suggestions">{FIRST_BRIEFS.map((brief) => <button type="button" key={brief} className="assistant-first-run-suggestion" onClick={() => { setText(brief); setDraftFallback(PERSONAL); composerInput.current?.focus(); }}>{brief}</button>)}</div>
         </div>
       </div>}
-      {entries.map(({ workspaceId, project, message, ...entry }, entryIndex) => {
+      {historyScope && (history.hasPages || (assistant?.messages?.length ?? 0) >= RETAINED_MESSAGES) && <div className="al-retained-history">
+        <span>Alfred keeps up to {RETAINED_MESSAGES} recent messages on {personal?.hostName}.</span>
+        {history.earlier > 0 && <button type="button" onClick={history.loadEarlier}>
+          Show {history.earlier} earlier {history.earlier === 1 ? 'message' : 'messages'}
+        </button>}
+      </div>}
+      {history.shown.map(({ workspaceId, project, message, ...entry }, entryIndex) => {
         const item = 'personal' in entry ? entry.personal as AssistantConversationMessage : null;
         if (item) {
           const task = taskOf(item.taskId);
-          if (task && item.kind === 'approval' && task.status === 'needsYou' && task.decision?.status === 'open') {
+          if (task?.decision && 'approvalId' in entry && entry.approvalId) {
             if (!embedded) {
               return <p className="apex-agent-task-line" key={`${workspaceId}:${message.id}`}><button type="button" className="apex-agent-task-link" data-status={task.status} onClick={() => openTask(personalTaskKey(assistant!.hostId, task.id, personal?.ref?.assistantId))}>{taskLinkText(task)}</button></p>;
             }
