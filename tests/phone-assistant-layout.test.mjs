@@ -11,7 +11,7 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
   const temp=fs.mkdtempSync(path.join(os.tmpdir(),'phone-assistant-layout-'));
   const html=`<html><meta name="viewport" content="width=device-width,initial-scale=1"><body><div id="root"></div><script type="module">
     import React from 'react';import {createRoot} from 'react-dom/client';import {flushSync} from 'react-dom';
-    import {setAssistantComposerField} from '/src/assistantComposerDrafts.ts';import '/src/styles.css';import '/src/clay-theme.css';import '/src/thinkingGlyph.css';import '/src/assistant-workspace.css';import {ApexAgentAll} from '/src/ApexAgentAll.tsx';import '/src/phone/phone.css';
+    import {setAssistantComposerField} from '/src/assistantComposerDrafts.ts';import '/src/styles.css';import '/src/glass-theme.css';import '/src/clay-theme.css';import '/src/thinkingGlyph.css';import '/src/assistant-workspace.css';import {ApexAgentAll} from '/src/ApexAgentAll.tsx';import '/src/phone/phone.css';import '/src/phone/phone-themes.css';import {applyAppearance,BUILTIN_SKINS} from '/src/themes.ts';
     const f=window.fixture={sent:[],reactions:[],stopped:[],phone:true,flushSync};f.setPlan=()=>setAssistantComposerField('layout-test','planOn',true);
     const personal={name:'Alfred',hostName:'MacBook Pro with a long destination name',offline:false,
       assistant:{id:'a',name:'Alfred',hostId:'mac',revision:1,allowedFolders:[],tasks:[],messages:[
@@ -35,6 +35,28 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
     };
     const root=createRoot(document.getElementById('root'));
     f.render=()=>root.render(React.createElement('div',{className:f.phone?'ph-app':f.embedded?'assistant-workspace':''},React.createElement('div',{className:'apex-agent-backdrop'},React.createElement(ApexAgentAll,{phoneAssistantBackend:f.online?f.backend:undefined,voiceBackend:f.embedded?f.backend:undefined,embedded:f.embedded,phone:f.phone,phoneTab:f.phoneTab,focusTask:f.focusTask,key:f.instance,clearedAt:f.clearedAt,draftKey:'layout-test',taskContext:f.taskContext,workspaces:[],monitors:[],personal,onReply:async()=>{},onMutate:async()=>{},onSetUp(){},onClose(){},onReact:async(...args)=>f.reactions.push(args),saveAttachment:async(_lane,name)=>'/attachments/'+name}))));
+    // Every look, in dark and light, with its own accent and with bright, dark and red ones: how readable is text in a bubble?
+    f.bubbleContrast=()=>{
+      const pen=Object.assign(document.createElement('canvas'),{width:1,height:1}).getContext('2d',{willReadFrequently:true});
+      const paint=(...layers)=>{pen.clearRect(0,0,1,1);for(const color of layers){pen.fillStyle=color;pen.fillRect(0,0,1,1);}return [...pen.getImageData(0,0,1,1).data].slice(0,3);};
+      const luminance=rgb=>{const [r,g,b]=rgb.map(v=>{const s=v/255;return s<=.04045?s/12.92:((s+.055)/1.055)**2.4;});return .2126*r+.7152*g+.0722*b;};
+      const ratio=(a,b)=>{const [x,y]=[luminance(a),luminance(b)].sort((m,n)=>n-m);return (x+.05)/(y+.05);};
+      const html=document.documentElement,looks=[...BUILTIN_SKINS,{name:'Liquid, flat',appearance:{...BUILTIN_SKINS.find(s=>s.id==='tide').appearance,flat:true}}],seen=[];
+      for(const {name,appearance} of looks)for(const light of [false,true])for(const accentColor of [undefined,'#ffe14d','#1b2a6b','#ff3344'])for(const solid of [false,true]){
+        const undo=applyAppearance(html,{...appearance,light,...(accentColor?{accentColor}:{})});
+        html.toggleAttribute('data-phone-solid',solid);
+        const page=getComputedStyle(document.querySelector('.ph-app')).getPropertyValue('--bg').trim();
+        for(const who of ['human','assistant']){
+          const bubble=document.querySelector('.apex-agent-dot .ph-msg.'+who),fill=getComputedStyle(bubble);
+          const fills=fill.backgroundImage==='none'?[fill.backgroundColor]:fill.backgroundImage.match(/rgba?\\([^)]*\\)/g);
+          for(const text of bubble.querySelectorAll('p,small'))for(const color of fills)
+            seen.push({look:[name,light?'light':'dark',accentColor??'own accent',solid?'solid':'clear',who,text.tagName].join(' '),
+              ratio:ratio(paint(page,color,getComputedStyle(text).color),paint(page,color))});
+        }
+        undo();html.removeAttribute('data-phone-solid');
+      }
+      return seen;
+    };
     f.render();
   </script></body></html>`;
   const server=await createServer({cacheDir:path.join(temp,'cache'),logLevel:'error',server:{port:0},plugins:[{name:'assistant-layout-fixture',configureServer(server){server.middlewares.use('/assistant-layout',async(_req,res)=>{res.setHeader('Content-Type','text/html');res.end(await server.transformIndexHtml('/assistant-layout',html));});}}]});
@@ -233,6 +255,9 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         await wait(()=>!!document.querySelector('[data-message-id="a1"]'));
         const seenBy=()=>[...document.querySelectorAll('.alfred-dot-seen')].map(e=>e.closest('[data-message-id]')?.dataset.messageId);
         assert.deepEqual(await run(seenBy),[],'an older reply does not mark a newer queued message Seen');
+        const contrast=await run(()=>window.fixture.bubbleContrast());
+        assert.ok(contrast.some(c=>c.look.startsWith('Clay Black dark own accent clear human P')),'your own message was measured');
+        assert.deepEqual(contrast.filter(c=>!(c.ratio>=4.5)),[],'message text stays readable on its bubble in every look');
         await run(()=>{const f=window.fixture;f.setTranscript([f.oldMessage,f.newMessage,f.unrelatedReply],[f.newActive],true);});
         await wait(()=>document.querySelector('.ph-live')?.textContent.includes('Waiting for connection'));
         assert.deepEqual(await run(seenBy),[],'offline cached work does not mark a message Seen');
