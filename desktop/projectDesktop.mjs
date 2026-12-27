@@ -35,7 +35,7 @@ const match = (host, ref) => present(ref?.assistantId) && present(ref?.ownerId) 
   host.daemonHostId === ref.ownerId && host.hostEndpointId === ref.hostEndpointId;
 const envelope = (row, request) => ({ assistantId: row.assistantId, expectedHostId: row.ownerId, grantId: row.grantId, request });
 
-export function installProjectService({ app, dialog, safeStorage, powerMonitor, handle, route, openLocal, openPaired, authorize, platform = process.platform }) {
+export function installProjectService({ app, dialog, safeStorage, powerMonitor, handle, route, openLocal, openPaired, authorize, projectMenu, platform = process.platform }) {
   if (!['darwin','win32'].includes(platform)) return;
   const store = encryptedList(path.join(app.getPath('userData'), 'alfred-projects.v1'), safeStorage);
   const computer = platform === 'win32' ? 'PC' : 'Mac';
@@ -45,18 +45,22 @@ export function installProjectService({ app, dialog, safeStorage, powerMonitor, 
   const active = (win, signal) => {
     if (!awake() || signal?.aborted || (win && (win.isDestroyed() || !win.isFocused()))) throw new Error('Open Deck on this computer and unlock it to continue.');
   };
+  function setRows(next) {
+    rows = next;
+    projectMenu?.update(rows.filter(row => !row.revoking).length);
+  }
   function init() {
     active();
     if (rows) return;
     if (!app.hasSingleInstanceLock() && !app.requestSingleInstanceLock()) throw new Error('Use the copy of Deck that owns these project links.');
-    rows = store.load();
+    setRows(store.load());
   }
   function read(id) { return rows?.find(row => row.grantId === id); }
   function save(row, remove = false) {
     const next = rows.filter(v => v.grantId !== row.grantId);
     if (!remove) next.push(row);
     store.save(next);
-    rows = next;
+    setRows(next);
   }
   function disconnect() {
     epoch.abort();
@@ -229,13 +233,16 @@ export function installProjectService({ app, dialog, safeStorage, powerMonitor, 
         const assistant = list.find(a => a.id === row.assistantId && a.hostId === row.ownerId);
         if (!assistant || assistant.paused || assistant.archivedAt || assistant.privacy?.localOnly) throw changed();
         row.assistant = assistant.name;
+        const background = await projectMenu?.prepare();
         active(win, signal);
         const choice = await dialog.showMessageBox(win, { type: 'question', buttons: ['Cancel', 'Link project'], defaultId: 0, cancelId: 0,
           message: 'Link ' + row.project + ' to ' + row.assistant + ' on ' + host.name + '?',
           detail: [binding.identity.real, binding.thread + ' · ' + binding.worker,
             row.isolated ? 'Read-only or isolated work. Review changes here before applying.' : 'Read-only work.',
             row.useNotes ? 'Include current project decisions and preferences in each local proposal.' : '',
-            'Every job needs your approval on this computer. The project and worker names, status, questions and up to 4 KB of each result go to the paired host. The model there can read them. Only link projects you want to share. Lock, sleep or quit to stop syncing.',
+            'Every job needs your approval on this computer. The project and worker names, status, questions and up to 4 KB of each result go to the paired host. The model there can read them. Only link projects you want to share.',
+            background ? 'While the Deck icon is in the ' + (platform === 'win32' ? 'system tray' : 'menu bar') + ', closing the window keeps project sync running.' : 'Keep Deck open on this computer to sync project updates.',
+            'Locking, sleeping or quitting pauses project sync. Jobs already running may continue.',
           ].filter(Boolean).join('\n\n') });
         if (choice.response !== 1) return false;
         await checkBinding(local, binding);
@@ -276,7 +283,7 @@ export function installProjectService({ app, dialog, safeStorage, powerMonitor, 
   for (const [event, change] of Object.entries(transitions)) powerMonitor.on(event, () => { change(); poll(); });
   const timer = setInterval(poll, 5000);
   timer.unref();
-  const shutdown = () => { quitting = true; clearInterval(timer); disconnect(); };
+  const shutdown = () => { quitting = true; clearInterval(timer); disconnect(); projectMenu?.update(0); };
   app.once('will-quit', shutdown);
   poll();
   return {
@@ -291,7 +298,7 @@ export function installProjectService({ app, dialog, safeStorage, powerMonitor, 
       return {
         rollback() { if (removed.length) store.save(rows); },
         commit() {
-          rows = next;
+          setRows(next);
           for (const { grantId } of removed) closeRow(grantId);
           for (const [controller, id] of linking) if (id === routeId) controller.abort();
         },

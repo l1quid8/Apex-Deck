@@ -1516,7 +1516,7 @@ app.whenReady().then(async () => {
   const { state, warnings } = loadHosts(hostsFile());
   hosts = state;
   projects = installProjectService({
-    app, dialog, safeStorage, powerMonitor, handle, route: remoteHost,
+    app, dialog, safeStorage, powerMonitor, handle, route: remoteHost, projectMenu: folders?.projectMenu,
     openLocal: async handlers => socketLink((await ensureLocal()).socket, handlers),
     openPaired: (host, handlers, signal) => pairedLink(bin, remoteKey(), host, handlers, signal),
     authorize: authorizeLocal,

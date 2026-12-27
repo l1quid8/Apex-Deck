@@ -638,6 +638,7 @@ export class PersonalAssistantsCollection {
         enabled: sameAssistant(row.ref, this.shared?.ref),
         computer: savedHost?.remote === false ||
           (this.options.device === "phone" && savedHost?.transport === "paired" && savedHost.id === "local"),
+        quitStopsWork: this.options.device !== "phone" && savedHost?.remote === false && route.quitStopsWork === true,
         blockedReason: sendProblem,
         replyProblem: paired ? unavailable : undefined,
         set: enabled => {

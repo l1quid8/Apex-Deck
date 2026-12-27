@@ -54,7 +54,13 @@ test('the default choice explains offline texts only for an eligible computer an
   f.routes.local.supports = cap => ['alfred_home_v1', 'alfred_delivery_v1'].includes(cap);
   await f.collection.refresh();
   assert.match(render(), /without a VPS.*asleep or off.*Set as default on this device/);
+  assert.doesNotMatch(render(), /Quitting stops Alfred/);
+  f.routes.local.quitStopsWork = true;
+  assert.match(render(), /Keep Deck open on this computer\. Quitting stops Alfred/);
+  f.routes.a.quitStopsWork = true;
+  assert.doesNotMatch(renderToStaticMarkup(React.createElement(Setting, { lane: f.collection.lane(ref('alpha')) })), /Quitting stops Alfred/);
   f.options.device = 'phone';
+  assert.doesNotMatch(render(), /Quitting stops Alfred/);
   Object.assign(host, { remote: true, transport: 'paired', tier: 'chat' });
   assert.match(render(), /queue texts offline/);
   assert.match(render(), /Calls and stopping replies require/);

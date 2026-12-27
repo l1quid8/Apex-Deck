@@ -29,64 +29,102 @@ export function machineStore(file, safeStorage) {
   };
 }
 
-export function installMachineService({ app, Menu, Tray, dialog, safeStorage, powerMonitor, handle, route, open, localId, selection, showWindow, onIdle }) {
-  if (!['darwin', 'win32'].includes(process.platform)) return null;
+export function installMachineService({ app, Menu, Tray, dialog, safeStorage, powerMonitor, handle, route, open, localId, selection, showWindow, onIdle, platform = process.platform }) {
+  if (!['darwin', 'win32'].includes(platform)) return null;
   const file = path.join(app.getPath('userData'), 'alfred-folder.v2');
   let asleep = false, locked = false, inactive = false, tray, ready = false, error;
+  let icon, folderState, projects = 0, warned = false, preparing = false;
   const availability = () => {
     if (asleep) return 'asleep';
     if (locked || inactive || !['active', 'idle'].includes(powerMonitor.getSystemIdleState(60))) return 'locked';
     return 'ready';
   };
   const background = () => {};
-  function show(active, state) {
-    if (!active) {
-      if (tray) {
-        tray.destroy();
-        tray = null;
-        app.removeListener('window-all-closed', background);
-        app.removeListener('activate', showWindow);
-        app.removeListener('second-instance', showWindow);
-        if (onIdle) queueMicrotask(onIdle);
-      }
+  function hide() {
+    if (!tray) return;
+    tray.destroy();
+    tray = null;
+    app.removeListener('window-all-closed', background);
+    app.removeListener('activate', showWindow);
+    app.removeListener('second-instance', showWindow);
+    if (ready && onIdle) queueMicrotask(onIdle);
+  }
+  function show() {
+    if (!ready || (!folderState && !projects)) {
+      warned = false;
+      hide();
       return;
     }
-    if (!tray) {
-      tray = new Tray(icon);
-      app.on('window-all-closed', background);
-      app.on('activate', showWindow);
-      app.on('second-instance', showWindow);
+    if (preparing && !icon) return;
+    const mode = availability();
+    const status = projects + (projects === 1 ? ' project linked' : ' projects linked')
+      + (mode === 'ready' ? '' : ' · sync paused (' + mode + ')');
+    const sharing = folderState === 'reviewing';
+    const folder = 'Alfred folder access · ' + folderState;
+    let candidate = tray;
+    try {
+      if (!icon) throw new Error('No system menu icon.');
+      candidate ??= new Tray(icon);
+      candidate.setToolTip(sharing ? 'Alfred · Review TextEdit selection' : projects ? 'Alfred · ' + status : folder);
+      candidate.setContextMenu(Menu.buildFromTemplate([
+        ...(sharing ? [{ label: 'Stop TextEdit sharing', click: () => service.stopSelection() }] : []),
+        ...(folderState ? [{ label: folder, enabled: false }] : []),
+        ...(projects ? [{ label: status, enabled: false }, { label: 'Quitting pauses sync. Started jobs may continue.', enabled: false }] : []),
+        { label: 'Open Apex Deck', click: showWindow },
+        ...(folderState ? [{ label: 'Stop folder access', click: () => {
+          showWindow();
+          try { service.stop(); }
+          catch { void dialog.showErrorBox('Apex Deck', 'Check the folder permission in Alfred settings.'); }
+        } }] : []),
+        { label: 'Quit Apex Deck', click: () => app.quit() },
+      ]));
+      if (!tray) {
+        tray = candidate;
+        app.on('window-all-closed', background);
+        app.on('activate', showWindow);
+        app.on('second-instance', showWindow);
+      }
+      warned = false;
+    } catch {
+      if (sharing) service.stopSelection();
+      if (candidate && candidate !== tray) candidate.destroy();
+      hide();
+      if (warned) return;
+      warned = true;
+      dialog.showErrorBox('Apex Deck', 'The system menu is unavailable. Keep Deck open on this computer for Alfred to sync projects or share folders.');
     }
-    const sharing = state === 'reviewing';
-    tray.setToolTip(sharing ? 'Alfred · Review TextEdit selection' : 'Alfred folder access · ' + state);
-    tray.setContextMenu(Menu.buildFromTemplate([
-      ...(sharing ? [{ label: 'Stop TextEdit sharing', click: () => service.stopSelection() }] : []),
-      { label: 'Alfred folder access · ' + state, enabled: false },
-      { label: 'Open Apex Deck', click: showWindow },
-      { label: 'Stop folder access', click: () => {
-        showWindow();
-        try { service.stop(); }
-        catch { void dialog.showErrorBox('Apex Deck', 'Check the folder permission in Alfred settings.'); }
-      } },
-      { label: 'Quit Apex Deck', click: () => app.quit() },
-    ]));
   }
-  let icon;
   const store = machineStore(file, safeStorage);
   const service = createMachineService({
-    store, route, availability, localId, selection, changed: show,
-    name: process.platform === 'darwin' ? 'Mac' : 'PC',
+    store, route, availability, localId, selection,
+    changed(active, state) { folderState = active ? state : undefined; show(); },
+    name: platform === 'darwin' ? 'Mac' : 'PC',
     connect: (host, signal) => machineLink({ open: handlers => open(host, handlers, signal), ownerId: host.daemonHostId, signal }),
   });
   async function prepare() {
     if (!app.hasSingleInstanceLock() && !app.requestSingleInstanceLock()) throw new Error('Another copy of Deck is handling folder access.');
-    icon ??= (await app.getFileIcon(process.execPath, { size: 'small' })).resize({ width: 18, height: 18 });
-    if (icon.isEmpty()) throw new Error('The folder service needs its system menu to run.');
+    if (icon) return;
+    const image = (await app.getFileIcon(process.execPath, { size: 'small' })).resize({ width: 18, height: 18 });
+    if (image.isEmpty()) throw new Error('The folder service needs its system menu to run.');
+    icon = image;
   }
+  const projectMenu = {
+    prepare: () => prepare().then(() => true, () => false),
+    update(count) {
+      if (projects === count) return;
+      projects = count;
+      if (!ready) return;
+      if (!projects || icon) return show();
+      if (preparing) return;
+      preparing = true;
+      void projectMenu.prepare().then(() => { preparing = false; show(); });
+    },
+  };
   function refresh() {
     if (!ready) return;
     try { service.power(); error = null; }
     catch { error = 'Unlock this computer to check its saved folder grant.'; }
+    if (projects && !folderState) show();
   }
   const available = () => {
     if (error || !ready || availability() !== 'ready') throw new Error(error || 'Unlock this computer to change folder access.');
@@ -134,11 +172,16 @@ export function installMachineService({ app, Menu, Tray, dialog, safeStorage, po
     return service.stop(ref, true);
   });
   return {
+    projectMenu,
     async boot() {
       if (fs.existsSync(file)) {
         try { await prepare(); }
-        catch { error = 'Open the original copy of Deck to manage folder access.'; return; }
-      }
+        catch {
+          error = 'Open the original copy of Deck to manage folder access.';
+          if (projects) dialog.showErrorBox('Apex Deck', 'The system menu is unavailable. Keep Deck open on this computer to sync projects.');
+          return;
+        }
+      } else if (projects) await projectMenu.prepare();
       ready = true;
       for (const [event, change] of [
         ['lock-screen', () => { locked = true; }], ['unlock-screen', () => { locked = false; }],
@@ -147,13 +190,13 @@ export function installMachineService({ app, Menu, Tray, dialog, safeStorage, po
       ]) powerMonitor.on(event, () => { change(); refresh(); });
       refresh();
     },
-    background: () => !!tray && service.active(),
+    background: () => !!tray,
     prepareRemoval(id) {
       if ((!service.loaded() && error) || (fs.existsSync(file) && (!service.loaded() || !safeStorage.isEncryptionAvailable()))) {
         throw new Error('Check the saved folder grant in Alfred before removing this server.');
       }
       return service.prepareRemoval(id);
     },
-    shutdown: () => { ready = false; service.shutdown(); },
+    shutdown: () => { ready = false; hide(); service.shutdown(); },
   };
 }

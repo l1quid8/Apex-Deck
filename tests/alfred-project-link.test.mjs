@@ -5,6 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { installProjectService } from '../desktop/projectDesktop.mjs';
+import { installMachineService } from '../desktop/machineDesktop.mjs';
+import { runInNewContext } from 'node:vm';
 import { candidates, checkBinding, createPreparation } from '../desktop/projectBinding.mjs';
 import { createProjectBridge, taskStatus } from '../desktop/projectBridge.mjs';
 import { projectSources, projectResponse, projectLinkLabel } from '../src/alfred/projectLinks.ts';
@@ -256,7 +258,7 @@ test('only the current full paired route forwards a project request, never the b
   assert.equal(send(gen),true); assert.equal(sent.length,1);
   pool.removeHost('vps'); assert.equal(send(gen),false);
 });
-function projectDesktop(t, f, { seed, poll, confirm } = {}) {
+function projectDesktop(t, f, { seed, poll, confirm, menu, platform = 'win32' } = {}) {
   const app = Object.assign(new EventEmitter(), { getPath:()=>f.dir, hasSingleInstanceLock:()=>true });
   const powerMonitor = Object.assign(new EventEmitter(), { getSystemIdleState:()=> 'active' });
   const safeStorage = {
@@ -286,15 +288,121 @@ function projectDesktop(t, f, { seed, poll, confirm } = {}) {
       return connection;
     };
   }
-  const service = installProjectService({ app, safeStorage, powerMonitor, platform:'win32', route:()=>state.host,
+  const folders = menu?.({ app, safeStorage, powerMonitor });
+  const service = installProjectService({ app, safeStorage, powerMonitor, platform, route:()=>state.host,
+    projectMenu: folders?.projectMenu,
     authorize: frame => { state.authorized++; return frame; },
     dialog:{showMessageBox:async (_win, details)=>{assert.equal(details.defaultId,0); return confirm ? confirm() : {response:state.response};}},
     handle:(name,run)=>calls.set(name,run), openLocal:wire(false), openPaired:(_,handlers)=>wire(true)(handlers) });
   t.after(service.shutdown);
   const win = {isDestroyed:()=>false,isFocused:()=>true};
   const invoke=(action,...args)=>calls.get('projects:'+action)({win},ref,...args);
-  return { state, invoke, service, rpc, sockets, powerMonitor };
+  return { state, invoke, service, rpc, sockets, powerMonitor, folders };
 }
+
+async function projectTray(t, { platform = 'win32', broken, locked = false, seed } = {}) {
+  const tray = { created: 0, idle: 0, warnings: [], quit: 0, opened: 0 };
+  const desktop = projectDesktop(t, fixture(t), { seed, platform, menu({ app, safeStorage, powerMonitor }) {
+    tray.app = app;
+    if (locked) powerMonitor.getSystemIdleState = () => 'locked';
+    app.quit = () => tray.quit++;
+    app.getFileIcon = async () => ({ resize: () => ({ isEmpty: () => broken === 'icon' }) });
+    const service = installMachineService({
+      platform, app, powerMonitor, safeStorage,
+      Tray: class {
+        constructor() { if (broken === 'tray') throw new Error('Unavailable'); tray.created++; }
+        setContextMenu(entries) { if (broken === 'menu') throw new Error('Unavailable'); tray.entries = entries; }
+        setToolTip(text) { tray.label = text; }
+        destroy() { tray.entries = undefined; }
+      },
+      Menu: { buildFromTemplate: entries => entries },
+      dialog: { showErrorBox: (_, text) => tray.warnings.push(text) },
+      handle() {}, onIdle: () => tray.idle++, showWindow: () => tray.opened++,
+    });
+    t.after(() => service.shutdown());
+    return service;
+  } });
+  await desktop.folders.boot();
+  const close = fs.readFileSync(new URL('../desktop/main.mjs', import.meta.url), 'utf8')
+    .match(/win\.on\('close', \(event\) => \{[\s\S]*?\n  \}\);/)[0];
+  const win = new EventEmitter();
+  let asked = 0;
+  runInNewContext(close, {
+    win, entry:{}, folders:desktop.folders, unsavedEdits:new Set(), gate:{confirmed:false},
+    windows:new Set([win]), askToQuit() { asked++; return true; },
+  });
+  return { ...desktop, tray, closeWindow() {
+    win.emit('close', { preventDefault(){} });
+    if (!asked) tray.app.emit('window-all-closed');
+    return asked;
+  } };
+}
+
+test('project-only tray restores on either desktop and holds sync until the last local link is removed', async t => {
+  const seed = { ...ref, grantId, hostEndpointId:route.hostEndpointId, registered:true, computerId:'pc' };
+  for (const platform of ['win32', 'darwin']) {
+    const { folders, tray, closeWindow, state, invoke, powerMonitor } = await projectTray(t, { seed, platform });
+    assert.equal(folders.background(), true);
+    assert.equal(closeWindow(), 0);
+    assert.equal(tray.app.listenerCount('window-all-closed'), 1);
+    assert.match(tray.label, /1 project linked/);
+    assert.ok(!tray.entries.some(item => /folder|TextEdit/.test(item.label)));
+    powerMonitor.emit('lock-screen');
+    assert.match(tray.label, /paused.*locked/i);
+    powerMonitor.emit('suspend');
+    assert.match(tray.label, /asleep/);
+    powerMonitor.emit('resume');
+    assert.match(tray.label, /locked/);
+    powerMonitor.emit('unlock-screen');
+    assert.doesNotMatch(tray.label, /paused/);
+    assert.equal(tray.created, 1);
+    tray.entries.find(item => item.label === 'Open Apex Deck').click();
+    tray.entries.find(item => item.label === 'Quit Apex Deck').click();
+    assert.equal(tray.opened, 1);
+    assert.equal(tray.quit, 1);
+    state.host = undefined;
+    await invoke('remove', grantId);
+    assert.equal(invoke('status')[0].state, 'removing');
+    assert.equal(folders.background(), false);
+    assert.equal(tray.idle, 1);
+    assert.equal(tray.entries, undefined);
+    for (const event of ['window-all-closed','activate','second-instance']) assert.equal(tray.app.listenerCount(event), 0);
+  }
+});
+
+test('a new project only keeps Deck alive after consent and with a visible system menu', async t => {
+  for (const broken of [false, 'tray', 'menu', 'icon']) {
+    const { folders, tray, closeWindow, state, invoke, service } = await projectTray(t, { broken });
+    const [choice] = await invoke('choices');
+    assert.equal(await invoke('link', choice), false);
+    assert.equal(folders.background(), false);
+    assert.equal(tray.created, 0);
+    state.response = 1;
+    assert.equal(await invoke('link', choice), true);
+    assert.equal(tray.idle, 0);
+    assert.equal(folders.background(), !broken);
+    assert.equal(closeWindow(), broken ? 1 : 0);
+    assert.equal(tray.app.listenerCount('window-all-closed'), broken ? 0 : 1);
+    if (broken) assert.match(tray.warnings.join(' '), /Keep Deck open/);
+    service.shutdown();
+    assert.equal(folders.background(), false);
+    assert.equal(tray.entries, undefined);
+  }
+});
+
+test('a locked startup waits to inspect links until unlock and a pending removal never creates a menu', async t => {
+  const seed = { ...ref, grantId, hostEndpointId:route.hostEndpointId, registered:true, computerId:'pc' };
+  const { folders, powerMonitor, tray } = await projectTray(t, { seed, locked:true });
+  assert.equal(folders.background(), false);
+  powerMonitor.getSystemIdleState = () => 'active';
+  powerMonitor.emit('unlock-screen');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(tray.warnings, []);
+  assert.equal(folders.background(), true);
+  const removing = await projectTray(t, { seed: { ...seed, revoking:true } });
+  assert.equal(removing.folders.background(), false);
+  assert.equal(removing.tray.created, 0);
+});
 
 test('removing a project revokes it before a pending approval returns and ignores the late decision', async t => {
   const { f, row, item } = await pendingAnswer(t);

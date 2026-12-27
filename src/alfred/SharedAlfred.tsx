@@ -31,6 +31,7 @@ function SharedChoice({ lane, onChosen }: { lane: PersonalLane; onChosen?: (ref:
   return <div className="al-shared-choice">
     <strong>{onChosen ? lane.name : shared.enabled ? "Default conversation" : "Shared conversation"} · {lane.hostName}</strong>
     {computer && <span>Your Mac or PC can run Alfred without a VPS. Work waits while it’s asleep or off.</span>}
+    {computer && shared.quitStopsWork && <span>Keep Deck open on this computer. Quitting stops Alfred.</span>}
     <span>{shared.blockedReason ?? (computer && lane.queueMessage ? queueNote : defaultNote)}</span>
     {!shared.blockedReason && !lane.queueMessage && !lane.offline && <span>Update Deck on this machine to queue messages offline.</span>}
     {!shared.blockedReason && !lane.offline && shared.replyProblem && <span>{shared.replyProblem}</span>}

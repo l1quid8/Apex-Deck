@@ -150,7 +150,7 @@ export type PersonalLane = {
   routeHostId?: string;
   draftKey?: string;
   attachmentKey?: string;
-  shared?: { enabled: boolean; computer?: boolean; blockedReason?: string; replyProblem?: string; set(enabled: boolean): void };
+  shared?: { enabled: boolean; computer?: boolean; quitStopsWork?: boolean; blockedReason?: string; replyProblem?: string; set(enabled: boolean): void };
   currentThread?: { id: string; title: string; project?: {hostId:string;cwd:string} };
   name: string;
   hostName: string;

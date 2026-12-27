@@ -193,8 +193,14 @@ test('native confirmation, system tray stop and power events work outside a Deck
   powerMonitor.emit('resume');
   assert.match(menu[0].label, /locked/);
   powerMonitor.emit('unlock-screen');
+  desktop.projectMenu.update(2);
+  assert.ok(menu.some(item => /2 projects linked/.test(item.label)));
+  assert.equal(app.listenerCount('window-all-closed'), 1);
   menu.find(item => item.label === 'Stop folder access').click();
   assert.equal(opened, 1);
+  assert.equal(desktop.background(), true);
+  assert.ok(!menu.some(item => /folder access/.test(item.label)));
+  desktop.projectMenu.update(0);
   assert.equal(desktop.background(), false);
   assert.equal(menu, undefined);
   assert.equal(app.listenerCount('window-all-closed'), 0);
