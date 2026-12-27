@@ -47,9 +47,9 @@ export interface ChatBundle {
   landingTexture: LandingTextureSettings;
   thinkingIndicator: ThinkingIndicator;
   workingPhrases?: readonly string[];
-  /** Settings → General "Run buttons on code blocks". */
+  /** Settings → General "Run buttons on code". */
   codeRunButtons: boolean;
-  /** Settings → General "Name on replies". */
+  /** Settings → General "Name above replies". */
   replyNames: ReplyNames;
   /** Call look, pause and voices, so a popped thread's call matches the owner's. */
   voice?: VoiceSettings;
@@ -144,6 +144,7 @@ export interface TabSpot {
 
 /** What a pop-out asks its owner to do. Starts, closes and saves run in the owner, never in the pop-out. */
 export type PopoutAction =
+  | import("./assistantFloat.ts").AssistantFloatAction
   /** A detached Artifacts list asking the owner to open a design in the sidebar. */
   | { type: "design-context"; design: import("./designContext").DesignContext | null }
   | { type: "open-design"; path: string; cwd?: string; host?: string }

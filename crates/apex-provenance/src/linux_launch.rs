@@ -471,7 +471,12 @@ impl ExecGuard {
                     if !libc::WIFSTOPPED(status) {
                         break;
                     }
-                    tids.insert(tid);
+                    // A child is normally held by a pidfd from its parent's fork
+                    // event. A parent killed at that event can't name it, so hold
+                    // it here instead. It is stopped, so its PID can't be reused.
+                    if tids.insert(tid) {
+                        hold_process(&mut process_fds, tid);
+                    }
                     let event = status >> 16;
                     // A nonleader thread exec is reported under its thread-group
                     // leader PID, so this catches both leader and thread exec.
@@ -490,23 +495,22 @@ impl ExecGuard {
                         if unsafe { libc::ptrace(libc::PTRACE_GETEVENTMSG, tid, 0, &mut new_tid) }
                             == -1
                         {
+                            if killed_while_stopped() {
+                                continue;
+                            }
                             break;
                         }
                         tids.insert(new_tid as libc::pid_t);
-                        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, new_tid as i32, 0) }
-                            as i32;
-                        // Thread IDs are not pidfd-openable on older kernels;
-                        // their group's already held pidfd kills all threads.
-                        if fd >= 0 {
-                            process_fds.insert(new_tid as i32, unsafe { OwnedFd::from_raw_fd(fd) });
-                        }
+                        hold_process(&mut process_fds, new_tid as libc::pid_t);
                     }
                     let signal = if event != 0 || libc::WSTOPSIG(status) == libc::SIGSTOP {
                         0
                     } else {
                         libc::WSTOPSIG(status)
                     };
-                    if unsafe { libc::ptrace(libc::PTRACE_CONT, tid, 0, signal) } == -1 {
+                    if unsafe { libc::ptrace(libc::PTRACE_CONT, tid, 0, signal) } == -1
+                        && !killed_while_stopped()
+                    {
                         break;
                     }
                 }
@@ -613,6 +617,27 @@ impl Drop for ExecGuard {
         self.live.store(false, std::sync::atomic::Ordering::SeqCst);
         let _ = self.stop.send(());
     }
+}
+
+/// Hold a traced process, so that ending the launch kills it by identity.
+/// Thread IDs are not pidfd-openable; their group's already held pidfd kills
+/// all threads.
+#[cfg(target_os = "linux")]
+fn hold_process(held: &mut BTreeMap<libc::pid_t, std::os::fd::OwnedFd>, pid: libc::pid_t) {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
+    if fd >= 0 {
+        held.insert(pid, unsafe { OwnedFd::from_raw_fd(fd) });
+    }
+}
+
+/// Read straight after a failed ptrace request on a tracee that `waitpid` just
+/// reported as stopped. Only SIGKILL takes a tracee out of that stop, and the
+/// kernel then answers ESRCH. Nothing was resumed, and `waitpid` still reports
+/// the end of the process, so one killed helper must not end the whole launch.
+#[cfg(target_os = "linux")]
+fn killed_while_stopped() -> bool {
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 /// Ptrace fork tracking must not be bypassed by CLONE_UNTRACED. clone3 stores

@@ -162,7 +162,7 @@ test('daemon.yml persists Cargo and Swift build caches locally on self-hosted Ma
   assert.match(mobileStep?.run ?? '', /CARGO_TARGET_DIR="\$\{CARGO_TARGET_DIR:-target\}"/);
 
   const swiftSteps = steps.filter((s) => typeof s.run === 'string' && s.run.includes('swift test'));
-  assert.equal(swiftSteps.length, 2);
+  assert.equal(swiftSteps.length, 3);
   for (const step of swiftSteps) {
     assert.equal(step.if, "runner.os == 'macOS' && matrix.suite == 'preview'");
   }
@@ -170,6 +170,7 @@ test('daemon.yml persists Cargo and Swift build caches locally on self-hosted Ma
   assert.match(combinedSwift, /--scratch-path "\$SWIFT_SCRATCH_BASE\/computer-helper-spike"/);
   assert.match(combinedSwift, /--scratch-path "\$SWIFT_SCRATCH_BASE\/apex-driver"/);
   assert.match(combinedSwift, /--scratch-path "\$SWIFT_SCRATCH_BASE\/computer-helper-spike-preview"/);
+  assert.match(combinedSwift, /scratch="\$\{SWIFT_SCRATCH_BASE:-/);
 });
 
 test('iPhone build script and fixture test honor CARGO_TARGET_DIR', () => {

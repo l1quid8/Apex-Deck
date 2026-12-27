@@ -74,7 +74,7 @@ blocks an un-notarized app, use System Settings → Privacy & Security →
    prompt: with a key in `ssh-agent`, or one named in `~/.ssh/config`. Run it
    once by hand first so the server's host key is known. Deck runs `ssh`
    with `BatchMode=yes`; it never asks for or keeps a password.
-3. In Deck, open **Settings → Hosts** (or **Host → Manage Hosts…** in the
+3. In Deck, open **Settings → Machines** (or **Host → Manage Hosts…** in the
    menu bar) and add the host: a name, the SSH destination (`me@vps.example.com`,
    or a `Host` from `~/.ssh/config`), and the daemon's command if it isn't
    `apex-daemon` on the default `PATH`.

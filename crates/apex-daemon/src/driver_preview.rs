@@ -15,11 +15,22 @@ impl Drop for Listener {
     }
 }
 
+// The packaged stable LaunchAgent alone owns cold start. Never create a
+// Preview endpoint in a development daemon or an unrelated signed CLI.
+#[cfg(not(feature = "apexdriver-dev"))]
+fn owns_endpoint(_data: &Path) -> bool {
+    !apex_provenance::channel::NIGHTLY &&
+       std::env::current_exe().is_ok_and(|exe| exe == Path::new("/Library/Application Support/Apex Deck Provenance/TrustedUI/Apex Deck.app/Contents/Resources/bin/apex-daemon"))
+}
+
+// The dev build: only apex-daemon-dev, and only on its own Dev-HMR data.
+#[cfg(feature = "apexdriver-dev")]
+fn owns_endpoint(data: &Path) -> bool {
+    crate::dev_hmr::enabled() && apex_host::dev_hmr::is_dev_hmr_path(data)
+}
+
 pub(crate) fn listen(data: &Path, host: Arc<Host>) -> Option<Listener> {
-    // The packaged stable LaunchAgent alone owns cold start. Never create a
-    // Preview endpoint in a development daemon or an unrelated signed CLI.
-    if apex_provenance::channel::NIGHTLY ||
-       std::env::current_exe().ok()? != Path::new("/Library/Application Support/Apex Deck Provenance/TrustedUI/Apex Deck.app/Contents/Resources/bin/apex-daemon") {
+    if !owns_endpoint(data) {
         return None;
     }
     let path = data.join("driver.sock");
@@ -51,4 +62,19 @@ pub(crate) fn listen(data: &Path, host: Arc<Host>) -> Option<Listener> {
         }
     });
     Some(Listener { task, path })
+}
+
+#[cfg(all(test, feature = "apexdriver-dev"))]
+mod tests {
+    /// The endpoint belongs to apex-daemon-dev on its own data. Any other binary built with the
+    /// feature, this test included, and any other folder get none.
+    #[test]
+    fn no_endpoint_outside_the_dev_backend_and_its_data() {
+        let data = std::env::temp_dir().join(format!("apex-driver-dev-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        assert!(!super::owns_endpoint(&data));
+        crate::dev_hmr::enable_for_this_process();
+        assert!(!super::owns_endpoint(&data));
+        std::fs::remove_dir_all(data).unwrap();
+    }
 }

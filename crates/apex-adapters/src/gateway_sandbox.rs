@@ -254,6 +254,14 @@ impl Isolation {
         Ok(isolation)
     }
 
+    /// Copy the person's Antigravity access again, for a turn that starts `agy` more than once.
+    pub(crate) fn restage_agy(&self) -> Result<(), ParticipantError> {
+        const TOKEN: &str = ".gemini/antigravity-cli/antigravity-oauth-token";
+        let Some(home) = std::env::var_os("APEX_GATEWAY_AGY_HOME").or_else(|| std::env::var_os("HOME")) else { return Ok(()) };
+        // The turn is under way, so stop it only when the sign-in is about to run out.
+        self.copy_auth_lasting(&PathBuf::from(home).join(TOKEN), &format!("home/{TOKEN}"), OWN_AGY_SPARE_SECONDS)
+    }
+
     pub(crate) fn with_computer(mut self, relay: Option<PathBuf>) -> Self {
         self.computer = relay;
         self
@@ -433,6 +441,14 @@ impl Isolation {
     }
 
     fn copy_auth(&self, source: &Path, relative: &str) -> Result<(), ParticipantError> {
+        // The gateway's own login is renewed ahead of time. The person's is renewed by `agy` itself, in its
+        // last five minutes, so asking for more would refuse replies for part of every hour.
+        let spare = if std::env::var_os("APEX_GATEWAY_AGY_HOME").is_some() {1200} else {OWN_AGY_SPARE_SECONDS};
+        self.copy_auth_lasting(source, relative, spare)
+    }
+
+    /// `agy_spare` is how long an Antigravity sign-in must still last.
+    fn copy_auth_lasting(&self, source: &Path, relative: &str, agy_spare: u64) -> Result<(), ParticipantError> {
         let mut bytes = match std::fs::read(source) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -440,7 +456,7 @@ impl Isolation {
         };
         if relative == "home/.gemini/antigravity-cli/antigravity-oauth-token" {
             let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_|failed("cannot verify credential lifetime"))?.as_secs();
-            bytes=antigravity_auth_document(&bytes,now)?;
+            bytes=antigravity_auth_document(&bytes,now,agy_spare)?;
         }
         if relative == "home/.codex/auth.json" {
             let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_|failed("cannot verify Codex credential lifetime"))?.as_secs();
@@ -569,6 +585,13 @@ impl Isolation {
                 read.push_str(&format!(" (subpath {}) (subpath {})", quote(bundle)?, quote(folder)?));
                 computer = format!("(allow network-outbound (literal {}))\n", quote(&socket)?);
             }
+            // `agy` won't start unless it can listen for its own front end on this machine's loopback
+            // address. It may do that alone: reaching out to other local services stays denied.
+            let listen = if program == "agy" {
+                "(allow network-bind network-inbound (local ip \"localhost:*\"))\n"
+            } else {
+                ""
+            };
             // Permit runtime libraries and this run's private files only.
             // Absolute paths, symlinks and tool subprocesses
             // remain subject to this kernel boundary. No inherited keychain access.
@@ -588,7 +611,7 @@ impl Isolation {
 (allow network-outbound (remote ip "*:443" "*:80"))
 (deny network-outbound (remote ip "localhost:*"))
 (allow network-outbound (literal "/private/var/run/mDNSResponder"))
-{}(allow mach-lookup
+{}{}(allow mach-lookup
  (global-name "com.apple.system.opendirectoryd.libinfo")
  (global-name "com.apple.system.logger")
  (global-name "com.apple.system.notification_center")
@@ -600,7 +623,8 @@ impl Isolation {
                 quote(&root)?,
                 read,
                 quote(&root)?,
-                computer
+                computer,
+                listen
             );
             self.write("sandbox.sb", &profile)?;
             let mut command = Command::new("/usr/bin/sandbox-exec");
@@ -751,13 +775,21 @@ pub(crate) fn bwrap_args(
     Ok(out)
 }
 
-/// A private Antigravity run cannot rotate the authoritative VPS login.
-pub(crate) fn antigravity_auth_document(input: &[u8], now: u64) -> Result<Vec<u8>, ParticipantError> {
+/// The least time the person's own Antigravity access must have left to start a turn.
+/// Under five minutes, so whenever this refuses, `agy` is ready to renew it.
+const OWN_AGY_SPARE_SECONDS: u64 = 240;
+
+/// A private Antigravity run cannot rotate the authoritative login. `spare` is how long its access must still last.
+pub(crate) fn antigravity_auth_document(input: &[u8], now: u64, spare: u64) -> Result<Vec<u8>, ParticipantError> {
     let doc:serde_json::Value=serde_json::from_slice(input).map_err(|_|failed("invalid Antigravity sign-in"))?;
     let token=&doc["token"];
     let expiry=crate::grok_usage::expiry_unix(&token["expiry"]);
-    if !expiry.and_then(|expiry|expiry.checked_sub(now)).is_some_and(|remaining|remaining>1200) {
-        return Err(failed("Antigravity connection needs refreshing in its gateway-owned login home"));
+    if !expiry.and_then(|expiry|expiry.checked_sub(now)).is_some_and(|remaining|remaining>spare) {
+        return Err(failed(if spare == OWN_AGY_SPARE_SECONDS {
+            "Antigravity's sign-in needs renewing. Run `agy` in a terminal, sign in if asked, then try again."
+        } else {
+            "Antigravity connection needs refreshing in its gateway-owned login home"
+        }));
     }
     let access=token["access_token"].as_str().filter(|s|!s.is_empty()).ok_or_else(||failed("missing Antigravity access credential"))?;
     serde_json::to_vec(&serde_json::json!({"token":{"access_token":access,"token_type":"Bearer","expiry":token["expiry"]},
@@ -1149,6 +1181,28 @@ printf BOUNDARY_OK
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    async fn only_agy_may_listen_and_it_still_cannot_reach_local_services() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = Staged::new().unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let script = format!(r#"#!/usr/bin/perl
+use IO::Socket::INET;
+print IO::Socket::INET->new(Listen=>1,LocalAddr=>'127.0.0.1',LocalPort=>0) ? 'LISTEN' : 'NO_LISTEN';
+print IO::Socket::INET->new(PeerAddr=>'127.0.0.1',PeerPort=>{port},Timeout=>2) ? '_REACHED' : '_BLOCKED';
+"#);
+        for (program, expected) in [("agy", "LISTEN_BLOCKED"), ("grok", "NO_LISTEN_BLOCKED")] {
+            let file = folder.dir.join(program);
+            std::fs::write(&file, &script).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let isolation = Isolation::new(&Backend::Scripted { lines: vec![] }).unwrap();
+            let output = isolation.command(program, &[], folder.dir.to_str()).unwrap().output().await.unwrap();
+            assert_eq!(String::from_utf8_lossy(&output.stdout), expected, "{program}: {}", String::from_utf8_lossy(&output.stderr));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
     async fn muse_directory_walk_does_not_expose_private_files_or_keychain() {
         use std::os::unix::fs::PermissionsExt;
         let operator = Staged::new().unwrap();
@@ -1185,11 +1239,15 @@ printf 'DIRECTORIES_OK_PRIVATE_MCP_AND_KEYCHAIN_BLOCKED'
     #[test]
     fn antigravity_stages_access_without_refresh_or_unrelated_secrets() {
         let input=br#"{"token":{"access_token":"access","refresh_token":"NEVER_COPY","expiry":"2099-01-01T00:00:00Z","token_type":"Bearer"},"auth_method":"google","id_token_email":"owner@example.test","private_mcp":"NEVER_COPY"}"#;
-        let bytes=antigravity_auth_document(input, 100).unwrap();
+        let bytes=antigravity_auth_document(input, 100, 1200).unwrap();
         let doc:serde_json::Value=serde_json::from_slice(&bytes).unwrap();
         assert_eq!(doc["token"]["access_token"],"access");
         assert!(!String::from_utf8(bytes).unwrap().contains("NEVER_COPY"));
-        assert!(antigravity_auth_document(input,u64::MAX).is_err());
+        assert!(antigravity_auth_document(input,u64::MAX,OWN_AGY_SPARE_SECONDS).is_err());
+        // The person's own login may start a turn near its end; the gateway's may not.
+        let end = crate::grok_usage::expiry_unix(&serde_json::json!("2099-01-01T00:00:00Z")).unwrap();
+        assert!(antigravity_auth_document(input, end - 300, OWN_AGY_SPARE_SECONDS).is_ok());
+        assert!(antigravity_auth_document(input, end - 300, 1200).is_err());
     }
 
     #[test]

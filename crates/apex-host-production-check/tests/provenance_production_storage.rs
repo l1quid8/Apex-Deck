@@ -17,6 +17,10 @@ fn this_target_is_built_without_the_test_support_feature(){
         !apex_host::DEV_HMR_COMPILED,
         "apex-host was built with dev-hmr; production builds must never enable dev-hmr"
     );
+    assert!(
+        !apex_host::APEXDRIVER_DEV_COMPILED,
+        "apex-host was built with apexdriver-dev; production builds must only answer the installed ApexDriver"
+    );
 }
 #[cfg(target_os = "macos")]
 #[test]

@@ -16,12 +16,6 @@ export { AssistantEditor } from './AssistantEditor';
 export type { AssistantCreation } from './AssistantEditor';
 import './assistant-workspace.css';
 
-export function AssistantWorkspaceAvatar({lane,backend}:{lane:PersonalLane;backend?:Backend}) {
- const record=lane.assistant;const ref=lane.ref??{hostId:record?.hostId??lane.hostName,assistantId:record?.id??lane.name};
- const look=assistantAppearance(ref,record?.look);const api=useMemo(()=>backend?createAssistantAvatarApi(backend):undefined,[backend]);
- return <Avatar seed={look.seed} color={look.color} image={look.kind==='image'?look.image:undefined} assistant={ref} avatarApi={api} size="sm"/>;
-}
-
 export function AssistantWorkspace({lane,backend,section,onNavigate,onOpenPlace,onOpenThread,chat,projects,editor,memoryProject,delegatedTasks=[],onSubviewBack,previousSection='chat',callControls,browser,onOpenBrowser,detailsOpen,onToggleDetails,onStartCall,onPopOut}:{lane:PersonalLane;backend?:Backend;section:AssistantSection;onNavigate:(section:AssistantSection)=>void;onOpenPlace:(place:Place)=>void;onOpenThread:(id:string)=>void;chat:ReactNode;projects:ReactNode;editor:ReactNode;memoryProject?:ProjectRef;delegatedTasks?:AssistantTask[];onSubviewBack?:()=>void;previousSection?:AssistantSection;callControls?:ReactNode;browser?:ReactNode;onOpenBrowser?:()=>void;detailsOpen?:boolean;onToggleDetails?:()=>void;onStartCall?:()=>void;onPopOut?:()=>void}) {
  const record=lane.assistant;
  const ref=lane.ref??{hostId:record?.hostId??lane.hostName,assistantId:record?.id??lane.name};
@@ -31,6 +25,7 @@ export function AssistantWorkspace({lane,backend,section,onNavigate,onOpenPlace,
  const [settingsVisited,setSettingsVisited]=useState(section==='settings');
  useEffect(()=>{if(section==='settings')setSettingsVisited(true);},[section]);
  const status=assistantStatus({offline:!!lane.offline,paused:!!record?.paused,personalTasks:record?.tasks??[],delegatedTasks});
+ const offlineInHeader=section==='chat'&&status.state==='offline';
  const voiceState=(typeof useSyncExternalStore==='function'&&typeof voiceController!=='undefined')?useSyncExternalStore(voiceController.subscribe,voiceController.getState):{status:'off' as const,muted:false,startedAt:undefined,scope:undefined};
  const inCall=!!(voiceState.scope&&voiceState.scope.hostId===ref.hostId&&voiceState.scope.roomId===`assistant:${ref.assistantId}`&&!['off','error','setup'].includes(voiceState.status));
  const backLabel=({chat:'Chat',projects:'Projects & access',settings:'Settings',memory:'Memory',notices:'Notifications',scheduled:'Watches and schedules',actions:'Recent actions'} as const)[previousSection];
@@ -38,6 +33,7 @@ export function AssistantWorkspace({lane,backend,section,onNavigate,onOpenPlace,
  const pause=async()=>{if(!lane.pause||pending)return;setPending(true);setError('');try{await lane.pause(!record?.paused);}catch(cause){setError(String(cause instanceof Error?cause.message:cause));}finally{setPending(false);}};
  return <section className="assistant-workspace" aria-label={`${lane.name} workspace`}>
   <header className="assistant-workspace-head">
+   {offlineInHeader&&<span className="assistant-context-label" role="status" title={lane.hostName}>{status.label} · <bdi>{lane.hostName}</bdi></span>}
    {lane.currentThread&&<span className="assistant-context-label" role="status" title={lane.currentThread.title}>Context: {lane.currentThread.title}</span>}
    <div className="assistant-strip-right">
     {callControls}
@@ -54,7 +50,7 @@ export function AssistantWorkspace({lane,backend,section,onNavigate,onOpenPlace,
         <Clock since={voiceState.startedAt}/>
         <span className="sr-only" role="status">{voiceState.muted?`Muted · ${lane.name} can still talk`:`Listening · ${lane.name}`}</span>
        </span>
-      ) : (
+      ) : !offlineInHeader && (
        <span className="assistant-session-status" data-state={status.state}>{status.label}</span>
       )}
      </span>

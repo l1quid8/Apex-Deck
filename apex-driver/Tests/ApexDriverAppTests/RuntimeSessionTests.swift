@@ -107,6 +107,7 @@ struct RuntimeSessionTests {
         #expect(ok == TargetMemory.Snapshot(pid: 7, bundle: "com.apple.Safari", window: 301))
         #expect(TargetMemory.snapshot(frontPID: 1, bundle: "dev.apexdeck.driver", ownPID: 1, rows: rows) == nil)
         #expect(TargetMemory.snapshot(frontPID: 7, bundle: "dev.apexdeck.driver", ownPID: 1, rows: rows) == nil)
+        #expect(TargetMemory.snapshot(frontPID: 7, bundle: "dev.apexdeck.driver.dev", ownPID: 1, rows: rows) == nil)
         #expect(TargetMemory.snapshot(frontPID: 7, bundle: nil, ownPID: 1, rows: rows) == nil)
         // System Settings and Finder are apps like any other. A front app with no window still counts.
         #expect(TargetMemory.snapshot(frontPID: 9, bundle: "com.apple.systempreferences", ownPID: 1, rows: rows)?.window == nil)
@@ -755,128 +756,6 @@ struct IslandControllerTests {
             #expect(ui.canBecomeKey && ui.shelf != nil)
         }
     }
-
-    #if DEBUG
-    @Test func practiceWaitsForActivationAndCancelsDelayedKeyboard() async throws {
-        let (ui, daemon, helper) = try await reserve()
-        defer { ui.stop(); _ = helper }
-        ui.consentGiven()
-        try await waitUntil { daemon.server.hasPendingInput() }
-        _ = try daemon.request()
-        try daemon.answer("ready")
-        try await waitUntil { !ui.busy }
-
-        var front = false
-        ui.practiceIsFront = { front }
-        ui.focusPractice = {}
-        ui.openText()
-        #expect(!ui.canBecomeKey)
-        front = true
-        try await waitUntil { ui.canBecomeKey }
-        ui.updateDraft("select Blue cable")
-        ui.dismissText()
-        front = false
-        ui.openText()
-        _ = ui.escapePressed()
-        front = true
-        try await Task.sleep(for: .milliseconds(60))
-        #expect(!ui.canBecomeKey && !daemon.server.hasPendingInput())
-        #expect(ui.draft == "select Blue cable")
-
-        front = false
-        ui.openText()
-        try await waitUntil { ui.shelf?.kind == .warn }
-        #expect(!ui.canBecomeKey && !daemon.server.hasPendingInput())
-        #expect(ui.draft == "select Blue cable")
-
-        ui.openText()
-        ui.stop()
-        front = true
-        try await Task.sleep(for: .milliseconds(60))
-        #expect(!ui.canBecomeKey && !ui.isLive)
-    }
-
-    @Test func practiceKeyboardRestoresTheFixtureOnlyOnExplicitOpen() async throws {
-        let (ui, daemon, helper) = try await reserve()
-        defer { ui.stop(); _ = helper }
-        ui.consentGiven()
-        try await waitUntil { daemon.server.hasPendingInput() }
-        _ = try daemon.request()
-        try daemon.answer("ready")
-        try await waitUntil { !ui.busy }
-
-        var front = false
-        var activations = 0
-        ui.practiceIsFront = { front }
-        ui.focusPractice = { activations += 1; front = true }
-        ui.openText()
-        #expect(activations == 1 && ui.canBecomeKey)
-        ui.updateDraft("select Blue cable")
-        front = false // switching away while typing must still block submission
-        ui.submitDraft()
-        #expect(activations == 1 && !ui.canBecomeKey && !daemon.server.hasPendingInput())
-        ui.openText()
-        #expect(activations == 2 && ui.draft == "select Blue cable")
-        ui.dismissText()
-        ui.openText()
-        #expect(activations == 2 && !daemon.server.hasPendingInput())
-        ui.stop()
-        front = false
-        ui.openText()
-        #expect(activations == 2 && !ui.canBecomeKey)
-    }
-
-    @Test func practiceNeedsFocusAndReturnReleaseBeforeSendingOnce() async throws {
-        let (ui, daemon, helper) = try await reserve()
-        defer { ui.stop(); _ = helper }
-        ui.consentGiven()
-        try await waitUntil { daemon.server.hasPendingInput() }
-        _ = try daemon.request()
-        try daemon.answer("ready")
-        try await waitUntil { !ui.busy }
-
-        ui.practiceIsFront = { false }
-        ui.openText()
-        ui.updateDraft("select Blue cable")
-        ui.submitDraft()
-        #expect(ui.draft == "select Blue cable" && !ui.canBecomeKey)
-        #expect(ui.shelf?.kind == .warn && !daemon.server.hasPendingInput())
-
-        ui.practiceIsFront = { true }
-        var held = true
-        ui.practiceReturnDown = { held }
-        ui.openText()
-        ui.submitDraft()
-        try await Task.sleep(for: .milliseconds(75))
-        #expect(ui.canBecomeKey && !daemon.server.hasPendingInput())
-        ui.dismissText()
-        ui.openText()
-        held = false
-        try await Task.sleep(for: .milliseconds(30))
-        #expect(ui.canBecomeKey && !daemon.server.hasPendingInput())
-
-        held = true
-        ui.submitDraft()
-        ui.updateDraft("select Blue adapter")
-        held = false
-        try await Task.sleep(for: .milliseconds(30))
-        #expect(ui.canBecomeKey && !daemon.server.hasPendingInput())
-
-        held = true
-        ui.submitDraft()
-        ui.submitDraft()
-        try await Task.sleep(for: .milliseconds(30))
-        #expect(!daemon.server.hasPendingInput())
-        held = false
-        try await waitUntil { daemon.server.hasPendingInput() }
-        let request = try daemon.request()
-        #expect(request["op"] as? String == "text")
-        #expect(request["text"] as? String == "select Blue adapter")
-        try daemon.answer("ready")
-        try await waitUntil { !ui.busy }
-        #expect(ui.draft.isEmpty && !daemon.server.hasPendingInput())
-    }
-    #endif
 
     @Test func typingMutePauseAndDoubleEscape() async throws {
         let (ui, daemon, helper) = try await reserve()

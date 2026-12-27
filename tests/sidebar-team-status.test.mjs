@@ -44,3 +44,25 @@ test('selected row is the current page and opens on click', () => {
   mainButton.props.onClick();
   assert.deepEqual(opened, [assistant.ref]);
 });
+
+test('a multi-machine roster identifies both the chat and pop-out before opening either', () => {
+  const opened = [];
+  for (const [hostName, shared, state] of [['Home VPS',true,'ready'],['Second VPS',false,'ready'],['Home VPS',true,'offline']]) {
+    const ref = { hostId: hostName, assistantId: 'a' };
+    const tree = row(status(state, state === 'ready' ? 'Ready' : 'Offline'), {
+      assistant: { ...assistant, hostName, shared, lastSeen: 1, ref },
+      showMachine: true,
+      onOpen: target => opened.push(target), onPopOut: target => opened.push(target)
+    });
+    const main = find(tree, n => n.props.className === 'assistant-team-row');
+    const pop = find(tree, n => n.props.className === 'assistant-team-popout');
+    assert.ok(text(main).includes(hostName));
+    assert.equal(text(main).includes('Default'), shared);
+    assert.equal(text(main).includes('Offline'), state === 'offline');
+    for (const action of [main, pop]) {
+      assert.ok(action.props['aria-label'].includes('Apex Assistant on '+hostName));
+      action.props.onClick();
+      assert.deepEqual(opened.at(-1),ref);
+    }
+  }
+});

@@ -275,6 +275,10 @@ impl<'a> Turn<'a> {
         self.servers.iter().any(|s| crate::mcp::is_computer_server(&s.name))
     }
 
+    pub(crate) fn was_refused(&self) -> bool {
+        self.refused.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn with_can_read_images(mut self, can_read_images: bool) -> Self {
         self.can_read_images = can_read_images;
         self
@@ -708,7 +712,7 @@ impl<'a> Turn<'a> {
                 let step = self.step(call, StepKind::Tool, "Run Code Mode batch", "Bounded file-tool plan");
                 let policy = self.tools.code_mode_policy.clone();
                 let mut stopped = policy.subscribe();
-                let disabled = "Apex Code Mode is Off in Settings → General. No further batch operations will run; completed writes are unchanged.";
+                let disabled = "Apex Code Mode is Off in Settings → Agents. No further batch operations will run; completed writes are unchanged.";
                 if !policy.enabled() { return (step, Err(disabled.into())); }
                 (self.progress)(Progress::Work(&step));
                 let outcome = tokio::select! {

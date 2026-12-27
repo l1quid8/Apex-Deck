@@ -13,9 +13,14 @@ test('phone Alfred shows live and saved steps and sends suggestions in the curre
     import React from 'react';
     import { createRoot } from 'react-dom/client';
     import { ApexAgentAll } from '/src/ApexAgentAll.tsx';
+    import '/src/phone/phone.css';
+    import { hostConnectionStore } from '/src/hostConnections.ts';
     const root = createRoot(document.getElementById('root'));
     const f = window.fixture = { sent: [], listeners: new Set(), settingsListeners: new Set(), stepsReads: [] };
+    f.connection = hostConnectionStore('local', 'Mac');
+    f.connection.setStatus({kind:'connected',hostId:'mac'});
     const backend = {
+      host: {connection: f.connection},
       call: (command, args) => {
         if (command === 'settings_load') return new Promise(resolve => { f.resolveSettings = resolve; });
         if (command !== 'personal_steps') throw new Error(command);
@@ -45,13 +50,14 @@ test('phone Alfred shows live and saved steps and sends suggestions in the curre
     const working = { id: 'active', requestId: 'one', source: { kind: 'human' }, state: 'processing' };
     const queued = { id: 'queued', requestId: 'two', source: { kind: 'human' }, state: 'received' };
     f.render = (events, offline = false, phoneTab = true, taskContext, messages = []) => root.render(React.createElement(ApexAgentAll, {
+      key: f.mount, draftKey: f.draftKey,
       phone: phoneTab, phoneTab, subscribeToAssistantSteps: offline ? undefined : subscribe,
       phoneAssistantBackend: offline ? undefined : backend,
       voiceBackend: phoneTab ? undefined : backend,
       workspaces: [], monitors: [], taskContext,
       personal: {
         name: 'Alfred', hostName: 'Mac', offline, routeHostId: f.routeHostId,
-        assistant: { id: 'alfred', hostId: 'mac', tasks: f.tasks ?? [], messages, events },
+        assistant: { id: 'alfred', hostId: f.owner ?? 'mac', tasks: f.tasks ?? [], messages, events },
         send: async text => { f.sent.push(text); await f.sendPending; },
         readSteps: eventId => backend.call('personal_steps', { assistantId: 'alfred', eventId }),
       },
@@ -97,7 +103,11 @@ test('phone Alfred shows live and saved steps and sends suggestions in the curre
             if (await run(fn)) return;
             await new Promise(r => setTimeout(r, 25));
           }
-          throw Error('Timed out ' + fn);
+          const details = await run(() => {
+            const el=document.querySelector('.apex-agent-tabpanel');
+            return [document.body.innerText.slice(0,240),el?.clientHeight,el?.scrollHeight,el?.scrollTop,window.fixture.mount];
+          });
+          throw Error('Timed out ' + fn + JSON.stringify(details));
         };
         await win.loadURL(${JSON.stringify(new URL('/alfred-parity', server.resolvedUrls.local[0]).href)});
         await wait(() => !!document.querySelector('textarea'));
@@ -237,6 +247,12 @@ test('phone Alfred shows live and saved steps and sends suggestions in the curre
         await wait(() => !document.querySelector('.alfred-dot-header') && window.fixture.listeners.size === 1);
         await run(() => window.fixture.update('alfred', 'active', 'Running the checks'));
         await wait(() => document.querySelector('small[role="status"]')?.textContent === 'Running the checks');
+        await run(() => window.fixture.connection.setStatus({ kind: 'resync' }));
+        await wait(() => !document.body.innerText.includes('Running the checks') && !window.fixture.listeners.size);
+        await run(() => window.fixture.connection.setStatus({kind:'connected',hostId:'mac'}));
+        await wait(() => window.fixture.listeners.size === 1);
+        await run(() => window.fixture.update('alfred', 'active', 'Back on the same host'));
+        await wait(() => document.body.innerText.includes('Back on the same host'));
         await run(() => {
           const f = window.fixture;
           const failed = { id: 'failure', at: 2, role: 'system', kind: 'update', text: 'Reply stopped by you.' };
@@ -252,6 +268,42 @@ test('phone Alfred shows live and saved steps and sends suggestions in the curre
         await wait(() => !document.body.textContent.includes('Reply stopped by you.'));
         await run(() => window.fixture.update('alfred', 'active', 'Offline or stale progress'));
         assert.equal(await run(() => document.querySelector('small[role="status"]')?.textContent ?? null), null);
+        await run(() => {
+          const f = window.fixture;
+          f.owner = 'server';
+          f.render([f.working], false, false, undefined, [f.activeMessage]);
+        });
+        await wait(() => window.fixture.listeners.size === 1);
+        assert.equal(await run(() => document.body.innerText.includes('Running the checks')), false);
+        await run(() => {
+          const f = window.fixture;
+          document.getElementById('root').className = 'ph-app';
+          f.mount=1;
+          f.draftKey='server-alfred';
+          f.history = n => Array.from({length:n}, (_, i) => ({id:'reply-'+i,role:'assistant',kind:'chat',at:i+1,text:'Saved message '+i}));
+          f.show=n=>f.render([],false,true,undefined,f.history(n));
+          f.show(0);
+        });
+        const atEnd = () => {
+          const el=document.querySelector('.apex-agent-tabpanel');
+          return el && el.scrollHeight > el.clientHeight && el.scrollHeight - el.scrollTop - el.clientHeight < 2;
+        };
+        await wait(() => document.querySelector('.alfred-dot-header') && !document.querySelector('[data-message-id]'));
+        await run(() => window.fixture.show(30));
+        await wait(() => document.querySelector('[data-message-id="reply-29"]'));
+        await wait(atEnd);
+        await run(() => {const f=window.fixture;f.mount++;f.show(45)});
+        await wait(() => document.querySelector('[data-message-id="reply-44"]'));
+        await wait(atEnd);
+        await run(() => {
+          const el=document.querySelector('.apex-agent-tabpanel');
+          el.dispatchEvent(new WheelEvent('wheel',{bubbles:true,deltaY:-100}));
+          el.scrollTop=104;
+          el.dispatchEvent(new Event('scroll'));
+        });
+        await run(() => {const f=window.fixture;f.mount++;f.show(60)});
+        await wait(() => document.querySelector('[data-message-id="reply-59"]'));
+        await wait(() => Math.abs(document.querySelector('.apex-agent-tabpanel').scrollTop - 104) < 2);
         app.exit(0);
       } catch (error) { console.error(error); app.exit(1); } });
     `);

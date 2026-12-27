@@ -206,8 +206,11 @@ impl Inner {
 pub struct Bridge(Arc<Inner>);
 
 impl Bridge {
-    /// `relay: None` is for tests on one machine; the app always passes ours.
-    pub fn new(runtime: tokio::runtime::Handle, relay: Option<RelayUrl>, sink: Sink) -> Bridge {
+    pub fn new(runtime: tokio::runtime::Handle, sink: Sink) -> Bridge {
+        Self::with_relay(runtime, Some(RELAY.parse().expect("our relay URL parses")), sink)
+    }
+
+    fn with_relay(runtime: tokio::runtime::Handle, relay: Option<RelayUrl>, sink: Sink) -> Bridge {
         Bridge(Arc::new(Inner {
             sink: RwLock::new(Some(sink)),
             relay,
@@ -713,7 +716,7 @@ fn register(sink: Sink) -> bool {
     if slot.is_some() {
         return false;
     }
-    *slot = Some(Bridge::new(runtime().handle().clone(), Some(RELAY.parse().expect("our relay URL parses")), sink));
+    *slot = Some(Bridge::new(runtime().handle().clone(), sink));
     true
 }
 

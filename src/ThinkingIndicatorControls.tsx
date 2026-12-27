@@ -5,6 +5,7 @@
 
 import { useEffect, useRef, useState } from "react";
 
+import { STAGES, type Stage } from "./particleShapes";
 import { ThinkingGlyph } from "./ThinkingGlyph";
 import {
   CYCLE_COLORS,
@@ -33,12 +34,12 @@ function ShapeTileArt({ shape, ink }: { shape: ThinkingShape; ink: string }) {
 }
 
 /** Shape, color and cycling for the busy indicator. The parent owns persistence. */
-export function ThinkingIndicatorControls({ value, onChange, switchId, phone = false }: {
+export function ThinkingIndicatorControls({ value, onChange, switchId }: {
   value: ThinkingIndicator;
   onChange: (next: ThinkingIndicator) => void;
   switchId?: string;
-  phone?: boolean;
 }) {
+  const [stage, setStage] = useState<Stage>("Thinking");
   const [hexText, setHexText] = useState(value.hex);
   const [hexBad, setHexBad] = useState(false);
   useEffect(() => { setHexText(value.hex); setHexBad(false); }, [value.hex]);
@@ -59,18 +60,24 @@ export function ThinkingIndicatorControls({ value, onChange, switchId, phone = f
     patch({ shape: pool[Math.floor(Math.random() * pool.length)] ?? value.shape });
   };
   return <section className="appearance-section" aria-labelledby="appearance-thinking-title">
-    <div className="appearance-section-heading"><div><h3 id="appearance-thinking-title">Thinking indicator</h3><p>A small moving shape beside a working agent. {phone ? "Saved on this phone." : "Your phone has its own setting."}</p></div></div>
+    <div className="appearance-section-heading"><div><h3 id="appearance-thinking-title">Thinking indicator</h3></div></div>
     <div className="thinking-preview">
-      <span className="thinking-preview-frame"><ThinkingGlyph prefs={value} /></span>
+      <span className="thinking-preview-frame"><ThinkingGlyph prefs={value} stage={stage} /></span>
       <span className="thinking-preview-copy"><strong>{random ? "A new shape each turn" : SHAPE_NAMES[value.shape]}</strong><br />{cycle ? "Colors cycling" : value.hex}</span>
     </div>
     <div className="appearance-controls">
       <label className="appearance-option">
-        <span className="appearance-control-copy"><strong>New shape each turn</strong><small>Drawn from a shuffled bag, so all {THINKING_SHAPES.length} shapes appear before any repeats.</small></span>
+        <span className="appearance-control-copy"><strong>Preview activity</strong></span>
+        <select value={stage} onChange={(event) => setStage(event.currentTarget.value as Stage)}>
+          {STAGES.map((name) => <option key={name}>{name}</option>)}
+        </select>
+      </label>
+      <label className="appearance-option">
+        <span className="appearance-control-copy"><strong>New shape each turn</strong></span>
         <input id={switchId} type="checkbox" role="switch" checked={random} onChange={(event) => patch({ random: event.currentTarget.checked })} />
       </label>
       <div className="appearance-option">
-        <div className="appearance-control-copy"><strong>Shape</strong><small>{random ? "Turn off “New shape each turn” to pick one." : "The shape beside every working agent."}</small></div>
+        <div className="appearance-control-copy"><strong>Shape</strong></div>
         <button type="button" disabled={random} onClick={surprise}>Random shape</button>
       </div>
       <div className="thinking-tile-grid" role="group" aria-label="Thinking shape">
@@ -80,7 +87,7 @@ export function ThinkingIndicatorControls({ value, onChange, switchId, phone = f
         </button>)}
       </div>
       <div className="appearance-option appearance-color">
-        <div className="appearance-control-copy"><label htmlFor="appearance-thinking-color">Color</label><small>Pick any color or enter its hex value.{cycle ? " Cycling overrides it." : ""}</small></div>
+        <div className="appearance-control-copy"><label htmlFor="appearance-thinking-color">Color</label></div>
         <div className="appearance-color-inputs">
           <input id="appearance-thinking-color" type="color" value={value.hex} disabled={cycle} onChange={(event) => { setHexBad(false); patch({ hex: event.currentTarget.value.toUpperCase() }); }} />
           <input aria-label="Thinking indicator hex color" type="text" value={hexText} spellCheck={false} disabled={cycle} aria-invalid={hexBad} aria-describedby={hexBad ? "appearance-thinking-color-error" : undefined}
@@ -91,7 +98,7 @@ export function ThinkingIndicatorControls({ value, onChange, switchId, phone = f
       </div>
       {hexBad && <p id="appearance-thinking-color-error" role="alert">Enter a hex color such as #35aabb.</p>}
       <label className="appearance-option">
-        <span className="appearance-control-copy"><strong>Cycle colors</strong><small>Slides through mint, blue, violet, pink, amber and lime, then repeats.</small></span>
+        <span className="appearance-control-copy"><strong>Cycle colors</strong></span>
         <input type="checkbox" role="switch" checked={cycle} onChange={(event) => patch({ cycle: event.currentTarget.checked })} />
       </label>
       <div className="appearance-actions">

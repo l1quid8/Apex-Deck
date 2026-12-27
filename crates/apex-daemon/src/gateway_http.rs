@@ -46,45 +46,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default system prompt when the caller sends no `system` or `developer` message.
 pub const DEFAULT_GATEWAY_SYSTEM: &str = "You are a helpful assistant.";
 
-/// Well-known OpenAI-compatible API providers checked against `apex_adapters::keys`.
-pub struct KnownApiProvider {
-    pub prefix: &'static str,
-    pub base_url: &'static str,
-    pub key_env: &'static str,
-}
-
-pub const KNOWN_API_PROVIDERS: &[KnownApiProvider] = &[
-    KnownApiProvider {
-        prefix: "openai",
-        base_url: "https://api.openai.com/v1",
-        key_env: "OPENAI_API_KEY",
-    },
-    KnownApiProvider {
-        prefix: "openrouter",
-        base_url: "https://openrouter.ai/api/v1",
-        key_env: "OPENROUTER_API_KEY",
-    },
-    KnownApiProvider {
-        prefix: "xai",
-        base_url: "https://api.x.ai/v1",
-        key_env: "XAI_API_KEY",
-    },
-    KnownApiProvider {
-        prefix: "deepseek",
-        base_url: "https://api.deepseek.com/v1",
-        key_env: "DEEPSEEK_API_KEY",
-    },
-    KnownApiProvider {
-        prefix: "venice",
-        base_url: "https://api.venice.ai/api/v1",
-        key_env: "VENICE_API_KEY",
-    },
-    KnownApiProvider {
-        prefix: "groq",
-        base_url: "https://api.groq.com/openai/v1",
-        key_env: "GROQ_API_KEY",
-    },
-];
+pub use apex_adapters::known_apis::{KnownApiProvider, KNOWN_API_PROVIDERS};
 
 /// Built-in model IDs per subscription CLI (mirrors `src/models.ts`).
 /// Used in `/v1/models` after any models reported by `reported_models(tool)`.

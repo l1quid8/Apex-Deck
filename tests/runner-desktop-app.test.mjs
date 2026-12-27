@@ -205,7 +205,7 @@ test('desktop: a loop and a goal are offered, steered by talking to them, and ea
     await run('window.setRun("run-1",{phase:"paused",reason:"limit",limitKind:"cost",limits:{...window.runs["run-1"].limits,maxCostMicros:5e6}})');
     await reads('run-1','Out of budget');
     await say('run-1','keep going');
-    await until('document.querySelector("[data-pane-id=run-1] .transcript").textContent.includes("Press “Keep going with another $5.00”")');
+    await until('document.querySelector(".composer-dock .composer-notices")?.textContent?.includes("Press “Keep going with another $5.00”")');
     assert.deepEqual(await calls(),[]);
     await press(asks,'Keep going with another $5.00');
     await reads('run-1','Goal · Working');

@@ -42,7 +42,7 @@ test("Retry or Revert keeps only the messages before it and the pins from them",
 });
 
 test("lines it says", () => {
-  assert.equal(needsFull("Pinning", "MacBook"), "Pinning needs Full access on MacBook. Change this phone's level in that machine's Settings → Phones.");
+  assert.equal(needsFull("Pinning", "MacBook"), "Pinning needs Full access on MacBook. Change this phone's level in that machine's Settings → Machines → Phones.");
   assert.equal(putBackLine([]), null);
   assert.equal(putBackLine(["src/a.ts"]), "Put back src/a.ts.");
   assert.equal(putBackLine(["a", "b", "c"]), "Put back 3 files.");

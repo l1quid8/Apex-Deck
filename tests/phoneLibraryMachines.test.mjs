@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { listPhoneLibrary, phoneLibraryNote } from "../src/phone/libraryMachines.ts";
 
 const picture = { file: "a.png", kind: "image", source: "chat", room: "t1", by: "Null", created: 100, path: "/lib/a.png" };
-const denied = "The Library needs Full access to all threads on Work MacBook. Change this phone's access in Work MacBook's Settings → Phones.";
+const denied = "The Library needs Full access to all threads on Work MacBook. Change this phone's access in Work MacBook's Settings → Machines → Phones.";
 
 // A fake connection store: counts listeners so the tests can check each one was removed.
 function fakeConnection(kind) {

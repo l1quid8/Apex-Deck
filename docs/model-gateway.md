@@ -105,7 +105,7 @@ Allowlist changes take effect on the next request.
 
 ## Desktop settings
 
-Settings → Model gateway is available on the local owner's desktop only. The daemon also enforces local-socket authority for status, provider configuration checks, listener changes, and key management; paired devices and WebSocket-token clients cannot administer the gateway.
+Settings → Providers → Model gateway is available on the local owner's desktop only. The daemon also enforces local-socket authority for status, provider configuration checks, listener changes, and key management; paired devices and WebSocket-token clients cannot administer the gateway.
 
 Enable or disable the listener, copy its URL, create family-scoped keys with request/spend limits, and revoke keys from the panel. Secrets are displayed only when created and are not saved by the renderer. Keys remain valid until revoked; expiry is not supported. Disabling the listener preserves keys and closes accepted HTTP connections. Disable before changing the listen address or port.
 

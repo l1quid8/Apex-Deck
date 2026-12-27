@@ -60,13 +60,11 @@ test('Unified Computer Use settings follow the host platform on desktop and phon
         let v=await view();
         assert.deepEqual(v.choices,[ASK,SKIP],'Ask and Skip both show on Windows');
         assert.deepEqual(v.pressed,[SKIP]);
-        assert.match(v.text,/Let supported agents use Windows apps\\. Full-access agents skip app prompts/);
-        assert.match(v.text,/App permissions/);assert.match(v.text,/controlling a Windows app/);
+        assert.match(v.text,/App permissions/);
         assert.doesNotMatch(v.text,/Mac|macOS/,'no Mac wording on Windows');
         assert.doesNotMatch(v.text,/Accessibility|Input Monitoring|Screen Recording/,'no macOS privacy rows');
         assert.doesNotMatch(v.text,/Cursor indicator|Cursor style|Custom PNG cursor/,'no cursor indicator');
         assert.doesNotMatch(v.text,/Keep working while/,'no away mode');
-        assert.match(v.text,/Models and screenshots/);
         assert.equal(await run(()=>document.querySelector('input[aria-label="Enable Unified Computer Use"]').disabled),false,'Enable still works on Windows');
 
         // Desktop, macOS host and an older host without platform: today's Mac settings.
@@ -76,7 +74,7 @@ test('Unified Computer Use settings follow the host platform on desktop and phon
           await wait(()=>document.querySelector('[role=group][aria-label="App permissions"] button:not(:disabled)'),'desktop Mac status loaded '+platform);
           v=await view();
           assert.deepEqual(v.choices,[ASK,SKIP],String(platform));assert.deepEqual(v.pressed,[SKIP]);
-          assert.match(v.text,/Mac apps/);assert.match(v.text,/Mac permissions/);assert.match(v.text,/Screen Recording/);
+          assert.match(v.text,/Mac permissions/);assert.match(v.text,/Screen Recording/);
           assert.match(v.text,/Cursor indicator/);assert.match(v.text,/Keep working while/);
           assert.doesNotMatch(v.text,/Windows/);
         }

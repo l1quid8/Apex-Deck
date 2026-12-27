@@ -34,6 +34,7 @@ mod grok_images;
 mod grok_progress;
 mod grok_usage;
 pub mod keys;
+pub mod known_apis;
 mod mcp;
 mod code_mode_mcp;
 mod code_mode_policy;

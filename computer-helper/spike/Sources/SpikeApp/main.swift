@@ -2,9 +2,6 @@ import AppKit
 import ApplicationServices
 import SpikeCore
 
-#if APEX_DRIVER_PRACTICE
-PracticeHelper.run()
-#else
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 final class Delegate: NSObject, NSApplicationDelegate {
@@ -67,11 +64,11 @@ final class Delegate: NSObject, NSApplicationDelegate {
       NSApp.activate(ignoringOtherApps: true)
       guard alert.runModal() == .alertFirstButtonReturn else { return }
     }
-    #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+    #if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
     if !AwayMode.shared.enabled { server.driver.setAway(true) }
     #endif
     AwayMode.shared.enabled.toggle()
-    #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+    #if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
     if !AwayMode.shared.enabled { server.driver.setAway(false) }
     #endif
     awayItem.state = AwayMode.shared.enabled ? .on : .off
@@ -91,4 +88,3 @@ final class Delegate: NSObject, NSApplicationDelegate {
   @objc func quit() { server.stopIsolatedRun(); app.terminate(nil) }
 }
 let delegate = Delegate(); app.delegate = delegate; app.run()
-#endif

@@ -18,7 +18,8 @@ protocol LoginItemService {
 
 struct MainAppLoginItem: LoginItemService {
     private var isBundledApp: Bool {
-        Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
+        // A dev build is replaced on every save and needs its dev backend; never register it.
+        !DriverBuild.dev && Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
     }
 
     var status: LoginItemStatus {

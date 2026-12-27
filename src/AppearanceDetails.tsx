@@ -25,7 +25,6 @@ function ChipsAndEffects({ studio }: { studio: AppearanceStudioState }) {
   const chips = draft.botChips;
   const toggles = [["tool", "Tool"], ["effort", "Effort"], ["usage", "Usage"]] as const;
   return <>
-    <p className="studio-panel-note">Not part of a preset. Try them in the preview; Apply sets them for all of Deck, in every theme.</p>
     <section className="studio-block" data-ctl="chips" aria-labelledby="studio-h-chips">
       <div className="studio-block-head"><h3 id="studio-h-chips">Agent chips</h3></div>
       <ChipStylePicker value={chips.style ?? "classic"} onChange={(style) => studio.edit({ ...draft, botChips: { ...chips, style } })} />
@@ -92,10 +91,8 @@ function Share({ studio, settings }: { studio: AppearanceStudioState; settings: 
   };
 
   return <>
-    <p className="studio-panel-note">A preset file holds appearance values only. It can't change how Deck behaves.</p>
     <section className="studio-block">
-      <div className="studio-block-head"><h3>Export</h3></div>
-      <p className="studio-hint">Exports <strong>{skin.name}</strong>, including unsaved changes.</p>
+      <div className="studio-block-head"><h3>Export {skin.name}</h3></div>
       <div className="studio-row-actions">
         <button type="button" id="studio-export" className="studio-btn studio-small" onClick={() => setJson(JSON.stringify(skin, null, 2))}>Show JSON</button>
         <button type="button" className="studio-btn studio-small" onClick={download}>Download .json</button>
@@ -113,7 +110,6 @@ function Share({ studio, settings }: { studio: AppearanceStudioState; settings: 
     </section>
     <section className="studio-block" data-ctl="ai-prompt">
       <div className="studio-block-head"><h3><label htmlFor="studio-ai-look">Ask an AI for a preset</label></h3></div>
-      <p className="studio-hint">Describe a look to get a prompt for your AI tool. Deck doesn't generate it.</p>
       <textarea id="studio-ai-look" className="studio-text" rows={2} maxLength={500} placeholder="Deep ocean at night, calm, with a soft teal accent" value={description} onChange={(event) => setDescription(event.currentTarget.value)} />
       <div className="studio-row-actions">
         <button type="button" className="studio-btn studio-small" disabled={!description.trim()} onClick={() => setPrompt(skinPrompt(description))}>Show prompt</button>

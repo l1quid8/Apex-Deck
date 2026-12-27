@@ -8,7 +8,7 @@ import { createServer } from 'vite';
 import { runElectronScenario } from './helpers/electron-test.mjs';
 
 // The real ChatPane, taken through one live turn. The particle is one canvas for
-// the whole turn: only the words beside it change, and it holds its frame while
+// the whole turn: the particle keeps pulsing while
 // the agent waits for an answer.
 test('desktop keeps one particle through every working state', { timeout: 200000 }, async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'apex-particle-activity-'));
@@ -102,10 +102,7 @@ test('desktop keeps one particle through every working state', { timeout: 200000
 
           await run(()=>window.emit({type:'approval_requested',id:'bot',request:'q1',action:{kind:'command',title:'Run a command',detail:'ls'}}));
           await words('Waiting for you');await settle();
-          const held=await run(()=>window.painted);
-          await new Promise(resolve=>setTimeout(resolve,250));
-          assert.equal(await run(()=>window.painted),held,'the particle holds still while it waits');
-          assert.equal(await run(()=>window.recent[1].length>0&&window.recent[0]===window.recent[1]),true,'it holds the frame it had instead of jumping back to the first');
+          await moving();
           // The approval card widens the reply, so only the line's height has to hold.
           await check('Waiting for you',['height']);
 

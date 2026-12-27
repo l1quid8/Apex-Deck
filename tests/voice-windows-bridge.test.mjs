@@ -37,9 +37,6 @@ test('macOS keeps the same voice bridge', () => {
 
 test('Windows settings and composer keep their voice entries', () => {
   const settings = fs.readFileSync(new URL('../src/SettingsPage.tsx', import.meta.url), 'utf8');
-  const row = settings.split('\n').find((line) => line.includes('Voice & call settings'));
-  assert.ok(row, 'the Calls link row exists');
-  assert.doesNotMatch(row, /isWindows/, 'the row is no longer Mac-only');
   assert.doesNotMatch(settings, /ids\.delete\('calls'\)/, 'the Calls section stays listed on Windows');
   for (const file of ['../src/AssistantEditor.tsx', '../src/ChatPane.tsx']) {
     const text = fs.readFileSync(new URL(file, import.meta.url), 'utf8');

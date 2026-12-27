@@ -1267,6 +1267,11 @@ pub struct CreateInput {
     #[serde(default)] pub avatar_asset_id: Option<String>,
 }
 
+pub(crate) struct DeliveryWindow {
+    pub expected_host_id: String,
+    pub after_event: u64,
+}
+
 impl crate::Host {
     /// Toggle a reaction from the authenticated human account. Every paired
     /// device uses the same actor identity and reads this saved record back.
@@ -1457,16 +1462,34 @@ impl crate::Host {
         }))
     }
 
-    fn personal_accept(&self, id: &str, request: &str, source: EventSource, human_line: Option<String>) -> Result<Accepted, String> {
+    fn personal_accept(&self, id: &str, request: &str, source: EventSource, window: Option<DeliveryWindow>) -> Result<Accepted, String> {
         let request = request_id(request)?;
+        let attachment_check = match &source {
+            EventSource::Human { view_context: Some(view), .. } => view.design.as_ref().map(|design| {
+                design.validate(&view.host_id, &self.attachment_dir(id)?)
+            }).transpose(),
+            _ => Ok(None),
+        };
         self.change_assistant(id, |assistant| {
             if assistant.archived_at.is_some(){return Err("This assistant is archived. Restore it before sending messages or changing execution controls.".into());}
+            if let Some(window) = &window {
+                if window.expected_host_id != assistant.host_id || self.local_host_id()? != assistant.host_id {
+                    return Err("This queued message belongs to another machine. Reconnect to its original owner.".into());
+                }
+            }
             if let Some(existing) = assistant.events.iter().find(|e| e.request_id == request) {
                 if existing.source != source {
                     return Err("That request id was already used for something else.".into());
                 }
                 return Ok((existing.id.clone(), true));
             }
+            if let Some(window) = &window {
+                let distance = assistant.counters.event.checked_sub(window.after_event);
+                if distance.is_none_or(|n| n >= MAX_SETTLED_EVENTS as u64) {
+                    return Err("The assistant can no longer confirm this request. Review the conversation before sending it again.".into());
+                }
+            }
+            attachment_check?;
             let permission_key=format!("{:x}",Sha256::digest(request.as_bytes()));
             if assistant.extra.get("alwaysApprovalReceipts").and_then(|v|v.get(&permission_key)).is_some() {return Err("That request belongs to a saved permission confirmation.".into())}
             if assistant.extra.get("purgedTaskAuthority").and_then(serde_json::Value::as_object).is_some_and(|records|records.values().any(|record|record["requestId"].as_str()==Some(&request))) {
@@ -1475,8 +1498,8 @@ impl crate::Host {
             assistant.counters.event += 1;
             let event_id = format!("pe-{}", assistant.counters.event);
             let at = now();
-            if let Some(text) = human_line {
-                assistant.post("human", "chat", text, None, Some(event_id.clone()), at);
+            if let EventSource::Human { text, .. } = &source {
+                assistant.post("human", "chat", text.clone(), None, Some(event_id.clone()), at);
             }
             // Pausing is applied in this same save, so no task can start between
             // the request and the pause. Nothing about it needs the worker.
@@ -1512,7 +1535,11 @@ impl crate::Host {
         self.personal_send_with_context(id, request_id, text, None)
     }
 
-    pub(crate) fn personal_send_with_context(&self, id: &str, request_id: &str, text: &str, mut view_context: Option<PersonalViewContext>) -> Result<Accepted, String> {
+    pub(crate) fn personal_send_with_context(&self, id: &str, request_id: &str, text: &str, view_context: Option<PersonalViewContext>) -> Result<Accepted, String> {
+        self.personal_send_guarded(id, request_id, text, view_context, None)
+    }
+
+    pub(crate) fn personal_send_guarded(&self, id: &str, request_id: &str, text: &str, mut view_context: Option<PersonalViewContext>, window: Option<DeliveryWindow>) -> Result<Accepted, String> {
         let text = message_text(text)?;
         if let Some(view) = &mut view_context {
             let assistant = self.personal_get(id)?;
@@ -1520,13 +1547,12 @@ impl crate::Host {
             if view.design.as_ref().is_some_and(|design| !design.explicitly_attached) {
                 view.design = None;
             }
-            if let Some(design) = &view.design { design.validate(&assistant.host_id, &self.attachment_dir(id)?)?; }
             if view.host_id != assistant.host_id { return Err("The view context belongs to another machine.".into()); }
             if view.open_thread_ids.len() > 64 || view.followed_thread_ids.len() > 64 || view.open_thread_ids.iter().chain(view.followed_thread_ids.iter()).chain(view.focused_thread_id.iter()).any(|id| id.is_empty() || id.len() > 256) {
                 return Err("The view context contains too many or invalid thread identities.".into());
             }
         }
-        self.personal_accept(id, request_id, EventSource::Human { text: text.clone(), view_context }, Some(text))
+        self.personal_accept(id, request_id, EventSource::Human { text, view_context }, window)
     }
 
     pub(crate) fn personal_decide(&self, id: &str, request_id: &str, decision_id: &str, params_hash: &str, approve: bool) -> Result<Accepted, String> {
@@ -1622,6 +1648,86 @@ pub(crate) mod tests {
             assert_eq!(created.profile.unwrap(),profile);
         }
         drop(host); let _=std::fs::remove_dir_all(root);
+    }
+
+    fn delivery_machine(label: &str) -> (std::sync::Arc<crate::Host>, std::path::PathBuf, String) {
+        let root = std::env::temp_dir().join(format!("assistant-{label}-{}-{}", std::process::id(), now()));
+        let host = crate::Host::new(crate::HostPaths { data: root.clone(), downloads: None }, tokio::runtime::Handle::current());
+        std::fs::write(root.join("host-id"), "original").unwrap();
+        let input = serde_json::from_value(serde_json::json!({
+            "name":"Alfred", "folder":root.join("files"), "style":"",
+            "profile":{"id":"p","display_name":"Provider","backend":{"kind":"agent","tool":"codex"},"access":"ask"}
+        })).unwrap();
+        let id = host.personal_create(input).unwrap().id;
+        (host, root, id)
+    }
+
+    #[tokio::test]
+    async fn retained_design_receipt_survives_attachment_cleanup_but_new_work_needs_the_file() {
+        let (host, root, id) = delivery_machine("frozen-design");
+        let file = host.attachment_dir(&id).unwrap().join("part.txt");
+        let source = b"example";
+        std::fs::write(&file, source).unwrap();
+        let view: PersonalViewContext = serde_json::from_value(serde_json::json!({
+            "hostId":"original","design":{
+                "host":"original","cwd":root.join("files"),"designPath":"example.json","pageId":"p",
+                "explicitlyAttached":true,"dirty":false,"files":{"example.json":""},
+                "attachments":{"example.json":{"name":"part.txt","sha256":format!("{:x}",Sha256::digest(source))}}
+            }
+        })).unwrap();
+        let send = |key: &str, context: PersonalViewContext| host.personal_send_guarded(
+            &id, key, "check this", Some(context), Some(DeliveryWindow { expected_host_id:"original".into(), after_event:0 }),
+        );
+        let first = send("request",view.clone()).unwrap();
+        std::fs::remove_file(file).unwrap();
+        let retry = send("request",view.clone()).unwrap();
+        assert!(retry.duplicate);
+        assert_eq!(retry.event_id,first.event_id);
+        assert!(send("other",view.clone()).is_err());
+        let mut edited = view;
+        edited.focused_thread_id = Some("changed".into());
+        assert!(send("request",edited).is_err());
+        assert_eq!(host.personal_get(&id).unwrap().events.len(),1);
+        drop(host);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_send_requires_an_unbroken_event_window_or_a_retained_receipt() {
+        let (host, root, id) = delivery_machine("window");
+        let send = |request: &str, after_event| host.personal_send_guarded(
+            &id, request, "hello", None, Some(DeliveryWindow { expected_host_id:"original".into(), after_event }),
+        );
+        let receipt = send("first", 0).unwrap();
+        host.change_assistant(&id, |a| {
+            a.events[0].state = EventState::Done;
+            for n in 2..=MAX_SETTLED_EVENTS {
+                let mut event = a.events[0].clone();
+                event.id = format!("pe-{n}");
+                event.request_id = format!("later-{n}");
+                a.events.push(event);
+            }
+            a.counters.event = MAX_SETTLED_EVENTS as u64;
+            a.prune_events();
+            Ok(())
+        }).unwrap();
+        assert_eq!(send("first", 0).unwrap().event_id, receipt.event_id);
+        assert!(send("unconfirmed", 0).unwrap_err().contains("Review"));
+        let last = send("within", 1).unwrap();
+        assert!(!last.duplicate);
+        host.change_assistant(&id, |a| {
+            a.events.last_mut().unwrap().state = EventState::Done;
+            a.prune_events();
+            assert!(!a.events.iter().any(|e| e.id == receipt.event_id));
+            Ok(())
+        }).unwrap();
+        assert!(send("first", 0).unwrap_err().contains("Review"));
+        assert!(send("within", 1).unwrap().duplicate);
+        std::fs::write(root.join("host-id"), "replacement").unwrap();
+        assert!(send("within", 1).unwrap_err().contains("another machine"));
+        assert_eq!(host.personal_get(&id).unwrap().counters.event, MAX_SETTLED_EVENTS as u64 + 1);
+        drop(host);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

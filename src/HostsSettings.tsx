@@ -6,13 +6,15 @@ import { ConfirmDialog, type Question } from "./ConfirmDialog";
 import { ConnectionDialog, type ConnectionMode } from "./ConnectionDialog";
 import { DOT_WORDS, hostLine } from "./hostFacts.ts";
 
-// Settings → Hosts: this Mac, and other machines running apex-daemon that
+// Settings → Machines: this Mac, and other machines running apex-daemon that
 // Deck reaches with ssh. Each server's threads stay on it; Edit… changes how
 // Deck reaches a server, never which machine it is. Add host guides setup.
 
 const time = (at: number) => new Date(at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 
-export function HostsSettings({ backend, hosts }: { backend: Backend; hosts: HostsApi }) {
+export function HostsSettings({ backend, hosts, onHostsChanged }: {
+  backend: Backend; hosts: HostsApi; onHostsChanged?: (list: HostEntry[], removedId?: string) => void;
+}) {
   const [list, setList] = useState<HostEntry[]>([]);
   /** The add or edit window, when one is open. */
   const [dialog, setDialog] = useState<ConnectionMode | null>(null);
@@ -26,11 +28,11 @@ export function HostsSettings({ backend, hosts }: { backend: Backend; hosts: Hos
     setProblem(null);
     setAsking({
       title: `Remove ${host.name}?`,
-      body: "Deck stops connecting to it. Nothing on that machine is deleted, and you can add it again later.",
+      body: "Deck stops connecting and removes queued Alfred messages for this machine from this device. Work already accepted can still finish. Nothing on that machine is deleted, and you can add it again later.",
       action: "Remove",
       onConfirm: () => {
         setAsking(null);
-        hosts.remove(host.id).then(setList, (error) => setProblem({ hostId: host.id, words: words(error) }));
+        hosts.remove(host.id).then(next => { setList(next); onHostsChanged?.(next, host.id); }, (error) => setProblem({ hostId: host.id, words: words(error) }));
       },
     });
   };
@@ -39,7 +41,6 @@ export function HostsSettings({ backend, hosts }: { backend: Backend; hosts: Hos
   return (<>
     <div className="settings-actions">
       <button disabled={backend.demo} onClick={() => open({ kind: "add" })}>+ Add host</button>
-      <span>Deck reaches other machines over SSH. It never asks for a password.</span>
     </div>
     <div className="settings-card hosts">
       {list.map((host) => (
@@ -51,13 +52,12 @@ export function HostsSettings({ backend, hosts }: { backend: Backend; hosts: Hos
           <span className="hdot blank" />
           <div className="hosts-text">
             <strong>No other machines yet</strong>
-            <small>Add a Linux server with guided setup, or connect another Mac running Deck.</small>
           </div>
           <button className="sm" disabled={backend.demo} onClick={() => open({ kind: "add" })}>+ Add host</button>
         </div>
       )}
     </div>
-    {dialog && <ConnectionDialog mode={dialog} hosts={list} api={hosts} onClose={() => setDialog(null)} onSaved={(next) => { setList(next); setDialog(null); }} />}
+    {dialog && <ConnectionDialog mode={dialog} hosts={list} api={hosts} onClose={() => setDialog(null)} onSaved={(next) => { setList(next); setDialog(null); onHostsChanged?.(next); }} />}
     {asking && <ConfirmDialog question={asking} onCancel={() => setAsking(null)} />}
   </>);
 }

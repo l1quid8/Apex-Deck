@@ -1,4 +1,4 @@
-import {assistantTextProvider,assistantRuntimeModels,loadAssistantRuntimeProviders} from '../src/assistantRuntime.ts';
+import {assistantTextProvider,assistantRuntimeModels,foundProvider,loadAssistantRuntimeProviders} from '../src/assistantRuntime.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -33,7 +33,7 @@ function mount(overrides={}){
  const hooks={useRef(initial){const i=cursor++;return states[i]??(states[i]={current:initial});},useState(initial){const i=cursor++;if(!(i in states))states[i]=typeof initial==='function'?initial():initial;return[states[i],value=>states[i]=typeof value==='function'?value(states[i]):value];},useMemo(fn){cursor++;return fn();},useEffect(fn,next){const i=cursor++;if(!deps[i]||next.some((v,j)=>v!==deps[i][j])){deps[i]=next;queued.push(()=>{cleanups[i]?.();cleanups[i]=fn();});}},useSyncExternalStore(sub,get){return get();}};
  const voiceController={subscribe:()=>()=>{},getState:()=>({status:'off',muted:false})};
  const Clock=()=>null;
- const bindings={isWindows:false,AssistantCapabilities,CALL_ENGINES,REALTIME_MODELS,REALTIME_VOICES,DEFAULT_REALTIME_MODEL,DEFAULT_REALTIME_VOICE,readRealtimeModel,readRealtimeVoice,realtimeVoiceLabel,assistantTextProvider,assistantRuntimeModels,loadAssistantRuntimeProviders,VoiceSampleButton,CALL_VOICES,defaultVoiceOf,readVoiceSettings,CALL_LOOKS,voiceLabel,React,...hooks,Avatar,HexColorPicker,PersonalPanels,PersonalBrowser,AssistantAvatarEditor,assistantAppearance,createAssistantAppearance,projectIdentityKey,tryProjectIdentityKey,runtimeProfile,textModels,reconcileEffort,validateAssistantDraft,dirtyFields,providerEnabled,providerForConfig,AGENT_COLORS,createAssistantAvatarApi:()=>undefined,assistantStatus,accessLabel,voiceController,Clock,useSyncExternalStore:hooks.useSyncExternalStore};
+ const bindings={isWindows:false,AssistantCapabilities,CALL_ENGINES,REALTIME_MODELS,REALTIME_VOICES,DEFAULT_REALTIME_MODEL,DEFAULT_REALTIME_VOICE,readRealtimeModel,readRealtimeVoice,realtimeVoiceLabel,assistantTextProvider,assistantRuntimeModels,foundProvider,loadAssistantRuntimeProviders,VoiceSampleButton,CALL_VOICES,defaultVoiceOf,readVoiceSettings,CALL_LOOKS,voiceLabel,React,...hooks,Avatar,HexColorPicker,PersonalPanels,PersonalBrowser,AssistantAvatarEditor,assistantAppearance,createAssistantAppearance,projectIdentityKey,tryProjectIdentityKey,runtimeProfile,textModels,reconcileEffort,validateAssistantDraft,dirtyFields,providerEnabled,providerForConfig,AGENT_COLORS,createAssistantAvatarApi:()=>undefined,assistantStatus,accessLabel,voiceController,Clock,useSyncExternalStore:hooks.useSyncExternalStore};
  const components=new Function(...Object.keys(bindings),'AlfredSettings','AlfredProvider','HomePageDesktop',`${compiled}\nreturn {AssistantEditor,AssistantCreator,AssistantWorkspace};`)(...Object.values(bindings),AlfredSettings,AlfredProvider,HomePageDesktop);
  return{props,calls,unmount(){cleanups.forEach(fn=>fn?.());},render(){
   cursor=0;
@@ -152,6 +152,14 @@ test('creation defaults to a verified text API ahead of a missing Claude install
  let tree=await h.ready();assert.equal(input(tree,'Assistant provider').props.value,1);assert.equal(input(tree,'Assistant model').props.value,'configured-text');assert.equal(input(tree,'Assistant reasoning').props.value,'low');assert.equal(catalogs,1);assert.equal(installations,1);
  input(tree,'Assistant name').props.onChange({target:{value:'Working default'}});await submit(h);assert.equal(created.length,1);assert.equal(created[0].profile.backend.base_url,textApi.backend.base_url);assert.equal(created[0].profile.backend.model,'configured-text');
 });
+test('creation never starts on an API known only by its saved key while a subscription works',async()=>{
+ const asked=[];
+ const h=mount({lane:undefined,backend:{supports:()=>true,sessionLoad:async()=>({profiles:[profile]}),apiKeyStatus:async names=>names.map(()=>'saved'),apiModels:async url=>{asked.push(url);return[{id:'paid'}];}}});
+ const tree=await h.ready();assert.equal(input(tree,'Assistant provider').props.value,0);assert.equal(input(tree,'Assistant model').props.value,'old');assert.deepEqual(asked,[]);
+ assert.ok(all(input(tree,'Assistant provider'),n=>n.type==='option').map(text).includes('OpenAI API · api'));
+ const none=mount({lane:undefined,backend:{supports:()=>true,sessionLoad:async()=>({profiles:[profile]}),detectAgents:async()=>[],apiKeyStatus:async names=>names.map(()=>'saved'),apiModels:async url=>{if(!url.includes('11434'))asked.push(url);throw Error('refused');}}});
+ await none.ready();assert.deepEqual(asked,[],'not even when no subscription works');
+});
 test('creation skips missing API credentials and image-only catalogs before using an installed Claude provider',async()=>{
  const missing={...textApi,id:'missing',backend:{...textApi.backend,base_url:'https://missing.test/v1',api_key_env:'MISSING'}};
  const images={...textApi,id:'images',backend:{...textApi.backend,base_url:'https://images.test/v1'}};
@@ -229,6 +237,15 @@ test('the session strip shows the name and the status word, not a runtime line',
  assert.equal(text(find(tree,n=>n.props?.className==='assistant-session-name')),'Apex Assistant');
  assert.equal(text(find(tree,n=>n.props?.className==='assistant-session-status')),'Ready');
  assert.doesNotMatch(text(tree),/deepseek-v4\.1-flash|projects/);
+});
+test('offline chat identifies its machine outside the closed workspace menu and keeps the thread context',()=>{
+ const lane={...headerLane(),hostName:'VPS 2',offline:true,currentThread:{title:'Notes'}};
+ const tree=header(lane);
+ const strip=find(tree,n=>n.type==='header');
+ const labels=strip.children.filter(n=>n?.props?.role==='status').map(text);
+ assert.deepEqual(labels,['Offline · VPS 2','Context: Notes']);
+ assert.equal(text(strip).match(/Offline/g)?.length,1);
+ assert.doesNotMatch(text(header({...lane,offline:false})),/Offline/);
 });
 test('there is no Chat/Work tab strip at all',()=>{
  assert.equal(find(header(headerLane()),n=>n.props?.role==='tablist'),null);

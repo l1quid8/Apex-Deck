@@ -20,6 +20,9 @@
 
 .ph-app .alfred-avatar-trigger .alfred-dot-name {
   position: relative;
+  display: flex;
+  align-items: center;
+  gap: 7px;
   box-sizing: border-box;
   max-width: 100%;
   margin-top: 0;
@@ -34,6 +37,23 @@
   font-size: 16px;
   font-weight: 600;
   line-height: 20px;
+}
+
+.ph-app .alfred-dot-assistant,
+.ph-app .alfred-dot-host {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ph-app .alfred-dot-host {
+  flex: none;
+  box-sizing: border-box;
+  max-width: clamp(76px, 50%, 154px);
+  padding-left: 7px;
+  border-left: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
 }
 
 .ph-app .alfred-avatar-menu {
@@ -106,27 +126,94 @@
 }
 
 .ph-app .alfred-avatar-computers {
-  padding: 0 16px 8px 50px;
-  font-size: 15px;
-  overflow-wrap: anywhere;
+  padding: 2px 12px 8px;
+  font-size: 14px;
 }
 
 .ph-app .alfred-avatar-computers ul {
   display: grid;
-  gap: 8px;
+  gap: 6px;
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
-.ph-app .alfred-avatar-computers small {
-  display: block;
-  color: var(--muted);
-  font-size: 13px;
+.ph-app .alfred-avatar-computer {
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--text) 5%, transparent);
 }
 
-.ph-app .alfred-avatar-computers small[data-reachability="online"] {
+.ph-app .alfred-avatar-computer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ph-app .alfred-avatar-computer-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.3;
+}
+
+.ph-app .alfred-avatar-computer-host {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.ph-app .alfred-avatar-computer-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.3;
+}
+
+.ph-app .alfred-avatar-computer-status::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  opacity: .6;
+  flex: none;
+}
+
+.ph-app .alfred-avatar-computer-status[data-reachability="online"] {
   color: var(--accent);
+}
+
+.ph-app .alfred-avatar-computer-status[data-reachability="online"]::before {
+  opacity: 1;
+}
+
+.ph-app .alfred-avatar-computer-status[data-reachability="offline"]::before {
+  box-sizing: border-box;
+  border: 1.5px solid currentColor;
+  background: transparent;
+  opacity: .75;
+}
+
+.ph-app .alfred-avatar-computers-empty {
+  display: block;
+  padding: 2px 4px 2px 38px;
+  color: var(--muted);
+  font-size: 13px;
 }
 
 .ph-app .alfred-browser-dialog {
@@ -168,5 +255,9 @@
   /* The list of computers opens under its row, across both columns. */
   .ph-app .alfred-avatar-computers {
     grid-column: 1 / -1;
+  }
+
+  .ph-app .alfred-avatar-computers ul {
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
   }
 }
