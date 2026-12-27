@@ -1798,3 +1798,48 @@ test('mail review shows the exact text on phone and desktop and only submits its
     assert.deepEqual(calls, [['decide', task.decision.id, task.decision.paramsHash, true]]);
   }
 });
+
+test('Mac and iPhone put mixed read approvals in details while leaving parent and waiting step controls distinct', () => {
+  for (const surface of [{ embedded: true }, { phone: true, phoneTab: true }]) {
+    const parent = { id: 'both', kind: 'goal', goal: 'Compare my invoice and quote', fromEvent: 'pe-1', updatedAt: 5,
+      status: 'waiting', wait: { kind: 'children', taskIds: ['file','quote'] }, receipts: [],
+      lastUpdate: '1 of 2 steps finished. Waiting for Mac to connect.' };
+    const base = { ...personalTask('waiting', 'approved'), parent: parent.id, fromEvent: parent.fromEvent };
+    const file = { ...base, id: 'file', goal: parent.goal, wait: { kind: 'machine', hostId: 'mac' },
+      operation: { tool: 'machine.read', host: 'mac', argv: ['invoice3.txt'] } };
+    const quote = { ...base, id: 'quote', goal: 'Read the VPS quote now', status: 'done', kind: 'parallelRead',
+      operation: { ...operation, argv: ['cat', 'quote.txt'] }, receipts: [{ phase: 'verified' }] };
+    const messages = [
+      { ...pm('m1', 'human', 'chat', 1, parent.goal), eventId: parent.fromEvent },
+      pm('m2', 'system', 'approval', 2, file.goal, file.id),
+      pm('m3', 'system', 'approval', 3, quote.goal, quote.id),
+      pm('m4', 'system', 'progress', 4, 'Working.', parent.id),
+    ];
+    const { lane, calls } = personalLane([parent, file, quote], messages, { taskControls: true });
+    lane.assistant.machines = [{ hostId: 'mac', name: 'Mac', service: { availability: 'stopped' } }];
+    const render = () => harness({ ...surface, personal: lane, workspaces: [], monitors: [] }).render();
+    const tree = render();
+    const updates = collectAll(tree, node => node.props?.className === 'apex-agent-work-update');
+    assert.equal(updates.length, 1);
+    const [summary] = updates;
+    assert.equal(textOf(find(summary, n => n.props?.role === 'status')), '1 of 2 steps finished.');
+    const details = find(summary, node => node.type === 'details');
+    assert.ok(details && !details.props.open);
+    assert.match(textOf(details), /Step approvals \(2\)/);
+    assert.match(textOf(details), /invoice3.txt/);
+    assert.match(textOf(details), /quote.txt/);
+    assert.equal(textOf(details).match(/Approved\./g).length, 2);
+    assert.equal(find(summary, node => node.type === 'button' && textOf(node) === 'Allow once'), null);
+    const waiting = find(tree, n => n.type === 'machine-waiting');
+    assert.equal(waiting.props.hasSummary(file.id), true);
+    assert.equal(waiting.props.hasSummary(quote.id), false);
+    assert.equal(waiting.props.hasCancel(parent.id), true);
+    assert.equal(waiting.props.hasCancel(file.id), false);
+    find(summary, n => n.type === 'button' && textOf(n) === 'Cancel task').props.onClick();
+    assert.deepEqual(calls.at(-1), ['cancel', parent.id]);
+    lane.taskControls = false;
+    const legacy = render();
+    assert.equal(find(legacy, n => n.type === 'machine-waiting').props.hasSummary(file.id), false);
+    assert.match(textOf(legacy), /Waiting for Mac to connect/);
+  }
+});

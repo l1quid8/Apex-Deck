@@ -4,7 +4,7 @@ import { reconcileDelegatedTasks } from './assistantStatus.ts';
 import { taskMessageDeleted } from './assistantTaskVisibility.ts';
 import type { PersonalAssistantRecord, PersonalMessage, PersonalReceipt, PersonalTask } from './personalAssistant';
 
-export type AssistantConversationMessage = PersonalMessage & { taskProblem?: boolean; taskProgress?: "active" | "stopping" | "resolved" };
+export type AssistantConversationMessage = PersonalMessage & { mixedRead?: MixedRead; taskProblem?: boolean; taskProgress?: "active" | "stopping" | "resolved" };
 
 export function retainedConversationMessages(assistant: PersonalAssistantRecord | null | undefined, clearedAt = 0, delegated: readonly AssistantTask[] = [], taskControls = false): AssistantConversationMessage[] {
   if (!assistant) return [];
@@ -14,8 +14,56 @@ export function retainedConversationMessages(assistant: PersonalAssistantRecord 
   const purged = assistant.purgedDelegatedTaskIds ?? [];
   const jobs = reconcileDelegatedTasks(owner, delegated, assistant.deletedDelegatedTasks, purged);
   const messages = (assistant.messages ?? []).filter(message => !taskMessageDeleted(message, tasks, jobs, purged));
-  return assistantConversationMessages(messages, tasks, from, jobs, taskControls)
+  const rows = assistantConversationMessages(messages, tasks, from, jobs, taskControls)
     .filter(message => message.at > from && message.kind !== 'notice');
+  return taskControls ? compactMixedReads(rows, assistant) : rows;
+}
+
+type MixedRead = { waitingStep?: string; approvals: { id: string; text: string }[] };
+
+function compactMixedReads(messages: AssistantConversationMessage[], assistant: PersonalAssistantRecord) {
+  const steps = new Map<string, PersonalTask[]>();
+  for (const task of assistant.tasks ?? []) {
+    if (!task.parent || task.deletedAt != null) continue;
+    const siblings = steps.get(task.parent) ?? [];
+    siblings.push(task);
+    steps.set(task.parent, siblings);
+  }
+  if (!steps.size) return messages;
+  const requests = new Set(messages.filter(row => row.role === 'human').map(row => row.eventId));
+  const reports = new Set(messages.filter(row => row.role === 'assistant').map(row => row.taskId));
+  const progress = new Map(messages.filter(row => row.taskProgress).map(row => [row.taskId, row]));
+  const grouped = new Map<AssistantConversationMessage, AssistantConversationMessage[]>();
+  for (const goal of assistant.tasks) {
+    const pair = steps.get(goal.id);
+    if (goal.kind !== 'goal' || goal.deletedAt != null || !goal.fromEvent || !requests.has(goal.fromEvent) ||
+      pair?.length !== 2 || pair[0].id === pair[1].id || pair.some(step => step.fromEvent !== goal.fromEvent)) continue;
+    const settled = ['done', 'failed', 'cancelled'].includes(goal.status);
+    const ids = goal.wait?.kind === 'children' ? goal.wait.taskIds : undefined;
+    if (ids ? ids.length !== 2 || !pair.every(step => ids.includes(step.id)) : goal.wait || !settled) continue;
+    const local = pair.find(step => step.kind === 'parallelRead' && step.operation?.tool === 'host.command' && step.operation.host === assistant.hostId);
+    const linked = pair.find(step => step.operation?.tool === 'machine.read' || step.operation?.tool === 'machine.search');
+    const op = linked?.operation;
+    if (!local?.operation?.argv?.length || !linked || !op || op.host === assistant.hostId || op.argv?.length !== 1 || !op.argv[0]?.trim() ||
+      !assistant.machines?.some(machine => machine.hostId === op.host && machine.service)) continue;
+    const parent = progress.get(goal.id);
+    if (!parent && !(settled && reports.has(goal.id))) continue;
+    const waiting = linked.status === 'waiting' && linked.wait?.kind === 'machine';
+    if (linked.wait?.kind === 'machine' && linked.wait.hostId !== op.host) continue;
+    const receipt = local.receipts.at(-1);
+    const compact = parent?.taskProgress === 'active' && goal.status === 'waiting' && waiting &&
+      local.status === 'done' && receipt?.phase === 'verified' && (receipt.exitCode == null || receipt.exitCode === 0);
+    const approved = pair.flatMap(step => {
+      const row = progress.get(step.id);
+      return row?.taskProgress === 'resolved' && step.decision?.status === 'approved' ? [row] : [];
+    });
+    if (!compact && approved.length !== 2) continue;
+    const approvals = approved.map(row => ({ id: row.taskId!, text: row.text }));
+    for (const row of approved) grouped.set(row, []);
+    if (compact) grouped.set(parent, [{ ...parent, text: '1 of 2 steps finished.', mixedRead: { approvals, waitingStep: linked.id } }]);
+    else grouped.set(approved[0], [{ ...approved[0], text: 'Step approvals', mixedRead: { approvals } }]);
+  }
+  return grouped.size ? messages.flatMap(row => grouped.get(row) ?? [row]) : messages;
 }
 
 const firstLine = (text?: string) => text?.split('\n').find(line => line.trim())?.replace(/`/g, '').trim().slice(0, 500) ?? '';

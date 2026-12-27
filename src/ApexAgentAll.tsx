@@ -1253,10 +1253,18 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
             return <div className="assistant-entry-group" key={workspaceId + ':' + message.id} data-task-id={task.id} data-message-id={message.id}>
               {dayDivider(entryIndex, item.at)}
               <div className="apex-agent-work-update" data-state={item.taskProgress}>
-                <span role="status"><strong>{task.goal}</strong> · {item.text}</span>
+                {(!item.mixedRead || item.mixedRead.waitingStep) &&
+                  <span role="status">{!item.mixedRead && <><strong>{task.goal}</strong> · </>}{item.text}</span>}
                 {item.taskProblem && <button type="button" onClick={() => openTask(personalTaskKey(assistant!.hostId, task.id, personal?.ref?.assistantId))}>Review task</button>}
                 {item.taskProgress === 'active' && personal?.taskControls && <button type="button" disabled={busy || personal.offline}
                   onClick={() => void run(() => personal.cancel(task.id))}>Cancel task</button>}
+                {!!item.mixedRead?.approvals.length && <details className="dot-details" style={{ flexBasis: '100%', minWidth: 0, overflowWrap: 'anywhere' }}>
+                  <summary>Step approvals ({item.mixedRead.approvals.length})</summary>
+                  {item.mixedRead.approvals.map(approval => {
+                    const step = taskOf(approval.id);
+                    return step && <div key={step.id}><strong>{step.goal}</strong> · {approval.text}{operationDetailsFor(step)}</div>;
+                  })}
+                </details>}
               </div>
             </div>;
           }
@@ -1392,6 +1400,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       {personal?.handoffControl && personal.assistant?.handoffControlConfirmations?.map(pending => <HandoffControlConfirmationView key={`${pending.eventId}:${pending.binding.runId}`} pending={pending} lane={personal} />)}
       {personal?.handoffSelect && personal.assistant?.pendingHandoffs?.map(draft => <HandoffDraftView key={draft.id} draft={draft} lane={personal} />)}
       {personal && !filterWorkspaceId && <MachineWaiting lane={personal} visibleFrom={conversationFrom}
+        hasSummary={id => history.shown.some(entry => 'personal' in entry && entry.personal.mixedRead?.waitingStep === id)}
         hasCancel={id => history.shown.some(entry => 'personal' in entry && entry.personal.taskId === id && entry.personal.taskProgress === 'active')} />}
       {embedded && visibleSchedules.map((schedule) => {
         const decision = schedule.decision!;

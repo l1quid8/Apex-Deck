@@ -4,8 +4,22 @@ import { machinePresence, previewCopy } from '../machineFolder.ts';
 
 type Machine = NonNullable<PersonalAssistantRecord['machines']>[number];
 
-function WaitingStep({ lane, task, machine, revision, cancel }: {
-  lane: PersonalLane; task: PersonalTask; machine: Machine; revision: number; cancel?: PersonalTask;
+function waitingInstruction(task: PersonalTask, machine: Machine, lane: PersonalLane) {
+  const op = task.operation;
+  if (!op?.argv?.[0]) return task.goal;
+  const action = op.tool === 'machine.search' ? `search for “${op.argv[0]}”` : `read ${op.argv[0]}`;
+  if (lane.offline) return `Reconnect to ${lane.hostName} to check the request to ${action}.`;
+  switch (machinePresence(machine)) {
+    case 'Stopped': return `Open Apex Deck on your ${machine.name} to ${action}. If sharing is paused, choose Start under “Search and read”.`;
+    case 'Asleep': return `Wake your ${machine.name} to ${action}.`;
+    case 'Locked': return `Unlock your ${machine.name} to ${action}.`;
+    case 'Running': return `Apex Deck is waiting to ${action}.`;
+    default: return `Open Apex Deck on your ${machine.name} to ${action}.`;
+  }
+}
+
+function WaitingStep({ lane, task, machine, revision, cancel, compact }: {
+  lane: PersonalLane; task: PersonalTask; machine: Machine; revision: number; cancel?: PersonalTask; compact: boolean;
 }) {
   const file = useRef<HTMLInputElement>(null);
   const pickedAt = useRef(0);
@@ -38,8 +52,8 @@ function WaitingStep({ lane, task, machine, revision, cancel }: {
     }
   };
   return <article className="assistant-chat-message assistant apex-agent-personal" data-waiting-machine={task.id}>
-    <strong>Waiting for your {machine.name}</strong> · {machinePresence(machine)}
-    <p>{task.goal}</p>
+    <strong>Waiting for your {machine.name}</strong>{!compact && ' · '}{!compact && machinePresence(machine)}
+    <p>{compact ? waitingInstruction(task, machine, lane) : task.goal}</p>
     {selection && <p>Select text in TextEdit on your Mac and review it there. Only Send once shares the text.</p>}
     {pending && <p role="status">{pending}</p>}
     {problem && <p role="alert">{problem}</p>}
@@ -65,7 +79,9 @@ function WaitingStep({ lane, task, machine, revision, cancel }: {
   </article>;
 }
 
-export function MachineWaiting({ lane, visibleFrom, hasCancel }: { lane: PersonalLane; visibleFrom: number; hasCancel: (id: string) => boolean }) {
+export function MachineWaiting({ lane, visibleFrom, hasCancel, hasSummary }: {
+  lane: PersonalLane; visibleFrom: number; hasCancel: (id: string) => boolean; hasSummary?: (id: string) => boolean;
+}) {
   const assistant = lane.assistant;
   if (!assistant?.machines?.length) return null;
   return <>{assistant.tasks.map(task => {
@@ -80,6 +96,6 @@ export function MachineWaiting({ lane, visibleFrom, hasCancel }: { lane: Persona
     const target = parent && parent.wait?.kind === 'children' && parent.wait.taskIds.length === 1 && parent.wait.taskIds[0] === task.id
       ? parent : task;
     return <WaitingStep key={JSON.stringify([assistant.hostId, assistant.id, task.id, machine.hostId, task.decision?.paramsHash])}
-      lane={lane} task={task} machine={machine} revision={assistant.revision} cancel={lane.taskControls && hasCancel(target.id) ? undefined : target} />;
+      compact={!!hasSummary?.(task.id)} lane={lane} task={task} machine={machine} revision={assistant.revision} cancel={lane.taskControls && hasCancel(target.id) ? undefined : target} />;
   })}</>;
 }

@@ -138,3 +138,38 @@ test('an owner can cancel a single waiting goal once even when its progress is o
   view(false)('Cancel task').onClick();
   assert.deepEqual(calls, ['goal']);
 });
+
+test('a mixed read names the file and the required machine action without confusing service state with task status', async () => {
+  const render = await component('MachineWaiting');
+  const task = { id: 'file', parent: 'both', createdAt: 1, status: 'waiting', goal: 'Compare my invoice and quote',
+    operation: { tool: 'machine.read', host: 'mac', argv: ['invoice3.txt'] }, wait: { kind: 'machine', hostId: 'mac' } };
+  const parent = { id: 'both', kind: 'goal', wait: { kind: 'children', taskIds: ['file', 'quote'] } };
+  const machine = { hostId: 'mac', name: 'Mac', service: { availability: 'stopped' } };
+  const assistant = { id: 'a', tasks: [task, parent], machines: [machine], privacy: {} };
+  const calls = [];
+  const lane = { assistant, taskControls: true, hostName: 'Server', cancel: async id => calls.push(id), copyMachineFile: async () => {} };
+  const view = (visible = true) => render({ lane, visibleFrom: 0, hasCancel: id => id === parent.id, hasSummary: id => visible && id === task.id });
+  assert.ok(view(false)(task.goal));
+  assert.equal(view()(task.goal), undefined);
+  assert.ok(view()('Waiting for your Mac'));
+  assert.doesNotMatch(view()('article').text, /Stopped/);
+  assert.equal(view()('p').text, 'Open Apex Deck on your Mac to read invoice3.txt. If sharing is paused, choose Start under “Search and read”.');
+  assert.ok(view()('Attach a copy'));
+  machine.service.availability = 'locked';
+  assert.match(view()('p').text, /Unlock your Mac.*invoice3.txt/);
+  machine.service.availability = 'asleep';
+  assert.match(view()('p').text, /Wake your Mac.*invoice3.txt/);
+  machine.service.availability = 'ready';
+  machine.lastSeen = Date.now() - 120000;
+  assert.match(view()('p').text, /Open Apex Deck on your Mac to read invoice3.txt/);
+  machine.lastSeen = Date.now();
+  assert.doesNotMatch(view()('p').text, /Open|Stopped|Running/);
+  task.operation = { ...task.operation, tool: 'machine.search', argv: ['shipping cost'] };
+  assert.match(view()('p').text, /shipping cost/);
+  lane.offline = true;
+  assert.match(view()('p').text, /Reconnect/);
+  assert.ok(view()('Cancel step').disabled);
+  lane.offline = false;
+  view()('Cancel step').onClick();
+  assert.deepEqual(calls, ['file']);
+});

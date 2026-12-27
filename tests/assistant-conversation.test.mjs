@@ -222,3 +222,78 @@ test('cancelled work reports a late receipt and interrupted cancellation honestl
     assert.notEqual(row.taskProgress, 'active');
   }
 });
+
+function mixedRead() {
+  const base = { fromEvent: 'source', goal: 'Compare both reports', createdAt: 2, updatedAt: 5, receipts: [] };
+  const parent = { ...base, id: 'parent', status: 'waiting', kind: 'goal', wait: { kind: 'children', taskIds: ['mac', 'quote'] },
+    lastUpdate: '1 of 2 steps finished. Waiting for Mac to connect.' };
+  const step = { ...base, parent: parent.id, decision: { status: 'approved' } };
+  const mac = { ...step, id: 'mac', kind: 'command', operation: { tool: 'machine.read', host: 'laptop', argv: ['invoice3.txt'] },
+    status: 'waiting', wait: { kind: 'machine', hostId: 'laptop' } };
+  const quote = { ...step, id: 'quote', kind: 'parallelRead', operation: { tool: 'host.command', host: 'host', argv: ['cat', 'quote.txt'] },
+    status: 'done', receipts: [receipt] };
+  const line = (task, kind) => ({ id: 'line-' + task.id, role: 'system', taskId: task.id, eventId: 'source', kind, at: 3, text: task.goal });
+  const assistant = { hostId: 'host', id: 'a', tasks: [mac, quote, parent], machines: [{ hostId: 'laptop', service: { availability: 'stopped' } }],
+    messages: [{ id: 'original', eventId: 'source', role: 'human', kind: 'chat', at: 1, text: base.goal },
+      line(mac, 'approval'), line(quote, 'approval'), line(parent, 'progress')] };
+  return { assistant, parent, mac, quote, rows: (checked = true) => retainedConversationMessages(assistant, 0, [], checked) };
+}
+
+test('a mixed read folds resolved approvals once and keeps the report and decision ledger distinct', () => {
+  const { assistant, parent, mac, rows } = mixedRead();
+  const before = structuredClone(assistant);
+  const shown = rows();
+  assert.deepEqual(shown.map(row => row.text), [parent.goal, '1 of 2 steps finished.']);
+  assert.equal(shown[1].mixedRead.waitingStep, mac.id);
+  assert.deepEqual(shown[1].mixedRead.approvals.map(step => [step.id, step.text]), [['mac','Approved.'],['quote','Approved.']]);
+  assert.deepEqual(assistant, before);
+  assert.equal(rows(false).at(-1).text, parent.lastUpdate);
+  assert.equal(rows(false).filter(row => row.text === 'Approved.').length, 2);
+  assert.deepEqual(retainedConversationMessages(assistant, 3, [], true), []);
+  parent.status = mac.status = 'done';
+  delete parent.wait;
+  delete mac.wait;
+  mac.receipts = [receipt];
+  assistant.messages.push({ id: 'report', role: 'assistant', kind: 'chat', at: 6, taskId: parent.id, text: 'The amounts differ.' });
+  const done = rows();
+  assert.equal(done.length, 3);
+  assert.equal(done[1].mixedRead.approvals.length, 2);
+  assert.equal(done[1].mixedRead.waitingStep, undefined);
+  assert.equal(done[2].text, 'The amounts differ.');
+});
+
+test('unrecognized groups keep the original detail and changed task states keep authoritative progress', () => {
+  for (const change of [
+    f => { f.mac.fromEvent = 'elsewhere'; },
+    f => { f.parent.wait.taskIds[1] = 'unknown'; },
+    f => { f.quote.kind = 'command'; },
+    f => { f.assistant.machines = []; },
+    f => { f.mac.wait.hostId = 'different'; },
+    f => { f.mac.operation.argv = []; },
+    f => { f.quote.operation.argv = []; },
+    f => { f.assistant.messages.shift(); },
+    f => { f.assistant.tasks.pop(); },
+  ]) {
+    const f = mixedRead();
+    change(f);
+    assert.equal(f.rows().some(row => row.mixedRead), false);
+  }
+  for (const change of [
+    f => { f.quote.status = 'queued'; f.quote.receipts = []; },
+    f => { f.quote.receipts = [{ ...receipt, phase: 'attempted' }]; },
+    f => { f.quote.receipts = [{ ...receipt, phase: 'uncertain' }]; },
+    f => { f.parent.status = 'blocked'; },
+  ]) {
+    const f = mixedRead();
+    change(f);
+    f.parent.lastUpdate = 'Check the latest task before proceeding.';
+    const rows = f.rows();
+    assert.equal(rows.find(row => row.taskId === f.parent.id).text, f.parent.lastUpdate);
+    assert.ok(!rows.some(row => row.mixedRead?.waitingStep));
+  }
+  const f = mixedRead();
+  f.mac.status = 'needsYou';
+  delete f.mac.wait;
+  f.mac.decision = { status: 'open', prompt: 'Read invoice3.txt?' };
+  assert.equal(f.rows().find(row => row.taskId === f.mac.id).text, f.mac.decision.prompt);
+});
