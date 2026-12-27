@@ -570,6 +570,8 @@ export class PersonalAssistantsCollection {
       currentThread: permittedThread && currentThread ? {...currentThread,project:currentThread.project && {...currentThread.project}} : undefined,
       shared: route.supports?.("alfred_home_v1") ? {
         enabled: sameAssistant(row.ref, this.shared?.ref),
+        computer: savedHost?.remote === false ||
+          (this.options.device === "phone" && savedHost?.transport === "paired" && savedHost.id === "local"),
         blockedReason: sendProblem,
         set: enabled => {
           if (!enabled) return this.unshare(row.ref);

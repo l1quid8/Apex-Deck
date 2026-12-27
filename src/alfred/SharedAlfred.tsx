@@ -23,9 +23,15 @@ function SharedChoice({ lane, onChosen }: { lane: PersonalLane; onChosen?: (ref:
   const [error, setError] = useState("");
   const { shared, ref } = lane;
   if (!shared || !ref) return null;
+  const computer = shared.computer && !shared.blockedReason;
+  const queueNote = shared.enabled
+    ? "This is your default here. Queued texts send when Deck is open here and the computer reconnects."
+    : "Set as default on this device to queue texts offline. Open Deck here when the computer reconnects.";
+  const defaultNote = shared.enabled ? "This device opens this conversation by default." : "Choose the same assistant on each device to share its chat.";
   return <div className="al-shared-choice">
     <strong>{onChosen ? lane.name : shared.enabled ? "Default conversation" : "Shared conversation"} · {lane.hostName}</strong>
-    <span>{shared.blockedReason ?? (shared.enabled ? "This device opens this conversation by default." : "Choose the same assistant on each device to share its chat.")}</span>
+    {computer && <span>Your Mac or PC can run Alfred without a VPS. Work waits while it’s asleep or off.</span>}
+    <span>{shared.blockedReason ?? (computer && lane.queueMessage ? queueNote : defaultNote)}</span>
     {!shared.blockedReason && !lane.queueMessage && !lane.offline && <span>Update Deck on this machine to queue messages offline.</span>}
     <Identity owner={ref} />
     {(shared.enabled || !shared.blockedReason) && <button type="button" disabled={lane.offline && !shared.enabled} onClick={() => {

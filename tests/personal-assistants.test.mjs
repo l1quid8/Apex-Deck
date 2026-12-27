@@ -1,5 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { transform } from 'sucrase';
+import { assistantIdentityKey } from '../src/assistantIdentity.ts';
 import { PersonalAssistantsCollection } from '../src/usePersonalAssistants.ts';
 import { assistantsRunning } from '../src/closing.ts';
 const defer = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
@@ -27,6 +33,40 @@ function sharedFixture() {
  for(const list of Object.values(f.lists)) for(const row of list)row.name='Alfred';
  return {...f,data,reopen:()=>new PersonalAssistantsCollection(f.options)};
 }
+
+test('the default choice explains offline texts only for an eligible computer and sending device', async () => {
+  const source = readFileSync(new URL('../src/alfred/SharedAlfred.tsx', import.meta.url), 'utf8');
+  const body = transform(source.replace(/^import .*;$/gm, '').replace(/^export /gm, ''), {
+    transforms: ['typescript', 'jsx', 'imports'], jsxRuntime: 'automatic', production: true,
+  }).code;
+  const Setting = new Function('require', 'useState', 'assistantIdentityKey', body + '\nreturn SharedSetting;')(
+    createRequire(import.meta.url), React.useState, assistantIdentityKey);
+  const f = sharedFixture(), host = f.options.hosts[0], owner = ref('mac');
+  const render = () => renderToStaticMarkup(React.createElement(Setting, { lane: f.collection.lane(owner) }));
+  f.options.device = 'mac';
+  f.lists.local[0].counters = { event: 0, message: 0 };
+  await f.collection.refresh();
+  assert.match(render(), /Update Deck on this machine to queue messages offline/);
+  assert.doesNotMatch(render(), /Set as default on this device/);
+  f.routes.local.supports = cap => ['alfred_home_v1', 'alfred_delivery_v1'].includes(cap);
+  await f.collection.refresh();
+  assert.match(render(), /without a VPS.*asleep or off.*Set as default on this device/);
+  f.options.device = 'phone';
+  Object.assign(host, { remote: true, transport: 'paired', tier: 'chat' });
+  assert.match(render(), /queue texts offline/);
+  f.collection.lane(owner).shared.set(true);
+  assert.match(render(), /your default here.*computer reconnects/);
+  host.tier = 'read_only';
+  assert.match(render(), /read-only access/);
+  assert.doesNotMatch(render(), /without a VPS|queue texts offline/);
+  delete host.transport;
+  Object.assign(host, { tier: 'full', ssh: 'server' });
+  assert.match(render(), /SSH/);
+  assert.doesNotMatch(render(), /without a VPS/);
+  const server = renderToStaticMarkup(React.createElement(Setting, { lane: f.collection.lane(ref('alpha')) }));
+  assert.match(server, /Choose the same assistant/);
+  assert.doesNotMatch(server, /without a VPS/);
+});
 
 test('a shared default survives a cold offline launch, same-name collision, explicit switch and notification',async()=>{
  const f=sharedFixture(), owner=ref('beta');
