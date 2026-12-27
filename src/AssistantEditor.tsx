@@ -5,7 +5,7 @@ import type { PersonalLane, PersonalWorkspaceConfigure, PersonalAssistantRecord 
 import { assistantAppearance, createAssistantAppearance, projectIdentityKey, tryProjectIdentityKey, type AssistantProjectBinding, type AssistantRef } from './assistantIdentity';
 import { dirtyFields, runtimeProfile, reconcileEffort, validateAssistantDraft } from './assistantWorkspaceModel';
 import { providerEnabled, providerForConfig } from './providers';
-import { assistantTextProvider, assistantRuntimeModels, loadAssistantRuntimeProviders } from './assistantRuntime';
+import { assistantTextProvider, assistantRuntimeModels, foundProvider, loadAssistantRuntimeProviders } from './assistantRuntime';
 import { Avatar } from './Avatar';
 import { HexColorPicker } from './HexColorPicker';
 import { NEW_AGENT_COLORS as AGENT_COLORS } from './identicon';
@@ -23,6 +23,9 @@ import type { Place } from './alfred/useAlfred';
 import './assistant-editor.css';
 
 export type AssistantCreation = { workspaceVersion:4; name:string; folder:string; profile:ParticipantConfig; look:ReturnType<typeof createAssistantAppearance>; projects:AssistantProjectBinding[]; avatarDraftId?:string; avatarGenerationId?:string; avatarAssetId?:string; firstBrief?:string };
+/** Known only by its saved key. It bills per use, so a new assistant never starts on it unless the user picks it. */
+const keyOnly=(profile:ParticipantConfig)=>foundProvider(profile)&&profile.backend.kind==='open_ai_compatible'&&!!profile.backend.api_key_env;
+const chosenApi=(profile:ParticipantConfig)=>profile.backend.kind==='open_ai_compatible'&&!foundProvider(profile);
 const providerConnection=(profile?:ParticipantConfig|null)=>{const backend=profile?.backend;return backend?.kind==='agent'?JSON.stringify([backend.kind,backend.tool]):backend?.kind==='open_ai_compatible'?JSON.stringify([backend.kind,backend.base_url,backend.api_key_env]):'';};
 type PreferenceDraft = {style:string;timezone:string;quietStart:string;quietEnd:string;dailyDollars:string;unknownCostOk:boolean;localOnly:boolean;endpoints:string;contextChars:string};
 const preferenceDraft=(record:PersonalAssistantRecord|null):PreferenceDraft=>({style:record?.style??'',timezone:record?.timezone??'',quietStart:record?.quietHours?.start??'',quietEnd:record?.quietHours?.end??'',dailyDollars:record?.budget?.dailyLimitMicros!=null?String(record.budget.dailyLimitMicros/1e6):'',unknownCostOk:!!record?.budget?.unknownCostOk,localOnly:!!record?.privacy?.localOnly,endpoints:(record?.privacy?.allowedEndpoints??[]).join('\n'),contextChars:String(record?.contextBudgetChars??'')});
@@ -137,11 +140,11 @@ function AssistantCreator({backend,profiles,disabledProviders=[],lane,hostId,pro
   };
   const discover=async()=>{
    if(!source)throw new Error('Configure a compatible provider in Agents before saving this assistant.');
-   // Creation probes configured APIs first, then an installed CLI. Settings and
+   // Creation probes APIs the user made an agent for first, then the rest. Settings and
    // explicit choices keep their provider even when that connection is unavailable.
    const hasHandoff=discoveryHandoff.current?.backend===backend&&discoveryHandoff.current.profile===source;
-   const candidates=!hasHandoff&&!original&&!providerChosen.current?[...configured].sort((a,b)=>Number(b.backend.kind==='open_ai_compatible')-Number(a.backend.kind==='open_ai_compatible')):[source];
-   let failure:unknown;
+   const candidates=!hasHandoff&&!original&&!providerChosen.current?configured.filter(p=>!keyOnly(p)).sort((a,b)=>Number(chosenApi(b))-Number(chosenApi(a))):[source];
+   let failure:unknown=new Error('Choose a provider for this assistant.');
    for(const candidate of candidates){
     try {
      const result=await offeredBy(candidate);
