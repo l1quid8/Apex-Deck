@@ -89,7 +89,7 @@ export function installProjectService({ app, dialog, safeStorage, powerMonitor, 
     connections.set(key, wire);
     return wire;
   }
-  async function update(id, win) {
+  async function update(id, win, expected) {
     init();
     if (busy.has(id)) {
       if (!win) return;
@@ -135,12 +135,13 @@ export function installProjectService({ app, dialog, safeStorage, powerMonitor, 
           active(win, signal);
           return checked;
         },
-        confirm: async ({ link, task, job, status, action }) => {
+        confirm: async ({ link, job, status, action }) => {
           active(win, signal);
-          if (!win) throw changed();
+          if (!win || !expected || job.id !== expected.jobId || job.revision !== expected.revision ||
+              Boolean(job.pending) !== expected.pending) throw changed();
           const preview = [link.project + ' · ' + link.worker + ' · ' + link.binding.thread, link.binding.identity.real,
             job.mode === 'isolated' ? 'Isolated changes. Review and apply the result here.' : 'Read only.',
-            'Job ' + task.id + ' · revision ' + task.revision + (status.runId ? ' · run ' + status.runId : ''),
+            'Requested via ' + route(link.routeId).name,
             action.args?.action === 'steer' ? 'This stops the current worker turn. Review the follow-up separately before sending it.' : '',
             'Request\n' + link.receipt.input.originalRequest, status.summary, action.args?.text ?? action.args?.answers?.[0]?.[0],
             action.args?.action === 'steer' ? job.pending.control.text : '',
@@ -154,7 +155,7 @@ export function installProjectService({ app, dialog, safeStorage, powerMonitor, 
           return ['back','accept','decline'][choice.response];
         },
       });
-      const result = await bridge.sync(read(id), !!win);
+      const result = await bridge.sync(read(id), !!win && !!expected, expected);
       if (signal.aborted || read(id)?.revoking) return;
       if (result.state === 'revoked') { save(row, true); closeRow(id); }
       else last.set(id, result);
@@ -257,12 +258,13 @@ export function installProjectService({ app, dialog, safeStorage, powerMonitor, 
       } finally { if (!read(row.grantId)) closeRow(row.grantId); }
     });
   });
-  handle('projects:review', async ({ win }, ref, id) => {
+  handle('projects:review', async ({ win }, ref, id, expected) => {
     active(win);
     init();
     const row = read(id);
     if (!row || row.revoking || !belongs(row, ref)) throw changed();
-    await update(id, win);
+    if (!present(expected?.jobId) || !Number.isSafeInteger(expected.revision) || typeof expected.pending !== 'boolean') throw changed();
+    await update(id, win, expected);
   });
   handle('projects:remove', async ({ win }, ref, id) => {
     active(win);

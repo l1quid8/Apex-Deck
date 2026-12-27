@@ -18366,7 +18366,7 @@ done
     fn words_to_an_assistant_ship_only_under_its_saved_full_access() {
         use crate::thread_git::{Checks, Phase};
         for (name, access, tools, why) in [
-            ("relay-ask", "ask", "full", "Couldn't ship PR #9003: Alfred doesn't have saved Full access, so Deck won't merge on words said here. Tap Merge on the card instead."),
+            ("relay-ask", "ask", "full", "Couldn't ship PR #9003: Alfred doesn't have saved Full access, so I can’t merge it here. Review the pull request in its original thread."),
             ("relay-tools", "full", "ask", "Couldn't ship PR #9003: none of Alfred's projects has saved Full access. Nothing was merged."),
         ] {
             let t = ship_thread(name, &["a"], &[("a", apex_core::Access::Full, &["Built.\nDeck built {sha:a}"])]);

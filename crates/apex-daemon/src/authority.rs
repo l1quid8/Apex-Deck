@@ -30,7 +30,7 @@ pub fn command_needs(command: &Command) -> Need {
         MonitorList {} | MonitorGet { .. } => Need::Paired,
         AssistantTasksList { .. } => Need::Paired,
         ProjectMemoryList { .. } | ProjectMemorySave { .. } | ProjectMemoryForget { .. } | ProjectMemoryStage { .. } | ProjectMemoryPromote { .. }
-        | PersonalAvatarOptions { .. } | PersonalAvatarGenerate { .. } | PersonalAvatarStatus { .. } | PersonalAvatarCancel { .. } | PersonalAvatarAsset { .. } | PersonalList {} | PersonalDecideChecked { .. } | PersonalCancelChecked { .. } | PersonalTransfer { .. } | PersonalGet { .. } | PersonalWorkerHealth { .. } | PersonalCreate { .. } | PersonalSend { .. } | PersonalSendChecked { .. } | PersonalReact { .. } | PersonalApprovalOptions { .. } | PersonalDecideAlways { .. } | PersonalDecide { .. } | PersonalCancel { .. } | PersonalTaskLifecycle { .. } | PersonalTodo { .. } | PersonalArchive { .. } | PersonalReplyCancel { .. } | PersonalPause { .. } | PersonalConversationNew { .. }
+        | PersonalAvatarOptions { .. } | PersonalAvatarGenerate { .. } | PersonalAvatarStatus { .. } | PersonalAvatarCancel { .. } | PersonalAvatarAsset { .. } | PersonalList {} | PersonalChatReplyChecked { .. } | PersonalDecideChecked { .. } | PersonalCancelChecked { .. } | PersonalTransfer { .. } | PersonalGet { .. } | PersonalWorkerHealth { .. } | PersonalCreate { .. } | PersonalSend { .. } | PersonalSendChecked { .. } | PersonalReact { .. } | PersonalApprovalOptions { .. } | PersonalDecideAlways { .. } | PersonalDecide { .. } | PersonalCancel { .. } | PersonalTaskLifecycle { .. } | PersonalTodo { .. } | PersonalArchive { .. } | PersonalReplyCancel { .. } | PersonalPause { .. } | PersonalConversationNew { .. }
         | PersonalHandoffOptions { .. } | PersonalHandoffQuestion { .. } | PersonalHandoffSelect { .. } | PersonalHandoffControl { .. } | PersonalProjectDelegate { .. } | PersonalProjectDelegateUi { .. } | PersonalProjectProposeUi { .. } | PersonalScheduleCancel { .. } | PersonalWorkspaceConfigure { .. } | PersonalConfigure { .. } | PersonalPermissionSet { .. } | PersonalRuleAdd { .. } | PersonalRuleRemove { .. }
         | PersonalMemoryAdd { .. } | PersonalMemoryCorrect { .. } | PersonalMemoryForget { .. } | PersonalNoticesSeen { .. }
         | PersonalPushRegister { .. } | PersonalSendblueStatus { .. } | PersonalSendblueConfigure { .. } | PersonalSendblueTest { .. } | PersonalSendblueDisconnect { .. }
@@ -350,6 +350,7 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         PersonalReact { .. } => None,
         PersonalApprovalOptions { .. } => None,
         PersonalDecideAlways { .. } => Raises,
+        PersonalChatReplyChecked { .. } => None,
         PersonalDecideChecked { .. } => None,
         PersonalDecide { .. } => None,
         PersonalTransfer { .. } => Raises,
@@ -651,6 +652,7 @@ pub(crate) mod tests {
             ("personal_react", true, json!({ "assistantId": "asst-1", "messageId": "m1", "emoji": "👍", "enabled": true })),
             ("personal_approval_options", true, json!({"assistantId":"a","decisionId":"pd-1","paramsHash":"hash"})),
             ("personal_decide_always", true, json!({"assistantId":"a","requestId":"r","decisionId":"pd-1","paramsHash":"hash","expectedRevision":0,"capability":"threadDelete","scope":{"kind":"allProjects"}})),
+            ("personal_chat_reply_checked", true, json!({"expectedHostId":"h","assistantId":"asst-1","requestId":"r5","text":"what needs approval?","expectedAfterEvent":3,"expectedAfterMessage":5,"target":{"kind":"review"}})),
             ("personal_decide_checked", true, json!({"expectedHostId":"h","assistantId":"asst-1","requestId":"r2","subject":{"kind":"task","taskId":"pt-1"},"expectedOpenedAt":1,"decisionId":"pd-1","paramsHash":"sha256:x","approve":true})),
             ("personal_cancel_checked", true, json!({"expectedHostId":"h","assistantId":"asst-1","requestId":"r3","taskId":"pt-1","expectedFromEvent":"pe-1","expectedUpdatedAt":1})),
             ("personal_decide", true, json!({ "assistantId": "asst-1", "requestId": "r2", "decisionId": "pd-1", "paramsHash": "sha256:x", "approve": true })),

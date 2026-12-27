@@ -1,7 +1,90 @@
 use super::*;
 use crate::{personal_worker::apply_control, Host};
 
-#[derive(schemars::JsonSchema, Clone, Debug, Deserialize)]
+#[path = "personal_chat_reply.rs"]
+mod chat_reply;
+pub use chat_reply::{ChatDecision, ChatPrompt, ChatReplyTarget, CheckedChatReply};
+pub(super) use chat_reply::chat_actions;
+pub(crate) use chat_reply::{competing_non_handoff, unbound_clarification};
+pub(crate) use chat_reply::draft::{self, checked_draft_confirmation};
+
+pub(crate) fn post_clarification(a: &mut PersonalAssistant, words: &str, event_id: &str, at: u64) {
+    let before = a.pending_handoffs.len();
+    a.pending_handoffs.retain(|draft| draft.missing != crate::personal_handoff::HandoffSlot::Confirm);
+    let text = if a.pending_handoffs.len() < before {
+        format!("{words} I set aside the earlier handoff. It didn’t start.")
+    } else {
+        words.to_owned()
+    };
+    a.post("assistant", "chat", text, None, Some(event_id.to_owned()), at);
+}
+
+pub(crate) fn check_chat_turn(
+    a: &PersonalAssistant,
+    request: &str,
+    marker: &str,
+    text: &str,
+    expected_after_event: u64,
+    expected_after_message: u64,
+) -> Result<Option<String>, String> {
+    let request = request_id(request)?;
+    message_text(text)?;
+    if a.archived_at.is_some() || crate::personal_worker::reply_details::is_voice_request(&request) {
+        return Err("Reply by typing in the current conversation.".into());
+    }
+    if let Some(event) = a.events.iter().find(|e| e.request_id == request) {
+        return match &event.source {
+            EventSource::Internal { what } if what == marker && event.state == EventState::Done => Ok(Some(event.id.clone())),
+            _ => Err("That reply ID has already been used. Check the latest messages.".into()),
+        };
+    }
+    a.check_reserved_request(&request)?;
+    if a.counters.event != expected_after_event || a.counters.message != expected_after_message {
+        return Err("The conversation changed. Read the latest messages before replying.".into());
+    }
+    Ok(None)
+}
+
+pub(crate) fn record_chat_turn(
+    a: &mut PersonalAssistant,
+    request: &str,
+    marker: String,
+    text: &str,
+    reply: String,
+    at: u64,
+) -> String {
+    a.pending_handoffs.retain(|draft| draft.missing != crate::personal_handoff::HandoffSlot::Confirm);
+    record_exchange(a, request, marker, text, reply, at)
+}
+
+fn record_exchange(a: &mut PersonalAssistant, request: &str, marker: String, text: &str, reply: String, at: u64) -> String {
+    let id = record_chat_receipt(a, request, marker, at);
+    a.post("human", "chat", text.trim().to_owned(), None, Some(id.clone()), at);
+    a.post("assistant", "chat", reply, None, Some(id.clone()), at);
+    a.prune_events();
+    id
+}
+
+fn record_chat_receipt(a: &mut PersonalAssistant, request: &str, marker: String, at: u64) -> String {
+    a.counters.event += 1;
+    let id = format!("pe-{}", a.counters.event);
+    a.events.push(PersonalEvent {
+        id: id.clone(),
+        request_id: request.trim().to_owned(),
+        source: EventSource::Internal { what: marker },
+        state: EventState::Done,
+        received_at: at,
+        attempts: 1,
+        error: None,
+        spend_approved: false,
+        computer_started: false,
+        admin_started: false,
+        saved_reply: None,
+    });
+    id
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum DecisionSubject {
     Task { task_id: String },
@@ -32,10 +115,10 @@ pub struct CheckedCancellation {
     pub expected_updated_at: u64,
 }
 
-impl CheckedDecision {
-    fn validate(&self, a: &PersonalAssistant) -> Result<(), String> {
+impl DecisionSubject {
+    fn validate(&self, a: &PersonalAssistant, opened_at: u64, decision_id: &str, params_hash: &str) -> Result<(), String> {
         const STALE: &str = "This request was already answered or changed. Review the current task.";
-        let decision = match &self.subject {
+        let decision = match self {
             DecisionSubject::Task { task_id } => {
                 let task = a
                     .tasks
@@ -45,7 +128,7 @@ impl CheckedDecision {
                     })
                     .ok_or(STALE)?;
                 let op = task.operation.as_ref().ok_or(STALE)?;
-                if op.host != task.target_host || op.hash() != self.params_hash {
+                if op.host != task.target_host || op.hash() != params_hash {
                     return Err(STALE.into());
                 }
                 task.decision.as_ref()
@@ -66,8 +149,8 @@ impl CheckedDecision {
                 if &schedule.every_ms != every_ms
                     || &schedule.daily_at != daily_at
                     || &a.timezone != timezone
-                    || schedule.params_hash != self.params_hash
-                    || op.hash() != self.params_hash
+                    || schedule.params_hash != params_hash
+                    || op.hash() != params_hash
                 {
                     return Err(STALE.into());
                 }
@@ -76,9 +159,9 @@ impl CheckedDecision {
         }
         .ok_or(STALE)?;
         if decision.status != DecisionStatus::Open
-            || decision.id != self.decision_id
-            || decision.params_hash != self.params_hash
-            || decision.opened_at != self.expected_opened_at
+            || decision.id != decision_id
+            || decision.params_hash != params_hash
+            || decision.opened_at != opened_at
         {
             return Err(STALE.into());
         }
@@ -94,7 +177,7 @@ impl Host {
             approve: input.approve,
         };
         self.checked_control(&input.assistant_id, &input.expected_host_id, &input.request_id, source, |a| {
-            input.validate(a)
+            input.subject.validate(a, input.expected_opened_at, &input.decision_id, &input.params_hash)
         })
     }
 
@@ -173,6 +256,12 @@ impl Host {
             a.prune_events();
             Ok((event.id, false, stop))
         })?;
+        self.notify_stopped(assistant_id, stop);
+        let assistant = PersonalAssistantView::from(&self.personal_get(assistant_id)?);
+        Ok(Accepted { event_id, duplicate, assistant })
+    }
+
+    fn notify_stopped(&self, assistant_id: &str, stop: Vec<String>) {
         if !stop.is_empty() {
             let stops = self.personal_stops.lock().unwrap();
             for id in stop {
@@ -181,7 +270,5 @@ impl Host {
                 }
             }
         }
-        let assistant = PersonalAssistantView::from(&self.personal_get(assistant_id)?);
-        Ok(Accepted { event_id, duplicate, assistant })
     }
 }

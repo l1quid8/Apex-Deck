@@ -240,6 +240,9 @@ pub(super) enum Answer {
     Wait,
 }
 pub(super) fn answer(text: &str, worker: &str) -> Option<Answer> {
+    if text.trim().contains(['?', '？', '\n', '\r']) || quoted(text) {
+        return None;
+    }
     let t = normalized(text);
     if matches!(
         t.as_str(),
@@ -349,6 +352,11 @@ mod routing_tests {
             "yes send them",
             "ask Maya and Sam",
             "Ask Maya to upload a signing key",
+            "Ask Maya?",
+            "Ask Maya?!",
+            "Wait？",
+            "Ask\nMaya",
+            "“Ask Maya”",
         ] {
             assert!(answer(text, "Maya").is_none());
         }

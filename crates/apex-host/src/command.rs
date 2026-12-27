@@ -251,6 +251,10 @@ pub enum Command {
         capability: crate::personal::permissions::Capability,
         scope: crate::personal::permissions::Scope,
     },
+    PersonalChatReplyChecked {
+        #[serde(flatten)]
+        input: crate::personal::controls::CheckedChatReply,
+    },
     PersonalDecideChecked {
         #[serde(flatten)]
         input: crate::personal::controls::CheckedDecision,
@@ -1704,6 +1708,7 @@ impl Command {
             | PersonalSend { .. }
             | PersonalSendChecked { .. }
             | PersonalDecideAlways { .. }
+            | PersonalChatReplyChecked { .. }
             | PersonalDecideChecked { .. }
             | PersonalDecide { .. }
             | PersonalTransfer { .. }
@@ -2610,6 +2615,13 @@ impl Host {
                 capability,
                 scope,
             )?),
+            PersonalChatReplyChecked { input } => {
+                if matches!(&input.target, crate::personal::controls::ChatReplyTarget::Handoff { .. }) {
+                    reply(self.personal_handoff_chat_checked(input).await?)
+                } else {
+                    reply(self.personal_chat_reply_checked(input)?)
+                }
+            }
             PersonalDecideChecked { input } => reply(self.personal_decide_checked(input)?),
             PersonalDecide {
                 assistant_id,
@@ -4552,7 +4564,7 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 337);
+        assert_eq!(names.len(), 338);
         for name in [
             "alfred_selection",
             "deck_viewer_offer",
@@ -4564,6 +4576,7 @@ mod tests {
             "personal_machine_copy",
             "personal_project_request",
             "personal_project_bridge",
+            "personal_chat_reply_checked",
             "personal_decide_checked",
             "personal_cancel_checked",
             "personal_transfer",

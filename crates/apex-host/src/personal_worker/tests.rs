@@ -10,6 +10,8 @@ use std::sync::Mutex as StdMutex;
 
 #[path = "long_work_tests.rs"]
 mod long_work_tests;
+#[path = "chat_reply_tests.rs"]
+mod chat_reply_tests;
 #[path = "connectors_tests.rs"]
 mod connectors_tests;
 
@@ -5190,7 +5192,7 @@ async fn phone_dec_6_alfred_asks_in_words_and_the_answer_still_finishes_the_job(
     f.host.personal_send(&f.id, "ask-b", "Call it bug#4").unwrap();
     f.drain(&fake.tools()).await;
     assert!(f.host.assistant_tasks.list(None).unwrap().is_empty(), "Alfred never proposed it, so it waits for Start");
-    assert_eq!(last_reply(&f), "Start bug#4 in slice with Opussy + Methos · can edit files. Tap Start or say go.");
+    assert_eq!(last_reply(&f), "Start bug#4 in slice with Opussy + Methos · can edit files. To start, say go.");
     f.host.personal_send(&f.id, "ask-c", "go").unwrap();
     f.drain(&fake.tools()).await;
     let tasks = f.host.assistant_tasks.list(None).unwrap();
@@ -5230,7 +5232,7 @@ async fn a_refused_change_keeps_alfreds_reply_too() {
     f.host.personal_send(&f.id, "add-it", "add opussy to Bug #4").unwrap();
     f.drain(&fake.tools()).await;
     assert!(f.get().pending_handoffs.is_empty(), "{:?}", last_reply(&f));
-    assert!(!last_reply(&f).contains("Tap Start"), "{}", last_reply(&f));
+    assert!(!last_reply(&f).contains("To start, say go."), "{}", last_reply(&f));
 }
 
 /// Looking up the agents first is only a read: the job is still held.
@@ -5246,7 +5248,7 @@ async fn a_read_before_alfreds_question_still_holds_the_job() {
     assert_eq!(f.get().pending_handoffs.len(), 1);
     f.host.personal_send(&f.id, "list-first-b", "Call it bug#4").unwrap();
     f.drain(&fake.tools()).await;
-    assert_eq!(last_reply(&f), "Start bug#4 in slice with Opussy + Methos · can edit files. Tap Start or say go.");
+    assert_eq!(last_reply(&f), "Start bug#4 in slice with Opussy + Methos · can edit files. To start, say go.");
 }
 
 #[tokio::test]
@@ -5400,7 +5402,7 @@ async fn an_agent_you_named_who_cant_come_is_said_and_the_rest_waits_for_start()
     alfred_says(&fake, serde_json::json!({"reply":"Sure.","handoffDraft":{"brief":"Look","destination":{"threadId":THREAD,"workers":["jigga"],"newThread":false},"mode":"read_only"}}));
     f.host.personal_send(&f.id, "outsider", "get opussy and methos on it in checkout fix, no file changes").unwrap();
     f.drain(&fake.tools()).await;
-    assert_eq!(last_reply(&f), "Methos isn't in Checkout fix. Add this to Checkout fix in slice with Opussy · read-only. Tap Start or say go.");
+    assert_eq!(last_reply(&f), "Methos isn't in Checkout fix. Add this to Checkout fix in slice with Opussy · read-only. To start, say go.");
     assert_eq!(f.get().pending_handoffs[0].missing, crate::personal_handoff::HandoffSlot::Confirm);
     assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
 }
@@ -5646,7 +5648,7 @@ async fn job_and_schedule_after_reading_waits_for_start() {
     assert!(f.get().schedules.is_empty());
     assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
     assert_eq!(f.get().pending_handoffs.len(), 1, "{reply}");
-    assert!(reply.starts_with("I didn't save the schedule, because") && reply.contains("\n\nStart Login in slice with Opussy") && reply.ends_with("Tap Start or say go."), "{reply}");
+    assert!(reply.starts_with("I didn't save the schedule, because") && reply.contains("\n\nStart Login in slice with Opussy") && reply.ends_with("To start, say go."), "{reply}");
 }
 
 #[tokio::test]
@@ -5815,7 +5817,7 @@ async fn a_job_that_pushes_out_other_actions_says_so_after_older_outside_text() 
         assert!(a.schedules.is_empty() && f.host.assistant_tasks.list(None).unwrap().is_empty());
         assert_eq!(a.facts[0].text, "The user likes tea");
         assert_eq!(a.pending_handoffs.len(), 1);
-        assert_eq!(last_reply(&f), "I didn't save the schedule or erase the memory, because outside content is earlier in this conversation. Ask me for just that and I'll do it.\n\nStart Login in slice with Opussy · can edit files. Tap Start or say go.");
+        assert_eq!(last_reply(&f), "I didn't save the schedule or erase the memory, because outside content is earlier in this conversation. Ask me for just that and I'll do it.\n\nStart Login in slice with Opussy · can edit files. To start, say go.");
     }
 }
 
@@ -5830,7 +5832,7 @@ async fn a_job_that_pushes_out_a_memory_after_a_thread_read_gives_one_notice() {
     alfred_says(&fake, all);
     let reply = lookup_turn(&f, &fake, "read-remember", "create a new thread called Login with opussy. Fix the login, and remember I prefer Opussy for reviews").await;
     assert!(f.get().facts.is_empty());
-    assert_eq!(reply, "I didn't run the command or save that to memory, because I'd just read text written by others. Ask me for just that and I'll do it.\n\nStart Login in slice with Opussy · can edit files. Tap Start or say go.");
+    assert_eq!(reply, "I didn't run the command or save that to memory, because I'd just read text written by others. Ask me for just that and I'll do it.\n\nStart Login in slice with Opussy · can edit files. To start, say go.");
 }
 
 /// "delete" in the message is about the thread, not a memory.
@@ -6155,8 +6157,8 @@ async fn a_new_thread_picked_before_the_project_is_known_waits_for_start() {
         assert_eq!(say("where", "get opussy on the attachment previews").await, "Which project: slice or hem?");
         let answer = say("where-hem", "hem").await;
         if !skipped { assert_eq!((jobs(), answer.as_str()), (1, "Starting **Previews** in hem with Opussy · read-only")); continue }
-        assert_eq!((jobs(), answer.as_str()), (0, "Start Previews in hem with Opussy · read-only. Tap Start or say go."));
-        assert_eq!(say("where-who", "use Methos").await, "Start Previews in hem with Methos · read-only. Tap Start or say go.");
+        assert_eq!((jobs(), answer.as_str()), (0, "Start Previews in hem with Opussy · read-only. To start, say go."));
+        assert_eq!(say("where-who", "use Methos").await, "Start Previews in hem with Methos · read-only. To start, say go.");
         assert_eq!(jobs(), 0);
         say("where-go", "go").await;
         assert_eq!(jobs(), 1);
@@ -6169,8 +6171,8 @@ async fn a_thread_alfred_picked_beside_an_unreadable_one_waits_for_start() {
     const OLD: &str = "Have Opussy review the login bug in Old plans";
     const NAMED: &str = "Have Opussy review the login bug in Checkout fix";
     for (skipped, text, thread, said) in [
-        (true, OLD, None, "Start Login in slice with Opussy · read-only. Tap Start or say go."),
-        (true, OLD, Some(THREAD), "Add this to Checkout fix in slice with Opussy · read-only. Tap Start or say go."),
+        (true, OLD, None, "Start Login in slice with Opussy · read-only. To start, say go."),
+        (true, OLD, Some(THREAD), "Add this to Checkout fix in slice with Opussy · read-only. To start, say go."),
         // Your own words, or nothing left out: it starts as before.
         (true, NAMED, None, "Adding this to **Checkout fix** in slice with Opussy · read-only"),
         (false, OLD, None, "Starting **Login** in slice with Opussy · read-only"),

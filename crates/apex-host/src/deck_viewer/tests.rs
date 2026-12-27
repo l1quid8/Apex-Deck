@@ -65,6 +65,8 @@ fn only_the_two_consented_connections_can_view_or_steer_one_exact_frame() {
     assert_eq!(phone(&v, now, action()).unwrap()["reason"], "frame_changed");
     assert_eq!(phone(&v, now, poll()).unwrap()["frame"], 3);
     assert_eq!(phone(&v, now, json!({"kind":"act","id":ID,"frame":1,"action":"tasks"})).unwrap()["reason"], "frame_changed");
+    let retired = json!({"kind":"act","id":ID,"frame":3,"action":"tasks"});
+    assert_eq!(phone(&v, now, retired).unwrap(), json!({"accepted":false,"reason":"unsupported"}));
     assert_eq!(phone(&v, now, action()).unwrap()["accepted"], true);
     assert_eq!(phone(&v, now, action()).unwrap()["reason"], "frame_changed");
     assert_eq!(local(&v, now, tick()).unwrap()["action"], "scrollDown");

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { checkWelcome } from './hostIdentity.mjs';
 
 const ended = 'Alfred sharing ended.';
-const moves = new Set(['chat', 'tasks', 'scrollUp', 'scrollDown']);
+const moves = new Set(['chat', 'scrollUp', 'scrollDown']);
 
 export function createDeckViewer({ open, attest, unlocked, confirm, changed, report, schedule = setTimeout, now = () => performance.now() }) {
   let live = null;
@@ -54,10 +54,10 @@ export function createDeckViewer({ open, attest, unlocked, confirm, changed, rep
     if (!session?.probe || sender !== session.win.webContents || token !== session.probe.id) return;
     const { x, y, width, height } = value?.rect ?? {};
     const [w, h] = session.win.getContentSize();
-    if (!value?.owner || (session.owner && session.owner !== value.owner) || !['chat', 'tasks'].includes(value.view) ||
+    if (!value?.owner || (session.owner && session.owner !== value.owner) || value.view !== 'chat' ||
         ![x, y, width, height].every(Number.isSafeInteger) || x < 0 || y < 0 || width < 150 || height < 80 ||
         x + width > w || y + height > h) {
-      session.probe.reject(new Error('Open one Alfred chat or task list in this window, then choose Share Alfred again.'));
+      session.probe.reject(new Error('Open one Alfred chat in this window, then choose Share Alfred again.'));
       return;
     }
     session.owner = value.owner;
@@ -81,10 +81,10 @@ export function createDeckViewer({ open, attest, unlocked, confirm, changed, rep
     session.label = controls ? 'Controls requested' : 'View requested';
     const choice = confirm(session.win, {
       type: 'question', buttons: ['Cancel', controls ? 'Allow controls' : 'Share Alfred'], defaultId: 0, cancelId: 0, signal: session.abort.signal,
-      message: controls ? 'Let ' + title + ' navigate Alfred for 60 seconds?' : 'Share this Alfred window with ' + title + '?',
+      message: controls ? 'Let ' + title + ' scroll this chat for 60 seconds?' : 'Share this Alfred window with ' + title + '?',
       detail: controls
-        ? 'They can scroll and switch between Chat and Tasks. They cannot type, approve actions or use other apps. Use your mouse or keyboard to end sharing.'
-        : 'Your visible chat and task list can include private information. This device can view them for up to five minutes. No controls are included. Stop at any time from the sharing banner.',
+        ? 'They can scroll through this conversation. They cannot type, approve actions or use other apps. Use your mouse or keyboard to end sharing.'
+        : 'Your visible chat can include private information. This device can view it for up to five minutes. No controls are included. Stop at any time from the sharing banner.',
     });
     void choice.then(result => {
       if (live !== session) return;
@@ -135,8 +135,9 @@ export function createDeckViewer({ open, attest, unlocked, confirm, changed, rep
       const enabled = result.controls && session.until > now();
       session.label = enabled ? 'Sharing Alfred · Controls on' : 'Sharing Alfred · View only';
       if (result.action) {
-        if (!result.controls || !session.until || !moves.has(result.action)) throw new Error(ended);
-        await scope(session, enabled ? result.action : undefined);
+        const action = result.action === 'tasks' ? undefined : result.action;
+        if (!result.controls || !session.until || (action && !moves.has(action))) throw new Error(ended);
+        await scope(session, enabled ? action : undefined);
       } else if (result.capture) await capture(session, result.frame + 1);
       else await scope(session);
     } else throw new Error(ended);

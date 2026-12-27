@@ -107,14 +107,17 @@ export function createProjectBridge({ read, save, connected, local, remote, auth
     if (link.receipt.action) persist(link, { receipt: { ...link.receipt, action: null } });
     return result;
   }
-  async function sync(link, review = false) {
+  async function sync(link, review = false, expected) {
     guard(link);
     const reply = await exchange(link, { kind: 'poll' });
     if (reply.kind !== 'work') {
       if (reply.kind === 'idle' && link.receipt) persist(link, { receipt: null });
+      if (expected && reply.kind !== 'revoked') throw changed();
       return { state: reply.kind };
     }
     const { job } = reply;
+    if (expected && (!review || job.id !== expected.jobId || job.revision !== expected.revision ||
+        Boolean(job.pending) !== expected.pending)) throw changed();
     if (job.grantId !== link.grantId || !Number.isSafeInteger(job.revision)) throw changed();
     const source = jobSource(job);
     const call = await local(link);

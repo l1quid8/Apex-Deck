@@ -24,6 +24,7 @@ function visibleRegion(label, action) {
     if (modal.getClientRects().length) return null;
   }
   const panel = panels[0];
+  if (panel.dataset.deckView !== 'chat') return null;
   const owner = panel.dataset.deckViewer;
   if (!sharing) {
     if (action) return null;
@@ -55,7 +56,7 @@ function visibleRegion(label, action) {
   }
   if (action === 'scrollUp' || action === 'scrollDown') {
     panel.scrollBy({ top: (bottom - top) * (action === 'scrollUp' ? -0.7 : 0.7), behavior: 'instant' });
-  } else if (action === 'chat' || action === 'tasks') {
+  } else if (action === 'chat') {
     panel.dispatchEvent(new Event('deck-viewer-' + action));
   } else if (action) return null;
   const scale = webFrame.getZoomFactor();
@@ -125,7 +126,7 @@ contextBridge.exposeInMainWorld('apexDeck', {
       status: ref => ipcRenderer.invoke('projects:status', ref),
       choices: ref => ipcRenderer.invoke('projects:choices', ref),
       link: (ref, choice, options) => ipcRenderer.invoke('projects:link', ref, choice, options),
-      review: (ref, id) => ipcRenderer.invoke('projects:review', ref, id),
+      review: (ref, id, expected) => ipcRenderer.invoke('projects:review', ref, id, expected),
       remove: (ref, id) => ipcRenderer.invoke('projects:remove', ref, id),
     },
   } : {}),

@@ -252,6 +252,8 @@ pub enum ScheduleStatus {
 #[serde(rename_all = "camelCase")]
 pub struct Schedule {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_message_id: Option<String>,
     pub goal: String,
     pub argv: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1024,6 +1026,7 @@ impl PersonalAssistant {
         referenced.extend(self.events.iter().filter(|event|event.saved_reply.as_ref().is_some_and(|saved|!saved.delegations.is_empty())).map(|event|event.id.clone()));
         let stops:Vec<_>=self.events.iter().filter_map(|event|match &event.source {EventSource::Internal {what}=>what.strip_prefix("reply-stop:").filter(|source|referenced.contains(*source)).map(|_|event.id.clone()),_=>None}).collect();
         referenced.extend(stops);
+        controls::draft::keep_active_proofs(self, &mut referenced);
         let settled = self.events.iter().filter(|e| !referenced.contains(&e.id) && matches!(e.state, EventState::Done | EventState::Failed)).count();
         let mut extra = settled.saturating_sub(MAX_SETTLED_EVENTS);
         self.events.retain(|e| {
@@ -1142,6 +1145,14 @@ impl From<&PersonalEvent> for PersonalEventView {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersonalAssistantView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_reply_target: Option<controls::ChatReplyTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_cancel_target: Option<controls::ChatReplyTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_prompt: Option<controls::ChatPrompt>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub chat_review_needed: bool,
     #[serde(default)]
     pub admin_trust: crate::personal_admin::AdminTrustTier,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1218,7 +1229,12 @@ pub struct PersonalAssistantView {
 
 impl From<&PersonalAssistant> for PersonalAssistantView {
     fn from(a: &PersonalAssistant) -> Self {
+        let chat = controls::chat_actions(a, now());
         Self {
+            chat_reply_target: chat.reply,
+            chat_cancel_target: chat.cancel,
+            chat_prompt: chat.prompt,
+            chat_review_needed: chat.review_needed,
             admin_trust: a.admin_trust,
             admin_receipts: a.admin_receipts.iter().map(|r|r.for_client()).collect(),
             responsibilities: a.responsibilities.iter().map(Into::into).collect(),
@@ -1535,7 +1551,7 @@ impl crate::Host {
         }))
     }
 
-    fn personal_accept(&self, id: &str, request: &str, source: EventSource, window: Option<DeliveryWindow>) -> Result<Accepted, String> {
+    fn personal_accept(&self, id: &str, request: &str, source: EventSource, window: Option<DeliveryWindow>, draft: Option<&controls::CheckedChatReply>) -> Result<Accepted, String> {
         let request = request_id(request)?;
         let attachment_check = match &source {
             EventSource::Human { view_context: Some(view), .. } => view.design.as_ref().map(|design| {
@@ -1551,7 +1567,7 @@ impl crate::Host {
                 }
             }
             if let Some(existing) = assistant.events.iter().find(|e| e.request_id == request) {
-                if existing.source != source {
+                if existing.source != source || !controls::draft::same_reply(assistant, existing, draft) {
                     return Err("That request id was already used for something else.".into());
                 }
                 return Ok((existing.id.clone(), true));
@@ -1569,16 +1585,33 @@ impl crate::Host {
                 return Err("This request belongs to a permanently deleted task and cannot run again.".into());
             }
             assistant.check_reserved_request(&request)?;
+            let at = now();
+            let clarification = if let Some(reply) = draft {
+                controls::draft::accept(self, assistant, reply, at)?;
+                None
+            } else {
+                controls::unbound_clarification(assistant, &source).or_else(|| {
+                    if window.is_some() || crate::personal_worker::reply_details::is_voice_request(&request) {
+                        controls::draft::unbound(assistant, &source)
+                    } else {
+                        None
+                    }
+                })
+            };
             assistant.counters.event += 1;
             let event_id = format!("pe-{}", assistant.counters.event);
-            let at = now();
             if let EventSource::Human { text, .. } = &source {
                 assistant.post("human", "chat", text.clone(), None, Some(event_id.clone()), at);
             }
             // Pausing is applied in this same save, so no task can start between
             // the request and the pause. Nothing about it needs the worker.
-            let state = match source {
-                EventSource::Pause { paused } => {
+            let state = match (&source, clarification) {
+                (EventSource::Human { .. }, Some(words)) => {
+                    controls::post_clarification(assistant, words, &event_id, at);
+                    EventState::Done
+                }
+                (EventSource::Pause { paused }, _) => {
+                    let paused = *paused;
                     let note = match (assistant.paused, paused) {
                         (false, true) => "Paused. I'll keep answering, but nothing new will start until you resume.",
                         (true, false) => "Resumed. Approved tasks can start now.",
@@ -1626,27 +1659,27 @@ impl crate::Host {
                 return Err("The view context contains too many or invalid thread identities.".into());
             }
         }
-        self.personal_accept(id, request_id, EventSource::Human { text, view_context }, window)
+        self.personal_accept(id, request_id, EventSource::Human { text, view_context }, window, None)
     }
 
     pub(crate) fn personal_decide(&self, id: &str, request_id: &str, decision_id: &str, params_hash: &str, approve: bool) -> Result<Accepted, String> {
         let source = EventSource::Decision { decision_id: decision_id.into(), params_hash: params_hash.into(), approve };
-        self.personal_accept(id, request_id, source, None)
+        self.personal_accept(id, request_id, source, None, None)
     }
 
     pub fn personal_cancel(&self, id: &str, request_id: &str, task_id: &str) -> Result<Accepted, String> {
-        self.personal_accept(id, request_id, EventSource::Cancel { task_id: task_id.into() }, None)
+        self.personal_accept(id, request_id, EventSource::Cancel { task_id: task_id.into() }, None, None)
     }
 
     /// Saved before the revoke, so a reply starting now reads the pause.
     pub fn personal_pause(&self, id: &str, request_id: &str, paused: bool) -> Result<Accepted, String> {
-        self.personal_accept(id, request_id, EventSource::Pause { paused }, None)
+        self.personal_accept(id, request_id, EventSource::Pause { paused }, None, None)
             .inspect(|_| if paused { self.computer.revoke(Some(&crate::personal_worker::computer_thread(id)), None); })
     }
 
     /// Cancel one schedule. Tasks it already started are left alone.
     pub fn personal_schedule_cancel(&self, id: &str, request_id: &str, schedule_id: &str) -> Result<Accepted, String> {
-        self.personal_accept(id, request_id, EventSource::CancelSchedule { schedule_id: schedule_id.into() }, None)
+        self.personal_accept(id, request_id, EventSource::CancelSchedule { schedule_id: schedule_id.into() }, None, None)
     }
 }
 

@@ -157,6 +157,13 @@ struct JobView {
 )]
 #[schemars(rename = "RemoteProjectAction")]
 pub enum Action {
+    Chat {
+        request_id: String,
+        text: String,
+        expected_after_event: u64,
+        expected_after_message: u64,
+        action: ChatAction,
+    },
     Disconnect {
         expected_revision: u64,
     },
@@ -166,6 +173,26 @@ pub enum Action {
         mode: Mode,
         #[serde(default)]
         context: Vec<String>,
+    },
+    Control {
+        job_id: String,
+        revision: u64,
+        snapshot: Snapshot,
+        control: Control,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[schemars(rename = "RemoteProjectChatAction")]
+pub enum ChatAction {
+    Queue {
+        mode: Mode,
     },
     Control {
         job_id: String,
@@ -248,13 +275,23 @@ impl Book {
         self.jobs.iter().any(|j| !j.snapshot.state.terminal())
     }
 
-    pub(crate) fn active_statuses<'a>(&'a self, owner: &'a str) -> impl Iterator<Item = (State, bool)> + 'a {
+    pub(crate) fn active_statuses<'a>(
+        &'a self,
+        owner: &'a str,
+    ) -> impl Iterator<Item = (State, bool)> + 'a {
+        self.active_links(owner)
+            .map(|(_, job)| (job.snapshot.state, job.pending.is_some()))
+    }
+
+    fn active_links<'a>(
+        &'a self,
+        owner: &'a str,
+    ) -> impl Iterator<Item = (&'a Grant, &'a Job)> + 'a {
         self.grants
             .iter()
             .map(|binding| &binding.grant)
             .filter(move |grant| grant.computer_id != owner && !self.revoked.contains(&grant.id))
-            .filter_map(|grant| self.active(&grant.id))
-            .map(|job| (job.snapshot.state, job.pending.is_some()))
+            .filter_map(|grant| self.active(&grant.id).map(|job| (grant, job)))
     }
 
     fn active(&self, grant: &str) -> Option<&Job> {
@@ -344,9 +381,6 @@ fn queue(
     mode: Mode,
     context: Vec<String>,
 ) -> Result<(), String> {
-    if mode == Mode::Isolated && !grant.isolated {
-        return Err("This computer allows read-only work for this project.".into());
-    }
     if let Some(existing) = a
         .remote_projects
         .jobs
@@ -361,9 +395,6 @@ fn queue(
         } else {
             Err("The project request already has a different scope.".into())
         };
-    }
-    if a.remote_projects.active(&grant.id).is_some() {
-        return Err("Finish or cancel the current request for this project first.".into());
     }
     let event = a
         .events
@@ -387,9 +418,6 @@ fn queue(
                 && m.text == *text
         })
         .ok_or("The original message is no longer available.")?;
-    if text.len() > 16_000 || text.trim().is_empty() {
-        return Err("The request must fit in a single Deck project brief.".into());
-    }
     let mut bytes = text.len();
     let mut quotes = vec![];
     for message in context {
@@ -413,8 +441,49 @@ fn queue(
             text: m.text.clone(),
         });
     }
-    let at = now();
+    let request = text.clone();
+    enqueue(
+        a,
+        grant,
+        event_id.clone(),
+        message_id,
+        mode,
+        request,
+        quotes,
+    )?;
+    a.post(
+        "system",
+        "update",
+        format!(
+            "Waiting for {} to prepare a proposal for {}. Review it there before work starts.",
+            grant.computer, grant.project
+        ),
+        None,
+        Some(event_id),
+        now(),
+    );
+    Ok(())
+}
+
+fn enqueue(
+    a: &mut PersonalAssistant,
+    grant: &Grant,
+    event_id: String,
+    message_id: String,
+    mode: Mode,
+    request: String,
+    context: Vec<Quote>,
+) -> Result<(), String> {
+    if mode == Mode::Isolated && !grant.isolated {
+        return Err("This computer allows read-only work for this project.".into());
+    }
+    if request.len() > 16_000 || request.trim().is_empty() {
+        return Err("The request must fit in a single Deck project brief.".into());
+    }
     let book = &mut a.remote_projects;
+    if book.active(&grant.id).is_some() {
+        return Err("Finish or cancel the current request for this project first.".into());
+    }
     if book.jobs.len() >= MAX_SETTLED_TASKS {
         let removable = book.jobs.iter().position(|j| {
             j.snapshot.state.terminal() && !a.messages.iter().any(|m| m.id == j.message_id)
@@ -430,11 +499,11 @@ fn queue(
     book.jobs.push(Job {
         id: format!("job:{}:{event_id}", grant.id),
         grant_id: grant.id.clone(),
-        event_id: event_id.clone(),
+        event_id,
         message_id,
         mode,
-        request: text.clone(),
-        context: quotes,
+        request,
+        context,
         revision: 1,
         snapshot: Snapshot {
             state: State::Waiting,
@@ -447,19 +516,8 @@ fn queue(
         },
         pending: None,
         last_control: None,
-        updated_at: at,
+        updated_at: now(),
     });
-    a.post(
-        "system",
-        "update",
-        format!(
-            "Waiting for {} to prepare a proposal for {}. Review it there before work starts.",
-            grant.computer, grant.project
-        ),
-        None,
-        Some(event_id),
-        at,
-    );
     Ok(())
 }
 
@@ -492,14 +550,24 @@ fn control(
         return Err("This project task changed. Review its latest status first.".into());
     }
     match &receipt.control {
-        Control::Cancel if job.pending.as_ref().is_some_and(|p| p.control == Control::Cancel) => return Ok(()),
+        Control::Cancel
+            if job
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.control == Control::Cancel) =>
+        {
+            return Ok(())
+        }
         Control::Cancel => (),
         Control::Answer { text } if snapshot.state == State::Question && valid_note(text) => (),
         Control::RequestChanges { text } if snapshot.state == State::Review && valid_note(text) => {
             ()
         }
         Control::FollowUp { text }
-            if snapshot.state == State::Running && snapshot.thread_id.is_some() && snapshot.run_id.is_some() && valid_note(text) =>
+            if snapshot.state == State::Running
+                && snapshot.thread_id.is_some()
+                && snapshot.run_id.is_some()
+                && valid_note(text) =>
         {
             ()
         }
@@ -514,6 +582,229 @@ fn control(
 fn valid_note(text: &str) -> bool {
     !text.trim().is_empty() && text.len() <= 4000
 }
+
+fn has_attachment(text: &str) -> bool {
+    text.lines().any(|line| {
+        matches!(
+            line.trim().split_once(':').map(|s| s.0),
+            Some(
+                "Attached file"
+                    | "Attached image"
+                    | "Attached video"
+                    | "Attached audio"
+                    | "Attached folder"
+            )
+        )
+    })
+}
+
+fn address(book: &Book, grant: &Grant) -> Option<String> {
+    let name = grant.project.trim();
+    let folded = name.to_lowercase();
+    let reserved = folded.starts_with("link ")
+        || ["work ", "request "].iter().any(|prefix| {
+            folded
+                .strip_prefix(prefix)
+                .is_some_and(|s| s.chars().all(|c| c.is_ascii_digit()))
+        });
+    if !reserved
+        && !book
+            .grants
+            .iter()
+            .any(|b| b.grant.id != grant.id && b.grant.project.trim().to_lowercase() == folded)
+    {
+        return Some(name.into());
+    }
+    let short = grant.id.get(..8)?.to_ascii_uppercase();
+    (!book.grants.iter().any(|b| {
+        b.grant.id != grant.id
+            && b.grant
+                .id
+                .get(..8)
+                .is_some_and(|s| s.eq_ignore_ascii_case(&short))
+    }))
+    .then(|| format!("link {short}"))
+}
+
+fn review_hint(grant: &Grant, target: Option<&str>, purpose: &str) -> String {
+    match target {
+        Some(name) => format!("On your {}, say “review {name}” {purpose}.", grant.computer),
+        None => format!(
+            "Check the matching project link in Settings on your {}.",
+            grant.computer
+        ),
+    }
+}
+
+fn answer_hint(target: &str, summary: &str) -> String {
+    let mut lines = summary.lines();
+    let first = lines
+        .next()
+        .filter(|line| line.ends_with('?'))
+        .and_then(|_| lines.next());
+    match first {
+        Some(label)
+            if lines.next().is_some()
+                && !label.is_empty()
+                && label.len() <= 24
+                && label.chars().all(char::is_alphanumeric) =>
+        {
+            format!("Name the project in your answer, for example “Tell {target} {label}”.")
+        }
+        _ => format!("Say “Tell {target}” followed by your answer."),
+    }
+}
+
+fn question_intro(grant: &Grant, target: Option<&str>, summary: Option<&str>) -> String {
+    let hint = match (target, summary) {
+        (Some(name), Some(summary)) => answer_hint(name, summary),
+        _ => format!("Check the question on your {}.", grant.computer),
+    };
+    format!(
+        "{} has a question about {}. {hint}",
+        grant.worker, grant.project
+    )
+}
+
+pub(crate) fn question_review(a: &PersonalAssistant) -> Option<String> {
+    if !available(a) {
+        return None;
+    }
+    let mut waiting = a
+        .remote_projects
+        .active_links(&a.host_id)
+        .filter(|(_, j)| j.snapshot.state == State::Question && j.pending.is_none());
+    let (grant, job) = waiting.next()?;
+    if waiting.next().is_some()
+        || !a.messages.iter().any(|m| {
+            m.id == job.message_id
+                && m.event_id.as_ref() == Some(&job.event_id)
+                && m.at > a.conversation_from
+                && m.role == "human"
+                && m.kind == "chat"
+                && m.legacy.is_none()
+        })
+    {
+        return None;
+    }
+    let summary = job.snapshot.summary.as_deref().filter(|s| valid_note(s))?;
+    let target = address(&a.remote_projects, grant)?;
+    let intro = question_intro(grant, Some(&target), Some(summary));
+    Some(format!("{intro}\n{summary}"))
+}
+
+fn chat(
+    a: &mut PersonalAssistant,
+    grant: &Grant,
+    request: &str,
+    text: &str,
+    after_event: u64,
+    after_message: u64,
+    action: ChatAction,
+) -> Result<(), String> {
+    use crate::personal::controls::{check_chat_turn, record_chat_turn};
+    use sha2::{Digest, Sha256};
+
+    let payload = serde_json::to_vec(&(&grant.id, text, after_event, after_message, &action))
+        .map_err(|_| "Check the project request.")?;
+    let marker = format!("project-chat:{:x}", Sha256::digest(payload));
+    if check_chat_turn(a, request, &marker, text, after_event, after_message)?.is_some() {
+        return Ok(());
+    }
+    let text = text.trim();
+    if has_attachment(text) {
+        return Err("Send the project request as text without attachments.".into());
+    }
+    let computer = &grant.computer;
+    match action {
+        ChatAction::Queue { mode } => {
+            let scope = if mode == Mode::Isolated {
+                "an isolated copy"
+            } else {
+                "read-only access"
+            };
+            let reply = format!("I’ve requested {scope} for this work. Approve the proposal on your {computer} before it starts.");
+            let event = record_chat_turn(a, request, marker, text, reply, now());
+            let message = a
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == "human" && m.event_id.as_ref() == Some(&event))
+                .ok_or("The original request is no longer available.")?;
+            enqueue(
+                a,
+                grant,
+                event,
+                message.id.clone(),
+                mode,
+                text.to_owned(),
+                vec![],
+            )
+        }
+        ChatAction::Control {
+            job_id,
+            revision,
+            snapshot,
+            control: intent,
+        } => {
+            let job = a
+                .remote_projects
+                .active(&grant.id)
+                .filter(|job| {
+                    job.id == job_id && job.revision == revision && job.snapshot == snapshot
+                })
+                .ok_or("The project changed. Check the latest message before replying.")?;
+            if let Control::Answer { text: note }
+            | Control::RequestChanges { text: note }
+            | Control::FollowUp { text: note } = &intent
+            {
+                if has_attachment(note)
+                    || !(text.ends_with(note)
+                        || text.trim_end_matches(['.', '!']).trim_end().ends_with(note))
+                {
+                    return Err("Send only the words you typed in this reply.".into());
+                }
+            }
+            let target = address(&a.remote_projects, grant);
+            let hint = |why| review_hint(grant, target.as_deref(), why);
+            let reply = match &intent {
+                Control::Cancel
+                    if job
+                        .pending
+                        .as_ref()
+                        .is_some_and(|p| p.control == Control::Cancel) =>
+                {
+                    return Err("Cancellation is already waiting for your computer.".into())
+                }
+                Control::Cancel if snapshot.state == State::Waiting => {
+                    "I’ve requested cancellation before work starts.".into()
+                }
+                Control::Cancel => {
+                    format!("I’ve requested cancellation. {}", hint("to confirm it"))
+                }
+                Control::FollowUp { .. } => format!(
+                    "{} Then say it again to review and send your follow-up.",
+                    hint("to confirm stopping the current turn")
+                ),
+                Control::Answer { .. } => format!(
+                    "I’ve saved your answer. {}",
+                    hint("to check it before sending")
+                ),
+                Control::RequestChanges { .. } => format!(
+                    "I’ve saved your feedback. {}",
+                    hint("to confirm the changes you want")
+                ),
+            };
+            control(a, &grant.id, &job_id, revision, snapshot, intent)?;
+            record_chat_turn(a, request, marker, text, reply, now());
+            if let Some(row) = a.messages.last_mut() {
+                row.outside = Some(OutsideSource::Report);
+            }
+            Ok(())
+        }
+    }
+}
+
 fn report(
     a: &mut PersonalAssistant,
     grant: &Grant,
@@ -522,6 +813,7 @@ fn report(
     next: Snapshot,
     resolved: Option<String>,
 ) -> Result<(), String> {
+    let target = address(&a.remote_projects, grant);
     let job = a
         .remote_projects
         .jobs
@@ -581,38 +873,60 @@ fn report(
     let at = now();
     job.revision += 1;
     job.updated_at = at;
-    let state_changed = job.snapshot.state != next.state;
+    let unresolved = resolved.is_some()
+        && !next.state.terminal()
+        && job.snapshot.state == next.state
+        && job.snapshot.question_id == next.question_id
+        && job.snapshot.run_id == next.run_id;
+    let state_changed = job.snapshot.state != next.state
+        || job.snapshot.question_id != next.question_id
+        || (matches!(next.state, State::Question | State::Review)
+            && job.snapshot.summary != next.summary);
     job.snapshot = next;
     let event = Some(job.event_id.clone());
-    if state_changed {
-        let message = match job.snapshot.state {
-            State::Done => "Project task finished.",
-            State::Cancelled => "Project task cancelled.",
-            State::Failed => "Project task could not finish. Check its status on the computer.",
-            State::Review => "Changes are ready to review. Apply them from the original project.",
-            State::Question => "The project worker has a question.",
-            State::Proposed => {
-                "Proposal ready. Approve it in the original project before work starts."
+    if state_changed || unresolved {
+        let Grant {
+            project,
+            worker,
+            computer,
+            ..
+        } = grant;
+        let mut message = match job.snapshot.state {
+            _ if unresolved => format!("I couldn’t verify a change in {project}. Check your {computer} before responding again."),
+            State::Done => format!("{worker} finished the work on {project}."),
+            State::Cancelled => format!("The work on {project} was cancelled."),
+            State::Failed => format!("{worker} couldn’t finish the work on {project}. Check your {computer} for details."),
+            State::Review => {
+                let mut body = format!("{worker}’s work on {project} is ready for review.");
+                if let Some(name) = &target {
+                    if job.mode == Mode::Isolated {
+                        body.push_str(&format!(" On iPhone, say “Show changes for {name}” to inspect the changes."));
+                    }
+                    body.push_str(&format!(" Say “Request changes to {name}” followed by your feedback."));
+                }
+                body
             }
-            State::Uncertain => "Check the original project before trying this operation again.",
+            State::Question => question_intro(grant, target.as_deref(), job.snapshot.summary.as_deref()),
+            State::Proposed => format!("The proposal for {project} is ready. {}", review_hint(grant, target.as_deref(), "to check it before work starts")),
+            State::Running => match job.snapshot.summary.as_deref() {
+                Some(summary) => format!("An update from {worker} on {project}.\n{summary}"),
+                None => format!("{worker} is working on {project}."),
+            },
+            State::Paused | State::Uncertain => format!("Check {project} on your {computer} before continuing."),
             _ => return Ok(()),
         };
-        let evidence = if job.snapshot.state == State::Done {
-            job.snapshot.summary.clone()
-        } else {
-            None
-        };
-        a.post(
-            "system",
-            "update",
-            format!("{} · {} — {message}", grant.project, grant.computer),
-            None,
-            event.clone(),
-            at,
-        );
-        if let Some(text) = evidence {
-            a.post_outside(OutsideSource::Report, text, event, at);
+        if !unresolved
+            && matches!(
+                job.snapshot.state,
+                State::Question | State::Review | State::Done
+            )
+        {
+            if let Some(summary) = &job.snapshot.summary {
+                message.push('\n');
+                message.push_str(summary);
+            }
         }
+        a.post_outside(OutsideSource::Report, message, event, at);
     }
     Ok(())
 }
@@ -761,6 +1075,21 @@ impl Host {
                 .clone();
             match request {
                 Action::Disconnect { .. } => unreachable!(),
+                Action::Chat {
+                    request_id,
+                    text,
+                    expected_after_event,
+                    expected_after_message,
+                    action,
+                } => chat(
+                    a,
+                    &grant,
+                    &request_id,
+                    &text,
+                    expected_after_event,
+                    expected_after_message,
+                    action,
+                )?,
                 Action::Queue {
                     event_id,
                     message_id,

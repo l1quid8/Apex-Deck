@@ -232,7 +232,7 @@ impl Responsibility {
                 return;
             }
             let text = format!(
-                "{prefix}{summary} Should I ask {} for an update, or wait?",
+                "{prefix}{summary} Say “Ask {}” for an update, or “Wait” to keep watching.",
                 worker.name
             );
             a.post_outside(

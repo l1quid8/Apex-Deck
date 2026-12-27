@@ -66,8 +66,11 @@ function run() {
     }
     await probe('scrollDown');
     assert.ok(await web.executeJavaScript('panel.scrollTop > 0'));
-    await probe('tasks');
-    assert.equal((await probe()).view, 'tasks');
+    assert.equal(await probe('tasks'), null);
+    assert.equal((await probe()).view, 'chat');
+    await web.executeJavaScript('panel.dataset.deckView="tasks"');
+    assert.equal(await probe(), null);
+    await web.executeJavaScript('panel.dataset.deckView="chat"');
     await web.executeJavaScript('document.body.appendChild(document.createElement("dialog")).showModal()');
     assert.equal(await probe(), null);
     await web.executeJavaScript('document.querySelector("dialog").close();panel.dataset.deckViewer="two"');

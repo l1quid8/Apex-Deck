@@ -141,7 +141,10 @@ mod device_access_updates {
         let mut token = connect_to(&daemon, Trust::Token);
         token.send(json!({"id":0,"cmd":"hello","args":{"protocol":1,"token":"secret"}})).await;
         assert!(token.next().await.unwrap().get("ok").is_some());
-        for frame in [cancel.clone(), json!({"id":2,"cmd":"personal_decide_checked","args":args})] {
+        let review = json!({"id":2,"cmd":"personal_chat_reply_checked","args":{
+            "expectedHostId":host,"assistantId":id,"requestId":"phone:review","text":"what needs approval?",
+            "expectedAfterEvent":3,"expectedAfterMessage":5,"target":{"kind":"review"}}});
+        for frame in [cancel.clone(), review, json!({"id":2,"cmd":"personal_decide_checked","args":args})] {
             token.send(frame).await;
             let refused = token.until_reply(2).await.pop().unwrap();
             assert!(refused["err"].as_str().is_some_and(|s| s.contains("Pair this device")), "{refused}");

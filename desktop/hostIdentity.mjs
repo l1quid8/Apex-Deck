@@ -1,6 +1,7 @@
 import { validHost } from './hosts.mjs';
 
 const pairedAlfredCommands = new Map([
+  ['personal_chat_reply_checked', 'alfred_chat_work_v1'],
   ['personal_decide_checked', 'alfred_task_controls_v1'],
   ['personal_cancel_checked', 'alfred_task_controls_v1'],
   ['personal_send_checked', 'alfred_delivery_v1'],
@@ -64,6 +65,7 @@ export async function verifiedLink({ open, handlers, accept, remote }) {
     sendPairedAlfred(frame, current) {
       const capability = pairedAlfredCommands.get(frame?.cmd);
       if (ended || !ready || !pairedId || !capability || !pairedCapabilities.has(capability)
+        || (frame.cmd === 'personal_project_request' && frame.args?.request?.kind === 'chat' && !pairedCapabilities.has('alfred_chat_work_v1'))
         || frame.args?.expectedHostId !== pairedId || current?.transport !== 'paired'
         || (frame.cmd === 'personal_reply_cancel' && (typeof frame.args.expectedRequestId !== 'string' || !frame.args.expectedRequestId))
         || current.daemonHostId !== pairedId || current.hostEndpointId !== endpoint

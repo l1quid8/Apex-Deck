@@ -504,7 +504,7 @@ fn plan_from(proposed: &ProposedTask, now: u64) -> Option<RunPlan> {
 }
 
 /// The plan in plain words, for approval lines and updates.
-fn describe_plan(assistant: &PersonalAssistant, plan: &RunPlan) -> String {
+pub(crate) fn describe_plan(assistant: &PersonalAssistant, plan: &RunPlan) -> String {
     let mut parts = Vec::new();
     if let Some(at) = plan.start_at { parts.push(format!("starts at {}", local(assistant, at))); }
     if let Some(every) = plan.every_ms {
@@ -923,6 +923,33 @@ impl Host {
     async fn personal_event(self: &Arc<Self>, tools: &WorkerTools, snapshot: PersonalAssistant, event: PersonalEvent) -> Result<(), String> {
         match &event.source {
             EventSource::Human { text, .. } => {
+                if event.saved_reply.is_none() && !event.spend_approved && !event.computer_started && !event.admin_started {
+                    use crate::personal::controls::{checked_draft_confirmation, draft, post_clarification, unbound_clarification};
+                    let bound = draft::bound(&snapshot, &event);
+                    if bound && checked_draft_confirmation(&snapshot, &event).is_some()
+                        && self.personal_handoff_human_reply(&snapshot, &event, text).await? {
+                        return Ok(());
+                    }
+                    let clarification = if bound {
+                        Some("I can’t verify that handoff reply anymore. Check the project before trying again.")
+                    } else {
+                        unbound_clarification(&snapshot, &event.source)
+                    };
+                    if let Some(words) = clarification {
+                        return self.change_assistant(&snapshot.id, |a| {
+                            let Some(saved) = a.events.iter_mut().find(|e| e.id == event.id
+                                && e.state == EventState::Processing && e.saved_reply.is_none()
+                                && !e.spend_approved && !e.computer_started && !e.admin_started && e.source == event.source) else { return Ok(()) };
+                            saved.state = EventState::Done;
+                            if bound {
+                                a.post("assistant", "chat", words.into(), None, Some(event.id.clone()), now());
+                            } else {
+                                post_clarification(a, words, &event.id, now());
+                            }
+                            Ok(())
+                        });
+                    }
+                }
                 if self.home_human(&snapshot, &event, text)?
                     || self.responsibility_human(tools, &snapshot, &event, text)?
                     || self.proposal_human(&snapshot, &event, text)?
@@ -2757,6 +2784,7 @@ fn propose_schedule(assistant: &mut PersonalAssistant, event_id: &str, proposed:
     let line = format!("Confirm schedule: {}", decision.prompt);
     let goal = proposed.goal.trim().chars().take(300).collect::<String>();
     let mut schedule=Schedule {
+        approval_message_id: None,
         id, goal: if goal.is_empty() { shown(&operation) } else { goal }, argv: proposed.argv, every_ms, daily_at,
         next_at: None, status: ScheduleStatus::Proposed, paused: false, created_at: at, params_hash: operation.hash(),
         last_task_id: None, runs: 0, decision: Some(decision),
@@ -2786,8 +2814,9 @@ fn propose_schedule(assistant: &mut PersonalAssistant, event_id: &str, proposed:
         let goal=schedule.goal.clone();assistant.schedules.push(schedule);
         assistant.post("system","update",format!("Scheduled “{goal}” {when} under your Full access. Cancel the schedule any time."),None,Some(event_id.into()),at);return;
     }
-    assistant.schedules.push(schedule);
     assistant.post("system", "approval", line, None, Some(event_id.to_owned()), at);
+    schedule.approval_message_id = assistant.messages.last().map(|m| m.id.clone());
+    assistant.schedules.push(schedule);
 }
 
 fn memory_base_forms(word: &str) -> Vec<String> {
@@ -3133,6 +3162,14 @@ fn cascade(assistant: &PersonalAssistant, root: &str) -> Vec<String> {
 /// running tasks whose operations must now be stopped.
 pub(crate) fn apply_control(assistant: &mut PersonalAssistant, event: &PersonalEvent) -> Vec<String> {
     let at = now();
+    let (stop, line) = settle_control(assistant, event, at);
+    if let Some((task_id, text)) = line {
+        assistant.post("system", "update", text, task_id, Some(event.id.clone()), at);
+    }
+    stop
+}
+
+pub(crate) fn settle_control(assistant: &mut PersonalAssistant, event: &PersonalEvent, at: u64) -> (Vec<String>, Option<(Option<String>, String)>) {
     let local = assistant.host_id.clone();
     let mut stop = Vec::new();
     let outcome: Result<Option<(Option<String>, String)>, String> = match &event.source {
@@ -3196,21 +3233,19 @@ pub(crate) fn apply_control(assistant: &mut PersonalAssistant, event: &PersonalE
             Ok(Some((None, format!("Cancelled the schedule “{goal}”.{tail}"))))
         })(),
     };
-    let Some(saved) = assistant.events.iter_mut().find(|e| e.id == event.id && e.state == EventState::Processing) else { return stop };
-    match outcome {
+    let Some(saved) = assistant.events.iter_mut().find(|e| e.id == event.id && e.state == EventState::Processing) else { return (stop, None) };
+    let line = match outcome {
         Ok(line) => {
             saved.state = EventState::Done;
-            if let Some((task_id, text)) = line {
-                assistant.post("system", "update", text, task_id, Some(event.id.clone()), at);
-            }
+            line
         }
         Err(why) => {
             saved.state = EventState::Failed;
             saved.error = Some(why.clone());
-            assistant.post("system", "update", why, None, Some(event.id.clone()), at);
+            Some((None, why))
         }
-    }
-    stop
+    };
+    (stop, line)
 }
 
 /// The user's answer to one decision, on a task or a schedule.
@@ -3333,6 +3368,9 @@ pub(crate) mod delegation_reports;
 pub(crate) mod gateway;
 pub(crate) mod long_work;
 mod parallel_reads;
+pub(crate) fn bounded_file_read(a: &PersonalAssistant, op: &OperationSpec) -> bool {
+    parallel_reads::allowed(a, op)
+}
 pub(crate) mod machine;
 pub(crate) mod notify;
 mod process;

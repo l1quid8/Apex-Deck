@@ -71,7 +71,7 @@ impl Fixture {
     fn intent(&self, request: Value) -> Value {
         let cmd = if matches!(
             request["kind"].as_str(),
-            Some("queue" | "control" | "disconnect")
+            Some("queue" | "control" | "disconnect" | "chat")
         ) {
             "personal_project_request"
         } else {
@@ -103,6 +103,11 @@ impl Fixture {
     }
     fn request(&self) -> Value {
         json!({"kind":"queue","eventId":self.event,"messageId":self.message,"mode":"readOnly"})
+    }
+    fn chat(&self, id: &str, text: &str, action: Value) -> Value {
+        let a = self.saved();
+        json!({"kind":"chat","requestId":id,"text":text,"expectedAfterEvent":a.counters.event,
+            "expectedAfterMessage":a.counters.message,"action":action})
     }
     async fn work(&self) -> Value {
         let reply = self.call(json!({"kind":"poll"})).await.unwrap();
@@ -252,12 +257,290 @@ async fn phone_answer_is_bound_to_the_waiting_job_and_an_ack_lost_across_restart
     let result = a
         .messages
         .iter()
-        .filter(|m| m.text == "Review complete.")
+        .filter(|m| m.text.ends_with("\nReview complete."))
         .collect::<Vec<_>>();
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].outside, Some(OutsideSource::Report));
     assert_eq!(a.events.len(), 1);
     assert_eq!(a.remote_projects.jobs.len(), 1);
+}
+
+#[tokio::test]
+async fn a_checked_project_conversation_survives_restarts_without_repeating_work() {
+    let mut f = Fixture::new();
+    f.register().await;
+    let text = "Ask Design to check the label.";
+    let start = f.chat(
+        "phone:start",
+        text,
+        json!({"kind":"queue","mode":"readOnly"}),
+    );
+    f.call(start.clone()).await.unwrap();
+    f.host = Fixture::open(&f.root);
+    f.call(start.clone()).await.unwrap();
+    let saved = f.saved();
+    let job = f.work().await;
+    assert_eq!(job["request"], text);
+    assert_eq!(job["context"], json!([]));
+    assert_eq!(job["messageId"], saved.messages[2].id);
+    assert_eq!(job["eventId"], saved.events[1].id);
+    assert_eq!(saved.messages[2].text, text);
+    assert_eq!(saved.messages[2].role, "human");
+    assert_eq!(saved.messages[3].role, "assistant");
+    assert!(saved.messages[3].text.contains("Approve"));
+    assert!(saved.events.iter().all(|e| e.state == EventState::Done));
+    assert_eq!(saved.events.len(), 2);
+    assert_eq!(saved.remote_projects.jobs.len(), 1);
+    let mut edited = start;
+    edited["text"] = json!("Ask Design to do something else.");
+    assert!(f.call(edited).await.is_err());
+
+    f.call(report_for(&job, question())).await.unwrap();
+    let job = f.work().await;
+    let stale = f.chat("mac:answer", "Tell Design blue", json!({"kind":"control","jobId":job["id"],
+        "revision":job["revision"],"snapshot":job["snapshot"],"control":{"kind":"answer","text":"blue"}}));
+    let mut next = question();
+    next["questionId"] = json!("q2");
+    next["summary"] = json!("Which label?\nBlue\nGreen");
+    let updated = report_for(&job, next);
+    f.call(updated.clone()).await.unwrap();
+    f.call(updated).await.unwrap();
+    assert!(f.call(stale.clone()).await.is_err());
+    let a = f.saved();
+    let last = a.messages.last().unwrap();
+    assert_eq!(last.outside, Some(OutsideSource::Report));
+    assert!(last.text.contains("Tell Design Blue"));
+    assert!(last.text.ends_with("\nWhich label?\nBlue\nGreen"));
+    assert_eq!(last.event_id.as_deref(), job["eventId"].as_str());
+    assert_eq!(a.messages.len(), 6);
+    let mut answer = f.chat("mac:answer", "Tell Design blue", stale["action"].clone());
+    assert!(f.call(answer.clone()).await.is_err());
+    let job = f.work().await;
+    answer["action"]["revision"] = job["revision"].clone();
+    answer["action"]["snapshot"] = job["snapshot"].clone();
+    let mut bad = answer.clone();
+    bad["action"]["control"]["text"] = json!("private context");
+    assert!(f.call(bad).await.is_err());
+    f.call(answer.clone()).await.unwrap();
+    f.host = Fixture::open(&f.root);
+    f.call(answer.clone()).await.unwrap();
+    let pending = f.work().await;
+    assert!(f
+        .saved()
+        .messages
+        .last()
+        .unwrap()
+        .text
+        .contains("On your Mac, say “review Design”"));
+    assert_eq!(pending["pending"]["control"], answer["action"]["control"]);
+    let cancel = f.chat(
+        "phone:cancel",
+        "Cancel Design",
+        json!({"kind":"control","jobId":pending["id"],
+        "revision":pending["revision"],"snapshot":pending["snapshot"],"control":{"kind":"cancel"}}),
+    );
+    f.call(cancel.clone()).await.unwrap();
+    f.call(cancel).await.unwrap();
+    f.call(answer).await.unwrap();
+    assert_eq!(f.work().await["pending"]["control"]["kind"], "cancel");
+    assert_eq!(f.saved().messages.len(), 10);
+    assert_eq!(f.saved().events.len(), 4);
+}
+
+async fn legacy_question() -> Fixture {
+    let mut f = Fixture::new();
+    f.register().await;
+    f.call(f.request()).await.unwrap();
+    let mut snapshot = question();
+    snapshot["summary"] = json!("Which label?\nBlue\nGreen");
+    f.call(report_for(&f.work().await, snapshot)).await.unwrap();
+    f.host
+        .change_assistant("a", |a| {
+            let old = a.messages.last_mut().unwrap();
+            old.role = "system".into();
+            old.kind = "update".into();
+            old.outside = None;
+            old.text = "Design · Mac — The project worker has a question.".into();
+            Ok(())
+        })
+        .unwrap();
+    f.host = Fixture::open(&f.root);
+    f
+}
+
+#[tokio::test]
+async fn a_pre_chat_project_question_accepts_one_addressed_answer_after_upgrade() {
+    let f = legacy_question().await;
+    let view = serde_json::to_value(PersonalAssistantView::from(&f.saved())).unwrap();
+    let job = &view["remoteProjects"]["jobs"][0];
+    assert_eq!(job["messageId"], f.message);
+    let answer = f.chat(
+        "phone:legacy-answer",
+        "Tell Design Blue",
+        json!({"kind":"control","jobId":job["id"],"revision":job["revision"],
+            "snapshot":job["snapshot"],"control":{"kind":"answer","text":"Blue"}}),
+    );
+    f.call(answer.clone()).await.unwrap();
+    let pending = f.work().await;
+    assert_eq!(pending["pending"]["control"], answer["action"]["control"]);
+    assert_eq!(pending["snapshot"], job["snapshot"]);
+    assert!(question_review(&f.saved()).is_none());
+    f.call(answer).await.unwrap();
+    assert_eq!(f.work().await, pending);
+    assert_eq!(f.saved().events.len(), 2);
+}
+
+#[tokio::test]
+async fn checked_status_shows_one_legacy_question_as_outside_evidence_only() {
+    let f = legacy_question().await;
+    let before = f.saved();
+    let status = json!({"cmd":"personal_chat_reply_checked","args":{
+        "assistantId":"a","expectedHostId":"owner","requestId":"phone:status","text":"What’s running?",
+        "expectedAfterEvent":before.counters.event,"expectedAfterMessage":before.counters.message,
+        "target":{"kind":"review"}}});
+    f.invoke("phone", status.clone()).await.unwrap();
+    f.invoke("phone", status).await.unwrap();
+    let saved = f.saved();
+    assert_eq!(saved.remote_projects, before.remote_projects);
+    assert_eq!(saved.messages.len(), before.messages.len() + 2);
+    let last = saved.messages.last().unwrap();
+    assert_eq!(last.outside, Some(OutsideSource::Report));
+    assert!(last.text.contains("Tell Design Blue"));
+    assert!(last.text.ends_with("Which label?\nBlue\nGreen"));
+    assert_ne!(last.event_id.as_ref(), Some(&f.event));
+    let view = PersonalAssistantView::from(&saved);
+    assert!(view.chat_reply_target.is_none() && view.chat_cancel_target.is_none());
+}
+
+#[tokio::test]
+async fn project_status_never_restores_hidden_or_ambiguous_evidence() {
+    let f = legacy_question().await;
+    let mut a = f.saved();
+    assert!(question_review(&a).is_some());
+    a.privacy.local_only = true;
+    assert!(question_review(&a).is_none());
+    a.privacy.local_only = false;
+    a.conversation_from = a.messages[0].at;
+    assert!(question_review(&a).is_none());
+    a.conversation_from = 0;
+    let mut other = a.remote_projects.grants[0].clone();
+    other.grant.id = "another-grant-200".into();
+    let mut second = a.remote_projects.jobs[0].clone();
+    second.grant_id = other.grant.id.clone();
+    a.remote_projects.grants.push(other);
+    a.remote_projects.jobs.push(second);
+    assert!(question_review(&a).is_none());
+}
+
+#[tokio::test]
+async fn rejected_chat_does_not_store_a_turn_or_grant_more_scope() {
+    let f = Fixture::new();
+    f.register().await;
+    let ask = f.chat(
+        "phone:one",
+        "Ask Design to read notes",
+        json!({"kind":"queue","mode":"readOnly"}),
+    );
+    let before = f.saved();
+    for (key, bad) in [
+        ("requestId", json!("phone:request")),
+        ("expectedAfterEvent", json!(0)),
+        ("expectedAfterMessage", json!(0)),
+        (
+            "text",
+            json!("Ask Design to read notes\nAttached file: /private/note.txt"),
+        ),
+        ("action", json!({"kind":"queue","mode":"isolated"})),
+        (
+            "action",
+            json!({"kind":"queue","mode":"readOnly","context":["pm-1"]}),
+        ),
+    ] {
+        let mut change = ask.clone();
+        change[key] = bad;
+        assert!(f.call(change).await.is_err(), "{key}");
+    }
+    let mut changed = f.intent(ask.clone());
+    changed["args"]["expectedHostId"] = json!("other");
+    assert!(f.invoke("phone", changed).await.is_err());
+    f.call(json!({"kind":"revoke"})).await.unwrap();
+    assert!(f.call(ask).await.is_err());
+    let after = f.saved();
+    assert_eq!(after.messages, before.messages);
+    assert_eq!(after.events.len(), before.events.len());
+    assert!(after.remote_projects.jobs.is_empty());
+}
+
+#[tokio::test]
+async fn project_progress_and_review_prompts_show_only_the_public_address() {
+    let f = Fixture::new();
+    let register = json!({"kind":"register","computerId":"mac","computer":"Mac","project":"Design","worker":"Maya","isolated":true});
+    f.call(register.clone()).await.unwrap();
+    let mut second = f.intent(register);
+    second["args"]["grantId"] = json!("another-grant-22222");
+    f.invoke(LAPTOP, second).await.unwrap();
+    let start = f.chat(
+        "phone:one",
+        "Ask Design to work in an isolated copy",
+        json!({"kind":"queue","mode":"isolated"}),
+    );
+    f.call(start).await.unwrap();
+    let proposal = json!({"state":"proposed","taskId":"task","taskRevision":2});
+    f.call(report_for(&f.work().await, proposal)).await.unwrap();
+    let last = || f.saved().messages.pop().unwrap().text;
+    assert!(last().contains("review link PROJECT-"));
+    assert!(!last().contains(GRANT));
+    let running = json!({"state":"running","taskId":"task","threadId":"room","runId":"run1","taskRevision":3});
+    f.call(report_for(&f.work().await, running)).await.unwrap();
+    assert!(last().contains("Maya is working on Design"));
+    let review = json!({"state":"review","taskId":"task","threadId":"room","runId":"run1","taskRevision":4,"summary":"Label updated"});
+    f.call(report_for(&f.work().await, review.clone()))
+        .await
+        .unwrap();
+    assert!(last().contains("Show changes for link PROJECT-"));
+    assert!(last().contains("Request changes to link PROJECT-"));
+    let job = f.work().await;
+    let note = f.chat("phone:two", "Request changes to link PROJECT-: check it", json!({"kind":"control",
+        "jobId":job["id"],"revision":job["revision"],"snapshot":review,"control":{"kind":"requestChanges","text":"check it"}}));
+    f.call(note).await.unwrap();
+    let pending = f.work().await;
+    let mut unchanged = report_for(&pending, review);
+    unchanged["resolvedControl"] = pending["pending"]["id"].clone();
+    f.call(unchanged.clone()).await.unwrap();
+    f.call(unchanged).await.unwrap();
+    assert!(last().contains("couldn’t verify a change"));
+    assert_eq!(
+        f.saved()
+            .messages
+            .iter()
+            .filter(|m| m.text.contains("couldn’t verify a change"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn numbered_work_and_short_link_collisions_do_not_reveal_private_ids() {
+    let mut book = Book::default();
+    let g = Grant {
+        id: "a1b2c3d4-example".into(),
+        project: "Work 3".into(),
+        worker: "Maya".into(),
+        computer_id: "laptop".into(),
+        computer: "PC".into(),
+        isolated: false,
+    };
+    book.publish("laptop", g.clone()).unwrap();
+    assert_eq!(address(&book, &g).as_deref(), Some("link A1B2C3D4"));
+    book.publish(
+        "laptop",
+        Grant {
+            id: "a1b2c3d4-conflict".into(),
+            ..g.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(address(&book, &g), None);
 }
 
 #[tokio::test]
@@ -312,7 +595,11 @@ async fn owner_can_retire_a_lost_computer_without_implying_its_local_job_stopped
         .await
         .is_err());
     assert!(before.remote_projects.has_active());
-    assert!(f.host.require_personal_drain(&before).unwrap_err().contains("remote project"));
+    assert!(f
+        .host
+        .require_personal_drain(&before)
+        .unwrap_err()
+        .contains("remote project"));
     let remove = json!({"kind":"disconnect","expectedRevision":before.revision});
     f.call(remove.clone()).await.unwrap();
     f.call(remove).await.unwrap();

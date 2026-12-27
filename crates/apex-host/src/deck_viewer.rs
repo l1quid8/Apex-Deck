@@ -200,6 +200,9 @@ impl DeckViewer {
                     if !peer.delivered || frame != peer.frame {
                         return Ok(json!({"accepted":false, "reason":"frame_changed"}));
                     }
+                    if matches!(action, ViewAction::Tasks) {
+                        return Ok(json!({"accepted":false, "reason":"unsupported"}));
+                    }
                     peer.delivered = false;
                     peer.action = Some(action);
                 }

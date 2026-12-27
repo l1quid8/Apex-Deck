@@ -412,6 +412,19 @@ test('a locked startup waits to inspect links until unlock and a pending removal
   assert.equal(removing.tray.created, 0);
 });
 
+test('a typed Mac review cannot open a replacement proposal even on the same project', async t => {
+  const { f, row, item } = await pendingAnswer(t);
+  const { invoke, state } = projectDesktop(t, f, {
+    seed: { ...row, hostEndpointId:route.hostEndpointId, registered:true, computerId:'pc' },
+    poll: () => ({ kind:'work', job:item }),
+    confirm: () => assert.fail('a different request must never reach confirmation'),
+  });
+  const current = {jobId:item.id,revision:item.revision,pending:true};
+  for (const change of [{jobId:'other'}, {revision:item.revision+1}, {pending:false}])
+    await assert.rejects(invoke('review', grantId, {...current, ...change}), /changed/);
+  assert.equal(state.authorized, 0);
+});
+
 test('removing a project revokes it before a pending approval returns and ignores the late decision', async t => {
   const { f, row, item } = await pendingAnswer(t);
   const entered = Promise.withResolvers(), choice = Promise.withResolvers();
@@ -420,7 +433,7 @@ test('removing a project revokes it before a pending approval returns and ignore
     poll: () => ({ kind:'work', job:item }),
     confirm: () => { entered.resolve(); return choice.promise; },
   });
-  const review = invoke('review',grantId);
+  const review = invoke('review',grantId,{jobId:item.id,revision:item.revision,pending:true});
   await Promise.race([entered.promise, review.then(() => assert.fail('missing approval'))]);
   try {
     await invoke('remove',grantId);
