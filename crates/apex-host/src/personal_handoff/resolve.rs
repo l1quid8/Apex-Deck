@@ -436,7 +436,10 @@ impl crate::Host {
                 machine_choice = MachineChoice::None;
             }
         }
+        // "Not on Studio Mac" says where not to work. He asks instead of guessing from the rest.
+        let left_out = intent::leaves_out_a_machine(&text, &choices.machines);
         let asked_for = match (&machine_choice, wants_local) {
+            _ if left_out => None,
             (MachineChoice::One(host), false) => Some(host.as_str()),
             (MachineChoice::None, true) => Some(choices.host_id.as_str()),
             _ => None,
@@ -451,6 +454,10 @@ impl crate::Host {
         }
         let mut ambiguity_question: Option<String> = None;
         let host_filter: Option<&str> = match (&machine_choice, wants_local) {
+            _ if left_out => {
+                ambiguity_question = Some("Which computer should I use?".into());
+                None
+            }
             (MachineChoice::Ambiguous(names), false) => {
                 ambiguity_question = Some(ask_on_which_machine(names));
                 None
@@ -661,6 +668,9 @@ impl crate::Host {
                     choices.machine_name(&project.host_id)
                 ));
             }
+        }
+        if intent::leaves_out_a_machine(&text, &choices.machines) {
+            return Err("I didn't start anything: you named a computer to leave out. Tell me which computer each job should run on.".into());
         }
         let distinct_targets: std::collections::BTreeSet<&str> =
             projects.iter().map(|p| p.host_id.as_str()).collect();
@@ -1102,10 +1112,13 @@ impl crate::Host {
         {
             return Ok(None);
         }
+        if intent::leaves_out_a_machine(text, &choices.machines) {
+            return Ok(None);
+        }
         let mut next = draft.clone();
         let mut changed = false;
         let mut follow_machine = intent::machine_pick(text, &choices.machines);
-        let wants_local = !choices.machines.is_empty()
+        let mut wants_local = !choices.machines.is_empty()
             && intent::picks_local_machine(text, draft.missing == HandoffSlot::Project);
         // The project named in the answer decides here too, as in the first message. A loose
         // word about the work ("the Windows build") picks a computer only when it is all
@@ -1127,6 +1140,21 @@ impl crate::Host {
             };
             if !keep {
                 follow_machine = MachineChoice::None;
+            }
+        }
+        // A computer named without a project counts only when the answer does nothing but
+        // choose it: "Studio Mac is asleep" or "why Studio Mac?" starts nothing there.
+        if named.is_empty() && (wants_local || !matches!(follow_machine, MachineChoice::None)) {
+            if draft.missing == HandoffSlot::Project {
+                let mut known = names.clone();
+                known.extend(choices.projects.iter().flat_map(|(p, _)| choices.agent_names_for(Some(p))));
+                known.extend(choices.threads_on_host(None));
+                if !intent::only_chooses(text, &known, &choices.machines) {
+                    return Ok(None);
+                }
+            } else if intent::asks_or_denies(text) {
+                follow_machine = MachineChoice::None;
+                wants_local = false;
             }
         }
         let said = match (&follow_machine, wants_local) {

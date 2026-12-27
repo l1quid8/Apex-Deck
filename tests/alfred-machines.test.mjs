@@ -736,3 +736,22 @@ test('a draft goes only to the link it was made with, even when another window l
     assert.match(h.said.at(-1).text, /changed in another window/);
   } finally { h.unmount(); }
 });
+
+// Remove the `readAllow` check in `linkForThreads` in src/alfred/parts/Machines.tsx to make this fail.
+test('a window opened before another one linked never replaces the newer link or its access', async () => {
+  const h = makeHarness({ savedAllow: null });
+  try {
+    let tree = await h.mount();
+    nodes(tree).find((n) => n.type === 'input' && n.props['aria-label'] === 'Allow web-app').props.onChange({ target: { checked: true } });
+    tree = h.render();
+    h.setCurrentAllow(linkedAllow([{ workspaceId: 'ws-1', cwd: 'C:\\Users\\tcald\\apex-deck', tools: 'ask', name: 'apex-deck' }]));
+    nodes(tree).find((n) => n.type === 'button' && textOf(n).includes('Link this PC')).props.onClick();
+    for (let i = 0; i < 6; i++) await tick();
+    tree = h.render();
+    assert.deepEqual(h.hostCalls, [], 'no new link is made');
+    assert.ok(!h.localCalls.some(([cmd]) => cmd === 'personal_remote_projects_set'));
+    assert.match(h.said.at(-1).text, /linked in another window/);
+    assert.equal(nodes(tree).find((n) => n.type === 'select' && n.props['aria-label'] === 'Access for apex-deck').props.value, 'ask');
+    assert.equal(nodes(tree).find((n) => n.type === 'input' && n.props['aria-label'] === 'Allow web-app').props.checked, false);
+  } finally { h.unmount(); }
+});

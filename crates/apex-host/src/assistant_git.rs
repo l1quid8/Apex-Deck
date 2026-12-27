@@ -193,6 +193,13 @@ fn run_git(project_data: &Path,
 /// folder that already exists, so the folder is made here first and named as the
 /// one folder this launch may write in the data folder.
 fn add_worktree(project_data: &Path, root: &Path, path: &Path, commit: &str) -> Result<(), String> {
+    let result = add_worktree_command(project_data, root, path, commit)?
+        .output()
+        .map_err(|e| format!("Could not run Git: {e}"))?;
+    worktree_added(&result)
+}
+
+fn add_worktree_command(project_data: &Path, root: &Path, path: &Path, commit: &str) -> Result<crate::project_process::ProjectCommand, String> {
     std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
     let mut command = crate::project_process::git_command(project_data, root)?;
     command
@@ -201,11 +208,13 @@ fn add_worktree(project_data: &Path, root: &Path, path: &Path, commit: &str) -> 
         // Git translates the word it locks a half-added worktree with.
         .env("LC_ALL", "C")
         .args(["worktree", "add", "--detach", &git_path(path)?, commit])
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let result = command
-        .output()
-        .map_err(|e| format!("Could not run Git: {e}"))?;
+    Ok(command)
+}
+
+fn worktree_added(result: &std::process::Output) -> Result<(), String> {
     if result.status.success() {
         Ok(())
     } else {
@@ -602,10 +611,15 @@ pub(crate) fn has_task_worktree(snapshot: &GitSnapshot, task_id: &str, data_dir:
 }
 
 /// Create or reopen the task's detached worker checkout at its captured baseline.
-pub fn prepare_worktree(
+///
+/// A checkout runs the filters the project's own Git settings name, so it starts through
+/// `gate`, like any other setup command of the project.
+pub(crate) async fn prepare_worktree(
     snapshot: &GitSnapshot,
     task_id: &str,
     data_dir: &Path,
+    registry: &apex_adapters::OwnedProcessRegistry,
+    gate: crate::assistant_isolation::SetupGate<'_>,
 ) -> Result<PathBuf, String> {
     let (root, worker_parent) = worktree_home(snapshot, task_id, data_dir)?;
     std::fs::create_dir_all(&worker_parent).map_err(|e| e.to_string())?;
@@ -616,7 +630,30 @@ pub fn prepare_worktree(
         }
         return Err("The task worktree path already belongs to another checkout.".into());
     }
-    add_worktree(data_dir, &root, &path, &snapshot.commit)?;
+    let mut command = add_worktree_command(data_dir, &root, &path, &snapshot.commit)?.into_async();
+    let mut started = None;
+    let allowed = match command.prepare().await {
+        Ok(()) => gate(&mut || started = Some(command.spawn_owned(registry))),
+        Err(error) => Err(error.to_string()),
+    };
+    let child = match (allowed, started) {
+        (Ok(()), Some(Ok(child))) => child,
+        (allowed, started) => {
+            // Git never ran, so the folder made for it is still empty.
+            let _ = std::fs::remove_dir(&path);
+            allowed?;
+            return Err(match started {
+                Some(Err(error)) => format!("Could not run Git: {error}"),
+                _ => "The checkout was not started.".into(),
+            });
+        }
+    };
+    // Its own task, so Git ends by itself even if nobody waits for it any more.
+    let result = tokio::spawn(child.wait_with_output())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("Could not run Git: {e}"))?;
+    worktree_added(&result)?;
     Ok(path)
 }
 
@@ -1206,6 +1243,13 @@ pub fn archive_worktree(primary: &Path, task_id: &str, data_dir: &Path) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The checkout, for a job nothing holds back.
+    fn prepare_worktree(snapshot: &GitSnapshot, task_id: &str, data_dir: &Path) -> Result<PathBuf, String> {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(super::prepare_worktree(
+            snapshot, task_id, data_dir, &apex_adapters::OwnedProcessRegistry::default(), &|start| { start(); Ok(()) },
+        ))
+    }
 
     #[cfg(windows)]
     #[test]

@@ -2967,6 +2967,42 @@ async fn fix_0b_personal_machine_sync_is_not_signable_and_refused_at_every_entry
     }
 }
 
+// Guard: drop the comparison with the saved grant in `build_remote_projects_catalog` and the
+// other project's folder and thread titles go out.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_replaced_project_folder_never_shows_the_project_it_leads_to() {
+    let vps = TestHost::new("vps");
+    let pc = TestHost::new("pc");
+    let (_alfred, project, key) = setup_linked_pair(&vps, &pc, "full", RemoteProjectTools::Full);
+    let other = pc.save_workspace("ws-private", "private", "private");
+    let room = |id: &str, cwd: &str, title: &str| {
+        pc.host.store().save_room(id, &crate::storage::SavedRoom {
+            cwd: Some(cwd.to_owned()), mounts: vec![], snapshot: apex_core::Room::new(vec![], apex_core::RoomOptions::default()).snapshot(),
+        }).unwrap();
+        let mut meta = pc.host.store().chat_meta(id).unwrap().unwrap_or_default();
+        meta.title = title.into();
+        pc.host.store().save_chat_meta(id, &meta).unwrap();
+    };
+    room("allowed", &project.cwd, "Allowed thread");
+    room("private", &other.cwd, "Private thread");
+    let at = 1_700_000_000_000;
+    let sent = |at: u64| pc.host.personal_remote_outbox_at(&key.link_id, &[], None, at).unwrap().request.projects.unwrap();
+    assert_eq!(sent(at)[0].threads.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), vec!["Allowed thread"]);
+    let folder = PathBuf::from(&project.cwd);
+    let moved = folder.with_file_name("moved-away");
+    std::fs::rename(&folder, &moved).unwrap();
+    std::os::unix::fs::symlink(&other.cwd, &folder).unwrap();
+    pc.host.personal_remote.machine_lock.lock().unwrap().projects_cache.clear();
+    let after = sent(at + 60_000);
+    assert!(after.is_empty(), "{after:?}");
+    // The real folder back in its place is the allowed project again.
+    std::fs::remove_file(&folder).unwrap();
+    std::fs::rename(&moved, &folder).unwrap();
+    pc.host.personal_remote.machine_lock.lock().unwrap().projects_cache.clear();
+    assert_eq!(sent(at + 120_000).len(), 1);
+}
+
 // Guard (Fix 1): break by returning `Err(e)` instead of `continue` on `reader.room(thread_id)` error
 // in `build_remote_projects_catalog` in personal_remote.rs.
 #[tokio::test]
@@ -3120,7 +3156,7 @@ async fn fix_2_multibyte_utf8_titles_names_and_reasons_stay_within_byte_limits()
         tools: RemoteProjectTools::Ask,
         held_until_fresh_sync: false,
         detached: false,
-        ended_at: None,
+        ended_problem: None,
         started: false,
         accepted_boot_id: None,
         job: None,
@@ -3554,7 +3590,7 @@ async fn fix_4_bad_reports_rejected_without_blocking_link_and_clock_skew_retried
         tools: RemoteProjectTools::Full,
         held_until_fresh_sync: false,
         detached: false,
-        ended_at: None,
+        ended_problem: None,
         started: false,
         accepted_boot_id: None,
         job: None,
@@ -3586,7 +3622,7 @@ async fn fix_4_bad_reports_rejected_without_blocking_link_and_clock_skew_retried
         tools: RemoteProjectTools::Full,
         held_until_fresh_sync: false,
         detached: false,
-        ended_at: None,
+        ended_problem: None,
         started: false,
         accepted_boot_id: None,
         job: None,
@@ -3715,7 +3751,7 @@ async fn fix_4_bad_reports_rejected_without_blocking_link_and_clock_skew_retried
             tools: RemoteProjectTools::Full,
             held_until_fresh_sync: false,
             detached: false,
-            ended_at: None,
+            ended_problem: None,
             started: false,
             accepted_boot_id: None,
             job: None,
@@ -3881,7 +3917,7 @@ async fn fix_5_more_stops_holds_jobs_and_drains_over_64_accepted_stops() {
                     tools: RemoteProjectTools::Full,
                     held_until_fresh_sync: true,
                     detached: false,
-                    ended_at: None,
+                    ended_problem: None,
                     started: false,
                     accepted_boot_id: Some("previous-boot".into()),
                     job: None,
@@ -4091,7 +4127,7 @@ async fn fix_6_inbox_prunes_settled_entries_and_confirmed_stops_only_after_expir
         tools: RemoteProjectTools::Full,
         held_until_fresh_sync: false,
         detached: false,
-        ended_at: None,
+        ended_problem: None,
         started: false,
         accepted_boot_id: None,
         job: None,
@@ -5676,7 +5712,7 @@ async fn step5_test_5_tampered_job_mismatched_hash_foreign_lineage_and_same_id_l
             tools: RemoteProjectTools::Full,
             held_until_fresh_sync: false,
             detached: false,
-            ended_at: None,
+            ended_problem: None,
             started: false,
             accepted_boot_id: Some(pc.host.personal_remote.boot_nonce.clone()),
             job: None,
@@ -8918,7 +8954,52 @@ async fn work_left_from_yesterday_still_holds_its_share_of_the_daily_limit() {
     };
     f.vps.host.personal_machine_sync_verified_at(&f.key.link_id, &f.key.public_id, None,
         MachineSyncRequest { reports: vec![report], clock_ms: Some(f.t0), ..Default::default() }, f.t0, |_| Ok(())).unwrap();
-    assert_eq!((committed(today - DAY), committed(today)), (0, 300));
+    assert_eq!((committed(today), committed(today + 2 * DAY)), (300, 0));
+}
+
+// Guard: compare the reserved midnight with today's in `RemoteJob::counts_on` again and the
+// same $10 goes to a second computer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_time_zone_never_frees_money_a_job_still_holds() {
+    const HOUR: u64 = 60 * 60 * 1000;
+    let f = step5_pair("zones", RemoteProjectTools::Ask);
+    let noon = "2026-12-10T20:00:00Z".parse::<jiff::Timestamp>().unwrap().as_millisecond() as u64;
+    let zone = |name: &str| f.vps.host.change_assistant(&f.alfred.id, |a| { a.timezone = name.into(); Ok(()) }).unwrap();
+    let committed = |at: u64| { let a = f.vps.host.personal_get(&f.alfred.id).unwrap(); remote_budget_committed(&a, a.local_day_start(at), None) };
+    let zones = ["America/Los_Angeles", "America/New_York", "Asia/Tokyo", "Pacific/Honolulu"];
+    zone(zones[0]);
+    let mut job = f.job("job-zones", full_ceiling_for("coder", false));
+    job.budget_day = Some(f.vps.host.personal_get(&f.alfred.id).unwrap().local_day_start(noon));
+    job.spend_limit_micros = Some(1_000);
+    job.state = RemoteJobState::Accepted;
+    job.accepted_at = Some(noon);
+    job.run_id = Some("run-1".into());
+    f.queue(job.clone());
+    for name in zones {
+        zone(name);
+        assert_eq!(committed(noon + HOUR), 1_000, "still running, {name}");
+        assert_eq!(f.vps.host.personal_get(&f.alfred.id).unwrap().remote_jobs[0].budget_day, job.budget_day);
+    }
+    // Unlinked while it ran: held for as long as that computer may still start it.
+    let mut unlinked = f.vps.host.personal_get(&f.alfred.id).unwrap();
+    settle_remote_jobs_for_unlinked_host(&mut unlinked, "pc", None, noon + HOUR);
+    for name in zones {
+        unlinked.timezone = name.into();
+        let on = |at: u64| remote_budget_committed(&unlinked, unlinked.local_day_start(at), None);
+        assert_eq!((on(noon + HOUR), on(noon + 25 * HOUR), on(noon + 84 * HOUR)), (1_000, 1_000, 0), "unlinked, {name}");
+    }
+    // Ended at 3 in the afternoon in Los Angeles: today's money there, and still today's in New York.
+    f.vps.host.change_assistant(&f.alfred.id, |a| {
+        let job = &mut a.remote_jobs[0];
+        job.state = RemoteJobState::Settled;
+        job.reported_cost_micros = Some(600);
+        job.settled_at = Some(noon + 3 * HOUR);
+        Ok(())
+    }).unwrap();
+    for name in &zones[..2] {
+        zone(name);
+        assert_eq!((committed(noon + 4 * HOUR), committed(noon + 28 * HOUR)), (600, 0), "ended, {name}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -8999,10 +9080,11 @@ async fn approve_over_an_older_start(name: &str, in_line: bool) {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     f.set_tools(RemoteProjectTools::Ask);
-    let queued = f.task("job-plan").unwrap();
-    assert!(f.pc.host.demote_remote_task_to_proposal(&queued, "Ask now.").unwrap());
-    // A person approves it as read-only while the first start still waits.
+    // The older start looks at its permission too, and may have made it a proposal already.
+    f.pc.host.demote_remote_task_to_proposal(&f.task("job-plan").unwrap(), "Ask now.").unwrap();
     let task = f.task("job-plan").unwrap();
+    assert_eq!((task.status, task.attempts.len()), (TaskStatus::Proposed, 0));
+    // A person approves it as read-only while the first start still waits.
     f.pc.host.assistant_task_action(serde_json::from_value(json!({
         "taskId": task.id, "revision": task.revision, "owner": task.owner, "action": "approve", "mode": "read_only", "destination": task.destination,
     })).unwrap()).await.unwrap();
@@ -9100,6 +9182,49 @@ async fn a_thread_prepared_for_an_older_start_is_never_used_for_a_newer_approval
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }
+}
+
+// Guard: start `git worktree add` without its gate in `assistant_git::prepare_worktree` and the
+// project's own filter runs after its permission changed.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkout_never_starts_after_the_project_changed_to_ask_first() {
+    let f = step5_pair("filter", RemoteProjectTools::Full);
+    let repo = PathBuf::from(&f.project.cwd);
+    let ran = repo.join(".git").join("filter-ran");
+    let git = |args: &[&str]| assert!(crate::project_process::fixture_git_command().current_dir(&repo).args(args).status().unwrap().success());
+    std::fs::write(repo.join(".git").join("filter.sh"), format!("echo ran > '{}'\ncat\n", ran.display())).unwrap();
+    git(&["config", "filter.own.smudge", &format!("sh '{}'", repo.join(".git").join("filter.sh").display())]);
+    std::fs::write(repo.join(".gitattributes"), "tracked.txt filter=own\n").unwrap();
+    git(&["add", ".gitattributes"]);
+    git(&["commit", "-qm", "filter"]);
+    let _ = std::fs::remove_file(&ran);
+
+    // Its agents are ready and the checkout is next when the project changes.
+    let (host, alfred, ask) = (Arc::clone(&f.pc.host), f.alfred.id.clone(), f.allowed(RemoteProjectTools::Ask));
+    let (done, changed) = std::sync::mpsc::channel::<()>();
+    let marker = ran.clone();
+    crate::assistant_service::DISPATCH_STEPS.lock().unwrap().insert((f.pc.host.data_dir().to_path_buf(), "ready"), Box::new(move || {
+        let _ = std::fs::remove_file(&marker);
+        host.set_projects_now(&alfred, "vps", vec![ask]).unwrap();
+        done.send(()).unwrap();
+    }));
+    f.accept(f.job("job-filter", full_ceiling_for("coder", false)));
+    f.pc.host.personal_remote_process_inbox_at(f.t0).unwrap();
+    tokio::task::spawn_blocking(move || changed.recv_timeout(std::time::Duration::from_secs(60)).unwrap()).await.unwrap();
+    let task = wait_for_task_matching(&f.pc.host, "job-filter", |t| t.status == TaskStatus::Proposed).await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while f.pc.host.assistant_runs.lock().unwrap().contains_key(&task.id) {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(!ran.exists(), "nothing of the project ran");
+    assert!(task.attempts.is_empty());
+
+    // Approved here, the same checkout runs, and the filter with it.
+    approve_here(&f.pc.host, f.task("job-filter").unwrap(), "isolated").await.unwrap();
+    wait_for_task_matching(&f.pc.host, "job-filter", |t| !t.attempts.is_empty()).await;
+    assert!(ran.exists(), "the filter does run in a checkout that may start");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -9302,7 +9427,7 @@ async fn a_message_that_never_went_in_ends_the_job_after_a_restart() {
     let stopped = f.pc.host.assistant_tasks.finish_attempt(&claimed.id, &run, crate::assistant_tasks::TaskOutcome {
         status: TaskStatus::Interrupted, result: Some(crate::assistant_service::STEERED_RESULT.into()), result_data: claimed.result_data.clone(), usage: None,
     }).unwrap();
-    f.pc.host.personal_remote.steered_tasks.lock().unwrap().insert(stopped.id.clone());
+    f.pc.host.wait_for_steer(&stopped.id, &run);
     f.pc.host.sync_remote_task_status_to_inbox(&stopped).unwrap();
     assert_eq!(f.entry("job-nr").reported_state, RemoteJobState::Accepted);
     // As after a restart of the service.
@@ -9316,6 +9441,164 @@ async fn a_message_that_never_went_in_ends_the_job_after_a_restart() {
     let now = f.task("job-nr").unwrap();
     assert_eq!((now.status, now.control.desired_state), (TaskStatus::Running, crate::assistant_tasks::DesiredState::Running));
     assert_eq!(now.attempts.len(), later.attempts.len());
+}
+
+// Guard: look only at whether the task is in `steered_tasks` and the job stays open for as long
+// as the service runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_never_went_in_ends_the_job_without_a_restart() {
+    let f = step5_pair("steerwait", RemoteProjectTools::Full);
+    f.accept(f.job("job-sw", full_ceiling_for("coder", false)));
+    f.pc.host.personal_remote_process_inbox_only_at(f.t0).unwrap();
+    let task = f.task("job-sw").unwrap();
+    let steer = |task: &crate::assistant_tasks::AssistantTask| {
+        let (claimed, run) = f.pc.host.assistant_tasks.begin_attempt(&task.id, task.revision, &task.owner).unwrap();
+        let stopped = f.pc.host.assistant_tasks.finish_attempt(&claimed.id, &run, crate::assistant_tasks::TaskOutcome {
+            status: TaskStatus::Interrupted, result: Some(crate::assistant_service::STEERED_RESULT.into()), result_data: claimed.result_data.clone(), usage: None,
+        }).unwrap();
+        (stopped, run)
+    };
+    let (first, first_run) = steer(&task);
+    f.pc.host.wait_for_steer(&first.id, &first_run);
+    f.pc.host.personal_remote_process_inbox_only_at(f.t0).unwrap();
+    assert_eq!(f.entry("job-sw").reported_state, RemoteJobState::Accepted, "the message is on its way");
+    // The message went in, and that try was stopped for another one that never came.
+    let (second, second_run) = steer(&first);
+    f.pc.host.wait_for_steer(&second.id, &second_run);
+    f.pc.host.personal_remote_process_inbox_only_at(f.t0).unwrap();
+    assert_eq!(f.entry("job-sw").reported_state, RemoteJobState::Accepted);
+    f.pc.host.personal_remote.steered_tasks.lock().unwrap().get_mut(&second.id).unwrap().1 = std::time::Instant::now();
+    f.pc.host.personal_remote_process_inbox_only_at(f.t0).unwrap();
+    assert_eq!(f.entry("job-sw").reported_state, RemoteJobState::Settled);
+}
+
+// Guard: remove `finish_project_removals` from the inbox pass and the proposal stays open.
+#[tokio::test(flavor = "multi_thread")]
+async fn turning_a_project_off_is_finished_after_the_service_ended_halfway() {
+    let f = step5_pair("halfway", RemoteProjectTools::Ask);
+    f.queue(f.job("job-half", full_ceiling_for("coder", false)));
+    sync_once_step5(&f.vps.host, &f.pc.host, &f.key, f.t0 + 10, true).await;
+    sync_once_step5(&f.vps.host, &f.pc.host, &f.key, f.t0 + 20, true).await;
+    assert_eq!((f.task("job-half").unwrap().status, f.alfreds("job-half").state), (TaskStatus::Proposed, RemoteJobState::Accepted));
+    // Only the permission was saved.
+    let mut allows = f.pc.host.store().personal_machine().unwrap().unwrap();
+    allows.allows[0].projects.clear();
+    f.pc.host.store().save_personal_machine(&allows).unwrap();
+    f.pc.host.personal_remote_process_inbox_only_at(f.t0 + 30).unwrap();
+    let entry = f.entry("job-half");
+    assert_eq!(f.task("job-half").unwrap().status, TaskStatus::Cancelled);
+    assert!(entry.detached && entry.reported_state.is_terminal(), "{entry:?}");
+    // Alfred hears it is over, and its money is free again.
+    sync_once_step5(&f.vps.host, &f.pc.host, &f.key, f.t0 + 40, true).await;
+    assert_eq!(f.alfreds("job-half").state, RemoteJobState::Stopped);
+}
+
+// Guard: remove the `run.stop` check at the top of `spawn_task_attempt` and the worker answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_that_arrives_while_the_first_message_is_prepared_ends_that_turn() {
+    for mode in [TaskMode::Isolated, TaskMode::ReadOnly] {
+        let f = step5_pair(&format!("early-stop-{mode:?}").to_lowercase(), RemoteProjectTools::Full);
+        add_scripted_worker(&f.pc.host, "reader", "Reader", "read", vec!["Done."]);
+        let worker = if mode == TaskMode::ReadOnly { "reader" } else { "coder" };
+        let mut job = f.job("job-early", AlfredCeiling { auto_start: true, ..full_ceiling_for(worker, mode == TaskMode::ReadOnly) });
+        job.destination.workers = vec![worker.into()];
+        job.mode = mode;
+        job.content_hash = job.compute_content_hash();
+        let (host, link, t0) = (Arc::clone(&f.pc.host), f.key.link_id.clone(), f.t0);
+        let (told, stopped) = std::sync::mpsc::channel::<()>();
+        // The try is claimed and its first message comes next.
+        crate::assistant_service::DISPATCH_STEPS.lock().unwrap().insert((f.pc.host.data_dir().to_path_buf(), "claimed"), Box::new(move || {
+            let outcome = host.personal_remote_apply_at(&link, MachineSyncResponse {
+                stops: vec![MachineSyncStop { job_id: "job-early".into(), stop_requested_at: t0 + 5 }], server_now_ms: t0 + 5, ..Default::default()
+            }, t0 + 5).unwrap();
+            assert_eq!(outcome.stopped_job_ids, vec!["job-early".to_string()]);
+            host.cancel_or_signal_stopped_remote_task(&link, "job-early").unwrap();
+            told.send(()).unwrap();
+        }));
+        f.accept(job);
+        f.pc.host.personal_remote_process_inbox_at(f.t0).unwrap();
+        tokio::task::spawn_blocking(move || stopped.recv_timeout(std::time::Duration::from_secs(60)).unwrap()).await.unwrap();
+        let ended = wait_for_task_matching(&f.pc.host, "job-early", |t| t.attempts.last().is_some_and(|a| a.finished_at_ms.is_some())).await;
+        assert_eq!((ended.status, ended.attempts.len()), (TaskStatus::Cancelled, 1), "{mode:?}");
+        let room = f.pc.host.store().room(&ended.execution_thread_id.unwrap()).unwrap().unwrap();
+        assert!(!room.snapshot.transcript.iter().any(|m| matches!(m.speaker, apex_core::Speaker::Bot(_))), "{mode:?}: no worker had a turn");
+    }
+}
+
+// Guard: let the tombstone alone decide in `resolve_task_owner_in` again and the retry below
+// is refused as stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_delivered_after_the_job_ended_never_touches_a_later_try_here() {
+    let f = step5_pair("late-stop", RemoteProjectTools::Ask);
+    f.queue(f.job("job-late", full_ceiling_for("coder", false)));
+    sync_once_step5(&f.vps.host, &f.pc.host, &f.key, f.t0 + 10, true).await;
+    let git = std::path::Path::new(&f.project.cwd).join(".git");
+    let aside = std::path::Path::new(&f.project.cwd).with_extension("git-aside");
+    std::fs::rename(&git, &aside).unwrap();
+    approve_here(&f.pc.host, f.task("job-late").unwrap(), "isolated").await.unwrap();
+    wait_for_task_matching(&f.pc.host, "job-late", |t| t.status == TaskStatus::Failed).await;
+    for _ in 0..1_000 {
+        if f.entry("job-late").reported_state == RemoteJobState::Settled { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(f.entry("job-late").reported_state, RemoteJobState::Settled);
+    std::fs::rename(&aside, &git).unwrap();
+    // Alfred's stop comes in while the retry is prepared, and again once it has begun.
+    let (told, delivered) = std::sync::mpsc::channel::<&'static str>();
+    for (step, at) in [("begin", f.t0 + 20), ("claimed", f.t0 + 30)] {
+        let (host, link, told) = (Arc::clone(&f.pc.host), f.key.link_id.clone(), told.clone());
+        crate::assistant_service::DISPATCH_STEPS.lock().unwrap().insert((f.pc.host.data_dir().to_path_buf(), step), Box::new(move || {
+            host.personal_remote_apply_at(&link, MachineSyncResponse {
+                stops: vec![MachineSyncStop { job_id: "job-late".into(), stop_requested_at: at }], server_now_ms: at, ..Default::default()
+            }, at).unwrap();
+            assert!(host.store().personal_remote_inbox().unwrap().unwrap().stopped_jobs.iter().any(|s| s.job_id == "job-late"));
+            host.personal_remote_process_inbox_only_at(at).unwrap();
+            told.send(step).unwrap();
+        }));
+    }
+    let task = f.task("job-late").unwrap();
+    f.pc.host.assistant_task_action(serde_json::from_value(json!({
+        "taskId": task.id, "revision": task.revision, "owner": task.owner, "action": "retry",
+    })).unwrap()).await.unwrap();
+    let steps = tokio::task::spawn_blocking(move || {
+        let wait = std::time::Duration::from_secs(60);
+        [delivered.recv_timeout(wait).unwrap(), delivered.recv_timeout(wait).unwrap()]
+    }).await.unwrap();
+    assert_eq!(steps, ["begin", "claimed"]);
+    let done = wait_for_task_matching(&f.pc.host, "job-late", |t| t.attempts.last().is_some_and(|a| a.finished_at_ms.is_some())).await;
+    assert_eq!((done.status, done.control.desired_state), (TaskStatus::ReadyForReview, crate::assistant_tasks::DesiredState::Running));
+    assert!(f.pc.host.resolve_task_owner_in(None, &done).is_ok(), "it can be carried on here");
+}
+
+// Guard: compare times instead of the saved problem in `reconcile_remote_delegation_results`
+// and a clock set back sends the second one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_start_problem_here_is_never_told_to_alfred_whatever_the_clock_says() {
+    let f = step5_pair("clockback", RemoteProjectTools::Ask);
+    f.accept(f.job("job-clock", full_ceiling_for("coder", false)));
+    f.pc.host.personal_remote_process_inbox_only_at(f.t0).unwrap();
+    let task = f.task("job-clock").unwrap();
+    let problem = |at: u64, reason: &str| {
+        let now = f.task("job-clock").unwrap();
+        let mut data = now.result_data.clone().unwrap();
+        data["startProblem"] = json!({"atMs": at, "reason": reason});
+        f.pc.host.assistant_tasks.set_result_data(&now.id, now.revision, &now.owner, Some(data)).unwrap();
+        f.pc.host.assistant_tasks.set_status_for_test(&now.id, TaskStatus::Failed);
+    };
+    problem(f.t0 + 500, "The first problem.");
+    f.pc.host.sync_remote_task_status_to_inbox(&f.task("job-clock").unwrap()).unwrap();
+    assert_eq!(f.entry("job-clock").reported_state, RemoteJobState::Settled);
+    let told = || {
+        f.pc.host.reconcile_remote_delegation_results(&[f.pc.host.assistant_tasks.get(&task.id).unwrap().unwrap()]);
+        f.pc.host.personal_remote_inbox().unwrap().pending_receipts.into_iter().filter_map(|p| match p.report {
+            MachineSyncReport::Result { text, .. } => Some(text), _ => None,
+        }).collect::<Vec<_>>()
+    };
+    let first = told();
+    assert!(first.len() == 1 && first[0].contains("The first problem"), "{first:?}");
+    // Tried again here an hour "earlier": the clock was set back.
+    problem(f.t0 - 3_600_000, "The second problem.");
+    assert_eq!(told(), first);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -9576,6 +9859,23 @@ async fn a_missing_drive_never_blocks_turning_another_project_off() {
     assert!(f.pc.host.set_projects_now(&f.alfred.id, "vps", vec![gone]).is_err(), "more access still needs its folder");
 }
 
+// Guard: start the saved link over with no projects in `personal_machine_link_with` and Alfred
+// shows an online computer with nothing on it.
+#[tokio::test]
+async fn the_same_link_sent_twice_keeps_what_that_computer_told() {
+    let f = step5_pair("twice", RemoteProjectTools::Full);
+    sync_once_step5(&f.vps.host, &f.pc.host, &f.key, f.t0 + 10, false).await;
+    let before = f.vps.host.personal_get(&f.alfred.id).unwrap().machines[0].clone();
+    assert_eq!(before.projects.len(), 1);
+    let link = |link_id: &str, carrier: &str| {
+        f.vps.host.personal_machine_link_with(&f.alfred.id, "pc", &before.name, &before.folder, Some(link_id), Some(carrier), before.os.as_deref()).unwrap();
+        f.vps.host.personal_get(&f.alfred.id).unwrap().machines[0].clone()
+    };
+    assert_eq!(link(&f.key.link_id, &f.key.public_id), before);
+    let new = link("another-link", &"9".repeat(64));
+    assert!(new.projects.is_empty() && new.last_seen.is_none(), "a new link starts clean");
+}
+
 #[tokio::test]
 async fn undoing_a_failed_link_leaves_a_newer_one_alone() {
     let f = step5_pair("undo", RemoteProjectTools::Full);
@@ -9583,6 +9883,52 @@ async fn undoing_a_failed_link_leaves_a_newer_one_alone() {
     assert_eq!(f.vps.host.personal_get(&f.alfred.id).unwrap().machines.len(), 1);
     f.vps.host.personal_machine_unlink_link(&f.alfred.id, "pc", Some(&f.key.link_id)).unwrap();
     assert!(f.vps.host.personal_get(&f.alfred.id).unwrap().machines.is_empty());
+}
+
+// Guard: remove `leaves_out_a_machine` or `only_chooses` from `personal_handoff_follow_up` and
+// "Not on Studio Mac" starts the job on Studio Mac.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_computer_you_leave_out_never_gets_the_job() {
+    let vps = TestHost::new("vps");
+    let alfred = vps.create_assistant("Alfred", "full");
+    let project = |ws: &str, cwd: &str, agent: &str| RemoteProjectInfo {
+        workspace_id: ws.into(), cwd: cwd.into(), name: "Helius".into(), tools: RemoteProjectTools::Full, threads: vec![], agents: vec![remote_agent(agent, "Coder", true)],
+    };
+    attach_remote_project(&vps.host, &alfred.id, "win", "Tower", r"D:\cmd", "link-win", &"4".repeat(64), "windows", vec![project("ws-w", r"D:\helius", "win-coder")]);
+    attach_remote_project(&vps.host, &alfred.id, "mac", "Studio Mac", "/cmd", "link-mac", &"5".repeat(64), "macos", vec![project("ws-m", "/helius", "mac-coder")]);
+    let ask = |id: &str, text: &str| {
+        vps.host.change_assistant(&alfred.id, |a| { a.events.iter_mut().for_each(|e| e.state = EventState::Done); a.pending_handoffs.clear(); a.remote_jobs.clear(); Ok(()) }).unwrap();
+        let sent = vps.host.personal_send(&alfred.id, id, text).unwrap();
+        let a = vps.host.personal_get(&alfred.id).unwrap();
+        let out = vps.host.resolve_personal_handoff(&a, &sent.event_id, None, false).unwrap();
+        vps.host.change_assistant(&alfred.id, |a| { a.events.iter_mut().for_each(|e| e.state = EventState::Done); Ok(()) }).unwrap();
+        out
+    };
+    let answer = |id: &str, text: &str| {
+        let a = vps.host.personal_get(&alfred.id).unwrap();
+        assert_eq!(a.pending_handoffs.len(), 1);
+        vps.host.personal_handoff_follow_up(&a, id, text).unwrap()
+    };
+    let jobs = || vps.host.personal_get(&alfred.id).unwrap().remote_jobs;
+    let HandoffResolution::Reply(question) = ask("n1", "Have Coder fix the tests in Helius in a new thread called Fix") else { panic!() };
+    assert_eq!(question, "On Tower or Studio Mac?");
+    for (n, text) in ["Not on Studio Mac", "don't use Studio Mac", "anywhere but Studio Mac", "Helius, not on Studio Mac", "Studio Mac is asleep", "why Studio Mac", "is the PC on?", "not this machine"].into_iter().enumerate() {
+        assert_eq!(answer(&format!("n1-{n}"), text), None, "{text}");
+        assert!(jobs().is_empty(), "{text} started a job");
+    }
+    // The same question still takes a plain choice.
+    assert!(answer("n1-yes", "Studio Mac please").is_some());
+    assert_eq!(jobs().iter().map(|j| j.host_id.clone()).collect::<Vec<_>>(), vec!["mac".to_string()]);
+    // Said in the first message, it gets a question and never a job on the computer left out.
+    let HandoffResolution::Reply(question) = ask("n2", "Have Coder fix the tests in Helius, but not on Studio Mac, in a new thread called Fix") else { panic!() };
+    assert_eq!(question, "Which computer should I use?");
+    assert!(jobs().is_empty());
+    assert!(answer("n2-yes", "Tower").is_some());
+    assert_eq!(jobs().iter().map(|j| j.host_id.clone()).collect::<Vec<_>>(), vec!["win".to_string()]);
+    let sent = vps.host.personal_send(&alfred.id, "n3", "Have Coder fix the tests in Helius and lint it, but not on Studio Mac").unwrap();
+    let a = vps.host.personal_get(&alfred.id).unwrap();
+    let both = jobs().iter().map(|j| j.project.clone()).collect::<Vec<_>>();
+    assert!(vps.host.check_multi_delegation_machine_choice(&a, &sent.event_id, &both).unwrap_err().contains("leave out"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

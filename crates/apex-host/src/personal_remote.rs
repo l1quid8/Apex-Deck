@@ -145,9 +145,10 @@ pub(crate) struct PersonalRemoteState {
     pub(crate) boot_nonce: String,
     /// Local tasks whose stop is being carried out right now, so a repeated stop starts no second one.
     pub(crate) stopping_tasks: Mutex<BTreeSet<String>>,
-    /// Jobs stopped partway since this start of the service so a person's message could go in.
-    /// After a restart nothing carries them on by itself.
-    pub(crate) steered_tasks: Mutex<BTreeSet<String>>,
+    /// Jobs stopped partway since this start of the service so a person's message could go in:
+    /// the try that was stopped, and until when that message may still come. After that, or
+    /// after a restart, nothing carries them on by itself.
+    pub(crate) steered_tasks: Mutex<HashMap<String, (String, std::time::Instant)>>,
     /// Broadcast channel for revocation, takeover, and live carrier reload.
     pub(crate) changes: tokio::sync::broadcast::Sender<MachineChange>,
     /// Synchronous listeners invoked after `machine_lock` is released, so the carrier
@@ -176,7 +177,7 @@ impl Default for PersonalRemoteState {
             last_seen: Mutex::new(HashMap::new()),
             boot_nonce: hex_encode(&bytes),
             stopping_tasks: Mutex::new(BTreeSet::new()),
-            steered_tasks: Mutex::new(BTreeSet::new()),
+            steered_tasks: Mutex::new(HashMap::new()),
             changes,
             listeners: Mutex::new(Vec::new()),
             link_lookups: std::sync::atomic::AtomicU64::new(0),
@@ -710,13 +711,14 @@ pub struct RemoteJob {
     /// Local day start on Alfred's host when budget was reserved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_day: Option<u64>,
-    /// The later day this job ended on, when it ran past the day it was reserved on.
+    /// When Alfred heard that this job had ended, so its cost counts on that day in whatever
+    /// time zone he keeps by then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub settled_day: Option<u64>,
-    /// Its computer was unlinked before the job had ended. The last day it still holds its
-    /// share, because that computer may start it until then (`UNREACHED_START_MS`).
+    pub settled_at: Option<u64>,
+    /// Its computer was unlinked before the job had ended. It holds its share through the day
+    /// of this moment, because that computer may start it until then (`UNREACHED_START_MS`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unlinked_hold_day: Option<u64>,
+    pub unlinked_hold_until: Option<u64>,
     /// Actual reported cost from the remote machine once settled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_cost_micros: Option<u64>,
@@ -811,8 +813,8 @@ impl RemoteJob {
             stop_confirmed_at: None,
             ceiling: input.ceiling,
             budget_day: input.budget_day,
-            settled_day: None,
-            unlinked_hold_day: None,
+            settled_at: None,
+            unlinked_hold_until: None,
             reported_cost_micros: None,
             unknown_cost_turns: 0,
             machine_status: None,
@@ -939,17 +941,15 @@ impl RemoteJob {
             && self.stop_confirmed_at.is_none()
     }
 
-    /// Whether this job counts against the daily limit on `day`. One that hasn't ended
-    /// holds its share every day until it does, because it can still spend it.
+    /// Whether this job counts against the daily limit for the day that started at `day`. One
+    /// that hasn't ended holds its share whatever the day, because it can still spend it. Only
+    /// moments are compared: a midnight moves when Alfred's time zone changes.
     fn counts_on(&self, day: u64) -> bool {
         let Some(reserved) = self.budget_day else { return false };
-        if let Some(last) = self.unlinked_hold_day {
-            return reserved <= day && day <= last;
+        if let Some(until) = self.unlinked_hold_until {
+            return day <= until;
         }
-        if self.settled_day.unwrap_or(reserved) == day {
-            return true;
-        }
-        reserved < day && (!self.state.is_terminal() || self.outcome_unknown())
+        !self.state.is_terminal() || self.outcome_unknown() || day <= self.settled_at.unwrap_or(reserved)
     }
 
     /// Whether a transition from `self.state` to `next` is valid.
@@ -1317,7 +1317,7 @@ pub fn remote_budget_committed(
         .iter()
         .filter(|job| exclude_job_id != Some(job.id.as_str()) && job.counts_on(day))
         .map(|job| {
-            if job.unlinked_hold_day.is_some() {
+            if job.unlinked_hold_until.is_some() {
                 return job.spend_limit_micros.unwrap_or(0).max(job.reported_cost_micros.unwrap_or(0));
             }
             if matches!(
@@ -1873,13 +1873,13 @@ pub(crate) fn settle_remote_jobs_for_unlinked_host(
     // Nobody is left to say what became of these. That computer may start one for up to a day
     // after it last reached this one, so their money stays put for longer than that, with room
     // for a clock change or two clocks that differ.
-    let last_day = assistant.local_day_start(at.saturating_add(UNREACHED_START_MS + UNREACHED_START_MS / 2));
+    let until = at.saturating_add(UNREACHED_START_MS + UNREACHED_START_MS / 2);
     for job in assistant.remote_jobs.iter_mut().filter(|job| {
         job.host_id == host_id
             && (matches!(job.state, RemoteJobState::Sent | RemoteJobState::Accepted) || job.outcome_unknown())
             && keep_link_id.is_none_or(|keep| job.link_id != keep)
     }) {
-        job.unlinked_hold_day = Some(last_day);
+        job.unlinked_hold_until = Some(until);
     }
     for job in assistant.remote_jobs.iter_mut().filter(|job| {
         job.host_id == host_id
@@ -1971,9 +1971,10 @@ pub struct RemoteInboxJob {
     /// machine, also if the project is turned on again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub detached: bool,
-    /// When it ended for Alfred. Whatever a later try here does is this machine's own.
+    /// The start problem it had when it ended for Alfred, by when that was noted. Whatever a
+    /// later try here runs into is this machine's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ended_at: Option<u64>,
+    pub ended_problem: Option<u64>,
     /// Step 5 seam: true once Step 5 has created the thread / started execution.
     #[serde(default)]
     pub started: bool,
@@ -2069,6 +2070,9 @@ pub struct PersonalRemoteInbox {
 /// How long after its last contact with Alfred this machine may still start a job that spends
 /// his money. Alfred holds the job's share this long after an unlink.
 const UNREACHED_START_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// How long a job stopped partway for a person's message waits for that message.
+const STEER_WAIT: std::time::Duration = std::time::Duration::from_secs(2 * 60);
 const REACHED_SAVE_MS: u64 = 10 * 60 * 1000;
 
 /// One report sent by a linked machine inside `personal_machine_sync`.
@@ -3300,8 +3304,6 @@ impl Host {
             // Enforce 24-hour expiry on Waiting and Sent jobs before offering or processing reports.
             expire_remote_jobs(assistant, now_ms);
 
-            let today = assistant.local_day_start(now_ms);
-
             // Check clock skew against Alfred's authoritative wall clock.
             let clock_skew_bad = request
                 .clock_ms
@@ -3406,8 +3408,8 @@ impl Host {
                         let was_open = !was_ended || job.outcome_unknown();
                         match job.apply_status_update(update) {
                             Ok(_) => {
-                                if was_open && job.state.is_terminal() && job.budget_day.is_some_and(|day| day < today) {
-                                    job.settled_day = Some(today);
+                                if was_open && job.state.is_terminal() {
+                                    job.settled_at = Some(now_ms);
                                 }
                                 confirmed_report_ids.push(report_id);
                                 if !was_refused && job.state == RemoteJobState::Refused && job.stop_requested_at.is_none() {
@@ -4065,6 +4067,11 @@ impl Host {
             let Ok(checked) = self.validate_project_identity(candidate) else {
                 continue;
             };
+            // The saved folder now leads somewhere else, so it isn't the project that was
+            // allowed. Nothing of the other one is told until it is allowed itself.
+            if checked.workspace_id != ap.workspace_id || checked.cwd != ap.cwd {
+                continue;
+            }
             let raw_name = ap
                 .name
                 .as_deref()
@@ -4461,7 +4468,7 @@ impl Host {
                                 tools: RemoteProjectTools::Ask,
                                 held_until_fresh_sync: false,
                                 detached: false,
-                                ended_at: None,
+                                ended_problem: None,
                                 started: false,
                                 accepted_boot_id: None,
                                 job: None,
@@ -4545,7 +4552,7 @@ impl Host {
                                 tools,
                                 held_until_fresh_sync: false,
                                 detached: false,
-                                ended_at: None,
+                                ended_problem: None,
                                 started: false,
                                 accepted_boot_id: Some(self.personal_remote.boot_nonce.clone()),
                                 job: Some(job),
@@ -4589,7 +4596,7 @@ impl Host {
                                 tools: RemoteProjectTools::Ask,
                                 held_until_fresh_sync: false,
                                 detached: false,
-                                ended_at: None,
+                                ended_problem: None,
                                 started: false,
                                 accepted_boot_id: None,
                                 job: None,
@@ -4886,10 +4893,19 @@ impl Host {
         let inbox = self
             .load_remote_inbox_with_boot_hold()
             .map_err(|_| DelegationBlock::Wait(WaitReason::LocalData))?;
+        // A stop that arrives after the job had ended for Alfred is about the try that ended.
+        // A later one here is this machine's own.
         let stopped = inbox
             .stopped_jobs
             .iter()
-            .any(|s| s.link_id == origin.link_id && s.job_id == origin.job_id);
+            .any(|s| s.link_id == origin.link_id && s.job_id == origin.job_id)
+            && !inbox.jobs.iter().any(|j| {
+                j.link_id == origin.link_id
+                    && j.job_id == origin.job_id
+                    && j.content_hash == origin.content_hash
+                    && j.disposition == RemoteInboxDisposition::Accepted
+                    && j.reported_state == RemoteJobState::Settled
+            });
         if stopped {
             return Err(DelegationBlock::Denied(
                 "This remote job was stopped.".into(),
@@ -5216,6 +5232,28 @@ impl Host {
         self.check_remote_task_allowed_locked(&remote, task, mode, profiles, true, false, now())
     }
 
+    /// A person's message is on its way into a job that was stopped partway for it. If it never
+    /// arrives (Deck was closed, the connection dropped), the job ends when the wait is over.
+    pub(crate) fn wait_for_steer(self: &std::sync::Arc<Self>, task_id: &str, run_id: &str) {
+        {
+            let mut steered = self.personal_remote.steered_tasks.lock().unwrap_or_else(|p| p.into_inner());
+            let at = std::time::Instant::now();
+            steered.retain(|_, (_, until)| at < *until);
+            steered.insert(task_id.to_owned(), (run_id.to_owned(), at + STEER_WAIT));
+        }
+        if !matches!(self.assistant_tasks.get(task_id), Ok(Some(task)) if task.remote_origin.is_some()) {
+            return;
+        }
+        let host = std::sync::Arc::downgrade(self);
+        self.runtime().spawn(async move {
+            tokio::time::sleep(STEER_WAIT + std::time::Duration::from_millis(100)).await;
+            let Some(host) = host.upgrade() else { return };
+            if let Err(error) = host.personal_remote_process_inbox() {
+                eprintln!("Linked machine job status: {error}");
+            }
+        });
+    }
+
     /// Sync a remote-owned task's latest status, ids, and cost into `personal-remote-inbox-v1.json`.
     /// Calls `personal_remote_update_job_status` OUTSIDE `machine_lock`, and reports Settled once
     /// when no run is active.
@@ -5248,7 +5286,10 @@ impl Host {
                 .steered_tasks
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .contains(&task.id);
+                .get(&task.id)
+                .is_some_and(|(run_id, until)| {
+                    last_attempt.is_some_and(|a| a.run_id == *run_id) && std::time::Instant::now() < *until
+                });
         let ended = !active_run
             && matches!(
                 task.status,
@@ -5379,33 +5420,39 @@ impl Host {
                 .machine_lock
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            let Some(current) = self
-                .assistant_tasks
-                .get(&task.id)
-                .map_err(|e| e.to_string())?
-            else {
-                return Ok(false);
-            };
-            if current.status != TaskStatus::Queued || !current.attempts.is_empty() {
-                return Ok(false);
-            }
-            match self.assistant_tasks.demote_queued_remote_to_proposal(
-                &current.id,
-                current.revision,
-                &current.owner,
-                reason,
-            ) {
-                Ok(demoted) => demoted,
-                Err(error)
-                    if matches!(
-                        error.kind,
-                        crate::assistant_tasks::TaskErrorKind::StaleRevision
-                            | crate::assistant_tasks::TaskErrorKind::InvalidTransition
-                    ) =>
-                {
+            let mut tries = 0;
+            loop {
+                let Some(current) = self
+                    .assistant_tasks
+                    .get(&task.id)
+                    .map_err(|e| e.to_string())?
+                else {
+                    return Ok(false);
+                };
+                if current.status != TaskStatus::Queued || !current.attempts.is_empty() {
                     return Ok(false);
                 }
-                Err(error) => return Err(error.to_string()),
+                tries += 1;
+                match self.assistant_tasks.demote_queued_remote_to_proposal(
+                    &current.id,
+                    current.revision,
+                    &current.owner,
+                    reason,
+                ) {
+                    Ok(demoted) => break demoted,
+                    // Its start saved a note just now. Look again, it still waits.
+                    Err(error) if error.kind == crate::assistant_tasks::TaskErrorKind::StaleRevision && tries < 5 => {}
+                    Err(error)
+                        if matches!(
+                            error.kind,
+                            crate::assistant_tasks::TaskErrorKind::StaleRevision
+                                | crate::assistant_tasks::TaskErrorKind::InvalidTransition
+                        ) =>
+                    {
+                        return Ok(false);
+                    }
+                    Err(error) => return Err(error.to_string()),
+                }
             }
         };
         let _ = self.sync_remote_task_status_to_inbox(&demoted);
@@ -5452,6 +5499,7 @@ impl Host {
         self: &std::sync::Arc<Self>,
         now_ms: u64,
     ) -> Result<Vec<crate::assistant_tasks::AssistantTask>, String> {
+        self.finish_project_removals();
         let (stopped_pairs, accepted_pairs) = {
             let _guard = self
                 .personal_remote
@@ -5503,6 +5551,43 @@ impl Host {
             }
         }
         Ok(ready_queued)
+    }
+
+    /// Finish turning projects off where the permission was saved and the rest wasn't, because
+    /// the service ended or a save failed. Every pass tries again until nothing is left.
+    fn finish_project_removals(&self) {
+        let mut called_off = Vec::new();
+        let mut affected = BTreeSet::new();
+        let mut links = Vec::new();
+        let finished = (|| -> Result<(), String> {
+            let _guard = self.personal_remote.machine_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(allows) = self.store().personal_machine()? else { return Ok(()) };
+            let Some(inbox) = self.store().personal_remote_inbox()? else { return Ok(()) };
+            for allow in allows.allows.iter().filter(|allow| !allow.link_id.is_empty()) {
+                let left = inbox.jobs.iter().any(|j| {
+                    j.link_id == allow.link_id
+                        && !j.detached
+                        && j.disposition == RemoteInboxDisposition::Accepted
+                        && !j.reported_state.is_terminal()
+                        && !allow.projects.iter().any(|p| p.workspace_id == j.project.workspace_id && p.cwd == j.project.cwd)
+                });
+                if left {
+                    self.close_removed_projects_locked(allow, &mut called_off, &mut affected)?;
+                    links.push(allow.link_id.clone());
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = finished {
+            eprintln!("Linked machine project turned off: {error}");
+        }
+        self.stop_preparing(&called_off);
+        for workspace_id in affected {
+            self.assistant_changed(&workspace_id);
+        }
+        for link_id in links {
+            self.notify_machine_change(MachineChange::LocalInboxChanged { link_id });
+        }
     }
 
     fn cancel_or_signal_stopped_remote_task(
@@ -5735,7 +5820,9 @@ impl Host {
             else {
                 return Ok(None);
             };
-            if inbox.jobs[idx].disposition != RemoteInboxDisposition::Accepted {
+            if inbox.jobs[idx].disposition != RemoteInboxDisposition::Accepted
+                || inbox.jobs[idx].reported_state.is_terminal()
+            {
                 return Ok(None);
             }
             let alfred_paused = inbox.alfred_paused.get(link_id).copied().unwrap_or(false);
@@ -6189,7 +6276,7 @@ impl Host {
                 // Once the job has ended for Alfred, a later try here is this machine's own.
                 // One that ended before its first try has no attempt to report at all.
                 let ended = entry.reported_state.is_terminal();
-                let ended_at = entry.ended_at.filter(|_| ended);
+                let ended_problem = entry.ended_problem;
                 let reportable = if ended {
                     task.attempts
                         .iter()
@@ -6258,8 +6345,7 @@ impl Host {
                         .result_data
                         .as_ref()
                         .and_then(|d| d["startProblem"]["atMs"].as_u64());
-                    // One saved before the end was noted can't be told from a later try.
-                    if ended && ended_at.is_none_or(|ended| at.is_some_and(|at| at > ended)) {
+                    if ended && (ended_problem.is_none() || at != ended_problem) {
                         continue;
                     }
                     let receipt_id =
@@ -6442,7 +6528,12 @@ impl Host {
                     entry.disposition = RemoteInboxDisposition::Stopped;
                 }
                 if reported_state.is_terminal() {
-                    entry.ended_at = Some(now());
+                    entry.ended_problem = self
+                        .assistant_tasks
+                        .handoff_for_request(job_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|(_, task)| task.result_data?["startProblem"]["atMs"].as_u64());
                 }
                 if reported_state.is_terminal() && !entry.may_retry_start() {
                     entry.job = None;

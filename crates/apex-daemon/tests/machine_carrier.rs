@@ -1,6 +1,6 @@
 #![cfg(feature = "remote")]
 //! Real loopback tests for the daemon machine carrier and `Trust::Machine` transport.
-//! Every test runs strictly on `127.0.0.1` with temporary folders, `relay: None`, and
+//! Every test runs strictly on `127.0.0.1` with temporary folders, `direct only`, and
 //! short injected timings — never reaching the internet, VPS, Mac, or installed Apex Deck.
 
 use std::path::PathBuf;
@@ -769,6 +769,8 @@ async fn test_17_cut_connection_offline_after_20s_and_reconnect_accepts_once() {
 
     // Cut the carrier cleanly/abruptly without goodbye (drop/shutdown simulates sleep/sign-out).
     carrier.shutdown().await;
+    // It may have checked in again between the look above and the cut.
+    let seen = vps.daemon.host.machine_last_seen(&key.link_id).unwrap();
 
     // 20s later (injected timestamp, zero real sleep!): machine counts as offline.
     assert!(!vps

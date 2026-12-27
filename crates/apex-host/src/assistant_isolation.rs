@@ -529,7 +529,10 @@ pub async fn prepare(
     if *stop.borrow() {
         return Err(StartupNeedsYou::new("Task startup was cancelled."));
     }
-    let path = assistant_git::prepare_worktree(snapshot, task_id, data_dir)
+    #[cfg(test)]
+    crate::assistant_service::dispatch_step(data_dir, "ready");
+    let path = assistant_git::prepare_worktree(snapshot, task_id, data_dir, &registry, gate)
+        .await
         .map_err(StartupNeedsYou::new)?;
     let data_root = std::fs::canonicalize(data_dir).map_err(|e| {
         StartupNeedsYou::new(format!("Could not resolve isolated data folder: {e}"))

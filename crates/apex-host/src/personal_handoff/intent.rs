@@ -463,6 +463,68 @@ pub fn machine_pick(text: &str, machines: &[MachineCandidate]) -> MachineChoice 
     }
 }
 
+/// What "Windows" or "Mac" describes when it is about the work and not about where to do it.
+const SUBJECT: [&str; 12] = [
+    "build", "builds", "version", "installer", "app", "release", "test", "tests", "bug", "crash", "port", "support",
+];
+
+fn next_word(folded: &str, end: usize) -> String {
+    folded[end..]
+        .split(|c: char| !c.is_alphanumeric())
+        .find(|w| !w.is_empty())
+        .unwrap_or("")
+        .to_owned()
+}
+
+/// `text` says where NOT to work ("not on Studio Mac", "anywhere but the PC", "don't use this
+/// machine"), so the computer it names was never chosen.
+pub fn leaves_out_a_machine(text: &str, machines: &[MachineCandidate]) -> bool {
+    if machines.is_empty() {
+        return false;
+    }
+    let folded = fold(text);
+    let left_out = |start: usize| {
+        let clause = folded[..start].rsplit([',', '.', ';', ':', '!', '?', '\n']).next().unwrap_or("");
+        let mut words = clause
+            .split(|c: char| !(c.is_alphanumeric() || c == '\''))
+            .filter(|word| !word.is_empty())
+            .rev()
+            .skip_while(|word| {
+                matches!(
+                    *word,
+                    "on" | "in" | "at" | "to" | "the" | "my" | "your" | "use" | "using" | "run" | "running" | "start" | "put"
+                        | "do" | "pick" | "choose" | "it" | "this" | "that" | "them" | "anything" | "ever"
+                )
+            });
+        match words.next() {
+            Some("not" | "never" | "no" | "without" | "except" | "excluding" | "dont" | "don't" | "besides" | "than" | "avoid" | "skip" | "nor" | "neither") => true,
+            Some("but") => matches!(words.next(), Some("anywhere" | "everywhere" | "anything" | "everything" | "any" | "nothing" | "nowhere")),
+            _ => false,
+        }
+    };
+    let names = matched_machine_names(&folded, machines).into_iter().flat_map(|(_, spans)| spans);
+    let cues = ["windows", "pc", "mac", "macbook", "laptop"]
+        .iter()
+        .flat_map(|cue| phrase_spans(&folded, cue))
+        .filter(|(_, end)| !SUBJECT.contains(&next_word(&folded, *end).as_str()));
+    let here = ["this machine", "this server", "this computer", "this host", "here"].iter().flat_map(|cue| phrase_spans(&folded, cue));
+    names.chain(cues).chain(here).any(|(start, _)| left_out(start))
+}
+
+/// A question, or a sentence with a "not" anywhere in it, picks nothing.
+pub fn asks_or_denies(text: &str) -> bool {
+    let folded = fold(text);
+    folded.contains('?') || folded.split(|c: char| !(c.is_alphanumeric() || c == '\'')).any(denies)
+}
+
+fn denies(word: &str) -> bool {
+    matches!(
+        word,
+        "not" | "never" | "without" | "except" | "excluding" | "dont" | "but" | "anything" | "anywhere"
+            | "everything" | "everywhere" | "other" | "besides" | "than" | "neither" | "nor" | "avoid"
+    ) || word.ends_with("n't")
+}
+
 /// True when the only sign of a machine is a word like "Windows" that may just as well be
 /// about the work ("fix the Windows build", "the Mac version crashes") as about where to do it.
 pub fn machine_cue_is_loose(text: &str, machines: &[MachineCandidate]) -> bool {
@@ -470,19 +532,9 @@ pub fn machine_cue_is_loose(text: &str, machines: &[MachineCandidate]) -> bool {
     if !matched_machine_names(&folded, machines).is_empty() {
         return false;
     }
-    const SUBJECT: [&str; 12] = [
-        "build", "builds", "version", "installer", "app", "release", "test", "tests", "bug", "crash", "port", "support",
-    ];
-    let next_word = |end: usize| {
-        folded[end..]
-            .split(|c: char| !c.is_alphanumeric())
-            .find(|w| !w.is_empty())
-            .unwrap_or("")
-            .to_owned()
-    };
     ["windows", "pc", "mac", "macbook", "laptop"].iter().all(|cue| {
         phrase_spans(&folded, cue).into_iter().all(|(start, end)| {
-            let next = next_word(end);
+            let next = next_word(&folded, end);
             if folded[..start].ends_with("my ") && !SUBJECT.contains(&next.as_str()) {
                 return false;
             }
@@ -604,13 +656,7 @@ pub fn turns_down(text: &str, projects: &[Named]) -> bool {
         .filter(|word| !word.is_empty() && *word != "please")
         .collect();
     before.first().is_some_and(|word| matches!(*word, "stop" | "cancel" | "pause" | "skip"))
-        || before.iter().any(|word| {
-            matches!(
-                *word,
-                "not" | "never" | "without" | "except" | "excluding" | "dont" | "but" | "anything" | "anywhere"
-                    | "everything" | "everywhere" | "other" | "besides" | "than" | "neither" | "nor" | "avoid"
-            ) || word.ends_with("n't") || word.ends_with("n’t")
-        })
+        || before.iter().any(|word| denies(word))
 }
 
 /// Nothing in `text` but the names of projects and computers, and words that only choose one.
@@ -638,6 +684,7 @@ pub fn only_chooses(text: &str, projects: &[Named], machines: &[MachineCandidate
                     | "it's" | "its" | "that" | "that's" | "this" | "my" | "i" | "i'd" | "i'll" | "mean" | "meant" | "want" | "say"
                     | "let's" | "lets" | "yes" | "yeah" | "yep" | "ok" | "okay" | "sure" | "thanks" | "machine" | "computer"
                     | "pc" | "mac" | "macbook" | "laptop" | "desktop" | "windows" | "linux" | "s" | "should" | "be"
+                    | "here" | "local" | "locally" | "server" | "host"
             )
         })
 }
@@ -702,6 +749,34 @@ mod tests {
         for text in ["anything but Helius", "Helius?", "why Helius", "Helius is broken", "no Helius", "leave Atlas out of it"] {
             assert!(!only_chooses(text, &projects, &machines), "{text}");
         }
+    }
+
+    #[test]
+    fn a_computer_named_after_a_not_was_not_chosen() {
+        let machines = [
+            MachineCandidate { host_id: "m".into(), name: "Studio Mac".into(), os: Some("macos".into()) },
+            MachineCandidate { host_id: "w".into(), name: "Tower".into(), os: Some("windows".into()) },
+        ];
+        for text in [
+            "Not on Studio Mac", "not on Studio Mac.", "Don’t use the PC", "anywhere but Tower", "anything but the Mac", "never on my laptop",
+            "not this machine", "not here", "Helius, not on Studio Mac", "Have Coder fix the tests in Helius, but not on Tower", "any computer other than the Mac",
+        ] {
+            assert!(leaves_out_a_machine(text, &machines), "{text}");
+        }
+        for text in [
+            "Studio Mac", "on the PC", "this machine", "Don't touch the tests, fix the build on Tower", "Fix the login in Helius, but on my Mac",
+            "Fix what doesn't work on my Mac", "not the Windows build, the Linux one", "no, Studio Mac",
+        ] {
+            assert!(!leaves_out_a_machine(text, &machines), "{text}");
+        }
+        assert!(!leaves_out_a_machine("not on Studio Mac", &[]));
+        for text in ["Studio Mac", "On Studio Mac please", "the PC", "here", "locally", "this server", "use my laptop"] {
+            assert!(only_chooses(text, &[], &machines), "{text}");
+        }
+        for text in ["Studio Mac is asleep", "why Studio Mac", "is Studio Mac on?", "Tower keeps crashing"] {
+            assert!(!only_chooses(text, &[], &machines), "{text}");
+        }
+        assert!(asks_or_denies("is the Mac faster?") && asks_or_denies("it isn’t on the Mac") && !asks_or_denies("use Coder on the Mac"));
     }
 
     fn agents() -> Vec<Named> {

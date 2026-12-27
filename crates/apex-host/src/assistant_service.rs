@@ -1105,6 +1105,8 @@ impl Host {
             .begin_delegated_attempt(&task, owner)
             .map_err(|e| e.to_string())?;
         run.began.store(true, Ordering::SeqCst);
+        #[cfg(test)]
+        dispatch_step(self.data_dir(), "claimed");
         self.assistant_moved_starts.lock().unwrap().remove(&task.id);
         *self.handle(&child_id)?.task_run_id.lock().unwrap() = Some(run_id.clone());
         // The source thread gets one short line, on the first attempt. It is
@@ -1354,6 +1356,8 @@ impl Host {
             .begin_delegated_attempt(&task, owner)
             .map_err(|e| e.to_string())?;
         run.began.store(true, Ordering::SeqCst);
+        #[cfg(test)]
+        dispatch_step(self.data_dir(), "claimed");
         self.assistant_moved_starts.lock().unwrap().remove(&task.id);
         *self.handle(&child_id)?.task_run_id.lock().unwrap() = Some(run_id.clone());
         // The source thread gets one short line, on the first attempt. It is
@@ -2037,8 +2041,6 @@ impl Host {
             }
         };
         if let Some(journal) = journal { journal.forget(); }
-        // A Stop that came before the worker had its turn ends that turn too.
-        if run.stop.load(Ordering::SeqCst) { handle.runtime.stop(None); }
         self.assistant_changed(&task.owner.workspace_id);
         if let Some(mut data) = next.result_data.clone() {
             data["queuedNotes"] = json!([]);
@@ -3655,6 +3657,9 @@ fn spawn_task_attempt(project_data: &std::path::Path,
     run: Arc<AssistantRun>,
     isolated_permit: Option<crate::assistant_isolation::IsolatedPermit>,
 ) {
+    // A Stop that came before the worker had its turn ends that turn too. One from here on
+    // finds the turn.
+    if run.stop.load(Ordering::SeqCst) { handle.runtime.stop(None); }
     let maintenance = host.maintenance.enter().expect("dispatch operation owns admission");
     let host_for_task = Arc::clone(&host);
     let project_data = project_data.to_path_buf();
@@ -3775,7 +3780,7 @@ fn spawn_task_attempt(project_data: &std::path::Path,
                 crate::assistant_watchdog::RESTARTED_RESULT
             }.into())
         } else if status == TaskStatus::Interrupted && !run.manual_pause.load(Ordering::SeqCst) {
-            host_for_task.personal_remote.steered_tasks.lock().unwrap_or_else(|p| p.into_inner()).insert(task_id.clone());
+            host_for_task.wait_for_steer(&task_id, &run_id);
             Some(STEERED_RESULT.into())
         } else if status == TaskStatus::Interrupted {
             Some("Stopped safely for pause. This adapter cannot checkpoint; Resume then Retry starts a new attempt and retains the previous work.".into())

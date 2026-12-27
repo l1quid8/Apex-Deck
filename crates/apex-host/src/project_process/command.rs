@@ -57,6 +57,7 @@ impl ProjectCommand {
         if let Ok(real) = folder.canonicalize() { if inside(&real) { out.writable.push(real); } }
         out
     }
+    pub fn into_async(self) -> ProjectAsyncCommand { ProjectAsyncCommand::new(self) }
     fn config(&mut self) -> &mut Command { self.command.as_mut().expect("project command already executed") }
     pub fn arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self { self.config().arg(arg); self }
     pub fn args<I, S>(&mut self, args: I) -> &mut Self where I: IntoIterator<Item=S>, S: AsRef<OsStr> { self.config().args(args); self }

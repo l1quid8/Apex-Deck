@@ -483,17 +483,24 @@ impl crate::Host {
                     link_id.as_deref().filter(|_| replaced.is_empty()),
                     now(),
                 );
+                // The same link sent twice keeps what that machine told: it sends its projects
+                // again only when they change.
+                let same = assistant
+                    .machines
+                    .iter()
+                    .find(|m| m.host_id == host_id && m.link_id.is_some() && m.link_id == link_id && replaced.is_empty())
+                    .cloned();
                 assistant.machines.retain(|m| m.host_id != host_id);
                 assistant.machines.push(MachineLink {
                     host_id: host_id.to_owned(),
                     name: name.to_owned(),
                     folder: folder.to_owned(),
-                    last_seen: None,
+                    last_seen: same.as_ref().and_then(|m| m.last_seen),
                     link_id,
                     carrier_id,
                     os,
                     confined_epoch,
-                    projects: Vec::new(),
+                    projects: same.map(|m| m.projects).unwrap_or_default(),
                     threads_capable,
                 });
                 if *assistant != before {

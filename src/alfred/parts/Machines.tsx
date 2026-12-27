@@ -299,6 +299,13 @@ export default function Machines() {
     void enqueue(async () => {
       if (ownerNow.current !== mine) return;
       try {
+        // Linking replaces whatever link is there, so a window left open from before another one
+        // linked must not put its older choices over the newer ones.
+        const saved = await readAllow();
+        if (ownerNow.current !== mine) return;
+        if ((saved?.linkId ?? "") !== (savedAllowRef.current?.linkId ?? "")) {
+          throw new Error("It was linked in another window. Check the settings and try again.");
+        }
         const linkId = await laneNow.current.linkThisMachineForThreads!(folder);
         if (ownerNow.current !== mine) return;
         const updated = await localBackend.call<MachineAllow>("personal_remote_projects_set", {
