@@ -27,6 +27,7 @@ import { curateNotice, failedNotice, undoNotice } from "../curationNotes";
 import { exportFileName, exportJson, exportMarkdown, type ThreadExport } from "../exportThread";
 import { shareThreadFile } from "./threadShare";
 import { EMPTY_FEEDBACK_NOTICE, FEEDBACK_NOTICE_MS, expireFeedbackNotice, nextFeedbackNotice, type FeedbackNotice } from "./feedbackNotice";
+import { alfredComputers } from "./alfredComputers";
 import { discardAlfredTextDraftsForMachine, moveAlfredDraftMachine, rememberAlfredDraftHost } from "./alfredTextDraft";
 import { createPhoneVoice, type PhoneVoice } from './phoneVoice.ts';
 import { setMachineReader } from '../voice/coordinator.ts';
@@ -1307,13 +1308,20 @@ export function PhoneApp() {
   // Mac's id for the same daemon, so its projects show under it and no
   // leftover "Not paired" heading stays. The same change as editing the id.
   // Alfred drafts are filed under the Host's verified id; note it while it is known.
+  // Remember each live PhoneHost's verified daemon hostId so linked assistant
+  // machines stay matched to their paired entry while briefly offline.
+  const knownHostIds = useRef(new WeakMap<PhoneHost, string>());
   useEffect(() => {
     for (const host of hosts) {
       const status = host.connection.get().status;
-      if (status.kind === "connected" && status.hostId) rememberAlfredDraftHost(host.machine.id, status.hostId);
+      if (status.kind === "connected" && status.hostId) {
+        knownHostIds.current.set(host, status.hostId);
+        rememberAlfredDraftHost(host.machine.id, status.hostId);
+      }
     }
   }, [hosts, tick]);
-  const macHostIdsKey = JSON.stringify(readHostIds(session?.hostIds));
+  const macHostIds = useMemo(() => readHostIds(session?.hostIds), [session?.hostIds]);
+  const macHostIdsKey = JSON.stringify(macHostIds);
   useEffect(() => {
     const macIds = JSON.parse(macHostIdsKey) as Record<string, string>;
     if (!Object.keys(macIds).length) return;
@@ -4555,13 +4563,32 @@ export function PhoneApp() {
               thinkingIndicator={thinkingIndicator}
               onAlfredThread={openAlfredThread} onAlfredSettings={openAlfredEditor}
               phone phoneTab phoneCovered={covered} phoneVoiceBusy={Boolean(activeCall)} key={personal?.draftKey ?? 'legacy'} draftKey={personal?.draftKey} assistantAvatar={alfredAvatar}
-              alfredAvatarActions={{ modern: !!personal?.home, computers: links.map(link => {
-                const assistant = personal?.assistant;
-                const status = phoneHost(link.id)?.connection.get().status;
-                const folders = link.id === alfredHostRoute ? assistant?.allowedFolders
-                  : status?.kind === "connected" ? assistant?.machines?.filter(machine => machine.hostId === status.hostId).map(machine => machine.folder) : undefined;
-                return { ...link, folders };
-              }), homeRouteId: alfredHostRoute || undefined, startsOnAlfred, onToggleStartScreen: toggleAlfredStartScreen, onEdit: openAlfredEditor }}
+              alfredAvatarActions={{
+                modern: !!personal?.home,
+                computers: alfredComputers({
+                  paired: links.map(link => {
+                    const host = phoneHost(link.id);
+                    const status = host?.connection.get().status;
+                    return {
+                      id: link.id,
+                      name: link.name,
+                      status: link.status,
+                      connectedHostId: status?.kind === "connected" ? status.hostId : undefined,
+                      knownHostId: (host ? knownHostIds.current.get(host) : undefined) ?? macHostIds[link.id],
+                    };
+                  }),
+                  homeRouteId: alfredHostRoute || undefined,
+                  assistantHostId: personal?.assistant?.hostId,
+                  assistantHostName: personal?.hostName,
+                  assistantOffline: personal?.offline,
+                  linkedMachines: personal?.assistant?.machines,
+                }),
+                homeRouteId: alfredHostRoute || undefined,
+                showHostName: links.length > 1,
+                startsOnAlfred,
+                onToggleStartScreen: toggleAlfredStartScreen,
+                onEdit: openAlfredEditor,
+              }}
               subscribeToAssistantSteps={alfredBackend?.onAssistantStream} phoneAssistantBackend={alfredBackend}
               phoneCall={alfredCall && alfredHost && alfredHostRoute ? {
                 ...alfredCallSlot,
