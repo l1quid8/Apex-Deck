@@ -113,7 +113,7 @@ export class PersonalAssistantsCollection {
     const key = JSON.stringify([
       this.selected, this.shared, this.pendingNotification, this.localHostId, this.outbox.revision,
       [...this.hosts.values()].map(h => [h.routeHostId, h.hostId, h.name, h.state, h.problem]),
-      [...this.rows.values()].map(row => [row.epoch, row.assistant.revision,
+      [...this.rows.values()].map(row => [row.epoch, row.delivery, row.assistant.revision,
         row.assistant.taskLifecycleSnapshotRevision, this.offline(row)]),
     ]);
     if (poll && key === this.published) return;
@@ -124,15 +124,27 @@ export class PersonalAssistantsCollection {
     try { saveSharedOwner(null, this.options.deviceStorage); } catch {}
     this.shared = null;
   }
+  private sharedOwner(row: Row): SharedOwner {
+    const event = row.assistant.counters?.event;
+    return {
+      ref: { ...row.ref }, routeId: row.routeHostId, name: row.assistant.name,
+      hostName: this.hosts.get(row.routeHostId)?.name ?? row.routeHostId,
+      ...(row.delivery && !this.sendProblem(row) && event != null && Number.isSafeInteger(event) && event >= 0
+        ? { queueAfterEvent: event } : {}),
+    };
+  }
   private choose() {
     if (this.shared) {
       const pinned = this.rows.get(assistantIdentityKey(this.shared.ref));
       if (pinned?.assistant.archivedAt != null) this.clearShared();
       else if (pinned && !this.offline(pinned)) {
-        const name = pinned.assistant.name, hostName = this.hosts.get(pinned.routeHostId)?.name ?? pinned.routeHostId;
-        if (this.shared.routeId !== pinned.routeHostId || this.shared.name !== name || this.shared.hostName !== hostName) {
-          this.shared = { ref: { ...pinned.ref }, name, hostName, routeId: pinned.routeHostId };
-          try { saveSharedOwner(this.shared, this.options.deviceStorage); } catch {}
+        const next = this.sharedOwner(pinned);
+        if (this.shared.routeId !== next.routeId || this.shared.name !== next.name || this.shared.hostName !== next.hostName
+          || this.shared.queueAfterEvent !== next.queueAfterEvent) {
+          this.shared = next;
+          try {
+            if (sameAssistant(loadSharedOwner(this.options.deviceStorage)?.ref, next.ref)) saveSharedOwner(next, this.options.deviceStorage);
+          } catch {}
         }
       }
     }
@@ -198,6 +210,26 @@ export class PersonalAssistantsCollection {
     } catch { return true; }
   }
   private summary(row:Row):PersonalAssistantSummary { return {ref:{...row.ref},name:row.assistant.name,legacy:row.assistant.legacy,look:row.assistant.look,revision:row.assistant.revision,archivedAt:row.assistant.archivedAt,hostName:this.hosts.get(row.routeHostId)?.name??row.routeHostId,offline:this.offline(row),paused:!!row.assistant.paused,personalTasks:row.assistant.tasks,taskManagerTodos:row.assistant.taskManagerTodos,schedules:row.assistant.schedules,projects:row.assistant.projects??[],onThisMac:this.options.hosts.some(h=>h.id===row.routeHostId&&!h.remote),events:row.assistant.events??[],lastSeen:row.lastSeen}; }
+  private offlineTarget(owner: SharedOwner) {
+    const { ref, routeId } = owner;
+    if (this.stopped || !sameAssistant(this.selected, ref) || !sameAssistant(this.shared?.ref, ref)
+      || this.shared?.routeId !== routeId || this.rows.has(assistantIdentityKey(ref))
+      || this.hosts.get(routeId)?.state !== "offline" || this.accessProblem(this.options.hosts.find(h => h.id === routeId))) return false;
+    try { return this.options.offlineHost(routeId); }
+    catch { return false; }
+  }
+  private queueOffline(owner: SharedOwner, text: string) {
+    const saved = loadSharedOwner(this.options.deviceStorage);
+    if (!saved || !sameAssistant(saved.ref, owner.ref) || saved.routeId !== owner.routeId
+      || saved.queueAfterEvent === undefined || !this.offlineTarget(owner))
+      throw new Error("This conversation changed. Reopen it before queuing a message.");
+    if (!text.trim()) throw new Error("Enter a message first.");
+    this.outbox.add(saved.routeId, {
+      expectedHostId: saved.ref.hostId, assistantId: saved.ref.assistantId, afterEvent: saved.queueAfterEvent,
+      requestId: requestId(this.options.device ?? "mac"), text,
+    });
+    this.emit();
+  }
   snapshot = () => {
     const assistants = [...this.rows.values()].filter(row => row.assistant.archivedAt == null).map(row => this.summary(row));
     const shared = this.shared && { ...this.shared, ref: { ...this.shared.ref } };
@@ -209,6 +241,8 @@ export class PersonalAssistantsCollection {
     }
     return {
       assistants, shared, roster, sharedDelivery: shared ? this.deliveryControls(shared.ref) : undefined,
+      queueOffline: shared?.queueAfterEvent !== undefined && this.offlineTarget(shared)
+        ? (text: string) => this.queueOffline(shared, text) : undefined,
       archivedAssistants: [...this.rows.values()].filter(row => row.assistant.archivedAt != null).map(row => this.summary(row)),
       selected: this.selected ? { ...this.selected } : null,
       hosts: [...this.hosts.values()],
@@ -358,17 +392,25 @@ export class PersonalAssistantsCollection {
       discard: id => change(id, "discard"),
     };
   }
-  private sendProblem(routeId: string) {
-    const host = this.options.hosts.find(entry => entry.id === routeId);
+  private accessProblem(host: PersonalAssistantsOptions["hosts"][number] | undefined) {
     if (!host) return "This machine is no longer available.";
     if (host.tier === "read_only") return "This paired device has read-only access. Sending requires chat access.";
     if (host.remote && host.transport !== "paired" && host.ssh)
       return "Pair this machine to send Alfred messages. An SSH connection only supports reading this chat.";
   }
+  private sendProblem(row: Row) {
+    const host = this.options.hosts.find(entry => entry.id === row.routeHostId);
+    const access = this.accessProblem(host);
+    if (access) return access;
+    if (host?.remote && host.transport === "paired" && this.options.device !== "phone" &&
+        (!row.delivery || !row.assistant.counters || (!this.offline(row) && !row.route.supports?.(DELIVERY_CAPABILITY))))
+      return "Update Deck on the paired machine to send Alfred messages from this computer.";
+  }
   private deliver(ref: AssistantRef) {
     void this.outbox.deliver(ref, () => {
       const bound = this.captured(ref);
-      if (this.stopped || !bound || this.offline(bound.row) || this.sendProblem(bound.row.routeHostId)) return;
+      if (this.stopped || !bound || this.offline(bound.row)) return;
+      if (this.accessProblem(this.options.hosts.find(host => host.id === bound.row.routeHostId))) return;
       return {
         afterEvent: bound.row.assistant.counters?.event,
         supported: bound.route.supports?.(DELIVERY_CAPABILITY) === true,
@@ -411,7 +453,7 @@ export class PersonalAssistantsCollection {
     const bound = this.captured(ref); if (!bound) return null;
     const { key, row, route, need, after, afterResult, epoch } = bound;
     const request = () => requestId(this.options.device ?? "mac");
-    const sendProblem = this.sendProblem(row.routeHostId);
+    const sendProblem = this.sendProblem(row);
     const call = <T,>(...request: HostCommandArgs): Promise<T> => { need(); return route.call<T>(...request); };
     const attachment = async (work: () => Promise<string>) => { need(); const result = await work(); if (this.rows.get(key)?.epoch !== epoch) throw new Error("The attachment's assistant was removed while saving."); return result; };
     const expectedMemoryRevision = row.assistant.revision;
@@ -460,13 +502,15 @@ export class PersonalAssistantsCollection {
       currentThread: permittedThread && currentThread ? {...currentThread,project:currentThread.project && {...currentThread.project}} : undefined,
       shared: route.supports?.("alfred_home_v1") ? {
         enabled: sameAssistant(row.ref, this.shared?.ref),
+        blockedReason: sendProblem,
         set: enabled => {
           if (!enabled) return this.unshare(row.ref);
           need();
           if (!route.supports?.("alfred_home_v1")) throw new Error("Update Deck on this machine first.");
           const current = this.rows.get(key)!;
-          const shared = { ref: { ...current.ref }, name: current.assistant.name, routeId: current.routeHostId,
-            hostName: this.hosts.get(current.routeHostId)?.name ?? current.routeHostId };
+          const problem = this.sendProblem(current);
+          if (problem) throw new Error(problem);
+          const shared = this.sharedOwner(current);
           saveSharedOwner(shared, this.options.deviceStorage);
           this.shared = shared;
           this.select(current.ref);
@@ -475,26 +519,25 @@ export class PersonalAssistantsCollection {
       name: row.assistant.name, assistant: row.assistant, hostName: this.hosts.get(row.routeHostId)?.name ?? row.routeHostId, offline: this.offline(row), problem: this.hosts.get(row.routeHostId)?.problem,
       designRoute: route.supports?.("design_context_v1") && route.supports?.("assistant_live_context_v1") ? row.routeHostId : undefined,
       delivery: this.deliveryControls(row.ref),
-      queueMessage: sendProblem || !row.delivery || !row.assistant.counters ? undefined : async (text, design, batchIds) => {
-        const requestId = request();
+      queueMessage: sendProblem || !row.delivery || !row.assistant.counters ? undefined : async (text, design, batchIds, requestId = request()) => {
         const afterEvent = row.assistant.counters!.event;
         const context = await sendContext(design);
         const current = this.rows.get(key);
         if (this.stopped) throw new Error("Reopen this conversation before sending.");
         if (current?.epoch !== epoch || current.assistant.archivedAt != null || current.route !== route
-          || !current.delivery || this.sendProblem(row.routeHostId)
+          || !current.delivery || this.sendProblem(current)
           || this.options.hostBackend(row.routeHostId) !== route) {
           throw new Error("This assistant changed. Reopen the original conversation before sending.");
         }
         const status = route.host?.connection.get().status;
         if (status?.kind === "connected" && status.hostId !== row.ref.hostId) throw new Error("Reconnect to the original machine before sending.");
-        this.outbox.add(row.routeHostId, { expectedHostId: row.ref.hostId, assistantId: row.ref.assistantId,
+        const added = this.outbox.add(row.routeHostId, { expectedHostId: row.ref.hostId, assistantId: row.ref.assistantId,
           afterEvent, requestId, text, ...context }, batchIds);
         this.emit();
-        this.deliver(row.ref);
+        if (added) this.deliver(row.ref);
       },
       send: async (text, design) => {
-        const problem = this.sendProblem(row.routeHostId);
+        const problem = this.sendProblem(this.rows.get(key) ?? row);
         if (problem) throw new Error(problem);
         await after("personal_send", { requestId: request(), text, ...await sendContext(design) });
       },

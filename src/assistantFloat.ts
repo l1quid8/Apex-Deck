@@ -4,6 +4,7 @@
 import { assistantAppearance, type AssistantRef } from "./assistantIdentity.ts";
 import type { PersonalLane } from "./personalAssistant.ts";
 import { retainedConversationMessages } from './assistantConversation.ts';
+import { deliveryLabels } from "./alfred/delivery.ts";
 
 const SHOWN_MESSAGES = 60;
 const LIVE_CALL = new Set(["warming", "listening", "hearing", "waiting", "thinking", "speaking"]);
@@ -26,9 +27,13 @@ export function createAssistantFloatDragGuard(now = () => performance.now()) {
 export type AssistantFloatLine = { id: string; role: string; text: string; approval: boolean; problem?: boolean };
 export type AssistantFloatState = {
   name: string;
+  hostName?: string;
   ref: AssistantRef;
   look?: { seed: string; color: string };
   offline: boolean;
+  canQueue?: boolean;
+  pendingLabel?: string;
+  receipt?: { requestId: string; saved: boolean };
   paused: boolean;
   lines: AssistantFloatLine[];
   draft: string;
@@ -70,14 +75,21 @@ export function assistantFloatLines(lane: PersonalLane): AssistantFloatLine[] {
     .map(({ id, role, text, kind, taskProblem }) => ({ id, role, text, approval: kind === "approval", ...(taskProblem ? { problem: true } : {}) }));
 }
 
-export function assistantFloatState(input: { lane: PersonalLane; ref: AssistantRef; draft: string; error: string; alwaysOnTop: boolean; voice: { status: string; muted: boolean; startedAt?: number; scope?: { hostId: string; roomId: string } } }): AssistantFloatState {
+export function assistantFloatState(input: { lane: PersonalLane | null; ref: AssistantRef; draft: string; error: string; alwaysOnTop: boolean; voice: { status: string; muted: boolean; startedAt?: number; scope?: { hostId: string; roomId: string } } }): AssistantFloatState {
   const { lane, ref, draft, error, alwaysOnTop, voice } = input;
   const ours = voice.scope?.hostId === ref.hostId && voice.scope?.roomId === assistantCallRoom(ref) && LIVE_CALL.has(voice.status);
+  const call = ours ? { muted: voice.muted, startedAt: voice.startedAt } : null;
+  if (!lane) return {
+    name: "Assistant", ref, draft, alwaysOnTop, offline: true, paused: false, call, lines: [],
+    error: "This assistant is unavailable. Reopen it in Deck.",
+  };
+  const pending = lane.delivery?.pending[0];
   const look=assistantAppearance(ref,lane.assistant?.look);
   return {
-    name: lane.name, ref, look: {seed:look.seed,color:look.color},
+    name: lane.name, ...(lane.routeHostId && lane.routeHostId !== "local" ? {hostName: lane.hostName?.trim() || "Paired machine"} : {}), ref, look: {seed:look.seed,color:look.color},
+    canQueue: !!lane.queueMessage, pendingLabel: pending && deliveryLabels[pending.state],
     offline: lane.offline, paused: !!lane.assistant?.paused, lines: assistantFloatLines(lane), draft, error, alwaysOnTop,
-    call: ours ? { muted: voice.muted, startedAt: voice.startedAt } : null,
+    call,
     ...(lane.currentThread?{currentThread:{id:lane.currentThread.id,title:lane.currentThread.title}}:{}),
   };
 }
@@ -89,7 +101,7 @@ export function validFloatAction(action: unknown): action is AssistantFloatActio
   if (!a || typeof a !== "object") return false;
   switch (a.type) {
     case "assistant-draft": return typeof a.text === "string" && a.text.length <= 100_000;
-    case "assistant-send": return typeof a.text === "string" && !!a.text.trim() && a.text.length <= 100_000 && /^[A-Za-z0-9_:-]{1,128}$/.test(a.requestId);
+    case "assistant-send": return typeof a.text === "string" && !!a.text.trim() && a.text.length <= 100_000 && typeof a.requestId === "string" && /^[A-Za-z0-9_:-]{1,128}$/.test(a.requestId);
     case "assistant-mute": return typeof a.muted === "boolean";
     case "assistant-pin": return typeof a.on === "boolean";
     case "assistant-present": return ['pill', 'threads', 'chat', 'minimized'].includes(a.presentation);

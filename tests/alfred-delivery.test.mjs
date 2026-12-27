@@ -65,6 +65,117 @@ async function setup() {
   return {storage, calls, a, b, options, routes, reopen, collection, lane:()=>collection.lane(ref('one'))};
 }
 
+test('the float keeps its original request identity and cannot replace an unconfirmed message',async()=>{
+  const f = await setup();
+  f.a.fail = 'before';
+  const send = text => f.lane().queueMessage(text,undefined,undefined,'mac:float-1');
+  await send('One');
+  await tick();
+  const [item] = f.storage.queued();
+  assert.equal(item.envelope.requestId,'mac:float-1');
+  assert.equal(item.state,'unconfirmed');
+  f.a.record.revision++;
+  f.a.record.counters.event++;
+  f.a.host.connection.setStatus({kind:'reconnecting'});
+  await send('One');
+  assert.deepEqual(f.storage.queued(),[item]);
+  await assert.rejects(send('Another'),/different message/);
+  f.options.viewContext = hostId => ({hostId,focusedThreadId:'new',openThreadIds:['new']});
+  await send('One');
+  assert.deepEqual(f.storage.queued(),[item]);
+  assert.equal(f.calls.length,1);
+});
+
+test('a pinned laptop can receive a text queued on a cold phone only after verified reconnect',async()=>{
+  const f = await setup();
+  f.lane().shared.set(true);
+  f.a.host.connection.setStatus({kind:'reconnecting'});
+  const offline=f.reopen();
+  await offline.refresh();
+  const cold=offline.snapshot();
+  assert.equal(offline.lane(ref('one')),null);
+  assert.deepEqual(cold.selected,ref('one'));
+  cold.queueOffline('When you wake up');
+  const [saved]=f.storage.queued();
+  assert.deepEqual(saved.envelope,{assistantId:'a',expectedHostId:'one',afterEvent:5,requestId:saved.envelope.requestId,text:'When you wake up'});
+  assert.match(saved.envelope.requestId,/^phone:/);
+  assert.deepEqual(f.calls,[]);
+  const second=f.reopen();
+  await second.refresh();
+  assert.equal(second.snapshot().sharedDelivery.pending[0].state,'queued');
+  second.select(ref('two'));
+  assert.equal(second.lane(ref('two')).delivery.pending.length,0);
+  f.a.host.connection.setStatus({kind:'connected',hostId:'one'});
+  await second.refresh();
+  await tick();
+  assert.equal(second.snapshot().queueOffline,undefined);
+  assert.deepEqual(f.calls,[['one','personal_send_checked',saved.envelope]]);
+  assert.equal(f.storage.queued().length,0);
+  await second.refresh();
+  assert.equal(f.calls.length,1);
+});
+
+test('a reopened desktop submits cold text once in order after a long gap without changing attempted messages',async()=>{
+  const f = await setup();
+  f.options.device = 'mac';
+  f.options.hosts[0].transport = 'paired';
+  f.lane().shared.set(true);
+  f.a.host.connection.setStatus({kind:'reconnecting'});
+  const cold = f.reopen();
+  await cold.refresh();
+  const {queueOffline} = cold.snapshot();
+  queueOffline('First');
+  queueOffline('Second');
+  const ids = f.storage.queued().map(row => row.envelope.requestId);
+  assert.equal(new Set(ids).size,2);
+  ids.forEach(id=>assert.match(id,/^mac:/));
+  f.a.record.revision++;
+  f.a.record.counters.event=602;
+  f.a.host.connection.setStatus({kind:'connected',hostId:'one'});
+  const resumed = f.reopen();
+  await resumed.refresh();
+  await tick();
+  await resumed.refresh();
+  assert.deepEqual(f.calls.map(([,,args])=>[args.requestId,args.text,args.afterEvent]),[[ids[0],'First',602],[ids[1],'Second',603]]);
+  assert.deepEqual(f.storage.queued(),[]);
+});
+
+test('offline composition never submits to a renamed route, a removed pin or an older host',async()=>{
+  const f=await setup();
+  f.lane().shared.set(true);
+  f.a.host.connection.setStatus({kind:'reconnecting'});
+  const cold=f.reopen();
+  await cold.refresh();
+  const queue=cold.snapshot().queueOffline;
+  assert.equal(typeof queue,'function');
+  assert.throws(()=>queue('   '),/Enter a message/);
+  cold.select(ref('two'));
+  assert.throws(()=>queue('Changed selection'));
+  cold.select(ref('one'));
+  const host=f.options.hosts[0];
+  host.tier='read_only';
+  assert.equal(cold.snapshot().queueOffline,undefined);
+  assert.throws(()=>queue('No access'));
+  host.tier='chat';
+  f.a.host.connection.setStatus({kind:'connected',hostId:'other-owner'});
+  assert.throws(()=>queue('Changed host'));
+  f.a.host.connection.setStatus({kind:'reconnecting'});
+  f.collection.unshare(ref('one'));
+  assert.throws(()=>queue('Removed in another window'));
+  cold.unshare(ref('one'));
+  assert.throws(()=>queue('No pin'));
+  f.a.host.connection.setStatus({kind:'connected',hostId:'one'});
+  f.a.checked=false;
+  await f.collection.refresh();
+  f.lane().shared.set(true);
+  f.a.host.connection.setStatus({kind:'reconnecting'});
+  const legacy=f.reopen();
+  await legacy.refresh();
+  assert.equal(legacy.snapshot().queueOffline,undefined);
+  assert.deepEqual(f.storage.queued(),[]);
+  assert.deepEqual(f.calls,[]);
+});
+
 test('the outbox reconciles a lost acknowledgment across a cold restart without resubmitting',async()=>{
   const f = await setup();
   f.a.fail = 'after';
@@ -241,6 +352,58 @@ test('paired link replacement waits for confirmation and an SSH lane keeps its d
   assert.deepEqual(f.calls[0],f.calls[1]);
 });
 
+test('a pending message waits for chat access and never falls back on a paired Mac',async()=>{
+  const f = await setup();
+  const host = f.options.hosts[0];
+  f.options.device = 'mac';
+  host.transport = 'paired';
+  f.a.host.connection.setStatus({kind:'reconnecting'});
+  await f.lane().queueMessage('Wait for chat access');
+  host.tier = 'read_only';
+  f.a.host.connection.setStatus({kind:'connected',hostId:'one'});
+  await f.collection.refresh();
+  assert.equal(f.lane().delivery.pending[0].state,'queued');
+  f.a.checked = false;
+  await f.collection.refresh();
+  assert.equal(f.lane().delivery.pending[0].state,'queued');
+  host.tier = 'chat';
+  await f.collection.refresh();
+  assert.equal(f.lane().delivery.pending[0].state,'review');
+  assert.deepEqual(f.calls,[]);
+});
+
+test('choosing a default checks the current sending route and always allows removing a pin',async()=>{
+  const f = await setup();
+  const host = f.options.hosts[0];
+  const original = f.lane().shared;
+  host.tier = 'read_only';
+  assert.match(f.lane().shared.blockedReason,/chat access/i);
+  assert.throws(()=>original.set(true),/chat access/i);
+  assert.equal(f.reopen().snapshot().shared,null);
+  host.tier = 'chat';
+  f.options.device = 'mac';
+  host.ssh = 'server';
+  assert.match(f.lane().shared.blockedReason,/SSH/);
+  assert.throws(()=>original.set(true),/SSH/);
+  delete host.ssh;
+  host.transport = 'paired';
+  f.a.checked = false;
+  assert.throws(()=>original.set(true),/update/i,'a new welcome supersedes the old list');
+  await f.collection.refresh();
+  assert.match(f.lane().shared.blockedReason,/update/i);
+  assert.throws(()=>original.set(true),/update/i);
+  await assert.rejects(f.lane().send('Not accepted'),/update/i);
+  assert.equal(f.calls.length,0);
+  f.options.device = 'phone';
+  assert.equal(f.lane().shared.blockedReason,undefined);
+  f.lane().shared.set(true);
+  host.tier = 'read_only';
+  assert.equal(f.lane().shared.enabled,true);
+  f.lane().shared.set(false);
+  assert.equal(f.reopen().snapshot().shared,null);
+  assert.equal(f.calls.length,0);
+});
+
 test('wrong context for the same text and request id cannot confirm a lost reply',async()=>{
   const f = await setup();
   f.a.fail = 'after';
@@ -325,6 +488,7 @@ test('an accepted phone share is never returned as unsent after a storage cleanu
   await tick();
   const [copy] = f.lane().delivery.pending;
   assert.match(copy.problem,/Accepted/);
+  assert.equal(copy.shareOnRemove, 'accepted');
   f.storage.setItem = save;
   f.storage.removeItem = remove;
   f.lane().delivery.discard(copy.id);
@@ -393,4 +557,58 @@ test('removing an in-flight route does not return an accepted share to the phone
   assert.equal(f.a.record.events.length,1);
   assert.deepEqual(actions,[[['queued-photo'],'discarded']]);
   assert.equal(f.storage.queued().length,0);
+});
+
+for (const late of ['receipt','error']) {
+  test(`a snapshot unblocks the next message and a late ${late} cannot take over its delivery`, async () => {
+    const f = await setup();
+    const first = Promise.withResolvers(), second = Promise.withResolvers();
+    const call = f.a.call.bind(f.a);
+    f.a.call = async (cmd, args) => {
+      const result = await call(cmd, args);
+      if (cmd === 'personal_send_checked' && args.text === 'First') await first.promise;
+      return result;
+    };
+    await f.lane().queueMessage('First');
+    await tick();
+    f.a.holds.push(second.promise);
+    await f.lane().queueMessage('Second');
+    assert.equal(f.calls.length, 1);
+    await f.collection.refresh();
+    assert.deepEqual(f.lane().delivery.pending.map(p => [p.text,p.state]), [['Second','sending']]);
+    assert.equal(f.calls[1][2].afterEvent, 6);
+    if (late === 'error') first.reject(new Error(LOST));
+    else first.resolve();
+    await tick();
+    await f.lane().queueMessage('Third');
+    await f.collection.refresh();
+    assert.deepEqual(f.calls.map(c => c[2].text), ['First','Second']);
+    assert.deepEqual(f.lane().delivery.pending.map(p => p.state), ['sending','queued']);
+    second.resolve();
+    await tick();
+    assert.deepEqual(f.calls.map(c => c[2].text), ['First','Second','Third']);
+    assert.deepEqual(f.a.record.messages.map(m => m.text), ['First','Second','Third']);
+    assert.equal(f.storage.queued().length, 0);
+  });
+}
+
+test('a mismatched request snapshot allows review even if the old RPC has no reply', async () => {
+  const f = await setup();
+  const gate = Promise.withResolvers();
+  f.a.holds.push(gate.promise);
+  await f.lane().queueMessage('Local');
+  const requestId = f.calls[0][2].requestId;
+  f.a.record.events.push({id:'pe-6', requestId, source:{kind:'human',text:'Other'}});
+  f.a.record.revision++;
+  await f.collection.refresh();
+  const controls = f.lane().delivery;
+  assert.equal(controls.pending[0].state, 'review');
+  controls.discard(requestId);
+  assert.equal(f.storage.queued().length, 0);
+  await f.lane().queueMessage('Next');
+  await tick();
+  assert.equal(f.calls.length, 2);
+  gate.reject(new Error(LOST));
+  await tick();
+  assert.equal(f.calls.length, 2);
 });

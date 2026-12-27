@@ -75,7 +75,7 @@ function harness(props, { effects = false, voice = {} } = {}) {
   };
   const bindings = { observeDesignContext, captureDesignContext, HandoffPillView: HandoffPillStub, HandoffDraftView: HandoffDraftStub, HandoffTaskQuestion: HandoffQuestionStub, HandoffControlConfirmationView: () => null, useShipOffers: () => ({ offers: [], refresh() {} }), ShipOfferCard: () => null, projectTaskKey, useComposerHistory: historyHookFor(hooks), assistantHistoryTexts, PersonalTaskTiming: () => null, retainedConversationMessages, PersonalAlwaysPermission: () => null, assistantComposerDraftFor, useAssistantComposerDraftState: draftHookFor(hooks), React, Markdown: MarkdownStub, LegacyBadge: LegacyBadgeStub, ...hooks, mergeProjectConversations, replyTarget, laneMentions, mentionedLane, mentionsAll, withoutLaneMentions, PersonalPanels: PersonalPanelsStub, PersonalCall: PersonalCallStub, TaskViewContext, personalTaskGroup, personalTaskKey, ApexAgentMessageActions: ApexAgentMessageActionsStub, ApexAgentReplyQuote: ApexAgentReplyQuoteStub, ApexAgentComposerTools: ApexAgentComposerToolsStub, findTrigger, mentionFor, parseComposer, assistantDisplayName, formatApexAgentQuote, messageStateKey, retryMessageText, LandingTexture: LandingTextureStub, useAssistantVoice, composerButton, withTldr, ThreadComposerBox, ComposerModeControls, VoiceCallBar: VoiceCallBarStub, VoiceCallControls: VoiceCallControlsStub, VoiceCallCapsule: VoiceCallCapsuleStub, VoiceSessionStrip: VoiceSessionStripStub, createPortal: children => children };
   Object.assign(bindings, { PhoneComposerRow: 'phone-composer-row', PhoneHandset: 'phone-handset', CompactMenu: 'compact-menu', ArrowUp: 'arrow-up', Plan: 'plan-icon', Bell: 'bell-icon', Clock: 'clock-icon', Coins: 'coins-icon', useSuggestionsMode: () => ({ mode: null }), getSpeech, mergeDictatedDraft });
-  Object.assign(bindings, { AssistantWorkspaceAvatar: 'assistant-avatar', workspaceAvatarLook: () => ({look:{color:'#123456'}}), DEFAULT_THINKING_INDICATOR, WorkingReplyActions: 'working-reply-actions', ParticleActivity: 'particle-activity' });
+  Object.assign(bindings, { AlfredProvider: 'alfred-provider', AssistantWorkspaceAvatar: 'assistant-avatar', workspaceAvatarLook: () => ({look:{color:'#123456'}}), DEFAULT_THINKING_INDICATOR, WorkingReplyActions: 'working-reply-actions', ParticleActivity: 'particle-activity' });
   const component = new Function(...Object.keys(bindings), `${compiled}\nreturn ApexAgentAll;`)(...Object.values(bindings));
   const replies = [], mutations = [];
   const callbacks = { onReply: async (...args) => { replies.push(args); }, onMutate: async (...args) => { mutations.push(args); }, onSetUp() {}, onClose() {} };
@@ -1152,7 +1152,7 @@ test('the Alfred handset owns hands-free calls via header and banner without exp
 
     phoneCall.live = true;
     const liveTree = h.render();
-    assert.match(liveTree.children[0].props.className, /\bis-in-call\b/);
+    assert.match(find(liveTree, node => node.type === 'section' && node.props.className?.includes('apex-agent-all')).props.className, /\bis-in-call\b/);
     composer = find(liveTree, node => node.type === ApexAgentComposerToolsStub).props.render(null, null);
     const liveBtn = entry.render(() => {}, true, false);
     assert.match(liveBtn.props.className, /\bis-live\b/);

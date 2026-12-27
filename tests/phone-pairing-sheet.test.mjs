@@ -323,7 +323,16 @@ test("a failed Automatic setup fails the sheet once, never dials, and frees the 
   }
 });
 
-test("pairing confirms the saved name for the matched endpoint when machines share a name", async () => {
+test("pairing confirms the saved machine name before Done opens the shared conversation chooser", async () => {
+  const phone = fs.readFileSync(new URL("../src/phone/PhoneApp.tsx", import.meta.url), "utf8");
+  const chooser = phone.match(/\{[^{}]*<PairedAlfred\b[\s\S]*?\/>\s*\}/)?.[0];
+  assert.ok(chooser, "PhoneApp must render the shared conversation chooser");
+  const view = transform(`const render = (pairing, pairedRoute) => <>${chooser}</>;`, {
+    transforms: ["typescript", "jsx"], jsxRuntime: "classic", production: true,
+  });
+  const renderChooser = new Function("React", "PairedAlfred", "personalCollection", "openAlfred", "setPairedEndpoint", `${view.code}\nreturn render;`)(
+    React, "chooser", {}, () => {}, () => {},
+  );
   let listener = null;
   const plugin = {
     pair: async () => 1,
@@ -334,16 +343,17 @@ test("pairing confirms the saved name for the matched endpoint when machines sha
   const paired = [];
   let saved;
   function View() {
-    return createElement(PairSheet, {
+    const [pairing, setPairing] = useState({ link: LINK_A });
+    return createElement(Fragment, null, renderChooser(pairing, saved?.id), pairing && createElement(PairSheet, {
       plugin,
-      nameForEndpoint: endpoint => endpoint === HOST ? saved : undefined,
-      link: LINK_A,
+      nameForEndpoint: endpoint => endpoint === HOST ? saved?.name : undefined,
+      link: pairing.link,
       label: "iPhone",
       ready: automaticSet,
       onPaired: (p) => paired.push(p),
       onFailed: () => {},
-      onClose: () => {},
-    });
+      onClose: () => setPairing(null),
+    }));
   }
   try {
     host.draw(View);
@@ -356,11 +366,17 @@ test("pairing confirms the saved name for the matched endpoint when machines sha
     assert.match(text(find(missing, node => node.props.role === "alert")), /missing from your saved list/);
     assert.doesNotMatch(text(missing), /Paired with/);
     const remote = { host: HOST, name: "Tyler's Mac Studio", os: "macos" };
-    saved = identityFor([], remote).name;
+    saved = identityFor([], remote);
     assert.equal(text(find(host.draw(View), node => node.type === "p")), "Paired with Tyler's Mac Studio.");
-    saved = identityFor([{ id: "local", kind: "mac", name: remote.name, url: "ws://fixture", token: "" }], remote).name;
-    const updated = find(host.draw(View), node => node.type === "p" && node.props.className === "ph-sheet-text");
+    saved = identityFor([{ id: "local", kind: "mac", name: remote.name, url: "ws://fixture", token: "" }], remote);
+    const done = host.draw(View);
+    const updated = find(done, node => node.type === "p" && node.props.className === "ph-sheet-text");
     assert.equal(text(updated), "Paired with Tyler's Mac Studio 2.");
+    assert.equal(find(done, node => node.type === "chooser"), null);
+    button(done, "Done").props.onClick();
+    const next = host.draw(View);
+    assert.equal(button(next, "Done"), null);
+    assert.equal(find(next, node => node.type === "chooser").props.routeId, saved.id);
     assert.deepEqual(paired, [{ hostEndpointId: HOST, addrs: ["192.168.1.20:41641"], name: "Tyler's Mac Studio" }]);
   } finally {
     host.unmount();

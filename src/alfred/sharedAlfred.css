@@ -23,3 +23,20 @@
 :is(.al-shared-choice, .al-shared-picker, .al-shared-unavailable) > button:hover { background: color-mix(in srgb, currentColor 6%, transparent); }
 .ph-app :is(.al-shared-choice, .al-shared-picker, .al-shared-unavailable) > button { min-height: 44px; }
 :is(.al-shared-choice, .al-shared-unavailable) > [role="alert"] { color: var(--danger, #e76767); }
+.al-shared-unavailable .al-shared-draft {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 10px;
+  min-height: 5.5em;
+  font: inherit;
+  font-size: 16px;
+  color: var(--text);
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  resize: vertical;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.al-shared-unavailable > button:disabled { opacity: .5; cursor: default; }
+.al-shared-unavailable > * { flex-shrink: 0; }

@@ -190,6 +190,16 @@
 .ph-app .apex-agent-dot .ph-msg > p,
 .ph-app .apex-agent-dot .ph-msg .apex-agent-message-body > .md { margin: 0; }
 
+.ph-app .apex-agent-dot .alfred-offline {
+  display: flex;
+  align-items: center;
+  box-sizing: border-box;
+  min-height: 34px;
+  padding: 0 12px 2px;
+  color: var(--amber);
+  font-size: 13.5px;
+}
+
 .ph-app .apex-agent-dot .ph-input.ph-dictating {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mint) 65%, transparent);
 }
