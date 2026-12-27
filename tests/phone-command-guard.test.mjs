@@ -15,7 +15,7 @@ const { openPhoneHost } = await import('../src/phoneBackend.ts');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const machine = { id: 'bio-host', name: 'Test machine', kind: 'server', url: 'wss://example.test', token: 'token' };
 const pairedMachine = { id: machine.id, name: machine.name, kind: machine.kind, transport: 'iroh', hostEndpointId: 'ab'.repeat(32), addrs: [], pairedAt: 1 };
-const pairedCapabilities = ['alfred_machine_v2', 'alfred_remote_projects_v1'];
+const pairedCapabilities = ['alfred_machine_v2', 'alfred_remote_projects_v1', 'alfred_owner_transfer_v1', 'alfred_return_preview_v1', 'alfred_paired_setup_v1'];
 
 async function connected(t, { tier, capabilities = [] } = {}) {
   const native = [];
@@ -119,7 +119,7 @@ test('every daemon access_effect Raises arm reaches the real phone wire intact',
   const commands = arms.flatMap(arm => [...arm[1].matchAll(/(\w+)\s*\{/g)])
     .map(match => match[1].replace(/[A-Z]/g, (letter, at) => (at ? '_' : '') + letter.toLowerCase()));
   assert.ok(commands.includes('folder_accept') && commands.includes('monitor_watch_save'), 'must discover daemon raising arms');
-  for (const command of ['personal_workspace_configure', 'personal_configure', 'personal_machine_copy', 'personal_project_request']) {
+  for (const command of ['personal_workspace_configure', 'personal_configure', 'personal_machine_copy', 'personal_project_request', 'personal_transfer']) {
     assert.ok(commands.includes(command), 'must discover raising arm for ' + command);
   }
   const { backend, sent, native } = await connected(t, { tier: 'full', capabilities: pairedCapabilities });
@@ -127,6 +127,14 @@ test('every daemon access_effect Raises arm reaches the real phone wire intact',
   assert.deepEqual(sent.map(frame => frame.cmd), commands);
   assert.deepEqual(sent.map(frame => frame.args), commands.map(marker => ({ marker })));
   assert.deepEqual(native, [], 'no raise may stop at a local prompt');
+});
+
+test('a peer without return verification cannot receive transfer commands from the phone transport', async t => {
+  const capabilities = pairedCapabilities.filter(cap => cap !== 'alfred_return_preview_v1');
+  const { backend, sent, native } = await connected(t, { tier: 'full', capabilities });
+  await assert.rejects(backend.call('personal_transfer', { request: { step: 'inspect' } }), /verify the return copy/);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(native, []);
 });
 
 test('file copy and remote project requests stop before the phone wire without both full access and host support', async t => {
