@@ -655,11 +655,38 @@ while :; do sleep 0.05; done
     assert.equal((await read()).status,'needs_you',text);
     assert.equal(fs.existsSync(marker),false,text);
   }
-  await h.client.call('personal_send',{assistantId:assistant.id,requestId:'plain-yes',text:'keep going'});
-  await until('explicit yes reaches worker',()=>fs.existsSync(marker));
-  const current=await read();
-  const stopped=await h.client.call('personal_handoff_control',{assistantId:assistant.id,requestId:'stop-worker',taskId:current.id,expectedTaskRevision:current.revision,action:'stop'});
-  assert.ok(['stopping','stopped'].includes(stopped.outcome));
+  const offer = await h.client.call('personal_send',{assistantId:assistant.id,requestId:'plain-yes',text:'keep going'});
+  const pending = await until('keep going asks which worker to continue',async()=>{
+    const a = await readAssistant(h);
+    return a.events.some(e=>e.id===offer.eventId && e.state==='done') ? a : null;
+  });
+  assert.equal(fs.existsSync(marker),false);
+  assert.equal((await read()).status,'needs_you');
+  const ask = pending.handoffControlConfirmations.find(c=>c.eventId===offer.eventId);
+  assert.equal(ask.questionText,'Should I keep going?');
+  assert.equal(ask.binding.taskId,waiting.id);
+  assert.equal(ask.action,'continue');
+  assert.match(pending.messages.at(-1).text,/continue this worker/);
+  const confirmation = {assistantId:assistant.id,expectedHostId:h.hostId,requestId:'confirm-worker',text:'continue this worker',
+    expectedAfterEvent:pending.counters.event,expectedAfterMessage:pending.counters.message,target:{kind:'handoff',eventId:ask.eventId}};
+  await assert.rejects(h.client.call('personal_chat_reply_checked',{...confirmation,expectedAfterMessage:pending.counters.message-1}));
+  assert.equal(fs.existsSync(marker),false);
+  const accepted = await h.client.call('personal_chat_reply_checked',confirmation);
+  await until('checked confirmation reaches worker',()=>fs.existsSync(marker));
+  const again = await h.client.call('personal_chat_reply_checked',confirmation);
+  assert.equal(again.eventId,accepted.eventId);
+  assert.equal(again.duplicate,true);
+  assert.equal(fs.readFileSync(marker,'utf8'),'continued\n');
+  const stop = await h.client.call('personal_send',{assistantId:assistant.id,requestId:'ask-stop-worker',text:'stop'});
+  const stopping = await until('Alfred asks before stopping a worker',async()=>{
+    const a = await readAssistant(h);
+    return a.events.some(e=>e.id===stop.eventId && e.state==='done') ? a : null;
+  });
+  assert.match(stopping.messages.at(-1).text,/stop this worker/);
+  assert.ok(!(await read()).attempts.at(-1).finishedAtMs);
+  await h.client.call('personal_chat_reply_checked',{assistantId:assistant.id,expectedHostId:h.hostId,requestId:'confirm-stop',
+    text:'stop this worker',expectedAfterEvent:stopping.counters.event,expectedAfterMessage:stopping.counters.message,
+    target:{kind:'handoff',eventId:stop.eventId}});
   const settled=await until('worker stop settles',async()=>{const job=await read();return job.status==='cancelled'&&job.attempts.at(-1).finishedAtMs?job:null;});
   assert.equal(settled.attempts.length,1);
   await h.client.call('personal_pause',{assistantId:assistant.id,requestId:'pause-before-restart',paused:true});

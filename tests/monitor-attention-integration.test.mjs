@@ -4,6 +4,7 @@ import {statusWords} from '../src/connection.ts';
 import {shortcutList} from '../src/shortcuts.ts';
 import * as companionContext from '../src/assistantCompanionContext.ts';
 import * as floatModel from '../src/assistantFloat.ts';
+import * as draftTurnModel from '../src/alfred/draftTurn.ts';
 import * as composerDrafts from '../src/assistantComposerDrafts.ts';
 import {PersonalAssistantsCollection} from '../src/usePersonalAssistants.ts';
 import {closeTrashedPanes,withoutTrashedPanes} from '../src/threadTrash.ts';
@@ -62,6 +63,7 @@ const blocker = {
   activity: [{ at: evidence.observedAt, kind: 'finding_opened', summary: 'Release gate is failing' }],
   lastCheckedAt: evidence.observedAt, nextCheckAt: null, wakeReason: null, evidenceFingerprint: 'fingerprint-a', activeCheck: null, error: null,
 };
+const monitorOwner = {workspaceId: project.id, cwd: project.path, hostId: project.hostId, conversationId: blocker.conversationId};
 const resolvedBlocker = { ...blocker, findings: blocker.findings.map(f => ({ ...f, status: 'resolved' })) };
 
 function importedNames() {
@@ -158,7 +160,7 @@ function appHarness(options = {}) {
   const floatWindow={apexDeck:{popout:bridge}};
   const floatSource=fsSync.readFileSync(new URL('../src/useAssistantFloat.ts',import.meta.url),'utf8').replace(/^import .*;\n/gm,'').replace(/^export /gm,'');
   const floatCode=transform(floatSource,{transforms:['typescript']}).code;
-  const hookScope={...hooks,...floatModel,...composerDrafts,assistantIdentityKey,assistantAppearance,createAssistantAvatarApi:()=>undefined,voiceController,window:floatWindow};
+  const hookScope={...hooks,...floatModel,...composerDrafts,...draftTurnModel,assistantIdentityKey,assistantAppearance,createAssistantAvatarApi:()=>undefined,voiceController,window:floatWindow};
   const realUseAssistantFloat=new Function(...Object.keys(hookScope),`${floatCode};return useAssistantFloat;`)(...Object.values(hookScope));
   const assistantRef={hostId:project.hostId,assistantId:'assistant-a'};
   const personalRecord={id:'assistant-a',hostId:project.hostId,name:'Null',revision:1,messages:[],tasks:[],projects:[{project:{hostId:project.hostId,workspaceId:project.id,cwd:project.path},tools:'ask'}]};
@@ -253,7 +255,7 @@ function appHarness(options = {}) {
   }
   function unmount() { alive = false; for (const effect of effects) effect?.cleanup?.(); }
   return {
-    render, unmount, backend, session, stored, chatCollection, assistantRef, personalLane, assistantCollection,
+    render, unmount, backend, session, stored, storage: globalValues.localStorage, chatCollection, assistantRef, personalLane, assistantCollection,
     floatOptions:()=>floatOptions,personalOptions:()=>personalOptions,floatControls:()=>floatControls,
     popoutRecords,voiceCalls,route:backendForHost,
     setVoice(next){Object.assign(voiceState,next);},
@@ -337,7 +339,7 @@ test('main assistant project reply retains its request ID until the exact assign
   child(tree, 'ProjectSidebar').props.onOpenAssistant(h.assistantRef);tree=h.render();
   const reply = child(tree, 'ApexAgentAll').props.onReply;
   await assert.rejects(reply(project.id, 'Check the release'), /assignment|conversation/i);
-  const key = assistantTaskModel.pendingRequestStorageKey({ workspaceId: project.id, cwd: project.path, hostId: project.hostId, conversationId: blocker.conversationId });
+  const key = assistantTaskModel.pendingRequestStorageKey(monitorOwner);
   assert.ok(h.stored.has(key), 'an unconfirmed response retains durable retry identity');
   wrongOwner = false;
   await reply(project.id, 'Check the release');
@@ -818,17 +820,26 @@ test('combined evidence opens file, saved thread and Git on their owning host', 
   h.unmount();
 });
 
-test('assistant project task cards include only exact host-qualified assignments',async()=>{
- const h=appHarness();let tree=h.render();await tick();tree=h.render();
- const other={id:'project-b',name:'Billing API',hostId:'host-b',path:'/work/billing'};
- h.emitSession([project,other]);tree=h.render();await tick();tree=h.render();
- child(tree,'HostMonitors').props.onMonitors(project.hostId,[blocker]);tree=h.render();
- child(tree,'ProjectSidebar').props.onOpenAssistant(h.assistantRef);tree=h.render();
- const all=child(tree,'ApexAgentAll');assert.deepEqual(all.props.workspaces.map(w=>w.id),[project.id]);assert.deepEqual(all.props.monitors.map(m=>m.workspaceId),[project.id]);
- assert.equal(all.props.tasks.some(n=>n.props?.projectName==='Billing API'),false);h.unmount();
+test('Alfred receives only its assigned project and monitor, without project task cards', async () => {
+  const h = appHarness(); h.render(); await tick(); h.render();
+  const other = {id:'project-b', name:'Billing API', hostId:'host-b', path:'/work/billing'};
+  h.emitSession([project, other]); await tick(); let tree = h.render();
+  for (const {id, path, hostId} of [project, other]) {
+    const poll = find(tree, node => node.type?.displayName === 'HostMonitors' && node.props.hostId === hostId);
+    poll.props.onMonitors(hostId, [{ ...blocker, workspaceId:id, cwd:path, hostId }]);
+  }
+  tree = h.render();
+  assert.equal(monitorRowsOf(tree).length, 2);
+  child(tree, 'ProjectSidebar').props.onOpenAssistant(h.assistantRef); tree = h.render();
+  const {workspaces, monitors, tasks, taskNodes} = child(tree, 'ApexAgentAll').props;
+  assert.deepEqual(workspaces.map(w => w.id), [project.id]);
+  assert.deepEqual(monitors.map(m => [m.hostId, m.workspaceId, m.cwd]), [[project.hostId, project.id, project.path]]);
+  assert.equal(tasks, undefined);
+  assert.equal(taskNodes, undefined);
+  h.unmount();
 });
 
-test('failed project request recovers inline and explicit discard allows a new message', async () => {
+test('failed project replies retain the exact saved request until explicit discard allows a new message', async () => {
   const h = appHarness(); let tree = h.render(); await tick(); tree = h.render();
   child(tree, 'ProjectSidebar').props.onOpenAssistant(h.assistantRef); tree = h.render();
   let fail = true; const calls = [];
@@ -837,20 +848,25 @@ test('failed project request recovers inline and explicit discard allows a new m
     if (command === 'assistant_message') { calls.push(args); if (fail) throw new Error('temporary provider error'); return { monitor: blocker }; }
     return { workspaceId: project.id, revision: 0, tasks: [], executions: [] };
   };
-  await assert.rejects(child(tree, 'ApexAgentAll').props.onReply(project.id, 'Check parser'), /temporary provider/);
-  tree = h.render();
-  child(tree, 'HostMonitors').props.onMonitors(project.hostId, [blocker]); tree = h.render();
-  const recovery = () => child(tree, 'ApexAgentAll').props.tasks.find(node => (node?.type?.displayName ?? node?.type?.name) === 'ApexAgentTasks').props.requestRecovery;
-  assert.equal(recovery().pending.text, 'Check parser');
-  await assert.rejects(recovery().retry(), /temporary provider/); tree = h.render();
+  const reply = child(tree, 'ApexAgentAll').props.onReply;
+  await assert.rejects(reply(project.id, 'Check parser'), /temporary provider/);
+  const saved = assistantTaskModel.loadPendingRequest(h.storage, monitorOwner);
+  assert.equal(saved.text, 'Check parser');
+  assert.equal(saved.requestId, calls[0].requestId);
+  assert.equal(assistantTaskModel.loadPendingRequest(h.storage, monitorOwner, h.assistantRef), null);
+  await assert.rejects(reply(project.id, saved.text, saved), /temporary provider/);
   assert.deepEqual(calls[0], calls[1], 'retry keeps the original request identity and payload');
-  await assert.rejects(child(tree, 'ApexAgentAll').props.onReply(project.id, 'Another question'), /previous request/);
-  recovery().discard(); tree = h.render(); fail = false;
-  await child(tree, 'ApexAgentAll').props.onReply(project.id, 'Another question'); tree = h.render();
+  await assert.rejects(reply(project.id, 'Another question'), /previous request/);
+  assert.deepEqual(assistantTaskModel.loadPendingRequest(h.storage, monitorOwner), saved);
+  assistantTaskModel.clearPendingRequest(h.storage, monitorOwner);
+  await assert.rejects(reply(project.id, saved.text, saved), /saved request/);
+  fail = false;
+  await reply(project.id, 'Another question');
+  assert.equal(calls.length, 3);
   assert.notEqual(calls[2].requestId, calls[0].requestId);
-  assert.equal(recovery().pending, null); h.unmount();
+  assert.equal(assistantTaskModel.loadPendingRequest(h.storage, monitorOwner), null);
+  h.unmount();
 });
-
 
 test('saved retry refuses a reassigned conversation and leaves its original request intact', async () => {
   const h = appHarness(); let tree = h.render(); await tick(); tree = h.render();
@@ -862,12 +878,15 @@ test('saved retry refuses a reassigned conversation and leaves its original requ
     if (command === 'assistant_message') { sends++; throw new Error('lost response'); }
     return { workspaceId: project.id, revision: 0, tasks: [], executions: [] };
   };
-  await assert.rejects(child(tree, 'ApexAgentAll').props.onReply(project.id, 'Original request'), /lost response/); tree = h.render();
-  const recovery = child(tree, 'ApexAgentAll').props.tasks.find(node => node?.type?.displayName === 'ApexAgentTasks').props.requestRecovery;
+  const reply = child(tree, 'ApexAgentAll').props.onReply;
+  await assert.rejects(reply(project.id, 'Original request'), /lost response/);
+  const saved = assistantTaskModel.loadPendingRequest(h.storage, monitorOwner);
+  assert.equal(saved.text, 'Original request');
   current = { ...blocker, conversationId: 'replacement' };
-  await assert.rejects(recovery.retry(), /assignment changed/);
+  await assert.rejects(reply(project.id, saved.text, saved), /assignment changed/);
   assert.equal(sends, 1);
-  assert.equal(JSON.parse(h.stored.get(assistantTaskModel.pendingRequestStorageKey(recovery.pending.owner))).requestId, recovery.pending.requestId);
+  assert.deepEqual(assistantTaskModel.loadPendingRequest(h.storage, monitorOwner), saved);
+  assert.equal(assistantTaskModel.loadPendingRequest(h.storage, current), null);
   h.unmount();
 });
 
@@ -981,7 +1000,7 @@ test('actual App passes eligible owner threads to the real companion hook, keeps
 });
 
 test('actual App New thread creates a zero-bot native room on the exact active project route and focuses it without starting a reply',async()=>{
-  const settingsOptions={policy:'everyone',max_bot_hops:7};
+  const settingsOptions={policy:'everyone',max_bot_hops:7,status_emojis:true};
   const {h}=await companionAppHarness({newThread:settingsOptions});h.emitFloat({type:'assistant-active-thread',threadId:'closed-pin'});h.render();
   const calls=[],route=h.route('route-a');let created;
   route.call=async(command,args)=>{
