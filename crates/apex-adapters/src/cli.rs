@@ -1607,8 +1607,17 @@ impl Participant for CliParticipant {
             let path = self.path.clone();
             let prefer_agy = self.own_login_agy();
             // Credential lookup may wait on Keychain; keep it off the async worker.
-            let isolation = tokio::task::spawn_blocking(move || crate::gateway_sandbox::Isolation::new_with_path_for_agy(&backend, path.as_deref(), prefer_agy))
-                .await.map_err(|_| ParticipantError::Failed("Gateway isolation setup failed".into()))??
+            let prepare = || {
+                let (backend, path) = (backend.clone(), path.clone());
+                tokio::task::spawn_blocking(move || crate::gateway_sandbox::Isolation::new_with_path_for_agy(&backend, path.as_deref(), prefer_agy))
+            };
+            let mut prepared = prepare().await.map_err(|_| ParticipantError::Failed("Gateway isolation setup failed".into()))?;
+            if prefer_agy && prepared.as_ref().is_err_and(crate::gateway_sandbox::Isolation::blames_sign_in) {
+                // The private copy can't renew the sign-in, so let `agy` do that in its own home, then look once more.
+                crate::catalog::ask_agy("agy", path.as_deref()).await;
+                prepared = prepare().await.map_err(|_| ParticipantError::Failed("Gateway isolation setup failed".into()))?;
+            }
+            let isolation = prepared?
                 .with_computer(self.computer.as_ref().filter(|_| self.computer_on() && !self.bridges_computer()).map(|turn| turn.relay.clone()));
             let isolation = std::sync::Arc::new(isolation);
             let scoped = Self {
@@ -2064,6 +2073,33 @@ exit 1
                 AgentTool::Muse => assert!(args.windows(2).any(|a| a == ["--preset", "empty"])),
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_assistant_runs_antigravity_with_every_tool_denied_only_without_the_gemini_cli() {
+        use std::os::unix::fs::PermissionsExt;
+        let files = crate::attachments::Staged::new().unwrap();
+        let config: apex_core::ParticipantConfig = serde_json::from_value(serde_json::json!({"id":"a","display_name":"A","backend":{"kind":"agent","tool":"gemini","model":"gemini-helium"},"access":"full","effort":"low"})).unwrap();
+        let context = crate::BuildContext { path: Some(files.dir.display().to_string()), ..Default::default() };
+        let add = |name: &str| {
+            std::fs::write(files.dir.join(name), "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(files.dir.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let line = || {
+            // As `build_assistant` makes it.
+            let mut bot = CliParticipant::new(config.clone()).with_context(&context).with_own_login();
+            assert!(bot.command_line().is_err(), "never outside its private home");
+            bot.isolation = Some(std::sync::Arc::new(crate::gateway_sandbox::Isolation::new(&apex_core::Backend::Scripted { lines: vec![] }).unwrap()));
+            bot.command_line().unwrap()
+        };
+        add("agy");
+        let (program, args, _) = line();
+        assert_eq!(program, "agy");
+        assert!(args.iter().any(|a| a.contains("\"toolPermission\":\"strict\"") && a.contains("command(*)") && a.contains("mcp(*)")));
+        assert!(args.windows(2).any(|a| a == ["--model", "gemini-helium"]) && args.windows(2).any(|a| a == ["--effort", "low"]));
+        add("gemini");
+        assert_eq!(line().0, "gemini");
     }
 
     #[test]

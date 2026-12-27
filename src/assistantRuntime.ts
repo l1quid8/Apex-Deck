@@ -1,6 +1,7 @@
 import type { Backend } from './backend.ts';
 import type { AgentTool, ModelChoice, ParticipantConfig } from './types.ts';
 import type { PersonalAssistantRecord, PersonalLane } from './personalAssistant.ts';
+import { KNOWN_APIS, OLLAMA_BASE_URL } from './providers.ts';
 import { supportsSpeed } from './speed.ts';
 import './paths.ts';
 
@@ -60,6 +61,12 @@ export function createAssistantRuntimeSession(lane: PersonalLane, backend: Pick<
   return { loadCurrent, save };
 }
 
+/** The machine runs Antigravity for assistants, and takes a known API with only its key saved. */
+const ALL_PROVIDERS = 'assistant_all_providers_v1';
+/** Marks a provider found on the machine rather than saved as an agent. */
+const FOUND = 'assistant-provider-';
+export const foundProvider = (profile: ParticipantConfig) => profile.id.startsWith(FOUND);
+
 /** Capability discovery stays on the owning machine. It does not verify a CLI's sign-in. */
 export async function assistantRuntimeModels(backend: Pick<Backend, 'detectAgents' | 'agentModels' | 'apiKeyStatus' | 'apiModels'> & Partial<Pick<Backend,'supports'>>, profile: ParticipantConfig): Promise<ModelChoice[]> {
   const provider = profile.backend;
@@ -68,7 +75,7 @@ export async function assistantRuntimeModels(backend: Pick<Backend, 'detectAgent
     if (provider.tool !== 'claude_code' && backend.supports?.('assistant_provider_conversations_v1') === false) throw new Error('Update this assistant’s machine to use its other connected providers.');
     const installed=(await backend.detectAgents()).find(agent => agent.key === provider.tool || (provider.tool === 'claude_code' && agent.key === 'claude'));
     if (!installed?.found) throw new Error(`${provider.tool} is not installed on this machine. Connect it in Settings or choose another provider.`);
-    if (provider.tool === 'gemini' && (installed.assistantProgram ?? installed.program) && (installed.assistantProgram ?? installed.program) !== 'gemini') throw new Error('Antigravity uses a shared background service. Assistant conversation requires the isolated Gemini CLI on this machine; your Antigravity provider remains available in Threads.');
+    if (provider.tool === 'gemini' && (installed.assistantProgram ?? installed.program ?? 'gemini') !== 'gemini' && backend.supports?.(ALL_PROVIDERS) === false) throw new Error('Update Deck on this assistant’s machine to use Antigravity here.');
     const nativeGemini = provider.tool === 'gemini' && installed.assistantProgram === 'gemini' && installed.program !== 'gemini';
     models = nativeGemini ? [] : await backend.agentModels(provider.tool);
     if (!models.length) {
@@ -92,14 +99,23 @@ export const ASSISTANT_AGENT_TOOLS: readonly AgentTool[] = ['claude_code','codex
 export function assistantTextProvider(profile: ParticipantConfig): boolean {
  return !profile.media && (profile.backend.kind==='open_ai_compatible'||profile.backend.kind==='agent'&&ASSISTANT_AGENT_TOOLS.includes(profile.backend.tool));
 }
-export async function loadAssistantRuntimeProviders(backend: Pick<Backend,'sessionLoad'> & Partial<Pick<Backend,'detectAgents'>>): Promise<ParticipantConfig[]> {
- const [session, detected]=await Promise.all([backend.sessionLoad(),backend.detectAgents?.().catch(()=>[])??Promise.resolve([])]);
+export async function loadAssistantRuntimeProviders(backend: Pick<Backend,'sessionLoad'> & Partial<Pick<Backend,'detectAgents'|'supports'|'apiKeyStatus'>>): Promise<ParticipantConfig[]> {
+ const [session, detected, apis]=await Promise.all([backend.sessionLoad(),backend.detectAgents?.().catch(()=>[])??Promise.resolve([]),foundApis(backend)]);
  const profiles=(session?.profiles??[]).filter(assistantTextProvider);
  for(const agent of detected){
   const tool=(agent.key==='claude'?'claude_code':agent.key) as AgentTool;
   if(!ASSISTANT_AGENT_TOOLS.includes(tool)||profiles.some(p=>p.backend.kind==='agent'&&p.backend.tool===tool))continue;
   // Same host discovery/model adapters as Threads; never copy an unrelated room's credentials.
-  profiles.push({id:`assistant-provider-${tool}`,display_name:agent.label,persona:'',access:'ask',effort:null,backend:{kind:'agent',tool,model:null}});
+  profiles.push({id:`${FOUND}${tool}`,display_name:agent.label,persona:'',access:'ask',effort:null,backend:{kind:'agent',tool,model:null}});
  }
- return profiles;
+ const at=(profile:ParticipantConfig)=>{const b=profile.backend;if(b.kind!=='open_ai_compatible')return '';try{return JSON.stringify([new URL(b.base_url.trim()).host.replace('127.0.0.1','localhost'),b.api_key_env||null]);}catch{return '';}};
+ const saved=new Set(profiles.map(at));
+ return [...profiles,...apis.filter(api=>!saved.has(at(api)))];
+}
+/** Known APIs whose key is saved on the machine, and Ollama, which is asked for its models only when a list is wanted. */
+async function foundApis(backend: Partial<Pick<Backend,'supports'|'apiKeyStatus'>>): Promise<ParticipantConfig[]> {
+ if(backend.supports?.(ALL_PROVIDERS)!==true)return [];
+ const row=(label:string,baseUrl:string,keyEnv:string|null):ParticipantConfig=>({id:`${FOUND}${keyEnv??'ollama'}`,display_name:label,persona:'',access:'ask',effort:null,backend:{kind:'open_ai_compatible',base_url:baseUrl,model:'',api_key_env:keyEnv}});
+ const keys=await (backend.apiKeyStatus?.(KNOWN_APIS.map(api=>api.keyEnv)).catch(()=>[])??[]);
+ return [...KNOWN_APIS.filter((_,i)=>keys[i]&&keys[i]!=='missing').map(api=>row(api.label,api.baseUrl,api.keyEnv)),row('Ollama',OLLAMA_BASE_URL,null)];
 }
