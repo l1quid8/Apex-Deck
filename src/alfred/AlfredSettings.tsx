@@ -22,10 +22,12 @@ const PAGES: Record<Exclude<PageId, "main">, ReturnType<typeof lazy>> = {
   imessage: lazy(() => import("./parts/IMessage.tsx")), mac: lazy(() => import("./parts/Mac.tsx")), advanced: lazy(() => import("./parts/Advanced.tsx")),
 };
 /** One broken part never takes the page down. */
-class Part extends Component<{ name: string; children: ReactNode }, { error?: Error }> {
+class Part extends Component<{ name: string; children: ReactNode; readOnly?: string }, { error?: Error }> {
   state: { error?: Error } = {};
   static getDerivedStateFromError(error: Error) { return { error }; }
-  render() { return this.state.error ? <p role="alert" data-broken-part={this.props.name}>{this.props.name} broke: {this.state.error.message}</p> : <Suspense fallback={null}>{this.props.children}</Suspense>; }
+  render() { return this.state.error ? <p role="alert" data-broken-part={this.props.name}>{this.props.name} broke: {this.state.error.message}</p> : <Suspense fallback={null}>
+    {this.props.readOnly ? <fieldset disabled aria-description={this.props.readOnly} style={{ display: "contents" }}>{this.props.children}</fieldset> : this.props.children}
+  </Suspense>; }
 }
 
 function Main() {
@@ -33,8 +35,9 @@ function Main() {
   const always = policy.alwaysAsk.length, never = access === "ask" ? neverAsk(record).length : 0, own = limited(record, access).length;
   const exceptions = [always && `${always} always ask`, never && `${never} never ask`, policy.preferences.length && `${policy.preferences.length} preferences`, own && `${own} project${own === 1 ? "" : "s"} with a limit`].filter(Boolean).join(", ");
   return <div className="al-page">
+    {lane.settingsReadOnly && <p className="al-group-note">{lane.settingsReadOnly}</p>}
     <Group>
-      <Part name="Identity"><Identity /></Part>
+      <Part name="Identity" readOnly={lane.settingsReadOnly}><Identity /></Part>
       <Part name="Background worker"><WorkerHealth /></Part>
     </Group>
     <Group><Part name="Model"><Model /></Part></Group>
@@ -43,9 +46,9 @@ function Main() {
       <Part name="Access"><Access /></Part>
       {access !== "read" && <LinkRow label="Exceptions" value={exceptions || "None"} onClick={() => go("exceptions")} />}
     </Group>
-    <Group title="Personality"><Part name="Personality"><Personality /></Part></Group>
+    <Group title="Personality"><Part name="Personality" readOnly={lane.settingsReadOnly}><Personality /></Part></Group>
     <Group title="Interruptions">
-      <Part name="Attention"><Attention /></Part>
+      <Part name="Attention" readOnly={lane.settingsReadOnly}><Attention /></Part>
       <LinkRow label="Quiet hours and daily brief" value={quiet ? `Quiet ${clock(quiet.start)} to ${clock(quiet.end)}` : policy.brief.on ? `Brief at ${clock(policy.brief.at)}` : "Off"} onClick={() => go("interruptions")} />
     </Group>
     <Group note={phone ? "Voice is shared by every agent. Change it in Deck on your computer." : <>Voice is shared by every agent. Change it in <button type="button" className="al-inline-link" onClick={() => open("calls")}>app Settings</button>.</>}>
@@ -77,13 +80,15 @@ function usePlace(page: PageId) {
   return root;
 }
 function Body({ phone }: { phone?: boolean }) {
-  const { page, back, machineName } = useAlfred(), root = usePlace(page), title = page === "mac" ? machineName : TITLE[page];
+  const { page, back, machineName, lane } = useAlfred(), root = usePlace(page), title = page === "mac" ? machineName : TITLE[page];
   const Sub = page === "main" ? null : PAGES[page];
+  const readOnly = ["photo", "exceptions", "interruptions", "advanced"].includes(page) ? lane.settingsReadOnly : undefined;
   return <div className={`al-settings${Sub ? " al-sub" : ""}`} data-page={page} ref={root}>
     <Part name="Banner"><Banner /></Part>
     {Sub ? <div className="al-page">
       {!phone && <div className="al-page-head"><button type="button" className="al-back" onClick={back}>‹ {PARENT[page] === "main" ? "Settings" : "Connections"}</button><h2 tabIndex={-1} data-page-title>{title}</h2></div>}
-      <Part name={page} key={page}><Sub /></Part>
+      {readOnly && <p className="al-group-note">{readOnly}</p>}
+      <Part name={page} key={page} readOnly={readOnly}><Sub /></Part>
     </div> : <Main />}
     <Part name="Toast"><Toast /></Part>
   </div>;

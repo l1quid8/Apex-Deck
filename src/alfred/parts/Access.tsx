@@ -11,10 +11,11 @@ const CHOICES = (Object.keys(ACCESS) as Level[]).map((id) => ({ id, label: ACCES
 export const levelOf = (access: ParticipantConfig["access"]): Level => access === "edits" ? "ask" : access;
 
 export default function Access() {
-  const { record, name, access: saved, policy, modern, offline, save, say } = useAlfred(), access = levelOf(saved);
+  const { record, lane, name, access: saved, policy, modern, offline, save, say } = useAlfred(), access = levelOf(saved);
   const [asking, setAsking] = useState(false);
   const root = useRef<HTMLDivElement>(null), wasOpen = useRef(false);
-  const open = asking && access !== "full" && !offline;
+  const reason = lane.settingsReadOnly;
+  const open = asking && access !== "full" && !offline && !reason;
   const focusSafe = () => root.current?.querySelector<HTMLButtonElement>(".al-confirm button")?.focus();
 
   // Focus the safe button on opening, and go back to the control on closing.
@@ -30,6 +31,7 @@ export default function Access() {
     else void save({ profile: { access: next } }, text);
   };
   const pick = (next: Level) => {
+    if (reason) return;
     if (next === "full" && access !== "full") {
       if (open) focusSafe();
       setAsking(true);
@@ -45,7 +47,8 @@ export default function Access() {
   return <div ref={root} className="settings-row al-row stacked al-access" onKeyDown={(e) => {
     if (e.key === "Escape" && open) { e.preventDefault(); e.stopPropagation(); setAsking(false); }
   }}>
-    <Segments label="Access" value={access} options={CHOICES} onChange={pick} />
+    {reason && <p className="al-note">Access is read-only on this computer.</p>}
+    <Segments label="Access" value={access} options={CHOICES} disabled={!!reason} onChange={pick} />
     <p className="al-note">{access === "read" ? `${name} can read ${where}, but can't change or run anything.`
       : access === "ask" ? `${name} can read ${where}. It asks before making changes you haven't authorized.`
       : modern ? `${name} works in ${where} without asking, except for what is on your Always ask list.` : `${name} works in ${where} without asking.`}{folders}</p>

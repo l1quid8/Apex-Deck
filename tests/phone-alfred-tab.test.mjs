@@ -327,6 +327,11 @@ async function scenario(url) {
     });
     await wait(() => document.querySelector('.ph-head h1')?.textContent === 'Tasks');
     assert.ok(await run(() => !!document.querySelector('.ph-tasks .workspace-tasks')), 'the shared phone Tasks list opens');
+    assert.deepEqual(await run(() => {
+      const title = document.querySelector('.ph-head h1');
+      document.querySelector('.ph-task-alfred .ph-ellipsis').textContent = 'Alfred Phase 2';
+      return [document.querySelector('.ph-head .ph-back').textContent, title.scrollWidth <= title.clientWidth];
+    }), ['Back', true]);
     await run(() => document.querySelector('.ph-back[aria-label="Back to Alfred"]').click());
     await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.ariaLabel === 'Alfred');
     assert.equal(await run(() => document.querySelector('[aria-label="Message Alfred"]').value), 'Keep this draft');

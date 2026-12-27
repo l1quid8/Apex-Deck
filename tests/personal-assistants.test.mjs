@@ -636,3 +636,52 @@ test('checked task controls stay bound to their observed owner, operation revisi
   await assert.rejects(lane.cancel('pt-1'), /Reconnect/);
   assert.equal(f.calls.filter(([,cmd]) => /^personal_(decide|cancel)/.test(cmd)).length, 3);
 });
+
+test('desktop remote routes show saved Access and Model without offering protected edits, local and phone routes stay editable', async () => {
+  const f = fixture();
+  Object.assign(f.options.hosts[1], { transport: 'paired', tier: 'full', daemonHostId: 'alpha' });
+  Object.assign(f.options.hosts[2], { ssh: 'other' });
+  for (const route of Object.values(f.routes)) route.supports = cap => ['assistant_workspace_v4', 'alfred_home_v1'].includes(cap);
+  for (const records of Object.values(f.lists)) for (const assistant of records) {
+    assistant.profile = { backend: { kind: 'agent', tool: 'codex', model: 'synthetic' }, access: 'ask' };
+  }
+  const desktop = new PersonalAssistantsCollection({ ...f.options, device: undefined, bridge: true });
+  const direct = new PersonalAssistantsCollection({ ...f.options, device: undefined });
+  await desktop.refresh();
+  await direct.refresh();
+  await f.collection.refresh();
+  let lane;
+  const load = (path, deps = {}) => {
+    const source = readFileSync(new URL('../src/alfred/' + path, import.meta.url), 'utf8');
+    const { code } = transform(source, { transforms: ['typescript', 'jsx', 'imports'], jsxRuntime: 'classic', production: true });
+    const exports = {};
+    new Function('require', 'exports', 'React', code)(id => id === 'react' ? React : deps[id] ?? {}, exports, React);
+    return exports;
+  };
+  const context = { ACCESS: load('useAlfred.tsx').ACCESS, useAlfred: () => ({
+    lane, backend: {}, record: lane.assistant, offline: lane.offline, access: lane.assistant.profile.access, modern: true, name: lane.name,
+  }) };
+  const kit = load('kit.tsx', { './useAlfred.tsx': context });
+  const parts = ['Access', 'Model'].map(name => load('parts/' + name + '.tsx', { '../kit.tsx': kit, '../useAlfred.tsx': context }).default);
+  const render = () => parts.map(part => renderToStaticMarkup(React.createElement(part, { quick: true }))).join('');
+  for (lane of [desktop.lane(ref('alpha')), desktop.lane(ref('beta'))]) {
+    assert.equal(lane.offline, false);
+    assert.equal(lane.configureWorkspace, undefined);
+    assert.equal(lane.configure, undefined);
+    const html = render();
+    assert.match(html, /desktop app.*remote host/);
+    assert.equal(html.match(/<button[^>]*role="radio"[^>]*disabled/g)?.length, 3);
+    assert.match(html, /aria-checked="true"[^>]*>Ask first/);
+    assert.match(html, /<select[^>]*aria-label="Model"[^>]*disabled/);
+    assert.match(html, /synthetic/);
+    await lane.newConversation();
+  }
+  assert.equal(f.calls.filter(([,cmd]) => cmd === 'personal_conversation_new').length, 2);
+  assert.equal(f.calls.some(([,cmd]) => cmd === 'personal_workspace_configure' || cmd === 'personal_configure'), false);
+  for (lane of [desktop.lane(ref('mac')), f.collection.lane(ref('alpha')), direct.lane(ref('alpha'))]) {
+    assert.equal(lane.settingsReadOnly, undefined);
+    assert.equal(typeof lane.configureWorkspace, 'function');
+    assert.equal(typeof lane.configure, 'function');
+    assert.doesNotMatch(render(), /desktop app|<(button|select)[^>]*disabled/);
+  }
+});

@@ -289,6 +289,11 @@ test('the pencil opens the avatar editor over the 64px portrait', () => {
   assert.ok(editor, 'the existing avatar editor is mounted by the pencil');
   assert.equal(editor.props.owner.kind, 'assistant');
   assert.equal(byClass(opened, 'assistant-details-pencil')[0].props['aria-expanded'], true);
+  const settingsReadOnly = 'Read only on a remote host.';
+  const remote = harness.render({ lane: { ...lane, settingsReadOnly } });
+  assert.equal(byClass(remote, 'assistant-details-pencil')[0].props.disabled, true);
+  assert.equal(byClass(remote, 'assistant-details-pencil')[0].props.title, settingsReadOnly);
+  assert.equal(all(remote).some(node => node.type === AssistantAvatarEditor), false);
 });
 
 test('the word under the name is the resting status, not a count', () => {

@@ -116,3 +116,14 @@ test('remote runtime selector lists owning-host accounts instead of unrelated de
  const h=mount({profiles:[{id:'local',display_name:'Local-only account',backend:{kind:'agent',tool:'codex'}}],backend:{sessionLoad:async()=>({profiles:[remote,{id:'bad',display_name:'Connected Codex',backend:{kind:'agent',tool:'codex'}}]})}});
  const tree=await h.ready();const selector=find(tree,n=>n.type==='select'&&n.props['aria-label']==='Assistant runtime provider');assert.match(text(selector),/Remote account/);assert.doesNotMatch(text(selector),/Local-only/);assert.match(text(selector),/Connected Codex/);
 });
+
+test('the runtime editor explains the desktop route before editing and cannot start a remote write', async () => {
+  const reason = 'This host requires a local editor.';
+  const h = mount({ lane: { settingsReadOnly: reason, configureWorkspace: undefined } });
+  assert.equal(h.render().props.disabledReason, reason);
+  const tree = await h.ready();
+  assert.equal(tree.props.disabledReason, reason);
+  assert.equal(find(tree, node => node.props?.['aria-label'] === 'Assistant runtime provider').props.disabled, true);
+  await assert.rejects(tree.props.save({ ...h.profile, access: 'full' }, h.profile), /requires a local editor/);
+  assert.deepEqual(h.writes, []);
+});

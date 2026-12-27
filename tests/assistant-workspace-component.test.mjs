@@ -530,3 +530,20 @@ test('create form Browse button fills Allowed project folder from backend.pickPa
  assert.deepEqual(calls,['directory']);
  assert.equal(input(tree,'Allowed project folder').props.value,'/Users/tyler/PickedFolder');
 });
+
+test('legacy remote Access is read-only before Save while shared voice preferences still save locally', async () => {
+ const reason='Protected settings are read-only on this remote host.';
+ const voices=[];
+ const h=mount({lane:{settingsReadOnly:reason},onVoiceSettings:next=>voices.push(next)});
+ const tree=await h.ready();
+ assert.match(text(tree),/Protected settings are read-only/);
+ assert.ok(find(tree,node=>node.type==='fieldset'&&node.props.disabled&&input(node,'Assistant access')));
+ assert.equal(find(tree,node=>node.type==='button'&&node.props.type==='submit').props.disabled,true);
+ await submit(h);
+ assert.deepEqual(voices,[]);
+ input(h.render(),'Call controls').props.onChange({target:{value:'bar'}});
+ assert.equal(find(h.render(),node=>node.type==='button'&&node.props.type==='submit').props.disabled,false);
+ await submit(h);
+ assert.deepEqual(voices,[{...readVoiceSettings(undefined),look:'bar'}]);
+ assert.equal(h.calls.length,0);
+});

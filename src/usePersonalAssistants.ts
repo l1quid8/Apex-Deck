@@ -513,6 +513,8 @@ export class PersonalAssistantsCollection {
     const bound = this.captured(ref); if (!bound) return null;
     const { key, row, route, need, after, afterResult, epoch } = bound;
     const savedHost = this.options.hosts.find(entry => entry.id === row.routeHostId);
+    const settingsReadOnly = this.options.bridge && this.options.device !== "phone" && row.routeHostId !== "local"
+      ? "The desktop app can’t change protected settings on a remote host." : undefined;
     const canSupplyCopy = !!savedHost?.remote && route.supports?.("alfred_machine_v2") === true
       && (!this.options.bridge || (savedHost.transport === "paired" && savedHost.tier === "full" && savedHost.daemonHostId === row.ref.hostId));
     const machineFolder = this.options.bridge
@@ -685,8 +687,9 @@ export class PersonalAssistantsCollection {
         : after("personal_cancel", { requestId: request(), taskId }),
       pause: paused => after("personal_pause", { requestId: request(), paused }),
       newConversation: () => after("personal_conversation_new", {}),
-      configure: settings => { this.legacySettings(settings); return after("personal_configure", { settings }); },
-      configureWorkspace: route.supports?.("assistant_workspace_v4") !== true ? undefined : configuration => {
+      settingsReadOnly,
+      configure: settingsReadOnly ? undefined : settings => { this.legacySettings(settings); return after("personal_configure", { settings }); },
+      configureWorkspace: settingsReadOnly || route.supports?.("assistant_workspace_v4") !== true ? undefined : configuration => {
         if (route.supports?.("assistant_workspace_v4") !== true) throw new Error("This machine no longer supports workspace settings. Reconnect and refresh.");
         if (!Number.isSafeInteger(configuration.expectedRevision) || configuration.expectedRevision < 0) throw new Error("Workspace settings require the editor's saved revision.");
         return afterResult("personal_workspace_configure", { ...configuration }).then(result=>result.assistant);

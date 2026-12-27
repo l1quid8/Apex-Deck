@@ -216,6 +216,7 @@ export function AlfredProvider({ children, ...props }: (AlfredEnv | { disabled: 
         let before = owner.latest, sent = pending.change, skipped = false;
         const write = () => {
           if (!here() || owner.lane.offline) throw new Error(`${machineName} is offline.`);
+          if (owner.lane.settingsReadOnly) throw new Error(owner.lane.settingsReadOnly);
           const configure = owner.lane.configureWorkspace; if (!configure) throw new Error(`Update Deck on ${machineName} to change this.`);
           before = owner.latest; sent = rebase(pending.change, pending.base, before, pending.undo);
           const { profile, ...rest } = sent;

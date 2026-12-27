@@ -183,9 +183,10 @@ export function AssistantDetails({ lane, backend, profiles = [], tasks = [], out
             type="button"
             className="assistant-details-pencil"
             aria-label={`Change ${lane.name}’s avatar`}
-            aria-expanded={avatarOpen}
+            aria-expanded={!lane.settingsReadOnly && avatarOpen}
+            disabled={!!lane.settingsReadOnly}
             aria-controls="assistant-details-avatar"
-            title="Change avatar"
+            title={lane.settingsReadOnly || "Change avatar"}
             onClick={() => setAvatarOpen((open) => !open)}
           >
             <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4Z" /></svg>
@@ -198,7 +199,7 @@ export function AssistantDetails({ lane, backend, profiles = [], tasks = [], out
         <button type="button" className="assistant-details-close" aria-label="Close details" onClick={onClose}>×</button>
       </header>
 
-      {!lane.home && avatarOpen ? (
+      {!lane.home && !lane.settingsReadOnly && avatarOpen ? (
         <div id="assistant-details-avatar" className="assistant-details-avatar-editor">
           <AssistantAvatarEditor
             owner={{ kind: 'assistant', assistant: ref }}

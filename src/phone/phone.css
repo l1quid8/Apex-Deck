@@ -1342,7 +1342,8 @@
 
 /* Alfred fills the space above the section tabs like any phone section. */
 .ph-alfred { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
-.ph-app .ph-task-alfred { gap: 6px; max-width: 40cqw; color: var(--mint); font-size: 14px; }
+.ph-head:has(.ph-task-alfred) .ph-head-title { min-width: max-content; }
+.ph-app .ph-task-alfred { flex-shrink: 1; gap: 6px; max-width: 40cqw; color: var(--mint); font-size: 14px; }
 .ph-tabs .identicon { width: 26px; height: 26px; border-radius: 7px; }
 .ph-tabs button:not(.on) .identicon { filter: grayscale(1) brightness(.75); }
 

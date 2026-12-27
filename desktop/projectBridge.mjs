@@ -8,6 +8,9 @@ const stages = {
 };
 const question = task => task.resultData?.pendingQuestions?.find(q => present(q?.request) && q.questions?.length === 1 && !q.questions[0].multi_select);
 const sameTarget = (a, b) => ['state', 'taskId', 'threadId', 'runId', 'questionId', 'taskRevision'].every(key => a[key] === b[key]);
+const progressedAttempt = (before, now) => before.taskRevision < now.taskRevision &&
+  before.taskId === now.taskId && before.threadId === now.threadId && before.runId === now.runId &&
+  !!now.threadId && !!now.runId && !['done','cancelled','failed'].includes(now.state);
 const jobSource = ({ id, grantId, eventId, messageId, request, mode, context }) => ({ id, grantId, eventId, messageId, request, mode, context });
 const clean = (value, binding) => {
   if (!present(value)) return undefined;
@@ -52,7 +55,7 @@ function reviewAction(job, task, status, stopped) {
   const bound = { owner: task.owner, taskId: task.id, revision: task.revision };
   const act = (action, label, more = {}) => ({ cmd: 'assistant_task_action', args: { ...bound, action, ...more }, label });
   if (!job.pending && status.state === 'proposed') return act('approve', 'Approve and start', { destination: task.destination, mode: task.mode });
-  if (!job.pending || (!stopped && !sameTarget(job.snapshot, status))) return null;
+  if (!job.pending) return null;
   const { kind, text: raw } = job.pending.control;
   const text = present(raw) ? remoteText(raw, job.pending.id, []) : raw;
   if (kind === 'cancel') return act('cancel', 'Cancel this job');
@@ -159,7 +162,8 @@ export function createProjectBridge({ read, save, connected, local, remote, auth
       if (moved || held.accepted) persist(link, { receipt: { ...link.receipt, action: null } });
       return result;
     }
-    if (job.pending && !stopped && !sameTarget(job.snapshot, status)) {
+    if (job.pending && !stopped && !sameTarget(job.snapshot, status) &&
+        !(cancelling && progressedAttempt(job.snapshot, status))) {
       return release(link, job, status, 'The local job changed. Check its latest status before responding again.');
     }
     const action = reviewAction(job, task, status, stopped);

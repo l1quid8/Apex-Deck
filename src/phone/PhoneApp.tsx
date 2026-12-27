@@ -4475,7 +4475,7 @@ export function PhoneApp() {
               : tab === "code" && terminalViewing
               ? <BackButton label="Code" onClick={() => setTerminalHomeSignal((n) => n + 1)} />
               : tab === "tasks"
-              ? <><BackButton label={tasksReturn.current === "alfred" ? alfredName : "More"} onClick={() => setTab(tasksReturn.current)} /><h1 className="ph-head-title">{tabName(tab)}</h1></>
+              ? <><BackButton short={tasksReturn.current === "alfred"} label={tasksReturn.current === "alfred" ? alfredName : "More"} onClick={() => setTab(tasksReturn.current)} /><h1 className="ph-head-title">{tabName(tab)}</h1></>
               : tab === "finance" && financePage !== "home"
               ? <><BackButton label="Finance" onClick={() => setFinancePage("home")} /><h1 className="ph-head-title">{financePage === "net-worth" ? "Net worth" : "Spending"}</h1></>
               : tab === "agents" || tab === "library" || tab === "code" || tab === "usage" || tab === "finance"
@@ -5806,8 +5806,8 @@ export function PhoneApp() {
 }
 
 /** The phone's one back button: the iOS chevron, as in a thread's title bar, then where it goes. */
-function BackButton({ label, onClick, className }: { label: string; onClick(): void; className?: string }) {
-  return <button type="button" className={`ph-back${className ? ` ${className}` : ""}`} aria-label={`Back to ${label}`} onClick={onClick}><ChevronLeft size={26} />{label}</button>;
+function BackButton({ label, short, onClick, className }: { label: string; short?: boolean; onClick(): void; className?: string }) {
+  return <button type="button" className={`ph-back${className ? ` ${className}` : ""}`} aria-label={`Back to ${label}`} onClick={onClick}><ChevronLeft size={26} />{short ? "Back" : label}</button>;
 }
 
 function Sheet({ title, tag, onClose, children, variant, pull, header }: { title: string; tag?: ReactNode; onClose(): void; children: ReactNode; variant?: "location" | "app-permissions" | "agent-compact"; pull?: BotPull; header?: ReactNode }) {

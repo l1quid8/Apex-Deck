@@ -786,8 +786,14 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
       case 'activity': return activityView(a);
       case 'scheduled': return scheduledView(a);
       case 'memory': return memoryView(a);
-      case 'rules': return rulesView(a);
-      case 'settings': return current ? settingsView(a, current) : null;
+      case 'rules':
+      case 'settings': {
+        const section = panel === 'rules' ? rulesView(a) : current ? settingsView(a, current) : null;
+        return lane.settingsReadOnly ? <>
+          <p className="personal-panels-muted">{lane.settingsReadOnly}</p>
+          <fieldset disabled aria-description={lane.settingsReadOnly} style={{ display: 'contents' }}>{section}</fieldset>
+        </> : section;
+      }
       case 'costs': return costsView(a);
       case 'notices': return noticesView(a);
       case 'connections': return connectionsView(a);

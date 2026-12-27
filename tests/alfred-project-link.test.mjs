@@ -139,13 +139,18 @@ async function steering(t, mode) {
   const { f, item, task, row } = await pendingAnswer(t);
   const steps = [], approvals = [];
   if (mode === 'complex') task.resultData.pendingQuestions[0].questions[0].multi_select = true;
-  else { task.status = 'running'; task.resultData = {}; }
+  else if (mode !== 'answer') { task.status = 'running'; task.resultData = {}; }
   item.snapshot = taskStatus(task, row.binding);
-  item.pending = {id:'follow', control:{kind:'followUp', text:'Check the amended quote.'}};
+  if (mode !== 'answer') item.pending = {id:'follow', control:{kind:'followUp', text:'Check the amended quote.'}};
   let saved = row, connected = true;
   const home = { ...f.local, async call(cmd, args, prepare, guard) {
-    if (cmd !== 'assistant_task_action') return f.local.call(cmd, args);
+    if (cmd !== 'assistant_task_action' && cmd !== 'room_answer') return f.local.call(cmd, args);
     await prepare({cmd,args}); guard();
+    if (cmd === 'room_answer') {
+      steps.push('answer');
+      task.status = 'running'; task.resultData = {}; task.revision++;
+      return;
+    }
     assert.equal(args.revision,task.revision);
     steps.push(args.action);
     if (mode === 'old') throw Object.assign(new Error('unsupported'),{refused:true});
@@ -212,17 +217,26 @@ test('unsupported, changed, unconfirmed and complex worker waits release the pen
   }
 });
 
-test('cancelling after the stop never replays the old response or dispatches a replacement worker', async t => {
-  const f = await steering(t);
-  await f.sync(true);
-  f.item.pending = {id:'cancel',control:{kind:'cancel'}};
-  f.item.revision++;
-  assert.equal((await f.sync()).review,'Cancel this job');
-  await f.sync(true);
-  await f.sync();
-  assert.deepEqual(f.steps,['steer','cancel']);
-  assert.equal(f.item.snapshot.state,'cancelled');
-  assert.equal(f.item.pending,undefined);
+test('a cancel supersedes the pending reply only on the original worker attempt and still needs approval', async t => {
+  for (const mode of ['stopped','lost','answer','replacement','done']) {
+    const f = await steering(t,mode);
+    if (mode === 'lost') await assert.rejects(f.sync(true), /lost stop/);
+    else await f.sync(true);
+    if (mode === 'replacement') { f.task.attempts.push({runId:'other'}); f.task.status = 'running'; f.task.revision++; }
+    if (mode === 'done') { f.task.status = 'done'; f.task.revision++; }
+    f.item.pending = {id:'cancel',control:{kind:'cancel'}};
+    f.item.revision++;
+    f.restore();
+    const initial = mode === 'answer' ? 'answer' : 'steer';
+    const eligible = !['replacement','done'].includes(mode);
+    assert.equal((await f.sync()).review,eligible ? 'Cancel this job' : undefined,mode);
+    assert.deepEqual(f.steps,[initial]);
+    await f.sync(true);
+    await f.sync();
+    assert.deepEqual(f.steps,eligible ? [initial,'cancel'] : [initial]);
+    assert.equal(f.item.snapshot.state,eligible ? 'cancelled' : f.task.status);
+    assert.equal(f.item.pending,undefined);
+  }
 });
 
 test('only the current full paired route forwards a project request, never the background service command', async () => {
