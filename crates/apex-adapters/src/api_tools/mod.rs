@@ -275,6 +275,10 @@ impl<'a> Turn<'a> {
         self.servers.iter().any(|s| crate::mcp::is_computer_server(&s.name))
     }
 
+    pub(crate) fn was_refused(&self) -> bool {
+        self.refused.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn with_can_read_images(mut self, can_read_images: bool) -> Self {
         self.can_read_images = can_read_images;
         self
