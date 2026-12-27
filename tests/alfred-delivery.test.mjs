@@ -86,6 +86,68 @@ test('the float keeps its original request identity and cannot replace an unconf
   assert.equal(f.calls.length,1);
 });
 
+test('a cold phone can review and remove a message for its unpinned offline laptop without opening a conversation', async () => {
+  const f = await setup();
+  f.options.hosts = [{ id: 'local', name: 'Work', remote: true, transport: 'paired', tier: 'full' }];
+  f.routes.local = f.a;
+  const warm = f.reopen();
+  await warm.refresh();
+  sleep(f.a);
+  await warm.refresh();
+  await warm.lane(original).queueMessage('Remove while asleep');
+  assert.deepEqual(warm.snapshot().unavailableQueues, []);
+  const cold = f.reopen();
+  await cold.refresh();
+  const { roster, selected, shared, unavailableQueues } = cold.snapshot();
+  assert.deepEqual(roster, []);
+  assert.equal(selected, null);
+  assert.equal(shared, null);
+  assert.equal(cold.pendingLane(), null);
+  assert.deepEqual(JSON.parse(JSON.stringify(unavailableQueues)), [{ ref: original, count: 1 }]);
+  const delivery = unavailableQueues[0].review();
+  const [{ id, text, state }] = delivery.pending;
+  assert.deepEqual([text, state], ['Remove while asleep', 'queued']);
+  delivery.discard(id);
+  assert.deepEqual(cold.snapshot().unavailableQueues, []);
+  assert.equal(cold.snapshot().selected, null);
+  assert.deepEqual(f.storage.queued(), []);
+  reconnect(f.a);
+  await cold.refresh();
+  await tick();
+  assert.deepEqual(f.calls, []);
+});
+
+test('offline review keeps matching assistant IDs on same-name machines separate and leaves the other queue untouched', async () => {
+  const f = await setup();
+  for (const host of f.options.hosts) host.transport = 'paired';
+  sleep(f.a); sleep(f.b);
+  await f.lane().queueMessage('First');
+  await f.collection.lane(ref('two')).queueMessage('Second');
+  const paired = f.options.hosts;
+  f.options.hosts = paired.slice(1);
+  assert.deepEqual(f.reopen().snapshot().unavailableQueues.map(q => q.ref), [ref('two')]);
+  f.options.hosts = paired;
+  const cold = f.reopen();
+  await cold.refresh();
+  const queues = cold.snapshot().unavailableQueues;
+  assert.deepEqual(queues.map(q => q.ref), [ref('one'), ref('two')]);
+  const first = queues[0].review();
+  assert.deepEqual(first.pending.map(p => p.text), ['First']);
+  first.discard(first.pending[0].id);
+  assert.deepEqual(cold.snapshot().unavailableQueues.map(q => q.ref), [ref('two')]);
+  assert.deepEqual(f.storage.queued().map(q => q.envelope.text), ['Second']);
+  reconnect(f.a);
+  await cold.refresh();
+  await tick();
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(cold.snapshot().unavailableQueues.map(q => q.ref), [ref('two')]);
+  reconnect(f.b);
+  await cold.refresh();
+  await tick();
+  assert.deepEqual(cold.snapshot().unavailableQueues, []);
+  assert.deepEqual(f.calls.map(([host, , args]) => [host, args.text]), [['two', 'Second']]);
+});
+
 test('a pinned laptop can receive a text queued on a cold phone only after verified reconnect',async()=>{
   const f = await setup();
   f.lane().shared.set(true);
@@ -103,6 +165,7 @@ test('a pinned laptop can receive a text queued on a cold phone only after verif
   const second=f.reopen();
   await second.refresh();
   assert.equal(second.snapshot().sharedDelivery.pending[0].state,'queued');
+  assert.deepEqual(second.snapshot().unavailableQueues, []);
   second.select(ref('two'));
   assert.equal(second.lane(ref('two')).delivery.pending.length,0);
   f.a.host.connection.setStatus({kind:'connected',hostId:'one'});
@@ -663,6 +726,7 @@ for (const device of ['phone', 'mac']) test(device + ' holds old queued sends th
   sleep(f.b);
   const sleeping = f.reopen();
   await sleeping.refresh();
+  assert.deepEqual(sleeping.snapshot().unavailableQueues, []);
   sleeping.snapshot().queueOffline('Hold on the return move');
   transfer(f, true);
   reconnect(f.a); reconnect(f.b);

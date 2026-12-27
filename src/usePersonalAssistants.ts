@@ -288,8 +288,17 @@ export class PersonalAssistantsCollection {
         offline: true, revision: 0, lastSeen: 0, paused: false, onThisMac: false,
         personalTasks: [], projects: [], events: [] });
     }
+    const unavailableQueues = this.options.device !== "phone" ? [] : this.outbox.pendingOwners(new Set(this.options.hosts.map(host => host.id)))
+      .filter(({ref}) => !this.rows.has(assistantIdentityKey(ref)) && !sameAssistant(ref, shared?.ref))
+      .map(({ref, requests}) => ({
+        ref, count: requests.size,
+        review: () => {
+          const delivery = this.deliveryControls(ref);
+          return { ...delivery, pending: delivery.pending.filter(row => requests.has(row.id)) };
+        },
+      }));
     return {
-      assistants, shared, roster, sharedDelivery: shared ? this.deliveryControls(shared.ref) : undefined,
+      assistants, shared, roster, unavailableQueues, sharedDelivery: shared ? this.deliveryControls(shared.ref) : undefined,
       queueOffline: shared?.queueAfterEvent !== undefined && this.offlineTarget(shared)
         ? (text: string) => this.queueOffline(shared, text) : undefined,
       archivedAssistants: [...this.rows.values()].filter(row => row.assistant.archivedAt != null).map(row => this.summary(row)),

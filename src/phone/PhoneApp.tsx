@@ -158,6 +158,7 @@ import { PhoneArtifacts } from "./ArtifactSheet";
 import { MediaPinContext } from "../media/MediaView";
 import { usePhonePins } from "../media/artifactPins";
 import { LockRow } from "./LockRow";
+import { PhoneOfflineQueue } from "./PhoneOfflineQueue";
 import { deleteThreadGate, deleteThreadWords, removeThreadFrom } from "./threadDelete";
 import { canNavigateThreadCitation, isThreadCitationUrl, messageAtOrigin, noteStartedHere, ONE_LEVEL_MAX, originRef, parentThread, type ParentThread, type ParsedThreadCitationLink, parseOriginRef, parseThreadCitationLink, placeSubThreads, startedAtPlace, type StartedHere, SUB_THREADS_ANCHOR_CAPABILITY, START_NEW_SUB_THREAD, SUB_THREADS_CAPABILITY, subThreadAnchor, subThreadKey, subThreadTargets, subThreadUsed, type SubThreadAnchor, type SubThreadDeletePreview, type SubThreadRequest, type SubThreadRow, type SubThreadTarget } from "../subThreads";
 import { ParentThreadLink, SubThreadLinks } from "../SubThreadLinks";
@@ -4563,6 +4564,9 @@ export function PhoneApp() {
                 <button type="button" className="primary" onClick={() => setTab("agents")}>Open Agents</button>
               </>}
             </div>}
+            {!covered && !alfredEditor && personalCollection.unavailableQueues?.length > 0 &&
+              <PhoneOfflineQueue key={JSON.stringify(personalCollection.unavailableQueues.map(queue => queue.ref))}
+                queues={personalCollection.unavailableQueues} />}
           </main>
         ) : inChat && openWorkspace && openLink ? (
           <MediaPinContext.Provider value={openPane && !openChat ? pinFor(openHostId, openPane.id) : null}>

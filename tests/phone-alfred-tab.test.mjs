@@ -17,6 +17,7 @@ const fixture = `<meta name="viewport" content="width=device-width,initial-scale
   import '/src/clay-theme.css';
   import '/src/appearance-settings.css';
   import '/src/bot-chip-styles.css';
+  import { AlfredOutbox } from '/src/alfred/delivery.ts';
   import { PhoneApp } from '/src/phone/PhoneApp.tsx';
   import '/src/phone/phone.css';
   import '/src/phone/composer-panel.css';
@@ -87,6 +88,19 @@ const fixture = `<meta name="viewport" content="width=device-width,initial-scale
   }
   const params = new URLSearchParams(location.search);
   const second = { ...backup, id: 'studio', name: 'Studio Mac', url: 'ws://studio' };
+  if (params.has('offlineQueue')) {
+    if (params.has('asleep')) machine.url = 'ws://unreachable';
+    else new AlfredOutbox(localStorage).add('studio', { expectedHostId: 'studio-host', assistantId: 'alfred',
+      requestId: 'phone:saved', afterEvent: 5, text: 'Keep private until review' });
+    const lock = { enabled: true, locked: true, available: true };
+    window.Capacitor.PluginHeaders = [{ name: 'ApexLock', methods: [{ name: 'status', rtype: 'promise' },
+      { name: 'addListener', rtype: 'callback' }, { name: 'removeListener', rtype: 'callback' }] }];
+    window.Capacitor.nativePromise = async () => lock;
+    window.Capacitor.nativeCallback = async (_, method, options, callback) => {
+      if (method === 'addListener') window.changeLock = locked => { lock.locked = locked; callback(lock); };
+      return 1;
+    };
+  }
   if (params.has('sameName')) {
     machine.name = 'Downstairs Development Computer';
     second.name = machine.name + ' 2';
@@ -514,6 +528,53 @@ async function scenario(url) {
     await wait(() => [...document.querySelectorAll('button')].some(button => button.textContent === 'Pair a machine'));
     await run(() => [...document.querySelectorAll('button')].find(button => button.textContent === 'Pair a machine').click());
     await wait(() => document.querySelector('[aria-label="Back to Alfred"]'));
+    await win.loadURL(url + '?shared&multi&away&delivery&offlineQueue');
+    await wait(() => document.querySelector('.ph-tabs [aria-label="Alfred"]'));
+    await run(() => document.querySelector('.ph-tabs [aria-label="Alfred"]').click());
+    await wait(() => document.querySelector('.ph-offline-queue > button') && document.querySelector('[aria-label="Message Alfred"]'));
+    const toggleQueue = () => run(() => document.querySelector('.ph-offline-queue > button').click());
+    assert.equal(await run(() => document.querySelector('.ph-offline-queue').innerText), 'Review outgoing messages (1)');
+    await toggleQueue();
+    await wait(() => document.querySelector('.ph-offline-queue [role="status"]')?.innerText.includes('Unlock'));
+    assert.equal(await run(() => document.body.textContent.includes('Keep private until review')), false);
+    await run(() => window.changeLock(false));
+    await toggleQueue();
+    await wait(() => document.querySelector('.ph-offline-queue .al-delivery p')?.innerText === 'Keep private until review');
+    assert.deepEqual(await run(() => [...document.querySelectorAll('.ph-offline-queue code')].map(el => el.innerText)), ['studio-host','alfred']);
+    assert.equal(await run(() => document.querySelector('.ph-offline-queue').innerText.includes('Retry')), false);
+    assert.equal(await run(() => {
+      const queue = document.querySelector('.ph-offline-queue').getBoundingClientRect();
+      const composer = document.querySelector('[aria-label="Message Alfred"]').getBoundingClientRect();
+      const tabs = document.querySelector('.ph-tabs').getBoundingClientRect();
+      return innerWidth === 320 && composer.height > 0 && queue.top >= composer.bottom && queue.bottom <= tabs.top + 1;
+    }), true);
+    assert.ok(await run(() => {
+      document.documentElement.setAttribute('data-keyboard', '');
+      const hidden = !document.querySelector('.ph-offline-queue').getClientRects().length;
+      document.documentElement.removeAttribute('data-keyboard');
+      return hidden && document.querySelector('.ph-alfred').innerText.includes('Good morning.');
+    }));
+    await run(() => window.changeLock(true));
+    await wait(() => !document.body.textContent.includes('Keep private until review'));
+    await run(() => window.changeLock(false));
+    await toggleQueue();
+    await wait(() => document.querySelector('.ph-offline-queue .al-delivery'));
+    await run(() => document.dispatchEvent(new Event('visibilitychange')));
+    await wait(() => !document.querySelector('.ph-offline-queue .al-delivery'));
+    await win.loadURL(url + '?shared&multi&away&delivery&offlineQueue&asleep');
+    await wait(() => document.querySelector('.ph-tabs [aria-label="Alfred"]'));
+    await run(() => document.querySelector('.ph-tabs [aria-label="Alfred"]').click());
+    await wait(() => document.querySelector('.ph-offline-queue > button') && !!window.changeLock);
+    assert.equal(await run(() => !!document.querySelector('[aria-label="Message Alfred"]')), false);
+    await run(() => window.changeLock(false));
+    await toggleQueue();
+    await wait(() => document.querySelector('.ph-offline-queue .al-delivery'));
+    await run(() => [...document.querySelectorAll('.ph-offline-queue button')].find(button => button.innerText === 'Remove…').click());
+    await run(() => [...document.querySelectorAll('.ph-offline-queue button')].find(button => button.innerText === 'Remove from queue').click());
+    await wait(() => !document.querySelector('.ph-offline-queue'));
+    assert.equal(await run(() => Object.keys(localStorage).some(key => key.startsWith('apex.alfred.outbox.'))), false);
+    assert.equal(await run(() => !!document.querySelector('[aria-label="Message Alfred"]')), false);
+
     async function sharedSettings(query) {
       await win.loadURL(url + '?shared&multi' + query);
       await wait(() => document.querySelector('.ph-tabs [aria-label="Alfred"]'));
@@ -557,6 +618,7 @@ async function scenario(url) {
     await wait(() => document.querySelector('.al-delivery')?.innerText.includes('Queued on this device'));
     assert.equal(await run(() => document.querySelector('[aria-label="Draft for Alfred"]').value),'');
     assert.equal(await run(() => document.querySelector('.al-delivery p').innerText),'Keep for Studio');
+    assert.equal(await run(() => !!document.querySelector('.ph-offline-queue')), false);
     await run(() => [...document.querySelectorAll('.al-delivery button')].find(b => b.innerText === 'Remove…').click());
     await run(() => [...document.querySelectorAll('.al-delivery button')].find(b => b.innerText === 'Remove from queue').click());
     await wait(() => !document.querySelector('.al-delivery'));

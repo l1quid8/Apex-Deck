@@ -138,6 +138,17 @@ export class AlfredOutbox {
     if (this.blocked.get(item) === "accepted") return "accepted";
     return attempted(item) ? "discarded" : "return";
   }
+  pendingOwners(routes: ReadonlySet<string>) {
+    const groups = new Map<string, { ref: AssistantRef; requests: Set<string> }>();
+    for (const item of this.items.values()) {
+      if (item.held || !routes.has(item.routeId)) continue;
+      const ref = owner(item.envelope), key = assistantIdentityKey(ref);
+      const group = groups.get(key) ?? { ref, requests: new Set<string>() };
+      group.requests.add(item.envelope.requestId);
+      groups.set(key, group);
+    }
+    return [...groups.values()];
+  }
   list(ref: AssistantRef): PendingMessage[] {
     const active = this.active(ref);
     return this.rows(ref).filter(item => !item.held).map(item => this.message(item, active));
