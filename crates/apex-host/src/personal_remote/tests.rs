@@ -9911,7 +9911,7 @@ async fn a_computer_you_leave_out_never_gets_the_job() {
     };
     let jobs = || vps.host.personal_get(&alfred.id).unwrap().remote_jobs;
     let HandoffResolution::Reply(question) = ask("n1", "Have Coder fix the tests in Helius in a new thread called Fix") else { panic!() };
-    assert_eq!(question, "On Tower or Studio Mac?");
+    assert_eq!(question, "On the Tower or the Studio Mac?");
     for (n, text) in ["Not on Studio Mac", "don't use Studio Mac", "anywhere but Studio Mac", "Helius, not on Studio Mac", "Studio Mac is asleep", "why Studio Mac", "is the PC on?", "not this machine"].into_iter().enumerate() {
         assert_eq!(answer(&format!("n1-{n}"), text), None, "{text}");
         assert!(jobs().is_empty(), "{text} started a job");
