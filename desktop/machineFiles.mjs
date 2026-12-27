@@ -45,10 +45,12 @@ async function extract(folder, name, recheck) {
     const stat = await handle.stat({ bigint: true });
     if (!stat.isFile() || stat.nlink !== 1n || identity(stat) !== file.id) throw new Error('The file changed.');
     await checkFolder(folder, recheck);
-    const bytes = Buffer.alloc(MAX_BYTES + 1);
+    const cut = stat.size > BigInt(MAX_BYTES);
+    const bytes = Buffer.alloc(cut ? MAX_BYTES : Number(stat.size));
     const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
+    const after = await handle.stat({ bigint: true });
+    if (bytesRead !== bytes.length || after.size !== stat.size || after.mtimeNs !== stat.mtimeNs) throw new Error('The file changed.');
     await checkFolder(folder, recheck);
-    const cut = bytesRead > MAX_BYTES;
     const suffix = cut ? '\n[Excerpt ends here]' : '';
     const text = new TextDecoder('utf-8', { fatal: true }).decode(
       bytes.subarray(0, Math.min(bytesRead, MAX_BYTES - Buffer.byteLength(suffix))), { stream: cut });

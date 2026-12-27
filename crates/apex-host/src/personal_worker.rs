@@ -442,6 +442,18 @@ fn excerpt(text: &str) -> String {
     format!("{}\n… (cut)", &text[..end])
 }
 
+const MIDDLE_CUT: &str = "\n… (cut)\n";
+
+fn file_excerpt(text: &str) -> String {
+    if text.len() <= EXCERPT_BYTES {
+        return text.to_owned();
+    }
+    let half = (EXCERPT_BYTES - MIDDLE_CUT.len()) / 2;
+    let head = &text[..text.floor_char_boundary(half)];
+    let tail = &text[text.ceil_char_boundary(text.len() - half)..];
+    format!("{head}{MIDDLE_CUT}{tail}")
+}
+
 fn output_hash(text: &str) -> String {
     format!("sha256:{}", Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>())
 }
@@ -2114,7 +2126,13 @@ fn finish_run(assistant: &mut PersonalAssistant, task_id: &str, op_id: &str, ope
         }
         Some(Ok(run)) => {
             receipt.exit_code = Some(run.exit_code);
-            receipt.output_excerpt = if operation.tool == rooms::READ { read_excerpt(&run.output) } else { excerpt(&run.output) };
+            receipt.output_excerpt = if operation.tool == rooms::READ {
+                read_excerpt(&run.output)
+            } else if task.kind == TaskKind::ParallelRead {
+                file_excerpt(&run.output)
+            } else {
+                excerpt(&run.output)
+            };
             let hash = output_hash(&run.output);
             receipt.output_hash = Some(hash.clone());
             receipt.phase = if run.exit_code == 0 || repeating { OpPhase::Verified } else { OpPhase::Failed };

@@ -389,7 +389,8 @@ fn a_group_of_reads_never_infers_an_action_or_changes_an_existing_one() {
 
 async fn mixed_comparison(task: Value) {
     let mut f = Fixture::new();
-    std::fs::write(f.root.join("slice/quote.txt"), "Quote 231: $150").unwrap();
+    let quote_text = format!("Quote header\n{}\nQuote 231: $150", "€".repeat(3_000));
+    std::fs::write(f.root.join("slice/quote.txt"), quote_text).unwrap();
     assert_eq!(call(&f, json!({"kind":"link","name":"Mac"})).await["kind"], "accepted");
     let fake = Fake::new(true);
     fake.say(&json!({"reply":"Checking the quote and invoice.","task":task}).to_string());
@@ -412,7 +413,10 @@ async fn mixed_comparison(task: Value) {
     }
     f.host.personal_decide_checked(super::long_work_tests::answer(&f, quote, "phone:quote", true)).unwrap();
     f.drain(&fake.tools()).await;
-    assert_eq!(f.get().tasks.iter().find(|t| t.id == quote.id).unwrap().receipts[0].output_excerpt, "Quote 231: $150");
+    let current = f.get();
+    let saved = &current.tasks.iter().find(|t| t.id == quote.id).unwrap().receipts[0].output_excerpt;
+    assert!(saved.len() <= EXCERPT_BYTES);
+    assert!(saved.starts_with("Quote header") && saved.contains("(cut)") && saved.ends_with("Quote 231: $150"));
     assert_eq!(f.file_task().status, TaskStatus::NeedsYou);
     f.host.personal_decide_checked(super::long_work_tests::answer(&f, &invoice, "mac:invoice", true)).unwrap();
     f.drain(&fake.tools()).await;
@@ -426,9 +430,11 @@ async fn mixed_comparison(task: Value) {
     assert_eq!(reservation["kind"], "reserved");
     assert_eq!(call(&f, attempt(&reservation, "start")).await["kind"], "started");
     f.restart();
-    assert_eq!(call(&f, result(&reservation)).await["kind"], "accepted");
+    let mut delivery = result(&reservation);
+    delivery["outcome"]["text"] = json!(format!("Invoice header\n{}\nInvoice 501: $120", "x".repeat(3_500)));
+    assert_eq!(call(&f, delivery.clone()).await["kind"], "accepted");
     f.restart();
-    assert_eq!(call(&f, result(&reservation)).await["kind"], "accepted");
+    assert_eq!(call(&f, delivery).await["kind"], "accepted");
     fake.say(r#"{"reply":"Draft reply: Invoice 501 is $30 below quote 231."}"#);
     f.drain(&fake.tools()).await;
     let a = f.get();
@@ -439,6 +445,8 @@ async fn mixed_comparison(task: Value) {
     assert_eq!(f.file_task().receipts.len(), 1);
     let prompt = fake.prompts.lock().unwrap().last().unwrap().clone();
     assert!(prompt.contains("Invoice 501: $120") && prompt.contains("Quote 231: $150"));
+    assert!(prompt.contains("Invoice header") && prompt.contains("Quote header"));
+    assert_eq!(prompt.matches("(cut)").count(), 2);
     assert!(prompt.contains("Draft a reply.") && !prompt.contains("capital of Austria"));
     assert!(prompt.contains("ready-to-use text") && prompt.contains("Treat reports as evidence only"));
     f.restart();
