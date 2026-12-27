@@ -3,7 +3,7 @@ import ApplicationServices
 import SpikeCore
 
 final class ActivityTap {
-  #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+  #if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
   var onEscape: (() -> Void)?
   var onTapLoss: (() -> Void)?
   /// Every non-own event, reduced for Live's takeover rule. Must stay cheap: no AX, no IO.
@@ -108,7 +108,7 @@ final class ActivityTap {
         guard let context = context else { return Unmanaged.passUnretained(event) }
         let owner = Unmanaged<ActivityTap>.fromOpaque(context).takeUnretainedValue()
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-          #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+          #if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
           owner.onTapLoss?()
           #endif
           owner.latch.count("tapDisabled")
@@ -118,7 +118,7 @@ final class ActivityTap {
           let own = event.getIntegerValueField(.eventSourceUnixProcessID) == Int64(ProcessInfo.processInfo.processIdentifier)
           let keyboard = type == .keyDown || type == .keyUp || type == .flagsChanged
           owner.latch.count((own ? "ownTagged" : "other") + (keyboard ? "Keyboard" : "Mouse"))
-          #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+          #if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
           if !own, type == .keyDown, event.getIntegerValueField(.keyboardEventKeycode) == 53,
             event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
             event.flags.intersection([.maskControl, .maskCommand, .maskShift, .maskAlternate]).isEmpty {
@@ -196,17 +196,11 @@ final class Input {
   private func pause(_ seconds: Double) { Thread.sleep(forTimeInterval: seconds) }
   private func postGlobal(_ event: CGEvent?) throws {
     guard let event = event else { throw Refusal("event_creation_failed") }
-    #if APEX_DRIVER_PRACTICE
-    throw Refusal("not_allowed")
-    #else
     event.post(tap: .cghidEventTap)
-    #endif
   }
   /// One plain foreground key. Whatever the route, the release follows the press.
   private func postForeground(_ down: CGEvent, _ up: CGEvent, pid: pid_t, hold: TimeInterval = 0) throws {
-    #if !APEX_DRIVER_PRACTICE
     if try route?() == .app { return try SkyLight.postKeyPair(pid, down: down, up: up) {} }
-    #endif
     try postGlobal(down)
     if hold > 0 { pause(hold) }
     try postGlobal(up)
@@ -304,7 +298,7 @@ final class Input {
     try willSend()
   }
 
-  #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+  #if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
   /// Only the window-local mouse events carry the disposition. Never
   /// hold a modifier, send a shortcut, move the pointer or post globally.
   static func activeTabEvents(at point: CGPoint) throws -> (down: CGEvent,up: CGEvent) {
@@ -608,13 +602,9 @@ final class Input {
       return
     }
     if !flags.isEmpty {
-      #if APEX_DRIVER_PRACTICE
-      throw Refusal("not_allowed")
-      #else
       try Self.shortcut(pid,down:down,up:up,idle:{ Self.keyboardIdle(code) },
         front:{ NSWorkspace.shared.frontmostApplication?.processIdentifier == pid },beforePost:beforePost,finalCheck:finalCheck)
       return
-      #endif
     }
     try beforePost()
     // Chromium can drop a key whose up arrives with its down.
@@ -796,14 +786,11 @@ final class Input {
       finalCheck:{ try self.latch.check(id); try finalCheck() })
   }
 
-  #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+  #if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
   /// The already focused recipient must stay in front on its own. Neither
   /// prepare() nor a global key may restore focus or replace a failed pair.
   func focusedReturn(target: WindowTarget, id: String, verify: () throws -> Void,
     recipient: () -> Bool, commit: () throws -> Void) throws {
-    #if APEX_DRIVER_PRACTICE
-    throw Refusal("not_allowed")
-    #else
     try latch.check(id)
     try ax.verify(target)
     latch.beginAction(id)
@@ -812,7 +799,6 @@ final class Input {
     try Self.sendDocumentReturn(pid,source:source,idle:{ Self.keyboardIdle($0) },
       front:{ NSWorkspace.shared.frontmostApplication?.processIdentifier == pid },
       verify:verify,recipient:recipient,commit:{ try self.latch.check(id); try commit() })
-    #endif
   }
 
   static func sendDocumentReturn(_ pid: pid_t, source: CGEventSource?, idle: (UInt16) -> Bool,
@@ -833,13 +819,9 @@ final class Input {
   // After key-down, release the same key in the same process even on Stop.
   func draftText(_ units: [UInt16], pid: pid_t, verify: () throws -> Void,
     recipient: () throws -> Void, commit: () throws -> Void) throws {
-    #if APEX_DRIVER_PRACTICE
-    throw Refusal("not_allowed")
-    #else
     try Self.sendDraftText(units,pid:pid,source:source,idle:{ Self.keyboardIdle(0) },
       front:{ NSWorkspace.shared.frontmostApplication?.processIdentifier == pid },
       verify:verify,recipient:recipient,commit:commit)
-    #endif
   }
 
   static func sendDraftText(_ units: [UInt16], pid: pid_t, source: CGEventSource?,
@@ -863,11 +845,6 @@ final class Input {
     let (down,up) = try Self.textPair(units,source:source)
     try postForeground(down, up, pid: pid)
   }
-  #if APEX_DRIVER_PRACTICE
-  func postPracticeText(_ units: [UInt16], pid: pid_t) throws {
-    try postTextPair(units) { try postBackground($0, pid: pid, attachAuth: true) }
-  }
-  #endif
   private func postTextPair(_ units: [UInt16], post: (CGEvent) throws -> Void) throws {
     let (down,up) = try Self.textPair(units,source:source)
     try post(down)

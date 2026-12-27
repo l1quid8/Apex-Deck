@@ -1,4 +1,4 @@
-#if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+#if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
 import AppKit
 import Security
 
@@ -105,9 +105,6 @@ struct BrowserNavigation {
 
   /// Called on the action queue, never on the main thread. Acceptance does not verify page load.
   func open(guardOpen: () -> Bool) -> Outcome {
-    #if APEX_DRIVER_PRACTICE
-    return .refused
-    #else
     if let window, let pid { return openWindow(window, pid: pid, guardOpen: guardOpen) }
     guard let app = application() else { return .refused }
     let done = DispatchSemaphore(value: 0)
@@ -145,7 +142,6 @@ struct BrowserNavigation {
     }, requestFocus: {
       AXUIElementSetAttributeValue(root, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
     })
-    #endif
   }
 
   private func openWindow(_ number: UInt32, pid: pid_t, guardOpen: () -> Bool) -> Outcome {

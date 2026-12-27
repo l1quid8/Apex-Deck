@@ -32,13 +32,13 @@ const STUCK_PERIOD_MAX: usize = 3;
 /// `STUCK_REPEATS` times. A changed argument or a changed result is progress
 /// and starts the count again, so this never fires on work that moves.
 #[derive(Default)]
-struct StuckRounds {
+pub(crate) struct StuckRounds {
     recent: VecDeque<u64>,
 }
 
 impl StuckRounds {
     /// One call and its result, folded into the round's number.
-    fn fold(round: &mut std::collections::hash_map::DefaultHasher, call: &ToolCall, result: &api_tools::ToolReply) {
+    pub(crate) fn fold(round: &mut std::collections::hash_map::DefaultHasher, call: &ToolCall, result: &api_tools::ToolReply) {
         use std::hash::Hash;
         call.name.hash(round);
         call.arguments.trim().hash(round);
@@ -51,7 +51,7 @@ impl StuckRounds {
 
     /// Record a finished round. Returns how many times its pattern has now
     /// repeated when that reaches `STUCK_REPEATS`.
-    fn push(&mut self, round: u64) -> Option<usize> {
+    pub(crate) fn push(&mut self, round: u64) -> Option<usize> {
         self.recent.push_back(round);
         while self.recent.len() > STUCK_REPEATS * STUCK_PERIOD_MAX {
             self.recent.pop_front();
@@ -952,7 +952,7 @@ const IMAGE_NOT_SENT: &str = "[A picture was attached here but not sent: this mo
 
 /// Whether an error says the server takes no pictures at all, as opposed to
 /// a complaint about one picture's size or format.
-fn refuses_images(lower: &str) -> bool {
+pub(crate) fn refuses_images(lower: &str) -> bool {
     // Wordings that can only mean a server with no eyes.
     const EXACT: [&str; 6] = [
         "requires starting ds4-server with --vision",

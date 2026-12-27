@@ -24,6 +24,7 @@ import { CLEAR_BUSY, CLEARED, chatCommandRefusal, commandRefusal, imageLabel, im
 import { curateNotice, failedNotice, undoNotice } from "../curationNotes";
 import { exportFileName, exportJson, exportMarkdown, type ThreadExport } from "../exportThread";
 import { shareThreadFile } from "./threadShare";
+import { EMPTY_FEEDBACK_NOTICE, FEEDBACK_NOTICE_MS, expireFeedbackNotice, nextFeedbackNotice, type FeedbackNotice } from "./feedbackNotice";
 import { discardAlfredTextDraftsForMachine, moveAlfredDraftMachine, rememberAlfredDraftHost } from "./alfredTextDraft";
 import { createPhoneVoice, personalVoiceLane, type PhoneVoice } from './phoneVoice.ts';
 import { setMachineReader } from '../voice/coordinator.ts';
@@ -799,7 +800,19 @@ export function PhoneApp() {
   useEffect(() => {
     try { localStorage.setItem(OPEN_KEY, writeOpenThreads(openThreads)); } catch { /* the set lasts for this session */ }
   }, [openThreads]);
-  const [notice, setNotice] = useState("");
+  const [noticeState, setNoticeState] = useState<FeedbackNotice>(EMPTY_FEEDBACK_NOTICE);
+  const notice = noticeState.text;
+  const setNotice = useCallback((message: string) => {
+    setNoticeState((current) => nextFeedbackNotice(current, message));
+  }, []);
+  useEffect(() => {
+    if (!noticeState.text) return;
+    const id = noticeState.id;
+    const timer = setTimeout(() => {
+      setNoticeState((current) => expireFeedbackNotice(current, id));
+    }, FEEDBACK_NOTICE_MS);
+    return () => clearTimeout(timer);
+  }, [noticeState.id, noticeState.text]);
   noticeRef.current = setNotice;
   if (gateRef.current === null) gateRef.current = createPairingGate((message) => noticeRef.current(message));
   // Release the slot now. `close` is false when the error should stay on screen.
@@ -6850,7 +6863,6 @@ function ThreadView(props: {
           ? <span className="ph-nav-spacer" />
           : <button type="button" className="ph-icon ph-menu-btn" aria-label={`Thread actions${props.worktreesNeedYou ? ". An agent copy needs you" : ""}`} onClick={props.onMenu}><More size={20} />{props.worktreesNeedYou && <i className="ph-wt-badge" />}</button>}
       </header>
-      {props.feedback}
       {/* The thread's bots, pinned under the title: tap to @tag, hold or pull down for details. Folds into the title bar, and while the keyboard is up. */}
       {(props.participants.length > 0 || props.draftThread || props.emptyWorkerThread) && (
         <div className={`ph-crew${crew ? "" : " shut"}`} data-chip-style={props.chipStyle ?? "classic"} inert={props.covered || !crew} aria-hidden={!crew}>
@@ -6895,6 +6907,7 @@ function ThreadView(props: {
           {!props.emptyWorkerThread && <button type="button" className="ph-icon ph-crew-fold" aria-label="Fold the agents into the title bar" onClick={() => foldCrew(true)}><ChevronUp size={18} /></button>}
         </div>
       )}
+      {props.feedback}
       {/* Pinned for every model, folded to one line; a pin from a message jumps to it. */}
       {props.pins.length > 0 && (
         <details className="pins ph-pins" aria-label="Pinned for every model" inert={props.covered}>

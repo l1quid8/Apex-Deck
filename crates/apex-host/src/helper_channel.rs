@@ -5,13 +5,13 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 pub(crate) const POLICY_DEADLINE: Duration = Duration::from_secs(2);
-#[cfg(feature = "dev-computer-use")]
+#[cfg(any(feature = "dev-computer-use", feature = "apexdriver-dev"))]
 pub(crate) const HELPER_ID: &str = "dev.apexdeck.unified-computer-use.dev";
-#[cfg(not(feature = "dev-computer-use"))]
+#[cfg(not(any(feature = "dev-computer-use", feature = "apexdriver-dev")))]
 pub(crate) const HELPER_ID: &str = apex_provenance::channel::HELPER_ID;
-#[cfg(feature = "dev-computer-use")]
+#[cfg(any(feature = "dev-computer-use", feature = "apexdriver-dev"))]
 const HELPER_FOLDER: &str = "Apex Unified Computer Use Dev";
-#[cfg(not(feature = "dev-computer-use"))]
+#[cfg(not(any(feature = "dev-computer-use", feature = "apexdriver-dev")))]
 const HELPER_FOLDER: &str = apex_provenance::channel::HELPER_FOLDER;
 
 // No environment/path override: the signed installed daemon and nested helper
@@ -32,7 +32,7 @@ pub(crate) fn bundle() -> Option<PathBuf> {
         }
         ancestor = dir.parent();
     }
-    #[cfg(feature = "dev-computer-use")]
+    #[cfg(any(feature = "dev-computer-use", feature = "apexdriver-dev"))]
     if let Some(home) = std::env::var_os("HOME") {
         let helper = PathBuf::from(home)
             .join("Library/Application Support")
