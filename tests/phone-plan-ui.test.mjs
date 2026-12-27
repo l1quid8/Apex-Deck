@@ -17,6 +17,8 @@ test("iPhone actions require a reviewed local request, preserve waiting input an
     const contents = `
           import React from "react";
           import { createRoot } from "react-dom/client";
+          import "./src/styles.css";
+          import "./src/phone/phone.css";
           import { PhoneActions } from "./src/phone/PhoneActions.tsx";
           window.requests = [];
           window.review = args => new Promise(resolve => {
@@ -51,7 +53,7 @@ test("iPhone actions require a reviewed local request, preserve waiting input an
       }],
       build: { outDir: web, emptyOutDir: false, lib: { entry, name: "PhonePlanFixture", formats: ["iife"], fileName: () => "app.js", cssFileName: "app" } },
     });
-    writeFileSync(join(web,"index.html"), '<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="app.css"><div id="root"></div><script src="app.js"></script>');
+    writeFileSync(join(web,"index.html"), '<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="app.css"><div id="root" class="ph-app"></div><script src="app.js"></script>');
     writeFileSync(script, `
       const { app, BrowserWindow } = require("electron");
       const assert = require("node:assert/strict");
@@ -70,7 +72,7 @@ test("iPhone actions require a reviewed local request, preserve waiting input an
           await wait('!!document.querySelector("input")');
           await run(\`
             Object.defineProperty(document,"hidden",{value:false});
-            window.submit=document.querySelector(".ph-primary");
+            window.submit=document.querySelector(".ph-local-plan button.primary");
             window.choice=document.querySelector("select");
             window.kindButtons=document.querySelectorAll("[role=group] button");
             window.statusText=()=>document.querySelector("[role=status]")?.textContent;
@@ -96,11 +98,12 @@ test("iPhone actions require a reviewed local request, preserve waiting input an
           await wait('requests.length === 2');
           await run('respond({state:"denied"})');
           await wait('statusText()?.includes("iPhone Settings")');
+          assert.match(await run('getComputedStyle(submit).backgroundImage'), /linear-gradient/);
           await run('submit.click()');
           await wait('requests.length === 3');
           await run('respond({ok:true})');
           await wait('statusText()?.includes("verify")');
-          await run('document.querySelector(".ph-primary").click()');
+          await run('document.querySelector(".ph-local-plan button.primary").click()');
           assert.equal(await run('window.done && requests.length === 3'),true);
           await win.loadFile(${JSON.stringify(join(web,"index.html"))},{hash:"alarms",query:{second:"1"}});
           await wait('document.querySelectorAll("[role=group] button")[2]?.disabled === false');
@@ -111,8 +114,8 @@ test("iPhone actions require a reviewed local request, preserve waiting input an
             choice.value="m2";
             choice.dispatchEvent(new Event("change",{bubbles:true}));
           \`);
-          await wait('!document.querySelector(".ph-primary").disabled');
-          await run('document.querySelector(".ph-primary").click()');
+          await wait('!document.querySelector(".ph-local-plan button.primary").disabled');
+          await run('document.querySelector(".ph-local-plan button.primary").click()');
           await wait('requests[0]?.kind === "alarm"');
           await run('respond({state:"saved"})');
           await wait('document.querySelector("[role=status]")?.textContent.includes("Alarm scheduled")');

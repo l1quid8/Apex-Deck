@@ -1478,7 +1478,7 @@
   overflow-wrap: anywhere;
 }
 .ph-app .apex-agent-all .assistant-chat-message > p { margin: 5px 0 0; }
-.ph-app .apex-agent-all .apex-agent-message-meta { font-size: 11px; line-height: 1.35; }
+.ph-app .apex-agent-all .apex-agent-message-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 11px; line-height: 1.35; }
 .ph-app .apex-agent-all .apex-agent-project-tag { min-height: 44px; padding: 0 4px; font-size: inherit; vertical-align: middle; }
 /* Assistant uses the same phone Threads composer row and controls. */
 .ph-app .apex-agent-all .apex-agent-all-composer { display: block; min-width: 0; }

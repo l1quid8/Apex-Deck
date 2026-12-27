@@ -102,8 +102,8 @@ export function PhoneActions({ messages, close }: { messages: readonly PersonalM
     {!done && <p>{kind === "alarm" ? "You’ll review a one-time alarm on this iPhone." :
       "Review the destination before saving. Your calendar or reminders account may sync with other devices."}</p>}
     {outcome && <p role="status">{actionMessage(outcome, kind)}</p>}
-    {done ? <button type="button" className="ph-primary" onClick={close}>Done</button> :
-      <button type="button" className="ph-primary" disabled={busy || typeof preview === "string"} onClick={() => void submit()}>
+    {done ? <button type="button" className="primary" onClick={close}>Done</button> :
+      <button type="button" className="primary" disabled={busy || typeof preview === "string"} onClick={() => void submit()}>
         {busy ? "Waiting for iPhone…" : outcome === "waiting" ? "Resume review" : "Review on iPhone"}
       </button>}
   </section>;

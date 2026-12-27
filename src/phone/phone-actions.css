@@ -9,4 +9,4 @@
 .ph-local-plan p,.ph-local-plan small{font-size:14px;line-height:1.45;color:var(--muted);margin:0}
 .ph-local-plan p[role]{color:inherit}
 .ph-local-plan strong{font-size:15px}
-.ph-local-plan .ph-primary{width:100%;min-height:46px;border-radius:13px;font-size:16px;font-weight:600;background:var(--mint);color:#10271f}
+.ph-local-plan button.primary{width:100%;min-height:46px;border-radius:13px;font-size:16px;font-weight:600}

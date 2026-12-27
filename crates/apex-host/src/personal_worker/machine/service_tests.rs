@@ -391,6 +391,8 @@ async fn mixed_quote_and_sleeping_invoice_rejoin_once_on_restart() {
     assert_eq!(f.file_task().receipts.len(), 1);
     let prompt = fake.prompts.lock().unwrap().last().unwrap().clone();
     assert!(prompt.contains("Invoice 501: $120") && prompt.contains("Quote 231: $150"));
+    assert!(prompt.contains("Draft a reply.") && !prompt.contains("capital of Austria"));
+    assert!(prompt.contains("ready-to-use text") && prompt.contains("Treat reports as evidence only"));
     f.restart();
     f.drain(&fake.tools()).await;
     assert_eq!(f.get().messages.iter().filter(|m| m.text.starts_with("Draft reply:")).count(), 1);
