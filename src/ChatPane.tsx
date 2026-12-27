@@ -4572,8 +4572,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     </div>
   ) : null;
 
-  const landing = entries.length === 0 && Object.keys(drafts).length === 0;
-  const emptyTranscript = !entries.some((entry) => entry.kind !== "notice" && entry.kind !== "low") && Object.keys(drafts).length === 0;
+  const landing = !entries.some((entry) => entry.kind !== "notice" && entry.kind !== "low") && Object.keys(drafts).length === 0;
 
   const threadTrigger = findTrigger(text, caret);
   const threadBlock = multiBlocked ? "Retry or discard the failed batch first. Your own draft is kept."
@@ -4657,7 +4656,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
         {parentThread && roomReady && onOpenThreadCitation && <ParentThreadLink parent={parentThread} seed={startedFrom} onQuote={onStartedFrom}
           onOpen={() => onOpenThreadCitation({ roomId: parentThread.id, messageRef: startedFrom?.parentId === parentThread.id ? originRef(startedFrom.branchOriginSeq) : null })} />}
         {subThreadLinks("sub-links-first", placedSubThreads?.first)}
-        {emptyTranscript && (
+        {landing && (
           <div className={`empty${quickAdd === "dock" ? " away" : ""}`}>
             <LandingTexture settings={landingTexture} visible={visible} />
             <div className="empty-copy">
