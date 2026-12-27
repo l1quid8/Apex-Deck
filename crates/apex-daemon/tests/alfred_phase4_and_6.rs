@@ -10,7 +10,7 @@ use apex_daemon::{
 };
 use apex_host::{
     owner_transfer::{Identity, Role, Route},
-    personal::{TaskKind, TaskStatus},
+    personal::{ScheduleStatus, TaskKind, TaskStatus},
     test_support::isolated_host_assuming_verified_ui,
     HostPaths,
 };
@@ -801,6 +801,14 @@ async fn phase6_paired_owner_transfer_full_roundtrip_and_rollback_over_daemon_ip
 
     let p6_replies = Arc::new(Mutex::new(VecDeque::from([
         json!({"reply": "Hi from Mac"}),
+        json!({
+            "reply": "I can run that hourly check.",
+            "schedule": {
+                "goal": "Hourly status check",
+                "argv": ["echo", "PRIVATE_COMMAND"],
+                "everyMinutes": 60
+            }
+        }),
         json!({"reply": "Reply from VPS"}),
         json!({"reply": "Back on Mac reply"}),
     ])));
@@ -840,7 +848,7 @@ async fn phase6_paired_owner_transfer_full_roundtrip_and_rollback_over_daemon_ip
         )
         .unwrap();
 
-    // Seed synthetic history, active memory, and forgotten memory via real public APIs.
+    // Seed synthetic history, active memory, forgotten memory, and an active command schedule via real APIs.
     src_daemon.host.personal_memory_add(&src_asst.id, "PRIVATE_FORGOTTEN").unwrap();
     src_daemon.host.personal_memory_forget(&src_asst.id, "f-1").unwrap();
     src_daemon.host.personal_memory_add(&src_asst.id, "Keep concise answers").unwrap();
@@ -852,14 +860,50 @@ async fn phase6_paired_owner_transfer_full_roundtrip_and_rollback_over_daemon_ip
                 json!({"assistantId": src_asst.id, "requestId": "seed-mac", "text": "Hello from Mac"}),
             )
             .await;
+        wait_for("initial Mac turn settled before transfer", || {
+            let a = src_daemon.host.personal_get(&src_asst.id).ok()?;
+            (a.events.iter().any(|e| e.request_id == "seed-mac" && e.state == apex_host::personal::EventState::Done)
+                && a.messages.iter().any(|m| m.text == "Hi from Mac"))
+                .then_some(())
+        })
+        .await;
+        seed_client
+            .call_ok(
+                "personal_send",
+                json!({"assistantId": src_asst.id, "requestId": "seed-sched", "text": "Run hourly status check every 60 minutes."}),
+            )
+            .await;
+        let sched = wait_for("proposed schedule before transfer", || {
+            let a = src_daemon.host.personal_get(&src_asst.id).ok()?;
+            a.schedules.first().filter(|s| s.decision.is_some()).cloned()
+        })
+        .await;
+        let decision = sched.decision.as_ref().unwrap();
+        seed_client
+            .call_ok(
+                "personal_decide",
+                json!({
+                    "assistantId": src_asst.id,
+                    "requestId": "approve-seed-sched",
+                    "decisionId": decision.id,
+                    "paramsHash": decision.params_hash,
+                    "approve": true
+                }),
+            )
+            .await;
+        wait_for("active schedule on source before transfer", || {
+            let a = src_daemon.host.personal_get(&src_asst.id).ok()?;
+            a.schedules
+                .iter()
+                .any(|s| s.id == sched.id && s.status == ScheduleStatus::Active)
+                .then_some(())
+        })
+        .await;
     }
-    wait_for("initial Mac turn settled before transfer", || {
-        let a = src_daemon.host.personal_get(&src_asst.id).ok()?;
-        (a.events.iter().any(|e| e.request_id == "seed-mac" && e.state == apex_host::personal::EventState::Done)
-            && a.messages.iter().any(|m| m.text == "Hi from Mac"))
-            .then_some(())
-    })
-    .await;
+    let src_seeded = src_daemon.host.personal_get(&src_asst.id).unwrap();
+    assert!(!src_seeded.allowed_folders.is_empty(), "source must hold a local folder grant before transfer");
+    assert_eq!(src_seeded.schedules.len(), 1);
+    assert_eq!(src_seeded.schedules[0].status, ScheduleStatus::Active);
 
     // Pair the authorized desktop client and a second unrelated device to destination.
     PairedClient::pair(&dst_daemon, &dst_endpoint, &dst_addr, &client_key, "Authorized Desktop").await;
@@ -1259,6 +1303,9 @@ async fn phase6_paired_owner_transfer_full_roundtrip_and_rollback_over_daemon_ip
     assert!(returned.messages.iter().any(|m| m.text == "Hello from Mac"));
     assert!(returned.messages.iter().any(|m| m.text == "Reply from VPS"));
     assert!(!serde_json::to_string(&returned).unwrap().contains("PRIVATE_FORGOTTEN"));
+    assert_eq!(returned.schedules.len(), 1, "original schedule history must return on restore");
+    assert_eq!(returned.schedules[0].status, ScheduleStatus::Proposed);
+    assert!(returned.schedules[0].paused && returned.schedules[0].decision.is_none());
     // Source is writable again!
     let writable = src_local
         .call_ok(

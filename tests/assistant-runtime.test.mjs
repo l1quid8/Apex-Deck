@@ -89,6 +89,8 @@ test('Antigravity lists its own models, and an older machine is told to update',
  assert.deepEqual(await runtime.assistantRuntimeModels(backend,candidate),[{id:'gemini-helium',efforts:['low']}]);
  const older={...backend,supports:name=>name!=='assistant_all_providers_v1'};
  await assert.rejects(runtime.assistantRuntimeModels(older,candidate),/Update Deck.*Antigravity/);
+ const windows={detectAgents:async()=>[{key:'gemini',program:'agy',found:true,assistantUnsupported:"Antigravity can't answer as an assistant on Windows yet. Choose another provider."}],agentModels:async()=>{throw Error('must not offer Antigravity models on Windows');}};
+ await assert.rejects(runtime.assistantRuntimeModels(windows,candidate),/Windows yet/);
 });
 
 test('an API with a saved key and Ollama are offered without an agent, once each and after saved agents',async()=>{

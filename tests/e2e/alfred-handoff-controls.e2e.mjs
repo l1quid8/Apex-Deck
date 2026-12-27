@@ -52,6 +52,7 @@ test('same-name routing, under <project>, isolated-task Status update read-only,
   const opussy = { id: 'opussy', display_name: 'Opussy', access: 'edits', backend: { kind: 'agent', tool: 'claude_code', model: null } };
   const methos = { id: 'methos', display_name: 'Methos', access: 'edits', backend: { kind: 'agent', tool: 'claude_code', model: null } };
   const negron = { ...f.profile, id: 'negron', display_name: 'Negron', access: 'read' };
+  const cedar = { id: 'cedar', display_name: 'Cedar', access: 'edits', backend: { kind: 'agent', tool: 'claude_code', model: null } };
 
   await host.client.call('room_create', {
     id: 'existing-methos',
@@ -60,6 +61,14 @@ test('same-name routing, under <project>, isolated-task Status update read-only,
     participants: [opussy],
   });
   await host.client.call('chat_update_meta', { id: 'existing-methos', title: 'Methos' });
+  // Room-only Claude participant Cedar (intentionally omitted from session.profiles).
+  await host.client.call('room_create', {
+    id: 'existing-cedar',
+    cwd: apexDeck,
+    options: { policy: 'mention', max_bot_hops: 0 },
+    participants: [cedar],
+  });
+  await host.client.call('chat_update_meta', { id: 'existing-cedar', title: 'Cedar Work' });
   await host.client.call('session_save', {
     session: {
       version: 1,
@@ -68,7 +77,10 @@ test('same-name routing, under <project>, isolated-task Status update read-only,
         { id: 'apex-deck', name: 'apex-deck', path: apexDeck, hostId: host.hostId },
         { id: 'other-proj', name: 'other-proj', path: otherProject, hostId: host.hostId },
       ],
-      panes: [{ id: 'existing-methos', kind: 'chat', workspaceId: 'apex-deck', title: 'Methos' }],
+      panes: [
+        { id: 'existing-methos', kind: 'chat', workspaceId: 'apex-deck', title: 'Methos' },
+        { id: 'existing-cedar', kind: 'chat', workspaceId: 'apex-deck', title: 'Cedar Work' },
+      ],
     },
   });
 
@@ -130,9 +142,23 @@ test('same-name routing, under <project>, isolated-task Status update read-only,
   assert.equal(a.pendingHandoffs[0].plan ?? null, null);
   a = await waitDone('p5-5', 'yes');
   assert.equal(a.pendingHandoffs.length, 1, 'stale yes must re-present the plan rather than dispatch');
-  assert.equal((await host.client.call('assistant_tasks_list', {
-    owner: { workspaceId: 'apex-deck', cwd: apexDeck, hostId: 'local', conversationId: 'missing' },
-  })).tasks.length, 0);
+  assert.equal(a.pendingHandoffs[0].missing, 'confirm');
+  assert.ok(a.pendingHandoffs[0].plan, 'stale yes must re-present a fresh host plan');
+  const monitorBeforeDispatch = await host.client.call('monitor_get', { workspaceId: 'apex-deck' });
+  if (monitorBeforeDispatch) {
+    assert.equal((await host.client.call('assistant_tasks_list', {
+      owner: {
+        workspaceId: 'apex-deck',
+        cwd: apexDeck,
+        hostId: monitorBeforeDispatch.hostId,
+        conversationId: monitorBeforeDispatch.conversationId,
+      },
+    })).tasks.length, 0);
+  }
+  assert.deepEqual(
+    (await host.client.call('chat_list', {})).rooms.map(r => r.id).sort(),
+    ['existing-cedar', 'existing-methos'],
+  );
 
   // 5. "Put it in the existing conversation called Methos." selects existing thread ID, not a new thread,
   //    and asks about workers because Methos isn't on existing-methos's roster (only Opussy is).
@@ -168,14 +194,21 @@ test('same-name routing, under <project>, isolated-task Status update read-only,
     assert.ok(system.includes('Never offer to edit a project without a separate copy'), system);
     assert.ok(system.includes('"id":"negron"') && system.includes('"separateCopy":false'), system);
     assert.ok(system.includes('"id":"opussy"') && system.includes('"separateCopy":true'), system);
+    assert.ok(system.includes('"id":"cedar"') && system.includes('"separateCopy":true'), system);
     return {
-      reply: '',
-      handoffUpdate: { draftId: draft.id, revision: draft.revision, workers: ['negron'], readOnly: true },
+      keepRequest: true,
+      reply: 'Editing always requires a separate copy. Would you like me to run this as a read-only review instead?',
+      proposedUpdate: { draftId: draft.id, revision: draft.revision, workers: ['negron'], readOnly: true },
     };
   });
-  a = await waitDone('p5-9', 'Can Negron just inspect it without creating a separate copy?');
+  a = await waitDone('p5-9', 'I do not want a separate copy. Can Negron just inspect it?');
+  assert.match(lastReply(a), /read-only review instead\?/i);
+  assert.equal(a.pendingHandoffs[0].plan ?? null, null);
+  a = await waitDone('p5-9b', 'Yes');
   assert.match(lastReply(a), /Negron.*read-only/i);
+  assert.doesNotMatch(lastReply(a), /separate copy/i);
   assert.equal(a.pendingHandoffs[0].mode, 'read_only');
+  assert.deepEqual(a.pendingHandoffs[0].destination.workers, ['negron']);
   queue.push({ reply: 'Okay, cancelled.' });
   a = await waitDone('p5-10', 'Cancel that too.');
   assert.equal(a.pendingHandoffs.length, 0);

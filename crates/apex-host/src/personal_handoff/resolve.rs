@@ -12,7 +12,7 @@ mod refine;
 mod initial;
 pub(crate) use initial::InitialHandoff;
 mod start;
-use super::{HandoffSlot, PendingHandoff};
+use super::{HandoffClarification, HandoffSlot, PendingHandoff};
 use crate::assistant_tasks::{TaskDestination, TaskMode};
 use crate::personal::{EventSource, PersonalAssistant};
 use crate::personal_workspace::ProjectRef;
@@ -43,6 +43,8 @@ struct Choices {
     projects: Vec<(ProjectRef, String)>,
     /// (project, thread id, title, participant ids)
     threads: Vec<(ProjectRef, String, String, Vec<String>)>,
+    /// Eligible room participant configs keyed by thread id.
+    thread_profiles: Vec<(String, Vec<apex_core::ParticipantConfig>)>,
     /// Saved agents a personal job may use: id, current name, profile.
     agents: Vec<apex_core::ParticipantConfig>,
     /// Room participant names for ids that aren't saved agents.
@@ -108,6 +110,44 @@ impl Choices {
     fn profile(&self, id: &str) -> Option<&apex_core::ParticipantConfig> {
         self.agents.iter().find(|p| p.id.as_str() == id)
     }
+
+    fn separate_copy_capable(
+        &self,
+        project: Option<&ProjectRef>,
+        thread_id: Option<&str>,
+        worker_id: &str,
+    ) -> bool {
+        if let Some(room_id) = thread_id {
+            if let Some(profile) = self
+                .thread_profiles
+                .iter()
+                .find(|(id, _)| id == room_id)
+                .and_then(|(_, participants)| {
+                    participants.iter().find(|p| p.id.as_str() == worker_id)
+                })
+            {
+                return crate::assistant_isolation::isolated_capable(profile);
+            }
+        }
+        if let Some(profile) = self.profile(worker_id) {
+            return crate::assistant_isolation::isolated_capable(profile);
+        }
+        let mut matched = self
+            .threads
+            .iter()
+            .filter(|(p, ..)| project.is_none_or(|want| want == p))
+            .filter_map(|(_, room_id, ..)| {
+                self.thread_profiles
+                    .iter()
+                    .find(|(id, _)| id == room_id)
+                    .and_then(|(_, participants)| {
+                        participants.iter().find(|p| p.id.as_str() == worker_id)
+                    })
+            })
+            .peekable();
+        matched.peek().is_some()
+            && matched.all(crate::assistant_isolation::isolated_capable)
+    }
 }
 
 fn join_names(names: &[String], last: &str) -> String {
@@ -122,20 +162,22 @@ impl crate::Host {
     fn handoff_choices(&self, assistant: &PersonalAssistant) -> Result<Choices, String> {
         let projects = assistant.projects.iter().filter(|b| self.checked_handoff_project(assistant, &b.project).is_ok())
             .map(|b| (b.project.clone(), self.delegation_project(&b.project))).collect::<Vec<_>>();
-        let (rooms, skipped_thread) = self.personal_rooms_and_skipped(assistant)?;
+        let (rooms, skipped_thread) = self.personal_handoff_rooms(assistant)?;
         let mut room_names = Vec::new();
         let mut threads = Vec::new();
-        for room in rooms {
+        let mut thread_profiles = Vec::new();
+        for (room, profiles) in rooms {
             for (id, name) in &room.workers {
                 if !room_names.iter().any(|(i, _): &(String, String)| i == id) {
                     room_names.push((id.clone(), name.clone()));
                 }
             }
             threads.push((room.project.clone(), room.thread.clone(), room.title.clone(), room.workers.iter().map(|(id, _)| id.clone()).collect()));
+            thread_profiles.push((room.thread, profiles));
         }
         let agents = self.saved_handoff_profiles()?.into_iter()
             .filter(|p| crate::personal_worker::endpoint_refusal(assistant, p).is_none()).collect();
-        Ok(Choices { projects, threads, agents, room_names, skipped_thread })
+        Ok(Choices { projects, threads, thread_profiles, agents, room_names, skipped_thread })
     }
 
     /// The verified human text behind `event_id`, or why it can't start work.
@@ -268,7 +310,7 @@ impl crate::Host {
         let at = crate::personal::now();
         let draft = PendingHandoff {
             id: format!("handoff-{event_id}"), revision: 1, source_event_id: event_id.into(), reference_event_id: None, original_request: text.clone(),
-            brief, mode, project, destination, missing: HandoffSlot::Project, plan: None, confirm_required,
+            brief, mode, project, destination, missing: HandoffSlot::Project, plan: None, clarification: None, confirm_required,
             selection_event_ids: vec![], assistant_id: assistant.id.clone(), host_id: assistant.host_id.clone(),
             created_at_ms: at, updated_at_ms: at,
         };
@@ -408,6 +450,7 @@ impl crate::Host {
     /// Decide the next step for a draft whose filled slots are already checked.
     fn settle_handoff(&self, choices: &Choices, mut draft: PendingHandoff) -> Settled {
         draft.plan = None;
+        draft.clarification = None;
         let Some(project) = draft.project.clone() else {
             draft.missing = HandoffSlot::Project;
             let labels = choices.projects.iter().map(|(_, l)| l.clone()).take(4).collect::<Vec<_>>();
@@ -568,9 +611,11 @@ impl crate::Host {
     pub(crate) fn personal_handoff_follow_up(self: &std::sync::Arc<Self>, assistant: &PersonalAssistant, event_id: &str, text: &str) -> Result<Option<String>, String> {
         let [draft] = assistant.pending_handoffs.as_slice() else { return Ok(None) };
         let choices = self.handoff_choices(assistant)?;
-        if draft.missing == HandoffSlot::Confirm && intent::confirms(text) {
+        if intent::confirms(text)
+            && (draft.missing == HandoffSlot::Confirm || draft.clarification.is_some())
+        {
             if !draft.ready_for_consent() {
-                return self.represent_handoff(assistant,event_id).map(Some);
+                return self.represent_handoff(assistant, event_id).map(Some);
             }
             return match self.recheck_confirmed(&assistant.id, &choices, draft, Some(event_id))? {
                 Ok(ready) => self.start_handoff_draft(assistant, &choices, ready, event_id).map(Some),
@@ -625,6 +670,7 @@ impl crate::Host {
                 paused.revision = paused.revision.checked_add(1).ok_or("The request changed.")?;
                 paused.confirm_required = true;
                 paused.plan = None;
+                paused.clarification = None;
                 paused.selection_event_ids.push(format!("reply:{event_id}"));
                 paused.updated_at_ms = crate::personal::now();
                 self.replace_handoff_draft(&assistant.id, draft, Some(paused))?;

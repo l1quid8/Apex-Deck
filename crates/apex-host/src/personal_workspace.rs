@@ -308,7 +308,7 @@ impl Host {
             } else {false}
         } else {false};
         if cfg!(windows) && matches!(&profile.backend, Backend::Agent { tool: apex_core::AgentTool::Gemini, .. }) {
-            return Err("Antigravity can't answer as an assistant on Windows yet. Choose another provider.".into());
+            return Err(crate::agents::WINDOWS_ANTIGRAVITY_ASSISTANT_UNSUPPORTED.into());
         }
         // A key saved on this machine is enough for a provider Deck knows; the missing-key check is below.
         let known_api = matches!(&profile.backend, Backend::OpenAiCompatible { base_url, api_key_env, .. }

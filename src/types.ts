@@ -249,6 +249,8 @@ export interface AgentInfo {
   found: boolean;
   /** Native executable for isolated assistant replies, independently of Threads' preference. */
   assistantProgram?: string;
+  /** Why this installed tool cannot answer as an assistant on this host (Threads unaffected). */
+  assistantUnsupported?: string;
 }
 
 export type PaneKind = "terminal" | "chat" | "preview";

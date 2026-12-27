@@ -303,6 +303,7 @@ fn bounded_catalog(rooms: &[Value], reference_budget: usize) -> Result<String,St
 
 struct ListedRoom {
     target: Target,
+    worker_profiles: Vec<apex_core::ParticipantConfig>,
     summary: Arc<crate::alfred::projects::RoomSummary>,
     meta: Option<crate::storage::ChatRoomMeta>,
 }
@@ -316,6 +317,20 @@ impl Host {
     pub(crate) fn personal_rooms_and_skipped(&self, assistant: &PersonalAssistant) -> Result<(Vec<Target>, bool), String> {
         let (rooms, skipped) = self.room_catalog(assistant, false, true)?;
         Ok((rooms.into_iter().map(|room| room.target).collect(), skipped))
+    }
+
+    pub(crate) fn personal_handoff_rooms(
+        &self,
+        assistant: &PersonalAssistant,
+    ) -> Result<(Vec<(Target, Vec<apex_core::ParticipantConfig>)>, bool), String> {
+        let (rooms, skipped) = self.room_catalog(assistant, false, true)?;
+        Ok((
+            rooms
+                .into_iter()
+                .map(|room| (room.target, room.worker_profiles))
+                .collect(),
+            skipped,
+        ))
     }
 
     /// Active local chats for read-only discovery. A newly listed standalone
@@ -401,13 +416,22 @@ impl Host {
                 None => continue,
             };
             if binding.tools == ProjectTools::Off && meta.is_some_and(|m| m.trashed_at.is_some()) { continue; }
-            let workers = saved.snapshot.participants.iter().filter(|p| crate::assistant_service::task_worker_eligible(p))
-                .map(|p| (p.id.to_string(), p.display_name.clone())).collect();
+            let worker_profiles: Vec<apex_core::ParticipantConfig> = saved
+                .snapshot
+                .participants
+                .iter()
+                .filter(|p| crate::assistant_service::task_worker_eligible(p))
+                .cloned()
+                .collect();
+            let workers = worker_profiles
+                .iter()
+                .map(|p| (p.id.to_string(), p.display_name.clone()))
+                .collect();
             let mut title = meta.map(|m| m.title.trim()).filter(|t| !t.is_empty())
                 .or_else(|| titles.get(thread.as_str()).copied()).unwrap_or(&thread).to_owned();
             if let Some(chosen) = task_title { title = chosen; }
             let target = Target { project: binding.project, thread, title, workers, tools: binding.tools };
-            out.push(ListedRoom { target, summary, meta: meta.cloned() });
+            out.push(ListedRoom { target, worker_profiles, summary, meta: meta.cloned() });
         }
         if skipped { eprintln!("Personal assistant: left out threads with no verified authority manifest."); }
         Ok((out, skipped))
@@ -439,7 +463,7 @@ impl Host {
         let mut ranked = Vec::new();
         // Folder access checks resolve paths. Share them only within this listing.
         let mut read_only = HashMap::new();
-        for ListedRoom { target: room, summary, meta } in &listed {
+        for ListedRoom { target: room, summary, meta, .. } in &listed {
             let trashed = meta.as_ref().is_some_and(|m| m.trashed_at.is_some());
             let readable = !trashed && can_auto_read_context(assistant, room, READ, query);
             let mut entry = if trashed {json!({"project":room.project,"threadId":room.thread,"title":room.title,"inTrash":true})}

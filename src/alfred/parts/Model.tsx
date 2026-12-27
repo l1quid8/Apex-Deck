@@ -45,6 +45,7 @@ export function whyNot(cause: unknown): string {
   if (/not installed/.test(text)) return "Not installed on this machine";
   if (/credential is missing/.test(text)) return "API key missing on this machine";
   if (/^Update /.test(text)) return "Update Deck on this machine to use it";
+  if (/on Windows yet/i.test(text)) return "Not supported on Windows yet";
   return "Couldn't load its models";
 }
 

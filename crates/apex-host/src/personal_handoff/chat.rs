@@ -353,7 +353,7 @@ pub(super) fn blocked(
     let confirm = a
         .pending_handoffs
         .iter()
-        .any(|d| d.missing == HandoffSlot::Confirm)
+        .any(|d| d.missing == HandoffSlot::Confirm || d.clarification.is_some())
         && super::intent::confirms(text);
     if !confirm && (kind == PlainReply::Other || (!worker_active && a.pending_handoffs.is_empty()))
     {
