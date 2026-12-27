@@ -51,9 +51,14 @@ export function assistantWorkItems(personalTasks: readonly PersonalTask[], deleg
 }
 
 export function delegatedTasksForAssistant(owners: Record<string, { snapshot?: { tasks: AssistantTask[] } }>, ref: AssistantRef, projects: readonly AssistantProjectBinding[], deletedTasks: readonly AssistantTask[] = [], purgedIds: readonly string[] = []): AssistantTask[] {
-  const tasks = Object.values(owners).flatMap(entry => entry.snapshot?.tasks.filter(task => taskBelongsToAssistant(task, ref) && (task.resultData?.deletedAtMs != null || projects.some(binding => task.lineage?.project.hostId === binding.project.hostId && task.lineage.project.workspaceId === binding.project.workspaceId && task.lineage.project.cwd === binding.project.cwd))) ?? []);
+  const tasks = Object.values(owners).flatMap(entry => entry.snapshot?.tasks.filter(task => task.resultData?.deletedAtMs != null || projects.some(binding => task.lineage?.project.hostId === binding.project.hostId && task.lineage.project.workspaceId === binding.project.workspaceId && task.lineage.project.cwd === binding.project.cwd)) ?? []);
+  return reconcileDelegatedTasks(ref, tasks, deletedTasks, purgedIds);
+}
+
+export function reconcileDelegatedTasks(ref: AssistantRef, tasks: readonly AssistantTask[], deletedTasks: readonly AssistantTask[] = [], purgedIds: readonly string[] = []): AssistantTask[] {
   const merged = new Map<string, AssistantTask>();
-  for (const task of [...tasks, ...deletedTasks.filter(task => taskBelongsToAssistant(task, ref) && task.resultData?.deletedAtMs != null)]) {
+  for (const task of [...tasks, ...deletedTasks.filter(task => task.resultData?.deletedAtMs != null)]) {
+    if (!taskBelongsToAssistant(task, ref)) continue;
     const previous = merged.get(task.id);
     if (!previous || (task.revision ?? 0) >= (previous.revision ?? 0)) merged.set(task.id, task);
   }

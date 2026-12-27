@@ -214,15 +214,14 @@ export function PausedQuestion({
   taskRev: number;
   onContinue: (questionId: string, rev: number) => void;
   onStop: (questionId: string, rev: number) => void;
-  onAsk: (text: string) => void;
+  onAsk: (text: string) => Promise<boolean> | void;
 }) {
   const [draft, setDraft] = useState('');
-  const submit = () => {
+  const submit = async () => {
     const t = draft.trim();
     if (!t) return;
     // Only the authenticated host may classify a free-text control.
-    onAsk(t);
-    setDraft('');
+    if (await onAsk(t) !== false) setDraft(current => current === draft ? '' : current);
   };
 
   return (
@@ -289,9 +288,23 @@ export function HandoffTaskQuestion({task, lane, onOpenQuestion}: {task: Assista
     if (busy || !lane.handoffControl) return; setBusy(true); setProblem('');
     try { await lane.handoffControl({taskId:task.id,expectedTaskRevision:task.revision,action,questionId:question.questionId,expectedQuestionRevision:question.questionRevision}); } catch(error) {setProblem(error instanceof Error ? error.message : String(error));} finally {setBusy(false);}
   };
+  const ask = async (text: string) => {
+    if (busy) return false;
+    setBusy(true);
+    setProblem('');
+    try {
+      await (lane.queueMessage ?? lane.send)(text);
+      return true;
+    } catch (error) {
+      setProblem(error instanceof Error ? error.message : String(error));
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
   return <fieldset disabled={busy || lane.offline}>
     {problem && <p role="alert">{problem}</p>}
-    {question.canContinue ? <PausedQuestion workerName={question.workerName} questionText={question.text} questionId={question.questionId} taskRev={task.revision} onContinue={() => void control('continue')} onStop={() => void control('stop')} onAsk={text => void lane.send(text).catch(error => setProblem(String(error)))} /> : <p>Waiting for you · {question.workerName}: {question.text}</p>}
+    {question.canContinue ? <PausedQuestion workerName={question.workerName} questionText={question.text} questionId={question.questionId} taskRev={task.revision} onContinue={() => void control('continue')} onStop={() => void control('stop')} onAsk={ask} /> : <p>Waiting for you · {question.workerName}: {question.text}</p>}
     {threadLinks}
   </fieldset>;
 }

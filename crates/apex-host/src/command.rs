@@ -213,6 +213,15 @@ pub enum Command {
         #[serde(default)]
         view_context: Option<crate::personal::PersonalViewContext>,
     },
+    PersonalSendChecked {
+        assistant_id: String,
+        expected_host_id: String,
+        after_event: u64,
+        request_id: String,
+        text: String,
+        #[serde(default)]
+        view_context: Option<crate::personal::PersonalViewContext>,
+    },
     PersonalReact {
         assistant_id: String,
         message_id: String,
@@ -1629,6 +1638,7 @@ impl Command {
             | PersonalProjectDelegateUi { .. }
             | PersonalProjectProposeUi { .. }
             | PersonalSend { .. }
+            | PersonalSendChecked { .. }
             | PersonalDecideAlways { .. }
             | PersonalDecide { .. }
             | PersonalArchive { .. }
@@ -2326,6 +2336,21 @@ impl Host {
         )
         .await
     }
+    fn send_assistant_message(
+        self: &Arc<Self>,
+        assistant_id: &str,
+        request_id: &str,
+        text: &str,
+        view_context: Option<crate::personal::PersonalViewContext>,
+        window: Option<crate::personal::DeliveryWindow>,
+    ) -> Result<Value, String> {
+        let accepted = self.personal_send_guarded(assistant_id, request_id, text, view_context, window)?;
+        if !accepted.duplicate {
+            self.relay_ship_later(assistant_id, &accepted.event_id, text);
+        }
+        reply(accepted)
+    }
+
     async fn dispatch_command(
         self: &Arc<Self>,
         command: Command,
@@ -2460,19 +2485,18 @@ impl Host {
                 request_id,
                 text,
                 view_context,
-            } => {
-                let accepted = self.personal_send_with_context(
-                    &assistant_id,
-                    &request_id,
-                    &text,
-                    view_context,
-                )?;
-                // "Ship PR 84" in the person's own message is Deck's to act on, once.
-                if !accepted.duplicate {
-                    self.relay_ship_later(&assistant_id, &accepted.event_id, &text);
-                }
-                reply(accepted)
-            }
+            } => self.send_assistant_message(&assistant_id, &request_id, &text, view_context, None),
+            PersonalSendChecked {
+                assistant_id,
+                expected_host_id,
+                after_event,
+                request_id,
+                text,
+                view_context,
+            } => self.send_assistant_message(
+                &assistant_id, &request_id, &text, view_context,
+                Some(crate::personal::DeliveryWindow { expected_host_id, after_event }),
+            ),
             PersonalReact {
                 assistant_id,
                 message_id,
@@ -3819,6 +3843,13 @@ mod tests {
                 Policy::PROTECTED,
             ),
             (
+                probe(
+                    "personal_send_checked",
+                    json!({"assistantId":"p","expectedHostId":"owner","afterEvent":1,"requestId":"q","text":"hi"}),
+                ),
+                Policy::PROTECTED,
+            ),
+            (
                 probe("computer_set_enabled", json!({"enabled":true})),
                 Policy::PROTECTED,
             ),
@@ -4412,7 +4443,7 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 325);
+        assert_eq!(names.len(), 326);
         for name in [
             "personal_worker_health",
             "personal_home",
@@ -4544,6 +4575,7 @@ mod tests {
         assert!(names.contains(&"personal_steps".to_string()));
         assert!(names.contains(&"personal_workspace_configure".to_string()));
         assert!(names.contains(&"personal_send".to_string()));
+        assert!(names.contains(&"personal_send_checked".to_string()));
         assert!(names.contains(&"personal_react".to_string()));
         assert!(names.contains(&"monitor_react".to_string()));
         assert!(names.contains(&"assistant_overview".to_string()));

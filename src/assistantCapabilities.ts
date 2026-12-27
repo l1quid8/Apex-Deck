@@ -8,8 +8,8 @@ export function computerSummary(input: { name: string; profile?: ParticipantConf
   const access = input.access ?? profile?.access;
   const backend = profile?.backend;
   const tool = backend?.kind === "agent" ? backend.tool : undefined;
-  const supported = backend?.kind === "open_ai_compatible" || tool === "claude_code" || tool === "codex" || tool === "muse";
-  if (!supported) return { state: "This model has no computer tools", notes: [`Choose a Claude, Codex, Muse or API model for ${name} to use apps.`] };
+  const supported = backend?.kind === "open_ai_compatible" || backend?.kind === "agent";
+  if (!supported) return { state: "This model has no computer tools", notes: [`Choose a subscription or API model for ${name} to use apps.`] };
   if (available === false) return { state: input.platform === "windows" ? "Windows helper unavailable" : "Needs the installed Mac app", notes: [] };
   if (!enabled) return { state: "Off for every agent", notes: ["Turn it on in Settings → Unified Computer Use."] };
   const handedOff = access !== "full" && (record.modes?.write === "handOff" || record.rules?.some(rule => rule.class === "write" && rule.mode === "handOff"));
@@ -18,6 +18,7 @@ export function computerSummary(input: { name: string; profile?: ParticipantConf
   if (record.paused) notes.push(`${name} is paused, so it won't use apps until you resume it.`);
   if (handedOff) notes.push("Your rules hand changes to you, so this stays read only.");
   else if (access === "read") notes.push("Assistant access is Read only, and that also keeps apps read only.");
+  if (tool === "gemini") notes.push("Gemini through Antigravity uses accessibility text in assistant replies. For screenshots, use a Work thread.");
   if (tool === "muse") notes.push("Muse's screenshot support and tool access in assistant chats aren't confirmed yet.");
   return { state: handedOff || access === "read" ? "On · read only" : "On", notes };
 }

@@ -74,6 +74,7 @@ export function commandBackend(transport: Transport, shell: Shell): Backend {
     onAssistantTasksChanged: (cb) => transport.listen("assistant-tasks-changed", cb),
     onSessionChanged: (cb) => transport.listen<AppSession>("session-changed", cb),
     onAssistantNavigate: cb => transport.listen("ui-navigate", cb),
+    onAssistantChanged: cb => transport.listen("personal-changed", cb),
     onAssistantStream: cb => transport.listen("personal-stream", cb),
     onThreadCatalogChanged: (cb) => transport.listen("thread-catalog-changed", cb),
     settingsLoad: () => call<unknown>("settings_load"),

@@ -87,7 +87,20 @@ const fixture = `<meta name="viewport" content="width=device-width,initial-scale
   }
   const params = new URLSearchParams(location.search);
   const second = { ...backup, id: 'studio', name: 'Studio Mac', url: 'ws://studio' };
+  if (params.has('sameName')) {
+    machine.name = 'Downstairs Development Computer';
+    second.name = machine.name + ' 2';
+  }
   if (params.has('setup')) replies.personal_list = [];
+  if (params.has('shared')) {
+    replies.hello.capabilities.push('alfred_home_v1');
+    if (params.has('readOnly')) replies.hello.access = { tier: 'read_only' };
+    if (params.has('delivery')) {
+      replies.hello.capabilities.push('alfred_delivery_v1');
+      assistant.counters={event:5,message:1};
+    }
+    if (params.has('away')) second.url = 'ws://unreachable';
+  }
   window.WebSocket = class extends EventTarget {
     constructor(url) {
       super();
@@ -117,7 +130,10 @@ const fixture = `<meta name="viewport" content="width=device-width,initial-scale
         replies.personal_steps = {by:'alfred',seq:1,todo:[],dropped:0,steps:[{key:'assistant-model-request',kind:'other',label:'Generate reply',detail:'',status:'done',parent:null,folder:null,output:null,exit_code:null,duration_ms:null}]};
       }
       const respond = () => this.dispatchEvent(new MessageEvent('message', {
-        data: JSON.stringify({ id, ok: cmd === 'hello' && this.studio ? { ...replies.hello, host_id: 'studio-host' } : cmd === 'personal_pause' ? { assistant } : replies[cmd] ?? null }),
+        data: JSON.stringify({ id, ok: cmd === 'hello' && this.studio ? { ...replies.hello, host_id: 'studio-host' }
+          : cmd === 'personal_list' && this.studio && params.has('shared')
+            ? [{ ...assistant, hostId: 'studio-host', messages: [{ ...assistant.messages[0], text: 'Studio only.' }] }]
+          : cmd === 'personal_pause' ? { assistant } : replies[cmd] ?? null }),
       }));
       if (cmd === "room_state" && window.deferSnapshot) window.releaseSnapshot = () => { window.deferSnapshot = false; respond(); };
       else if (cmd === "room_answer" && window.deferAnswer) window.releaseAnswer = () => { window.deferAnswer = false; respond(); };
@@ -357,7 +373,8 @@ async function scenario(url) {
     await run(() => window.openAssistantNotification('alfred', { hostId: 'fixture-host', roomId: 'room', taskId: 'task', runId: 'run-2', request: 'request-1' }, 'apex.question.choice.0', ['SQLite']));
     assert.equal(await run(() => !!document.querySelector('.qform-ask,dialog[open]')), false, 'a duplicate tap cannot race the pending acknowledgement');
     await run(() => window.releaseAnswer());
-    await wait(() => document.body.innerText.includes('Answer sent.') && !document.querySelector('dialog[open]'));
+    await wait(() => !document.querySelector('dialog[open]'));
+    assert.equal(await run(() => document.body.innerText.includes('Answer sent.')), false);
     await wait(() => window.workerAnswers.length === 2);
     assert.deepEqual(await run(() => window.workerAnswer.answers), [['SQLite']]);
     await run(() => window.openAssistantNotification('alfred', { hostId: 'fixture-host', roomId: 'room', taskId: 'task', runId: 'run-2', request: 'request-1' }, 'apex.question.choice.0', ['SQLite']));
@@ -389,6 +406,15 @@ async function scenario(url) {
       const name = document.querySelector('.alfred-dot-header .alfred-dot-name').getBoundingClientRect();
       return name.top >= avatar.bottom + 4;
     }), 'Alfred header avatar and name pill stay cleanly separated');
+    assert.deepEqual(await run(() => {
+      const trigger = document.querySelector('.alfred-avatar-trigger');
+      const machine = document.getElementById(trigger.getAttribute('aria-describedby'));
+      const label = machine?.getBoundingClientRect();
+      const menu = document.querySelector('.alfred-dot-header summary').getBoundingClientRect();
+      const call = document.querySelector('.alfred-dot-call').getBoundingClientRect();
+      return { machine: machine?.textContent, visible: !!label && label.width > 0 && machine.scrollWidth <= machine.clientWidth,
+        fits: trigger.getBoundingClientRect().left >= menu.right && trigger.getBoundingClientRect().right <= call.left };
+    }), { machine:'Test Mac', visible:true, fits:true }, 'multi-machine chats name the selected host before sending');
     await openAvatar();
     assert.equal(await run(() => document.querySelector('.alfred-avatar-menu').innerText.includes('Backup Server')), false);
     assert.ok(await run(() => {
@@ -483,6 +509,81 @@ async function scenario(url) {
     await wait(() => [...document.querySelectorAll('button')].some(button => button.textContent === 'Pair a machine'));
     await run(() => [...document.querySelectorAll('button')].find(button => button.textContent === 'Pair a machine').click());
     await wait(() => document.querySelector('[aria-label="Back to Alfred"]'));
+    async function sharedSettings(query) {
+      await win.loadURL(url + '?shared&multi' + query);
+      await wait(() => document.querySelector('.ph-tabs [aria-label="Alfred"]'));
+      await openFromMore('Agents');
+      await wait(() => document.querySelector('[aria-label="Alfred settings on Studio Mac"]'));
+      await run(() => document.querySelector('[aria-label="Alfred settings on Studio Mac"]').click());
+      await wait(() => document.querySelector('.al-shared-choice'));
+    }
+    await sharedSettings('&readOnly');
+    assert.match(await run(() => document.querySelector('.al-shared-choice').innerText), /read-only access/);
+    assert.equal(await run(() => !!document.querySelector('.al-shared-choice button')), false);
+    await sharedSettings('');
+    assert.match(await run(() => document.querySelector('.al-shared-choice').innerText), /queue messages offline/);
+    assert.deepEqual(await run(() => [...document.querySelectorAll('.al-shared-choice code')].map(el => el.textContent)), ['studio-host','alfred']);
+    await sharedSettings('&delivery');
+    await run(() => document.querySelector('.al-shared-choice button').click());
+    await wait(() => document.querySelector('.al-shared-choice button')?.textContent === 'Stop using as default');
+    await win.loadURL(url + '?shared&multi&away');
+    await wait(() => document.querySelector('.ph-tabs [aria-label="Alfred"]'));
+    await run(() => document.querySelector('.ph-tabs [aria-label="Alfred"]').click());
+    await wait(() => document.querySelector('.al-shared-unavailable')?.innerText.includes('Open Alfred on Test Mac'));
+    assert.match(await run(() => document.querySelector('.al-shared-unavailable').innerText), /Alfred · Studio Mac/);
+    assert.equal(await run(() => !!document.querySelector('[aria-label="Message Alfred"]')), false);
+    await wait(() => document.querySelector('[aria-label="Draft for Alfred"]'));
+    await run(() => {
+      const original=Storage.prototype.setItem;
+      Storage.prototype.setItem=function(key,value) {
+        if (key.startsWith('apex.alfred.outbox.')) throw new Error('Full');
+        original.call(this,key,value);
+      };
+      window.restoreStorage=()=>{ Storage.prototype.setItem=original; };
+      const field=document.querySelector('[aria-label="Draft for Alfred"]');
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(field,'Keep for Studio');
+      field.dispatchEvent(new Event('input',{bubbles:true}));
+    });
+    await run(() => [...document.querySelectorAll('.al-shared-unavailable button')].find(b => b.innerText === 'Queue on this device').click());
+    await wait(() => document.querySelector('.al-shared-unavailable [role=alert]')?.innerText.includes('storage'));
+    assert.equal(await run(() => document.querySelector('[aria-label="Draft for Alfred"]').value),'Keep for Studio');
+    await run(() => window.restoreStorage());
+    await run(() => [...document.querySelectorAll('.al-shared-unavailable button')].find(b => b.innerText === 'Queue on this device').click());
+    await wait(() => document.querySelector('.al-delivery')?.innerText.includes('Queued on this device'));
+    assert.equal(await run(() => document.querySelector('[aria-label="Draft for Alfred"]').value),'');
+    assert.equal(await run(() => document.querySelector('.al-delivery p').innerText),'Keep for Studio');
+    await run(() => [...document.querySelectorAll('.al-delivery button')].find(b => b.innerText === 'Remove…').click());
+    await run(() => [...document.querySelectorAll('.al-delivery button')].find(b => b.innerText === 'Remove from queue').click());
+    await wait(() => !document.querySelector('.al-delivery'));
+    await run(() => {
+      const field=document.querySelector('[aria-label="Draft for Alfred"]');
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(field,'Unsent for Studio');
+      field.dispatchEvent(new Event('input',{bubbles:true}));
+    });
+    await run(() => [...document.querySelectorAll('.al-shared-unavailable button')].find(b => b.innerText === 'Open Alfred on Test Mac').click());
+    await wait(() => document.querySelector('.ph-alfred')?.innerText.includes('Good morning.'));
+    assert.notEqual(await run(() => document.querySelector('[aria-label="Message Alfred"]').value),'Unsent for Studio');
+    await win.loadURL(url + '?shared&multi');
+    await wait(() => document.querySelector('.ph-tabs [aria-label="Alfred"]'));
+    await run(() => document.querySelector('.ph-tabs [aria-label="Alfred"]').click());
+    await wait(() => document.querySelector('.ph-alfred')?.innerText.includes('Studio only.'));
+    assert.equal(await run(() => document.querySelector('.ph-alfred').innerText.includes('Good morning.')), false);
+    assert.equal(await run(() => document.querySelector('[aria-label="Message Alfred"]').value),'Unsent for Studio');
+    await win.loadURL(url + '?shared&multi&sameName');
+    await wait(() => document.querySelector('.ph-tabs [aria-label="Alfred"]'));
+    await run(() => document.querySelector('.ph-tabs [aria-label="Alfred"]').click());
+    await wait(() => document.querySelector('.ph-alfred')?.innerText.includes('Studio only.'));
+    assert.deepEqual(await run(() => {
+      const host = document.querySelector('.alfred-dot-host');
+      const label = document.querySelector('.alfred-dot-assistant');
+      const range = document.createRange();
+      const text = host.querySelector('bdi').firstChild;
+      range.setStart(text, text.length - 1);
+      range.setEnd(text, text.length);
+      const end = range.getBoundingClientRect(), box = host.getBoundingClientRect();
+      return { width: innerWidth, machine: host.textContent, clipped: host.scrollWidth > host.clientWidth,
+        suffix: end.left >= box.left && end.right <= box.right + 1, name: label.scrollWidth <= label.clientWidth };
+    }), { width:320, machine:'Downstairs Development Computer 2', clipped:true, suffix:true, name:true });
     app.exit(0);
   } catch (error) {
     console.error(error);

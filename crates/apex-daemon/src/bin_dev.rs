@@ -8,7 +8,14 @@
 #[cfg(not(debug_assertions))]
 compile_error!("apex-daemon-dev is debug-only and must never be built in release mode.");
 
+#[cfg(feature = "remote")]
+mod remote_client;
+
 fn main() {
+    #[cfg(feature = "remote")]
+    if remote_client::handle_invocation() {
+        return;
+    }
     apex_daemon::dev_hmr::enable_for_this_process();
     apex_daemon::entry::run();
 }

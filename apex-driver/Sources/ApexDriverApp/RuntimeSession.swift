@@ -14,8 +14,7 @@ extension InstalledRuntime {
             activate: InstalledRuntime.activate,
             helper: {
                 let home = FileManager.default.homeDirectoryForCurrentUser
-                let path = home.appendingPathComponent("Library/Application Support/Apex Unified Computer Use/control.sock")
-                return try RuntimeSocket.connect(path, to: .helper)
+                return try RuntimeSocket.connect(helperSocket(home: home), to: .helper)
             }
         )
     }

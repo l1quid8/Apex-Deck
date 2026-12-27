@@ -12,16 +12,9 @@
 
 ## 1 / How to use this packet
 
-### Interactive Dev HMR on macOS
+### ApexDriver in the dev build on macOS
 
-Double-click `scripts/ApexDriver Dev.command` in the checkout you are editing or run `npm run driver:dev`. This launches the native companion alone and works alongside an open Deck. To run it with the isolated Dev-HMR desktop instead, set `APEX_DRIVER_HMR=1` in the Dev-HMR launch environment. The desktop integration requires the local debug daemon and the verified Dev-HMR data directory. Leave the installed Preview session stopped so there is only one active approval cue. Use one launcher at a time.
-
-1. On an unlocked Mac, wait five seconds before choosing **Start Practice**. Both windows must stay open, including after a reload with a crowded Dock. Neither practice app should add a Dock icon. Look for **Driver Dev** in the menu bar. Use sample text only. The debug helper needs Accessibility and Input Monitoring. Screen Recording enables live visual checks. If startup fails, check the launching terminal for the missing permission.
-2. Click the keyboard on the **Dev** Island. It should bring **Driver Dev Practice** forward. Type `select Blue cable` and press Return. Release it and wait for the cue. No row should be selected yet. If you switch away while typing, sending should preserve your draft and show a warning. Reopen the keyboard and send again with the practice window in front. Save a Swift source file during the cue. The old window should close immediately, and the rebuilt app should ask for consent again with nothing selected.
-3. Repeat the goal. At the cue, keep the pointer still and physically press ⌘↵ once. Check that Blue cable is selected and Note is enabled. Try `Type test into Note without submitting`, then Pause and Resume at the cue. Note must stay empty. Esc declines. Double Esc stops. Use **Driver Dev → Open ApexDriver** for a new window.
-4. Other offline examples include `select Blue adapter`, `select Red cable` (missing), `click Archive` (disabled), `scroll Items down`, `click Apply`, `adjust Warmth` and `adjust Size`. Practice checks the selected row and the Apply count through the next accessibility reading. A missed check never triggers a second click. The local planner handles a small vocabulary. It never calls a provider, uses a microphone or reads installed qualifications.
-
-Dock height changes alone leave practice open. A display layout change ends the session. Native Swift and Rust saves restart practice with fresh processes and private socket pairs. Vite continues to handle renderer edits. A failed build leaves practice closed until the next save. Ctrl-C in the launcher terminal or quitting the accompanying Dev desktop stops the watcher. Reacquire the apps by bundle ID (`dev.apexdeck.driver.practice` and `test.apexdriver.practice`) after each restart. Practice input is directed to its own child process. Verify real foreground delivery, voice and provider behavior separately in the signed Preview.
+`npm run desktop:dev` shows the ApexDriver icon in the sidebar, in the same place as the installed Deck, and opens the real app built from that checkout. Setup, permissions and what is different from the installed app: [dev-build.md](dev-build.md). For a disposable target window, run `computer-helper/fixtures/LiveFixture/scripts/run.sh`.
 
 ### Local iteration on macOS
 

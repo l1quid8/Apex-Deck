@@ -23,6 +23,7 @@ files:
   # Dev-only launchers; smoke.mjs stays so the packaged app can be smoke-tested.
   - "!desktop/run-smoke.mjs"
   - "!desktop/dev.mjs"
+  - "!desktop/driverDev.mjs"
   - "!desktop/run-widget-smoke.mjs"
   - "!desktop/generated-ui/security-*.mjs"
   - "!desktop/generated-ui/run-packaged-*.mjs"
