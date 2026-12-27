@@ -233,6 +233,10 @@ jobs:
       - name: Test provenance platform boundary
         if: matrix.suite == 'daemon'
         run: cargo test --locked -p apex-provenance --lib
+      # Real processes under the Linux approval service's launch guard.
+      - name: Test the Linux launch guard
+        if: runner.os == 'Linux' && matrix.suite == 'daemon'
+        run: cargo test --locked -p apex-provenance --test linux_exec_guard
       - name: Forged-storage tests against apex-host built without test-support
         if: matrix.suite == 'daemon'
         run: cargo test --locked -p apex-host-production-check
