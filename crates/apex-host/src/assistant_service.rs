@@ -7140,10 +7140,16 @@ mod tests {
         let after=f.host.assistant_tasks.get(&task.id).unwrap().unwrap();
         assert_eq!(after.attempts.len(),2,"only one restart");
         assert_eq!(after.status,TaskStatus::Running,"telling the user does not throw away the attempt");
-        let said=watchdog_messages(&f,&assistant);
-        assert_eq!(said.iter().filter(|text|text.contains("Still stuck")).count(),1,"{said:?}");
-        let notices=f.host.personal_get(&assistant).unwrap().notices;
-        assert_eq!(notices.iter().filter(|n|n.urgent).count(),1);
+        let owner = f.host.personal_get(&assistant).unwrap();
+        let urgent: Vec<_> = owner.notices.iter().filter(|n| n.urgent).collect();
+        assert_eq!(urgent.len(), 1);
+        let notice = urgent[0];
+        assert_eq!(notice.task_id.as_deref(), Some(task.id.as_str()));
+        assert_eq!(notice.fingerprint, format!("watchdog:{}:{}", task.id, after.attempts[1].run_id));
+        assert!(notice.text.contains("ask me to stop"));
+        assert_eq!(owner.messages.iter().filter(|m| {
+            m.role == "assistant" && m.kind == "result" && m.task_id == notice.task_id && m.text == notice.text
+        }).count(), 1);
     }
 
     fn stop_watching(f: &Fixture) -> crate::monitor::ProjectMonitor {

@@ -2427,7 +2427,15 @@ impl Host {
         reply(accepted)
     }
 
-    async fn dispatch_command(
+    fn dispatch_command(
+        self: &Arc<Self>,
+        command: Command,
+        caller: Caller,
+    ) -> impl std::future::Future<Output = Result<Value, String>> + '_ {
+        Box::pin(self.dispatch_command_inner(command, caller))
+    }
+
+    async fn dispatch_command_inner(
         self: &Arc<Self>,
         command: Command,
         caller: Caller,
