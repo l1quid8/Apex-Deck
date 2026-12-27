@@ -1,3 +1,4 @@
+import { watchConversation } from "./alfred/watchConversation.ts";
 import { loadSharedOwner, saveSharedOwner, sameAssistant, type DeviceStorage, type SharedOwner } from "./alfred/sharedOwner.ts";
 import { isPushAvailable, phonePlatform } from "./phone/capabilities.ts";
 import { readAlfredQuestion, readNotificationChoice } from "./phone/alfredQuestion.ts";
@@ -58,12 +59,10 @@ const message = (error: unknown) => error instanceof Error ? error.message : Str
  * lifecycle data without letting an equal-revision list replace editor settings. */
 function newerAssistant(previous: PersonalAssistantRecord | undefined, next: PersonalAssistantRecord): PersonalAssistantRecord {
   if (!previous) return next;
-  if (next.revision < previous.revision) return previous;
   const oldLifecycle = previous.taskLifecycleSnapshotRevision ?? 0, newLifecycle = next.taskLifecycleSnapshotRevision ?? 0;
-  if (next.revision === previous.revision && newLifecycle <= oldLifecycle) return previous;
+  if (next.revision <= previous.revision && newLifecycle <= oldLifecycle) return previous;
   const base = next.revision > previous.revision ? next : previous;
   const lifecycle = newLifecycle >= oldLifecycle ? next : previous;
-  if (base === previous && lifecycle === previous) return previous;
   return { ...base, deletedDelegatedTasks: lifecycle.deletedDelegatedTasks, purgedDelegatedTaskIds: lifecycle.purgedDelegatedTaskIds, taskLifecycleSnapshotRevision: lifecycle.taskLifecycleSnapshotRevision };
 }
 
@@ -80,6 +79,8 @@ export class PersonalAssistantsCollection {
   private pendingAfter = 0;
   private listeners = new Set<() => void>();
   private polls = new Map<string, number>();
+  private watching = false;
+  private observers = new Map<string, ReturnType<typeof watchConversation> & { route: Backend; name: string }>();
   private clock = 0;
   private bridges = new Set<string>();
   private pushRegistered = new Set<string>();
@@ -149,7 +150,7 @@ export class PersonalAssistantsCollection {
   }
   private persist(ref: AssistantRef) { this.saved = { ...ref }; try { this.storage()?.setItem(selectionKey, JSON.stringify(ref)); } catch { /* Optional session persistence. */ } }
   forgetRoute = (routeId: string, knownOwners: readonly string[] = []) => {
-    this.polls.set(routeId, (this.polls.get(routeId) ?? 0) + 1);
+    this.stopRoute(routeId);
     if (this.shared) {
       const other = [...this.hosts.values()].some(h => h.routeHostId !== routeId && h.hostId === this.shared?.ref.hostId
         && this.options.hosts.some(candidate => candidate.id === h.routeHostId));
@@ -185,7 +186,7 @@ export class PersonalAssistantsCollection {
     try {
       return !this.options.hosts.some(h => h.id === row.routeHostId) || this.options.offlineHost(row.routeHostId)
         || this.options.hostBackend(row.routeHostId) !== row.route || this.owner(row.route) !== row.ref.hostId
-        || this.hosts.get(row.routeHostId)?.state === "error" || this.hosts.get(row.routeHostId)?.state === "unsupported";
+        || this.hosts.get(row.routeHostId)?.state === "offline" || this.hosts.get(row.routeHostId)?.state === "error" || this.hosts.get(row.routeHostId)?.state === "unsupported";
     } catch { return true; }
   }
   private summary(row:Row):PersonalAssistantSummary { return {ref:{...row.ref},name:row.assistant.name,legacy:row.assistant.legacy,look:row.assistant.look,revision:row.assistant.revision,archivedAt:row.assistant.archivedAt,hostName:this.hosts.get(row.routeHostId)?.name??row.routeHostId,offline:this.offline(row),paused:!!row.assistant.paused,personalTasks:row.assistant.tasks,taskManagerTodos:row.assistant.taskManagerTodos,schedules:row.assistant.schedules,projects:row.assistant.projects??[],onThisMac:this.options.hosts.some(h=>h.id===row.routeHostId&&!h.remote),events:row.assistant.events??[],lastSeen:row.lastSeen}; }
@@ -216,9 +217,74 @@ export class PersonalAssistantsCollection {
     if (!assistant || assistant.hostId !== hostId || !assistant.id || !Number.isFinite(assistant.revision)) throw new Error("The assistant record does not match the authenticated machine owner identity.");
     assistantIdentityKey({ hostId, assistantId: assistant.id });
   }
-  refresh = async () => {
+  private invalidate(routeId: string) {
+    this.polls.set(routeId, (this.polls.get(routeId) ?? 0) + 1);
+  }
+  private stopRoute(routeId: string) {
+    this.invalidate(routeId);
+    this.observers.get(routeId)?.stop();
+    this.observers.delete(routeId);
+  }
+  syncRoutes = () => {
+    if (!this.watching) return;
+    const current = new Set(this.options.hosts.map(h => h.id));
+    for (const id of this.observers.keys()) if (!current.has(id)) this.stopRoute(id);
+    for (const { id, name } of this.options.hosts) {
+      const old = this.observers.get(id);
+      let route: Backend;
+      try { route = this.options.hostBackend(id); }
+      catch { if (old) this.stopRoute(id); continue; }
+      if (old?.route === route && old.name === name) continue;
+      if (old) this.stopRoute(id);
+      const observer = watchConversation(route, {
+        visible: () => this.options.device !== "phone" || typeof document === "undefined" || !document.hidden,
+        seen: change => {
+          const status = route.host?.connection.get().status;
+          if (status?.kind !== "connected" || !change?.assistantId || !Number.isSafeInteger(change.revision)) return false;
+          try {
+            const row = this.rows.get(assistantIdentityKey({ hostId: status.hostId, assistantId: change.assistantId }));
+            return row?.route === route && !this.offline(row) && row.assistant.revision >= change.revision;
+          } catch { return false; }
+        },
+        disconnected: () => {
+          this.invalidate(id);
+          this.hosts.set(id, { routeHostId: id, name, state: "offline" });
+          this.emit(true);
+        },
+        read: async () => {
+          await this.refreshHosts(id);
+          if (this.observers.get(id)?.route === route) void this.syncTimezones();
+        },
+      });
+      this.observers.set(id, { ...observer, route, name });
+    }
+  };
+  watch = () => {
+    this.watching = true;
+    this.syncRoutes();
+    const wake = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      const existing = [...this.observers.values()];
+      this.syncRoutes();
+      for (const observer of existing) observer.refresh();
+    };
+    const imports = subscribeToImports(wake);
+    const doc = typeof document === "undefined" ? undefined : document;
+    const win = typeof window === "undefined" ? undefined : window;
+    doc?.addEventListener("visibilitychange", wake);
+    win?.addEventListener("pageshow", wake);
+    return () => {
+      this.watching = false;
+      imports();
+      doc?.removeEventListener("visibilitychange", wake);
+      win?.removeEventListener("pageshow", wake);
+      for (const id of this.observers.keys()) this.stopRoute(id);
+    };
+  };
+  refresh = () => this.refreshHosts();
+  private refreshHosts = async (only?: string) => {
     const options = this.options;
-    await Promise.all(options.hosts.map(async host => {
+    await Promise.all(options.hosts.filter(h => only === undefined || h.id === only).map(async host => {
       const ticket = (this.polls.get(host.id) ?? 0) + 1; this.polls.set(host.id, ticket);
       const started = ++this.clock;
       let route: Backend | undefined;
@@ -226,8 +292,8 @@ export class PersonalAssistantsCollection {
         try { return this.polls.get(host.id) === ticket && this.options.hosts.some(h => h.id === host.id) && (!route || this.options.hostBackend(host.id) === route); }
         catch { return false; }
       };
-      if (options.offlineHost(host.id)) { this.hosts.set(host.id, { routeHostId: host.id, name: host.name, state: "offline" }); return; }
       try {
+        if (options.offlineHost(host.id)) { this.hosts.set(host.id, { routeHostId: host.id, name: host.name, state: "offline" }); return; }
         route = options.hostBackend(host.id);
         const connection = route.host?.connection.get().status;
         const ownerAtStart = connection?.kind === "connected" ? connection.hostId : undefined;
@@ -579,6 +645,10 @@ export class PersonalAssistantsCollection {
         if (row?.assistant.archivedAt!=null) { this.pendingNotification=null; }
         else if (row) { ref = { ...row.ref }; this.select(ref); }
         else { this.pendingNotification = candidate; this.pendingAfter = ++this.clock; this.emit(); }
+        for (const observer of this.observers.values()) {
+          const status = observer.route.host?.connection.get().status;
+          if (status?.kind === "connected" && status.hostId === candidate.hostId) observer.refresh();
+        }
         const target = readAlfredQuestion(info.question);
         if (target && row?.assistant.archivedAt == null) {
           const choice = readNotificationChoice((data as { actionId?: unknown }).actionId, info.choiceLabels);
@@ -624,13 +694,8 @@ export function usePersonalAssistants(options: PersonalAssistantsOptions) {
   const collection = store.current; collection.update(options);
   const [, render] = useState(0);
   useEffect(() => collection.subscribe(() => render(value => value + 1)), [collection]);
-  const hostKey = JSON.stringify(options.hosts.map(h => [h.id, h.name, h.remote]));
-  useEffect(() => {
-    const refresh = async () => { await collection.refresh(); await collection.syncTimezones(); };
-    void refresh(); const timer = setInterval(() => void refresh(), 2500);
-    const stopImports = subscribeToImports(() => { void refresh(); });
-    return () => { stopImports(); clearInterval(timer); };
-  }, [collection, hostKey]);
+  useEffect(collection.watch, [collection]);
+  useEffect(collection.syncRoutes);
   useEffect(() => {
     if (!options.bridge) return;
     const timer = setInterval(() => void collection.bridge(), 5000); return () => clearInterval(timer);

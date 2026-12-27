@@ -1,3 +1,4 @@
+import { useHostConnection } from './useHostConnection';
 import { AlfredProvider } from './alfred/useAlfred';
 import { Rich, isRich } from './alfred/home/Home';
 import { HomePagePhone, type HomePage } from './alfred/home/Pages';
@@ -224,27 +225,32 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   const watched = (embedded ? [] : workspaces).filter((workspace) => monitors.some((monitor) => monitor.workspaceId === workspace.id));
   const assistant = personal?.assistant ?? null;
   const { mode: suggestionsMode } = useSuggestionsMode(phone && !personal?.offline ? phoneAssistantBackend : undefined);
+  const alfredBackend = phone ? phoneAssistantBackend : voiceBackend;
+  const streamConnection = useHostConnection(alfredBackend);
+  const streamScope = assistant && !personal?.offline && streamConnection.status.kind === "connected"
+    ? JSON.stringify([personal?.routeHostId, assistant.hostId, assistant.id, streamConnection.revision])
+    : null;
   const [desktopWork, setDesktopWork] = useState<{ backend: Backend; owner: string; eventId: string; label: string } | null>(null);
   useEffect(() => {
     const owner = assistant?.id;
-    if (phone || !owner || !voiceBackend?.onAssistantStream) return;
+    setDesktopWork(null);
+    if (phone || !owner || !streamScope || !voiceBackend?.onAssistantStream) return;
     let live = true;
     const subscription = voiceBackend.onAssistantStream(event => {
       if (!live || event.assistantId !== owner) return;
       if (event.kind === 'work' && event.text) {
-        setDesktopWork({ backend: voiceBackend, owner, eventId: event.eventId, label: event.text });
+        setDesktopWork({ backend: voiceBackend, owner: streamScope, eventId: event.eventId, label: event.text });
       }
       if (event.kind === 'receipt') setDesktopWork(current => current?.eventId === event.eventId ? null : current);
     });
     return () => { live = false; void subscription.then(stop => stop(), () => {}); };
-  }, [phone, voiceBackend, assistant?.id]);
+  }, [phone, voiceBackend, assistant?.id, streamScope]);
   const activeDesktopWork = desktopWork && !phone && !personal?.offline &&
-    desktopWork.backend === voiceBackend && desktopWork.owner === assistant?.id &&
-    assistant.events?.some(event => event.id === desktopWork.eventId && event.state === 'processing')
+    desktopWork.backend === voiceBackend && desktopWork.owner === streamScope &&
+    assistant?.events?.some(event => event.id === desktopWork.eventId && event.state === 'processing')
     ? desktopWork : null;
 
-  const phoneWorkScope = phone && assistant && !personal?.offline
-    ? JSON.stringify([personal?.routeHostId, assistant.hostId, assistant.id]) : null;
+  const phoneWorkScope = phone ? streamScope : null;
   const [phoneWork, setPhoneWork] = useState<{
     scope: string;
     subscribe: NonNullable<Backend["onAssistantStream"]>;
@@ -280,7 +286,6 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   const replyWorking = pendingReply?.state === 'processing' && !personal?.offline;
   const queuedCount = Math.max(0, pendingReplies.length - 1);
   const replyTime = !personal?.offline && pendingReply?.receivedAt != null ? <ReplyElapsed receivedAt={pendingReply.receivedAt} /> : null;
-  const alfredBackend = phone ? phoneAssistantBackend : voiceBackend;
   const homeEnabled = !!(assistant && personal?.home && alfredBackend);
   const [homePage, setHomePage] = useState<HomePage | null>(null);
   const newestBrief = assistant?.messages.filter(m => m.card?.kind === 'brief').at(-1)?.id;
@@ -288,17 +293,17 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   useEffect(() => {
     setStream(null);
     const owner = assistant?.id;
-    if (!owner || personal?.offline || !alfredBackend?.onAssistantStream || !homeEnabled) return;
+    if (!owner || !streamScope || !alfredBackend?.onAssistantStream || !homeEnabled) return;
     let live = true;
     const subscription = alfredBackend.onAssistantStream(event => {
       if (live && event.assistantId === owner && event.kind === 'text') {
-        setStream(previous => event.text ? { backend: alfredBackend, owner, event: event.eventId, text: event.text }
+        setStream(previous => event.text ? { backend: alfredBackend, owner: streamScope, event: event.eventId, text: event.text }
           : previous?.event === event.eventId ? null : previous);
       }
     });
     return () => { live = false; void subscription.then(stop => stop(), () => {}); };
-  }, [alfredBackend, assistant?.id, personal?.offline, homeEnabled]);
-  const streaming = stream && !personal?.offline && stream.backend === alfredBackend && stream.owner === assistant?.id &&
+  }, [alfredBackend, assistant?.id, streamScope, homeEnabled]);
+  const streaming = stream && !personal?.offline && stream.backend === alfredBackend && stream.owner === streamScope &&
     pendingReply?.id === stream.event && pendingReply.state === 'processing' ? stream.text : '';
   const pendingSteps = pendingReply && phoneWork?.scope === phoneWorkScope && phoneWork.subscribe === subscribeToAssistantSteps
     ? phoneWork.steps.get(pendingReply.id) : undefined;
@@ -429,7 +434,6 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   const composerMenu = useRef<ComposerMenuHandle | null>(null);
   const composerTools = useRef<ApexAgentComposerToolsHandle | null>(null);
   const [caret, setCaret] = useState(0);
-  // Scroll positions are remembered per view; null means the chat has not been left yet.
   const scrollDraft = assistantComposerDraftFor(draftKey);
   if (scrollDraft && !scrollDraft.fields.has('scroll')) scrollDraft.fields.set('scroll', { chat: null, tasks: 0, notifications: 0 });
   const savedScroll = scrollDraft?.fields.get('scroll') as { chat: number | null; tasks: number; notifications: number } | undefined;
@@ -562,14 +566,14 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   useEffect(() => {
     const el = scroller.current;
     if (!el) return;
-    if (view === 'chat') { if (chatScroll.current !== null) el.scrollTop = chatScroll.current; }
+    if (view === 'chat') el.scrollTop = chatScroll.current ?? el.scrollHeight;
     else if (view === 'tasks') el.scrollTop = selectedKey ? 0 : tasksScroll.current;
     else el.scrollTop = notificationsScroll.current;
   }, [view, selectedKey]);
   const switchView = (next: 'chat' | 'tasks' | 'notifications') => {
     const current = stateRef.current;
     const top = scroller.current?.scrollTop ?? 0;
-    if (current.view === 'chat') chatScroll.current = top;
+    if (current.view === 'chat') chatScroll.current = isPinnedToBottom.current ? null : top;
     else if (current.view === 'tasks' && !current.selectedKey) tasksScroll.current = top;
     else if (current.view === 'notifications') notificationsScroll.current = top;
     if (next === 'notifications' && current.view !== 'notifications' && !filterWorkspaceId && personal?.seeNotices && (assistant?.notices ?? []).some((notice) => notice.deliveredAt && !notice.seenAt)) {
@@ -583,7 +587,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     if(onOpenProjectTask?.(key))return;setDetailOrigin('chat');
     const current = stateRef.current;
     const top = scroller.current?.scrollTop ?? 0;
-    if (current.view === 'chat') chatScroll.current = top;
+    if (current.view === 'chat') chatScroll.current = isPinnedToBottom.current ? null : top;
     else if (current.view === 'tasks' && !current.selectedKey) tasksScroll.current = top;
     else if (current.view === 'notifications') notificationsScroll.current = top;
     setView('tasks'); setSelectedKey(key);
@@ -1109,14 +1113,15 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       const el = event.currentTarget;
       const current = stateRef.current;
       if (current.view === 'tasks' && current.selectedKey) return;
-      if (savedScroll) savedScroll[current.view] = el.scrollTop;
+      if (savedScroll && current.view !== 'chat') savedScroll[current.view] = el.scrollTop;
       if (current.view === 'chat') {
-        chatScroll.current = el.scrollTop;
         const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 40;
         // WKWebView also scrolls when the composer resizes or the transcript grows.
         // Keep following the reply until a scroll gesture actually leaves the bottom.
         if (!phoneTab || phoneScrollGesture.current || nearBottom) isPinnedToBottom.current = nearBottom;
         if (nearBottom) phoneScrollGesture.current = false;
+        chatScroll.current = isPinnedToBottom.current ? null : el.scrollTop;
+        if (savedScroll) savedScroll.chat = chatScroll.current;
       }
       else if (current.view === 'tasks') tasksScroll.current = el.scrollTop;
       else notificationsScroll.current = el.scrollTop;

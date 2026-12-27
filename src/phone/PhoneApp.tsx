@@ -1483,7 +1483,7 @@ export function PhoneApp() {
   const personalCollection = usePersonalAssistants({
     hosts: hosts.map((host) => ({ id: host.machine.id, name: host.machine.name, remote: true })),
     hostBackend: (id) => { const host = phoneHost(id); if (!host) throw new Error("That machine isn't paired with this phone."); return host.backend; },
-    offlineHost: (id) => linkOf(id)?.status !== "online",
+    offlineHost: (id) => phoneHost(id)?.connection.get().status.kind !== "connected",
     open: tab === "agents" || tab === "tasks" || tab === "alfred", device: "phone",
     onOpen: (_ref, question) => {
       if (sameNotificationChoice(notificationTarget.current, question)) return;
