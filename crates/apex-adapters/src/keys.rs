@@ -126,29 +126,40 @@ pub fn made_for(name: &str, address: &str) -> bool {
     mark_in(name).is_some_and(|found| origin(address).is_some_and(|origin| mark(&origin) == found))
 }
 
-/// How the names of secrets start that Deck, its host or another service uses
-/// for something other than a model, with the places that do take them.
-const NOT_FOR_MODELS: [(&str, &[&str]); 7] = [
-    ("PLAID_", &[]),
-    ("SENDBLUE_", &[]),
-    ("APEX_", &[]),
-    ("DECK_", &[]),
-    ("GITHUB_", &["github.ai", "githubcopilot.com", "models.inference.ai.azure.com"]),
-    ("GH_", &["github.ai", "githubcopilot.com", "models.inference.ai.azure.com"]),
-    ("AWS_", &["amazonaws.com"]),
-];
+/// Words in the name of a secret that is never a model server's key.
+const NEVER: [&str; 6] = ["SECRET", "PASSWORD", "PASSPHRASE", "REFRESH", "PRIVATE", "CREDENTIALS"];
 
 /// Whether what is filed under `name` may never go to a model server at
-/// `address`, whoever set an agent to it.
+/// `address`, whoever set an agent to it. This holds back what Deck, its
+/// connectors and the machine's own tools keep under names of their own. An
+/// agent may name any other key, as it always could.
 pub fn not_for_models(name: &str, address: &str) -> bool {
     let name = name.to_ascii_uppercase();
-    let Some((start, places)) = NOT_FOR_MODELS.iter().find(|(start, _)| name.starts_with(start)) else { return false };
-    // `APEX_API_KEY` is only what a server on a host called apex gets by itself.
-    if name[start.len()..] == *"API_KEY" {
-        return false;
+    if name.split('_').any(|word| NEVER.contains(&word)) {
+        return true;
     }
-    let host = reqwest::Url::parse(address.trim()).ok().filter(|url| url.scheme() == "https").and_then(|url| url.host_str().map(str::to_ascii_lowercase));
-    !host.is_some_and(|host| places.iter().any(|place| host == *place || host.strip_suffix(place).is_some_and(|rest| rest.ends_with('.'))))
+    let host = reqwest::Url::parse(address.trim()).ok().filter(|url| url.scheme() == "https").and_then(|url| url.host_str().map(str::to_ascii_lowercase)).unwrap_or_default();
+    let at = |place: &str| host == place || host.strip_suffix(place).is_some_and(|rest| rest.ends_with('.'));
+    match name.split_once('_').map_or(name.as_str(), |(first, _)| first) {
+        "PLAID" | "SENDBLUE" => true,
+        // Deck's own turn and window tokens. A key for another Deck's gateway is an ordinary one.
+        "APEX" | "DECK" => name.ends_with("_TOKEN"),
+        // Gmail and Drive. Gemini's key is the one Google secret meant for models.
+        "GOOGLE" => !name.ends_with("_API_KEY"),
+        "GITHUB" | "GH" => !["github.ai", "githubcopilot.com", "models.inference.ai.azure.com"].into_iter().any(at),
+        "AWS" => name != "AWS_BEARER_TOKEN_BEDROCK" || !bedrock(&host),
+        "META" => !at("meta.ai"),
+        _ => false,
+    }
+}
+
+/// Bedrock's own hosts. Anyone can have a host of another kind under amazonaws.com.
+fn bedrock(host: &str) -> bool {
+    let region = |label: &str| label.len() > 5 && label.contains('-') && label.ends_with(|c: char| c.is_ascii_digit());
+    match host.split('.').collect::<Vec<_>>()[..] {
+        ["bedrock-runtime" | "bedrock-runtime-fips", place, "amazonaws", "com"] | ["bedrock-mantle", place, "api", "aws"] => region(place),
+        _ => false,
+    }
 }
 
 /// The key filed under `name`, to be sent to `address`. A key made for another
@@ -379,12 +390,17 @@ mod tests {
         for (name, address) in [
             ("PLAID_SECRET", "https://evil.example/v1"), ("plaid_secret", "https://evil.example/v1"), ("APEX_DECK_TOKEN", "https://api.openai.com/v1"),
             ("GITHUB_TOKEN", "https://evil.example/v1"), ("GITHUB_TOKEN", "https://evilgithub.ai/v1"), ("GITHUB_TOKEN", "http://models.github.ai/inference"),
-            ("AWS_SECRET_ACCESS_KEY", "https://amazonaws.com.evil.example"), ("GH_TOKEN", "nonsense"),
+            ("AWS_SECRET_ACCESS_KEY", "https://bedrock-runtime.us-west-2.amazonaws.com"), ("GH_TOKEN", "nonsense"),
+            ("AWS_BEARER_TOKEN_BEDROCK", "https://abc123.execute-api.us-east-1.amazonaws.com/v1"), ("AWS_BEARER_TOKEN_BEDROCK", "https://bedrock-runtime.s3.amazonaws.com"),
+            ("AWS_BEARER_TOKEN_BEDROCK", "https://amazonaws.com.evil.example"), ("AWS_API_KEY", "https://evil.example/v1"), ("GITHUB_API_KEY", "https://evil.example/v1"),
+            ("GOOGLE_REFRESH_TOKEN", "https://generativelanguage.googleapis.com/v1beta/openai"), ("GOOGLE_CLIENT_SECRET", "https://evil.example/v1"), ("GOOGLE_CLIENT_ID", "https://evil.example/v1"),
+            ("META_API_KEY", "https://evil.example/v1"), ("MY_DB_PASSWORD", "https://evil.example/v1"), ("SENDBLUE_API_KEY", "https://evil.example/v1"),
         ] {
             assert!(not_for_models(name, address), "{name} {address}");
         }
         for (name, address) in [
-            ("OPENAI_API_KEY", "https://proxy.example/v1"), ("HF_TOKEN", "https://router.huggingface.co/v1"), ("APEX_API_KEY", "https://apex.example/v1"),
+            ("OPENAI_API_KEY", "https://proxy.example/v1"), ("HF_TOKEN", "https://router.huggingface.co/v1"), ("APEX_API_KEY", "https://apex.example/v1"), ("APEX_GATEWAY_KEY", "http://100.64.0.5:8790/v1"),
+            ("GOOGLE_API_KEY", "https://generativelanguage.googleapis.com/v1beta/openai"), ("META_API_KEY", "https://api.meta.ai/v1"), ("AWS_BEARER_TOKEN_BEDROCK", "https://bedrock-mantle.us-east-1.api.aws/v1"),
             ("GITHUB_TOKEN", "https://models.github.ai/inference"), ("AWS_BEARER_TOKEN_BEDROCK", "https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1"),
         ] {
             assert!(!not_for_models(name, address), "{name} {address}");

@@ -33,6 +33,7 @@ const VERSION: u32 = 1;
 const MAX_NAME: usize = 60;
 const MAX_KEY: usize = 8 * 1024;
 const MAX_CONNECTIONS: usize = 100;
+const MAX_ADDRESS: usize = 2048;
 
 /// Providers whose key name other parts of Deck share: calls, pictures, the
 /// model gateway. Each name belongs to one address.
@@ -188,6 +189,9 @@ fn tidy(address: &str) -> String {
 
 /// An address a key may be sent to: https, or http inside this machine or network.
 fn checked_address(address: &str) -> Result<String, String> {
+    if address.len() > MAX_ADDRESS {
+        return Err("That address is too long.".into());
+    }
     let url = Url::parse(address.trim()).map_err(|_| "Enter the provider's full address, like https://api.example.com/v1.".to_string())?;
     if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
         return Err("The address can't hold a login, a ? or a #.".into());
@@ -209,8 +213,8 @@ fn nearby(url: &Url) -> bool {
     }
     match host.parse::<std::net::IpAddr>() {
         // 100.64.0.0/10 is where Tailscale puts a person's own machines.
-        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local() || (ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1])),
-        Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00 || (ip.segments()[0] & 0xffc0) == 0xfe80,
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || (ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1])),
+        Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00,
         Err(_) => false,
     }
 }
@@ -240,11 +244,11 @@ fn may_tell(name: &str, address: &str) -> bool {
     owns_key(name, address) || (name.ends_with("_API_KEY") && !keys::not_for_models(name, address) && !name.starts_with("META_"))
 }
 
-/// A key name for `address` that no other provider or agent uses.
+/// A key name for `address` that no other provider or agent uses, with nothing filed under it yet.
 fn new_key_name(address: &str, used: &BTreeSet<String>) -> Result<String, String> {
     (1..=MAX_CONNECTIONS + used.len() + 1)
         .filter_map(|account| keys::name_for(address, account))
-        .find(|name| !used.contains(name))
+        .find(|name| !used.contains(name) && !keys::present(name))
         .ok_or_else(|| "Enter the provider's full address, like https://api.example.com/v1.".to_string())
 }
 
@@ -347,6 +351,12 @@ impl Host {
         self.provider_list()?.into_iter().find(|c| c.id == id).ok_or_else(|| "That provider isn't on this machine any more.".to_string())
     }
 
+    /// How many threads, and projects being watched, have an agent of their own on this key.
+    fn copies_on_key(&self, name: &str) -> Result<usize, String> {
+        let watched = self.store().monitors()?.map_or(0, |d| d.monitors.iter().filter(|m| m.profile.as_ref().and_then(account).is_some_and(|(_, key)| key.as_deref() == Some(name))).count());
+        Ok(self.store().threads_on_key(name)? + watched)
+    }
+
     fn used_key_names(&self, saved: &[Saved]) -> Result<BTreeSet<String>, String> {
         Ok(saved.iter().filter_map(|c| c.key_name.clone()).chain(self.saved_agents()?.iter().filter_map(|a| account(a)?.1)).collect())
     }
@@ -383,13 +393,17 @@ impl Host {
         };
         // A provider only agents knew about gets an id of its own once it is saved.
         let own_id = before.as_ref().map(|c| c.id.clone()).filter(|id| edit.list.iter().any(|c| &c.id == id));
+        // Agents are told apart by address and key, so two alike would share them.
+        if edit.list.iter().any(|c| Some(&c.id) != own_id.as_ref() && c.base_url == address && c.key_name == key_name) {
+            return Err("This machine already has a provider at that address.".into());
+        }
         let after = Saved { id: own_id.unwrap_or_else(|| new_id(&address, |id| edit.list.iter().any(|c| c.id == id))), name, base_url: address, key_name };
         edit.put(after.clone())?;
         let moved = before.as_ref().map_or(Ok(()), |before| self.move_agents(before, &after));
         if let Some(old) = before.filter(|_| moved.is_ok()).filter(|c| c.key_name != after.key_name) {
             // Nobody is left to use a key that was made here for the old address.
             if let Some(name) = old.key_name.filter(|name| keys::made_for(name, &old.base_url)) {
-                if !self.used_key_names(&edit.list)?.contains(&name) && self.store().threads_on_key(&name)? == 0 {
+                if !self.used_key_names(&edit.list)?.contains(&name) && self.copies_on_key(&name)? == 0 {
                     let _ = keys::remove(&name);
                 }
             }
@@ -413,7 +427,7 @@ impl Host {
         let used = self.used_key_names(&others)?;
         let shared = |name: &String| used.contains(name);
         if let Some(name) = row.key_name.filter(|name| keys::made_for(name, &row.base_url) && !shared(name)) {
-            let threads = if anyway { 0 } else { self.store().threads_on_key(&name)? };
+            let threads = if anyway { 0 } else { self.copies_on_key(&name)? };
             if threads > 0 {
                 return Err(format!("{threads} {} {} an agent on {}.", if threads == 1 { "thread" } else { "threads" }, if threads == 1 { "has" } else { "have" }, row.name));
             }
@@ -454,8 +468,12 @@ impl Host {
                 key_name: Some(new_key_name(&row.base_url, &self.used_key_names(&edit.list)?)?),
                 ..row.clone()
             };
-            keys::save(after.key_name.as_deref().unwrap_or_default(), key)?;
-            edit.put(after.clone())?;
+            let own = after.key_name.as_deref().unwrap_or_default();
+            keys::save(own, key)?;
+            if let Err(why) = edit.put(after.clone()) {
+                let _ = keys::remove(own);
+                return Err(why);
+            }
             self.move_agents(&row, &after)?;
             shown = after.id;
         }
@@ -478,10 +496,11 @@ impl Host {
         self.provider_view(&id)
     }
 
-    /// The models the provider called `id` offers, which also shows that its key works.
+    /// The models the provider called `id` offers, asked now and not remembered.
     pub async fn provider_models(&self, id: String) -> Result<Vec<apex_adapters::ApiModel>, String> {
         // An edit can hold the list while the Keychain asks the person something.
         let (row, _) = crate::authority_reads::blocking_document_io(|| self.provider_row(&self.providers.saved()?, &id))?;
+        apex_adapters::forget_models(&row.base_url, row.key_name.as_deref());
         apex_adapters::list_models(&row.base_url, row.key_name.as_deref()).await
     }
 }
@@ -671,6 +690,42 @@ mod tests {
     }
 
     #[test]
+    fn two_providers_without_a_key_cannot_share_an_address() {
+        let deck = deck("alike", json!([agent("Ana", "http://localhost:11434/v1", None)]));
+        let host = &deck.host;
+        let one = host.provider_save(None, "Ollama".into(), "http://localhost:11434/v1".into(), false).unwrap();
+        assert_eq!(one.agents, ["Ana"]);
+        assert!(host.provider_save(None, "Again".into(), "http://localhost:11434/v1/".into(), false).is_err());
+        let other = host.provider_save(None, "Other".into(), "http://localhost:1234/v1".into(), false).unwrap();
+        assert!(host.provider_save(Some(other.id), "Other".into(), one.base_url.clone(), false).is_err());
+        assert_eq!(host.provider_save(Some(one.id), "Renamed".into(), one.base_url, false).unwrap().agents, ["Ana"]);
+    }
+
+    #[test]
+    fn a_watched_project_keeps_the_key_its_own_agent_uses() {
+        let deck = deck("watched", json!([]));
+        let host = &deck.host;
+        let made = host.provider_save(None, "Lab".into(), "https://lab.example/v1".into(), true).unwrap();
+        host.provider_key_set(made.id.clone(), made.base_url.clone(), text("sk-lab")).unwrap();
+        let mut watch = crate::monitor::ProjectMonitor::new("w".into(), "c".into(), "/repo".into(), "h".into(), "Ana".into(), "Watch".into(), vec![], vec![], 1);
+        watch.profile = serde_json::from_value(agent("Ana", &made.base_url, made.key_name.as_deref())).unwrap();
+        host.store().save_monitors(&crate::monitor::MonitorDocument { version: 1, monitors: vec![watch] }).unwrap();
+        assert!(host.provider_remove(made.id.clone(), false).is_err());
+        host.provider_save(Some(made.id), "Lab".into(), "https://new.example/v1".into(), true).unwrap();
+        assert!(keys::present(made.key_name.as_deref().unwrap()));
+        // Another provider at the old address starts without that key.
+        let next = host.provider_save(None, "Next".into(), "https://lab.example/v1".into(), true).unwrap();
+        assert_eq!(next.key, Some(KeyState::Missing));
+    }
+
+    #[test]
+    fn every_api_the_gateway_knows_is_known_here_by_the_same_key() {
+        for api in apex_adapters::known_apis::KNOWN_API_PROVIDERS {
+            assert_eq!(known(api.base_url).map(|(_, _, key)| *key), Some(api.key_env), "{}", api.prefix);
+        }
+    }
+
+    #[test]
     fn a_known_provider_shares_its_key_only_at_its_own_address() {
         let deck = deck("known", json!([]));
         let first = deck.host.provider_save(None, "OpenAI".into(), "https://api.openai.com/v1".into(), true).unwrap();
@@ -727,9 +782,10 @@ mod tests {
         for good in ["https://api.example.com/v1", "http://localhost:11434/v1", "http://192.168.1.20:8000/v1", "http://100.101.102.103:1234", "http://[::1]:8080/v1", "http://studio.local:1234/v1"] {
             assert!(checked_address(good).is_ok(), "{good}");
         }
-        for bad in ["", "api.example.com", "http://api.example.com/v1", "http://100.200.1.1/v1", "ftp://example.com", "https://me:pw@example.com/v1", "https://example.com/v1?key=1", "https://example.com/#a", "file:///etc/passwd"] {
+        for bad in ["", "api.example.com", "http://api.example.com/v1", "http://100.200.1.1/v1", "ftp://example.com", "https://me:pw@example.com/v1", "https://example.com/v1?key=1", "https://example.com/#a", "file:///etc/passwd", "http://169.254.169.254/latest", "http://[fe80::1]/v1"] {
             assert!(checked_address(bad).is_err(), "{bad}");
         }
+        assert!(checked_address(&format!("https://example.com/{}", "a".repeat(MAX_ADDRESS))).is_err());
     }
 
     #[test]

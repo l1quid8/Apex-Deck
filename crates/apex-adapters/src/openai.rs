@@ -339,6 +339,14 @@ pub fn cost_micros(
 }
 
 /// What to tell someone whose bot has no key under `name`.
+/// Why there is no key under `name` for `address`.
+fn no_key_for(name: &str, address: &str) -> String {
+    if crate::keys::lookup_for(name, address).is_none() && crate::keys::present(name) {
+        return format!("the key saved as {name} is for something else, so it isn't sent to {address}. Open this agent's settings and paste this provider's own key.");
+    }
+    no_key(name)
+}
+
 pub(crate) fn no_key(name: &str) -> String {
     format!("no API key is saved for {name}. Open this agent's settings and paste your key into API key, or add it in Settings → Providers → API keys.")
 }
@@ -407,7 +415,7 @@ impl Participant for OpenAiCompatParticipant {
                 }
                 let dir = self.media_dir.as_deref().ok_or_else(|| ParticipantError::NotConfigured("this thread has no folder to save pictures and videos in".into()))?;
                 let key = match api_key_env.as_deref().filter(|n| !n.is_empty()) {
-                    Some(name) => Some(crate::keys::lookup_for(name, base_url).ok_or_else(|| ParticipantError::NotConfigured(no_key(name)))?),
+                    Some(name) => Some(crate::keys::lookup_for(name, base_url).ok_or_else(|| ParticipantError::NotConfigured(no_key_for(name, base_url)))?),
                     None => None,
                 };
                 let job = crate::media::Job { client: &self.client, base_url, key, model: &info, settings: self.config.media.as_ref(), dir, attachment_roots: &self.attachment_roots, poll: self.poll, approver, bot: &self.config };
@@ -416,7 +424,7 @@ impl Participant for OpenAiCompatParticipant {
         }
 
         let key = match api_key_env.as_deref().filter(|n| !n.is_empty()) {
-            Some(name) => Some(crate::keys::lookup_for(name, base_url).ok_or_else(|| ParticipantError::NotConfigured(no_key(name)))?),
+            Some(name) => Some(crate::keys::lookup_for(name, base_url).ok_or_else(|| ParticipantError::NotConfigured(no_key_for(name, base_url)))?),
             None => None,
         };
         let url = format!("{}/{}", base_url.trim().trim_end_matches('/'), if is_direct_openai(base_url) { "responses" } else { "chat/completions" });

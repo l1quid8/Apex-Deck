@@ -2025,6 +2025,7 @@ pub fn attested_on_linux(command: &Command) -> bool {
             | Command::SkillDelete { .. }
             | Command::SettingsSkillsSet { .. }
             | Command::MonitorWatchSave { .. }
+            | Command::ProviderSave { .. }
     )
 }
 
@@ -5086,6 +5087,7 @@ mod linux_attested_saves {
             ("skill_save", json!({"skill": {"title": "T", "description": "D", "instructions": "I"}})),
             ("skill_delete", json!({"id": "my-t"})),
             ("settings_skills_set", json!({"agentsLoad": true})),
+            ("provider_save", json!({"id": "p-1", "name": "P", "baseUrl": "https://p.example/v1", "needsKey": true})),
         ] {
             let command = cmd(name, args);
             assert!(

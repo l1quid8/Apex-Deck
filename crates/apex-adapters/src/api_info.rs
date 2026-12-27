@@ -368,6 +368,13 @@ async fn lookup_key(api_key_env: Option<&str>, base_url: &str) -> Option<String>
     .flatten()
 }
 
+/// Ask the server itself next time, not what it said before: its key may have changed.
+pub fn forget_models(base_url: &str, api_key_env: Option<&str>) {
+    if let Some(cache) = CACHE.get() {
+        cache.lock().unwrap().remove(&(base_url.trim_end_matches('/').to_owned(), api_key_env.unwrap_or_default().to_owned()));
+    }
+}
+
 /// The models a server offers, from its `/models` endpoint. Successful
 /// answers are kept for ten minutes per endpoint and key name.
 pub async fn models(base_url: &str, api_key_env: Option<&str>) -> Result<Vec<ApiModel>, String> {
@@ -387,7 +394,13 @@ pub async fn models(base_url: &str, api_key_env: Option<&str>) -> Result<Vec<Api
     // Venice lists only text models unless asked for every kind; the
     // others ignore the parameter.
     let url = if is_venice(base) { format!("{base}/models?type=all") } else { format!("{base}/models") };
-    let mut call = reqwest::Client::new().get(&url).timeout(Duration::from_secs(8));
+    // A server may not send this on to another machine, such as one inside this network.
+    let same_place = reqwest::redirect::Policy::custom(|hop| {
+        let stays = hop.previous().last().is_some_and(|from| from.origin() == hop.url().origin());
+        if stays && hop.previous().len() < 5 { hop.follow() } else { hop.stop() }
+    });
+    let client = reqwest::Client::builder().redirect(same_place).build().map_err(|e| e.to_string())?;
+    let mut call = client.get(&url).timeout(Duration::from_secs(8));
     // The list is often public, so a missing key isn't an error here.
     if let Some(key) = lookup_key(api_key_env, base_url).await {
         call = call.bearer_auth(key);
@@ -714,6 +727,24 @@ mod tests {
             {"id":"seedance-2-5-us-image-to-video-private","type":"video","model_spec":{"name":"Seedance 2.5 US","constraints":{"model_type":"image-to-video","aspect_ratios":["16:9"],"resolutions":["720p"],"durations":["5s"],"audio":true,"audio_configurable":true}}},
             {"id":"wan-2-5-image-to-video","type":"video","model_spec":{"name":"Wan 2.5","constraints":{"model_type":"image-to-video","aspect_ratios":[],"resolutions":["720p"],"durations":["5s"],"audio":false,"audio_configurable":false}}}
         ] })
+    }
+
+    #[tokio::test]
+    async fn a_model_list_may_not_send_this_machine_somewhere_else() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn answer(listener: tokio::net::TcpListener, reply: String) {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 2048]).await;
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        }
+        let inside = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let outside = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (to, at) = (inside.local_addr().unwrap(), outside.local_addr().unwrap());
+        let list = r#"{"data":[{"id":"private"}]}"#;
+        let hit = tokio::spawn(answer(inside, format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{list}", list.len())));
+        tokio::spawn(answer(outside, format!("HTTP/1.1 302 Found\r\nlocation: http://{to}/models\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")));
+        assert!(models(&format!("http://{at}"), None).await.unwrap_err().contains("302"));
+        assert!(!hit.is_finished(), "the other server was never asked");
     }
 
     #[tokio::test]
