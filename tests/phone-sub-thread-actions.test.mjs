@@ -84,7 +84,7 @@ test("the picked-text bubble and the reply row fit on one line on narrow phones"
           await win.loadURL(${JSON.stringify(url)});
           for(let i=0;i<200 && !await run('!!window.ready');i++) await new Promise(r=>setTimeout(r,20));
           assert.equal(await run('!!window.ready'),true,'fixture renders');
-          for(const width of [320,340,360,361,375,376,390,400,401,402,440]){
+          for(const width of [320,340,341,348,349,355,356,357,360,361,375,376,390,400,401,402,440]){
             win.setContentSize(width,1000);
             await run('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
             const s=await run(${JSON.stringify(measure)});

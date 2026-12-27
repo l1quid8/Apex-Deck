@@ -1282,7 +1282,7 @@
   .ph-said .message-actions:has(.sub-thread) .message-time-label { display: none; }
   .ph-said .message-actions:has(.sub-thread) .message-time-compact { display: inline; }
 }
-@container (max-width: 348px) {
+@container (max-width: 340px) {
   .ph-said .message-actions:has(.sub-thread) .msg-action { width: 28px; min-width: 28px; }
 }
 .ph-said:not(.mine) > .message-actions { margin-left: -9px; }
@@ -1327,8 +1327,8 @@
 .ph-app .selection-actions:is(.above, .below) { width: max-content; }
 .ph-app .selection-actions button { min-height: 36px; padding: 0 12px; font-size: 13px; }
 /* With Add to sub-thread there are three: tighter sides keep them on one line on the smallest phones. */
-@container (max-width: 348px) {
-  .ph-app .selection-actions button { padding: 0 7px; }
+@container (max-width: 356px) {
+  .ph-app .selection-actions button { padding: 0 5px; }
 }
 .ph-app .selection-actions button:active:not(:disabled) { background: var(--panel-2); }
 
