@@ -25,13 +25,12 @@ type Props = AlfredAvatarActions & {
   onTogglePause?: () => void;
   onOpenBrowser: () => void;
   onOpenMemory: () => void;
-  onOpen: () => void;
 };
 
 const reachability = { online: 'Online', connecting: 'Connecting', offline: 'Offline' } as const;
 
 export function AlfredAvatarMenu({ name, avatar, computers, homeRouteId, modern, startsOnAlfred, paused,
-  onToggleStartScreen, onEdit, onPhoneActions, onTogglePause, onOpenBrowser, onOpenMemory, onOpen }: Props) {
+  onToggleStartScreen, onEdit, onPhoneActions, onTogglePause, onOpenBrowser, onOpenMemory }: Props) {
   const [open, setOpen] = useState(false);
   const [computersOpen, setComputersOpen] = useState(false);
   const identity = useRef<HTMLDivElement>(null);
@@ -77,7 +76,7 @@ export function AlfredAvatarMenu({ name, avatar, computers, homeRouteId, modern,
       aria-describedby={homeLabel ? homeLabelId : undefined}
       aria-expanded={open} aria-controls={menuId} onClick={() => {
         if (open) close();
-        else { onOpen(); setOpen(true); }
+        else setOpen(true);
       }}>
       {avatar && <span className="alfred-dot-avatar">{avatar}</span>}
       <span className="alfred-dot-name">

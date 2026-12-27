@@ -120,14 +120,20 @@ test('desktop discloses no frame or control before the two distinct native promp
   assert.match(state.prompts[1].message, /60 seconds/);
   assert.equal(state.prompts[1].cancelId, 0);
   assert.deepEqual(state.actions, []);
+  for (const prompt of state.prompts) assert.doesNotMatch(prompt.detail, /task/i);
+  assert.match(state.prompts[1].detail, /scroll/);
   await step('viewing', { controls: true, action: 'tasks' });
-  assert.deepEqual(state.actions, ['tasks']);
+  assert.deepEqual(state.actions, []);
+  assert.equal(viewer.active(), true);
+  await step('viewing', { controls: true, action: 'chat' });
+  await step('viewing', { controls: true, action: 'scrollUp' });
+  assert.deepEqual(state.actions, ['chat', 'scrollUp']);
   state.time = 60_001;
   await step('viewing', { controls: true, action: 'scrollDown' });
-  assert.deepEqual(state.actions, ['tasks']);
+  assert.deepEqual(state.actions, ['chat', 'scrollUp']);
   assert.equal(viewer.active(), true);
   await step('viewing', { controls: true, action: 'type' });
-  assert.deepEqual(state.actions, ['tasks']);
+  assert.deepEqual(state.actions, ['chat', 'scrollUp']);
   assert.equal(viewer.active(), false);
   assert.ok(state.prompts[0].signal.aborted);
   assert.ok(state.stopped && state.closed);
@@ -234,9 +240,26 @@ test('a tap arriving just after the navigation lease expires returns to viewing 
   });
   await advance(500);
   session.act('tasks');
+  assert.equal(calls.some(c=>c.kind==='act'),false);
+  session.act('scrollDown');
   await advance(250);
   assert.equal(shown.at(-1).frame, 4);
   assert.equal(shown.at(-1).controls, false);
+  assert.equal(calls.filter(c => c.kind === 'act').length, 1);
+  assert.deepEqual(ends, []);
+});
+
+test('unsupported navigation keeps the phone in viewing mode without replay', async t => {
+  const { session, calls, shown, ends, advance } = phone(t, request => {
+    if (request.kind === 'ask') return { id: 'session' };
+    if (request.kind === 'act') return { accepted: false, reason: 'unsupported' };
+    return { state: 'viewing', frame: 3, controls: true, jpeg: '/9j/2v/Z' };
+  });
+  await advance(500);
+  session.act('scrollDown');
+  await advance(250);
+  assert.equal(shown.at(-1).controls, true);
+  assert.equal(shown.at(-1).state, 'viewing');
   assert.equal(calls.filter(c => c.kind === 'act').length, 1);
   assert.deepEqual(ends, []);
 });

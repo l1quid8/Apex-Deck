@@ -558,7 +558,7 @@ async function uiScenario(url) {
   });
   try {
     await win.loadURL(url);
-    await wait(() => document.querySelectorAll('.ph-more-tile').length === 7, '7 More tiles');
+    await wait(() => document.querySelectorAll('.ph-more-tile').length === 6, '6 More tiles');
 
     // Verify PlaidSettingsCard cleans up delayed onFinanceChanged subscription if unmounted early
     await run(() => window.triggerUnmountRace());
@@ -592,7 +592,7 @@ async function uiScenario(url) {
 
     // 3. Return to More, open Finance: verify Overview/Accounts/Transactions tabs, default •••• masking, eye toggle persistence, category drill-down, search, sheets, and Trial slot warnings
     await run(() => document.querySelector('.ph-back').click());
-    await wait(() => document.querySelectorAll('.ph-more-tile').length === 7, 'back to More');
+    await wait(() => document.querySelectorAll('.ph-more-tile').length === 6, 'back to More');
     await run(() => [...document.querySelectorAll('.ph-more-tile')].find((t) => t.querySelector('strong').textContent === 'Finance').click());
     await wait(() => document.querySelector('.ph-fin-tabs') && document.querySelector('[data-fin-card="spending"]'), 'Finance Overview screen');
     const tab = async (name) => {
@@ -703,7 +703,7 @@ async function uiScenario(url) {
     await wait(() => document.querySelector('[data-fin-card="net-worth"]')?.innerText.includes('$535.75'), 'Overview amounts revealed');
     // Leaving Finance and returning remembers the revealed eye state.
     await run(() => document.querySelector('.ph-back').click());
-    await wait(() => document.querySelectorAll('.ph-more-tile').length === 7, 'back to More after revealing balances');
+    await wait(() => document.querySelectorAll('.ph-more-tile').length === 6, 'back to More after revealing balances');
     await run(() => [...document.querySelectorAll('.ph-more-tile')].find((t) => t.querySelector('strong').textContent === 'Finance').click());
     await wait(() => document.querySelector('[data-fin-card="net-worth"]')?.innerText.includes('$535.75'), 're-entering Finance keeps balances revealed');
     const worthCard = await run(() => document.querySelector('[data-fin-card="net-worth"]').innerText.replace(/\s+/g, ' '));

@@ -22,7 +22,7 @@ export type ProjectDesktop = {
   status(ref: ProjectLinkRef): Promise<LocalProject[]>;
   choices(ref: ProjectLinkRef): Promise<ProjectChoice[]>;
   link(ref: ProjectLinkRef, choice: ProjectChoice, options: { isolated: boolean; useNotes: boolean }): Promise<boolean>;
-  review(ref: ProjectLinkRef, grantId: string): Promise<void>;
+  review(ref: ProjectLinkRef, grantId: string, expected: {jobId: string; revision: number; pending: boolean}): Promise<void>;
   remove(ref: ProjectLinkRef, grantId: string): Promise<void>;
 };
 

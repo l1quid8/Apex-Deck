@@ -36,6 +36,7 @@ interface Props {
   bodies: Partial<Record<TabKind, (tab: PanelTab, visible: boolean) => ReactNode>>;
   onClose: () => void;
   onFull: (full: boolean) => void;
+  inAssistant?: boolean;
   taskAttention?: { count: number; details: string };
   /** The goal or loop that is waiting for you. Its own tab takes the same amber flag as Tasks. */
   runnerAttention?: { kind: "goal" | "loop"; details: string };
@@ -48,7 +49,7 @@ interface Props {
 }
 
 /** The right panel: a row of tabs and the tab in front. Hidden tabs stay mounted so pages and trees keep their place. */
-export function RightPanel({ state, onChange, bodies, onClose, onFull, taskAttention, runnerAttention, onPopout, onPopoutDragOut, onOpenTool }: Props) {
+export function RightPanel({ state: stored, inAssistant, onChange, bodies, onClose, onFull, taskAttention, runnerAttention, onPopout, onPopoutDragOut, onOpenTool }: Props) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   const [layout, setLayout] = useState<{ fit: TabFit; hidden: string[] }>({ fit: "all", hidden: [] });
@@ -66,7 +67,10 @@ export function RightPanel({ state, onChange, bodies, onClose, onFull, taskAtten
   const widths = useRef(new Map<string, number>());
   const suppressClick = useRef(false);
   const now = () => Date.now();
-  const tabs = isWindows ? state.tabs.filter((t) => t.kind !== "phone") : state.tabs;
+  const tabs = stored.tabs.filter(tab => !(isWindows && tab.kind === "phone") && !(inAssistant && tab.kind === "tasks"));
+  const state = inAssistant && stored.tabs.some(tab => tab.id === stored.active && tab.kind === "tasks")
+    ? { ...stored, active: (tabs.find(tab => tab.kind === "details") ?? tabs[0])?.id ?? "" }
+    : stored;
   const selectedTab = tabs.find((tab) => tab.id === state.active);
   const canRemove = !!selectedTab && !FIXED.includes(selectedTab.kind);
   // The window listeners below outlive the render that attached them.

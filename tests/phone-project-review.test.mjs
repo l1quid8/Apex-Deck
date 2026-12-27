@@ -11,7 +11,6 @@ import { collectPhoneTasks } from '../src/phone/taskFeed.ts';
 import { projectReviewTarget, readProjectReview } from '../src/phone/projectReview.ts';
 
 const always = () => true;
-const tick = () => new Promise(resolve => setImmediate(resolve));
 
 function fixture() {
   const assistant = { hostId: 'vps', assistantId: 'alfred' };
@@ -131,74 +130,63 @@ function load(file, deps, document) {
   return exports;
 }
 
-test('the phone dialog offers on-demand review, the desktop retains local review and neither loads source on render', async () => {
+test('project settings manage only links and never request work or load private changes', async () => {
   const f = fixture();
   const assistant = { ...f.props.assistant, id: 'alfred', messages: [], remoteProjects: { grants: [f.grant], jobs: [f.job] } };
-  const render = async (phone, connected = true) => {
-    let first = true;
-    const { RemoteProjects } = load('alfred/RemoteProjects.tsx', {
-      react: { ...React, useState: initial => React.useState(first ? (first = false, true) : initial) },
-      '../phone/icons': { Folder: () => null, X: () => null },
-      './projectLinks': await import('../src/alfred/projectLinks.ts'),
-    });
-    const { ProjectRunReview } = load('phone/ProjectRunReview.tsx', {
-      react: React, './projectReview.ts': { projectReviewTarget, readProjectReview },
-    });
-    return renderToStaticMarkup(React.createElement(RemoteProjects, { lane: { name: 'Alfred' }, assistant, phone,
-      renderReview: !connected ? undefined : (grant, job) => React.createElement(ProjectRunReview, { ...f.props, grant, job }) }));
-  };
-  assert.match(await render(true), /Review Mac changes/);
-  const offline = await render(true, false);
-  assert.match(offline, /Reconnect to review/);
-  assert.doesNotMatch(offline, /Review Mac changes|Inspect the diff/);
-  f.job.pending = true;
-  const pending = await render(true);
-  assert.match(pending, /Waiting for the original computer/);
-  assert.doesNotMatch(pending, /Review Mac changes|Summary only|Refresh|stale/i);
-  f.job.pending = false;
-  assert.match(await render(false), /Inspect the diff and apply changes in the original project/);
-  f.host.tier = 'chat';
-  const limited = await render(true);
-  assert.match(limited, /Summary only.*full access/);
-  assert.doesNotMatch(limited, /Review Mac changes/);
+  let first = true;
+  const { RemoteProjects } = load('alfred/RemoteProjects.tsx', {
+    react: { ...React, useState: initial => React.useState(first ? (first = false, true) : initial) },
+    '../phone/icons': { Folder: () => null, X: () => null },
+    './projectLinks': await import('../src/alfred/projectLinks.ts'),
+  });
+  const html = renderToStaticMarkup(React.createElement(RemoteProjects, {lane: { name: 'Alfred' }, assistant}));
+  assert.match(html, /Linked projects/);
+  assert.match(html, /Disconnect a project/);
+  assert.doesNotMatch(html, /Review Mac changes|Request a project job|Finished jobs|Submit|synthetic/);
   assert.deepEqual(f.calls, []);
 });
 
-test('the phone view shows escaped source and checks only until dismissal, background or a changed connection', async () => {
+test('changes appear as a local reply to an explicit question and disappear on background, disconnect or revision change', async () => {
   const f = fixture();
-  let state, cleanup, visibility, connection;
-  const ticket = { current: 0 };
-  const document = { hidden: false, addEventListener(_, fn) { visibility = fn; }, removeEventListener() { visibility = null; } };
+  let state, visibility, connection, pos;
+  const refs = [];
+  const document = {hidden:false, addEventListener(_, fn) {visibility=fn;}, removeEventListener() {visibility=null;}};
   f.host.connection.subscribe = fn => { connection = fn; return () => { connection = null; }; };
-  const { ProjectRunReview } = load('phone/ProjectRunReview.tsx', {
-    react: { useState: () => [state, value => { state = value; }], useRef: () => ticket,
-      useLayoutEffect: effect => { cleanup ??= effect(); } },
+  const { usePhoneProjectChanges } = load('phone/usePhoneProjectChanges.ts', {
+    react: { useState: () => [state, value => { state = value; }], useRef: initial => refs[pos++] ??= {current:initial},
+      useLayoutEffect: effect => {effect();} },
     '../AssistantReview': load('AssistantReview.tsx', {}),
-    './projectReview.ts': { projectReviewTarget, readProjectReview },
+    './projectReview.ts': {projectReviewTarget, readProjectReview},
   }, document);
-  const review = ProjectRunReview(f.props);
-  const render = () => review.type(review.props);
-  const click = () => React.Children.toArray(render().props.children).find(c => c.type === 'button').props.onClick();
-  click();
-  await tick();
-  const html = renderToStaticMarkup(render());
-  assert.match(html, /Passed.*test/);
-  assert.match(html, /&lt;synthetic&gt;/);
-  assert.doesNotMatch(html, /unrelated patch|Accept changes|<textarea/);
-  click();
-  assert.equal(state, undefined);
-  click();
-  document.hidden = true; visibility(); document.hidden = false;
-  await tick();
-  assert.equal(state, undefined);
+  const record = {hostId:f.props.assistant.hostId,id:f.props.assistant.assistantId,counters:{message:5},
+    remoteProjects:{grants:[f.grant],jobs:[f.job]}};
+  const render = () => { pos = 0; return usePhoneProjectChanges({...f.props,record,active:true}); };
+  const ask = () => render().show(f.props.assistant,f.grant,f.job,'Show changes for Work');
+  assert.equal(render().exchange,undefined);
+  assert.deepEqual(f.calls,[]);
+  await ask();
+  assert.match(render().exchange.reply, /Passed.*test/);
+  assert.match(render().exchange.reply, /<synthetic>/);
+  assert.doesNotMatch(render().exchange.reply, /unrelated patch/);
+  visibility();
+  assert.equal(render().exchange, undefined);
+  const inflight = ask();
+  document.hidden = true;
+  visibility();
+  await assert.rejects(inflight);
+  assert.equal(state,undefined);
+  document.hidden=false;
+  await ask();
+  f.job.revision++;
+  assert.equal(render().exchange,undefined);
+  await ask();
+  record.counters.message++;
+  assert.equal(render().exchange,undefined);
   delete f.full.tasks[0].resultData.reviewDiff;
-  click();
-  await tick();
-  assert.match(renderToStaticMarkup(render()), /Summary only/);
+  await ask();
+  assert.match(render().exchange.reply, /couldn’t find a recorded diff/);
   f.host.tier = 'chat';
   connection();
-  assert.equal(state, undefined);
-  cleanup();
-  assert.equal(visibility, null);
-  assert.equal(connection, null);
+  assert.equal(state,undefined);
+  await assert.rejects(ask(), /full access/);
 });

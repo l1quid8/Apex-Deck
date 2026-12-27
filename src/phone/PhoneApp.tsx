@@ -3,8 +3,6 @@ import { phoneCompanionMode } from './phoneCompanion';
 import { LinkedMedia } from '../media/LinkedMedia';
 import { PhoneComposerRow } from '../ThreadComposer';
 import { fitPhoneComposer } from '../fit';
-import { WorkspaceTaskDetails } from '../WorkspaceTaskDetails';
-import { projectTaskKey } from '../apexAgentTaskView.ts';
 import { addTokenUsage } from "../tokenUsage";
 import { resetKeys, spendOnce } from "../resetCredits";
 import { gatewayPlan, planProvider, planModel } from "../gatewayTelemetry";
@@ -37,7 +35,7 @@ import { VoiceCall, PhoneCallBar, usePhoneCallSlot, type PhoneVoiceWho } from '.
 import { composerButton } from '../voice/callView.ts';
 import { Capacitor } from "@capacitor/core";
 import { App } from "@capacitor/app";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from "react";
 
 import { botChangeGate, botSendGate } from "../phoneBots";
 import { AppearanceSettings } from "../AppearanceSettings";
@@ -56,7 +54,7 @@ import { createAssistantAvatarApi } from "../assistantAvatar";
 import { hasPhoneActions, observeShortcuts, PhoneActions } from "./PhoneActions";
 import type { PhoneLaunch } from "./phonePlan";
 import { AlfredQuestionSheet } from "./AlfredQuestionSheet";
-import { linkedQuestionForm, missingQuestionThread, missingThreadNotice, notificationDecision, sameNotificationChoice, taskQuestionLinks, type AlfredQuestionLink } from "./alfredQuestion";
+import { linkedQuestionForm, missingQuestionThread, missingThreadNotice, notificationDecision, sameNotificationChoice, type AlfredQuestionLink } from "./alfredQuestion";
 import { assistantIdentityKey } from "../assistantIdentity";
 import { retainedConversationMessages } from "../assistantConversation";
 import { assistantDisplayName } from "../assistantName";
@@ -66,11 +64,11 @@ import "../apex-agent-dock.css";
 import { PhoneAssistantEditor, PhoneAssistantRoster, type EditorTarget } from "./PhoneAssistantRoster";
 import { PairedAlfred, UnavailableAlfred } from "../alfred/SharedAlfred";
 import { sameAssistant } from "../alfred/sharedOwner";
+import { isWorkAnswer } from "../alfred/chatWork.ts";
+import { usePhoneProjectChanges } from "./usePhoneProjectChanges.ts";
 import { usePersonalAssistants } from "../usePersonalAssistants.ts";
-import { PhoneTasks } from "./PhoneTasks";
-import { ProjectRunReview } from "./ProjectRunReview";
 import { formatAppBuildLine, formatDevServerLine } from "./buildSummary";
-import { collectPhoneTasks, phoneTaskBackend, phoneTasksNeedAttention, phonePersonalTaskSources, phoneHandoffTasks, handoffQuestionThread, onAlfredThreadRoute, backReturnsToAlfred, type AlfredThreadRoute } from "./taskFeed.ts";
+import { collectPhoneTasks, phoneHandoffTasks, onAlfredThreadRoute, backReturnsToAlfred, type AlfredThreadRoute } from "./taskFeed.ts";
 import { currentAssistantRegistry, emptyAssistantRegistry, jobThreadProps, mergeAssistantPanes, reduceAssistantSnapshot, type AssistantRegistryState, type AssistantVisiblePane } from "../assistantRegistry";
 import { ReasoningSlider } from "../ReasoningSlider";
 import { SPEED_OPTIONS, speedHint } from "../speed";
@@ -275,7 +273,7 @@ async function machineNewThread(backend: PhoneHost["backend"]): Promise<RoomOpti
   return { ...NEW_THREAD, status_emojis: await hostStatusEmojis(backend) };
 }
 
-type Tab = "alfred" | "more" | "review" | "tasks" | "threads" | "agents" | "code" | "library" | "usage" | "finance" | "machines" | "machine" | "computer" | "app-permissions" | "settings" | "appearance" | "log";
+type Tab = "alfred" | "more" | "review" | "threads" | "agents" | "code" | "library" | "usage" | "finance" | "machines" | "machine" | "computer" | "app-permissions" | "settings" | "appearance" | "log";
 type Draft = { text: string; files: ComposerAttachment[]; skills?: string[] };
 /** A message on its way, as it was in the box: its text and files, and the quotes with their Send to. */
 type QueuedDraft = { draft: Draft; quotes: ReplyQuote[]; inBox: boolean; imageWarning?: string; failed?: boolean };
@@ -702,10 +700,7 @@ export function PhoneApp() {
   const [alfredCallVisible, setAlfredCallVisible] = useState(false);
   const [alfredCallReturn, setAlfredCallReturn] = useState<string | null>(null);
   const alfredReturn = useRef<Tab>("threads");
-  // Tasks opens from More or from Alfred's ☰; Back returns to whichever one opened it.
-  const tasksReturn = useRef<"more" | "alfred">("more");
   const [questionLink, setQuestionLink] = useState<AlfredQuestionLink | null>(null);
-  const [handoffDetailKey, setHandoffDetailKey] = useState<string | null>(null);
   // A thread opened from Alfred's home or a handoff goes Back to Alfred.
   // Holds that exact thread, so a different thread opened afterwards never inherits the route.
   const threadFromAlfred = useRef<AlfredThreadRoute | null>(null);
@@ -713,7 +708,6 @@ export function PhoneApp() {
     setAlfredEditor(null);
     setQuestionLink(null);
     if (tab !== "alfred") alfredReturn.current = tab;
-    setHandoffDetailKey(null);
     setTab("alfred");
   };
   const linkResolve = useRef<((outcome: LinkOutcome) => void) | null>(null);
@@ -1499,7 +1493,8 @@ export function PhoneApp() {
       transport: isPaired(host.machine) ? "paired" : undefined, tier: host.tier })),
     hostBackend: (id) => { const host = phoneHost(id); if (!host) throw new Error("That machine isn't paired with this phone."); return host.backend; },
     offlineHost: (id) => phoneHost(id)?.connection.get().status.kind !== "connected",
-    open: tab === "agents" || tab === "tasks" || tab === "alfred", device: "phone",
+    open: tab === "agents" || tab === "alfred", device: "phone",
+    showChanges: (...args) => projectChanges.show(...args),
     onQueuedShares: (ids, status) => {
       if (status === "return") reofferShares((_, id) => ids.includes(id));
       else {
@@ -1547,7 +1542,6 @@ export function PhoneApp() {
     }
     if (source) personalCollection.select(owner);
     setAlfredEditor(null);
-    setHandoffDetailKey(null);
     setQuestionLink(null);
     threadFromAlfred.current = { hostId: route, id };
     setOpenHost(route);
@@ -1563,12 +1557,7 @@ export function PhoneApp() {
     assistant={personal.ref} image={alfredLook?.kind === "image" ? alfredLook.image : undefined} avatarApi={alfredAvatarApi}
   />;
   const taskRows = collectPhoneTasks({ assistants: personalCollection.assistants, registry: assistantRegistry, projects: assistantProjects, hosts, problems: assistantRegistryErrors });
-  const phoneTaskSources = phonePersonalTaskSources(personalCollection.assistants, hosts);
-  const taskAttention = phoneTasksNeedAttention(taskRows);
-  // One count for every Tasks door: the More tile, Alfred's ☰ row and its dot.
-  const waitingTaskCount = taskRows.filter(row => row.group === "waiting").length;
   const handoffTasks = phoneHandoffTasks(taskRows, visibleAssistantRegistry, personal?.assistant ? {hostId:personal.assistant.hostId,assistantId:personal.assistant.id} : null);
-  const handoffDetail = tab === "alfred" ? taskRows.find(row => row.key === handoffDetailKey) : undefined;
   const linkedWorkerHost = questionLink && personal?.assistant && !personal.offline && personalRef
     && assistantIdentityKey(questionLink.assistant) === assistantIdentityKey(personalRef)
     ? hosts.find(candidate => {
@@ -1623,31 +1612,10 @@ export function PhoneApp() {
     setOpenId(questionLink.roomId);
     setTab("threads");
   }, [questionLink, tab, linkedWorkerHost, linkedWorkerPane]);
-  const openHandoffTask = (key: string) => {
-    const row = taskRows.find(row => row.source === 'project' && row.owner && projectTaskKey(row.owner.hostId,row.owner.workspaceId,row.taskId) === key && row.assistant?.hostId === personal?.assistant?.hostId && row.assistant?.assistantId === personal?.assistant?.id);
-    if (!row) return false;
-    const task = handoffTasks.find(job => job.id === row.taskId);
-    const pending = task ? taskQuestionLinks(task) : [];
-    if (pending.length === 1 && personalRef && !row.offline) {
-      setHandoffDetailKey(null);
-      setQuestionLink({ ...pending[0], assistant: personalRef });
-      return true;
-    }
-    const thread = handoffQuestionThread(handoffTasks.find(task => task.id === row.taskId));
-    if (thread && !row.offline) {
-      // Land on the waiting question; Back from that thread returns to Alfred.
-      threadFromAlfred.current = { hostId: row.routeHostId, id: thread };
-      setHandoffDetailKey(null); setOpenHost(row.routeHostId); setOpenId(thread); setTab("threads");
-      return true;
-    }
-    setHandoffDetailKey(row.key); return true;
-  };
   // Leaving that thread any other way ends the Back-to-Alfred route.
   useEffect(() => {
     if (!onAlfredThreadRoute(threadFromAlfred.current, openId, openHost)) threadFromAlfred.current = null;
   }, [openId, openHost]);
-  const taskHosts = useCallback(() => hostsRef.current, []);
-  const taskBackend = (row: import('../workspaceTasks.ts').WorkspaceTaskRow) => phoneTaskBackend(row, taskHosts);
   const assistantWorkspaceHost = assistantWorkspace ? phoneHost(workspaceHost(assistantWorkspace)) : null;
 
   useEffect(() => {
@@ -2220,19 +2188,6 @@ export function PhoneApp() {
   }
 
   const sessionEdits = useRef(serialEdits());
-  function createPhoneTaskWorker(project: import('../assistantIdentity.ts').ProjectRef, profile: ParticipantConfig, assistant: import('../assistantIdentity.ts').AssistantRef) {
-    return sessionEdits.current(async () => {
-      const source = phoneTaskSources.find(source => source.assistant.hostId === assistant.hostId && source.assistant.assistantId === assistant.assistantId);
-      const route = source && phoneTaskBackend({verifiedHostId:assistant.hostId,routeHostId:source.routeHostId ?? assistant.hostId,offline:source.offline}, taskHosts);
-      if (!route || project.hostId !== assistant.hostId) throw new Error('Reconnect the owning machine before choosing a worker.');
-      const threadId = `pane-${crypto.randomUUID()}`;
-      await route.roomCreate(threadId, [profile], await machineNewThread(route), project.cwd);
-      const fresh = await route.sessionLoad();
-      if (!fresh) throw new Error('The owning machine has no saved workspace.');
-      await route.sessionSave({ ...fresh, panes: [...fresh.panes, { id: threadId, workspaceId: project.workspaceId, kind: 'chat', assistantDraftFor: assistant, title: `${profile.display_name} · Task worker` }] });
-      return threadId;
-    });
-  }
   function saveSession(change: (current: AppSession) => AppSession | Promise<AppSession>) {
     return sessionEdits.current(async () => {
       if (!macHost) throw new Error(mac ? downLine(mac) : "Pair this phone with your Mac before saving a thread.");
@@ -4209,8 +4164,12 @@ export function PhoneApp() {
   const targetedForm = linkedQuestion && linkedWorkerHost && openRoom && !openRoom.stale
     ? linkedQuestionForm(openRoom.asks, openRoom.runId, linkedQuestion) : { kind: "none" as const };
   const showAlfredConversation = tab === "alfred" && Boolean(personal?.assistant || personal?.problem);
+  const projectChanges = usePhoneProjectChanges({
+    active: showAlfredConversation && !alfredEditor && !personal?.offline && !phoneActionsOpen && !questionLink,
+    record:personal?.assistant, hosts:() => hostsRef.current, rows: taskRows, registry:visibleAssistantRegistry,
+  });
   const showQuestionSheet = tab === "alfred" && !!questionLink && !questionLink.choice && !!linkedWorkerHost && !linkedWorkerPane;
-  const covered = phoneActionsOpen || shared !== null || showQuestionSheet || chatSheet !== null || composerOpen || sheet !== null || menu !== null || ask !== null || browse !== null || botSheet !== null || pairing !== null || assistantWorkspaceId !== null || Boolean(handoffDetail) || agentSheet !== null || worktreesOpen || subThreadPick !== null;
+  const covered = phoneActionsOpen || shared !== null || showQuestionSheet || chatSheet !== null || composerOpen || sheet !== null || menu !== null || ask !== null || browse !== null || botSheet !== null || pairing !== null || assistantWorkspaceId !== null || agentSheet !== null || worktreesOpen || subThreadPick !== null;
   useEffect(() => {
     if (!phoneLaunch) return;
     setPhoneLaunch(null);
@@ -4255,7 +4214,6 @@ export function PhoneApp() {
       case "tab-settings-return": setTab(settingsReturn.current); return;
       case "tab-machines-return": setOpenId(null); setSheet(null); setTab(machinesReturn.current); return;
       case "terminal-home": setTerminalHomeSignal((n) => n + 1); return;
-      case "tab-tasks-return": setTab(tasksReturn.current); return;
       case "finance-home": setFinancePage("home"); return;
       case "tab-more": setTab("more"); return;
       case "minimize": void App.minimizeApp().catch(() => {}); return;
@@ -4273,9 +4231,9 @@ export function PhoneApp() {
   const inMachinesFlow = tab === "machines" || tab === "machine" || tab === "computer" || tab === "app-permissions";
   const shownTab = inMachinesFlow ? machinesReturn.current : tab;
   const litTab = shownTab === "settings" || shownTab === "appearance" || shownTab === "log" ? settingsReturn.current : shownTab;
-  // Agents, Code, Tasks, Library, Code Review, Usage and Finance open from More, so More stays lit on them.
-  const inMore = litTab === "more" || litTab === "agents" || litTab === "code" || litTab === "tasks" || litTab === "library" || litTab === "review" || litTab === "usage" || litTab === "finance";
-  const moreAttention = taskAttention || terminalNeedsAnswer || reviewAttention;
+  // Agents, Code, Library, Code Review, Usage and Finance open from More, so More stays lit on them.
+  const inMore = litTab === "more" || litTab === "agents" || litTab === "code" || litTab === "library" || litTab === "review" || litTab === "usage" || litTab === "finance";
+  const moreAttention = terminalNeedsAnswer || reviewAttention;
   const selectedMachine = selectedMachineId ? machines.find((item) => item.id === selectedMachineId) ?? null : null;
   const selectedHost = selectedMachine ? phoneHost(selectedMachine.id) : null;
   const selectedLink = selectedMachine ? linkOf(selectedMachine.id) : null;
@@ -4476,15 +4434,12 @@ export function PhoneApp() {
               ? <BackButton label={tabName(machinesReturn.current)} onClick={() => { setOpenId(null); setSheet(null); setTab(machinesReturn.current); }} />
               : tab === "code" && terminalViewing
               ? <BackButton label="Code" onClick={() => setTerminalHomeSignal((n) => n + 1)} />
-              : tab === "tasks"
-              ? <><BackButton short={tasksReturn.current === "alfred"} label={tasksReturn.current === "alfred" ? alfredName : "More"} onClick={() => setTab(tasksReturn.current)} /><h1 className="ph-head-title">{tabName(tab)}</h1></>
               : tab === "finance" && financePage !== "home"
               ? <><BackButton label="Finance" onClick={() => setFinancePage("home")} /><h1 className="ph-head-title">{financePage === "net-worth" ? "Net worth" : "Spending"}</h1></>
               : tab === "agents" || tab === "library" || tab === "code" || tab === "usage" || tab === "finance"
               ? <><BackButton label="More" onClick={() => setTab("more")} /><h1 className="ph-head-title">{tabName(tab)}</h1></>
               : <h1 className="ph-large"><img className="ph-mark" src="/branding/mark.svg" alt="" width="26" height="26" />{tabName(tab)}</h1>}
             <span className="ph-head-actions">
-              {tab === "tasks" && <button type="button" className="ph-icon ph-task-alfred" aria-label={`Open ${alfredName}`} onClick={openAlfred}>{alfredAvatar}<span className="ph-ellipsis">{alfredName}</span></button>}
               {tab === "finance" && <button type="button" className="ph-icon ph-fin-toggle" aria-pressed={showFinanceBalances} aria-label={showFinanceBalances ? "Hide balances" : "Show balances"} onClick={toggleFinanceBalances}>{showFinanceBalances ? <Eye size={20} /> : <EyeOff size={20} />}</button>}
               {tab === "threads" && <button type="button" className="ph-icon" aria-label="New chat or thread" onClick={() => { setQuery(""); setChatSheet({ kind: "new" }); }}><Plus size={22} /></button>}
               {/* Machines is part of Settings, so it has no way back into Settings of its own. */}
@@ -4499,11 +4454,9 @@ export function PhoneApp() {
             </div>}
             {sharedUnavailable ? <UnavailableAlfred collection={personalCollection} phone hasSharedItems={key => shareDrafts.hasDraftFor(key)}
               onOpen={ref => { personalCollection.select(ref); openAlfred(); }} onClose={() => setTab("agents")} />
-            : showAlfredConversation ? <ApexAgentAll
+            : showAlfredConversation ? <ApexAgentAll localExchange={projectChanges.exchange}
               thinkingIndicator={thinkingIndicator}
               onAlfredThread={openAlfredThread} onAlfredSettings={openAlfredEditor}
-              renderProjectReview={personalRef && !personal?.offline && !covered ? (grant, job) =>
-                <ProjectRunReview assistant={personalRef} grant={grant} job={job} hosts={taskHosts} rows={taskRows} registry={visibleAssistantRegistry} /> : undefined}
               phone phoneTab phoneCovered={covered} phoneVoiceBusy={Boolean(activeCall)} key={personal?.draftKey ?? 'legacy'} draftKey={personal?.draftKey} assistantAvatar={alfredAvatar}
               alfredAvatarActions={{ onPhoneActions: hasPhoneActions() ? () => setPhoneActionsOpen(true) : undefined, modern: !!personal?.home, computers: links.map(link => {
                 const assistant = personal?.assistant;
@@ -4512,7 +4465,7 @@ export function PhoneApp() {
                   : status?.kind === "connected" ? assistant?.machines?.filter(machine => machine.hostId === status.hostId).map(machine => machine.service ? "Shared text files" : machine.folder) : undefined;
                 return { ...link, folders };
               }), homeRouteId: alfredHostRoute || undefined, startsOnAlfred, onToggleStartScreen: toggleAlfredStartScreen, onEdit: openAlfredEditor }}
-              subscribeToAssistantSteps={alfredBackend?.onAssistantStream} phoneAssistantBackend={alfredBackend}
+              phoneAssistantBackend={alfredBackend}
               phoneCall={alfredCall && alfredHost && alfredHostRoute ? {
                 ...alfredCallSlot,
                 onVisibility: setAlfredCallVisible,
@@ -4520,12 +4473,13 @@ export function PhoneApp() {
                 render: (button, disabled, header, banner) => <VoiceCall voice={phoneVoice} hostId={alfredHostRoute} roomId={alfredRoomId} who={alfredCallWho}
                   machine={alfredHost.machine.name} link={alfredHost.voice} canSetUp disabled={disabled} Sheet={Sheet} button={button} header={header} banner={banner} inHeaderBanner/>,
               } : undefined}
-              workspaces={workspaces} delegatedTasks={handoffTasks} onOpenProjectTask={openHandoffTask}
-              phoneTasks={{ count: waitingTaskCount, onOpen: () => { tasksReturn.current = "alfred"; setOpenId(null); setTab("tasks"); } }}
-              onOpenQuestion={personalRef ? target => setQuestionLink({ ...target, assistant: personalRef }) : undefined}
+              workspaces={workspaces} delegatedTasks={handoffTasks}
               offlineWorkspaceIds={assistantProjects.filter(project => project.link?.status !== 'online' || !project.allowed || !!assistantRegistryErrors[project.workspace.id]).map(project => project.workspace.id)}
               monitors={[]} personal={personal}
               onSubmitPersonalDraft={!personal ? undefined : async (text, design) => {
+                if (projectChanges.exchange && isWorkAnswer(text) && personal.workQuestion)
+                  throw new Error("Ask what needs approval before answering. Viewing changes does not approve them.");
+                projectChanges.clear();
                 const key = personal.draftKey;
                 const sent = key ? heldAlfredShares.current.get(key) : undefined;
                 if (personal.queueMessage) await personal.queueMessage(text, design, sent);
@@ -4819,22 +4773,9 @@ export function PhoneApp() {
             onArchived={() => setMenu({ kind: "archived" })}
           />
         ) : tab === "more" ? (
-          <PhoneMore voiceBusy={Boolean(activeCall)} hosts={hosts} workspaces={workspaces} agentCount={agentOwner?.profiles.length} taskCount={waitingTaskCount} onOpenSearchHit={openSearchHit} covered={covered} taskAttention={taskAttention} terminalNeedsAnswer={terminalNeedsAnswer}
-            onOpen={(item) => { if (item === "tasks") tasksReturn.current = "more"; setTab(item); setOpenId(null); }}
+          <PhoneMore voiceBusy={Boolean(activeCall)} hosts={hosts} workspaces={workspaces} agentCount={agentOwner?.profiles.length} onOpenSearchHit={openSearchHit} covered={covered} terminalNeedsAnswer={terminalNeedsAnswer}
+            onOpen={(item) => { setTab(item); setOpenId(null); }}
             onCodeHold={() => { setTab("code"); setOpenId(null); setTerminalSwitcherOpen(true); }} />
-        ) : tab === "tasks" ? (
-          <PhoneTasks delegationTargets={personalCollection.assistants.flatMap(summary => (personalCollection.lane(summary.ref)?.assistant?.projects ?? []).filter(binding => binding.tools !== 'off').map(binding => ({assistant:summary.ref,project:binding.project,name:assistantProjects.find(item => item.workspace.id === binding.project.workspaceId)?.workspace.name ?? binding.project.cwd})))} onCreateTaskWorkerThread={createPhoneTaskWorker} personalSources={phoneTaskSources} rows={taskRows} problems={Object.values(assistantRegistryErrors)} covered={covered} backendForRow={taskBackend} profilesForHost={id => rosterFor(id)?.profiles ?? []} panes={panes}
-            onKeepThread={(row, project, id) => { void sessionEdits.current(async () => {
-              const route = taskBackend(row); if (!route) throw new Error('Reconnect to keep this conversation.');
-              const fresh = await route.sessionLoad(); if (!fresh) throw new Error('The owning machine has no saved workspace.');
-              const existing = fresh.panes.find(pane => pane.id === id);
-              if (existing && existing.workspaceId !== project.workspaceId) throw new Error('This conversation belongs to another project.');
-              const pane = { ...(existing ?? {id,workspaceId:project.workspaceId,kind:'chat' as const,title:row.title}), closed:false,pinned:true,assistantDraftFor:undefined };
-              await route.sessionSave({...fresh,panes:[...fresh.panes.filter(item => item.id !== id),pane]});
-              setNotice('Conversation kept in Threads.');
-            }).catch(error => setNotice(words(error))); }}
-            onOpenProject={(row, project) => { const target = assistantProjects.find(item => item.workspace.id === project.workspaceId && item.workspace.path === project.cwd && workspaceHost(item.workspace) === row.routeHostId); if (target) setAssistantWorkspaceId(target.workspace.id); }}
-            onCreateWorkerThread={(row, project, profile) => { if (!row.assistant) return Promise.reject(new Error('This task has no assistant owner.')); return createPhoneTaskWorker(project, profile, row.assistant); }} onOpenThread={(row, id) => { setOpenHost(row.routeHostId); setOpenId(id); setTab("threads"); }} />
         ) : tab === "review" ? (
           <PhoneCodeReview hosts={hosts.filter(host => linkOf(host.machine.id)?.status === "online")} workspaces={workspaces} covered={covered}
             onClose={() => setTab("more")} onOpenRoom={(hostId, roomId) => {
@@ -5078,7 +5019,7 @@ export function PhoneApp() {
           </Sheet>}
         {phoneActionsOpen && <Sheet title="iPhone actions" onClose={() => setPhoneActionsOpen(false)}>
           <PhoneActions owner={personalRef ? assistantIdentityKey(personalRef) : ""}
-            messages={retainedConversationMessages(personal?.assistant, 0, handoffTasks, personal?.taskControls)}
+            messages={retainedConversationMessages(personal?.assistant, 0, handoffTasks, personal?.taskControls, personal ?? undefined)}
             close={() => setPhoneActionsOpen(false)}/>
         </Sheet>}
         {tab === "alfred" && alfredEditor && <PhoneAssistantEditor target={alfredEditor} collection={personalCollection} hosts={hosts}
@@ -5112,7 +5053,7 @@ export function PhoneApp() {
             const attention = item === "more" && moreAttention;
             return (
               <button key={item} type="button" className={selected ? "on" : undefined} aria-current={selected ? "page" : undefined}
-                aria-label={attention ? `More, ${taskAttention ? "Tasks are waiting for you" : reviewAttention ? "Code Review needs you" : "A terminal is waiting for you"}` : label}
+                aria-label={attention ? `More, ${reviewAttention ? "Code Review needs you" : "A terminal is waiting for you"}` : label}
                 onClick={() => { if (item === "alfred") { openAlfred(); return; } setQuestionLink(null); setTab(item); if (item === "threads") setOpenId(null); }}>
                 {item === "alfred" && (alfredAvatar || <Avatar seed={alfredFallback.seed} color={alfredFallback.color} size="sm" />)}
                 {item === "threads" && <SectionThread size={24} />}
@@ -5184,9 +5125,6 @@ export function PhoneApp() {
             </Sheet>
           );
         })()}
-        {showAlfredConversation && handoffDetail && <Sheet title={handoffDetail.title} onClose={() => setHandoffDetailKey(null)}>
-          <WorkspaceTaskDetails row={handoffDetail} backend={taskBackend(handoffDetail)} profiles={rosterFor(handoffDetail.routeHostId)?.profiles ?? []} panes={panes} onOpenThread={id => { setOpenHost(handoffDetail.routeHostId); setOpenId(id); setTab("threads"); setHandoffDetailKey(null); }} />
-        </Sheet>}
         {assistantWorkspace && assistantWorkspaceHost && (
           <div className="apex-agent-backdrop"><ApexAgentSources
             key={JSON.stringify([assistantWorkspace.id, workspaceHost(assistantWorkspace), assistantWorkspace.path])}

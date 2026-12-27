@@ -3,6 +3,8 @@ import { desktopActionLimits } from "./alfred/desktopActions.ts";
 import { watchConversation } from "./alfred/watchConversation.ts";
 import { TransferDrafts } from "./alfred/transferDraft.ts";
 import { loadSharedOwner, saveSharedOwner, sameAssistant, type DeviceStorage, type SharedOwner } from "./alfred/sharedOwner.ts";
+import { watchChat } from "./alfred/watchChat.ts";
+import { chatWork, CHAT_WORK_CAPABILITY, isWorkStatus, workQuestion } from "./alfred/chatWork.ts";
 import { checkedCancellation, checkedDecision } from "./alfred/taskControls.ts";
 import { isPushAvailable, phonePlatform } from "./phone/capabilities.ts";
 import { readAlfredQuestion, readNotificationChoice } from "./phone/alfredQuestion.ts";
@@ -30,7 +32,7 @@ const digitsOnly = (value: string) => value.replace(/[^0-9+]/g, '');
 
 type AssistantMutation =
   | "personal_archive" | "personal_cancel" | "personal_cancel_checked" | "personal_configure"
-  | "personal_conversation_new" | "personal_decide" | "personal_decide_checked" | "personal_decide_always"
+  | "personal_conversation_new" | "personal_decide" | "personal_chat_reply_checked" | "personal_decide_checked" | "personal_decide_always"
   | "personal_machine_unlink" | "personal_memory_add" | "personal_memory_correct"
   | "personal_memory_forget" | "personal_notices_seen" | "personal_pause"
   | "personal_permission_set" | "personal_react" | "personal_reply_cancel"
@@ -48,6 +50,7 @@ export type PersonalAssistantsOptions = {
   storage?: Pick<Storage, "getItem" | "setItem">;
   deviceStorage?: DeviceStorage;
   onQueuedShares?: QueuedShares;
+  showChanges?: (ref: AssistantRef, grant: import("./alfred/projectLinks.ts").SharedProject, job: import("./alfred/projectLinks.ts").LinkedJob, request: string) => Promise<void>;
 };
 export type PersonalAssistantSummary = {
   ref: AssistantRef; name: string; hostName: string; look?: AssistantLook; shared?: boolean;
@@ -82,6 +85,7 @@ function newerAssistant(previous: PersonalAssistantRecord | undefined, next: Per
 export class PersonalAssistantsCollection {
   private options: PersonalAssistantsOptions;
   private rows = new Map<string, Row>();
+  private readonly answerWatch = watchChat();
   private outbox: AlfredOutbox;
   private transferDrafts: TransferDrafts;
   private designAttachments = new WeakMap<Backend, Map<string, Promise<string>>>();
@@ -638,6 +642,67 @@ export class PersonalAssistantsCollection {
         throw new Error("Reconnect to the original machine before sending.");
       return afterResult("personal_send_checked", { expectedHostId:row.ref.hostId, afterEvent:current.assistant.counters.event, requestId, text, ...context });
     };
+    const requestProject: NonNullable<PersonalLane["requestProject"]> = async (grantId, request) => {
+      const assistantId = need();
+      const receipt = await call<{ kind: string }>("personal_project_request", { assistantId, expectedHostId: row.ref.hostId, grantId, request });
+      if (receipt?.kind !== "accepted") throw new Error("Check the status on the original computer before trying again.");
+      need(); await this.refresh();
+    };
+    const supportsChatWork = () => route.supports?.(CHAT_WORK_CAPABILITY) === true && canControlTasks();
+    const canAnswerWork = supportsChatWork() && !!row.assistant.counters;
+    const answerInChat = async (text: string, requestId: string) => {
+      let restoreWatch: (() => void) | undefined;
+      const work = this.answerWatch(row.assistant, text, restore => { restoreWatch = restore; }) ?? chatWork(row.assistant, text);
+      if (!work) return false;
+      if (work.kind === "reply" && work.target.kind === "review" && isWorkStatus(text) &&
+          (!canAnswerWork || this.offline(row))) return false;
+      if (work.kind === "clarify") throw new Error(work.text);
+      const counters = row.assistant.counters;
+      try {
+        need();
+        const current = this.rows.get(key)!;
+        const problem = this.sendProblem(current);
+        if (problem) throw new Error(problem);
+        if (!counters || !canAnswerWork || !supportsChatWork() || this.stopped || current.route !== route) {
+          throw new Error("Reconnect to an updated machine with full access before answering Alfred.");
+        }
+        if (this.outbox.list(row.ref).length) throw new Error("Wait for your earlier messages to arrive before answering.");
+        if (current.assistant.counters?.event !== counters.event || current.assistant.counters.message !== counters.message)
+          throw new Error("The conversation changed. Check Alfred’s latest message before answering.");
+        const reply = { text: text.trim(), requestId, expectedAfterEvent: counters.event, expectedAfterMessage: counters.message };
+        if (work.kind === "watch") {
+          await sendNow("watch-decision:" + work.messageId, work.text);
+        } else if (work.kind === "reviewProject" || work.kind === "showChanges") {
+          const book = current.assistant.remoteProjects;
+          const {grant, job} = work;
+          if (!projectAccess || !route.supports?.("alfred_remote_projects_v1")
+              || !book?.grants.some(g => g.id === grant.id && g.computerId === grant.computerId && g.project === grant.project)
+              || !book.jobs.some(j => j.grantId === grant.id && j.id === job.id && j.revision === job.revision && j.pending === job.pending))
+            throw new Error("The project changed. Check the latest message and ask again.");
+          if (work.kind === "showChanges") {
+            if (!this.options.showChanges) throw new Error("Open the project on its computer to see the changes, or ask from a paired phone.");
+            await this.options.showChanges(row.ref, grant, job, text);
+          } else {
+            const desktop = this.options.device !== "phone" && this.options.bridge && typeof window !== "undefined" && window.apexDeck?.projects;
+            if (!desktop) throw new Error("Ask on the " + grant.computer + " that owns " + grant.project + " to review this.");
+            await desktop.review({assistantId:row.ref.assistantId, ownerId:row.ref.hostId, routeId:row.routeHostId}, grant.id,
+              {jobId: job.id, revision: job.revision, pending: job.pending});
+            await this.refresh();
+          }
+        } else if (work.kind === "project") {
+          if (!projectAccess || !route.supports?.("alfred_remote_projects_v1"))
+            throw new Error("Reconnect to the computer that owns this project before answering.");
+          await requestProject(work.grantId, {kind: "chat", ...reply, action: work.action});
+        } else {
+          await after("personal_chat_reply_checked", { ...reply, expectedHostId: row.ref.hostId, target: work.target });
+        }
+        return true;
+      } catch (error) {
+        restoreWatch?.();
+        void this.refresh();
+        throw error;
+      }
+    };
     const view = this.options.viewContext?.(row.routeHostId,row.ref.hostId,row.ref);
     const currentThread = this.options.currentThread?.(row.routeHostId,row.ref.hostId,row.ref);
     const permittedThread = view?.hostId === row.ref.hostId && view.focusedThreadId === currentThread?.id && row.assistant.projects?.some(binding =>
@@ -672,6 +737,7 @@ export class PersonalAssistantsCollection {
       designRoute: route.supports?.("design_context_v1") && route.supports?.("assistant_live_context_v1") ? row.routeHostId : undefined,
       delivery: this.deliveryControls(row.ref),
       queueMessage: sendProblem || !row.delivery || !row.assistant.counters ? undefined : async (text, design, batchIds, requestId = request()) => {
+        if (!design && !batchIds?.length && await answerInChat(text, requestId)) return;
         const afterEvent = row.assistant.counters!.event;
         const context = await sendContext(design);
         const current = this.rows.get(key);
@@ -688,17 +754,15 @@ export class PersonalAssistantsCollection {
         this.emit();
         if (added) this.deliver(row.ref);
       },
-      send: async (text, design) => {
+      send: async (text, design, requestId = request()) => {
         const problem = this.sendProblem(this.rows.get(key) ?? row);
         if (problem) throw new Error(problem);
-        await sendNow(request(), text, await sendContext(design));
+        if (!design && await answerInChat(text, requestId)) return;
+        await sendNow(requestId, text, await sendContext(design));
       },
-      requestProject: !projectAccess ? undefined : async (grantId, request) => {
-        const assistantId = need();
-        const receipt = await call<{ kind: string }>("personal_project_request", { assistantId, expectedHostId: row.ref.hostId, grantId, request });
-        if (receipt?.kind !== "accepted") throw new Error("Check the status on the original computer before trying again.");
-        need(); await this.refresh();
-      },
+      requestProject: projectAccess ? requestProject : undefined,
+      canAnswerWork,
+      workQuestion: canAnswerWork ? workQuestion(row.assistant) : undefined,
       readSteps: async eventId => {
         const reply = await call("personal_steps", { assistantId: need(), eventId });
         need();
@@ -816,12 +880,12 @@ export class PersonalAssistantsCollection {
         if (!canControlTasks() || route.supports?.("alfred_machine_v2") !== true || current?.revision !== expectedRevision || current.privacy.localOnly ||
           !task || task.status !== "waiting" || task.wait?.kind !== "machine" || task.decision?.status !== "approved" ||
           !task.operation || !["machine.read", "machine.search"].includes(task.operation.tool) || task.wait.hostId !== task.operation.host) {
-          throw new Error("This read changed. Refresh and review the task again.");
+          throw new Error("This request changed. Check my latest message before sharing a copy.");
         }
         const ack = await call<{kind: string}>("personal_machine_copy", {
           expectedHostId: row.ref.hostId, assistantId, taskId, expectedRevision, machineId: task.wait.hostId, paramsHash: task.decision.paramsHash, text,
         });
-        if (ack?.kind !== "accepted") throw new Error("The host did not confirm this copy. Check the task before trying again.");
+        if (ack?.kind !== "accepted") throw new Error("I couldn’t confirm that I received the copy. Check my latest message before trying again.");
         await this.refresh();
       },
       linkThisMac: machineFolder || actionLimits?.machine ? undefined : async folder => {

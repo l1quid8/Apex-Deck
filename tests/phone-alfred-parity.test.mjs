@@ -7,7 +7,7 @@ import electron from 'electron';
 import { createServer } from 'vite';
 import { runElectronScenario } from './helpers/electron-test.mjs';
 
-test('phone Alfred shows live and saved steps and sends suggestions in the current Host mode', { timeout: 120_000 }, async () => {
+test('phone and desktop keep active text replies, history and drafts without steps, action chips or progress logs', { timeout:120_000 }, async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'phone-alfred-parity-'));
   const html = `<div id="root"></div><script type="module">
     import React from 'react';
@@ -16,31 +16,11 @@ test('phone Alfred shows live and saved steps and sends suggestions in the curre
     import '/src/phone/phone.css';
     import { hostConnectionStore } from '/src/hostConnections.ts';
     const root = createRoot(document.getElementById('root'));
-    const f = window.fixture = { sent: [], listeners: new Set(), settingsListeners: new Set(), stepsReads: [] };
+    const f = window.fixture = { sent: [], listeners: new Set(), stepsReads: [] };
     f.connection = hostConnectionStore('local', 'Mac');
     f.connection.setStatus({kind:'connected',hostId:'mac'});
     const backend = {
       host: {connection: f.connection},
-      call: (command, args) => {
-        if (command === 'settings_load') return new Promise(resolve => { f.resolveSettings = resolve; });
-        if (command !== 'personal_steps') throw new Error(command);
-        f.stepsReads.push(args);
-        if (args.eventId === 'missing') return Promise.reject(new Error('Steps are no longer available.'));
-        return Promise.resolve({
-          by: 'alfred', seq: 0, todo: [], dropped: 0,
-          steps: ['Opening the project', 'Checking the results', 'Summarizing'].map((label, index) => ({
-            key: String(index), parent: null, kind: 'command', label, folder: null,
-            detail: '', output: null, status: 'done', exit_code: null, duration_ms: null,
-          })),
-        });
-      },
-      onSettingsChanged: async callback => {
-        f.settingsListeners.add(callback);
-        return () => f.settingsListeners.delete(callback);
-      },
-    };
-    f.changeMode = replySuggestions => {
-      for (const cb of f.settingsListeners) cb({ replySuggestions });
     };
     const subscribe = async callback => {
       f.listeners.add(callback);
@@ -51,15 +31,15 @@ test('phone Alfred shows live and saved steps and sends suggestions in the curre
     const queued = { id: 'queued', requestId: 'two', source: { kind: 'human' }, state: 'received' };
     f.render = (events, offline = false, phoneTab = true, taskContext, messages = []) => root.render(React.createElement(ApexAgentAll, {
       key: f.mount, draftKey: f.draftKey,
-      phone: phoneTab, phoneTab, subscribeToAssistantSteps: offline ? undefined : subscribe,
+      phone: phoneTab, phoneTab, localExchange:f.localExchange,
       phoneAssistantBackend: offline ? undefined : backend,
       voiceBackend: phoneTab ? undefined : backend,
       workspaces: [], monitors: [], taskContext,
       personal: {
-        name: 'Alfred', hostName: 'Mac', offline, routeHostId: f.routeHostId,
+        name: 'Alfred', hostName: 'Mac', offline, routeHostId: f.routeHostId, home:{},
         assistant: { id: 'alfred', hostId: f.owner ?? 'mac', tasks: f.tasks ?? [], messages, events },
         send: async text => { f.sent.push(text); await f.sendPending; },
-        readSteps: eventId => backend.call('personal_steps', { assistantId: 'alfred', eventId }),
+        readSteps: eventId => { f.stepsReads.push(eventId); },
       },
       onReply: async () => {}, onMutate: async () => {}, onSetUp() {}, onClose() {},
     }));
@@ -119,8 +99,8 @@ test('phone Alfred shows live and saved steps and sends suggestions in the curre
           f.render([f.working, f.queued]);
         });
         await wait(() => document.querySelector('textarea').placeholder === 'Queue for Alfred…');
-        await run(() => document.querySelector('.ph-working-toggle').click());
-        await wait(() => document.querySelector('.ph-steps li')?.textContent === 'Starting the reply');
+        await wait(() => !!document.querySelector('.ph-live .thinking-glyph'));
+        assert.equal(await run(() => !!document.querySelector('.ph-working-toggle,.ph-steps')), false);
         await run(() => window.fixture.type('/plan'));
         await wait(() => document.querySelector('.assistant-phone-send')?.getAttribute('aria-label') === 'Send');
         await run(() => window.fixture.type('Check the tests next'));
@@ -139,119 +119,30 @@ test('phone Alfred shows live and saved steps and sends suggestions in the curre
           f.update('alfred', 'active', 'Opening the project');
           f.update('alfred', 'active', 'Checking the results');
         });
-        await wait(() => document.querySelectorAll('.ph-steps li').length === 3);
-        assert.deepEqual(await run(() => [...document.querySelectorAll('.ph-steps li')].map(el => el.textContent)), ['Starting the reply', 'Opening the project', 'Checking the results']);
+        await wait(() => document.querySelector('.al-text')?.textContent === 'Partial reply');
+        assert.doesNotMatch(await run(() => document.body.innerText),/Wrong assistant|Wrong turn|Opening the project|Checking the results|queued/);
         await run(() => {
           const f = window.fixture;
-          f.routeHostId = 'new-route';
-          f.render([f.working, f.queued]);
+          f.render([],false,true,undefined,f.messages);
         });
-        await wait(() => !document.querySelector('.ph-steps'));
-        await run(() => window.fixture.render([window.fixture.queued]));
-        await wait(() => document.querySelector('textarea').placeholder === 'Message Alfred…' && !document.querySelector('.ph-steps'));
-        await run(() => window.fixture.render([window.fixture.working], true));
-        await wait(() => document.querySelector('.ph-live').textContent.includes('Waiting for connection'));
-        assert.equal(await run(() => document.querySelector('textarea').placeholder), 'Message Alfred…');
-        await wait(() => window.fixture.listeners.size === 0);
-        await run(() => window.fixture.render([window.fixture.working], false, true, { id: 'x', project: 'Project', label: 'Task', send: async () => {} }));
-        await wait(() => document.querySelector('textarea').placeholder === 'Reply to this task…');
-        await run(() => window.fixture.render([window.fixture.working], false, false));
-        await wait(() => !document.querySelector('.alfred-dot-header'));
-        assert.equal(await run(() => document.querySelector('textarea').placeholder), 'Message Alfred…');
-
-        await run(() => {
-          const f = window.fixture;
-          f.render([], false, true, undefined, f.messages);
-        });
-        await wait(() => document.querySelectorAll('.work-steps-toggle').length === 2);
-        assert.equal(await run(() => document.querySelectorAll('.reply-next-step').length), 0);
-        assert.deepEqual(await run(() => window.fixture.stepsReads), []);
-        await run(() => document.querySelector('[data-message-id="latest"] .work-steps-toggle').click());
-        await wait(() => document.querySelectorAll('[data-message-id="latest"] .work-steps-step').length === 3);
-        assert.deepEqual(await run(() => window.fixture.stepsReads), [{ assistantId: 'alfred', eventId: 'done' }]);
-        await run(() => document.querySelector('[data-message-id="previous"] .work-steps-toggle').click());
-        await wait(() => document.querySelector('[data-message-id="previous"] .work-steps-note')?.textContent === 'Steps are no longer available.');
-        await wait(() => window.fixture.settingsListeners.size === 1 && !!window.fixture.resolveSettings);
-        await run(() => {
-          const f = window.fixture;
-          f.changeMode('off');
-          f.resolveSettings({ replySuggestions: 'next_steps' });
-        });
-        assert.equal(await run(() => document.querySelectorAll('.reply-next-step').length), 0);
-        await run(() => window.fixture.changeMode('decision_card'));
-        assert.equal(await run(() => document.querySelectorAll('.reply-next-step').length), 0);
-        await run(() => window.fixture.changeMode('next_steps'));
-        await wait(() => document.querySelectorAll('[data-message-id="latest"] .reply-next-step').length === 3);
-        assert.equal(await run(() => document.querySelectorAll('[data-message-id="previous"] .reply-next-step').length), 0);
-        await run(() => {
-          const f = window.fixture;
-          f.tasks = [
-            { id: 'task', goal: 'Check build', status: 'done', createdAt: 1, updatedAt: 4,
-              receipts: [{ phase: 'verified', outputExcerpt: 'Build completed' }] },
-          ];
-          const result = { id: 'result', taskId: 'task', at: 1, role: 'assistant', kind: 'result', text: 'Build completed' };
-          f.render([], false, true, undefined, [...f.messages, result]);
-        });
-        await wait(() => document.querySelector('[data-message-id="result"]')?.textContent.includes('Build completed'));
-        assert.equal(await run(() => document.querySelectorAll('[data-message-id="latest"] .reply-next-step').length), 3);
-        await run(() => {
-          const f = window.fixture;
-          f.tasks = [];
-          f.render([], false, true, undefined, f.messages);
-        });
-        await run(() => window.fixture.changeMode('unknown'));
-        await wait(() => !document.querySelector('.reply-next-step'));
-        await run(() => window.fixture.changeMode('next_steps'));
-        await wait(() => document.querySelectorAll('.reply-next-step').length === 3);
-        await run(() => {
-          const f = window.fixture;
-          f.render([f.working], false, true, undefined, f.messages);
-        });
-        await wait(() => !!document.querySelector('.ph-working-toggle'));
-        await run(() => window.fixture.changeMode('off'));
-        await wait(() => !document.querySelector('.reply-next-step'));
-        await run(() => {
-          const f = window.fixture;
-          f.messages = [...f.messages, { id: 'finished', at: 3, role: 'assistant', kind: 'chat', text: 'Finished', nextSteps: ['Run checks', 'Open the report', 'Summarize'] }];
-          f.render([], false, true, undefined, f.messages);
-        });
-        await wait(() => !!document.querySelector('[data-message-id="finished"]'));
-        assert.equal(await run(() => document.querySelectorAll('.reply-next-step').length), 0);
-        await run(() => window.fixture.changeMode('next_steps'));
-        await wait(() => document.querySelectorAll('[data-message-id="finished"] .reply-next-step').length === 3);
-        assert.equal(await run(() => document.querySelectorAll('[data-message-id="latest"] .reply-next-step').length), 0);
-        await run(() => window.fixture.type('Keep my draft'));
-        // v39: a Next step goes into the box after what you typed, to edit before sending.
-        await run(() => document.querySelector('.reply-next-step').click());
-        await wait(() => document.querySelector('textarea').value === 'Keep my draft Run checks');
-        await wait(() => document.activeElement === document.querySelector('textarea'));
-        assert.deepEqual(await run(() => window.fixture.sent), ['Check the tests next'], 'tapping a Next step sends nothing');
-        await run(() => {
-          const f = window.fixture;
-          const oldHostReply = { id: 'old', at: 4, role: 'assistant', kind: 'chat', text: 'No feed on this host' };
-          f.render([], false, true, undefined, [...f.messages, oldHostReply]);
-        });
-        await wait(() => !!document.querySelector('[data-message-id="old"]'));
-        assert.equal(await run(() => document.querySelectorAll('.reply-next-step').length), 0);
-        await run(() => {
-          const f = window.fixture;
-          f.render([], false, true, undefined, [{ id: 'old-only', at: 4, role: 'assistant', kind: 'chat', text: 'Old Host' }]);
-        });
-        await wait(() => !!document.querySelector('[data-message-id="old-only"]'));
-        assert.equal(await run(() => document.querySelectorAll('.work-steps-toggle, .reply-next-step').length), 0);
+        await wait(() => !!document.querySelector('[data-message-id="latest"]') && !document.querySelector('.ph-live'));
+        assert.equal(await run(() => !!document.querySelector('.work-steps-toggle, .reply-next-step, .ph-steps')),false);
+        assert.deepEqual(await run(() => window.fixture.stepsReads),[]);
+        assert.doesNotMatch(await run(() => document.body.innerText),/Run checks|Old suggestion|Partial reply/);
+        assert.deepEqual(await run(() => window.fixture.sent),['Check the tests next']);
 
         await run(() => {
           const f = window.fixture;
           f.render([f.working], false, false, undefined, [f.activeMessage]);
         });
         await wait(() => !document.querySelector('.alfred-dot-header') && window.fixture.listeners.size === 1);
-        await run(() => window.fixture.update('alfred', 'active', 'Running the checks'));
-        await wait(() => document.querySelector('small[role="status"]')?.textContent === 'Running the checks');
+        await run(() => window.fixture.update('alfred','active','Running the checks','text'));
+        await wait(() => document.querySelector('.draft-text')?.textContent === 'Running the checks');
         await run(() => window.fixture.connection.setStatus({ kind: 'resync' }));
         await wait(() => !document.body.innerText.includes('Running the checks') && !window.fixture.listeners.size);
         await run(() => window.fixture.connection.setStatus({kind:'connected',hostId:'mac'}));
         await wait(() => window.fixture.listeners.size === 1);
-        await run(() => window.fixture.update('alfred', 'active', 'Back on the same host'));
+        await run(() => window.fixture.update('alfred','active','Back on the same host','text'));
         await wait(() => document.body.innerText.includes('Back on the same host'));
         await run(() => {
           const f = window.fixture;
@@ -259,7 +150,7 @@ test('phone Alfred shows live and saved steps and sends suggestions in the curre
           f.render([{ ...f.working, state: 'failed' }], false, false, undefined, [f.activeMessage, failed]);
         });
         await wait(() => document.body.textContent.includes('Reply stopped by you.'));
-        assert.equal(await run(() => document.querySelector('small[role="status"]')?.textContent ?? null), null);
+        assert.equal(await run(() => !!document.querySelector('.draft-text')),false);
 
         await run(() => {
           const f = window.fixture;
@@ -267,7 +158,7 @@ test('phone Alfred shows live and saved steps and sends suggestions in the curre
         });
         await wait(() => !document.body.textContent.includes('Reply stopped by you.'));
         await run(() => window.fixture.update('alfred', 'active', 'Offline or stale progress'));
-        assert.equal(await run(() => document.querySelector('small[role="status"]')?.textContent ?? null), null);
+        assert.equal(await run(() => !!document.querySelector('.draft-text')),false);
         await run(() => {
           const f = window.fixture;
           f.owner = 'server';
@@ -304,6 +195,27 @@ test('phone Alfred shows live and saved steps and sends suggestions in the curre
         await run(() => {const f=window.fixture;f.mount++;f.show(60)});
         await wait(() => document.querySelector('[data-message-id="reply-59"]'));
         await wait(() => Math.abs(document.querySelector('.apex-agent-tabpanel').scrollTop - 104) < 2);
+        await run(() => {
+          const f = window.fixture;
+          f.localExchange={request:'Show changes for Quartz QA',reply:'+ [outside](https://example.invalid/)'+String.fromCharCode(10)+'- '+ 'x'.repeat(640)};
+          f.show(60);
+        });
+        await wait(() => document.body.innerText.includes('Show changes for Quartz QA'));
+        await wait(atEnd);
+        assert.deepEqual(await run(() => {
+          const rows = [...document.querySelectorAll('.assistant-chat-transcript article')].slice(-2);
+          const p = rows[1].querySelector('p');
+          return [
+            rows[0].querySelector('p')?.textContent===window.fixture.localExchange.request,
+            p.textContent===window.fixture.localExchange.reply,
+            getComputedStyle(p).whiteSpace==='pre-wrap'&&getComputedStyle(p).fontFamily.includes('monospace'),
+            rows.some(r=>r.querySelector('button, a, details, form, .message-actions')),
+            p.scrollWidth>p.clientWidth+1,
+          ];
+        }),[true,true,true,false,false]);
+        await run(() => {const f=window.fixture;f.localExchange=undefined;f.show(60)});
+        await wait(() => !document.body.innerText.includes('Show changes for Quartz QA'));
+        assert.deepEqual(await run(() => window.fixture.sent),['Check the tests next']);
         app.exit(0);
       } catch (error) { console.error(error); app.exit(1); } });
     `);

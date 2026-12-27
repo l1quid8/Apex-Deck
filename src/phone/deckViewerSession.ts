@@ -54,8 +54,8 @@ export function openDeckViewer(host: PhoneHost, expectedHostId: string, show: (v
       } else {
         const reply = await send<{ accepted: boolean; reason?: string }>(request);
         if (closed) return;
-        if (reply?.accepted === false && (reply.reason === "controls_required" || reply.reason === "frame_changed")) {
-          view = { ...view, controls: reply.reason === "frame_changed" && view.controls };
+        if (reply?.accepted === false && (reply.reason === "controls_required" || reply.reason === "frame_changed" || reply.reason === "unsupported")) {
+          view = { ...view, controls: reply.reason !== "controls_required" && view.controls };
           show(view);
         } else if (reply?.accepted !== true) throw new Error();
       }
@@ -74,6 +74,7 @@ export function openDeckViewer(host: PhoneHost, expectedHostId: string, show: (v
       if (view.frame && !view.controls && view.state === "viewing") void step({ kind: "controls", id });
     },
     act(action: ViewAction) {
+      if (action === "tasks") return;
       if (view.frame && view.controls && view.state === "viewing") void step({ kind: "act", id, frame: view.frame, action });
     },
   };

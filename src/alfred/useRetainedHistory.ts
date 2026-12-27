@@ -3,7 +3,7 @@ import { useLayoutEffect, useRef, useState, type RefObject } from 'react';
 const PAGE = 50;
 export const RETAINED_MESSAGES = 500;
 
-type Entry = { message: { id: string; at: number }; approvalId?: string };
+type Entry = { message: { id: string; at: number } };
 export type HistoryCursor = { scope: string; id: string; at: number };
 type Position = { chat: number | null; history?: HistoryCursor };
 
@@ -36,8 +36,8 @@ export function useRetainedHistory<T extends Entry>(
     const earliest = index >= 0 ? index : entries.findIndex(e => e.message.at >= active.at);
     if (earliest >= 0) start = Math.min(start, earliest);
   }
-  if (start) {
-    const required = entries.findIndex(e => e.approvalId || e.message.id === reveal?.id);
+  if (start && reveal) {
+    const required = entries.findIndex(e => e.message.id === reveal.id);
     if (required >= 0) start = Math.min(start, required);
   }
   const shown = start ? entries.slice(start) : entries;

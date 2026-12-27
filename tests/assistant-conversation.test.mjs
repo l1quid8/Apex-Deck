@@ -16,8 +16,8 @@ test('native outcomes use verified operation metadata instead of executing recei
     ['room.send',['thread','participant-id','Hello'],'Sent the message to the chat.'],
     ['room.assign',['thread','participant-id','Hello'],'Sent the message to the chat.'],
     ['room.resume',['thread','participant-id'],'Sent the message to the chat.'],
-    ['room.read',['thread'],'Read the chat. Its saved messages are in Tasks.'],
-    ['room.readFile',['thread','notes.md'],'Read the file. Its contents are in Tasks.'],
+    ['room.read',['thread'],'I read the chat.'],
+    ['room.readFile',['thread','notes.md'],'I read the file.'],
   ];
   for (const [tool,argv,want] of cases) {
     const [message] = assistantConversationMessages([update,result],[{...task,operation:{...task.operation,tool,argv}}]);
@@ -88,9 +88,9 @@ test('a blocked action reports the blocker instead of repeating an older success
   assert.equal(message.text,'Reconnect this Mac before continuing.');
 });
 
-test('multiline command output stays in Tasks while a short plain result stays in the conversation', () => {
+test('multiline command output stays private while a short plain result stays in the conversation', () => {
   const command = {...task,operation:{...task.operation,tool:'host.command'}};
-  for (const [output,want] of [['55G free','55G free'], ['Filesystem Size Used\\n/dev/disk1 1TB 200GB','The action finished. Its output is in Tasks.'], ['{"status":"ok"}','The action finished. Its output is in Tasks.']]) {
+  for (const [output,want] of [['55G free','55G free'], ['Filesystem Size Used\\n/dev/disk1 1TB 200GB','I finished that request.'], ['{"status":"ok"}','I finished that request.']]) {
     const [message] = assistantConversationMessages([result],[{...command,receipts:[{...receipt,outputExcerpt:output.replace('\\n','\n')}]}]);
     assert.equal(message.text,want);
   }
@@ -136,7 +136,7 @@ test('succeeded inline room.read folds into the steps line only when its reply h
   for (const reply of [{ ...replyWithSteps, stepCount: undefined }, { ...replyWithSteps, stepCount: 0 }]) {
     const shown = assistantConversationMessages([human, readUpdate, readResult, reply], [readTask]);
     assert.equal(shown.length, 3);
-    assert.equal(shown[1].text, 'Read the chat. Its saved messages are in Tasks.');
+    assert.equal(shown[1].text, 'I read the chat.');
   }
 
   // Scheduled read (scheduleId set): stays visible even if fromEvent matches a reply with stepCount > 0.
@@ -145,7 +145,7 @@ test('succeeded inline room.read folds into the steps line only when its reply h
     [{ ...readTask, scheduleId: 'sched-1' }],
   );
   assert.equal(scheduledShown.length, 3);
-  assert.equal(scheduledShown[1].text, 'Read the chat. Its saved messages are in Tasks.');
+  assert.equal(scheduledShown[1].text, 'I read the chat.');
 
   // Failed inline read (even when reply has stepCount > 0): stays visible with taskProblem.
   const failedReadTask = {
@@ -215,7 +215,7 @@ test('the grouped chat projection retains one final and never revives cleared or
 });
 
 test('cancelled work reports a late receipt and interrupted cancellation honestly', () => {
-  for (const [phase, expected] of [['attempted', /Waiting for confirmation/], ['uncertain', /restarted/], ['verified', /finished before/], ['failed', /Task cancelled/]]) {
+  for (const [phase, expected] of [['attempted', /Waiting for confirmation/], ['uncertain', /restarted/], ['verified', /finished before/], ['failed', /I stopped working on that/]]) {
     const stopped = { ...task, status: 'cancelled', receipts: [{ ...receipt, phase, finishedAt: phase === 'attempted' ? undefined : 9 }] };
     const [row] = assistantConversationMessages([update], [stopped], 0, [], true);
     assert.match(row.text, expected);
@@ -239,61 +239,56 @@ function mixedRead() {
   return { assistant, parent, mac, quote, rows: (checked = true) => retainedConversationMessages(assistant, 0, [], checked) };
 }
 
-test('a mixed read folds resolved approvals once and keeps the report and decision ledger distinct', () => {
-  const { assistant, parent, mac, rows } = mixedRead();
+test('a mixed read has a single waiting reply and only reports a verified file read', () => {
+  const { assistant, parent, quote, rows } = mixedRead();
+  assistant.machines[0].name = 'Mac';
   const before = structuredClone(assistant);
-  const shown = rows();
-  assert.deepEqual(shown.map(row => row.text), [parent.goal, '1 of 2 steps finished.']);
-  assert.equal(shown[1].mixedRead.waitingStep, mac.id);
-  assert.deepEqual(shown[1].mixedRead.approvals.map(step => [step.id, step.text]), [['mac','Approved.'],['quote','Approved.']]);
+  assert.deepEqual(rows().map(row => row.text), [parent.goal, 'I’ve read “quote.txt”. I’ll finish when your Mac connects.']);
   assert.deepEqual(assistant, before);
-  assert.equal(rows(false).at(-1).text, parent.lastUpdate);
-  assert.equal(rows(false).filter(row => row.text === 'Approved.').length, 2);
-  assert.deepEqual(retainedConversationMessages(assistant, 3, [], true), []);
-  parent.status = mac.status = 'done';
-  delete parent.wait;
-  delete mac.wait;
-  mac.receipts = [receipt];
-  assistant.messages.push({ id: 'report', role: 'assistant', kind: 'chat', at: 6, taskId: parent.id, text: 'The amounts differ.' });
-  const done = rows();
-  assert.equal(done.length, 3);
-  assert.equal(done[1].mixedRead.approvals.length, 2);
-  assert.equal(done[1].mixedRead.waitingStep, undefined);
-  assert.equal(done[2].text, 'The amounts differ.');
+  for (const saved of [[], [{...receipt, phase:'attempted'}], [{...receipt, phase:'uncertain'}], [{...receipt,exitCode:1}]]) {
+    quote.receipts = saved;
+    assert.deepEqual(rows().map(row => row.text), [parent.goal, 'I’ll read “invoice3.txt” when your Mac connects.']);
+  }
+  quote.receipts = [receipt];
+  quote.fromEvent = 'other';
+  assert.doesNotMatch(rows()[1].text, /quote.txt/);
+  parent.status = 'done';
+  assistant.messages.push({id:'reply',role:'assistant',kind:'chat',taskId:'parent',at:7,text:'They agree.'});
+  assert.deepEqual(rows().map(row => row.text), [parent.goal, 'They agree.']);
 });
 
-test('unrecognized groups keep the original detail and changed task states keep authoritative progress', () => {
-  for (const change of [
-    f => { f.mac.fromEvent = 'elsewhere'; },
-    f => { f.parent.wait.taskIds[1] = 'unknown'; },
-    f => { f.quote.kind = 'command'; },
-    f => { f.assistant.machines = []; },
-    f => { f.mac.wait.hostId = 'different'; },
-    f => { f.mac.operation.argv = []; },
-    f => { f.quote.operation.argv = []; },
-    f => { f.assistant.messages.shift(); },
-    f => { f.assistant.tasks.pop(); },
-  ]) {
-    const f = mixedRead();
-    change(f);
-    assert.equal(f.rows().some(row => row.mixedRead), false);
+test('only the main conversation offers a copy for a single approved read that is still waiting', () => {
+  const {assistant, mac} = mixedRead();
+  mac.createdAt = 2;
+  const show = (canChoose = true) => retainedConversationMessages(assistant, 0, [], false, undefined, canChoose).map(m => m.text);
+  assert.match(show()[1], /use a copy/);
+  assert.doesNotMatch(show(false)[1], /use a copy/);
+  mac.decision.status = 'denied';
+  assert.doesNotMatch(show()[1], /use a copy/);
+  mac.decision.status = 'approved';
+  assistant.tasks = [mac];
+  assistant.messages = assistant.messages.filter(m => !m.taskId || m.taskId === 'mac');
+  assert.match(show()[1], /invoice3\.txt.*use a copy/);
+  assistant.tasks.push({...mac, id:'mac2'});
+  assert.doesNotMatch(show()[1], /use a copy/);
+});
+
+test('only a retained host prompt can group decisions, and no source or unrelated reply is replaced', () => {
+  const { assistant, mac, quote, parent } = mixedRead();
+  for (const child of [mac, quote]) {
+    child.status = 'needsYou';
+    child.decision = {status:'open', prompt:'Internal prompt'};
   }
-  for (const change of [
-    f => { f.quote.status = 'queued'; f.quote.receipts = []; },
-    f => { f.quote.receipts = [{ ...receipt, phase: 'attempted' }]; },
-    f => { f.quote.receipts = [{ ...receipt, phase: 'uncertain' }]; },
-    f => { f.parent.status = 'blocked'; },
-  ]) {
-    const f = mixedRead();
-    change(f);
-    f.parent.lastUpdate = 'Check the latest task before proceeding.';
-    const rows = f.rows();
-    assert.equal(rows.find(row => row.taskId === f.parent.id).text, f.parent.lastUpdate);
-    assert.ok(!rows.some(row => row.mixedRead?.waitingStep));
-  }
-  const f = mixedRead();
-  f.mac.status = 'needsYou';
-  delete f.mac.wait;
-  f.mac.decision = { status: 'open', prompt: 'Read invoice3.txt?' };
-  assert.equal(f.rows().find(row => row.taskId === f.mac.id).text, f.mac.decision.prompt);
+  const workQuestion = {messageId:'line-parent',text:'May I read “invoice3.txt” and “quote.txt”?',replaces:['line-mac','line-quote','original']};
+  const retained = (extra={}, from=0) => retainedConversationMessages(assistant, from, [], true, {canAnswerWork:true,hostName:'Mac',workQuestion,...extra});
+  assert.deepEqual(retained().map(row => [row.id,row.text]), [['original',parent.goal],['line-parent',workQuestion.text]]);
+  assert.deepEqual(retained({canAnswerWork:false}).map(row => row.text), [parent.goal,'Update Apex Deck on Mac to answer here.']);
+  assert.deepEqual(retained({workQuestion:undefined}).map(row => row.text), [parent.goal,'Ask me “What needs approval?” to review it again.']);
+  assert.equal(retained({workQuestion:{...workQuestion,messageId:'missing'}}).at(-1).text,'Ask me “What needs approval?” to review it again.');
+  assert.deepEqual(retained({},3), []);
+  assert.deepEqual(retained({},1), []);
+  parent.deletedAt = 5;
+  assert.equal(retained().some(row => row.text === workQuestion.text),false);
+  assistant.messages.push({id:'other',role:'assistant',kind:'chat',at:7,text:'New reply.'});
+  assert.equal(retained().at(-1).text,'New reply.');
 });

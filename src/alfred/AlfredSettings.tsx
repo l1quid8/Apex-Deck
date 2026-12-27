@@ -3,6 +3,7 @@ import { Component, Suspense, lazy, useEffect, useLayoutEffect, useRef, type Rea
 import { useBackLayer } from "../backLayers.ts";
 import { ArrowLeft } from "../phone/icons";
 import { AlfredProvider, PARENT, TITLE, clock, useAlfred, type AlfredEnv, type PageId } from "./useAlfred.tsx";
+import { RemoteProjects } from "./RemoteProjects.tsx";
 import { SharedSetting } from "./SharedAlfred.tsx";
 import { Group, LinkRow } from "./kit.tsx";
 import { limited } from "./parts/Limits.tsx";
@@ -52,8 +53,14 @@ function Main() {
       <LinkRow label="Quiet hours and daily brief" value={quiet ? `Quiet ${clock(quiet.start)} to ${clock(quiet.end)}` : policy.brief.on ? `Brief at ${clock(policy.brief.at)}` : "Off"} onClick={() => go("interruptions")} />
     </Group>
     <Group note={phone ? "Voice is shared by every agent. Change it in Deck on your computer." : <>Voice is shared by every agent. Change it in <button type="button" className="al-inline-link" onClick={() => open("calls")}>app Settings</button>.</>}>
+      {lane.requestProject && <Part name="Linked projects"><RemoteProjects key={JSON.stringify([lane.routeHostId,record.hostId,record.id])} lane={lane} assistant={record} /></Part>}
       <LinkRow label="Connections" onClick={() => go("connections")} />
       <LinkRow label="Memory" onClick={() => open("memory")} />
+      {!phone && <>
+        <LinkRow label="Watches and schedules" onClick={() => open("watches")} />
+        <LinkRow label="Recent actions" onClick={() => open("actions")} />
+        <LinkRow label="Notifications" onClick={() => open("notices")} />
+      </>}
       <LinkRow label="Advanced" note={`Daily spending limit, Local only, remove ${name}`} onClick={() => go("advanced")} />
     </Group>
   </div>;

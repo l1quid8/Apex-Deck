@@ -399,6 +399,173 @@ test('an archive response without persisted archivedAt cannot report successful 
  const f=fixture();f.routes.a.supports=cap=>cap==='assistant_archive_v1';await f.collection.refresh();await assert.rejects(f.collection.lane(ref('alpha')).archiveAssistant(1),/confirm|archiv/i);assert.ok(f.collection.snapshot().assistants.some(row=>row.ref.hostId==='alpha'));
 });
 
+async function pairedChat(device, more={}) {
+  const f = await pairedVoice(device);
+  f.caps.add('alfred_chat_work_v1');
+  f.caps.add('alfred_remote_projects_v1');
+  const approval = { id:'pm-4', role:'system', kind:'approval', text:'Read invoice?', at:100, taskId:'pt-3', eventId:'pe-3' };
+  const subject = {kind:'task',taskId:'pt-3'};
+  f.lists.a[0] = { ...f.lists.a[0], revision:2, counters:{event:3,message:4}, messages:[approval],
+    chatPrompt:{messageId:approval.id, text:approval.text, replaces:[]},
+    chatReplyTarget:{kind:'decisions', decisions:[{subject, decisionId:'pd-2', paramsHash:'one', expectedOpenedAt:100}]},
+    chatCancelTarget:{kind:'cancel', taskId:'pt-3', expectedUpdatedAt:100, expectedFromEvent:'pe-3'},
+    ...more };
+  f.handlers['a:personal_chat_reply_checked'] = () => ({assistant:structuredClone(f.lists.a[0])});
+  f.handlers['a:personal_project_request'] = () => ({kind:'accepted'});
+  await f.collection.refresh();
+  const sends = () => f.calls.filter(([,cmd]) => /^personal_(send|chat_reply|project_request)/.test(cmd));
+  return {...f, sends};
+}
+
+for (const device of ['phone', 'mac']) test(device + ' answers in the original conversation and never writes a control into the outbox', async () => {
+  const f = await pairedChat(device);
+  const lane = f.lane();
+  f.collection.select(ref('beta'));
+  assert.equal(lane.canAnswerWork, true);
+  assert.deepEqual(lane.workQuestion, f.lists.a[0].chatPrompt);
+  await lane.queueMessage('Yes, please!', undefined, [], 'phone:answer');
+  await lane.send('no thank you');
+  await lane.queueMessage('Cancel that');
+  await lane.send('What needs my approval?');
+  const requests = f.sends();
+  assert.equal(requests.length,4);
+  for (const [host,cmd,args] of requests) {
+    assert.deepEqual([host,cmd,args.expectedHostId,args.assistantId,args.expectedAfterMessage,args.expectedAfterEvent],
+      ['a','personal_chat_reply_checked','alpha','asst-1',4,3]);
+  }
+  assert.equal(requests[0][2].requestId, 'phone:answer');
+  assert.equal(requests[0][2].text, 'Yes, please!');
+  assert.deepEqual(requests.map(([, ,args]) => args.target),
+    [lane.assistant.chatReplyTarget,lane.assistant.chatReplyTarget,lane.assistant.chatCancelTarget,{kind:'review'}]);
+  assert.deepEqual(lane.delivery?.pending ?? [],[]);
+  assert.equal(usesPairedAlfred('personal_chat_reply_checked'),true);
+});
+
+test('a cleared, ambiguous or out-of-view approval can be reviewed but never authorized', async () => {
+  for (const patch of [{conversationFrom:100}, {messages:[]}, {chatReplyTarget:null,chatReviewNeeded:true},
+    {tasks:[{id:'pt-3',deletedAt:112}]}, {messages:[{id:'pm-4',at:100,role:'system',kind:'approval',outside:'report'}]}]) {
+    const f = await pairedChat('phone',patch);
+    const lane = f.lane();
+    assert.equal(lane.workQuestion,undefined);
+    await lane.send('yes');
+    assert.deepEqual(f.sends().map(([,cmd,args]) => [cmd,args.target]), [['personal_chat_reply_checked',{kind:'review'}]]);
+  }
+});
+
+test('a checked reply never downgrades after disconnect, tier change, restart, stale view or uncertain outcome', async () => {
+  for (const change of ['offline','tier','unsupported','identity','counter','unknown']) {
+    const f=await pairedChat('phone');
+    const lane=f.lane();
+    if (change==='offline') f.offline.add('a');
+    if (change==='tier') f.host.tier='chat';
+    if (change==='unsupported') f.caps.delete('alfred_chat_work_v1');
+    if (change==='identity') f.routes.a.host.connection.get=()=>({status:{kind:'connected', hostId:'beta'}});
+    if (change==='counter') {
+      f.lists.a[0]={...f.lists.a[0],revision:4,counters:{event:4,message:6}};
+      await f.collection.refresh();
+    }
+    if (change==='unknown') f.handlers['a:personal_chat_reply_checked']=()=>{throw Error('lost reply')};
+    await assert.rejects(lane.queueMessage('yes'),undefined,change);
+    assert.deepEqual(f.sends().map(([,cmd])=>cmd), change==='unknown'?['personal_chat_reply_checked']:[], change);
+    assert.deepEqual(f.lane()?.delivery?.pending ?? [],[]);
+  }
+});
+
+test('an explicit worker command binds to the visible question and shows worker text only in the conversation', async () => {
+  const {retainedConversationMessages}=await import('../src/assistantConversation.ts');
+  const text = 'Keep Maya going? To confirm, say “continue this worker”.';
+  const state = {chatPrompt:null, chatReplyTarget:null, chatCancelTarget:null,
+    messages:[{id:'pm-4',eventId:'pe-3',role:'assistant',kind:'chat',at:100,text}],
+    events:[{id:'pe-3',state:'done',source:{kind:'human'}}],
+    handoffControlConfirmations:[{eventId:'pe-3',action:'continue',binding:{assistantId:'asst-1',questionId:'q'},
+      questionText:'Use [this](https://example.invalid) as the label?'}]};
+  const f = await pairedChat('phone',state);
+  const lane = f.lane();
+  const rows = retainedConversationMessages(lane.assistant,0,[],true,lane);
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].kind,'approval');
+  assert.equal(rows[0].text,'The worker asks “Use [this](https://example.invalid) as the label?”\n\n' + text);
+  assert.equal(lane.assistant.messages.at(-1).text,text);
+  await lane.send('continue this worker');
+  assert.deepEqual(f.sends()[0][2].target,{kind:'handoff',eventId:'pe-3'});
+  for(const changed of [{conversationFrom:100}, {events:[]}, {messages:[{...state.messages[0],outside:'report'}]},
+      {handoffControlConfirmations:[{...state.handoffControlConfirmations[0],binding:{assistantId:'another'}}]}]) {
+    const g=await pairedChat('mac',{...state,...changed});
+    await assert.rejects(g.lane().send('continue this worker'), /Which worker/);
+    assert.equal(g.sends().length,0);
+  }
+});
+
+test('a worker confirmation only reaches the exact draft whose question was visible', async () => {
+  const target = {kind:'draft', draftId:'draft-1', expectedRevision:3};
+  const question = {id:'pm-4', eventId:'pe-3', at:100, role:'assistant', kind:'chat', text:'Ask Maya to check the quote?'};
+  const prompt = {messageId:question.id, text:question.text, replaces:[]};
+  const state = {messages:[question], chatPrompt:prompt, chatReplyTarget:target, chatCancelTarget:target};
+  for (const device of ['phone','mac']) {
+    const f = await pairedChat(device,state);
+    assert.deepEqual(f.lane().workQuestion, prompt);
+    for (const text of ['please do','go ahead','yes, please','No, thanks','stop here','never mind','👍']) {
+      await f.lane().queueMessage(text);
+      const [id,cmd,args] = f.sends().at(-1);
+      assert.deepEqual([id,cmd,args.target,args.text], ['a','personal_chat_reply_checked',target,text]);
+    }
+    assert.deepEqual(f.lane().delivery?.pending ?? [],[]);
+    await f.lane().send('go ahead?');
+    assert.equal(f.sends().at(-1)[1], 'personal_send_checked');
+  }
+  for (const changed of [{conversationFrom:100},{messages:[{...question,outside:'report'}]},
+    {messages:[{...question,text:'different'}]},{messages:[question,{...question,id:'pm-5'}]},{chatReplyTarget:null}]) {
+    const f=await pairedChat('phone',{...state,...changed});
+    await assert.rejects(f.lane().queueMessage('go'), /latest question/);
+    assert.equal(f.sends().length,0);
+    assert.deepEqual(f.lane().delivery?.pending ?? [],[]);
+    if ('chatReplyTarget' in changed) {
+      await f.lane().send('cancel');
+      assert.deepEqual(f.sends().at(-1)[2].target, target);
+    }
+  }
+});
+
+test('status questions on an older host stay ordinary for every contraction', async () => {
+  const f=await pairedVoice('phone');
+  for (const text of ["What's running?", "What’s running", "What is running?", "What needs approval?"]) {
+    await f.lane().send(text);
+    assert.equal(f.calls.filter(([,cmd])=>cmd==='personal_send_checked').at(-1)[2].text,text);
+  }
+});
+
+test('a failed numbered watch answer can retry only until the conversation changes', async () => {
+  const messages = [1,2].map(i=>({id:'m'+i,role:'assistant',kind:'chat',at:100+i,outside:'report',text:'Ask Maya for an update?'}));
+  const responsibilities = messages.map(m=>({state:'watching',decision:{messageId:m.id,workerName:'Maya',status:'pending'}}));
+  const f=await pairedChat('phone',{messages,responsibilities,chatReplyTarget:null,chatCancelTarget:null,chatPrompt:null});
+  f.handlers['a:personal_send_checked']=()=>{ throw new Error('No response') };
+  await assert.rejects(f.lane().send('Wait'), /Which watch/);
+  await assert.rejects(f.lane().send('Wait on watch 2'), /No response/);
+  f.handlers['a:personal_send_checked']=()=>({assistant:structuredClone(f.lists.a[0])});
+  await f.lane().send('Wait on watch 2');
+  assert.deepEqual(f.sends().map(([, ,args])=>[args.requestId,args.text]), Array(2).fill(['watch-decision:m2','Wait']));
+  await assert.rejects(f.lane().send('Wait on watch 2'), /Which watch/);
+});
+
+test('personal questions and mentions of yes stay ordinary messages',async()=>{
+  const f=await pairedChat('phone');
+  for(const text of ['Yes?', 'yes!!', 'Did you mean yes?', 'yes but wait', '> yes', 'Do not cancel that']) await f.lane().send(text);
+  assert.deepEqual(f.sends().map(([,cmd])=>cmd),Array(6).fill('personal_send_checked'));
+});
+
+test('a linked project request is one checked human turn on the paired owner',async()=>{
+  const grant={id:'0123abcd-2222-3333',computerId:'computer',computer:'Mac',project:'Quartz QA',worker:'Maya',isolated:false};
+  const f=await pairedChat('mac',{remoteProjects:{grants:[grant],jobs:[]},chatReplyTarget:null,chatPrompt:null,messages:[]});
+  const text='Ask Quartz QA to check the label.';
+  const lane=f.lane();
+  await lane.queueMessage(text,undefined,undefined,'mac:project');
+  assert.deepEqual(f.sends(),[['a','personal_project_request',{assistantId:'asst-1',expectedHostId:'alpha',grantId:grant.id,
+    request:{kind:'chat',requestId:'mac:project',text,expectedAfterEvent:3,expectedAfterMessage:4,action:{kind:'queue',mode:'readOnly'}}}]]);
+  f.caps.delete('alfred_remote_projects_v1');
+  await assert.rejects(lane.send(text));
+  assert.equal(f.sends().length,1);
+});
+
 async function pairedVoice(device) {
   const f = fixture();
   const host = f.options.hosts[1];

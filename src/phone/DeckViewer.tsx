@@ -43,9 +43,9 @@ export function DeckViewer({ host, hostId }: { host: PhoneHost; hostId: string }
     {view.jpeg && <img alt="Alfred on your computer" draggable={false} src={"data:image/jpeg;base64," + view.jpeg}
       style={{ width: "100%", maxHeight: "55dvh", objectFit: "contain", WebkitTouchCallout: "none" }} />}
     {view.controls ? <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-      {(["chat", "tasks", "scrollUp", "scrollDown"] as const).map((action, index) =>
+      {(["chat", "scrollUp", "scrollDown"] as const).map((action, index) =>
         <button key={action} type="button" disabled={!view.frame} onClick={() => session.current?.act(action)}>
-          {["Chat", "Tasks", "↑ Scroll up", "↓ Scroll down"][index]}
+          {["Chat", "↑ Scroll up", "↓ Scroll down"][index]}
         </button>)}
     </div> : view.state === "viewing" && <button type="button" className="ph-wide" disabled={!view.frame}
       onClick={() => session.current?.requestControls()}>Request controls</button>}

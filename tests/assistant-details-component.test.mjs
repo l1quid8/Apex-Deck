@@ -112,7 +112,7 @@ test('a file row opens the file in its own app, with the folder it sits in', () 
 
 test('the section says what it is doing instead of showing nothing', () => {
   const note = (tree) => text(byClass(byId(tree, 'assistant-outputs'), 'assistant-details-note')[0]);
-  assert.match(note(mount().render({ outputs: [] })), /When a task writes a document/);
+  assert.match(note(mount().render({ outputs: [] })), /Files from your conversations/);
   assert.match(note(mount().render({ outputs: [], outputsLoading: true })), /Reading this session/);
   assert.match(note(mount().render({ outputs: [], outputsProblem: 'Could not read this session’s outputs.' })), /Could not read/);
 });
@@ -156,52 +156,12 @@ const tasks = [
   { id: 't2', brief: 'Check the login flow', originalRequest: 'Check login', status: 'running', result: null, createdAtMs: now - 600_000, updatedAtMs: now - 60_000 },
 ];
 
-test('Needs you lists only what is waiting, newest idea first, and hides when nothing waits', () => {
+test('Details omits work queues and review controls even for an active delegated project', () => {
   const tree = mount({ tasks }).render();
-  assert.deepEqual(byClass(byId(tree, 'assistant-needs'), 'assistant-activity-name').map(text), ['Rewrite the release notes']);
-  assert.match(text(byClass(byId(tree, 'assistant-needs'), 'assistant-activity-line')[0]), /Ready to review/);
-  assert.equal(byId(mount({ tasks: [] }).render(), 'assistant-needs'), undefined, 'nothing waiting means no section');
-});
-
-test('an activity row opens its detail inside Details, and Go to chat asks for the chat', () => {
-  const harness = mount({ tasks });
-  let tree = harness.render();
-  assert.deepEqual(byClass(byId(tree, 'assistant-activity'), 'assistant-activity-name').map(text), ['Check the login flow', 'Rewrite the release notes'], 'newest activity first');
-  byClass(byId(tree, 'assistant-activity'), 'assistant-activity-row').find((row) => text(row).includes('Rewrite')).props.onClick();
-  tree = harness.render();
-  const detail = byClass(tree, 'assistant-activity-detail')[0];
-  assert.match(text(detail), /Rewrite the release notes/);
-  assert.match(text(detail), /You asked/);
-  assert.match(text(detail), /Drafted a shorter note\./);
-  assert.match(text(detail), /Worked for/);
-  assert.deepEqual(byClass(tree, 'assistant-output-row'), [], 'the detail replaces the overview, it does not stack on it');
-  const actions = byClass(detail, 'assistant-details-action');
-  assert.deepEqual(actions.map(text), ['Review changes', 'Go to chat'], 'a ready result offers Review changes before Go to chat');
-  actions.find((node) => text(node) === 'Go to chat').props.onClick();
-  assert.deepEqual(harness.events, ['chat:t1']);
-  byClass(tree, 'assistant-details-back')[0].props.onClick();
-  tree = harness.render();
-  assert.equal(byClass(tree, 'assistant-activity-detail').length, 0, 'Back returns to the overview');
-  assert.ok(byId(tree, 'assistant-outputs'), 'the overview is whole again');
-});
-
-test('Review changes opens the review inside Details, and Back returns to the activity', () => {
-  const harness = mount({ tasks });
-  let tree = harness.render();
-  byClass(byId(tree, 'assistant-activity'), 'assistant-activity-row').find((row) => text(row).includes('Rewrite')).props.onClick();
-  tree = harness.render();
-  byClass(byClass(tree, 'assistant-activity-detail')[0], 'assistant-details-action').find((node) => text(node) === 'Review changes').props.onClick();
-  tree = harness.render();
-  const review = all(tree).find((node) => node.type === AssistantReview);
-  assert.ok(review, 'the review is mounted in the Details body, not a page of its own');
-  assert.equal(review.props.task.id, 't1');
-  assert.equal(review.props.name, 'Null');
-  assert.equal(typeof review.props.onDone, 'function');
-  assert.equal(byClass(tree, 'assistant-activity-detail').length, 0, 'the review replaces the overview inside the same tab');
-  review.props.onBack();
-  tree = harness.render();
-  assert.equal(all(tree).filter((node) => node.type === AssistantReview).length, 0, 'Back leaves the review');
-  assert.match(text(byClass(tree, 'assistant-activity-detail')[0]), /Rewrite the release notes/, 'and returns to the activity it came from');
+  assert.equal(byId(tree, 'assistant-needs'), undefined);
+  assert.equal(byClass(tree, 'assistant-activity-line').length, 0);
+  assert.equal(all(tree).some(node => node.type === AssistantReview), false);
+  assert.doesNotMatch(text(tree), /Rewrite the release notes|Ready to review|Waiting for you|Go to chat/);
 });
 
 const runtimeLane = {
@@ -241,27 +201,10 @@ test('a folded section hides its body instead of drawing it', () => {
   assert.equal(byId(harness.render(), 'assistant-outputs').props.hidden, false);
 });
 
-test('a schedule can be cancelled from Details', async () => {
-  const events = [];
-  const tree = mount().render({
-    lane: { ...runtimeLane, cancelSchedule: async (id) => { events.push(`cancel:${id}`); } },
-  });
-  const rows = all(tree).filter((node) => node.type === 'div' && String(node.props?.className ?? '') === 'assistant-schedule');
-  assert.equal(rows.length, 1, 'only active schedules are listed');
-  assert.match(text(rows[0]), /Run the tests/);
-  assert.match(text(rows[0]), /Every 2h/);
-  const cancel = byClass(rows[0], 'assistant-schedule-cancel')[0];
-  assert.equal(text(cancel), 'Cancel');
-  cancel.props.onClick();
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.deepEqual(events, ['cancel:s1']);
-});
-
-test('with no active schedule Details says what to do instead', () => {
-  const tree = mount().render({ lane: { ...lane, assistant: { ...lane.assistant, schedules: [{ id: 's', goal: 'g', status: 'proposed', runs: 0 }] } } });
-  assert.match(text(byId(tree, 'assistant-schedules')), /One draft is waiting for you in chat/);
-  const empty = mount().render();
-  assert.match(text(byId(empty, 'assistant-schedules')), /No schedules\. Ask in chat to set one up\./);
+test('proposed and running schedules do not add a manager to Details', () => {
+  const tree = mount().render({ lane: runtimeLane });
+  assert.doesNotMatch(text(tree), /Run the tests|Draft me|Cancel schedule|Schedules/);
+  assert.equal(byClass(tree, 'assistant-schedule').length, 0);
 });
 
 test('Call starts the assistant call, and says so when it cannot', () => {
@@ -297,9 +240,9 @@ test('the pencil opens the avatar editor over the 64px portrait', () => {
 });
 
 test('the word under the name is the resting status, not a count', () => {
-  assert.equal(text(byClass(mount().render(), 'assistant-details-role')[0]), 'Active now');
+  assert.equal(text(byClass(mount().render(), 'assistant-details-role')[0]), 'Connected');
   const paused = mount().render({ lane: { ...lane, assistant: { ...lane.assistant, paused: true } } });
   assert.equal(text(byClass(paused, 'assistant-details-role')[0]), 'Paused');
   const waiting = mount().render({ tasks: [{ id: 't', brief: 'Do it', originalRequest: 'Do it', status: 'needs_you', updatedAtMs: 1, createdAtMs: 1, revision: 1, reviewCriteria: [], attempts: [], workers: [], mode: 'in_place' }] });
-  assert.equal(text(byClass(waiting, 'assistant-details-role')[0]), 'Waiting for you');
+  assert.equal(text(byClass(waiting, 'assistant-details-role')[0]), 'Connected');
 });

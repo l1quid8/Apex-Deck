@@ -1,12 +1,16 @@
+import { copyTarget } from './alfred/copyChoice.ts';
 import { cancellationPending } from './alfred/taskControls.ts';
 import type { AssistantTask } from './assistantTaskModel';
 import { reconcileDelegatedTasks } from './assistantStatus.ts';
 import { taskMessageDeleted } from './assistantTaskVisibility.ts';
-import type { PersonalAssistantRecord, PersonalMessage, PersonalReceipt, PersonalTask } from './personalAssistant';
+import type { PersonalAssistantRecord, PersonalLane, PersonalMessage, PersonalReceipt, PersonalTask } from './personalAssistant';
 
-export type AssistantConversationMessage = PersonalMessage & { mixedRead?: MixedRead; taskProblem?: boolean; taskProgress?: "active" | "stopping" | "resolved" };
+export type AssistantConversationMessage = PersonalMessage & { taskProblem?: boolean; taskProgress?: "active" | "stopping" | "resolved" };
 
-export function retainedConversationMessages(assistant: PersonalAssistantRecord | null | undefined, clearedAt = 0, delegated: readonly AssistantTask[] = [], taskControls = false): AssistantConversationMessage[] {
+export function retainedConversationMessages(
+  assistant: PersonalAssistantRecord | null | undefined, clearedAt = 0, delegated: readonly AssistantTask[] = [], taskControls = false,
+  lane?: Pick<PersonalLane, "canAnswerWork" | "workQuestion" | "hostName"> | null, canOfferCopy = false,
+): AssistantConversationMessage[] {
   if (!assistant) return [];
   const from = Math.max(clearedAt, assistant.conversationFrom ?? 0);
   const owner = { hostId: assistant.hostId, assistantId: assistant.id };
@@ -14,56 +18,70 @@ export function retainedConversationMessages(assistant: PersonalAssistantRecord 
   const purged = assistant.purgedDelegatedTaskIds ?? [];
   const jobs = reconcileDelegatedTasks(owner, delegated, assistant.deletedDelegatedTasks, purged);
   const messages = (assistant.messages ?? []).filter(message => !taskMessageDeleted(message, tasks, jobs, purged));
-  const rows = assistantConversationMessages(messages, tasks, from, jobs, taskControls)
+  const copyTask = canOfferCopy ? copyTarget(assistant, from)?.taskId : undefined;
+  const rows = assistantConversationMessages(messages, tasks, from, jobs, taskControls, assistant, copyTask)
     .filter(message => message.at > from && message.kind !== 'notice');
-  return taskControls ? compactMixedReads(rows, assistant) : rows;
+  const question = lane?.canAnswerWork && lane.workQuestion;
+  const anchor = question && messages.find(row => row.id === question.messageId && row.at > from &&
+    !row.legacy && !row.outside && !row.card && (
+      (row.role === 'system' && (row.kind === 'approval' || row.kind === 'progress')) ||
+      (row.role === 'assistant' && row.kind === 'chat' && row.text === (question.sourceText ?? question.text))
+    ));
+  if (question && anchor && !(anchor.taskId && from && clearedWork(messages, tasks, from).has(anchor.taskId))) {
+    const replaced = new Set(question.replaces);
+    const kept = rows.filter(row => row.id !== anchor.id && (row.role !== 'system' || (row.kind !== 'approval' && !replaced.has(row.id))));
+    kept.push({ ...anchor, role: 'system', kind: 'approval', text: question.text });
+    return kept.sort((a, b) => a.at - b.at);
+  }
+  const pending = [...rows].reverse().find(row => row.kind === 'approval' && row.role === 'system');
+  const reminder = pending ?? (question ? rows.at(-1) : undefined);
+  if (!reminder) return rows;
+  const kept = rows.filter(row => row.kind !== 'approval' || row.role !== 'system');
+  if (pending && rows.slice(rows.indexOf(pending) + 1).some(row => row.kind === 'chat')) return kept;
+  const text = lane?.canAnswerWork === false ? `Update Apex Deck on ${lane.hostName} to answer here.`
+    : 'Ask me “What needs approval?” to review it again.';
+  kept.push({ id: pending?.id ?? 'permission:refresh', at: reminder.at, role: 'system', kind: 'update', text });
+  return kept.sort((a, b) => a.at - b.at);
 }
 
-type MixedRead = { waitingStep?: string; approvals: { id: string; text: string }[] };
+function clearedWork(messages: readonly PersonalMessage[], tasks: readonly PersonalTask[], visibleFrom: number, goals = new Set(tasks.filter(t => t.kind === 'goal').map(t => t.id))) {
+  const hidden = new Set<string>();
+  if (visibleFrom) {
+    const old = new Set(messages.filter(m => m.at <= visibleFrom && m.role === 'human').map(m => m.eventId));
+    for (const task of tasks) {
+      if ((task.kind === 'goal' || (task.parent && goals.has(task.parent)))
+        && ((task.fromEvent && old.has(task.fromEvent)) || (task.createdAt && task.createdAt <= visibleFrom))) hidden.add(task.id);
+    }
+  }
+  return hidden;
+}
 
-function compactMixedReads(messages: AssistantConversationMessage[], assistant: PersonalAssistantRecord) {
-  const steps = new Map<string, PersonalTask[]>();
-  for (const task of assistant.tasks ?? []) {
-    if (!task.parent || task.deletedAt != null) continue;
-    const siblings = steps.get(task.parent) ?? [];
-    siblings.push(task);
-    steps.set(task.parent, siblings);
+function workProgress(task: PersonalTask, byId: Map<string, PersonalTask>, assistant?: PersonalAssistantRecord, copyTask?: string) {
+  if (task.status === 'blocked') return task.lastUpdate || 'I can’t continue yet.';
+  const children = task.wait?.kind === 'children' ? task.wait.taskIds.map(id => byId.get(id))
+    .filter((child): child is PersonalTask => !!child && child.parent === task.id && child.fromEvent === task.fromEvent) : [task];
+  if (children.some(child => child.status === 'needsYou' && child.decision?.status === 'open')) return;
+  const blocked = children.find(child => child.status === 'blocked');
+  if (blocked) return blocked.lastUpdate || 'I can’t continue yet.';
+  const waiting = children.find(child => child.status === 'waiting' && child.wait?.kind === 'machine' &&
+    child.operation?.host === child.wait.hostId && child.operation.tool.startsWith('machine.'));
+  if (waiting?.operation) {
+    const op = waiting.operation;
+    const machine = assistant?.machines?.find(machine => machine.hostId === op.host);
+    const name = machine?.name || 'computer';
+    if (op.tool === 'machine.selection') return 'Select the text in TextEdit on your Mac and review it there before sharing it with me.';
+    const copy = waiting.id === copyTask ? ' You can also say “use a copy” to choose a file here.' : '';
+    const local = children.find(child => child.kind === 'parallelRead' && child.status === 'done' &&
+      child.operation?.tool === 'host.command' && child.operation.host === assistant?.hostId);
+    const receipt = local?.receipts.at(-1);
+    const file = local?.operation?.argv?.at(-1);
+    if (file && receipt?.phase === 'verified' && (receipt.exitCode == null || receipt.exitCode === 0))
+      return `I’ve read “${file}”. I’ll finish when your ${name} connects.${copy}`;
+    if (op.tool === 'machine.read' && op.argv?.[0]) return `I’ll read “${op.argv[0]}” when your ${name} connects.${copy}`;
+    return `I’ll continue when your ${name} connects.${copy}`;
   }
-  if (!steps.size) return messages;
-  const requests = new Set(messages.filter(row => row.role === 'human').map(row => row.eventId));
-  const reports = new Set(messages.filter(row => row.role === 'assistant').map(row => row.taskId));
-  const progress = new Map(messages.filter(row => row.taskProgress).map(row => [row.taskId, row]));
-  const grouped = new Map<AssistantConversationMessage, AssistantConversationMessage[]>();
-  for (const goal of assistant.tasks) {
-    const pair = steps.get(goal.id);
-    if (goal.kind !== 'goal' || goal.deletedAt != null || !goal.fromEvent || !requests.has(goal.fromEvent) ||
-      pair?.length !== 2 || pair[0].id === pair[1].id || pair.some(step => step.fromEvent !== goal.fromEvent)) continue;
-    const settled = ['done', 'failed', 'cancelled'].includes(goal.status);
-    const ids = goal.wait?.kind === 'children' ? goal.wait.taskIds : undefined;
-    if (ids ? ids.length !== 2 || !pair.every(step => ids.includes(step.id)) : goal.wait || !settled) continue;
-    const local = pair.find(step => step.kind === 'parallelRead' && step.operation?.tool === 'host.command' && step.operation.host === assistant.hostId);
-    const linked = pair.find(step => step.operation?.tool === 'machine.read' || step.operation?.tool === 'machine.search');
-    const op = linked?.operation;
-    if (!local?.operation?.argv?.length || !linked || !op || op.host === assistant.hostId || op.argv?.length !== 1 || !op.argv[0]?.trim() ||
-      !assistant.machines?.some(machine => machine.hostId === op.host && machine.service)) continue;
-    const parent = progress.get(goal.id);
-    if (!parent && !(settled && reports.has(goal.id))) continue;
-    const waiting = linked.status === 'waiting' && linked.wait?.kind === 'machine';
-    if (linked.wait?.kind === 'machine' && linked.wait.hostId !== op.host) continue;
-    const receipt = local.receipts.at(-1);
-    const compact = parent?.taskProgress === 'active' && goal.status === 'waiting' && waiting &&
-      local.status === 'done' && receipt?.phase === 'verified' && (receipt.exitCode == null || receipt.exitCode === 0);
-    const approved = pair.flatMap(step => {
-      const row = progress.get(step.id);
-      return row?.taskProgress === 'resolved' && step.decision?.status === 'approved' ? [row] : [];
-    });
-    if (!compact && approved.length !== 2) continue;
-    const approvals = approved.map(row => ({ id: row.taskId!, text: row.text }));
-    for (const row of approved) grouped.set(row, []);
-    if (compact) grouped.set(parent, [{ ...parent, text: '1 of 2 steps finished.', mixedRead: { approvals, waitingStep: linked.id } }]);
-    else grouped.set(approved[0], [{ ...approved[0], text: 'Step approvals', mixedRead: { approvals } }]);
-  }
-  return grouped.size ? messages.flatMap(row => grouped.get(row) ?? [row]) : messages;
+  if (task.wait?.kind === 'timer') return 'I’ll continue at the scheduled time.';
+  return task.status === 'queued' ? 'I’ll get started shortly.' : 'I’m working on it.';
 }
 
 const firstLine = (text?: string) => text?.split('\n').find(line => line.trim())?.replace(/`/g, '').trim().slice(0, 500) ?? '';
@@ -75,22 +93,22 @@ function verifiedOutcome(task: PersonalTask, receipt: PersonalReceipt): string {
   switch (operation?.tool) {
     case 'machine.selection': return receipt.note || 'You shared the selected TextEdit text from your Mac.';
     case 'machine.read': case 'machine.search': return receipt.note || 'The paired computer returned the requested file information.';
-    case 'document.read': return 'The document reader saved a text excerpt.';
-    case 'gmail.thread': return 'Read the email conversation. Its saved text is in Tasks.';
-    case 'drive.metadata': return 'Read the Drive file details. They’re in Tasks.';
+    case 'document.read': return 'I saved an excerpt from the document.';
+    case 'gmail.thread': return 'I read the email conversation.';
+    case 'drive.metadata': return 'I checked the Drive file details.';
     case 'room.create': return argv[2] ? `Created the chat “${argv[2]}”.` : 'Created the chat.';
     case 'room.rename': return argv[1] ? `Renamed the chat to “${argv[1]}”.` : 'Renamed the chat.';
     case 'room.addParticipant': return 'Added the participant to the chat.';
     case 'room.removeParticipant': return 'Removed the participant from the chat.';
     case 'room.send': case 'room.assign': case 'room.resume': return 'Sent the message to the chat.';
-    case 'room.read': return 'Read the chat. Its saved messages are in Tasks.';
-    case 'room.readFile': return 'Read the file. Its contents are in Tasks.';
+    case 'room.read': return 'I read the chat.';
+    case 'room.readFile': return 'I read the file.';
   }
   // Native actions already return a short outcome before any receipt metadata.
   if (operation?.tool.startsWith('room.')) return firstLine(receipt.outputExcerpt) || 'The action finished.';
   const output = receipt.outputExcerpt.trim();
   if (output && !output.includes('\n') && output.length <= 280 && !/[`{}\[\]<>]/.test(output)) return output;
-  return 'The action finished. Its output is in Tasks.';
+  return 'I finished that request.';
 }
 
 function cancellationProgress(task: PersonalTask, tasks: readonly PersonalTask[]) {
@@ -104,21 +122,13 @@ function cancellationProgress(task: PersonalTask, tasks: readonly PersonalTask[]
   return { taskProgress: 'resolved' as const, taskProblem: uncertain || completed, text: uncertain
     ? 'The host restarted during cancellation. Review the result before trying again.'
     : completed ? 'A step finished before it could be stopped. No further work will run.'
-    : task.decision?.status === 'denied' ? 'Declined.' : 'Task cancelled.' };
+    : task.decision?.status === 'denied' ? 'Declined.' : 'I stopped working on that.' };
 }
 
-/** One conversational result or decision per task. The original ledger stays in Tasks. */
-export function assistantConversationMessages(messages: readonly PersonalMessage[], tasks: readonly PersonalTask[], visibleFrom = 0, delegatedTasks: readonly AssistantTask[] = [], taskControls = false): AssistantConversationMessage[] {
+export function assistantConversationMessages(messages: readonly PersonalMessage[], tasks: readonly PersonalTask[], visibleFrom = 0, delegatedTasks: readonly AssistantTask[] = [], taskControls = false, assistant?: PersonalAssistantRecord, copyTask?: string): AssistantConversationMessage[] {
   const byId = new Map(tasks.filter(task => task.deletedAt == null).map(task => [task.id, task]));
   const goals = new Set(tasks.filter(t => t.kind === 'goal').map(t => t.id));
-  const hidden = new Set<string>();
-  if (visibleFrom) {
-    const old = new Set(messages.filter(m => m.at <= visibleFrom && m.role === 'human').map(m => m.eventId));
-    for (const task of tasks) {
-      if ((task.kind === 'goal' || (task.parent && goals.has(task.parent)))
-        && ((task.fromEvent && old.has(task.fromEvent)) || (task.createdAt && task.createdAt <= visibleFrom))) hidden.add(task.id);
-    }
-  }
+  const hidden = clearedWork(messages, tasks, visibleFrom, goals);
   const visibleEvents = new Set(messages.filter(message => message.at > visibleFrom && message.eventId).map(message => message.eventId));
   const inlineStepEvents = new Set(
     messages
@@ -148,18 +158,12 @@ export function assistantConversationMessages(messages: readonly PersonalMessage
       continue;
     }
     const grouped = task.parent && goals.has(task.parent);
-    if (taskControls || grouped || task.kind === 'goal') {
-      const approval = [...lines].reverse().find(line => line.kind === 'approval');
+    if (taskControls || grouped || task.kind === 'goal' || (task.status === 'waiting' && task.wait?.kind === 'machine' && task.operation?.tool.startsWith('machine.'))) {
       const show = (line: PersonalMessage, progress: Pick<AssistantConversationMessage, 'text' | 'taskProgress' | 'taskProblem'>) => {
         const message: AssistantConversationMessage = { ...line, role: 'system', kind: 'progress', ...progress };
         if (latest) projected.set(line.id, message); else added.push(message);
       };
-      if (grouped && !(task.operation?.tool === 'document.read' && task.status === 'done')) {
-        if (approval && task.decision && ['denied', 'approved'].includes(task.decision.status)) {
-          show(approval, { taskProgress: 'resolved', text: task.decision.status === 'denied' ? 'Declined.' : 'Approved.' });
-        }
-        continue;
-      }
+      if (grouped) continue;
       if (task.status === 'cancelled') {
         show(origin, cancellationProgress(task, tasks));
         continue;
@@ -170,22 +174,17 @@ export function assistantConversationMessages(messages: readonly PersonalMessage
         }
         continue;
       }
-      if (task.wait?.kind !== 'machine' && ['queued', 'running', 'waiting', 'blocked'].includes(task.status)) {
-        const status = task.status === 'running' ? 'Running.' : task.status === 'queued' ? 'Queued.' : task.lastUpdate || 'Waiting.';
-        const decision = approval && task.decision?.status === 'approved' ? 'Approved. ' : '';
-        show(lines.find(line => line.kind === 'progress') ?? origin, {
-          taskProgress: 'active', taskProblem: task.status === 'blocked', text: decision + status,
+      if (['queued', 'running', 'waiting', 'blocked'].includes(task.status)) {
+        const text = workProgress(task, byId, assistant, copyTask);
+        if (text) show(lines.find(line => line.kind === 'progress') ?? origin, {
+          taskProgress: 'active', taskProblem: task.status === 'blocked', text,
         });
         continue;
-      }
-      if (approval && task.decision?.status === 'approved') {
-        show(approval, { taskProgress: 'resolved', text: 'Approved.' });
       }
     }
     // Successful helpers already return their written report as an ordinary message.
     if (task.kind === 'helper' && task.status === 'done') continue;
     const receipt = task.receipts.at(-1);
-    if (task.status === 'waiting' && task.wait?.kind === 'machine' && task.operation?.tool.startsWith('machine.')) continue;
     // A cost receipt records authorization consumption, before the actual provider call.
     const permissionOnly = ['model.reply', 'model.summary', 'computer.reply'].includes(task.operation?.tool ?? '');
     if (task.status === 'done' && task.decision?.status === 'approved' && (permissionOnly || task.decision.kind === 'handOff' || (!receipt && task.decision.kind === 'spend'))) continue;
@@ -195,8 +194,8 @@ export function assistantConversationMessages(messages: readonly PersonalMessage
     if (problem) {
       const reason = firstLine(receipt?.note) || (receipt?.phase === 'failed' || receipt?.phase === 'uncertain' ? firstLine(receipt.outputExcerpt) : '') || firstLine(task.lastUpdate);
       text = task.status === 'done' && !verified
-        ? 'I couldn’t verify the outcome. Review the task before trying again.'
-        : reason || 'The action couldn’t finish. Review the task for details.';
+        ? 'I couldn’t verify the outcome. Please check before trying again.'
+        : reason || 'I couldn’t finish that request.';
     } else if (task.status === 'done' && receipt && verified) {
       if (task.operation?.tool === 'room.read' && !task.scheduleId && task.fromEvent && inlineStepEvents.has(task.fromEvent)) continue;
       text = verifiedOutcome(task, receipt);

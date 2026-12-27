@@ -24,7 +24,7 @@ export function createAssistantFloatDragGuard(now = () => performance.now()) {
   };
 }
 
-export type AssistantFloatLine = { id: string; role: string; text: string; approval: boolean; problem?: boolean };
+export type AssistantFloatLine = { id: string; role: string; text: string; literal: boolean; question?: true };
 export type AssistantFloatState = {
   name: string;
   hostName?: string;
@@ -36,6 +36,7 @@ export type AssistantFloatState = {
   receipt?: { requestId: string; saved: boolean };
   paused: boolean;
   lines: AssistantFloatLine[];
+  replyVersion?: number;
   draft: string;
   error: string;
   call: { muted: boolean; startedAt?: number } | null;
@@ -47,8 +48,8 @@ export type AssistantFloatState = {
   creatingThread?: boolean;
 };
 export type AssistantFloatAction =
-  | { type: "assistant-draft"; text: string }
-  | { type: "assistant-send"; text: string; requestId: string }
+  | { type: "assistant-draft"; text: string; replyVersion?: number }
+  | { type: "assistant-send"; text: string; requestId: string; replyVersion?: number }
   | { type: "assistant-call" }
   | { type: "assistant-mute"; muted: boolean }
   | { type: "assistant-end" }
@@ -70,9 +71,11 @@ export function assistantCallCandidate(lane: PersonalLane, ref: AssistantRef) {
 }
 
 export function assistantFloatLines(lane: PersonalLane): AssistantFloatLine[] {
-  return retainedConversationMessages(lane.assistant)
+  return retainedConversationMessages(lane.assistant, 0, [], lane.taskControls, lane)
     .slice(-SHOWN_MESSAGES)
-    .map(({ id, role, text, kind, taskProblem }) => ({ id, role, text, approval: kind === "approval", ...(taskProblem ? { problem: true } : {}) }));
+    .map(({ id, role, text, kind, outside, card }) => ({ id, role: role === "human" ? role : "assistant", text,
+      ...(role === "system" && kind === "approval" ? {question: true} : {}),
+      literal: role !== "assistant" || kind !== "chat" || !!outside || !!card }));
 }
 
 export function assistantFloatState(input: { lane: PersonalLane | null; ref: AssistantRef; draft: string; error: string; alwaysOnTop: boolean; voice: { status: string; muted: boolean; startedAt?: number; scope?: { hostId: string; roomId: string } } }): AssistantFloatState {

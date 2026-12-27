@@ -4,9 +4,18 @@ import { assistantCallCandidate, assistantFloatState, validFloatAction, type Ass
 import { assistantComposerDraftFor, setAssistantComposerField } from "./assistantComposerDrafts";
 import type { Backend } from "./backend";
 import { createAssistantAvatarApi } from "./assistantAvatar";
+import { draftTurn, editDraft, draftProblem, type DraftEdit } from "./alfred/draftTurn";
 import type { PersonalLane } from "./personalAssistant";
 import type { AppearanceSettings, AppearanceValues } from "./themes";
 import { voiceController } from "./voice/coordinator";
+
+type FloatAttempt = {
+  requestId: string;
+  binding: string;
+  turn: string;
+  revision?: number;
+  delivery?: Promise<void>;
+};
 
 export type AssistantFloatHandle = { token: string; ref: AssistantRef };
 
@@ -51,8 +60,16 @@ export function useAssistantFloat({ float, setFloat, lane, appearance, onDetails
     return () => { listeners.delete(update); };
   }, [key]);
 
-  const state = float ? {
-    ...assistantFloatState({ lane, ref: float.ref, draft, error, alwaysOnTop, voice }),
+  const base = float ? assistantFloatState({ lane, ref: float.ref, draft, error, alwaysOnTop, voice }) : null;
+  const question = lane?.workQuestion;
+  const shown = !!question && !!base?.lines.some(line => line.question && line.id === question.messageId && line.text === question.text);
+  const turn = draftTurn(lane, shown);
+  const edit = useRef<DraftEdit | null>(null);
+  const lastAttempt = useRef<FloatAttempt | null>(null);
+  const reply = useRef({ key: "", version: 0 });
+  if (turn.key !== reply.current.key) reply.current = {key: turn.key, version: reply.current.version + 1};
+  const state = float && base ? {
+    ...base, replyVersion: reply.current.version,
     receipt: receipt?.token === float.token ? {requestId: receipt.requestId, saved: receipt.saved} : undefined,
     presentation, context: lane ? threadContext : undefined, avatarImageUrl: lane ? avatarImageUrl : undefined, creatingThread,
   } : null;
@@ -65,13 +82,14 @@ export function useAssistantFloat({ float, setFloat, lane, appearance, onDetails
     void bridge.update(float.token, { float: state, appearance } as any).catch(() => {});
   });
 
-  const current = {float, lane, onDetails, setFloat, threadContext, onFollowThreads, onActiveThread, onNewThread, call: state?.call};
+  const current = {float, lane, turn, state, onDetails, setFloat, threadContext, onFollowThreads, onActiveThread, onNewThread, call: state?.call};
   const live = useRef(current);
   live.current = current;
   useEffect(() => {
     if (!bridge) return;
     const offClosed = bridge.onClosed((token) => {
       if (token !== live.current.float?.token) return;
+      lastAttempt.current = null; edit.current = null;
       sent.current = ""; setError(""); setAlwaysOnTop(false);setVisible(false); live.current.setFloat(null);
     });
     const offAction = bridge.onAction((token, action: unknown) => {
@@ -92,17 +110,49 @@ export function useAssistantFloat({ float, setFloat, lane, appearance, onDetails
       const fail = (cause: unknown) => setError(String(cause instanceof Error ? cause.message : cause));
       setError("");
       switch (action.type) {
-        case "assistant-draft": setAssistantComposerField(key, "text", action.text); break;
+        case "assistant-draft": {
+          const composer = assistantComposerDraftFor(key)!;
+          const before = String(composer.fields.get("text") ?? "");
+          const revision = composer.textRevision;
+          setAssistantComposerField(key, "text", action.text);
+          edit.current = action.replyVersion === live.current.state?.replyVersion
+            ? editDraft(edit.current, live.current.turn, before, action.text, revision, composer.textRevision) : null;
+          break;
+        }
         case "assistant-send": {
           const {text, requestId} = action;
           setReceipt(null);
           const composer = assistantComposerDraftFor(key);
-          const revision = composer?.textRevision;
-          const submit = async () => {
+          const earlier = lastAttempt.current?.requestId === requestId ? lastAttempt.current : null;
+          const revision = earlier ? earlier.revision : composer?.textRevision;
+          const binding = JSON.stringify([token, key, float.ref, lane.routeHostId, lane.assistant?.hostId, lane.assistant?.id,
+            lane.assistant?.ownerTransfer?.attempt, action.replyVersion, text]);
+          const deliver = async () => {
             if (lane.queueMessage) await lane.queueMessage(text, undefined, undefined, requestId);
             else if (lane.shared?.blockedReason) throw new Error(lane.shared.blockedReason);
-            else if (!lane.offline && lane.sendRequest) await lane.sendRequest(text, requestId);
+            else if (!lane.offline && lane.send) await lane.send(text, undefined, requestId);
             else throw new Error("This assistant can't take messages right now.");
+          };
+          const submit = async () => {
+            const {state, turn} = live.current;
+            if (earlier) {
+              sent.current = "";
+              if (earlier.binding !== binding) throw new Error("That request belongs to a different message or conversation.");
+              if (earlier.delivery) return earlier.delivery;
+              const event = lane.assistant?.events?.find(item => item.requestId === requestId);
+              if (event?.source?.kind === "human" && event.source.text === text && !event.source.viewContext) return;
+              if (event || earlier.turn !== turn.key || earlier.revision !== composer?.textRevision)
+                throw new Error("I couldn’t confirm that reply. Check the conversation before sending it again.");
+            }
+            const value = String(composer?.fields.get("text") ?? "");
+            const problem = draftProblem(edit.current, live.current.turn, value, revision, text,
+              !!state && action.replyVersion === state.replyVersion && value.trim() === text);
+            if (problem) throw new Error(problem);
+            const attempt: FloatAttempt = {requestId, binding, revision, turn: turn.key};
+            lastAttempt.current = attempt;
+            attempt.delivery = deliver();
+            try { await attempt.delivery; }
+            catch (cause) { attempt.delivery = undefined; throw cause; }
           };
           void submit().then(() => {
             const current = composer?.fields.get("text");

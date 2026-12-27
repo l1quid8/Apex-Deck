@@ -10,7 +10,7 @@ import type { AssistantLook, AssistantProjectBinding } from "./assistantIdentity
 import type { ProjectMemoryApi } from "./projectMemory.ts";
 
 export type PersonalLegacyMarker = { sourceSha256: string; importedAtMs: number; originalId?: string; originalStatus?: string; verified: false };
-export type PersonalMessage = { id: string; role: "human" | "assistant" | "system"; kind: "chat" | "approval" | "result" | "update" | "progress" | "helper" | "notice" | "delegation_failed"; text: string; at: number; taskId?: string; eventId?: string; reactions?: string[]; legacy?: PersonalLegacyMarker; stepCount?: number; nextSteps?: string[]; /** Drawn as a card. Only the host sets it. */ card?: AlfredCard };
+export type PersonalMessage = { outside?: "screen" | "report" | null; id: string; role: "human" | "assistant" | "system"; kind: "chat" | "approval" | "result" | "update" | "progress" | "helper" | "notice" | "delegation_failed"; text: string; at: number; taskId?: string; eventId?: string; reactions?: string[]; legacy?: PersonalLegacyMarker; stepCount?: number; nextSteps?: string[]; /** Drawn as a card. Only the host sets it. */ card?: AlfredCard };
 /** Alfred's saved policy, home and cards, as the host sends them (crates/apex-host/src/alfred). */
 export type { AlfredAsk, AlfredAttention, AlfredPolicyPatch } from "./generated/protocol";
 type AlfredAskId = import("./generated/protocol").AlfredAsk;
@@ -89,7 +89,7 @@ export type HandoffSelection = "back" | "confirm" | "cancel" | { project: { proj
 export type HandoffSelectReceipt = { draft?: PendingHandoff | null; taskId?: string | null; taskRevision?: number | null; duplicate: boolean };
 export type HandoffOptions = { projects: { project: HandoffProjectRef; label: string }[]; threads: { id: string; title: string }[]; workers: { id: string; name: string }[] };
 export type ControlConfirmation = {assistantId:string;taskId:string;runId:string;questionId:string;questionRevision:number;controlRevision:number};
-export type PendingControlConfirmation = {eventId:string;action:"stop"|"continue";expectedTaskRevision:number;binding:ControlConfirmation;label:string};
+export type PendingControlConfirmation = {eventId:string;action:"stop"|"continue";expectedTaskRevision:number;binding:ControlConfirmation;label:string;questionText?:string};
 export type HandoffControlInput = { taskId: string; expectedTaskRevision: number; action: 'stop' | 'continue' | 'retry'; confirmation?: ControlConfirmation; questionId?: string; expectedQuestionRevision?: number };
 export type HandoffControlReceipt = { taskId: string; controlRevision: number; runId?: string | null; outcome: 'stopping' | 'stopped' | 'continued' | 'needs_you' | 'failed' | 'retried' | 'already_settled'; observedProgress?: string };
 export type HandoffQuestion = { questionId: string; questionRevision: number; runId: string; workerName: string; text: string; canContinue: boolean };
@@ -115,6 +115,10 @@ export type PersonalAssistantRecord = PersonalSettings & {
   /** Missing on older hosts; assignments do not create machine/folder grants. */
   projects?: AssistantProjectBinding[];
   counters?: { event: number; message: number };
+  chatReplyTarget?: import("./generated/protocol").ChatReplyTarget | null;
+  chatCancelTarget?: import("./generated/protocol").ChatReplyTarget | null;
+  chatReviewNeeded?: boolean;
+  chatPrompt?: {messageId: string; text: string; replaces: string[]} | null;
   messages: PersonalMessage[]; tasks: PersonalTask[];
   pendingHandoffs?: PendingHandoff[];
   handoffControlConfirmations?: PendingControlConfirmation[];
@@ -162,7 +166,7 @@ export type PersonalLane = {
   designRoute?: string;
   delivery?: import("./alfred/delivery").DeliveryControls;
   queueMessage?(text: string, design?: import("./designContext").CapturedDesign, batchIds?: string[], requestId?: string): Promise<void>;
-  send(text: string, design?: import("./designContext").CapturedDesign): Promise<void>;
+  send(text: string, design?: import("./designContext").CapturedDesign, requestId?: string): Promise<void>;
   readSteps?(eventId: string): Promise<import("./types").ReplySteps | null>;
   answerResponsibility?(messageId: string, text: string): Promise<void>;
   handoffSelect?(draft: PendingHandoff, selection: HandoffSelection): Promise<HandoffSelectReceipt>;
@@ -187,6 +191,8 @@ export type PersonalLane = {
   sendRequest?(text: string, requestId: string): Promise<{eventId: string}>;
   cancelReply?(eventId: string, expectedRequestId?: string): Promise<void>;
   taskControls?: boolean;
+  canAnswerWork?: boolean;
+  workQuestion?: NonNullable<PersonalAssistantRecord["chatPrompt"]> & { sourceText?: string };
   archiveAssistant?(expectedRevision: number): Promise<void>;
   react(messageId: string, emoji: string, enabled: boolean): Promise<void>;
   saveAttachment(name: string, bytes: Uint8Array): Promise<string>;

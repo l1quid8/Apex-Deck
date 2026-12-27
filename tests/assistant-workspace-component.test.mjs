@@ -183,10 +183,10 @@ test('legacy edits access stays explicit and is retained until the user chooses 
  input(h.render(),'Assistant access').props.onChange({target:{value:'ask'}});tree=h.render();assert.deepEqual(all(input(tree,'Assistant access'),n=>n.type==='option').map(text),['Ask first','Full access','Read only']);await submit(h);assert.equal(h.calls[1].profile.access,'ask');assert.equal(h.calls[1].projects[0].tools,'ask');
 });
 
-test('failed and interrupted delegated work stays visible in the session strip status',()=>{
- for(const [status,label] of [['failed','Failed · 1'],['interrupted','Failed · 1'],['needs_clarification','Waiting for you · 1']]){
+test('failed and interrupted delegated work does not add a queue to the chat header',()=>{
+ for(const status of ['failed','interrupted','needs_clarification']){
   const h=mount();const tree=h.workspace({lane:{name:'Null',hostName:'Mac',assistant:record,offline:false},section:'chat',onNavigate(){},chat:'chat',projects:'projects',editor:'editor',delegatedTasks:[{status}]});
-  assert.equal(text(find(tree,n=>n.props.className==='assistant-session-status')),label);
+ assert.equal(find(tree,n=>n.props.className==='assistant-session-status'),null);
  }
 });
 
@@ -224,10 +224,10 @@ test('late folder grant cannot update an unmounted draft or a different owner',a
 
 const headerLane=(over={})=>({name:'Apex Assistant',hostName:'Mac',offline:false,pause:async()=>{},assistant:{...record,name:'Apex Assistant',paused:false,profile:{...profile,backend:{kind:'open_ai_compatible',base_url:'x',model:'deepseek-v4.1-flash'},access:'ask'},projects:[{project:{hostId:'mac',workspaceId:'w',cwd:'/r'},tools:'ask'}],tasks:[],...over}});
 const header=(lane,extra={})=>mount().workspace({lane,section:'chat',onNavigate(){},chat:'chat',projects:'projects',editor:'editor',...extra});
-test('the session strip shows the name and the status word, not a runtime line',()=>{
+test('the session strip shows the name without a work state or runtime line',()=>{
  const tree=header(headerLane());
  assert.equal(text(find(tree,n=>n.props?.className==='assistant-session-name')),'Apex Assistant');
- assert.equal(text(find(tree,n=>n.props?.className==='assistant-session-status')),'Ready');
+ assert.equal(find(tree,n=>n.props?.className==='assistant-session-status'),null);
  assert.doesNotMatch(text(tree),/deepseek-v4\.1-flash|projects/);
 });
 test('offline chat identifies its machine outside the closed workspace menu and keeps the thread context',()=>{
@@ -243,22 +243,19 @@ test('there is no Chat/Work tab strip at all',()=>{
  assert.equal(find(header(headerLane()),n=>n.props?.role==='tablist'),null);
  assert.equal(find(header(headerLane()),n=>n.props?.role==='tab'),null);
 });
-test('status counts work that needs you and failed work',()=>{
+test('a waiting approval never changes the session strip',()=>{
  const tree=header(headerLane({tasks:[{id:'t',status:'needsYou',goal:'g',updatedAt:1}]}),{delegatedTasks:[{id:'d',status:'failed',originalRequest:'x',workers:[],updatedAtMs:1}]});
  const status=find(tree,n=>n.props?.className==='assistant-session-status');
- assert.equal(text(status),'Waiting for you · 1');assert.equal(status.props['data-state'],'needs_you');
+ assert.equal(status,null);assert.doesNotMatch(text(tree),/Waiting for you|Failed ·/);
 });
 test('menu holds Projects & access, Browser, Memory, Settings and Pause, with no runtime popover left',()=>{
- assert.deepEqual(all(header(headerLane()),n=>n.props?.role==='menuitem').map(text),['Apex AssistantReady','Projects & access','Browser','Memory','Settings','Pause']);
+ assert.deepEqual(all(header(headerLane()),n=>n.props?.role==='menuitem').map(text),['Apex Assistant','Projects & access','Browser','Memory','Settings','Pause']);
 });
-test('Alfred Home hosts open the new sections and retain the chat underneath',()=>{
- const lane={...headerLane(),home:async()=>({})}, backend={}, opened=[];
- const tree=header(lane,{backend,onNavigate:s=>opened.push(s)});
- const items=all(tree,n=>n.props?.role==='menuitem');
- assert.deepEqual(items.map(text),['Apex AssistantReady','Notifications','Watches and schedules','Recent actions','Browser','Memory','Settings','Pause']);
- for(const item of items.slice(1,4))item.props.onClick({currentTarget:{closest:()=>null}});
- assert.deepEqual(opened,['notices','scheduled','actions']);
- for(const section of opened){
+test('explicit Settings sections stay accessible without chat menu shortcuts',()=>{
+ const lane={...headerLane(),home:async()=>({})}, backend={};
+ const tree=header(lane,{backend});
+ assert.deepEqual(all(tree,n=>n.props?.role==='menuitem').map(text),['Apex Assistant','Browser','Memory','Settings','Pause']);
+ for(const section of ['notices','scheduled','actions']){
   const page=header(lane,{backend,section,previousSection:'settings'});
   const chat=find(page,n=>n.props?.className==='assistant-workspace-content');
   assert.equal(chat.props.hidden,true);

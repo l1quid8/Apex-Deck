@@ -261,7 +261,7 @@ async function scenario(url) {
     await run(() => document.querySelector('.ph-tabs [aria-label="Alfred"]').click());
     await wait(() => document.querySelector('.ph-alfred [aria-label="Message Alfred"]'));
     await checkFloatingTabs('Alfred');
-    await wait(() => window.stepReads > 0);
+    assert.equal(await run(() => window.stepReads ?? 0), 0);
     assert.equal(await run(() => !!document.querySelector('.work-steps-toggle')), false);
     assert.equal(await run(() => getComputedStyle(document.querySelector('.ph-alfred .apex-agent-all-composer')).paddingBottom), '2px', 'Alfred composer skips extra bottom safe-area padding above visible floating tabs');
     win.setContentSize(320, 700);
@@ -310,15 +310,8 @@ async function scenario(url) {
       document.documentElement.removeAttribute('data-keyboard');
       document.documentElement.style.removeProperty('--ph-height');
     });
-    // Memory lives in the avatar menu; the ☰ menu keeps only Tasks, Notifications and Scheduled.
-    await run(() => {
-      document.querySelector('.alfred-dot-header .apex-agent-more').open = true;
-    });
-    assert.deepEqual(await run(() => [...document.querySelectorAll('.alfred-dot-header .apex-agent-more [role="menuitem"]')].map(button => button.querySelector('span')?.textContent)), ['Tasks', 'Notifications', 'Scheduled']);
-    await run(() => {
-      document.querySelector('.alfred-dot-header .apex-agent-more').open = false;
-      document.querySelector('.alfred-avatar-trigger').click();
-    });
+    assert.equal(await run(() => Boolean(document.querySelector('.alfred-dot-header .apex-agent-more, .ph-tasks, .workspace-tasks, .alfred-dot-actions'))), false);
+    await run(() => document.querySelector('.alfred-avatar-trigger').click());
     await wait(() => document.querySelector('.alfred-avatar-menu:not([hidden])'));
     await run(() => [...document.querySelectorAll('.alfred-avatar-menu button')].find(button => button.textContent.endsWith('memory')).click());
     await wait(() => document.querySelector('dialog[open] [aria-label="Search notes"]'));
@@ -333,23 +326,10 @@ async function scenario(url) {
     await wait(() => !document.querySelector('dialog[open]'));
     assert.equal(await run(() => document.querySelector('[aria-label="Message Alfred"]').value), 'Keep this draft');
 
-    // ☰ → Tasks opens the one Tasks list across assistants; Back returns to Alfred with the unsent draft.
-    await run(() => {
-      const menu = document.querySelector('.alfred-dot-header .apex-agent-more');
-      menu.open = true;
-      [...menu.querySelectorAll('[role="menuitem"]')].find(button => button.querySelector('span')?.textContent === 'Tasks').click();
-    });
-    await wait(() => document.querySelector('.ph-head h1')?.textContent === 'Tasks');
-    assert.ok(await run(() => !!document.querySelector('.ph-tasks .workspace-tasks')), 'the shared phone Tasks list opens');
-    assert.deepEqual(await run(() => {
-      const title = document.querySelector('.ph-head h1');
-      document.querySelector('.ph-task-alfred .ph-ellipsis').textContent = 'Alfred Phase 2';
-      return [document.querySelector('.ph-head .ph-back').textContent, title.scrollWidth <= title.clientWidth];
-    }), ['Back', true]);
-    await run(() => document.querySelector('.ph-back[aria-label="Back to Alfred"]').click());
-    await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.ariaLabel === 'Alfred');
-    assert.equal(await run(() => document.querySelector('[aria-label="Message Alfred"]').value), 'Keep this draft');
-
+    await run(() => document.querySelector('.ph-tabs [aria-label^="More"]').click());
+    await wait(() => document.querySelector('.ph-more-tile'));
+    assert.equal(await run(() => [...document.querySelectorAll('.ph-more-tile strong')].some(title => title.textContent === 'Tasks')), false);
+    assert.equal(await run(() => !!document.querySelector('[aria-label*="Tasks are waiting"]')), false);
     await openFromMore('Agents');
     await wait(() => document.querySelector('.ph-assistant-row .ph-srow:not(:disabled)'));
     await run(() => document.querySelector('.ph-assistant-row .ph-srow').click());
@@ -359,12 +339,8 @@ async function scenario(url) {
     await wait(() => document.querySelector('.ph-head h1')?.textContent === 'Agents');
     assert.equal(await run(() => document.querySelector('.ph-tabs [aria-current="page"]')?.ariaLabel), 'More', 'More stays lit on screens it opens');
 
-    await openFromMore('Tasks');
-    await wait(() => document.querySelector('[aria-label="Open Alfred"]'));
-    assert.ok(await run(() => !!document.querySelector('.ph-back[aria-label="Back to More"]')), 'Tasks opened from More goes back to More');
-    await run(() => document.querySelector('[aria-label="Open Alfred"]').click());
+    await run(() => document.querySelector('.ph-tabs [aria-label="Alfred"]').click());
     await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.ariaLabel === 'Alfred');
-
     await openFromMore('Library');
     await wait(() => document.querySelector('.ph-head h1')?.textContent === 'Library');
     await run(() => window.openAssistantNotification('maya'));
@@ -429,10 +405,10 @@ async function scenario(url) {
       const trigger = document.querySelector('.alfred-avatar-trigger');
       const machine = document.getElementById(trigger.getAttribute('aria-describedby'));
       const label = machine?.getBoundingClientRect();
-      const menu = document.querySelector('.alfred-dot-header summary').getBoundingClientRect();
+      const header = document.querySelector('.alfred-dot-header').getBoundingClientRect();
       const call = document.querySelector('.alfred-dot-call').getBoundingClientRect();
       return { machine: machine?.textContent, visible: !!label && label.width > 0 && machine.scrollWidth <= machine.clientWidth,
-        fits: trigger.getBoundingClientRect().left >= menu.right && trigger.getBoundingClientRect().right <= call.left };
+        fits: trigger.getBoundingClientRect().left >= header.left && trigger.getBoundingClientRect().right <= call.left };
     }), { machine:'Test Mac', visible:true, fits:true }, 'multi-machine chats name the selected host before sending');
     await openAvatar();
     assert.equal(await run(() => document.querySelector('.alfred-avatar-menu').innerText.includes('Backup Server')), false);
@@ -658,7 +634,7 @@ async function scenario(url) {
   }
 }
 
-test('the phone Alfred tab owns its conversation and opens from Agents and Tasks', { timeout: 120000 }, async () => {
+test('the phone Alfred tab opens from Agents, keeps drafts and leaves work in the conversation', { timeout: 120000 }, async () => {
   const temp = await mkdtemp(path.join(os.tmpdir(), 'phone-alfred-tab-'));
   const server = await createServer({
     cacheDir: path.join(temp, 'vite-cache'), server: { port: 0 }, logLevel: 'error',
