@@ -43,7 +43,7 @@ pub const PROTOCOL: u64 = 1;
 /// runtime where the platform supports local voice (see `OPTIONAL_CAPABILITIES`).
 pub const CAPABILITIES: &[&str] = &["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "alfred_home_v1", "alfred_delivery_v1", "alfred_reply_stop_v1", "alfred_worker_health_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "auto_compact_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "auto_resets_v1", "finance_v1", "skills_v1", "alfred_machine_v2", "alfred_selection_v1", "alfred_task_controls_v1", "alfred_chat_work_v1", "alfred_remote_projects_v1"];
 /// Capabilities a daemon lists only when it has them.
-pub const OPTIONAL_CAPABILITIES: &[&str] = &["voice_server_v1", "maintenance_v1", "phone_thread_git_v1", "alfred_owner_transfer_v1", "alfred_paired_setup_v1", "deck_viewer_v1"];
+pub const OPTIONAL_CAPABILITIES: &[&str] = &["voice_server_v1", "maintenance_v1", "phone_thread_git_v1", "alfred_owner_transfer_v1", "alfred_return_preview_v1", "alfred_paired_setup_v1", "deck_viewer_v1"];
 
 /// The answer to `hello`. `apex-protocol-schema` prints its schema and
 /// `scripts/gen-protocol-types.mjs` gives the clients the matching type.
@@ -552,7 +552,7 @@ where
         Trust::Device(id) => daemon.host.owner_transfer_admitted(Some(id)),
         Trust::Token => false,
     };
-    if move_allowed { capabilities.push("alfred_owner_transfer_v1"); }
+    if move_allowed { capabilities.extend(["alfred_owner_transfer_v1", "alfred_return_preview_v1"]); }
     if daemon.voice.status().supported { capabilities.push("voice_server_v1"); }
     if cfg!(target_os = "linux") { capabilities.push("maintenance_v1"); }
     // A device also learns what it may do now (so the phone can hide what
@@ -2036,6 +2036,7 @@ mod tests {
         let capabilities = welcome["ok"]["capabilities"].as_array().unwrap();
         assert!(capabilities.contains(&json!("alfred_paired_setup_v1")));
         assert!(!capabilities.contains(&json!("alfred_owner_transfer_v1")));
+        assert!(!capabilities.contains(&json!("alfred_return_preview_v1")));
         for expected in ["", "other-machine"] {
             let mut stale = create.clone();
             stale["args"]["expectedHostId"] = json!(expected);

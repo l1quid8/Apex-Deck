@@ -25,6 +25,8 @@ export function daemonTransport(client: Pick<DaemonClient, "call" | "on"> & Part
     call: (...request) => {
       const [cmd] = request;
       const args: Record<string, unknown> | undefined = request[1];
+      if (cmd === "personal_transfer" && client.hasCapability?.("alfred_return_preview_v1") !== true)
+        throw new RequestNotSent("Update both machines to verify the return copy before stopping Alfred.");
       if ((cmd === "personal_transfer" || cmd === "personal_create") && args?.expectedHostId !== undefined &&
           (!args.expectedHostId || client.hasCapability?.("alfred_paired_setup_v1") !== true ||
            client.hasCapability?.(cmd === "personal_transfer" ? "alfred_owner_transfer_v1" : "assistant_workspace_v4") !== true))

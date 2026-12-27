@@ -277,13 +277,22 @@ pub(super) fn verify(files: &[Blob]) -> Result<()> {
     Ok(())
 }
 
-fn save(dir: &Dir, name: &str, bytes: &[u8]) -> Result<()> {
-    if let Ok(old) = read(dir, name) {
-        return if old == bytes {
-            Ok(())
-        } else {
-            Err(CHANGED.into())
-        };
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Install {
+    Validate,
+    CheckReturn,
+    Publish,
+}
+
+fn save(dir: &Dir, name: &str, bytes: &[u8], mode: Install) -> Result<()> {
+    match dir.symlink_metadata(name) {
+        Ok(_) if read(dir, name)? == bytes => return Ok(()),
+        Ok(_) => return Err(
+            "A different file already exists at the destination. Resolve the conflict and retry."
+                .into(),
+        ),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(_) => return Err(UNAVAILABLE.into()),
     }
     let mut random = [0; 16];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random)
@@ -295,13 +304,22 @@ fn save(dir: &Dir, name: &str, bytes: &[u8]) -> Result<()> {
         .create_new(true)
         .follow(FollowSymlinks::No);
     let mut file = dir.open_with(&temp, &options).map_err(|_| UNAVAILABLE)?;
-    let result = file
-        .write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .and_then(|()| dir.hard_link(&temp, dir, name));
+    let result = (|| {
+        if mode == Install::CheckReturn {
+            let probe = format!("{temp}.probe");
+            dir.hard_link(&temp, dir, &probe)?;
+            dir.remove_file(&probe)?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        if mode == Install::Publish {
+            dir.hard_link(&temp, dir, name)?;
+        }
+        std::io::Result::Ok(())
+    })();
     drop(file);
     dir.remove_file(&temp).map_err(|_| UNAVAILABLE)?;
-    if result.is_err() || read(dir, name)? != bytes {
+    if result.is_err() || (mode == Install::Publish && read(dir, name)? != bytes) {
         return Err(
             "The imported file could not be verified. The new copy remains inactive.".into(),
         );
@@ -324,7 +342,7 @@ pub(super) fn install(
     a: &mut PersonalAssistant,
     attempt: &str,
     files: &[Blob],
-    publish: bool,
+    mode: Install,
 ) -> Result<Vec<Receipt>> {
     verify(files)?;
     let mut receipts = vec![];
@@ -356,9 +374,9 @@ pub(super) fn install(
             };
             link(text, asset.line, &marker)?;
         }
-        if publish {
+        if mode != Install::Validate {
             let dir = directory(host, &a.id, true)?;
-            save(&dir, &name, &bytes)?;
+            save(&dir, &name, &bytes, mode)?;
         }
         receipts.push(Receipt {
             attempt: attempt.into(),

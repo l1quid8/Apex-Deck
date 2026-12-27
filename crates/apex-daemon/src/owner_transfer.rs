@@ -31,14 +31,73 @@ impl Identity for Peer {
     }
 }
 
-pub(crate) fn configure(host: &Host, data: &Path, host_id: &str) {
-    let Ok(value) = std::env::var("APEX_ALFRED_TRANSFER_ROUTE") else {
-        return;
+#[cfg(any(target_os = "macos", windows))]
+fn managed_route() -> Result<Option<Vec<u8>>, ()> {
+    #[cfg(target_os = "macos")]
+    let root = Path::new(apex_provenance::ROOT);
+    #[cfg(windows)]
+    let root = apex_provenance::windows::root().map_err(|_| ())?;
+    read_policy(&root.join("alfred-transfer.json"))
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn read_policy(path: &Path) -> Result<Option<Vec<u8>>, ()> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(meta) if meta.is_file() => apex_provenance::io::root_file_limit(path, 16 * 1024)
+            .map(Some)
+            .map_err(|_| ()),
+        _ => Err(()),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn managed_route() -> Result<Option<Vec<u8>>, ()> {
+    Ok(None)
+}
+
+fn environment_allowed() -> bool {
+    #[cfg(feature = "test-support")]
+    if crate::test_support::assumed() {
+        return true;
+    }
+    #[cfg(all(debug_assertions, feature = "dev-hmr"))]
+    if crate::dev_hmr::enabled() {
+        return true;
+    }
+    cfg!(target_os = "linux")
+}
+
+fn route_config(
+    allow_environment: bool,
+    policy: Result<Option<Vec<u8>>, ()>,
+    environment: Option<std::ffi::OsString>,
+) -> Result<Option<Route>, ()> {
+    let bytes = match (policy?, environment) {
+        (None, None) => return Ok(None),
+        (Some(_), Some(_)) => return Err(()),
+        (Some(bytes), None) => bytes,
+        (None, Some(raw)) if allow_environment => raw.into_string().map_err(|_| ())?.into_bytes(),
+        (None, Some(_)) => return Err(()),
     };
-    let route = serde_json::from_str::<Route>(&value).ok();
-    if route.is_none_or(|route| enable(host, data, host_id, route).is_err()) {
+    serde_json::from_slice(&bytes).map(Some).map_err(|_| ())
+}
+
+pub(crate) fn configure(host: &Host, data: &Path, host_id: &str) {
+    let configured = route_config(
+        environment_allowed(),
+        managed_route(),
+        std::env::var_os("APEX_ALFRED_TRANSFER_ROUTE"),
+    );
+    if configured
+        .and_then(|route| match route {
+            None => Ok(()),
+            Some(route) => enable(host, data, host_id, route),
+        })
+        .is_err()
+    {
         tracing::warn!(
-            "Alfred moves disabled. Check the configured machines and their existing paired identities."
+            "Alfred moves disabled. Check the single administrator setting and both paired identities."
         );
     }
 }
@@ -95,6 +154,49 @@ fn enable(host: &Host, data: &Path, host_id: &str, route: Route) -> Result<(), (
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_one_valid_operator_setting_can_offer_a_route() {
+        let json = serde_json::json!({
+            "sourceHostId": "source", "destinationHostId": "target",
+            "sourceEndpointId": "source-key", "destinationEndpointId": "destination-key",
+            "sourceAssistantId": "first", "profileAssistantId": "second",
+            "clientEndpointId": "desktop"
+        })
+        .to_string();
+        let managed = || Ok(Some(json.as_bytes().to_vec()));
+        let environment = || Some(json.clone().into());
+        assert!(route_config(false, Ok(None), None).unwrap().is_none());
+        assert!(
+            route_config(false, managed(), None).unwrap()
+                == route_config(true, Ok(None), environment()).unwrap()
+        );
+        assert!(route_config(false, Ok(None), environment()).is_err());
+        assert!(route_config(true, Err(()), environment()).is_err());
+        assert!(route_config(true, managed(), environment()).is_err());
+        assert!(route_config(false, Ok(Some(b"{}".to_vec())), None).is_err());
+        assert!(route_config(true, Ok(None), Some("{".into())).is_err());
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn user_writable_settings_do_not_enable_installed_desktop_moves() {
+        let dir =
+            std::env::temp_dir().join(format!("apex-transfer-{}", SecretKey::generate().public()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("alfred-transfer.json");
+        assert!(read_policy(&path).unwrap().is_none());
+        std::fs::write(&path, b"{}").unwrap();
+        assert!(read_policy(&path).is_err());
+        assert!(read_policy(&dir).is_err());
+        #[cfg(unix)]
+        {
+            let alias = dir.join("linked");
+            std::os::unix::fs::symlink(&path, &alias).unwrap();
+            assert!(read_policy(&alias).is_err());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn receipt_is_bound_to_the_existing_endpoint_and_identical_bytes() {

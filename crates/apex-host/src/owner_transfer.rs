@@ -68,7 +68,7 @@ pub struct Proof {
     pub part: Option<String>,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 #[schemars(rename = "AlfredTransferPhase")]
 pub enum Phase {
@@ -147,7 +147,19 @@ pub enum Request {
         confirm_provider: bool,
         confirm_new_access: bool,
     },
+    PrepareReturn {
+        approval: Approval,
+        files: Vec<Asset>,
+        #[serde(default)]
+        index: Option<usize>,
+    },
+    CheckReturn {
+        approval: Approval,
+        preview: Proof,
+    },
     Release {
+        #[serde(default)]
+        accepted_return: Option<String>,
         #[serde(default)]
         files: Vec<Asset>,
         approval: Approval,
@@ -196,6 +208,8 @@ pub struct Report {
     pub blocker: Option<String>,
     pub proof: Option<Proof>,
     pub ready: Option<Proof>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accepted_return: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -233,7 +247,16 @@ struct Claim {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReturnAttempt {
+    generation: u64,
+    selection: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Checkpoint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    returning: Option<ReturnAttempt>,
     plan: Plan,
     phase: Phase,
     revision: u64,
@@ -242,6 +265,24 @@ struct Checkpoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     staged: Option<snapshot::Copy>,
     files: Vec<files::Blob>,
+}
+
+impl Checkpoint {
+    fn verify_stage(&self) -> Result<()> {
+        let copy = self.staged.as_ref().ok_or(INVALID)?;
+        if digest(copy)? != self.plan.digest
+            || copy.summary() != self.plan.summary
+            || !self
+                .plan
+                .assets
+                .iter()
+                .eq(self.files.iter().map(|f| &f.asset))
+        {
+            return Err(INVALID.into());
+        }
+        copy.verify()?;
+        files::verify(&self.files)
+    }
 }
 
 fn digest(value: &impl Serialize) -> Result<String> {
@@ -282,11 +323,12 @@ fn install(
     a: &mut PersonalAssistant,
     plan: &Plan,
     files: &[files::Blob],
+    mode: files::Install,
 ) -> Result<()> {
     let mut history = receipts(a)?;
     history
         .files
-        .extend(files::install(host, a, &plan.attempt, files, true)?);
+        .extend(files::install(host, a, &plan.attempt, files, mode)?);
     save_receipts(a, &history)
 }
 
@@ -452,12 +494,14 @@ impl Host {
         )?;
         let route = &authority.route;
         let _admin = match &request {
-            Request::Freeze { .. } | Request::Release { .. } => Some(
-                self.personal_admin
-                    .admission
-                    .try_lock()
-                    .map_err(|_| "Wait for the current action or undo to finish.")?,
-            ),
+            Request::Freeze { .. } | Request::Release { .. } | Request::PrepareReturn { .. } => {
+                Some(
+                    self.personal_admin
+                        .admission
+                        .try_lock()
+                        .map_err(|_| "Wait for the current action or undo to finish.")?,
+                )
+            }
             _ => None,
         };
         let _guard = personal::authority_guard();
@@ -480,7 +524,15 @@ impl Host {
             Request::ReadPiece { index, .. } => Some(*index),
             _ => None,
         };
-        let status = self.report(&doc, authority, state, requested)?;
+        let mut status = self.report(
+            &doc,
+            authority,
+            state,
+            pieces::Page {
+                index: requested,
+                ..Default::default()
+            },
+        )?;
         let approval = match &request {
             Request::Inspect => return Ok(status),
             Request::ReadPiece { approval, .. }
@@ -492,6 +544,8 @@ impl Host {
             | Request::Discard { approval }
             | Request::Freeze { approval, .. }
             | Request::Activate { approval, .. }
+            | Request::PrepareReturn { approval, .. }
+            | Request::CheckReturn { approval, .. }
             | Request::Release { approval, .. }
             | Request::Restore { approval, .. } => approval,
         };
@@ -499,6 +553,60 @@ impl Host {
             return Err(CHANGED.into());
         }
         let phase = approval.phase;
+        let mut output = pieces::Page::default();
+        let mut release_receipt = None;
+        let mut replacing_inbox = None;
+        let mut checking = None;
+        match &request {
+            Request::PrepareReturn { files, index, .. } if !source && phase == Phase::Active => {
+                let entry = &mut records[initial.ok_or(CHANGED)?];
+                let selection = digest(&(approval, files))?;
+                if entry
+                    .returning
+                    .as_ref()
+                    .is_none_or(|saved| saved.selection != selection)
+                {
+                    if index.is_some() {
+                        return Err(CHANGED.into());
+                    }
+                    let generation =
+                        next(entry.returning.as_ref().map_or(0, |saved| saved.generation))?;
+                    entry.returning = Some(ReturnAttempt {
+                        generation,
+                        selection,
+                    });
+                    doc.extra.insert(
+                        KEY.into(),
+                        serde_json::to_value(&records).map_err(|_| INVALID)?,
+                    );
+                    pieces::document_size(&doc)?;
+                    self.store().save_personal(&doc)?;
+                }
+                output.preview = true;
+                output.index = *index;
+            }
+            Request::PrepareReturn { .. } => return Err(CHANGED.into()),
+            Request::Release {
+                files,
+                accepted_return,
+                ..
+            } if phase == Phase::Active => {
+                let selection = digest(&(approval, files))?;
+                if state
+                    .and_then(|entry| entry.returning.as_ref())
+                    .is_none_or(|saved| saved.selection != selection)
+                {
+                    return Err("Verify this return on the original computer first.".into());
+                }
+                release_receipt = Some(accepted_return.clone());
+            }
+            Request::CheckReturn { preview, .. } if source && phase == Phase::Frozen => {
+                checking = Some((preview.body.clone(), pieces::framed_document_size(&doc)?));
+            }
+            Request::CheckReturn { .. } => return Err(CHANGED.into()),
+            _ => {}
+        }
+        let state = initial.map(|index| &records[index]);
         let mut changed = None;
         let mut append = false;
         let checkpoint = match request {
@@ -515,13 +623,14 @@ impl Host {
                     None
                 };
                 authority.receive(&mut doc, &proof, index, expected)?;
+                pieces::document_size(&doc)?;
                 self.store().save_personal(&doc)?;
-                return self.report(&doc, authority, state, None);
+                return self.report(&doc, authority, state, pieces::Page::default());
             }
-            Request::ClearPieces { .. } => {
+            Request::ClearPieces { .. } if !source => {
                 doc.extra.remove(pieces::INBOX);
                 self.store().save_personal(&doc)?;
-                return self.report(&doc, authority, state, None);
+                return self.report(&doc, authority, state, pieces::Page::default());
             }
             Request::ReviewSchedule {
                 schedule,
@@ -567,6 +676,7 @@ impl Host {
                 append = true;
                 Checkpoint {
                     phase: Phase::Offered,
+                    returning: None,
                     revision: a.revision,
                     digest: plan.digest.clone(),
                     plan,
@@ -598,11 +708,18 @@ impl Host {
                     return Err(INVALID.into());
                 }
                 let mut candidate = copy.candidate(&plan, check_provider(&doc, &plan)?.clone())?;
-                files::install(self, &mut candidate, &plan.attempt, &claim.files, false)?;
+                files::install(
+                    self,
+                    &mut candidate,
+                    &plan.attempt,
+                    &claim.files,
+                    files::Install::Validate,
+                )?;
                 doc.extra.remove(pieces::INBOX);
                 append = true;
                 Checkpoint {
                     phase: Phase::Staged,
+                    returning: None,
                     revision: 0,
                     digest: plan.digest.clone(),
                     plan,
@@ -656,21 +773,18 @@ impl Host {
                 {
                     return Err(CHANGED.into());
                 }
+                if let Some(reason) = status.blocker {
+                    return Err(reason);
+                }
                 let copy = entry.staged.as_ref().ok_or(INVALID)?;
-                if digest(copy)? != plan.digest || copy.summary() != plan.summary {
-                    return Err(INVALID.into());
-                }
                 let mut candidate = copy.candidate(plan, check_provider(&doc, plan)?.clone())?;
-                if plan.assets
-                    != entry
-                        .files
-                        .iter()
-                        .map(|file| file.asset.clone())
-                        .collect::<Vec<_>>()
-                {
-                    return Err(INVALID.into());
-                }
-                install(self, &mut candidate, plan, &entry.files)?;
+                install(
+                    self,
+                    &mut candidate,
+                    plan,
+                    &entry.files,
+                    files::Install::Publish,
+                )?;
                 changed = Some((candidate.id.clone(), candidate.revision));
                 let mut entry = records.remove(initial.ok_or(CHANGED)?);
                 entry.files.clear();
@@ -680,7 +794,8 @@ impl Host {
                 doc.assistants.push(candidate);
                 entry
             }
-            Request::Release {
+            Request::PrepareReturn { files, .. }
+            | Request::Release {
                 files,
                 confirm_read_only: true,
                 ..
@@ -701,12 +816,24 @@ impl Host {
                 entry.staged = None;
                 entry
             }
-            Request::Restore {
+            Request::CheckReturn {
+                preview: released, ..
+            }
+            | Request::Restore {
                 released,
                 confirm_restore: true,
                 ..
             } if source && phase == Phase::Frozen => {
-                let claim = authority.check(&doc, released, Phase::Released)?;
+                let claim = if checking.is_some() {
+                    authority.check_preview(&doc, released)?
+                } else {
+                    let uses_inbox = released.count > 0;
+                    let claim = authority.check(&doc, released, Phase::Released)?;
+                    if uses_inbox {
+                        replacing_inbox = Some(pieces::framed_document_size(&doc)?);
+                    }
+                    claim
+                };
                 let mut entry = records.remove(initial.ok_or(CHANGED)?);
                 if entry.plan != claim.plan {
                     return Err(MISMATCH.into());
@@ -729,7 +856,12 @@ impl Host {
                     _ => return Err(INVALID.into()),
                 }
                 a.archived_at = None;
-                install(self, a, &entry.plan, &claim.files)?;
+                let mode = if checking.is_some() {
+                    files::Install::CheckReturn
+                } else {
+                    files::Install::Publish
+                };
+                install(self, a, &entry.plan, &claim.files, mode)?;
                 a.paused = entry.paused || claim.paused;
                 a.revision = next(a.revision)?;
                 changed = Some((a.id.clone(), a.revision));
@@ -755,7 +887,19 @@ impl Host {
         {
             return Err(CHANGED.into());
         }
-        let report = self.report(&doc, authority, Some(&checkpoint), None)?;
+        if let Some((manifest, reserved)) = checking {
+            records.push(checkpoint);
+            doc.extra.insert(
+                KEY.into(),
+                serde_json::to_value(records).map_err(|_| INVALID)?,
+            );
+            if pieces::check_commit(&doc, Some(reserved))? > reserved {
+                return Err("The return would outgrow its reserved space. Keep Alfred on its current machine.".into());
+            }
+            status.accepted_return = Some(authority.accept_return(&manifest));
+            return Ok(status);
+        }
+        let report = self.report(&doc, authority, Some(&checkpoint), output)?;
         if report.proof.is_none()
             && matches!(
                 checkpoint.phase,
@@ -764,11 +908,20 @@ impl Host {
         {
             return Err(report.blocker.unwrap_or_else(|| INVALID.into()));
         }
+        if let Some(receipt) = release_receipt {
+            authority
+                .require_acceptance(report.proof.as_ref().ok_or(INVALID)?, receipt.as_deref())?;
+        }
         records.push(checkpoint);
         doc.extra.insert(
             KEY.into(),
             serde_json::to_value(records).map_err(|_| INVALID)?,
         );
+        pieces::check_commit(&doc, replacing_inbox)?;
+        if output.preview {
+            status.proof = report.proof;
+            return Ok(status);
+        }
         self.store().save_personal(&doc)?;
         if let Some((id, revision)) = changed {
             self.emit_personal_changed(&id, revision);
@@ -782,7 +935,7 @@ impl Host {
         doc: &PersonalDocument,
         authority: &Authority,
         entry: Option<&Checkpoint>,
-        requested: Option<usize>,
+        mut page: pieces::Page,
     ) -> Result<Report> {
         let route = &authority.route;
         let phase = entry.map_or(Phase::Ready, |e| e.phase);
@@ -825,6 +978,7 @@ impl Host {
             blocker: None,
             proof: None,
             ready: None,
+            accepted_return: None,
         };
         let mut send = None;
         if !source && matches!(phase, Phase::Ready | Phase::Released | Phase::Staged) {
@@ -862,7 +1016,7 @@ impl Host {
                                 files: vec![],
                                 paused: false,
                             },
-                            None,
+                            pieces::Page::default(),
                         )?);
                     }
                 }
@@ -931,26 +1085,21 @@ impl Host {
         }
         if let Some(entry) = entry {
             if phase == Phase::Staged {
-                let copy = entry.staged.as_ref().ok_or(INVALID)?;
-                if digest(copy)? != entry.plan.digest || copy.summary() != entry.plan.summary {
-                    return Err(INVALID.into());
+                if let Err(reason) = entry.verify_stage() {
+                    report.blocker = Some(reason);
+                } else {
+                    report.verified_files = entry.files.len();
                 }
-                copy.verify()?;
-                files::verify(&entry.files)?;
-                if entry.plan.assets
-                    != entry
-                        .files
-                        .iter()
-                        .map(|f| f.asset.clone())
-                        .collect::<Vec<_>>()
-                {
-                    return Err(INVALID.into());
+                if report.blocker.is_some() {
+                    return Ok(report);
                 }
-                report.verified_files = entry.files.len();
             }
             if matches!(phase, Phase::Frozen | Phase::Staged | Phase::Released)
                 || (phase == Phase::Offered && send.is_some())
             {
+                if phase == Phase::Released {
+                    page.generation = entry.returning.as_ref().map_or(0, |saved| saved.generation);
+                }
                 report.proof = Some(authority.sign(
                     Claim {
                         plan: entry.plan.clone(),
@@ -965,7 +1114,7 @@ impl Host {
                             vec![]
                         },
                     },
-                    requested,
+                    page,
                 )?);
             }
         }

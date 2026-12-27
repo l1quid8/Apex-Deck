@@ -129,7 +129,7 @@ test('task responses, moves and setup require the live full pairing, verified ho
   const { needsAttestation } = await import('../desktop/provenance.mjs');
   const { verifiedLink, checkWelcome, usesPairedAlfred } = await import('../desktop/hostIdentity.mjs');
   const remote = { id: 'home', transport: 'paired', tier: 'full', hostEndpointId: 'peer-1', daemonHostId: 'host' };
-  const welcome = { protocol: 1, host_id: 'host', capabilities: ['alfred_task_controls_v1','alfred_reply_stop_v1','alfred_chat_work_v1','alfred_owner_transfer_v1','assistant_workspace_v4','alfred_paired_setup_v1'], access: { tier: 'full' } };
+  const welcome = { protocol: 1, host_id: 'host', capabilities: ['alfred_task_controls_v1','alfred_reply_stop_v1','alfred_chat_work_v1','alfred_owner_transfer_v1','alfred_return_preview_v1','assistant_workspace_v4','alfred_paired_setup_v1'], access: { tier: 'full' } };
   const create = { id: 6, cmd: 'personal_create', args: { expectedHostId: 'host', workspaceVersion: 4, name: 'Alfred' } };
   const inspect = { id: 7, cmd: 'personal_transfer', args: { expectedHostId: 'host', request: { step: 'inspect' } } };
   const stage = (extra = {}) => ({ ...inspect, id: 8, args: { ...inspect.args, request: { step: 'stage', approval: {
@@ -172,7 +172,7 @@ test('task responses, moves and setup require the live full pairing, verified ho
     assert.equal(trySend(gen,chat), false);
     for (const frame of setup) assert.equal(trySend(gen,frame), false);
   }
-  for (const [missing, frames] of [['alfred_paired_setup_v1', setup], ['assistant_workspace_v4', [create]], ['alfred_owner_transfer_v1', [inspect, stage()]]]) {
+  for (const [missing, frames] of [['alfred_paired_setup_v1', setup], ['assistant_workspace_v4', [create]], ['alfred_owner_transfer_v1', [inspect, stage()]], ['alfred_return_preview_v1', [inspect, stage()]]]) {
     const gen = await connect();
     handshake({ ...welcome, capabilities: welcome.capabilities.filter(name => name !== missing) });
     for (const frame of frames) assert.equal(trySend(gen, frame), false);

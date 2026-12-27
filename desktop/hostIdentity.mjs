@@ -75,6 +75,7 @@ export async function verifiedLink({ open, handlers, accept, remote }) {
       if (frame.cmd === 'personal_create' || frame.cmd === 'personal_transfer') {
         if (!pairedCapabilities.has('alfred_paired_setup_v1')) return false;
         if (frame.cmd === 'personal_create' && frame.args.workspaceVersion !== 4) return false;
+        if (frame.cmd === 'personal_transfer' && !pairedCapabilities.has('alfred_return_preview_v1')) return false;
         if (frame.cmd === 'personal_transfer' && frame.args.request?.step !== 'inspect') {
           const route = frame.args.request?.approval?.route;
           if (route?.destinationHostId !== pairedId || route.destinationEndpointId !== endpoint) return false;

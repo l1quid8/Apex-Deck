@@ -167,16 +167,73 @@ impl Pair {
             },
         )
     }
-    fn release(&self) -> Report {
+    fn receive_preview(&self, files: &[Asset]) -> Proof {
+        let source = self.inspect(Role::Source);
+        let target = self.inspect(Role::Destination);
+        let read = |index| {
+            self.run(
+                Role::Destination,
+                Request::PrepareReturn {
+                    approval: target.approval.clone(),
+                    files: files.to_vec(),
+                    index,
+                },
+            )
+            .proof
+            .unwrap()
+        };
+        let preview = read(None);
+        assert!(preview.count > 0);
+        let skip = if source.received_batch.as_ref() == Some(&preview.body) {
+            source.received
+        } else {
+            0
+        };
+        for index in skip..preview.count {
+            let proof = read(Some(index));
+            assert_eq!(proof.body, preview.body);
+            let request = Request::AcceptPiece {
+                approval: source.approval.clone(),
+                proof,
+                index,
+            };
+            let command = json!({"cmd":"personal_transfer", "args":{"request":request}});
+            let issue = json!({"op":"issue","dataDir":self.home.path(),"command":command});
+            let payload = json!({"receipt":{"key":"0".repeat(64),"dataDir":self.home.path(),"command":command}}).to_string();
+            let receipt = json!({"payload":payload,"signature":"0".repeat(88)});
+            for frame in [
+                issue,
+                receipt.clone(),
+                json!({"cmd":"provenance_execute","args":{"receipt":receipt}}),
+            ] {
+                assert!(frame.to_string().len() < 1024 * 1024 - 64 * 1024);
+            }
+            assert_eq!(self.run(Role::Source, request).received, index + 1);
+        }
+        preview
+    }
+    fn check_return(&self, preview: Proof) -> String {
+        let approval = self.inspect(Role::Source).approval;
+        self.run(Role::Source, Request::CheckReturn { approval, preview })
+            .accepted_return
+            .unwrap()
+    }
+    fn release_files(&self, files: Vec<Asset>) -> Report {
         let approval = self.inspect(Role::Destination).approval;
+        let accepted_return = (approval.phase == Phase::Active)
+            .then(|| self.check_return(self.receive_preview(&files)));
         self.run(
             Role::Destination,
             Request::Release {
-                files: vec![],
+                files,
                 approval,
+                accepted_return,
                 confirm_read_only: true,
             },
         )
+    }
+    fn release(&self) -> Report {
+        self.release_files(vec![])
     }
     fn restore(&self) -> Report {
         let released = self.inspect(Role::Destination).proof.unwrap();
@@ -541,7 +598,10 @@ async fn local_only_undrained_and_changed_records_fail_closed_and_can_be_retried
     pair.remote()
         .personal_memory_add(ID, "template changed")
         .unwrap();
-    let approval = pair.inspect(Role::Destination).approval;
+    let blocked = pair.inspect(Role::Destination);
+    assert!(blocked.blocker.is_some());
+    assert!(blocked.proof.is_none());
+    let approval = blocked.approval;
     assert!(pair
         .remote()
         .personal_transfer(Request::Activate {
@@ -598,6 +658,7 @@ async fn attached_paths_and_design_payloads_never_enter_the_staged_copy() {
     assert!(pending
         .personal_transfer(Request::Release {
             files: vec![],
+            accepted_return: None,
             approval: status.approval,
             confirm_read_only: true
         })
@@ -793,11 +854,38 @@ async fn only_selected_managed_files_survive_interruption_readback_and_return() 
     );
     let prepared = pair.inspect(Role::Destination);
     assert_eq!(prepared.assets.len(), 1);
+    let preview = pair.receive_preview(&prepared.assets);
+    let dest = host
+        .attachment_dir(ID)
+        .unwrap()
+        .join(format!("alfred-{}.txt", prepared.assets[0].sha256));
+    std::fs::write(&dest, b"keep this").unwrap();
+    let failure = host.personal_transfer(Request::CheckReturn {
+        approval: pair.inspect(Role::Source).approval,
+        preview: preview.clone(),
+    });
+    assert!(failure.is_err());
+    assert_eq!(std::fs::read(&dest).unwrap(), b"keep this");
+    assert_eq!(
+        pair.inspect(Role::Destination).approval.phase,
+        Phase::Active
+    );
+    std::fs::remove_file(&dest).unwrap();
+    let accepted_return = Some(pair.check_return(preview));
+    assert!(!dest.exists());
+    assert!(std::fs::read_dir(dest.parent().unwrap())
+        .unwrap()
+        .all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".alfred-")));
     let released = pair.run(
         Role::Destination,
         Request::Release {
             approval: prepared.approval,
             files: prepared.assets,
+            accepted_return,
             confirm_read_only: true,
         },
     );
@@ -899,12 +987,276 @@ async fn resume_verified_chunks_both_ways_and_never_unpause_a_paused_owner() {
         })
         .unwrap();
     chat(&remote, &target, "more", &"b".repeat(4000));
-    pair.release();
-    relay(&pair, Role::Destination, Role::Source);
+    let released = pair.release().proof.unwrap();
+    assert!(released.count > 1);
+    let frozen = pair.inspect(Role::Source);
+    assert_eq!(frozen.received, released.count);
+    assert_eq!(frozen.received_batch, Some(released.body));
     assert_eq!(pair.restore().received, 0);
     let returned = source.personal_get(ID).unwrap();
     assert!(returned.paused);
     assert_eq!(returned.events.len(), 2);
+}
+
+#[tokio::test]
+async fn return_preview_cannot_restore_or_stop_a_writer_and_a_changed_copy_needs_a_fresh_check() {
+    let pair = Pair::new();
+    pair.offer();
+    pair.stage();
+    pair.freeze();
+    let target = pair.activate().target_id.unwrap();
+    let remote = pair.remote();
+    let file = remote
+        .save_attachment(&target, "new.txt", b"only by consent")
+        .unwrap();
+    chat(
+        &remote,
+        &target,
+        "new",
+        &format!("New\n\nAttached file: {file}"),
+    );
+    let approval = pair.inspect(Role::Source).approval;
+    let release = |accepted_return| Request::Release {
+        approval: pair.inspect(Role::Destination).approval,
+        files: vec![],
+        confirm_read_only: true,
+        accepted_return,
+    };
+    assert!(remote.personal_transfer(release(None)).is_err());
+    let old = pair.receive_preview(&[]);
+    assert!(pair
+        .local()
+        .personal_transfer(Request::Restore {
+            released: old.clone(),
+            approval: approval.clone(),
+            confirm_restore: true,
+        })
+        .is_err());
+    assert!(remote
+        .personal_transfer(release(Some(old.signature.clone())))
+        .is_err());
+    let accepted = pair.check_return(old.clone());
+    assert!(pair
+        .local()
+        .personal_transfer(Request::ClearPieces {
+            approval: approval.clone()
+        })
+        .is_err());
+    assert_eq!(pair.inspect(Role::Source).approval.phase, Phase::Frozen);
+    let items = pair.inspect(Role::Destination).assets;
+    assert_eq!(items.len(), 1);
+    let newer = pair.receive_preview(&items);
+    assert_ne!(newer.body, old.body);
+    assert!(pair
+        .local()
+        .personal_transfer(Request::CheckReturn {
+            approval: approval.clone(),
+            preview: old
+        })
+        .is_err());
+    assert!(remote.personal_transfer(release(Some(accepted))).is_err());
+    let ack = pair.check_return(newer.clone());
+    chat(&remote, &target, "changed", "A new request while moving");
+    assert!(remote
+        .personal_transfer(Request::Release {
+            approval: pair.inspect(Role::Destination).approval,
+            files: items.clone(),
+            confirm_read_only: true,
+            accepted_return: Some(ack)
+        })
+        .is_err());
+    assert_eq!(
+        pair.inspect(Role::Destination).approval.phase,
+        Phase::Active
+    );
+    assert!(remote.personal_get(&target).unwrap().archived_at.is_none());
+    let final_proof = pair.release_files(items).proof.unwrap();
+    assert_ne!(final_proof.body, newer.body);
+    assert!(pair
+        .local()
+        .personal_transfer(Request::Restore {
+            approval,
+            released: newer,
+            confirm_restore: true,
+        })
+        .is_err());
+    pair.restore();
+    let local = pair.local().personal_get(ID).unwrap();
+    assert!(local
+        .messages
+        .iter()
+        .any(|m| m.text == "A new request while moving"));
+    assert!(local.archived_at.is_none());
+}
+
+#[tokio::test]
+async fn invalid_staging_data_can_be_released_without_activating_or_resigning_it() {
+    let pair = Pair::new();
+    pair.offer();
+    pair.stage();
+    pair.freeze();
+    let remote = pair.remote();
+    let mut doc = remote.store().personal().unwrap().unwrap();
+    let mut records = read::<Checkpoint>(&doc).unwrap();
+    records.last_mut().unwrap().staged = None;
+    doc.extra
+        .insert(KEY.into(), serde_json::to_value(records).unwrap());
+    remote.store().save_personal(&doc).unwrap();
+    let blocked = pair.inspect(Role::Destination);
+    assert!(blocked.blocker.is_some());
+    assert!(blocked.proof.is_none());
+    assert!(remote.personal_get(&blocked.target_id.unwrap()).is_err());
+    pair.release();
+    pair.restore();
+    assert!(pair.local().personal_send(ID, "recovered", "hello").is_ok());
+}
+
+#[tokio::test]
+async fn receiving_machine_checks_the_whole_document_before_taking_return_pieces() {
+    let pair = Pair::new();
+    pair.offer();
+    pair.stage();
+    pair.freeze();
+    let target = pair.activate().target_id.unwrap();
+    let remote = pair.remote();
+    let path = remote
+        .save_attachment(&target, "large.txt", &vec![b'a'; 512 * 1024])
+        .unwrap();
+    chat(
+        &remote,
+        &target,
+        "size",
+        &format!("Large\n\nAttached file: {path}"),
+    );
+    let before = pair.inspect(Role::Destination);
+    pair.run(
+        Role::Destination,
+        Request::PrepareReturn {
+            approval: before.approval.clone(),
+            files: before.assets.clone(),
+            index: None,
+        },
+    );
+    let preview = pair.run(
+        Role::Destination,
+        Request::PrepareReturn {
+            approval: before.approval.clone(),
+            files: before.assets.clone(),
+            index: Some(0),
+        },
+    );
+    assert_eq!(preview.approval.phase, Phase::Active);
+    let local = pair.local();
+    let mut doc = local.store().personal().unwrap().unwrap();
+    let mut trial = doc.clone();
+    trial
+        .extra
+        .insert("other".into(), json!("\"".repeat(4 * 1024 * 1024)));
+    assert!(pieces::document_size(&trial).is_err());
+    doc.extra.insert(
+        "unrelated".into(),
+        json!("x".repeat(apex_provenance::MAX_BYTES - 768 * 1024)),
+    );
+    local.store().save_personal(&doc).unwrap();
+    let approval = pair.inspect(Role::Source).approval;
+    let result = local.personal_transfer(Request::AcceptPiece {
+        approval,
+        proof: preview.proof.unwrap(),
+        index: 0,
+    });
+    assert!(result
+        .err()
+        .is_some_and(|reason| reason.contains("enough room")));
+    assert_eq!(pair.inspect(Role::Source).received, 0);
+    assert!(remote.personal_get(&target).unwrap().archived_at.is_none());
+}
+
+#[tokio::test]
+async fn verified_restore_can_reclaim_its_inbox_after_other_data_uses_the_margin() {
+    let pair = Pair::new();
+    pair.offer();
+    pair.stage();
+    pair.freeze();
+    pair.activate();
+    let preview = pair.receive_preview(&[]);
+    let accepted = pair.check_return(preview.clone());
+    let local = pair.local();
+    let mut doc = local.store().personal().unwrap().unwrap();
+    doc.extra.insert(
+        "unrelated".into(),
+        json!("x".repeat(apex_provenance::MAX_BYTES - 160 * 1024)),
+    );
+    let prior = pieces::framed_document_size(&doc).unwrap();
+    assert!(prior < apex_provenance::MAX_BYTES);
+    assert!(pieces::check_commit(&doc, Some(prior - 1)).is_err());
+    local.store().save_personal(&doc).unwrap();
+    doc.extra
+        .insert("tooLarge".into(), json!("x".repeat(160 * 1024)));
+    assert!(pieces::check_commit(&doc, Some(usize::MAX)).is_err());
+    drop(doc);
+    assert!(!pair.check_return(preview).is_empty());
+    pair.run(
+        Role::Destination,
+        Request::Release {
+            approval: pair.inspect(Role::Destination).approval,
+            files: vec![],
+            confirm_read_only: true,
+            accepted_return: Some(accepted),
+        },
+    );
+    assert_eq!(pair.restore().approval.phase, Phase::Restored);
+    let restored = local.store().personal().unwrap().unwrap();
+    assert!(!restored.extra.contains_key(pieces::INBOX));
+    assert!(pieces::framed_document_size(&restored).unwrap() < prior);
+    assert!(pieces::document_size(&restored).is_err());
+    assert_eq!(
+        restored.extra["unrelated"].as_str().unwrap().len(),
+        apex_provenance::MAX_BYTES - 160 * 1024
+    );
+}
+
+#[tokio::test]
+async fn return_of_a_large_attachment_fits_the_desktop_receipts_before_release() {
+    let pair = Pair::new();
+    pair.offer();
+    pair.stage();
+    pair.freeze();
+    let target = pair.activate().target_id.unwrap();
+    let remote = pair.remote();
+    let contents = "reviewed payload\n".repeat(65_000);
+    let path = remote
+        .save_attachment(&target, "reviewed.txt", contents.as_bytes())
+        .unwrap();
+    chat(
+        &remote,
+        &target,
+        "big",
+        &format!("Large\n\nAttached file: {path}"),
+    );
+    let assets = pair.inspect(Role::Destination).assets;
+    assert_eq!(assets.len(), 1);
+    let preview = pair.receive_preview(&assets);
+    assert!(preview.count > 1);
+    let accepted_return = Some(pair.check_return(preview.clone()));
+    assert_eq!(
+        pair.inspect(Role::Destination).approval.phase,
+        Phase::Active
+    );
+    let released = pair
+        .run(
+            Role::Destination,
+            Request::Release {
+                approval: pair.inspect(Role::Destination).approval,
+                files: assets,
+                confirm_read_only: true,
+                accepted_return,
+            },
+        )
+        .proof
+        .unwrap();
+    assert_eq!(preview.body, released.body);
+    assert_ne!(preview.signature, released.signature);
+    assert_eq!(pair.restore().verified_files, 1);
 }
 
 #[tokio::test]

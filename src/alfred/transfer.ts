@@ -8,12 +8,15 @@ export type Move = {
   sourceName: string; destinationName: string;
   local: Backend; remote: Backend;
 };
-export type Step = Exclude<Request["step"], "inspect" | "readPiece" | "acceptPiece" | "clearPieces" | "reviewSchedule">;
+export type Step = Exclude<Request["step"], "inspect" | "readPiece" | "acceptPiece" | "clearPieces" | "reviewSchedule" | "prepareReturn" | "checkReturn">;
 
 function owner(backend: Backend): string {
   const status = backend.host?.connection.get().status;
   if (status?.kind !== "connected" || !status.hostId || status.hostId === "local" || !backend.supports?.(TRANSFER)) {
     throw new Error("Connect both machines and enable Alfred moves on each one. Your current assistant stays on its machine.");
+  }
+  if (!backend.supports("alfred_return_preview_v1")) {
+    throw new Error("Update both machines to verify the return copy before stopping Alfred.");
   }
   return status.hostId;
 }
@@ -82,14 +85,17 @@ function call(move: Pick<Move, "local" | "remote" | "source">, side: Report["rol
   return move.remote.call<Report>("personal_transfer", { request, expectedHostId });
 }
 
-async function relay(live: () => Connections, move: Move, returning: boolean) {
+async function relay(live: () => Connections, move: Move, returning: boolean,
+    preview?: { manifest: NonNullable<Report["proof"]>; files: AlfredTransferAsset[] }) {
   const { source, destination } = move;
   const [from, to] = returning ? [destination, source] : [source, destination];
-  const manifest = from.proof!;
+  const manifest = preview?.manifest ?? from.proof!;
   const start = to.receivedBatch === manifest.body ? to.received : 0;
   for (let index = start; index < manifest.count; index++) {
     check(live(), move);
-    const { proof } = await call(move, from.role, { step: "readPiece", approval: from.approval, index });
+    const { proof } = await call(move, from.role, preview
+      ? { step: "prepareReturn", approval: from.approval, files: preview.files, index }
+      : { step: "readPiece", approval: from.approval, index });
     check(live(), move);
     if (proof?.body !== manifest.body || proof.count !== manifest.count || !proof.part) {
       throw new Error("The copy changed during transfer. Check both machines again.");
@@ -133,7 +139,24 @@ export async function advanceMove(live: () => Connections, move: Move, step: Ste
     case "discard": await call(move, "source", { step, approval: source.approval }); break;
     case "freeze": await call(move, "source", { step, approval: source.approval, staged: target.proof!, confirmReadOnly: true }); break;
     case "activate": await call(move, "destination", { step, approval: target.approval, frozen: source.proof!, confirmProvider: true, confirmNewAccess: true }); break;
-    case "release": await call(move, "destination", { step, files, approval: target.approval, confirmReadOnly: true }); break;
+    case "release": {
+      let acceptedReturn: string | undefined;
+      if (target.approval.phase === "active") {
+        const { proof } = await call(move, "destination", { step: "prepareReturn", approval: target.approval, files });
+        check(live(), move);
+        if (!proof?.body || !Number.isSafeInteger(proof.count) || proof.count < 1) {
+          throw new Error("Couldn’t verify the return copy. Update both machines and try again.");
+        }
+        await relay(live, move, true, { manifest: proof, files });
+        check(live(), move);
+        const receipt = await call(move, "source", { step: "checkReturn", approval: source.approval, preview: proof });
+        check(live(), move);
+        if (!receipt.acceptedReturn) throw new Error("The original computer couldn’t confirm the return copy.");
+        acceptedReturn = receipt.acceptedReturn;
+      }
+      await call(move, "destination", { step, files, approval: target.approval, confirmReadOnly: true, acceptedReturn });
+      break;
+    }
     case "restore": await call(move, "source", { step, approval: source.approval, released: target.proof!, confirmRestore: true }); break;
   }
   check(live(), move);

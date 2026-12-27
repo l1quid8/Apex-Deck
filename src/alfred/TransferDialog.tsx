@@ -103,7 +103,7 @@ export function TransferDialog(props: Props) {
       {move && route && from && to && <>
         <h3>{move.sourceName} → {move.destinationName}</h3>
         <p>Original assistant {route.sourceAssistantId} on {move.sourceName} is {locked ? "read-only" : "still here"}.
-          {" "}{active ? "The destination is running Alfred." : staged ? "The destination has a verified copy. It cannot run yet." :
+          {" "}{active ? "The destination is running Alfred." : staged ? to.blocker ? "The staged copy cannot run. You can discard it." : "The destination has a verified copy. It cannot run yet." :
             locked ? "Check the destination before restoring." : "The destination is inactive."}</p>
         <p>Destination provider {to.provider || "unavailable"} · Profile from {route.profileAssistantId}</p>
         {summary && <ul>
@@ -115,7 +115,7 @@ export function TransferDialog(props: Props) {
         <p>Projects, tasks, logins, approvals and commands stay on their machine. Review unsent drafts after the move.</p>
         {selecting && selecting.localArtifacts > 0 && <fieldset disabled={busy}>
           <legend>{active ? "Files to bring back" : "Files to send"}</legend>
-          <p>Select only files you want to share. Files may contain private information. Up to 20 MB total.</p>
+          <p>Select only the files you need. They may contain private information. The space available depends on the history already saved on both machines.</p>
           {selecting.assets.map(file => <label key={`${file.messageId}-${file.line}`}>
             <input type="checkbox" checked={files.includes(file)} onChange={event => {
               setFiles(event.currentTarget.checked ? [...files, file] : files.filter(item => item !== file));
@@ -130,8 +130,9 @@ export function TransferDialog(props: Props) {
           <ul>{selected.map(file => <li key={`${file.messageId}-${file.line}`}>{fileLabel(file)}</li>)}</ul>
         </details>}
         {(active || from.approval.phase === "restored") && <p>{active ? to.verifiedFiles : from.verifiedFiles} file verification receipts · {active ? to.bindings.length : from.bindings.length} schedule reviews saved</p>}
-        {(actions.includes("stage") || actions.includes("restore")) && (returned ? from.received : to.received) > 0 &&
-          <p>Partial copy saved. Continue to verify the remaining data.</p>}
+        {actions.includes("stage") && to.received > 0 && <p>A copy was started. Continue to verify it.</p>}
+        {active && from.received > 0 && <p>A return was started. Review your selection before continuing.</p>}
+        {returned && from.received > 0 && <p>Return data saved. Restore the original to finish.</p>}
         {actions.includes("offer") && !!summary?.schedules &&
           <p>{from.jobs.length} eligible for a new command after activation. Other schedules move as history only.</p>}
         <p>History and memory can contain private text. The destination starts with read-only access and asks before actions. Set up folders and other access there.</p>
@@ -163,6 +164,7 @@ export function TransferDialog(props: Props) {
         </fieldset>}
         {from.approval.phase === "restored" && <button type="button" disabled={busy} onClick={() => void openCurrent({hostId: route.sourceHostId, assistantId: route.sourceAssistantId})}>Open Alfred here</button>}
         {actions.length > 0 && !job && <>
+          {active && <p>Deck will check the return copy on this computer before stopping Alfred on {move.destinationName}.</p>}
           <label><input type="checkbox" checked={confirmed} disabled={busy} onChange={e => setConfirmed(e.currentTarget.checked)}/>
             {active ? " I want to stop the VPS copy and return Alfred to this computer." :
               actions.includes("restore") ? " I reviewed the returned history and want to restore the original." :
