@@ -21,7 +21,7 @@ pub(super) fn authored_words(mut text: &str) -> &str {
     text.trim()
 }
 
-fn quoted(text: &str) -> Option<(&str, &str)> {
+pub(super) fn quoted(text: &str) -> Option<(&str, &str)> {
     let start = text.chars().next()?;
     let end = match start {
         '“' => '”',
@@ -241,36 +241,20 @@ pub(super) fn literal_title(text: &str) -> Option<&str> {
             .then(|| title.trim());
     }
     let label = text.trim().trim_end_matches(['.', '!']);
-    if label.is_empty() || label.contains(['\n', '?']) || intent::title_after_cue(label).is_some() {
+    if label.is_empty()
+        || label.contains(['\n', '?', ',', ':', ';', '"', '“', '”', '‘', '’', '\'', '`'])
+        || intent::title_after_cue(label).is_some()
+    {
         return None;
     }
-    let first = label.split_whitespace().next()?.to_lowercase();
-    (!matches!(
-        first.as_str(),
-        "i" | "it"
-            | "that"
-            | "this"
-            | "the"
-            | "you"
-            | "maybe"
-            | "actually"
-            | "just"
-            | "wait"
-            | "hang"
-            | "one"
-            | "hold"
-            | "let"
-            | "okay"
-            | "whatever"
-            | "can"
-            | "could"
-            | "what"
-            | "whichever"
-            | "same"
-            | "why"
-            | "please"
-            | "no"
-    ))
+    let mut words = label.split_whitespace();
+    let first = words.next()?;
+    if !first.starts_with(char::is_uppercase) {
+        return None;
+    }
+    (words.clone().count() <= 1
+        || words
+            .all(|word| word.starts_with(char::is_uppercase) || word.starts_with(char::is_numeric)))
     .then_some(label)
 }
 

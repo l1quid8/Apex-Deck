@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    assistant_tasks::settled_read_only_review,
     personal_handoff::thread_actions::ThreadAction,
     personal_worker::rooms::{ADD, REMOVE, RESTORE, TRASH},
 };
@@ -14,7 +15,8 @@ const LEFT: &str = "A selected agent has left this thread. Choose an agent whoâ€
 impl AssistantTask {
     pub(crate) fn can_remove_original_worker(&self) -> bool {
         self.allows_retired_workers()
-            && reopen_offer(self).is_some()
+            && (reopen_offer(self).is_some()
+                || (settled_read_only_review(self) && archived_refusal(self).is_none()))
             && crate::assistant_tasks::can_remove(self, false)
             && require_no_open_wait(self, false).is_ok()
     }
@@ -177,18 +179,28 @@ impl Host {
         let Some(task) = self.execution_task(thread)? else {
             return Ok(());
         };
-        if !matches!(
+        let terminal = matches!(
             task.status,
             TaskStatus::Done | TaskStatus::Cancelled | TaskStatus::Failed | TaskStatus::Interrupted
-        ) || task
-            .attempts
-            .iter()
-            .any(|attempt| attempt.finished_at_ms.is_none())
-            || has_pending_integration(&task)
-        {
+        ) && task.attempts.iter().all(|attempt| attempt.finished_at_ms.is_some())
+            && !has_pending_integration(&task);
+        if !terminal && !settled_read_only_review(&task) {
             return Err("Finish or cancel this job before moving its thread to Trash.".into());
         }
         self.require_settled_execution(thread, &task)
+    }
+
+    pub(crate) fn require_idle_review(&self, task: &AssistantTask) -> Result<(), String> {
+        if task.status != TaskStatus::ReadyForReview || task.mode != TaskMode::ReadOnly {
+            return Ok(());
+        }
+        if let Some(thread) = task.execution_thread_id.as_deref() {
+            self.require_settled_execution(thread, task)?;
+            if self.handle(thread).is_ok_and(|h| h.runtime.busy() || h.has_pending_human_waits()) {
+                return Err("Stop work and resolve outstanding requests before removing this job.".into());
+            }
+        }
+        Ok(())
     }
 
     fn require_settled_execution(&self, thread: &str, task: &AssistantTask) -> Result<(), String> {

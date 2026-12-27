@@ -1,0 +1,167 @@
+use super::{EventSource, PendingHandoff, PersonalAssistant, Settled};
+use crate::assistant_tasks::TaskStatus;
+use crate::personal::{now, EventState};
+
+fn rejected_request<'a>(
+    before: &PersonalAssistant,
+    current: &'a PersonalAssistant,
+    draft: &PendingHandoff,
+) -> Option<&'a str> {
+    let source = &draft.source_event_id;
+    let last = current.messages.last()?;
+    if current.archived_at.is_some()
+        || current.id != draft.assistant_id
+        || current.host_id != draft.host_id
+        || current.conversation_from != before.conversation_from
+        || !current.pending_handoffs.is_empty()
+        || current.counters.event != before.counters.event
+        || current.counters.message != before.counters.message.checked_add(1)?
+        || last.event_id.as_ref() != Some(source)
+        || last.kind != "delegation_failed"
+        || last.role != "assistant"
+        || last.task_id.is_some()
+        || !draft.retained(current)
+        || !current.messages.iter().any(|m| {
+            m.event_id.as_ref() == Some(source)
+                && m.role == "human"
+                && m.at > current.conversation_from
+                && m.legacy.is_none()
+                && m.outside.is_none()
+                && m.text == draft.original_request
+        })
+    {
+        return None;
+    }
+    let saved = current
+        .events
+        .iter()
+        .find(|e| &e.id == source && e.state == EventState::Done)?
+        .saved_reply
+        .as_ref()?;
+    let [attempt] = saved.delegations.as_slice() else {
+        return None;
+    };
+    (saved.cost.purpose == "handoff"
+        && attempt.human_confirmed
+        && attempt.brief == draft.brief
+        && Some(&attempt.project) == draft.project.as_ref()
+        && Some(&attempt.destination) == draft.destination.as_ref()
+        && attempt.mode == draft.mode
+        && !current
+            .announcement_receipts
+            .contains_key(&attempt.announcement_id))
+    .then_some(&attempt.request_id)
+}
+
+impl crate::Host {
+    pub(super) fn consume_chat_handoff(
+        self: &std::sync::Arc<Self>,
+        before: &PersonalAssistant,
+        original: &PendingHandoff,
+        event_id: &str,
+        confirming: bool,
+    ) -> Result<bool, String> {
+        let waiting = confirming
+            && self
+                .assistant_tasks
+                .list(None)
+                .map_err(|e| e.to_string())?
+                .iter()
+                .filter(|t| {
+                    t.lineage.as_ref().is_some_and(|l| {
+                        l.assistant.assistant_id == before.id
+                            && l.assistant.host_id == before.host_id
+                    })
+                })
+                .filter(|t| {
+                    !matches!(
+                        t.status,
+                        TaskStatus::Done
+                            | TaskStatus::Cancelled
+                            | TaskStatus::Failed
+                            | TaskStatus::Interrupted
+                    )
+                })
+                .any(|t| {
+                    self.personal_handoff_question_impl(&before.id, &t.id)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                });
+        self.change_assistant(&before.id, |a| {
+            if a.archived_at.is_some()
+                || a.host_id != before.host_id
+                || a.pending_handoffs.as_slice() != std::slice::from_ref(original)
+                || a.counters.event != before.counters.event
+                || a.counters.message != before.counters.message
+                || a.events.last() != before.events.last()
+                || a.events.last().is_none_or(|e| e.id != event_id || e.state != EventState::Processing || !matches!(e.source, EventSource::Human { .. }))
+                || a.messages.last().is_none_or(|m| m.role != "human" || m.event_id.as_deref() != Some(event_id))
+            {
+                return Ok(false);
+            }
+            let at = now();
+            if confirming && (waiting || self.assistant_tasks.alfred_jobs(a, at, &[]).iter().any(|j| j.needs_you)) {
+                let held = &mut a.pending_handoffs[0];
+                let plan = held.plan.as_deref().ok_or("The plan changed.")?;
+                let words = format!("I haven’t started this yet. Please check the other work that needs you first. Then ask me “what needs approval?” or tell me which agent to use.\n\n{plan}?");
+                held.confirm_required = true;
+                held.revision = held.revision.checked_add(1).ok_or("The request changed.")?;
+                held.updated_at_ms = at;
+                held.selection_event_ids.push(format!("reply:{event_id}"));
+                a.post("assistant", "chat", words, None, Some(event_id.to_owned()), at);
+                return Ok(false);
+            }
+            a.pending_handoffs.clear();
+            Ok(true)
+        })
+    }
+
+    pub(super) fn offer_rejected_handoff(
+        &self,
+        before: &PersonalAssistant,
+        mut draft: PendingHandoff,
+        reply: Option<&str>,
+    ) -> Result<bool, String> {
+        let current = self.personal_get(&before.id)?;
+        let Some(request) = rejected_request(before, &current, &draft) else {
+            return Ok(false);
+        };
+        let at = now();
+        let prompt = reply.unwrap_or(&draft.source_event_id).to_owned();
+        let mark = format!("reply:{prompt}");
+        if draft.selection_event_ids.last() != Some(&mark) {
+            draft.selection_event_ids.push(mark);
+        }
+        draft.confirm_required = true;
+        draft.revision = draft
+            .revision
+            .checked_add(1)
+            .ok_or("The request changed.")?;
+        draft.updated_at_ms = at;
+        let Settled::Wait(next, question) =
+            self.settle_handoff(&self.handoff_choices(&current)?, draft)
+        else {
+            return Ok(false);
+        };
+        self.change_assistant(&before.id, |a| {
+            if a.revision != current.revision
+                || self
+                    .assistant_tasks
+                    .handoff_for_request(request)
+                    .map_err(|e| e.to_string())?
+                    .is_some()
+            {
+                return Ok(false);
+            }
+            let words = if next.ready_for_consent() {
+                format!("I kept your request. You can change the plan or try again.\n\n{question}")
+            } else {
+                question
+            };
+            a.pending_handoffs.push(next);
+            a.post("assistant", "chat", words, None, Some(prompt), at);
+            Ok(true)
+        })
+    }
+}

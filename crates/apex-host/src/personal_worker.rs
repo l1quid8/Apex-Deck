@@ -982,8 +982,7 @@ impl Host {
     async fn personal_answer(self: &Arc<Self>, tools: &WorkerTools, snapshot: PersonalAssistant, event: &PersonalEvent, text: String) -> Result<(), String> {
         // Recovery: if this event already has a durably saved reply, reuse it without another model call.
         if let Some(prepared) = snapshot.events.iter().find(|e| e.id == event.id).and_then(|e| e.saved_reply.clone()).or_else(|| event.saved_reply.clone()) {
-            let fake_seen = context::Seen { screen: prepared.outside, report: false };
-            return self.recover_saved_reply(tools, &snapshot.id, &event.id, &text, prepared, fake_seen);
+            return self.recover_saved_reply(tools, &snapshot.id, &event.id, &text, prepared, None);
         }
         let Some(profile) = snapshot.profile.clone() else {
             return self.finish_event(&snapshot.id, &event.id, Err("This assistant has no model profile.".into()));
@@ -1112,9 +1111,17 @@ impl Host {
             _=stop.notified()=>None,
             _=ended.notified(),if computing=>Some(Err(computer::STOPPED.to_owned())),
             output=async {
-                if !dialogue && !computing && snapshot.workspace_config_version==Some(4) {
+                let (out,turn)=if !dialogue && !computing && snapshot.workspace_config_version==Some(4) {
                     self.admin_conversation(&drafting,&snapshot.id,&event.id,&text,profile.clone(),request,attachment_roots,turn_outside).await
-                } else {self.personal_reason(&drafting, &snapshot.id, &profile, request, attachment_roots).await.map(|out| (out, admin::AdminTurn::default()))}
+                } else {self.personal_reason(&drafting, &snapshot.id, &profile, request, attachment_roots).await.map(|out| (out, admin::AdminTurn::default()))}?;
+                let raw=if dialogue {None}else{Some(parse_reply(&out.text))};
+                let interpretation=match &raw {
+                    Some(parsed) if !voice_reply && !computing && !turn.acted && !turn.read_outside && !turn.tried_change && !board_words =>
+                        self.interpret_work_request(tools,&snapshot,&event.id,&profile,&out,parsed,seen.any()).await
+                            .unwrap_or_else(|_|interpret::Interpretation::unavailable(parsed)),
+                    _=>None,
+                };
+                Ok((out,turn,raw,interpretation))
             }=>Some(output),
         };
         drop(lease);
@@ -1125,7 +1132,7 @@ impl Host {
             return Ok(());
         };
         match answer {
-            Ok((out, turn)) => {
+            Ok((out, turn, parsed, interpretation)) => {
                 let (admin_acted, read_outside) = (turn.acted, turn.read_outside);
                 // Text Alfred read this turn shapes this reply, so the reply
                 // counts as outside for as long as it stays in his context.
@@ -1133,7 +1140,14 @@ impl Host {
                 #[cfg(test)]
                 tests::reply_boundary(self, &snapshot.id, &event.id, "provider-returned");
                 let cost = cost_entry("reply", &out, bytes, endpoint(&profile), now());
-                let mut raw = if dialogue {
+                let interpreted=match interpretation {
+                    Some(trial)=>self.settle_interpretation(&snapshot.id,&event.id,trial)
+                        .unwrap_or_else(|_|Some("I couldn’t check those details. I haven’t started anything.".into())),
+                    None=>None,
+                };
+                let mut raw = if let Some(question)=&interpreted {
+                    ModelReply::plain(question)
+                } else if dialogue {
                     let latest=self.personal_get(&snapshot.id)?;
                     let words=if latest.pending_handoffs!=snapshot.pending_handoffs {
                         Some("Your request changed. I haven’t started anything.".to_owned())
@@ -1161,7 +1175,7 @@ impl Host {
                         return self.finish_event(&snapshot.id, &event.id, Err("The request changed. I haven’t started anything.".into()));
                     };
                     ModelReply::plain(&words)
-                } else {parse_reply(&out.text)};
+                } else {parsed.expect("ordinary reply parsed on return")};
                 let next_steps = reply_details::take_next_steps(
                     &mut raw,
                     wants_next_steps && !admin_acted && !out.computer_used && !out.text_only_computer,
@@ -1175,7 +1189,7 @@ impl Host {
                 };
                 // Only a reply that followed a tool step is held back here.
                 let dropped = why.filter(|_| admin_acted).map(|why| drop_unreviewed_actions(&mut reply, why)).unwrap_or_default();
-                let mut host_written = dialogue;
+                let mut host_written = dialogue || interpreted.is_some();
                 if let Some(proposed)=reply.task.as_ref().filter(|_|reply.handoff_update.is_none()) {
                     if let Some(tool)=proposed.tool.as_deref() {
                         if let Some(prompt)=self.propose_model_handoff_control(&snapshot.id,&event.id,tool,&proposed.argv)? {
@@ -1207,7 +1221,12 @@ impl Host {
     }
 
     fn admit_model_call(&self,id:&str,event_id:&str,profile:&ParticipantConfig,hold:bool)->Result<bool,String> {
+        self.admit_model_call_with_primary(id,event_id,profile,hold,None)
+    }
+
+    fn admit_model_call_with_primary(&self,id:&str,event_id:&str,profile:&ParticipantConfig,hold:bool,primary:Option<(u64,u64)>)->Result<bool,String> {
         self.change_assistant(id,|a| {
+            if primary.is_some_and(|(rev,_)|a.revision!=rev || a.paused || a.profile.as_ref()!=Some(profile) || reply_stopped(a,event_id)) {return Ok(false);}
             let Some(event)=a.events.iter().find(|e|e.id==event_id&&e.state==EventState::Processing).cloned() else {return Ok(false)};
             if a.paused && long_work::owner(&event.source).is_some() {
                 if let Some(saved) = a.events.iter_mut().find(|e| e.id == event_id) {
@@ -1225,7 +1244,8 @@ impl Host {
                 a.post("system","update",why,None,Some(event_id.to_owned()),now());
                 return Ok(false)
             }
-            if let Some(prompt)=spend_hold(a,profile,&event,self.effective_personal_spent_today(a,now())) {if hold {hold_for_spend(a,event_id,prompt,now());}return Ok(false)}
+            let spent=self.effective_personal_spent_today(a,now()).saturating_add(primary.map_or(0,|(_,amount)|amount));
+            if let Some(prompt)=spend_hold(a,profile,&event,spent) {if hold {hold_for_spend(a,event_id,prompt,now());}return Ok(false)}
             if a.archived_at.is_some(){return Ok(false)}
             let operation=crate::personal::permissions::reply_spend_operation(a,&event);
             for task in a.tasks.iter_mut().filter(|t|t.operation.as_ref()==Some(&operation)&&t.status==TaskStatus::Done&&t.receipts.is_empty()) {
@@ -1412,7 +1432,7 @@ impl Host {
         let wants_work=!reply.delegations.is_empty()||reply.handoff_draft.is_some()||reply.bad_delegations>0;
         // Several clean jobs at once keep the per-job path below; one job (or
         // any job after outside text) goes through the human's own words.
-        let several=reply.delegations.len()>1 && !seen.any();
+        let several=reply.delegations.len()>1 && !seen.any() && Self::unquoted_handoff_request(asked);
         let mut resolved=None;
         let mut handoff_failed=false;
         let amendment = reply.handoff_update.take().is_some();
@@ -1545,12 +1565,12 @@ impl Host {
         tests::reply_boundary(self, assistant_id, event_id, "after-save");
         let a=self.personal_get(assistant_id)?;
         let saved=a.events.iter().find(|e|e.id==event_id).and_then(|e|e.saved_reply.clone()).ok_or("Saved reply is unavailable.")?;
-        self.recover_saved_reply(tools,assistant_id,event_id,asked,saved,seen)
+        self.recover_saved_reply(tools,assistant_id,event_id,asked,saved,None)
     }
 
     /// Both ordinary completion and restart enter this path. Admission is atomic
     /// with its gate; publication and every personal effect share one save.
-    fn recover_saved_reply(self: &Arc<Self>, tools: &WorkerTools, assistant_id: &str, event_id: &str, asked: &str, prepared: crate::personal::PreparedPersonalReply, _seen: context::Seen) -> Result<(), String> {
+    fn recover_saved_reply(self: &Arc<Self>, tools: &WorkerTools, assistant_id: &str, event_id: &str, asked: &str, prepared: crate::personal::PreparedPersonalReply, confirmation_event: Option<&str>) -> Result<(), String> {
         let initial=self.personal_get(assistant_id)?;
         let Some(event)=initial.events.iter().find(|e|e.id==event_id) else {return Ok(())};
         if reply_stopped(&initial,event_id) || event.state==EventState::Failed {self.reconcile_personal_handoff_announcements()?;return Ok(());}
@@ -1564,7 +1584,7 @@ impl Host {
                 assistant_id:assistant_id.into(),project:frozen.project.clone(),source_event_id:event_id.into(),delegation_id:frozen.delegation_id.clone(),
                 brief:frozen.brief.clone(),destination:frozen.destination.clone(),mode:frozen.mode,review_criteria:frozen.review_criteria.clone(),expected_revision:current.revision,
             };
-            match self.prepare_personal_delegation_with_preparation(input,Some(prepared.cost.micros.unwrap_or(0)),frozen.owner.clone(),frozen.revision,frozen.human_confirmed) {
+            match self.prepare_personal_delegation_with_preparation(input,Some(prepared.cost.micros.unwrap_or(0)),frozen.owner.clone(),frozen.revision,frozen.human_confirmed,confirmation_event) {
                 Ok(receipt)=> {
                     let task_id=receipt["taskId"].as_str().filter(|s|!s.is_empty()).ok_or("Delegation receipt is missing its task.")?.to_owned();
                     admitted.push((frozen.clone(),task_id,receipt["standingTrust"]==true));
@@ -1732,7 +1752,7 @@ impl Host {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn commit_resolved_personal_handoff(self:&Arc<Self>,assistant_id:&str,event_id:&str,brief:String,project:crate::personal_workspace::ProjectRef,destination:crate::assistant_tasks::TaskDestination,mode:crate::assistant_tasks::TaskMode,reply_text:String)->Result<String,String> {
+    pub(crate) fn commit_resolved_personal_handoff(self:&Arc<Self>,assistant_id:&str,event_id:&str,brief:String,project:crate::personal_workspace::ProjectRef,destination:crate::assistant_tasks::TaskDestination,mode:crate::assistant_tasks::TaskMode,reply_text:String,confirmation_event:Option<&str>)->Result<String,String> {
         let a=self.personal_get(assistant_id)?;
         let reference=crate::personal_workspace::AssistantRef {host_id:a.host_id.clone(),assistant_id:assistant_id.into()};
         let delegation_id=format!("{event_id}:0");let request_id=crate::assistant_delegation::delegation_request_id(&reference,&delegation_id);
@@ -1762,7 +1782,7 @@ impl Host {
         if let Some(saved)=event.saved_reply.as_ref().filter(|saved|!saved.delegations.is_empty() && !retryable) {
             let frozen=saved.delegations.first().unwrap();
             if frozen.project!=project || frozen.brief!=brief || frozen.destination!=destination || frozen.mode!=mode {return Err("This handoff already has a different saved preparation.".into());}
-            self.recover_saved_reply(&WorkerTools::real(self.data_dir()),assistant_id,event_id,&asked,saved.clone(),context::Seen {screen:false,report:false})?;
+            self.recover_saved_reply(&WorkerTools::real(self.data_dir()),assistant_id,event_id,&asked,saved.clone(),confirmation_event)?;
             return self.assistant_tasks.handoff_for_request(&request_id).map_err(|e|e.to_string())?.map(|(_,task)|task.id).ok_or("The saved handoff could not be admitted.".into());
         }
         let (owner,revision,standing_allowed)=self.capture_personal_handoff(&a,event_id,&project,false,false)?;
@@ -1779,7 +1799,7 @@ impl Host {
             Ok(())
         })?;
         let saved=self.personal_get(assistant_id)?.events.into_iter().find(|e|e.id==event_id).and_then(|e|e.saved_reply).ok_or("Saved handoff unavailable.")?;
-        self.recover_saved_reply(&WorkerTools::real(self.data_dir()),assistant_id,event_id,&asked,saved,context::Seen {screen:false,report:false})?;
+        self.recover_saved_reply(&WorkerTools::real(self.data_dir()),assistant_id,event_id,&asked,saved,confirmation_event)?;
         self.assistant_tasks.handoff_for_request(&request_id).map_err(|e|e.to_string())?.map(|(_,task)|task.id).ok_or("The handoff could not be admitted; its failure is saved in the conversation.".into())
     }
 
@@ -3422,6 +3442,7 @@ pub(crate) mod computer;
 pub(crate) mod connectors;
 mod sandbox_mail;
 mod context;
+mod interpret;
 pub mod health;
 mod admin;
 pub(crate) mod reply_details;

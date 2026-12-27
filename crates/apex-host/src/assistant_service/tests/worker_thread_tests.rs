@@ -117,6 +117,7 @@ fn protected_human_add_is_usable_in_the_same_thread_without_changing_the_origina
 fn isolated_agent_stays_in_its_copy_and_a_linked_grant_cannot_expand() {
     let f = fixture();
     let (task, thread) = reviewable_task_in(&f, "isolated-teammate", TaskMode::Isolated);
+    assert!(direct(&f, trash(&thread, true)).is_err());
     let cwd = f.host.store().room(&thread).unwrap().unwrap().cwd;
     let api = profile(
         "other",
@@ -381,6 +382,171 @@ async fn approved_roster_change_rechecks_the_live_profile_and_project_after_wait
     assert_eq!(roster(), added);
     drop(handle);
     crate::personal_handoff::thread_actions::tests::teardown(host, root).await;
+}
+
+fn completed_read_only_review(host: &Host, task: &AssistantTask) -> AssistantTask {
+    let jobs = &host.assistant_tasks;
+    let (running, run) = jobs
+        .claim_attempt(&task.id, task.revision, &task.owner, true, |_| {})
+        .unwrap();
+    jobs
+        .finish_attempt(
+            &task.id,
+            &run,
+            TaskOutcome {
+                status: TaskStatus::ReadyForReview,
+                result: Some("Original findings".into()),
+                result_data: running.result_data,
+                usage: None,
+            },
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn empty_deleted_includes_only_the_exact_idle_hidden_read_only_review_batch() {
+    use crate::assistant_tasks::HandoffPreparation;
+    use crate::personal_handoff::thread_actions::tests::{fixture_with_attempt, teardown};
+    use crate::personal_task_lifecycle::LifecycleInput;
+
+    let (host, root, id, task) = fixture_with_attempt("empty-reviewed", TaskMode::ReadOnly);
+    let jobs = &host.assistant_tasks;
+    let file = root.join("files").join("sample.txt");
+    std::fs::write(&file, b"keep this file").unwrap();
+    let ready = completed_read_only_review(&host, &task);
+    let assistant = &ready.lineage.as_ref().unwrap().assistant;
+    assert!(jobs.purge_deleted(assistant, std::slice::from_ref(&task.id)).is_err());
+    let hidden = jobs.lifecycle(&task.id, ready.revision, &task.owner, false).unwrap();
+    let sibling = |key: &str| {
+        let mut lineage = ready.lineage.clone().unwrap();
+        lineage.delegation_id = key.into();
+        HandoffPreparation {
+            request_id: key.into(),
+            batch_id: key.into(),
+            owner: task.owner.clone(),
+            revision: 1,
+            original_request: "Review".into(),
+            brief: "Related work".into(),
+            destination: task.destination.clone().unwrap(),
+            mode: task.mode,
+            review_criteria: vec![],
+            lineage: Some(lineage),
+            context: None,
+        }
+    };
+    let second = sibling("second");
+    let other = jobs.prepare_handoff(second.clone()).unwrap();
+    let other = jobs.transition(&other.id, other.revision, &other.owner, TaskStatus::Cancelled, None).unwrap();
+    let other = jobs.lifecycle(&other.id, other.revision, &other.owner, false).unwrap();
+    let visible = jobs.prepare_handoff(sibling("visible")).unwrap();
+    let empty = || LifecycleInput {
+        assistant_id: id.clone(),
+        expected_host_id: None,
+        expected_revision: host.personal_get(&id).unwrap().revision,
+        action: "empty".into(),
+        task: None,
+        tasks: vec![],
+        expected_deleted: vec![format!("delegated:{}", hidden.id), format!("delegated:{}", other.id)],
+    };
+    let mut stale = empty();
+    stale.expected_revision += 1;
+    assert!(host.personal_task_lifecycle(stale).await.is_err());
+    let mut partial = empty();
+    partial.expected_deleted.pop();
+    assert!(host.personal_task_lifecycle(partial).await.is_err());
+    let mut extra = empty();
+    extra.expected_deleted.push(format!("delegated:{}", visible.id));
+    assert!(host.personal_task_lifecycle(extra).await.is_err());
+    host.assistant_runs.lock().unwrap().insert(hidden.id.clone(), Arc::new(AssistantRun::new()));
+    assert!(host.personal_task_lifecycle(empty()).await.is_err());
+    host.assistant_runs.lock().unwrap().remove(&hidden.id);
+    let gate = host.checkout_gate(&root);
+    gate.restore_hold(hidden.id.clone()).unwrap();
+    assert!(host.personal_task_lifecycle(empty()).await.is_err());
+    gate.release(&hidden.id);
+    assert_eq!(jobs.get(&hidden.id).unwrap().unwrap(), hidden);
+    assert_eq!(jobs.get(&other.id).unwrap().unwrap(), other);
+    host.personal_task_lifecycle(empty()).await.unwrap();
+    assert!(jobs.get(&hidden.id).unwrap().is_none());
+    assert!(jobs.get(&other.id).unwrap().is_none());
+    assert_eq!(jobs.get(&visible.id).unwrap().unwrap(), visible);
+    assert!(jobs.execution("thread").unwrap().unwrap().is_tombstoned());
+    assert!(jobs.prepare_handoff(second).is_err());
+    assert!(host.store().room("thread").unwrap().is_some());
+    assert_eq!(std::fs::read(file).unwrap(), b"keep this file");
+    teardown(host, root).await;
+}
+
+#[tokio::test]
+async fn read_only_review_survives_trash_alfred_removal_and_last_worker_replacement() {
+    use crate::assistant_tasks::{can_remove, is_deleted};
+    use crate::personal_handoff::thread_actions::tests::{fixture_with_attempt, teardown};
+    use crate::personal_task_lifecycle::{LifecycleInput, TaskRef};
+
+    let (host, root, id, task) = fixture_with_attempt("read-only-review", TaskMode::ReadOnly);
+    let thread = task.execution_thread_id.as_deref().unwrap();
+    let jobs = &host.assistant_tasks;
+    let ready = completed_read_only_review(&host, &task);
+    let ledger = || jobs.get(&task.id).unwrap().unwrap();
+    let verified = |cmd| host.call_assuming_verified_ui_for_test(cmd);
+    let post = |targets| host.room_post_to(thread.into(), "Check again".into(), targets);
+    let roster = || host.store().room(thread).unwrap().unwrap().snapshot.participants;
+    let change = |action: &str, paired: bool| LifecycleInput {
+        assistant_id: id.clone(),
+        expected_host_id: paired.then(|| "original".into()),
+        expected_revision: host.personal_get(&id).unwrap().revision,
+        action: action.into(),
+        task: Some(TaskRef {
+            source: "delegated".into(),
+            task_id: task.id.clone(),
+            revision: Some(ledger().revision),
+        }),
+        expected_deleted: vec![],
+        tasks: vec![],
+    };
+
+    assert!(can_remove(&ready, false));
+    assert!(ready.can_remove_original_worker());
+    assert!(reopen_offer(&ready).is_none());
+    verified(trash(thread, true)).await.unwrap();
+    assert!(post(vec![ParticipantId::new("lead")]).await.is_err());
+    verified(trash(thread, false)).await.unwrap();
+    assert_eq!(ledger(), ready);
+    for paired in [false, true] {
+        host.personal_task_lifecycle(change("delete", paired)).await.unwrap();
+        let removed = ledger();
+        assert!(is_deleted(&removed));
+        assert_eq!(removed.status, TaskStatus::ReadyForReview);
+        assert_eq!(removed.attempts, ready.attempts);
+        assert!(!removed.can_remove_original_worker());
+        assert!(!can_remove(&removed, false));
+        assert!(post(vec![ParticipantId::new("lead")]).await.is_err());
+        assert!(jobs.purge_exact(&[(task.id.clone(), removed.revision, task.owner.clone())], None).is_err());
+        host.personal_task_lifecycle(change("restore", paired)).await.unwrap();
+        let restored = ledger();
+        assert!(!is_deleted(&restored));
+        assert!(restored.can_remove_original_worker());
+        assert_eq!(restored.status, ready.status);
+        assert_eq!(restored.result, ready.result);
+        assert_eq!(restored.control, ready.control);
+        assert_eq!(restored.attempts, ready.attempts);
+    }
+    let restored = ledger();
+    verified(remove_from(thread, "lead")).await.unwrap();
+    assert!(roster().is_empty());
+    verified(add_to(thread, Access::Read)).await.unwrap();
+    assert!(post(vec![]).await.is_err());
+    assert!(post(vec![ParticipantId::new("lead")]).await.is_err());
+    assert_eq!(ledger(), restored);
+    post(vec![ParticipantId::new("maya")]).await.unwrap();
+    host.wait_for_run_to_settle(&task.id).await.unwrap();
+    let next = ledger();
+    assert_eq!(next.attempts.len(), restored.attempts.len() + 1);
+    assert_eq!(next.result.as_deref(), Some("Maya checked the plan."));
+    assert_eq!(next.workers, task.workers);
+    assert_eq!(next.destination, task.destination);
+    assert_eq!(roster(), vec![teammate(Access::Read)]);
+    teardown(host, root).await;
 }
 
 #[tokio::test]

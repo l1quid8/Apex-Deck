@@ -482,14 +482,18 @@ impl AssistantTasks {
         let result=task.clone();save_mutation(&self.inner,&mut document,before)?;Ok(result)
     }
 
-    /// Delete is a presentation lifecycle after cancellation has settled. Restore never
+    /// Delete is a presentation lifecycle after work has settled. Restore never
     /// changes status, grants, approved scope or the execution registry.
     pub(crate) fn lifecycle(&self, id: &str, revision: u64, owner: &TaskOwner, restore: bool) -> Result<AssistantTask, TaskError> {
         let mut document = self.inner.document.lock().unwrap();
         let before = document.clone();
         let task = document.tasks.get_mut(id).ok_or_else(|| TaskError::new(TaskErrorKind::NotFound, "Task not found."))?;
         if &task.owner != owner || task.revision != revision { return Err(TaskError::new(TaskErrorKind::StaleRevision, "Task ownership or revision is stale.")); }
-        if !matches!(task.status, TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Interrupted) { return Err(TaskError::new(TaskErrorKind::InvalidTransition, "Cancel this task before deleting it.")); }
+        if !matches!(task.status, TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Interrupted)
+            && !settled_read_only_review(task)
+        {
+            return Err(TaskError::new(TaskErrorKind::InvalidTransition, "Cancel this task before deleting it."));
+        }
         let data = task.result_data.get_or_insert_with(|| serde_json::json!({}));
         if restore {
             if data["deletedAtMs"].is_null() { return Err(TaskError::new(TaskErrorKind::InvalidTransition, "This task is not deleted.")); }
@@ -504,13 +508,25 @@ impl AssistantTasks {
     pub(crate) fn purge_deleted(&self, assistant: &crate::personal_workspace::AssistantRef, expected: &[String]) -> Result<(), TaskError> {
         let mut document = self.inner.document.lock().unwrap();
         let before = document.clone();
-        let ids: std::collections::BTreeSet<_> = document.tasks.values().filter(|task| task.lineage.as_ref().is_some_and(|lineage| &lineage.assistant == assistant) && task.result_data.as_ref().is_some_and(|data| data["deletedAtMs"].is_number())).map(|task|task.id.clone()).collect();
+        let ids: std::collections::BTreeSet<_> = document.tasks.values()
+            .filter(|task| is_deleted(task) && task.lineage.as_ref().is_some_and(|lineage| &lineage.assistant == assistant))
+            .map(|task| task.id.clone()).collect();
         if ids != expected.iter().cloned().collect() || ids.len() != expected.len() { return Err(TaskError::new(TaskErrorKind::StaleRevision, "Deleted tasks changed. Review the new exact count before emptying.")); }
         for id in &ids {
             let task = &document.tasks[id];
-            ensure_purge_settled(task)?;
+            if settled_read_only_review(task) {
+                if !owned_by_assistant(task, &assistant.assistant_id, &assistant.host_id) {
+                    return Err(TaskError::new(TaskErrorKind::NotOwner, "Task belongs to a different assistant or machine."));
+                }
+            } else {
+                ensure_purge_settled(task)?;
+            }
         }
-        for id in &ids { if let Some(lineage)=document.tasks.get(id).and_then(|task|task.lineage.clone()) {document.purged_tasks.insert(id.clone(),lineage);} document.tasks.remove(id); }
+        for id in &ids {
+            let task = document.tasks.remove(id).unwrap();
+            document.purged_task_owners.insert(id.clone(), task.owner);
+            if let Some(lineage) = task.lineage { document.purged_tasks.insert(id.clone(), lineage); }
+        }
         for entry in document.executions.values_mut().filter(|entry| ids.contains(&entry.task_id)) { entry.tombstoned_at_ms.get_or_insert(now_ms()); }
         save_mutation(&self.inner, &mut document, before)
     }
@@ -1621,8 +1637,31 @@ pub(crate) fn can_stop(task: &AssistantTask) -> bool {
         && task.control.desired_state != DesiredState::Cancelled
 }
 
+pub(crate) fn settled_read_only_review(task: &AssistantTask) -> bool {
+    task.status == TaskStatus::ReadyForReview
+        && task.mode == TaskMode::ReadOnly
+        && task.legacy.is_none()
+        && !task.linked_project_request()
+        && task.control.desired_state == DesiredState::Running
+        && task.announcement_gate.as_ref().is_none_or(|gate| gate.released_at_ms.is_some())
+        && task.attempts.last().is_some_and(|attempt| {
+            attempt.status == TaskStatus::ReadyForReview
+                && attempt.review_revision.is_some_and(|rev| rev > 0 && rev <= task.revision)
+        })
+        && task.attempts.iter().all(|attempt| attempt.finished_at_ms.is_some())
+        && task.result_data.as_ref().is_some_and(|data| {
+            data.is_object()
+                && (data["leaseHeld"].is_null() || data["leaseHeld"] == false)
+                && data["integrationPlan"].is_null()
+                && data["applyJournal"].is_null()
+                && ["pendingApprovals", "pendingQuestions"].iter().all(|&key| {
+                    data[key].is_null() || data[key].as_array().is_some_and(Vec::is_empty)
+                })
+        })
+}
+
 pub(crate) fn can_remove(task: &AssistantTask, active: bool) -> bool {
-    !active && !is_deleted(task) && ensure_purge_settled(task).is_ok()
+    !active && !is_deleted(task) && (settled_read_only_review(task) || ensure_purge_settled(task).is_ok())
 }
 
 pub(crate) fn owned_by_assistant(task: &AssistantTask, assistant_id: &str, host_id: &str) -> bool {
@@ -2085,6 +2124,55 @@ mod tests {
         let reopened=AssistantTasks::open(ledger(&path)).unwrap();assert_eq!(reopened.purged_for_assistant(&assistant),vec![task.id.clone()]);
         assert!(restarted.prepare_handoff(input).is_err(),"old preparation cannot recreate purged task");
         assert!(restarted.lifecycle(&task.id,deleted.revision,&owner(),true).is_err());
+    }
+
+    #[test]
+    fn settled_read_only_review_requires_a_final_receipt_and_no_open_work() {
+        use serde_json::json;
+        let path = folder();
+        let store = AssistantTasks::open(ledger(&path)).unwrap();
+        let task = store.submit_human_request(request("read", "Read"), "Read".into(), Some(destination())).unwrap();
+        let task = store.bind_execution(&task.id, task.revision, &owner(), "room".into(), TaskMode::ReadOnly, None).unwrap();
+        let (running, run) = store.begin_attempt(&task.id, task.revision, &owner()).unwrap();
+        let ready = store.finish_attempt(&task.id, &run, TaskOutcome {
+            status: TaskStatus::ReadyForReview,
+            result: Some("Findings".into()),
+            result_data: Some(json!({"leaseHeld":false})),
+            usage: None,
+        }).unwrap();
+        assert!(!can_remove(&running, false));
+        assert!(can_remove(&ready, false));
+        assert!(!can_remove(&ready, true));
+        let mut blocked = ready.clone();
+        blocked.attempts.clear();
+        assert!(!can_remove(&blocked, false));
+        let mut blocked = ready.clone();
+        blocked.attempts[0].finished_at_ms = None;
+        assert!(!can_remove(&blocked, false));
+        let mut blocked = ready.clone();
+        blocked.attempts[0].review_revision = None;
+        assert!(!can_remove(&blocked, false));
+        for mode in [TaskMode::Isolated, TaskMode::InPlace] {
+            let mut blocked = ready.clone();
+            blocked.mode = mode;
+            assert!(!can_remove(&blocked, false));
+        }
+        for (key, value) in [
+            ("leaseHeld", json!(true)),
+            ("pendingQuestions", json!([{"id":"q"}])),
+            ("pendingApprovals", json!([{"id":"a"}])),
+            ("integrationPlan", json!({})),
+            ("applyJournal", json!("open")),
+            ("delegationContext", json!([{"source":"projectRequest"}])),
+        ] {
+            let mut data = ready.result_data.clone().unwrap();
+            data[key] = value;
+            let current = store.get(&task.id).unwrap().unwrap();
+            let blocked = store.set_result_data(&task.id, current.revision, &owner(), Some(data)).unwrap();
+            assert!(!can_remove(&blocked, false), "{key}");
+            assert!(store.lifecycle(&task.id, blocked.revision, &owner(), false).is_err(), "{key}");
+        }
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

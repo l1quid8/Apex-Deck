@@ -75,7 +75,7 @@ pub(crate) fn human_handoff_mode(text: &str, proposed: TaskMode) -> TaskMode {
         || words.windows(3).any(|w|w==["do","not","edit"] || w==["do","not","modify"] || w==["do","not","write"])
         || words.windows(2).any(|w|w==["don't","edit"] || w==["don't","modify"] || w==["don't","write"])
         || words.windows(3).any(|w|matches!(w,["no","file","changes"]|["no","code","changes"]))
-        || words.windows(2).any(|w|matches!(w,["without","editing"]|["without","modifying"]|["without","writing"]));
+        || words.windows(2).any(|w|matches!(w,["without","editing"|"modifying"|"writing"]|["no","tools"|"edits"|"writes"]));
     if constrained { TaskMode::ReadOnly } else { proposed }
 }
 
@@ -130,21 +130,21 @@ fn standing_worker_hash(profiles: &[apex_core::ParticipantConfig], mode: TaskMod
 }
 
 /// A model call whose cost isn't in the ledger yet.
-fn personal_cost_inflight(assistant: &PersonalAssistant, returned_event: Option<&str>) -> bool {
-    assistant.events.iter().any(|event|event.state==crate::personal::EventState::Processing&&Some(event.id.as_str())!=returned_event)
+fn personal_cost_inflight(assistant: &PersonalAssistant, settled: &[&str]) -> bool {
+    assistant.events.iter().any(|event|event.state==crate::personal::EventState::Processing && !settled.contains(&event.id.as_str()))
         || assistant.tasks.iter().any(|task|task.kind==crate::personal::TaskKind::Helper&&task.status==crate::personal::TaskStatus::Running)
 }
 
 /// A saved daily limit is judged here from the live record, not from the policy
 /// hash, so changing it doesn't cancel queued work that still fits.
-fn standing_authority(assistant: &PersonalAssistant, project: &ProjectRef, profiles: &[apex_core::ParticipantConfig], mode: TaskMode, returned_event: Option<&str>) -> Result<Option<crate::assistant_tasks::StandingHandoffAuthority>,String> {
+fn standing_authority(assistant: &PersonalAssistant, project: &ProjectRef, profiles: &[apex_core::ParticipantConfig], mode: TaskMode, settled: &[&str]) -> Result<Option<crate::assistant_tasks::StandingHandoffAuthority>,String> {
     if !crate::personal::permissions::full_access(assistant)
         || !assistant.projects.iter().any(|binding|binding.project==*project&&binding.tools==ProjectTools::Full) {return Ok(None)}
     // Starting work on the Always ask list stays a proposal for the user to start.
     if crate::alfred::policy::holds(assistant,crate::alfred::policy::Ask::Work) {return Ok(None)}
     if assistant.paused || assistant.archived_at.is_some() {return Err("The owning assistant is paused or archived.".into())}
     let limited=assistant.budget.daily_limit_micros.is_some();
-    if limited && personal_cost_inflight(assistant,returned_event) {
+    if limited && personal_cost_inflight(assistant,settled) {
         return Err("Waiting for the current assistant reply or helper to finish and record its cost before using the daily spending limit.".into())
     }
     for profile in profiles {
@@ -167,7 +167,7 @@ fn standing_authority(assistant: &PersonalAssistant, project: &ProjectRef, profi
 fn check_standing_delegation(host: &crate::host::Host, assistant: &PersonalAssistant, task: &crate::assistant_tasks::AssistantTask, profiles: &[apex_core::ParticipantConfig]) -> Result<(),String> {
     let Some(data)=task.result_data.as_ref().filter(|data|data["standingTrust"]==true) else {return Ok(())};
     let lineage=task.lineage.as_ref().ok_or("Standing delegation lineage is unavailable.")?;
-    let authority=standing_authority(assistant,&lineage.project,profiles,task.mode,None)?.ok_or("The saved Full authority for this delegated task is no longer active.")?;
+    let authority=standing_authority(assistant,&lineage.project,profiles,task.mode,&[])?.ok_or("The saved Full authority for this delegated task is no longer active.")?;
     let binding=assistant.projects.iter().find(|binding|binding.project==lineage.project).ok_or("Project delegation is no longer enabled.")?;
     if host.validate_project_binding(assistant,binding.clone())?.project!=lineage.project {return Err("Project identity changed.".into())}
     if assistant.events.iter().any(|event|event.id==lineage.source_event_id&&event.state==crate::personal::EventState::Failed) {return Err("The originating conversation request was stopped or failed.".into())}
@@ -401,7 +401,7 @@ impl crate::host::Host {
             if current.status!=crate::assistant_tasks::TaskStatus::Queued || !current.attempts.is_empty() || current.control.desired_state!=crate::assistant_tasks::DesiredState::Running {return Ok(false)}
             if let Some(assistant)=current.lineage.as_ref().and_then(|lineage|assistants.iter().find(|assistant|assistant.id==lineage.assistant.assistant_id&&assistant.host_id==lineage.assistant.host_id)) {
                 if assistant.paused {return Ok(false)}
-                if assistant.budget.daily_limit_micros.is_some() && personal_cost_inflight(assistant,None) {
+                if assistant.budget.daily_limit_micros.is_some() && personal_cost_inflight(assistant,&[]) {
                     self.assistant_tasks.hold_standing_queue(&current,"Waiting for the current assistant reply or helper to finish and record its cost before launch.").map_err(|e|e.to_string())?;
                     return Ok(false)
                 }
@@ -705,7 +705,7 @@ impl crate::host::Host {
         })?;
         input.source_event_id=event_id;
         input.expected_revision=self.personal_get(&input.assistant_id)?.revision;
-        let receipt=self.prepare_personal_delegation_scoped(input,None,force_proposal,None,true)?;
+        let receipt=self.prepare_personal_delegation_scoped(input,None,force_proposal,None,true,None)?;
         if !force_proposal && receipt["standingTrust"]==true {self.redispatch_recovered_queued()?;}
         Ok(receipt)
     }
@@ -734,15 +734,15 @@ impl crate::host::Host {
     /// Recovery must use the private source record's captured coordinator
     /// identity, including a crash before the first project child was saved.
     /// `human_confirmed` is set only on a plan the human started themselves.
-    pub(crate) fn prepare_personal_delegation_with_preparation(&self, input: DelegationInput, pending_cost: Option<u64>, owner: TaskOwner, revision: u64, human_confirmed: bool) -> Result<Value, String> {
-        self.prepare_personal_delegation_scoped(input,pending_cost,false,Some((owner,revision)),human_confirmed)
+    pub(crate) fn prepare_personal_delegation_with_preparation(&self, input: DelegationInput, pending_cost: Option<u64>, owner: TaskOwner, revision: u64, human_confirmed: bool, confirmation_event: Option<&str>) -> Result<Value, String> {
+        self.prepare_personal_delegation_scoped(input,pending_cost,false,Some((owner,revision)),human_confirmed,confirmation_event)
     }
 
     fn prepare_personal_delegation_internal(&self, input: DelegationInput, returned_reply_cost: Option<u64>, force_proposal: bool, preparation: Option<(TaskOwner,u64)>) -> Result<Value, String> {
-        self.prepare_personal_delegation_scoped(input,returned_reply_cost,force_proposal,preparation,false)
+        self.prepare_personal_delegation_scoped(input,returned_reply_cost,force_proposal,preparation,false,None)
     }
 
-    fn prepare_personal_delegation_scoped(&self, mut input: DelegationInput, returned_reply_cost: Option<u64>, force_proposal: bool, preparation: Option<(TaskOwner,u64)>, explicit_ui: bool) -> Result<Value, String> {
+    fn prepare_personal_delegation_scoped(&self, mut input: DelegationInput, returned_reply_cost: Option<u64>, force_proposal: bool, preparation: Option<(TaskOwner,u64)>, explicit_ui: bool, confirmation_event: Option<&str>) -> Result<Value, String> {
         let assistants = self.store().personal()?.unwrap_or_default().assistants;
         let assistant = assistants
             .iter()
@@ -835,8 +835,17 @@ impl crate::host::Host {
             if force_proposal && self.assistant_tasks.handoff_for_request(&plan.preparation.request_id).map_err(|e|e.to_string())?.is_some_and(|(_, task)|task.result_data.as_ref().is_some_and(|data|data["standingTrust"]==true)) {
                 return Err("This delegation ID already belongs to executable standing-authority work. Use a new proposal ID.".into());
             }
-            let returned_event=returned_reply_cost.map(|_|input.source_event_id.as_str());
-            let mut authority=if force_proposal {None} else {standing_authority(current,&input.project,&profiles,input.mode,returned_event)?};
+            let returned = input.source_event_id.as_str();
+            let settled: &[&str] = match (returned_reply_cost, confirmation_event) {
+                (Some(0), Some(id)) if explicit_ui
+                    && source.saved_reply.as_ref().is_some_and(|reply| reply.cost.purpose == "handoff")
+                    && current.events.iter().any(|e| e.id == id && e.state == crate::personal::EventState::Processing
+                        && matches!(e.source, EventSource::Human { .. }) && e.saved_reply.is_none()
+                        && !e.computer_started && !e.admin_started) => &[returned, id],
+                (Some(_), _) => &[returned],
+                _ => &[],
+            };
+            let mut authority=if force_proposal {None} else {standing_authority(current,&input.project,&profiles,input.mode,settled)?};
             if let Some(authority)=authority.as_mut() {
                 authority.remaining_budget_micros=authority.remaining_budget_micros.map(|remaining|remaining.saturating_sub(returned_reply_cost.unwrap_or(0)));
             }
@@ -887,7 +896,7 @@ mod tests {
         for request in ["Delegate a read only task", "Inspect it; do not modify files", "Inspect it; don't edit files", "Inspect it; don’t write files"] {
             assert_eq!(human_handoff_mode(request,TaskMode::Isolated),TaskMode::ReadOnly, "{request}");
         }
-        for request in ["Have Negron reply pong. No file changes.","do it without editing anything","no code changes please"] {
+        for request in ["Have Negron reply pong. No file changes.","do it without editing anything","no code changes please","No tools or file changes.","just a review, no edits"] {
             assert_eq!(human_handoff_mode(request,TaskMode::Isolated),TaskMode::ReadOnly, "{request}");
         }
         assert_eq!(human_handoff_mode("Fix the login flow",TaskMode::Isolated),TaskMode::Isolated);

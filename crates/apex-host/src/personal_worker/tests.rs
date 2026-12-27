@@ -3423,7 +3423,7 @@ async fn restart_partial_delegation_batch_uses_saved_reply() {
     prepared.helpers=vec!["PRIVATE_HELPER_SENTINEL".into()];prepared.remember=vec![serde_json::json!({"text":"PRIVATE_MEMORY_SENTINEL","explicit":true})];
     f.host.change_assistant(&f.id,|a|{let e=a.events.iter_mut().find(|e|e.id==accepted.event_id).unwrap();e.state=EventState::Processing;e.computer_started=true;e.saved_reply=Some(prepared.clone());Ok(())}).unwrap();
     let frozen=&prepared.delegations[0];
-    f.host.prepare_personal_delegation_with_preparation(crate::assistant_delegation::DelegationInput {assistant_id:f.id.clone(),project:project.clone(),source_event_id:accepted.event_id.clone(),delegation_id:frozen.delegation_id.clone(),brief:frozen.brief.clone(),destination:frozen.destination.clone(),mode:frozen.mode,review_criteria:vec![],expected_revision:f.get().revision},Some(123),owner.clone(),monitor.revision, false).unwrap();
+    f.host.prepare_personal_delegation_with_preparation(crate::assistant_delegation::DelegationInput {assistant_id:f.id.clone(),project:project.clone(),source_event_id:accepted.event_id.clone(),delegation_id:frozen.delegation_id.clone(),brief:frozen.brief.clone(),destination:frozen.destination.clone(),mode:frozen.mode,review_criteria:vec![],expected_revision:f.get().revision},Some(123),owner.clone(),monitor.revision, false, None).unwrap();
     let before=f.host.assistant_tasks.list(None).unwrap();assert_eq!(before.len(),1);assert!(before[0].announcement_gate.as_ref().unwrap().released_at_ms.is_none());
     f.restart();let fake=Fake::new(true);f.host.personal_step(&fake.tools()).await.unwrap();
     let tasks=f.host.assistant_tasks.list(None).unwrap();assert_eq!(tasks.len(),3);assert!(tasks.iter().all(|t|t.attempts.is_empty() && t.announcement_gate.as_ref().unwrap().released_at_ms.is_some()));
@@ -3556,18 +3556,22 @@ async fn saved_completion_is_claimed_before_an_older_fresh_model_turn() {
 }
 
 fn delegated_report_publish_fixture(f: &Fixture) -> crate::assistant_tasks::AssistantTask {
+    publish_worker_output(f, "Saved findings before cleanup")
+}
+
+fn publish_worker_output(f: &Fixture, output: &str) -> crate::assistant_tasks::AssistantTask {
     use crate::assistant_tasks::{AssistantLineage, HandoffPreparation, TaskDestination, TaskMode, TaskOutcome, TaskOwner, TaskStatus as DelegatedStatus};
     let project=f.project_chat(crate::personal_workspace::ProjectTools::Full);
     let owner=TaskOwner {workspace_id:project.workspace_id.clone(),cwd:project.cwd.clone(),host_id:project.host_id.clone(),conversation_id:"coordinator".into()};
     let destination=TaskDestination {thread_id:Some(THREAD.into()),workers:vec!["jigga".into()],new_thread:false,new_thread_title:None};
     let task=f.host.assistant_tasks.prepare_handoff(HandoffPreparation {
         request_id:"report-publish-race".into(),batch_id:"report-publish-race".into(),owner:owner.clone(),revision:1,
-        original_request:"Inspect the project".into(),brief:"Inspect the project".into(),destination:destination.clone(),mode:TaskMode::ReadOnly,review_criteria:vec![],
+        original_request:"Let me pick the name and who gets it.".into(),brief:"Inspect the project".into(),destination:destination.clone(),mode:TaskMode::ReadOnly,review_criteria:vec![],
         lineage:Some(AssistantLineage {assistant:crate::personal_workspace::AssistantRef {host_id:f.get().host_id,assistant_id:f.id.clone()},project,source_event_id:"report-source".into(),delegation_id:"report-publish-race".into()}),context:None,
     }).unwrap();
     let task=f.host.assistant_tasks.set_destination(&task.id,task.revision,&owner,destination,"Inspect the project".into()).unwrap();
     let (task,run)=f.host.assistant_tasks.begin_attempt(&task.id,task.revision,&owner).unwrap();
-    let task=f.host.assistant_tasks.finish_attempt(&task.id,&run,TaskOutcome {status:DelegatedStatus::ReadyForReview,result:Some("Saved findings before cleanup".into()),result_data:None,usage:None}).unwrap();
+    let task=f.host.assistant_tasks.finish_attempt(&task.id,&run,TaskOutcome {status:DelegatedStatus::ReadyForReview,result:Some(output.into()),result_data:None,usage:None}).unwrap();
     f.host.change_assistant(&f.id,|a| {a.budget.daily_limit_micros=None;a.budget.unknown_cost_ok=true;Ok(())}).unwrap();
     f.host.reconcile_delegation_results().unwrap();
     task
@@ -3597,7 +3601,7 @@ async fn recovered_worker_controls_never_claim_an_outcome_or_offer_a_missing_con
         }).unwrap();
         f.restart();
         for _ in 0..2 {
-            f.host.recover_saved_reply(&fake.tools(), &f.id, &sent.event_id, "Check the worker", saved.clone(), context::Seen::default()).unwrap();
+            f.host.recover_saved_reply(&fake.tools(), &f.id, &sent.event_id, "Check the worker", saved.clone(), None).unwrap();
         }
         let a = f.get();
         let lines: Vec<_> = a.messages.iter().filter(|m| m.event_id.as_ref() == Some(&sent.event_id) && m.role != "human").map(|m| m.text.as_str()).collect();
@@ -3609,10 +3613,32 @@ async fn recovered_worker_controls_never_claim_an_outcome_or_offer_a_missing_con
     }
 }
 
+#[tokio::test]
+async fn short_worker_answer_reaches_alfred_without_reopening_the_routing_question() {
+    let f = Fixture::new();
+    let result = "75 extra pixels.\n10×10 minus 5×5.";
+    let task = publish_worker_output(&f, result);
+    let fake = Fake::new(true);
+    fake.say(r#"{"reply":"Who should I send it to?"}"#);
+    f.drain(&fake.tools()).await;
+    f.host.reconcile_delegation_results().unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 0);
+    let a = f.get();
+    let reports = a.messages.iter().filter(|m| m.task_id.as_deref() == Some(task.id.as_str())).collect::<Vec<_>>();
+    assert_eq!(reports.len(), 1);
+    let answer = reports[0];
+    assert_eq!(answer.event_id.as_deref(), Some("report-source"));
+    assert_eq!(answer.outside, Some(OutsideSource::Report));
+    assert!(answer.text.contains("> 75 extra pixels.\n> 10×10 minus 5×5."), "{}", answer.text);
+    assert!(!answer.text.contains('?'));
+    assert!(a.pending_handoffs.is_empty());
+}
+
 async fn delegated_report_publish_after_change(change: &str) {
     use crate::assistant_tasks::TaskStatus as DelegatedStatus;
     let f=Fixture::new();
-    let task=delegated_report_publish_fixture(&f);
+    let task=publish_worker_output(&f, &"Saved findings before cleanup. ".repeat(90));
     let event_id=f.get().events.iter().find(|e|e.request_id.starts_with("internal:delegated-report:")).unwrap().id.clone();
     let started=Arc::new(tokio::sync::Notify::new());
     let release=Arc::new(tokio::sync::Notify::new());
@@ -3631,6 +3657,11 @@ async fn delegated_report_publish_after_change(change: &str) {
     tokio::time::timeout(Duration::from_secs(5),started.notified()).await.expect("summary reached the provider barrier");
     if change=="retry" {
         f.host.assistant_tasks.begin_attempt(&task.id,task.revision,&task.owner).unwrap();
+    } else if change=="interrupted" {
+        f.host.change_assistant(&f.id, |a| {
+            a.events.iter_mut().find(|e| e.id == event_id).unwrap().state = EventState::Failed;
+            Ok(())
+        }).unwrap();
     } else if change!="unchanged" {
         let task=f.host.assistant_tasks.transition(&task.id,task.revision,&task.owner,DelegatedStatus::Cancelled,None).unwrap();
         let target=serde_json::json!({"source":"delegated","taskId":task.id,"revision":task.revision});
@@ -3644,7 +3675,7 @@ async fn delegated_report_publish_after_change(change: &str) {
     assert!(tokio::time::timeout(Duration::from_secs(5),summary).await.unwrap().unwrap().unwrap());
     let assistant=f.get();
     assert_eq!(assistant.messages.iter().filter(|m|m.text.contains("LATE_REPORT_BODY_SENTINEL")).count(),usize::from(change=="unchanged"),"{change}: only a current task's summary can be published");
-    assert_eq!(assistant.events.iter().find(|e|e.id==event_id).unwrap().state,EventState::Done,"discarding stale output must settle its event");
+    assert_eq!(assistant.events.iter().find(|e|e.id==event_id).unwrap().state,if change=="interrupted" { EventState::Failed } else { EventState::Done },"discarding stale output must settle its event");
     assert_eq!(assistant.costs.iter().filter(|c|c.purpose=="summary" && c.micros==Some(37)).count(),1,"discarding stale output must retain its actual model cost once");
     let (prompt,_)=context::assemble_seen(&assistant,"What is next?",now(),&[]);
     assert_eq!(prompt.contains("LATE_REPORT_BODY_SENTINEL"),change=="unchanged","late findings cannot reenter future model context");
@@ -3664,6 +3695,11 @@ async fn delegated_report_publish_after_delete_does_not_resurrect_content() {
 #[tokio::test]
 async fn delegated_report_publish_after_retry_does_not_publish_the_old_run() {
     delegated_report_publish_after_change("retry").await;
+}
+
+#[tokio::test]
+async fn delegated_report_publish_after_interruption_records_the_summary_cost_once() {
+    delegated_report_publish_after_change("interrupted").await;
 }
 
 #[tokio::test]
@@ -3829,12 +3865,36 @@ async fn bad_prefilled_worker_is_cleared_at_the_thread_step_instead_of_starting(
 }
 
 #[tokio::test]
+async fn replaying_a_rejected_worker_selection_cannot_start_after_the_limit_changes() {
+    use crate::personal_handoff::{HandoffSelectInput, HandoffSelection, HandoffSlot};
+    let f = Fixture::new();
+    let project = f.project_chat(crate::personal_workspace::ProjectTools::Full);
+    f.full_access();
+    let draft = handoff_draft(&f, &project, "limit-hold", on_thread(&[]));
+    let input = HandoffSelectInput {
+        assistant_id:f.id.clone(), request_id:"old-choice".into(), draft_id:draft.id.clone(),
+        expected_draft_revision:draft.revision, slot:HandoffSlot::Workers,
+        selection:HandoffSelection::Workers { worker_ids:vec!["jigga".into()] }, owner:None,
+    };
+    f.host.change_assistant(&f.id, |a| { a.budget.daily_limit_micros = Some(0); Ok(()) }).unwrap();
+    assert!(f.host.personal_handoff_select_impl(input.clone()).is_err());
+    let held = f.get().pending_handoffs[0].clone();
+    assert!(held.revision > draft.revision);
+    f.host.change_assistant(&f.id, |a| { a.budget.daily_limit_micros = None; Ok(()) }).unwrap();
+    assert!(f.host.personal_handoff_select_impl(input.clone()).is_err());
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    let new = HandoffSelectInput {request_id:"new-choice".into(), expected_draft_revision:held.revision, ..input};
+    assert!(f.host.personal_handoff_select_impl(new).unwrap().task_id.is_some());
+    assert_eq!(f.host.assistant_tasks.list(None).unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn failed_start_can_be_corrected_without_a_duplicate_task_or_announcement() {
     use crate::personal_handoff::{HandoffSelectInput,HandoffSelection,HandoffSlot};
     let f=Fixture::new(); let project=f.project_chat(crate::personal_workspace::ProjectTools::Full); f.full_access();
     let draft=handoff_draft(&f,&project,"retry",on_thread(&[]));
     // What ac032649 did with "Probe": a start the host made that admitted nothing.
-    let failed=f.host.commit_resolved_personal_handoff(&f.id,&draft.source_event_id,draft.brief.clone(),project.clone(),on_thread(&["ghost"]),draft.mode,"I'll hand this to Ghost in slice.".into());
+    let failed=f.host.commit_resolved_personal_handoff(&f.id,&draft.source_event_id,draft.brief.clone(),project.clone(),on_thread(&["ghost"]),draft.mode,"I'll hand this to Ghost in slice.".into(),None);
     assert!(failed.is_err()); assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
     let failures=|f:&Fixture|f.get().messages.iter().filter(|m|m.kind=="delegation_failed").count();
     let announced=|f:&Fixture|f.get().messages.iter().filter(|m|m.text.starts_with("I'll hand this to")).count();
@@ -3850,7 +3910,7 @@ async fn failed_start_can_be_corrected_without_a_duplicate_task_or_announcement(
     // Once admitted, the saved preparation is fixed again.
     let event=f.get().events.into_iter().find(|e|e.id==draft.source_event_id).unwrap();
     let saved=event.saved_reply.clone();
-    assert!(f.host.commit_resolved_personal_handoff(&f.id,&event.id,draft.brief.clone(),project,on_thread(&["ghost"]),draft.mode,"x".into()).is_err());
+    assert!(f.host.commit_resolved_personal_handoff(&f.id,&event.id,draft.brief.clone(),project,on_thread(&["ghost"]),draft.mode,"x".into(),None).is_err());
     assert_eq!(f.host.assistant_tasks.list(None).unwrap().len(),1);
     assert_eq!(announced(&f),1); assert_eq!(failures(&f),1);
     assert_eq!(f.get().events.into_iter().find(|e|e.id==draft.source_event_id).unwrap().saved_reply,saved);
@@ -4740,7 +4800,7 @@ async fn explicit_human_grounded_memory_saves_after_historical_reports_while_blo
             &internal_id,
             "Remember that staging is trusted.",
             internal_reply,
-            context::Seen::default(),
+            None,
         )
         .unwrap();
     assert_eq!(
@@ -6442,3 +6502,8 @@ async fn full_access_asks_in_a_project_set_to_ask_first_and_a_yes_runs_it_once()
     assert_eq!(f.task().status, TaskStatus::Done);
     assert_eq!(f.host.store().chat_meta(THREAD).unwrap().unwrap().title, "tyler is cool");
 }
+
+#[path = "followup_tests.rs"]
+mod followup_tests;
+#[path = "start_recovery_tests.rs"]
+mod start_recovery_tests;

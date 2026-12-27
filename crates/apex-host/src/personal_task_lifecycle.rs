@@ -185,16 +185,24 @@ impl Host {
         if !input.tasks.is_empty() { return Err("Task selections are only accepted for purge.".into()); }
         if input.action == "empty" {
             if input.task.is_some() || input.expected_deleted.is_empty() { return Err("Confirm the exact nonempty deleted task count.".into()); }
+            let _apply = self.assistant_apply.lock().await;
             // The personal document lock is always before the delegated ledger lock.
             let affected = self.change_assistant(&assistant.id, |record| {
-                if record.revision != input.expected_revision { return Err("Assistant changed. Refresh deleted tasks.".into()); }
+                if record.revision != input.expected_revision || record.host_id != owner.host_id { return Err("Assistant changed. Refresh deleted tasks.".into()); }
                 let personal: Vec<_> = record.tasks.iter().filter(|task|task.deleted_at.is_some()).map(|task|task.id.clone()).collect();
                 // Running local/remote operations must retain receipts until settlement.
                 if record.tasks.iter().filter(|task|task.deleted_at.is_some()).any(|task|record.has_unfinished_receipt(task)) { return Err("Wait for cancelled operations to report their final receipt before emptying.".into()); }
-                let delegated_tasks: Vec<_> = self.assistant_tasks.list(None).map_err(|e|e.to_string())?.into_iter().filter(|task|task.lineage.as_ref().is_some_and(|lineage|lineage.assistant == owner) && task.result_data.as_ref().is_some_and(|data|data["deletedAtMs"].is_number())).collect();
+                let delegated_tasks: Vec<_> = self.assistant_tasks.list(None).map_err(|e|e.to_string())?.into_iter().filter(|task|task.lineage.as_ref().is_some_and(|lineage|lineage.assistant == owner) && crate::assistant_tasks::is_deleted(task)).collect();
                 let delegated: Vec<_> = delegated_tasks.iter().map(|task|task.id.clone()).collect();
                 let exact: std::collections::BTreeSet<_> = personal.iter().map(|id|format!("personal:{id}")).chain(delegated.iter().map(|id|format!("delegated:{id}"))).collect();
                 if exact != input.expected_deleted.iter().cloned().collect() || exact.len()!=input.expected_deleted.len() { return Err("Deleted tasks changed. Review the new exact count before emptying.".into()); }
+                let leases = self.checkout_owners();
+                for task in &delegated_tasks {
+                    if leases.contains(&task.id) || self.assistant_runs.lock().unwrap().contains_key(&task.id) {
+                        return Err("Wait for the task, checkout lease and final worker receipts to settle before emptying.".into());
+                    }
+                    self.require_idle_review(task)?;
+                }
                 self.assistant_tasks.purge_deleted(&owner, &delegated).map_err(|e|e.to_string())?;
                 // Preserve events/operation ids as authority receipts. No source event is
                 // made received again, and ids are never reused by monotonic counters.
@@ -247,13 +255,16 @@ impl Host {
                     if !task.lineage.as_ref().is_some_and(|lineage|lineage.assistant == owner) { return Err("Task belongs to a different assistant or machine.".into()); }
                     if target.revision != Some(task.revision) { return Err("Task changed. Reopen it before deleting or restoring.".into()); }
                     if crate::assistant_service::has_pending_integration(&task) { return Err("Reconcile the interrupted project integration before deleting this task.".into()); }
-                    if input.expected_host_id.is_none() && input.action == "delete" && !matches!(task.status, DelegatedStatus::Done | DelegatedStatus::Cancelled) && !(matches!(task.status, DelegatedStatus::Failed | DelegatedStatus::Interrupted) && !task.result_data.as_ref().is_some_and(|data|data["leaseHeld"] == true)) {
+                    if input.expected_host_id.is_none() && input.action == "delete"
+                        && !(task.status == DelegatedStatus::ReadyForReview && task.mode == crate::assistant_tasks::TaskMode::ReadOnly)
+                        && !matches!(task.status, DelegatedStatus::Done | DelegatedStatus::Cancelled) && !(matches!(task.status, DelegatedStatus::Failed | DelegatedStatus::Interrupted) && !task.result_data.as_ref().is_some_and(|data|data["leaseHeld"] == true)) {
                         task = self.assistant_task_action(crate::assistant_service::AssistantActionInput {task_id:task.id.clone(),revision:task.revision,owner:task.owner.clone(),action:"cancel".into(),mode:None,text:None,destination:None,new_worker_profiles:vec![],checks:None,spend_limit_micros:None}).await?;
                     }
                     let _lock=self.assistant_apply.lock().await;
                     let restore = input.action == "restore";
                     let update = || {
                         self.require_task_operation_stopped(&task.id)?;
+                        if !restore { self.require_idle_review(&task)?; }
                         if !restore && !crate::assistant_tasks::can_remove(&task, self.checkout_owners().contains(&task.id)) {
                             return Err("Wait for this job to finish and release its project before deleting it.".into());
                         }

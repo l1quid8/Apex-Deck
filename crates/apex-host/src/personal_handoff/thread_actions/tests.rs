@@ -274,6 +274,127 @@ fn offer(
     }
 }
 
+async fn ask_removal(host: &Arc<Host>, id: &str, text: &str) -> CheckedChatReply {
+    let serial = host.personal_get(id).unwrap().counters.event;
+    let source = host.personal_send(id, &format!("phone:remove-{serial}"), text).unwrap().event_id;
+    host.change_assistant(id, |a| {
+        a.events.last_mut().unwrap().state = EventState::Processing;
+        Ok(())
+    }).unwrap();
+    let before = host.personal_get(id).unwrap();
+    assert!(host.personal_handoff_human_reply(&before, before.events.last().unwrap(), text).await.unwrap());
+    let a = host.personal_get(id).unwrap();
+    CheckedChatReply {
+        expected_host_id: a.host_id,
+        assistant_id: id.into(),
+        request_id: format!("phone:confirm-{serial}"),
+        text: "yes".into(),
+        expected_after_event: a.counters.event,
+        expected_after_message: a.counters.message,
+        target: ChatReplyTarget::Handoff {event_id: source},
+    }
+}
+
+fn original_message(host: &Host, id: &str, task: &AssistantTask) {
+    host.change_assistant(id, |a| {
+        a.post("human", "chat", task.original_request.clone(), None, Some("old".into()), now());
+        a.post("assistant", "result", "Finished.".into(), Some(task.id.clone()), Some("old".into()), now());
+        Ok(())
+    }).unwrap();
+}
+
+#[tokio::test]
+async fn remove_from_alfred_requires_consent_and_keeps_the_original_thread_and_restore() {
+    let (host, root, id, task) = fixture_with_attempt("removal-chat", TaskMode::ReadOnly);
+    original_message(&host, &id, &task);
+    let current = || host.assistant_tasks.get(&task.id).unwrap().unwrap();
+    let mut decline = ask_removal(&host, &id, "Remove this finished request from Alfred.").await;
+    let a = host.personal_get(&id).unwrap();
+    let pending = &a.extra["threadActionConfirmation"];
+    assert_eq!(pending["binding"]["tool"], REMOVE_WORK);
+    assert_eq!(pending["binding"]["taskId"], task.id);
+    let prompt = &a.messages.last().unwrap().text;
+    assert!(prompt.contains("Copper") && prompt.contains("Original") && prompt.contains("files will stay"), "{prompt}");
+    decline.text = "cancel it".into();
+    host.personal_handoff_chat_checked(decline).await.unwrap();
+    assert_eq!(current(), task);
+
+    let confirm = ask_removal(&host, &id, "Please remove the request for Copper in Original from Alfred.").await;
+    let accepted = host.personal_handoff_chat_checked(confirm.clone()).await.unwrap();
+    assert!(!accepted.duplicate);
+    assert!(accepted.assistant.messages.last().unwrap().text.contains("restore it from your original message"));
+    assert!(host.personal_handoff_chat_checked(confirm).await.unwrap().duplicate);
+    let removed = current();
+    assert!(assistant_tasks::is_deleted(&removed));
+    assert_eq!(removed.revision, task.revision + 1);
+    assert_eq!(removed.attempts, task.attempts);
+    assert_eq!(removed.status, task.status);
+    assert_eq!(host.store().room("thread").unwrap().unwrap().snapshot.participants[0].id.as_str(), "lead");
+    assert!(host.require_not_trashed("thread").is_ok());
+    assert!(accepted.assistant.messages.iter().any(|m| m.text == task.original_request));
+    host.personal_task_lifecycle(crate::personal_task_lifecycle::LifecycleInput {
+        expected_host_id: Some("original".into()), assistant_id: id.clone(), expected_revision: accepted.assistant.revision,
+        action: "restore".into(), expected_deleted: vec![], tasks: vec![],
+        task: Some(crate::personal_task_lifecycle::TaskRef {source:"delegated".into(),task_id:task.id.clone(),revision:Some(removed.revision)}),
+    }).await.unwrap();
+    assert!(!assistant_tasks::is_deleted(&current()));
+    teardown(host, root).await;
+}
+
+#[tokio::test]
+async fn an_indirect_removal_uses_model_meaning_but_requires_the_same_host_confirmation() {
+    let (host, root, id, task) = fixture_with_attempt("remove-semantic", TaskMode::ReadOnly);
+    original_message(&host, &id, &task);
+    let context = host.worker_thread_context(&host.personal_get(&id).unwrap());
+    assert!(context.contains(REMOVE_WORK) && context.contains("Original"), "{context}");
+    let request = "That Copper check’s cluttering our chat. Tuck it away here, but leave the conversation alone.";
+    assert!(removal_subject(request).is_none());
+    let confirm = offer(&host, &id, REMOVE_WORK, request, None);
+    assert_eq!(host.assistant_tasks.get(&task.id).unwrap().unwrap(), task);
+    let accepted = host.personal_handoff_chat_checked(confirm).await.unwrap();
+    assert!(accepted.assistant.messages.last().unwrap().text.contains("restore it"));
+    let hidden = host.assistant_tasks.get(&task.id).unwrap().unwrap();
+    assert!(assistant_tasks::is_deleted(&hidden));
+    assert_eq!(hidden.attempts, task.attempts);
+    assert!(host.require_not_trashed("thread").is_ok());
+    teardown(host, root).await;
+}
+
+#[tokio::test]
+async fn removal_rejects_missing_messages_ambiguous_references_stale_work_and_lost_ownership() {
+    let (host, root, id, task) = fixture("removal-stale", TaskMode::ReadOnly);
+    let request = "Remove Copper from Alfred";
+    let missing = ask_removal(&host, &id, request).await;
+    assert!(host.personal_handoff_chat_checked(missing).await.is_err());
+    original_message(&host, &id, &task);
+    let unrelated = ask_removal(&host, &id, "Remove my jobs from Alfred").await;
+    assert!(host.personal_handoff_chat_checked(unrelated).await.is_err());
+    let indirect = ask_removal(&host, &id, "Remove this finished request from Alfred").await;
+    assert!(host.personal_handoff_chat_checked(indirect).await.is_err());
+    let confirm = ask_removal(&host, &id, request).await;
+    let mut wrong = confirm.clone();
+    wrong.expected_host_id = "somewhere-else".into();
+    assert!(host.personal_handoff_chat_checked(wrong).await.is_err());
+    host.chat_update_meta("thread".into(), Some("New title".into()), None, None).unwrap();
+    assert!(host.personal_handoff_chat_checked(confirm).await.is_err());
+    assert_eq!(host.assistant_tasks.get(&task.id).unwrap().unwrap(), task);
+    teardown(host, root).await;
+}
+
+#[tokio::test]
+async fn removal_cannot_cancel_unfinished_work_or_turn_into_a_thread_command() {
+    let (host, root, id, task) = proposed_fixture("removal-open", TaskMode::ReadOnly);
+    original_message(&host, &id, &task);
+    let confirm = ask_removal(&host, &id, "Remove Copper from Alfred").await;
+    assert!(host.personal_handoff_chat_checked(confirm).await.is_err());
+    assert_eq!(host.assistant_tasks.get(&task.id).unwrap().unwrap(), task);
+    assert!(host.require_not_trashed("thread").is_ok());
+    for words in ["Move Copper to Trash", "Remove Lead from Copper", "Delete the thread", "Don’t remove Copper from Alfred"] {
+        assert!(removal_subject(words).is_none());
+    }
+    teardown(host, root).await;
+}
+
 #[tokio::test]
 async fn one_time_conversational_review_controls_only_this_public_worker_thread() {
     let (host, root, id, task) = fixture("thread-conversation", TaskMode::ReadOnly);

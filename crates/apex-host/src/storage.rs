@@ -226,6 +226,8 @@ pub(crate) struct CatalogTask {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assistant_task_can_remove_original: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub assistant_task_settled_read_only_review: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub assistant_task_reopenable: Option<bool>,
 }
 
@@ -241,6 +243,8 @@ impl CatalogTask {
             assistant_task_hidden: hidden.then_some(true),
             assistant_task_linked: task.linked_project_request().then_some(true),
             assistant_task_can_remove_original: task.can_remove_original_worker().then_some(true),
+            assistant_task_settled_read_only_review: (!hidden && !crate::assistant_tasks::is_deleted(task)
+                && crate::assistant_tasks::settled_read_only_review(task)).then_some(true),
             assistant_task_reopenable: (crate::assistant_service::reopen_offer(task) == Some("reopenable")).then_some(true),
         }
     }

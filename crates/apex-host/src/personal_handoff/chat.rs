@@ -12,7 +12,7 @@ use crate::personal::{
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-use super::thread_actions::ThreadAction;
+use super::thread_actions::{removal_subject, ThreadAction, REMOVE_WORK};
 use crate::personal_worker::rooms;
 use serde::{Deserialize, Serialize};
 
@@ -55,6 +55,8 @@ impl ThreadOffer {
                 format!("Move {place} to Trash? Your files will stay where they are.")
             }
             (rooms::RESTORE, false) => format!("Restore {place} from Trash?"),
+            (REMOVE_WORK, false) => format!("Remove the request for {place} from Alfred? Your original message, thread and files will stay. You can restore it from that message."),
+            (REMOVE_WORK, true) => format!("I removed the request for {place} from Alfred. You can restore it from your original message."),
             (rooms::ADD, true) => format!("I added {} to {place}.", agent()?),
             (rooms::REMOVE, true) => format!("I removed {} from {place}.", agent()?),
             (rooms::TRASH, true) => {
@@ -64,9 +66,62 @@ impl ThreadOffer {
             _ => return Err(STALE.into()),
         })
     }
+
+    fn present(a: &mut PersonalAssistant, event_id: &str, binding: ThreadAction) -> Result<String, String> {
+        if a.archived_at.is_some()
+            || a.paused
+            || binding.assistant_id != a.id
+            || binding.host_id != a.host_id
+            || a.events.last().is_none_or(|e| {
+                e.id != event_id
+                    || e.state != EventState::Processing
+                    || !matches!(e.source, EventSource::Human { .. })
+            })
+            || a.messages.last().is_none_or(|m| {
+                m.role != "human"
+                    || m.kind != "chat"
+                    || m.event_id.as_deref() != Some(event_id)
+                    || m.at <= a.conversation_from
+                    || m.outside.is_some()
+                    || m.legacy.is_some()
+                    || m.card.is_some()
+            })
+            || competing(a)
+            || !a.pending_handoffs.is_empty()
+        {
+            return Ok("I’ve left the thread alone. Let’s settle the earlier question first.".into());
+        }
+        let label = Self::description(&binding, false)?;
+        let pending = Self { event_id: event_id.to_owned(), label: label.clone(), binding };
+        a.extra.insert(THREAD_OFFER.to_owned(), serde_json::to_value(pending).map_err(|e| e.to_string())?);
+        Ok(label)
+    }
 }
 
 impl crate::Host {
+    pub(super) fn offer_remove_from_alfred(
+        &self,
+        assistant: &PersonalAssistant,
+        event: &crate::personal::PersonalEvent,
+        text: &str,
+    ) -> Result<bool, String> {
+        if removal_subject(text).is_none() {
+            return Ok(false);
+        }
+        self.change_assistant(&assistant.id, |a| {
+            let Some(index) = a.events.iter().position(|e| e.id == event.id && e.state == EventState::Processing
+                && matches!(&e.source, EventSource::Human {text: saved, ..} if saved == text))
+            else { return Ok(true) };
+            let reply = match self.resolve_alfred_removal(a, &event.id, None) {
+                Ok(action) => ThreadOffer::present(a, &event.id, action)?,
+                Err(reason) => reason,
+            };
+            a.events[index].state = EventState::Done;
+            a.post("assistant", "chat", reply, None, Some(event.id.clone()), now());
+            Ok(true)
+        })
+    }
+
     pub(super) fn offer_thread_action(
         &self,
         assistant_id: &str,
@@ -74,6 +129,15 @@ impl crate::Host {
         tool: &str,
         argv: &[String],
     ) -> Result<Option<String>, String> {
+        if tool == REMOVE_WORK {
+            let [thread] = argv else { return Ok(Some("Which finished request do you mean?".into())) };
+            return self.change_assistant(assistant_id, |a| {
+                match self.resolve_alfred_removal(a, event_id, Some(thread)) {
+                    Ok(binding) => ThreadOffer::present(a, event_id, binding).map(Some),
+                    Err(reason) => Ok(Some(reason)),
+                }
+            });
+        }
         if !matches!(
             tool,
             rooms::ADD | rooms::REMOVE | rooms::TRASH | rooms::RESTORE
@@ -85,47 +149,13 @@ impl crate::Host {
             Ok(None) => return Ok(None),
             Err(reason) => return Ok(Some(format!("I couldn’t make that change. {reason}"))),
         };
-        let label = ThreadOffer::description(&binding, false)?;
-        self.change_assistant(assistant_id, |a| {
-            if a.archived_at.is_some()
-                || a.paused
-                || binding.assistant_id != a.id
-                || binding.host_id != a.host_id
-                || a.events.last().is_none_or(|e| {
-                    e.id != event_id
-                        || e.state != EventState::Processing
-                        || !matches!(e.source, EventSource::Human { .. })
-                })
-                || a.messages.last().is_none_or(|m| {
-                    m.role != "human"
-                        || m.event_id.as_deref() != Some(event_id)
-                        || m.outside.is_some()
-                        || m.legacy.is_some()
-                })
-                || competing(a)
-                || !a.pending_handoffs.is_empty()
-            {
-                return Ok(Some(
-                    "I’ve left the thread alone. Let’s settle the earlier question first.".into(),
-                ));
-            }
-            let pending = ThreadOffer {
-                event_id: event_id.to_owned(),
-                label: label.clone(),
-                binding,
-            };
-            a.extra.insert(
-                THREAD_OFFER.to_owned(),
-                serde_json::to_value(pending).map_err(|e| e.to_string())?,
-            );
-            Ok(Some(label))
-        })
+        self.change_assistant(assistant_id, |a| ThreadOffer::present(a, event_id, binding).map(Some))
     }
 }
 
 enum BoundCommand {
     Worker(HandoffControlInput),
-    Thread(ThreadAction),
+    Thread(ThreadAction, u64),
 }
 
 fn thread_offer(a: &PersonalAssistant, event: &str) -> Option<ThreadOffer> {
@@ -434,12 +464,17 @@ impl crate::Host {
             }
             if let Some(edit)=edit {
                 let proposed=edit.binding;
-                if self.resolve_thread_action(a,&proposed.tool,&proposed.argv)?.is_none_or(|(now,_)|now!=proposed) {
+                let current = if proposed.tool == REMOVE_WORK {
+                    self.resolve_alfred_removal(a, source, Some(proposed.thread_id()))?
+                } else {
+                    self.resolve_thread_action(a, &proposed.tool, &proposed.argv)?.ok_or(STALE)?.0
+                };
+                if current != proposed {
                     return Err(STALE.into());
                 }
                 let id=record_chat_turn(a,&input.request_id,marker.clone(),&input.text,
-                    "I’m checking the thread. I haven’t confirmed the change yet.".into(), now());
-                return Ok((id,Some(BoundCommand::Thread(proposed)),false));
+                    "I’m checking the request. I haven’t confirmed the change yet.".into(), now());
+                return Ok((id,Some(BoundCommand::Thread(proposed, a.revision.checked_add(1).ok_or(STALE)?)),false));
             }
             let offer=offer.ok_or(STALE)?;
             let action=offer.action;
@@ -466,8 +501,12 @@ impl crate::Host {
             };
             Ok((id, Some(BoundCommand::Worker(command)), false))
         })?;
-        if let Some(BoundCommand::Thread(action)) = command {
-            let result = self.confirm_thread_action(&action).await;
+        if let Some(BoundCommand::Thread(action, expected_revision)) = command {
+            let result = if action.tool == REMOVE_WORK {
+                self.remove_alfred_work(&action, expected_revision).await
+            } else {
+                self.confirm_thread_action(&action).await
+            };
             let text = match &result {
                 Ok(()) => ThreadOffer::description(&action, true)?,
                 Err(reason) => format!(

@@ -344,10 +344,26 @@ fn tidy_title(raw: &str) -> Option<String> {
 pub fn project_pick(text: &str, projects: &[Named]) -> Option<String> {
     let folded = fold(text);
     let found = projects.iter().filter(|p| {
-        let name = fold(&p.name);
-        ["in ", "for ", "on ", "to ", "at ", "in project ", "in the project ", "project ", "under ", "inside "].iter().any(|cue| phrase_occurs(&folded, &format!("{cue}{name}")))
-            || folded.trim_start().starts_with(&format!("{name},")) || folded.trim_start().starts_with(&format!("{name}:"))
-            || folded.contains(&format!("{name}/"))
+        let name = fold(p.name.trim());
+        if name.is_empty() { return false; }
+        let starts_scope = folded.trim_start().strip_prefix(&name)
+            .is_some_and(|tail| tail.starts_with([',', ':', '/', '\\']));
+        starts_scope || ["in ", "for ", "on ", "to ", "at ", "project ", "under ", "inside "].iter().any(|cue| {
+            folded.match_indices(cue).any(|(offset, cue)| {
+                if !folded[..offset].chars().next_back().is_none_or(|c| c.is_whitespace() || matches!(c, '(' | ',' | ';' | ':')) {
+                    return false;
+                }
+                let scope = folded[offset + cue.len()..].trim_start();
+                if let Some((quoted, _)) = super::language::quoted(scope) {
+                    return quoted.trim() == name;
+                }
+                scope.strip_prefix(&name).is_some_and(|tail| {
+                    tail.is_empty() || tail.starts_with(char::is_whitespace)
+                        || tail.starts_with([',', ':', ';', '!', '?', ')', '/', '\\'])
+                        || tail.strip_prefix('.').is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+                })
+            })
+        })
     }).collect::<Vec<_>>();
     (found.len() == 1).then(|| found[0].id.clone())
 }
@@ -508,6 +524,23 @@ mod tests {
         assert!(clearly_not_work("What's the latest on Bug #4?"));
         assert!(clearly_not_work("Thanks"));
         assert!(clearly_not_work("don't start anything"));
+    }
+
+    #[test]
+    fn a_project_is_an_explicit_scope_not_a_substring_of_a_file_path() {
+        let choices = vec![
+            Named { id: "app".into(), name: "app".into() },
+            Named { id: "tools".into(), name: "app-tools".into() },
+        ];
+        for text in ["Review snapapp/page", "look at /srv/app/source", "read docs/app/intro", "on app.md", "in app_dev", "in app2/"] {
+            assert_eq!(project_pick(text, &choices), None, "{text}");
+        }
+        for text in ["In app/src check the icon", "app/icons needs a review", "under “app”", "the project app. Please review it."] {
+            assert_eq!(project_pick(text, &choices).as_deref(), Some("app"), "{text}");
+        }
+        for text in ["In app-tools, check docs/app/intro", "on app-tools/icon", "for app-tools read /tmp/app/file"] {
+            assert_eq!(project_pick(text, &choices).as_deref(), Some("tools"), "{text}");
+        }
     }
 
     #[test]
