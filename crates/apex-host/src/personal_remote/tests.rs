@@ -8996,7 +8996,7 @@ async fn a_new_time_zone_never_frees_money_a_job_still_holds() {
         job.settled_at = Some(noon + 3 * HOUR);
         Ok(())
     }).unwrap();
-    for name in &zones[..2] {
+    for name in zones.into_iter().take(2) {
         zone(name);
         assert_eq!((committed(noon + 4 * HOUR), committed(noon + 28 * HOUR)), (600, 0), "ended, {name}");
     }
