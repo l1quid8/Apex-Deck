@@ -128,9 +128,10 @@ test('the desktop and daemon client carry paired link changes as retryable and S
 test('task responses require the live paired full connection, verified host and a matching generation', async () => {
   const { verifiedLink, checkWelcome } = await import('../desktop/hostIdentity.mjs');
   const remote = { id: 'home', transport: 'paired', tier: 'full', hostEndpointId: 'peer-1', daemonHostId: 'host' };
-  const welcome = { protocol: 1, host_id: 'host', capabilities: ['alfred_task_controls_v1'], access: { tier: 'full' } };
+  const welcome = { protocol: 1, host_id: 'host', capabilities: ['alfred_task_controls_v1','alfred_reply_stop_v1'], access: { tier: 'full' } };
   const answer = { id: 2, cmd: 'personal_decide_checked', args: { expectedHostId: 'host', approve: true } };
   const cancel = { id: 3, cmd: 'personal_cancel_checked', args: { expectedHostId: 'host', taskId: 'pt-1' } };
+  const stop = { id: 4, cmd:'personal_reply_cancel', args:{ assistantId:'a', eventId:'pe-2', requestId:'stop', expectedHostId:'host', expectedRequestId:'voice:turn' } };
   let handshake, route;
   const sent = [], events = [];
   const pool = mod.createHostLinks({
@@ -155,6 +156,7 @@ test('task responses require the live paired full connection, verified host and 
     const gen = await connect();
     handshake({ ...welcome, ...unsupported });
     assert.equal(trySend(gen), false);
+    assert.equal(trySend(gen,stop), false);
   }
   for (const invalid of [{ transport: 'ssh' }, { hostEndpointId: '' }, { daemonHostId: null }]) {
     const gen = await connect({ ...remote, ...invalid });
@@ -172,17 +174,20 @@ test('task responses require the live paired full connection, verified host and 
   assert.equal(trySend(old), false);
   assert.equal(trySend(replaced), false);
   assert.equal(trySend(gen, { ...answer, args: { expectedHostId: 'other' } }), false);
+  assert.equal(trySend(gen, { ...stop, args:{...stop.args,expectedRequestId:undefined} }), false);
   for (const cmd of ['personal_decide', 'personal_cancel', 'personal_decide_always', 'personal_send_checked', 'room_post']) {
     assert.equal(trySend(gen, { ...answer, cmd }), false);
   }
   for (const changed of [{ id: 'different' }, { tier: 'chat' }, { hostEndpointId: 'other' }, { daemonHostId: 'other' }, { transport: 'ssh' }]) {
     assert.equal(trySend(gen, cancel, { ...remote, ...changed }), false);
+    assert.equal(trySend(gen, stop, { ...remote, ...changed }), false);
   }
   assert.ok(events.some(event => String(event.at(-1)).includes('full access')));
   assert.deepEqual(sent, []);
   assert.equal(trySend(gen, { ...answer, extra: 'ignored' }), true);
   assert.equal(trySend(gen, cancel), true);
+  assert.equal(trySend(gen, stop), true);
   pool.close(1, 'home', gen);
   assert.equal(trySend(gen, cancel), false);
-  assert.deepEqual(sent, [answer, cancel]);
+  assert.deepEqual(sent, [answer, cancel, stop]);
 });

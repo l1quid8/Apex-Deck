@@ -15,10 +15,10 @@ export function useAssistantVoice({lane,backend,settings,onSettings,onFocus}:{la
  const roomId=`assistant:${id}`;
  const available=!!record&&!lane?.offline&&!!lane?.sendRequest&&!!lane?.cancelReply&&!!backend;
  const candidates=available?[{hostId,roomId,participantId:id,profileId:`assistant:${id}`,name:lane!.name,roomTitle:lane!.name,agentVoice:record.profile?.voice,aliases:preferenceFor(config,hostId,`assistant:${id}`,roomId,id).aliases}]:[];
- const live=useRef({lane,backend,config,onSettings,onFocus});live.current={lane,backend,config,onSettings,onFocus};
- const bridge=useMemo(()=>available?createPersonalVoiceBridge({scope:{hostId,roomId,participantId:id},send:(text,request)=>live.current.lane!.sendRequest!(text,request),stop:event=>live.current.lane!.cancelReply!(event),read:()=>live.current.backend!.call<PersonalAssistantRecord>('personal_get',{assistantId:id})}):null,[available,hostId,id,roomId,backend]);
+ const live=useRef({onSettings,onFocus});live.current={onSettings,onFocus};
+ const bridge=useMemo(()=>available?createPersonalVoiceBridge({scope:{hostId,roomId,participantId:id},send:lane!.sendRequest!,stop:lane!.cancelReply!,read:()=>backend!.call<PersonalAssistantRecord>('personal_get',{assistantId:id})}):null,[available,hostId,id,roomId,backend,lane?.voiceEpoch]);
  useEffect(()=>{if(!bridge)return;const key=scopeKey({hostId,roomId});return()=>{unregisterVoiceThread(key);bridge.dispose();};},[bridge,hostId,roomId]);
- useEffect(()=>{if(!bridge)return;registerVoiceThread(scopeKey({hostId,roomId}),{candidates,settings:config,save:s=>live.current.onSettings?.(s),focus:()=>live.current.onFocus?.(),realtimeSession:args=>live.current.backend!.call<RealtimeMint>('voice_realtime_session',args),metaSession:args=>live.current.backend!.call<MetaMint>('voice_meta_session',args),liveSession:args=>live.current.backend!.call<LiveSessionExchangeResult>('voice_live_session',args),bridge:()=>bridge});});
+ useEffect(()=>{if(!bridge)return;registerVoiceThread(scopeKey({hostId,roomId}),{candidates,settings:config,save:s=>live.current.onSettings?.(s),focus:()=>live.current.onFocus?.(),realtimeSession:args=>backend!.call<RealtimeMint>('voice_realtime_session',args),metaSession:args=>backend!.call<MetaMint>('voice_meta_session',args),liveSession:args=>backend!.call<LiveSessionExchangeResult>('voice_live_session',args),bridge:()=>bridge});});
  useEffect(()=>{if(bridge&&record)bridge.update(record);},[bridge,record]);
  const who:VoiceWho=()=>({seed:record?.look?.seed??id,color:record?.look?.color??'#71e6b5'});
  const props={settings:config,candidates,who};

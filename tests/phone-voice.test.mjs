@@ -554,5 +554,16 @@ test("reconnecting a paired Alfred waits for its fresh roster and the original a
     }
     assert.equal(f.voice.controller.getState().status,"off");
     assert.equal(f.sent.filter(e=>e.type==="start").length,2);
+    list = [original];
+    await collection.refresh();
+    await f.voice.controller.start(candidate);
+    const call = f.sent.filter(entry=>entry.type==="start").at(-1);
+    f.event({...call,type:"ready",voices:[call.voice]});
+    list = [{...original,revision:2}];
+    await collection.refresh();
+    assert.equal(f.voice.controller.getState().status,"listening");
+    list = [{...original,revision:3,ownerTransfer:{phase:"restored",attempt:"move-1",peer:{hostId:"second",assistantId:"other"}}}];
+    await collection.refresh();
+    assert.equal(f.voice.controller.getState().status,"off","a transfer and rollback between snapshots ends the old call");
   } finally { off(); stop(); await f.voice.controller.end(); }
 });

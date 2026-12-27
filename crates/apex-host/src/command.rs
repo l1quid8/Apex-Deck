@@ -280,6 +280,10 @@ pub enum Command {
         assistant_id: String,
         request_id: String,
         event_id: String,
+        #[serde(default)]
+        expected_host_id: Option<String>,
+        #[serde(default)]
+        expected_request_id: Option<String>,
     },
     PersonalCancelChecked {
         #[serde(flatten)]
@@ -2633,7 +2637,15 @@ impl Host {
                 assistant_id,
                 request_id,
                 event_id,
-            } => reply(self.personal_reply_cancel(&assistant_id, &request_id, &event_id)?),
+                expected_host_id,
+                expected_request_id,
+            } => match (expected_host_id, expected_request_id) {
+                (None, None) => reply(self.personal_reply_cancel(&assistant_id, &request_id, &event_id)?),
+                (Some(host), Some(original)) => reply(self.personal_reply_cancel_guarded(
+                    &assistant_id, &request_id, &event_id, Some((&host, &original)),
+                )?),
+                _ => Err("Verify both the assistant machine and the original reply before stopping it.".into()),
+            },
             PersonalCancelChecked { input } => reply(self.personal_cancel_checked(input)?),
             PersonalCancel {
                 assistant_id,

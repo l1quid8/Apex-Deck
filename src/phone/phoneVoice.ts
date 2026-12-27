@@ -374,7 +374,7 @@ export function createPhoneVoice(deps: PhoneVoiceDeps): PhoneVoice {
       if (lane?.offline) return undefined;
       const record = lane?.assistant;
       if (!record || record.id !== scope.participantId || (h.connectedOwner && record.hostId !== connected)) return null;
-      return record.hostId;
+      return JSON.stringify([record.hostId, lane?.voiceEpoch]);
     },
     available: deps.callAvailable,
     restoreCapture: deps.restoreCapture,

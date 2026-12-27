@@ -2468,6 +2468,43 @@ fn lifecycle_personal_deleted_marker_survives_roundtrip() {
 }
 
 #[tokio::test]
+async fn paired_reply_stop_checks_owner_event_and_original_request_atomically() {
+    use serde_json::json;
+    let f = Fixture::new();
+    let invoke = |cmd: &str, args| f.host.call_from_confined_device(
+        json!({"cmd":cmd,"args":args}),
+        crate::Caller::in_process(apex_core::GeneratedUiCapability::Unsupported),
+        "paired-phone".into(), Arc::new(|| Ok(())),
+    );
+    let sent = invoke("personal_send_checked", json!({
+        "assistantId":f.id, "expectedHostId":"vps-test", "afterEvent":0,
+        "requestId":"voice:first", "text":"First question"
+    })).await.unwrap();
+    let other = f.host.personal_send(&f.id, "typed:second", "Second question").unwrap();
+    let stop = json!({
+        "assistantId":f.id, "expectedHostId":"vps-test", "requestId":"stop-first",
+        "eventId":sent["eventId"], "expectedRequestId":"voice:first"
+    });
+    let before = f.get().revision;
+    for (key, value) in [
+        ("expectedHostId", Some("other")), ("expectedRequestId", Some("typed:second")),
+        ("eventId", Some(other.event_id.as_str())), ("expectedHostId", None), ("expectedRequestId", None),
+    ] {
+        let mut invalid = stop.clone();
+        if let Some(text) = value { invalid[key] = json!(text); }
+        else { invalid.as_object_mut().unwrap().remove(key); }
+        assert!(invoke("personal_reply_cancel", invalid).await.is_err());
+        assert_eq!(f.get().revision, before);
+    }
+    invoke("personal_reply_cancel", stop.clone()).await.unwrap();
+    invoke("personal_reply_cancel", stop).await.unwrap();
+    let updated = f.get();
+    assert_eq!(updated.events.iter().filter(|e| e.request_id == "stop-first").count(), 1);
+    assert_eq!(updated.events.iter().find(|e| e.request_id == "voice:first").unwrap().state, EventState::Failed);
+    assert_eq!(updated.events.iter().find(|e| e.id == other.event_id).unwrap().state, EventState::Received);
+}
+
+#[tokio::test]
 async fn stopping_a_reply_cancels_the_exact_provider_future_and_preserves_the_next_turn() {
     let f = Fixture::new(); let fake = Fake::new(true);
     fake.model_hangs.store(true, Ordering::SeqCst);

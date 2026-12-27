@@ -19,7 +19,7 @@ function device() {
   };
 }
 
-async function setup() {
+async function setup(deviceType = 'phone') {
   const storage = device(), calls = [];
   const server = id => {
     const connection = hostConnectionStore(id,id);
@@ -53,7 +53,7 @@ async function setup() {
   };
   const a = server('one'), b = server('two'), routes = {one:a,two:b};
   const options = {
-    device:'phone', deviceStorage:storage,
+    device:deviceType, deviceStorage:storage,
     hosts:Object.keys(routes).map(id => ({id, name:'Work', remote:true})),
     hostBackend:id => routes[id],
     offlineHost:id => routes[id].host.connection.get().status.kind !== 'connected',
@@ -795,4 +795,108 @@ test('failed device storage during a move cannot release a stale envelope on rol
   await recovered.refresh();
   assert.deepEqual(reviews(recovered.lane(original)), ['Review after storage recovery']);
   assert.deepEqual(f.calls, []);
+});
+
+test('desktop review survives a laptop going offline in the same session and leaves unrelated pins unchanged', async () => {
+  const { setAssistantComposerField } = await import('../src/assistantComposerDrafts.ts');
+  const f = await setup('mac');
+  const sourceKey = f.lane().draftKey;
+  const unrelated = {hostId:'two',assistantId:'a'};
+  f.collection.lane(unrelated).shared.set(true);
+  setAssistantComposerField(sourceKey,'text','Local notes\n\nAttached file: /private/user.pdf');
+  transfer(f);
+  await f.collection.refresh();
+  const prior = f.collection.lane(moved).previousDraft;
+  assert.equal(prior?.text,'Local notes');
+  assert.deepEqual(f.collection.snapshot().shared.ref, unrelated);
+  sleep(f.a);
+  await f.collection.refresh();
+  assert.equal(f.collection.lane(moved).previousDraftKey,undefined);
+  assert.deepEqual(f.collection.lane(moved).previousDraft, prior);
+  assert.deepEqual(f.collection.snapshot().shared.ref, unrelated);
+  assert.equal(f.storage.length,1);
+  assert.equal(f.calls.length,0);
+  reconnect(f.a);
+  f.a.record.ownerTransfer.attempt = 'conflicting';
+  f.a.record.revision++;
+  await f.collection.refresh();
+  assert.equal(f.collection.lane(moved).previousDraft, undefined);
+  sleep(f.a);
+  await f.collection.refresh();
+  assert.equal(f.collection.lane(moved).previousDraft, undefined);
+  reconnect(f.a);
+  f.a.record.ownerTransfer.attempt = 'transfer1';
+  f.a.record.revision++;
+  await f.collection.refresh();
+  assert.deepEqual(f.collection.lane(moved).previousDraft, prior);
+  sleep(f.a);
+  f.b.record.ownerTransfer.attempt = 'other';
+  f.b.record.revision++;
+  await f.collection.refresh();
+  assert.equal(f.collection.lane(moved).previousDraft, undefined);
+  f.b.record.ownerTransfer.attempt = 'transfer1';
+  f.b.record.revision++;
+  f.collection.forgetRoute('one',['one']);
+  await f.collection.refresh();
+  assert.equal(f.collection.lane(moved).previousDraft, undefined);
+  setAssistantComposerField(sourceKey,'text','');
+});
+
+for (const missing of ['source link','source row','destination row','destination peer']) {
+  test('a verified draft is hidden after an authoritative roster loses its ' + missing, async () => {
+    const {setAssistantComposerField} = await import('../src/assistantComposerDrafts.ts');
+    const f = await setup('mac'), sourceKey = f.lane().draftKey;
+    setAssistantComposerField(sourceKey,'text','Earlier draft');
+    transfer(f);
+    await f.collection.refresh();
+    assert.equal(f.collection.lane(moved).previousDraft.text,'Earlier draft');
+    if (missing === 'source link') {
+      delete f.a.record.ownerTransfer;
+    } else if (missing === 'destination peer') {
+      f.b.record.ownerTransfer.peer = {...original, assistantId:'different'};
+      f.b.record.name = 'Stale display name';
+    } else {
+      const server = missing === 'source row' ? f.a : f.b;
+      server.call = async () => [];
+    }
+    await f.collection.refresh();
+    sleep(f.a);
+    if (missing === 'destination row') f.b.call = async () => [structuredClone(f.b.record)];
+    await f.collection.refresh();
+    assert.equal(f.collection.lane(moved).previousDraft, undefined);
+    assert.equal(f.collection.lane(moved).name,'Alfred');
+    setAssistantComposerField(sourceKey,'text','');
+  });
+}
+
+test('unpair hides the previous phone draft immediately and retries failed receipt cleanup', async () => {
+  const { setAssistantComposerField } = await import('../src/assistantComposerDrafts.ts');
+  const f = await setup('phone');
+  const key = f.lane().draftKey;
+  setAssistantComposerField(key,'text','Old notes');
+  try {
+    transfer(f);
+    await f.collection.refresh();
+    assert.equal(f.collection.lane(moved).previousDraft?.text,'Old notes');
+    const receipt = Array.from({length:f.storage.length},(_,i)=>f.storage.key(i))
+      .find(k=>k.startsWith('apex-deck.phone.alfred-draft-move.v1:'));
+    assert.ok(receipt);
+    const remove = f.storage.removeItem, save = f.storage.setItem;
+    f.storage.removeItem = k=>{if(k===receipt) throw Error('denied'); remove(k)};
+    f.storage.setItem = (k,v)=>{if(k===receipt) throw Error('denied'); save(k,v)};
+    sleep(f.a);
+    assert.equal(f.collection.forgetRoute('one',['one']),false);
+    assert.equal(f.collection.lane(moved).previousDraft,undefined);
+    assert.ok(f.storage.getItem(receipt));
+    f.storage.removeItem = remove;
+    f.storage.setItem = save;
+    assert.equal(f.collection.forgetRoute('one',['one']),true);
+    assert.equal(f.storage.getItem(receipt),null);
+    const reopened = f.reopen();
+    await reopened.refresh();
+    assert.equal(reopened.lane(moved).previousDraft,undefined);
+    assert.equal(f.calls.length,0);
+  } finally {
+    setAssistantComposerField(key,'text','');
+  }
 });

@@ -365,8 +365,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   const filterName = filterWorkspaceId ? names[filterWorkspaceId] ?? 'Project' : '';
   const phoneDraft = phone && draftKey ? alfredTextDraftFor(draftKey) : null;
   const [dismissedOwner, dismissPriorDraft] = useAssistantComposerDraftState(draftKey, 'dismissedOwner', '');
-  const priorKey = personal?.previousDraftKey;
-  const priorDraft = priorKey && (assistantComposerDraftFor(priorKey)?.fields.get('text') ?? (phone ? alfredTextDraftFor(priorKey).text : undefined));
+  const priorDraft = personal?.previousDraft;
   const [text, writeDraftText] = useAssistantComposerDraftState(draftKey, 'text', phoneDraft?.text ?? '');
   const writeText: typeof writeDraftText = (next) => {
     if (!phoneDraft) { writeDraftText(next); return; }
@@ -1200,11 +1199,16 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       <p>These won’t send automatically. Add text to a draft, then reattach any files. Remove each saved copy when you’re done.</p>
       <PendingMessages delivery={review} offline onAppend={appendHeldText} />
     </details>)}
-    {priorKey && dismissedOwner !== priorKey && typeof priorDraft === 'string' && priorDraft.trim() && <details className="assistant-prior-draft">
-      <summary>Review unsent text from the previous machine</summary>
-      <p>Copy anything you still want to send. Attach files again here.</p>
-      <textarea readOnly aria-label="Unsent draft on the previous machine" value={priorDraft}/>
-      <button type="button" onClick={() => dismissPriorDraft(priorKey)}>Dismiss for this session</button>
+    {view === 'chat' && priorDraft && dismissedOwner !== priorDraft.id && <details className="al-transfer-review assistant-prior-draft" key={priorDraft.id}>
+      <summary>Review unsent draft from the previous machine</summary>
+      <p>Only text is available. Attach files again here.</p>
+      <section className="al-delivery"><article>
+        <p>{priorDraft.text}</p>
+        <div>
+          {appendHeldText && <button type="button" onClick={() => appendHeldText(priorDraft.text)}>Append to draft</button>}
+          <button type="button" onClick={() => dismissPriorDraft(priorDraft.id)}>Dismiss for this session</button>
+        </div>
+      </article></section>
     </details>}
     <div className="apex-agent-tabpanel" ref={scroller} data-deck-viewer={shareOwner} data-deck-view={shareOwner ? view : undefined}
       onTouchMove={phoneTab ? markPhoneScrollGesture : undefined} onWheel={phoneTab ? markPhoneScrollGesture : undefined} onScroll={(event) => {

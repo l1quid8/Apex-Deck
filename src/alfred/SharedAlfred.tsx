@@ -33,6 +33,7 @@ function SharedChoice({ lane, onChosen }: { lane: PersonalLane; onChosen?: (ref:
     {computer && <span>Your Mac or PC can run Alfred without a VPS. Work waits while it’s asleep or off.</span>}
     <span>{shared.blockedReason ?? (computer && lane.queueMessage ? queueNote : defaultNote)}</span>
     {!shared.blockedReason && !lane.queueMessage && !lane.offline && <span>Update Deck on this machine to queue messages offline.</span>}
+    {!shared.blockedReason && !lane.offline && shared.replyProblem && <span>{shared.replyProblem}</span>}
     <Identity owner={ref} />
     {(shared.enabled || !shared.blockedReason) && <button type="button" disabled={lane.offline && !shared.enabled} onClick={() => {
       setError("");

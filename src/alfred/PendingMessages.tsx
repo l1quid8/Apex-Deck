@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { copyText } from "../copyText.ts";
-import { pathBase } from "../paths.ts";
+import { transferText } from "./transferDraft.ts";
 import { deliveryLabels, type DeliveryControls, type TransferReview } from "./delivery.ts";
 import "./pendingMessages.css";
 
@@ -33,11 +33,7 @@ export function PendingMessages({ delivery, offline, onAppend }: {
   };
   return <section className="al-delivery" aria-label={held ? "Messages held after a move" : "Outgoing messages"}>
     {delivery.pending.map(({id, text, state, problem, shareOnRemove}, index) => {
-      const files: string[] = [];
-      const body = held ? text.replace(/^Attached (?:image|video|audio|file|folder): (.*)$/gm, (_, path: string) => {
-        files.push(pathBase(path));
-        return "";
-      }).trimEnd() : text;
+      const { body, files } = held ? transferText(text) : { body: text, files: [] };
       return <article key={id}>
         {body && <p>{body}</p>}
         {files.length > 0 && <span>Reattach {files.join(", ")} on this machine.</span>}

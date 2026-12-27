@@ -141,6 +141,7 @@ export type PersonalWorkspaceConfigure = {
 /** What the ApexAgent conversation needs to show and talk to the personal assistant. */
 export type PersonalLane = {
   previousDraftKey?: string;
+  previousDraft?: { id: string; text: string };
   transferReviews?: import("./alfred/delivery").TransferReview[];
   requestProject?(grantId: string, request: import('./generated/protocol').RemoteProjectAction): Promise<void>;
   /** Host-qualified keys for composer drafts and attachment ownership. */
@@ -149,7 +150,7 @@ export type PersonalLane = {
   routeHostId?: string;
   draftKey?: string;
   attachmentKey?: string;
-  shared?: { enabled: boolean; computer?: boolean; blockedReason?: string; set(enabled: boolean): void };
+  shared?: { enabled: boolean; computer?: boolean; blockedReason?: string; replyProblem?: string; set(enabled: boolean): void };
   currentThread?: { id: string; title: string; project?: {hostId:string;cwd:string} };
   name: string;
   hostName: string;
@@ -182,8 +183,9 @@ export type PersonalLane = {
   /** The card's Merge tap, for the commit it showed. */
   ship?(pr: number, head: string, repo: string): Promise<{ message: string }>;
   cancelShip?(room: string, expected: import("./generated/protocol").WorkflowKey): Promise<{ message: string }>;
+  voiceEpoch?: number;
   sendRequest?(text: string, requestId: string): Promise<{eventId: string}>;
-  cancelReply?(eventId: string): Promise<void>;
+  cancelReply?(eventId: string, expectedRequestId?: string): Promise<void>;
   taskControls?: boolean;
   archiveAssistant?(expectedRevision: number): Promise<void>;
   react(messageId: string, emoji: string, enabled: boolean): Promise<void>;

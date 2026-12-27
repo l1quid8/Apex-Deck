@@ -9,6 +9,7 @@ import { assistantIdentityKey } from '../src/assistantIdentity.ts';
 import { PersonalAssistantsCollection } from '../src/usePersonalAssistants.ts';
 import { needsAttestation } from '../desktop/provenance.mjs';
 import { usesPairedAlfred } from '../desktop/hostIdentity.mjs';
+import { createPersonalVoiceBridge } from '../src/voice/personalBridge.ts';
 import { assistantsRunning } from '../src/closing.ts';
 const defer = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 const ref = (hostId, assistantId = 'asst-1') => ({ hostId, assistantId });
@@ -56,6 +57,9 @@ test('the default choice explains offline texts only for an eligible computer an
   f.options.device = 'phone';
   Object.assign(host, { remote: true, transport: 'paired', tier: 'chat' });
   assert.match(render(), /queue texts offline/);
+  assert.match(render(), /Calls and stopping replies require/);
+  host.tier = 'full';
+  assert.match(render(), /Update Deck on the paired machine to make calls and stop replies/);
   f.collection.lane(owner).shared.set(true);
   assert.match(render(), /your default here.*computer reconnects/);
   host.tier = 'read_only';
@@ -387,6 +391,92 @@ test('a newer task tombstone snapshot updates at the same assistant revision wit
 
 test('an archive response without persisted archivedAt cannot report successful removal',async()=>{
  const f=fixture();f.routes.a.supports=cap=>cap==='assistant_archive_v1';await f.collection.refresh();await assert.rejects(f.collection.lane(ref('alpha')).archiveAssistant(1),/confirm|archiv/i);assert.ok(f.collection.snapshot().assistants.some(row=>row.ref.hostId==='alpha'));
+});
+
+async function pairedVoice(device) {
+  const f = fixture();
+  const host = f.options.hosts[1];
+  Object.assign(host, { transport:'paired', tier:'full', daemonHostId: device === 'phone' ? undefined : 'alpha' });
+  Object.assign(f.options, { device, bridge:device !== 'phone' });
+  const caps = new Set(['assistant_voice_v1','alfred_delivery_v1','alfred_reply_stop_v1','alfred_home_v1']);
+  f.routes.a.supports = name => caps.has(name);
+  const assistant = f.lists.a[0];
+  Object.assign(assistant,{ counters:{event:2,message:0}, events:[] });
+  f.handlers['a:personal_send_checked'] = args => {
+    const eventId = 'pe-' + ++assistant.counters.event;
+    assistant.revision++;
+    assistant.events.push({id:eventId,requestId:args.requestId,source:{kind:'human',text:args.text},state:'processing'});
+    return {assistant:structuredClone(assistant),eventId};
+  };
+  f.handlers['a:personal_reply_cancel'] = () => ({assistant:structuredClone(assistant)});
+  await f.collection.refresh();
+  return {...f, host, caps, lane:() => f.collection.lane(ref('alpha'))};
+}
+
+for (const device of ['mac','phone']) test(device + ' keeps voice, typed stops and watch responses on the original paired owner', async () => {
+  const f = await pairedVoice(device);
+  const lane = f.lane();
+  const scope = {hostId:'alpha', roomId:'assistant:asst-1', participantId:'asst-1'};
+  const bridge = createPersonalVoiceBridge({scope, send:lane.sendRequest, stop:lane.cancelReply,
+    read:async()=>f.lane().assistant, schedule:()=>()=>{}});
+  const turn = {scope,requestId:'turn',text:'How much?'};
+  const sending = bridge.submit(turn);
+  const stopping = bridge.cancel(turn.requestId);
+  f.collection.select(ref('beta'));
+  await Promise.all([sending, stopping]);
+  bridge.dispose();
+  await f.lane().send('A typed follow-up');
+  await f.lane().cancelReply('pe-4');
+  await f.lane().answerResponsibility('message-7','Keep watching');
+  const writes = f.calls.filter(([,cmd]) => cmd !== 'personal_list');
+  assert.deepEqual(writes.map(([route,cmd,args])=>[route,cmd,args.assistantId,args.expectedHostId]),
+    ['personal_send_checked','personal_reply_cancel','personal_send_checked','personal_reply_cancel','personal_send_checked']
+      .map(cmd=>['a',cmd,'asst-1','alpha']));
+  const [voice, stop, typed, typedStop, watch] = writes.map(([, ,args])=>args);
+  assert.deepEqual([voice.afterEvent,voice.requestId,stop.eventId,stop.expectedRequestId], [2,'voice:turn','pe-3','voice:turn']);
+  assert.deepEqual([typedStop.eventId,typedStop.expectedRequestId], ['pe-4',typed.requestId]);
+  assert.deepEqual([watch.requestId,watch.afterEvent], ['watch-decision:message-7',4]);
+  assert.equal(f.lane().delivery.pending.length,0);
+});
+
+test('paired voice and stop refuse changed routes and never downgrade to unverified commands', async () => {
+  const f = await pairedVoice('mac');
+  const retained = f.lane();
+  await retained.sendRequest('First', 'voice:first');
+  const before = f.calls.length;
+  await assert.rejects(f.lane().cancelReply('pe-3','voice:other'), /reply|message/i);
+  for (const tier of ['chat','read_only']) {
+    f.host.tier = tier;
+    assert.equal(f.lane().cancelReply,undefined);
+    await assert.rejects(retained.sendRequest('Again','voice:second'));
+    await assert.rejects(retained.cancelReply('pe-3'));
+  }
+  f.host.tier = 'full';
+  f.caps.delete('alfred_reply_stop_v1');
+  assert.equal(f.lane().sendRequest,undefined);
+  assert.match(f.lane().shared.replyProblem,/update/i);
+  await assert.rejects(retained.cancelReply('pe-3'));
+  f.caps.add('alfred_reply_stop_v1');
+  f.host.daemonHostId = 'beta';
+  await assert.rejects(retained.sendRequest('Again','voice:second'));
+  await assert.rejects(retained.cancelReply('pe-3'));
+  assert.equal(f.calls.length,before);
+});
+
+test('the pre-delivery phone uses its full-access legacy voice route until the host upgrades', async () => {
+  const f = await pairedVoice('phone');
+  f.caps.delete('alfred_reply_stop_v1');
+  f.caps.delete('alfred_delivery_v1');
+  await f.collection.refresh();
+  f.handlers['a:personal_send'] = () => ({assistant:f.lists.a[0],eventId:'pe-1'});
+  const lane = f.lane();
+  await lane.sendRequest('Question','voice:turn');
+  await lane.cancelReply('pe-1');
+  assert.deepEqual(f.calls.slice(-2).map(([,cmd])=>cmd),['personal_send','personal_reply_cancel']);
+  assert.equal(f.calls.at(-1)[2].expectedRequestId,undefined);
+  f.caps.add('alfred_delivery_v1');
+  await assert.rejects(lane.cancelReply('pe-1'),/refresh/i);
+  await assert.rejects(lane.sendRequest('Again','voice:again'),/refresh/i);
 });
 
 test('typed and voice sends capture current view on their own host before awaiting a reply',async()=>{

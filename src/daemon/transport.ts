@@ -27,6 +27,9 @@ export function daemonTransport(client: Pick<DaemonClient, "call" | "on"> & Part
       const args: Record<string, unknown> | undefined = request[1];
       if (cmd === "personal_send_checked" && client.hasCapability?.("alfred_delivery_v1") !== true)
         throw new RequestNotSent("Update the assistant’s machine before retrying queued messages.");
+      if (cmd === "personal_reply_cancel" && (args?.expectedHostId !== undefined || args?.expectedRequestId !== undefined) &&
+          (!args.expectedHostId || !args.expectedRequestId || client.hasCapability?.("alfred_reply_stop_v1") !== true))
+        throw new RequestNotSent("Reconnect to the updated assistant machine with full access to stop this reply.");
       if (cmd === "personal_machine_copy" && client.hasCapability?.("alfred_machine_v2") !== true)
         throw new Error("Update and reconnect to a paired host with full access to attach this copy.");
       if ((cmd === "personal_decide_checked" || cmd === "personal_cancel_checked") && client.hasCapability?.("alfred_task_controls_v1") !== true)
