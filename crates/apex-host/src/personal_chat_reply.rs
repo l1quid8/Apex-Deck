@@ -510,6 +510,16 @@ impl Host {
                         } else if words == "Approved." {
                             words = "I’ll do that now.".into();
                         }
+                        if let Some(prompt) = allowed.prompt {
+                            if let Some(row) = a.messages.iter_mut().rev().find(|m| {
+                                m.id == prompt.message_id
+                                    && m.role == "system"
+                                    && matches!(m.kind.as_str(), "approval" | "progress")
+                            }) {
+                                row.kind = "asked".into();
+                                row.text = prompt.text;
+                            }
+                        }
                         let current = work(a);
                         let state = match current.as_slice() {
                             [one] if approve && decisions.iter().all(|d| one.contains(a, d)) => one.ongoing(),

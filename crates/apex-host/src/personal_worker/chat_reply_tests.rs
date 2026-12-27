@@ -93,6 +93,15 @@ async fn two_reviewed_reads_share_one_answer_and_survive_lost_ack_restart_and_ma
     assert!(!accepted.duplicate);
     let saved = f.get();
     assert_eq!(saved.messages.len(), a.messages.len() + 2);
+    let asked = &saved.messages[a.messages.len() - 1];
+    assert_eq!(asked.id, prompt.message_id);
+    assert_eq!(asked.role, "system");
+    assert_eq!(asked.kind, "asked");
+    assert_eq!(asked.text, prompt.text);
+    assert_eq!(asked.task_id, a.messages.last().unwrap().task_id);
+    assert!(!super::super::context::assemble(&saved, "What happened?", now(), &[]).contains(&asked.text));
+    assert!(accepted.assistant.chat_prompt.is_none());
+    assert!(accepted.assistant.chat_reply_target.is_none());
     let pair = &saved.messages[a.messages.len()..];
     assert_eq!(
         (pair[0].role.as_str(), pair[0].text.as_str()),
@@ -142,6 +151,7 @@ async fn two_reviewed_reads_share_one_answer_and_survive_lost_ack_restart_and_ma
         .iter()
         .all(|t| t.status == TaskStatus::Done && t.receipts.len() == 1));
     assert_eq!(done.messages.iter().filter(|m| m.text == "Yes, please!").count(), 1);
+    assert_eq!(done.messages.iter().filter(|m| *m == asked).count(), 1);
     assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 2);
     assert_eq!(fake.runs(), 0);
 }
@@ -149,6 +159,7 @@ async fn two_reviewed_reads_share_one_answer_and_survive_lost_ack_restart_and_ma
 #[tokio::test]
 async fn declining_both_reads_never_dispatches_a_read_or_a_paid_summary() {
     let (mut f, fake) = pair().await;
+    let prompt = current(&f).chat_prompt.unwrap();
     let no = answer(&f, "phone:no", "No, thanks.");
     let accepted = f.host.personal_chat_reply_checked(no.clone()).unwrap();
     assert!(accepted
@@ -160,6 +171,7 @@ async fn declining_both_reads_never_dispatches_a_read_or_a_paid_summary() {
         .contains("won’t read either file"));
     f.restart();
     assert!(f.host.personal_chat_reply_checked(no).unwrap().duplicate);
+    assert!(f.get().messages.iter().any(|m| m.kind == "asked" && m.text == prompt.text));
     f.drain(&fake.tools()).await;
     let a = f.get();
     assert!(a
@@ -565,7 +577,8 @@ async fn reporting_manual_completion_requires_the_exact_answer_and_never_runs_a_
             .unwrap();
         ask(&f, &fake, "mac:ask", "Check disk.").await;
         assert_eq!(f.task().decision.unwrap().kind, DecisionKind::HandOff);
-        assert!(current(&f).chat_prompt.unwrap().text.contains("I did it"));
+        let prompt = current(&f).chat_prompt.unwrap();
+        assert!(prompt.text.contains("I did it"));
         for wrong in ["yes", "allow once", "run again"] {
             assert!(f.host.personal_chat_reply_checked(answer(&f, "bad", wrong)).is_err());
         }
@@ -574,6 +587,7 @@ async fn reporting_manual_completion_requires_the_exact_answer_and_never_runs_a_
             .unwrap();
         f.drain(&fake.tools()).await;
         assert_eq!(f.task().status, status);
+        assert!(f.get().messages.iter().any(|m| m.id == prompt.message_id && m.kind == "asked" && m.text == prompt.text));
         assert_eq!(fake.runs(), 0);
     }
 }

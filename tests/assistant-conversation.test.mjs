@@ -257,6 +257,62 @@ test('a mixed read has a single waiting reply and only reports a verified file r
   assert.deepEqual(rows().map(row => row.text), [parent.goal, 'They agree.']);
 });
 
+test('an answered question keeps its place before consent and progress across devices and completion', () => {
+  const { assistant, parent, mac, quote, rows } = mixedRead();
+  const question = assistant.messages.at(-1);
+  Object.assign(question, { kind:'asked', text:'May I read both once?' });
+  const human = {id:'yes', eventId:'answer', role:'human', kind:'chat', at:6, text:'yes please'};
+  const reply = { ...human, id:'reply', role:'assistant', text:'I’ll read each file once.' };
+  assistant.messages.push(human, reply);
+  for (const task of [mac, quote]) task.decision.decidedAt = 6;
+  const expected = ['original',question.id,'yes','reply'];
+  for (const checked of [true,false]) {
+    const pending = rows(checked);
+    assert.deepEqual(pending.map(m => m.id), [...expected,'task:parent']);
+    assert.equal(pending[1].text, question.text);
+    assert.equal(pending.filter(m => m.kind === 'approval').length, 0);
+    assert.match(pending.at(-1).text, /I’ve read/);
+  }
+  assistant.messages.push({...human, id:'other', at:7, text:'Anything else?'});
+  assert.equal(rows().at(-1).id, 'other');
+  parent.status = 'done';
+  assistant.messages.push({ ...reply, id:'final', taskId:parent.id, at:8, text:'Compared.' });
+  assert.deepEqual(rows().map(m => m.id), [...expected,'other','final']);
+  assert.equal(retainedConversationMessages(assistant,3).some(m => m.id === question.id), false);
+  parent.deletedAt = 9;
+  assert.equal(rows().some(m => m.id === question.id), false);
+});
+
+test('declined reads leave one answer and never suppress an interrupted cancellation', () => {
+  const {assistant, parent, mac, quote, rows} = mixedRead();
+  const asked=assistant.messages.at(-1);
+  Object.assign(asked, {kind:'asked', text:'May I read both once?'});
+  for (const task of [parent, mac, quote]) {
+    task.status='cancelled';
+    task.receipts=[];
+    if (task.decision) task.decision={status:'denied', decidedAt:6};
+  }
+  assistant.messages.push(
+    {id:'no', eventId:'answer', role:'human', kind:'chat', at:6, text:'no thanks'},
+    {id:'ack', eventId:'answer', role:'assistant', kind:'chat', at:6, text:'I won’t read either file.'},
+  );
+  assert.deepEqual(rows().map(m=>m.id),['original',asked.id,'no','ack']);
+  quote.decision.status='approved';
+  quote.receipts=[{...receipt,phase:'uncertain'}];
+  assert.match(rows().at(-1).text,/restarted/);
+});
+
+test('reviewing a request again puts progress after the reply, even with the original progress marker', () => {
+  const { assistant, mac, rows } = mixedRead();
+  mac.decision.decidedAt = 6;
+  assistant.messages.push(
+    {id:'review', eventId:'review', role:'assistant', kind:'chat', at:5, text:'May I read both once?'},
+    {id:'yes', eventId:'answer', role:'human', kind:'chat', at:6, text:'yes please'},
+    {id:'ack', eventId:'answer', role:'assistant', kind:'chat', at:6, text:'I’ll read each file once.'},
+  );
+  assert.deepEqual(rows().map(m => m.id), ['original','review','yes','ack','line-parent']);
+});
+
 test('only the main conversation offers a copy for a single approved read that is still waiting', () => {
   const {assistant, mac} = mixedRead();
   mac.createdAt = 2;

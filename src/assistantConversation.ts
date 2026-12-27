@@ -111,8 +111,12 @@ function verifiedOutcome(task: PersonalTask, receipt: PersonalReceipt): string {
   return 'I finished that request.';
 }
 
-function cancellationProgress(task: PersonalTask, tasks: readonly PersonalTask[]) {
-  const cancelled = tasks.filter(t => (t.id === task.id || t.parent === task.id) && t.status === 'cancelled');
+function cancellationProgress(task: PersonalTask, tasks: readonly PersonalTask[], answered: boolean) {
+  const related = tasks.filter(t => t.id === task.id || t.parent === task.id);
+  const decisions = task.kind === 'goal' ? related.filter(t => t.parent === task.id) : [task];
+  if (answered && !task.receipts.length && decisions.length &&
+    decisions.every(t => t.status === 'cancelled' && t.decision?.status === 'denied' && !t.receipts.length)) return;
+  const cancelled = related.filter(t => t.status === 'cancelled');
   const last = cancelled.map(t => t.receipts.at(-1));
   if (cancellationPending(task, tasks)) {
     return { taskProgress: 'stopping' as const, text: 'Cancellation requested. Waiting for confirmation.' };
@@ -135,8 +139,21 @@ export function assistantConversationMessages(messages: readonly PersonalMessage
       .filter(message => message.at > visibleFrom && message.role === 'assistant' && (message.kind === 'chat' || message.kind === 'delegation_failed') && message.eventId && (message.stepCount ?? 0) > 0)
       .map(message => message.eventId!)
   );
+  const decisions = new Map<string, number>();
+  for (const task of byId.values()) {
+    const at = task.decision?.decidedAt;
+    if (at == null || task.decision?.status === 'open') continue;
+    const parent = task.parent && byId.get(task.parent);
+    const root = parent && parent.kind === 'goal' && parent.fromEvent === task.fromEvent ? parent : task;
+    decisions.set(root.id, Math.max(at, decisions.get(root.id) ?? 0));
+  }
+  const answered = new Set<string>();
   const executionLines = new Map<string, PersonalMessage[]>();
   for (const message of messages) {
+    if (message.kind === 'asked' && message.taskId) {
+      if (message.at > visibleFrom) answered.add(message.taskId);
+      continue;
+    }
     if (message.taskId && byId.has(message.taskId) && message.role !== 'human' && (message.kind === 'approval' || message.kind === 'result' || message.role === 'system')) {
       const lines = executionLines.get(message.taskId) ?? [];
       lines.push(message); executionLines.set(message.taskId, lines);
@@ -149,7 +166,7 @@ export function assistantConversationMessages(messages: readonly PersonalMessage
     const lines = executionLines.get(id) ?? [];
     const latest = lines.at(-1);
     // A later failure must not resurrect a helper from a cleared conversation.
-    if (!lines.some(line => line.at > visibleFrom) && !(task.fromEvent && visibleEvents.has(task.fromEvent))) continue;
+    if (!answered.has(id) && !lines.some(line => line.at > visibleFrom) && !(task.fromEvent && visibleEvents.has(task.fromEvent))) continue;
     const origin: PersonalMessage = latest ?? { id: `task:${id}`, role: 'system', kind: 'update', text: '', at: task.updatedAt, taskId: id };
     if (task.status === 'needsYou' && task.decision?.status === 'open') {
       const approval = [...lines].reverse().find(line => line.kind === 'approval') ?? origin;
@@ -160,12 +177,13 @@ export function assistantConversationMessages(messages: readonly PersonalMessage
     const grouped = task.parent && goals.has(task.parent);
     if (taskControls || grouped || task.kind === 'goal' || (task.status === 'waiting' && task.wait?.kind === 'machine' && task.operation?.tool.startsWith('machine.'))) {
       const show = (line: PersonalMessage, progress: Pick<AssistantConversationMessage, 'text' | 'taskProgress' | 'taskProblem'>) => {
-        const message: AssistantConversationMessage = { ...line, role: 'system', kind: 'progress', ...progress };
-        if (latest) projected.set(line.id, message); else added.push(message);
+        const at = Math.max(line.at, task.updatedAt ?? 0, decisions.get(id) ?? 0);
+        added.push({ ...line, role: 'system', kind: 'progress', at, ...progress });
       };
       if (grouped) continue;
       if (task.status === 'cancelled') {
-        show(origin, cancellationProgress(task, tasks));
+        const progress = cancellationProgress(task, tasks, answered.has(id));
+        if (progress) show(origin, progress);
         continue;
       }
       if (task.kind === 'goal' && (task.status === 'done' || task.status === 'failed')) {

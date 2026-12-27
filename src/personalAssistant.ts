@@ -10,7 +10,7 @@ import type { AssistantLook, AssistantProjectBinding } from "./assistantIdentity
 import type { ProjectMemoryApi } from "./projectMemory.ts";
 
 export type PersonalLegacyMarker = { sourceSha256: string; importedAtMs: number; originalId?: string; originalStatus?: string; verified: false };
-export type PersonalMessage = { outside?: "screen" | "report" | null; id: string; role: "human" | "assistant" | "system"; kind: "chat" | "approval" | "result" | "update" | "progress" | "helper" | "notice" | "delegation_failed"; text: string; at: number; taskId?: string; eventId?: string; reactions?: string[]; legacy?: PersonalLegacyMarker; stepCount?: number; nextSteps?: string[]; /** Drawn as a card. Only the host sets it. */ card?: AlfredCard };
+export type PersonalMessage = { outside?: "screen" | "report" | null; id: string; role: "human" | "assistant" | "system"; kind: "chat" | "approval" | "asked" | "result" | "update" | "progress" | "helper" | "notice" | "delegation_failed"; text: string; at: number; taskId?: string; eventId?: string; reactions?: string[]; legacy?: PersonalLegacyMarker; stepCount?: number; nextSteps?: string[]; /** Drawn as a card. Only the host sets it. */ card?: AlfredCard };
 /** Alfred's saved policy, home and cards, as the host sends them (crates/apex-host/src/alfred). */
 export type { AlfredAsk, AlfredAttention, AlfredPolicyPatch } from "./generated/protocol";
 type AlfredAskId = import("./generated/protocol").AlfredAsk;

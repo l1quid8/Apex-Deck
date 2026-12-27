@@ -262,7 +262,7 @@ pub fn assemble_seen_reserved(assistant: &PersonalAssistant, text: &str, now: u6
     for (index, message) in assistant.messages.iter().enumerate().rev() {
         if current.is_some_and(|turn| index == turn || (index > turn && message.role == "human")) || message.at < assistant.conversation_from { continue; }
         // Memory notes repeat what memory holds; forgotten words must not come back this way.
-        if message.role == "system" && message.text.starts_with("Memory:") { continue; }
+        if message.role == "system" && (message.kind == "asked" || message.text.starts_with("Memory:")) { continue; }
         let line = connector_evidence(assistant, message, now).unwrap_or_else(|| context_line(message, now));
         if used + line.len() > room { break; }
         used += line.len();
