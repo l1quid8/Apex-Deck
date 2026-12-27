@@ -107,3 +107,27 @@ test('only a settled public thread can release original agents, with a current h
   }
   assert.equal(teammateBlock({},{id:'a',backend:{kind:'scripted'}}),undefined);
 });
+
+test('a finished read-only reply can leave the project without accepting edits or reviving cached controls',()=>{
+  const review={...row,assistantTaskStatus:'ready_for_review',assistantTaskMode:'read_only',
+    assistantTaskCanRemoveOriginal:true,assistantTaskSettledReadOnlyReview:true};
+  const live=parseChatEntry('mac',review);
+  const cached=readCatalog(JSON.stringify({version:1,hosts:{mac:{rooms:[review]}}})).hosts.mac.rooms[0];
+  const present=(entry,assigned)=>{
+    const state=assigned?reduceAssistantSnapshot(emptyAssistantRegistry(),owner,{...snapshot,tasks:[{...task,status:'ready_for_review',mode:'read_only',...assigned}]}):emptyAssistantRegistry();
+    return mergeAssistantPanes([{kind:'chat',workspaceId:'ws',id:'same'}],state,[workspace],{hosts:{mac:{rooms:[entry]}}})[0];
+  };
+  for(const room of [live,present(live),present(live,{})]){
+    assert.equal(workerTrashBlock(room),undefined);
+    assert.equal(workerMemberBlock(room,'a'),undefined);
+    assert.ok(workerTrashBlock(room,true));
+    assert.ok(workerMemberBlock(room,'a',true));
+  }
+  for(const other of [cached,present(live,{mode:'isolated'}),present(live,{status:'running'}),
+    {...live,assistantTaskHidden:true},{...live,assistantTaskLinked:true},{...live,assistantTaskMode:'isolated'},
+    parseChatEntry('mac',{...review,assistantTaskSettledReadOnlyReview:'true'}),
+    {...live,assistantTaskSettledReadOnlyReview:undefined}]){
+    assert.ok(workerTrashBlock(other));
+    assert.ok(workerMemberBlock(other,'a'));
+  }
+});

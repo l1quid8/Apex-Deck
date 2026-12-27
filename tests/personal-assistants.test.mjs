@@ -574,6 +574,33 @@ test('public thread confirmations use only the current checked chat on desktop a
   }
 });
 
+test('removing finished work requires a current reversible link and the exact latest question', async()=>{
+  const {chatWork,workQuestion}=await import('../src/alfred/chatWork.ts');
+  const state=threadOffer('delegated.removeFromAlfred');
+  const offer=state.threadActionConfirmation;
+  offer.binding.taskRevision=7;
+  offer.label=state.messages[0].text='Remove the request for “Copper” in Original from Alfred?';
+  state.messages.unshift({id:'pm-1',eventId:'pe-1',role:'human',kind:'chat',at:50,text:'Check the sample.'});
+  const link={taskId:'job',sourceEventId:'pe-1',revision:7,status:'done',canRemove:true,canStop:false,deleted:false};
+  state.delegatedWork=[link];
+  for (const device of ['phone','mac']) {
+    const f=await pairedChat(device,state);
+    assert.equal(f.lane().workQuestion?.text,offer.label);
+    for (const answer of ['yes','no','cancel it']) await f.lane().queueMessage(answer);
+    assert.deepEqual(f.sends().map(([,cmd,a])=>[cmd,a.target,a.text]),['yes','no','cancel it'].map(answer=>
+      ['personal_chat_reply_checked',{kind:'handoff',eventId:'pe-3'},answer]));
+    assert.equal(f.calls.some(([,cmd])=>cmd==='personal_task_lifecycle'),false);
+  }
+  const live={...record('alpha'),...state};
+  for (const change of [{conversationFrom:51},{delegatedWork:[]},{delegatedWork:[link,link]},
+    ...[{revision:8},{deleted:true},{canRemove:false},{sourceEventId:'different'}].map(patch=>({delegatedWork:[{...link,...patch}]}))]) {
+    const stale={...live,...change};
+    assert.equal(workQuestion(stale),undefined);
+    assert.equal(chatWork(stale,'yes')?.kind,'clarify');
+  }
+  assert.notEqual(chatWork(live,'ship it')?.target?.kind,'handoff');
+});
+
 test('thread permissions never accept another owner, an ambiguous, deleted or stale task, or a worker instruction',async()=>{
   const {chatWork, workQuestion}=await import('../src/alfred/chatWork.ts');
   const original={...record('alpha'),...threadOffer()};

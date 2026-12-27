@@ -24,8 +24,14 @@ export function workerControlBlock(online: boolean, supported: boolean, full: bo
   if (!full) return 'Full access to the project machine is required.';
 }
 
+function settledReadOnlyReview(room: WorkerRoom): boolean {
+  return !!room.assistantTaskId && room.assistantTaskMode === 'read_only' && room.assistantTaskStatus === 'ready_for_review'
+    && room.assistantTaskSettledReadOnlyReview === true && !room.assistantTaskHidden && !room.assistantTaskLinked;
+}
+
 export function workerTrashBlock(room: WorkerRoom, busy = false): string | undefined {
   if (busy || room.assistantTaskStatus === 'running') return 'Stop the work and wait for the agents to finish first.';
+  if (settledReadOnlyReview(room)) return;
   if (room.assistantTaskStatus === 'ready_for_review') return 'Review this work before moving the thread to Trash.';
   if (!room.assistantTaskStatus || !isTerminalTask(room.assistantTaskStatus)) return 'Wait for the work to finish first.';
 }
@@ -43,7 +49,7 @@ export function workerMemberBlock(room: WorkerRoom, member?: string, busy = fals
   if (room.assistantTaskStatus === 'applying') return 'Wait for the project changes to finish.';
   if (room.assistantTaskLinked) return 'This linked project allows only the agreed agent.';
   if (!member || !originalAgent(room, member)) return;
-  if (busy || (room.assistantTaskStatus !== 'done' && room.assistantTaskStatus !== 'cancelled')) {
+  if (busy || (room.assistantTaskStatus !== 'done' && room.assistantTaskStatus !== 'cancelled' && !settledReadOnlyReview(room))) {
     return 'Wait for work to finish before removing an original agent.';
   }
   if (room.assistantTaskCanRemoveOriginal !== true || room.assistantTaskHidden) return 'This thread requires the original agent.';

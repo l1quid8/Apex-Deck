@@ -15,6 +15,7 @@ export interface WorkerRoom {
   assistantTaskLinked?: boolean;
   assistantTaskWorkers?: string[];
   assistantTaskCanRemoveOriginal?: true;
+  assistantTaskSettledReadOnlyReview?: true;
   assistantTaskAttempts?: number;
   assistantTaskReopenable?: boolean;
 }
@@ -104,6 +105,7 @@ function entry(hostId: string, raw: unknown, source: "host" | "cache" = "host"):
       ...(raw.assistantTaskLinked === true && { assistantTaskLinked: true }),
       ...(Array.isArray(raw.assistantTaskWorkers) && raw.assistantTaskWorkers.every(id => typeof id === "string") && { assistantTaskWorkers: raw.assistantTaskWorkers }),
       ...(source === "host" && raw.assistantTaskCanRemoveOriginal === true && { assistantTaskCanRemoveOriginal: true }),
+      ...(source === "host" && raw.assistantTaskSettledReadOnlyReview === true && { assistantTaskSettledReadOnlyReview: true }),
       ...(typeof raw.assistantTaskAttempts === "number" && Number.isSafeInteger(raw.assistantTaskAttempts) && raw.assistantTaskAttempts >= 0 && { assistantTaskAttempts: raw.assistantTaskAttempts }),
       ...(raw.assistantTaskReopenable === true && { assistantTaskReopenable: true }),
     } : {}),

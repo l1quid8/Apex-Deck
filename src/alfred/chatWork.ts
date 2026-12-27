@@ -23,7 +23,8 @@ function phrase(text: string) {
 const draftYes = new Set(["yes", "y", "yep", "yeah", "yup", "sure", "ok", "okay", "go", "go ahead", "start",
   "start it", "do it", "yes please", "please do", "sounds good", "go for it", "ship it", "👍"]);
 const workerYes = new Set(["y", "yep", "yeah", "yup", "ok", "okay", "do it", "please do", "sounds good", "go for it", "👍"]);
-const threadTools = new Set(["room.addParticipant", "room.removeParticipant", "room.trash", "room.restore"]);
+const removeWork = "delegated.removeFromAlfred";
+const threadTools = new Set(["room.addParticipant", "room.removeParticipant", "room.trash", "room.restore", removeWork]);
 
 function permissionAnswer(words: string) {
   return yes.has(words) || workerYes.has(words) || decline.has(words) || cancelled.has(words);
@@ -94,6 +95,15 @@ function workerOffer(record: PersonalAssistantRecord) {
         (last.taskId && binding.taskId !== last.taskId) ||
         taskMessageDeleted(binding, record.tasks ?? [], record.deletedDelegatedTasks ?? [], record.purgedDelegatedTaskIds) ||
         record.delegatedWork?.some(link => link.taskId === binding.taskId && link.deleted)) return;
+    if (binding.tool === removeWork) {
+      const links = record.delegatedWork ?? [];
+      const work = links.find(link => link.taskId === binding.taskId);
+      if (!work?.canRemove || !work.sourceEventId || !Number.isSafeInteger(work.revision) || work.revision !== binding.taskRevision ||
+          links.filter(link => link.taskId === work.taskId || link.sourceEventId === work.sourceEventId).length !== 1) return;
+      const requests = record.messages.filter(m => m.eventId === work.sourceEventId && m.role === "human" && m.kind === "chat" &&
+        m.at > (record.conversationFrom ?? 0) && !m.legacy && !m.card && !m.outside && !m.taskId);
+      if (requests.length !== 1) return;
+    }
     return { last, eventId: thread.eventId, action: "thread" as const, natural: true };
   }
   if (offers?.length !== 1 || offers[0].binding?.assistantId !== record.id) return;

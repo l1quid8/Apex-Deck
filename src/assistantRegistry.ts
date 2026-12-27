@@ -116,17 +116,20 @@ export function jobThreadProps(state: AssistantRegistryState, pane: WorkerPane):
   return { composerHint: taskThreadHint(task), jobReopenAfter: reopen, jobAttempt: attempt };
 }
 
-function removableOriginal(row: ChatEntry, task?: AssistantTask) {
-  if (row.assistantTaskCanRemoveOriginal !== true || row.archived || row.trashedAt || row.assistantTaskLinked || row.assistantTaskHidden) return;
-  if (task && (row.assistantTaskId !== task.id || row.assistantTaskStatus !== task.status ||
-    task.resultData?.deletedAtMs != null || task.resultData?.archivedAtMs != null)) return;
-  return true as const;
+function workerPermissions(row?: ChatEntry, task?: AssistantTask): WorkerRoom {
+  const current = row && !row.archived && !row.trashedAt && !row.assistantTaskLinked && !row.assistantTaskHidden
+    && (!task || (row.assistantTaskId === task.id && row.assistantTaskStatus === task.status &&
+      row.assistantTaskMode === task.mode && task.resultData?.deletedAtMs == null && task.resultData?.archivedAtMs == null));
+  return {
+    assistantTaskCanRemoveOriginal: current ? row.assistantTaskCanRemoveOriginal : undefined,
+    assistantTaskSettledReadOnlyReview: current ? row.assistantTaskSettledReadOnlyReview : undefined,
+  };
 }
 
 function listedWorker(row: ChatEntry): WorkerRoom {
   const {assistantTaskId, assistantTaskMode, assistantTaskStatus, assistantTaskWorkers, assistantTaskHidden, assistantTaskLinked, assistantTaskAttempts, assistantTaskReopenable} = row;
   return {assistantTaskId, assistantTaskMode, assistantTaskStatus, assistantTaskWorkers, assistantTaskHidden, assistantTaskLinked, assistantTaskAttempts, assistantTaskReopenable,
-    assistantTaskCanRemoveOriginal: removableOriginal(row)};
+    ...workerPermissions(row)};
 }
 
 export function mergeAssistantPanes(
@@ -152,7 +155,7 @@ export function mergeAssistantPanes(
       const row = listed.get(route);
       workers.set(route, task ? {
         ...pane, assistantTaskMode: task.mode, assistantTaskStatus: task.status, assistantTaskWorkers: task.workers,
-        assistantTaskCanRemoveOriginal: row && removableOriginal(row, task),
+        ...workerPermissions(row, task),
         assistantTaskHidden: !!task.lineage?.assistant && task.destination?.newThread === false,
       } : pane);
     }

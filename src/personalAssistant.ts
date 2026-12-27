@@ -81,7 +81,7 @@ export type PersonalSettings = {
 };
 export type HandoffProjectRef = { hostId: string; workspaceId: string; cwd: string };
 export type PendingHandoff = {
-  id: string; revision: number; sourceEventId: string; originalRequest: string; brief: string;
+  id: string; revision: number; sourceEventId: string; referenceEventId?: string; originalRequest: string; brief: string;
   project?: HandoffProjectRef; destination?: import('./assistantTaskModel').AssistantTaskDestination;
   missing: 'project' | 'thread' | 'workers' | 'confirm'; plan?: string; assistantId: string; hostId: string;
 };
@@ -136,7 +136,7 @@ export type PersonalAssistantRecord = PersonalSettings & {
   threadActionConfirmation?: {
     eventId: string;
     label: string;
-    binding: { assistantId: string; hostId: string; taskId: string; tool: string };
+    binding: { assistantId: string; hostId: string; taskId: string; taskRevision?: number; tool: string };
   };
   taskManagerTodos?: PersonalTodo[];
   purgedDelegatedTaskIds?: string[];
