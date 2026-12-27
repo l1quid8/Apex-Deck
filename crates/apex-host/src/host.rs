@@ -4783,7 +4783,7 @@ impl Host {
         let _action = handle.lock_checkout().await?;
         check()?;
         // A resend of a message the chat already took still gets its record.
-        let (known, had_prior_human_prompt, participants) = {
+        let (known, had_prior_human_prompt, title_candidates) = {
             let checkpoint = handle.checkpoint.lock().unwrap();
             let transcript = &checkpoint.snapshot.transcript;
             (
@@ -4792,7 +4792,11 @@ impl Host {
                     .client_messages
                     .contains_key(&request_id),
                 crate::thread_titles::has_prior_human_prompt(transcript, transcript.len()),
-                checkpoint.snapshot.participants.clone(),
+                if voice {
+                    Vec::new()
+                } else {
+                    checkpoint.snapshot.participants.clone()
+                },
             )
         };
         if !known {
@@ -4871,7 +4875,7 @@ impl Host {
                     &id,
                     &human_message,
                     had_prior_human_prompt,
-                    participants,
+                    title_candidates,
                     preferred_targets,
                 );
             }
