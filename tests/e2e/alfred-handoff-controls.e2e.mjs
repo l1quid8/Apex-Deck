@@ -399,3 +399,142 @@ test('remote owner saved agent picker keeps VPS model visible under local disabl
   });
   assert.equal(localDone.hostId, mac.hostId);
 });
+
+test('full-access read-only restriction before explicit destination never dispatches to wrong thread, and proposedUpdate validates changes by role', {
+  timeout: 120_000,
+  skip: process.platform === 'win32' && 'Uses POSIX fixture agent shim.',
+}, async t => {
+  async function setupDaemon(access) {
+    const queue = [];
+    const f = await workspaceFixture(t, `alfred-p5-routing-${access}`, {
+      replyForPrompt: prompt => {
+        const next = queue.shift();
+        if (typeof next === 'function') return next(prompt);
+        return next ?? { reply: 'Unexpected extra model call.' };
+      },
+    });
+    fs.writeFileSync(
+      path.join(f.tools, 'claude'),
+      fakeClaudeScript('Fixture review completed.'),
+      { mode: 0o755 },
+    );
+    const host = await f.host('mac');
+    const apexDeck = f.project('apex-deck');
+    const otherProject = f.project('other-proj');
+    const project = { hostId: host.hostId, workspaceId: 'apex-deck', cwd: apexDeck };
+    const otherRef = { hostId: host.hostId, workspaceId: 'other-proj', cwd: otherProject };
+
+    const alfredProfile = { ...f.profile, access };
+    const opussy = { id: 'opussy', display_name: 'Opussy', access: 'edits', backend: { kind: 'agent', tool: 'claude_code', model: null } };
+    const methos = { id: 'methos', display_name: 'Methos', access: 'edits', backend: { kind: 'agent', tool: 'claude_code', model: null } };
+    const negron = { ...f.profile, id: 'negron', display_name: 'Negron', access: 'read' };
+
+    await host.client.call('room_create', {
+      id: 'existing-methos',
+      cwd: apexDeck,
+      options: { policy: 'mention', max_bot_hops: 0 },
+      participants: [opussy],
+    });
+    await host.client.call('chat_update_meta', { id: 'existing-methos', title: 'Methos' });
+    await host.client.call('session_save', {
+      session: {
+        version: 1,
+        profiles: [alfredProfile, opussy, methos, negron],
+        workspaces: [
+          { id: 'apex-deck', name: 'apex-deck', path: apexDeck, hostId: host.hostId },
+          { id: 'other-proj', name: 'other-proj', path: otherProject, hostId: host.hostId },
+        ],
+        panes: [
+          { id: 'existing-methos', kind: 'chat', workspaceId: 'apex-deck', title: 'Methos' },
+        ],
+      },
+    });
+
+    const created = await host.client.call('personal_create', {
+      name: 'Alfred',
+      folder: f.root,
+      profile: alfredProfile,
+      workspaceVersion: 4,
+    });
+    const assistantId = created.id;
+    await configure(host, assistantId, {
+      projects: [
+        { project, tools: 'full' },
+        { project: otherRef, tools: 'full' },
+      ],
+      profile: alfredProfile,
+    });
+    await host.client.call('personal_configure', {
+      assistantId,
+      settings: { modes: { read: 'auto', write: 'ask', send: 'ask', spend: 'ask' } },
+    });
+    const waitDone = async (requestId, text) => {
+      const sent = await host.client.call('personal_send', { assistantId, requestId, text });
+      return eventually(`event ${requestId} done`, async () => {
+        const a = await readAssistant(host, assistantId);
+        return a.events.some(e => e.id === sent.eventId && e.state === 'done') ? a : null;
+      });
+    };
+    return { queue, project, waitDone, host, apexDeck };
+  }
+
+  // 1. Full access: "without editing" before or after explicit thread keeps existing-methos and asks instead of dispatching.
+  for (const [tag, text, expectedSlot, expectedThread] of [
+    ['before', 'Have Methos review the avatar without editing in the Methos thread in apex-deck.', 'workers', 'existing-methos'],
+    ['after', 'Have Methos review the avatar in the Methos thread in apex-deck without editing.', 'workers', 'existing-methos'],
+    ['missing', 'Have Methos review the avatar without editing in the Missing thread in apex-deck.', 'thread', null],
+  ]) {
+    const { queue, project, waitDone, host, apexDeck } = await setupDaemon('full');
+    queue.push({
+      reply: 'Checking.',
+      delegations: [{
+        project,
+        brief: 'Review the avatar',
+        destination: { workers: ['methos'], newThread: true, newThreadTitle: 'New grid' },
+        mode: 'read_only',
+      }],
+    });
+    const a = await waitDone(`routing-${tag}`, text);
+    const monitor = await host.client.call('monitor_get', { workspaceId: 'apex-deck' });
+    if (monitor) {
+      const owner = { workspaceId: 'apex-deck', cwd: apexDeck, hostId: monitor.hostId, conversationId: monitor.conversationId };
+      const { tasks } = await host.client.call('assistant_tasks_list', { owner });
+      assert.equal(tasks.length, 0, `${tag}: must not start work in a wrong thread`);
+    }
+    assert.equal(a.pendingHandoffs.length, 1, tag);
+    assert.equal(a.pendingHandoffs[0].missing, expectedSlot, tag);
+    assert.equal(a.pendingHandoffs[0].destination?.threadId ?? null, expectedThread, tag);
+  }
+
+  // 2. Role-based proposedUpdate validation on a live daemon.
+  const { queue, waitDone } = await setupDaemon('ask');
+  let a = await waitDone(
+    'pv-start',
+    'Have Opussy check the avatar pixels in a new thread called Avatar under apex-deck, read-only.',
+  );
+  assert.equal(a.pendingHandoffs.length, 1);
+
+  for (const [id, reply, fields, expectAccepted] of [
+    ['worker', 'Should I use the existing conversation “Methos”?', { threadId: 'existing-methos', workers: ['methos'] }, false],
+    ['thread', 'Should I give it to Methos instead?', { threadId: 'existing-methos' }, false],
+    ['title', 'Should I have Methos review it?', { workers: ['methos'], newThreadTitle: 'Billing' }, false],
+    ['project', 'Should I have Methos review it?', { workers: ['methos'], workspaceId: 'other-proj' }, false],
+    ['verb-title', 'Should I have Methos review it?', { workers: ['methos'], newThreadTitle: 'Review' }, false],
+    ['title-project', 'Should I have Methos review it in a new thread called “other-proj”?', { workers: ['methos'], newThreadTitle: 'other-proj', workspaceId: 'other-proj' }, false],
+    ['valid', 'Should I have Methos review it?', { workers: ['methos'] }, true],
+  ]) {
+    const d = a.pendingHandoffs[0];
+    assert.equal(d.destination.newThreadTitle, 'Avatar', id);
+    assert.deepEqual(d.destination.workers, ['opussy'], id);
+    assert.equal(d.project.workspaceId, 'apex-deck', id);
+    queue.push({ keepRequest: true, reply, proposedUpdate: { draftId: d.id, revision: d.revision, ...fields } });
+    a = await waitDone(`pv-${id}`, 'What about the other option?');
+    assert.equal(queue.length, 0, id);
+    const accepted = Boolean(a.pendingHandoffs[0].clarification);
+    assert.equal(accepted, expectAccepted, `proposedUpdate case ${id}`);
+  }
+  a = await waitDone('pv-confirm-valid', 'Yes');
+  assert.deepEqual(a.pendingHandoffs[0].destination.workers, ['methos']);
+  assert.equal(a.pendingHandoffs[0].destination.newThreadTitle, 'Avatar');
+  assert.equal(a.pendingHandoffs[0].project.workspaceId, 'apex-deck');
+});

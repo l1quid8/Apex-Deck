@@ -6,7 +6,7 @@
 //! Model text never fills a slot once Alfred has read outside content, and the
 //! plan is always written here from saved ids and names, never by the model.
 
-use super::intent::{self, Named, ThreadPick};
+use super::intent::{self, Named, ThreadPick, ThreadTarget};
 use super::language::{self, Target};
 mod refine;
 mod initial;
@@ -246,15 +246,15 @@ impl crate::Host {
         let mut confirm_required = seen_outside || !work || hold || interpretation.is_some();
         let choices = self.handoff_choices(assistant)?;
 
-        let named_thread = intent::thread_pick(authored, &choices.threads_in(None));
-        if seen_outside && interpretation.is_none() && !work && named_thread.is_none() && intent::named_workers(&route, &choices.agent_names(), false).is_empty() {
+        let named_thread = intent::thread_target(authored, &choices.threads_in(None));
+        if seen_outside && interpretation.is_none() && !work && named_thread == ThreadTarget::Absent && intent::named_workers(&route, &choices.agent_names(), false).is_empty() {
             return Ok(HandoffResolution::Refuse("I haven’t started anything. Were you asking me to hand this off?".into()));
         }
         let target = language::project(&route, &choices.projects, &choices.project_names(), false);
         let mut project = match &target {
             Target::Assigned(project) => Some(project.clone()),
             Target::Unclear => None,
-            Target::Absent => (match &named_thread { Some(ThreadPick::Existing(id)) => choices.thread(id).map(|t| t.0.clone()), _ => None })
+            Target::Absent => (match &named_thread { ThreadTarget::Picked(ThreadPick::Existing(id)) => choices.thread(id).map(|t| t.0.clone()), _ => None })
                 .or_else(|| focused.as_deref().and_then(|id| choices.thread(id)).map(|t| t.0.clone()))
                 .or_else(|| (choices.projects.len() == 1).then(|| choices.projects[0].0.clone())),
         };
@@ -269,20 +269,39 @@ impl crate::Host {
         let model_title = clean.as_ref().and_then(|p| p.destination.as_ref()).and_then(|d| d.new_thread_title.clone()).filter(|t| !t.trim().is_empty());
         // No typed title, no "on X" and no clean model title: Alfred asks for one.
         let title = || intent::new_title_in(authored, &project_names).or_else(|| intent::topic_title(authored)).or_else(|| model_title.clone());
-        let mut destination = match intent::thread_pick(authored, &threads).or(named_thread) {
-            Some(ThreadPick::Existing(id)) if choices.thread(&id).is_some_and(|t| project.as_ref() == Some(&t.0)) =>
-                Some(TaskDestination { thread_id: Some(id), workers: vec![], new_thread: false, new_thread_title: None }),
-            Some(ThreadPick::New { .. }) =>
-                Some(TaskDestination { thread_id: None, workers: vec![], new_thread: true, new_thread_title: title() }),
-            // With no outside text in context, Alfred's own thread choice stands,
-            // unless he may want a new one only because he can't see the old one.
+        let mut unresolved_thread = false;
+        let mut destination = match (intent::thread_target(authored, &threads), named_thread) {
+            (ThreadTarget::Picked(ThreadPick::Existing(id)), _)
+            | (_, ThreadTarget::Picked(ThreadPick::Existing(id)))
+                if choices.thread(&id).is_some_and(|t| project.as_ref() == Some(&t.0)) =>
+            {
+                Some(TaskDestination { thread_id: Some(id), workers: vec![], new_thread: false, new_thread_title: None })
+            }
+            (ThreadTarget::Picked(ThreadPick::New { .. }), _)
+            | (_, ThreadTarget::Picked(ThreadPick::New { .. })) => {
+                Some(TaskDestination { thread_id: None, workers: vec![], new_thread: true, new_thread_title: title() })
+            }
+            // Explicit destination could not be resolved (unknown, ambiguous, or in another project):
+            // ask instead of silently falling back to a model suggestion or auto-creating a new thread.
+            (ThreadTarget::Unresolved, _)
+            | (_, ThreadTarget::Unresolved)
+            | (ThreadTarget::Picked(ThreadPick::Existing(_)), _)
+            | (_, ThreadTarget::Picked(ThreadPick::Existing(_))) => {
+                unresolved_thread = true;
+                confirm_required = true;
+                None
+            }
+            // With no outside text in context and no destination named by the human,
+            // Alfred's own thread choice stands, unless he may want a new one only
+            // because he can't see the old one.
             // When a thread was left out, you may have meant that one: you confirm.
-            _ => clean.as_ref().and_then(|p| p.destination.clone()).filter(|d| {
+            (ThreadTarget::Absent, ThreadTarget::Absent) => clean.as_ref().and_then(|p| p.destination.clone()).filter(|d| {
                 (d.new_thread && !choices.may_hide_thread(project.as_ref())) || d.thread_id.as_ref().is_some_and(|id| threads.iter().any(|t| t.id == *id))
             }).map(|mut d| { if d.new_thread && d.new_thread_title.as_deref().is_none_or(|t| t.trim().is_empty()) { d.new_thread_title = title(); } confirm_required |= choices.skipped_thread; d }),
         };
-        // A project with no threads yet can only take a new one.
-        if destination.is_none() && project.is_some() && threads.is_empty() && !choices.skipped_thread {
+        // A project with no threads yet can only take a new one unless the human
+        // explicitly named a conversation that couldn't be found there.
+        if destination.is_none() && !unresolved_thread && project.is_some() && threads.is_empty() && !choices.skipped_thread {
             destination = Some(TaskDestination { thread_id: None, workers: vec![], new_thread: true, new_thread_title: title() });
         }
 
@@ -321,7 +340,23 @@ impl crate::Host {
             };
             draft
         } else { draft };
-        match self.settle_handoff(&choices, draft) {
+        let settled = if unresolved_thread
+            && draft.project.is_some()
+            && draft.destination.as_ref().is_none_or(|d| !d.new_thread && d.thread_id.is_none())
+            && threads.is_empty()
+        {
+            let mut waiting = draft;
+            let label = choices.project_label(waiting.project.as_ref().expect("checked project"));
+            waiting.missing = HandoffSlot::Thread;
+            waiting.confirm_required = true;
+            Settled::Wait(
+                waiting,
+                format!("I can’t find that conversation in {label}. Which thread should I use? You can say “new thread”."),
+            )
+        } else {
+            self.settle_handoff(&choices, draft)
+        };
+        match settled {
             Settled::Start(draft) => {
                 let sentence = Self::handoff_plan(&choices, &draft, true);
                 Ok(HandoffResolution::Start {
@@ -652,33 +687,46 @@ impl crate::Host {
             &choices.project_names(),
             draft.missing == HandoffSlot::Project,
         );
-        let thread_pick_in = |project: Option<&ProjectRef>| -> Option<ThreadPick> {
+        let thread_target_in = |project: Option<&ProjectRef>| -> ThreadTarget {
             let threads = choices.threads_in(project);
-            intent::thread_pick(text, &threads).or_else(|| {
-                (draft.missing == HandoffSlot::Thread)
-                    .then(|| intent::bare_choice(text, &threads).map(ThreadPick::Existing))
-                    .flatten()
-            })
+            match intent::thread_target(text, &threads) {
+                ThreadTarget::Absent if draft.missing == HandoffSlot::Thread => {
+                    intent::bare_choice(text, &threads)
+                        .map(|id| ThreadTarget::Picked(ThreadPick::Existing(id)))
+                        .unwrap_or(ThreadTarget::Absent)
+                }
+                other => other,
+            }
         };
         let pick = if title.is_some() {
-            None
+            ThreadTarget::Absent
         } else {
             match &target {
-                Target::Assigned(p) => thread_pick_in(Some(p)),
-                Target::Unclear => thread_pick_in(None),
+                Target::Assigned(p) => thread_target_in(Some(p)),
+                Target::Unclear => thread_target_in(None),
                 Target::Absent => {
                     let clarify_proj = draft.clarification.as_deref().and_then(|c| c.project.as_ref());
                     if clarify_proj.is_some() && clarify_proj != draft.project.as_ref() {
-                        thread_pick_in(clarify_proj).or_else(|| thread_pick_in(draft.project.as_ref()))
+                        match thread_target_in(clarify_proj) {
+                            ThreadTarget::Picked(p) => ThreadTarget::Picked(p),
+                            other => match thread_target_in(draft.project.as_ref()) {
+                                ThreadTarget::Picked(p) => ThreadTarget::Picked(p),
+                                second => if other == ThreadTarget::Unresolved || second == ThreadTarget::Unresolved {
+                                    ThreadTarget::Unresolved
+                                } else {
+                                    ThreadTarget::Absent
+                                },
+                            },
+                        }
                     } else {
-                        thread_pick_in(draft.project.as_ref())
+                        thread_target_in(draft.project.as_ref())
                     }
                 }
             }
         };
         if title.is_none()
             && matches!(target, Target::Absent)
-            && pick.is_none()
+            && pick == ThreadTarget::Absent
             && draft.missing == HandoffSlot::Confirm
         {
             let threads = choices.threads_in(draft.project.as_ref());
@@ -703,28 +751,30 @@ impl crate::Host {
         {
             return Ok(None);
         }
-        let thread_patch = if let Some(t) = title {
-            Some(ClarificationThread::RenameNew { title: t.to_owned() })
+        let (thread_patch, unclear_thread) = if let Some(t) = title {
+            (Some(ClarificationThread::RenameNew { title: t.to_owned() }), false)
         } else {
             match pick {
-                Some(ThreadPick::Existing(thread_id)) => {
-                    Some(ClarificationThread::Existing { thread_id })
+                ThreadTarget::Picked(ThreadPick::Existing(thread_id)) => {
+                    (Some(ClarificationThread::Existing { thread_id }), false)
                 }
-                Some(ThreadPick::New { title: pick_title }) => {
+                ThreadTarget::Picked(ThreadPick::New { title: pick_title }) => {
                     let explicit_title =
                         intent::new_title_in(text, &choices.project_names()).or(pick_title);
-                    if draft.destination.as_ref().is_some_and(|d| d.new_thread) {
+                    let patch = if draft.destination.as_ref().is_some_and(|d| d.new_thread) {
                         match explicit_title {
-                            Some(t) => Some(ClarificationThread::RenameNew { title: t }),
-                            None => Some(ClarificationThread::New { title: None }),
+                            Some(t) => ClarificationThread::RenameNew { title: t },
+                            None => ClarificationThread::New { title: None },
                         }
                     } else {
-                        Some(ClarificationThread::New {
+                        ClarificationThread::New {
                             title: explicit_title,
-                        })
-                    }
+                        }
+                    };
+                    (Some(patch), false)
                 }
-                None => None,
+                ThreadTarget::Unresolved => (None, true),
+                ThreadTarget::Absent => (None, false),
             }
         };
         let (project_patch, unclear_project) = match target {
@@ -742,7 +792,11 @@ impl crate::Host {
             project: project_patch,
             unclear_project,
             thread: thread_patch,
+            unclear_thread,
             workers: (!named.is_empty()).then(|| named.clone()),
+            rejected_workers: intent::negated_workers(&route, &agents),
+            rejected_threads: intent::negated_threads(text, &choices.threads_in(None)),
+            rejected_projects: intent::negated_projects(text, &choices.project_names()),
             keep: refine::extract_keep_flags(text),
             affirms_clarification: refine::affirms_clarification_lead(text),
             explicit_choice: false,
@@ -796,7 +850,22 @@ impl crate::Host {
         next.revision = next.revision.checked_add(1).ok_or("The request changed.")?;
         next.updated_at_ms = crate::personal::now();
         next.selection_event_ids.push(format!("reply:{event_id}"));
-        match self.settle_handoff(&choices, next) {
+        let settled = if unclear_thread
+            && next.project.is_some()
+            && next.destination.as_ref().is_none_or(|d| !d.new_thread && d.thread_id.is_none())
+            && choices.threads_in(next.project.as_ref()).is_empty()
+        {
+            let label = choices.project_label(next.project.as_ref().expect("checked project"));
+            next.missing = HandoffSlot::Thread;
+            next.confirm_required = true;
+            Settled::Wait(
+                next,
+                format!("I can’t find that conversation in {label}. Which thread should I use? You can say “new thread”."),
+            )
+        } else {
+            self.settle_handoff(&choices, next)
+        };
+        match settled {
             Settled::Start(ready) => self.start_handoff_draft(assistant, &choices, ready, event_id).map(Some),
             Settled::Wait(ready, reply) => {
                 let words = if let (Some(id),Some(plan)) = (suggestion, &ready.plan) {

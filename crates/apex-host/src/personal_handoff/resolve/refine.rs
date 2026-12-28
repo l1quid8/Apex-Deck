@@ -26,7 +26,11 @@ pub(super) struct HandoffPatch {
     pub project: Option<super::ProjectRef>,
     pub unclear_project: bool,
     pub thread: Option<ClarificationThread>,
+    pub unclear_thread: bool,
     pub workers: Option<Vec<String>>,
+    pub rejected_workers: Vec<String>,
+    pub rejected_threads: Vec<String>,
+    pub rejected_projects: Vec<String>,
     pub keep: KeepFlags,
     pub affirms_clarification: bool,
     pub explicit_choice: bool,
@@ -38,6 +42,7 @@ impl HandoffPatch {
             || self.project.is_some()
             || self.unclear_project
             || self.thread.is_some()
+            || self.unclear_thread
             || self.workers.is_some()
             || self.explicit_choice
     }
@@ -83,15 +88,94 @@ fn clause_keeps(norm: &str, nouns: &[&str]) -> bool {
     })
 }
 
+/// Remove quoted titles and unquoted titles after `call it` / `called` / `named` / `titled`
+/// in a single pass so a title like `called "other-proj"` or `call it Edit modal` never
+/// authorizes a project or edit-mode change, while preserving trailing scope like `in hem`.
+fn strip_title_spans(text: &str, projects: &[super::Named]) -> String {
+    let stripped = super::language::strip_quoted_speech(text);
+    let Some(rest) = super::intent::any_title_after_cue(&stripped) else {
+        return stripped;
+    };
+    let prefix_len = stripped.len() - rest.len();
+    let trimmed_rest = rest.trim_start();
+    let ws_len = rest.len() - trimmed_rest.len();
+    if let Some((_, tail)) = super::language::quoted(trimmed_rest) {
+        return format!("{} {}", &stripped[..prefix_len], tail);
+    }
+    if super::intent::title_after_cue(&stripped).is_some() {
+        if let Some(title) = super::intent::new_title_in(&stripped, projects) {
+            if trimmed_rest.len() >= title.len()
+                && trimmed_rest[..title.len()].eq_ignore_ascii_case(&title)
+            {
+                return format!(
+                    "{} {}",
+                    &stripped[..prefix_len + ws_len],
+                    &trimmed_rest[title.len()..]
+                );
+            }
+        }
+    }
+    stripped
+}
+
+fn mentions_unnegated_edit_verb(norm: &str) -> bool {
+    const DETERMINERS: &[&str] = &["the", "a", "an", "this", "that", "my", "our"];
+    if mentions_unnegated(norm, "separate copy", false)
+        || mentions_unnegated(norm, "keep editing", false)
+        || mentions_unnegated(norm, "still edit", true)
+        || mentions_unnegated(norm, "allow edit", true)
+        || mentions_unnegated_bounded(norm, "editing", true, true)
+        || mentions_unnegated_bounded(norm, "edits", true, true)
+        || mentions_unnegated_bounded(norm, "modifying", true, true)
+    {
+        return true;
+    }
+    for verb in ["edit", "modify"] {
+        for (at, found) in norm.match_indices(verb) {
+            let end = at + found.len();
+            if norm[..at].chars().next_back().is_some_and(char::is_alphanumeric)
+                || norm[end..].chars().next().is_some_and(char::is_alphanumeric)
+            {
+                continue;
+            }
+            let prev_word = norm[..at]
+                .split(|c: char| !c.is_alphanumeric() && c != '\'')
+                .filter(|w| !w.is_empty())
+                .next_back();
+            if prev_word.is_some_and(|w| DETERMINERS.contains(&w)) {
+                continue;
+            }
+            let clause = norm[..at]
+                .rsplit(['.', '!', '?', '\n', ',', ';'])
+                .next()
+                .unwrap_or(&norm[..at]);
+            let words: Vec<&str> = clause
+                .split(|c: char| !c.is_alphanumeric() && c != '\'')
+                .filter(|w| !w.is_empty())
+                .collect();
+            let contrast_tail = &words[words.len().saturating_sub(8)..];
+            if contrast_tail
+                .windows(2)
+                .any(|pair| matches!(pair, ["instead", "of"] | ["rather", "than"]))
+            {
+                continue;
+            }
+            let tail = &words[words.len().saturating_sub(6)..];
+            if !tail.iter().any(|w| NEGATORS.contains(w)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(super) fn extract_keep_flags(text: &str) -> KeepFlags {
     let authored = super::language::authored_words(text);
-    let norm = normalize_text(authored);
+    let stripped = strip_title_spans(authored, &[]);
+    let norm = normalize_text(&stripped);
     let affirms_ro = text_offers_read_only(authored, &norm);
     let mode = !affirms_ro
-        && (mentions_unnegated(&norm, "separate copy", false)
-            || mentions_unnegated(&norm, "keep editing", false)
-            || mentions_unnegated(&norm, "still edit", true)
-            || mentions_unnegated(&norm, "allow edit", true)
+        && (mentions_unnegated_edit_verb(&norm)
             || clause_keeps(&norm, &["mode", "access", "editing"]));
     KeepFlags {
         mode,
@@ -132,6 +216,15 @@ pub(super) fn affirms_clarification_lead(text: &str) -> bool {
         "no,",
         "not ",
     ];
+    const BUT_OVERRIDE_AFTER: &[&str] = &[
+        "don't ",
+        "dont ",
+        "do not ",
+        "never ",
+        "without ",
+        "skip ",
+        "avoid ",
+    ];
     LEADS.iter().any(|lead| {
         trimmed.strip_prefix(lead).is_some_and(|rest| {
             let valid_sep = rest.is_empty()
@@ -144,7 +237,24 @@ pub(super) fn affirms_clarification_lead(text: &str) -> bool {
                 return false;
             }
             let after = rest.trim_start_matches([',', '.', '!', ';', ' ']);
-            !OVERRIDE_AFTER.iter().any(|bad| after.starts_with(bad))
+            if OVERRIDE_AFTER.iter().any(|bad| after.starts_with(bad)) {
+                return false;
+            }
+            if let Some(after_but) = after
+                .strip_prefix("but ")
+                .or_else(|| after.strip_prefix("except "))
+                .or_else(|| after.strip_prefix("though "))
+            {
+                let after_but = after_but.trim_start_matches([',', ' ']);
+                if OVERRIDE_AFTER
+                    .iter()
+                    .chain(BUT_OVERRIDE_AFTER.iter())
+                    .any(|bad| after_but.starts_with(bad))
+                {
+                    return false;
+                }
+            }
+            true
         })
     })
 }
@@ -283,7 +393,18 @@ fn strip_all_quoted_spans(text: &str) -> String {
     out
 }
 
-fn is_project_framed(text: &str, at: usize) -> bool {
+fn is_project_framed(text: &str, at: usize, end: usize) -> bool {
+    let after = text[end..].trim_start();
+    if ["project", "repo", "repository", "workspace", "folder"]
+        .iter()
+        .any(|noun| {
+            after
+                .strip_prefix(noun)
+                .is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_alphanumeric()))
+        })
+    {
+        return true;
+    }
     let before = text[..at].trim_end();
     let clause = before
         .rsplit(['.', ';', '!', '?', '\n', ','])
@@ -294,10 +415,10 @@ fn is_project_framed(text: &str, at: usize) -> bool {
         .map(|w| w.trim_matches(['(', ')', ':']))
         .filter(|w| !w.is_empty())
         .collect();
-    if words
+    let had_called = words
         .last()
-        .is_some_and(|w| matches!(*w, "called" | "named" | "titled"))
-    {
+        .is_some_and(|w| matches!(*w, "called" | "named" | "titled"));
+    if had_called {
         words.pop();
     }
     while words
@@ -306,10 +427,15 @@ fn is_project_framed(text: &str, at: usize) -> bool {
     {
         words.pop();
     }
+    if had_called {
+        return words
+            .last()
+            .is_some_and(|w| matches!(*w, "project" | "repo" | "repository" | "workspace" | "folder"));
+    }
     words.last().is_some_and(|w| {
         matches!(
             *w,
-            "in" | "into" | "for" | "under" | "of" | "project" | "repo" | "workspace" | "folder"
+            "in" | "into" | "for" | "under" | "of" | "to" | "project" | "repo" | "repository" | "workspace" | "folder"
         )
     })
 }
@@ -427,7 +553,6 @@ fn clearly_worker_role(text: &str, name: &str) -> bool {
                     | "put"
                     | "get"
                     | "by"
-                    | "from"
             )
         }) {
             return true;
@@ -517,6 +642,169 @@ fn clearly_worker_role(text: &str, name: &str) -> bool {
             )
         })
     })
+}
+
+/// True when a non-same-name agent mention is in a legitimate suggestion or
+/// worker-offer position (never a source attribution like "notes from Methos",
+/// a possessive like "Methos's notes", or "what Methos wrote").
+fn suggestion_worker_role(text: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    if clearly_worker_role(text, name) {
+        return true;
+    }
+    text.match_indices(name).any(|(at, found)| {
+        let end = at + found.len();
+        let before_ch = text[..at].chars().next_back();
+        let after_ch = text[end..].chars().next();
+        if before_ch.is_some_and(char::is_alphanumeric)
+            || after_ch.is_some_and(char::is_alphanumeric)
+            || text[end..].starts_with("'s")
+        {
+            return false;
+        }
+        if super::intent::is_negated_before(text, at) || followed_by_negation(&text[end..]) {
+            return false;
+        }
+        let before = text[..at].trim_end();
+        let prev_words: Vec<&str> = before
+            .rsplit(['.', '!', '?', '\n', ',', ';'])
+            .next()
+            .unwrap_or(before)
+            .split(|c: char| !c.is_alphanumeric() && c != '\'')
+            .filter(|w| !w.is_empty())
+            .collect();
+        let prev = prev_words.last().copied();
+        if prev.is_some_and(|w| matches!(w, "from" | "of" | "than" | "like" | "unlike" | "what" | "who" | "whose")) {
+            return false;
+        }
+        if prev == Some("about") {
+            return prev_words
+                .len()
+                .checked_sub(2)
+                .is_some_and(|i| matches!(prev_words[i], "how" | "what"));
+        }
+        if prev.is_some_and(|w| matches!(w, "use" | "using" | "try" | "trying" | "pick" | "choose" | "switch" | "prefer")) {
+            return true;
+        }
+        if prev == Some("to")
+            && prev_words
+                .len()
+                .checked_sub(2)
+                .is_some_and(|i| matches!(prev_words[i], "switch" | "switching" | "change" | "changing"))
+        {
+            return true;
+        }
+        let after_word = text[end..]
+            .split(|c: char| !c.is_alphanumeric() && c != '\'')
+            .find(|w| !w.is_empty());
+        if after_word == Some("instead") {
+            return true;
+        }
+        // Short bare answer like "Methos" or "Methos, read-only?"
+        let total_words = text
+            .split(|c: char| !c.is_alphanumeric() && c != '\'')
+            .filter(|w| !w.is_empty())
+            .count();
+        let name_words = name.split_whitespace().count();
+        total_words <= name_words + 2
+    })
+}
+
+/// True when `question` is a bare confirmation ("Proceed?", "Go ahead?",
+/// "Sound good?") whose substantive offer lives in the preceding sentence.
+fn is_bare_confirmation_question(question: &str) -> bool {
+    let q = question
+        .trim()
+        .trim_end_matches(['?', '.', '!'])
+        .trim();
+    matches!(
+        q,
+        "proceed"
+            | "should i proceed"
+            | "shall i proceed"
+            | "want me to proceed"
+            | "would you like me to proceed"
+            | "go ahead"
+            | "should i go ahead"
+            | "shall i go ahead"
+            | "want me to go ahead"
+            | "ok"
+            | "okay"
+            | "sound good"
+            | "sounds good"
+            | "does that sound good"
+            | "does that work"
+            | "works for you"
+            | "is that okay"
+            | "is that ok"
+            | "ready"
+            | "should i do that"
+            | "want me to do that"
+            | "should i start"
+    )
+}
+
+/// True when `sentence` merely states a constraint or rule ("Editing requires
+/// a separate copy.") rather than offering to perform editing.
+fn is_constraint_explanation(sentence: &str) -> bool {
+    let norm = normalize_text(sentence);
+    [
+        "requires a separate copy",
+        "needs a separate copy",
+        "must use a separate copy",
+        "must run in a separate copy",
+        "always runs in a separate copy",
+        "always uses a separate copy",
+        "only works in a separate copy",
+        "can only edit in a separate copy",
+        "can't edit without a separate copy",
+        "cannot edit without a separate copy",
+    ]
+    .iter()
+    .any(|cue| norm.contains(cue))
+}
+
+/// True when the reply actually offers editing / a separate copy, ignoring
+/// pure constraint explanations that precede a different offer (e.g.
+/// "Editing requires a separate copy. Should I have Methos review it instead?").
+fn reply_offers_editing_or_separate_copy(trimmed: &str) -> bool {
+    let question = trailing_question_sentence(trimmed);
+    let clause = trailing_question_clause(&question);
+    if mentions_unnegated(clause, "separate copy", false)
+        || mentions_unnegated(clause, "edit", true)
+    {
+        return true;
+    }
+    if !is_bare_confirmation_question(&question) {
+        return false;
+    }
+    trimmed
+        .split(['.', '!', '?', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_constraint_explanation(s))
+        .any(|s| {
+            let norm = normalize_text(s);
+            mentions_unnegated(&norm, "separate copy", false)
+                || mentions_unnegated(&norm, "edit", true)
+        })
+}
+
+/// True when the reply explains a separate-copy editing requirement and then
+/// asks to review/inspect/check "instead" without offering editing.
+fn reply_contrasts_review_against_editing_constraint(trimmed: &str) -> bool {
+    let has_explanation = trimmed
+        .split(['.', '!', '?', '\n'])
+        .any(is_constraint_explanation);
+    if !has_explanation || reply_offers_editing_or_separate_copy(trimmed) {
+        return false;
+    }
+    let question = trailing_question_sentence(trimmed);
+    question.contains("instead")
+        && ["review", "inspect", "check", "look"]
+            .iter()
+            .any(|verb| mentions_unnegated_bounded(&question, verb, true, true))
 }
 
 fn human_avoided_separate_copy(text: &str) -> bool {
@@ -821,7 +1109,7 @@ impl Choices {
                 .into_iter()
                 .map(|n| normalize_text(&n.name))
                 .collect(),
-            &|text, at, _| is_project_framed(text, at),
+            &|text, at, end| is_project_framed(text, at, end),
         );
         mask_matches(
             self.agent_names()
@@ -868,19 +1156,12 @@ impl Choices {
             if name.is_empty() || matched.contains(&agent.id) {
                 continue;
             }
-            let unnegated_worker = worker_text.match_indices(name.as_str()).any(|(at, found)| {
-                let end = at + found.len();
-                let before = worker_text[..at].chars().next_back();
-                let after = worker_text[end..].chars().next();
-                before.is_none_or(|c| !c.is_alphanumeric())
-                    && after.is_none_or(|c| !c.is_alphanumeric())
-                    && !super::intent::is_negated_before(&worker_text, at)
-                    && !followed_by_negation(&worker_text[end..])
-            });
-            if unnegated_worker
-                && (!self.has_same_name_thread(project, &agent.id)
-                    || clearly_worker_role(&worker_text, &name))
-            {
+            let allowed = if self.has_same_name_thread(project, &agent.id) {
+                clearly_worker_role(&worker_text, &name)
+            } else {
+                suggestion_worker_role(&worker_text, &name)
+            };
+            if allowed {
                 matched.push(agent.id.clone());
             }
         }
@@ -910,23 +1191,16 @@ impl Choices {
         let mut matched: Vec<String> = Vec::new();
         for agent in &agents {
             let name = normalize_text(&agent.name);
-            let unnegated_worker = !name.is_empty()
-                && worker_text.match_indices(name.as_str()).any(|(at, found)| {
-                    let end = at + found.len();
-                    let before = worker_text[..at].chars().next_back();
-                    let after = worker_text[end..].chars().next();
-                    before.is_none_or(|c| !c.is_alphanumeric())
-                        && after.is_none_or(|c| !c.is_alphanumeric())
-                        && !super::intent::is_negated_before(&worker_text, at)
-                        && !followed_by_negation(&worker_text[end..])
-                });
-            if unnegated_worker
-                && (!self.has_same_name_thread(project, &agent.id)
-                    || clearly_worker_role(&worker_text, &name))
-            {
-                if !matched.contains(&agent.id) {
-                    matched.push(agent.id.clone());
-                }
+            if name.is_empty() || matched.contains(&agent.id) {
+                continue;
+            }
+            let allowed = if self.has_same_name_thread(project, &agent.id) {
+                clearly_worker_role(&worker_text, &name)
+            } else {
+                suggestion_worker_role(&worker_text, &name)
+            };
+            if allowed {
+                matched.push(agent.id.clone());
             }
         }
         if matched.len() == 1 {
@@ -1056,6 +1330,7 @@ impl Choices {
         backed_thread_id: Option<&str>,
         reply: &str,
         human_text: &str,
+        waiting_for_project: bool,
     ) -> bool {
         if backed_thread_id.is_some_and(|tid| {
             self.thread(tid).is_some_and(|(p, ..)| p == project)
@@ -1063,20 +1338,193 @@ impl Choices {
         }) {
             return true;
         }
-        let norm_reply = normalize_text(reply);
-        let norm_human = normalize_text(super::language::authored_words(human_text));
-        let mut names: Vec<String> = self
-            .project_names()
-            .into_iter()
+        let all_project_names = self.project_names();
+        let single_names: Vec<super::Named> = all_project_names
+            .iter()
             .filter(|n| n.id == project.workspace_id)
+            .cloned()
+            .collect();
+        let mut norm_names: Vec<String> = single_names
+            .iter()
             .map(|n| normalize_text(&n.name))
             .collect();
-        names.push(normalize_text(&project.workspace_id));
-        names.into_iter().any(|name| {
-            !name.is_empty()
-                && (mentions_unnegated_bounded(&norm_reply, &name, true, true)
-                    || mentions_unnegated_bounded(&norm_human, &name, true, true))
-        })
+        norm_names.push(normalize_text(&project.workspace_id));
+        norm_names.sort();
+        norm_names.dedup();
+
+        let authored_human = super::language::authored_words(human_text);
+        let check_source = |src: &str, allow_bare: bool| -> bool {
+            let stripped = strip_title_spans(src, &all_project_names);
+            if allow_bare && super::intent::bare_choice(&stripped, &single_names).is_some() {
+                return true;
+            }
+            if matches!(
+                super::language::project(
+                    &stripped,
+                    &[(project.clone(), self.project_label(project))],
+                    &single_names,
+                    allow_bare,
+                ),
+                super::language::Target::Assigned(_)
+            ) {
+                // Confirm the match isn't negated ("instead of hem", "not in hem").
+                let norm = normalize_text(&stripped);
+                let unnegated = norm_names.iter().any(|name| {
+                    !name.is_empty()
+                        && norm.match_indices(name.as_str()).any(|(at, found)| {
+                            let end = at + found.len();
+                            let before = norm[..at].chars().next_back();
+                            let after = norm[end..].chars().next();
+                            before.is_none_or(|c| !c.is_alphanumeric())
+                                && after.is_none_or(|c| !c.is_alphanumeric())
+                                && !super::intent::is_negated_before(&norm, at)
+                        })
+                });
+                if unnegated {
+                    return true;
+                }
+            }
+            let norm = normalize_text(&stripped);
+            norm_names.iter().any(|name| {
+                !name.is_empty()
+                    && norm.match_indices(name.as_str()).any(|(at, found)| {
+                        let end = at + found.len();
+                        let before = norm[..at].chars().next_back();
+                        let after = norm[end..].chars().next();
+                        before.is_none_or(|c| !c.is_alphanumeric())
+                            && after.is_none_or(|c| !c.is_alphanumeric())
+                            && is_project_framed(&norm, at, end)
+                            && !super::intent::thread_framed(&norm, at, end)
+                            && !super::intent::is_negated_before(&norm, at)
+                    })
+            })
+        };
+        check_source(reply, false) || check_source(authored_human, waiting_for_project)
+    }
+
+    fn title_backed_in_text(
+        &self,
+        title: &str,
+        reply: &str,
+        human_text: &str,
+        waiting_for_title: bool,
+    ) -> bool {
+        let want = normalize_text(title);
+        if want.is_empty() {
+            return false;
+        }
+        let project_names = self.project_names();
+        let matches_src = |src: &str| -> bool {
+            if super::intent::new_title_in(src, &project_names)
+                .or_else(|| super::intent::new_title(src))
+                .is_some_and(|t| normalize_text(&t) == want)
+            {
+                return true;
+            }
+            // Explicit rename cue ("rename it to Picker Fix", "change the title to QA").
+            let lower = src.to_ascii_lowercase();
+            for cue in [
+                "rename it to ",
+                "rename the thread to ",
+                "rename to ",
+                "retitle it to ",
+                "retitle to ",
+                "change the title to ",
+                "change the name to ",
+                "new title ",
+                "title it ",
+            ] {
+                for (at, _) in lower.match_indices(cue) {
+                    if lower[..at].ends_with(|c: char| c.is_alphanumeric())
+                        || super::intent::is_negated_before(&lower, at)
+                    {
+                        continue;
+                    }
+                    let rest = &src[at + cue.len()..];
+                    if let Some(quoted_val) = super::language::title_value(rest) {
+                        if normalize_text(quoted_val) == want {
+                            return true;
+                        }
+                    } else {
+                        let end = rest
+                            .char_indices()
+                            .find(|(_, c)| matches!(c, ',' | ';' | '\n' | '!' | '?' | '.'))
+                            .map(|(i, _)| i)
+                            .unwrap_or(rest.len());
+                        let candidate = rest[..end].trim();
+                        let trimmed = super::intent::trim_project_tail(candidate, &project_names)
+                            .unwrap_or_else(|| candidate.to_owned());
+                        if normalize_text(&trimmed) == want {
+                            return true;
+                        }
+                    }
+                }
+            }
+            // Quoted title in a new-thread / start / naming clause (e.g. 'start "Review"').
+            let mut offset = 0;
+            while offset < src.len() {
+                let tail = &src[offset..];
+                let ch = tail.chars().next().unwrap();
+                let open_ok = match ch {
+                    '“' | '"' | '`' => true,
+                    '‘' | '\'' => src[..offset]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !c.is_alphanumeric()),
+                    _ => false,
+                };
+                if open_ok {
+                    if let Some((inner, _)) = super::language::quoted(tail) {
+                        if normalize_text(inner.trim()) == want
+                            && !super::intent::is_negated_before(src, offset)
+                        {
+                            let clause = normalize_text(
+                                src[..offset]
+                                    .rsplit(['.', '!', '?', '\n', ',', ';'])
+                                    .next()
+                                    .unwrap_or(&src[..offset]),
+                            );
+                            let existing_cue = clause.contains("existing ")
+                                || clause.contains("continue in")
+                                || clause.contains("add it to")
+                                || clause.contains("add to");
+                            let naming_cue = [
+                                "new thread",
+                                "new conversation",
+                                "new chat",
+                                "separate thread",
+                                "fresh thread",
+                                "call ",
+                                "called",
+                                "name ",
+                                "named",
+                                "title",
+                                "titled",
+                                "rename",
+                                "retitle",
+                                "start ",
+                                "create ",
+                                "open ",
+                            ]
+                            .iter()
+                            .any(|cue| clause.contains(cue));
+                            if naming_cue && !existing_cue {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                offset += ch.len_utf8();
+            }
+            false
+        };
+        let authored_human = super::language::authored_words(human_text);
+        if matches_src(reply) || matches_src(authored_human) {
+            return true;
+        }
+        waiting_for_title
+            && super::language::literal_title(authored_human)
+                .is_some_and(|t| normalize_text(t) == want)
     }
 
     fn inferred_workers(
@@ -1248,17 +1696,13 @@ impl Choices {
                     draft, mode, None, thread, workers, true,
                 );
             }
-            let mentions_separate_copy = if offers_read_only {
+            let offers_editing = if offers_read_only {
                 mentions_unnegated(clause, "separate copy", false)
+                    || mentions_unnegated(clause, "edit", true)
             } else {
-                mentions_unnegated(&normalized, "separate copy", false)
+                reply_offers_editing_or_separate_copy(trimmed)
             };
-            let mentions_editing = if offers_read_only {
-                mentions_unnegated(clause, "edit", true)
-            } else {
-                mentions_unnegated(&normalized, "edit", true)
-            };
-            if offers_read_only && !open_ended && !mentions_separate_copy && !mentions_editing {
+            if offers_read_only && !open_ended && !offers_editing {
                 let (thread, workers) =
                     self.inferred_destination_deltas(draft, trimmed, human_text, true, true, true);
                 return HandoffClarification::from_changes(
@@ -1270,7 +1714,10 @@ impl Choices {
                     false,
                 );
             }
-            if !offers_read_only && avoided_separate_copy && !mentions_separate_copy && !mentions_editing {
+            if !offers_read_only
+                && (avoided_separate_copy || reply_contrasts_review_against_editing_constraint(trimmed))
+                && !offers_editing
+            {
                 let (thread, workers) =
                     self.inferred_destination_deltas(draft, trimmed, human_text, true, false, true);
                 return HandoffClarification::from_changes(
@@ -1385,14 +1832,16 @@ impl Choices {
 
         // Reject contradictory mode proposals regardless of worker capability or
         // whether the offer spans multiple sentences (e.g. "I can have Methos edit
-        // in a separate copy. Proceed?").
+        // in a separate copy. Proceed?"), while ignoring pure rule explanations
+        // like "Editing requires a separate copy. Should I have Methos review it instead?".
+        let offers_editing = reply_offers_editing_or_separate_copy(trimmed);
         if current.mode != TaskMode::ReadOnly && next.mode != TaskMode::ReadOnly {
             if reply_offers_read_only || reply_avoids_separate_copy {
                 return None;
             }
-            if human_avoided_separate_copy(human_text)
-                && !mentions_unnegated(&normalized, "separate copy", false)
-                && !mentions_unnegated(&normalized, "edit", true)
+            if (human_avoided_separate_copy(human_text)
+                || reply_contrasts_review_against_editing_constraint(trimmed))
+                && !offers_editing
             {
                 return None;
             }
@@ -1402,8 +1851,7 @@ impl Choices {
             && !reply_offers_read_only
             && !reply_avoids_separate_copy
             && !either_or_mode
-            && (mentions_unnegated(&normalized, "separate copy", false)
-                || mentions_unnegated(&normalized, "edit", true))
+            && offers_editing
         {
             return None;
         }
@@ -1441,49 +1889,105 @@ impl Choices {
                 return None;
             }
         }
-        if let Some(
-            ClarificationThread::New { title: Some(title) }
-            | ClarificationThread::RenameNew { title },
-        ) = &thread_delta
-        {
-            let norm_title = normalize_text(title);
-            let norm_human = normalize_text(super::language::authored_words(human_text));
-            if !norm_title.is_empty()
-                && !normalized.contains(&norm_title)
-                && !norm_human.contains(&norm_title)
-            {
-                return None;
+        match &thread_delta {
+            Some(
+                ClarificationThread::New { title: Some(title) }
+                | ClarificationThread::RenameNew { title },
+            ) => {
+                let waiting_for_title = current.missing == HandoffSlot::Thread
+                    && current
+                        .destination
+                        .as_ref()
+                        .is_some_and(|d| d.new_thread && d.new_thread_title.is_none());
+                if !self.title_backed_in_text(title, trimmed, human_text, waiting_for_title) {
+                    return None;
+                }
             }
+            Some(ClarificationThread::New { title: None }) => {
+                let threads = self.threads_in(next.project.as_ref());
+                let authored_human = super::language::authored_words(human_text);
+                let backed_new = matches!(
+                    super::intent::thread_pick(trimmed, &threads),
+                    Some(super::intent::ThreadPick::New { .. })
+                ) || matches!(
+                    super::intent::thread_pick(authored_human, &threads),
+                    Some(super::intent::ThreadPick::New { .. })
+                );
+                if !backed_new {
+                    return None;
+                }
+            }
+            _ => {}
         }
 
-        // Reject unbacked worker changes: a thread-only question (e.g. "Should I use
-        // the existing conversation “Methos”?") must not sneak a worker reassignment
-        // into proposedUpdate when neither the reply nor the human named that worker
-        // in a worker role.
+        // Reject unbacked worker changes: every newly added worker must be backed
+        // in a worker role (while retained workers on multi-reviewer additions don't
+        // need to be repeated). A thread-only question (e.g. "Should I use the
+        // existing conversation “Methos”?") must not sneak a worker reassignment
+        // into proposedUpdate.
         if let Some(proposed_workers) = &workers_delta {
+            let current_workers = current
+                .destination
+                .as_ref()
+                .map(|d| d.workers.as_slice())
+                .unwrap_or(&[]);
+            let added: Vec<&String> = proposed_workers
+                .iter()
+                .filter(|id| !current_workers.contains(id))
+                .collect();
             let reply_workers = self.worker_mentions_in_text(next.project.as_ref(), trimmed);
-            if !reply_workers.is_empty() {
-                if !proposed_workers.iter().all(|id| reply_workers.contains(id)) {
-                    return None;
+            if !added.is_empty() {
+                if !reply_workers.is_empty() {
+                    if !added.iter().all(|id| reply_workers.contains(id)) {
+                        return None;
+                    }
+                } else {
+                    let allow_human_fallback = thread_delta.is_none()
+                        && project_delta.is_none()
+                        || is_bare_confirmation_question(&question);
+                    if !allow_human_fallback {
+                        return None;
+                    }
+                    let human_workers = self.worker_mentions_in_text(
+                        next.project.as_ref(),
+                        super::language::authored_words(human_text),
+                    );
+                    if !added.iter().all(|id| human_workers.contains(id)) {
+                        return None;
+                    }
                 }
             } else {
-                let human_workers = self.worker_mentions_in_text(
-                    next.project.as_ref(),
-                    super::language::authored_words(human_text),
-                );
-                if !proposed_workers.iter().all(|id| human_workers.contains(id)) {
+                // Removal or reorder of existing workers: require the reply or
+                // human text to reference at least one affected worker or removal.
+                let removed_or_kept_mentioned = current_workers.iter().any(|id| {
+                    let name = normalize_text(&self.name(id));
+                    !name.is_empty()
+                        && (normalized.contains(&name)
+                            || normalize_text(super::language::authored_words(human_text))
+                                .contains(&name))
+                }) || ["remove", "drop", "only", "just", "without"]
+                    .iter()
+                    .any(|cue| normalized.contains(cue));
+                if !removed_or_kept_mentioned {
                     return None;
                 }
             }
         }
 
-        // Reject unbacked project changes.
+        // Reject unbacked project changes (a thread title matching a project name
+        // like 'called "other-proj"' does not authorize changing workspaceId).
         if let Some(proj) = &project_delta {
             let target_tid = match &thread_delta {
                 Some(ClarificationThread::Existing { thread_id }) => Some(thread_id.as_str()),
                 _ => None,
             };
-            if !self.project_backed_in_text(proj, target_tid, trimmed, human_text) {
+            if !self.project_backed_in_text(
+                proj,
+                target_tid,
+                trimmed,
+                human_text,
+                current.missing == HandoffSlot::Project,
+            ) {
                 return None;
             }
         }
@@ -1535,6 +2039,7 @@ impl Choices {
                 matches_project = patch.project.as_ref() == Some(cp);
                 conflicts_project = patch.keep.project
                     || patch.unclear_project
+                    || patch.rejected_projects.contains(&cp.workspace_id)
                     || patch.project.as_ref().is_some_and(|p| p != cp)
                     || matches!(&patch.thread, Some(ClarificationThread::Existing { thread_id }) if self.thread(thread_id).is_some_and(|(p, ..)| p != cp));
             }
@@ -1542,6 +2047,14 @@ impl Choices {
             let mut matches_thread = false;
             let mut conflicts_thread = false;
             if let Some(ct) = &c_thread {
+                if patch.unclear_thread {
+                    conflicts_thread = true;
+                }
+                if let ClarificationThread::Existing { thread_id: cid } = ct {
+                    if patch.rejected_threads.contains(cid) {
+                        conflicts_thread = true;
+                    }
+                }
                 match (ct, &patch.thread) {
                     (
                         ClarificationThread::Existing { thread_id: cid },
@@ -1615,6 +2128,7 @@ impl Choices {
             if let Some(cw) = &c_workers {
                 matches_workers = patch.workers.as_ref() == Some(cw);
                 conflicts_workers = patch.keep.workers
+                    || cw.iter().any(|id| patch.rejected_workers.contains(id))
                     || patch.workers.as_ref().is_some_and(|w| w != cw);
             }
 
@@ -1623,15 +2137,25 @@ impl Choices {
             let conflicted_any =
                 conflicts_mode || conflicts_project || conflicts_thread || conflicts_workers;
 
-            if c.choose_mode && c.mode.is_none() {
-                if patch.mode == Some(TaskMode::ReadOnly) && !conflicted_any {
+            if c.choose_mode {
+                if patch.mode == Some(TaskMode::ReadOnly) {
+                    accept_clarification = !conflicted_any;
+                } else if patch.keep.mode {
+                    // User explicitly chose editing / separate copy: do not apply a
+                    // read-only clarification; keep editing and apply their patch fields.
+                    accept_clarification = false;
+                } else if c.mode.is_some()
+                    && !conflicted_any
+                    && (matches_project || matches_thread)
+                {
                     accept_clarification = true;
-                } else if !patch.keep.mode && !conflicted_any && matched_any {
+                } else if !conflicted_any && matched_any {
+                    // An accepted worker alone must not resolve an ambiguous mode choice.
                     return PatchOutcome::AskMode;
                 }
             } else {
                 accept_clarification = !conflicted_any
-                    && (matched_any || (!c.choose_mode && patch.affirms_clarification));
+                    && (matched_any || patch.affirms_clarification);
             }
         }
 
@@ -1685,7 +2209,21 @@ impl Choices {
             }
         }
 
-        if let Some(thread) = &patch.thread {
+        if patch.unclear_thread {
+            if next
+                .destination
+                .as_ref()
+                .is_some_and(|d| d.new_thread || d.thread_id.is_some())
+            {
+                next.confirm_required = true;
+            }
+            next.destination = next.destination.map(|d| TaskDestination {
+                thread_id: None,
+                new_thread: false,
+                new_thread_title: None,
+                workers: d.workers,
+            });
+        } else if let Some(thread) = &patch.thread {
             match thread {
                 ClarificationThread::Unchanged => {}
                 ClarificationThread::Existing { thread_id } => {
@@ -1848,12 +2386,17 @@ impl Choices {
                 return None;
             }
         }
+        let route = super::language::routing_words(super::language::authored_words(human_text));
         Some(HandoffPatch {
             mode: (update.read_only == Some(true)).then_some(TaskMode::ReadOnly),
             project,
             unclear_project: false,
             thread,
+            unclear_thread: false,
             workers: update.workers,
+            rejected_workers: super::intent::negated_workers(&route, &self.agent_names()),
+            rejected_threads: super::intent::negated_threads(human_text, &self.threads_in(None)),
+            rejected_projects: super::intent::negated_projects(human_text, &self.project_names()),
             keep,
             affirms_clarification: explicit_choice && affirms_clarification_lead(human_text),
             explicit_choice,
