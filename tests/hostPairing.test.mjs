@@ -14,6 +14,11 @@ test('paired hosts retain transport and identity across save/load, without invit
     assert.equal(host.transport, 'paired'); assert.equal(host.ssh, undefined);
     assert.throws(() => pairedHost(made, [host], 'daemon-1'), /already/);
     assert.throws(() => pairedHost(made, [], 'other'), /identity/);
+    const custom = pairedHost({ ...made, hostId: 'daemon-2', hostEndpointId: 'b'.repeat(64), relay: 'https://Relay.SelfHosted.Example:8443' }, [], 'daemon-2');
+    assert.equal(custom.relay, 'https://relay.selfhosted.example:8443/');
+    saveHosts(path.join(dir, 'hosts-custom.json'), { hosts: [custom] });
+    assert.deepEqual(loadHosts(path.join(dir, 'hosts-custom.json')).state.hosts, [custom]);
+    assert.throws(() => pairedHost({ ...made, hostId: 'daemon-3', hostEndpointId: 'c'.repeat(64), relay: 'http://insecure.example/' }, [], 'daemon-3'), /relay/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 test('approval is verified before saving and cancellation prevents late saves', async () => {

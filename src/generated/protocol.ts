@@ -4001,6 +4001,11 @@ export type PairRequest = {
   cmd: "remote_advertise";
 } | {
   args: {
+    relay?: string | null;
+  };
+  cmd: "remote_relay";
+} | {
+  args: {
     enabled: boolean;
     import?: boolean;
   };
@@ -4246,6 +4251,8 @@ export type Welcome = {
   max_frame_bytes: number;
   /** Always `PROTOCOL`; a hello with another number never gets this far. */
   protocol: number;
+  /** The relay URL this machine uses, for a paired device to keep its saved relay current. */
+  relay?: string | null;
   /** Whether the client's `since` was honoured, so missed events follow. */
   resumed: boolean;
   /** Which apex-daemon answered, so Deck can say when a server's helper is older than the app. */
@@ -5441,6 +5448,9 @@ export interface Commands {
     addrs: Array<string>;
   };
   remote_info: Record<string, never>;
+  remote_relay: {
+    relay?: string | null;
+  };
   remote_set: {
     enabled: boolean;
     import?: boolean;

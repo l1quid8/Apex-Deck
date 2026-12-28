@@ -5,6 +5,7 @@ import { ConfirmDialog, type Question } from "./ConfirmDialog";
 import { PairPhoneSheet } from "./PairPhoneSheet";
 import { devicesApi, lastSeenText, shortId, type PairedDevice } from "./pairedDevices";
 import { pairingApi, parseAddresses, phonesStatus, type RemoteInfo } from "./pairing";
+import { RELAY as DEFAULT_RELAY } from "../shared/relayUrl.mjs";
 import { TrustHostSettings } from "./TrustHostSettings";
 
 // Settings → Machines → Phones: Pair phone, whether phones can connect at all, each
@@ -28,9 +29,16 @@ export function PhonesSettings({ backend }: { backend: Backend }) {
   const [pairing, setPairing] = useState(false);
   const [addresses, setAddresses] = useState("");
   const [savedNote, setSavedNote] = useState("");
+  const [relayDraft, setRelayDraft] = useState("");
+  const [relaySavedNote, setRelaySavedNote] = useState("");
+  const [relayBusy, setRelayBusy] = useState(false);
   const accessGeneration = useRef(0);
   const fail = (e: unknown) => setProblem(wordsOf(e));
-  const showInfo = (next: RemoteInfo) => { setInfo(next); setAddresses(next.advertise.join(", ")); };
+  const showInfo = (next: RemoteInfo) => {
+    setInfo(next);
+    setAddresses(next.advertise.join(", "));
+    setRelayDraft(next.custom_relay ?? "");
+  };
 
   const loadDevices = () => devicesCall.list().then((r) => { setDevices(r.devices); setProblem(""); return r.devices; }, (e) => { fail(e); return null; });
   const loadAccess = (r: RemoteAccessApi) => Promise.all([
@@ -68,6 +76,7 @@ export function PhonesSettings({ backend }: { backend: Backend }) {
     setProblem("");
     setPollProblem("");
     setSavedNote("");
+    setRelaySavedNote("");
     setBusy(true);
     try {
       setOn((await remote.set(next)).on);
@@ -114,8 +123,24 @@ export function PhonesSettings({ backend }: { backend: Backend }) {
     );
   };
 
+  const saveRelay = (nextValue: string | null) => {
+    setProblem("");
+    setRelaySavedNote("");
+    setRelayBusy(true);
+    pairCall.setRelay(nextValue).then(
+      (updated) => {
+        setInfo(updated);
+        setRelayDraft(updated.custom_relay ?? "");
+        setRelaySavedNote(updated.custom_relay ? `Saved. New pairing codes use ${updated.custom_relay}` : `Using the default relay (${DEFAULT_RELAY}).`);
+      },
+      fail,
+    ).finally(() => setRelayBusy(false));
+  };
+
   const status = on === null || devices === null ? null : phonesStatus(on, devices.length, pollProblem ? undefined : info?.relay_status);
   const changed = info ? addresses.trim() !== info.advertise.join(", ") : addresses.trim() !== "";
+  const relayChanged = info ? relayDraft.trim() !== (info.custom_relay ?? "") : relayDraft.trim() !== "";
+  const relayOverride = !!info?.relay && info.relay !== (info.custom_relay ?? DEFAULT_RELAY);
   return (<>
     <TrustHostSettings backend={backend} />
     <div className="settings-actions phones-status">
@@ -163,6 +188,18 @@ export function PhonesSettings({ backend }: { backend: Backend }) {
           {savedNote && <small className="muted" role="status">{savedNote}</small>}
         </div>
         <button disabled={!changed} onClick={saveAddresses}>Save</button>
+      </div>
+      <div className="settings-row remote-relay">
+        <div className="settings-label">
+          <strong>Relay server</strong>
+          <input aria-label="Relay server" placeholder={DEFAULT_RELAY} spellCheck={false} value={relayDraft} onChange={(e) => { setRelayDraft(e.target.value); setRelaySavedNote(""); }} onKeyDown={(e) => { if (e.key === "Enter" && relayChanged && !relayBusy) saveRelay(relayDraft.trim() || null); }} />
+          <small className="muted">{relayOverride ? `Active override (${info.relay}). Started with --remote-relay; save an https:// URL to persist or use default.` : info.custom_relay ? `Active: ${info.relay ?? info.custom_relay}` : `Default (${info.relay ?? DEFAULT_RELAY}). Enter an https:// URL for a self-hosted iroh-relay.`}</small>
+          {relaySavedNote && <small className="muted" role="status">{relaySavedNote}</small>}
+        </div>
+        <span className="host-actions">
+          {(info.custom_relay || relayOverride) && <button className="ghost" disabled={relayBusy} onClick={() => saveRelay(null)}>Use default</button>}
+          <button disabled={!relayChanged || relayBusy} onClick={() => saveRelay(relayDraft.trim() || null)}>Save</button>
+        </span>
       </div>
     </details>}
     {asking && <ConfirmDialog question={asking} onCancel={() => setAsking(null)} />}

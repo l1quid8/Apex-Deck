@@ -23,11 +23,12 @@ test('paired transport opens, forwards protocol lines, and closes on cancellatio
 const readline = require('node:readline');
 let configured = false;
 readline.createInterface({input:process.stdin}).on('line', line => {
-  if (!configured) { configured = true; const config = JSON.parse(line); if (config.key.length !== 32 || process.argv.some(a => a.includes('secret-link'))) process.exit(2); console.log(JSON.stringify({type:'opened'})); }
+  if (!configured) { configured = true; const config = JSON.parse(line); if (config.key.length !== 32 || process.argv.some(a => a.includes('secret-link'))) process.exit(2); console.log(JSON.stringify({type:'opened'})); if (config.relay) console.log(JSON.stringify({type:'line',line:JSON.stringify({seenRelay:config.relay})})); }
   else console.log(JSON.stringify({type:'line',line}));
 });
 `, { mode: 0o700 });
   let link;
+  let linkWithRelay;
   try {
     let receive, closed;
     const received = new Promise(resolve => { receive = resolve; });
@@ -37,7 +38,14 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     link.send('{"id":1,"cmd":"hello"}');
     assert.equal(await received, '{"id":1,"cmd":"hello"}');
     controller.abort(); assert.match(await ended, /cancelled/);
+
+    let relaySeen;
+    const gotRelay = new Promise(resolve => { relaySeen = resolve; });
+    linkWithRelay = await pairedLink(bin, Array(32).fill(1), { hostEndpointId: 'a'.repeat(64), addrs: [], relay: 'https://relay.selfhosted.example:8443/' }, { onLine: relaySeen, onClose() {} });
+    assert.equal(await gotRelay, JSON.stringify({ seenRelay: 'https://relay.selfhosted.example:8443/' }));
+    linkWithRelay.close();
+
     const problem = await new Promise(resolve => remotePipe(path.join(dir, 'missing'), [], { op: 'pair', link: 'secret-link' }, resolve));
     assert.equal(problem.type, 'closed');
-  } finally { link?.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { link?.close(); linkWithRelay?.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });

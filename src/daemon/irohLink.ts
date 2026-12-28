@@ -9,6 +9,7 @@ export const IROH_MAX_FRAME_BYTES = 8 * 1024 * 1024;
 export interface IrohTarget {
   hostEndpointId: string;
   addrs: string[];
+  relay?: string;
 }
 
 /** Why a connection ended, in words for the machine's card, and whether retrying can help. */
@@ -38,8 +39,8 @@ export function irohConnect(
   onRoute: (route: Route | null) => void = () => {},
 ): Connect {
   return async () => {
-    const { hostEndpointId, addrs } = target();
-    const handle = await plugin.connect(hostEndpointId, addrs);
+    const { hostEndpointId, addrs, relay } = target();
+    const handle = relay ? await plugin.connect(hostEndpointId, addrs, relay) : await plugin.connect(hostEndpointId, addrs);
     return new Promise<Link>((resolve, reject) => {
       let open = false;
       let lineCb: ((line: string) => void) | null = null;

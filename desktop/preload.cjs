@@ -107,7 +107,7 @@ contextBridge.exposeInMainWorld('apexDeck', {
       trust: (ticket) => ipcRenderer.invoke('connection:setupTrust', ticket),
       finish: (ticket) => ipcRenderer.invoke('connection:setupFinish', ticket),
       cancel: () => ipcRenderer.invoke('connection:setupCancel'),
-      pairStart: (link) => ipcRenderer.invoke('connection:pairStart', link),
+      pairStart: (link, options) => ipcRenderer.invoke('connection:pairStart', link, options),
       pairStatus: () => ipcRenderer.invoke('connection:pairStatus'),
       pairCancel: () => ipcRenderer.invoke('connection:pairCancel'),
     },

@@ -299,13 +299,15 @@ public class ApexRemotePlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    /// `{hostEndpointId, addrs}` → `{handle}`, before any dialing.
+    /// `{hostEndpointId, addrs, relay?}` → `{handle}`, before any dialing.
     @objc func connect(_ call: CAPPluginCall) {
         guard let host = call.getString("hostEndpointId") else { call.reject("hostEndpointId is required"); return }
         let raw = call.getArray("addrs") ?? []
         let addrs = raw.compactMap { $0 as? String }
         guard addrs.count == raw.count else { call.reject("addrs must be a list of strings"); return }
-        forward(call, ["op": "connect", "hostEndpointId": host, "addrs": addrs])
+        var input: [String: Any] = ["op": "connect", "hostEndpointId": host, "addrs": addrs]
+        if let relay = call.getString("relay") { input["relay"] = relay }
+        forward(call, input)
     }
 
     /// `{handle, line}` → `{}`; rejects when the outbound queue is full.
@@ -322,11 +324,12 @@ public class ApexRemotePlugin: CAPPlugin, CAPBridgedPlugin {
         forward(call, ["op": "close", "handle": handle])
     }
 
-    /// `{link, label?}` → `{handle}`, before any dialing.
+    /// `{link, label?, allowCustomRelay?}` → `{handle}`, before any dialing.
     @objc func pair(_ call: CAPPluginCall) {
         guard let link = call.getString("link") else { call.reject("link is required"); return }
         var input: [String: Any] = ["op": "pair", "link": link]
         if let label = call.getString("label") { input["label"] = label }
+        if call.getBool("allowCustomRelay") == true { input["allowCustomRelay"] = true }
         forward(call, input)
     }
 

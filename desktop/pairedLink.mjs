@@ -39,7 +39,7 @@ export function pairedLink(bin, key, host, handlers, signal) {
     const abort = () => { close(); if (!opened) reject(new Error('Pairing cancelled.')); else handlers.onClose('Pairing cancelled.'); };
     const timer = setTimeout(() => { close(); reject(new Error('The paired host did not answer.')); }, 25000);
     let opened = false;
-    const pipe = remotePipe(bin, key, { op: 'connect', hostEndpointId: host.hostEndpointId, addrs: host.addrs }, event => {
+    const pipe = remotePipe(bin, key, { op: 'connect', hostEndpointId: host.hostEndpointId, addrs: host.addrs, ...(host.relay ? { relay: host.relay } : {}) }, event => {
       if (event.type === 'opened') { opened = true; clearTimeout(timer); resolve({ send: pipe.send, close }); }
       else if (event.type === 'line') handlers.onLine(event.line);
       else if (event.type === 'closed') {

@@ -504,25 +504,57 @@ async fn direct_only_connects_without_a_relay() {
 async fn paired_clients_can_reconnect_without_direct_hints_in_automatic_mode() {
     let bridge = Bridge::new(tokio::runtime::Handle::current(), Events::default().sink());
     let host = SecretKey::generate().public();
-    let relay = bridge.0.relay.as_ref();
-    let address = target(host, &[], Mode::Automatic, relay).unwrap();
-    assert_eq!(address.ip_addrs().count(), 0);
-    assert_eq!(address.relay_urls().collect::<Vec<_>>(), vec![&RELAY.parse::<RelayUrl>().unwrap()]);
-    assert!(target(host, &[], Mode::DirectOnly, relay).is_err());
+    let home = bridge.0.relay.as_ref();
+    let default_url: RelayUrl = RELAY.parse().unwrap();
+    let legacy_url: RelayUrl = LEGACY_RELAY.parse().unwrap();
+    let custom_url: RelayUrl = "https://relay.selfhosted.example:8443/".parse().unwrap();
+
+    // Legacy saved machine with no stored relay races both official relays.
+    let legacy_saved = target(host, &[], Mode::Automatic, home, None).unwrap();
+    assert_eq!(legacy_saved.ip_addrs().count(), 0);
+    let legacy_relays: Vec<_> = legacy_saved.relay_urls().collect();
+    assert!(legacy_relays.contains(&&default_url), "{legacy_relays:?}");
+    assert!(legacy_relays.contains(&&legacy_url), "{legacy_relays:?}");
+
+    // New v1.2.0 machine pinned to connect.apexdeck.ai dials only connect.apexdeck.ai.
+    let modern = target(host, &[], Mode::Automatic, home, Some(&default_url)).unwrap();
+    assert_eq!(modern.relay_urls().collect::<Vec<_>>(), vec![&default_url]);
+
+    // Machine paired on legacy apex-terminal.xyz also tries connect.apexdeck.ai in case it upgraded.
+    let upgrading = target(host, &[], Mode::Automatic, home, Some(&legacy_url)).unwrap();
+    let upgrading_relays: Vec<_> = upgrading.relay_urls().collect();
+    assert!(upgrading_relays.contains(&&legacy_url), "{upgrading_relays:?}");
+    assert!(upgrading_relays.contains(&&default_url), "{upgrading_relays:?}");
+
+    // Machine on a self-hosted relay dials only that relay (no leak to Apex Cloud relays).
+    let self_hosted = target(host, &[], Mode::Automatic, home, Some(&custom_url)).unwrap();
+    assert_eq!(self_hosted.relay_urls().collect::<Vec<_>>(), vec![&custom_url]);
+
+    assert!(target(host, &[], Mode::DirectOnly, home, None).is_err());
+    assert!(target(host, &[], Mode::DirectOnly, home, Some(&custom_url)).is_err());
 }
 
 #[test]
 fn direct_only_drops_relay_hints() {
     let host = SecretKey::generate().public();
     let relay: RelayUrl = RELAY.parse().unwrap();
+    let legacy: RelayUrl = LEGACY_RELAY.parse().unwrap();
+    let custom: RelayUrl = "https://relay.selfhosted.example/".parse().unwrap();
     let addrs = vec![RELAY.to_string(), "1.2.3.4:5".to_string()];
-    let direct = target(host, &addrs, Mode::DirectOnly, Some(&relay)).unwrap();
+    let direct = target(host, &addrs, Mode::DirectOnly, Some(&relay), Some(&custom)).unwrap();
     assert!(direct.relay_urls().next().is_none(), "no relay in Direct only");
     assert_eq!(direct.ip_addrs().count(), 1);
-    let auto = target(host, &addrs, Mode::Automatic, Some(&relay)).unwrap();
-    assert_eq!(auto.relay_urls().next(), Some(&relay));
-    assert!(target(host, &["https://evil.example/".into()], Mode::Automatic, Some(&relay)).is_err());
-    assert!(target(host, &[RELAY.into()], Mode::DirectOnly, Some(&relay)).is_err(), "Direct only needs an IP");
+    let auto = target(host, &addrs, Mode::Automatic, Some(&relay), Some(&relay)).unwrap();
+    assert_eq!(auto.relay_urls().collect::<Vec<_>>(), vec![&relay]);
+    // Both official relays are accepted in addrs; untrusted relays are still rejected.
+    let legacy_hint = target(host, &[LEGACY_RELAY.into()], Mode::Automatic, Some(&relay), None).unwrap();
+    assert!(legacy_hint.relay_urls().any(|u| u == &legacy));
+    assert!(target(host, &["https://evil.example/".into()], Mode::Automatic, Some(&relay), None).is_err());
+    assert!(target(host, &[RELAY.into()], Mode::DirectOnly, Some(&relay), None).is_err(), "Direct only needs an IP");
+    // Pairing target dials strictly the invitation's relay.
+    let pair_addr = target_for_pair(host, &["1.2.3.4:5".into()], Mode::Automatic, Some(&relay), &custom).unwrap();
+    assert_eq!(pair_addr.relay_urls().collect::<Vec<_>>(), vec![&custom]);
+    assert!(target_for_pair(host, &["1.2.3.4:5".into()], Mode::DirectOnly, Some(&relay), &custom).unwrap().relay_urls().next().is_none());
 }
 
 #[test]

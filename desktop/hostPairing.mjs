@@ -1,10 +1,17 @@
 import crypto from 'node:crypto';
+import { normalizeRelayUrl } from '../shared/relayUrl.mjs';
 
 export function validPairedHost(host, taken = []) {
   if (host.transport !== 'paired' || !/^[0-9a-f]{64}$/.test(host.hostEndpointId ?? '') || !Array.isArray(host.addrs) || !host.addrs.every(a => typeof a === 'string') || !['read_only', 'chat', 'full'].includes(host.tier)) throw new Error('Invalid paired host.');
   if (typeof host.name !== 'string' || !host.name.trim() || host.name.length > 40 || host.name.toLowerCase() === 'this mac' || taken.some(n => n.toLowerCase() === host.name.toLowerCase())) throw new Error('Invalid or duplicate host name.');
   if (typeof host.daemonHostId !== 'string' || !host.daemonHostId) throw new Error('Missing daemon identity.');
-  return { transport: 'paired', name: host.name, hostEndpointId: host.hostEndpointId, addrs: host.addrs, tier: host.tier, daemonHostId: host.daemonHostId };
+  let relay;
+  if (host.relay !== undefined) {
+    const canonical = normalizeRelayUrl(host.relay);
+    if (!canonical) throw new Error('Invalid paired host relay URL.');
+    relay = canonical;
+  }
+  return { transport: 'paired', name: host.name, hostEndpointId: host.hostEndpointId, addrs: host.addrs, ...(relay ? { relay } : {}), tier: host.tier, daemonHostId: host.daemonHostId };
 }
 
 export function pairedHost(made, hosts, verifiedId) {
@@ -13,7 +20,7 @@ export function pairedHost(made, hosts, verifiedId) {
   const base = (made.hostName || made.name || 'Paired host').trim().slice(0, 35) || 'Paired host';
   let name = base;
   for (let n = 2; name.toLowerCase() === 'this mac' || hosts.some(h => h.name.toLowerCase() === name.toLowerCase()); n++) name = `${base} ${n}`;
-  return { id: `h-${crypto.randomUUID()}`, ...validPairedHost({ transport: 'paired', name, hostEndpointId: made.hostEndpointId, addrs: made.addrs, tier: made.tier, daemonHostId: verifiedId }) };
+  return { id: `h-${crypto.randomUUID()}`, ...validPairedHost({ transport: 'paired', name, hostEndpointId: made.hostEndpointId, addrs: made.addrs, ...(made.relay ? { relay: made.relay } : {}), tier: made.tier, daemonHostId: verifiedId }) };
 }
 
 /** One invitation per window. A cancelled verifier can never save a late result. */
@@ -23,7 +30,7 @@ export function createHostPairing({ open, verify, save }) {
   return {
     cancel,
     status: () => state,
-    start(invitation) {
+    start(invitation, options) {
       cancel();
       const ticket = generation;
       const attempt = controller = new AbortController();
@@ -48,7 +55,7 @@ export function createHostPairing({ open, verify, save }) {
           }).catch(error => {
             if (ticket === generation) { state = { kind: 'failed', message: error.message }; link?.close(); link = null; }
           });
-        });
+        }, options);
       } catch (error) { state = { kind: 'failed', message: error.message }; }
     },
   };
