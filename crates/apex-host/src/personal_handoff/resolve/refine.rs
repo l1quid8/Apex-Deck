@@ -71,7 +71,7 @@ pub(super) enum PatchOutcome {
 pub(super) const ASK_MODE_CHOICE: &str =
     "Do you want read-only access without a separate copy, or editing in a separate copy?";
 
-fn clause_keeps(norm: &str, nouns: &[&str]) -> bool {
+pub(super) fn clause_keeps(norm: &str, nouns: &[&str]) -> bool {
     norm.split(['.', '!', '?', '\n', ',', ';']).any(|clause| {
         let words: Vec<&str> = clause
             .split(|c: char| !c.is_alphanumeric() && c != '\'')
@@ -3264,6 +3264,7 @@ impl crate::Host {
             }
             _ => return unchanged(),
         };
+        choices.note_declined_swap(current, &mut next);
         if cap {
             next.mode = TaskMode::ReadOnly;
         }

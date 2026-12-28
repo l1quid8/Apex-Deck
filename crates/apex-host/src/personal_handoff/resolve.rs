@@ -113,6 +113,33 @@ impl Choices {
         self.agents.iter().find(|p| p.id.as_str() == id)
     }
 
+    /// `offered` was a plan with agents who can work in a separate copy, and
+    /// the person's answer put agents who can't on the job instead. That
+    /// turns the offer down: the offered agents stay off this request until
+    /// the person names them. Saved with the request's other exclusions, so
+    /// settling, model updates and the final dispatch check all honour it.
+    fn note_declined_swap(&self, offered: &PendingHandoff, next: &mut PendingHandoff) {
+        let capable = |id: &String| self.profile(id).is_some_and(crate::assistant_isolation::isolated_capable);
+        let (Some(was), Some(now)) = (offered.destination.as_ref(), next.destination.as_ref()) else { return };
+        if !offered.ready_for_consent() || next.mode != TaskMode::Isolated || now.workers.is_empty() || now.workers.iter().any(capable) {
+            return;
+        }
+        let declined = was.workers.iter().filter(|id| !now.workers.contains(id) && capable(id)).cloned().collect::<Vec<_>>();
+        next.constraints.merge_exclusions(&[], false, &declined, &[], false);
+    }
+
+    /// Agents the reply says to keep ("no, keep Negron", "stick with Negron").
+    /// The leading "no" turns down the plan on the table, not the agent
+    /// named after "keep", so these count as chosen and never as rejected.
+    fn kept_agents(&self, text: &str) -> Vec<String> {
+        let norm = text.to_lowercase().replace('’', "'");
+        self.agents
+            .iter()
+            .filter(|p| refine::clause_keeps(&norm, &[p.display_name.to_lowercase().as_str()]))
+            .map(|p| p.id.to_string())
+            .collect()
+    }
+
     fn separate_copy_capable(
         &self,
         project: Option<&ProjectRef>,
@@ -852,6 +879,29 @@ impl crate::Host {
                         );
                     }
                 }
+                // The person already turned down a replacement for this job.
+                // Don't pick another agent for them: keep theirs and offer
+                // the one thing those agents can do here.
+                let declined_swap = draft.constraints.excluded_workers.iter().any(|id| {
+                    choices.profile(id).is_some_and(crate::assistant_isolation::isolated_capable)
+                });
+                if declined_swap && room.is_none() && destination.workers.iter().all(|id| blocked.contains(id)) {
+                    // The offer is read-only with these agents only: naming
+                    // someone else answers a different question.
+                    draft.clarification = Some(Box::new(HandoffClarification {
+                        mode: Some(TaskMode::ReadOnly),
+                        workers: Some(destination.workers.clone()),
+                        ..Default::default()
+                    }));
+                    draft.destination = Some(destination);
+                    draft.confirm_required = true;
+                    draft.missing = HandoffSlot::Confirm;
+                    draft.plan = None;
+                    return Settled::Wait(
+                        draft,
+                        format!("{blocked_names} can’t work in a separate copy of {label}. Should I have {blocked_names} do it with read-only access instead?"),
+                    );
+                }
                 let able = destination
                     .workers
                     .iter()
@@ -953,6 +1003,12 @@ impl crate::Host {
                 == TaskMode::ReadOnly;
         let bare = matches!(draft.missing, HandoffSlot::Workers | HandoffSlot::Confirm);
         let mut named = intent::named_workers(&route, &agents, bare);
+        let kept = if bare { choices.kept_agents(text) } else { vec![] };
+        for id in &kept {
+            if !named.contains(id) {
+                named.push(id.clone());
+            }
+        }
         let explicitly_assigned =
             !named.is_empty() && intent::named_workers(&route, &agents, false) == named;
         let project_route = if title.is_some() {
@@ -1029,6 +1085,7 @@ impl crate::Host {
         if !named.is_empty()
             && !language::clear_assignment(&route, &agents)
             && !((!pure_question || affirms_read_only) && explicitly_assigned)
+            && (pure_question || kept.is_empty())
         {
             return Ok(None);
         }
@@ -1092,7 +1149,7 @@ impl crate::Host {
             thread: thread_patch,
             unclear_thread,
             workers: (!named.is_empty()).then(|| named.clone()),
-            rejected_workers: intent::negated_workers(&route, &agents),
+            rejected_workers: intent::negated_workers(&route, &agents).into_iter().filter(|id| !kept.contains(id)).collect(),
             rejected_threads: all_thread_intent.excluded_threads,
             rejected_new_thread: all_thread_intent.excluded_new_thread,
             rejected_projects: intent::negated_projects(&project_route, &all_project_names),
@@ -1167,6 +1224,9 @@ impl crate::Host {
         }
         if suggestion.is_some() {
             next.confirm_required = true;
+        }
+        if suggestion.is_none() {
+            choices.note_declined_swap(draft, &mut next);
         }
         next.revision = next.revision.checked_add(1).ok_or("The request changed.")?;
         next.updated_at_ms = crate::personal::now();

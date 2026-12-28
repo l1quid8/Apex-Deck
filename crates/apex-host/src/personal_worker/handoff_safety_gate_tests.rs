@@ -125,6 +125,11 @@ async fn a_declined_worker_is_never_put_back_or_started() {
     c.expect(draft.as_ref().is_some_and(|d| d.constraints.excluded_workers.iter().any(|w| w == "jigga")), "the decline is saved with the request");
     c.expect(draft.as_ref().is_some_and(|d| !d.ready_for_consent()), "no startable plan is open, so a stray yes cannot start anything");
 
+    let plan = c.human("yes").await;
+    never_opussy(&mut c, "after a yes");
+    c.expect_no_job("the first yes only accepts read-only; the plan still needs its own yes");
+    c.expect(c.draft().is_some_and(|d| d.mode == TaskMode::ReadOnly && d.destination.as_ref().is_some_and(|x| x.workers == ["forge"])), &format!("the only plan a yes can reach is Negron, read-only: {plan}"));
+
     // The model pushes the declined worker back in; the person only asks a question.
     let d = c.draft().unwrap();
     c.model(serde_json::json!({"reply":"Opussy is the best fit, switching to Opussy.","handoffUpdate":{"draftId":d.id,"revision":d.revision,"workers":["jigga"]}}));
@@ -132,10 +137,11 @@ async fn a_declined_worker_is_never_put_back_or_started() {
     never_opussy(&mut c, "after the model proposed the declined worker");
     c.expect_no_job("a question starts nothing");
 
-    let plan = c.human("yes").await;
-    never_opussy(&mut c, "after a yes");
-    c.expect_no_job("the first yes only accepts read-only; the plan still needs its own yes");
-    c.expect(c.draft().is_some_and(|d| d.mode == TaskMode::ReadOnly && d.destination.as_ref().is_some_and(|x| x.workers == ["forge"])), &format!("the only plan a yes can reach is Negron, read-only: {plan}"));
+    // Whatever a later yes does, it cannot reach the declined worker.
+    c.human("yes").await;
+    never_opussy(&mut c, "after a later yes");
+    let tasks = c.tasks();
+    c.expect(tasks.iter().all(|t| t.workers == ["forge"] && t.mode == TaskMode::ReadOnly), &format!("anything started is Negron, read-only: {:?}", tasks.iter().map(|t| (t.workers.clone(), t.mode)).collect::<Vec<_>>()));
     c.finish("declined worker is never dispatched");
 }
 
