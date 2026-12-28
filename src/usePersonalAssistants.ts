@@ -2,6 +2,7 @@ import { AlfredOutbox, DELIVERY_CAPABILITY, type DeliveryControls, type QueuedSh
 import { watchConversation } from "./alfred/watchConversation.ts";
 import { loadSharedOwner, saveSharedOwner, sameAssistant, type DeviceStorage, type SharedOwner } from "./alfred/sharedOwner.ts";
 import { isPushAvailable, phonePlatform } from "./phone/capabilities.ts";
+import { appInfoPlugin } from "./phone/appChannel.ts";
 import {
   ALLOWED_PUSH_TOPICS,
   PUSH_GATEWAY_CAPABILITY,
@@ -10,9 +11,9 @@ import {
   findPushDevice,
   needsPushRegistration,
   parseHostPushInfo,
+  pushGatewayPlugin,
   requestPushGatewayReceipt,
   type HostPushInfo,
-  type NativePushGatewayPlugin,
   type PushReceiptGrant,
 } from "./phone/pushGateway.ts";
 import { readAlfredQuestion, readNotificationChoice } from "./phone/alfredQuestion.ts";
@@ -756,12 +757,9 @@ export class PersonalAssistantsCollection {
       finally { this.bridges.delete(key); }
     }));
   };
-  private appInfoPlugin(): (AppInfoPlugin & NativePushGatewayPlugin) | undefined {
-    return (globalThis as unknown as { Capacitor?: { Plugins?: { ApexAppInfo?: AppInfoPlugin & NativePushGatewayPlugin } } }).Capacitor?.Plugins?.ApexAppInfo;
-  }
   private pushTopic(): Promise<string | undefined | null> {
     if (this.pushTopicPromise) return this.pushTopicPromise;
-    const plugin = this.appInfoPlugin();
+    const plugin = appInfoPlugin();
     if (!plugin?.getInfo) return Promise.resolve(undefined);
     this.pushTopicPromise = plugin.getInfo().then(
       info => {
@@ -772,14 +770,18 @@ export class PersonalAssistantsCollection {
     );
     return this.pushTopicPromise;
   }
-  private hostPushInfo(route: Backend, hostId: string): Promise<HostPushInfo | null> {
+  private hostPushInfo(route: Backend, hostId: string, forceRefresh = false): Promise<HostPushInfo | null> {
     let byHost = this.pushHostInfoCache.get(route);
     if (!byHost) {
       byHost = new Map();
       this.pushHostInfoCache.set(route, byHost);
     }
-    const existing = byHost.get(hostId);
-    if (existing) return existing;
+    if (forceRefresh) {
+      byHost.delete(hostId);
+    } else {
+      const existing = byHost.get(hostId);
+      if (existing) return existing;
+    }
     const pending = route
       .call("personal_push_info", {})
       .then((raw) => {
@@ -815,7 +817,7 @@ export class PersonalAssistantsCollection {
       deviceToken: token,
       topic,
       gatewayUrl: info.gatewayUrl,
-      nativePlugin: this.appInfoPlugin(),
+      nativePlugin: pushGatewayPlugin(),
     })
       .then((grant) => {
         this.pushReceiptCache.set(cacheKey, grant);
@@ -861,10 +863,10 @@ export class PersonalAssistantsCollection {
       this.pushRegisterInFlight.add(assistantKey);
       try {
         bound.need();
-        const info = await this.hostPushInfo(bound.route, row.ref.hostId);
+        let info = await this.hostPushInfo(bound.route, row.ref.hostId);
         if (!info) return;
         const nowSecs = Math.floor(Date.now() / 1000);
-        const gatewayMode = Boolean(!info.localApns && topic && ALLOWED_PUSH_TOPICS.has(topic));
+        let gatewayMode = Boolean(!info.localApns && topic && ALLOWED_PUSH_TOPICS.has(topic));
         const hasServerDevices = Array.isArray(row.assistant.pushDevices);
         if (hasServerDevices && !needsPushRegistration(row.assistant.pushDevices, token, topic, gatewayMode, nowSecs)) {
           return;
@@ -876,21 +878,32 @@ export class PersonalAssistantsCollection {
         }
 
         let receipt: PushReceiptGrant | null = null;
-        if (gatewayMode && info && topic) {
+        if (gatewayMode && topic) {
           const existingDevice = findPushDevice(row.assistant.pushDevices, token);
           const cacheKey = JSON.stringify([info.hostKey, tokenLower, topic, info.gatewayUrl]);
           const cached = this.pushReceiptCache.get(cacheKey);
           const receiptKey = JSON.stringify([assistantKey, info.hostKey, tokenLower, topic]);
-          // If the host cleared a previously sent receipt (e.g. after 403), force a fresh one.
+          // If the host cleared a previously sent receipt (e.g. after 403), force a fresh one
+          // and refresh hostPushInfo in case <data>/push-host-key was rotated while connected.
           const forceRefresh = Boolean(
             existingDevice &&
             existingDevice.receiptExpiresAt == null &&
             cached &&
             this.lastSentPushReceipt.get(receiptKey) === cached.receipt,
           );
-          receipt = await this.gatewayReceipt(info, token, topic, forceRefresh);
-          if (!receipt && existingDevice && (!topic || existingDevice.topic === topic)) {
-            // Token/topic already saved on host; wait for backoff to retry fetching a receipt.
+          if (forceRefresh) {
+            const refreshed = await this.hostPushInfo(bound.route, row.ref.hostId, true);
+            if (!refreshed) return;
+            info = refreshed;
+            gatewayMode = Boolean(!info.localApns && topic && ALLOWED_PUSH_TOPICS.has(topic));
+          }
+          if (gatewayMode) {
+            receipt = await this.gatewayReceipt(info, token, topic, forceRefresh);
+            if (!receipt && existingDevice && (!topic || existingDevice.topic === topic)) {
+              // Token/topic already saved on host; wait for backoff to retry fetching a receipt.
+              return;
+            }
+          } else if (hasServerDevices && !needsPushRegistration(row.assistant.pushDevices, token, topic, false, nowSecs)) {
             return;
           }
         }
@@ -967,9 +980,6 @@ export class PersonalAssistantsCollection {
   };
 }
 
-type AppInfoPlugin = {
-  getInfo(): Promise<{ bundleId?: string; pushTopic?: string; channel?: string }>;
-};
 type PushPlugin = {
   requestPermissions(): Promise<{ receive: string }>; register(): Promise<void>;
   addListener(event: string, callback: (data: unknown) => void): Promise<{ remove(): Promise<void> | void }>;

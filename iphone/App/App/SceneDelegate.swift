@@ -204,6 +204,7 @@ class AppBridgeViewController: MainViewController {
         bridge?.registerPluginInstance(ApexScannerPlugin())
         bridge?.registerPluginInstance(ApexAppearancePlugin())
         bridge?.registerPluginInstance(ApexAppInfoPlugin())
+        bridge?.registerPluginInstance(ApexPushGatewayPlugin())
         bridge?.registerPluginInstance(AppLockPlugin())
         bridge?.registerPluginInstance(ApexShareInboxPlugin())
         bridge?.registerPluginInstance(ApexGeneratedCardsPlugin())
@@ -217,14 +218,42 @@ class AppBridgeViewController: MainViewController {
     }
 }
 
-/// Exposes the sealed iOS bundle identity (bundle ID, channel, URL scheme, push topic) to JS
-/// and handles direct native HTTPS registration with the stateless APNs push gateway.
+/// Exposes the sealed iOS bundle identity (bundle ID, channel, URL scheme, push topic) to JS.
 @objc(ApexAppInfoPlugin)
 public class ApexAppInfoPlugin: CAPPlugin, CAPBridgedPlugin {
     public let identifier = "ApexAppInfoPlugin"
     public let jsName = "ApexAppInfo"
     public let pluginMethods: [CAPPluginMethod] = [
         CAPPluginMethod(name: "getInfo", returnType: CAPPluginReturnPromise),
+    ]
+
+    @objc func getInfo(_ call: CAPPluginCall) {
+        let bundle = Bundle.main
+        let bundleId = bundle.bundleIdentifier ?? "dev.apexdeck.phone"
+        let nightly = bundleId == "dev.apexdeck.phone.nightly"
+        let channel = (bundle.object(forInfoDictionaryKey: "APEXChannel") as? String)
+            ?? (nightly ? "nightly" : "stable")
+        let displayName = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? (nightly ? "Deck Nightly" : "Apex Deck")
+        let urlTypes = bundle.object(forInfoDictionaryKey: "CFBundleURLTypes") as? [[String: Any]]
+        let urlScheme = (urlTypes?.first?["CFBundleURLSchemes"] as? [String])?.first ?? ""
+        call.resolve([
+            "bundleId": bundleId,
+            "channel": channel,
+            "displayName": displayName,
+            "urlScheme": urlScheme,
+            "pushTopic": bundleId,
+        ])
+    }
+}
+
+/// Handles direct native HTTPS registration with the stateless APNs push gateway,
+/// pinning the sealed iOS bundle topic and bypassing WKWebView CORS.
+@objc(ApexPushGatewayPlugin)
+public class ApexPushGatewayPlugin: CAPPlugin, CAPBridgedPlugin {
+    public let identifier = "ApexPushGatewayPlugin"
+    public let jsName = "ApexPushGateway"
+    public let pluginMethods: [CAPPluginMethod] = [
         CAPPluginMethod(name: "registerPushGateway", returnType: CAPPluginReturnPromise),
     ]
 
@@ -248,25 +277,6 @@ public class ApexAppInfoPlugin: CAPPlugin, CAPBridgedPlugin {
         !value.isEmpty && value.unicodeScalars.allSatisfy { scalar in
             (scalar.value >= 48 && scalar.value <= 57) || (scalar.value >= 97 && scalar.value <= 102)
         }
-    }
-
-    @objc func getInfo(_ call: CAPPluginCall) {
-        let bundle = Bundle.main
-        let bundleId = bundle.bundleIdentifier ?? "dev.apexdeck.phone"
-        let nightly = bundleId == "dev.apexdeck.phone.nightly"
-        let channel = (bundle.object(forInfoDictionaryKey: "APEXChannel") as? String)
-            ?? (nightly ? "nightly" : "stable")
-        let displayName = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
-            ?? (nightly ? "Deck Nightly" : "Apex Deck")
-        let urlTypes = bundle.object(forInfoDictionaryKey: "CFBundleURLTypes") as? [[String: Any]]
-        let urlScheme = (urlTypes?.first?["CFBundleURLSchemes"] as? [String])?.first ?? ""
-        call.resolve([
-            "bundleId": bundleId,
-            "channel": channel,
-            "displayName": displayName,
-            "urlScheme": urlScheme,
-            "pushTopic": bundleId,
-        ])
     }
 
     @objc func registerPushGateway(_ call: CAPPluginCall) {
@@ -328,7 +338,9 @@ public class ApexAppInfoPlugin: CAPPlugin, CAPBridgedPlugin {
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   (json["ok"] as? Bool) == true,
                   let receipt = json["receipt"] as? String, !receipt.isEmpty,
-                  let expiresAt = (json["expiresAt"] as? NSNumber)?.int64Value, expiresAt > 0 else {
+                  let rawExpiresAt = json["expiresAt"] as? NSNumber,
+                  CFGetTypeID(rawExpiresAt) != CFBooleanGetTypeID(),
+                  let expiresAt = Int64(exactly: rawExpiresAt), expiresAt > 0 else {
                 call.reject("Push gateway answered \(http.statusCode).")
                 return
             }

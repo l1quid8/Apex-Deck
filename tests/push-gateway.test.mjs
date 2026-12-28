@@ -131,7 +131,7 @@ test('needsPushRegistration detects missing devices, topic changes, missing rece
   );
 });
 
-test('requestPushGatewayReceipt prefers native ApexAppInfo.registerPushGateway for production URL', async () => {
+test('requestPushGatewayReceipt prefers native ApexPushGateway.registerPushGateway for production URL', async () => {
   const hostKey = '1'.repeat(64);
   const deviceToken = 'a'.repeat(64);
   let nativeCalls = 0;
@@ -162,13 +162,15 @@ test('requestPushGatewayReceipt prefers native ApexAppInfo.registerPushGateway f
   });
 });
 
-test('PersonalAssistantsCollection deduplicates gateway registration per host, skips fresh receipts, and refreshes cleared receipts', async () => {
-  const hostKey = '2'.repeat(64);
+test('PersonalAssistantsCollection deduplicates gateway registration per host, skips fresh receipts, and refreshes cleared receipts including hostKey rotation', async () => {
+  let currentHostKey = '2'.repeat(64);
+  const rotatedHostKey = '5'.repeat(64);
   const token = 'b'.repeat(64);
   const nowSecs = Math.floor(Date.now() / 1000);
   const freshExp = nowSecs + 30 * 86_400;
 
   let nativeRegisterCalls = 0;
+  const seenHostKeys = [];
   globalThis.Capacitor = {
     Plugins: {
       ApexAppInfo: {
@@ -177,9 +179,12 @@ test('PersonalAssistantsCollection deduplicates gateway registration per host, s
           pushTopic: 'dev.apexdeck.phone.nightly',
           channel: 'nightly',
         }),
+      },
+      ApexPushGateway: {
         registerPushGateway: async ({ hostKey: hk, deviceToken }) => {
           nativeRegisterCalls += 1;
-          assert.equal(hk, hostKey);
+          seenHostKeys.push(hk);
+          assert.equal(hk, currentHostKey);
           assert.equal(deviceToken, token);
           return {
             receipt: `v1.receipt-${nativeRegisterCalls}.sig`,
@@ -203,7 +208,7 @@ test('PersonalAssistantsCollection deduplicates gateway registration per host, s
       calls.push([cmd, args]);
       if (cmd === 'personal_list') return assistants.map((a) => ({ ...a, pushDevices: [...a.pushDevices] }));
       if (cmd === 'personal_push_info') {
-        return { hostKey, gatewayUrl: DEFAULT_PUSH_GATEWAY_URL, localApns: false };
+        return { hostKey: currentHostKey, gatewayUrl: DEFAULT_PUSH_GATEWAY_URL, localApns: false };
       }
       if (cmd === 'personal_push_register') {
         const target = assistants.find((a) => a.id === args.assistantId);
@@ -245,12 +250,15 @@ test('PersonalAssistantsCollection deduplicates gateway registration per host, s
     assert.equal(nativeRegisterCalls, 1);
     assert.equal(calls.filter(([cmd]) => cmd === 'personal_push_register').length, 2);
 
-    // Simulate host clearing a 403-rejected receipt on asst-1.
+    // Simulate host rotating <data>/push-host-key and clearing the 403-rejected receipt on asst-1.
+    currentHostKey = rotatedHostKey;
     assistants[0].revision += 1;
     assistants[0].pushDevices = [{ token, addedAt: Date.now(), topic: 'dev.apexdeck.phone.nightly' }];
     await collection.refresh();
 
+    assert.equal(calls.filter(([cmd]) => cmd === 'personal_push_info').length, 2, 'forceRefresh evicts cached hostPushInfo');
     assert.equal(nativeRegisterCalls, 2, 'cleared receipt forces a fresh /v1/register instead of reusing rejected receipt');
+    assert.deepEqual(seenHostKeys, ['2'.repeat(64), rotatedHostKey]);
     const allRegs = calls.filter(([cmd]) => cmd === 'personal_push_register').map(([, a]) => a);
     assert.equal(allRegs.length, 3);
     assert.equal(allRegs[2].assistantId, 'asst-1');
@@ -268,6 +276,8 @@ test('PersonalAssistantsCollection skips push gateway when host uses local apns.
     Plugins: {
       ApexAppInfo: {
         getInfo: async () => ({ bundleId: 'dev.apexdeck.phone', pushTopic: 'dev.apexdeck.phone', channel: 'stable' }),
+      },
+      ApexPushGateway: {
         registerPushGateway: async () => {
           nativeRegisterCalls += 1;
           throw new Error('should not call push gateway when host has local apns.json');
@@ -398,6 +408,8 @@ test('PersonalAssistantsCollection refreshes receipts inside the 7-day window an
           pushTopic: 'dev.apexdeck.phone.nightly',
           channel: 'nightly',
         }),
+      },
+      ApexPushGateway: {
         registerPushGateway: async () => {
           gatewayAttempts += 1;
           if (shouldFail) throw new Error('gateway unavailable');

@@ -28,7 +28,7 @@ pub struct PrivacyPatch {
     pub local_only: bool,
     #[serde(default)]
     pub allowed_endpoints: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "some")]
     pub push_previews: Option<bool>,
 }
 
@@ -766,6 +766,8 @@ mod personal_workspace_tests {
         assert!(host.personal_get("asst-1").unwrap().privacy.push_previews, "omitting pushPreviews must preserve existing setting");
         let rev = host.personal_get("asst-1").unwrap().revision;
         assert!(configure(&host, json!({"assistantId": "asst-1", "expectedRevision": rev, "settings": {"privacy": {"localOnly": false, "allowedEndpoints": [], "pushPreviews": null}}})).await.is_err());
+        assert!(serde_json::from_value::<super::PrivacyPatch>(json!({"localOnly": false, "allowedEndpoints": [], "pushPreviews": null})).is_err());
+        assert_eq!(serde_json::from_value::<super::PrivacyPatch>(json!({"localOnly": false, "allowedEndpoints": []})).unwrap().push_previews, None);
 
         let _ = std::fs::remove_dir_all(root);
     }

@@ -1,7 +1,9 @@
 // Stateless APNs push gateway client helpers for `https://push.apexdeck.ai`.
-// On native iOS, registration goes through `ApexAppInfo.registerPushGateway`
+// On native iOS, registration goes through `ApexPushGateway.registerPushGateway`
 // (`URLSession`, sealed bundle topic, no WebView CORS). Non-native tests fall
 // back to `fetch`.
+
+import { Capacitor, registerPlugin } from "@capacitor/core";
 
 export const PUSH_GATEWAY_CAPABILITY = "push_gateway_v1";
 export const DEFAULT_PUSH_GATEWAY_URL = "https://push.apexdeck.ai";
@@ -41,6 +43,20 @@ export type NativePushGatewayPlugin = {
     gatewayUrl?: string;
   }) => Promise<{ receipt?: string; expiresAt?: number; topic?: string }>;
 };
+
+let registeredGatewayPlugin: NativePushGatewayPlugin | null = null;
+
+export function pushGatewayPlugin(): NativePushGatewayPlugin | undefined {
+  const fromGlobal = (
+    globalThis as unknown as { Capacitor?: { Plugins?: { ApexPushGateway?: NativePushGatewayPlugin } } }
+  ).Capacitor?.Plugins?.ApexPushGateway;
+  if (fromGlobal?.registerPushGateway) return fromGlobal;
+  if (Capacitor.isPluginAvailable("ApexPushGateway")) {
+    registeredGatewayPlugin ??= registerPlugin<NativePushGatewayPlugin>("ApexPushGateway");
+    return registeredGatewayPlugin;
+  }
+  return undefined;
+}
 
 const HEX_64 = /^[0-9a-f]{64}$/i;
 const HEX_TOKEN = /^[0-9a-f]{32,200}$/i;
