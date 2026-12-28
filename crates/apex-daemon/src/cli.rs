@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
 pub const USAGE: &str = "\
-usage: apex-daemon serve [--port N] [--bind ADDR] [--insecure-bind] [--exit-on-stdin-close] [--remote [--remote-port N]] [--gateway-port N [--gateway-bind ADDR]] [--data-dir PATH]
+usage: apex-daemon serve [--port N] [--bind ADDR] [--insecure-bind] [--exit-on-stdin-close] [--remote [--remote-port N] [--remote-relay URL]] [--gateway-port N [--gateway-bind ADDR]] [--data-dir PATH]
        apex-daemon --stdio [--attach] [--data-dir PATH]
        apex-daemon doctor [--data-dir PATH]
        apex-daemon data-dir [--data-dir PATH]
@@ -16,7 +16,7 @@ usage: apex-daemon serve [--port N] [--bind ADDR] [--insecure-bind] [--exit-on-s
        apex-daemon keys provider list|set|remove … [--data-dir PATH]
        apex-daemon allow-root <folder>|list|remove … [--data-dir PATH]
        apex-daemon pair [--json] [--data-dir PATH]
-       apex-daemon remote info|advertise … [--data-dir PATH]
+       apex-daemon remote info|on|advertise|relay … [--data-dir PATH]
        apex-daemon trust-host [--no-reboot] [--data-dir PATH]
 
   serve            run the host and listen on a localhost WebSocket and a local socket
@@ -29,8 +29,10 @@ usage: apex-daemon serve [--port N] [--bind ADDR] [--insecure-bind] [--exit-on-s
   --exit-on-stdin-close
                    with serve: stop when stdin closes (the desktop app holds it open)
   --remote         with serve: let paired devices connect from anywhere over iroh
-                   (direct when possible, else apex-terminal.xyz)
+                   (direct when possible, else connect.apexdeck.ai or configured relay)
   --remote-port N  UDP port for --remote (default: picked at first start, then kept)
+  --remote-relay URL
+                   with --remote: self-hosted https:// iroh-relay URL for this run
   --gateway-port N with serve: listen for OpenAI-compatible /v1/models and /v1/chat/completions
                    requests authenticated with `apx_sk_...` bearer keys
   --gateway-bind ADDR
@@ -53,8 +55,8 @@ usage: apex-daemon serve [--port N] [--bind ADDR] [--insecure-bind] [--exit-on-s
                    \"Move to a Work thread\"; `apex-daemon allow-root` alone explains
   pair             pair a phone: shows a QR code, then asks you to approve the phone
                    (needs the daemon running with --remote); `apex-daemon pair --help`
-  remote           remote access: `remote info`, or `remote advertise host:port…|--clear`
-                   to add addresses (a DDNS name, say) that phones may dial
+  remote           remote access: `remote info`, `remote on`, `remote advertise host:port…|--clear`,
+                   or `remote relay https://…|--default` to use a self-hosted relay
   trust-host       mark this Linux machine as trusted (writes confined_epoch)
   --data-dir PATH  where chats and settings live (default: the desktop app's folder)";
 
@@ -100,6 +102,8 @@ pub struct ServeOptions {
     /// Listen for paired devices over iroh.
     pub remote: bool,
     pub remote_port: Option<u16>,
+    /// Optional process-scoped relay URL override (`--remote-relay`).
+    pub remote_relay: Option<String>,
     /// Optional port for the OpenAI-compatible HTTP gateway (`/v1/models`, `/v1/chat/completions`).
     pub gateway_port: Option<u16>,
     /// Bind address for the HTTP gateway (default `127.0.0.1`).
@@ -116,6 +120,7 @@ impl Default for ServeOptions {
             exit_on_stdin_close: false,
             remote: false,
             remote_port: None,
+            remote_relay: None,
             gateway_port: None,
             gateway_bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
         }
@@ -241,6 +246,12 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 options.remote_port = Some(port.parse().map_err(|_| format!("--remote-port {port} is not a port number"))?);
                 serve_flag.get_or_insert("--remote-port");
             }
+            "--remote-relay" => {
+                let raw = value()?;
+                let normalized = apex_pairing::normalize_relay_url(raw).map_err(|e| format!("--remote-relay: {e}"))?;
+                options.remote_relay = Some(normalized);
+                serve_flag.get_or_insert("--remote-relay");
+            }
             "--gateway-port" => {
                 let port = value()?;
                 options.gateway_port = Some(port.parse().map_err(|_| format!("--gateway-port {port} is not a port number"))?);
@@ -282,6 +293,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         }
         if options.remote_port.is_some() && !options.remote {
             return Err("--remote-port goes with --remote".into());
+        }
+        if options.remote_relay.is_some() && !options.remote {
+            return Err("--remote-relay goes with --remote".into());
         }
         if gateway_bind_set && options.gateway_port.is_none() {
             return Err("--gateway-bind goes with --gateway-port".into());
@@ -411,10 +425,20 @@ mod tests {
 
     #[test]
     fn serve_may_listen_for_remote_devices() {
-        let cli = parse(&["serve", "--remote", "--remote-port", "41641"]).unwrap();
-        assert_eq!(cli.action, Action::Serve(ServeOptions { remote: true, remote_port: Some(41641), ..ServeOptions::default() }));
+        let cli = parse(&["serve", "--remote", "--remote-port", "41641", "--remote-relay", "https://Relay.SelfHosted.Example:8443"]).unwrap();
+        assert_eq!(
+            cli.action,
+            Action::Serve(ServeOptions {
+                remote: true,
+                remote_port: Some(41641),
+                remote_relay: Some("https://relay.selfhosted.example:8443/".into()),
+                ..ServeOptions::default()
+            })
+        );
         assert!(!ServeOptions::default().remote);
         assert!(parse(&["serve", "--remote-port", "1"]).unwrap_err().contains("--remote"));
+        assert!(parse(&["serve", "--remote-relay", "https://relay.example.com/"]).unwrap_err().contains("--remote"));
+        assert!(parse(&["serve", "--remote", "--remote-relay", "http://relay.example.com/"]).unwrap_err().contains("--remote-relay"));
         assert!(parse(&["--stdio", "--remote"]).unwrap_err().contains("--remote"));
     }
 

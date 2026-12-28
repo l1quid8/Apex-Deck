@@ -189,7 +189,7 @@ async fn start_remote(daemon: &Arc<Daemon>, data: &Path, options: &ServeOptions)
         return Ok(serde_json::Value::Null);
     }
     // `--remote` and a saved "on" both bind without rewriting the file.
-    match daemon.remote.boot(daemon, options.remote_port).await {
+    match daemon.remote.boot_with_relay(daemon, options.remote_port, options.remote_relay.clone()).await {
         Ok(info) => Ok(info),
         Err(error) if options.remote => Err(error),
         // A saved "on" that can't bind (a busy port) must not keep the daemon,

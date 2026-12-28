@@ -19,6 +19,7 @@ export type RemoteEvent =
       type: "pairDone";
       handle: number;
       hostEndpointId: string;
+      relay?: string;
       addrs: string[];
       name: string;
       hostId?: string | null;
@@ -30,10 +31,10 @@ export interface RemotePlugin {
   identity(): Promise<string>;
   setMode(mode: RemoteMode): Promise<string>;
   /** Resolves with the handle before any dialing, so Cancel works at once. */
-  connect(hostEndpointId: string, addrs: string[]): Promise<number>;
+  connect(hostEndpointId: string, addrs: string[], relay?: string): Promise<number>;
   send(handle: number, line: string): Promise<void>;
   close(handle: number): Promise<void>;
-  pair(link: string, label: string): Promise<number>;
+  pair(link: string, label: string, options?: { allowCustomRelay?: boolean }): Promise<number>;
   pairCancel(handle: number): Promise<void>;
   /** Hear `handle`'s events, including any that came before this call. Returns the way to stop. */
   listen(handle: number, cb: (event: RemoteEvent) => void): () => void;
@@ -144,10 +145,10 @@ export class EventRouter {
 interface Native {
   identity(): Promise<{ endpointId: string }>;
   setMode(options: { mode: RemoteMode }): Promise<{ endpointId: string }>;
-  connect(options: { hostEndpointId: string; addrs: string[] }): Promise<{ handle: number }>;
+  connect(options: { hostEndpointId: string; addrs: string[]; relay?: string }): Promise<{ handle: number }>;
   send(options: { handle: number; line: string }): Promise<void>;
   close(options: { handle: number }): Promise<void>;
-  pair(options: { link: string; label: string }): Promise<{ handle: number }>;
+  pair(options: { link: string; label: string; allowCustomRelay?: boolean }): Promise<{ handle: number }>;
   pairCancel(options: { handle: number }): Promise<void>;
   addListener(eventName: "event", listener: (event: RemoteEvent) => void): Promise<PluginListenerHandle>;
 }
@@ -170,9 +171,9 @@ class NativeRemote implements RemotePlugin {
     await this.ready;
     return (await this.native.setMode({ mode })).endpointId;
   }
-  async connect(hostEndpointId: string, addrs: string[]) {
+  async connect(hostEndpointId: string, addrs: string[], relay?: string) {
     await this.ready;
-    return (await this.native.connect({ hostEndpointId, addrs })).handle;
+    return (await this.native.connect(relay ? { hostEndpointId, addrs, relay } : { hostEndpointId, addrs })).handle;
   }
   send(handle: number, line: string) {
     return this.native.send({ handle, line });
@@ -180,9 +181,9 @@ class NativeRemote implements RemotePlugin {
   close(handle: number) {
     return this.native.close({ handle });
   }
-  async pair(link: string, label: string) {
+  async pair(link: string, label: string, options?: { allowCustomRelay?: boolean }) {
     await this.ready;
-    return (await this.native.pair({ link, label })).handle;
+    return (await this.native.pair(options?.allowCustomRelay ? { link, label, allowCustomRelay: true } : { link, label })).handle;
   }
   pairCancel(handle: number) {
     return this.native.pairCancel({ handle });

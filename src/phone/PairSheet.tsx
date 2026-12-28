@@ -10,10 +10,12 @@ import type { RemotePlugin } from "./remotePlugin";
  * out the 6-digit code itself; the person checks it matches the machine's.
  * Closing the sheet cancels the attempt.
  */
-export function PairSheet({ plugin, link, label, nameForEndpoint, ready, onPaired, onFailed, onClose }: {
+export function PairSheet({ plugin, link, label, customRelay, nameForEndpoint, ready, onPaired, onFailed, onClose }: {
   plugin: RemotePlugin;
   link: string;
   label: string;
+  /** Non-official self-hosted relay URL carried by the link; requires explicit confirmation before dialing. */
+  customRelay?: string;
   nameForEndpoint(endpoint: string): string | undefined;
   /** Settles once Automatic mode is set. Pairing waits, and shows the reason if it failed. */
   ready: Promise<void>;
@@ -23,12 +25,14 @@ export function PairSheet({ plugin, link, label, nameForEndpoint, ready, onPaire
   /** "done" is the success button. "failed" is the error button. Anything else is a cancel. */
   onClose(why: "cancelled" | "failed" | "done"): void;
 }) {
+  const [confirmedRelay, setConfirmedRelay] = useState(!customRelay);
   const [state, setState] = useState<PairState>({ kind: "dialing" });
   const paired = useRef(onPaired);
   paired.current = onPaired;
   const failed = useRef(onFailed);
   failed.current = onFailed;
   useEffect(() => {
+    if (!confirmedRelay) return;
     let attempt: { cancel(): void } | null = null;
     let live = true;
     let reported = false;
@@ -39,18 +43,34 @@ export function PairSheet({ plugin, link, label, nameForEndpoint, ready, onPaire
     };
     ready.then(() => {
       if (!live) return;
-      attempt = startPairing(plugin, link, label, (next) => {
-        setState(next);
-        if (next.kind === "done") paired.current(next.paired);
-        if (next.kind === "failed") failedOnce();
-      });
+      attempt = customRelay
+        ? startPairing(plugin, link, label, (next) => {
+          setState(next);
+          if (next.kind === "done") paired.current(next.paired);
+          if (next.kind === "failed") failedOnce();
+        }, { allowCustomRelay: true })
+        : startPairing(plugin, link, label, (next) => {
+          setState(next);
+          if (next.kind === "done") paired.current(next.paired);
+          if (next.kind === "failed") failedOnce();
+        });
     }, (error: unknown) => {
       if (!live) return;
       setState({ kind: "failed", message: String(error).replace(/^Error: /, "") });
       failedOnce();
     });
     return () => { live = false; attempt?.cancel(); };
-  }, [plugin, link, label, ready]);
+  }, [plugin, link, label, customRelay, confirmedRelay, ready]);
+
+  if (!confirmedRelay && customRelay) return (
+    <>
+      <p className="ph-sheet-text">This pairing code uses a custom relay instead of Apex Deck's relay:</p>
+      <p className="ph-sheet-text"><code>{customRelay}</code></p>
+      <p className="ph-muted">Traffic stays end-to-end encrypted, but this relay sees your IP address and connection times. Continue only if you trust it.</p>
+      <button type="button" className="primary ph-wide" onClick={() => setConfirmedRelay(true)}>Use this relay</button>
+      <button type="button" className="ph-plain ph-wide" onClick={() => onClose("cancelled")}>Cancel</button>
+    </>
+  );
 
   if (state.kind === "dialing") return (
     <>

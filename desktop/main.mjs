@@ -713,9 +713,17 @@ function hostPairing(entry) {
   let pairing = hostPairings.get(entry);
   if (pairing) return pairing;
   pairing = createHostPairing({
-    open: (link, onEvent) => {
-      if (typeof link !== 'string' || link.length > 16384 || !link.trim().startsWith('apexdeck://pair?p=')) throw new Error('Paste an Apex Deck pairing invitation.');
-      return remotePipe(bin, remoteKey(), { op: 'pair', link: link.trim(), label: `${LOCAL_NAME} · Apex Deck desktop` }, onEvent);
+    open: (link, onEvent, options) => {
+      const trimmed = typeof link === 'string' ? link.trim() : '';
+      if (!trimmed || trimmed.length > 16384 || (!trimmed.startsWith('apexdeck://pair?p=') && !trimmed.startsWith('apexdeck-nightly://pair?p='))) {
+        throw new Error('Paste an Apex Deck pairing invitation.');
+      }
+      return remotePipe(
+        bin,
+        remoteKey(),
+        { op: 'pair', link: trimmed, label: `${LOCAL_NAME} · Apex Deck desktop`, ...(options?.allowCustomRelay === true ? { allowCustomRelay: true } : {}) },
+        onEvent,
+      );
     },
     verify: async (made, signal) => checkWelcome(made.hostId, await probeWelcome(handlers => pairedLink(bin, remoteKey(), made, handlers, signal))),
     save: (made, id) => {
@@ -731,7 +739,7 @@ function hostPairing(entry) {
   entry.win.webContents.on('did-start-navigation', (_event, _url, _inPlace, mainFrame) => { if (mainFrame) pairing.cancel(); });
   return pairing;
 }
-handle('connection:pairStart', async (entry, link) => { hostPairing(entry).start(link); });
+handle('connection:pairStart', async (entry, link, options) => { hostPairing(entry).start(link, options); });
 handle('connection:pairStatus', async entry => hostPairing(entry).status());
 handle('connection:pairCancel', async entry => hostPairing(entry).cancel());
 const connectionSetups = new Map();

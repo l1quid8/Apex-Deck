@@ -619,18 +619,22 @@ export function PhoneApp() {
       let stopped = false;
       ready.then(() => {
         if (stopped) return;
+        let allowCustomRelay = false;
+        try {
+          allowCustomRelay = parsePairingLink(link, undefined, { allowCustomRelay: true }).customRelay;
+        } catch { /* native side still validates */ }
         attempt = startPairing(plugin, link, deviceLabel, (state) => {
           if (state.kind === "code") onCode(state.code).catch((error: Error) => { attempt?.cancel(); settle.reject(error); });
           else if (state.kind === "done") settle.resolve(state.paired);
           else if (state.kind === "failed") settle.reject(new Error(state.message));
-        });
+        }, allowCustomRelay ? { allowCustomRelay: true } : undefined);
       }, (error: Error) => settle.reject(error));
       return { done, cancel() { stopped = true; attempt?.cancel(); settle.reject(new Error("Setup was stopped.")); } };
     },
     save(paired, request, os) {
       setPairedEndpoint(paired.hostEndpointId);
       setMachines((list) => {
-        const made: PairedMachine = { ...identityFor(list, { name: request.label || paired.name, host: paired.hostEndpointId, os }), transport: "iroh", hostEndpointId: paired.hostEndpointId, addrs: paired.addrs, pairedAt: Date.now(), setup: { host: request.host, port: request.port, user: request.user, kept: request.keep, ...(request.channel ? { channel: request.channel } : {}) } };
+        const made: PairedMachine = { ...identityFor(list, { name: request.label || paired.name, host: paired.hostEndpointId, os }), transport: "iroh", hostEndpointId: paired.hostEndpointId, addrs: paired.addrs, ...(paired.relay ? { relay: paired.relay } : {}), pairedAt: Date.now(), setup: { host: request.host, port: request.port, user: request.user, kept: request.keep, ...(request.channel ? { channel: request.channel } : {}) } };
         try { return withPairedMachine(list, made); } catch (error) { setNotice(words(error)); return list; }
       });
     },
@@ -642,7 +646,7 @@ export function PhoneApp() {
   const machinesRef = useRef(machines);
   machinesRef.current = machines;
   const scanner = useMemo(() => qrScanner(), []);
-  const [pairing, setPairing] = useState<{ link: string; kind: MachineKind; id: string; name: string; attempt: number } | null>(null);
+  const [pairing, setPairing] = useState<{ link: string; kind: MachineKind; id: string; name: string; customRelay?: string; attempt: number } | null>(null);
   const pairingRef = useRef(pairing);
   pairingRef.current = pairing;
   const attemptSeq = useRef(0);
@@ -1023,7 +1027,7 @@ export function PhoneApp() {
       phoneShell({ machineName: machine.name, openExternal: (url) => window.open(url, "_blank", "noopener") }),
       (welcome) => {
         if (!isPaired(machine)) return;
-        setMachines((list) => list.map((item) => item.id === machine.id && isPaired(item) ? withHints(item, welcome.addrs) : item));
+        setMachines((list) => list.map((item) => item.id === machine.id && isPaired(item) ? withHints(item, welcome.addrs, welcome.relay) : item));
       },
     ));
     setHosts(opened);
@@ -5270,8 +5274,8 @@ export function PhoneApp() {
         {!pairing && pairedRoute && <PairedAlfred collection={personalCollection} routeId={pairedRoute} onOpen={openAlfred} onClose={() => setPairedEndpoint(null)} />}
         {pairing && plugin && (
           <Sheet title={`Pair ${pairing.name}`} onClose={() => endLink("cancelled")}>
-            <PairSheet key={pairing.attempt} plugin={plugin} link={pairing.link} label={deviceLabel} nameForEndpoint={endpoint => pairedMachineFor(endpoint)?.name} ready={ready} onFailed={() => settle("failed", false)} onClose={(why) => endLink(why === "failed" ? "failed" : "cancelled")} onPaired={(paired) => {
-              const made: PairedMachine = { id: pairing.id, name: pairing.name, kind: pairing.kind, transport: "iroh", hostEndpointId: paired.hostEndpointId, addrs: paired.addrs, pairedAt: Date.now() };
+            <PairSheet key={pairing.attempt} plugin={plugin} link={pairing.link} label={deviceLabel} customRelay={pairing.customRelay} nameForEndpoint={endpoint => pairedMachineFor(endpoint)?.name} ready={ready} onFailed={() => settle("failed", false)} onClose={(why) => endLink(why === "failed" ? "failed" : "cancelled")} onPaired={(paired) => {
+              const made: PairedMachine = { id: pairing.id, name: pairing.name, kind: pairing.kind, transport: "iroh", hostEndpointId: paired.hostEndpointId, addrs: paired.addrs, ...(paired.relay ? { relay: paired.relay } : {}), pairedAt: Date.now() };
               setMachines((list) => { try { return withPairedMachine(list, made); } catch (error) { setNotice(words(error)); return list; } });
               setPairedEndpoint(paired.hostEndpointId);
               settle("paired", false);
@@ -7369,7 +7373,7 @@ function Machines({ machines, links, routes, covered, machineIcon, missing, pair
   /** The slot was taken, then the link was rejected before a sheet opened. */
   giveBack(link: string): void;
   onSelect(id: string): void;
-  onAdd(machine: DirectMachine): void; onPair(request: { link: string; kind: MachineKind; id: string; name: string }): void;
+  onAdd(machine: DirectMachine): void; onPair(request: { link: string; kind: MachineKind; id: string; name: string; customRelay?: string }): void;
   onRetry(id: string): void; onError(message: string): void;
 }) {
   const hasMac = machines.some((machine) => machine.kind === "mac");
@@ -7388,11 +7392,11 @@ function Machines({ machines, links, routes, covered, machineIcon, missing, pair
     // A link already holds the slot. Camera and paste take it here, or leave the open sheet alone.
     if (!held && !reserve(trimmed)) return false;
     try {
-      const preview = parsePairingLink(trimmed);
+      const preview = parsePairingLink(trimmed, undefined, { allowCustomRelay: true });
       const { kind, name, id } = identityFor(machines, preview);
       // Checked now, so a bad name or id doesn't surface only after the machine approved.
-      withPairedMachine(machines, { id, name, kind, transport: "iroh", hostEndpointId: preview.host, addrs: preview.addrs, pairedAt: 0 });
-      onPair({ link: trimmed, kind, id, name });
+      withPairedMachine(machines, { id, name, kind, transport: "iroh", hostEndpointId: preview.host, addrs: preview.addrs, relay: preview.relay, pairedAt: 0 });
+      onPair({ link: trimmed, kind, id, name, ...(preview.customRelay ? { customRelay: preview.relay } : {}) });
       setAdding(false);
       setPasted("");
       return true;

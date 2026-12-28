@@ -61,7 +61,7 @@ test("a phone removed before is named with its date, and approving says it lets 
 });
 
 test("the API sends the daemon's local-only pairing commands in its own words", async () => {
-  const daemon = fakeDaemon({ pair_start: [INVITE], pair_wait: [CLAIM], pair_approve: [{ device: { endpointId: "ab12" } }], remote_info: [{ enabled: false }], remote_advertise: [{ advertise: [] }] });
+  const daemon = fakeDaemon({ pair_start: [INVITE], pair_wait: [CLAIM], pair_approve: [{ device: { endpointId: "ab12" } }], remote_info: [{ enabled: false }], remote_advertise: [{ advertise: [] }], remote_relay: [{ enabled: false, custom_relay: "https://relay.example.com/" }] });
   const api = pairingApi(daemon.backend);
   await api.start();
   await api.wait("inv-1");
@@ -69,6 +69,7 @@ test("the API sends the daemon's local-only pairing commands in its own words", 
   await api.cancel("inv-1");
   await api.info();
   await api.advertise(["myhome.ddns.net:41641"]);
+  await api.setRelay("https://relay.example.com/");
   assert.deepEqual(daemon.sent, [
     ["pair_start", {}],
     ["pair_wait", { invitation: "inv-1" }],
@@ -76,6 +77,7 @@ test("the API sends the daemon's local-only pairing commands in its own words", 
     ["pair_cancel", { invitation: "inv-1" }],
     ["remote_info", {}],
     ["remote_advertise", { addrs: ["myhome.ddns.net:41641"] }],
+    ["remote_relay", { relay: "https://relay.example.com/" }],
   ]);
 });
 

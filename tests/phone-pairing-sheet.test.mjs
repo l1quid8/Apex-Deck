@@ -382,3 +382,41 @@ test("pairing confirms the saved machine name before Done opens the shared conve
     host.unmount();
   }
 });
+
+test("a custom self-hosted relay requires explicit confirmation in PairSheet before dialing", async () => {
+  const customUrl = "https://relay.selfhosted.example:8443/";
+  const customLink = link({ relay: customUrl });
+  const dialed = [];
+  const plugin = {
+    pair: async (url, label, options) => { dialed.push({ url, label, options }); return 1; },
+    pairCancel: async () => {},
+    listen: () => () => {},
+  };
+  const host = createHost();
+  function View() {
+    return createElement(PairSheet, {
+      plugin,
+      link: customLink,
+      label: "iPhone",
+      customRelay: customUrl,
+      nameForEndpoint: () => undefined,
+      ready: automaticSet,
+      onPaired: () => {},
+      onFailed: () => {},
+      onClose: () => {},
+    });
+  }
+  try {
+    const initial = host.draw(View);
+    await flush();
+    assert.equal(dialed.length, 0, "must not dial a custom relay before explicit confirmation");
+    assert.match(text(initial), /custom relay/i);
+    assert.match(text(initial), /relay\.selfhosted\.example:8443/);
+    button(initial, "Use this relay").props.onClick();
+    host.draw(View);
+    await flush();
+    assert.deepEqual(dialed, [{ url: customLink, label: "iPhone", options: { allowCustomRelay: true } }]);
+  } finally {
+    host.unmount();
+  }
+});

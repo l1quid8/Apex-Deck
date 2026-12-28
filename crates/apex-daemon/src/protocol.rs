@@ -76,6 +76,9 @@ pub struct Welcome {
     /// The addresses advertised for this machine, for a paired device to refresh its saved hints.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub addrs: Option<Vec<String>>,
+    /// The relay URL this machine uses, for a paired device to keep its saved relay current.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
 }
 
 fn linux_nightly_build_identity() -> Option<Value> {
@@ -554,6 +557,18 @@ where
     if device.is_some() && cfg!(any(target_os = "macos", target_os = "windows")) {
         capabilities.push("phone_thread_git_v1");
     }
+    let relay = if device.is_some() {
+        #[cfg(feature = "remote")]
+        {
+            daemon.remote.active_relay().await
+        }
+        #[cfg(not(feature = "remote"))]
+        {
+            None
+        }
+    } else {
+        None
+    };
     let welcome = Welcome {
         max_frame_bytes: if guard.is_some() { DEVICE_MAX_FRAME } else { MAX_FRAME },
         host_id: daemon.host_id.clone(), boot_id: daemon.boot_id.clone(), protocol: PROTOCOL, last_seq: written, resumed,
@@ -564,6 +579,7 @@ where
         // Delete once every iPhone is on a TestFlight build containing Task 4.
         access: device.as_ref().map(|_| DeviceAccess::FULL),
         addrs: device.is_some().then(|| crate::remote_config::advertised(&daemon.data)),
+        relay,
     };
     let welcome = json!({ "id": hello.id, "ok": welcome });
     if let Err(stop) = send(&mut output, &mut guard, welcome.to_string()).await {
@@ -2346,6 +2362,7 @@ mod tests {
             json!({ "id": 1, "cmd": "remote_info", "args": {} }),
             json!({ "id": 1, "cmd": "remote_set", "args": { "enabled": true } }),
             json!({ "id": 1, "cmd": "remote_advertise", "args": { "addrs": ["evil.example:1"] } }),
+            json!({ "id": 1, "cmd": "remote_relay", "args": { "relay": "https://evil.example/" } }),
         ]
     }
 
@@ -2417,6 +2434,19 @@ mod tests {
         assert_eq!(local.until_reply(1).await.pop().unwrap()["ok"]["advertise"], addrs);
         local.send(json!({ "id": 2, "cmd": "remote_advertise", "args": { "addrs": [] } })).await;
         assert_eq!(local.until_reply(2).await.pop().unwrap()["ok"], json!({ "advertise": [] }));
+
+        // Custom relay validation, persistence across restarts, and reset to default.
+        local.send(json!({ "id": 3, "cmd": "remote_relay", "args": { "relay": "http://bad.example/" } })).await;
+        let bad_relay = local.until_reply(3).await.pop().unwrap();
+        assert_eq!(bad_relay["reason"], "bad_relay", "{bad_relay}");
+        local.send(json!({ "id": 4, "cmd": "remote_relay", "args": { "relay": "https://Relay.Home.Example:8443" } })).await;
+        let saved_relay = local.until_reply(4).await.pop().unwrap();
+        assert_eq!(saved_relay["ok"]["custom_relay"], "https://relay.home.example:8443/");
+        local.send(json!({ "id": 5, "cmd": "remote_info" })).await;
+        assert_eq!(local.until_reply(5).await.pop().unwrap()["ok"]["custom_relay"], "https://relay.home.example:8443/");
+        local.send(json!({ "id": 6, "cmd": "remote_relay", "args": { "relay": null } })).await;
+        let cleared = local.until_reply(6).await.pop().unwrap();
+        assert!(cleared["ok"].get("custom_relay").is_none(), "{cleared}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
