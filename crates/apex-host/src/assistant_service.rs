@@ -10,7 +10,6 @@ use crate::{
     assistant_conversation::{
         self, ConversationEvidence, ConversationRequest, ConversationStatus, ThreadChoice,
     },
-    assistant_delegation::same_project_path as same_project_folder,
     assistant_git,
     assistant_tasks::{
         AssistantTask, HumanRequest, TaskDestination, TaskMode, TaskOutcome, TaskOwner, TaskStatus,
@@ -867,7 +866,13 @@ impl Host {
                         .store()
                         .room(&parent_id)?
                         .ok_or("Selected destination chat was not found.")?;
-                    if !saved.cwd.as_deref().is_some_and(|cwd| same_project_folder(cwd, &owner.cwd)) {
+                    if !self.room_in_project(
+                        &parent_id,
+                        saved.cwd.as_deref(),
+                        &owner.workspace_id,
+                        &owner.host_id,
+                        &owner.cwd,
+                    ) {
                         return Err("Selected thread is not in the assigned project.".into());
                     }
                     let available: std::collections::HashSet<_> = saved
@@ -888,17 +893,23 @@ impl Host {
                         parent_id.clone(),
                         Vec::new(),
                         saved.snapshot.options,
-                        Some(owner.cwd.clone()),
+                        saved.cwd.clone().or_else(|| Some(owner.cwd.clone())),
                     )?;
                     self.handle(&parent_id)?
                 }
             };
-            if parent
+            let parent_cwd = parent
                 .context
                 .cwd
                 .as_deref()
-                .is_none_or(|cwd| !same_project_folder(&cwd.to_string_lossy(), &owner.cwd))
-            {
+                .map(|cwd| cwd.to_string_lossy().into_owned());
+            if !self.room_in_project(
+                &parent_id,
+                parent_cwd.as_deref(),
+                &owner.workspace_id,
+                &owner.host_id,
+                &owner.cwd,
+            ) {
                 return Err("Selected thread is not in the assigned project.".into());
             }
             Some(parent)
@@ -2155,7 +2166,7 @@ impl Host {
                 if destination.new_thread || destination.workers.len()!=1 {return Err("Choose one configured worker in a saved project chat.".into());}
                 let parent=destination.thread_id.as_deref().ok_or("Choose a saved project worker chat.")?;
                 let saved=self.store().room(parent)?.ok_or("Worker configuration is unavailable.")?;
-                if !saved.cwd.as_deref().is_some_and(|cwd|same_project_folder(cwd,&input.owner.cwd)) {return Err("Worker chat is outside this task’s exact project folder.".into());}
+                if !self.room_in_project(parent, saved.cwd.as_deref(), &input.owner.workspace_id, &input.owner.host_id, &input.owner.cwd) {return Err("Worker chat is outside this task’s exact project folder.".into());}
                 let selected:Vec<_>=saved.snapshot.participants.into_iter().filter(|profile|destination.workers.contains(&profile.id.to_string())).collect();
                 if selected.len()!=1 {return Err("Selected worker is not in that project chat.".into());}
                 verify_task_workers(&selected)?;
@@ -2837,7 +2848,7 @@ impl Host {
                         .store()
                         .room(thread_id)?
                         .ok_or("Selected destination chat was not found.")?;
-                    if !saved.cwd.as_deref().is_some_and(|cwd|same_project_folder(cwd, &input.owner.cwd)) {
+                    if !self.room_in_project(thread_id, saved.cwd.as_deref(), &input.owner.workspace_id, &input.owner.host_id, &input.owner.cwd) {
                         return Err(
                             "Selected destination chat is outside the assigned project.".into()
                         );

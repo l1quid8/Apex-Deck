@@ -2782,6 +2782,86 @@ impl Choices {
     }
 }
 
+fn declines_blocked_plan(text: &str) -> bool {
+    let norm = normalize_text(super::language::authored_words(text));
+    let trimmed = norm.trim_start();
+    [
+        "no",
+        "nope",
+        "nah",
+        "cancel",
+        "never mind",
+        "nevermind",
+        "forget it",
+        "drop it",
+        "drop that",
+        "don't",
+        "dont",
+    ]
+    .iter()
+    .any(|lead| {
+        trimmed.strip_prefix(*lead).is_some_and(|rest| {
+            rest.is_empty()
+                || rest
+                    .chars()
+                    .next()
+                    .is_some_and(|c| !c.is_alphanumeric() && c != '\'')
+        })
+    })
+}
+
+fn looks_like_handoff_correction(text: &str) -> bool {
+    let norm = normalize_text(text);
+    let trimmed = norm.trim_start();
+    if [
+        "instead",
+        "make that",
+        "make it",
+        "switch",
+        "change",
+        "swap",
+        "call it",
+        "name it",
+        "rename",
+        "retitle",
+        "i meant",
+        "read only",
+        "separate copy",
+    ]
+    .iter()
+    .any(|lead| {
+        trimmed.strip_prefix(*lead).is_some_and(|rest| {
+            rest.is_empty()
+                || rest
+                    .chars()
+                    .next()
+                    .is_some_and(|c| !c.is_alphanumeric() && c != '\'')
+        })
+    }) {
+        return true;
+    }
+    [
+        "make that ",
+        "make it ",
+        "switch to ",
+        "switch it ",
+        "switch that ",
+        "change to ",
+        "change it ",
+        "change that ",
+        "swap to ",
+        "swap in ",
+        " instead",
+        "i meant ",
+        "call it ",
+        "name it ",
+        "rename ",
+        "retitle ",
+    ]
+    .iter()
+    .any(|cue| norm.contains(cue))
+}
+
 impl crate::Host {
     pub(crate) fn current_handoff_question<'a>(
         a: &'a PersonalAssistant,
@@ -2972,7 +3052,52 @@ impl crate::Host {
                     self.replace_handoff_draft(&a.id, draft, Some(paused))?;
                     return Ok(Some(choices.clarify(draft)));
                 }
+                let likely_draft_reply =
+                    super::intent::mentions_worker(&human_route, &choices.agent_names())
+                        || !matches!(
+                            super::language::project(
+                                &human_proj_route,
+                                &choices.projects,
+                                &all_proj_names,
+                                true,
+                            ),
+                            super::language::Target::Absent
+                        )
+                        || human_ti.target != super::intent::ThreadTarget::Absent
+                        || !human_ti.excluded_threads.is_empty()
+                        || human_ti.excluded_new_thread
+                        || !human_excl_workers.is_empty()
+                        || !human_excl_projects.is_empty()
+                        || human_avoided_copy
+                        || super::intent::new_title(authored_human).is_some()
+                        || super::intent::rename_title_in(authored_human, &all_proj_names)
+                            .is_some()
+                        || looks_like_handoff_correction(authored_human);
+                let access_block = draft
+                    .project
+                    .as_ref()
+                    .and_then(|p| crate::alfred::projects::may_work_in(a, p).err());
+                if let Some(why) = access_block {
+                    if declines_blocked_plan(&human_text) {
+                        self.replace_handoff_draft(&a.id, draft, None)?;
+                        return Ok(Some(format!(
+                            "Okay, I won’t start it. {why} Change my access in Settings if you want me to start or build work."
+                        )));
+                    }
+                    if keep_request || likely_draft_reply {
+                        paused.clarification = None;
+                        self.replace_handoff_draft(&a.id, draft, Some(paused))?;
+                        return Ok(Some(format!(
+                            "I still can’t start this: {why} Update my access in Settings, or tell me to drop it."
+                        )));
+                    }
+                }
                 if !keep_request && draft.missing == HandoffSlot::Confirm {
+                    if likely_draft_reply {
+                        paused.clarification = None;
+                        self.replace_handoff_draft(&a.id, draft, Some(paused.clone()))?;
+                        return Ok(Some(choices.clarify(&paused)));
+                    }
                     self.replace_handoff_draft(&a.id, draft, None)?;
                     return Ok(Some(reply.trim().to_owned()));
                 }
@@ -3024,6 +3149,18 @@ impl crate::Host {
                 return Ok(ASK_MODE_CHOICE.into());
             }
         }
+        if let Some(Err(why)) = next
+            .project
+            .as_ref()
+            .map(|p| crate::alfred::projects::may_work_in(a, p))
+        {
+            next.plan = None;
+            next.clarification = None;
+            self.replace_handoff_draft(&a.id, current, Some(next))?;
+            return Ok(format!(
+                "I still can’t start this: {why} Update my access in Settings, or tell me to drop it."
+            ));
+        }
         match self.settle_handoff(a, &self.handoff_choices(a)?, next) {
             Settled::Wait(draft, question) => {
                 self.replace_handoff_draft(&a.id, current, Some(draft))?;
@@ -3057,17 +3194,43 @@ impl crate::Host {
             return Err("There is no current request.".into());
         };
         let choices = self.handoff_choices(a)?;
+        let human_text = Self::handoff_human_text(a, event_id)
+            .ok()
+            .map(|(t, _)| t)
+            .unwrap_or_default();
         let unchanged = || {
+            if let Some(Err(why)) = current
+                .project
+                .as_ref()
+                .map(|p| crate::alfred::projects::may_work_in(a, p))
+            {
+                if declines_blocked_plan(&human_text) {
+                    self.replace_handoff_draft(&a.id, current, None)?;
+                    return Ok(format!(
+                        "Okay, I won’t start it. {why} Change my access in Settings if you want me to start or build work."
+                    ));
+                }
+                let mut paused = current.clone();
+                paused.confirm_required = true;
+                paused.plan = None;
+                paused.clarification = None;
+                paused.revision = paused
+                    .revision
+                    .checked_add(1)
+                    .ok_or("The request changed.")?;
+                paused.selection_event_ids.push(format!("reply:{event_id}"));
+                paused.updated_at_ms = crate::personal::now();
+                self.replace_handoff_draft(&a.id, current, Some(paused))?;
+                return Ok(format!(
+                    "I can’t start this right now: {why} Update my access in Settings, or tell me to drop it."
+                ));
+            }
             if current.missing == HandoffSlot::Confirm && current.clarification.is_none() {
                 self.represent_handoff(a, event_id, false)
             } else {
                 Ok(choices.clarify(current))
             }
         };
-        let human_text = Self::handoff_human_text(a, event_id)
-            .ok()
-            .map(|(t, _)| t)
-            .unwrap_or_default();
         let stale_order = current.missing == HandoffSlot::Workers
             && suggestion
                 .as_ref()
@@ -3105,6 +3268,25 @@ impl crate::Host {
             next.mode = TaskMode::ReadOnly;
         }
         next.selection_event_ids.push(format!("reply:{event_id}"));
+        if let Some(Err(why)) = next
+            .project
+            .as_ref()
+            .map(|p| crate::alfred::projects::may_work_in(a, p))
+        {
+            if declines_blocked_plan(&human_text) {
+                self.replace_handoff_draft(&a.id, current, None)?;
+                return Ok(format!(
+                    "Okay, I won’t start it. {why} Change my access in Settings if you want me to start or build work."
+                ));
+            }
+            next.confirm_required = true;
+            next.plan = None;
+            next.clarification = None;
+            self.replace_handoff_draft(&a.id, current, Some(next))?;
+            return Ok(format!(
+                "I kept your request, but I can’t start it yet: {why} Update my access in Settings first, or tell me to drop it."
+            ));
+        }
         let (ready, question) = match self.settle_handoff(a, &choices, next) {
             Settled::Wait(draft, question) => (Some(draft), question),
             Settled::Refuse(why) => (None, why),

@@ -62,9 +62,12 @@ const TITLE_CUES: &[&str] = &[
     "call it ",
     "name it ",
     "title it ",
+    "new title ",
     "called ",
     "named ",
     "titled ",
+    "title:",
+    "title ",
 ];
 
 /// Lowercase with curly quotes and dashes folded, so matching is plain.
@@ -271,7 +274,118 @@ pub fn named_workers(text: &str, agents: &[Named], bare: bool) -> Vec<String> {
         }
         index += 1;
     }
+    if out.is_empty() && bare {
+        if let Some(ids) = bare_assignment_workers(text, agents) {
+            return ids;
+        }
+    }
     out
+}
+
+/// Extract explicit worker IDs from a short bare or casual-correction reply
+/// ("Methos", "use Methos", "actually, make that Methos", "wait, switch to Opussy and Methos").
+/// Every remaining name segment must match a saved agent via `bare_choice`.
+pub(in crate::personal_handoff) fn bare_assignment_workers(
+    text: &str,
+    agents: &[Named],
+) -> Option<Vec<String>> {
+    let mut part = text.trim().trim_end_matches(['.', '!']).trim();
+    if part.is_empty() || part.contains('?') {
+        return None;
+    }
+    let lower = part.to_ascii_lowercase();
+    for lead in [
+        "on second thought,",
+        "on second thought ",
+        "no wait,",
+        "no wait ",
+        "actually,",
+        "actually ",
+        "wait,",
+        "wait ",
+        "hmm,",
+        "hmm ",
+        "okay,",
+        "okay ",
+        "ok,",
+        "ok ",
+        "oh,",
+        "oh ",
+    ] {
+        if lower.starts_with(lead) {
+            part = part[lead.len()..].trim();
+            break;
+        }
+    }
+    let lower = part.to_ascii_lowercase().replace('’', "'");
+    for cue in [
+        "let's go with ",
+        "lets go with ",
+        "let's use ",
+        "lets use ",
+        "switch it to ",
+        "switch that to ",
+        "change it to ",
+        "change that to ",
+        "make that ",
+        "make it ",
+        "switch to ",
+        "change to ",
+        "go with ",
+        "swap to ",
+        "swap in ",
+        "i meant ",
+        "choose ",
+        "with ",
+        "pick ",
+        "use ",
+        "try ",
+        "ask ",
+    ] {
+        if lower.starts_with(cue) {
+            let cut = part
+                .char_indices()
+                .nth(cue.chars().count())
+                .map(|(i, _)| i)
+                .unwrap_or(part.len());
+            part = part[cut..].trim();
+            break;
+        }
+    }
+    loop {
+        let lower_tail = part.to_ascii_lowercase();
+        let trimmed = [", please", " please", ", instead", " instead"]
+            .iter()
+            .find_map(|suffix| {
+                lower_tail
+                    .strip_suffix(*suffix)
+                    .map(|_| part[..part.len() - suffix.len()].trim())
+            });
+        match trimmed {
+            Some(next) if next.len() < part.len() => part = next,
+            _ => break,
+        }
+    }
+    if part.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for segment in part
+        .split([',', '+', '&'])
+        .flat_map(|p| p.split(" and "))
+        .flat_map(|p| p.split(" AND "))
+        .flat_map(|p| p.split(" And "))
+    {
+        let name = segment.trim().trim_start_matches('@');
+        if name.is_empty() {
+            continue;
+        }
+        let id = bare_choice(name, agents)?;
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// Agents the human explicitly rejected or excluded ("don't use Methos",
@@ -1378,18 +1492,111 @@ fn is_deferred_title_cue(cue: &str, before: &str, after: &str) -> bool {
     })
 }
 
+fn is_valid_title_cue(cue: &str, before: &str, after: &str) -> bool {
+    if is_deferred_title_cue(cue, before, after) {
+        return false;
+    }
+    if !matches!(cue, "title:" | "title ") {
+        return true;
+    }
+    let trimmed_before = before.trim_end();
+    let before_ok = trimmed_before.is_empty()
+        || trimmed_before.ends_with(|c: char| {
+            matches!(c, ',' | ';' | ':' | '(' | '[' | '-' | '–' | '—' | '\n' | '.' | '!' | '?')
+        })
+        || trimmed_before
+            .split_whitespace()
+            .next_back()
+            .map(|w| w.trim_matches(['(', ')', '"', '\'', '“', '”', ':', ',']))
+            .is_some_and(|w| {
+                matches!(
+                    w,
+                    "with" | "new" | "thread" | "conversation" | "chat" | "room"
+                )
+            });
+    if !before_ok {
+        return false;
+    }
+    let trimmed_after = after.trim_start();
+    if trimmed_after.is_empty() {
+        return false;
+    }
+    if cue == "title:" || super::language::quoted(trimmed_after).is_some() {
+        return true;
+    }
+    let first_word = trimmed_after
+        .split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
+        .next()
+        .unwrap_or_default()
+        .replace('’', "'")
+        .to_ascii_lowercase();
+    !first_word.is_empty()
+        && !matches!(
+            first_word.as_str(),
+            "it" | "to"
+                | "of"
+                | "is"
+                | "was"
+                | "are"
+                | "were"
+                | "be"
+                | "should"
+                | "will"
+                | "would"
+                | "can"
+                | "could"
+                | "must"
+                | "may"
+                | "might"
+                | "needs"
+                | "has"
+                | "have"
+                | "does"
+                | "do"
+                | "in"
+                | "on"
+                | "for"
+                | "from"
+                | "at"
+                | "by"
+                | "with"
+                | "as"
+                | "later"
+                | "soon"
+                | "yet"
+                | "first"
+                | "bar"
+                | "case"
+                | "text"
+                | "field"
+                | "label"
+                | "bug"
+                | "issue"
+                | "error"
+                | "change"
+                | "changes"
+                | "update"
+                | "and"
+                | "or"
+                | "but"
+                | "then"
+                | "that"
+                | "which"
+        )
+}
+
 fn find_title_cue(text: &str, existing_only: Option<bool>) -> Option<&str> {
     // ASCII lowercasing keeps byte offsets, so the title is cut from the text as typed.
     let lower = text.to_ascii_lowercase();
     let mut matches = Vec::new();
     for cue in TITLE_CUES {
-        let always_new = matches!(*cue, "call it " | "name it " | "title it ");
+        let always_new = matches!(*cue, "call it " | "name it " | "title it " | "new title ");
         for (at, _) in lower.match_indices(cue) {
             if lower[..at].ends_with(|c: char| c.is_alphanumeric()) {
                 continue;
             }
             let after = &text[at + cue.len()..];
-            if is_deferred_title_cue(cue, &lower[..at], after) {
+            if !is_valid_title_cue(cue, &lower[..at], after) {
                 continue;
             }
             let existing = !always_new && is_existing_thread_prefix(&lower[..at]);
@@ -1449,7 +1656,7 @@ fn title_value_spans(text: &str, projects: &[Named], quoted_only: bool) -> Vec<(
             }
             let val_start = at + cue.len();
             let rest = &text[val_start..];
-            if is_deferred_title_cue(cue, &lower[..at], rest) {
+            if !is_valid_title_cue(cue, &lower[..at], rest) {
                 continue;
             }
             let trimmed = rest.trim_start();
@@ -2716,5 +2923,70 @@ mod tests {
                 excluded_new_thread: false,
             }
         );
+
+        // Explicit `title <Name>` / `title: <Name>` with trailing brief sentence keeps the explicit title
+        // without false-matching ordinary noun phrases like "the title bar" or "the title of the form".
+        assert_eq!(
+            new_title_in(
+                "Start a new thread with Methos in slice, title Login polish. I want a remember-me checkbox on the sign-in form.",
+                &projects,
+            ),
+            Some("Login polish".into()),
+        );
+        assert_eq!(
+            new_title_in(
+                "Start a new thread with Methos in slice, title: Login polish. I want a remember-me checkbox on the sign-in form.",
+                &projects,
+            ),
+            Some("Login polish".into()),
+        );
+        assert_eq!(
+            new_title_in(
+                "Start a new thread with Methos in slice with title Login polish. Check the sign-in form.",
+                &projects,
+            ),
+            Some("Login polish".into()),
+        );
+        assert_eq!(
+            new_title_in("Fix the title bar in slice with Methos.", &projects),
+            None,
+        );
+        assert_eq!(
+            new_title_in("What about the title of the sign-in form in slice?", &projects),
+            None,
+        );
+        assert_eq!(
+            new_title_in("Fix the title: Login polish wraps on mobile in slice with Methos.", &projects),
+            None,
+        );
+        let stripped_title_proj = strip_title_spans(
+            "Start a new thread with Methos in slice, title hem. Check the sign-in form.",
+            &projects,
+        );
+        assert_eq!(
+            project_pick(&stripped_title_proj, &projects).as_deref(),
+            Some("w1"),
+            "{stripped_title_proj}"
+        );
+
+        // Casual worker corrections work only in bare follow-up mode, never on bare=false initial coding prompts.
+        let agents_with_null = vec![
+            Named { id: "jigga".into(), name: "Opussy".into() },
+            Named { id: "mythos".into(), name: "Methos".into() },
+            Named { id: "null".into(), name: "Null".into() },
+        ];
+        assert_eq!(
+            named_workers("actually, make that Methos", &agents_with_null, true),
+            vec!["mythos"]
+        );
+        assert_eq!(
+            named_workers("wait, make it Opussy and Methos", &agents_with_null, true),
+            vec!["jigga", "mythos"]
+        );
+        assert_eq!(
+            named_workers("actually, Methos instead", &agents_with_null, true),
+            vec!["mythos"]
+        );
+        assert!(named_workers("make it null in slice", &agents_with_null, false).is_empty());
     }
 }

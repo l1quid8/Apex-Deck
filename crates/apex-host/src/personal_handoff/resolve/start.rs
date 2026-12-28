@@ -101,7 +101,7 @@ impl crate::Host {
                 return Ok(false);
             }
             let at = now();
-            if confirming && (waiting || self.assistant_tasks.alfred_jobs(a, at, &[]).iter().any(|j| j.needs_you)) {
+            if confirming && (waiting || self.assistant_tasks.has_pending_decision(a)) {
                 let held = &mut a.pending_handoffs[0];
                 let plan = held.plan.as_deref().ok_or("The plan changed.")?;
                 let words = format!("I haven’t started this yet. Please check the other work that needs you first. Then ask me “what needs approval?” or tell me which agent to use.\n\n{plan}?");
@@ -139,11 +139,19 @@ impl crate::Host {
             .checked_add(1)
             .ok_or("The request changed.")?;
         draft.updated_at_ms = at;
-        let Settled::Wait(next, question) =
+        let Settled::Wait(mut next, question) =
             self.settle_handoff(&current, &self.handoff_choices(&current)?, draft)
         else {
             return Ok(false);
         };
+        let access_block = next
+            .project
+            .as_ref()
+            .and_then(|project| crate::alfred::projects::may_work_in(&current, project).err());
+        if access_block.is_some() {
+            next.plan = None;
+            next.confirm_required = true;
+        }
         self.change_assistant(&before.id, |a| {
             if a.revision != current.revision
                 || self
@@ -154,7 +162,9 @@ impl crate::Host {
             {
                 return Ok(false);
             }
-            let words = if next.ready_for_consent() {
+            let words = if let Some(why) = &access_block {
+                format!("I kept your request, but I can’t start it yet: {why} Update my access in Settings first, or tell me to drop it.")
+            } else if next.ready_for_consent() {
                 format!("I kept your request. You can change the plan or try again.\n\n{question}")
             } else {
                 question

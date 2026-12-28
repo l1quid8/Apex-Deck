@@ -471,6 +471,41 @@ impl crate::host::Host {
             .filter(crate::assistant_service::task_worker_eligible).collect())
     }
 
+    /// True when `thread_id` belongs to the exact project `(workspace_id, host_id, project_cwd)`:
+    /// either its folder is the project's canonical folder, or it is a verified,
+    /// non-deleted, non-archived execution room owned by that exact project
+    /// (for example, an isolated task worktree).
+    pub(crate) fn room_in_project(
+        &self,
+        thread_id: &str,
+        room_cwd: Option<&str>,
+        workspace_id: &str,
+        host_id: &str,
+        project_cwd: &str,
+    ) -> bool {
+        if room_cwd.is_some_and(|cwd| same_project_path(cwd, project_cwd)) {
+            return true;
+        }
+        let local_host = self.local_host_id().ok();
+        self.assistant_tasks
+            .for_execution_room(thread_id, room_cwd, |task| {
+                let same_host = task.owner.host_id == host_id
+                    || local_host.as_deref().is_some_and(|local| {
+                        (task.owner.host_id == "local" || task.owner.host_id == local)
+                            && (host_id == "local" || host_id == local)
+                    });
+                !crate::assistant_tasks::is_deleted(task)
+                    && task
+                        .result_data
+                        .as_ref()
+                        .is_none_or(|d| d["archivedAtMs"].is_null())
+                    && task.owner.workspace_id == workspace_id
+                    && same_host
+                    && same_project_path(&task.owner.cwd, project_cwd)
+            })
+            .unwrap_or(false)
+    }
+
     /// Resolve only host-saved workers, in the user's selected order. Profile
     /// library order must never silently choose another lead.
     pub(crate) fn selected_handoff_profiles(&self, destination: &TaskDestination, owner: &TaskOwner) -> Result<Vec<apex_core::ParticipantConfig>, String> {
@@ -491,7 +526,7 @@ impl crate::host::Host {
                 return Err("The destination chat is in Trash or archived.".into());
             }
             let room = self.store().room(id)?.ok_or("The destination chat is unavailable.")?;
-            if !room.cwd.as_deref().is_some_and(|cwd| same_project_path(cwd, &owner.cwd)) {
+            if !self.room_in_project(id, room.cwd.as_deref(), &owner.workspace_id, &owner.host_id, &owner.cwd) {
                 return Err("Handoff destination is outside the assigned project.".into());
             }
             room.snapshot.participants

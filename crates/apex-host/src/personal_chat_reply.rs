@@ -472,7 +472,7 @@ impl Host {
             } else {
                 let allowed = chat_actions(a, at);
                 if !presented(a).is_some_and(|s| s.starts_with("reviewed:"))
-                    && self.assistant_tasks.alfred_jobs(a, at, &[]).iter().any(|j| j.needs_you)
+                    && self.assistant_tasks.has_pending_decision(a)
                 {
                     return Err("Another question is waiting. Ask me to review this request first.".into());
                 }

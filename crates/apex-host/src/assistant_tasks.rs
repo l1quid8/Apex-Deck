@@ -482,6 +482,29 @@ impl AssistantTasks {
         jobs
     }
 
+    /// True when an active delegated task for `assistant` is waiting on an
+    /// approval, clarification, or answer (`NeedsYou`, `Proposed`, or
+    /// `NeedsClarification`). Completed (`ReadyForReview`), failed, and
+    /// interrupted jobs appear on Home for review, but they do not have an
+    /// open chat question that a plain "yes" could mistakenly answer.
+    pub(crate) fn has_pending_decision(&self, assistant: &crate::personal::PersonalAssistant) -> bool {
+        let document = self.inner.document.lock().unwrap();
+        document.tasks.values().any(|t| {
+            !is_deleted(t)
+                && t.result_data.as_ref().is_none_or(|data| data["archivedAtMs"].is_null())
+                && t.lineage.as_ref().is_some_and(|l| {
+                    l.assistant.assistant_id == assistant.id && l.assistant.host_id == assistant.host_id
+                })
+                && t.announcement_gate
+                    .as_ref()
+                    .is_none_or(|gate| gate.released_at_ms.is_some())
+                && matches!(
+                    t.status,
+                    TaskStatus::NeedsYou | TaskStatus::Proposed | TaskStatus::NeedsClarification
+                )
+        })
+    }
+
     pub fn list(&self, workspace_id: Option<&str>) -> Result<Vec<AssistantTask>, TaskError> {
         let document = self.inner.document.lock().unwrap();
         Ok(document

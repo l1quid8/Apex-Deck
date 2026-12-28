@@ -4357,3 +4357,300 @@ async fn affirming_rename_and_clause_bounded_source_attributions_preserve_intent
     let _ = say(&f2, &fake2, "src-period-2", "Check Negron's notes too.").await;
     assert!(f2.get().pending_handoffs[0].clarification.is_none());
 }
+
+async fn setup_scripted_two_project_git_fixture() -> (Fixture, Arc<Fake>, crate::personal_workspace::ProjectRef, crate::personal_workspace::ProjectRef) {
+    let f = Fixture::new();
+    let slice = phone_agents(&f);
+    let hem = second_project(&f);
+    let mut session = f.host.store().session().unwrap().unwrap();
+    session["profiles"][0]["backend"] = serde_json::json!({"kind":"scripted","lines":["Opussy finished the job."]});
+    session["profiles"][1]["backend"] = serde_json::json!({"kind":"scripted","lines":["Methos finished the job."]});
+    f.host.store().save_session(&session).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["-c", "user.name=QA", "-c", "user.email=qa@example.invalid", "commit", "-q", "--allow-empty", "-m", "start"][..],
+    ] {
+        assert!(std::process::Command::new("git").args(args).current_dir(&slice.cwd).status().unwrap().success());
+    }
+    (f, Fake::new(true), slice, hem)
+}
+
+async fn wait_tasks_settled(f: &Fixture, fake: &Arc<Fake>) {
+    use crate::assistant_tasks::TaskStatus as S;
+    for _ in 0..600 {
+        if !f.host.assistant_tasks.list(None).unwrap().iter().any(|t| matches!(t.status, S::Queued | S::Running | S::Applying)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    f.host.change_assistant(&f.id, |a| { a.budget.daily_limit_micros = None; a.budget.unknown_cost_ok = true; Ok(()) }).unwrap();
+    f.host.reconcile_delegation_results().unwrap();
+    f.drain(&fake.tools()).await;
+}
+
+async fn open_scripted_login_polish(f: &Fixture, fake: &Arc<Fake>, first: &str, mode: TaskMode) -> String {
+    alfred_says(fake, serde_json::json!({"reply":"Sure. Which project is it for?"}));
+    assert_eq!(say(f, fake, "open-1", first).await, "Which project: slice or hem?");
+    assert_eq!(say(f, fake, "open-2", "slice").await, "What should I call the new thread?");
+    let who = say(f, fake, "open-3", "Login polish").await;
+    assert!(who.starts_with("Who should take it") && who.contains("Methos"), "{who}");
+    let plan = say(f, fake, "open-4", "Methos").await;
+    assert!(plan.contains("Login polish") && plan.contains("Methos") && plan.contains("slice") && plan.ends_with('?'), "{plan}");
+    let start = say(f, fake, "open-5", "yes").await;
+    assert!(start.contains("Login polish") && start.contains("Methos"), "{start}");
+    wait_tasks_settled(f, fake).await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].mode, mode);
+    assert_eq!(tasks[0].workers, ["mythos"]);
+    assert_eq!(tasks[0].workspace_id, "w1");
+    assert_eq!(tasks[0].attempts.len(), 1);
+    tasks[0].execution_thread_id.clone().expect("opened execution thread")
+}
+
+#[tokio::test]
+async fn core_a2_existing_isolated_thread_is_addressable_and_preserves_security_boundaries() {
+    let (f, fake, _slice, hem) = setup_scripted_two_project_git_fixture().await;
+    let thread = open_scripted_login_polish(&f, &fake, "Can we start a new thread?", TaskMode::Isolated).await;
+
+    // Security boundary: direct manage/file lookup must still refuse isolated task worktrees,
+    // and cross-project or cross-host lookup must reject hem / remote host ids.
+    assert!(f.host.personal_room_target(&f.get(), &thread).is_err());
+    let saved_room = f.host.store().room(&thread).unwrap().unwrap();
+    assert!(!f.host.room_in_project(&thread, saved_room.cwd.as_deref(), &hem.workspace_id, &hem.host_id, &hem.cwd));
+    assert!(!f.host.room_in_project(&thread, saved_room.cwd.as_deref(), &_slice.workspace_id, "remote-other-host", &_slice.cwd));
+
+    // Handoff addressing by title settles directly to the isolated execution thread without re-asking project.
+    let brief = "In Login polish, have Methos add a remember-me checkbox to the sign-in form.";
+    let plan = say(&f, &fake, "a2-brief", brief).await;
+    assert!(plan.contains("Login polish") && plan.contains("Methos") && plan.contains("separate copy of slice") && plan.ends_with('?'), "{plan}");
+    let draft = f.get().pending_handoffs[0].clone();
+    assert_eq!(draft.missing, HandoffSlot::Confirm);
+    assert_eq!(draft.mode, TaskMode::Isolated);
+    assert_eq!(draft.project.as_ref().unwrap().workspace_id, "w1");
+    assert_eq!(draft.destination.as_ref().and_then(|d| d.thread_id.as_deref()), Some(thread.as_str()));
+    assert!(!draft.destination.as_ref().unwrap().new_thread);
+    assert_eq!(draft.original_request, brief);
+
+    let started = say(&f, &fake, "a2-yes", "yes").await;
+    assert!(started.contains("Login polish") && started.contains("Methos"), "{started}");
+    wait_tasks_settled(&f, &fake).await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 2);
+    let second = tasks.iter().find(|t| t.execution_thread_id.as_deref() != Some(thread.as_str())).unwrap();
+    let dest = second.destination.as_ref().unwrap();
+    assert_eq!(dest.thread_id.as_deref(), Some(thread.as_str()));
+    assert!(!dest.new_thread);
+    assert_eq!(second.workers, ["mythos"]);
+    assert_eq!(second.workspace_id, "w1");
+    assert_eq!(second.mode, TaskMode::Isolated);
+    assert_eq!(second.original_request, brief);
+    assert_eq!(second.attempts.len(), 1);
+    assert_eq!(second.attempts[0].recipients.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["mythos"]);
+}
+
+#[tokio::test]
+async fn core_d8_interpreter_followup_to_existing_isolated_thread_succeeds() {
+    let (f, fake, _slice, _hem) = setup_scripted_two_project_git_fixture().await;
+    let thread = open_scripted_login_polish(&f, &fake, "Can we start a new thread?", TaskMode::Isolated).await;
+
+    let brief = "great, now get Methos to add dark mode there too";
+    alfred_says(&fake, serde_json::json!({"reply":"Methos has started the dark mode work."}));
+    alfred_says(&fake, serde_json::json!({"intent":"handoff","workspaceId":"w1","threadId":thread,"workers":["mythos"]}));
+    let plan = say(&f, &fake, "d8-brief", brief).await;
+    assert!(plan.contains("Login polish") && plan.contains("Methos") && !plan.contains("has started"), "{plan}");
+    let draft = f.get().pending_handoffs[0].clone();
+    assert_eq!(draft.destination.as_ref().and_then(|d| d.thread_id.as_deref()), Some(thread.as_str()));
+    assert_eq!(draft.destination.as_ref().unwrap().workers, ["mythos"]);
+    assert_eq!(draft.project.as_ref().unwrap().workspace_id, "w1");
+    assert_eq!(draft.mode, TaskMode::Isolated);
+    assert_eq!(draft.original_request, brief);
+
+    let _ = say(&f, &fake, "d8-yes", "yes").await;
+    wait_tasks_settled(&f, &fake).await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 2);
+    let second = tasks.iter().find(|t| t.execution_thread_id.as_deref() != Some(thread.as_str())).unwrap();
+    assert_eq!(second.destination.as_ref().unwrap().thread_id.as_deref(), Some(thread.as_str()));
+    assert_eq!(second.workers, ["mythos"]);
+    assert_eq!(second.mode, TaskMode::Isolated);
+    assert_eq!(second.attempts.len(), 1);
+}
+
+#[tokio::test]
+async fn core_a3_and_a4_completed_ready_for_review_task_does_not_block_new_delegation() {
+    let (f, fake, slice, _hem) = setup_scripted_two_project_git_fixture().await;
+    let thread = open_scripted_login_polish(&f, &fake, "Can we start a new thread? Read-only, no file changes.", TaskMode::ReadOnly).await;
+    assert_eq!(f.host.assistant_tasks.list(None).unwrap()[0].status, crate::assistant_tasks::TaskStatus::ReadyForReview);
+
+    // A3: direct handoff verb to existing read-only thread while Task 1 is ReadyForReview.
+    let brief_a3 = "In Login polish, have Methos check the sign-in form for accessibility problems. No file changes.";
+    let plan_a3 = say(&f, &fake, "a3-brief", brief_a3).await;
+    assert!(plan_a3.contains("Login polish") && plan_a3.contains("Methos") && plan_a3.contains("read-only"), "{plan_a3}");
+    let start_a3 = say(&f, &fake, "a3-yes", "yes").await;
+    assert!(!start_a3.contains("other work that needs you"), "{start_a3}");
+    wait_tasks_settled(&f, &fake).await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 2);
+    let second = tasks.iter().find(|t| t.original_request == brief_a3).unwrap();
+    assert_eq!(second.destination.as_ref().unwrap().thread_id.as_deref(), Some(thread.as_str()));
+    assert_eq!(second.workers, ["mythos"]);
+    assert_eq!(second.mode, TaskMode::ReadOnly);
+    assert_eq!(second.attempts.len(), 1);
+
+    // A4: non-verb brief with model proposal + interpreter while prior tasks are ReadyForReview.
+    let brief_a4 = "For Login polish: check the sign-in form for keyboard traps. No file changes.";
+    alfred_says(&fake, serde_json::json!({
+        "reply": "Sending that to Methos in Login polish.",
+        "delegations": [{"project": slice, "brief": brief_a4, "destination": {"threadId": thread, "workers": ["mythos"], "newThread": false}, "mode": "read_only"}]
+    }));
+    alfred_says(&fake, serde_json::json!({"intent":"handoff","workspaceId":"w1","threadId":thread,"workers":["mythos"],"readOnly":true}));
+    let plan_a4 = say(&f, &fake, "a4-brief", brief_a4).await;
+    assert!(plan_a4.contains("Login polish") && plan_a4.contains("Methos") && plan_a4.contains("read-only"), "{plan_a4}");
+    let start_a4 = say(&f, &fake, "a4-yes", "yes").await;
+    assert!(!start_a4.contains("other work that needs you"), "{start_a4}");
+    wait_tasks_settled(&f, &fake).await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 3);
+    let third = tasks.iter().find(|t| t.original_request == brief_a4).unwrap();
+    assert_eq!(third.destination.as_ref().unwrap().thread_id.as_deref(), Some(thread.as_str()));
+    assert_eq!(third.workers, ["mythos"]);
+    assert_eq!(third.mode, TaskMode::ReadOnly);
+    assert_eq!(third.attempts.len(), 1);
+}
+
+#[tokio::test]
+async fn core_b8_explicit_title_with_following_brief_keeps_explicit_title() {
+    let (f, fake, _slice, _hem) = setup_scripted_two_project_git_fixture().await;
+    let words = "Start a new thread with Methos in slice, title Login polish. I want a remember-me checkbox on the sign-in form.";
+    alfred_says(&fake, serde_json::json!({"reply":"Sure, starting that now."}));
+    let plan = say(&f, &fake, "b8-req", words).await;
+    assert!(plan.contains("Login polish") && !plan.contains("The sign-in form") && plan.ends_with('?'), "{plan}");
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    let draft = f.get().pending_handoffs[0].clone();
+    assert_eq!(draft.missing, HandoffSlot::Confirm);
+    assert_eq!(draft.project.as_ref().unwrap().workspace_id, "w1");
+    assert_eq!(draft.original_request, words);
+    let dest = draft.destination.unwrap();
+    assert!(dest.new_thread);
+    assert_eq!(dest.workers, ["mythos"]);
+    assert_eq!(dest.new_thread_title.as_deref(), Some("Login polish"));
+
+    let _ = say(&f, &fake, "b8-yes", "yes").await;
+    wait_tasks_settled(&f, &fake).await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].workers, ["mythos"]);
+    assert_eq!(tasks[0].workspace_id, "w1");
+    assert_eq!(tasks[0].mode, TaskMode::Isolated);
+    assert_eq!(tasks[0].new_thread_title().as_deref(), Some("Login polish"));
+    assert_eq!(tasks[0].original_request, words);
+    assert_eq!(tasks[0].attempts.len(), 1);
+}
+
+#[tokio::test]
+async fn core_c1_read_only_assistant_refuses_without_looping_and_honors_decline() {
+    let (f, fake, _slice, _hem) = setup_scripted_two_project_git_fixture().await;
+    f.host.change_assistant(&f.id, |a| {
+        a.profile.as_mut().unwrap().access = apex_core::Access::Read;
+        Ok(())
+    }).unwrap();
+    let build = "Have Methos add a remember-me checkbox to the sign-in form in a new thread called Login polish in slice.";
+    let offered = say(&f, &fake, "c1-1", build).await;
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    assert!(offered.to_lowercase().contains("read"), "{offered}");
+    let d1 = f.get().pending_handoffs[0].clone();
+    assert_eq!(d1.brief, build);
+    assert_eq!(d1.project.as_ref().unwrap().workspace_id, "w1");
+    assert_eq!(d1.destination.as_ref().unwrap().workers, ["mythos"]);
+    assert_eq!(d1.destination.as_ref().unwrap().new_thread_title.as_deref(), Some("Login polish"));
+
+    let before_yes = f.get().counters.message;
+    let after_yes = say(&f, &fake, "c1-2", "yes").await;
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    let turn2_lines: Vec<String> = f.get().messages.iter()
+        .skip(f.get().messages.len().saturating_sub((f.get().counters.message - before_yes) as usize))
+        .filter(|m| m.role != "human")
+        .map(|m| m.text.clone())
+        .collect();
+    assert!(turn2_lines.iter().any(|l| l.to_lowercase().contains("read")), "{turn2_lines:?}");
+    assert!(!turn2_lines.iter().any(|l| l.contains(&offered)), "looped dead offer: {turn2_lines:?}");
+    assert!(!after_yes.contains(&offered), "{after_yes}");
+
+    // Another "yes" while Read-only is still on must not loop back to `offered`.
+    let repeat_yes = say(&f, &fake, "c1-2b", "yes").await;
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    assert!(repeat_yes != offered && !repeat_yes.contains(&offered), "{repeat_yes}");
+
+    // Even if a model emits a handoffUpdate while Read-only is active, it must not loop back to `offered`.
+    let d_now = f.get().pending_handoffs[0].clone();
+    alfred_says(&fake, serde_json::json!({
+        "reply": "Switching to read-only.",
+        "handoffUpdate": {"draftId": d_now.id, "revision": d_now.revision, "readOnly": true}
+    }));
+    let model_update_reply = say(&f, &fake, "c1-2c", "can we still run it read-only?").await;
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    assert!(model_update_reply != offered && !model_update_reply.contains(&offered), "{model_update_reply}");
+
+    // Declining ("no, I want him to actually build it") closes cleanly without repeating the question.
+    let declined = say(&f, &fake, "c1-3", "no, I want him to actually build it").await;
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    assert!(declined != offered && !declined.contains(&offered), "{declined}");
+    assert!(!declined.contains("Which project") && !declined.contains("Who should take"), "{declined}");
+    assert!(f.get().pending_handoffs.is_empty());
+}
+
+#[tokio::test]
+async fn core_d3_casual_correction_preserves_draft_even_when_model_only_chats() {
+    let (f, fake, _slice, _hem) = setup_scripted_two_project_git_fixture().await;
+    let start = "Can we start a new thread?";
+    let _ = say(&f, &fake, "d3-1", start).await;
+    let _ = say(&f, &fake, "d3-2", "slice").await;
+    let _ = say(&f, &fake, "d3-3", "Login polish").await;
+    let old = say(&f, &fake, "d3-4", "Opussy").await;
+    assert!(old.contains("Opussy") && old.contains("Login polish"), "{old}");
+
+    // Direct casual correction when model would only chat without handoffUpdate/keepRequest.
+    alfred_says(&fake, serde_json::json!({"reply":"Sure, Methos it is."}));
+    let updated = say(&f, &fake, "d3-5", "actually, make that Methos").await;
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    assert_ne!(updated, old);
+    assert!(updated.contains("Methos") && updated.contains("Login polish") && updated.ends_with('?'), "{updated}");
+    let d5 = f.get().pending_handoffs[0].clone();
+    assert_eq!(d5.destination.as_ref().unwrap().workers, ["mythos"]);
+    assert_eq!(d5.brief, start);
+    assert_eq!(d5.project.as_ref().unwrap().workspace_id, "w1");
+
+    // Even when a longer correction falls through to a chat-only model without keepRequest,
+    // the open Confirm draft must never be silently dropped or contradicted by model prose.
+    fake.replies.lock().unwrap().clear();
+    alfred_says(&fake, serde_json::json!({"reply":"Sure, changed that for you."}));
+    let fallback = say(&f, &fake, "d3-5b", "actually, should we think about switching Opussy back?").await;
+    assert_eq!(f.get().pending_handoffs.len(), 1, "draft dropped on chat-only model reply: {fallback}");
+    assert!(!fallback.contains("changed that for you"), "{fallback}");
+
+    let renamed = say(&f, &fake, "d3-6", "no wait, call it Sign-in polish").await;
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    assert!(renamed.contains("Sign-in polish") && renamed.contains("Methos") && renamed.ends_with('?'), "{renamed}");
+    assert_eq!(f.get().pending_handoffs[0].brief, start);
+
+    let _ = say(&f, &fake, "d3-7", "yes").await;
+    wait_tasks_settled(&f, &fake).await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].workers, ["mythos"]);
+    assert_eq!(tasks[0].new_thread_title().as_deref(), Some("Sign-in polish"));
+    assert_eq!(tasks[0].workspace_id, "w1");
+    assert_eq!(tasks[0].mode, TaskMode::Isolated);
+    assert_eq!(tasks[0].attempts.len(), 1);
+    assert_eq!(tasks[0].attempts[0].recipients.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["mythos"]);
+
+    // Verify a pure side question starting with "actually," is not swallowed during an open draft.
+    let (f2, fake2, _, _) = setup_scripted_two_project_git_fixture().await;
+    let _ = say(&f2, &fake2, "side-1", start).await;
+    alfred_says(&fake2, serde_json::json!({"reply":"It’s 9:40 in the evening in Tokyo."}));
+    let tokyo = say(&f2, &fake2, "side-2", "actually, what time is it in Tokyo right now?").await;
+    assert!(tokyo.contains("9:40"), "{tokyo}");
+    assert_eq!(f2.get().pending_handoffs.len(), 1);
+    assert_eq!(f2.get().pending_handoffs[0].missing, HandoffSlot::Project);
+}
