@@ -1271,7 +1271,15 @@ impl crate::Host {
             return Ok(false);
         } else {None};
         let Some(reply)=reply else{return Ok(false)};
-        self.change_assistant(&assistant.id,|a|{let Some(saved)=a.events.iter_mut().find(|e|e.id==event.id&&e.state==EventState::Processing)else{return Ok(())};saved.state=EventState::Done;if !reply.is_empty(){a.post("assistant","chat",reply.clone(),None,Some(event.id.clone()),crate::personal::now());}Ok(())})?;Ok(true)
+        self.change_assistant(&assistant.id,|a|{
+            if let Some(markers)=a.extra.get_mut("handoffConfirmEvents").and_then(|v|v.as_object_mut()) {
+                markers.remove(&event.id);
+            }
+            let Some(saved)=a.events.iter_mut().find(|e|e.id==event.id&&e.state==EventState::Processing)else{return Ok(())};
+            saved.state=EventState::Done;
+            if !reply.is_empty(){a.post("assistant","chat",reply.clone(),None,Some(event.id.clone()),crate::personal::now());}
+            Ok(())
+        })?;Ok(true)
     }
 
     /// Outside evidence cannot choose a handoff's payload or destination. Keep
@@ -1389,24 +1397,109 @@ impl crate::Host {
         Ok(HandoffOptions{projects,threads,workers})
     }
 
+    fn settle_confirm_receipt(
+        self: &std::sync::Arc<Self>,
+        input: &HandoffSelectInput,
+        receipt_key: &str,
+        mut receipt: HandoffSelectReceipt,
+    ) -> Result<HandoffSelectReceipt, String> {
+        if input.selection == HandoffSelection::Cancel || receipt.task_id.is_some() {
+            receipt.duplicate = true;
+            return Ok(receipt);
+        }
+        let Some(ready) = receipt.draft.as_ref() else {
+            return Err("That handoff didn’t start any work. Check the latest plan and confirm again.".into());
+        };
+        match self.settle_pending_handoff_confirm(&input.assistant_id, ready)? {
+            Some(task) => {
+                let finalized = HandoffSelectReceipt {
+                    draft: None,
+                    task_id: Some(task.id),
+                    task_revision: Some(task.revision),
+                    duplicate: false,
+                };
+                self.change_assistant(&input.assistant_id, |a| {
+                    let records = a.extra.entry("handoffSelectReceipts").or_insert_with(|| serde_json::json!({}));
+                    records
+                        .as_object_mut()
+                        .ok_or("Invalid selection receipts.")?
+                        .insert(receipt_key.to_owned(), serde_json::json!([input, finalized]));
+                    Ok(())
+                })?;
+                Ok(HandoffSelectReceipt {
+                    duplicate: true,
+                    ..finalized
+                })
+            }
+            None => {
+                let rejected = HandoffSelectReceipt {
+                    draft: None,
+                    task_id: None,
+                    task_revision: None,
+                    duplicate: false,
+                };
+                let finalized = self.change_assistant(&input.assistant_id, |a| {
+                    let settled_without_task = a
+                        .events
+                        .iter()
+                        .find(|e| e.id == ready.source_event_id)
+                        .is_none_or(|e| {
+                            !matches!(
+                                e.state,
+                                crate::personal::EventState::Received
+                                    | crate::personal::EventState::Processing
+                            ) || self.reply_is_stopped(a, &ready.source_event_id)
+                        });
+                    let records = a.extra.entry("handoffSelectReceipts").or_insert_with(|| serde_json::json!({}));
+                    let map = records.as_object_mut().ok_or("Invalid selection receipts.")?;
+                    if let Some(existing) = map.get(receipt_key).cloned() {
+                        if let Ok((previous, mut existing_receipt)) =
+                            serde_json::from_value::<(HandoffSelectInput, HandoffSelectReceipt)>(existing)
+                        {
+                            if previous == *input && existing_receipt.task_id.is_some() {
+                                existing_receipt.duplicate = true;
+                                return Ok(Some(existing_receipt));
+                            }
+                        }
+                    }
+                    if settled_without_task {
+                        map.insert(receipt_key.to_owned(), serde_json::json!([input, rejected]));
+                    }
+                    Ok(None)
+                })?;
+                if let Some(existing) = finalized {
+                    return Ok(existing);
+                }
+                Err("That handoff didn’t start any work. Check the latest plan and confirm again.".into())
+            }
+        }
+    }
+
     pub(crate) fn personal_handoff_select_impl(self:&std::sync::Arc<Self>, input: HandoffSelectInput) -> Result<HandoffSelectReceipt, String> {
         if input.request_id.trim().is_empty() || input.request_id.len()>128 {return Err("A bounded selection request id is required.".into())}
         let receipt_key=format!("handoff-select:{}",input.request_id);
         let snapshot=self.personal_get(&input.assistant_id)?;
         if matches!(input.selection,HandoffSelection::Confirm|HandoffSelection::Cancel) {
             if let Some(saved)=snapshot.extra.get("handoffSelectReceipts").and_then(|r|r.get(&receipt_key)).cloned() {
-                let (previous,mut receipt):(HandoffSelectInput,HandoffSelectReceipt)=serde_json::from_value(saved).map_err(|e|e.to_string())?;
+                let (previous,receipt):(HandoffSelectInput,HandoffSelectReceipt)=serde_json::from_value(saved).map_err(|e|e.to_string())?;
                 if previous!=input {return Err("Selection request id belongs to a different selection.".into())}
-                receipt.duplicate=true;return Ok(receipt);
+                return self.settle_confirm_receipt(&input,&receipt_key,receipt);
             }
-            let task_id=self.personal_handoff_tap(&input.assistant_id,&input.draft_id,input.expected_draft_revision,input.selection==HandoffSelection::Confirm)?;
-            let task=match &task_id {Some(id)=>self.assistant_tasks.get(id).map_err(|e|e.to_string())?,None=>None};
-            let receipt=HandoffSelectReceipt{draft:None,task_id:task.as_ref().map(|t|t.id.clone()),task_revision:task.as_ref().map(|t|t.revision),duplicate:false};
-            self.change_assistant(&input.assistant_id,|a|{
-                let records=a.extra.entry("handoffSelectReceipts").or_insert_with(||serde_json::json!({}));
-                records.as_object_mut().ok_or("Invalid selection receipts.")?.insert(receipt_key.clone(),serde_json::json!([input,receipt]));Ok(())
-            })?;
-            return Ok(receipt);
+            match self.personal_handoff_tap_with_receipt(&input.assistant_id,&input.draft_id,input.expected_draft_revision,input.selection==HandoffSelection::Confirm,Some((&receipt_key,&input)))? {
+                resolve::TapOutcome::AlreadyRecorded(receipt) => return self.settle_confirm_receipt(&input,&receipt_key,receipt),
+                resolve::TapOutcome::Cancelled => {
+                    return Ok(HandoffSelectReceipt{draft:None,task_id:None,task_revision:None,duplicate:false});
+                }
+                resolve::TapOutcome::Started(task_id) => {
+                    let task=self.assistant_tasks.get(&task_id).map_err(|e|e.to_string())?;
+                    let receipt=HandoffSelectReceipt{draft:None,task_id:task.as_ref().map(|t|t.id.clone()),task_revision:task.as_ref().map(|t|t.revision),duplicate:false};
+                    self.change_assistant(&input.assistant_id,|a|{
+                        let records=a.extra.entry("handoffSelectReceipts").or_insert_with(||serde_json::json!({}));
+                        records.as_object_mut().ok_or("Invalid selection receipts.")?.insert(receipt_key.clone(),serde_json::json!([input,receipt]));Ok(())
+                    })?;
+                    return Ok(receipt);
+                }
+            }
         }
         let existing=snapshot.extra.get("handoffSelectReceipts").and_then(|r|r.get(&receipt_key)).cloned();
         let mut receipt=if let Some(saved)=existing {
@@ -1635,6 +1728,7 @@ impl crate::Host {
 
 #[cfg(test)]
 mod host_integration_tests {
+    mod confirm_recovery_tests;
     mod paired_controls;
     use super::*;
     use crate::assistant_tasks::{AssistantLineage, HandoffPreparation, TaskMode, TaskStatus};

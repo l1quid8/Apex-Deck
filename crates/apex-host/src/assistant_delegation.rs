@@ -1032,13 +1032,53 @@ impl crate::host::Host {
         let response = self.change_personal(|assistants| {
             let current = assistants.iter().find(|a| a.id == input.assistant_id && a.host_id == reference.host_id).ok_or("Assistant is unavailable.")?;
             let source = current.events.iter().find(|e| e.id == input.source_event_id).ok_or("Source event is no longer available.")?;
+            // A concurrent delegation or restart recovery may have saved this
+            // receipt (and even published and bumped `assistant.revision`)
+            // while context loaded with a different `readAt` timestamp in
+            // `delegationContext`. Recheck under the shared admission lock
+            // before enforcing `expected_revision`.
+            if let Some((saved, task)) = self
+                .assistant_tasks
+                .handoff_for_request(&plan.preparation.request_id)
+                .map_err(|e| e.to_string())?
+            {
+                if saved.lineage != plan.preparation.lineage
+                    || saved.brief != plan.preparation.brief
+                    || saved.destination != plan.preparation.destination
+                    || saved.mode != plan.preparation.mode
+                    || saved.review_criteria != plan.preparation.review_criteria
+                {
+                    return Err("Delegation ID already belongs to a different proposal.".into());
+                }
+                if preparation.as_ref().is_some_and(|(owner, revision)| {
+                    owner != &saved.owner || *revision != saved.revision
+                }) {
+                    return Err(
+                        "Delegation retry cannot replace its captured preparation owner or revision."
+                            .into(),
+                    );
+                }
+                if force_proposal
+                    && task
+                        .result_data
+                        .as_ref()
+                        .is_some_and(|data| data["standingTrust"] == true)
+                {
+                    return Err("This delegation ID already belongs to executable standing-authority work. Use a new proposal ID.".into());
+                }
+                if let Some(expected) = &gate {
+                    if task.announcement_gate.as_ref().is_none_or(|existing| {
+                        existing.announcement_id != expected.announcement_id
+                            || existing.assistant_id != expected.assistant_id
+                            || existing.source_event_id != expected.source_event_id
+                    }) {
+                        return Err("Announcement source does not match the saved task.".into());
+                    }
+                }
+                return Ok(json!({ "task": task }));
+            }
             // Hold the personal pause/configuration lock through proposal save.
             plan_delegation_internal(current, &input, source, plan.owner.clone(), plan.preparation.revision, explicit_ui)?;
-            // A concurrent normal delegation may have saved this receipt while context loaded.
-            // Recheck while holding the shared admission lock before proposal-only preparation.
-            if force_proposal && self.assistant_tasks.handoff_for_request(&plan.preparation.request_id).map_err(|e|e.to_string())?.is_some_and(|(_, task)|task.result_data.as_ref().is_some_and(|data|data["standingTrust"]==true)) {
-                return Err("This delegation ID already belongs to executable standing-authority work. Use a new proposal ID.".into());
-            }
             let returned = input.source_event_id.as_str();
             let settled: &[&str] = match (returned_reply_cost, confirmation_event) {
                 (Some(0), Some(id)) if explicit_ui

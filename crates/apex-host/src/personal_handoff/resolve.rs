@@ -12,6 +12,8 @@ mod refine;
 mod initial;
 pub(crate) use initial::InitialHandoff;
 mod start;
+#[cfg(test)]
+pub(super) use start::ConsumeChatHandoff;
 use super::{
     ClarificationThread, HandoffClarification, HandoffConstraints, HandoffSlot, PendingHandoff,
 };
@@ -1505,16 +1507,44 @@ impl crate::Host {
         let (Some(project), Some(destination)) = (draft.project.clone(), draft.destination.clone()) else { return Err("That handoff isn't ready yet.".into()) };
         let sentence = Self::handoff_plan(choices, &draft, true);
         let confirming = original.missing == HandoffSlot::Confirm && draft.revision == original.revision;
-        if !self.consume_chat_handoff(assistant, &original, event_id, confirming)? {
-            return Ok(String::new());
+        let prep = match self.prepare_resolved_personal_handoff(
+            &assistant.id,
+            &draft.source_event_id,
+            draft.brief.clone(),
+            project,
+            destination,
+            draft.mode,
+            sentence,
+        ) {
+            Ok(prep) => prep,
+            Err(why) => return Ok(format!("I couldn't start it: {why}")),
+        };
+        match self.consume_and_stage_chat_handoff(assistant, &original, event_id, confirming, &prep)? {
+            start::ConsumeChatHandoff::Skipped | start::ConsumeChatHandoff::Held => return Ok(String::new()),
+            start::ConsumeChatHandoff::Staged => {}
         }
-        match self.commit_resolved_personal_handoff(&assistant.id, &draft.source_event_id, draft.brief.clone(), project, destination, draft.mode, sentence, Some(event_id)) {
+        let outcome = match prep {
+            crate::personal_worker::ResolvedHandoffPrep::AlreadyAdmitted(id) => Ok(id),
+            crate::personal_worker::ResolvedHandoffPrep::AlreadyPrepared { asked, request_id, saved } => {
+                self.finish_resolved_personal_handoff(&assistant.id, &draft.source_event_id, &request_id, &asked, Some(saved), Some(event_id))
+            }
+            crate::personal_worker::ResolvedHandoffPrep::Stage { asked, request_id, .. } => {
+                self.finish_resolved_personal_handoff(&assistant.id, &draft.source_event_id, &request_id, &asked, None, Some(event_id))
+            }
+        };
+        match outcome {
             Ok(_) => Ok(String::new()),
             Err(why) => {
-                if self.offer_rejected_handoff(assistant, draft, Some(event_id))? {
+                if self.offer_rejected_handoff(assistant, draft.clone(), Some(event_id))? {
                     return Ok(String::new());
                 }
-                Ok(format!("I couldn't start it: {why}"))
+                self.change_assistant(&assistant.id, |a| {
+                    if !self.reply_is_stopped(a, &draft.source_event_id) {
+                        a.post("assistant", "chat", format!("I couldn't start it: {why}"), None, Some(event_id.to_owned()), crate::personal::now());
+                    }
+                    Ok(())
+                })?;
+                Ok(String::new())
             }
         }
     }
@@ -1552,26 +1582,208 @@ impl crate::Host {
     }
 
     /// A tap on Start or Cancel from the app. Returns the started task id.
+    #[cfg(test)]
     pub(crate) fn personal_handoff_tap(self: &std::sync::Arc<Self>, assistant_id: &str, draft_id: &str, expected_revision: u64, start: bool) -> Result<Option<String>, String> {
-        let assistant = self.personal_get(assistant_id)?;
-        let draft = assistant.pending_handoffs.iter().find(|d| d.id == draft_id && d.assistant_id == assistant.id && d.host_id == assistant.host_id)
-            .cloned().ok_or("That handoff was cancelled or replaced.")?;
-        if draft.revision != expected_revision { return Err("That handoff changed. Look at the newest plan.".into()) }
-        if !start {
-            self.replace_handoff_draft(assistant_id, &draft, None)?;
-            return Ok(None);
+        match self.personal_handoff_tap_with_receipt(assistant_id, draft_id, expected_revision, start, None)? {
+            TapOutcome::Cancelled => Ok(None),
+            TapOutcome::Started(id) => Ok(Some(id)),
+            TapOutcome::AlreadyRecorded(_) => unreachable!("no receipt record supplied"),
         }
-        if !draft.ready_for_consent() { return Err("That handoff still needs an answer in the chat.".into()) }
+    }
+
+    /// Atomically consumes a tapped Start or Cancel alongside its durable
+    /// handoff preparation and selection receipt, so a crash between disk
+    /// writes can neither lose the approval nor misreport a retry as cancelled.
+    pub(crate) fn personal_handoff_tap_with_receipt(
+        self: &std::sync::Arc<Self>,
+        assistant_id: &str,
+        draft_id: &str,
+        expected_revision: u64,
+        start: bool,
+        receipt_record: Option<(&str, &super::HandoffSelectInput)>,
+    ) -> Result<TapOutcome, String> {
+        if !start {
+            return self.change_assistant(assistant_id, |a| {
+                if let Some((key, input)) = receipt_record {
+                    if let Some(saved) = a.extra.get("handoffSelectReceipts").and_then(|r| r.get(key)).cloned() {
+                        let (previous, receipt): (super::HandoffSelectInput, super::HandoffSelectReceipt) =
+                            serde_json::from_value(saved).map_err(|e| e.to_string())?;
+                        if previous != *input {
+                            return Err("Selection request id belongs to a different selection.".into());
+                        }
+                        return Ok(TapOutcome::AlreadyRecorded(receipt));
+                    }
+                }
+                let draft = a
+                    .pending_handoffs
+                    .iter()
+                    .find(|d| d.id == draft_id && d.assistant_id == a.id && d.host_id == a.host_id)
+                    .ok_or("That handoff was cancelled or replaced.")?;
+                if draft.revision != expected_revision {
+                    return Err("That handoff changed. Look at the newest plan.".into());
+                }
+                a.pending_handoffs.retain(|d| d.id != draft_id);
+                if let Some((key, input)) = receipt_record {
+                    let receipt = super::HandoffSelectReceipt {
+                        draft: None,
+                        task_id: None,
+                        task_revision: None,
+                        duplicate: false,
+                    };
+                    let records = a.extra.entry("handoffSelectReceipts").or_insert_with(|| serde_json::json!({}));
+                    records
+                        .as_object_mut()
+                        .ok_or("Invalid selection receipts.")?
+                        .insert(key.to_owned(), serde_json::json!([input, receipt]));
+                }
+                Ok(TapOutcome::Cancelled)
+            });
+        }
+        let assistant = self.personal_get(assistant_id)?;
+        let draft = assistant
+            .pending_handoffs
+            .iter()
+            .find(|d| d.id == draft_id && d.assistant_id == assistant.id && d.host_id == assistant.host_id)
+            .cloned()
+            .ok_or("That handoff was cancelled or replaced.")?;
+        if draft.revision != expected_revision {
+            return Err("That handoff changed. Look at the newest plan.".into());
+        }
+        if !draft.ready_for_consent() {
+            return Err("That handoff still needs an answer in the chat.".into());
+        }
         let (ready, choices) = self.recheck_confirmed(assistant_id, &draft, None)??;
-        let (Some(project), Some(destination)) = (ready.project.clone(), ready.destination.clone()) else { return Err("That handoff isn't ready yet.".into()) };
+        let (Some(project), Some(destination)) = (ready.project.clone(), ready.destination.clone()) else {
+            return Err("That handoff isn't ready yet.".into());
+        };
         let sentence = Self::handoff_plan(&choices, &ready, true);
-        self.replace_handoff_draft(assistant_id, &draft, None)?;
-        match self.commit_resolved_personal_handoff(assistant_id, &ready.source_event_id, ready.brief.clone(), project, destination, ready.mode, sentence, None) {
-            Ok(id) => Ok(Some(id)),
+        let prep = self.prepare_resolved_personal_handoff(
+            assistant_id,
+            &ready.source_event_id,
+            ready.brief.clone(),
+            project,
+            destination,
+            ready.mode,
+            sentence,
+        )?;
+        let recorded = self.change_assistant(assistant_id, |a| {
+            if let Some((key, input)) = receipt_record {
+                if let Some(saved) = a.extra.get("handoffSelectReceipts").and_then(|r| r.get(key)).cloned() {
+                    let (previous, receipt): (super::HandoffSelectInput, super::HandoffSelectReceipt) =
+                        serde_json::from_value(saved).map_err(|e| e.to_string())?;
+                    if previous != *input {
+                        return Err("Selection request id belongs to a different selection.".into());
+                    }
+                    return Ok(Some(receipt));
+                }
+            }
+            let slot = a
+                .pending_handoffs
+                .iter()
+                .find(|d| d.id == draft.id && d.assistant_id == a.id && d.host_id == a.host_id)
+                .ok_or("That handoff was cancelled or replaced.")?;
+            if slot.revision != expected_revision || *slot != draft {
+                return Err("That handoff changed. Look at the newest plan.".into());
+            }
+            if let crate::personal_worker::ResolvedHandoffPrep::Stage { prepared, retryable, .. } = &prep {
+                self.stage_resolved_personal_handoff_locked(
+                    a,
+                    &ready.source_event_id,
+                    prepared,
+                    *retryable,
+                )?;
+            }
+            a.pending_handoffs.retain(|d| d.id != draft.id);
+            if let Some((key, input)) = receipt_record {
+                let records = a.extra.entry("handoffSelectReceipts").or_insert_with(|| serde_json::json!({}));
+                let map = records.as_object_mut().ok_or("Invalid selection receipts.")?;
+                // Finalize any older unfinished confirm receipt for this draft so a
+                // previously rejected revision cannot claim the new revision's task.
+                for value in map.values_mut() {
+                    if let Ok((prev, mut prev_receipt)) = serde_json::from_value::<(super::HandoffSelectInput, super::HandoffSelectReceipt)>(value.clone()) {
+                        if prev.draft_id == draft.id
+                            && prev.selection == super::HandoffSelection::Confirm
+                            && prev_receipt.task_id.is_none()
+                            && prev_receipt.draft.is_some()
+                        {
+                            prev_receipt.draft = None;
+                            *value = serde_json::json!([prev, prev_receipt]);
+                        }
+                    }
+                }
+                let pending_receipt = super::HandoffSelectReceipt {
+                    draft: Some(ready.clone()),
+                    task_id: None,
+                    task_revision: None,
+                    duplicate: false,
+                };
+                map.insert(key.to_owned(), serde_json::json!([input, pending_receipt]));
+            }
+            Ok(None)
+        })?;
+        if let Some(existing) = recorded {
+            return Ok(TapOutcome::AlreadyRecorded(existing));
+        }
+        let outcome = match prep {
+            crate::personal_worker::ResolvedHandoffPrep::AlreadyAdmitted(id) => Ok(id),
+            crate::personal_worker::ResolvedHandoffPrep::AlreadyPrepared { asked, request_id, saved } => {
+                self.finish_resolved_personal_handoff(assistant_id, &ready.source_event_id, &request_id, &asked, Some(saved), None)
+            }
+            crate::personal_worker::ResolvedHandoffPrep::Stage { asked, request_id, .. } => {
+                self.finish_resolved_personal_handoff(assistant_id, &ready.source_event_id, &request_id, &asked, None, None)
+            }
+        };
+        match outcome {
+            Ok(id) => Ok(TapOutcome::Started(id)),
             Err(why) => {
+                if let Some((key, input)) = receipt_record {
+                    let rejected = super::HandoffSelectReceipt {
+                        draft: None,
+                        task_id: None,
+                        task_revision: None,
+                        duplicate: false,
+                    };
+                    let _ = self.change_assistant(assistant_id, |a| {
+                        let settled_without_task = a
+                            .events
+                            .iter()
+                            .find(|e| e.id == ready.source_event_id)
+                            .is_none_or(|e| {
+                                !matches!(
+                                    e.state,
+                                    crate::personal::EventState::Received
+                                        | crate::personal::EventState::Processing
+                                ) || self.reply_is_stopped(a, &ready.source_event_id)
+                            });
+                        if settled_without_task {
+                            let records = a
+                                .extra
+                                .entry("handoffSelectReceipts")
+                                .or_insert_with(|| serde_json::json!({}));
+                            let map = records.as_object_mut().ok_or("Invalid selection receipts.")?;
+                            let already_started = map.get(key).and_then(|saved| {
+                                serde_json::from_value::<(
+                                    super::HandoffSelectInput,
+                                    super::HandoffSelectReceipt,
+                                )>(saved.clone())
+                                .ok()
+                            }).is_some_and(|(_, existing)| existing.task_id.is_some());
+                            if !already_started {
+                                map.insert(key.to_owned(), serde_json::json!([input, rejected]));
+                            }
+                        }
+                        Ok(())
+                    });
+                }
                 self.offer_rejected_handoff(&assistant, draft, None)?;
                 Err(why)
             }
         }
     }
+}
+
+pub(crate) enum TapOutcome {
+    Cancelled,
+    Started(String),
+    AlreadyRecorded(super::HandoffSelectReceipt),
 }

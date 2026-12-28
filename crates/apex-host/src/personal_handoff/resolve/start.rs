@@ -53,14 +53,21 @@ fn rejected_request<'a>(
     .then_some(&attempt.request_id)
 }
 
+pub(in crate::personal_handoff) enum ConsumeChatHandoff {
+    Skipped,
+    Held,
+    Staged,
+}
+
 impl crate::Host {
-    pub(super) fn consume_chat_handoff(
+    pub(in crate::personal_handoff) fn consume_and_stage_chat_handoff(
         self: &std::sync::Arc<Self>,
         before: &PersonalAssistant,
         original: &PendingHandoff,
         event_id: &str,
         confirming: bool,
-    ) -> Result<bool, String> {
+        prep: &crate::personal_worker::ResolvedHandoffPrep,
+    ) -> Result<ConsumeChatHandoff, String> {
         let waiting = confirming
             && self
                 .assistant_tasks
@@ -98,7 +105,7 @@ impl crate::Host {
                 || a.events.last().is_none_or(|e| e.id != event_id || e.state != EventState::Processing || !matches!(e.source, EventSource::Human { .. }))
                 || a.messages.last().is_none_or(|m| m.role != "human" || m.event_id.as_deref() != Some(event_id))
             {
-                return Ok(false);
+                return Ok(ConsumeChatHandoff::Skipped);
             }
             let at = now();
             if confirming && (waiting || self.assistant_tasks.has_pending_decision(a)) {
@@ -109,11 +116,33 @@ impl crate::Host {
                 held.revision = held.revision.checked_add(1).ok_or("The request changed.")?;
                 held.updated_at_ms = at;
                 held.selection_event_ids.push(format!("reply:{event_id}"));
+                if let Some(confirm) = a.events.iter_mut().find(|e| e.id == event_id && e.state == EventState::Processing) {
+                    confirm.state = EventState::Done;
+                }
                 a.post("assistant", "chat", words, None, Some(event_id.to_owned()), at);
-                return Ok(false);
+                return Ok(ConsumeChatHandoff::Held);
+            }
+            if let crate::personal_worker::ResolvedHandoffPrep::Stage { prepared, retryable, .. } = prep {
+                self.stage_resolved_personal_handoff_locked(
+                    a,
+                    &original.source_event_id,
+                    prepared,
+                    *retryable,
+                )?;
             }
             a.pending_handoffs.clear();
-            Ok(true)
+            let markers = a
+                .extra
+                .entry("handoffConfirmEvents")
+                .or_insert_with(|| serde_json::json!({}));
+            markers
+                .as_object_mut()
+                .ok_or("Invalid handoff confirmation markers.")?
+                .insert(
+                    event_id.to_owned(),
+                    serde_json::json!(original.source_event_id),
+                );
+            Ok(ConsumeChatHandoff::Staged)
         })
     }
 
