@@ -2349,3 +2349,222 @@ async fn partial_handoff_update_during_dialogue_preserves_full_pending_clarifica
         );
     }
 }
+
+#[tokio::test]
+async fn pivoting_to_another_worker_does_not_force_read_only_clarification() {
+    let (f, fake) = setup_negron_fallback_draft().await;
+    let d = f.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "I can have Negron do a read-only review instead. Should I proceed?",
+            "proposedUpdate": {
+                "draftId": d.id,
+                "revision": d.revision,
+                "workers": ["forge"],
+                "readOnly": true
+            }
+        }),
+    );
+    let _ = say(&f, &fake, "no-copy", "I don't want a separate copy.").await;
+    let pivot = say(&f, &fake, "pivot", "Have Methos do it instead.").await;
+    assert!(
+        pivot.contains("Methos") && pivot.contains("separate copy") && !pivot.contains("read-only"),
+        "pivoting to Methos must not inherit unconfirmed read-only clarification: {pivot}"
+    );
+    assert_eq!(f.get().pending_handoffs[0].mode, TaskMode::Isolated);
+    assert_eq!(
+        f.get().pending_handoffs[0].destination.as_ref().unwrap().workers,
+        ["mythos"]
+    );
+}
+
+#[tokio::test]
+async fn keeping_original_worker_clears_rejected_clarification_instead_of_forcing_read_only() {
+    let (f, fake) = setup_negron_fallback_draft().await;
+    let d = f.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "I can have Negron do a read-only review instead. Should I proceed?",
+            "proposedUpdate": {
+                "draftId": d.id,
+                "revision": d.revision,
+                "workers": ["forge"],
+                "readOnly": true
+            }
+        }),
+    );
+    let _ = say(&f, &fake, "no-copy", "I don't want a separate copy.").await;
+    let paused = f.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake,
+        serde_json::json!({
+            "reply": "",
+            "handoffUpdate": {
+                "draftId": paused.id,
+                "revision": paused.revision,
+                "workers": ["jigga"]
+            }
+        }),
+    );
+    let keep_orig = say(&f, &fake, "keep", "Never mind, separate copy with Opussy is fine.").await;
+    assert!(
+        keep_orig.contains("Opussy") && keep_orig.contains("separate copy") && !keep_orig.contains("Negron"),
+        "explicitly choosing original worker must re-present isolated plan, not force read-only clarification: {keep_orig}"
+    );
+    assert_eq!(f.get().pending_handoffs[0].mode, TaskMode::Isolated);
+    assert_eq!(
+        f.get().pending_handoffs[0].destination.as_ref().unwrap().workers,
+        ["jigga"]
+    );
+}
+
+#[tokio::test]
+async fn malformed_and_empty_updates_do_not_silently_apply_clarification() {
+    for empty_json in [false, true] {
+        let (f, fake) = setup_negron_fallback_draft().await;
+        let d = f.get().pending_handoffs[0].clone();
+        alfred_says(
+            &fake,
+            serde_json::json!({
+                "keepRequest": true,
+                "reply": "I can have Negron do a read-only review instead. Should I proceed?",
+                "proposedUpdate": {
+                    "draftId": d.id,
+                    "revision": d.revision,
+                    "workers": ["forge"],
+                    "readOnly": true
+                }
+            }),
+        );
+        let _ = say(&f, &fake, "no-copy", "I don't want a separate copy.").await;
+        let paused = f.get().pending_handoffs[0].clone();
+        if empty_json {
+            alfred_says(
+                &fake,
+                serde_json::json!({
+                    "reply": "",
+                    "handoffUpdate": {
+                        "draftId": paused.id,
+                        "revision": paused.revision
+                    }
+                }),
+            );
+        } else {
+            fake.say("not valid json");
+        }
+        let fallback = say(&f, &fake, "unclear", "Hmm let me think about it").await;
+        assert!(
+            fallback.contains("What would you like to change?"),
+            "(empty_json={empty_json}) must not silently apply pending clarification: {fallback}"
+        );
+        assert_eq!(f.get().pending_handoffs, [paused]);
+        assert!(!f.get().pending_handoffs[0].ready_for_consent());
+    }
+}
+
+#[tokio::test]
+async fn title_only_handoff_update_does_not_force_read_only_clarification() {
+    let (f, fake) = setup_negron_fallback_draft().await;
+    let d = f.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "I can have Negron do a read-only review instead. Should I proceed?",
+            "proposedUpdate": {
+                "draftId": d.id,
+                "revision": d.revision,
+                "workers": ["forge"],
+                "readOnly": true
+            }
+        }),
+    );
+    let _ = say(&f, &fake, "no-copy", "I don't want a separate copy.").await;
+    let paused = f.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake,
+        serde_json::json!({
+            "reply": "",
+            "handoffUpdate": {
+                "draftId": paused.id,
+                "revision": paused.revision,
+                "newThreadTitle": "Picker Fix"
+            }
+        }),
+    );
+    let renamed = say(&f, &fake, "rename", "Actually call it Picker Fix").await;
+    assert!(
+        renamed.contains("Picker Fix")
+            && renamed.contains("Opussy")
+            && renamed.contains("separate copy")
+            && !renamed.contains("Negron")
+            && !renamed.contains("read-only"),
+        "title-only handoffUpdate must not force unconfirmed read-only clarification: {renamed}"
+    );
+    assert_eq!(f.get().pending_handoffs[0].mode, TaskMode::Isolated);
+    assert_eq!(
+        f.get().pending_handoffs[0].destination.as_ref().unwrap().workers,
+        ["jigga"]
+    );
+}
+
+#[tokio::test]
+async fn premise_clause_punctuation_preserves_read_only_clarification() {
+    for reply_text in [
+        "Editing requires a separate copy — should I have Negron do a read-only review instead?",
+        "Editing requires a separate copy; should I have Negron do a read-only review instead?",
+        "Editing requires a separate copy, so should I have Negron do a read-only review instead?",
+    ] {
+        let (f, fake) = setup_negron_fallback_draft().await;
+        alfred_says(
+            &fake,
+            serde_json::json!({
+                "keepRequest": true,
+                "reply": reply_text
+            }),
+        );
+        let _ = say(&f, &fake, "no-copy", "I don't want a separate copy.").await;
+        let plan = say(&f, &fake, "yes", "Yes").await;
+        assert!(
+            plan.contains("Negron")
+                && !plan.contains("Opussy")
+                && plan.contains("read-only access")
+                && !plan.contains("separate copy"),
+            "({reply_text}) must preserve Negron read-only clarification, got: {plan}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn either_or_question_paired_with_proposed_update_requires_explicit_choice() {
+    let (f, fake) = setup_negron_fallback_draft().await;
+    let d = f.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "Would you like Negron to do a read-only review, or keep Opussy editing in a separate copy?",
+            "proposedUpdate": {
+                "draftId": d.id,
+                "revision": d.revision,
+                "workers": ["forge"],
+                "readOnly": true
+            }
+        }),
+    );
+    let _ = say(&f, &fake, "no-copy", "I don't want a separate copy.").await;
+    let choose = say(&f, &fake, "yes", "Yes").await;
+    assert!(
+        choose.contains("read-only access") && choose.contains("separate copy"),
+        "either/or reply with proposedUpdate must still ask to pick on bare yes: {choose}"
+    );
+    let picked = say(&f, &fake, "yes-ro", "Yes, read-only").await;
+    assert!(
+        picked.contains("Negron") && !picked.contains("Opussy") && picked.contains("read-only access"),
+        "{picked}"
+    );
+}

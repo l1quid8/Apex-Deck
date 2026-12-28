@@ -615,7 +615,7 @@ impl crate::Host {
             && (draft.missing == HandoffSlot::Confirm || draft.clarification.is_some())
         {
             if !draft.ready_for_consent() {
-                return self.represent_handoff(assistant, event_id).map(Some);
+                return self.represent_handoff(assistant, event_id, true).map(Some);
             }
             return match self.recheck_confirmed(&assistant.id, &choices, draft, Some(event_id))? {
                 Ok(ready) => self.start_handoff_draft(assistant, &choices, ready, event_id).map(Some),
@@ -644,9 +644,20 @@ impl crate::Host {
         let affirms_read_only =
             crate::assistant_delegation::human_handoff_mode(&route, TaskMode::Isolated)
                 == TaskMode::ReadOnly;
+        let bare = matches!(draft.missing, HandoffSlot::Workers | HandoffSlot::Confirm);
+        let mut named = intent::named_workers(&route, &agents, bare);
+        let explicitly_assigned =
+            !named.is_empty() && intent::named_workers(&route, &agents, false) == named;
+        let named_matches_clarification = clarification.as_deref().is_some_and(|c| {
+            !c.choose_mode
+                && !named.is_empty()
+                && c.destination
+                    .as_ref()
+                    .is_some_and(|d| !d.workers.is_empty() && d.workers == named)
+        });
         let mut applied_clarification = false;
         if let Some(c) = clarification.as_deref() {
-            if !c.choose_mode || affirms_read_only {
+            if affirms_read_only || named_matches_clarification {
                 if c.mode == Some(TaskMode::ReadOnly) {
                     next.mode = TaskMode::ReadOnly;
                 }
@@ -714,9 +725,6 @@ impl crate::Host {
             None => {}
         }
         // "no file changes" in a follow-up can only lower access.
-        let bare = matches!(draft.missing, HandoffSlot::Workers | HandoffSlot::Confirm);
-        let mut named = intent::named_workers(&route, &agents, bare);
-        let explicitly_assigned = !named.is_empty() && intent::named_workers(&route, &agents, false) == named;
         if !named.is_empty()
             && !language::clear_assignment(&route, &agents)
             && !((intent::requests_work(&route) || affirms_read_only) && explicitly_assigned)

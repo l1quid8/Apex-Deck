@@ -85,6 +85,57 @@ fn is_open_ended_question(question: &str) -> bool {
         .any(|prefix| q.starts_with(prefix))
 }
 
+fn trailing_question_sentence(raw: &str) -> String {
+    let sentence = raw
+        .rsplit(['.', '!', '\n', ';', '—'])
+        .find(|part| part.contains('?'))
+        .unwrap_or(raw);
+    normalize_text(sentence).trim().to_owned()
+}
+
+fn trailing_question_clause(sentence: &str) -> &str {
+    if sentence.contains(" or ") {
+        return sentence;
+    }
+    let Some((_, tail)) = sentence.rsplit_once(',') else {
+        return sentence;
+    };
+    let mut rest = tail.trim_start();
+    for lead in ["so ", "and ", "but ", "then ", "instead "] {
+        if let Some(after) = rest.strip_prefix(lead) {
+            rest = after.trim_start();
+        }
+    }
+    const QUESTION_OPENERS: &[&str] = &[
+        "should ",
+        "would ",
+        "could ",
+        "can ",
+        "shall ",
+        "do you ",
+        "want ",
+        "how about ",
+        "what about ",
+        "okay",
+        "ok",
+        "ready",
+        "proceed",
+        "go ahead",
+    ];
+    if QUESTION_OPENERS.iter().any(|p| rest.starts_with(p)) {
+        rest
+    } else {
+        sentence
+    }
+}
+
+fn is_either_or_mode_question(question: &str) -> bool {
+    question.contains(" or ")
+        && (mentions_unnegated(question, "separate copy", false)
+            || mentions_unnegated(question, "edit", true)
+            || question.contains("switch to "))
+}
+
 fn phrase_occurs_ci(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return false;
@@ -337,10 +388,9 @@ impl Choices {
                 let norm = normalize_text(sentence);
                 if text_offers_read_only(sentence, &norm) {
                     let focus = if norm.contains(" or ") {
-                        sentence
-                            .split(" or ")
-                            .find(|part| text_offers_read_only(part, &normalize_text(part)))
-                            .unwrap_or(sentence)
+                        norm.split(" or ")
+                            .find(|part| text_offers_read_only(part, part))
+                            .unwrap_or(&norm)
                     } else {
                         sentence
                     };
@@ -408,23 +458,15 @@ impl Choices {
             return None;
         }
         let normalized = normalize_text(trimmed);
-        let question = normalized
-            .rsplit(['.', '!', '\n'])
-            .find(|part| part.contains('?'))
-            .unwrap_or(&normalized)
-            .trim();
-        let open_ended = is_open_ended_question(question);
+        let question = trailing_question_sentence(trimmed);
+        let clause = trailing_question_clause(&question);
+        let open_ended = is_open_ended_question(clause);
 
         if draft.mode != TaskMode::ReadOnly {
             let offers_read_only = text_offers_read_only(trimmed, &normalized);
             let avoided_separate_copy = human_avoided_separate_copy(human_text);
-            let mentions_separate_copy = mentions_unnegated(question, "separate copy", false);
-            let mentions_editing = mentions_unnegated(question, "edit", true);
             if (offers_read_only || avoided_separate_copy)
-                && question.contains(" or ")
-                && (mentions_separate_copy
-                    || mentions_editing
-                    || question.contains("switch to "))
+                && is_either_or_mode_question(&question)
             {
                 let destination =
                     self.destination_with_inferred_workers(draft, trimmed, human_text, true);
@@ -434,6 +476,8 @@ impl Choices {
                     ..Default::default()
                 });
             }
+            let mentions_separate_copy = mentions_unnegated(clause, "separate copy", false);
+            let mentions_editing = mentions_unnegated(clause, "edit", true);
             if mentions_separate_copy || mentions_editing {
                 return None;
             }
@@ -507,19 +551,30 @@ impl Choices {
         if self.isolated_plan_blocked(host, &next) {
             return None;
         }
+        let trimmed = reply.trim();
+        let choose_mode = trimmed.ends_with('?')
+            && current.mode != TaskMode::ReadOnly
+            && next.mode == TaskMode::ReadOnly
+            && is_either_or_mode_question(&trailing_question_sentence(trimmed));
         Some(HandoffClarification {
-            mode: (next.mode != current.mode).then_some(next.mode),
+            mode: (!choose_mode && next.mode != current.mode).then_some(next.mode),
             project: (next.project != current.project)
                 .then_some(next.project)
                 .flatten(),
             destination: (next.destination != current.destination)
                 .then_some(next.destination)
                 .flatten(),
-            choose_mode: false,
+            choose_mode,
         })
     }
 
     fn refine(&self, current: &PendingHandoff, update: Update) -> Option<PendingHandoff> {
+        let has_explicit_choice = update.workspace_id.is_some()
+            || update.thread_id.is_some()
+            || update.new_thread.is_some()
+            || update.new_thread_title.is_some()
+            || update.workers.is_some()
+            || update.read_only.is_some();
         let mut base = current.clone();
         if let Some(c) = current.clarification.as_deref() {
             let agrees_with_mode = update.read_only == Some(true);
@@ -528,17 +583,19 @@ impl Choices {
                     .as_ref()
                     .is_some_and(|d| !d.workers.is_empty() && d.workers == *ids)
             });
+            let same_project = update.workspace_id.as_deref().is_some_and(|id| {
+                c.project.as_ref().is_some_and(|p| p.workspace_id == id)
+            });
             let keeps_destination = update.workers.is_none()
                 && update.thread_id.is_none()
-                && update.new_thread.is_none()
-                && update.workspace_id.is_none();
+                && update.new_thread.is_none();
             if c.choose_mode {
                 if agrees_with_mode && keeps_destination {
                     if let Some(dest) = &c.destination {
                         base.destination = Some(dest.clone());
                     }
                 }
-            } else if agrees_with_mode || same_workers || keeps_destination {
+            } else if agrees_with_mode || same_workers || same_project {
                 if c.mode == Some(TaskMode::ReadOnly) {
                     base.mode = TaskMode::ReadOnly;
                 }
@@ -565,7 +622,10 @@ impl Choices {
             }
         }
         let mut next = self.apply_choices(&base, update)?;
-        if current.destination == next.destination
+        let resolves_clarification =
+            current.clarification.is_some() && current.plan.is_none() && has_explicit_choice;
+        if !resolves_clarification
+            && current.destination == next.destination
             && current.project == next.project
             && current.mode == next.mode
         {
@@ -774,6 +834,7 @@ impl crate::Host {
         &self,
         a: &PersonalAssistant,
         event_id: &str,
+        apply_clarification: bool,
     ) -> Result<String, String> {
         let [current] = a.pending_handoffs.as_slice() else {
             return Err("There is no current request.".into());
@@ -783,21 +844,24 @@ impl crate::Host {
         next.revision = next.revision.checked_add(1).ok_or("The request changed.")?;
         next.selection_event_ids.push(format!("reply:{event_id}"));
         next.updated_at_ms = crate::personal::now();
-        if let Some(clarification) = next.clarification.take() {
-            if clarification.choose_mode {
-                next.plan = None;
-                next.clarification = Some(clarification);
-                self.replace_handoff_draft(&a.id, current, Some(next))?;
-                return Ok("Do you want read-only access without a separate copy, or editing in a separate copy?".into());
-            }
-            if clarification.mode == Some(TaskMode::ReadOnly) {
-                next.mode = TaskMode::ReadOnly;
-            }
-            if let Some(project) = clarification.project {
-                next.project = Some(project);
-            }
-            if let Some(destination) = clarification.destination {
-                next.destination = Some(destination);
+        let pending_clarification = next.clarification.take();
+        if apply_clarification {
+            if let Some(clarification) = pending_clarification {
+                if clarification.choose_mode {
+                    next.plan = None;
+                    next.clarification = Some(clarification);
+                    self.replace_handoff_draft(&a.id, current, Some(next))?;
+                    return Ok("Do you want read-only access without a separate copy, or editing in a separate copy?".into());
+                }
+                if clarification.mode == Some(TaskMode::ReadOnly) {
+                    next.mode = TaskMode::ReadOnly;
+                }
+                if let Some(project) = clarification.project {
+                    next.project = Some(project);
+                }
+                if let Some(destination) = clarification.destination {
+                    next.destination = Some(destination);
+                }
             }
         }
         match self.settle_handoff(&self.handoff_choices(a)?, next) {
@@ -834,8 +898,8 @@ impl crate::Host {
         };
         let choices = self.handoff_choices(a)?;
         let unchanged = || {
-            if current.missing == HandoffSlot::Confirm {
-                self.represent_handoff(a, event_id)
+            if current.missing == HandoffSlot::Confirm && current.clarification.is_none() {
+                self.represent_handoff(a, event_id, false)
             } else {
                 Ok(choices.clarify(current))
             }
