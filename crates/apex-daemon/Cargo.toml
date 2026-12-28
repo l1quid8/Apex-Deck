@@ -50,7 +50,7 @@ tokio-tungstenite = "0.28"
 # Remote access over iroh (`serve --remote`): paired phones and desktops. On by
 # default since pairing shipped; `--no-default-features` builds a daemon without it.
 iroh = { version = "1.3", optional = true }
-apex-pairing = { path = "../apex-pairing", optional = true }
+apex-pairing = { path = "../apex-pairing" }
 apex-iroh-mobile = { path = "../iroh-mobile", optional = true }
 zeroize = "1"
 base64 = "0.22"
@@ -83,7 +83,7 @@ dev-hmr = ["apex-host/dev-hmr"]
 # ApexDriver Dev's endpoint in apex-daemon-dev (macOS), and the dev computer-use helper.
 # Debug-only, through dev-hmr.
 apexdriver-dev = ["apexdriver-preview", "dev-hmr", "apex-host/apexdriver-dev"]
-remote = ["dep:iroh", "dep:apex-pairing", "dep:qrcode", "dep:apex-iroh-mobile"]
+remote = ["dep:iroh", "dep:qrcode", "dep:apex-iroh-mobile"]
 
 [dev-dependencies]
 apex-daemon = { path = ".", features = ["test-support"] }

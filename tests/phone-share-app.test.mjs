@@ -68,7 +68,13 @@ const html = `<div id="root"></div><script type="module">
       let ok = null;
       switch (frame.cmd) {
         case 'hello': ok = { protocol: 1, host_id: 'h', boot_id: 'b', last_seq: 0, resumed: false, max_frame_bytes: 8 * 1024 * 1024, capabilities }; break;
-        case 'session_load': ok = session; break;
+        case 'session_load':
+          f.updateProjects = (seq, hiddenId) => this.emit('message', { data: JSON.stringify({
+            seq, event: 'session-changed',
+            payload: { ...session, workspaces: session.workspaces.map(workspace => ({ ...workspace, hidden: workspace.id === hiddenId })) },
+          }) });
+          ok = session;
+          break;
         case 'session_save': Object.assign(session, frame.args.session ?? {}); localStorage.setItem('fixture.session', JSON.stringify(session)); break;
         case 'room_state': ok = { snapshot: { participants, options: { policy: 'mention', max_bot_hops: 0 }, transcript: [], pins: [], usage: {}, changes: [] }, active: [], approvals: [], questions: [] }; break;
         case 'room_targets': ok = ['bot']; break;
@@ -223,10 +229,15 @@ const scenario = `
         const close = () => run(() => [...document.querySelectorAll('.ph-sheet-title button')].at(-1).click());
         await close();
         await wait(() => document.querySelector('.ph-share-note p')?.textContent === 'Second share');
-        assert.equal(await run(() => {
-          const undo = document.querySelector('.ph-share-undo button'), at = undo.getBoundingClientRect();
+        const undoIsVisible = () => {
+          const undo = document.querySelector('.ph-share-undo button');
+          if (!undo) return false;
+          const at = undo.getBoundingClientRect();
           return document.elementFromPoint(at.x + at.width / 2, at.y + at.height / 2) === undo && document.querySelectorAll('.ph-undo').length === 0;
-        }), true, 'Undo is on the sheet, not behind it');
+        };
+        assert.equal(await run(undoIsVisible), true, 'Undo is on Send to');
+        await pickRow(1);
+        assert.equal(await run(undoIsVisible), true, 'Undo stays reachable while choosing a project');
         await run(() => document.querySelector('.ph-share-undo button').click());
         await wait(() => document.querySelector('.ph-share-note p')?.textContent === 'First share');
         assert.deepEqual(await inbox(), ['one', 'two']);
@@ -273,28 +284,67 @@ const scenario = `
         await run(() => window.fixture.changed());
         await wait(() => !!document.querySelector('.ph-share-note'));
       },
-      async 'a new thread keeps the project it was moved to'() {
-        await start([{ name: 'idea', text: 'Try this' }]);
+      async 'a new thread starts in the chosen project and keeps its share when moved'() {
+        await start([{ name: 'idea', text: 'Try this', files: ['idea.png'] }]);
+        const projectRows = () => [...document.querySelectorAll('.ph-sheet .ph-srow strong')].map(row => row.textContent);
         await pickRow(1);
-        assert.equal((await box()).text, 'Try this');
+        assert.deepEqual(await run(projectRows), ['Project', 'Other']);
+        assert.deepEqual(await inbox(), ['idea']);
+        assert.equal(await run(() => window.fixture.native.some(([method]) => method === 'assign')), false);
+        await run(() => document.querySelector('.ph-sheet-title button[aria-label="Close"]').click());
+        assert.equal(await asked(), 'Try this');
+
+        await pickRow(1);
+        await run(() => {
+          const search = document.querySelector('input[aria-label="Search projects"]');
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(search, 'other');
+          search.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        assert.deepEqual(await run(projectRows), ['Other']);
+        await run(() => document.querySelector('.ph-sheet .ph-srow').click());
+        await wait(() => !!document.querySelector('.ph-composer textarea'));
         const title = () => run(() => document.querySelector('.ph-nav-title').getAttribute('aria-label'));
-        const other = (await title()).includes('Project on') ? 'Other' : 'Project';
+        assert.match(await title(), /Other on Test Mac/);
+        assert.deepEqual(await box(), { text: 'Try this', files: 1 });
+        assert.equal((await sent('save_attachment')).length, 0, 'files stay on the phone until Send');
+        assert.equal(await run(() => window.fixture.native.find(([method]) => method === 'assign')?.[1].destination.workspaceId), 'x');
+
         await run(() => document.querySelector('.ph-nav-title').click());
         const row = name => [...document.querySelectorAll('.ph-sheet button')].find(button => button.textContent.includes(name));
-        for (const name of ['Change project', other]) {
+        for (const name of ['Change project', 'Project']) {
           await wait(new Function('name', 'return !!(' + row + ')(name)'), name);
           await run(new Function('name', '(' + row + ')(name).click()'), name);
         }
         await settle();
-        assert.match(await title(), new RegExp(other + ' on'));
+        assert.match(await title(), /Project on Test Mac/);
         await restart();
         assert.equal(await asked(), null, 'it is back in its draft, not asked about again');
-        assert.match(await run(() => localStorage.getItem('apex-deck.phone.share-drafts.v1')), other === 'Other' ? /"workspaceId":"x"/ : /"workspaceId":"w"/);
+        assert.match(await run(() => localStorage.getItem('apex-deck.phone.share-drafts.v1')), /"workspaceId":"w"/);
         await wait(() => document.body.innerText.includes('Draft'));
-        await run(name => [...document.querySelectorAll('button')].find(button => button.textContent.includes('Try this') || button.textContent.includes('Draft')).click(), other);
+        await run(() => [...document.querySelectorAll('button')].find(button => button.textContent.includes('Try this') || button.textContent.includes('Draft')).click());
         await wait(() => !!document.querySelector('.ph-composer textarea'));
-        assert.match(await title(), new RegExp(other + ' on'));
-        assert.equal((await box()).text, 'Try this');
+        assert.match(await title(), /Project on Test Mac/);
+        assert.deepEqual(await box(), { text: 'Try this', files: 1 });
+      },
+      async 'another share can join the unsent draft in its project'() {
+        await start([{ name: 'one', text: 'First idea' }, { name: 'two', text: 'Second idea' }]);
+        const chooseOther = () => run(() => [...document.querySelectorAll('.ph-sheet .ph-srow')].find(button => button.querySelector('strong').textContent === 'Other').click());
+        await pickRow(1);
+        await chooseOther();
+        await wait(() => document.querySelector('.ph-share-note p')?.textContent === 'Second idea');
+        await pickRow(1);
+        assert.deepEqual(await run(() => [...document.querySelectorAll('.ph-sheet .ph-srow')].map(row => [row.querySelector('strong').textContent, row.disabled])), [['Project', true], ['Other', false]]);
+        await run(() => window.fixture.updateProjects(20, 'x'));
+        await wait(() => document.querySelector('.ph-sheet-text')?.textContent.includes('project is unavailable'));
+        await run(() => document.querySelector('.ph-sheet-title button[aria-label="Close"]').click());
+        assert.equal(await asked(), 'Second idea');
+        assert.deepEqual(await inbox(), ['one', 'two']);
+
+        await run(() => window.fixture.updateProjects(21, null));
+        await pickRow(1);
+        await chooseOther();
+        await wait(() => !document.querySelector('.ph-sheet[aria-label="New thread in…"]'));
+        assert.equal((await box()).text, 'First idea\\n\\nSecond idea');
       },
       async 'a share whose thread is gone is asked about again'() {
         await start([{ name: 'lost', text: 'Keep me' }]);

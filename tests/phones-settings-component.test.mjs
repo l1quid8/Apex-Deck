@@ -18,10 +18,10 @@ test('Settings → Machines → Phones shows connections, turns them off and on,
     import {PhonesSettings} from '/src/PhonesSettings.tsx'; import '/src/styles.css';
     const root=createRoot(document.getElementById('test-root'));
     const phone={endpointId:'ab'.repeat(32),label:'iPhone 16 Pro',addedAt:Date.UTC(2026,9,21),lastSeen:Date.now()};
-    const f=window.fixture={on:true,devices:[phone],calls:[],relay:{state:'unavailable',error:'DNS lookup failed: no DNS records found for apex-terminal.xyz'},
+    const f=window.fixture={on:true,devices:[phone],calls:[],customRelay:null,bootRelay:null,relay:{state:'unavailable',error:'DNS lookup failed: no DNS records found for apex-terminal.xyz'},
       mount(){root.render(React.createElement(PhonesSettings,{key:Math.random(),backend}));},
       count(name){return this.calls.filter(c=>c[0]===name).length;}};
-    const info=()=>({enabled:f.on,endpoint_id:f.on?'cb414f8b'.repeat(8):null,port:41641,advertise:[],relay_status:f.on?f.relay:null});
+    const info=()=>({enabled:f.on,endpoint_id:f.on?'cb414f8b'.repeat(8):null,port:41641,advertise:[],relay:f.bootRelay??f.customRelay??'https://connect.apexdeck.ai/',...(f.customRelay?{custom_relay:f.customRelay}:{}),relay_status:f.on?f.relay:null});
     const backend={
       async call(cmd,args){f.calls.push([cmd,args]);
         if(cmd==='devices_list')return {version:1,devices:f.devices,revoked:[]};
@@ -32,6 +32,7 @@ test('Settings → Machines → Phones shows connections, turns them off and on,
           return info();
         }
         if(cmd==='remote_advertise')throw Error('That advertised address was refused');
+        if(cmd==='remote_relay'){f.bootRelay=null;f.customRelay=args.relay||null;return info();}
         if(cmd==='pair_start'){if(!f.on)throw Object.assign(Error('off'),{reason:'not_remote'});return {invitation:'inv'+f.count('pair_start'),link:'apexdeck://pair?p=sample',expires_at:Date.now()+300000};}
         if(cmd==='pair_wait')return new Promise(()=>{});
         if(cmd==='pair_cancel')return null;
@@ -95,8 +96,21 @@ test('Settings → Machines → Phones shows connections, turns them off and on,
         assert.match(pairedText,/Revoke/);
         assert.doesNotMatch(pairedText,/Read only|Chat and approvals|All threads/);
         assert.equal(await run(()=>document.querySelector('.phones-advanced').open),false,'Advanced starts closed');
-        assert.match(await run(()=>document.querySelector('.phones-advanced').textContent),/Endpoint ID.*UDP port.*41641.*Advertised addresses/s);
+        assert.match(await run(()=>document.querySelector('.phones-advanced').textContent),/Endpoint ID.*UDP port.*41641.*Advertised addresses.*Relay server/s);
         assert.doesNotMatch(await run(()=>document.body.innerText),/Remote access|Paired devices/);
+
+        // Relay server inside Advanced saves a custom self-hosted URL and resets to default.
+        await run(()=>{
+          document.querySelector('.phones-advanced').open=true;
+          const input=document.querySelector('[aria-label="Relay server"]');
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'https://relay.selfhosted.example:8443/');
+          input.dispatchEvent(new Event('input',{bubbles:true}));
+        });
+        await run(()=>[...document.querySelectorAll('.remote-relay button')].find(b=>b.textContent==='Save').click());
+        await wait(()=>window.fixture.customRelay==='https://relay.selfhosted.example:8443/','custom relay saved');
+        await run(()=>[...document.querySelectorAll('.remote-relay button')].find(b=>b.textContent==='Use default').click());
+        await wait(()=>window.fixture.customRelay===null,'custom relay reset to default');
+        await run(()=>{document.querySelector('.phones-advanced').open=false;});
         await snap('on');
 
         // A failed status refresh clears once reading the daemon succeeds again.
@@ -115,6 +129,16 @@ test('Settings → Machines → Phones shows connections, turns them off and on,
         assert.equal(await run(()=>document.querySelector('.paired-devices [role=alert]')?.textContent),'That advertised address was refused','status refresh preserves the save failure');
         await run(()=>{window.fixture.relay={state:'connected',error:null};document.querySelector('.phones-advanced').open=false;});
         await wait(()=>document.querySelector('.phones-status-text')?.innerText.includes('The relay is connected.'),'relay connected again');
+
+        // A temporary --remote-relay startup flag labels itself as an override instead of "Default" and offers Use default.
+        await run(()=>{window.fixture.bootRelay='https://boot.selfhosted.example/';window.fixture.mount();});
+        await wait(()=>document.querySelector('.remote-relay')?.textContent.includes('Active override (https://boot.selfhosted.example/)'),'boot override shown');
+        await run(()=>{document.querySelector('.phones-advanced').open=true;});
+        const overrideText=await run(()=>document.querySelector('.remote-relay').innerText);
+        assert.ok(!overrideText.includes('Default (https://boot.selfhosted.example/)'), overrideText);
+        await run(()=>[...document.querySelectorAll('.remote-relay button')].find(b=>b.textContent==='Use default').click());
+        await wait(()=>window.fixture.bootRelay===null,'boot relay cleared via Use default');
+        await run(()=>{document.querySelector('.phones-advanced').open=false;});
 
         // An older poll must not change status once a newer turn action has begun.
         await run(()=>{window.fixture.relay={state:'denied',error:'stale relay denial'};window.fixture.holdInfo=true;});

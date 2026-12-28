@@ -75,7 +75,7 @@ export type PersonalSettings = {
   timezone: string; quietHours?: { start: string; end: string };
   modes: Record<ToolClass, ActionMode>;
   budget: { dailyLimitMicros?: number; unknownCostOk?: boolean };
-  privacy: { localOnly: boolean; allowedEndpoints: string[] };
+  privacy: { localOnly: boolean; allowedEndpoints: string[]; pushPreviews?: boolean };
   contextBudgetChars: number;
   utcOffsetMinutes?: number;
 };
@@ -117,6 +117,7 @@ export type PersonalAssistantRecord = PersonalSettings & {
   pendingHandoffs?: PendingHandoff[];
   handoffControlConfirmations?: PendingControlConfirmation[];
   taskManagerTodos?: PersonalTodo[];
+  pushDevices?: { token: string; addedAt: number; topic?: string; receiptExpiresAt?: number }[];
   purgedDelegatedTaskIds?: string[];
   taskLifecycleSnapshotRevision?: number;
   deletedDelegatedTasks?: import("./assistantTaskModel.ts").AssistantTask[];

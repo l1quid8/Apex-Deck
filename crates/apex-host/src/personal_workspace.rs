@@ -115,11 +115,14 @@ fn parse_settings(value: Value) -> Result<Settings, String> {
     for (key, allowed) in [
         ("modes", &["read", "write", "send", "spend"][..]),
         ("budget", &["dailyLimitMicros", "unknownCostOk"][..]),
-        ("privacy", &["localOnly", "allowedEndpoints"][..]),
+        ("privacy", &["localOnly", "allowedEndpoints", "pushPreviews"][..]),
         ("quietHours", &["start", "end"][..]),
     ] {
         if let Some(nested) = value.get(key).filter(|v| !v.is_null()) {
             fields(nested, allowed)?;
+            if key == "privacy" && nested.get("pushPreviews").is_some_and(Value::is_null) {
+                return Err("privacy.pushPreviews cannot be null.".into());
+            }
         }
     }
     for (key, field) in value.as_object().unwrap() {

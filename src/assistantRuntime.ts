@@ -105,7 +105,7 @@ export const ASSISTANT_AGENT_TOOLS: readonly AgentTool[] = ['claude_code','codex
 export function assistantTextProvider(profile: ParticipantConfig): boolean {
  return !profile.media && (profile.backend.kind==='open_ai_compatible'||profile.backend.kind==='agent'&&ASSISTANT_AGENT_TOOLS.includes(profile.backend.tool));
 }
-export async function loadAssistantRuntimeProviders(backend: Pick<Backend,'sessionLoad'> & Partial<Pick<Backend,'detectAgents'|'supports'|'apiKeyStatus'|'agentBotModels'>>): Promise<ParticipantConfig[]> {
+export async function loadAssistantRuntimeProviders(backend: Pick<Backend,'sessionLoad'> & Partial<Pick<Backend,'detectAgents'|'supports'|'apiKeyStatus'|'apiModels'|'agentBotModels'>>): Promise<ParticipantConfig[]> {
  const [session, detected, apis]=await Promise.all([backend.sessionLoad(),backend.detectAgents?.().catch(()=>[])??Promise.resolve([]),foundApis(backend)]);
  const profiles=(session?.profiles??[]).filter(assistantTextProvider);
  for(const agent of detected){
@@ -118,13 +118,16 @@ export async function loadAssistantRuntimeProviders(backend: Pick<Backend,'sessi
  const saved=new Set(profiles.map(at));
  return [...profiles,...apis.filter(api=>!saved.has(at(api)))];
 }
-/** Known APIs whose key is saved on the machine, and Ollama, which is asked for its models only when a list is wanted. */
-async function foundApis(backend: Partial<Pick<Backend,'supports'|'apiKeyStatus'|'agentBotModels'>>): Promise<ParticipantConfig[]> {
+/** Known APIs whose key is saved on the machine, and Ollama while it is running there with a text model. */
+async function foundApis(backend: Partial<Pick<Backend,'supports'|'apiKeyStatus'|'apiModels'|'agentBotModels'>>): Promise<ParticipantConfig[]> {
  if(backend.supports?.(ALL_PROVIDERS)!==true)return [];
  const row=(label:string,baseUrl:string,keyEnv:string|null):ParticipantConfig=>({id:`${FOUND}${keyEnv??'ollama'}`,display_name:label,persona:'',access:'ask',effort:null,backend:{kind:'open_ai_compatible',base_url:baseUrl,model:'',api_key_env:keyEnv}});
  const rows=KNOWN_APIS.map(api=>row(api.label,api.baseUrl,api.keyEnv));
+ const ollama=row('Ollama',OLLAMA_BASE_URL,null);
+ const running=backend.apiModels?.(OLLAMA_BASE_URL,null).catch(cause=>{if(!backend.agentBotModels)throw cause;return backend.agentBotModels(ollama.id);})
+  .then(models=>models.some(model=>!model.kind||model.kind==='text'),()=>false)??false;
  // A paired device can't ask which keys are saved, so there a provider counts once it lists models.
  const ready=await (backend.apiKeyStatus?.(KNOWN_APIS.map(api=>api.keyEnv)).then(keys=>rows.map((_,i)=>!!keys[i]&&keys[i]!=='missing'),
   ()=>Promise.all(rows.map(api=>backend.agentBotModels?.(api.id).then(models=>models.length>0,()=>false)??false)))??[]);
- return [...rows.filter((_,i)=>ready[i]),row('Ollama',OLLAMA_BASE_URL,null)];
+ return [...rows.filter((_,i)=>ready[i]),...await running?[ollama]:[]];
 }

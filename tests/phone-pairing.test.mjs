@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { addMachine, editMachine, loadMachines, saveMachines, withHints } from "../src/phoneRules.ts";
-import { parsePairingLink, scansAtLaunch, startPairing, withPairedMachine, RELAY } from "../src/phone/pairing.ts";
+import { isOfficialRelay, LEGACY_RELAY, normalizeRelayUrl, parsePairingLink, scansAtLaunch, startPairing, withPairedMachine, RELAY } from "../src/phone/pairing.ts";
 import { EventRouter } from "../src/phone/remotePlugin.ts";
 
 const HOST = "ab".repeat(32);
@@ -37,16 +37,55 @@ test("a paired Mac still has to use the id local", () => {
 });
 
 test("the camera and paste go through the same parser", () => {
+  assert.equal(RELAY, "https://connect.apexdeck.ai/");
+  assert.equal(LEGACY_RELAY, "https://apex-terminal.xyz/");
   const preview = parsePairingLink(`  ${link()}\n`, now);
-  assert.deepEqual(preview, { name: "Tyler's Mac Studio", host: HOST, addrs: ["192.168.1.20:41641"], exp: now + 300, os: "" });
+  assert.deepEqual(preview, { name: "Tyler's Mac Studio", host: HOST, relay: RELAY, customRelay: false, addrs: ["192.168.1.20:41641"], exp: now + 300, os: "" });
 });
 
 test("the parser also accepts apexdeck-nightly:// pairing links and refuses unknown schemes", () => {
   const nightlyLink = link().replace(/^apexdeck:\/\//, "apexdeck-nightly://");
   const preview = parsePairingLink(`  ${nightlyLink}\n`, now);
-  assert.deepEqual(preview, { name: "Tyler's Mac Studio", host: HOST, addrs: ["192.168.1.20:41641"], exp: now + 300, os: "" });
+  assert.deepEqual(preview, { name: "Tyler's Mac Studio", host: HOST, relay: RELAY, customRelay: false, addrs: ["192.168.1.20:41641"], exp: now + 300, os: "" });
   const otherScheme = link().replace(/^apexdeck:\/\//, "apexdeck-other://");
   assert.throws(() => parsePairingLink(otherScheme, now), { message: "This code isn't from Apex Deck." });
+});
+
+test("the parser accepts the legacy apex-terminal.xyz relay and requires opt-in for custom self-hosted relays", () => {
+  assert.equal(isOfficialRelay(RELAY), true);
+  assert.equal(isOfficialRelay(LEGACY_RELAY), true);
+  assert.equal(isOfficialRelay("https://CONNECT.ApexDeck.AI:443"), true);
+  assert.equal(isOfficialRelay("https://relay.selfhosted.example/"), false);
+
+  const legacy = parsePairingLink(link({ relay: LEGACY_RELAY }), now);
+  assert.equal(legacy.relay, LEGACY_RELAY);
+  assert.equal(legacy.customRelay, false);
+
+  const customLink = link({ relay: "https://Relay.SelfHosted.Example:8443" });
+  assert.throws(() => parsePairingLink(customLink, now), { message: "This code isn't from Apex Deck." });
+  const custom = parsePairingLink(customLink, now, { allowCustomRelay: true });
+  assert.equal(custom.relay, "https://relay.selfhosted.example:8443/");
+  assert.equal(custom.customRelay, true);
+
+  for (const bad of [
+    "http://relay.example.com/",
+    "https://localhost/",
+    "https://a.localhost/",
+    "https://127.0.0.1/",
+    "https://169.254.169.254/",
+    "https://[::1]/",
+    "https://[::ffff:127.0.0.1]/",
+    "https://[fe80::1]/",
+    "https://relay.example.com/path",
+    "https://user@relay.example.com/",
+    "https://relay.example.com/?q=1",
+    "https://relay.example.com:0443/",
+    "https://foobar/",
+    "https://0177.0.0.1/",
+  ]) {
+    assert.equal(normalizeRelayUrl(bad), null, bad);
+    assert.throws(() => parsePairingLink(link({ relay: bad }), now, { allowCustomRelay: true }), { message: "This code isn't from Apex Deck." }, bad);
+  }
 });
 
 test("the dev pairing URL previews and delivers the original invitation to native pairing", () => {
@@ -74,11 +113,15 @@ test("an expired code says so", () => {
   assert.ok(parsePairingLink(link({ exp: now - 60 }), now));
 });
 
-test("hello.addrs replaces the saved hints", () => {
+test("hello.addrs and hello.relay replace the saved hints", () => {
   assert.deepEqual(withHints(paired, ["myhome.ddns.net:41641"]).addrs, ["myhome.ddns.net:41641"]);
   assert.equal(withHints(paired, ["203.0.113.7:41641"]), paired, "unchanged list keeps the same object");
   assert.equal(withHints(paired, undefined), paired);
   assert.equal(withHints(paired, [1]), paired);
+  const upgraded = withHints(paired, ["203.0.113.7:41641"], "https://CONNECT.ApexDeck.AI");
+  assert.equal(upgraded.relay, RELAY);
+  assert.equal(withHints(upgraded, ["203.0.113.7:41641"], RELAY), upgraded, "unchanged relay keeps the same object");
+  assert.equal(withHints(upgraded, undefined, "http://insecure.example/"), upgraded, "invalid relay is ignored");
 });
 
 class FakePlugin {

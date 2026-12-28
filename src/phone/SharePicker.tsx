@@ -53,8 +53,6 @@ const readOpen = () => { try { return localStorage.getItem(OPEN_KEY) === "1"; } 
 export function SharePicker(props: {
   note: SharedNote;
   alfred: { name: string; avatar: ReactNode; detail: string; ready: boolean };
-  /** Where a new thread starts, or the reason it can't. */
-  fresh: { detail: string; ready: boolean };
   threads: Pane[];
   workspaceOf(pane: Pane): Workspace | undefined;
   hostOf(pane: Pane): string;
@@ -63,7 +61,7 @@ export function SharePicker(props: {
   machineIcon(hostId: string, size?: number): ReactNode;
   now: number;
   onAlfred(): void;
-  onNew(): void;
+  onChooseProject(): void;
   onThread(pane: Pane): void;
 }) {
   const [open, setOpen] = useState(readOpen);
@@ -134,9 +132,9 @@ export function SharePicker(props: {
           <span className="ph-srow-icon">{props.alfred.avatar}</span>
           <span className="ph-grow"><strong>{props.alfred.name}</strong><small>{props.alfred.detail}</small></span>
         </button>
-        <button type="button" className="ph-srow" disabled={!props.fresh.ready} onClick={props.onNew}>
+        <button type="button" className="ph-srow" onClick={props.onChooseProject}>
           <span className="ph-srow-icon"><Plus size={22} /></span>
-          <span className="ph-grow"><strong>New thread</strong><small>{props.fresh.detail}</small></span>
+          <span className="ph-grow"><strong>New thread</strong><small>Choose a project</small></span><ChevronRight size={15} />
         </button>
         {props.threads.length > 0 && <>
           <button ref={foldRow} type="button" className="ph-srow ph-share-fold" aria-expanded={open} onClick={toggle}>
