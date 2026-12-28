@@ -742,6 +742,8 @@ export function PhoneApp() {
   pendingRef.current = pending;
   const [pendingShares, setPendingShares] = useState<SharedNote[]>([]);
   const shared = pendingShares[0] ?? null;
+  // Null shows destinations. An empty string shows all projects before any search.
+  const [shareProjectQuery, setShareProjectQuery] = useState<string | null>(null);
   const [shareUndo, setShareUndo] = useState<SharedNote | null>(null);
   const shareUndoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const shareUndoRef = useRef<SharedNote | null>(null);
@@ -782,6 +784,7 @@ export function PhoneApp() {
     if (!restored) return;
     if (shareUndoTimer.current) { clearTimeout(shareUndoTimer.current); shareUndoTimer.current = null; }
     setShareUndo(null);
+    setShareProjectQuery(null);
     setPendingShares((list) => [restored, ...list.filter((item) => !restored.batchId || item.batchId !== restored.batchId)]);
   };
   // TL;DR mode is a per-thread switch, kept on the phone like the desktop keeps it per chat.
@@ -2474,6 +2477,7 @@ export function PhoneApp() {
       if (id) {
         shareDrafts.place(note, { kind: "new", key: id, hostId: workspaceHost(workspace), workspaceId: workspace.id }, { workspaceId: workspace.id });
         intoBox(id, note);
+        setShareProjectQuery(null);
         setPendingShares((list) => list.filter((item) => item !== note));
       }
     });
@@ -5197,27 +5201,35 @@ export function PhoneApp() {
           </div>
         )}
         {shared && (() => {
-          const started = pending && draftVisible(draftFor(pending.id).text, draftFor(pending.id).files.length) ? workspaces.find((item) => item.id === pending.workspaceId) : undefined;
-          const place = started ?? pickerRows(workspaces, panes, "", (id) => linkOf(id)?.status !== "online").find((item) => !item.offline)?.workspace;
-          const gate = place
-            ? canStartOn(place)
-            : {
-                ok: false as const,
-                reason: machines.length === 0
-                  ? "Pair a machine first."
-                  : links.some((l) => l.status === "connecting")
-                    ? "Connecting to your machine…"
-                    : "Your machine is offline.",
-              };
+          // Keep Undo reachable while a different share is choosing its destination.
+          const undo = shareUndo && (
+            <div className="ph-share-undo" role="status">
+              <span>Shared note removed.</span>
+              <button type="button" onClick={undoDropShared}>Undo</button>
+            </div>
+          );
+          if (shareProjectQuery !== null) {
+            const draft = pending && draftFor(pending.id);
+            const draftProject = pending && draft && draftVisible(draft.text, draft.files.length) ? pending.workspaceId : "";
+            const rows = pickerRows(workspaces, panes, draftProject, (id) => linkOf(id)?.status !== "online");
+            const blockedReason = (workspace: Workspace) => canStartOn(workspace).reason
+              || (draftProject && workspace.id !== draftProject ? "Send or clear your current draft first." : "");
+            const draftRow = rows.find((row) => row.current);
+            return (
+              <Sheet key="share-project" title="New thread in…" onClose={() => setShareProjectQuery(null)}>
+                {undo}
+                {draftProject && <p className="ph-sheet-text">{draftRow && !blockedReason(draftRow.workspace)
+                  ? "Choose your current project to add this share to its unsent draft."
+                  : "Your draft’s project is unavailable. Close this picker to choose another destination."}</p>}
+                {rows.length > 0
+                  ? <ProjectSheet rows={rows} links={links} query={shareProjectQuery} machineIcon={machineIcon} onQuery={setShareProjectQuery} onPick={shareToNew} blockedReason={blockedReason} />
+                  : <p className="ph-sheet-text">{machines.length === 0 ? "Pair a machine first." : "No projects available."}</p>}
+              </Sheet>
+            );
+          }
           return (
-            <Sheet title="Send to" onClose={dropShared}>
-              {/* The one just dismissed: its Undo would otherwise be behind this sheet. */}
-              {shareUndo && (
-                <div className="ph-share-undo" role="status">
-                  <span>Shared note removed.</span>
-                  <button type="button" onClick={undoDropShared}>Undo</button>
-                </div>
-              )}
+            <Sheet key="share-destination" title="Send to" onClose={dropShared}>
+              {undo}
               <SharePicker
                 note={shared}
                 threads={panes.filter((pane) => pane.kind === "chat" && !pane.archived && linkOf(sessionHost(pane)) !== null)}
@@ -5226,10 +5238,6 @@ export function PhoneApp() {
                   avatar: alfredAvatar || <Avatar seed={alfredFallback.seed} color={alfredFallback.color} size="sm" />,
                   ready: Boolean(personal?.assistant && !personal.offline) && !tooLongForAssistant(shared.text),
                   detail: tooLongForAssistant(shared.text) ? `Too long for ${alfredName}. A thread can take it.` : !personal?.assistant ? "Looking for your assistant…" : personal.offline ? `${personal.hostName} is offline` : `Your assistant on ${personal.hostName}`,
-                }}
-                fresh={{
-                  ready: gate.ok,
-                  detail: !place || !gate.ok ? (gate.ok ? "" : gate.reason) : started ? `Adds to your unsent draft in ${place.name}` : `${place.name} on ${hostOf(place)?.name ?? ""}`,
                 }}
                 workspaceOf={(pane) => workspaces.find((item) => item.id === pane.workspaceId)}
                 hostOf={sessionHost}
@@ -5247,7 +5255,7 @@ export function PhoneApp() {
                 machineIcon={machineIcon}
                 now={Date.now()}
                 onAlfred={shareToAlfred}
-                onNew={() => place && shareToNew(place)}
+                onChooseProject={() => setShareProjectQuery("")}
                 onThread={shareToThread}
               />
             </Sheet>
@@ -7275,7 +7283,7 @@ function ThreadView(props: {
   );
 }
 
-function ProjectSheet({ rows, links, query, machineIcon, onQuery, onPick }: { rows: PickerRow[]; links: LinkView[]; query: string; machineIcon(hostId: string, size?: number): ReactNode; onQuery(value: string): void; onPick(workspace: Workspace): void }) {
+function ProjectSheet({ rows, links, query, machineIcon, onQuery, onPick, blockedReason }: { rows: PickerRow[]; links: LinkView[]; query: string; machineIcon(hostId: string, size?: number): ReactNode; onQuery(value: string): void; onPick(workspace: Workspace): void; blockedReason?(workspace: Workspace): string }) {
   const shown = rows.filter((row) => pickerMatches(row, links.find((link) => link.id === row.hostId)?.name ?? row.hostId, query));
   return (
     <>
@@ -7283,12 +7291,14 @@ function ProjectSheet({ rows, links, query, machineIcon, onQuery, onPick }: { ro
       {shown.length === 0 && <p className="ph-sheet-text">No projects match.</p>}
       {shown.map((row) => {
         const link = links.find((item) => item.id === row.hostId);
+        const reason = blockedReason?.(row.workspace);
+        const detail = reason || (row.offline && link ? downLine(link) : "");
         return (
-          <button key={row.workspace.id} type="button" className="ph-srow" disabled={row.offline && !row.current} onClick={() => onPick(row.workspace)}>
+          <button key={row.workspace.id} type="button" className="ph-srow" disabled={Boolean(reason) || (row.offline && !row.current)} onClick={() => onPick(row.workspace)}>
             <span className="ph-srow-icon"><Folder size={18} /></span>
             <span className="ph-grow">
               <strong>{row.workspace.name}</strong>
-              <small>{link?.name ?? row.hostId} · {homeShort(row.workspace.path) || "no folder"}{row.offline && link ? ` · ${downLine(link)}` : ""}</small>
+              <small>{link?.name ?? row.hostId} · {homeShort(row.workspace.path) || "no folder"}{detail && ` · ${detail}`}</small>
             </span>
             {row.current ? <span className="ph-srow-icon"><Check size={18} /></span> : machineIcon(row.hostId)}
           </button>
