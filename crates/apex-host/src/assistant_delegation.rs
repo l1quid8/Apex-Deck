@@ -69,13 +69,153 @@ fn bounded_identifier(value: &str) -> bool {
 /// A human restriction can only reduce access. Outside context and model
 /// summaries never supply this text. This is a cap, not work authorization.
 pub(crate) fn human_handoff_mode(text: &str, proposed: TaskMode) -> TaskMode {
-    let words = text.to_lowercase().replace(['-', '‐', '‑', '–', '—'], " ").replace('’', "'");
-    let words = words.split(|c:char| !c.is_alphanumeric() && c!='\'').filter(|s|!s.is_empty()).collect::<Vec<_>>();
-    let constrained = words.windows(2).any(|w|w==["read","only"])
-        || words.windows(3).any(|w|w==["do","not","edit"] || w==["do","not","modify"] || w==["do","not","write"])
-        || words.windows(2).any(|w|w==["don't","edit"] || w==["don't","modify"] || w==["don't","write"])
-        || words.windows(3).any(|w|matches!(w,["no","file","changes"]|["no","code","changes"]))
-        || words.windows(2).any(|w|matches!(w,["without","editing"|"modifying"|"writing"]|["no"|"zero","tools"|"edits"|"writes"|"changes"]));
+    const META_NOUNS: &[&str] = &[
+        "project", "projects", "workspace", "thread", "threads", "chat", "chats",
+        "conversation", "conversations", "room", "rooms", "title", "name",
+        "agent", "agents", "worker", "workers", "assistant", "plan", "draft",
+        "proposal", "handoff", "model",
+    ];
+    const SCOPE_MODS: &[&str] = &[
+        "any", "a", "an", "the", "local", "file", "files", "code", "source",
+        "repo", "repository", "actual", "direct", "shell", "external", "new",
+    ];
+    let has_meta_after = |tail: &[&str]| {
+        tail.first().is_some_and(|w| META_NOUNS.contains(w))
+            || (tail.len() >= 2
+                && matches!(tail[0], "the" | "my" | "its" | "this" | "that" | "to")
+                && (META_NOUNS.contains(&tail[1])
+                    || (tail[0] == "to"
+                        && tail.len() >= 3
+                        && matches!(tail[1], "the" | "my" | "its" | "this" | "that")
+                        && META_NOUNS.contains(&tail[2]))))
+    };
+    let constrained = text
+        .split(['.', '!', '?', '\n', ',', ';', ':', '(', ')', '—', '–'])
+        .any(|clause| {
+            let clean = clause
+                .to_lowercase()
+                .replace(['-', '‐', '‑'], " ")
+                .replace('’', "'");
+            let words = clean
+                .split(|c: char| !c.is_alphanumeric() && c != '\'')
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>();
+            if words.contains(&"readonly") || words.windows(2).any(|w| w == ["read", "only"]) {
+                return true;
+            }
+            for i in 0..words.len() {
+                if matches!(words[i], "no" | "zero") {
+                    let mut j = i + 1;
+                    let mut skipped = 0;
+                    while j < words.len() && skipped < 3 && SCOPE_MODS.contains(&words[j]) {
+                        j += 1;
+                        skipped += 1;
+                    }
+                    if let Some(&head) = words.get(j) {
+                        if matches!(
+                            head,
+                            "edit" | "edits" | "editing" | "write" | "writes" | "writing"
+                                | "modify" | "modifying" | "modification" | "modifications"
+                                | "tool" | "tools" | "command" | "commands"
+                        ) {
+                            return true;
+                        }
+                        if matches!(head, "change" | "changes") && !has_meta_after(&words[j + 1..]) {
+                            return true;
+                        }
+                    }
+                } else if words[i] == "without" {
+                    let mut j = i + 1;
+                    let mut skipped = 0;
+                    while j < words.len()
+                        && skipped < 4
+                        && (SCOPE_MODS.contains(&words[j])
+                            || matches!(
+                                words[j],
+                                "making" | "doing" | "using" | "running" | "executing" | "performing"
+                            ))
+                    {
+                        j += 1;
+                        skipped += 1;
+                    }
+                    if let Some(&head) = words.get(j) {
+                        if matches!(
+                            head,
+                            "editing" | "edits" | "edit" | "modifying" | "modifications"
+                                | "writing" | "writes" | "tool" | "tools" | "command" | "commands"
+                        ) {
+                            return true;
+                        }
+                        if matches!(head, "touching" | "changing" | "changes")
+                            && !has_meta_after(&words[j + 1..])
+                        {
+                            return true;
+                        }
+                    }
+                } else {
+                    let neg_after = if matches!(words[i], "don't" | "dont" | "never") {
+                        Some(i + 1)
+                    } else if words[i] == "do" && words.get(i + 1) == Some(&"not") {
+                        Some(i + 2)
+                    } else {
+                        None
+                    };
+                    if let Some(start) = neg_after {
+                        let mut j = start;
+                        let mut skipped = 0;
+                        let mut saw_make_or_code = false;
+                        while j < words.len()
+                            && skipped < 4
+                            && (SCOPE_MODS.contains(&words[j])
+                                || matches!(
+                                    words[j],
+                                    "make" | "do" | "use" | "run" | "execute" | "allow"
+                                ))
+                        {
+                            if matches!(
+                                words[j],
+                                "make" | "file" | "files" | "code" | "source" | "repo" | "repository"
+                            ) {
+                                saw_make_or_code = true;
+                            }
+                            j += 1;
+                            skipped += 1;
+                        }
+                        if let Some(&head) = words.get(j) {
+                            let tail = &words[j + 1..];
+                            if matches!(
+                                head,
+                                "edit" | "edits" | "editing" | "modify" | "modifying"
+                                    | "modifications" | "write" | "writes" | "writing"
+                                    | "tool" | "tools" | "command" | "commands"
+                            ) {
+                                return true;
+                            }
+                            if matches!(head, "touch" | "touching")
+                                && !has_meta_after(tail)
+                                && !tail.iter().take(3).any(|w| META_NOUNS.contains(w))
+                            {
+                                return true;
+                            }
+                            if matches!(head, "change" | "changes" | "changing")
+                                && !has_meta_after(tail)
+                                && (saw_make_or_code
+                                    || tail.iter().take(2).any(|w| {
+                                        matches!(
+                                            *w,
+                                            "file" | "files" | "code" | "source" | "repo"
+                                                | "repository" | "anything"
+                                        )
+                                    }))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        });
     if constrained { TaskMode::ReadOnly } else { proposed }
 }
 
@@ -502,24 +642,47 @@ impl crate::host::Host {
         if task.attempts.is_empty() && task.destination.as_ref().is_some_and(|destination| destination.new_thread) {
             return self.selected_handoff_profiles(task.destination.as_ref().unwrap(), &task.owner);
         }
-        let id = task.execution_thread_id.as_deref().or_else(|| task.destination.as_ref().and_then(|d|d.thread_id.as_deref())).ok_or("Delegated worker destination is unavailable.")?;
-        let check = |room: &apex_core::RoomSnapshot| {
-            let originals = (direct_thread_post && task.allows_retired_workers())
-                .then(|| task.result_data.as_ref()?.get("workerProfiles")?.as_array()).flatten();
-            task.workers.iter().map(|id| {
-                if let Some(live) = room.participants.iter().find(|p| p.id.as_str() == id) {
-                    return Ok(live.clone());
-                }
-                originals.filter(|_| room.former_participants.iter().any(|p| p.id.as_str() == id))
-                    .and_then(|saved| saved.iter().find(|p| p["id"].as_str() == Some(id.as_str())))
-                    .and_then(|profile| serde_json::from_value(profile.clone()).ok())
-                    .ok_or_else(|| "An original agent is no longer available. Send a new message to a current agent in the thread.".to_owned())
-            }).collect()
+        let load = |id: &str| -> Result<Option<apex_core::RoomSnapshot>, String> {
+            match self.handle(id) {
+                Ok(handle) => Ok(Some(handle.checkpoint.lock().unwrap().snapshot.clone())),
+                Err(_) => Ok(self.store().room(id)?.map(|saved| saved.snapshot)),
+            }
         };
-        match self.handle(id) {
-            Ok(handle) => check(&handle.checkpoint.lock().unwrap().snapshot),
-            Err(_) => check(&self.store().room(id)?.ok_or("Delegated worker destination is unavailable.")?.snapshot),
-        }
+        let snapshot = if let Some(exec_id) = task.execution_thread_id.as_deref() {
+            if let Some(snapshot) = load(exec_id)? {
+                snapshot
+            } else if task.attempts.is_empty() && task.status == crate::assistant_tasks::TaskStatus::Queued {
+                // `bind_execution` persists `execution_thread_id` before `open_execution_room`
+                // creates the forked execution room. While queued with zero attempts, keep
+                // checking the source destination thread unless the bound room was deleted or
+                // already has a saved room record outside an active dispatch.
+                self.store().require_room_not_deleted(exec_id)?;
+                let dispatching = self.assistant_runs.lock().unwrap().contains_key(&task.id);
+                if self.assistant_tasks.execution(exec_id).map_err(|e| e.to_string())?.is_some_and(|e| e.is_tombstoned())
+                    || (!dispatching && self.store().room_reader()?.has_room_record(exec_id)?)
+                {
+                    return Err("Delegated worker destination is unavailable.".into());
+                }
+                let parent_id = task.destination.as_ref().and_then(|d| d.thread_id.as_deref()).ok_or("Delegated worker destination is unavailable.")?;
+                load(parent_id)?.ok_or("Delegated worker destination is unavailable.")?
+            } else {
+                return Err("Delegated worker destination is unavailable.".into());
+            }
+        } else {
+            let parent_id = task.destination.as_ref().and_then(|d| d.thread_id.as_deref()).ok_or("Delegated worker destination is unavailable.")?;
+            load(parent_id)?.ok_or("Delegated worker destination is unavailable.")?
+        };
+        let originals = (direct_thread_post && task.allows_retired_workers())
+            .then(|| task.result_data.as_ref()?.get("workerProfiles")?.as_array()).flatten();
+        task.workers.iter().map(|id| {
+            if let Some(live) = snapshot.participants.iter().find(|p| p.id.as_str() == id) {
+                return Ok(live.clone());
+            }
+            originals.filter(|_| snapshot.former_participants.iter().any(|p| p.id.as_str() == id))
+                .and_then(|saved| saved.iter().find(|p| p["id"].as_str() == Some(id.as_str())))
+                .and_then(|profile| serde_json::from_value(profile.clone()).ok())
+                .ok_or_else(|| "An original agent is no longer available. Send a new message to a current agent in the thread.".to_owned())
+        }).collect()
     }
 
     pub(crate) fn validate_delegated_worker_profiles(&self, lineage: &AssistantLineage, profiles: &[apex_core::ParticipantConfig]) -> Result<(), String> {
@@ -902,10 +1065,34 @@ mod tests {
         for request in ["Delegate a read only task", "Inspect it; do not modify files", "Inspect it; don't edit files", "Inspect it; don’t write files"] {
             assert_eq!(human_handoff_mode(request,TaskMode::Isolated),TaskMode::ReadOnly, "{request}");
         }
-        for request in ["Have Negron reply pong. No file changes.","do it without editing anything","no code changes please","No tools or file changes.","just a review, no edits"] {
+        for request in [
+            "Have Negron reply pong. No file changes.",
+            "do it without editing anything",
+            "no code changes please",
+            "No tools or file changes.",
+            "just a review, no edits",
+            "Have Methos review the avatar without making any file changes or edits in the Methos thread.",
+            "Have Methos review the avatar with no repo changes in the Methos thread.",
+            "Review this without touching any files.",
+            "Look it over without running commands or tools.",
+            "Inspect the icon, don't touch any files and don't change anything.",
+            "Check this — zero edits, zero tools.",
+        ] {
             assert_eq!(human_handoff_mode(request,TaskMode::Isolated),TaskMode::ReadOnly, "{request}");
         }
-        assert_eq!(human_handoff_mode("Fix the login flow",TaskMode::Isolated),TaskMode::Isolated);
+        for request in [
+            "Fix the login flow",
+            "Don't change the project, just fix the avatar.",
+            "Yes, but don't change the title or worker.",
+            "Without changing the title, edit the avatar.",
+            "Don't touch the Methos thread, edit it in Cedar Work.",
+            "Fix why it doesn't write to disk.",
+            "Don't forget to edit the README.",
+            "No, edit the avatar instead.",
+            "No changes to the title, go ahead and edit the file.",
+        ] {
+            assert_eq!(human_handoff_mode(request,TaskMode::Isolated),TaskMode::Isolated, "{request}");
+        }
     }
 
     #[test]

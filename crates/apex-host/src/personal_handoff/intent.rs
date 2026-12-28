@@ -1644,7 +1644,12 @@ pub fn project_pick(text: &str, projects: &[Named]) -> Option<String> {
                 if is_negated_before(&folded, val_offset) {
                     return false;
                 }
-                let scope = folded[val_offset..].trim_start();
+                let raw_scope = folded[val_offset..].trim_start();
+                let (scope, require_project_noun) = if let Some(after_the) = raw_scope.strip_prefix("the ") {
+                    (after_the.trim_start(), true)
+                } else {
+                    (raw_scope, false)
+                };
                 let tail = if let Some((quoted, rest)) = super::language::quoted(scope) {
                     if quoted.trim() != name {
                         return false;
@@ -1663,6 +1668,15 @@ pub fn project_pick(text: &str, projects: &[Named]) -> Option<String> {
                     return false;
                 };
                 let next_word = tail.trim_start();
+                if require_project_noun {
+                    return ["project", "repo", "repository", "workspace", "folder"]
+                        .iter()
+                        .any(|noun| {
+                            next_word
+                                .strip_prefix(noun)
+                                .is_some_and(|r| r.chars().next().is_none_or(|c| !c.is_alphanumeric()))
+                        });
+                }
                 !["thread", "conversation", "chat", "room"].iter().any(|noun| {
                     next_word
                         .strip_prefix(noun)
@@ -1862,21 +1876,31 @@ fn is_access_restriction_before_location(negator: &str, between: &[&str]) -> boo
     let has_separate_copy = action
         .windows(2)
         .any(|w| matches!(w, ["separate", "copy"] | ["own", "copy"]));
+    let has_tool_or_cmd = action.iter().any(|w| {
+        w.starts_with("tool")
+            || w.starts_with("command")
+            || matches!(*w, "shell" | "script" | "scripts" | "bash" | "terminal")
+    });
     let has_access_concept = has_separate_copy
+        || has_tool_or_cmd
         || action.iter().any(|w| {
             w.starts_with("edit")
                 || w.starts_with("modif")
                 || w.starts_with("writ")
                 || w.starts_with("chang")
                 || w.starts_with("touch")
-                || w.starts_with("tool")
-                || w.starts_with("command")
                 || matches!(*w, "worktree" | "worktrees")
         });
     if !has_access_concept {
         return false;
     }
+    let has_task_object = action
+        .iter()
+        .any(|w| matches!(*w, "it" | "this" | "that" | "task" | "job" | "work"));
     let has_routing_or_target = action.iter().any(|w| {
+        if matches!(*w, "run" | "running") {
+            return !has_tool_or_cmd || has_task_object;
+        }
         matches!(
             *w,
             "put" | "putting"
@@ -1886,8 +1910,6 @@ fn is_access_restriction_before_location(negator: &str, between: &[&str]) -> boo
                 | "adding"
                 | "reuse"
                 | "reusing"
-                | "run"
-                | "running"
                 | "start"
                 | "starting"
                 | "open"
@@ -1928,7 +1950,6 @@ fn is_access_restriction_before_location(negator: &str, between: &[&str]) -> boo
                 | "rooms"
                 | "project"
                 | "projects"
-                | "repo"
                 | "workspace"
                 | "folder"
                 | "agent"
@@ -1997,8 +2018,8 @@ pub(in crate::personal_handoff) fn is_negated_before(text: &str, at: usize) -> b
         .unwrap_or(0);
     let sub = &words[sub_start..];
     /// True when `between` already completed a negated conversation object
-    /// ("instead of the Methos thread in ...", "don't reuse the Methos thread in ...")
-    /// before a trailing project-scope preposition (`in`, `under`, `for`).
+    /// ("instead of the Methos thread in ...", "don't reuse the thread called
+    /// Methos in ...") before a trailing project-scope preposition (`in`, `under`, `for`).
     fn ended_negated_conversation_before_scope(between: &[&str]) -> bool {
         let Some(noun_idx) = between.iter().position(|w| {
             matches!(
@@ -2008,9 +2029,35 @@ pub(in crate::personal_handoff) fn is_negated_before(text: &str, at: usize) -> b
         }) else {
             return false;
         };
-        between[noun_idx + 1..]
+        let tail = &between[noun_idx + 1..];
+        if tail
             .first()
             .is_some_and(|w| matches!(*w, "in" | "under" | "for"))
+        {
+            return true;
+        }
+        if tail
+            .first()
+            .is_some_and(|w| matches!(*w, "called" | "named" | "titled"))
+        {
+            if let Some(prep_pos) = tail
+                .iter()
+                .rposition(|w| matches!(*w, "in" | "under" | "for"))
+            {
+                let title_words = &tail[1..prep_pos];
+                let after_prep = &tail[prep_pos + 1..];
+                if !title_words
+                    .iter()
+                    .any(|w| matches!(*w, "or" | "and" | "nor"))
+                    && after_prep
+                        .iter()
+                        .all(|w| matches!(*w, "the" | "project" | "workspace" | "repo"))
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     for idx in 0..sub.len() {
@@ -2559,6 +2606,83 @@ mod tests {
         assert_eq!(
             new_title("Yes, skip calling it 日本語🚀, name it Café — résumé #2"),
             Some("Café — résumé #2".into())
+        );
+
+        // Repo/tool/command access restrictions preserve explicit destinations,
+        // while routing prohibitions ("don't run it / the edit task in ...") still exclude.
+        for text in [
+            "Have Methos review the avatar with no repo changes in the Methos thread in slice.",
+            "Have Methos review the avatar without touching the repo in the Methos thread in slice.",
+            "Have Methos review the avatar without running commands in the Methos thread in slice.",
+            "Have Methos review the avatar without running tools in the Methos thread in slice.",
+        ] {
+            assert_eq!(
+                thread_pick(text, &threads),
+                Some(ThreadPick::Existing("tm".into())),
+                "{text}"
+            );
+        }
+        for text in [
+            "Have Opussy review the avatar, don't run it in the Methos thread in slice.",
+            "Have Opussy review the avatar, don't run the edit task in the Methos thread in slice.",
+        ] {
+            assert_eq!(
+                thread_intent(text, &threads),
+                ThreadIntent {
+                    target: ThreadTarget::Absent,
+                    excluded_threads: vec!["tm".into()],
+                    excluded_new_thread: false,
+                },
+                "{text}"
+            );
+        }
+        // Negated "thread called <Name> in <project>" excludes the thread while keeping the project positive.
+        assert_eq!(
+            project_pick(
+                "Have Opussy review the avatar, don't reuse the thread called Methos in hem.",
+                &projects,
+            )
+            .as_deref(),
+            Some("w2")
+        );
+        assert!(negated_projects(
+            "Have Opussy review the avatar, don't reuse the thread called Methos in hem.",
+            &projects,
+        )
+        .is_empty());
+        assert_eq!(
+            thread_intent(
+                "Have Opussy review the avatar, don't reuse the thread called Methos in hem.",
+                &threads,
+            ),
+            ThreadIntent {
+                target: ThreadTarget::Absent,
+                excluded_threads: vec!["tm".into()],
+                excluded_new_thread: false,
+            }
+        );
+        assert_eq!(
+            project_pick(
+                "Have Opussy review the avatar instead of the conversation named Cedar Work in the hem project.",
+                &projects,
+            )
+            .as_deref(),
+            Some("w2")
+        );
+        let multi_threads = vec![
+            Named { id: "tm".into(), name: "Methos".into() },
+            Named { id: "tc".into(), name: "Cedar Work".into() },
+        ];
+        assert_eq!(
+            thread_intent(
+                "Have Opussy review the avatar, don't put it in the Methos thread or in the Cedar Work thread.",
+                &multi_threads,
+            ),
+            ThreadIntent {
+                target: ThreadTarget::Absent,
+                excluded_threads: vec!["tm".into(), "tc".into()],
+                excluded_new_thread: false,
+            }
         );
     }
 }

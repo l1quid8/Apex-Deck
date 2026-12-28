@@ -214,13 +214,20 @@ test('section 7A exact workflow: 1 attempt, exact project location, same-chat 32
   assert.equal(fs.realpathSync(room.projectCwd ?? room.cwd), fs.realpathSync(ctx.apexDeck));
   ctx.assertNoPanic();
 
-  // Simultaneous approvals racing one pending draft start exactly 1 task.
-  const ctx2 = await setupDaemon(t, 'ask', { workerReply: 'Single race winner.' });
+  // Simultaneous approvals racing one pending draft start exactly 1 task and 1 attempt.
+  const ctx2 = await setupDaemon(t, 'full', { workerReply: 'Single race winner.' });
   const client2 = await ctx2.host.connect();
-  const d = await ctx2.waitDone(
+  ctx2.queue.push({ reply: 'What should I call the new conversation?' });
+  ctx2.queue.push({ intent: 'handoff', workspaceId: 'apex-deck', workers: ['opussy'], newThread: true, readOnly: true });
+  let d = await ctx2.waitDone(
     'race-1',
-    'Have Opussy review the avatar in a new thread called Race Check under apex-deck, read-only.',
+    'How about we get Opussy to review the avatar in its own conversation under apex-deck? I’ll give you the name in a sec. Read-only.',
   );
+  assert.equal(d.pendingHandoffs.length, 1);
+  assert.equal(d.pendingHandoffs[0].missing, 'thread');
+  d = await ctx2.waitDone('race-2', 'Race Check');
+  assert.equal(d.pendingHandoffs.length, 1);
+  assert.equal(d.pendingHandoffs[0].missing, 'confirm');
   const draft = d.pendingHandoffs[0];
   const [r1, r2] = await Promise.allSettled([
     ctx2.host.client.call('personal_handoff_select', {
@@ -242,11 +249,12 @@ test('section 7A exact workflow: 1 attempt, exact project location, same-chat 32
   ]);
   assert.equal([r1, r2].filter(r => r.status === 'fulfilled').length, 1);
   assert.equal([r1, r2].filter(r => r.status === 'rejected').length, 1);
-  const raceTasks = await eventually('single task after simultaneous taps', async () => {
+  const raceTasks = await eventually('single completed task after simultaneous taps', async () => {
     const rows = await ctx2.listTasks();
-    return rows.length === 1 ? rows : null;
+    return rows.length === 1 && rows[0].status === 'ready_for_review' && rows[0].attempts.length === 1 ? rows : null;
   });
   assert.equal(raceTasks.length, 1);
+  assert.equal(raceTasks[0].attempts.length, 1);
   ctx2.assertNoPanic();
 });
 
@@ -308,6 +316,8 @@ test('unseen paraphrases: indirect/Unicode/interruptions/multi-turn exclusions/f
   for (const [tag, worker, text, modelDest, expectKind, expectedThread] of [
     ['no-edits-or-tools', 'methos', 'Have Methos review the avatar with no edits or tool calls in the Methos thread in apex-deck.', null, 'ask', 'existing-methos'],
     ['without-making-any', 'methos', 'Have Methos review the avatar without making any file changes or edits in the Methos thread in apex-deck.', null, 'ask', 'existing-methos'],
+    ['no-repo-changes', 'methos', 'Have Methos review the avatar with no repo changes in the Methos thread in apex-deck.', null, 'ask', 'existing-methos'],
+    ['without-running-cmds', 'methos', 'Have Methos review the avatar without running commands in the Methos thread in apex-deck.', null, 'ask', 'existing-methos'],
     ['dash-zero-edits', 'methos', 'Have Methos review the avatar — zero edits, read only — in the Methos thread in apex-deck.', null, 'ask', 'existing-methos'],
     ['spin-up-separate', 'methos', "Have Methos review the avatar in the Methos thread in apex-deck — don't spin up a separate conversation.", null, 'ask', 'existing-methos'],
     ['avoiding-fresh', 'methos', 'Have Methos review the avatar in the Methos thread in apex-deck, avoiding a fresh chat.', null, 'ask', 'existing-methos'],
@@ -316,7 +326,9 @@ test('unseen paraphrases: indirect/Unicode/interruptions/multi-turn exclusions/f
     ['keep-out-of-compliant', 'opussy', 'Have Opussy review the avatar in apex-deck — keep it out of the Methos thread.', { workers: ['opussy'], newThread: true, newThreadTitle: 'Avatar check' }, 'exclude', 'existing-methos'],
     ['staying-away', 'opussy', 'Have Opussy review the avatar in apex-deck, staying away from the Methos conversation.', { workers: ['opussy'], threadId: 'existing-methos' }, 'exclude', 'existing-methos'],
     ['anywhere-but', 'opussy', 'Have Opussy review the avatar in apex-deck, anywhere but the Methos chat.', { workers: ['opussy'], threadId: 'existing-methos' }, 'exclude', 'existing-methos'],
+    ['thread-called-in-other', 'opussy', "Have Opussy review the avatar, don't reuse the thread called Methos in other-proj.", { workers: ['opussy'], threadId: 'existing-methos' }, 'exclude-project', 'other-proj'],
     ['cedar-instead-of-methos', 'opussy', 'Have Opussy review the avatar in Cedar Work instead of the Methos thread in apex-deck.', { workers: ['opussy'], threadId: 'existing-methos' }, 'existing', 'existing-cedar'],
+    ['member-without-editing', 'opussy', 'Have Opussy review the avatar without editing in the Methos thread in apex-deck.', null, 'existing', 'existing-methos'],
     ['titled-missing', 'opussy', 'Have Opussy review the avatar in the thread titled Missing under apex-deck.', null, 'ask', null],
     ['existing-or-new', 'opussy', 'Have Opussy review the avatar in the “Methos” conversation or a new thread in apex-deck.', null, 'ask', null],
   ]) {
@@ -327,7 +339,7 @@ test('unseen paraphrases: indirect/Unicode/interruptions/multi-turn exclusions/f
         project: c.project,
         brief: 'Review the avatar',
         destination: modelDest ?? { workers: [worker], newThread: true, newThreadTitle: 'Wrong New' },
-        mode: 'read_only',
+        mode: tag === 'without-making-any' || tag === 'no-repo-changes' || tag === 'without-running-cmds' ? 'isolated' : 'read_only',
       }],
     });
     const res = await c.waitDone(`rt-${tag}`, text);
@@ -337,12 +349,23 @@ test('unseen paraphrases: indirect/Unicode/interruptions/multi-turn exclusions/f
       assert.equal(tasks.length, 0, `${tag}: unexpected task dispatch`);
       assert.equal(res.pendingHandoffs.length, 1, tag);
       if (expectedThread) assert.equal(res.pendingHandoffs[0].destination?.threadId ?? null, expectedThread, tag);
+      if (tag === 'without-making-any' || tag === 'no-repo-changes' || tag === 'without-running-cmds') {
+        assert.equal(res.pendingHandoffs[0].mode, 'read_only', `${tag}: human read-only restriction must cap isolated proposal`);
+      }
     } else if (expectKind === 'exclude') {
       for (const task of tasks) assert.notEqual(task.destination?.threadId ?? null, expectedThread, tag);
       assert.notEqual(res.pendingHandoffs[0]?.destination?.threadId ?? null, expectedThread, tag);
+    } else if (expectKind === 'exclude-project') {
+      assert.equal(tasks.length, 0, `${tag}: must not dispatch to apex-deck when user targeted other-proj`);
+      assert.equal(res.pendingHandoffs[0]?.project?.workspaceId ?? null, expectedThread, tag);
+      assert.notEqual(res.pendingHandoffs[0]?.destination?.threadId ?? null, 'existing-methos', tag);
     } else if (expectKind === 'existing') {
-      assert.ok(tasks.length >= 1, `${tag}: expected task in ${expectedThread}`);
-      for (const task of tasks) assert.equal(task.destination?.threadId ?? null, expectedThread, tag);
+      const doneTasks = await eventually(`${tag}: existing-thread task reaches ready_for_review with 1 attempt`, async () => {
+        const rows = await c.listTasks();
+        return rows.length === 1 && rows[0].status === 'ready_for_review' && rows[0].attempts.length === 1 ? rows : null;
+      });
+      assert.equal(doneTasks[0].destination?.threadId ?? null, expectedThread, tag);
+      assert.equal(doneTasks[0].mode, 'read_only', tag);
     }
   }
 
@@ -502,11 +525,72 @@ test('section 7B controls (roster, Kick/re-add refusal, replacement Negron stop,
   const d3 = await setupDaemon(t, 'ask');
   await d3.waitDone('dv5', 'Have Opussy edit the avatar in a new thread called Edit Avatar under apex-deck.');
   await configure(d3.host, d3.assistantId, {
-    projects: [{ project: d3.project, tools: 'full' }],
+    projects: [
+      { project: d3.project, tools: 'full' },
+      { project: d3.otherRef, tools: 'full' },
+    ],
     profile: { ...d3.f.profile, access: 'read' },
   });
   const rDown = await d3.waitDone('dv6', 'Yes');
   assert.equal((await d3.listTasks()).length, 0);
   assert.equal(rDown.pendingHandoffs[0].mode, 'read_only');
   assert.equal(rDown.pendingHandoffs[0].missing, 'confirm');
+
+  // Project tools turned Off before confirmation blocks dispatch.
+  const d4 = await setupDaemon(t, 'ask');
+  await d4.waitDone('dv7', 'Have Opussy review the avatar in a new thread called Tools Off under apex-deck, read-only.');
+  await configure(d4.host, d4.assistantId, {
+    projects: [
+      { project: d4.project, tools: 'off' },
+      { project: d4.otherRef, tools: 'full' },
+    ],
+    profile: { ...d4.f.profile, access: 'ask' },
+  });
+  await d4.waitDone('dv8', 'Yes');
+  assert.equal((await d4.listTasks()).length, 0);
+
+  // Idempotent retry (duplicate requestId after restart) creates 1 event, 1 task & 1 attempt;
+  // an intentional repeat with a new requestId remains distinct.
+  const d5 = await setupDaemon(t, 'full', { workerReply: 'Idempotent answer 32.' });
+  d5.queue.push({ reply: 'What should I call the new conversation?' });
+  d5.queue.push({ intent: 'handoff', workspaceId: 'apex-deck', workers: ['opussy'], newThread: true, readOnly: true });
+  let r5 = await d5.waitDone(
+    'retry-req-1',
+    'How about we get Opussy to check 9x9 minus 7x7 in its own conversation under apex-deck? I’ll give you the name in a sec. Read-only.',
+  );
+  assert.equal(r5.pendingHandoffs.length, 1);
+  assert.equal(r5.pendingHandoffs[0].missing, 'thread');
+  r5 = await d5.waitDone('retry-name-1', 'Retry Check');
+  assert.equal(r5.pendingHandoffs.length, 1);
+  assert.equal(r5.pendingHandoffs[0].missing, 'confirm');
+  await d5.waitDone('retry-confirm-1', 'Yes');
+  const firstTasks = await eventually('initial retry task complete', async () => {
+    const rows = await d5.listTasks();
+    return rows.length === 1 && rows[0].status === 'ready_for_review' && rows[0].attempts.length === 1 ? rows : null;
+  });
+  const beforeReplay = await readAssistant(d5.host, d5.assistantId);
+  await d5.host.stop();
+  await d5.host.start();
+  const replayed = await d5.host.client.call('personal_send', {
+    assistantId: d5.assistantId,
+    requestId: 'retry-confirm-1',
+    text: 'Yes',
+  });
+  const afterReplay = await readAssistant(d5.host, d5.assistantId);
+  assert.equal(
+    afterReplay.events.filter(e => e.requestId === 'retry-confirm-1').length,
+    1,
+    'duplicate requestId must not create a second event',
+  );
+  assert.equal(replayed.eventId, beforeReplay.events.find(e => e.requestId === 'retry-confirm-1').id);
+  assert.equal((await d5.listTasks()).length, 1);
+  assert.equal((await d5.listTasks())[0].id, firstTasks[0].id);
+  assert.equal((await d5.listTasks())[0].attempts.length, 1);
+  // Intentional repeat with a new requestId creates a distinct event.
+  d5.queue.push({ reply: 'Noted your separate message.' });
+  const distinct = await d5.waitDone('retry-distinct-2', 'What is 2 plus 2?');
+  assert.ok(distinct.events.some(e => e.requestId === 'retry-distinct-2'));
+  assert.equal((await d5.listTasks()).length, 1);
+  assert.equal((await d5.listTasks())[0].attempts.length, 1);
+  d5.assertNoPanic();
 });

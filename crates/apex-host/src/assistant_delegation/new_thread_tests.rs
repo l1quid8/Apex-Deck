@@ -95,6 +95,37 @@ fn new_thread_recovery_reuses_bound_execution() {
 }
 
 #[test]
+fn existing_thread_recovery_reuses_bound_execution() {
+    let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+    let mut input = f.input.clone();
+    input.mode = TaskMode::ReadOnly;
+    let receipt = f.host.prepare_personal_delegation(input).unwrap();
+    let queued = task(&f, &receipt);
+    let child = format!("assistant-{}", queued.id);
+    // Simulate a concurrent redispatch or crash after durable binding but before room creation.
+    f.host.assistant_tasks.bind_execution(&queued.id, queued.revision, &queued.owner, child.clone(), queued.mode, queued.result_data.clone()).unwrap();
+    let bound = f.host.assistant_tasks.get(&queued.id).unwrap().unwrap();
+    f.host.validate_standing_delegation(&bound).expect("bound existing-thread task before room creation must validate against source thread");
+    let recovered = Host::try_new(HostPaths { data:f.base.join("data"), downloads:None }, f._runtime.handle().clone()).unwrap();
+    recovered.redispatch_recovered_queued().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let task = recovered.assistant_tasks.get(&queued.id).unwrap().unwrap();
+        if !matches!(task.status, TaskStatus::Queued | TaskStatus::Running) {
+            assert_eq!(task.status, TaskStatus::ReadyForReview, "{:?}", task.result);
+            assert_eq!(task.execution_thread_id.as_deref(), Some(child.as_str()));
+            assert_eq!(task.attempts.len(), 1);
+            break;
+        }
+        assert!(Instant::now() < deadline, "recovered existing-thread task did not settle");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    recovered.redispatch_recovered_queued().unwrap();
+    assert_eq!(recovered.assistant_tasks.list_executions(None).len(), 1);
+    assert_eq!(recovered.assistant_tasks.list(None).unwrap().len(), 1);
+}
+
+#[test]
 fn personal_new_thread_does_not_enable_paid_checks() {
     for access in [Access::Ask, Access::Full] {
         let f = fixture(access, ProjectTools::Full, Some(4));

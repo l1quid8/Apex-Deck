@@ -176,6 +176,44 @@ impl HandoffClarification {
         diff_workers(current.destination.as_ref(), self.destination.as_ref())
     }
 
+    pub(crate) fn violates_constraints(
+        &self,
+        current: &PendingHandoff,
+        constraints: &HandoffConstraints,
+    ) -> bool {
+        if self
+            .project
+            .as_ref()
+            .is_some_and(|p| constraints.excluded_projects.contains(&p.workspace_id))
+        {
+            return true;
+        }
+        match self.effective_thread(current) {
+            Some(ClarificationThread::Existing { thread_id })
+                if constraints.excluded_threads.contains(&thread_id) =>
+            {
+                return true;
+            }
+            Some(ClarificationThread::New { .. } | ClarificationThread::RenameNew { .. })
+                if constraints.excluded_new_thread =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        if constraints.avoid_separate_copy
+            && !self.choose_mode
+            && self.mode != Some(crate::assistant_tasks::TaskMode::ReadOnly)
+            && current.mode == crate::assistant_tasks::TaskMode::Isolated
+        {
+            return true;
+        }
+        self.effective_workers(current).as_ref().is_some_and(|ws| {
+            ws.iter()
+                .any(|id| constraints.excluded_workers.contains(id))
+        })
+    }
+
     pub(crate) fn apply_to(&self, draft: &mut PendingHandoff) {
         self.apply_delta_to(draft);
     }

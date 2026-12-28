@@ -292,6 +292,8 @@ async fn interrupted_after_every_commit_only_the_proven_owner_accepts_writes() {
             token: "PRIVATE_PUSH".into(),
             topic: None,
             added_at: 1,
+            receipt: None,
+            receipt_expires_at: None,
         });
         a.schedules.push(
             serde_json::from_value(

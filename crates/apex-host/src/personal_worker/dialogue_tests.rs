@@ -4159,3 +4159,143 @@ async fn unseen_paraphrases_preserve_fields_and_avoid_source_attribution_and_edi
     let offer3 = say(&f2, &fake2, "edit-offer", "What other options do I have?").await;
     assert!(f2.get().pending_handoffs[0].clarification.is_none(), "{offer3}");
 }
+
+#[tokio::test]
+async fn same_turn_and_prose_inferred_clarifications_never_bypass_human_exclusions() {
+    // 1. Same-turn proposedUpdate proposing an excluded worker is rejected even when
+    //    Alfred repeats that worker in a worker role.
+    let (f, fake, _, _) = pending_avatar_with_methos_thread(&["jigga", "mythos"]).await;
+    let d1 = f.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "Should I have Methos review it instead?",
+            "proposedUpdate": {"draftId": d1.id, "revision": d1.revision, "workers": ["mythos"]}
+        }),
+    );
+    let _ = say(&f, &fake, "excl-same", "Definitely leave Methos out — what else?").await;
+    let after1 = f.get().pending_handoffs[0].clone();
+    assert!(after1.constraints.excluded_workers.contains(&"mythos".to_string()));
+    assert!(after1.clarification.is_none());
+
+    // 2. Prose-inferred clarification (no proposedUpdate) on a later turn also
+    //    cannot propose an excluded worker or excluded thread.
+    alfred_says(
+        &fake,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "Should I have Methos review it instead?"
+        }),
+    );
+    let _ = say(&f, &fake, "excl-prose", "Any other ideas?").await;
+    assert!(f.get().pending_handoffs[0].clarification.is_none());
+    let plan = say(&f, &fake, "excl-yes", "Yes").await;
+    assert_eq!(f.get().pending_handoffs[0].destination.as_ref().unwrap().workers, ["jigga"], "{plan}");
+}
+
+#[tokio::test]
+async fn live_dispatch_revalidation_blocks_disabled_project_removed_worker_and_paused_assistant() {
+    // 1. Turning project tools Off before confirmation blocks dispatch.
+    let (f, fake, _, _) = pending_avatar_with_methos_thread(&["jigga"]).await;
+    assert_eq!(f.get().pending_handoffs[0].missing, HandoffSlot::Confirm);
+    f.host
+        .change_assistant(&f.id, |a| {
+            limit_project(a, crate::personal_workspace::ProjectTools::Off);
+            Ok(())
+        })
+        .unwrap();
+    let off = say(&f, &fake, "confirm-off", "Yes").await;
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty(), "dispatched with project tools off: {off}");
+    assert!(f.get().pending_handoffs.is_empty(), "{off}");
+
+    // 2. Removing the selected saved worker from session profiles before confirmation blocks dispatch.
+    let (f2, fake2, _, _) = pending_avatar_with_methos_thread(&["jigga", "mythos"]).await;
+    let mut sess = f2.host.store().session().unwrap().unwrap();
+    let profiles = sess["profiles"].as_array().cloned().unwrap_or_default();
+    sess["profiles"] = serde_json::Value::Array(
+        profiles
+            .into_iter()
+            .filter(|v| v["id"].as_str() != Some("jigga"))
+            .collect(),
+    );
+    f2.host.store().save_session(&sess).unwrap();
+    let missing_w = say(&f2, &fake2, "confirm-missing-worker", "Yes").await;
+    assert!(f2.host.assistant_tasks.list(None).unwrap().is_empty(), "dispatched with removed saved worker: {missing_w}");
+    assert_eq!(f2.get().pending_handoffs[0].missing, HandoffSlot::Workers, "{missing_w}");
+
+    // 3. Pausing the assistant before tap confirmation refuses without starting work.
+    let (f3, _fake3, _, _) = pending_avatar_with_methos_thread(&["jigga"]).await;
+    let d3 = f3.get().pending_handoffs[0].clone();
+    f3.host
+        .change_assistant(&f3.id, |a| {
+            a.paused = true;
+            Ok(())
+        })
+        .unwrap();
+    let tap = f3.host.personal_handoff_tap(&f3.id, &d3.id, d3.revision, true);
+    assert!(tap.is_err(), "paused assistant must not dispatch on tap");
+    assert!(f3.host.assistant_tasks.list(None).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn avoid_separate_copy_and_direct_exclusions_never_fall_back_to_prohibited_plans() {
+    // 1. After rejecting separate-copy editing and rejecting an incomplete proposedUpdate,
+    //    replying "Yes" still asks for an explicit mode choice instead of proposing a separate copy.
+    let (f1, fake1) = setup_negron_fallback_draft().await;
+    let d1 = f1.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake1,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "Editing requires a separate copy. Should I have Methos review it instead?",
+            "proposedUpdate": {"draftId": d1.id, "revision": d1.revision, "workers": ["mythos"]}
+        }),
+    );
+    let _ = say(&f1, &fake1, "avoid-q", "I don't want a separate copy.").await;
+    assert!(f1.get().pending_handoffs[0].constraints.avoid_separate_copy);
+    let yes = say(&f1, &fake1, "avoid-yes", "Yes").await;
+    assert!(yes.contains("read-only access without a separate copy"), "{yes}");
+    assert!(!f1.get().pending_handoffs[0].ready_for_consent(), "{yes}");
+    assert!(f1.host.assistant_tasks.list(None).unwrap().is_empty());
+
+    // 2. Direct human exclusion of the current thread or new thread clears that field immediately
+    //    and persists the constraint instead of keeping the excluded target.
+    let (f2, fake2, _, _) = pending_avatar_with_methos_thread(&["jigga", "mythos"]).await;
+    let excl_new = say(&f2, &fake2, "no-new", "Don't start a new thread.").await;
+    assert!(f2.get().pending_handoffs[0].constraints.excluded_new_thread, "{excl_new}");
+    assert!(!f2.get().pending_handoffs[0].destination.as_ref().unwrap().new_thread, "{excl_new}");
+    assert_eq!(f2.get().pending_handoffs[0].missing, HandoffSlot::Thread, "{excl_new}");
+
+    // 3. Initial full-access request with "without a separate copy" never auto-starts Isolated work.
+    let (f3, fake3, _, _) = pending_avatar_with_methos_thread(&["mythos"]).await;
+    f3.host
+        .change_assistant(&f3.id, |a| {
+            a.pending_handoffs.clear();
+            a.profile.as_mut().unwrap().access = apex_core::Access::Full;
+            Ok(())
+        })
+        .unwrap();
+    let project = f3.get().projects[0].project.clone();
+    alfred_says(
+        &fake3,
+        serde_json::json!({
+            "reply": "Starting.",
+            "delegations": [{
+                "project": project,
+                "brief": "Fix the avatar",
+                "destination": {"newThread": true, "newThreadTitle": "Avatar", "workers": ["mythos"]},
+                "mode": "isolated"
+            }]
+        }),
+    );
+    let no_copy = say(
+        &f3,
+        &fake3,
+        "init-no-copy",
+        "Have Methos fix the avatar in a new thread called Avatar under slice without a separate copy.",
+    )
+    .await;
+    assert!(f3.host.assistant_tasks.list(None).unwrap().is_empty(), "auto-started separate copy: {no_copy}");
+    assert!(no_copy.contains("read-only access without a separate copy"), "{no_copy}");
+}

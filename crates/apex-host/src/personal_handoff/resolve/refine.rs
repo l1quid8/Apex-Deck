@@ -48,6 +48,10 @@ impl HandoffPatch {
             || self.thread.is_some()
             || self.unclear_thread
             || self.workers.is_some()
+            || !self.rejected_workers.is_empty()
+            || !self.rejected_threads.is_empty()
+            || self.rejected_new_thread
+            || !self.rejected_projects.is_empty()
             || self.explicit_choice
     }
 }
@@ -2581,7 +2585,31 @@ impl Choices {
         {
             return PatchOutcome::Invalid;
         }
+        if patch.human_authored
+            && patch.project.is_none()
+            && next
+                .project
+                .as_ref()
+                .is_some_and(|p| excl_proj(&p.workspace_id))
+        {
+            next.project = None;
+            if let Some(dest) = next.destination.as_mut() {
+                dest.thread_id = None;
+            }
+            next.confirm_required = true;
+        }
         if let Some(dest) = next.destination.as_mut() {
+            if patch.human_authored && patch.thread.is_none() {
+                if dest.thread_id.as_ref().is_some_and(excl_thread) {
+                    dest.thread_id = None;
+                    next.confirm_required = true;
+                }
+                if dest.new_thread && excl_new {
+                    dest.new_thread = false;
+                    dest.new_thread_title = None;
+                    next.confirm_required = true;
+                }
+            }
             let current_workers = current
                 .destination
                 .as_ref()
@@ -2892,44 +2920,6 @@ impl crate::Host {
                 let human_excl_workers = super::intent::negated_workers(&human_route, &choices.agent_names());
                 let human_excl_projects = super::intent::negated_projects(&human_proj_route, &all_proj_names);
                 let human_avoided_copy = human_avoided_separate_copy(&human_text);
-                if let Some(raw_proposed) = proposed_update {
-                    let structured = serde_json::from_value::<Update>(raw_proposed)
-                        .ok()
-                        .and_then(|update| {
-                            choices.clarification(self, draft, update, reply.trim(), &human_text)
-                        });
-                    let mut paused = draft.clone();
-                    paused.revision = paused
-                        .revision
-                        .checked_add(1)
-                        .ok_or("The request changed.")?;
-                    paused.confirm_required = true;
-                    paused.plan = None;
-                    paused.constraints.merge_exclusions(
-                        &human_ti.excluded_threads,
-                        human_ti.excluded_new_thread,
-                        &human_excl_workers,
-                        &human_excl_projects,
-                        human_avoided_copy,
-                    );
-                    paused.selection_event_ids.push(format!("reply:{event_id}"));
-                    paused.updated_at_ms = crate::personal::now();
-                    if let Some(clarification) = structured {
-                        paused.clarification = Some(Box::new(clarification));
-                        self.replace_handoff_draft(&a.id, draft, Some(paused))?;
-                        return Ok(Some(reply.trim().to_owned()));
-                    }
-                    // Reject malformed, stale, privilege-escalating, or unexecutable
-                    // proposedUpdate without posting an unbacked promise or scraping prose.
-                    paused.clarification = None;
-                    self.replace_handoff_draft(&a.id, draft, Some(paused))?;
-                    return Ok(Some(choices.clarify(draft)));
-                }
-                if !keep_request && draft.missing == HandoffSlot::Confirm {
-                    self.replace_handoff_draft(&a.id, draft, None)?;
-                    return Ok(Some(reply.trim().to_owned()));
-                }
-                let inferred = choices.infer_clarification(self, draft, reply.trim(), &human_text);
                 let mut paused = draft.clone();
                 paused.revision = paused
                     .revision
@@ -2944,9 +2934,37 @@ impl crate::Host {
                     &human_excl_projects,
                     human_avoided_copy,
                 );
-                paused.clarification = inferred.map(Box::new);
+                if extract_keep_flags(&human_text).mode && !human_avoided_copy {
+                    paused.constraints.avoid_separate_copy = false;
+                }
                 paused.selection_event_ids.push(format!("reply:{event_id}"));
                 paused.updated_at_ms = crate::personal::now();
+                if let Some(raw_proposed) = proposed_update {
+                    let structured = serde_json::from_value::<Update>(raw_proposed)
+                        .ok()
+                        .and_then(|update| {
+                            choices.clarification(self, draft, update, reply.trim(), &human_text)
+                        })
+                        .filter(|c| !c.violates_constraints(draft, &paused.constraints));
+                    if let Some(clarification) = structured {
+                        paused.clarification = Some(Box::new(clarification));
+                        self.replace_handoff_draft(&a.id, draft, Some(paused))?;
+                        return Ok(Some(reply.trim().to_owned()));
+                    }
+                    // Reject malformed, stale, privilege-escalating, constraint-violating,
+                    // or unexecutable proposedUpdate without posting an unbacked promise.
+                    paused.clarification = None;
+                    self.replace_handoff_draft(&a.id, draft, Some(paused))?;
+                    return Ok(Some(choices.clarify(draft)));
+                }
+                if !keep_request && draft.missing == HandoffSlot::Confirm {
+                    self.replace_handoff_draft(&a.id, draft, None)?;
+                    return Ok(Some(reply.trim().to_owned()));
+                }
+                let inferred = choices
+                    .infer_clarification(self, draft, reply.trim(), &human_text)
+                    .filter(|c| !c.violates_constraints(draft, &paused.constraints));
+                paused.clarification = inferred.map(Box::new);
                 self.replace_handoff_draft(&a.id, draft, Some(paused))?;
                 Ok(reply.trim().to_owned())
             }
@@ -2979,6 +2997,16 @@ impl crate::Host {
                     return Ok(ASK_MODE_CHOICE.into());
                 }
                 clarification.apply_to(&mut next);
+            } else if next.constraints.avoid_separate_copy && next.mode == TaskMode::Isolated {
+                next.plan = None;
+                next.missing = HandoffSlot::Confirm;
+                next.clarification = Some(Box::new(HandoffClarification {
+                    mode: Some(TaskMode::ReadOnly),
+                    choose_mode: true,
+                    ..Default::default()
+                }));
+                self.replace_handoff_draft(&a.id, current, Some(next))?;
+                return Ok(ASK_MODE_CHOICE.into());
             }
         }
         match self.settle_handoff(a, &self.handoff_choices(a)?, next) {

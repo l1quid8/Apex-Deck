@@ -394,13 +394,17 @@ impl crate::Host {
         };
         let brief = clean.as_ref().map(|p| p.brief.trim().to_owned()).filter(|b| !b.is_empty() && b.len() <= 16_000).unwrap_or_else(|| text.clone());
         let at = crate::personal::now();
+        let avoid_separate_copy = refine::human_avoided_separate_copy(authored);
+        if avoid_separate_copy && mode == TaskMode::Isolated {
+            confirm_required = true;
+        }
         let mut constraints = HandoffConstraints::default();
         constraints.merge_exclusions(
             &excluded_threads,
             excluded_new_thread,
             &excluded_workers,
             &excluded_projects,
-            refine::human_avoided_separate_copy(authored),
+            avoid_separate_copy,
         );
         let draft = PendingHandoff {
             id: format!("handoff-{event_id}"), revision: 1, source_event_id: event_id.into(), reference_event_id: None, original_request: text.clone(),
@@ -422,7 +426,29 @@ impl crate::Host {
             };
             draft
         } else { draft };
-        let settled = if (unresolved_thread || excluded_new_thread)
+        let settled = if draft.mode == TaskMode::Isolated
+            && draft.constraints.avoid_separate_copy
+            && draft.project.is_some()
+            && draft.destination.as_ref().is_some_and(|d| {
+                (d.thread_id.is_some()
+                    || (d.new_thread
+                        && d.new_thread_title
+                            .as_deref()
+                            .is_some_and(|t| !t.trim().is_empty())))
+                    && !d.workers.is_empty()
+            })
+        {
+            let mut waiting = draft;
+            waiting.confirm_required = true;
+            waiting.missing = HandoffSlot::Confirm;
+            waiting.plan = None;
+            waiting.clarification = Some(Box::new(HandoffClarification {
+                mode: Some(TaskMode::ReadOnly),
+                choose_mode: true,
+                ..Default::default()
+            }));
+            Settled::Wait(waiting, refine::ASK_MODE_CHOICE.into())
+        } else if (unresolved_thread || excluded_new_thread)
             && draft.project.is_some()
             && draft.destination.as_ref().is_none_or(|d| !d.new_thread && d.thread_id.is_none())
             && threads.is_empty()
@@ -755,12 +781,43 @@ impl crate::Host {
         if room.is_none() && destination.workers.is_empty() {
             draft.destination = Some(destination);
             draft.missing = HandoffSlot::Workers;
-            let mut names = choices.agents.iter().filter(|p| draft.mode == TaskMode::ReadOnly || crate::assistant_isolation::isolated_capable(p))
-                .map(|p| p.display_name.clone()).take(4).collect::<Vec<_>>();
+            let mut names = choices
+                .agents
+                .iter()
+                .filter(|p| {
+                    !draft
+                        .constraints
+                        .excluded_workers
+                        .contains(&p.id.to_string())
+                })
+                .filter(|p| {
+                    draft.mode == TaskMode::ReadOnly || crate::assistant_isolation::isolated_capable(p)
+                })
+                .map(|p| p.display_name.clone())
+                .take(4)
+                .collect::<Vec<_>>();
             if names.is_empty() {
-                names = choices.agents.iter().map(|p| p.display_name.clone()).take(4).collect();
+                names = choices
+                    .agents
+                    .iter()
+                    .filter(|p| {
+                        !draft
+                            .constraints
+                            .excluded_workers
+                            .contains(&p.id.to_string())
+                    })
+                    .map(|p| p.display_name.clone())
+                    .take(4)
+                    .collect();
             }
             if names.is_empty() {
+                if !choices.agents.is_empty() {
+                    return Settled::Wait(
+                        draft,
+                        "None of your other saved agents are available. Which saved agent should take it?"
+                            .into(),
+                    );
+                }
                 return Settled::Refuse("I didn't start anything: you have no saved agents I can put in a new thread. Add an agent first, or add the job to an existing thread.".into());
             }
             return Settled::Wait(draft, format!("Who should take it: {}?", join_names(&names, "or")));
@@ -776,10 +833,53 @@ impl crate::Host {
             let blocked = present.iter().filter(|p| !crate::assistant_isolation::isolated_capable(p)).map(|p| p.id.to_string()).collect::<Vec<_>>();
             if !blocked.is_empty() {
                 let blocked_names = join_names(&blocked.iter().map(|id| choices.name(id)).collect::<Vec<_>>(), "and");
-                let able = destination.workers.iter().filter(|id| !blocked.contains(id) && choices.profile(id).is_some_and(crate::assistant_isolation::isolated_capable)).cloned().collect::<Vec<_>>();
+                if let Some((_, _, title, _)) = &room {
+                    if draft.constraints.excluded_new_thread {
+                        draft.destination = Some(destination);
+                        draft.confirm_required = true;
+                        draft.missing = HandoffSlot::Confirm;
+                        draft.plan = None;
+                        draft.clarification = Some(Box::new(HandoffClarification {
+                            mode: Some(TaskMode::ReadOnly),
+                            choose_mode: true,
+                            ..Default::default()
+                        }));
+                        return Settled::Wait(
+                            draft,
+                            format!(
+                                "{blocked_names} can’t work in a separate copy of {label} from {title}, and you asked not to start a new thread. Should I run read-only in {title}, or start a new thread in a separate copy?"
+                            ),
+                        );
+                    }
+                }
+                let able = destination
+                    .workers
+                    .iter()
+                    .filter(|id| {
+                        !blocked.contains(id)
+                            && !draft.constraints.excluded_workers.contains(id)
+                            && choices
+                                .profile(id)
+                                .is_some_and(crate::assistant_isolation::isolated_capable)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
                 let suggestion = if able.is_empty() {
-                    choices.agents.iter().find(|p| crate::assistant_isolation::isolated_capable(p)).map(|p| vec![p.id.to_string()]).unwrap_or_default()
-                } else { able };
+                    choices
+                        .agents
+                        .iter()
+                        .find(|p| {
+                            !draft
+                                .constraints
+                                .excluded_workers
+                                .contains(&p.id.to_string())
+                                && crate::assistant_isolation::isolated_capable(p)
+                        })
+                        .map(|p| vec![p.id.to_string()])
+                        .unwrap_or_default()
+                } else {
+                    able
+                };
                 if suggestion.is_empty() {
                     return Settled::Refuse(format!("I didn't start anything: {blocked_names} can't work in a separate copy of {label}, and none of your other agents can either."));
                 }
@@ -824,8 +924,8 @@ impl crate::Host {
             if !draft.ready_for_consent() {
                 return self.represent_handoff(assistant, event_id, true).map(Some);
             }
-            return match self.recheck_confirmed(&assistant.id, &choices, draft, Some(event_id))? {
-                Ok(ready) => self.start_handoff_draft(assistant, &choices, ready, event_id).map(Some),
+            return match self.recheck_confirmed(&assistant.id, draft, Some(event_id))? {
+                Ok((ready, live_choices)) => self.start_handoff_draft(assistant, &live_choices, ready, event_id).map(Some),
                 Err(why) => Ok(Some(why)),
             };
         }
@@ -1137,15 +1237,20 @@ impl crate::Host {
     }
 
     /// Re-check a plan the human just confirmed (tap or "yes"): an agent,
-    /// thread or project may have changed since it was shown. The inner `Err`
-    /// is the reply to give when it changed or can no longer start.
-    fn recheck_confirmed(&self, assistant_id: &str, choices: &Choices, draft: &PendingHandoff, reply_event: Option<&str>) -> Result<Result<PendingHandoff, String>, String> {
+    /// thread, project, tools setting, or access mode may have changed since it
+    /// was shown. Rebuilds live `Choices` from current Host state. The inner
+    /// `Err` is the reply to give when it changed or can no longer start.
+    fn recheck_confirmed(&self, assistant_id: &str, draft: &PendingHandoff, reply_event: Option<&str>) -> Result<Result<(PendingHandoff, Choices), String>, String> {
         let live_assistant = self.personal_get(assistant_id)?;
+        if live_assistant.paused || live_assistant.archived_at.is_some() {
+            return Ok(Err("I didn't start anything: I'm paused.".into()));
+        }
         if !draft.retained(&live_assistant) {
             self.replace_handoff_draft(assistant_id,draft,None)?;
             return Ok(Err("That earlier request is no longer here. What would you like me to ask the agent?".into()));
         }
-        let (mut ready,question) = match self.settle_handoff(&live_assistant, choices, draft.clone()) {
+        let live_choices = self.handoff_choices(&live_assistant)?;
+        let (mut ready,question) = match self.settle_handoff(&live_assistant, &live_choices, draft.clone()) {
             Settled::Start(ready) => (ready,"What would you like to change?".to_owned()),
             Settled::Wait(ready, question) => (ready,question),
             Settled::Refuse(why) => {
@@ -1160,7 +1265,7 @@ impl crate::Host {
             self.replace_handoff_draft(assistant_id, draft, Some(ready))?;
             return Ok(Err(format!("The plan changed, so I haven’t started. {question}")));
         }
-        Ok(Ok(draft.clone()))
+        Ok(Ok((draft.clone(), live_choices)))
     }
 
     /// A tap on Start or Cancel from the app. Returns the started task id.
@@ -1174,12 +1279,11 @@ impl crate::Host {
             return Ok(None);
         }
         if !draft.ready_for_consent() { return Err("That handoff still needs an answer in the chat.".into()) }
-        let choices = self.handoff_choices(&assistant)?;
-        self.recheck_confirmed(assistant_id, &choices, &draft, None)??;
-        let (Some(project), Some(destination)) = (draft.project.clone(), draft.destination.clone()) else { return Err("That handoff isn't ready yet.".into()) };
-        let sentence = Self::handoff_plan(&choices, &draft, true);
+        let (ready, choices) = self.recheck_confirmed(assistant_id, &draft, None)??;
+        let (Some(project), Some(destination)) = (ready.project.clone(), ready.destination.clone()) else { return Err("That handoff isn't ready yet.".into()) };
+        let sentence = Self::handoff_plan(&choices, &ready, true);
         self.replace_handoff_draft(assistant_id, &draft, None)?;
-        match self.commit_resolved_personal_handoff(assistant_id, &draft.source_event_id, draft.brief.clone(), project, destination, draft.mode, sentence, None) {
+        match self.commit_resolved_personal_handoff(assistant_id, &ready.source_event_id, ready.brief.clone(), project, destination, ready.mode, sentence, None) {
             Ok(id) => Ok(Some(id)),
             Err(why) => {
                 self.offer_rejected_handoff(&assistant, draft, None)?;
