@@ -12,7 +12,7 @@ mod refine;
 mod initial;
 pub(crate) use initial::InitialHandoff;
 mod start;
-use super::{HandoffClarification, HandoffSlot, PendingHandoff};
+use super::{ClarificationThread, HandoffClarification, HandoffSlot, PendingHandoff};
 use crate::assistant_tasks::{TaskDestination, TaskMode};
 use crate::personal::{EventSource, PersonalAssistant};
 use crate::personal_workspace::ProjectRef;
@@ -637,9 +637,6 @@ impl crate::Host {
             && !language::clear_assignment(text,&agents) && Self::current_handoff_question(assistant,event_id).is_some() {
             return Ok(None);
         }
-        let mut next = draft.clone();
-        let clarification = next.clarification.take();
-        let mut changed = false;
         let route = language::routing_words(if title.is_some() { "" } else { text });
         let capped = crate::assistant_delegation::human_handoff_mode(&route, draft.mode);
         let affirms_read_only =
@@ -649,96 +646,42 @@ impl crate::Host {
         let mut named = intent::named_workers(&route, &agents, bare);
         let explicitly_assigned =
             !named.is_empty() && intent::named_workers(&route, &agents, false) == named;
-        let target = language::project(&route, &choices.projects, &choices.project_names(), draft.missing == HandoffSlot::Project);
-        let clarify_project = match &target {
-            Target::Assigned(p) => Some(p),
-            _ => clarification.as_deref().and_then(|c| c.project.as_ref()).or(draft.project.as_ref()),
+        let target = language::project(
+            &route,
+            &choices.projects,
+            &choices.project_names(),
+            draft.missing == HandoffSlot::Project,
+        );
+        let thread_pick_in = |project: Option<&ProjectRef>| -> Option<ThreadPick> {
+            let threads = choices.threads_in(project);
+            intent::thread_pick(text, &threads).or_else(|| {
+                (draft.missing == HandoffSlot::Thread)
+                    .then(|| intent::bare_choice(text, &threads).map(ThreadPick::Existing))
+                    .flatten()
+            })
         };
-        let clarify_threads = choices.threads_in(clarify_project);
-        let clarify_pick = if title.is_some() {
+        let pick = if title.is_some() {
             None
         } else {
-            intent::thread_pick(text, &clarify_threads)
-                .or_else(|| (draft.missing == HandoffSlot::Thread).then(|| intent::bare_choice(text, &clarify_threads).map(ThreadPick::Existing)).flatten())
-        };
-        let mut applied_clarification = false;
-        if let Some(c) = clarification.as_deref() {
-            let conflicts_project = matches!(&target, Target::Assigned(p) if c.project.as_ref().is_some_and(|cp| cp != p));
-            let conflicts_workers = !named.is_empty()
-                && c.destination.as_ref().is_some_and(|d| !d.workers.is_empty() && d.workers != named);
-            let conflicts_thread = clarify_pick.as_ref().is_some_and(|pick| {
-                c.destination.as_ref().is_some_and(|d| match pick {
-                    ThreadPick::Existing(id) => d.thread_id.as_deref() != Some(id.as_str()),
-                    ThreadPick::New { .. } => !d.new_thread,
-                })
-            });
-            let named_matches = !c.choose_mode
-                && !named.is_empty()
-                && c.destination.as_ref().is_some_and(|d| {
-                    !d.workers.is_empty()
-                        && draft.destination.as_ref().map(|dd| &dd.workers) != Some(&d.workers)
-                        && d.workers == named
-                });
-            let project_matches = !c.choose_mode
-                && matches!(&target, Target::Assigned(p) if c.project.as_ref() == Some(p) && draft.project.as_ref() != Some(p));
-            let thread_matches = !c.choose_mode
-                && c.destination.as_ref().is_some_and(|d| match &clarify_pick {
-                    Some(ThreadPick::Existing(id)) => {
-                        d.thread_id.as_deref() == Some(id.as_str())
-                            && draft.destination.as_ref().and_then(|dd| dd.thread_id.as_deref())
-                                != Some(id.as_str())
-                    }
-                    Some(ThreadPick::New { .. }) => {
-                        d.new_thread && draft.destination.as_ref().is_none_or(|dd| !dd.new_thread)
-                    }
-                    None => false,
-                });
-            if affirms_read_only
-                || (!(conflicts_project || conflicts_workers || conflicts_thread)
-                    && (named_matches || project_matches || thread_matches))
-            {
-                if c.mode == Some(TaskMode::ReadOnly) {
-                    next.mode = TaskMode::ReadOnly;
-                }
-                if let Some(project) = &c.project {
-                    if next.project.as_ref() != Some(project) {
-                        next.project = Some(project.clone());
-                        if let Some(d) = &mut next.destination {
-                            d.thread_id = None;
-                        }
+            match &target {
+                Target::Assigned(p) => thread_pick_in(Some(p)),
+                Target::Unclear => thread_pick_in(None),
+                Target::Absent => {
+                    let clarify_proj = draft.clarification.as_deref().and_then(|c| c.project.as_ref());
+                    if clarify_proj.is_some() && clarify_proj != draft.project.as_ref() {
+                        thread_pick_in(clarify_proj).or_else(|| thread_pick_in(draft.project.as_ref()))
+                    } else {
+                        thread_pick_in(draft.project.as_ref())
                     }
                 }
-                if let Some(destination) = &c.destination {
-                    next.destination = Some(destination.clone());
-                }
-                applied_clarification = true;
             }
-        }
-        let selected = match target {
-            Target::Absent => next.project.clone(),
-            Target::Assigned(p) => Some(p),
-            Target::Unclear => None,
         };
-        if next.project != selected {
-            if next.project.is_some() {
-                next.confirm_required = true;
-            }
-            next.project = selected;
-            // A thread from another project no longer applies; the agents you named still do.
-            next.destination = next.destination.map(|d| if d.new_thread { TaskDestination { thread_id: None, ..d } }
-                else { TaskDestination { thread_id: None, workers: d.workers, new_thread: false, new_thread_title: None } });
-            changed = true;
-        }
-        let threads = choices.threads_in(next.project.as_ref());
-        let pick = if let (Some(title), Some(destination)) = (title, next.destination.as_mut()) {
-            destination.new_thread_title = Some(title.to_owned());
-            changed = true;
-            None
-        } else {
-            intent::thread_pick(text, &threads)
-                .or_else(|| (draft.missing == HandoffSlot::Thread).then(|| intent::bare_choice(text, &threads).map(ThreadPick::Existing)).flatten())
-        };
-        if !changed && pick.is_none() && draft.missing == HandoffSlot::Confirm {
+        if title.is_none()
+            && matches!(target, Target::Absent)
+            && pick.is_none()
+            && draft.missing == HandoffSlot::Confirm
+        {
+            let threads = choices.threads_in(draft.project.as_ref());
             if let Some(shared) = language::ambiguous_agent_or_thread(&route, &agents, &threads) {
                 let mut paused = draft.clone();
                 paused.revision = paused.revision.checked_add(1).ok_or("The request changed.")?;
@@ -753,20 +696,6 @@ impl crate::Host {
                 )));
             }
         }
-        let workers_now = next.destination.as_ref().map(|d| d.workers.clone()).unwrap_or_default();
-        match pick {
-            Some(ThreadPick::Existing(id)) => {
-                next.destination = Some(TaskDestination { thread_id: Some(id), workers: workers_now.clone(), new_thread: false, new_thread_title: None });
-                changed = true;
-            }
-            Some(ThreadPick::New { .. }) => {
-                let title = intent::new_title_in(text, &choices.project_names()).or_else(|| next.destination.as_ref().and_then(|d| d.new_thread_title.clone()))
-                    .or_else(|| intent::topic_title(language::authored_words(&next.original_request)));
-                next.destination = Some(TaskDestination { thread_id: None, workers: workers_now.clone(), new_thread: true, new_thread_title: title });
-                changed = true;
-            }
-            None => {}
-        }
         // "no file changes" in a follow-up can only lower access.
         if !named.is_empty()
             && !language::clear_assignment(&route, &agents)
@@ -774,44 +703,94 @@ impl crate::Host {
         {
             return Ok(None);
         }
-        let clarification_applied_change = applied_clarification
-            && (next.mode != draft.mode
-                || next.project != draft.project
-                || next.destination != draft.destination);
-        let mode_changed = capped != draft.mode || (affirms_read_only && clarification_applied_change);
-        if mode_changed {
-            let has_clarified_workers = applied_clarification
-                && next.destination.as_ref().is_some_and(|d| !d.workers.is_empty());
-            if !changed
-                && named.is_empty()
-                && !has_clarified_workers
-                && draft.missing == HandoffSlot::Workers
-                && Self::current_handoff_question(assistant, event_id).is_some()
-            {
-                return Ok(None);
+        let thread_patch = if let Some(t) = title {
+            Some(ClarificationThread::RenameNew { title: t.to_owned() })
+        } else {
+            match pick {
+                Some(ThreadPick::Existing(thread_id)) => {
+                    Some(ClarificationThread::Existing { thread_id })
+                }
+                Some(ThreadPick::New { title: pick_title }) => {
+                    let explicit_title =
+                        intent::new_title_in(text, &choices.project_names()).or(pick_title);
+                    if draft.destination.as_ref().is_some_and(|d| d.new_thread) {
+                        match explicit_title {
+                            Some(t) => Some(ClarificationThread::RenameNew { title: t }),
+                            None => Some(ClarificationThread::New { title: None }),
+                        }
+                    } else {
+                        Some(ClarificationThread::New {
+                            title: explicit_title,
+                        })
+                    }
+                }
+                None => None,
             }
-            next.mode = if affirms_read_only { TaskMode::ReadOnly } else { capped };
-            changed = true;
-        }
-        if clarification_applied_change {
-            changed = true;
-        }
-        let suggestion = if named.is_empty() && bare && !changed {
-            language::similar_name(&route, &agents)
-        } else { None };
-        if let Some(id) = &suggestion {
-            named.push(id.clone());
-            next.confirm_required = true;
-        }
-        if !named.is_empty() {
-            let destination = next.destination.get_or_insert(TaskDestination { thread_id: None, workers: vec![], new_thread: false, new_thread_title: None });
-            destination.workers = named;
-            changed = true;
-        }
-        if !changed {
+        };
+        let (project_patch, unclear_project) = match target {
+            Target::Assigned(p) => (Some(p), false),
+            Target::Unclear => (None, true),
+            Target::Absent => (None, false),
+        };
+        let mode_patch = if affirms_read_only || capped != draft.mode {
+            Some(if affirms_read_only { TaskMode::ReadOnly } else { capped })
+        } else {
+            None
+        };
+        let mut patch = refine::HandoffPatch {
+            mode: mode_patch,
+            project: project_patch,
+            unclear_project,
+            thread: thread_patch,
+            workers: (!named.is_empty()).then(|| named.clone()),
+            keep: refine::extract_keep_flags(text),
+            affirms_clarification: refine::affirms_clarification_lead(text),
+            explicit_choice: false,
+        };
+        let mut suggestion: Option<String> = None;
+        let outcome = match choices.apply_reply_patch(draft, &patch, true, false) {
+            refine::PatchOutcome::NoChange if named.is_empty() && bare => {
+                if let Some(id) = language::similar_name(&route, &agents) {
+                    suggestion = Some(id.clone());
+                    named.push(id);
+                    patch.workers = Some(named);
+                    choices.apply_reply_patch(draft, &patch, true, false)
+                } else {
+                    refine::PatchOutcome::NoChange
+                }
+            }
+            other => other,
+        };
+        let (mut next, applied_clarification) = match outcome {
+            refine::PatchOutcome::Applied {
+                next,
+                applied_clarification,
+            } => (next, applied_clarification),
+            refine::PatchOutcome::AskMode => {
+                let mut paused = draft.clone();
+                paused.revision = paused.revision.checked_add(1).ok_or("The request changed.")?;
+                paused.confirm_required = true;
+                paused.plan = None;
+                paused.selection_event_ids.push(format!("reply:{event_id}"));
+                paused.updated_at_ms = crate::personal::now();
+                self.replace_handoff_draft(&assistant.id, draft, Some(paused))?;
+                return Ok(Some(refine::ASK_MODE_CHOICE.into()));
+            }
+            refine::PatchOutcome::Invalid | refine::PatchOutcome::NoChange => return Ok(None),
+        };
+        let only_mode_changed = next.mode != draft.mode
+            && next.project == draft.project
+            && next.destination == draft.destination;
+        let has_clarified_workers = applied_clarification
+            && next.destination.as_ref().is_some_and(|d| !d.workers.is_empty());
+        if only_mode_changed
+            && !has_clarified_workers
+            && draft.missing == HandoffSlot::Workers
+            && Self::current_handoff_question(assistant, event_id).is_some()
+        {
             return Ok(None);
         }
-        if applied_clarification {
+        if suggestion.is_some() {
             next.confirm_required = true;
         }
         next.revision = next.revision.checked_add(1).ok_or("The request changed.")?;

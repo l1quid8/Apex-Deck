@@ -254,7 +254,7 @@ pub fn thread_pick(text: &str, threads: &[Named]) -> Option<ThreadPick> {
     let folded = fold(&clean);
     let title = new_title(&clean);
     let new = ["new thread", "new chat", "new conversation", "a thread called", "a thread named", "new one", "fresh thread", "separate thread"]
-        .iter().any(|p| folded.contains(p));
+        .iter().any(|p| unnegated_phrase(&folded, p));
     if new || title.is_some() {
         if let Some(title) = &title {
             // "call it Bug #4" with an existing Bug #4 still means a new thread.
@@ -353,6 +353,9 @@ fn find_title_cue(text: &str, existing_only: Option<bool>) -> Option<&str> {
                 continue;
             }
             let existing = !always_new && is_existing_thread_prefix(&lower[..at]);
+            if existing && existing_only == Some(true) && is_negated_before(&lower, at) {
+                continue;
+            }
             if existing_only.is_none_or(|want| want == existing) {
                 matches.push((at, cue.len()));
             }
@@ -577,6 +580,47 @@ pub(in crate::personal_handoff) fn thread_framed(text: &str, mut at: usize, mut 
     false
 }
 
+pub(in crate::personal_handoff) fn is_negated_before(text: &str, at: usize) -> bool {
+    const THREAD_NEGATORS: &[&str] = &[
+        "not", "no", "never", "without", "avoid", "avoiding", "skip", "skipping",
+        "don't", "dont", "cannot", "can't", "cant", "doesn't", "won't", "except",
+    ];
+    let clause = text[..at]
+        .rsplit(['.', '!', '?', '\n', ',', ';'])
+        .next()
+        .unwrap_or(&text[..at]);
+    let words = clause
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>();
+    let contrast_tail = &words[words.len().saturating_sub(8)..];
+    if contrast_tail
+        .windows(2)
+        .any(|pair| matches!(pair, ["instead", "of"] | ["rather", "than"]))
+    {
+        return true;
+    }
+    let tail = &words[words.len().saturating_sub(6)..];
+    tail.iter().any(|w| THREAD_NEGATORS.contains(w))
+}
+
+fn unnegated_phrase(text: &str, phrase: &str) -> bool {
+    if phrase.is_empty() {
+        return false;
+    }
+    text.match_indices(phrase).any(|(at, found)| {
+        let before = text[..at].chars().next_back();
+        let rest = &text[at + found.len()..];
+        let after_ok = rest.chars().next().is_none_or(|c| !c.is_alphanumeric())
+            || rest
+                .strip_prefix('s')
+                .is_some_and(|after_s| after_s.chars().next().is_none_or(|c| !c.is_alphanumeric()));
+        before.is_none_or(|c| !c.is_alphanumeric())
+            && after_ok
+            && !is_negated_before(text, at)
+    })
+}
+
 fn thread_phrase_occurs(text: &str, phrase: &str) -> bool {
     if phrase.is_empty() {
         return false;
@@ -588,6 +632,7 @@ fn thread_phrase_occurs(text: &str, phrase: &str) -> bool {
         before.is_none_or(|c| !c.is_alphanumeric())
             && after.is_none_or(|c| !c.is_alphanumeric())
             && thread_framed(text, at, end)
+            && !is_negated_before(text, at)
     })
 }
 
@@ -713,6 +758,9 @@ mod tests {
         assert_eq!(thread_pick("Put it in the existing conversation called Methos.", &colliding), Some(ThreadPick::Existing("tm".into())));
         assert_eq!(thread_pick("Have Methos do it in the existing thread called Methos.", &colliding), Some(ThreadPick::Existing("tm".into())));
         assert_eq!(thread_pick("Put it in the Methos thread.", &colliding), Some(ThreadPick::Existing("tm".into())));
+        assert_eq!(thread_pick("Have Methos review it, not in the Methos thread.", &colliding), None);
+        assert_eq!(thread_pick("Have Methos review it, not in the existing conversation called Methos.", &colliding), None);
+        assert_eq!(thread_pick("Put it in the Methos thread, not a new one.", &colliding), Some(ThreadPick::Existing("tm".into())));
         assert_eq!(thread_pick("Put it in the existing conversation called Unknown.", &colliding), None);
         assert_eq!(new_title("Put it in the existing conversation called Methos."), None);
         assert_eq!(new_title("Start a new thread called Methos"), Some("Methos".into()));

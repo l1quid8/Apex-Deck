@@ -42,6 +42,24 @@ pub enum HandoffSlot {
     Confirm,
 }
 
+/// Explicit thread change proposed by a `HandoffClarification`.
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum ClarificationThread {
+    #[default]
+    Unchanged,
+    Existing {
+        thread_id: String,
+    },
+    New {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    RenameNew {
+        title: String,
+    },
+}
+
 /// Explicit host-checked clarification recorded on a paused draft when Alfred
 /// asks a follow-up question proposing a mode or choice change (for example,
 /// offering a read-only review when the user asked to avoid a separate copy).
@@ -56,11 +74,223 @@ pub struct HandoffClarification {
     pub project: Option<ProjectRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<TaskDestination>,
+    /// Exact thread change proposed by this clarification (absent when thread/title
+    /// was inherited unchanged from the base draft).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<ClarificationThread>,
+    /// Exact worker list proposed by this clarification (absent when workers were
+    /// inherited unchanged from the base draft).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workers: Option<Vec<String>>,
     /// True when the clarification asked an either/or choice between modes
     /// (e.g. read-only vs separate copy), so a bare "yes" must ask the person
     /// to pick explicitly instead of re-presenting separate-copy editing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub choose_mode: bool,
+}
+
+impl HandoffClarification {
+    pub(crate) fn from_changes(
+        current: &PendingHandoff,
+        mode: Option<crate::assistant_tasks::TaskMode>,
+        project: Option<ProjectRef>,
+        thread: Option<ClarificationThread>,
+        workers: Option<Vec<String>>,
+        choose_mode: bool,
+    ) -> Option<Self> {
+        let mode = mode.filter(|m| *m != current.mode);
+        let project = project.filter(|p| current.project.as_ref() != Some(p));
+        let cur_dest = current.destination.as_ref();
+        let thread = match thread {
+            None | Some(ClarificationThread::Unchanged) => None,
+            Some(ClarificationThread::Existing { thread_id }) => {
+                let same = cur_dest.is_some_and(|d| {
+                    !d.new_thread && d.thread_id.as_deref() == Some(thread_id.as_str())
+                });
+                (!same).then_some(ClarificationThread::Existing { thread_id })
+            }
+            Some(ClarificationThread::New { title }) => {
+                if cur_dest.is_some_and(|d| d.new_thread) {
+                    title
+                        .filter(|t| cur_dest.and_then(|d| d.new_thread_title.as_ref()) != Some(t))
+                        .map(|title| ClarificationThread::RenameNew { title })
+                } else {
+                    Some(ClarificationThread::New { title })
+                }
+            }
+            Some(ClarificationThread::RenameNew { title }) => {
+                if cur_dest.is_some_and(|d| d.new_thread) {
+                    (cur_dest.and_then(|d| d.new_thread_title.as_deref()) != Some(title.as_str()))
+                        .then_some(ClarificationThread::RenameNew { title })
+                } else {
+                    Some(ClarificationThread::New { title: Some(title) })
+                }
+            }
+        };
+        let workers = workers.filter(|w| {
+            !w.is_empty() && cur_dest.map(|d| &d.workers) != Some(w)
+        });
+        if mode.is_none()
+            && project.is_none()
+            && thread.is_none()
+            && workers.is_none()
+            && !choose_mode
+        {
+            return None;
+        }
+        let mut preview = current.clone();
+        let mut built = Self {
+            mode,
+            project,
+            destination: None,
+            thread,
+            workers,
+            choose_mode,
+        };
+        built.apply_delta_to(&mut preview);
+        if preview.destination != current.destination {
+            built.destination = preview.destination;
+        }
+        Some(built)
+    }
+
+    pub(crate) fn effective_thread(&self, current: &PendingHandoff) -> Option<ClarificationThread> {
+        if let Some(thread) = &self.thread {
+            return (!matches!(thread, ClarificationThread::Unchanged)).then(|| thread.clone());
+        }
+        // Fallback for legacy persisted drafts that stored only `destination`.
+        if self.workers.is_some() {
+            return None;
+        }
+        diff_thread(current.destination.as_ref(), self.destination.as_ref())
+    }
+
+    pub(crate) fn effective_workers(&self, current: &PendingHandoff) -> Option<Vec<String>> {
+        if let Some(workers) = &self.workers {
+            return (!workers.is_empty()).then(|| workers.clone());
+        }
+        // Fallback for legacy persisted drafts that stored only `destination`.
+        if self.thread.is_some() {
+            return None;
+        }
+        diff_workers(current.destination.as_ref(), self.destination.as_ref())
+    }
+
+    pub(crate) fn apply_to(&self, draft: &mut PendingHandoff) {
+        self.apply_delta_to(draft);
+    }
+
+    fn apply_delta_to(&self, draft: &mut PendingHandoff) {
+        let thread = self.effective_thread(draft);
+        let workers = self.effective_workers(draft);
+        if self.mode == Some(crate::assistant_tasks::TaskMode::ReadOnly) {
+            draft.mode = crate::assistant_tasks::TaskMode::ReadOnly;
+        }
+        if let Some(project) = &self.project {
+            if draft.project.as_ref() != Some(project) {
+                draft.project = Some(project.clone());
+                if let Some(d) = &mut draft.destination {
+                    d.thread_id = None;
+                }
+            }
+        }
+        if let Some(thread) = thread {
+            let dest = draft.destination.get_or_insert(TaskDestination {
+                thread_id: None,
+                new_thread: false,
+                new_thread_title: None,
+                workers: vec![],
+            });
+            match thread {
+                ClarificationThread::Unchanged => {}
+                ClarificationThread::Existing { thread_id } => {
+                    dest.thread_id = Some(thread_id);
+                    dest.new_thread = false;
+                    dest.new_thread_title = None;
+                }
+                ClarificationThread::New { title } => {
+                    dest.thread_id = None;
+                    dest.new_thread = true;
+                    if let Some(title) = title {
+                        dest.new_thread_title = Some(title);
+                    }
+                }
+                ClarificationThread::RenameNew { title } => {
+                    dest.thread_id = None;
+                    dest.new_thread = true;
+                    dest.new_thread_title = Some(title);
+                }
+            }
+        }
+        if let Some(workers) = workers {
+            let dest = draft.destination.get_or_insert(TaskDestination {
+                thread_id: None,
+                new_thread: false,
+                new_thread_title: None,
+                workers: vec![],
+            });
+            dest.workers = workers;
+        }
+    }
+}
+
+pub(crate) fn diff_thread(
+    current: Option<&TaskDestination>,
+    next: Option<&TaskDestination>,
+) -> Option<ClarificationThread> {
+    let next = next?;
+    match current {
+        None => {
+            if let Some(thread_id) = &next.thread_id {
+                Some(ClarificationThread::Existing {
+                    thread_id: thread_id.clone(),
+                })
+            } else if next.new_thread {
+                Some(ClarificationThread::New {
+                    title: next.new_thread_title.clone(),
+                })
+            } else {
+                None
+            }
+        }
+        Some(cur) => {
+            if next.thread_id.is_some() && !next.new_thread {
+                if cur.new_thread || cur.thread_id != next.thread_id {
+                    Some(ClarificationThread::Existing {
+                        thread_id: next.thread_id.clone().unwrap(),
+                    })
+                } else {
+                    None
+                }
+            } else if next.new_thread {
+                if !cur.new_thread {
+                    Some(ClarificationThread::New {
+                        title: next.new_thread_title.clone(),
+                    })
+                } else if cur.new_thread_title != next.new_thread_title {
+                    next.new_thread_title
+                        .clone()
+                        .map(|title| ClarificationThread::RenameNew { title })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+pub(crate) fn diff_workers(
+    current: Option<&TaskDestination>,
+    next: Option<&TaskDestination>,
+) -> Option<Vec<String>> {
+    let next = next?;
+    if next.workers.is_empty() {
+        return None;
+    }
+    let changed = current.is_none_or(|cur| cur.workers != next.workers);
+    changed.then(|| next.workers.clone())
 }
 
 /// Draft that remembers original request while asking for the next missing item.

@@ -2936,3 +2936,421 @@ async fn contradictory_thread_proposed_update_is_rejected_safely() {
     assert!(!paused.ready_for_consent());
     assert_eq!(paused.destination.unwrap().workers, ["jigga"]);
 }
+
+#[tokio::test]
+async fn worker_assignment_with_namesake_thread_switches_worker() {
+    let (f, fake, _, _) = pending_avatar_with_methos_thread(&["jigga", "mythos"]).await;
+    alfred_says(
+        &fake,
+        serde_json::json!({"keepRequest":true,"reply":"Should I give it to Methos instead?"}),
+    );
+    let _ = say(&f, &fake, "other", "What about the other agent?").await;
+    let plan = say(&f, &fake, "agree", "Yes").await;
+    let next = f.get().pending_handoffs[0].clone();
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    let dest = next.destination.as_ref().unwrap();
+    assert!(dest.new_thread, "{plan}");
+    assert_eq!(dest.workers, ["mythos"], "{plan}");
+    let _ = say(&f, &fake, "final", "Yes").await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].workers, ["mythos"]);
+    assert!(tasks[0].destination.as_ref().unwrap().new_thread);
+}
+
+#[tokio::test]
+async fn negated_namesake_thread_keeps_new_thread_and_assigns_worker() {
+    let (f, fake, _, _) = pending_avatar_with_methos_thread(&["jigga", "mythos"]).await;
+    alfred_says(
+        &fake,
+        serde_json::json!({"keepRequest":true,"reply":"Should I have Methos review it, not in the Methos thread?"}),
+    );
+    let _ = say(&f, &fake, "other", "What about the other conversation?").await;
+    let plan = say(&f, &fake, "agree", "Yes").await;
+    let next = f.get().pending_handoffs[0].clone();
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    let dest = next.destination.as_ref().unwrap();
+    assert!(dest.new_thread, "excluded namesake thread must not be selected: {plan}");
+    assert_eq!(dest.workers, ["mythos"], "{plan}");
+    let _ = say(&f, &fake, "final", "Yes").await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert!(tasks[0].destination.as_ref().unwrap().new_thread);
+    assert_eq!(tasks[0].workers, ["mythos"]);
+}
+
+#[tokio::test]
+async fn explicit_non_member_worker_in_existing_thread_asks_instead_of_swapping_silently() {
+    let (f, fake, _, _) = pending_avatar_with_methos_thread(&["jigga"]).await;
+    alfred_says(
+        &fake,
+        serde_json::json!({"keepRequest":true,"reply":"Should I have Methos do it in the existing thread called Methos?"}),
+    );
+    let _ = say(&f, &fake, "other", "What about the other conversation?").await;
+    let plan = say(&f, &fake, "agree", "Yes").await;
+    let next = f.get().pending_handoffs[0].clone();
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    assert!(
+        !next.ready_for_consent(),
+        "missing room member must ask whom to use instead of proposing fallback worker: {plan}"
+    );
+    assert!(
+        plan.contains("Methos isn't in Methos") && plan.contains("Who in Methos"),
+        "{plan}"
+    );
+}
+
+#[tokio::test]
+async fn accepting_read_only_proposal_while_renaming_thread_preserves_read_only() {
+    // Model-interpreted confirmation with orthogonal title rename.
+    let (f, fake) = setup_negron_fallback_draft().await;
+    let d = f.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "Should I have Methos do a read-only review instead?",
+            "proposedUpdate": {
+                "draftId": d.id,
+                "revision": d.revision,
+                "workers": ["mythos"],
+                "readOnly": true
+            }
+        }),
+    );
+    let offer = say(&f, &fake, "avoid", "I don't want a separate copy.").await;
+    let c = f.get().pending_handoffs[0].clone();
+    assert!(c.clarification.is_some(), "{offer}");
+    alfred_says(
+        &fake,
+        serde_json::json!({
+            "reply": "",
+            "handoffUpdate": {
+                "draftId": c.id,
+                "revision": c.revision,
+                "workers": ["mythos"],
+                "newThreadTitle": "Picker Fix"
+            }
+        }),
+    );
+    let plan = say(&f, &fake, "agree", "Sounds great, but name the chat Picker Fix").await;
+    let next = f.get().pending_handoffs[0].clone();
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    assert_eq!(next.mode, TaskMode::ReadOnly, "{plan}");
+    let dest = next.destination.as_ref().unwrap();
+    assert_eq!(dest.workers, ["mythos"], "{plan}");
+    assert_eq!(dest.new_thread_title.as_deref(), Some("Picker Fix"), "{plan}");
+    let _ = say(&f, &fake, "final", "Yes").await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].mode, TaskMode::ReadOnly);
+    assert_eq!(tasks[0].workers, ["mythos"]);
+    assert_eq!(
+        tasks[0].destination.as_ref().unwrap().new_thread_title.as_deref(),
+        Some("Picker Fix")
+    );
+
+    // Direct-path parity: "Yes, call it Picker Fix" also preserves read-only + Methos.
+    let (f2, fake2) = setup_negron_fallback_draft().await;
+    let d2 = f2.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake2,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "Should I have Methos do a read-only review instead?",
+            "proposedUpdate": {
+                "draftId": d2.id,
+                "revision": d2.revision,
+                "workers": ["mythos"],
+                "readOnly": true
+            }
+        }),
+    );
+    let _ = say(&f2, &fake2, "avoid2", "I don't want a separate copy.").await;
+    let plan2 = say(&f2, &fake2, "agree2", "Yes, call it Picker Fix").await;
+    let next2 = f2.get().pending_handoffs[0].clone();
+    assert_eq!(next2.mode, TaskMode::ReadOnly, "{plan2}");
+    let dest2 = next2.destination.as_ref().unwrap();
+    assert_eq!(dest2.workers, ["mythos"], "{plan2}");
+    assert_eq!(dest2.new_thread_title.as_deref(), Some("Picker Fix"), "{plan2}");
+}
+
+#[tokio::test]
+async fn multi_sentence_edit_offer_contradicting_readonly_proposed_update_is_rejected() {
+    let (f, fake) = setup_negron_fallback_draft().await;
+    let d = f.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "I can have Methos edit in a separate copy. Proceed?",
+            "proposedUpdate": {
+                "draftId": d.id,
+                "revision": d.revision,
+                "workers": ["mythos"],
+                "readOnly": true
+            }
+        }),
+    );
+    let offer = say(&f, &fake, "why", "What other options do I have?").await;
+    let c = f.get().pending_handoffs[0].clone();
+    assert!(
+        c.clarification.is_none(),
+        "contradictory multi-sentence edit offer with readOnly:true must be rejected: {offer}"
+    );
+    assert!(offer.contains("What would you like to change?"), "{offer}");
+}
+
+#[tokio::test]
+async fn thread_only_question_rejects_proposed_update_adding_unannounced_same_name_worker() {
+    let (f, fake, _, tid) = pending_avatar_with_methos_thread(&["jigga", "mythos"]).await;
+    let d = f.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "Should I use the existing conversation “Methos”?",
+            "proposedUpdate": {
+                "draftId": d.id,
+                "revision": d.revision,
+                "threadId": tid,
+                "workers": ["mythos"]
+            }
+        }),
+    );
+    let offer = say(&f, &fake, "other", "What about the other conversation?").await;
+    let paused = f.get().pending_handoffs[0].clone();
+    assert!(
+        paused.clarification.is_none(),
+        "unannounced worker reassignment in thread-only question must be rejected: {offer}"
+    );
+    assert!(offer.contains("What would you like to change?"), "{offer}");
+    assert_eq!(paused.destination.unwrap().workers, ["jigga"]);
+}
+
+#[tokio::test]
+async fn cross_project_either_or_workspace_only_update_preserves_full_first_option() {
+    let (f, fake) = setup_negron_fallback_draft().await;
+    let hem = second_project(&f);
+    let d = f.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "Would you like Negron to do a read-only review in hem, or keep editing in a separate copy of slice?",
+            "proposedUpdate": {
+                "draftId": d.id,
+                "revision": d.revision,
+                "workers": ["forge"],
+                "readOnly": true,
+                "workspaceId": hem.workspace_id
+            }
+        }),
+    );
+    let offer = say(&f, &fake, "other", "I don't want a separate copy.").await;
+    let c = f.get().pending_handoffs[0].clone();
+    assert!(c.clarification.as_ref().unwrap().choose_mode, "{offer}");
+    alfred_says(
+        &fake,
+        serde_json::json!({
+            "reply": "",
+            "handoffUpdate": {
+                "draftId": c.id,
+                "revision": c.revision,
+                "workspaceId": hem.workspace_id
+            }
+        }),
+    );
+    let plan = say(&f, &fake, "agree", "The first option sounds great").await;
+    let next = f.get().pending_handoffs[0].clone();
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    assert_eq!(next.mode, TaskMode::ReadOnly, "{plan}");
+    assert_eq!(next.project.as_ref().unwrap().workspace_id, hem.workspace_id, "{plan}");
+    assert_eq!(next.destination.as_ref().unwrap().workers, ["forge"], "{plan}");
+    let _ = say(&f, &fake, "final", "Yes").await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].mode, TaskMode::ReadOnly);
+    assert_eq!(tasks[0].workers, ["forge"]);
+    assert_eq!(tasks[0].workspace_id, hem.workspace_id);
+}
+
+#[tokio::test]
+async fn keep_same_agent_and_project_with_new_title_does_not_accept_unrelated_clarification() {
+    let (f, fake, proj, tid) = pending_avatar_with_methos_thread(&["jigga", "mythos"]).await;
+    let _ = say(
+        &f,
+        &fake,
+        "switch",
+        "Put it in the existing conversation called Methos.",
+    )
+    .await;
+    let hem = second_project(&f);
+    let d = f.get().pending_handoffs[0].clone();
+    assert_eq!(
+        d.destination.as_ref().unwrap().thread_id.as_ref(),
+        Some(&tid)
+    );
+    alfred_says(
+        &fake,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "Should I have Methos review this in a new thread called QA in hem?",
+            "proposedUpdate": {
+                "draftId": d.id,
+                "revision": d.revision,
+                "workspaceId": hem.workspace_id,
+                "workers": ["mythos"],
+                "newThread": true,
+                "newThreadTitle": "QA"
+            }
+        }),
+    );
+    let offer = say(&f, &fake, "other", "What about starting a different thread?").await;
+    assert!(f.get().pending_handoffs[0].clarification.is_some(), "{offer}");
+    let plan = say(
+        &f,
+        &fake,
+        "agree",
+        "Keep the same agent and project, just call it Other.",
+    )
+    .await;
+    let next = f.get().pending_handoffs[0].clone();
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    assert_eq!(next.project.as_ref().unwrap(), &proj, "{plan}");
+    let dest = next.destination.as_ref().unwrap();
+    assert_eq!(dest.workers, ["jigga"], "{plan}");
+    assert!(dest.new_thread, "{plan}");
+    assert_eq!(dest.new_thread_title.as_deref(), Some("Other"), "{plan}");
+    let _ = say(&f, &fake, "final", "Yes").await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].workspace_id, proj.workspace_id);
+    assert_eq!(tasks[0].workers, ["jigga"]);
+    assert_eq!(
+        tasks[0].destination.as_ref().unwrap().new_thread_title.as_deref(),
+        Some("Other")
+    );
+}
+
+#[tokio::test]
+async fn adversarial_handoff_clarification_boundaries_hold_across_direct_and_model_paths() {
+    // 1. Worker-only prose with namesake thread rejects proposedUpdate hijacking the namesake thread.
+    let (f1, fake1, _, tid1) = pending_avatar_with_methos_thread(&["jigga", "mythos"]).await;
+    let d1 = f1.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake1,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "Should I give it to Methos instead?",
+            "proposedUpdate": {
+                "draftId": d1.id,
+                "revision": d1.revision,
+                "threadId": tid1
+            }
+        }),
+    );
+    let offer1 = say(&f1, &fake1, "q1", "What about the other agent?").await;
+    assert!(
+        f1.get().pending_handoffs[0].clarification.is_none(),
+        "worker-only prose must reject proposedUpdate hijacking namesake thread: {offer1}"
+    );
+
+    // 2. Structured proposedUpdate with explicit non-member asks whom to use on confirm.
+    let (f2, fake2, _, tid2) = pending_avatar_with_methos_thread(&["jigga"]).await;
+    let d2 = f2.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake2,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "Should I have Methos do it in the existing thread called Methos?",
+            "proposedUpdate": {
+                "draftId": d2.id,
+                "revision": d2.revision,
+                "threadId": tid2,
+                "workers": ["mythos"]
+            }
+        }),
+    );
+    let _ = say(&f2, &fake2, "q2", "What about the other conversation?").await;
+    let ask2 = say(&f2, &fake2, "y2", "Yes").await;
+    assert!(!f2.get().pending_handoffs[0].ready_for_consent(), "{ask2}");
+    assert!(ask2.contains("Methos isn't in Methos"), "{ask2}");
+
+    // 3. Cross-project either/or + "No, keep editing in hem" with workspace-only model update
+    //    must keep Isolated + Opussy in hem rather than applying Option 1 (read-only + Negron).
+    let (f3, fake3) = setup_negron_fallback_draft().await;
+    let hem3 = second_project(&f3);
+    let d3 = f3.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake3,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "Would you like Negron to do a read-only review in hem, or keep editing in a separate copy of slice?",
+            "proposedUpdate": {
+                "draftId": d3.id,
+                "revision": d3.revision,
+                "workers": ["forge"],
+                "readOnly": true,
+                "workspaceId": hem3.workspace_id
+            }
+        }),
+    );
+    let _ = say(&f3, &fake3, "q3", "I don't want a separate copy.").await;
+    let c3 = f3.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake3,
+        serde_json::json!({
+            "reply": "",
+            "handoffUpdate": {
+                "draftId": c3.id,
+                "revision": c3.revision,
+                "workspaceId": hem3.workspace_id
+            }
+        }),
+    );
+    let plan3 = say(&f3, &fake3, "keep-edit-hem", "No, keep editing in hem").await;
+    let next3 = f3.get().pending_handoffs[0].clone();
+    assert_eq!(next3.mode, TaskMode::Isolated, "{plan3}");
+    assert_eq!(next3.project.as_ref().unwrap().workspace_id, hem3.workspace_id, "{plan3}");
+    assert_eq!(next3.destination.as_ref().unwrap().workers, ["jigga"], "{plan3}");
+
+    // 4. Agreeing while renaming when model omits BOTH workers and readOnly still preserves them.
+    let (f4, fake4) = setup_negron_fallback_draft().await;
+    let d4 = f4.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake4,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "Should I have Methos do a read-only review instead?",
+            "proposedUpdate": {
+                "draftId": d4.id,
+                "revision": d4.revision,
+                "workers": ["mythos"],
+                "readOnly": true
+            }
+        }),
+    );
+    let _ = say(&f4, &fake4, "q4", "I don't want a separate copy.").await;
+    let c4 = f4.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake4,
+        serde_json::json!({
+            "reply": "",
+            "handoffUpdate": {
+                "draftId": c4.id,
+                "revision": c4.revision,
+                "newThreadTitle": "Picker Fix"
+            }
+        }),
+    );
+    let plan4 = say(&f4, &fake4, "agree4", "Sounds great, but name the chat Picker Fix").await;
+    let next4 = f4.get().pending_handoffs[0].clone();
+    assert_eq!(next4.mode, TaskMode::ReadOnly, "{plan4}");
+    assert_eq!(next4.destination.as_ref().unwrap().workers, ["mythos"], "{plan4}");
+    assert_eq!(
+        next4.destination.as_ref().unwrap().new_thread_title.as_deref(),
+        Some("Picker Fix"),
+        "{plan4}"
+    );
+}

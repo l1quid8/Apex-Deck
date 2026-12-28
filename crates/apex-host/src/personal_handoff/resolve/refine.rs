@@ -1,8 +1,9 @@
 use super::{
-    Choices, HandoffClarification, HandoffSlot, PendingHandoff, PersonalAssistant, Settled,
-    TaskDestination, TaskMode,
+    Choices, ClarificationThread, HandoffClarification, HandoffSlot, PendingHandoff,
+    PersonalAssistant, Settled, TaskDestination, TaskMode,
 };
 use crate::personal::EventState;
+use crate::personal_handoff::{diff_thread, diff_workers};
 use serde::Deserialize;
 mod offered;
 
@@ -10,6 +11,155 @@ const NEGATORS: &[&str] = &[
     "without", "no", "not", "non", "avoid", "avoiding", "skip", "skipping", "don't", "cannot",
     "can't", "doesn't", "won't", "never",
 ];
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct KeepFlags {
+    pub mode: bool,
+    pub project: bool,
+    pub thread: bool,
+    pub workers: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct HandoffPatch {
+    pub mode: Option<TaskMode>,
+    pub project: Option<super::ProjectRef>,
+    pub unclear_project: bool,
+    pub thread: Option<ClarificationThread>,
+    pub workers: Option<Vec<String>>,
+    pub keep: KeepFlags,
+    pub affirms_clarification: bool,
+    pub explicit_choice: bool,
+}
+
+impl HandoffPatch {
+    pub(super) fn has_action(&self) -> bool {
+        self.mode.is_some()
+            || self.project.is_some()
+            || self.unclear_project
+            || self.thread.is_some()
+            || self.workers.is_some()
+            || self.explicit_choice
+    }
+}
+
+pub(super) enum PatchOutcome {
+    Applied {
+        next: PendingHandoff,
+        applied_clarification: bool,
+    },
+    AskMode,
+    Invalid,
+    NoChange,
+}
+
+pub(super) const ASK_MODE_CHOICE: &str =
+    "Do you want read-only access without a separate copy, or editing in a separate copy?";
+
+fn clause_keeps(norm: &str, nouns: &[&str]) -> bool {
+    norm.split(['.', '!', '?', '\n', ',', ';']).any(|clause| {
+        let words: Vec<&str> = clause
+            .split(|c: char| !c.is_alphanumeric() && c != '\'')
+            .filter(|w| !w.is_empty())
+            .collect();
+        let cue_at = words.iter().position(|w| matches!(*w, "same" | "keep")).or_else(|| {
+            words.windows(2).position(|pair| {
+                matches!(
+                    pair,
+                    ["stick", "with"]
+                        | ["stay", "with"]
+                        | ["stay", "in"]
+                        | ["leave", "the"]
+                        | ["don't", "change"]
+                        | ["dont", "change"]
+                        | ["don't", "switch"]
+                        | ["dont", "switch"]
+                        | ["not", "changing"]
+                        | ["not", "switching"]
+                )
+            })
+        });
+        cue_at.is_some_and(|at| words[at + 1..].iter().any(|w| nouns.contains(w)))
+    })
+}
+
+pub(super) fn extract_keep_flags(text: &str) -> KeepFlags {
+    let authored = super::language::authored_words(text);
+    let norm = normalize_text(authored);
+    let affirms_ro = text_offers_read_only(authored, &norm);
+    let mode = !affirms_ro
+        && (mentions_unnegated(&norm, "separate copy", false)
+            || mentions_unnegated(&norm, "keep editing", false)
+            || mentions_unnegated(&norm, "still edit", true)
+            || mentions_unnegated(&norm, "allow edit", true)
+            || clause_keeps(&norm, &["mode", "access", "editing"]));
+    KeepFlags {
+        mode,
+        project: clause_keeps(&norm, &["project", "repo", "repository", "workspace", "folder"]),
+        thread: clause_keeps(&norm, &["thread", "conversation", "chat", "room", "title"]),
+        workers: clause_keeps(&norm, &["agent", "agents", "worker", "workers", "assistant", "model"]),
+    }
+}
+
+pub(super) fn affirms_clarification_lead(text: &str) -> bool {
+    let norm = normalize_text(super::language::authored_words(text));
+    let trimmed = norm.trim_start();
+    const LEADS: &[&str] = &[
+        "yes",
+        "yep",
+        "yeah",
+        "yup",
+        "sure",
+        "ok",
+        "okay",
+        "sounds good",
+        "sounds great",
+        "go ahead",
+        "please do",
+        "that works",
+        "works for me",
+        "do that",
+        "let's do that",
+        "lets do that",
+    ];
+    const OVERRIDE_AFTER: &[&str] = &[
+        "actually",
+        "never mind",
+        "nevermind",
+        "wait",
+        "hold on",
+        "no ",
+        "no,",
+        "not ",
+    ];
+    LEADS.iter().any(|lead| {
+        trimmed.strip_prefix(lead).is_some_and(|rest| {
+            let valid_sep = rest.is_empty()
+                || rest.starts_with([',', '.', '!', ';'])
+                || rest.starts_with(" and ")
+                || rest.starts_with(" but ")
+                || rest.starts_with(" just ")
+                || rest.starts_with(" please");
+            if !valid_sep {
+                return false;
+            }
+            let after = rest.trim_start_matches([',', '.', '!', ';', ' ']);
+            !OVERRIDE_AFTER.iter().any(|bad| after.starts_with(bad))
+        })
+    })
+}
+
+fn followed_by_negation(after: &str) -> bool {
+    let next = after
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .find(|w| !w.is_empty());
+    next.is_some_and(|w| {
+        matches!(
+            w,
+            "can't" | "cant" | "cannot" | "won't" | "wont" | "doesn't" | "doesnt" | "isn't" | "isnt" | "not"
+        )
+    })
+}
 
 fn normalize_text(text: &str) -> String {
     text.to_lowercase()
@@ -250,6 +400,9 @@ fn clearly_worker_role(text: &str, name: &str) -> bool {
         {
             return false;
         }
+        if super::intent::is_negated_before(text, at) || followed_by_negation(&text[end..]) {
+            return false;
+        }
         if before_ch == Some('@') {
             return true;
         }
@@ -267,19 +420,76 @@ fn clearly_worker_role(text: &str, name: &str) -> bool {
                     | "with"
                     | "ask"
                     | "assign"
+                    | "reassign"
+                    | "delegate"
                     | "let"
                     | "tell"
                     | "put"
                     | "get"
                     | "by"
+                    | "from"
             )
         }) {
             return true;
         }
+        if prev_word == Some("to") {
+            let clause = before
+                .rsplit(['.', '!', '?', '\n', ',', ';'])
+                .next()
+                .unwrap_or(before);
+            let words: Vec<&str> = clause
+                .split(|c: char| !c.is_alphanumeric() && c != '\'')
+                .filter(|w| !w.is_empty())
+                .collect();
+            if words.len() >= 2 {
+                let before_to = &words[..words.len() - 1];
+                let recent = &before_to[before_to.len().saturating_sub(5)..];
+                let thread_verb = recent.iter().any(|w| {
+                    matches!(
+                        *w,
+                        "add" | "adding" | "move" | "moving" | "append" | "attach" | "back"
+                    )
+                });
+                let worker_verb = recent.iter().any(|w| {
+                    matches!(
+                        *w,
+                        "give"
+                            | "giving"
+                            | "hand"
+                            | "handing"
+                            | "send"
+                            | "sending"
+                            | "pass"
+                            | "passing"
+                            | "assign"
+                            | "assigning"
+                            | "reassign"
+                            | "reassigning"
+                            | "delegate"
+                            | "delegating"
+                            | "route"
+                            | "routing"
+                            | "agent"
+                            | "agents"
+                            | "worker"
+                            | "workers"
+                            | "assistant"
+                            | "assistants"
+                    )
+                });
+                if worker_verb && !thread_verb {
+                    return true;
+                }
+            }
+        }
         let after = text[end..].trim_start();
-        let next_word = after
+        let mut after_words = after
             .split(|c: char| !c.is_alphanumeric() && c != '\'')
-            .find(|w| !w.is_empty());
+            .filter(|w| !w.is_empty());
+        let mut next_word = after_words.next();
+        while next_word.is_some_and(|w| matches!(w, "just" | "only" | "still" | "also")) {
+            next_word = after_words.next();
+        }
         next_word.is_some_and(|w| {
             matches!(
                 w,
@@ -299,6 +509,11 @@ fn clearly_worker_role(text: &str, name: &str) -> bool {
                     | "run"
                     | "edit"
                     | "fix"
+                    | "investigate"
+                    | "implement"
+                    | "write"
+                    | "test"
+                    | "build"
             )
         })
     })
@@ -535,15 +750,6 @@ impl Choices {
         Some(next)
     }
 
-    fn worker_allowed_for_thread(&self, thread_id: Option<&str>, id: &str) -> bool {
-        if let Some(room_id) = thread_id {
-            self.thread(room_id)
-                .is_some_and(|t| t.3.iter().any(|member| member == id))
-        } else {
-            self.profile(id).is_some()
-        }
-    }
-
     fn isolated_destination_blocked(
         &self,
         host: &crate::Host,
@@ -643,10 +849,47 @@ impl Choices {
             .any(|t| normalize_text(&t.name) == worker_name)
     }
 
+    fn worker_mentions_in_text(
+        &self,
+        project: Option<&super::ProjectRef>,
+        text: &str,
+    ) -> Vec<String> {
+        let worker_text = self.strip_non_worker_spans(text);
+        let agents = self.agent_names();
+        let mut matched: Vec<String> = super::intent::named_workers(&worker_text, &agents, false)
+            .into_iter()
+            .filter(|id| {
+                !self.has_same_name_thread(project, id)
+                    || clearly_worker_role(&worker_text, &normalize_text(&self.name(id)))
+            })
+            .collect();
+        for agent in &agents {
+            let name = normalize_text(&agent.name);
+            if name.is_empty() || matched.contains(&agent.id) {
+                continue;
+            }
+            let unnegated_worker = worker_text.match_indices(name.as_str()).any(|(at, found)| {
+                let end = at + found.len();
+                let before = worker_text[..at].chars().next_back();
+                let after = worker_text[end..].chars().next();
+                before.is_none_or(|c| !c.is_alphanumeric())
+                    && after.is_none_or(|c| !c.is_alphanumeric())
+                    && !super::intent::is_negated_before(&worker_text, at)
+                    && !followed_by_negation(&worker_text[end..])
+            });
+            if unnegated_worker
+                && (!self.has_same_name_thread(project, &agent.id)
+                    || clearly_worker_role(&worker_text, &name))
+            {
+                matched.push(agent.id.clone());
+            }
+        }
+        matched
+    }
+
     fn workers_in_clause(
         &self,
         project: Option<&super::ProjectRef>,
-        thread_id: Option<&str>,
         clause: &str,
     ) -> Vec<String> {
         let worker_text = self.strip_non_worker_spans(clause);
@@ -654,9 +897,8 @@ impl Choices {
         let assigned: Vec<String> = super::intent::named_workers(&worker_text, &agents, false)
             .into_iter()
             .filter(|id| {
-                self.worker_allowed_for_thread(thread_id, id)
-                    && (!self.has_same_name_thread(project, id)
-                        || clearly_worker_role(&worker_text, &normalize_text(&self.name(id))))
+                !self.has_same_name_thread(project, id)
+                    || clearly_worker_role(&worker_text, &normalize_text(&self.name(id)))
             })
             .collect();
         if !assigned.is_empty() {
@@ -668,8 +910,17 @@ impl Choices {
         let mut matched: Vec<String> = Vec::new();
         for agent in &agents {
             let name = normalize_text(&agent.name);
-            if !name.is_empty()
-                && mentions_unnegated_bounded(&worker_text, &name, true, true)
+            let unnegated_worker = !name.is_empty()
+                && worker_text.match_indices(name.as_str()).any(|(at, found)| {
+                    let end = at + found.len();
+                    let before = worker_text[..at].chars().next_back();
+                    let after = worker_text[end..].chars().next();
+                    before.is_none_or(|c| !c.is_alphanumeric())
+                        && after.is_none_or(|c| !c.is_alphanumeric())
+                        && !super::intent::is_negated_before(&worker_text, at)
+                        && !followed_by_negation(&worker_text[end..])
+                });
+            if unnegated_worker
                 && (!self.has_same_name_thread(project, &agent.id)
                     || clearly_worker_role(&worker_text, &name))
             {
@@ -678,7 +929,7 @@ impl Choices {
                 }
             }
         }
-        if matched.len() == 1 && self.worker_allowed_for_thread(thread_id, &matched[0]) {
+        if matched.len() == 1 {
             matched
         } else {
             vec![]
@@ -700,19 +951,15 @@ impl Choices {
             return None;
         }
         let threads = self.threads_in(project);
-        let pick = |src: &str, norm: &str| {
+        let pick = |src: &str| {
             let super::intent::ThreadPick::Existing(thread_id) =
                 super::intent::thread_pick(src, &threads)?
             else {
                 return None;
             };
-            if current_thread_id == Some(thread_id.as_str()) {
-                return None;
-            }
-            let title = self.thread(&thread_id).map(|t| normalize_text(&t.2))?;
-            mentions_unnegated(norm, &title, false).then_some(thread_id)
+            (current_thread_id != Some(thread_id.as_str())).then_some(thread_id)
         };
-        if let Some(thread_id) = pick(sentence, &norm_sentence) {
+        if let Some(thread_id) = pick(sentence) {
             return Some(thread_id);
         }
         let norm_reply = normalize_text(reply);
@@ -740,13 +987,101 @@ impl Choices {
         ]
         .iter()
         .any(|cue| norm_reply.contains(cue));
-        offers_switch.then(|| pick(reply, &norm_reply)).flatten()
+        offers_switch.then(|| pick(reply)).flatten()
+    }
+
+    fn thread_backed_in_text(
+        &self,
+        project: Option<&super::ProjectRef>,
+        thread_id: &str,
+        reply: &str,
+        human_text: &str,
+    ) -> bool {
+        let Some((_, _, title, _)) = self.thread(thread_id) else {
+            return false;
+        };
+        let norm_title = normalize_text(title);
+        if norm_title.is_empty() {
+            return false;
+        }
+        let threads = self.threads_in(project);
+        let question = raw_trailing_question_sentence(reply);
+        if matches!(
+            super::intent::thread_pick(question, &threads),
+            Some(super::intent::ThreadPick::New { .. })
+        ) {
+            return false;
+        }
+        if super::intent::names_thread(reply, &threads, thread_id)
+            || super::intent::thread_pick(reply, &threads)
+                == Some(super::intent::ThreadPick::Existing(thread_id.to_owned()))
+        {
+            return true;
+        }
+        let authored = super::language::authored_words(human_text);
+        if super::intent::names_thread(authored, &threads, thread_id)
+            || super::intent::thread_pick(authored, &threads)
+                == Some(super::intent::ThreadPick::Existing(thread_id.to_owned()))
+        {
+            return true;
+        }
+        let shares_agent_name = self
+            .agent_names()
+            .iter()
+            .any(|a| normalize_text(&a.name) == norm_title);
+        if shares_agent_name {
+            return false;
+        }
+        let norm_reply = normalize_text(reply);
+        mentions_unnegated_bounded(&norm_reply, &norm_title, true, true)
+            && !self.has_same_name_thread_negated(reply, &norm_title)
+    }
+
+    fn has_same_name_thread_negated(&self, text: &str, norm_title: &str) -> bool {
+        let lower = normalize_text(text);
+        lower.match_indices(norm_title).any(|(at, found)| {
+            let end = at + found.len();
+            let before = lower[..at].chars().next_back();
+            let after = lower[end..].chars().next();
+            before.is_none_or(|c| !c.is_alphanumeric())
+                && after.is_none_or(|c| !c.is_alphanumeric())
+                && super::intent::thread_framed(&lower, at, end)
+                && super::intent::is_negated_before(&lower, at)
+        })
+    }
+
+    fn project_backed_in_text(
+        &self,
+        project: &super::ProjectRef,
+        backed_thread_id: Option<&str>,
+        reply: &str,
+        human_text: &str,
+    ) -> bool {
+        if backed_thread_id.is_some_and(|tid| {
+            self.thread(tid).is_some_and(|(p, ..)| p == project)
+                && self.thread_backed_in_text(Some(project), tid, reply, human_text)
+        }) {
+            return true;
+        }
+        let norm_reply = normalize_text(reply);
+        let norm_human = normalize_text(super::language::authored_words(human_text));
+        let mut names: Vec<String> = self
+            .project_names()
+            .into_iter()
+            .filter(|n| n.id == project.workspace_id)
+            .map(|n| normalize_text(&n.name))
+            .collect();
+        names.push(normalize_text(&project.workspace_id));
+        names.into_iter().any(|name| {
+            !name.is_empty()
+                && (mentions_unnegated_bounded(&norm_reply, &name, true, true)
+                    || mentions_unnegated_bounded(&norm_human, &name, true, true))
+        })
     }
 
     fn inferred_workers(
         &self,
         project: Option<&super::ProjectRef>,
-        thread_id: Option<&str>,
         reply: &str,
         human_text: &str,
         read_only: bool,
@@ -768,7 +1103,7 @@ impl Choices {
                     } else {
                         sentence
                     };
-                    let found = self.workers_in_clause(project, thread_id, focus);
+                    let found = self.workers_in_clause(project, focus);
                     if !found.is_empty() {
                         return Some(found);
                     }
@@ -780,21 +1115,20 @@ impl Choices {
         let assigned: Vec<String> = super::intent::named_workers(&worker_reply, &agents, false)
             .into_iter()
             .filter(|id| {
-                self.worker_allowed_for_thread(thread_id, id)
-                    && (!self.has_same_name_thread(project, id)
-                        || clearly_worker_role(&worker_reply, &normalize_text(&self.name(id))))
+                !self.has_same_name_thread(project, id)
+                    || clearly_worker_role(&worker_reply, &normalize_text(&self.name(id)))
             })
             .collect();
         if !assigned.is_empty() {
             return Some(assigned);
         }
-        let reply_single = self.workers_in_clause(project, thread_id, reply);
+        let reply_single = self.workers_in_clause(project, reply);
         if !reply_single.is_empty() {
             return Some(reply_single);
         }
         if !human_text.is_empty() {
             let authored = super::language::authored_words(human_text);
-            let human_workers = self.workers_in_clause(project, thread_id, authored);
+            let human_workers = self.workers_in_clause(project, authored);
             if !human_workers.is_empty() {
                 return Some(human_workers);
             }
@@ -810,8 +1144,7 @@ impl Choices {
         human_text: &str,
         read_only: bool,
     ) -> Option<TaskDestination> {
-        let thread_id = destination.and_then(|d| d.thread_id.as_deref());
-        let workers = self.inferred_workers(project, thread_id, reply, human_text, read_only)?;
+        let workers = self.inferred_workers(project, reply, human_text, read_only)?;
         if destination.is_some_and(|d| d.workers == workers) {
             return None;
         }
@@ -833,37 +1166,53 @@ impl Choices {
         })
     }
 
-    fn destination_with_inferred_changes(
+    fn inferred_destination_deltas(
         &self,
         draft: &PendingHandoff,
         reply: &str,
         human_text: &str,
         read_only: bool,
         allow_thread: bool,
-    ) -> Option<TaskDestination> {
+        allow_worker: bool,
+    ) -> (Option<ClarificationThread>, Option<Vec<String>>) {
         let project = draft.project.as_ref();
         let current_tid = draft.destination.as_ref().and_then(|d| d.thread_id.as_deref());
         let current_title = self.current_title(draft.destination.as_ref());
-        let thread_id = allow_thread
-            .then(|| self.inferred_existing_thread(project, current_tid, current_title, reply))
+        let thread = allow_thread
+            .then(|| {
+                if let Some(thread_id) =
+                    self.inferred_existing_thread(project, current_tid, current_title, reply)
+                {
+                    Some(ClarificationThread::Existing { thread_id })
+                } else {
+                    let sentence = raw_trailing_question_sentence(reply);
+                    let norm_sentence = normalize_text(sentence);
+                    if !is_open_ended_question(trailing_question_clause(norm_sentence.trim()))
+                        && !norm_sentence.contains(" or ")
+                    {
+                        let threads = self.threads_in(project);
+                        if let Some(super::intent::ThreadPick::New { title }) =
+                            super::intent::thread_pick(sentence, &threads)
+                        {
+                            let cleaned = title.and_then(|t| {
+                                super::intent::trim_project_tail(&t, &self.project_names())
+                            });
+                            Some(ClarificationThread::New { title: cleaned })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+            })
             .flatten();
-        let mut dest = draft.destination.clone();
-        if let Some(tid) = thread_id {
-            let workers = dest.as_ref().map(|d| d.workers.clone()).unwrap_or_default();
-            dest = Some(TaskDestination {
-                thread_id: Some(tid),
-                new_thread: false,
-                new_thread_title: None,
-                workers,
-            });
-        }
-        let worker_human = if dest != draft.destination { "" } else { human_text };
-        if let Some(updated) =
-            self.destination_with_inferred_workers(project, dest.as_ref(), reply, worker_human, read_only)
-        {
-            dest = Some(updated);
-        }
-        (dest != draft.destination).then_some(dest).flatten()
+        let worker_human = if thread.is_some() { "" } else { human_text };
+        let workers = allow_worker
+            .then(|| self.inferred_workers(project, reply, worker_human, read_only))
+            .flatten()
+            .filter(|w| draft.destination.as_ref().map(|d| &d.workers) != Some(w));
+        (thread, workers)
     }
 
     #[inline(never)]
@@ -886,39 +1235,47 @@ impl Choices {
         if draft.mode != TaskMode::ReadOnly {
             let offers_read_only = text_offers_read_only(trimmed, &normalized);
             let avoided_separate_copy = human_avoided_separate_copy(human_text);
-            if (offers_read_only || avoided_separate_copy)
-                && is_either_or_mode_question(&question)
-            {
-                let destination =
-                    self.destination_with_inferred_changes(draft, trimmed, human_text, true, false);
-                return Some(HandoffClarification {
-                    destination,
-                    choose_mode: true,
-                    ..Default::default()
-                });
+            let either_or = is_either_or_mode_question(&question)
+                || ((offers_read_only || avoided_separate_copy)
+                    && trimmed
+                        .split(['.', '!', '?', '\n'])
+                        .any(|s| is_either_or_mode_question(&normalize_text(s))));
+            if (offers_read_only || avoided_separate_copy) && either_or {
+                let (thread, workers) =
+                    self.inferred_destination_deltas(draft, trimmed, human_text, true, false, true);
+                let mode = offers_read_only.then_some(TaskMode::ReadOnly);
+                return HandoffClarification::from_changes(
+                    draft, mode, None, thread, workers, true,
+                );
             }
-            let mentions_separate_copy = mentions_unnegated(clause, "separate copy", false);
-            let mentions_editing = mentions_unnegated(clause, "edit", true);
-            if mentions_separate_copy || mentions_editing {
-                return None;
+            let mentions_separate_copy = if offers_read_only {
+                mentions_unnegated(clause, "separate copy", false)
+            } else {
+                mentions_unnegated(&normalized, "separate copy", false)
+            };
+            let mentions_editing = if offers_read_only {
+                mentions_unnegated(clause, "edit", true)
+            } else {
+                mentions_unnegated(&normalized, "edit", true)
+            };
+            if offers_read_only && !open_ended && !mentions_separate_copy && !mentions_editing {
+                let (thread, workers) =
+                    self.inferred_destination_deltas(draft, trimmed, human_text, true, true, true);
+                return HandoffClarification::from_changes(
+                    draft,
+                    Some(TaskMode::ReadOnly),
+                    None,
+                    thread,
+                    workers,
+                    false,
+                );
             }
-            if offers_read_only && !open_ended {
-                let destination =
-                    self.destination_with_inferred_changes(draft, trimmed, human_text, true, true);
-                return Some(HandoffClarification {
-                    mode: Some(TaskMode::ReadOnly),
-                    destination,
-                    ..Default::default()
-                });
-            }
-            if avoided_separate_copy {
-                let destination =
-                    self.destination_with_inferred_changes(draft, trimmed, human_text, true, false);
-                return Some(HandoffClarification {
-                    destination,
-                    choose_mode: true,
-                    ..Default::default()
-                });
+            if !offers_read_only && avoided_separate_copy && !mentions_separate_copy && !mentions_editing {
+                let (thread, workers) =
+                    self.inferred_destination_deltas(draft, trimmed, human_text, true, false, true);
+                return HandoffClarification::from_changes(
+                    draft, None, None, thread, workers, true,
+                );
             }
         }
 
@@ -928,6 +1285,10 @@ impl Choices {
                 "switch",
                 "did you mean",
                 "have ",
+                "give ",
+                "hand ",
+                "send ",
+                "assign ",
                 "use ",
                 "with ",
                 "put ",
@@ -941,37 +1302,25 @@ impl Choices {
             .any(|cue| normalized.contains(cue));
             if offers_swap {
                 let allow_worker = draft.missing == HandoffSlot::Confirm;
-                let destination = if allow_worker {
-                    self.destination_with_inferred_changes(draft, trimmed, human_text, false, true)
-                } else {
-                    let current_tid = draft.destination.as_ref().and_then(|d| d.thread_id.as_deref());
-                    let current_title = self.current_title(draft.destination.as_ref());
-                    self.inferred_existing_thread(
-                        draft.project.as_ref(),
-                        current_tid,
-                        current_title,
-                        trimmed,
-                    )
-                    .map(|tid| {
-                        let workers = draft
-                            .destination
-                            .as_ref()
-                            .map(|d| d.workers.clone())
-                            .unwrap_or_default();
-                        TaskDestination {
-                            thread_id: Some(tid),
-                            new_thread: false,
-                            new_thread_title: None,
-                            workers,
-                        }
-                    })
-                };
-                if let Some(destination) = destination {
-                    if !self.isolated_destination_blocked(host, draft.mode, Some(&destination)) {
-                        return Some(HandoffClarification {
-                            destination: Some(destination),
-                            ..Default::default()
-                        });
+                let (thread, workers) = self.inferred_destination_deltas(
+                    draft,
+                    trimmed,
+                    human_text,
+                    false,
+                    true,
+                    allow_worker,
+                );
+                if let Some(clarification) = HandoffClarification::from_changes(
+                    draft, None, None, thread, workers, false,
+                ) {
+                    let mut preview = draft.clone();
+                    clarification.apply_to(&mut preview);
+                    if !self.isolated_destination_blocked(
+                        host,
+                        preview.mode,
+                        preview.destination.as_ref(),
+                    ) {
+                        return Some(clarification);
                     }
                 }
             }
@@ -1005,9 +1354,16 @@ impl Choices {
                 next.destination = Some(dest);
             }
         }
-        if current.destination == next.destination
-            && current.project == next.project
-            && current.mode == next.mode
+        let mode_delta = (next.mode != current.mode).then_some(next.mode);
+        let project_delta = (next.project != current.project)
+            .then_some(next.project.clone())
+            .flatten();
+        let thread_delta = diff_thread(current.destination.as_ref(), next.destination.as_ref());
+        let workers_delta = diff_workers(current.destination.as_ref(), next.destination.as_ref());
+        if mode_delta.is_none()
+            && project_delta.is_none()
+            && thread_delta.is_none()
+            && workers_delta.is_none()
         {
             return None;
         }
@@ -1017,22 +1373,26 @@ impl Choices {
         let trimmed = reply.trim();
         let normalized = normalize_text(trimmed);
         let question = trailing_question_sentence(trimmed);
-        let clause = trailing_question_clause(&question);
         let reply_offers_read_only = text_offers_read_only(trimmed, &normalized);
         let reply_avoids_separate_copy = normalized.contains("separate copy")
             && !mentions_unnegated(&normalized, "separate copy", false);
-        let either_or_mode = trimmed.ends_with('?') && is_either_or_mode_question(&question);
+        let either_or_mode = trimmed.ends_with('?')
+            && (is_either_or_mode_question(&question)
+                || ((reply_offers_read_only || reply_avoids_separate_copy)
+                    && trimmed
+                        .split(['.', '!', '?', '\n'])
+                        .any(|s| is_either_or_mode_question(&normalize_text(s)))));
 
-        // Reject contradictory mode proposals regardless of worker capability:
-        // e.g. prose offers read-only or avoids separate copy while proposedUpdate keeps Isolated,
-        // or prose explicitly asks to edit in a separate copy while proposedUpdate flips to ReadOnly.
+        // Reject contradictory mode proposals regardless of worker capability or
+        // whether the offer spans multiple sentences (e.g. "I can have Methos edit
+        // in a separate copy. Proceed?").
         if current.mode != TaskMode::ReadOnly && next.mode != TaskMode::ReadOnly {
             if reply_offers_read_only || reply_avoids_separate_copy {
                 return None;
             }
             if human_avoided_separate_copy(human_text)
-                && !mentions_unnegated(clause, "separate copy", false)
-                && !mentions_unnegated(clause, "edit", true)
+                && !mentions_unnegated(&normalized, "separate copy", false)
+                && !mentions_unnegated(&normalized, "edit", true)
             {
                 return None;
             }
@@ -1042,15 +1402,15 @@ impl Choices {
             && !reply_offers_read_only
             && !reply_avoids_separate_copy
             && !either_or_mode
-            && (mentions_unnegated(clause, "separate copy", false)
-                || mentions_unnegated(clause, "edit", true))
+            && (mentions_unnegated(&normalized, "separate copy", false)
+                || mentions_unnegated(&normalized, "edit", true))
         {
             return None;
         }
 
-        // Reject thread contradictions: if the question unambiguously asks to switch
-        // to an existing conversation in the target project while proposedUpdate does
-        // not target that thread (e.g. reassigning a same-name worker instead), reject.
+        // Reject thread contradictions in both directions: if prose asks to switch
+        // to an existing conversation then proposedUpdate must target it, and if
+        // proposedUpdate switches to an existing thread it must be backed by the text.
         let current_tid = if current.project == next.project {
             current.destination.as_ref().and_then(|d| d.thread_id.as_deref())
         } else {
@@ -1076,125 +1436,460 @@ impl Choices {
                 return None;
             }
         }
+        if let Some(ClarificationThread::Existing { thread_id }) = &thread_delta {
+            if !self.thread_backed_in_text(next.project.as_ref(), thread_id, trimmed, human_text) {
+                return None;
+            }
+        }
+        if let Some(
+            ClarificationThread::New { title: Some(title) }
+            | ClarificationThread::RenameNew { title },
+        ) = &thread_delta
+        {
+            let norm_title = normalize_text(title);
+            let norm_human = normalize_text(super::language::authored_words(human_text));
+            if !norm_title.is_empty()
+                && !normalized.contains(&norm_title)
+                && !norm_human.contains(&norm_title)
+            {
+                return None;
+            }
+        }
+
+        // Reject unbacked worker changes: a thread-only question (e.g. "Should I use
+        // the existing conversation “Methos”?") must not sneak a worker reassignment
+        // into proposedUpdate when neither the reply nor the human named that worker
+        // in a worker role.
+        if let Some(proposed_workers) = &workers_delta {
+            let reply_workers = self.worker_mentions_in_text(next.project.as_ref(), trimmed);
+            if !reply_workers.is_empty() {
+                if !proposed_workers.iter().all(|id| reply_workers.contains(id)) {
+                    return None;
+                }
+            } else {
+                let human_workers = self.worker_mentions_in_text(
+                    next.project.as_ref(),
+                    super::language::authored_words(human_text),
+                );
+                if !proposed_workers.iter().all(|id| human_workers.contains(id)) {
+                    return None;
+                }
+            }
+        }
+
+        // Reject unbacked project changes.
+        if let Some(proj) = &project_delta {
+            let target_tid = match &thread_delta {
+                Some(ClarificationThread::Existing { thread_id }) => Some(thread_id.as_str()),
+                _ => None,
+            };
+            if !self.project_backed_in_text(proj, target_tid, trimmed, human_text) {
+                return None;
+            }
+        }
 
         let choose_mode =
             either_or_mode && current.mode != TaskMode::ReadOnly && next.mode == TaskMode::ReadOnly;
-        Some(HandoffClarification {
-            mode: (!choose_mode && next.mode != current.mode).then_some(next.mode),
-            project: (next.project != current.project)
-                .then_some(next.project)
-                .flatten(),
-            destination: (next.destination != current.destination)
-                .then_some(next.destination)
-                .flatten(),
+        HandoffClarification::from_changes(
+            current,
+            mode_delta,
+            project_delta,
+            thread_delta,
+            workers_delta,
             choose_mode,
-        })
+        )
     }
 
-    fn clarification_accepted_by_update(
-        current: &PendingHandoff,
-        c: &HandoffClarification,
-        update: &Update,
-    ) -> bool {
-        let confirms_mode =
-            (c.mode == Some(TaskMode::ReadOnly) || c.choose_mode) && update.read_only == Some(true);
-        if c.choose_mode {
-            return confirms_mode;
-        }
-        if confirms_mode {
-            return true;
-        }
-        let conflicts_project = update.workspace_id.as_deref().is_some_and(|id| {
-            c.project
-                .as_ref()
-                .is_some_and(|p| p.workspace_id.as_str() != id)
-        });
-        let conflicts_workers = update.workers.as_ref().is_some_and(|ids| {
-            c.destination
-                .as_ref()
-                .is_some_and(|d| !d.workers.is_empty() && d.workers != *ids)
-        });
-        let conflicts_thread = c.destination.as_ref().is_some_and(|d| {
-            (update.thread_id.is_some() && update.thread_id != d.thread_id)
-                || (update.new_thread == Some(true) && !d.new_thread)
-                || (update.new_thread == Some(false) && d.new_thread)
-                || (update.new_thread_title.is_some()
-                    && (!d.new_thread || update.new_thread_title != d.new_thread_title))
-        });
-        if conflicts_project || conflicts_workers || conflicts_thread {
-            return false;
-        }
-        let confirms_project = c.project.as_ref().is_some_and(|p| {
-            current.project.as_ref() != Some(p)
-                && update.workspace_id.as_deref() == Some(p.workspace_id.as_str())
-        });
-        let confirms_workers = c.destination.as_ref().is_some_and(|d| {
-            !d.workers.is_empty()
-                && current.destination.as_ref().map(|cd| &cd.workers) != Some(&d.workers)
-                && update.workers.as_ref() == Some(&d.workers)
-        });
-        let confirms_thread = c.destination.as_ref().is_some_and(|d| {
-            let cur = current.destination.as_ref();
-            let thread_changed = cur.is_none_or(|cd| cd.thread_id != d.thread_id)
-                && d.thread_id.is_some()
-                && update.thread_id == d.thread_id;
-            let new_thread_changed = cur.is_none_or(|cd| !cd.new_thread)
-                && d.new_thread
-                && update.new_thread == Some(true)
-                && (update.new_thread_title.is_none()
-                    || update.new_thread_title == d.new_thread_title);
-            let title_changed = cur.is_none_or(|cd| cd.new_thread_title != d.new_thread_title)
-                && d.new_thread
-                && d.new_thread_title.is_some()
-                && update.new_thread_title == d.new_thread_title;
-            thread_changed || new_thread_changed || title_changed
-        });
-        confirms_project || confirms_workers || confirms_thread
-    }
-
+    /// Unified Host reducer for both direct human follow-ups (`resolve.rs`) and
+    /// model-interpreted `handoffUpdate` replies (`refine.rs`). Compares the
+    /// reply patch against only the fields the pending clarification actually
+    /// proposed changing, applies the accepted clarification before orthogonal
+    /// refinements, and rejects/asks again when choices conflict or mode is still
+    /// unresolved.
     #[inline(never)]
-    fn refine(&self, current: &PendingHandoff, update: Update) -> Option<PendingHandoff> {
-        let has_explicit_choice = update.workspace_id.is_some()
+    pub(super) fn apply_reply_patch(
+        &self,
+        current: &PendingHandoff,
+        patch: &HandoffPatch,
+        fallback_topic_title: bool,
+        validate_workers: bool,
+    ) -> PatchOutcome {
+        if !patch.has_action() {
+            return PatchOutcome::NoChange;
+        }
+
+        let mut accept_clarification = false;
+        if let Some(c) = current.clarification.as_deref() {
+            let c_thread = c.effective_thread(current);
+            let c_workers = c.effective_workers(current);
+
+            let matches_mode = c.mode == Some(TaskMode::ReadOnly)
+                && patch.mode == Some(TaskMode::ReadOnly);
+            let conflicts_mode = c.mode == Some(TaskMode::ReadOnly)
+                && patch.mode != Some(TaskMode::ReadOnly)
+                && patch.keep.mode;
+
+            let mut matches_project = false;
+            let mut conflicts_project = false;
+            if let Some(cp) = &c.project {
+                matches_project = patch.project.as_ref() == Some(cp);
+                conflicts_project = patch.keep.project
+                    || patch.unclear_project
+                    || patch.project.as_ref().is_some_and(|p| p != cp)
+                    || matches!(&patch.thread, Some(ClarificationThread::Existing { thread_id }) if self.thread(thread_id).is_some_and(|(p, ..)| p != cp));
+            }
+
+            let mut matches_thread = false;
+            let mut conflicts_thread = false;
+            if let Some(ct) = &c_thread {
+                match (ct, &patch.thread) {
+                    (
+                        ClarificationThread::Existing { thread_id: cid },
+                        Some(ClarificationThread::Existing { thread_id: pid }),
+                    ) => {
+                        if pid == cid {
+                            matches_thread = true;
+                        } else {
+                            conflicts_thread = true;
+                        }
+                    }
+                    (ClarificationThread::Existing { .. }, Some(_)) => {
+                        conflicts_thread = true;
+                    }
+                    (
+                        ClarificationThread::New { title: c_title },
+                        Some(ClarificationThread::New { title: p_title }),
+                    ) => match (c_title, p_title) {
+                        (Some(ct), Some(pt)) if ct != pt => conflicts_thread = true,
+                        _ => matches_thread = true,
+                    },
+                    (
+                        ClarificationThread::New { title: Some(ct) },
+                        Some(ClarificationThread::RenameNew { title: pt }),
+                    ) => {
+                        if ct == pt {
+                            matches_thread = true;
+                        } else {
+                            conflicts_thread = true;
+                        }
+                    }
+                    (
+                        ClarificationThread::New { title: None },
+                        Some(ClarificationThread::RenameNew { .. }),
+                    ) => {
+                        matches_thread = true;
+                    }
+                    (
+                        ClarificationThread::New { .. },
+                        Some(ClarificationThread::Existing { .. }),
+                    ) => {
+                        conflicts_thread = true;
+                    }
+                    (
+                        ClarificationThread::RenameNew { title: ct },
+                        Some(
+                            ClarificationThread::RenameNew { title: pt }
+                            | ClarificationThread::New { title: Some(pt) },
+                        ),
+                    ) => {
+                        if ct == pt {
+                            matches_thread = true;
+                        } else {
+                            conflicts_thread = true;
+                        }
+                    }
+                    (ClarificationThread::RenameNew { .. }, Some(_)) => {
+                        conflicts_thread = true;
+                    }
+                    (_, None) => {
+                        if patch.keep.thread {
+                            conflicts_thread = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut matches_workers = false;
+            let mut conflicts_workers = false;
+            if let Some(cw) = &c_workers {
+                matches_workers = patch.workers.as_ref() == Some(cw);
+                conflicts_workers = patch.keep.workers
+                    || patch.workers.as_ref().is_some_and(|w| w != cw);
+            }
+
+            let matched_any =
+                matches_mode || matches_project || matches_thread || matches_workers;
+            let conflicted_any =
+                conflicts_mode || conflicts_project || conflicts_thread || conflicts_workers;
+
+            if c.choose_mode && c.mode.is_none() {
+                if patch.mode == Some(TaskMode::ReadOnly) && !conflicted_any {
+                    accept_clarification = true;
+                } else if !patch.keep.mode && !conflicted_any && matched_any {
+                    return PatchOutcome::AskMode;
+                }
+            } else {
+                accept_clarification = !conflicted_any
+                    && (matched_any || (!c.choose_mode && patch.affirms_clarification));
+            }
+        }
+
+        let mut next = current.clone();
+        next.clarification = None;
+        if accept_clarification {
+            if let Some(c) = current.clarification.as_deref() {
+                c.apply_to(&mut next);
+            }
+        }
+
+        if patch.mode == Some(TaskMode::ReadOnly) {
+            next.mode = TaskMode::ReadOnly;
+        }
+
+        if patch.unclear_project {
+            if next.project.is_some() {
+                next.confirm_required = true;
+            }
+            next.project = None;
+            next.destination = next.destination.map(|d| {
+                if d.new_thread {
+                    TaskDestination { thread_id: None, ..d }
+                } else {
+                    TaskDestination {
+                        thread_id: None,
+                        workers: d.workers,
+                        new_thread: false,
+                        new_thread_title: None,
+                    }
+                }
+            });
+        } else if let Some(project) = &patch.project {
+            if next.project.as_ref() != Some(project) {
+                if next.project.is_some() {
+                    next.confirm_required = true;
+                }
+                next.project = Some(project.clone());
+                next.destination = next.destination.map(|d| {
+                    if d.new_thread {
+                        TaskDestination { thread_id: None, ..d }
+                    } else {
+                        TaskDestination {
+                            thread_id: None,
+                            workers: d.workers,
+                            new_thread: false,
+                            new_thread_title: None,
+                        }
+                    }
+                });
+            }
+        }
+
+        if let Some(thread) = &patch.thread {
+            match thread {
+                ClarificationThread::Unchanged => {}
+                ClarificationThread::Existing { thread_id } => {
+                    let Some((project, ..)) = self.thread(thread_id) else {
+                        return PatchOutcome::Invalid;
+                    };
+                    if next.project.as_ref() != Some(project) {
+                        return PatchOutcome::Invalid;
+                    }
+                    let workers = next
+                        .destination
+                        .as_ref()
+                        .map(|d| d.workers.clone())
+                        .unwrap_or_default();
+                    next.destination = Some(TaskDestination {
+                        thread_id: Some(thread_id.clone()),
+                        new_thread: false,
+                        new_thread_title: None,
+                        workers,
+                    });
+                }
+                ClarificationThread::New { title } => {
+                    let workers = next
+                        .destination
+                        .as_ref()
+                        .map(|d| d.workers.clone())
+                        .unwrap_or_default();
+                    let new_title = title
+                        .clone()
+                        .or_else(|| next.destination.as_ref().and_then(|d| d.new_thread_title.clone()))
+                        .or_else(|| {
+                            fallback_topic_title.then(|| {
+                                super::intent::topic_title(super::language::authored_words(
+                                    &next.original_request,
+                                ))
+                            }).flatten()
+                        });
+                    next.destination = Some(TaskDestination {
+                        thread_id: None,
+                        new_thread: true,
+                        new_thread_title: new_title,
+                        workers,
+                    });
+                }
+                ClarificationThread::RenameNew { title } => {
+                    let dest = next.destination.get_or_insert(TaskDestination {
+                        thread_id: None,
+                        new_thread: true,
+                        new_thread_title: None,
+                        workers: vec![],
+                    });
+                    dest.thread_id = None;
+                    dest.new_thread = true;
+                    dest.new_thread_title = Some(title.clone());
+                }
+            }
+        }
+
+        if let Some(ids) = &patch.workers {
+            if validate_workers {
+                if ids.is_empty() || ids.len() > 10 {
+                    return PatchOutcome::Invalid;
+                }
+                let room_id = next.destination.as_ref().and_then(|d| d.thread_id.as_deref());
+                for (i, id) in ids.iter().enumerate() {
+                    let member = room_id
+                        .and_then(|room| self.thread(room))
+                        .is_some_and(|t| t.3.contains(id));
+                    if ids[..i].contains(id) || !(member || self.profile(id).is_some()) {
+                        return PatchOutcome::Invalid;
+                    }
+                }
+            }
+            let dest = next.destination.get_or_insert(TaskDestination {
+                thread_id: None,
+                new_thread: false,
+                new_thread_title: None,
+                workers: vec![],
+            });
+            dest.workers = ids.clone();
+        }
+
+        let changed = next.mode != current.mode
+            || next.project != current.project
+            || next.destination != current.destination;
+        let resolves_clarification =
+            current.clarification.is_some() && current.plan.is_none() && patch.explicit_choice;
+        if !changed && !resolves_clarification {
+            return PatchOutcome::NoChange;
+        }
+        if accept_clarification {
+            next.confirm_required = true;
+        }
+        PatchOutcome::Applied {
+            next,
+            applied_clarification: accept_clarification,
+        }
+    }
+
+    fn update_to_patch(
+        &self,
+        current: &PendingHandoff,
+        update: Update,
+        human_text: &str,
+    ) -> Option<HandoffPatch> {
+        if current.id != update.draft_id
+            || current.revision != update.revision
+            || update.read_only == Some(false)
+            || (update.new_thread == Some(false) && update.new_thread_title.is_some())
+            || (update.thread_id.is_some()
+                && (update.new_thread == Some(true) || update.new_thread_title.is_some()))
+        {
+            return None;
+        }
+        let explicit_choice = update.workspace_id.is_some()
             || update.thread_id.is_some()
             || update.new_thread.is_some()
             || update.new_thread_title.is_some()
             || update.workers.is_some()
             || update.read_only.is_some();
-        let mut base = current.clone();
-        if let Some(c) = current.clarification.as_deref() {
-            if Self::clarification_accepted_by_update(current, c, &update) {
-                if c.mode == Some(TaskMode::ReadOnly) {
-                    base.mode = TaskMode::ReadOnly;
+        let project = if let Some(id) = update.workspace_id {
+            let mut projects = self.projects.iter().filter(|(p, _)| p.workspace_id == id);
+            let (project, _) = projects.next()?;
+            if projects.next().is_some() {
+                return None;
+            }
+            Some(project.clone())
+        } else {
+            None
+        };
+        let mut keep = extract_keep_flags(human_text);
+        let thread = if let Some(id) = update.thread_id {
+            self.thread(&id)?;
+            Some(ClarificationThread::Existing { thread_id: id })
+        } else if update.new_thread == Some(true) || update.new_thread_title.is_some() {
+            let title = if let Some(raw) = update.new_thread_title {
+                let t = raw.trim();
+                if t.is_empty() || t.len() > 200 || t.chars().any(char::is_control) {
+                    return None;
                 }
-                if let Some(project) = &c.project {
-                    if base.project.as_ref() != Some(project) {
-                        base.project = Some(project.clone());
-                        if let Some(d) = &mut base.destination {
-                            d.thread_id = None;
-                        }
-                    }
-                }
-                if let Some(dest) = &c.destination {
-                    base.destination = Some(dest.clone());
-                }
+                Some(t.to_owned())
+            } else {
+                None
+            };
+            if update.new_thread != Some(true)
+                && current.destination.as_ref().is_some_and(|d| d.new_thread)
+            {
+                title.map(|t| ClarificationThread::RenameNew { title: t })
+            } else {
+                Some(ClarificationThread::New { title })
+            }
+        } else {
+            if update.new_thread == Some(false) {
+                keep.thread = true;
+            }
+            None
+        };
+        if let Some(ids) = &update.workers {
+            if ids.is_empty() || ids.len() > 10 {
+                return None;
             }
         }
-        let mut next = self.apply_choices(&base, update)?;
-        let resolves_clarification =
-            current.clarification.is_some() && current.plan.is_none() && has_explicit_choice;
-        if !resolves_clarification
-            && current.destination == next.destination
-            && current.project == next.project
-            && current.mode == next.mode
-        {
-            return None;
+        Some(HandoffPatch {
+            mode: (update.read_only == Some(true)).then_some(TaskMode::ReadOnly),
+            project,
+            unclear_project: false,
+            thread,
+            workers: update.workers,
+            keep,
+            affirms_clarification: explicit_choice && affirms_clarification_lead(human_text),
+            explicit_choice,
+        })
+    }
+
+    #[inline(never)]
+    fn refine(
+        &self,
+        current: &PendingHandoff,
+        update: Update,
+        human_text: &str,
+    ) -> PatchOutcome {
+        let Some(patch) = self.update_to_patch(current, update, human_text) else {
+            return PatchOutcome::Invalid;
+        };
+        match self.apply_reply_patch(current, &patch, false, true) {
+            PatchOutcome::Applied {
+                mut next,
+                applied_clarification,
+            } => {
+                next.confirm_required = true;
+                next.plan = None;
+                next.clarification = None;
+                let Some(rev) = next.revision.checked_add(1) else {
+                    return PatchOutcome::Invalid;
+                };
+                next.revision = rev;
+                next.updated_at_ms = crate::personal::now();
+                PatchOutcome::Applied {
+                    next,
+                    applied_clarification,
+                }
+            }
+            other => other,
         }
-        next.confirm_required = true;
-        next.plan = None;
-        next.clarification = None;
-        next.revision = next.revision.checked_add(1)?;
-        next.updated_at_ms = crate::personal::now();
-        Some(next)
     }
 }
 
@@ -1410,22 +2105,9 @@ impl crate::Host {
                     next.plan = None;
                     next.clarification = Some(clarification);
                     self.replace_handoff_draft(&a.id, current, Some(next))?;
-                    return Ok("Do you want read-only access without a separate copy, or editing in a separate copy?".into());
+                    return Ok(ASK_MODE_CHOICE.into());
                 }
-                if clarification.mode == Some(TaskMode::ReadOnly) {
-                    next.mode = TaskMode::ReadOnly;
-                }
-                if let Some(project) = clarification.project {
-                    if next.project.as_ref() != Some(&project) {
-                        next.project = Some(project);
-                        if let Some(d) = &mut next.destination {
-                            d.thread_id = None;
-                        }
-                    }
-                }
-                if let Some(destination) = clarification.destination {
-                    next.destination = Some(destination);
-                }
+                clarification.apply_to(&mut next);
             }
         }
         match self.settle_handoff(&self.handoff_choices(a)?, next) {
@@ -1468,24 +2150,42 @@ impl crate::Host {
                 Ok(choices.clarify(current))
             }
         };
+        let human_text = Self::handoff_human_text(a, event_id)
+            .ok()
+            .map(|(t, _)| t)
+            .unwrap_or_default();
         let stale_order = current.missing == HandoffSlot::Workers
             && suggestion
                 .as_ref()
                 .is_some_and(|change| change.workers.is_some())
             && self.worker_question(a, current, &choices).is_none();
-        let update = suggestion
+        let outcome = suggestion
             .filter(|_| !stale_order)
-            .and_then(|change| choices.refine(current, change));
-        let mut next = match update {
-            Some(next) => next,
-            None if cap || stale_order => {
+            .map(|change| choices.refine(current, change, &human_text))
+            .unwrap_or(PatchOutcome::NoChange);
+        let mut next = match outcome {
+            PatchOutcome::Applied { next, .. } => next,
+            PatchOutcome::AskMode if !cap => {
+                let mut paused = current.clone();
+                paused.confirm_required = true;
+                paused.plan = None;
+                paused.revision = paused
+                    .revision
+                    .checked_add(1)
+                    .ok_or("The request changed.")?;
+                paused.selection_event_ids.push(format!("reply:{event_id}"));
+                paused.updated_at_ms = crate::personal::now();
+                self.replace_handoff_draft(&a.id, current, Some(paused))?;
+                return Ok(ASK_MODE_CHOICE.into());
+            }
+            _ if cap || stale_order => {
                 let mut next = current.clone();
                 next.confirm_required = true;
                 next.revision = next.revision.checked_add(1).ok_or("The request changed.")?;
                 next.updated_at_ms = crate::personal::now();
                 next
             }
-            None => return unchanged(),
+            _ => return unchanged(),
         };
         if cap {
             next.mode = TaskMode::ReadOnly;
