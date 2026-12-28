@@ -668,6 +668,49 @@ mod tests {
     }
 
     #[test]
+    fn provider_cleanup_follows_the_participants_a_thread_will_reopen_with() {
+        let deck = deck("thread-manifest", json!([]));
+        let host = &deck.host;
+        let old = host.provider_save(None, "Old".into(), "https://old.example/v1".into(), true).unwrap();
+        let next = host.provider_save(None, "Next".into(), "https://next.example/v1".into(), true).unwrap();
+        host.provider_key_set(old.id.clone(), old.base_url.clone(), text("fixture")).unwrap();
+        let bot = serde_json::from_value(agent("Ana", &old.base_url, old.key_name.as_deref())).unwrap();
+        host.room_create("r".into(), vec![bot], apex_core::RoomOptions::default(), None).unwrap();
+
+        // A save can stop after writing the room file but before updating its manifest.
+        let store = host.store();
+        let mut file = store.room("r").unwrap().unwrap();
+        file.snapshot.participants[0] = serde_json::from_value(agent("Ana", &next.base_url, next.key_name.as_deref())).unwrap();
+        std::fs::write(store.room_reader().unwrap().file("r"), serde_json::to_vec(&file).unwrap()).unwrap();
+        let reopened = store.room("r").unwrap().unwrap();
+        assert_eq!(account(&reopened.snapshot.participants[0]), Some((old.base_url, old.key_name.clone())));
+
+        host.provider_save(Some(old.id), "Moved".into(), "https://moved.example/v1".into(), true).unwrap();
+        assert!(keys::present(old.key_name.as_deref().unwrap()), "the reopened thread still needs its key");
+        host.provider_remove(next.id, false).expect("the pending change never took effect");
+    }
+
+    #[test]
+    fn provider_cleanup_preserves_keys_when_a_thread_cannot_be_verified() {
+        let deck = deck("thread-unverified", json!([]));
+        let host = &deck.host;
+        let row = host.provider_save(None, "Lab".into(), "https://lab.example/v1".into(), true).unwrap();
+        host.provider_key_set(row.id.clone(), row.base_url.clone(), text("fixture")).unwrap();
+        let store = host.store();
+        let path = store.room_reader().unwrap().file("legacy");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"{}").unwrap();
+        assert!(host.provider_remove(row.id.clone(), false).is_err());
+        assert!(keys::present(row.key_name.as_deref().unwrap()));
+
+        // Deletion records the tombstone before removing the file.
+        store.delete_room("legacy").unwrap();
+        std::fs::write(path, b"{}").unwrap();
+        host.provider_remove(row.id, false).unwrap();
+        assert!(!keys::present(row.key_name.as_deref().unwrap()));
+    }
+
+    #[test]
     fn an_assistant_keeps_its_provider_and_key_when_the_agents_move() {
         let name = keys::name_for("https://llm.one.example/v1", 1).unwrap();
         let deck = deck("assistant", json!([agent("Ana", "https://llm.one.example/v1", Some(&name))]));

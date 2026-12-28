@@ -1000,13 +1000,27 @@ impl Store {
 
     /// How many threads, open or not, have an agent whose key is filed under `name`.
     pub(crate) fn threads_on_key(&self, name: &str) -> Result<usize, String> {
+        // A save writes the room file before the manifest. Use the participants
+        // that room() restores, even if the two writes were interrupted.
+        let _guard = self.writes.lock().unwrap();
+        let mut authorities = self.room_authorities()?;
+        let deleted: std::collections::HashSet<_> = self.deleted_threads()?.into_iter().collect();
         let mut found = 0;
         for id in self.room_ids()? {
-            // Most threads never name the key, so only the ones that do are read in full.
-            let Ok(raw) = std::fs::read(self.room_path(&id)) else { continue; };
-            if !raw.windows(name.len()).any(|part| part == name.as_bytes()) || self.room_deleted(&id)? { continue; }
-            let Some(saved): Option<SavedRoom> = self.read(&self.room_path(&id))? else { continue; };
-            if saved.snapshot.participants.iter().any(|config| matches!(&config.backend, apex_core::Backend::OpenAiCompatible { api_key_env: Some(key), .. } if key == name)) { found += 1; }
+            if deleted.contains(&id) { continue; }
+            let participants = match authorities.remove(&id) {
+                Some(entry) => serde_json::from_value::<RoomAuthority>(entry).map_err(|e| e.to_string())?.participants,
+                None if crate::authority_file::plain(&self.root) => {
+                    let room: SavedRoom = self.read(&self.room_path(&id))?.ok_or("Saved thread disappeared")?;
+                    room.snapshot.participants
+                }
+                None => return Err(UNVERIFIED_ROOM.into()),
+            };
+            if participants.iter().any(|config| matches!(&config.backend,
+                apex_core::Backend::OpenAiCompatible { api_key_env: Some(key), .. } if key.trim() == name
+            )) {
+                found += 1;
+            }
         }
         Ok(found)
     }
