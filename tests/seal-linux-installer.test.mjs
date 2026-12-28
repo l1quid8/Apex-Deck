@@ -5,7 +5,7 @@ import { createHash, generateKeyPairSync, verify } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { publicKeyObject, publisherKeys, rawPublicKey, renderedInstaller, seal } from '../scripts/seal-linux-installer.mjs';
+import { checkIdentity, checkManifest, publicKeyObject, publisherKeys, rawPublicKey, renderedInstaller, seal } from '../scripts/seal-linux-installer.mjs';
 
 const linux = process.platform === 'linux';
 const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -14,6 +14,28 @@ const id = {
   appImage: 'Apex-Deck-Nightly_20261126_aaaaaaa_x86_64.AppImage', date: '20261126',
 };
 const top = 'Apex-Deck-Nightly_20261126_aaaaaaa_x86_64.linux-installer';
+
+test('Stable seal identity uses the broker canonical version and excludes build numbers', () => {
+  const stable = { ...id, channel: 'stable', version: '1.2.0', buildNumber: undefined };
+  for (const version of ['0.0.1', '1.2.0', '65535.65535.65535']) checkIdentity({ ...stable, version });
+  for (const version of ['0.0.0', '01.2.0', '1.02.0', '1.2.00', '1.2.65536', '65536.0.0', '1.2', '1.2.3.4', '1.2.3-rc1', '-1.2.3']) {
+    assert.throws(() => checkIdentity({ ...stable, version }), /Stable version/, version);
+    assert.throws(() => seal({ ...stable, version, keyPath: 'missing' }), /Stable version/, `seal: ${version}`);
+  }
+  for (const buildNumber of [null, 0, 1]) {
+    assert.throws(() => seal({ ...stable, buildNumber, keyPath: 'missing' }), /must not have a buildNumber/);
+  }
+});
+
+test('Stable manifest refuses any buildNumber before signing', () => {
+  const expected = { channel: 'stable', version: '1.2.0' };
+  const manifest = { ...expected, files: [{ path: 'apex-deck' }] };
+  checkManifest(manifest, expected);
+  for (const buildNumber of [null, 0, 1]) {
+    assert.throws(() => checkManifest({ ...manifest, buildNumber }, expected), /must not have a buildNumber/);
+  }
+  assert.throws(() => checkManifest({ ...manifest, version: '1.2.1' }, expected), /version/);
+});
 
 function fixture({ manifest = {}, extra, installer, link } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), 'seal-test-'));
