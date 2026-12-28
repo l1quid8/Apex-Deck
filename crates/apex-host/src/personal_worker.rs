@@ -1105,7 +1105,7 @@ impl Host {
             .then(|| self.initial_handoff(&snapshot, &event.id)).flatten();
         let stream = !dialogue && !computing && reply_details::may_stream(&current, &text)
             && !routing.as_ref().is_some_and(|candidate| candidate.has_destination());
-        let (progress, collected, draft) = reply_details::listen(self, &snapshot.id, &event.id, stream);
+        let (progress, collected, draft) = reply_details::listen(self, &snapshot.id, &event.id, stream, !crate::personal_handoff::intent::clearly_not_work(&text) || self.no_saved_jobs());
         request.admin = Some(progress);
         let drafting = draft.wrap(tools);
         let _timing = draft.timing(event.received_at, started);
@@ -1178,7 +1178,11 @@ impl Host {
                         }
                         return self.finish_event(&snapshot.id, &event.id, Err("The request changed. I haven’t started anything.".into()));
                     };
-                    ModelReply::plain(&words)
+                    // A reply that only clarifies an open request starts nothing,
+                    // so words that say work started are not backed by a job.
+                    let unbacked = start_claims::claims_start(&words)
+                        && (!crate::personal_handoff::intent::clearly_not_work(&text) || self.no_saved_jobs());
+                    ModelReply::plain(if unbacked { start_claims::NOT_STARTED } else { &words })
                 } else {parsed.expect("ordinary reply parsed on return")};
                 let next_steps = reply_details::take_next_steps(
                     &mut raw,
@@ -1416,6 +1420,12 @@ impl Host {
         Ok((owner,revision,standing))
     }
 
+    /// No job is saved at all, so no reply can truthfully say one started.
+    /// An unreadable record counts as none: the gate fails closed.
+    fn no_saved_jobs(&self) -> bool {
+        self.assistant_tasks.list(None).map_or(true, |jobs| jobs.is_empty())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn commit_reply(self: &Arc<Self>, tools: &WorkerTools, assistant_id: &str, event_id: &str, asked: &str, mut reply: ModelReply, cost: CostEntry, seen: context::Seen, screen: bool, details: reply_details::CompletedReply<'_>) -> Result<(), String> {
         let initial=self.personal_get(assistant_id)?;
@@ -1489,7 +1499,7 @@ impl Host {
         if !host_written && human_turn && resolved.is_none() && reply.delegations.is_empty() && reply.task.is_none()
             && reply.schedule.is_none() && reply.helpers.is_empty() && !screen && !details.tried_change
             && !details.followed_step && !details.read_for_status
-            && !crate::personal_handoff::intent::clearly_not_work(asked) && start_claims::claims_start(&reply.reply) {
+            && (open_question || !crate::personal_handoff::intent::clearly_not_work(asked) || self.no_saved_jobs()) && start_claims::claims_start(&reply.reply) {
             next_steps.clear();
             reply.reply=start_claims::NOT_STARTED.into();
             host_written=true;
