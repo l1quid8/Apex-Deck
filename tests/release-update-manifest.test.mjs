@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { channel } from '../desktop/channel.mjs';
-import { assetName, buildManifest, nightlyTag, publishSteps, teamOf } from '../scripts/release-update-manifest.mjs';
+import { assetName, buildManifest, nightlyTag, publishSteps, stableReleaseCommit, teamOf } from '../scripts/release-update-manifest.mjs';
 import { assetUrl, packageFor, parseManifest, WINDOWS_FEED_URL } from '../desktop/updater.mjs';
 import { buildWindowsManifest, windowsAssetName } from '../scripts/windows-update-manifest.mjs';
 import { nightlyRelease } from '../scripts/windows-build.mjs';
@@ -41,7 +41,7 @@ test('desktop bootstrap images are separate from the legacy Linux daemon index',
   const feed = buildManifest({ ...facts, daemons: [linux], bootstrapDaemons: [mac] });
   assert.deepEqual(feed.daemons, [linux]);
   assert.deepEqual(feed.bootstrapDaemons, [mac]);
-  const upload = publishSteps(facts.version, '/release', facts.name, [...feed.daemons, ...feed.bootstrapDaemons])[1];
+  const upload = publishSteps(facts.version, '/release', facts.name, [...feed.daemons, ...feed.bootstrapDaemons], { commit })[1];
   assert.ok(upload.includes(mac.name));
 });
 
@@ -63,11 +63,24 @@ test('publishing uploads to a draft and checks it before any Deck can see the fe
     assert.throws(() => publishSteps('0.9.19', '/r/bad', facts.name), /immutable/);
     return;
   }
-  const steps = publishSteps('0.9.1', '/r/v0.9.1-assets', 'Apex-Deck-0.9.1-arm64.pkg');
+  const steps = publishSteps('0.9.1', '/r/v0.9.1-assets', 'Apex-Deck-0.9.1-arm64.pkg', [], { commit });
   assert.match(steps[0], /--draft/);
+  assert.match(steps[0], new RegExp(`--target ${commit}`));
+  assert.throws(() => publishSteps('0.9.1', '/r', facts.name), /full lowercase commit/);
   assert.match(steps[1], /Apex-Deck-0\.9\.1-arm64\.pkg' '\/r\/v0\.9\.1-assets\/apex-deck-update\.json'/);
   assert.match(steps[2], /shasum/);
   assert.match(steps[3], /--draft=false --latest/);
+});
+
+test('Stable release target agrees with the full and stamped sidecar commits', () => {
+  const sidecar = { fullCommit: commit, commit: commit.slice(0, 12) };
+  assert.equal(stableReleaseCommit(commit, sidecar), commit);
+  for (const [selected, metadata] of [
+    ['', sidecar], [commit.slice(0, 12), sidecar], ['a'.repeat(40), sidecar],
+    [commit, { commit: commit.slice(0, 12) }],
+    [commit, { ...sidecar, commit: 'a'.repeat(12) }],
+    [commit, { ...sidecar, commit: '' }],
+  ]) assert.throws(() => stableReleaseCommit(selected, metadata));
 });
 
 test('the Windows feed a release writes is what installed copies accept', () => {

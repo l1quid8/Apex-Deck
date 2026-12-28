@@ -66,6 +66,16 @@ export function teamOf(details) {
   return team;
 }
 
+/** Require the selected Stable release target to agree with the package provenance. */
+export function stableReleaseCommit(commit, sidecar) {
+  if (!/^[a-f0-9]{40}$/.test(commit ?? '')) throw new Error('Stable release requires --commit with a full lowercase SHA.');
+  if (!/^[a-f0-9]{40}$/.test(sidecar.fullCommit ?? '') || sidecar.fullCommit !== commit ||
+      !/^[a-f0-9]{7,40}$/.test(sidecar.commit ?? '') || !commit.startsWith(sidecar.commit)) {
+    throw new Error('Stable release commit does not match the package sidecar commits. Rebuild the package with full provenance.');
+  }
+  return commit;
+}
+
 /** `--linux arch=path` flags into release asset names, sizes and checksums, copied beside the package. */
 export function linuxDaemons(flags, folder) {
   const stem = channel.nightly ? 'apex-daemon-nightly-linux' : 'apex-daemon-linux';
@@ -96,8 +106,9 @@ export function publishSteps(version, folder, name, daemons = [], { tag, buildNu
     ];
   }
   const releaseTag = `v${version}`;
+  if (!/^[a-f0-9]{40}$/.test(commit ?? '')) throw new Error('Stable publish requires a full lowercase commit SHA.');
   return [
-    `gh release create ${releaseTag} --repo ${REPO} --draft --title "Apex Deck ${version}" --notes-file <notes.md>`,
+    `gh release create ${releaseTag} --repo ${REPO} --target ${commit} --draft --title "Apex Deck ${version}" --notes-file <notes.md>`,
     `gh release upload ${releaseTag} --repo ${REPO} '${pkg}' '${feed}'${daemonArgs}`,
     `gh release download ${releaseTag} --repo ${REPO} --dir /tmp/apex-${releaseTag}-check && shasum -a 256 /tmp/apex-${releaseTag}-check/*  # must match the feed`,
     `gh release edit ${releaseTag} --repo ${REPO} --draft=false --latest  # only now does any Deck see it`,
@@ -159,7 +170,7 @@ function main(argv) {
   if (version !== sidecar.version) throw new Error(`The app says ${version} but the package sidecar says ${sidecar.version}.`);
 
   const arch = info.archs.length === 1 ? ARCH[info.archs[0]] ?? info.archs[0] : 'universal';
-  let meta = {};
+  let meta = channel.nightly ? {} : { commit: stableReleaseCommit(flagValue(argv, '--commit'), sidecar) };
   let folderName = `v${version}-assets`;
   if (channel.nightly) {
     const buildNumber = Number(flagValue(argv, '--build-number') || sidecar.buildNumber || info.CFBundleVersion);
