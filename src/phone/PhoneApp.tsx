@@ -661,13 +661,12 @@ export function PhoneApp() {
   const sessionEventVersion = useRef(0);
   const phoneSaveTag = useRef(`phone-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`);
   const phoneSaveSeq = useRef(0);
-  /** An empty list at launch opens the camera once, from Add a machine. On a phone, that waits until a launch link has been ruled out. */
-  const [scanAtLaunch, setScanAtLaunch] = useState(() => !Capacitor.isNativePlatform() && scansAtLaunch(machines.length, Boolean(plugin && scanner)));
+  /** An empty list at launch routes to Add a machine without auto-opening the camera. On a phone, that waits until a launch link has been ruled out. */
   const [startsOnAlfred, setStartsOnAlfred] = useState(() => {
     try { return localStorage.getItem(ALFRED_START_SCREEN_KEY) === "alfred"; }
     catch { return false; }
   });
-  const [tab, setTab] = useState<Tab>(() => scanAtLaunch ? "machines" : startsOnAlfred && machines.length > 0 ? "alfred" : "threads");
+  const [tab, setTab] = useState<Tab>(() => !Capacitor.isNativePlatform() && scansAtLaunch(machines.length, Boolean(plugin && scanner)) ? "machines" : startsOnAlfred && machines.length > 0 ? "alfred" : "threads");
   const [showFinanceBalances, setShowFinanceBalances] = useState(() => {
     try { return loadFinanceShowBalances(localStorage); }
     catch { return false; }
@@ -846,7 +845,6 @@ export function PhoneApp() {
     void opened.launch.then((url) => {
       if (!live) return;
       if (shouldAutoScan(url, machinesRef.current.length, Boolean(plugin && scanner))) {
-        setScanAtLaunch(true);
         setTab("machines");
       }
     });
@@ -5120,8 +5118,6 @@ export function PhoneApp() {
             setup={sshRuns}
             openSshSignal={repairSshOpen}
             scan={scanner ? scanner.scan : null}
-            autoScan={scanAtLaunch}
-            onAutoScan={() => setScanAtLaunch(false)}
             incoming={incomingLink}
             onIncomingHandled={() => setIncomingLink(null)}
             onIncomingFailed={() => endLink("failed")}
@@ -7360,7 +7356,7 @@ function WorkSheet({ rows, links, workspaces, project, stays, machineIcon, onPic
 /** How a new machine is reached: its QR code, or an address and token typed in. */
 type AddHow = "qr" | "ssh" | "address";
 
-function Machines({ machines, links, routes, covered, machineIcon, missing, pairing, setup, openSshSignal, scan, autoScan, onAutoScan, incoming, onIncomingHandled, onIncomingFailed, reserve, adopt, giveBack, onSelect, onAdd, onPair, onRetry, onError }: {
+function Machines({ machines, links, routes, covered, machineIcon, missing, pairing, setup, openSshSignal, scan, incoming, onIncomingHandled, onIncomingFailed, reserve, adopt, giveBack, onSelect, onAdd, onPair, onRetry, onError }: {
   machines: Machine[]; links: LinkView[]; routes: Record<string, Route | null>; covered: boolean; machineIcon(hostId: string, size?: number): ReactNode; missing: string[];
   /** The native plugin can pair from a QR code. */
   pairing: boolean;
@@ -7369,9 +7365,6 @@ function Machines({ machines, links, routes, covered, machineIcon, missing, pair
   /** Bumped when Repair with saved sign-in opens SSH setup from a machine page. */
   openSshSignal: number;
   scan: (() => Promise<string>) | null;
-  /** Open the camera now, as the first thing: no machine is saved yet. */
-  autoScan: boolean;
-  onAutoScan(): void;
   /** A pairing link opened from outside this screen. Uses the same identity rules as a scan. */
   incoming: { id: number; url: string; adding: true } | null;
   /** The link has been handed to pairWith, so a later visit must not pair it again. */
@@ -7474,7 +7467,7 @@ function Machines({ machines, links, routes, covered, machineIcon, missing, pair
           <AddHowPicker pairing={pairing} how={how} onHow={setHow} />
           {how === "qr" ? <>
             <p className="ph-muted">{PAIR_MACHINE_HINT} On a server, run <code>apex-daemon pair</code>. The name comes from the code.</p>
-            {scan && <ScanCodeButton scan={scan} reserve={reserve} adopt={adopt} giveBack={giveBack} onCode={(text) => pairWith(text, true)} onError={onError} auto={autoScan && !incoming} onAuto={onAutoScan} />}
+            {scan && <ScanCodeButton scan={scan} reserve={reserve} adopt={adopt} giveBack={giveBack} onCode={(text) => pairWith(text, true)} onError={onError} />}
             <label className="ph-label">Or paste the pairing link<input value={pasted} onChange={(event) => setPasted(event.target.value)} placeholder="apexdeck://pair?p=…" autoCapitalize="off" autoCorrect="off" spellCheck={false} /></label>
             <button type="submit" className={scan ? "ph-wide" : "primary ph-wide"} disabled={!pasted.trim()}>Pair with link</button>
           </> : <>
