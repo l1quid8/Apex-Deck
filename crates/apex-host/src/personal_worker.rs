@@ -1656,6 +1656,72 @@ impl Host {
         self.recover_saved_reply(tools,assistant_id,event_id,asked,saved,None)
     }
 
+    /// Whether a saved task is still eligible to have its handoff announcement
+    /// published and its announcement gate released. Terminal, cancelled, or
+    /// deleted tasks must never be announced as starting.
+    fn delegation_task_publishable(task: &crate::assistant_tasks::AssistantTask) -> bool {
+        !task
+            .result_data
+            .as_ref()
+            .is_some_and(|d| d["deletedAtMs"].is_number())
+            && task.control.desired_state == crate::assistant_tasks::DesiredState::Running
+            && matches!(
+                task.status,
+                crate::assistant_tasks::TaskStatus::Proposed
+                    | crate::assistant_tasks::TaskStatus::Queued
+            )
+    }
+
+    /// Whether a saved task was genuinely published/started for its handoff
+    /// confirmation, rather than cancelled or refused before publication.
+    fn handoff_task_confirmed(
+        assistant: &PersonalAssistant,
+        task: &crate::assistant_tasks::AssistantTask,
+    ) -> bool {
+        if task
+            .result_data
+            .as_ref()
+            .is_some_and(|d| d["deletedAtMs"].is_number())
+        {
+            return false;
+        }
+        if let Some(gate) = &task.announcement_gate {
+            let published = assistant
+                .announcement_receipts
+                .get(&gate.announcement_id)
+                .is_some_and(|receipt| receipt.task_id == task.id);
+            return published || gate.released_at_ms.is_some() || !task.attempts.is_empty();
+        }
+        !task.attempts.is_empty() || Self::delegation_task_publishable(task)
+    }
+
+    fn terminal_task_reason(task: &crate::assistant_tasks::AssistantTask) -> String {
+        if let Some(reason) = task
+            .result_data
+            .as_ref()
+            .and_then(|d| d["startProblem"]["reason"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return reason.to_owned();
+        }
+        if let Some(result) = task
+            .result
+            .as_deref()
+            .map(|s| s.trim().strip_prefix("Delegation cancelled before launch: ").unwrap_or(s.trim()))
+            .filter(|s| !s.is_empty())
+        {
+            return result.to_owned();
+        }
+        if task.status == crate::assistant_tasks::TaskStatus::Cancelled
+            || task.control.desired_state == crate::assistant_tasks::DesiredState::Cancelled
+        {
+            "That job was cancelled before it started.".into()
+        } else {
+            "That job is no longer able to start.".into()
+        }
+    }
+
     /// Both ordinary completion and restart enter this path. Admission is atomic
     /// with its gate; publication and every personal effect share one save.
     fn recover_saved_reply(self: &Arc<Self>, tools: &WorkerTools, assistant_id: &str, event_id: &str, asked: &str, prepared: crate::personal::PreparedPersonalReply, confirmation_event: Option<&str>) -> Result<(), String> {
@@ -1666,7 +1732,7 @@ impl Host {
         if reply_stopped(&initial,event_id) || event.state==EventState::Failed {self.reconcile_personal_handoff_announcements()?;return Ok(());}
         if event.state==EventState::Done {self.reconcile_personal_handoff_announcements()?;return Ok(());}
         if !matches!(event.state,EventState::Received|EventState::Processing) {return Ok(());}
-        let mut admitted=Vec::new();let mut failures=Vec::new();
+        let mut admitted=Vec::new();let mut failures=Vec::new();let mut terminal_requests: HashSet<String>=HashSet::new();
         'delegations: for frozen in &prepared.delegations {
             for attempt in 0..8 {
                 let current=self.personal_get(assistant_id)?;
@@ -1678,9 +1744,28 @@ impl Host {
                 match self.prepare_personal_delegation_with_preparation(input,Some(prepared.cost.micros.unwrap_or(0)),frozen.owner.clone(),frozen.revision,frozen.human_confirmed,confirmation_event) {
                     Ok(receipt)=> {
                         let task_id=receipt["taskId"].as_str().filter(|s|!s.is_empty()).ok_or("Delegation receipt is missing its task.")?.to_owned();
-                        admitted.push((frozen.clone(),task_id,receipt["standingTrust"]==true));
-                        #[cfg(test)]
-                        tests::reply_boundary(self, assistant_id, event_id, "delegation-admitted");
+                        match self.assistant_tasks.get(&task_id).map_err(|e|e.to_string())? {
+                            Some(task)
+                                if Self::delegation_task_publishable(&task)
+                                    && task.announcement_gate.as_ref().is_some_and(|gate| {
+                                        gate.announcement_id == frozen.announcement_id
+                                            && gate.assistant_id == current.id
+                                            && gate.source_event_id == event_id
+                                    }) =>
+                            {
+                                admitted.push((frozen.clone(),task_id,receipt["standingTrust"]==true));
+                                #[cfg(test)]
+                                tests::reply_boundary(self, assistant_id, event_id, "delegation-admitted");
+                            }
+                            Some(task) => {
+                                terminal_requests.insert(frozen.request_id.clone());
+                                failures.push(format!("I couldn't start the job in {}: {}",self.delegation_project(&frozen.project),Self::terminal_task_reason(&task)));
+                            }
+                            None => {
+                                terminal_requests.insert(frozen.request_id.clone());
+                                failures.push(format!("I couldn't start the job in {}: That job is no longer available.",self.delegation_project(&frozen.project)));
+                            }
+                        }
                         break;
                     }
                     Err(error) if error == STALE_REVISION && attempt + 1 < 8 => continue,
@@ -1729,26 +1814,113 @@ impl Host {
         tests::reply_boundary(self, assistant_id, event_id, "before-publication");
         let retry_for_concurrent_admission = self.change_assistant(assistant_id,|a| {
             if reply_stopped(a,event_id) || a.archived_at.is_some() {return Ok(false);}
-            let Some(event)=a.events.iter_mut().find(|e|e.id==event_id) else {return Ok(false)};
-            if !matches!(event.state,EventState::Received|EventState::Processing) || event.saved_reply.as_ref()!=Some(&prepared) {return Ok(false);}
-            if !failures.is_empty() {
-                for frozen in &prepared.delegations {
-                    if admitted.iter().any(|(done, _, _)| done.request_id == frozen.request_id) {
-                        continue;
-                    }
-                    if self
-                        .assistant_tasks
-                        .handoff_for_request(&frozen.request_id)
-                        .map_err(|e| e.to_string())?
-                        .is_some()
+            if !a.events.iter().any(|e|e.id==event_id && matches!(e.state,EventState::Received|EventState::Processing) && e.saved_reply.as_ref()==Some(&prepared)) {return Ok(false);}
+            // Re-verify admitted tasks under the personal lock so a concurrent
+            // cancellation or standing invalidation before publication can
+            // never be announced as starting.
+            let mut verified_admitted = Vec::new();
+            let mut failed_reasons = failures.clone();
+            let mut terminal_in_lock = terminal_requests.clone();
+            for (frozen, task_id, standing) in &admitted {
+                match self.assistant_tasks.get(task_id).map_err(|e| e.to_string())? {
+                    Some(task)
+                        if Self::delegation_task_publishable(&task)
+                            && task.announcement_gate.as_ref().is_some_and(|gate| {
+                                gate.announcement_id == frozen.announcement_id
+                                    && gate.assistant_id == a.id
+                                    && gate.source_event_id == event_id
+                            }) =>
                     {
-                        // Another concurrent recovery already admitted this task;
-                        // never overwrite the source event as failed and strand
-                        // its unreleased AnnouncementGate.
-                        return Ok(true);
+                        verified_admitted.push((frozen.clone(), task_id.clone(), *standing));
+                    }
+                    Some(task) => {
+                        terminal_in_lock.insert(frozen.request_id.clone());
+                        failed_reasons.push(format!(
+                            "I couldn't start the job in {}: {}",
+                            self.delegation_project(&frozen.project),
+                            Self::terminal_task_reason(&task)
+                        ));
+                    }
+                    None => {
+                        terminal_in_lock.insert(frozen.request_id.clone());
+                        failed_reasons.push(format!(
+                            "I couldn't start the job in {}: That job is no longer available.",
+                            self.delegation_project(&frozen.project)
+                        ));
                     }
                 }
             }
+            // Retry at most once (pass == 0) ONLY when a matching, still-publishable
+            // task exists from a concurrent admission race. Never leave `event`
+            // in Processing on a terminal task or on the final pass.
+            if pass == 0 && !failures.is_empty() {
+                for frozen in &prepared.delegations {
+                    if verified_admitted.iter().any(|(done, _, _)| done.request_id == frozen.request_id)
+                        || terminal_in_lock.contains(&frozen.request_id)
+                    {
+                        continue;
+                    }
+                    if let Some((saved, task)) = self
+                        .assistant_tasks
+                        .handoff_for_request(&frozen.request_id)
+                        .map_err(|e| e.to_string())?
+                    {
+                        let matches_frozen = saved.brief == frozen.brief
+                            && saved.destination == frozen.destination
+                            && saved.mode == frozen.mode
+                            && saved.review_criteria == frozen.review_criteria
+                            && saved.owner == frozen.owner
+                            && saved.revision == frozen.revision
+                            && saved.lineage.as_ref().is_some_and(|lineage| {
+                                lineage.assistant.assistant_id == a.id
+                                    && lineage.assistant.host_id == a.host_id
+                                    && lineage.project == frozen.project
+                                    && lineage.source_event_id == event_id
+                                    && lineage.delegation_id == frozen.delegation_id
+                            })
+                            && task.announcement_gate.as_ref().is_some_and(|gate| {
+                                gate.announcement_id == frozen.announcement_id
+                                    && gate.assistant_id == a.id
+                                    && gate.source_event_id == event_id
+                            });
+                        if matches_frozen && Self::delegation_task_publishable(&task) {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+            // Cancel any unstarted, unannounced task for a delegation that did
+            // not verify for publication, keeping its gate closed so a later
+            // project restoration can never start or falsely announce it.
+            let cancel_fallback = failed_reasons
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "The handoff could not be admitted.".into());
+            for frozen in &prepared.delegations {
+                if verified_admitted
+                    .iter()
+                    .any(|(done, _, _)| done.request_id == frozen.request_id)
+                {
+                    continue;
+                }
+                if let Some((_, task)) = self
+                    .assistant_tasks
+                    .handoff_for_request(&frozen.request_id)
+                    .map_err(|e| e.to_string())?
+                {
+                    let expected_gate = crate::assistant_tasks::AnnouncementGate {
+                        announcement_id: frozen.announcement_id.clone(),
+                        assistant_id: a.id.clone(),
+                        source_event_id: event_id.into(),
+                        message_id: None,
+                        released_at_ms: None,
+                    };
+                    self.assistant_tasks
+                        .cancel_unannounced_delegation(&task.id, &expected_gate, &cancel_fallback)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            let Some(event)=a.events.iter_mut().find(|e|e.id==event_id) else {return Ok(false)};
             let is_human = matches!(event.source, EventSource::Human { .. });
             event.state=EventState::Done;event.error=None;
             let at=now();
@@ -1756,7 +1928,7 @@ impl Host {
             if prepared.cost.purpose!="handoff" {a.add_cost(prepared.cost.clone());}
             // A host line in place of the reply keeps what was left out of it.
             let noted=|line:String|if prepared.dropped_notice.is_empty() {line} else {format!("{}\n\n{line}",prepared.dropped_notice)};
-            let text=if failures.is_empty() {prepared.reply.clone()} else if admitted.is_empty() {noted(failures.join("\n"))} else {format!("{}\n{}",prepared.reply,failures.join("\n"))};
+            let text=if failed_reasons.is_empty() {prepared.reply.clone()} else if verified_admitted.is_empty() {noted(failed_reasons.join("\n"))} else {format!("{}\n{}",prepared.reply,failed_reasons.join("\n"))};
             let text=if !recovered_control {
                 text
             } else if prepared.delegations.is_empty() && prepared.step_count.is_none() && !prepared.screen && !prepared.read_outside {
@@ -1769,17 +1941,17 @@ impl Host {
             let text=if text.trim().is_empty() {"The project work is ready.".into()} else {text};
             // The model wrote its reply expecting the task to start. If the app
             // turns the task down, that reply would claim work that never began.
-            let refused=if admitted.is_empty() {proposed_task.as_ref().and_then(|task|task_refusal(a,tools,task,room.as_ref()))} else {None};
+            let refused=if verified_admitted.is_empty() {proposed_task.as_ref().and_then(|task|task_refusal(a,tools,task,room.as_ref()))} else {None};
             // The reason follows in the app's own "No task was made" line.
             let text=if refused.is_some() {noted("I couldn't start that, so nothing is running.".to_owned())} else {text};
-            if prepared.screen {a.post_outside(OutsideSource::Screen,text,Some(event_id.into()),at);} else {let kind=if refused.is_some() || prepared.handoff_failed || !failures.is_empty() {"delegation_failed"} else {"chat"};let task_id=if admitted.len()==1 {Some(admitted[0].1.clone())} else {None};a.post("assistant",kind,text,task_id,Some(event_id.into()),at);if prepared.read_outside {if let Some(posted)=a.messages.last_mut() {posted.outside=Some(OutsideSource::Report);}}}
+            if prepared.screen {a.post_outside(OutsideSource::Screen,text,Some(event_id.into()),at);} else {let kind=if refused.is_some() || prepared.handoff_failed || !failed_reasons.is_empty() {"delegation_failed"} else {"chat"};let task_id=if verified_admitted.len()==1 {Some(verified_admitted[0].1.clone())} else {None};a.post("assistant",kind,text,task_id,Some(event_id.into()),at);if prepared.read_outside {if let Some(posted)=a.messages.last_mut() {posted.outside=Some(OutsideSource::Report);}}}
             let message = a.messages.last_mut().expect("the reply was just appended");
             message.step_count = prepared.step_count;
             if message.text == prepared.reply {
                 message.next_steps.clone_from(&prepared.next_steps);
             }
             let message_id = message.id.clone();
-            for (frozen,task_id,_) in &admitted {
+            for (frozen,task_id,_) in &verified_admitted {
                 a.announcement_receipts.insert(frozen.announcement_id.clone(),crate::personal::AnnouncementReceipt {task_id:task_id.clone(),message_id:message_id.clone()});
             }
             let allowed_facts: Vec<ProposedFact> = if prepared.outside {
@@ -1804,7 +1976,7 @@ impl Host {
             if let Some(mut task) = proposed_task {
                 let reads = std::mem::take(&mut task.parallel_reads);
                 propose_task(a,tools,&local,event_id,asked,task,room,native,routine,prepared.outside,prepared.needs_ok,at);
-                if a.tasks.len() == tasks_before && refused.is_none() && admitted.is_empty() && failures.is_empty() && !prepared.handoff_failed {
+                if a.tasks.len() == tasks_before && refused.is_none() && verified_admitted.is_empty() && failed_reasons.is_empty() && !prepared.handoff_failed {
                     if let Some(message) = a.messages.iter_mut().find(|m| m.id == message_id) {
                         message.text = noted("I couldn't start that step.".to_owned());
                         message.kind = "delegation_failed".into();
@@ -1917,7 +2089,12 @@ impl Host {
             {
                 return Err("This handoff already has a different destination or brief.".into());
             }
-            return Ok(ResolvedHandoffPrep::AlreadyAdmitted(task.id));
+            if Self::handoff_task_confirmed(&a, &task) {
+                return Ok(ResolvedHandoffPrep::AlreadyAdmitted(task.id));
+            }
+            if !Self::delegation_task_publishable(&task) {
+                return Err("That handoff was cancelled before it started. Start a new request to try again.".into());
+            }
         }
         let event = a.events.iter().find(|e| e.id == event_id).ok_or("Original request unavailable.")?;
         let EventSource::Human { text, .. } = &event.source else {
@@ -2064,16 +2241,19 @@ impl Host {
             saved,
             confirmation_event,
         )?;
+        let fresh = self.personal_get(assistant_id)?;
         self.assistant_tasks
             .handoff_for_request(request_id)
             .map_err(|e| e.to_string())?
+            .filter(|(_, task)| Self::handoff_task_confirmed(&fresh, task))
             .map(|(_, task)| task.id)
             .ok_or_else(|| missing.into())
     }
 
     /// Settle a durable confirmation receipt left mid-admission by a crash or
     /// concurrent call. Never re-admits a confirmation whose source event
-    /// already settled without admitting a task.
+    /// already settled without admitting a task, and never returns a task that
+    /// was cancelled or refused before publication.
     pub(crate) fn settle_pending_handoff_confirm(
         self: &Arc<Self>,
         assistant_id: &str,
@@ -2088,20 +2268,27 @@ impl Host {
             assistant_id: a.id.clone(),
         };
         let delegation_id = format!("{}:0", ready.source_event_id);
+        let announcement_id = format!("ann-{}:0", ready.source_event_id);
         let request_id = crate::assistant_delegation::delegation_request_id(&reference, &delegation_id);
-        let matches_saved = |saved: &crate::assistant_tasks::HandoffPreparation| {
+        let matches_saved = |saved: &crate::assistant_tasks::HandoffPreparation, task: &crate::assistant_tasks::AssistantTask| {
             saved.brief == ready.brief
                 && saved.destination == *destination
                 && saved.mode == ready.mode
                 && saved.lineage.as_ref().is_some_and(|lineage| {
                     lineage.project == *project
                         && lineage.source_event_id == ready.source_event_id
+                        && lineage.delegation_id == delegation_id
                         && lineage.assistant == reference
+                })
+                && task.announcement_gate.as_ref().is_none_or(|gate| {
+                    gate.announcement_id == announcement_id
+                        && gate.assistant_id == a.id
+                        && gate.source_event_id == ready.source_event_id
                 })
         };
         let source_event = a.events.iter().find(|e| e.id == ready.source_event_id);
         if let Some((saved, task)) = self.assistant_tasks.handoff_for_request(&request_id).map_err(|e| e.to_string())? {
-            if !matches_saved(&saved) {
+            if !matches_saved(&saved, &task) {
                 return Ok(None);
             }
             if let Some(event) = source_event {
@@ -2123,7 +2310,11 @@ impl Host {
                     self.redispatch_recovered_queued()?;
                 }
             }
-            return self.assistant_tasks.get(&task.id).map_err(|e| e.to_string());
+            let fresh = self.personal_get(assistant_id)?;
+            let Some(latest) = self.assistant_tasks.get(&task.id).map_err(|e| e.to_string())? else {
+                return Ok(None);
+            };
+            return Ok(Self::handoff_task_confirmed(&fresh, &latest).then_some(latest));
         }
         let Some(event) = source_event else {
             return Ok(None);
@@ -2167,7 +2358,7 @@ impl Host {
         else {
             return Ok(None);
         };
-        if !matches_saved(&saved) {
+        if !matches_saved(&saved, &task) {
             return Ok(None);
         }
         if task
@@ -2178,7 +2369,11 @@ impl Host {
             self.reconcile_personal_handoff_announcements()?;
             self.redispatch_recovered_queued()?;
         }
-        self.assistant_tasks.get(&task.id).map_err(|e| e.to_string())
+        let fresh = self.personal_get(assistant_id)?;
+        let Some(latest) = self.assistant_tasks.get(&task.id).map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        Ok(Self::handoff_task_confirmed(&fresh, &latest).then_some(latest))
     }
 
     #[allow(clippy::too_many_arguments)]

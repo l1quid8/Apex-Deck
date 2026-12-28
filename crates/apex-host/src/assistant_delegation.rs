@@ -579,19 +579,33 @@ impl crate::host::Host {
         let cancelled=self.change_personal(|assistants| {
             let current=self.assistant_tasks.get(&task.id).map_err(|e|e.to_string())?.ok_or("Task unavailable.")?;
             if current.status!=crate::assistant_tasks::TaskStatus::Queued || !current.attempts.is_empty() || current.control.desired_state!=crate::assistant_tasks::DesiredState::Running {return Ok(false)}
-            if let Some(assistant)=current.lineage.as_ref().and_then(|lineage|assistants.iter().find(|assistant|assistant.id==lineage.assistant.assistant_id&&assistant.host_id==lineage.assistant.host_id)) {
+            let standing_reason = if let Some(assistant)=current.lineage.as_ref().and_then(|lineage|assistants.iter().find(|assistant|assistant.id==lineage.assistant.assistant_id&&assistant.host_id==lineage.assistant.host_id)) {
                 if assistant.paused {return Ok(false)}
                 if assistant.budget.daily_limit_micros.is_some() && personal_cost_inflight(assistant,&[]) {
                     self.assistant_tasks.hold_standing_queue(&current,"Waiting for the current assistant reply or helper to finish and record its cost before launch.").map_err(|e|e.to_string())?;
                     return Ok(false)
                 }
-                if check_standing_delegation(self,assistant,&current,&profiles).is_ok() {return Ok(false)}
-            }
+                match check_standing_delegation(self,assistant,&current,&profiles) {
+                    Ok(()) => return Ok(false),
+                    Err(why) => why,
+                }
+            } else {
+                "The owning assistant is unavailable.".to_owned()
+            };
+            let effective_reason = if current
+                .announcement_gate
+                .as_ref()
+                .is_some_and(|gate| gate.released_at_ms.is_none())
+            {
+                standing_reason.as_str()
+            } else {
+                reason
+            };
             #[cfg(test)]
             crate::assistant_service::dispatch_step(self.data_dir(), "cancel");
-            let marked=crate::personal_worker::delegation_reports::with_start_problem(current.result_data.clone(),reason);
+            let marked=crate::personal_worker::delegation_reports::with_start_problem(current.result_data.clone(),effective_reason);
             let current=self.assistant_tasks.set_result_data(&current.id,current.revision,&current.owner,Some(marked)).map_err(|e|e.to_string())?;
-            self.assistant_tasks.transition(&current.id,current.revision,&current.owner,crate::assistant_tasks::TaskStatus::Cancelled,Some(format!("Delegation cancelled before launch: {reason}"))).map_err(|e|e.to_string())?;
+            self.assistant_tasks.transition(&current.id,current.revision,&current.owner,crate::assistant_tasks::TaskStatus::Cancelled,Some(format!("Delegation cancelled before launch: {effective_reason}"))).map_err(|e|e.to_string())?;
             Ok(true)
         });
         match cancelled {
@@ -946,36 +960,116 @@ impl crate::host::Host {
         self.prepare_personal_delegation_scoped(input,returned_reply_cost,force_proposal,preparation,false,None)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn verify_existing_handoff_receipt(
+        &self,
+        assistant: &PersonalAssistant,
+        saved: &HandoffPreparation,
+        task: &crate::assistant_tasks::AssistantTask,
+        lineage: &AssistantLineage,
+        input: &DelegationInput,
+        preparation: Option<&(TaskOwner, u64)>,
+        force_proposal: bool,
+        expected_gate: Option<&crate::assistant_tasks::AnnouncementGate>,
+    ) -> Result<(), String> {
+        if saved.lineage.as_ref() != Some(lineage)
+            || saved.brief != input.brief
+            || saved.destination != input.destination
+            || saved.mode != input.mode
+            || saved.review_criteria != input.review_criteria
+        {
+            return Err("Delegation ID already belongs to a different proposal.".into());
+        }
+        if preparation
+            .is_some_and(|(owner, revision)| owner != &saved.owner || *revision != saved.revision)
+        {
+            return Err(
+                "Delegation retry cannot replace its captured preparation owner or revision."
+                    .into(),
+            );
+        }
+        if force_proposal
+            && task
+                .result_data
+                .as_ref()
+                .is_some_and(|data| data["standingTrust"] == true)
+        {
+            return Err("This delegation ID already belongs to executable standing-authority work. Use a new proposal ID.".into());
+        }
+        if let Some(expected) = expected_gate {
+            if task.announcement_gate.as_ref().is_none_or(|existing| {
+                existing.announcement_id != expected.announcement_id
+                    || existing.assistant_id != expected.assistant_id
+                    || existing.source_event_id != expected.source_event_id
+            }) {
+                return Err("Announcement source does not match the saved task.".into());
+            }
+        }
+        // Unannounced recovery must still honor current assistant/project access
+        // rules before any caller can publish or release the gate.
+        if preparation.is_some()
+            && task
+                .announcement_gate
+                .as_ref()
+                .is_some_and(|gate| gate.released_at_ms.is_none())
+        {
+            if assistant.archived_at.is_some() {
+                return Err("This assistant is archived. Restore it before proposing work.".into());
+            }
+            if assistant.workspace_config_version.is_some()
+                && assistant
+                    .profile
+                    .as_ref()
+                    .is_some_and(|p| p.access == apex_core::Access::Read)
+                && input.mode != TaskMode::ReadOnly
+            {
+                return Err("This assistant's saved Project tools access is read-only.".into());
+            }
+            let binding = assistant
+                .projects
+                .iter()
+                .find(|b| b.project == input.project)
+                .ok_or("That project is not connected to this assistant.")?;
+            if binding.tools == ProjectTools::Off {
+                return Err(
+                    "Project tools are off for this assistant, so it cannot propose work there."
+                        .into(),
+                );
+            }
+            if self
+                .validate_project_binding(assistant, binding.clone())?
+                .project
+                != input.project
+            {
+                return Err("Project path is no longer canonical.".into());
+            }
+            crate::alfred::projects::may_work_in(assistant, &input.project)?;
+        }
+        Ok(())
+    }
+
     fn prepare_personal_delegation_scoped(&self, mut input: DelegationInput, returned_reply_cost: Option<u64>, force_proposal: bool, preparation: Option<(TaskOwner,u64)>, explicit_ui: bool, confirmation_event: Option<&str>) -> Result<Value, String> {
         let assistants = self.store().personal()?.unwrap_or_default().assistants;
         let assistant = assistants
             .iter()
             .find(|assistant| assistant.id == input.assistant_id)
             .ok_or("That assistant is not on this machine.")?;
-        if let Some(PersonalEvent { source: EventSource::Human { text, .. }, .. }) = assistant.events.iter().find(|event|event.id==input.source_event_id) {
+        let event = assistant.events.iter().find(|event| event.id == input.source_event_id);
+        if let Some(PersonalEvent { source: EventSource::Human { text, .. }, .. }) = event {
             input.mode=human_handoff_mode(text,input.mode);
         }
         let binding = assistant.projects.iter().find(|b| b.project == input.project).ok_or("Project is not assigned.")?;
         let checked = self.validate_project_binding(assistant, binding.clone())?;
         if checked.project != input.project { return Err("Project path is no longer canonical.".into()); }
         let reference = AssistantRef {host_id:assistant.host_id.clone(),assistant_id:assistant.id.clone()};
-        if let Some((saved, task)) = self.assistant_tasks.handoff_for_request(&delegation_request_id(&reference, &input.delegation_id)).map_err(|e|e.to_string())? {
-            let lineage = AssistantLineage {assistant:reference.clone(),project:input.project.clone(),source_event_id:input.source_event_id.clone(),delegation_id:input.delegation_id.clone()};
-            if saved.lineage.as_ref() != Some(&lineage) || saved.brief != input.brief || saved.destination != input.destination || saved.mode != input.mode || saved.review_criteria != input.review_criteria {
-                return Err("Delegation ID already belongs to a different proposal.".into());
-            }
-            if preparation.as_ref().is_some_and(|(owner,revision)| owner != &saved.owner || *revision != saved.revision) {
-                return Err("Delegation retry cannot replace its captured preparation owner or revision.".into());
-            }
-            if force_proposal && task.result_data.as_ref().is_some_and(|data|data["standingTrust"]==true) {
-                return Err("This delegation ID already belongs to executable standing-authority work. Use a new proposal ID.".into());
-            }
-            return Ok(json!({"taskId":task.id,"project":lineage.project,"lineage":lineage,"status":task.status,"receiptId":saved.request_id,"standingTrust":task.result_data.as_ref().is_some_and(|data|data["standingTrust"]==true)}));
-        }
-        let event = assistant.events.iter().find(|e| e.id == input.source_event_id).ok_or("That source event is not owned by this assistant.")?;
-        let frozen = event.saved_reply.as_ref().and_then(|reply| reply.delegations.iter().find(|saved| saved.delegation_id == input.delegation_id));
+        let request_id = delegation_request_id(&reference, &input.delegation_id);
+        let frozen = event.and_then(|e| {
+            e.saved_reply
+                .as_ref()
+                .and_then(|reply| reply.delegations.iter().find(|saved| saved.delegation_id == input.delegation_id))
+        });
         if let Some(saved) = frozen {
-            if saved.request_id != delegation_request_id(&reference, &input.delegation_id)
+            if saved.request_id != request_id
                 || saved.project != input.project || saved.brief != input.brief || saved.destination != input.destination
                 || saved.mode != input.mode || saved.review_criteria != input.review_criteria
                 || preparation.as_ref().is_some_and(|(owner,revision)| owner != &saved.owner || *revision != saved.revision) {
@@ -985,6 +1079,28 @@ impl crate::host::Host {
             return Err("The frozen delegation preparation is unavailable.".into());
         }
         let force_proposal = force_proposal || frozen.is_some_and(|saved| !saved.standing_allowed);
+        let gate = frozen.map(|saved| crate::assistant_tasks::AnnouncementGate {
+            announcement_id: saved.announcement_id.clone(),
+            assistant_id: assistant.id.clone(),
+            source_event_id: input.source_event_id.clone(),
+            message_id: None,
+            released_at_ms: None,
+        });
+        if let Some((saved, task)) = self.assistant_tasks.handoff_for_request(&request_id).map_err(|e|e.to_string())? {
+            let lineage = AssistantLineage {assistant:reference.clone(),project:input.project.clone(),source_event_id:input.source_event_id.clone(),delegation_id:input.delegation_id.clone()};
+            self.verify_existing_handoff_receipt(
+                assistant,
+                &saved,
+                &task,
+                &lineage,
+                &input,
+                preparation.as_ref(),
+                force_proposal,
+                gate.as_ref(),
+            )?;
+            return Ok(json!({"taskId":task.id,"project":lineage.project,"lineage":lineage,"status":task.status,"receiptId":saved.request_id,"standingTrust":task.result_data.as_ref().is_some_and(|data|data["standingTrust"]==true)}));
+        }
+        let event = event.ok_or("That source event is not owned by this assistant.")?;
         // Validate the original human authorization before connecting anything.
         // A frozen new coordinator reserves its identity in the private source
         // record; no project metadata exists before that durable save.
@@ -1008,10 +1124,6 @@ impl crate::host::Host {
         let (owner,revision) = frozen.map(|saved|(saved.owner.clone(),saved.revision)).unwrap_or((live_owner.clone(),monitor.revision));
         if owner != live_owner { return Err("The saved project coordinator was replaced. Reconfirm the handoff.".into()); }
         let mut plan = plan_delegation_internal(assistant, &input, event, owner, revision, explicit_ui)?;
-        let gate = frozen.map(|saved| crate::assistant_tasks::AnnouncementGate {
-            announcement_id:saved.announcement_id.clone(), assistant_id:assistant.id.clone(),
-            source_event_id:event.id.clone(), message_id:None, released_at_ms:None,
-        });
         let profiles = self.selected_handoff_profiles(&input.destination, &plan.owner)?;
         let mut contexts = Vec::new();
         for profile in profiles.iter().take(1) {
@@ -1042,39 +1154,16 @@ impl crate::host::Host {
                 .handoff_for_request(&plan.preparation.request_id)
                 .map_err(|e| e.to_string())?
             {
-                if saved.lineage != plan.preparation.lineage
-                    || saved.brief != plan.preparation.brief
-                    || saved.destination != plan.preparation.destination
-                    || saved.mode != plan.preparation.mode
-                    || saved.review_criteria != plan.preparation.review_criteria
-                {
-                    return Err("Delegation ID already belongs to a different proposal.".into());
-                }
-                if preparation.as_ref().is_some_and(|(owner, revision)| {
-                    owner != &saved.owner || *revision != saved.revision
-                }) {
-                    return Err(
-                        "Delegation retry cannot replace its captured preparation owner or revision."
-                            .into(),
-                    );
-                }
-                if force_proposal
-                    && task
-                        .result_data
-                        .as_ref()
-                        .is_some_and(|data| data["standingTrust"] == true)
-                {
-                    return Err("This delegation ID already belongs to executable standing-authority work. Use a new proposal ID.".into());
-                }
-                if let Some(expected) = &gate {
-                    if task.announcement_gate.as_ref().is_none_or(|existing| {
-                        existing.announcement_id != expected.announcement_id
-                            || existing.assistant_id != expected.assistant_id
-                            || existing.source_event_id != expected.source_event_id
-                    }) {
-                        return Err("Announcement source does not match the saved task.".into());
-                    }
-                }
+                self.verify_existing_handoff_receipt(
+                    current,
+                    &saved,
+                    &task,
+                    &plan.lineage,
+                    &input,
+                    preparation.as_ref(),
+                    force_proposal,
+                    gate.as_ref(),
+                )?;
                 return Ok(json!({ "task": task }));
             }
             // Hold the personal pause/configuration lock through proposal save.

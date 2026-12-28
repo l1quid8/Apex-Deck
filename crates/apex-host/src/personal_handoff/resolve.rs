@@ -1639,25 +1639,58 @@ impl crate::Host {
                 Ok(TapOutcome::Cancelled)
             });
         }
+        let existing_receipt = |a: &PersonalAssistant| -> Result<Option<super::HandoffSelectReceipt>, String> {
+            let Some((key, input)) = receipt_record else {
+                return Ok(None);
+            };
+            let Some(saved) = a.extra.get("handoffSelectReceipts").and_then(|r| r.get(key)).cloned() else {
+                return Ok(None);
+            };
+            let (previous, receipt): (super::HandoffSelectInput, super::HandoffSelectReceipt) =
+                serde_json::from_value(saved).map_err(|e| e.to_string())?;
+            if previous != *input {
+                return Err("Selection request id belongs to a different selection.".into());
+            }
+            Ok(Some(receipt))
+        };
         let assistant = self.personal_get(assistant_id)?;
-        let draft = assistant
+        if let Some(existing) = existing_receipt(&assistant)? {
+            return Ok(TapOutcome::AlreadyRecorded(existing));
+        }
+        let draft = match assistant
             .pending_handoffs
             .iter()
             .find(|d| d.id == draft_id && d.assistant_id == assistant.id && d.host_id == assistant.host_id)
             .cloned()
-            .ok_or("That handoff was cancelled or replaced.")?;
+        {
+            Some(draft) => draft,
+            None => {
+                if let Some(existing) = existing_receipt(&self.personal_get(assistant_id)?)? {
+                    return Ok(TapOutcome::AlreadyRecorded(existing));
+                }
+                return Err("That handoff was cancelled or replaced.".into());
+            }
+        };
         if draft.revision != expected_revision {
             return Err("That handoff changed. Look at the newest plan.".into());
         }
         if !draft.ready_for_consent() {
             return Err("That handoff still needs an answer in the chat.".into());
         }
-        let (ready, choices) = self.recheck_confirmed(assistant_id, &draft, None)??;
+        let (ready, choices) = match self.recheck_confirmed(assistant_id, &draft, None) {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(why)) | Err(why) => {
+                if let Some(existing) = existing_receipt(&self.personal_get(assistant_id)?)? {
+                    return Ok(TapOutcome::AlreadyRecorded(existing));
+                }
+                return Err(why);
+            }
+        };
         let (Some(project), Some(destination)) = (ready.project.clone(), ready.destination.clone()) else {
             return Err("That handoff isn't ready yet.".into());
         };
         let sentence = Self::handoff_plan(&choices, &ready, true);
-        let prep = self.prepare_resolved_personal_handoff(
+        let prep = match self.prepare_resolved_personal_handoff(
             assistant_id,
             &ready.source_event_id,
             ready.brief.clone(),
@@ -1665,17 +1698,18 @@ impl crate::Host {
             destination,
             ready.mode,
             sentence,
-        )?;
-        let recorded = self.change_assistant(assistant_id, |a| {
-            if let Some((key, input)) = receipt_record {
-                if let Some(saved) = a.extra.get("handoffSelectReceipts").and_then(|r| r.get(key)).cloned() {
-                    let (previous, receipt): (super::HandoffSelectInput, super::HandoffSelectReceipt) =
-                        serde_json::from_value(saved).map_err(|e| e.to_string())?;
-                    if previous != *input {
-                        return Err("Selection request id belongs to a different selection.".into());
-                    }
-                    return Ok(Some(receipt));
+        ) {
+            Ok(prep) => prep,
+            Err(why) => {
+                if let Some(existing) = existing_receipt(&self.personal_get(assistant_id)?)? {
+                    return Ok(TapOutcome::AlreadyRecorded(existing));
                 }
+                return Err(why);
+            }
+        };
+        let recorded = self.change_assistant(assistant_id, |a| {
+            if let Some(existing) = existing_receipt(a)? {
+                return Ok(Some(existing));
             }
             let slot = a
                 .pending_handoffs

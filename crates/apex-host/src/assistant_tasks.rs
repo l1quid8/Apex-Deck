@@ -1507,6 +1507,47 @@ impl AssistantTasks {
         save_mutation(&self.inner,&mut document,before)?;Ok(count)
     }
 
+    /// Cancel one specific unstarted, unannounced task when its source reply
+    /// settles without publishing an announcement for it. Keeps the gate closed
+    /// and never touches a task that was already announced or started.
+    pub(crate) fn cancel_unannounced_delegation(
+        &self,
+        task_id: &str,
+        expected: &AnnouncementGate,
+        reason: &str,
+    ) -> Result<bool, TaskError> {
+        let mut document = self.inner.document.lock().unwrap();
+        let before = document.clone();
+        let Some(task) = document.tasks.get_mut(task_id) else {
+            return Ok(false);
+        };
+        let Some(gate) = task.announcement_gate.as_ref() else {
+            return Ok(false);
+        };
+        if !same_announcement_source(gate, expected) || gate.released_at_ms.is_some() {
+            return Ok(false);
+        }
+        if !task.attempts.is_empty()
+            || matches!(
+                task.status,
+                TaskStatus::Cancelled
+                    | TaskStatus::Done
+                    | TaskStatus::Failed
+                    | TaskStatus::Interrupted
+            )
+        {
+            return Ok(false);
+        }
+        task.status = TaskStatus::Cancelled;
+        task.control.desired_state = DesiredState::Cancelled;
+        task.control.control_revision += 1;
+        task.revision += 1;
+        task.updated_at_ms = now_ms();
+        task.result = Some(format!("Delegation cancelled before launch: {reason}"));
+        save_mutation(&self.inner, &mut document, before)?;
+        Ok(true)
+    }
+
 
 
     pub fn execution(&self, thread_id: &str) -> Result<Option<ExecutionEntry>, TaskError> {

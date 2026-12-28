@@ -804,4 +804,857 @@ async fn concurrent_background_recovery_and_tap_retry_admit_and_release_once() {
     }
 }
 
+#[tokio::test]
+async fn tap_project_offline_after_task_save_never_strands_or_announces_on_restore() {
+    let mut f = ConfirmFixture::new();
+    let draft = f.open_confirm_draft(
+        "ask-offline-tap",
+        "Have Methos edit the avatar icons in a new thread called Icons under apex-deck.",
+    );
+    let input = f.tap_input("yes-offline-tap", &draft, HandoffSelection::Confirm);
+    let receipt_key = format!("handoff-select:{}", input.request_id);
+    let project = draft.project.clone().unwrap();
+    let destination = draft.destination.clone().unwrap();
+    let prep = f
+        .host
+        .prepare_resolved_personal_handoff(
+            &f.assistant_id,
+            &draft.source_event_id,
+            draft.brief.clone(),
+            project.clone(),
+            destination.clone(),
+            draft.mode,
+            "I’m starting **Icons** with Methos in a separate copy of apex-deck.".into(),
+        )
+        .unwrap();
+    let crate::personal_worker::ResolvedHandoffPrep::Stage { prepared, retryable, .. } = prep else {
+        panic!("expected fresh Stage prep");
+    };
+    let frozen = prepared.delegations[0].clone();
+    f.host
+        .change_assistant(&f.assistant_id, |a| {
+            f.host.stage_resolved_personal_handoff_locked(
+                a,
+                &draft.source_event_id,
+                &prepared,
+                retryable,
+            )?;
+            a.pending_handoffs.retain(|d| d.id != draft.id);
+            let pending_receipt = HandoffSelectReceipt {
+                draft: Some(draft.clone()),
+                task_id: None,
+                task_revision: None,
+                duplicate: false,
+            };
+            a.extra
+                .entry("handoffSelectReceipts")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .unwrap()
+                .insert(receipt_key, json!([input, pending_receipt]));
+            Ok(())
+        })
+        .unwrap();
+
+    let current = f.get();
+    let receipt = f
+        .host
+        .prepare_personal_delegation_with_preparation(
+            crate::assistant_delegation::DelegationInput {
+                assistant_id: f.assistant_id.clone(),
+                project: project.clone(),
+                source_event_id: draft.source_event_id.clone(),
+                delegation_id: frozen.delegation_id.clone(),
+                brief: frozen.brief.clone(),
+                destination,
+                mode: frozen.mode,
+                review_criteria: vec![],
+                expected_revision: current.revision,
+            },
+            Some(0),
+            frozen.owner.clone(),
+            frozen.revision,
+            true,
+            None,
+        )
+        .unwrap();
+    let task_id = receipt["taskId"].as_str().unwrap().to_owned();
+
+    // Move the project folder offline while stopped, then restart with no client retry.
+    let project_path = PathBuf::from(&project.cwd);
+    let offline_path = f.root.join("apex-deck-offline");
+    std::fs::rename(&project_path, &offline_path).unwrap();
+
+    f.restart();
+    f.host.redispatch_recovered_queued().unwrap();
+    let tools = crate::personal_worker::WorkerTools::real(f.host.data_dir());
+    while f.host.personal_step(&tools).await.unwrap() {}
+
+    let offline_task = f.host.assistant_tasks.get(&task_id).unwrap().unwrap();
+    assert_eq!(offline_task.status, TaskStatus::Cancelled);
+    assert!(offline_task.attempts.is_empty());
+    assert!(
+        offline_task
+            .announcement_gate
+            .as_ref()
+            .is_some_and(|g| g.released_at_ms.is_none()),
+        "gate must stay closed when cancelled offline"
+    );
+    assert!(
+        !offline_task
+            .result_data
+            .as_ref()
+            .and_then(|d| d["startProblem"]["reason"].as_str())
+            .unwrap_or_default()
+            .contains("Waiting for the saved handoff announcement"),
+        "cancellation reason must reflect the real missing project, not the gate wait: {:?}",
+        offline_task.result_data
+    );
+    let offline_assistant = f.get();
+    assert!(
+        offline_assistant
+            .events
+            .iter()
+            .all(|e| !matches!(e.state, EventState::Processing | EventState::Received)),
+        "source event must settle while offline: {:?}",
+        offline_assistant.events
+    );
+    assert!(offline_assistant.announcement_receipts.is_empty());
+    assert!(
+        offline_assistant
+            .messages
+            .iter()
+            .all(|m| !m.text.contains("I’m starting") && !m.text.contains("has started")),
+        "no start claim while offline: {:?}",
+        offline_assistant.messages
+    );
+
+    // Restore the project folder and restart without client retry.
+    std::fs::rename(&offline_path, &project_path).unwrap();
+    f.restart();
+    f.host.redispatch_recovered_queued().unwrap();
+    let tools = crate::personal_worker::WorkerTools::real(f.host.data_dir());
+    while f.host.personal_step(&tools).await.unwrap() {}
+
+    let restored_task = f.host.assistant_tasks.get(&task_id).unwrap().unwrap();
+    assert_eq!(restored_task.status, TaskStatus::Cancelled);
+    assert!(restored_task.attempts.is_empty());
+    assert!(restored_task
+        .announcement_gate
+        .as_ref()
+        .is_some_and(|g| g.released_at_ms.is_none()));
+    let restored = f.get();
+    assert!(restored.announcement_receipts.is_empty());
+    assert!(
+        restored
+            .messages
+            .iter()
+            .all(|m| !m.text.contains("I’m starting") && !m.text.contains("has started")),
+        "restoring the folder must never announce a cancelled job as starting: {:?}",
+        restored.messages
+    );
+
+    // Retrying the original tap must refuse truthfully and never return the cancelled task ID.
+    let retry_err = f.host.personal_handoff_select_impl(input.clone()).unwrap_err();
+    assert!(retry_err.contains("didn’t start"), "{retry_err}");
+    let second_retry_err = f.host.personal_handoff_select_impl(input).unwrap_err();
+    assert!(second_retry_err.contains("didn’t start"), "{second_retry_err}");
+    assert_eq!(f.host.assistant_tasks.list(None).unwrap().len(), 1);
+    assert!(f.get().announcement_receipts.is_empty());
+}
+
+#[tokio::test]
+async fn typed_project_offline_after_task_save_never_strands_or_announces_on_restore() {
+    let mut f = ConfirmFixture::new();
+    let draft = f.open_confirm_draft(
+        "ask-offline-typed",
+        "Have Methos edit the avatar icons in a new thread called Icons under apex-deck.",
+    );
+    let sent = f
+        .host
+        .personal_send(&f.assistant_id, "yes-offline-typed", "yes")
+        .unwrap();
+    f.host
+        .change_assistant(&f.assistant_id, |a| {
+            a.events
+                .iter_mut()
+                .find(|e| e.id == sent.event_id)
+                .unwrap()
+                .state = EventState::Processing;
+            Ok(())
+        })
+        .unwrap();
+    let before = f.get();
+    let project = draft.project.clone().unwrap();
+    let destination = draft.destination.clone().unwrap();
+    let prep = f
+        .host
+        .prepare_resolved_personal_handoff(
+            &f.assistant_id,
+            &draft.source_event_id,
+            draft.brief.clone(),
+            project.clone(),
+            destination.clone(),
+            draft.mode,
+            "I’m starting **Icons** with Methos in a separate copy of apex-deck.".into(),
+        )
+        .unwrap();
+    let frozen = match &prep {
+        crate::personal_worker::ResolvedHandoffPrep::Stage { prepared, .. } => {
+            prepared.delegations[0].clone()
+        }
+        _ => panic!("expected fresh Stage prep"),
+    };
+    let staged = f
+        .host
+        .consume_and_stage_chat_handoff(&before, &draft, &sent.event_id, true, &prep)
+        .unwrap();
+    assert!(matches!(
+        staged,
+        crate::personal_handoff::resolve::ConsumeChatHandoff::Staged
+    ));
+
+    let current = f.get();
+    let receipt = f
+        .host
+        .prepare_personal_delegation_with_preparation(
+            crate::assistant_delegation::DelegationInput {
+                assistant_id: f.assistant_id.clone(),
+                project: project.clone(),
+                source_event_id: draft.source_event_id.clone(),
+                delegation_id: frozen.delegation_id.clone(),
+                brief: frozen.brief.clone(),
+                destination,
+                mode: frozen.mode,
+                review_criteria: vec![],
+                expected_revision: current.revision,
+            },
+            Some(0),
+            frozen.owner.clone(),
+            frozen.revision,
+            true,
+            Some(&sent.event_id),
+        )
+        .unwrap();
+    let task_id = receipt["taskId"].as_str().unwrap().to_owned();
+
+    let project_path = PathBuf::from(&project.cwd);
+    let offline_path = f.root.join("apex-deck-offline");
+    std::fs::rename(&project_path, &offline_path).unwrap();
+
+    f.restart();
+    f.host.redispatch_recovered_queued().unwrap();
+    let tools = crate::personal_worker::WorkerTools::real(f.host.data_dir());
+    while f.host.personal_step(&tools).await.unwrap() {}
+
+    let offline = f.get();
+    assert!(
+        offline
+            .events
+            .iter()
+            .all(|e| !matches!(e.state, EventState::Processing | EventState::Received)),
+        "both source and typed confirmation must settle offline: {:?}",
+        offline.events
+    );
+    assert!(
+        offline
+            .extra
+            .get("handoffConfirmEvents")
+            .and_then(|v| v.as_object())
+            .is_none_or(|m| m.is_empty()),
+        "typed confirmation marker must be cleared after settlement"
+    );
+    assert!(offline.announcement_receipts.is_empty());
+
+    std::fs::rename(&offline_path, &project_path).unwrap();
+    f.restart();
+    f.host.redispatch_recovered_queued().unwrap();
+    let tools = crate::personal_worker::WorkerTools::real(f.host.data_dir());
+    while f.host.personal_step(&tools).await.unwrap() {}
+
+    let task = f.host.assistant_tasks.get(&task_id).unwrap().unwrap();
+    assert_eq!(task.status, TaskStatus::Cancelled);
+    assert!(task.attempts.is_empty());
+    assert!(task
+        .announcement_gate
+        .as_ref()
+        .is_some_and(|g| g.released_at_ms.is_none()));
+    let after = f.get();
+    assert!(after.announcement_receipts.is_empty());
+    assert!(
+        after
+            .messages
+            .iter()
+            .all(|m| !m.text.contains("I’m starting") && !m.text.contains("has started")),
+        "restoring folder must never announce cancelled typed handoff: {:?}",
+        after.messages
+    );
+}
+
+#[tokio::test]
+async fn offline_recovery_before_standing_cancel_and_ask_mode_both_cancel_and_settle() {
+    for (ask_mode, restart_before_step) in [(false, false), (false, true), (true, true)] {
+        let mut f = ConfirmFixture::new();
+        if ask_mode {
+            f.host
+                .change_assistant(&f.assistant_id, |a| {
+                    a.profile.as_mut().unwrap().access = apex_core::Access::Ask;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let draft = f.open_confirm_draft(
+            "ask-order",
+            "Have Methos edit the avatar icons in a new thread called Icons under apex-deck.",
+        );
+        let input = f.tap_input("yes-order", &draft, HandoffSelection::Confirm);
+        let receipt_key = format!("handoff-select:{}", input.request_id);
+        let project = draft.project.clone().unwrap();
+        let destination = draft.destination.clone().unwrap();
+        let prep = f
+            .host
+            .prepare_resolved_personal_handoff(
+                &f.assistant_id,
+                &draft.source_event_id,
+                draft.brief.clone(),
+                project.clone(),
+                destination.clone(),
+                draft.mode,
+                "I’m starting **Icons** with Methos in a separate copy of apex-deck.".into(),
+            )
+            .unwrap();
+        let crate::personal_worker::ResolvedHandoffPrep::Stage { prepared, retryable, .. } = prep
+        else {
+            panic!("expected fresh Stage prep");
+        };
+        let frozen = prepared.delegations[0].clone();
+        f.host
+            .change_assistant(&f.assistant_id, |a| {
+                f.host.stage_resolved_personal_handoff_locked(
+                    a,
+                    &draft.source_event_id,
+                    &prepared,
+                    retryable,
+                )?;
+                a.pending_handoffs.retain(|d| d.id != draft.id);
+                let pending_receipt = HandoffSelectReceipt {
+                    draft: Some(draft.clone()),
+                    task_id: None,
+                    task_revision: None,
+                    duplicate: false,
+                };
+                a.extra
+                    .entry("handoffSelectReceipts")
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+                    .unwrap()
+                    .insert(receipt_key, json!([input, pending_receipt]));
+                Ok(())
+            })
+            .unwrap();
+
+        let current = f.get();
+        let receipt = f
+            .host
+            .prepare_personal_delegation_with_preparation(
+                crate::assistant_delegation::DelegationInput {
+                    assistant_id: f.assistant_id.clone(),
+                    project: project.clone(),
+                    source_event_id: draft.source_event_id.clone(),
+                    delegation_id: frozen.delegation_id.clone(),
+                    brief: frozen.brief.clone(),
+                    destination,
+                    mode: frozen.mode,
+                    review_criteria: vec![],
+                    expected_revision: current.revision,
+                },
+                Some(0),
+                frozen.owner.clone(),
+                frozen.revision,
+                true,
+                None,
+            )
+            .unwrap();
+        let task_id = receipt["taskId"].as_str().unwrap().to_owned();
+
+        let project_path = PathBuf::from(&project.cwd);
+        let offline_path = f.root.join("apex-deck-offline");
+        std::fs::rename(&project_path, &offline_path).unwrap();
+
+        if restart_before_step {
+            f.restart();
+        } else {
+            // Exercise recover_saved_reply running BEFORE redispatch_recovered_queued
+            // cancels the queued standing task.
+            f.host.personal_recover().unwrap();
+        }
+        let tools = crate::personal_worker::WorkerTools::real(f.host.data_dir());
+        while f.host.personal_step(&tools).await.unwrap() {}
+
+        let task = f.host.assistant_tasks.get(&task_id).unwrap().unwrap();
+        assert_eq!(
+            task.status,
+            TaskStatus::Cancelled,
+            "ask_mode={ask_mode} restart_before_step={restart_before_step}"
+        );
+        if ask_mode || !restart_before_step {
+            assert_eq!(
+                task.control.desired_state,
+                crate::assistant_tasks::DesiredState::Cancelled,
+                "ask_mode={ask_mode} restart_before_step={restart_before_step}"
+            );
+        }
+        assert!(task.attempts.is_empty());
+        assert!(task
+            .announcement_gate
+            .as_ref()
+            .is_some_and(|g| g.released_at_ms.is_none()));
+        let offline = f.get();
+        assert!(
+            offline
+                .events
+                .iter()
+                .all(|e| !matches!(e.state, EventState::Processing | EventState::Received)),
+            "ask_mode={ask_mode} restart_before_step={restart_before_step}: {:?}",
+            offline.events
+        );
+        assert!(offline.announcement_receipts.is_empty());
+
+        std::fs::rename(&offline_path, &project_path).unwrap();
+        f.restart();
+        f.host.redispatch_recovered_queued().unwrap();
+        let tools = crate::personal_worker::WorkerTools::real(f.host.data_dir());
+        while f.host.personal_step(&tools).await.unwrap() {}
+        let restored = f.get();
+        assert!(restored.announcement_receipts.is_empty());
+        assert!(restored
+            .messages
+            .iter()
+            .all(|m| !m.text.contains("I’m starting") && !m.text.contains("has started")));
+        assert!(f.host.personal_handoff_select_impl(input).is_err());
+    }
+}
+
+#[tokio::test]
+async fn double_crash_restored_after_standing_cancel_never_announces_cancelled_task() {
+    let mut f = ConfirmFixture::new();
+    let draft = f.open_confirm_draft(
+        "ask-double-crash",
+        "Have Methos edit the avatar icons in a new thread called Icons under apex-deck.",
+    );
+    let input = f.tap_input("yes-double-crash", &draft, HandoffSelection::Confirm);
+    let receipt_key = format!("handoff-select:{}", input.request_id);
+    let project = draft.project.clone().unwrap();
+    let destination = draft.destination.clone().unwrap();
+    let prep = f
+        .host
+        .prepare_resolved_personal_handoff(
+            &f.assistant_id,
+            &draft.source_event_id,
+            draft.brief.clone(),
+            project.clone(),
+            destination.clone(),
+            draft.mode,
+            "I’m starting **Icons** with Methos in a separate copy of apex-deck.".into(),
+        )
+        .unwrap();
+    let crate::personal_worker::ResolvedHandoffPrep::Stage { prepared, retryable, .. } = prep else {
+        panic!("expected fresh Stage prep");
+    };
+    let frozen = prepared.delegations[0].clone();
+    f.host
+        .change_assistant(&f.assistant_id, |a| {
+            f.host.stage_resolved_personal_handoff_locked(
+                a,
+                &draft.source_event_id,
+                &prepared,
+                retryable,
+            )?;
+            a.pending_handoffs.retain(|d| d.id != draft.id);
+            let pending_receipt = HandoffSelectReceipt {
+                draft: Some(draft.clone()),
+                task_id: None,
+                task_revision: None,
+                duplicate: false,
+            };
+            a.extra
+                .entry("handoffSelectReceipts")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .unwrap()
+                .insert(receipt_key, json!([input, pending_receipt]));
+            Ok(())
+        })
+        .unwrap();
+
+    let current = f.get();
+    let receipt = f
+        .host
+        .prepare_personal_delegation_with_preparation(
+            crate::assistant_delegation::DelegationInput {
+                assistant_id: f.assistant_id.clone(),
+                project: project.clone(),
+                source_event_id: draft.source_event_id.clone(),
+                delegation_id: frozen.delegation_id.clone(),
+                brief: frozen.brief.clone(),
+                destination,
+                mode: frozen.mode,
+                review_criteria: vec![],
+                expected_revision: current.revision,
+            },
+            Some(0),
+            frozen.owner.clone(),
+            frozen.revision,
+            true,
+            None,
+        )
+        .unwrap();
+    let task_id = receipt["taskId"].as_str().unwrap().to_owned();
+
+    // First outage cancels the queued task, then crash occurs BEFORE personal_step settles pe-1.
+    let project_path = PathBuf::from(&project.cwd);
+    let offline_path = f.root.join("apex-deck-offline");
+    std::fs::rename(&project_path, &offline_path).unwrap();
+    f.restart();
+    f.host.redispatch_recovered_queued().unwrap();
+    assert_eq!(
+        f.host.assistant_tasks.get(&task_id).unwrap().unwrap().status,
+        TaskStatus::Cancelled
+    );
+    assert_eq!(
+        f.get()
+            .events
+            .iter()
+            .find(|e| e.id == draft.source_event_id)
+            .unwrap()
+            .state,
+        EventState::Received
+    );
+
+    // Restore project BEFORE pe-1 has ever run recovery, then restart.
+    std::fs::rename(&offline_path, &project_path).unwrap();
+    f.restart();
+    let tools = crate::personal_worker::WorkerTools::real(f.host.data_dir());
+    while f.host.personal_step(&tools).await.unwrap() {}
+
+    let after = f.get();
+    assert_eq!(
+        after
+            .events
+            .iter()
+            .find(|e| e.id == draft.source_event_id)
+            .unwrap()
+            .state,
+        EventState::Done
+    );
+    assert!(after.announcement_receipts.is_empty());
+    assert!(
+        after
+            .messages
+            .iter()
+            .all(|m| !m.text.contains("I’m starting") && !m.text.contains("has started")),
+        "recovering pe-1 against a cancelled task after project restore must never claim start: {:?}",
+        after.messages
+    );
+    let task = f.host.assistant_tasks.get(&task_id).unwrap().unwrap();
+    assert_eq!(task.status, TaskStatus::Cancelled);
+    assert!(task.attempts.is_empty());
+    assert!(task
+        .announcement_gate
+        .as_ref()
+        .is_some_and(|g| g.released_at_ms.is_none()));
+    assert!(f.host.personal_handoff_select_impl(input).is_err());
+}
+
+#[tokio::test]
+async fn tools_turned_off_between_task_save_and_publication_refuses_and_cancels_unannounced() {
+    let mut f = ConfirmFixture::new();
+    let draft = f.open_confirm_draft(
+        "ask-tools-off",
+        "Have Methos edit the avatar icons in a new thread called Icons under apex-deck.",
+    );
+    let input = f.tap_input("yes-tools-off", &draft, HandoffSelection::Confirm);
+    let receipt_key = format!("handoff-select:{}", input.request_id);
+    let project = draft.project.clone().unwrap();
+    let destination = draft.destination.clone().unwrap();
+    let prep = f
+        .host
+        .prepare_resolved_personal_handoff(
+            &f.assistant_id,
+            &draft.source_event_id,
+            draft.brief.clone(),
+            project.clone(),
+            destination.clone(),
+            draft.mode,
+            "I’m starting **Icons** with Methos in a separate copy of apex-deck.".into(),
+        )
+        .unwrap();
+    let crate::personal_worker::ResolvedHandoffPrep::Stage { prepared, retryable, .. } = prep else {
+        panic!("expected fresh Stage prep");
+    };
+    let frozen = prepared.delegations[0].clone();
+    f.host
+        .change_assistant(&f.assistant_id, |a| {
+            f.host.stage_resolved_personal_handoff_locked(
+                a,
+                &draft.source_event_id,
+                &prepared,
+                retryable,
+            )?;
+            a.pending_handoffs.retain(|d| d.id != draft.id);
+            let pending_receipt = HandoffSelectReceipt {
+                draft: Some(draft.clone()),
+                task_id: None,
+                task_revision: None,
+                duplicate: false,
+            };
+            a.extra
+                .entry("handoffSelectReceipts")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .unwrap()
+                .insert(receipt_key, json!([input, pending_receipt]));
+            Ok(())
+        })
+        .unwrap();
+
+    let current = f.get();
+    let receipt = f
+        .host
+        .prepare_personal_delegation_with_preparation(
+            crate::assistant_delegation::DelegationInput {
+                assistant_id: f.assistant_id.clone(),
+                project: project.clone(),
+                source_event_id: draft.source_event_id.clone(),
+                delegation_id: frozen.delegation_id.clone(),
+                brief: frozen.brief.clone(),
+                destination,
+                mode: frozen.mode,
+                review_criteria: vec![],
+                expected_revision: current.revision,
+            },
+            Some(0),
+            frozen.owner.clone(),
+            frozen.revision,
+            true,
+            None,
+        )
+        .unwrap();
+    let task_id = receipt["taskId"].as_str().unwrap().to_owned();
+
+    // Turn project tools off before publication completes.
+    f.host
+        .change_assistant(&f.assistant_id, |a| {
+            a.projects[0].tools = crate::personal_workspace::ProjectTools::Off;
+            Ok(())
+        })
+        .unwrap();
+    f.restart();
+    let tools = crate::personal_worker::WorkerTools::real(f.host.data_dir());
+    while f.host.personal_step(&tools).await.unwrap() {}
+
+    let task = f.host.assistant_tasks.get(&task_id).unwrap().unwrap();
+    assert_eq!(task.status, TaskStatus::Cancelled);
+    assert!(task.attempts.is_empty());
+    assert!(task
+        .announcement_gate
+        .as_ref()
+        .is_some_and(|g| g.released_at_ms.is_none()));
+    let after = f.get();
+    assert!(after.announcement_receipts.is_empty());
+    assert!(after
+        .messages
+        .iter()
+        .all(|m| !m.text.contains("I’m starting") && !m.text.contains("has started")));
+    assert!(f.host.personal_handoff_select_impl(input).is_err());
+}
+
+#[tokio::test]
+async fn early_duplicate_preparation_rejects_mismatched_announcement_gate() {
+    let f = ConfirmFixture::new();
+    let draft = f.open_confirm_draft(
+        "ask-gate-mismatch",
+        "Have Methos edit the avatar icons in a new thread called Icons under apex-deck.",
+    );
+    let project = draft.project.clone().unwrap();
+    let destination = draft.destination.clone().unwrap();
+    let prep = f
+        .host
+        .prepare_resolved_personal_handoff(
+            &f.assistant_id,
+            &draft.source_event_id,
+            draft.brief.clone(),
+            project.clone(),
+            destination.clone(),
+            draft.mode,
+            "I’m starting **Icons** with Methos in a separate copy of apex-deck.".into(),
+        )
+        .unwrap();
+    let crate::personal_worker::ResolvedHandoffPrep::Stage { prepared, retryable, .. } = prep else {
+        panic!("expected fresh Stage prep");
+    };
+    let mut frozen = prepared.delegations[0].clone();
+    f.host
+        .change_assistant(&f.assistant_id, |a| {
+            f.host.stage_resolved_personal_handoff_locked(
+                a,
+                &draft.source_event_id,
+                &prepared,
+                retryable,
+            )
+        })
+        .unwrap();
+    let current = f.get();
+    let input = crate::assistant_delegation::DelegationInput {
+        assistant_id: f.assistant_id.clone(),
+        project,
+        source_event_id: draft.source_event_id.clone(),
+        delegation_id: frozen.delegation_id.clone(),
+        brief: frozen.brief.clone(),
+        destination,
+        mode: frozen.mode,
+        review_criteria: vec![],
+        expected_revision: current.revision,
+    };
+    let receipt = f
+        .host
+        .prepare_personal_delegation_with_preparation(
+            input.clone(),
+            Some(0),
+            frozen.owner.clone(),
+            frozen.revision,
+            true,
+            None,
+        )
+        .unwrap();
+    assert!(receipt["taskId"].as_str().is_some());
+
+    // Mutate the frozen announcement ID so the saved task's gate no longer matches.
+    frozen.announcement_id = "different-announcement-id".into();
+    f.host
+        .change_assistant(&f.assistant_id, |a| {
+            a.events
+                .iter_mut()
+                .find(|e| e.id == draft.source_event_id)
+                .unwrap()
+                .saved_reply
+                .as_mut()
+                .unwrap()
+                .delegations[0] = frozen.clone();
+            Ok(())
+        })
+        .unwrap();
+    let err = f
+        .host
+        .prepare_personal_delegation_with_preparation(
+            input,
+            Some(0),
+            frozen.owner,
+            frozen.revision,
+            true,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("Announcement source does not match the saved task"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_tap_draft_disappearance_rechecks_saved_receipt() {
+    let f = ConfirmFixture::new();
+    let draft = f.open_confirm_draft(
+        "ask-race-receipt",
+        "Have Methos edit the avatar icons in a new thread called Icons under apex-deck.",
+    );
+    let input = f.tap_input("yes-race-receipt", &draft, HandoffSelection::Confirm);
+    let receipt_key = format!("handoff-select:{}", input.request_id);
+    let first = f.host.personal_handoff_select_impl(input.clone()).unwrap();
+    assert!(!first.duplicate);
+    assert!(first.task_id.is_some());
+
+    // Draft is now gone and receipt is saved; calling tap_with_receipt directly
+    // (simulating the race between select_impl's initial read and tap_with_receipt)
+    // must return AlreadyRecorded instead of failing with "cancelled or replaced".
+    let outcome = f
+        .host
+        .personal_handoff_tap_with_receipt(
+            &f.assistant_id,
+            &draft.id,
+            draft.revision,
+            true,
+            Some((&receipt_key, &input)),
+        )
+        .unwrap();
+    match outcome {
+        crate::personal_handoff::resolve::TapOutcome::AlreadyRecorded(receipt) => {
+            assert_eq!(receipt.task_id, first.task_id);
+        }
+        _ => panic!("expected AlreadyRecorded on concurrent receipt recheck"),
+    }
+
+    // A different selection reusing the same request_id must still be refused.
+    let different = f.tap_input("yes-race-receipt", &draft, HandoffSelection::Cancel);
+    let err = f
+        .host
+        .personal_handoff_tap_with_receipt(
+            &f.assistant_id,
+            &draft.id,
+            draft.revision,
+            true,
+            Some((&receipt_key, &different)),
+        )
+        .err()
+        .expect("different selection with reused request id must fail");
+    assert!(err.contains("different selection"), "{err}");
+}
+
+#[tokio::test]
+async fn published_task_later_cancelled_by_user_keeps_idempotent_tap_receipt() {
+    let f = ConfirmFixture::new();
+    let draft = f.open_confirm_draft(
+        "ask-later-cancel",
+        "Have Methos edit the avatar icons in a new thread called Icons under apex-deck.",
+    );
+    let input = f.tap_input("yes-later-cancel", &draft, HandoffSelection::Confirm);
+    let first = f.host.personal_handoff_select_impl(input.clone()).unwrap();
+    let task_id = first.task_id.clone().expect("started task");
+
+    // Simulate a crash right before receipt finalization, followed by user cancel
+    // AFTER publication already succeeded and announcement_receipts was recorded.
+    let receipt_key = format!("handoff-select:{}", input.request_id);
+    f.host
+        .change_assistant(&f.assistant_id, |a| {
+            let pending_receipt = HandoffSelectReceipt {
+                draft: Some(draft.clone()),
+                task_id: None,
+                task_revision: None,
+                duplicate: false,
+            };
+            a.extra
+                .entry("handoffSelectReceipts")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .unwrap()
+                .insert(receipt_key, json!([input, pending_receipt]));
+            Ok(())
+        })
+        .unwrap();
+    let task = f.host.assistant_tasks.get(&task_id).unwrap().unwrap();
+    f.host
+        .assistant_tasks
+        .transition(
+            &task.id,
+            task.revision,
+            &task.owner,
+            TaskStatus::Cancelled,
+            Some("Cancelled by user after publication.".into()),
+        )
+        .unwrap();
+
+    let retry = f.host.personal_handoff_select_impl(input).unwrap();
+    assert!(retry.duplicate);
+    assert_eq!(retry.task_id.as_deref(), Some(task_id.as_str()));
+}
 
