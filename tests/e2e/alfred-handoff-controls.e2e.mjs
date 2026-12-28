@@ -428,6 +428,7 @@ test('full-access read-only restriction before explicit destination never dispat
     const opussy = { id: 'opussy', display_name: 'Opussy', access: 'edits', backend: { kind: 'agent', tool: 'claude_code', model: null } };
     const methos = { id: 'methos', display_name: 'Methos', access: 'edits', backend: { kind: 'agent', tool: 'claude_code', model: null } };
     const negron = { ...f.profile, id: 'negron', display_name: 'Negron', access: 'read' };
+    const cedar = { id: 'cedar', display_name: 'Cedar', access: 'edits', backend: { kind: 'agent', tool: 'claude_code', model: null } };
 
     await host.client.call('room_create', {
       id: 'existing-methos',
@@ -436,6 +437,13 @@ test('full-access read-only restriction before explicit destination never dispat
       participants: [opussy],
     });
     await host.client.call('chat_update_meta', { id: 'existing-methos', title: 'Methos' });
+    await host.client.call('room_create', {
+      id: 'existing-cedar',
+      cwd: apexDeck,
+      options: { policy: 'mention', max_bot_hops: 0 },
+      participants: [cedar, opussy],
+    });
+    await host.client.call('chat_update_meta', { id: 'existing-cedar', title: 'Cedar Work' });
     await host.client.call('session_save', {
       session: {
         version: 1,
@@ -446,6 +454,7 @@ test('full-access read-only restriction before explicit destination never dispat
         ],
         panes: [
           { id: 'existing-methos', kind: 'chat', workspaceId: 'apex-deck', title: 'Methos' },
+          { id: 'existing-cedar', kind: 'chat', workspaceId: 'apex-deck', title: 'Cedar Work' },
         ],
       },
     });
@@ -478,11 +487,22 @@ test('full-access read-only restriction before explicit destination never dispat
     return { queue, project, waitDone, host, apexDeck };
   }
 
-  // 1. Full access: "without editing" before or after explicit thread keeps existing-methos and asks instead of dispatching.
-  for (const [tag, text, expectedSlot, expectedThread] of [
-    ['before', 'Have Methos review the avatar without editing in the Methos thread in apex-deck.', 'workers', 'existing-methos'],
-    ['after', 'Have Methos review the avatar in the Methos thread in apex-deck without editing.', 'workers', 'existing-methos'],
-    ['missing', 'Have Methos review the avatar without editing in the Missing thread in apex-deck.', 'thread', null],
+  // 1. Full access: exclusions, quoted/missing/ambiguous/partial destinations never dispatch to a wrong thread.
+  for (const [tag, worker, text, modelDest, expectKind, expectedSlot, expectedThread] of [
+    ['before', 'methos', 'Have Methos review the avatar without editing in the Methos thread in apex-deck.', null, 'ask', 'workers', 'existing-methos'],
+    ['after', 'methos', 'Have Methos review the avatar in the Methos thread in apex-deck without editing.', null, 'ask', 'workers', 'existing-methos'],
+    ['missing', 'methos', 'Have Methos review the avatar without editing in the Missing thread in apex-deck.', null, 'ask', 'thread', null],
+    ['missing-quoted', 'methos', 'Have Methos review the avatar in the “Missing” thread in apex-deck.', null, 'ask', 'thread', null],
+    ['missing-after', 'methos', 'Have Methos review the avatar in thread “Missing” in apex-deck.', null, 'ask', 'thread', null],
+    ['no-need-nonmember', 'methos', 'Have Methos review the avatar in the Methos thread in apex-deck. No need for a new thread.', null, 'ask', 'workers', 'existing-methos'],
+    ['brand-new-negated', 'methos', 'Have Methos review the avatar in the Methos thread in apex-deck instead of creating a brand new thread.', null, 'ask', 'workers', 'existing-methos'],
+    ['ambiguous', 'opussy', 'Have Opussy review the avatar in the Methos thread or the Cedar Work thread in apex-deck.', null, 'ask', 'thread', null],
+    ['longer-name', 'opussy', 'Have Opussy review the avatar in the Methos follow-up thread in apex-deck.', null, 'ask', 'thread', null],
+    ['nonmember-quoted', 'methos', 'Have Methos review the avatar without editing in the “Methos” thread in apex-deck.', null, 'ask', 'workers', 'existing-methos'],
+    ['negated-model', 'opussy', 'Have Opussy review the avatar in apex-deck, not in the Methos thread.', { workers: ['opussy'], threadId: 'existing-methos' }, 'ask', 'thread', null],
+    ['reuse-excluded', 'opussy', "Have Opussy review the avatar in apex-deck, but don't reuse the Methos thread.", null, 'exclude', null, 'existing-methos'],
+    ['post-excluded', 'opussy', "Have Opussy review the avatar in apex-deck, but don't post it in the Methos thread.", null, 'exclude', null, 'existing-methos'],
+    ['member-quoted', 'opussy', 'Have Opussy review the avatar without editing in the “Methos” thread in apex-deck.', null, 'existing', null, 'existing-methos'],
   ]) {
     const { queue, project, waitDone, host, apexDeck } = await setupDaemon('full');
     queue.push({
@@ -490,24 +510,36 @@ test('full-access read-only restriction before explicit destination never dispat
       delegations: [{
         project,
         brief: 'Review the avatar',
-        destination: { workers: ['methos'], newThread: true, newThreadTitle: 'New grid' },
+        destination: modelDest ?? { workers: [worker], newThread: true, newThreadTitle: 'New grid' },
         mode: 'read_only',
       }],
     });
     const a = await waitDone(`routing-${tag}`, text);
     const monitor = await host.client.call('monitor_get', { workspaceId: 'apex-deck' });
+    let tasks = [];
     if (monitor) {
       const owner = { workspaceId: 'apex-deck', cwd: apexDeck, hostId: monitor.hostId, conversationId: monitor.conversationId };
-      const { tasks } = await host.client.call('assistant_tasks_list', { owner });
-      assert.equal(tasks.length, 0, `${tag}: must not start work in a wrong thread`);
+      tasks = (await host.client.call('assistant_tasks_list', { owner })).tasks;
     }
-    assert.equal(a.pendingHandoffs.length, 1, tag);
-    assert.equal(a.pendingHandoffs[0].missing, expectedSlot, tag);
-    assert.equal(a.pendingHandoffs[0].destination?.threadId ?? null, expectedThread, tag);
+    if (expectKind === 'ask') {
+      assert.equal(tasks.length, 0, `${tag}: must not start work in a wrong thread`);
+      assert.equal(a.pendingHandoffs.length, 1, tag);
+      assert.equal(a.pendingHandoffs[0].missing, expectedSlot, tag);
+      assert.equal(a.pendingHandoffs[0].destination?.threadId ?? null, expectedThread, tag);
+    } else if (expectKind === 'exclude') {
+      for (const task of tasks) {
+        assert.notEqual(task.destination?.threadId ?? null, expectedThread, `${tag}: dispatched to excluded thread`);
+      }
+    } else if (expectKind === 'existing') {
+      assert.ok(tasks.length >= 1, `${tag}: expected task in existing thread`);
+      for (const task of tasks) {
+        assert.equal(task.destination?.threadId ?? null, expectedThread, `${tag}: wrong existing thread`);
+      }
+    }
   }
 
-  // 2. Role-based proposedUpdate validation on a live daemon.
-  const { queue, waitDone } = await setupDaemon('ask');
+  // 2. Role-based proposedUpdate validation, UTF-8 title correction, and no silent reviewer removal on a live daemon.
+  const { queue, waitDone, host } = await setupDaemon('ask');
   let a = await waitDone(
     'pv-start',
     'Have Opussy check the avatar pixels in a new thread called Avatar under apex-deck, read-only.',
@@ -521,6 +553,7 @@ test('full-access read-only restriction before explicit destination never dispat
     ['project', 'Should I have Methos review it?', { workers: ['methos'], workspaceId: 'other-proj' }, false],
     ['verb-title', 'Should I have Methos review it?', { workers: ['methos'], newThreadTitle: 'Review' }, false],
     ['title-project', 'Should I have Methos review it in a new thread called “other-proj”?', { workers: ['methos'], newThreadTitle: 'other-proj', workspaceId: 'other-proj' }, false],
+    ['rename-project', 'Should I rename the thread to other-proj?', { newThreadTitle: 'other-proj', workspaceId: 'other-proj' }, false],
     ['valid', 'Should I have Methos review it?', { workers: ['methos'] }, true],
   ]) {
     const d = a.pendingHandoffs[0];
@@ -537,4 +570,27 @@ test('full-access read-only restriction before explicit destination never dispat
   assert.deepEqual(a.pendingHandoffs[0].destination.workers, ['methos']);
   assert.equal(a.pendingHandoffs[0].destination.newThreadTitle, 'Avatar');
   assert.equal(a.pendingHandoffs[0].project.workspaceId, 'apex-deck');
+
+  // 3. Multibyte UTF-8 title correction completes cleanly without panic and selects QA.
+  a = await waitDone('utf8-rename', "Yes, don't call it 日本語, call it QA.");
+  assert.equal(/panicked at|char boundary/.test(host.error), false, host.error);
+  assert.equal(a.pendingHandoffs[0].destination.newThreadTitle, 'QA');
+
+  // 4. Two-reviewer draft: access-only question ("read-only") cannot silently drop a reviewer.
+  const twoDaemon = await setupDaemon('ask');
+  let two = await twoDaemon.waitDone(
+    'two-start',
+    'Have Opussy and Methos check the avatar pixels in a new thread called Avatar under apex-deck, read-only.',
+  );
+  const twoDraft = two.pendingHandoffs[0];
+  assert.deepEqual(twoDraft.destination.workers, ['opussy', 'methos']);
+  twoDaemon.queue.push({
+    keepRequest: true,
+    reply: 'Should I keep this review read-only?',
+    proposedUpdate: { draftId: twoDraft.id, revision: twoDraft.revision, readOnly: true, workers: ['opussy'] },
+  });
+  two = await twoDaemon.waitDone('two-mode', 'What access will they have?');
+  assert.equal(twoDaemon.queue.length, 0);
+  assert.equal(Boolean(two.pendingHandoffs[0].clarification), false);
+  assert.deepEqual(two.pendingHandoffs[0].destination.workers, ['opussy', 'methos']);
 });

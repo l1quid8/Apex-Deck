@@ -23,6 +23,7 @@ pub(super) struct KeepFlags {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct HandoffPatch {
     pub mode: Option<TaskMode>,
+    pub prefers_read_only: bool,
     pub project: Option<super::ProjectRef>,
     pub unclear_project: bool,
     pub thread: Option<ClarificationThread>,
@@ -30,6 +31,7 @@ pub(super) struct HandoffPatch {
     pub workers: Option<Vec<String>>,
     pub rejected_workers: Vec<String>,
     pub rejected_threads: Vec<String>,
+    pub rejected_new_thread: bool,
     pub rejected_projects: Vec<String>,
     pub keep: KeepFlags,
     pub affirms_clarification: bool,
@@ -88,61 +90,49 @@ fn clause_keeps(norm: &str, nouns: &[&str]) -> bool {
     })
 }
 
-/// Remove quoted titles and unquoted titles after `call it` / `called` / `named` / `titled`
-/// in a single pass so a title like `called "other-proj"` or `call it Edit modal` never
-/// authorizes a project or edit-mode change, while preserving trailing scope like `in hem`.
+/// Remove quoted and unquoted titles after title/rename cues in a single
+/// UTF-8-safe pass so titles like `called "other-proj"` or `rename the thread
+/// to hem` never authorize a project or edit-mode change, while preserving
+/// trailing scope like `in hem`.
 fn strip_title_spans(text: &str, projects: &[super::Named]) -> String {
-    let stripped = super::language::strip_quoted_speech(text);
-    let Some(rest) = super::intent::any_title_after_cue(&stripped) else {
-        return stripped;
-    };
-    let prefix_len = stripped.len() - rest.len();
-    let trimmed_rest = rest.trim_start();
-    let ws_len = rest.len() - trimmed_rest.len();
-    if let Some((_, tail)) = super::language::quoted(trimmed_rest) {
-        return format!("{} {}", &stripped[..prefix_len], tail);
-    }
-    if super::intent::title_after_cue(&stripped).is_some() {
-        if let Some(title) = super::intent::new_title_in(&stripped, projects) {
-            if trimmed_rest.len() >= title.len()
-                && trimmed_rest[..title.len()].eq_ignore_ascii_case(&title)
-            {
-                return format!(
-                    "{} {}",
-                    &stripped[..prefix_len + ws_len],
-                    &trimmed_rest[title.len()..]
-                );
-            }
-        }
-    }
-    stripped
+    super::intent::strip_title_spans(text, projects)
 }
 
 fn mentions_unnegated_edit_verb(norm: &str) -> bool {
-    const DETERMINERS: &[&str] = &["the", "a", "an", "this", "that", "my", "our"];
+    const NOUN_PRECEDERS: &[&str] = &[
+        "the", "a", "an", "this", "that", "these", "those", "my", "our", "your", "his", "her",
+        "their", "any", "recent", "latest", "existing", "prior", "previous", "current", "same",
+        "code", "file", "avatar", "icon", "text", "inline", "quick", "small", "minor", "last",
+        "first", "second",
+    ];
+    const REVIEW_VERBS: &[&str] = &["review", "inspect", "check", "look", "read", "audit", "verify"];
     if mentions_unnegated(norm, "separate copy", false)
         || mentions_unnegated(norm, "keep editing", false)
         || mentions_unnegated(norm, "still edit", true)
         || mentions_unnegated(norm, "allow edit", true)
-        || mentions_unnegated_bounded(norm, "editing", true, true)
-        || mentions_unnegated_bounded(norm, "edits", true, true)
-        || mentions_unnegated_bounded(norm, "modifying", true, true)
+        || mentions_unnegated(norm, "allow edits", true)
+        || mentions_unnegated(norm, "allow editing", true)
+        || mentions_unnegated(norm, "make edits", true)
+        || mentions_unnegated(norm, "do edits", true)
+        || mentions_unnegated(norm, "do editing", true)
+        || mentions_unnegated(norm, "with edits", true)
+        || mentions_unnegated(norm, "with editing", true)
+        || mentions_unnegated(norm, "full edits", true)
+        || mentions_unnegated(norm, "want edits", true)
+        || mentions_unnegated(norm, "want editing", true)
+        || mentions_unnegated(norm, "keep edits", true)
     {
         return true;
     }
-    for verb in ["edit", "modify"] {
+    if norm.trim().trim_end_matches(['.', '!']).trim() == "edits" {
+        return true;
+    }
+    for verb in ["edit", "editing", "modify", "modifying"] {
         for (at, found) in norm.match_indices(verb) {
             let end = at + found.len();
             if norm[..at].chars().next_back().is_some_and(char::is_alphanumeric)
                 || norm[end..].chars().next().is_some_and(char::is_alphanumeric)
             {
-                continue;
-            }
-            let prev_word = norm[..at]
-                .split(|c: char| !c.is_alphanumeric() && c != '\'')
-                .filter(|w| !w.is_empty())
-                .next_back();
-            if prev_word.is_some_and(|w| DETERMINERS.contains(&w)) {
                 continue;
             }
             let clause = norm[..at]
@@ -153,6 +143,14 @@ fn mentions_unnegated_edit_verb(norm: &str) -> bool {
                 .split(|c: char| !c.is_alphanumeric() && c != '\'')
                 .filter(|w| !w.is_empty())
                 .collect();
+            if words.last().is_some_and(|w| NOUN_PRECEDERS.contains(w)) {
+                continue;
+            }
+            if matches!(verb, "editing" | "modifying")
+                && words.iter().rev().take(4).any(|w| REVIEW_VERBS.contains(w))
+            {
+                continue;
+            }
             let contrast_tail = &words[words.len().saturating_sub(8)..];
             if contrast_tail
                 .windows(2)
@@ -167,6 +165,33 @@ fn mentions_unnegated_edit_verb(norm: &str) -> bool {
         }
     }
     false
+}
+
+/// True when the human reply picks a review/inspection action without asking
+/// for editing or write verbs (used only to resolve an explicit either/or
+/// read-only vs separate-copy mode question, e.g. "Have Methos review the edits.").
+pub(super) fn prefers_read_only_review(text: &str) -> bool {
+    let authored = super::language::authored_words(text);
+    let stripped = strip_title_spans(authored, &[]);
+    let norm = normalize_text(&stripped);
+    if text_offers_read_only(authored, &norm) {
+        return true;
+    }
+    if mentions_unnegated_edit_verb(&norm) {
+        return false;
+    }
+    const WRITE_VERBS: &[&str] = &[
+        "fix", "change", "update", "implement", "write", "refactor", "patch", "build",
+    ];
+    if WRITE_VERBS
+        .iter()
+        .any(|w| mentions_unnegated_bounded(&norm, w, true, true))
+    {
+        return false;
+    }
+    ["review", "inspect", "check", "read"]
+        .iter()
+        .any(|w| mentions_unnegated_bounded(&norm, w, true, true))
 }
 
 pub(super) fn extract_keep_flags(text: &str) -> KeepFlags {
@@ -712,6 +737,67 @@ fn suggestion_worker_role(text: &str, name: &str) -> bool {
     })
 }
 
+/// Workers explicitly removed, excluded, or swapped out in `text`
+/// (e.g. "remove Methos", "drop agent Methos", "swap Methos for Negron",
+/// "without Methos", "skip Methos").
+fn explicitly_removed_workers(text: &str, agents: &[super::Named]) -> Vec<String> {
+    let mut out = super::intent::negated_workers(text, agents);
+    let stripped = super::language::strip_quoted_speech(text);
+    let norm = normalize_text(&stripped);
+    for agent in agents {
+        let name = normalize_text(&agent.name);
+        if name.is_empty() || out.contains(&agent.id) {
+            continue;
+        }
+        let removed = norm.match_indices(name.as_str()).any(|(at, found)| {
+            let end = at + found.len();
+            let before_ch = norm[..at].chars().next_back();
+            let after_ch = norm[end..].chars().next();
+            if before_ch.is_some_and(char::is_alphanumeric)
+                || after_ch.is_some_and(char::is_alphanumeric)
+                || is_explicit_non_worker_role(&norm, at, end)
+            {
+                return false;
+            }
+            let clause = norm[..at]
+                .rsplit(['.', '!', '?', '\n', ',', ';'])
+                .next()
+                .unwrap_or(&norm[..at]);
+            let mut words: Vec<&str> = clause
+                .split(|c: char| !c.is_alphanumeric() && c != '\'')
+                .filter(|w| !w.is_empty())
+                .collect();
+            while words
+                .last()
+                .is_some_and(|w| matches!(*w, "agent" | "worker" | "assistant" | "reviewer" | "the" | "out" | "off"))
+            {
+                words.pop();
+            }
+            words.last().is_some_and(|w| {
+                matches!(
+                    *w,
+                    "remove"
+                        | "removing"
+                        | "drop"
+                        | "dropping"
+                        | "replace"
+                        | "replacing"
+                        | "swap"
+                        | "swapping"
+                        | "take"
+                        | "taking"
+                        | "leave"
+                        | "leaving"
+                )
+            })
+        });
+        if removed {
+            out.push(agent.id.clone());
+        }
+    }
+    out
+}
+
 /// True when `question` is a bare confirmation ("Proceed?", "Go ahead?",
 /// "Sound good?") whose substantive offer lives in the preceding sentence.
 fn is_bare_confirmation_question(question: &str) -> bool {
@@ -769,15 +855,17 @@ fn is_constraint_explanation(sentence: &str) -> bool {
 /// True when the reply actually offers editing / a separate copy, ignoring
 /// pure constraint explanations that precede a different offer (e.g.
 /// "Editing requires a separate copy. Should I have Methos review it instead?").
+/// Checks earlier sentences regardless of closing-question wording (e.g.
+/// "I can have Methos edit in a separate copy. Should I have him start?"),
+/// unless the closing question itself pivots to read-only or "instead".
 fn reply_offers_editing_or_separate_copy(trimmed: &str) -> bool {
+    let raw_question = raw_trailing_question_sentence(trimmed);
     let question = trailing_question_sentence(trimmed);
     let clause = trailing_question_clause(&question);
-    if mentions_unnegated(clause, "separate copy", false)
-        || mentions_unnegated(clause, "edit", true)
-    {
+    if mentions_unnegated(clause, "separate copy", false) || mentions_unnegated_edit_verb(clause) {
         return true;
     }
-    if !is_bare_confirmation_question(&question) {
+    if text_offers_read_only(raw_question, &question) || question.contains("instead") {
         return false;
     }
     trimmed
@@ -786,8 +874,7 @@ fn reply_offers_editing_or_separate_copy(trimmed: &str) -> bool {
         .filter(|s| !s.is_empty() && !is_constraint_explanation(s))
         .any(|s| {
             let norm = normalize_text(s);
-            mentions_unnegated(&norm, "separate copy", false)
-                || mentions_unnegated(&norm, "edit", true)
+            mentions_unnegated(&norm, "separate copy", false) || mentions_unnegated_edit_verb(&norm)
         })
 }
 
@@ -1423,17 +1510,7 @@ impl Choices {
             }
             // Explicit rename cue ("rename it to Picker Fix", "change the title to QA").
             let lower = src.to_ascii_lowercase();
-            for cue in [
-                "rename it to ",
-                "rename the thread to ",
-                "rename to ",
-                "retitle it to ",
-                "retitle to ",
-                "change the title to ",
-                "change the name to ",
-                "new title ",
-                "title it ",
-            ] {
+            for cue in super::intent::RENAME_CUES {
                 for (at, _) in lower.match_indices(cue) {
                     if lower[..at].ends_with(|c: char| c.is_alphanumeric())
                         || super::intent::is_negated_before(&lower, at)
@@ -1920,11 +1997,12 @@ impl Choices {
             _ => {}
         }
 
-        // Reject unbacked worker changes: every newly added worker must be backed
-        // in a worker role (while retained workers on multi-reviewer additions don't
-        // need to be repeated). A thread-only question (e.g. "Should I use the
-        // existing conversation “Methos”?") must not sneak a worker reassignment
-        // into proposedUpdate.
+        // Reject unbacked worker changes:
+        // - Every newly added worker must be backed in a worker role (retained
+        //   workers on multi-reviewer additions don't need to be repeated).
+        // - Every removed worker must be explicitly removed/excluded or replaced
+        //   by an explicit worker-role selection of the kept workers (never by
+        //   an unrelated substring like "only" inside "read-only").
         if let Some(proposed_workers) = &workers_delta {
             let current_workers = current
                 .destination
@@ -1935,40 +2013,54 @@ impl Choices {
                 .iter()
                 .filter(|id| !current_workers.contains(id))
                 .collect();
+            let removed: Vec<&String> = current_workers
+                .iter()
+                .filter(|id| !proposed_workers.contains(id))
+                .collect();
+            let authored_human = super::language::authored_words(human_text);
             let reply_workers = self.worker_mentions_in_text(next.project.as_ref(), trimmed);
+            let human_workers = self.worker_mentions_in_text(next.project.as_ref(), authored_human);
+            let allow_human_fallback = thread_delta.is_none() && project_delta.is_none()
+                || is_bare_confirmation_question(&question);
             if !added.is_empty() {
                 if !reply_workers.is_empty() {
                     if !added.iter().all(|id| reply_workers.contains(id)) {
                         return None;
                     }
                 } else {
-                    let allow_human_fallback = thread_delta.is_none()
-                        && project_delta.is_none()
-                        || is_bare_confirmation_question(&question);
                     if !allow_human_fallback {
                         return None;
                     }
-                    let human_workers = self.worker_mentions_in_text(
-                        next.project.as_ref(),
-                        super::language::authored_words(human_text),
-                    );
                     if !added.iter().all(|id| human_workers.contains(id)) {
                         return None;
                     }
                 }
-            } else {
-                // Removal or reorder of existing workers: require the reply or
-                // human text to reference at least one affected worker or removal.
-                let removed_or_kept_mentioned = current_workers.iter().any(|id| {
-                    let name = normalize_text(&self.name(id));
-                    !name.is_empty()
-                        && (normalized.contains(&name)
-                            || normalize_text(super::language::authored_words(human_text))
-                                .contains(&name))
-                }) || ["remove", "drop", "only", "just", "without"]
+            }
+            if !removed.is_empty() {
+                let agents = self.agent_names();
+                let reply_removed = explicitly_removed_workers(trimmed, &agents);
+                let human_removed = explicitly_removed_workers(authored_human, &agents);
+                let reply_selects_kept_only = !reply_workers.is_empty()
+                    && proposed_workers.iter().all(|id| reply_workers.contains(id));
+                let human_selects_kept_only = reply_workers.is_empty()
+                    && allow_human_fallback
+                    && !human_workers.is_empty()
+                    && proposed_workers.iter().all(|id| human_workers.contains(id));
+                for rem in &removed {
+                    let authorized = reply_removed.contains(*rem)
+                        || human_removed.contains(*rem)
+                        || (reply_selects_kept_only && !reply_workers.contains(*rem))
+                        || (human_selects_kept_only && !human_workers.contains(*rem));
+                    if !authorized {
+                        return None;
+                    }
+                }
+            }
+            if added.is_empty() && removed.is_empty() {
+                let any_mentioned = proposed_workers
                     .iter()
-                    .any(|cue| normalized.contains(cue));
-                if !removed_or_kept_mentioned {
+                    .any(|id| reply_workers.contains(id) || human_workers.contains(id));
+                if !any_mentioned {
                     return None;
                 }
             }
@@ -2054,6 +2146,9 @@ impl Choices {
                     if patch.rejected_threads.contains(cid) {
                         conflicts_thread = true;
                     }
+                }
+                if matches!(ct, ClarificationThread::New { .. }) && patch.rejected_new_thread {
+                    conflicts_thread = true;
                 }
                 match (ct, &patch.thread) {
                     (
@@ -2144,6 +2239,13 @@ impl Choices {
                     // User explicitly chose editing / separate copy: do not apply a
                     // read-only clarification; keep editing and apply their patch fields.
                     accept_clarification = false;
+                } else if c.mode == Some(TaskMode::ReadOnly)
+                    && patch.prefers_read_only
+                    && !conflicted_any
+                {
+                    // User picked the review side of an either/or read-only vs edit
+                    // question (e.g. "Have Methos review the edits.").
+                    accept_clarification = true;
                 } else if c.mode.is_some()
                     && !conflicted_any
                     && (matches_project || matches_thread)
@@ -2157,6 +2259,37 @@ impl Choices {
                 accept_clarification = !conflicted_any
                     && (matched_any || patch.affirms_clarification);
             }
+        }
+
+        // Validate explicit patch fields against human exclusions and keep flags
+        // before mutating the draft, uniformly for direct and model-interpreted replies.
+        if patch
+            .workers
+            .as_ref()
+            .is_some_and(|w| w.iter().any(|id| patch.rejected_workers.contains(id)))
+            || patch
+                .project
+                .as_ref()
+                .is_some_and(|p| patch.rejected_projects.contains(&p.workspace_id))
+            || matches!(
+                &patch.thread,
+                Some(ClarificationThread::Existing { thread_id })
+                    if patch.rejected_threads.contains(thread_id)
+            )
+            || (matches!(&patch.thread, Some(ClarificationThread::New { .. }))
+                && patch.rejected_new_thread)
+            || (patch.keep.workers
+                && patch
+                    .workers
+                    .as_ref()
+                    .is_some_and(|w| current.destination.as_ref().map(|d| &d.workers) != Some(w)))
+            || (patch.keep.project
+                && patch
+                    .project
+                    .as_ref()
+                    .is_some_and(|p| current.project.as_ref() != Some(p)))
+        {
+            return PatchOutcome::Invalid;
         }
 
         let mut next = current.clone();
@@ -2306,6 +2439,49 @@ impl Choices {
             dest.workers = ids.clone();
         }
 
+        // Final invariant validation against human exclusions and keep flags on
+        // the complete resulting proposal.
+        if (next.project != current.project
+            && next
+                .project
+                .as_ref()
+                .is_some_and(|p| patch.rejected_projects.contains(&p.workspace_id)))
+            || (next.destination.as_ref().and_then(|d| d.thread_id.as_ref())
+                != current.destination.as_ref().and_then(|d| d.thread_id.as_ref())
+                && next
+                    .destination
+                    .as_ref()
+                    .and_then(|d| d.thread_id.as_ref())
+                    .is_some_and(|id| patch.rejected_threads.contains(id)))
+            || (next.destination.as_ref().is_some_and(|d| d.new_thread)
+                && !current.destination.as_ref().is_some_and(|d| d.new_thread)
+                && patch.rejected_new_thread)
+            || (patch.keep.thread
+                && diff_thread(current.destination.as_ref(), next.destination.as_ref()).is_some())
+        {
+            return PatchOutcome::Invalid;
+        }
+        if let Some(dest) = next.destination.as_mut() {
+            let current_workers = current
+                .destination
+                .as_ref()
+                .map(|d| d.workers.as_slice())
+                .unwrap_or(&[]);
+            if dest
+                .workers
+                .iter()
+                .any(|id| patch.rejected_workers.contains(id) && !current_workers.contains(id))
+            {
+                return PatchOutcome::Invalid;
+            }
+            if patch.workers.is_none()
+                && dest.workers.iter().any(|id| patch.rejected_workers.contains(id))
+            {
+                dest.workers.retain(|id| !patch.rejected_workers.contains(id));
+                next.confirm_required = true;
+            }
+        }
+
         let changed = next.mode != current.mode
             || next.project != current.project
             || next.destination != current.destination;
@@ -2386,17 +2562,24 @@ impl Choices {
                 return None;
             }
         }
-        let route = super::language::routing_words(super::language::authored_words(human_text));
+        let authored = super::language::authored_words(human_text);
+        let route = super::language::routing_words(authored);
+        let project_names = self.project_names();
+        let project_route = super::intent::strip_title_spans(authored, &project_names);
+        let thread_intent = super::intent::thread_intent(authored, &self.threads_in(None));
+        let prefers_read_only = !keep.mode && prefers_read_only_review(human_text);
         Some(HandoffPatch {
             mode: (update.read_only == Some(true)).then_some(TaskMode::ReadOnly),
+            prefers_read_only,
             project,
             unclear_project: false,
             thread,
             unclear_thread: false,
             workers: update.workers,
             rejected_workers: super::intent::negated_workers(&route, &self.agent_names()),
-            rejected_threads: super::intent::negated_threads(human_text, &self.threads_in(None)),
-            rejected_projects: super::intent::negated_projects(human_text, &self.project_names()),
+            rejected_threads: thread_intent.excluded_threads,
+            rejected_new_thread: thread_intent.excluded_new_thread,
+            rejected_projects: super::intent::negated_projects(&project_route, &project_names),
             keep,
             affirms_clarification: explicit_choice && affirms_clarification_lead(human_text),
             explicit_choice,

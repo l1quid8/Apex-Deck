@@ -246,11 +246,16 @@ impl crate::Host {
         let mut confirm_required = seen_outside || !work || hold || interpretation.is_some();
         let choices = self.handoff_choices(assistant)?;
 
-        let named_thread = intent::thread_target(authored, &choices.threads_in(None));
+        let all_thread_intent = intent::thread_intent(authored, &choices.threads_in(None));
+        let named_thread = all_thread_intent.target;
+        let all_project_names = choices.project_names();
+        let project_route = intent::strip_title_spans(authored, &all_project_names);
+        let excluded_projects = intent::negated_projects(&project_route, &all_project_names);
+        let excluded_workers = intent::negated_workers(&route, &choices.agent_names());
         if seen_outside && interpretation.is_none() && !work && named_thread == ThreadTarget::Absent && intent::named_workers(&route, &choices.agent_names(), false).is_empty() {
             return Ok(HandoffResolution::Refuse("I haven’t started anything. Were you asking me to hand this off?".into()));
         }
-        let target = language::project(&route, &choices.projects, &choices.project_names(), false);
+        let target = language::project(&project_route, &choices.projects, &all_project_names, false);
         let mut project = match &target {
             Target::Assigned(project) => Some(project.clone()),
             Target::Unclear => None,
@@ -258,50 +263,101 @@ impl crate::Host {
                 .or_else(|| focused.as_deref().and_then(|id| choices.thread(id)).map(|t| t.0.clone()))
                 .or_else(|| (choices.projects.len() == 1).then(|| choices.projects[0].0.clone())),
         };
-        if project.as_ref().is_some_and(|p| self.checked_handoff_project(assistant, p).is_err()) {
+        if project.as_ref().is_some_and(|p| {
+            excluded_projects.contains(&p.workspace_id)
+                || self.checked_handoff_project(assistant, p).is_err()
+        }) {
             project = None;
         }
 
         let project_names = project.as_ref()
-            .map(|p| choices.project_names().into_iter().filter(|n| n.id == p.workspace_id).collect::<Vec<_>>())
+            .map(|p| all_project_names.iter().filter(|n| n.id == p.workspace_id).cloned().collect::<Vec<_>>())
             .unwrap_or_default();
         let threads = choices.threads_in(project.as_ref());
+        let project_thread_intent = intent::thread_intent(authored, &threads);
+        let mut excluded_threads = all_thread_intent.excluded_threads;
+        for id in project_thread_intent.excluded_threads {
+            if !excluded_threads.contains(&id) {
+                excluded_threads.push(id);
+            }
+        }
+        let excluded_new_thread =
+            all_thread_intent.excluded_new_thread || project_thread_intent.excluded_new_thread;
         let model_title = clean.as_ref().and_then(|p| p.destination.as_ref()).and_then(|d| d.new_thread_title.clone()).filter(|t| !t.trim().is_empty());
         // No typed title, no "on X" and no clean model title: Alfred asks for one.
         let title = || intent::new_title_in(authored, &project_names).or_else(|| intent::topic_title(authored)).or_else(|| model_title.clone());
         let mut unresolved_thread = false;
-        let mut destination = match (intent::thread_target(authored, &threads), named_thread) {
+        let mut destination = match (project_thread_intent.target, named_thread) {
             (ThreadTarget::Picked(ThreadPick::Existing(id)), _)
             | (_, ThreadTarget::Picked(ThreadPick::Existing(id)))
-                if choices.thread(&id).is_some_and(|t| project.as_ref() == Some(&t.0)) =>
+                if !excluded_threads.contains(&id)
+                    && choices.thread(&id).is_some_and(|t| project.as_ref() == Some(&t.0)) =>
             {
                 Some(TaskDestination { thread_id: Some(id), workers: vec![], new_thread: false, new_thread_title: None })
             }
             (ThreadTarget::Picked(ThreadPick::New { .. }), _)
-            | (_, ThreadTarget::Picked(ThreadPick::New { .. })) => {
+            | (_, ThreadTarget::Picked(ThreadPick::New { .. }))
+                if !excluded_new_thread =>
+            {
                 Some(TaskDestination { thread_id: None, workers: vec![], new_thread: true, new_thread_title: title() })
             }
-            // Explicit destination could not be resolved (unknown, ambiguous, or in another project):
-            // ask instead of silently falling back to a model suggestion or auto-creating a new thread.
+            // Explicit destination could not be resolved (unknown, ambiguous, conflicting
+            // with an exclusion, or in another project): ask instead of silently falling
+            // back to a model suggestion or auto-creating a new thread.
             (ThreadTarget::Unresolved, _)
             | (_, ThreadTarget::Unresolved)
-            | (ThreadTarget::Picked(ThreadPick::Existing(_)), _)
-            | (_, ThreadTarget::Picked(ThreadPick::Existing(_))) => {
+            | (ThreadTarget::Picked(_), _)
+            | (_, ThreadTarget::Picked(_)) => {
                 unresolved_thread = true;
                 confirm_required = true;
                 None
             }
             // With no outside text in context and no destination named by the human,
-            // Alfred's own thread choice stands, unless he may want a new one only
-            // because he can't see the old one.
-            // When a thread was left out, you may have meant that one: you confirm.
-            (ThreadTarget::Absent, ThreadTarget::Absent) => clean.as_ref().and_then(|p| p.destination.clone()).filter(|d| {
-                (d.new_thread && !choices.may_hide_thread(project.as_ref())) || d.thread_id.as_ref().is_some_and(|id| threads.iter().any(|t| t.id == *id))
-            }).map(|mut d| { if d.new_thread && d.new_thread_title.as_deref().is_none_or(|t| t.trim().is_empty()) { d.new_thread_title = title(); } confirm_required |= choices.skipped_thread; d }),
+            // Alfred's own thread choice stands only when consistent with all human
+            // exclusions, and unless he may want a new one only because he can't see
+            // the old one. When a thread was left out, you confirm.
+            (ThreadTarget::Absent, ThreadTarget::Absent) => {
+                let model_dest = clean.as_ref().and_then(|p| p.destination.clone());
+                let excluded_by_human = model_dest.as_ref().is_some_and(|d| {
+                    (d.new_thread && excluded_new_thread)
+                        || d.thread_id
+                            .as_ref()
+                            .is_some_and(|id| excluded_threads.contains(id))
+                });
+                if excluded_by_human {
+                    confirm_required = true;
+                    None
+                } else {
+                    model_dest
+                        .filter(|d| {
+                            (d.new_thread && !choices.may_hide_thread(project.as_ref()))
+                                || d.thread_id
+                                    .as_ref()
+                                    .is_some_and(|id| threads.iter().any(|t| t.id == *id))
+                        })
+                        .map(|mut d| {
+                            if d.new_thread
+                                && d.new_thread_title
+                                    .as_deref()
+                                    .is_none_or(|t| t.trim().is_empty())
+                            {
+                                d.new_thread_title = title();
+                            }
+                            confirm_required |= choices.skipped_thread;
+                            d
+                        })
+                }
+            }
         };
         // A project with no threads yet can only take a new one unless the human
-        // explicitly named a conversation that couldn't be found there.
-        if destination.is_none() && !unresolved_thread && project.is_some() && threads.is_empty() && !choices.skipped_thread {
+        // explicitly named a missing conversation or excluded starting a new thread.
+        if destination.is_none()
+            && !unresolved_thread
+            && !excluded_new_thread
+            && project.is_some()
+            && threads.is_empty()
+            && !choices.skipped_thread
+        {
             destination = Some(TaskDestination { thread_id: None, workers: vec![], new_thread: true, new_thread_title: title() });
         }
 
@@ -309,7 +365,16 @@ impl crate::Host {
         if workers.is_empty() {
             if let Some(words) = clean.as_ref().and_then(|p| p.destination.as_ref()).map(|d| d.workers.clone()).filter(|w| !w.is_empty()) {
                 let all = choices.agent_names().into_iter().map(|n| super::WorkerChoice { id: n.id, name: n.name }).collect::<Vec<_>>();
-                workers = super::resolve_worker_words(&all, &words).unwrap_or_default();
+                let resolved = super::resolve_worker_words(&all, &words).unwrap_or_default();
+                if resolved.iter().any(|id| excluded_workers.contains(id)) {
+                    confirm_required = true;
+                    workers = resolved
+                        .into_iter()
+                        .filter(|id| !excluded_workers.contains(id))
+                        .collect();
+                } else {
+                    workers = resolved;
+                }
             }
         }
         // Agents named before a thread is chosen ride along on a placeholder.
@@ -334,13 +399,20 @@ impl crate::Host {
             created_at_ms: at, updated_at_ms: at,
         };
         let interpreted=interpretation.is_some();
+        let exclusions = initial::HumanExclusions {
+            threads: &excluded_threads,
+            new_thread: excluded_new_thread,
+            workers: &excluded_workers,
+            projects: &excluded_projects,
+            unresolved_thread,
+        };
         let draft=if let Some(hint)=interpretation {
-            let Some(draft)=hint.apply(&choices,draft,&target) else {
+            let Some(draft)=hint.apply(&choices,draft,&target,&exclusions) else {
                 return Ok(HandoffResolution::Refuse("I haven’t started anything. Which conversation and agent did you mean?".into()));
             };
             draft
         } else { draft };
-        let settled = if unresolved_thread
+        let settled = if (unresolved_thread || excluded_new_thread)
             && draft.project.is_some()
             && draft.destination.as_ref().is_none_or(|d| !d.new_thread && d.thread_id.is_none())
             && threads.is_empty()
@@ -349,10 +421,12 @@ impl crate::Host {
             let label = choices.project_label(waiting.project.as_ref().expect("checked project"));
             waiting.missing = HandoffSlot::Thread;
             waiting.confirm_required = true;
-            Settled::Wait(
-                waiting,
-                format!("I can’t find that conversation in {label}. Which thread should I use? You can say “new thread”."),
-            )
+            let ask = if unresolved_thread {
+                format!("I can’t find that conversation in {label}. Which thread should I use? You can say “new thread”.")
+            } else {
+                format!("There aren’t any existing conversations in {label} yet. Should I start a new thread?")
+            };
+            Settled::Wait(waiting, ask)
         } else {
             self.settle_handoff(&choices, draft)
         };
@@ -412,20 +486,33 @@ impl crate::Host {
         let choices = self.handoff_choices(assistant)?;
         let label = choices.project_label(project);
         let route = language::routing_words(text);
-        let named = language::project(&route, &choices.projects, &choices.project_names(), false);
+        let all_project_names = choices.project_names();
+        let project_route = intent::strip_title_spans(text, &all_project_names);
+        let excluded_projects = intent::negated_projects(&project_route, &all_project_names);
+        let named = language::project(&project_route, &choices.projects, &all_project_names, false);
         let only = choices.projects.len() == 1 && choices.projects[0].0 == *project;
-        let thread_named = destination.thread_id.as_ref().is_some_and(|id| intent::thread_pick(text, &choices.threads_in(Some(project))) == Some(ThreadPick::Existing(id.clone())));
-        if !choices.projects.iter().any(|(p, _)| p == project) || !(match named {
-            Target::Assigned(p) => p == *project,
-            Target::Unclear => false,
-            Target::Absent => only || thread_named,
-        }) {
+        let project_threads = choices.threads_in(Some(project));
+        let ti = intent::thread_intent(text, &project_threads);
+        let thread_named = destination.thread_id.as_ref().is_some_and(|id| ti.target == ThreadTarget::Picked(ThreadPick::Existing(id.clone())));
+        if excluded_projects.contains(&project.workspace_id)
+            || !choices.projects.iter().any(|(p, _)| p == project)
+            || !(match named {
+                Target::Assigned(p) => p == *project,
+                Target::Unclear => false,
+                Target::Absent => only || thread_named,
+            })
+        {
             return Err(format!("you didn't name {label} for one of the jobs, so I didn't start it."));
+        }
+        if destination.thread_id.as_ref().is_some_and(|id| ti.excluded_threads.contains(id))
+            || (destination.new_thread && ti.excluded_new_thread)
+        {
+            return Err("one of the jobs used a conversation you excluded, so I didn't start it.".into());
         }
         // With a thread left out you may have meant that one, and there is no
         // plan to confirm here, so only a thread you asked for is used.
         let asked_for = || match &destination.thread_id {
-            Some(id) => intent::names_thread(text, &choices.threads_in(Some(project)), id),
+            Some(id) => intent::names_thread(text, &project_threads, id),
             None => matches!(intent::thread_pick(text, &[]), Some(ThreadPick::New { .. })),
         };
         if choices.skipped_thread && !asked_for() {
@@ -437,6 +524,10 @@ impl crate::Host {
         if !destination.workers.is_empty() {
             let all = choices.agent_names().into_iter().map(|n| super::WorkerChoice { id: n.id, name: n.name }).collect::<Vec<_>>();
             destination.workers = super::resolve_worker_words(&all, &destination.workers).ok_or("I couldn't tell which agents one of the jobs was for.")?;
+        }
+        let excluded_workers = intent::negated_workers(&route, &choices.agent_names());
+        if let Some(blocked) = destination.workers.iter().find(|id| excluded_workers.contains(id)) {
+            return Err(format!("one of the jobs used {}, who you excluded.", choices.name(blocked)));
         }
         let asked = intent::named_workers(&route, &choices.agent_names(), false);
         if let Some(extra) = destination.workers.iter().find(|id| !asked.is_empty() && !asked.contains(id)) {
@@ -681,10 +772,16 @@ impl crate::Host {
         let mut named = intent::named_workers(&route, &agents, bare);
         let explicitly_assigned =
             !named.is_empty() && intent::named_workers(&route, &agents, false) == named;
+        let all_project_names = choices.project_names();
+        let project_route = if title.is_some() {
+            String::new()
+        } else {
+            intent::strip_title_spans(text, &all_project_names)
+        };
         let target = language::project(
-            &route,
+            &project_route,
             &choices.projects,
-            &choices.project_names(),
+            &all_project_names,
             draft.missing == HandoffSlot::Project,
         );
         let thread_target_in = |project: Option<&ProjectRef>| -> ThreadTarget {
@@ -787,17 +884,29 @@ impl crate::Host {
         } else {
             None
         };
+        let all_thread_intent = if title.is_some() {
+            intent::ThreadIntent {
+                target: ThreadTarget::Absent,
+                excluded_threads: vec![],
+                excluded_new_thread: false,
+            }
+        } else {
+            intent::thread_intent(text, &choices.threads_in(None))
+        };
+        let keep = refine::extract_keep_flags(text);
         let mut patch = refine::HandoffPatch {
             mode: mode_patch,
+            prefers_read_only: !keep.mode && refine::prefers_read_only_review(text),
             project: project_patch,
             unclear_project,
             thread: thread_patch,
             unclear_thread,
             workers: (!named.is_empty()).then(|| named.clone()),
             rejected_workers: intent::negated_workers(&route, &agents),
-            rejected_threads: intent::negated_threads(text, &choices.threads_in(None)),
-            rejected_projects: intent::negated_projects(text, &choices.project_names()),
-            keep: refine::extract_keep_flags(text),
+            rejected_threads: all_thread_intent.excluded_threads,
+            rejected_new_thread: all_thread_intent.excluded_new_thread,
+            rejected_projects: intent::negated_projects(&project_route, &all_project_names),
+            keep,
             affirms_clarification: refine::affirms_clarification_lead(text),
             explicit_choice: false,
         };

@@ -27,6 +27,43 @@ pub enum ThreadTarget {
     Picked(ThreadPick),
 }
 
+/// Complete thread routing analysis from verified human text, preserving
+/// explicit exclusions separately from positive selections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadIntent {
+    pub target: ThreadTarget,
+    pub excluded_threads: Vec<String>,
+    pub excluded_new_thread: bool,
+}
+
+pub(in crate::personal_handoff) const RENAME_CUES: &[&str] = &[
+    "rename it to ",
+    "rename the thread to ",
+    "rename the chat to ",
+    "rename the conversation to ",
+    "rename the room to ",
+    "rename to ",
+    "retitle it to ",
+    "retitle the thread to ",
+    "retitle the chat to ",
+    "retitle the conversation to ",
+    "retitle the room to ",
+    "retitle to ",
+    "change the title to ",
+    "change the name to ",
+    "new title ",
+    "title it ",
+];
+
+const TITLE_CUES: &[&str] = &[
+    "call it ",
+    "name it ",
+    "title it ",
+    "called ",
+    "named ",
+    "titled ",
+];
+
 /// Lowercase with curly quotes and dashes folded, so matching is plain.
 fn fold(text: &str) -> String {
     text.to_lowercase().replace(['’', '‘'], "'").replace(['‐', '‑', '–', '—'], "-")
@@ -250,6 +287,7 @@ pub fn negated_workers(text: &str, agents: &[Named]) -> Vec<String> {
             let after = folded[end..].chars().next();
             before.is_none_or(|c| !c.is_alphanumeric())
                 && after.is_none_or(|c| !c.is_alphanumeric())
+                && !explicitly_thread_framed(&folded, at, end)
                 && !thread_framed(&folded, at, end)
                 && is_negated_before(&folded, at)
         });
@@ -260,35 +298,18 @@ pub fn negated_workers(text: &str, agents: &[Named]) -> Vec<String> {
     out
 }
 
-/// Existing threads explicitly excluded ("not in the Methos thread").
+/// Existing threads explicitly excluded ("not in the Methos thread",
+/// "don't reuse the Methos thread", "don't post it in the Methos thread").
+#[cfg(test)]
 pub fn negated_threads(text: &str, threads: &[Named]) -> Vec<String> {
-    let clean = super::language::strip_quoted_speech(text);
-    let folded = fold(&clean);
-    let mut out = Vec::new();
-    for thread in threads {
-        let name = fold(&thread.name);
-        if name.is_empty() || out.contains(&thread.id) {
-            continue;
-        }
-        let excluded = folded.match_indices(&name).any(|(at, found)| {
-            let end = at + found.len();
-            let before = folded[..at].chars().next_back();
-            let after = folded[end..].chars().next();
-            before.is_none_or(|c| !c.is_alphanumeric())
-                && after.is_none_or(|c| !c.is_alphanumeric())
-                && thread_framed(&folded, at, end)
-                && is_negated_before(&folded, at)
-        });
-        if excluded {
-            out.push(thread.id.clone());
-        }
-    }
-    out
+    thread_intent(text, threads).excluded_threads
 }
 
 /// Projects explicitly excluded ("not in hem", "instead of hem").
+/// Strips thread titles first and ignores explicit thread references
+/// ("not in the hem thread"), while keeping bare "not in hem".
 pub fn negated_projects(text: &str, projects: &[Named]) -> Vec<String> {
-    let clean = super::language::routing_words(text);
+    let clean = strip_title_spans(text, projects);
     let folded = fold(&clean);
     let mut out = Vec::new();
     for project in projects {
@@ -302,7 +323,7 @@ pub fn negated_projects(text: &str, projects: &[Named]) -> Vec<String> {
             let after = folded[end..].chars().next();
             before.is_none_or(|c| !c.is_alphanumeric())
                 && after.is_none_or(|c| !c.is_alphanumeric())
-                && !thread_framed(&folded, at, end)
+                && !explicitly_thread_framed(&folded, at, end)
                 && is_negated_before(&folded, at)
         });
         if excluded {
@@ -369,85 +390,389 @@ fn agent_at(tokens: &[(String, bool)], index: usize, agents: &[Named]) -> Option
     (by_id.len() == 1 && !shadowed).then(|| (by_id[0].id.clone(), 1))
 }
 
-/// "new thread", "call it X", an existing thread referenced in a thread role,
-/// or an explicit destination that could not be resolved.
-pub fn thread_target(text: &str, threads: &[Named]) -> ThreadTarget {
-    let clean = super::language::strip_quoted_speech(text);
-    if clean.trim().is_empty() {
-        return ThreadTarget::Absent;
-    }
-    let folded = fold(&clean);
-    let title = new_title(&clean);
-    let new = ["new thread", "new chat", "new conversation", "a thread called", "a thread named", "new one", "fresh thread", "separate thread"]
-        .iter().any(|p| unnegated_phrase(&folded, p));
-    if new || title.is_some() {
-        if let Some(title) = &title {
-            // "call it Bug #4" with an existing Bug #4 still means a new thread.
-            return ThreadTarget::Picked(ThreadPick::New { title: Some(title.clone()) });
-        }
-        return ThreadTarget::Picked(ThreadPick::New { title: None });
-    }
-    if let Some(after) = existing_title_after_cue(&clean) {
-        return match match_existing_after_cue(after, threads) {
-            Some(id) => ThreadTarget::Picked(ThreadPick::Existing(id)),
-            None => ThreadTarget::Unresolved,
-        };
+#[derive(Debug, Clone)]
+struct ExistingRef {
+    span: (usize, usize),
+    thread_id: Option<String>,
+    negated: bool,
+}
+
+fn overlaps_any(span: (usize, usize), claimed: &[(usize, usize)]) -> bool {
+    claimed.iter().any(|&(s, e)| span.0 < e && s < span.1)
+}
+
+fn exact_thread_id(candidate: &str, threads: &[Named]) -> Option<String> {
+    let want = fold(candidate.trim());
+    if want.is_empty() {
+        return None;
     }
     let found = threads
         .iter()
-        .filter(|t| thread_phrase_occurs(&folded, &fold(&t.name)))
+        .filter(|t| fold(&t.name) == want)
         .collect::<Vec<_>>();
-    if let Some(longest) = found.iter().map(|t| t.name.len()).max() {
-        let best = found.iter().filter(|t| t.name.len() == longest).collect::<Vec<_>>();
-        return if best.len() == 1 {
-            ThreadTarget::Picked(ThreadPick::Existing(best[0].id.clone()))
-        } else {
-            ThreadTarget::Unresolved
+    (found.len() == 1).then(|| found[0].id.clone())
+}
+
+fn match_existing_unquoted_after_cue(raw: &str, threads: &[Named]) -> Option<(String, usize)> {
+    const CONTINUATIONS: &[&str] = &[
+        "in", "into", "inside", "under", "for", "with", "using", "without", "instead", "rather",
+        "and", "but", "or", "please", "not", "no", "don't", "dont",
+    ];
+    let folded = fold(raw.trim_start());
+    let mut matches: Vec<(&Named, usize)> = Vec::new();
+    for t in threads {
+        let name = fold(&t.name);
+        if name.is_empty() {
+            continue;
+        }
+        let Some(rest) = folded.strip_prefix(&name) else {
+            continue;
         };
+        if rest.is_empty() {
+            matches.push((t, name.len()));
+            continue;
+        }
+        if rest.chars().next().is_some_and(char::is_alphanumeric) {
+            continue;
+        }
+        let next_word = rest
+            .split(|c: char| !c.is_alphanumeric() && c != '\'')
+            .find(|w| !w.is_empty());
+        if next_word.is_none_or(|w| CONTINUATIONS.contains(&w)) {
+            matches.push((t, name.len()));
+        }
     }
-    if has_unresolved_existing_thread_mention(&folded) {
-        ThreadTarget::Unresolved
-    } else {
-        ThreadTarget::Absent
-    }
+    let longest = matches.iter().map(|(_, len)| *len).max()?;
+    let best = matches
+        .into_iter()
+        .filter(|(_, len)| *len == longest)
+        .collect::<Vec<_>>();
+    (best.len() == 1).then(|| (best[0].0.id.clone(), best[0].1))
 }
 
-/// "new thread", "call it X", or an existing thread referenced in a thread role.
-pub fn thread_pick(text: &str, threads: &[Named]) -> Option<ThreadPick> {
-    match thread_target(text, threads) {
-        ThreadTarget::Picked(pick) => Some(pick),
-        ThreadTarget::Absent | ThreadTarget::Unresolved => None,
-    }
+fn is_new_thread_noun_prefix(before: &str) -> bool {
+    let clause = before
+        .rsplit(['.', ';', '!', '?', '\n', ','])
+        .next()
+        .unwrap_or(before);
+    let words: Vec<&str> = clause
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let Some(&last) = words.last() else {
+        return false;
+    };
+    matches!(last, "new" | "fresh" | "separate" | "own" | "another" | "a" | "an")
 }
 
-/// Detects an explicit unnegated destination thread mention (e.g.
-/// "in the Missing thread" or "in the Checkout fix conversation") that did not
-/// match any listed thread in the current project.
-fn has_unresolved_existing_thread_mention(folded: &str) -> bool {
+fn is_new_thread_title_prefix(before: &str) -> bool {
+    let clause = before
+        .rsplit(['.', ';', '!', '?', '\n', ','])
+        .next()
+        .unwrap_or(before);
+    let words: Vec<&str> = clause
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.len() >= 2
+        && words[words.len() - 1] == "it"
+        && matches!(words[words.len() - 2], "call" | "name" | "title")
+    {
+        return true;
+    }
+    let Some(cue_idx) = words
+        .len()
+        .checked_sub(1)
+        .filter(|&i| matches!(words[i], "called" | "named" | "titled"))
+    else {
+        return false;
+    };
+    let prev = &words[..cue_idx];
+    if prev
+        .last()
+        .is_some_and(|w| matches!(*w, "thread" | "conversation" | "chat" | "room" | "one"))
+    {
+        let mods = &prev[prev.len().saturating_sub(4)..prev.len() - 1];
+        return mods
+            .iter()
+            .any(|w| matches!(*w, "new" | "fresh" | "separate" | "own" | "another" | "a" | "an"));
+    }
+    false
+}
+
+fn has_destination_cue_before_noun(before: &str) -> bool {
+    let clause = before
+        .rsplit(['.', ';', '!', '?', '\n', ','])
+        .next()
+        .unwrap_or(before);
+    let words: Vec<&str> = clause
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let Some(&last) = words.last() else {
+        return false;
+    };
+    let tail = &words[words.len().saturating_sub(4)..];
+    if matches!(
+        last,
+        "in" | "into" | "inside" | "use" | "using" | "reuse" | "reusing" | "continue" | "continuing"
+    ) {
+        return true;
+    }
+    if matches!(
+        last,
+        "the" | "that" | "this" | "existing" | "same" | "other" | "previous" | "original" | "older" | "our" | "my"
+    ) {
+        return tail.iter().any(|w| {
+            matches!(
+                *w,
+                "in" | "into"
+                    | "inside"
+                    | "use"
+                    | "using"
+                    | "reuse"
+                    | "reusing"
+                    | "continue"
+                    | "continuing"
+                    | "to"
+            )
+        });
+    }
+    false
+}
+
+fn find_matching_open_quote(before: &str, close_ch: char) -> Option<usize> {
+    let open_ch = match close_ch {
+        '”' => '“',
+        '’' => '‘',
+        '"' | '\'' | '`' => close_ch,
+        _ => return None,
+    };
+    let without_close = &before[..before.len() - close_ch.len_utf8()];
+    without_close.char_indices().rev().find_map(|(i, c)| {
+        if c != open_ch {
+            return None;
+        }
+        if matches!(open_ch, '\'' | '‘')
+            && without_close[..i]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric)
+        {
+            return None;
+        }
+        Some(i)
+    })
+}
+
+fn extract_existing_thread_refs(clean: &str, folded: &str, threads: &[Named]) -> Vec<ExistingRef> {
     const DETERMINERS: &[&str] = &[
         "the", "that", "this", "these", "those", "a", "an", "my", "our", "your", "its",
         "existing", "same", "other", "another", "previous", "original", "older",
         "current", "active", "prior", "earlier", "old", "last", "next",
-        "first", "second", "third", "new", "fresh", "separate", "own",
+        "first", "second", "third", "new", "fresh", "separate", "own", "brand",
+    ];
+    const PRE_MATCH_CUES: &[&str] = &[
+        "the", "that", "this", "existing", "same", "other", "previous", "original", "older",
+        "old", "our", "my", "in", "into", "inside", "to", "on", "at", "use", "using", "reuse",
+        "reusing", "continue", "continuing", "avoid", "avoiding", "skip", "skipping", "keep",
+        "not", "no", "never", "without", "called", "named", "titled",
     ];
     const TECHNICAL_THREAD_TERMS: &[&str] = &[
         "main", "ui", "worker", "background", "render", "rendering", "event", "io",
         "network", "audio", "single", "multi", "parent", "child", "helper", "daemon",
         "host", "pool", "local", "global", "blocking", "async",
     ];
-    for noun in ["thread", "conversation", "chat", "room"] {
-        for (at, found) in folded.match_indices(noun) {
-            let end = at + found.len();
-            if folded[..at].chars().next_back().is_some_and(char::is_alphanumeric)
-                || folded[end..].chars().next().is_some_and(char::is_alphanumeric)
+    const UNQUOTED_AFTER_NOUN_STOPS: &[&str] = &[
+        "in", "into", "inside", "under", "for", "with", "using", "without", "to", "on", "at",
+        "of", "from", "about", "and", "or", "but", "not", "no", "instead", "rather", "that",
+        "which", "when", "where", "if", "as", "by", "is", "was", "are", "were", "be", "has",
+        "have", "had", "will", "would", "should", "could", "can", "called", "named", "titled",
+        "history", "summary", "list", "safety", "pool", "id", "title", "name",
+    ];
+
+    let mut refs: Vec<ExistingRef> = Vec::new();
+    let mut claimed: Vec<(usize, usize)> = Vec::new();
+
+    // Pattern 2b: "[existing/the/...] (thread|conversation|chat|room|one) (called|named|titled) <TITLE>"
+    for cue in ["called ", "named ", "titled "] {
+        for (at, _) in folded.match_indices(cue) {
+            if folded[..at].ends_with(|c: char| c.is_alphanumeric())
+                || !is_existing_thread_prefix(&folded[..at])
             {
                 continue;
             }
-            let clause_start = folded[..at]
+            let after = &folded[at + cue.len()..];
+            let trimmed = after.trim_start();
+            let val_start = at + cue.len() + (after.len() - trimmed.len());
+            let negated = is_negated_before(folded, at);
+            if let Some((inner, tail)) = super::language::quoted(trimmed) {
+                let span_end = folded.len() - tail.len();
+                let span = (at, span_end);
+                let thread_id = exact_thread_id(inner, threads);
+                claimed.push(span);
+                if thread_id.is_some() || !negated {
+                    refs.push(ExistingRef { span, thread_id, negated });
+                }
+            } else {
+                let clause_end = trimmed
+                    .char_indices()
+                    .find(|(i, c)| {
+                        matches!(c, ',' | ';' | '\n' | '!' | '?')
+                            || *c == '.'
+                                && trimmed[i + 1..]
+                                    .chars()
+                                    .next()
+                                    .is_none_or(char::is_whitespace)
+                    })
+                    .map(|(i, _)| i)
+                    .unwrap_or(trimmed.len());
+                let raw = trimmed[..clause_end].trim_end();
+                if raw.is_empty() {
+                    continue;
+                }
+                let matched = match_existing_unquoted_after_cue(raw, threads);
+                let span_end = val_start + matched.as_ref().map_or(raw.len(), |(_, len)| *len);
+                let span = (at, span_end);
+                claimed.push(span);
+                let thread_id = matched.map(|(id, _)| id);
+                if thread_id.is_some() || !negated {
+                    refs.push(ExistingRef { span, thread_id, negated });
+                }
+            }
+        }
+    }
+
+    // Pattern 2c: "(thread|conversation|chat|room) “<TITLE>”" or "in (thread|conversation|chat|room) <Title>"
+    for noun in ["thread", "conversation", "chat", "room"] {
+        for (noun_at, found) in folded.match_indices(noun) {
+            let noun_end = noun_at + found.len();
+            if overlaps_any((noun_at, noun_end), &claimed)
+                || folded[..noun_at].chars().next_back().is_some_and(char::is_alphanumeric)
+                || folded[noun_end..].chars().next().is_some_and(char::is_alphanumeric)
+                || is_new_thread_noun_prefix(&folded[..noun_at])
+            {
+                continue;
+            }
+            let after = &folded[noun_end..];
+            let trimmed = after.trim_start_matches([' ', '\t']);
+            if trimmed.starts_with("called ")
+                || trimmed.starts_with("named ")
+                || trimmed.starts_with("titled ")
+            {
+                continue;
+            }
+            let val_start = noun_end + (after.len() - trimmed.len());
+            if let Some((inner, tail)) = super::language::quoted(trimmed) {
+                let span_end = folded.len() - tail.len();
+                let span = (noun_at, span_end);
+                let negated = is_negated_before(folded, noun_at);
+                let thread_id = exact_thread_id(inner, threads);
+                claimed.push(span);
+                if thread_id.is_some() || !negated {
+                    refs.push(ExistingRef { span, thread_id, negated });
+                }
+                continue;
+            }
+            if has_destination_cue_before_noun(&folded[..noun_at]) {
+                let clause_end = trimmed
+                    .char_indices()
+                    .find(|(i, c)| {
+                        matches!(c, ',' | ';' | '\n' | '!' | '?')
+                            || *c == '.'
+                                && trimmed[i + 1..]
+                                    .chars()
+                                    .next()
+                                    .is_none_or(char::is_whitespace)
+                    })
+                    .map(|(i, _)| i)
+                    .unwrap_or(trimmed.len());
+                let raw = trimmed[..clause_end].trim_end();
+                if raw.is_empty() {
+                    continue;
+                }
+                if let Some((id, matched_len)) = match_existing_unquoted_after_cue(raw, threads) {
+                    let span = (noun_at, val_start + matched_len);
+                    let negated = is_negated_before(folded, noun_at);
+                    claimed.push(span);
+                    refs.push(ExistingRef { span, thread_id: Some(id), negated });
+                    continue;
+                }
+                let first_word = raw
+                    .split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-')
+                    .next()
+                    .unwrap_or_default();
+                if !first_word.is_empty() && !UNQUOTED_AFTER_NOUN_STOPS.contains(&first_word) {
+                    // Check for a capitalized title word immediately after the noun in original case
+                    // (e.g. "in thread Missing in apex-deck").
+                    let clean_lower = clean.to_ascii_lowercase();
+                    let has_capitalized_after_noun = clean_lower.match_indices(noun).any(|(pos, f)| {
+                        let rest = clean[pos + f.len()..].trim_start_matches([' ', '\t']);
+                        let word = rest
+                            .split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-')
+                            .next()
+                            .unwrap_or_default();
+                        word.eq_ignore_ascii_case(first_word)
+                            && word.chars().next().is_some_and(char::is_uppercase)
+                    });
+                    if has_capitalized_after_noun {
+                        let span = (noun_at, val_start + raw.len());
+                        let negated = is_negated_before(folded, noun_at);
+                        claimed.push(span);
+                        if !negated {
+                            refs.push(ExistingRef { span, thread_id: None, negated: false });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pattern 2a: "[cue/determiner] <TITLE> (thread|conversation|chat|room)"
+    for noun in ["thread", "conversation", "chat", "room"] {
+        for (noun_at, found) in folded.match_indices(noun) {
+            let noun_end = noun_at + found.len();
+            if overlaps_any((noun_at, noun_end), &claimed)
+                || folded[..noun_at].chars().next_back().is_some_and(char::is_alphanumeric)
+                || folded[noun_end..].chars().next().is_some_and(char::is_alphanumeric)
+            {
+                continue;
+            }
+            let clause_start = folded[..noun_at]
                 .rfind(['.', '!', '?', '\n', ',', ';'])
                 .map_or(0, |i| i + 1);
-            let clause = &folded[clause_start..at];
-            let mut word_spans: Vec<(usize, &str)> = Vec::new();
+            let clause = &folded[clause_start..noun_at];
+            let before_trimmed = clause.trim_end();
+            if before_trimmed.is_empty() {
+                continue;
+            }
+
+            // Subcase 2a-quoted: e.g. `in the “Missing” thread`, `in the “Methos” thread`
+            if let Some(close_ch) = before_trimmed
+                .chars()
+                .next_back()
+                .filter(|c| matches!(c, '”' | '’' | '"' | '\'' | '`'))
+            {
+                if let Some(open_rel) = find_matching_open_quote(before_trimmed, close_ch) {
+                    let open_abs = clause_start + open_rel;
+                    let open_ch = before_trimmed[open_rel..].chars().next().unwrap();
+                    let inner = &before_trimmed
+                        [open_rel + open_ch.len_utf8()..before_trimmed.len() - close_ch.len_utf8()];
+                    if !inner.trim().is_empty() && !is_new_thread_noun_prefix(&folded[..open_abs]) {
+                        let span = (open_abs, noun_end);
+                        let negated = is_negated_before(folded, open_abs);
+                        let thread_id = exact_thread_id(inner, threads);
+                        claimed.push(span);
+                        if thread_id.is_some() || !negated {
+                            refs.push(ExistingRef { span, thread_id, negated });
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            // Collect word spans in the clause before `noun_at`.
+            let mut word_spans: Vec<(usize, usize, &str)> = Vec::new();
             let mut word_start: Option<usize> = None;
             for (i, ch) in clause.char_indices() {
                 if ch.is_alphanumeric() || ch == '\'' || ch == '-' || ch == '_' || ch == '#' {
@@ -457,51 +782,162 @@ fn has_unresolved_existing_thread_mention(folded: &str) -> bool {
                 } else if let Some(s) = word_start.take() {
                     let w = clause[s..i].trim_matches(['\'', '-']);
                     if !w.is_empty() {
-                        word_spans.push((clause_start + s, w));
+                        word_spans.push((clause_start + s, clause_start + i, w));
                     }
                 }
             }
             if let Some(s) = word_start {
                 let w = clause[s..].trim_matches(['\'', '-']);
                 if !w.is_empty() {
-                    word_spans.push((clause_start + s, w));
+                    word_spans.push((clause_start + s, clause_start + clause.len(), w));
                 }
             }
-            // Locate the nearest destination cue before the thread noun.
-            let cue_pos = word_spans.iter().rposition(|(_, w)| {
-                matches!(*w, "in" | "into" | "inside" | "use" | "using" | "continue" | "continuing")
-            }).or_else(|| {
-                word_spans.iter().rposition(|(_, w)| *w == "to").filter(|&pos| {
-                    word_spans[..pos].iter().rev().take(4).any(|(_, w)| {
-                        matches!(*w, "add" | "adding" | "move" | "moving" | "append" | "attach" | "back" | "switch" | "switching" | "change" | "changing")
-                    })
+            if word_spans.is_empty() {
+                continue;
+            }
+
+            // Subcase 2a-i: Check known threads ending right at `before_trimmed`,
+            // preceded immediately by a determiner/cue (not an unrelated title word
+            // like "Methos" in "Methos follow-up" or "or" in "Methos or Cedar Work").
+            let mut known_matches: Vec<(&Named, usize)> = Vec::new();
+            for t in threads {
+                let name = fold(&t.name);
+                if name.is_empty() || !before_trimmed.ends_with(&name) {
+                    continue;
+                }
+                let rel_start = before_trimmed.len() - name.len();
+                let match_start = clause_start + rel_start;
+                if before_trimmed[..rel_start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphanumeric)
+                {
+                    continue;
+                }
+                let prev_word = word_spans
+                    .iter()
+                    .rev()
+                    .find(|(_, e, _)| *e <= match_start)
+                    .map(|(_, _, w)| *w);
+                if prev_word.is_none_or(|w| PRE_MATCH_CUES.contains(&w)) {
+                    known_matches.push((t, match_start));
+                }
+            }
+            if let Some(longest_len) = known_matches.iter().map(|(t, _)| t.name.len()).max() {
+                let best = known_matches
+                    .into_iter()
+                    .filter(|(t, _)| t.name.len() == longest_len)
+                    .collect::<Vec<_>>();
+                let match_start = best[0].1;
+                let span = (match_start, noun_end);
+                let negated = is_negated_before(folded, match_start);
+                claimed.push(span);
+                let thread_id = (best.len() == 1).then(|| best[0].0.id.clone());
+                if thread_id.is_some() || !negated {
+                    refs.push(ExistingRef { span, thread_id, negated });
+                }
+                continue;
+            }
+
+            // Subcase 2a-ii: Unmatched explicit destination before noun
+            // (e.g. "in the Missing thread", "in the Methos follow-up thread",
+            // "in the Methos or Cedar Work thread").
+            // If the word immediately before the noun is a generic determiner
+            // ("new thread", "the thread", "existing thread"), there is no title
+            // before this noun.
+            if word_spans
+                .last()
+                .is_some_and(|(_, _, w)| DETERMINERS.contains(w))
+            {
+                continue;
+            }
+            let prev_noun_pos = word_spans
+                .iter()
+                .rposition(|(_, _, w)| matches!(*w, "thread" | "conversation" | "chat" | "room"));
+            let has_prior_dest_cue = prev_noun_pos.is_some_and(|p| {
+                word_spans[..p].iter().any(|(_, _, w)| {
+                    matches!(
+                        *w,
+                        "in" | "into"
+                            | "inside"
+                            | "use"
+                            | "using"
+                            | "reuse"
+                            | "reusing"
+                            | "continue"
+                            | "continuing"
+                            | "to"
+                    )
                 })
             });
+            let seg = match prev_noun_pos {
+                Some(p) => &word_spans[p + 1..],
+                None => &word_spans[..],
+            };
+            let cue_pos = seg
+                .iter()
+                .rposition(|(_, _, w)| {
+                    matches!(
+                        *w,
+                        "in" | "into"
+                            | "inside"
+                            | "use"
+                            | "using"
+                            | "reuse"
+                            | "reusing"
+                            | "continue"
+                            | "continuing"
+                    ) || (has_prior_dest_cue && matches!(*w, "or" | "and"))
+                })
+                .or_else(|| {
+                    seg.iter().rposition(|(_, _, w)| *w == "to").filter(|&pos| {
+                        seg[..pos].iter().rev().take(4).any(|(_, _, w)| {
+                            matches!(
+                                *w,
+                                "add"
+                                    | "adding"
+                                    | "move"
+                                    | "moving"
+                                    | "append"
+                                    | "attach"
+                                    | "back"
+                                    | "switch"
+                                    | "switching"
+                                    | "change"
+                                    | "changing"
+                            )
+                        })
+                    })
+                });
             let Some(cue_pos) = cue_pos else {
                 continue;
             };
-            let after_cue = &word_spans[cue_pos + 1..];
-            if after_cue.is_empty() {
+            let after_cue = &seg[cue_pos + 1..];
+            if after_cue.is_empty()
+                || !matches!(
+                    after_cue[0].2,
+                    "the"
+                        | "that"
+                        | "this"
+                        | "existing"
+                        | "same"
+                        | "other"
+                        | "previous"
+                        | "original"
+                        | "older"
+                        | "our"
+                        | "my"
+                )
+            {
                 continue;
             }
-            // Require a specific determiner ("the", "that", "this", "existing", etc.)
-            // immediately after the cue so general phrases like "in chat" or
-            // "use conversation history" don't count as unresolved named threads.
-            if !matches!(
-                after_cue[0].1,
-                "the" | "that" | "this" | "existing" | "same" | "other" | "previous" | "original" | "older" | "our" | "my"
-            ) {
-                continue;
-            }
-            let first_title_idx = after_cue
-                .iter()
-                .position(|(_, w)| !DETERMINERS.contains(w));
-            let Some(first_title_idx) = first_title_idx else {
+            let Some(first_title_idx) = after_cue.iter().position(|(_, _, w)| !DETERMINERS.contains(w))
+            else {
                 continue;
             };
             let title_words: Vec<&str> = after_cue[first_title_idx..]
                 .iter()
-                .map(|(_, w)| *w)
+                .map(|(_, _, w)| *w)
                 .collect();
             if title_words.is_empty() || title_words.len() > 6 {
                 continue;
@@ -512,14 +948,172 @@ fn has_unresolved_existing_thread_mention(folded: &str) -> bool {
             {
                 continue;
             }
-            let title_offset = after_cue[first_title_idx].0;
-            if is_negated_before(folded, title_offset) {
-                continue;
+            let title_start = after_cue[first_title_idx].0;
+            let span = (title_start, noun_end);
+            let negated = is_negated_before(folded, title_start);
+            claimed.push(span);
+            if !negated {
+                refs.push(ExistingRef { span, thread_id: None, negated: false });
             }
-            return true;
         }
     }
-    false
+
+    // Pattern 2d: Preposition + known thread title without thread noun
+    // (e.g. "add it to bug #4", "in Methos", "not in Methos").
+    for t in threads {
+        let name = fold(&t.name);
+        if name.is_empty() {
+            continue;
+        }
+        for (at, found) in folded.match_indices(&name) {
+            let end = at + found.len();
+            if overlaps_any((at, end), &claimed) {
+                continue;
+            }
+            let before = folded[..at].chars().next_back();
+            let after = folded[end..].chars().next();
+            if before.is_some_and(char::is_alphanumeric)
+                || after.is_some_and(char::is_alphanumeric)
+                || is_new_thread_title_prefix(&folded[..at])
+                || !thread_framed(folded, at, end)
+            {
+                continue;
+            }
+            let negated = is_negated_before(folded, at);
+            refs.push(ExistingRef {
+                span: (at, end),
+                thread_id: Some(t.id.clone()),
+                negated,
+            });
+        }
+    }
+
+    // Span-local subsumption only: a longer span subsumes a shorter overlapping
+    // span of the same polarity (e.g. "Bug #4" subsumes "Bug"), while distinct
+    // non-overlapping references ("Methos" and "Cedar Work") both survive.
+    let mut kept: Vec<ExistingRef> = Vec::with_capacity(refs.len());
+    for (i, r) in refs.iter().enumerate() {
+        let r_len = r.span.1 - r.span.0;
+        let subsumed = refs.iter().enumerate().any(|(j, other)| {
+            i != j
+                && other.negated == r.negated
+                && other.span.0 < r.span.1
+                && r.span.0 < other.span.1
+                && (other.span.1 - other.span.0) > r_len
+        });
+        if !subsumed {
+            kept.push(r.clone());
+        }
+    }
+    kept
+}
+
+/// Complete thread routing analysis: positive target (`Absent`, `Unresolved`,
+/// or `Picked`) plus explicit thread/new-thread exclusions kept separately.
+pub fn thread_intent(text: &str, threads: &[Named]) -> ThreadIntent {
+    let clean = super::language::strip_quoted_speech(text);
+    if clean.trim().is_empty() {
+        return ThreadIntent {
+            target: ThreadTarget::Absent,
+            excluded_threads: vec![],
+            excluded_new_thread: false,
+        };
+    }
+    let folded = fold(&clean);
+
+    let mut positive_new = false;
+    let mut excluded_new_thread = false;
+    for phrase in [
+        "new thread",
+        "new chat",
+        "new conversation",
+        "a thread called",
+        "a thread named",
+        "a thread titled",
+        "new one",
+        "fresh thread",
+        "separate thread",
+    ] {
+        for (at, found) in folded.match_indices(phrase) {
+            let before = folded[..at].chars().next_back();
+            let rest = &folded[at + found.len()..];
+            let after_ok = rest.chars().next().is_none_or(|c| !c.is_alphanumeric())
+                || rest
+                    .strip_prefix('s')
+                    .is_some_and(|after_s| after_s.chars().next().is_none_or(|c| !c.is_alphanumeric()));
+            if before.is_some_and(char::is_alphanumeric) || !after_ok {
+                continue;
+            }
+            if is_negated_before(&folded, at) {
+                excluded_new_thread = true;
+            } else {
+                positive_new = true;
+            }
+        }
+    }
+    let title = new_title(&clean);
+    if title.is_some() {
+        positive_new = true;
+    }
+
+    let existing_refs = extract_existing_thread_refs(&clean, &folded, threads);
+    let mut excluded_threads = Vec::new();
+    let mut positive_existing = Vec::new();
+    let mut has_unresolved_positive = false;
+    for r in existing_refs {
+        if r.negated {
+            if let Some(id) = r.thread_id {
+                if !excluded_threads.contains(&id) {
+                    excluded_threads.push(id);
+                }
+            }
+        } else {
+            match r.thread_id {
+                Some(id) => {
+                    if !positive_existing.contains(&id) {
+                        positive_existing.push(id);
+                    }
+                }
+                None => has_unresolved_positive = true,
+            }
+        }
+    }
+
+    let target = if has_unresolved_positive
+        || (positive_new && excluded_new_thread)
+        || (positive_new && !positive_existing.is_empty())
+        || positive_existing.iter().any(|id| excluded_threads.contains(id))
+    {
+        ThreadTarget::Unresolved
+    } else if positive_new {
+        ThreadTarget::Picked(ThreadPick::New { title })
+    } else if positive_existing.len() == 1 {
+        ThreadTarget::Picked(ThreadPick::Existing(positive_existing[0].clone()))
+    } else if positive_existing.len() > 1 {
+        ThreadTarget::Unresolved
+    } else {
+        ThreadTarget::Absent
+    };
+
+    ThreadIntent {
+        target,
+        excluded_threads,
+        excluded_new_thread,
+    }
+}
+
+/// "new thread", "call it X", an existing thread referenced in a thread role,
+/// or an explicit destination that could not be resolved.
+pub fn thread_target(text: &str, threads: &[Named]) -> ThreadTarget {
+    thread_intent(text, threads).target
+}
+
+/// "new thread", "call it X", or an existing thread referenced in a thread role.
+pub fn thread_pick(text: &str, threads: &[Named]) -> Option<ThreadPick> {
+    match thread_target(text, threads) {
+        ThreadTarget::Picked(pick) => Some(pick),
+        ThreadTarget::Absent | ThreadTarget::Unresolved => None,
+    }
 }
 
 /// The text names this listed thread in a thread role, even beside other
@@ -527,35 +1121,13 @@ fn has_unresolved_existing_thread_mention(folded: &str) -> bool {
 /// two, doesn't count.
 pub fn names_thread(text: &str, threads: &[Named], id: &str) -> bool {
     let clean = super::language::strip_quoted_speech(text);
-    let text = fold(&clean);
-    let Some(title) = threads.iter().find(|t| t.id == id).map(|t| fold(&t.name)) else { return false };
-    thread_phrase_occurs(&text, &title) && !threads.iter().any(|t| {
-        let other = fold(&t.name);
-        t.id != id && thread_phrase_occurs(&text, &other) && phrase_occurs(&other, &title)
-    })
-}
-
-fn match_existing_after_cue(after: &str, threads: &[Named]) -> Option<String> {
-    let trimmed = after.trim_start();
-    if let Some((quoted_name, _)) = super::language::quoted(trimmed) {
-        let want = fold(quoted_name.trim());
-        let found = threads.iter().filter(|t| fold(&t.name) == want).collect::<Vec<_>>();
-        return (found.len() == 1).then(|| found[0].id.clone());
+    if clean.trim().is_empty() {
+        return false;
     }
-    let folded = fold(trimmed);
-    let found = threads
-        .iter()
-        .filter(|t| {
-            let name = fold(&t.name);
-            !name.is_empty()
-                && folded
-                    .strip_prefix(&name)
-                    .is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_alphanumeric()))
-        })
-        .collect::<Vec<_>>();
-    let longest = found.iter().map(|t| t.name.len()).max()?;
-    let best = found.iter().filter(|t| t.name.len() == longest).collect::<Vec<_>>();
-    (best.len() == 1).then(|| best[0].id.clone())
+    let folded = fold(&clean);
+    extract_existing_thread_refs(&clean, &folded, threads)
+        .into_iter()
+        .any(|r| !r.negated && r.thread_id.as_deref() == Some(id))
 }
 
 fn is_existing_thread_prefix(before: &str) -> bool {
@@ -593,8 +1165,8 @@ fn find_title_cue(text: &str, existing_only: Option<bool>) -> Option<&str> {
     // ASCII lowercasing keeps byte offsets, so the title is cut from the text as typed.
     let lower = text.to_ascii_lowercase();
     let mut matches = Vec::new();
-    for cue in ["call it ", "name it ", "title it ", "called ", "named ", "titled "] {
-        let always_new = matches!(cue, "call it " | "name it " | "title it ");
+    for cue in TITLE_CUES {
+        let always_new = matches!(*cue, "call it " | "name it " | "title it ");
         for (at, _) in lower.match_indices(cue) {
             if lower[..at].ends_with(|c: char| c.is_alphanumeric()) {
                 continue;
@@ -614,6 +1186,133 @@ fn find_title_cue(text: &str, existing_only: Option<bool>) -> Option<&str> {
         .map(|(at, len)| &text[at + len..])
 }
 
+fn title_value_spans(text: &str, projects: &[Named], quoted_only: bool) -> Vec<(usize, usize)> {
+    // ASCII lowercasing preserves UTF-8 byte offsets 1:1.
+    let lower = text.to_ascii_lowercase();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for cue in TITLE_CUES.iter().chain(RENAME_CUES.iter()) {
+        for (at, _) in lower.match_indices(cue) {
+            if lower[..at].ends_with(|c: char| c.is_alphanumeric()) {
+                continue;
+            }
+            let val_start = at + cue.len();
+            let rest = &text[val_start..];
+            let trimmed = rest.trim_start();
+            let start = val_start + (rest.len() - trimmed.len());
+            if let Some((_, tail)) = super::language::quoted(trimmed) {
+                let end = text.len() - tail.len();
+                if start < end && text.is_char_boundary(start) && text.is_char_boundary(end) {
+                    spans.push((start, end));
+                }
+                continue;
+            }
+            if quoted_only {
+                continue;
+            }
+            let clause_end = trimmed
+                .char_indices()
+                .find(|(i, c)| {
+                    matches!(c, ',' | ';' | '\n' | '!' | '?')
+                        || *c == '.'
+                            && trimmed[i + 1..]
+                                .chars()
+                                .next()
+                                .is_none_or(char::is_whitespace)
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(trimmed.len());
+            let mut end_rel = trimmed[..clause_end].trim_end().len();
+            let lower_raw = trimmed[..end_rel].to_ascii_lowercase();
+            for stop in [
+                " and ",
+                " with ",
+                " for ",
+                " then ",
+                " in /",
+                " in ~/",
+                " under /",
+                " at /",
+            ] {
+                if let Some(cut) = lower_raw.find(stop) {
+                    end_rel = end_rel.min(cut);
+                }
+            }
+            if !projects.is_empty() {
+                let candidate = &trimmed[..end_rel];
+                for (pos, ch) in candidate.char_indices() {
+                    if ch != ' ' {
+                        continue;
+                    }
+                    let tail = fold(&candidate[pos..]);
+                    let matches_project = projects.iter().any(|p| {
+                        let name = fold(p.name.trim());
+                        !name.is_empty()
+                            && (tail == format!(" in {name}")
+                                || tail == format!(" for {name}")
+                                || tail == format!(" under {name}"))
+                    });
+                    if matches_project {
+                        end_rel = pos;
+                        break;
+                    }
+                }
+            }
+            let end_rel = trimmed[..end_rel].trim_end().len();
+            let end = start + end_rel;
+            if start < end && text.is_char_boundary(start) && text.is_char_boundary(end) {
+                spans.push((start, end));
+            }
+        }
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (s, e) in spans {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    merged
+}
+
+fn replace_spans_with_space(text: &str, spans: &[(usize, usize)]) -> String {
+    if spans.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for &(s, e) in spans {
+        if s > cursor {
+            out.push_str(&text[cursor..s]);
+        }
+        if !out.ends_with(char::is_whitespace) {
+            out.push(' ');
+        }
+        cursor = e;
+    }
+    if cursor < text.len() {
+        out.push_str(&text[cursor..]);
+    }
+    out
+}
+
+/// Strip quoted titles after title/rename cues while preserving UTF-8 boundaries.
+pub(in crate::personal_handoff) fn strip_quoted_title_spans(text: &str) -> String {
+    let spans = title_value_spans(text, &[], true);
+    replace_spans_with_space(text, &spans)
+}
+
+/// Strip all quoted and unquoted titles after title/rename cues in a single
+/// UTF-8-safe pass, keeping trailing `in/for/under <project>` scope intact.
+pub(in crate::personal_handoff) fn strip_title_spans(text: &str, projects: &[Named]) -> String {
+    let stripped = super::language::strip_quoted_speech(text);
+    let spans = title_value_spans(&stripped, projects, false);
+    replace_spans_with_space(&stripped, &spans)
+}
+
 /// The title after "call it", "called", "named" or "titled" for a new thread,
 /// kept as typed. Ignores references to an existing thread ("the existing
 /// conversation called X").
@@ -623,14 +1322,6 @@ pub fn new_title(text: &str) -> Option<String> {
 
 pub(super) fn title_after_cue(text: &str) -> Option<&str> {
     find_title_cue(text, Some(false))
-}
-
-fn existing_title_after_cue(text: &str) -> Option<&str> {
-    find_title_cue(text, Some(true))
-}
-
-pub(super) fn any_title_after_cue(text: &str) -> Option<&str> {
-    find_title_cue(text, None)
 }
 
 /// `new_title`, with a trailing " in <project>", " for <project>" or
@@ -709,6 +1400,8 @@ fn tidy_title(raw: &str) -> Option<String> {
 }
 
 /// "in apex-deck", "for hem", "on tiles": a project the human named.
+/// Ignores negated scopes ("not in hem", "instead of hem") and explicit
+/// thread-noun phrases ("in hem thread").
 pub fn project_pick(text: &str, projects: &[Named]) -> Option<String> {
     let folded = fold(text);
     let found = projects.iter().filter(|p| {
@@ -721,14 +1414,33 @@ pub fn project_pick(text: &str, projects: &[Named]) -> Option<String> {
                 if !folded[..offset].chars().next_back().is_none_or(|c| c.is_whitespace() || matches!(c, '(' | ',' | ';' | ':')) {
                     return false;
                 }
-                let scope = folded[offset + cue.len()..].trim_start();
-                if let Some((quoted, _)) = super::language::quoted(scope) {
-                    return quoted.trim() == name;
+                let val_offset = offset + cue.len();
+                if is_negated_before(&folded, val_offset) {
+                    return false;
                 }
-                scope.strip_prefix(&name).is_some_and(|tail| {
-                    tail.is_empty() || tail.starts_with(char::is_whitespace)
-                        || tail.starts_with([',', ':', ';', '!', '?', ')', '/', '\\'])
-                        || tail.strip_prefix('.').is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+                let scope = folded[val_offset..].trim_start();
+                let tail = if let Some((quoted, rest)) = super::language::quoted(scope) {
+                    if quoted.trim() != name {
+                        return false;
+                    }
+                    rest
+                } else if let Some(rest) = scope.strip_prefix(&name) {
+                    let ok = rest.is_empty()
+                        || rest.starts_with(char::is_whitespace)
+                        || rest.starts_with([',', ':', ';', '!', '?', ')', '/', '\\'])
+                        || rest.strip_prefix('.').is_some_and(|r| r.is_empty() || r.starts_with(char::is_whitespace));
+                    if !ok {
+                        return false;
+                    }
+                    rest
+                } else {
+                    return false;
+                };
+                let next_word = tail.trim_start();
+                !["thread", "conversation", "chat", "room"].iter().any(|noun| {
+                    next_word
+                        .strip_prefix(noun)
+                        .is_some_and(|r| r.chars().next().is_none_or(|c| !c.is_alphanumeric()))
                 })
             })
         })
@@ -762,16 +1474,20 @@ fn phrase_occurs(text: &str, phrase: &str) -> bool {
     })
 }
 
-pub(in crate::personal_handoff) fn thread_framed(text: &str, mut at: usize, mut end: usize) -> bool {
+/// True only when the span is explicitly framed by a thread noun
+/// ("<name> thread", "thread <name>", "thread called <name>"), never by a bare
+/// location preposition like "in hem".
+fn explicitly_thread_framed(text: &str, mut at: usize, mut end: usize) -> bool {
     let before_char = text[..at].chars().next_back();
     let after_char = text[end..].chars().next();
-    let wrapped = match (before_char, after_char) {
+    let wrapped = matches!(
+        (before_char, after_char),
         (Some('"'), Some('"'))
-        | (Some('\''), Some('\''))
-        | (Some('`'), Some('`'))
-        | (Some('“'), Some('”')) => true,
-        _ => false,
-    };
+            | (Some('\''), Some('\''))
+            | (Some('`'), Some('`'))
+            | (Some('“'), Some('”'))
+            | (Some('‘'), Some('’'))
+    );
     if wrapped {
         at -= before_char.unwrap().len_utf8();
         end += after_char.unwrap().len_utf8();
@@ -782,6 +1498,56 @@ pub(in crate::personal_handoff) fn thread_framed(text: &str, mut at: usize, mut 
             .strip_prefix(noun)
             .is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_alphanumeric()))
     }) {
+        return true;
+    }
+    let before = text[..at].trim_end();
+    let clause = before
+        .rsplit(['.', ';', '!', '?', '\n', ','])
+        .next()
+        .unwrap_or(before);
+    let mut words: Vec<&str> = clause
+        .split_whitespace()
+        .map(|w| w.trim_matches(['(', ')', ':']))
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words
+        .last()
+        .is_some_and(|w| matches!(*w, "called" | "named" | "titled"))
+    {
+        words.pop();
+    }
+    while words.last().is_some_and(|w| {
+        matches!(
+            *w,
+            "the" | "existing" | "that" | "this" | "same" | "our" | "my" | "other" | "previous" | "original" | "older"
+        )
+    }) {
+        words.pop();
+    }
+    words
+        .last()
+        .is_some_and(|w| matches!(*w, "thread" | "conversation" | "chat" | "room"))
+}
+
+pub(in crate::personal_handoff) fn thread_framed(text: &str, mut at: usize, mut end: usize) -> bool {
+    let before_char = text[..at].chars().next_back();
+    let after_char = text[end..].chars().next();
+    let wrapped = matches!(
+        (before_char, after_char),
+        (Some('"'), Some('"'))
+            | (Some('\''), Some('\''))
+            | (Some('`'), Some('`'))
+            | (Some('“'), Some('”'))
+            | (Some('‘'), Some('’'))
+    );
+    if wrapped {
+        at -= before_char.unwrap().len_utf8();
+        end += after_char.unwrap().len_utf8();
+    }
+    if is_new_thread_title_prefix(&text[..at]) {
+        return false;
+    }
+    if explicitly_thread_framed(text, at, end) {
         return true;
     }
     let before = text[..at].trim_end();
@@ -827,48 +1593,133 @@ pub(in crate::personal_handoff) fn thread_framed(text: &str, mut at: usize, mut 
     false
 }
 
+/// True when `negator` + the words before a location preposition (`in`/`into`/
+/// `under`/`on`/`at`) form a self-contained access/mode restriction like
+/// "without editing in ...", "no file changes in ...", "without a separate copy
+/// in ...", or "do not edit in ...", so the destination after the preposition
+/// stays positive instead of being excluded.
+fn is_access_restriction_before_location(negator: &str, between: &[&str]) -> bool {
+    let Some(prep_idx) = between
+        .iter()
+        .position(|w| matches!(*w, "in" | "into" | "inside" | "under" | "on" | "at"))
+    else {
+        return false;
+    };
+    if prep_idx == 0 {
+        return false;
+    }
+    let action = &between[..prep_idx];
+    const CORE_ACCESS: &[&str] = &[
+        "edit",
+        "editing",
+        "edits",
+        "modify",
+        "modifying",
+        "modifications",
+        "write",
+        "writing",
+        "writes",
+        "change",
+        "changing",
+        "changes",
+        "touch",
+        "touching",
+        "tools",
+    ];
+    let has_separate_copy = action.windows(2).any(|w| w == ["separate", "copy"]);
+    let has_core = has_separate_copy || action.iter().any(|w| CORE_ACCESS.contains(w));
+    if !has_core {
+        return false;
+    }
+    match negator {
+        "no" => action.iter().all(|w| {
+            CORE_ACCESS.contains(w)
+                || matches!(
+                    *w,
+                    "file" | "files" | "code" | "source" | "repo" | "separate" | "copy" | "local" | "any"
+                )
+        }),
+        "without" => action.iter().all(|w| {
+            CORE_ACCESS.contains(w)
+                || matches!(
+                    *w,
+                    "using"
+                        | "making"
+                        | "doing"
+                        | "having"
+                        | "creating"
+                        | "any"
+                        | "a"
+                        | "an"
+                        | "the"
+                        | "file"
+                        | "files"
+                        | "code"
+                        | "source"
+                        | "repo"
+                        | "anything"
+                        | "it"
+                        | "them"
+                        | "separate"
+                        | "copy"
+                )
+        }),
+        "not" | "don't" | "dont" | "never" | "cannot" | "can't" | "cant" | "won't" | "wont"
+        | "shouldn't" | "shouldnt" | "wouldn't" | "wouldnt" => action.iter().all(|w| {
+            CORE_ACCESS.contains(w)
+                || matches!(
+                    *w,
+                    "want"
+                        | "wanting"
+                        | "need"
+                        | "needing"
+                        | "use"
+                        | "using"
+                        | "make"
+                        | "making"
+                        | "do"
+                        | "doing"
+                        | "allow"
+                        | "allowing"
+                        | "create"
+                        | "creating"
+                        | "any"
+                        | "a"
+                        | "an"
+                        | "the"
+                        | "file"
+                        | "files"
+                        | "code"
+                        | "source"
+                        | "repo"
+                        | "anything"
+                        | "it"
+                        | "them"
+                        | "separate"
+                        | "copy"
+                )
+        }),
+        _ => false,
+    }
+}
+
 pub(in crate::personal_handoff) fn is_negated_before(text: &str, at: usize) -> bool {
     const SINGLE_NEGATORS: &[&str] = &[
         "not", "no", "never", "without", "avoid", "avoiding", "skip", "skipping",
         "don't", "dont", "cannot", "can't", "cant", "doesn't", "doesnt",
-        "won't", "wont", "shouldn't", "shouldnt", "wouldn't", "wouldnt", "except",
+        "won't", "wont", "shouldn't", "shouldnt", "wouldn't", "wouldnt",
+        "except", "excluding", "exclude", "besides",
     ];
-    // Words that can bridge a noun-phrase determiner ("no") to its target.
-    const NO_BRIDGE: &[&str] = &[
-        "a", "an", "the", "this", "that", "these", "those", "any", "another", "other",
-        "my", "our", "your", "its", "same", "existing", "previous", "original", "older",
-        "new", "fresh", "separate", "own", "more", "extra", "second", "additional",
-        "thread", "conversation", "chat", "room", "one", "called", "named", "titled",
-        "agent", "agents", "worker", "workers", "assistant", "assistants", "reviewer",
-        "project", "repo", "repository", "workspace", "folder",
+    const DIRECT_OBJECT_NEGATORS: &[&str] = &[
+        "avoid", "avoiding", "skip", "skipping", "exclude", "excluding",
     ];
-    // Words that can bridge a clause/verb/contrast negator ("not", "don't",
-    // "without", "instead of", "rather than") to a negated thread/worker/project.
-    // Unrelated action/object words ("editing", "changes", "files", "copy") are
-    // intentionally excluded so "without editing in the Methos thread" scopes
-    // negation to "editing" rather than dropping the destination.
-    const NEGATION_BRIDGE: &[&str] = &[
-        "a", "an", "the", "this", "that", "these", "those", "any", "another", "other",
-        "my", "our", "your", "its", "same", "existing", "previous", "original", "older",
-        "new", "fresh", "separate", "own", "more", "extra", "second", "additional",
-        "thread", "conversation", "chat", "room", "one", "called", "named", "titled",
-        "agent", "agents", "worker", "workers", "assistant", "assistants", "reviewer",
-        "project", "repo", "repository", "workspace", "folder",
-        "in", "into", "inside", "on", "to", "for", "with", "by", "of", "at", "under",
-        "it", "them", "work", "job", "task", "request",
-        "be", "just", "only", "even", "actually", "still", "again", "back", "over", "out", "up",
-        "use", "using", "want", "wanting", "need", "needing",
-        "put", "putting", "place", "placing", "add", "adding", "include", "including",
-        "move", "moving", "send", "sending", "run", "running", "do", "doing",
-        "start", "starting", "open", "opening", "create", "creating", "make", "making",
-        "launch", "launching", "spin", "spinning", "continue", "continuing",
-        "keep", "keeping", "stay", "staying", "go", "going",
-        "switch", "switching", "pick", "picking", "choose", "choosing", "try", "trying",
-        "have", "having", "ask", "asking", "assign", "assigning", "reassign", "reassigning",
-        "give", "giving", "hand", "handing", "pass", "passing",
-        "delegate", "delegating", "route", "routing", "let", "letting", "tell", "telling",
-        "get", "getting", "call", "calling", "name", "naming", "title", "titling",
+    const NO_IMPERATIVE_FOLLOW: &[&str] = &[
+        "put", "use", "have", "ask", "send", "move", "add", "start", "create", "open",
+        "run", "call", "name", "rename", "switch", "keep", "do", "make", "let", "give", "hand",
     ];
+    if at > text.len() || !text.is_char_boundary(at) {
+        return false;
+    }
     let clause = text[..at]
         .rsplit(['.', '!', '?', '\n', ',', ';'])
         .next()
@@ -878,60 +1729,77 @@ pub(in crate::personal_handoff) fn is_negated_before(text: &str, at: usize) -> b
         .split(|c: char| !c.is_alphanumeric() && c != '\'')
         .filter(|w| !w.is_empty())
         .collect::<Vec<_>>();
-    for idx in 0..words.len() {
-        if idx + 1 < words.len()
-            && matches!((words[idx], words[idx + 1]), ("instead", "of") | ("rather", "than"))
+    // A positive contrast ("not in hem but in slice") starts a fresh polarity scope.
+    let sub_start = words
+        .iter()
+        .rposition(|w| matches!(*w, "but" | "however"))
+        .map_or(0, |i| i + 1);
+    let sub = &words[sub_start..];
+    for idx in 0..sub.len() {
+        if idx + 1 < sub.len()
+            && matches!(
+                (sub[idx], sub[idx + 1]),
+                ("instead", "of") | ("rather", "than") | ("other", "than") | ("outside", "of")
+            )
         {
-            let between = &words[idx + 2..];
-            if between.len() <= 8 && between.iter().all(|w| NEGATION_BRIDGE.contains(w)) {
+            let between = &sub[idx + 2..];
+            if between.len() <= 10 {
                 return true;
             }
         }
-        let w = words[idx];
-        if SINGLE_NEGATORS.contains(&w) {
-            let between = &words[idx + 1..];
-            if w == "no" {
-                if between.len() <= 6 && between.iter().all(|b| NO_BRIDGE.contains(b)) {
-                    return true;
+        let w = sub[idx];
+        if !SINGLE_NEGATORS.contains(&w) {
+            continue;
+        }
+        // Ignore 3rd-person / modal negators inside a subordinate bug description
+        // ("fix why it doesn't load in apex-deck").
+        if matches!(w, "doesn't" | "doesnt" | "won't" | "wont" | "can't" | "cant" | "cannot")
+            && sub[idx.saturating_sub(3)..idx].iter().any(|p| {
+                matches!(*p, "why" | "if" | "when" | "where" | "which" | "because" | "since" | "that")
+            })
+        {
+            continue;
+        }
+        let between = &sub[idx + 1..];
+        if between.len() > 10 {
+            continue;
+        }
+        if is_access_restriction_before_location(w, between) {
+            continue;
+        }
+        // "No use Opussy" / "No call it QA" (missing comma after rejecting prior offer).
+        if w == "no"
+            && between
+                .first()
+                .is_some_and(|first| NO_IMPERATIVE_FOLLOW.contains(first))
+        {
+            continue;
+        }
+        // Direct-object exclusions ("skip the flaky test in apex-deck") only exclude
+        // their own object, not a location after a separate task noun phrase.
+        if DIRECT_OBJECT_NEGATORS.contains(&w) {
+            if let Some(prep_idx) = between
+                .iter()
+                .position(|b| matches!(*b, "in" | "into" | "inside" | "under" | "on" | "at"))
+            {
+                let before_prep = &between[..prep_idx];
+                if !before_prep.is_empty()
+                    && !before_prep.iter().all(|b| {
+                        matches!(
+                            *b,
+                            "it" | "this" | "that" | "them" | "work" | "job" | "task"
+                                | "using" | "posting" | "putting" | "adding" | "running"
+                                | "starting" | "working" | "continuing" | "replying"
+                        )
+                    })
+                {
+                    continue;
                 }
-            } else if between.len() <= 8 && between.iter().all(|b| NEGATION_BRIDGE.contains(b)) {
-                return true;
             }
         }
+        return true;
     }
     false
-}
-
-fn unnegated_phrase(text: &str, phrase: &str) -> bool {
-    if phrase.is_empty() {
-        return false;
-    }
-    text.match_indices(phrase).any(|(at, found)| {
-        let before = text[..at].chars().next_back();
-        let rest = &text[at + found.len()..];
-        let after_ok = rest.chars().next().is_none_or(|c| !c.is_alphanumeric())
-            || rest
-                .strip_prefix('s')
-                .is_some_and(|after_s| after_s.chars().next().is_none_or(|c| !c.is_alphanumeric()));
-        before.is_none_or(|c| !c.is_alphanumeric())
-            && after_ok
-            && !is_negated_before(text, at)
-    })
-}
-
-fn thread_phrase_occurs(text: &str, phrase: &str) -> bool {
-    if phrase.is_empty() {
-        return false;
-    }
-    text.match_indices(phrase).any(|(at, found)| {
-        let end = at + found.len();
-        let before = text[..at].chars().next_back();
-        let after = text[end..].chars().next();
-        before.is_none_or(|c| !c.is_alphanumeric())
-            && after.is_none_or(|c| !c.is_alphanumeric())
-            && thread_framed(text, at, end)
-            && !is_negated_before(text, at)
-    })
 }
 
 #[cfg(test)]
@@ -1171,5 +2039,103 @@ mod tests {
         assert_eq!(negated_workers("Yes, call it QA, skip Methos.", &a), ["mythos"]);
         assert!(negated_workers("Have Methos review it, not in the Methos thread.", &a).is_empty());
         assert!(negated_workers("Don't add it to the Methos thread.", &a).is_empty());
+
+        // General negation without brittle verb allowlists, separate exclusions,
+        // quoted destinations, ambiguous multi-thread mentions, and partial names.
+        let threads = vec![
+            Named { id: "tm".into(), name: "Methos".into() },
+            Named { id: "tc".into(), name: "Cedar Work".into() },
+            Named { id: "tp".into(), name: "Prior review".into() },
+        ];
+        assert_eq!(
+            thread_intent("Have Opussy review the avatar in apex-deck, but don't reuse the Methos thread.", &threads),
+            ThreadIntent {
+                target: ThreadTarget::Absent,
+                excluded_threads: vec!["tm".into()],
+                excluded_new_thread: false,
+            }
+        );
+        assert_eq!(
+            thread_intent("Have Opussy review the avatar in apex-deck, but don't post it in the Methos thread.", &threads),
+            ThreadIntent {
+                target: ThreadTarget::Absent,
+                excluded_threads: vec!["tm".into()],
+                excluded_new_thread: false,
+            }
+        );
+        assert_eq!(
+            thread_intent("Have Opussy review the avatar in apex-deck, not in the Methos thread.", &threads),
+            ThreadIntent {
+                target: ThreadTarget::Absent,
+                excluded_threads: vec!["tm".into()],
+                excluded_new_thread: false,
+            }
+        );
+        assert_eq!(
+            thread_intent("Have Methos review the avatar in the Methos thread in apex-deck. No need for a new thread.", &threads),
+            ThreadIntent {
+                target: ThreadTarget::Picked(ThreadPick::Existing("tm".into())),
+                excluded_threads: vec![],
+                excluded_new_thread: true,
+            }
+        );
+        assert_eq!(
+            thread_intent("Have Methos review the avatar in the Methos thread in apex-deck instead of creating a brand new thread.", &threads),
+            ThreadIntent {
+                target: ThreadTarget::Picked(ThreadPick::Existing("tm".into())),
+                excluded_threads: vec![],
+                excluded_new_thread: true,
+            }
+        );
+        assert_eq!(
+            thread_target("Have Methos review the avatar in the “Missing” thread in apex-deck.", &threads),
+            ThreadTarget::Unresolved,
+        );
+        assert_eq!(
+            thread_target("Have Methos review the avatar in thread “Missing” in apex-deck.", &threads),
+            ThreadTarget::Unresolved,
+        );
+        assert_eq!(
+            thread_target("Have Methos review the avatar in the existing thread called “Missing” in apex-deck.", &threads),
+            ThreadTarget::Unresolved,
+        );
+        assert_eq!(
+            thread_target("Have Opussy review the avatar without editing in the “Methos” thread in apex-deck.", &threads),
+            ThreadTarget::Picked(ThreadPick::Existing("tm".into())),
+        );
+        assert_eq!(
+            thread_target("Have Opussy review the avatar in the Methos thread or the Cedar Work thread in apex-deck.", &threads),
+            ThreadTarget::Unresolved,
+        );
+        assert_eq!(
+            thread_target("Have Opussy review the avatar in the Methos or Cedar Work thread in apex-deck.", &threads),
+            ThreadTarget::Unresolved,
+        );
+        assert_eq!(
+            thread_target("Have Opussy review the avatar in the Methos follow-up thread in apex-deck.", &threads),
+            ThreadTarget::Unresolved,
+        );
+        assert_eq!(
+            thread_target("Have Opussy review the avatar in the Prior review thread in apex-deck.", &threads),
+            ThreadTarget::Picked(ThreadPick::Existing("tp".into())),
+        );
+        assert_eq!(negated_threads("Don't reuse the Methos thread.", &threads), ["tm"]);
+
+        // Negated project exclusion, rename stripping, and multibyte UTF-8 title spans.
+        let projects = vec![
+            Named { id: "w1".into(), name: "slice".into() },
+            Named { id: "w2".into(), name: "hem".into() },
+        ];
+        assert_eq!(project_pick("Yes, but not in hem, call it QA.", &projects), None);
+        assert_eq!(negated_projects("Yes, but not in hem, call it QA.", &projects), ["w2"]);
+        assert_eq!(project_pick("Have Opussy review it without editing in hem.", &projects).as_deref(), Some("w2"));
+        assert!(negated_projects("Have Opussy review it without editing in hem.", &projects).is_empty());
+        assert_eq!(new_title("Yes, don't call it 日本語, call it QA."), Some("QA".into()));
+        let stripped_utf8 = strip_title_spans("Yes, don't call it 日本語, call it QA.", &projects);
+        assert!(!stripped_utf8.contains("日本語") && !stripped_utf8.contains("QA"), "{stripped_utf8}");
+        let stripped_rename = strip_title_spans("Should I rename the thread to hem?", &projects);
+        assert_eq!(project_pick(&stripped_rename, &projects), None, "{stripped_rename}");
+        let stripped_rename_with_proj = strip_title_spans("Should I rename the thread to QA in hem?", &projects);
+        assert_eq!(project_pick(&stripped_rename_with_proj, &projects).as_deref(), Some("w2"), "{stripped_rename_with_proj}");
     }
 }

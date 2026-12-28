@@ -123,12 +123,21 @@ impl PendingHandoff {
     }
 }
 
+pub(super) struct HumanExclusions<'a> {
+    pub(super) threads: &'a [String],
+    pub(super) new_thread: bool,
+    pub(super) workers: &'a [String],
+    pub(super) projects: &'a [String],
+    pub(super) unresolved_thread: bool,
+}
+
 impl Interpretation {
     pub(super) fn apply(
         self,
         choices: &Choices,
         mut draft: PendingHandoff,
         target: &Target,
+        exclusions: &HumanExclusions<'_>,
     ) -> Option<PendingHandoff> {
         let mut change = self.change;
         if let Some((id, prior)) = self.reference {
@@ -147,6 +156,27 @@ impl Interpretation {
             {
                 return None;
             }
+        }
+        if change
+            .workspace_id
+            .as_ref()
+            .is_some_and(|id| exclusions.projects.contains(id))
+            || change
+                .thread_id
+                .as_ref()
+                .is_some_and(|id| exclusions.threads.contains(id))
+            || (change.new_thread == Some(true) && exclusions.new_thread)
+            || change
+                .workers
+                .as_ref()
+                .is_some_and(|ws| ws.iter().any(|id| exclusions.workers.contains(id)))
+        {
+            return None;
+        }
+        if exclusions.unresolved_thread {
+            change.thread_id = None;
+            change.new_thread = None;
+            change.new_thread_title = None;
         }
         if *target == Target::Unclear {
             change.workspace_id = None;

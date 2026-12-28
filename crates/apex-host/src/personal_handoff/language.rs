@@ -85,7 +85,26 @@ fn ends_with_name_or_scope_cue(before: &str) -> bool {
             .iter()
             .rev()
             .take(4)
-            .any(|w| matches!(w.as_str(), "add" | "adding" | "move" | "moving" | "append" | "attach" | "back"));
+            .any(|w| {
+                matches!(
+                    w.as_str(),
+                    "add"
+                        | "adding"
+                        | "move"
+                        | "moving"
+                        | "append"
+                        | "attach"
+                        | "back"
+                        | "rename"
+                        | "renaming"
+                        | "retitle"
+                        | "retitling"
+                        | "change"
+                        | "changing"
+                        | "switch"
+                        | "switching"
+                )
+            });
     }
     words.len() >= 2
         && last == "it"
@@ -93,6 +112,40 @@ fn ends_with_name_or_scope_cue(before: &str) -> bool {
             words[words.len() - 2].as_str(),
             "call" | "name" | "title"
         )
+}
+
+fn starts_with_role_noun(after: &str) -> bool {
+    let first = after
+        .trim_start()
+        .split(|c: char| !c.is_alphanumeric())
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(
+        first.as_str(),
+        "thread"
+            | "conversation"
+            | "chat"
+            | "room"
+            | "project"
+            | "repo"
+            | "repository"
+            | "workspace"
+            | "folder"
+    )
+}
+
+fn ends_with_speech_verb(before: &str) -> bool {
+    let last = before
+        .trim_end()
+        .rsplit(|c: char| !c.is_alphanumeric())
+        .find(|w| !w.is_empty())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(
+        last.as_str(),
+        "said" | "says" | "wrote" | "writes" | "asked" | "asks" | "replied" | "replies" | "told" | "quoted"
+    )
 }
 
 /// Drop markdown blockquotes and inline quoted speech that isn't supplying a
@@ -116,10 +169,10 @@ pub(super) fn strip_quoted_speech(text: &str) -> String {
         };
         if let Some(end_ch) = quote_end {
             let after_open = &rest[ch.len_utf8()..];
-            let close = if end_ch == '\'' {
+            let close = if matches!(end_ch, '\'' | '’') {
                 after_open.char_indices().find_map(|(i, c)| {
-                    (c == '\''
-                        && after_open[i + 1..]
+                    (c == end_ch
+                        && after_open[i + c.len_utf8()..]
                             .chars()
                             .next()
                             .is_none_or(|n| !n.is_alphanumeric()))
@@ -132,6 +185,7 @@ pub(super) fn strip_quoted_speech(text: &str) -> String {
                 let inner = &after_open[..end_at];
                 let full_len = ch.len_utf8() + end_at + end_ch.len_utf8();
                 let keep = ends_with_name_or_scope_cue(&out)
+                    || (starts_with_role_noun(&rest[full_len..]) && !ends_with_speech_verb(&out))
                     || (out.trim().is_empty() && is_path(inner.trim()));
                 if keep {
                     out.push_str(&rest[..full_len]);
@@ -152,16 +206,7 @@ pub(super) fn strip_quoted_speech(text: &str) -> String {
 
 pub(super) fn routing_words(text: &str) -> Cow<'_, str> {
     let stripped = strip_quoted_speech(authored_words(text));
-    if let Some(rest) = intent::any_title_after_cue(&stripped) {
-        if let Some((_, tail)) = quoted(rest.trim_start()) {
-            return Cow::Owned(format!(
-                "{} {}",
-                &stripped[..stripped.len() - rest.len()],
-                tail
-            ));
-        }
-    }
-    Cow::Owned(stripped)
+    Cow::Owned(intent::strip_quoted_title_spans(&stripped))
 }
 
 /// When a reply gives a single bare or generic ("use X" / "switch to X") name
@@ -177,7 +222,7 @@ pub(super) fn ambiguous_agent_or_thread(
         return None;
     }
     let clean = trimmed.trim_end_matches(['.', '!']).trim();
-    let lower = clean.to_lowercase();
+    let lower = clean.to_ascii_lowercase();
     let candidate = [
         "switch to ",
         "change to ",
@@ -241,7 +286,9 @@ pub(super) fn project(
             || c.is_ascii_alphabetic() && text[*i..].as_bytes().get(1) == Some(&b':')
     }) {
         let before = &text[..i];
-        if !before.is_empty() && !before.ends_with(char::is_whitespace) {
+        if (!before.is_empty() && !before.ends_with(char::is_whitespace))
+            || intent::is_negated_before(text, i)
+        {
             continue;
         }
         let rest = &text[i..];
