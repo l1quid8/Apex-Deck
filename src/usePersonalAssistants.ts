@@ -2,6 +2,19 @@ import { AlfredOutbox, DELIVERY_CAPABILITY, type DeliveryControls, type QueuedSh
 import { watchConversation } from "./alfred/watchConversation.ts";
 import { loadSharedOwner, saveSharedOwner, sameAssistant, type DeviceStorage, type SharedOwner } from "./alfred/sharedOwner.ts";
 import { isPushAvailable, phonePlatform } from "./phone/capabilities.ts";
+import {
+  ALLOWED_PUSH_TOPICS,
+  PUSH_GATEWAY_CAPABILITY,
+  PUSH_GATEWAY_RETRY_MS,
+  RECEIPT_REFRESH_WINDOW_SECS,
+  findPushDevice,
+  needsPushRegistration,
+  parseHostPushInfo,
+  requestPushGatewayReceipt,
+  type HostPushInfo,
+  type NativePushGatewayPlugin,
+  type PushReceiptGrant,
+} from "./phone/pushGateway.ts";
 import { readAlfredQuestion, readNotificationChoice } from "./phone/alfredQuestion.ts";
 import { stageDesignContext, type CapturedDesign } from "./designContext.ts";
 import { completeCommand, type BoundCommandArgs, type HostCommandArgs } from "./daemon/requests.ts";
@@ -88,6 +101,13 @@ export class PersonalAssistantsCollection {
   private clock = 0;
   private bridges = new Set<string>();
   private pushRegistered = new Set<string>();
+  private pushRegisterInFlight = new Set<string>();
+  private pushHostInfoCache = new WeakMap<Backend, Map<string, Promise<HostPushInfo | null>>>();
+  private pushReceiptCache = new Map<string, PushReceiptGrant>();
+  private pushReceiptInFlight = new Map<string, Promise<PushReceiptGrant | null>>();
+  private pushReceiptRetryAfter = new Map<string, number>();
+  private lastSentPushReceipt = new Map<string, string>();
+  private pushRegisteredFallback = new Map<string, string>();
   private pushTopicPromise?: Promise<string | undefined | null>;
   private token?: string;
   private zones = new Set<string>();
@@ -736,9 +756,12 @@ export class PersonalAssistantsCollection {
       finally { this.bridges.delete(key); }
     }));
   };
+  private appInfoPlugin(): (AppInfoPlugin & NativePushGatewayPlugin) | undefined {
+    return (globalThis as unknown as { Capacitor?: { Plugins?: { ApexAppInfo?: AppInfoPlugin & NativePushGatewayPlugin } } }).Capacitor?.Plugins?.ApexAppInfo;
+  }
   private pushTopic(): Promise<string | undefined | null> {
     if (this.pushTopicPromise) return this.pushTopicPromise;
-    const plugin = (globalThis as unknown as { Capacitor?: { Plugins?: { ApexAppInfo?: AppInfoPlugin } } }).Capacitor?.Plugins?.ApexAppInfo;
+    const plugin = this.appInfoPlugin();
     if (!plugin?.getInfo) return Promise.resolve(undefined);
     this.pushTopicPromise = plugin.getInfo().then(
       info => {
@@ -749,20 +772,153 @@ export class PersonalAssistantsCollection {
     );
     return this.pushTopicPromise;
   }
+  private hostPushInfo(route: Backend, hostId: string): Promise<HostPushInfo | null> {
+    let byHost = this.pushHostInfoCache.get(route);
+    if (!byHost) {
+      byHost = new Map();
+      this.pushHostInfoCache.set(route, byHost);
+    }
+    const existing = byHost.get(hostId);
+    if (existing) return existing;
+    const pending = route
+      .call("personal_push_info", {})
+      .then((raw) => {
+        const parsed = parseHostPushInfo(raw);
+        if (!parsed && byHost?.get(hostId) === pending) byHost.delete(hostId);
+        return parsed;
+      })
+      .catch(() => {
+        if (byHost?.get(hostId) === pending) byHost.delete(hostId);
+        return null;
+      });
+    byHost.set(hostId, pending);
+    return pending;
+  }
+  private gatewayReceipt(info: HostPushInfo, token: string, topic: string, forceRefresh: boolean): Promise<PushReceiptGrant | null> {
+    const cacheKey = JSON.stringify([info.hostKey, token.trim().toLowerCase(), topic, info.gatewayUrl]);
+    const nowMs = Date.now();
+    const nowSecs = Math.floor(nowMs / 1000);
+    if (forceRefresh) {
+      this.pushReceiptCache.delete(cacheKey);
+    } else {
+      const cached = this.pushReceiptCache.get(cacheKey);
+      if (cached && cached.expiresAt > nowSecs + RECEIPT_REFRESH_WINDOW_SECS) {
+        return Promise.resolve(cached);
+      }
+    }
+    const existing = this.pushReceiptInFlight.get(cacheKey);
+    if (existing) return existing;
+    const retryAfter = this.pushReceiptRetryAfter.get(cacheKey) ?? 0;
+    if (nowMs < retryAfter) return Promise.resolve(null);
+    const pending = requestPushGatewayReceipt({
+      hostKey: info.hostKey,
+      deviceToken: token,
+      topic,
+      gatewayUrl: info.gatewayUrl,
+      nativePlugin: this.appInfoPlugin(),
+    })
+      .then((grant) => {
+        this.pushReceiptCache.set(cacheKey, grant);
+        this.pushReceiptRetryAfter.delete(cacheKey);
+        return grant;
+      })
+      .catch(() => {
+        this.pushReceiptRetryAfter.set(cacheKey, Date.now() + PUSH_GATEWAY_RETRY_MS);
+        return null;
+      })
+      .finally(() => {
+        if (this.pushReceiptInFlight.get(cacheKey) === pending) {
+          this.pushReceiptInFlight.delete(cacheKey);
+        }
+      });
+    this.pushReceiptInFlight.set(cacheKey, pending);
+    return pending;
+  }
   registerPushToken = async (token: string) => {
     if (phonePlatform() === "android") return;
     this.token = token;
     const topic = await this.pushTopic();
     if (topic === null) return;
     await Promise.all([...this.rows.values()].map(async row => {
-      const key = JSON.stringify([assistantIdentityKey(row.ref), token, topic ?? ""]);
-      if (row.assistant.archivedAt!=null || this.pushRegistered.has(key) || this.offline(row)) return;
-      const bound = this.captured(row.ref); if (!bound) return;
-      this.pushRegistered.add(key);
-      try {
-        await bound.route.call("personal_push_register", topic ? { assistantId: bound.need(), token, topic } : { assistantId: bound.need(), token });
+      if (row.assistant.archivedAt != null || this.offline(row)) return;
+      const assistantKey = assistantIdentityKey(row.ref);
+      const supportsGateway = row.route.supports?.(PUSH_GATEWAY_CAPABILITY) === true;
+
+      if (!supportsGateway) {
+        const key = JSON.stringify([assistantKey, token, topic ?? ""]);
+        if (this.pushRegistered.has(key)) return;
+        const bound = this.captured(row.ref); if (!bound) return;
+        this.pushRegistered.add(key);
+        try {
+          await bound.route.call("personal_push_register", topic ? { assistantId: bound.need(), token, topic } : { assistantId: bound.need(), token });
+        }
+        catch { this.pushRegistered.delete(key); }
+        return;
       }
-      catch { this.pushRegistered.delete(key); }
+
+      if (this.pushRegisterInFlight.has(assistantKey)) return;
+      const bound = this.captured(row.ref); if (!bound) return;
+      this.pushRegisterInFlight.add(assistantKey);
+      try {
+        bound.need();
+        const info = await this.hostPushInfo(bound.route, row.ref.hostId);
+        if (!info) return;
+        const nowSecs = Math.floor(Date.now() / 1000);
+        const gatewayMode = Boolean(!info.localApns && topic && ALLOWED_PUSH_TOPICS.has(topic));
+        const hasServerDevices = Array.isArray(row.assistant.pushDevices);
+        if (hasServerDevices && !needsPushRegistration(row.assistant.pushDevices, token, topic, gatewayMode, nowSecs)) {
+          return;
+        }
+        const tokenLower = token.trim().toLowerCase();
+        const fallbackKey = JSON.stringify([tokenLower, topic ?? "", gatewayMode ? "gw" : "local"]);
+        if (!hasServerDevices && this.pushRegisteredFallback.get(assistantKey) === fallbackKey) {
+          return;
+        }
+
+        let receipt: PushReceiptGrant | null = null;
+        if (gatewayMode && info && topic) {
+          const existingDevice = findPushDevice(row.assistant.pushDevices, token);
+          const cacheKey = JSON.stringify([info.hostKey, tokenLower, topic, info.gatewayUrl]);
+          const cached = this.pushReceiptCache.get(cacheKey);
+          const receiptKey = JSON.stringify([assistantKey, info.hostKey, tokenLower, topic]);
+          // If the host cleared a previously sent receipt (e.g. after 403), force a fresh one.
+          const forceRefresh = Boolean(
+            existingDevice &&
+            existingDevice.receiptExpiresAt == null &&
+            cached &&
+            this.lastSentPushReceipt.get(receiptKey) === cached.receipt,
+          );
+          receipt = await this.gatewayReceipt(info, token, topic, forceRefresh);
+          if (!receipt && existingDevice && (!topic || existingDevice.topic === topic)) {
+            // Token/topic already saved on host; wait for backoff to retry fetching a receipt.
+            return;
+          }
+        }
+
+        const payload: { assistantId: string; token: string; topic?: string; receipt?: string } = {
+          assistantId: bound.need(),
+          token,
+          ...(topic ? { topic } : {}),
+          ...(receipt ? { receipt: receipt.receipt } : {}),
+        };
+        const result = await bound.route.call<{ assistant?: PersonalAssistantRecord }>("personal_push_register", payload);
+        if (receipt && info && topic) {
+          const receiptKey = JSON.stringify([assistantKey, info.hostKey, tokenLower, topic]);
+          this.lastSentPushReceipt.set(receiptKey, receipt.receipt);
+        }
+        if (result?.assistant && result.assistant.id === row.ref.assistantId && result.assistant.hostId === row.ref.hostId) {
+          const current = this.rows.get(assistantKey);
+          if (current && current.route === bound.route && current.epoch === row.epoch) {
+            current.assistant = newerAssistant(current.assistant, result.assistant);
+          }
+        } else if (!hasServerDevices && (!gatewayMode || receipt)) {
+          this.pushRegisteredFallback.set(assistantKey, fallbackKey);
+        }
+      } catch {
+        // Best-effort; retried on the next refresh or push registration event.
+      } finally {
+        this.pushRegisterInFlight.delete(assistantKey);
+      }
     }));
   };
   openNotification = (data: unknown): AssistantRef | null => {
@@ -811,7 +967,6 @@ export class PersonalAssistantsCollection {
   };
 }
 
-const ALLOWED_PUSH_TOPICS = new Set(["dev.apexdeck.phone", "dev.apexdeck.phone.nightly"]);
 type AppInfoPlugin = {
   getInfo(): Promise<{ bundleId?: string; pushTopic?: string; channel?: string }>;
 };

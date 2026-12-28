@@ -33,7 +33,7 @@ pub fn command_needs(command: &Command) -> Need {
         | PersonalAvatarOptions { .. } | PersonalAvatarGenerate { .. } | PersonalAvatarStatus { .. } | PersonalAvatarCancel { .. } | PersonalAvatarAsset { .. } | PersonalList {} | PersonalGet { .. } | PersonalWorkerHealth { .. } | PersonalCreate { .. } | PersonalSend { .. } | PersonalSendChecked { .. } | PersonalReact { .. } | PersonalApprovalOptions { .. } | PersonalDecideAlways { .. } | PersonalDecide { .. } | PersonalCancel { .. } | PersonalTaskLifecycle { .. } | PersonalTodo { .. } | PersonalArchive { .. } | PersonalReplyCancel { .. } | PersonalPause { .. } | PersonalConversationNew { .. }
         | PersonalHandoffOptions { .. } | PersonalHandoffQuestion { .. } | PersonalHandoffSelect { .. } | PersonalHandoffControl { .. } | PersonalProjectDelegate { .. } | PersonalProjectDelegateUi { .. } | PersonalProjectProposeUi { .. } | PersonalScheduleCancel { .. } | PersonalWorkspaceConfigure { .. } | PersonalConfigure { .. } | PersonalPermissionSet { .. } | PersonalRuleAdd { .. } | PersonalRuleRemove { .. }
         | PersonalMemoryAdd { .. } | PersonalMemoryCorrect { .. } | PersonalMemoryForget { .. } | PersonalNoticesSeen { .. }
-        | PersonalPushRegister { .. } | PersonalSendblueStatus { .. } | PersonalSendblueConfigure { .. } | PersonalSendblueTest { .. } | PersonalSendblueDisconnect { .. }
+        | PersonalPushInfo { .. } | PersonalPushRegister { .. } | PersonalSendblueStatus { .. } | PersonalSendblueConfigure { .. } | PersonalSendblueTest { .. } | PersonalSendblueDisconnect { .. }
         | PersonalMachineLink { .. } | PersonalMachineUnlink { .. } | PersonalMachineClaim { .. }
         | PersonalMachineResult { .. } | PersonalMachineAllow { .. } | PersonalMachineAllowed {} | PersonalExecuteLocal { .. }
         | PersonalConnectors {} | PersonalBrowserSession {} | PersonalBrowserView { .. } | PersonalBrowserTakeOver { .. } | PersonalBrowserInput { .. }
@@ -381,6 +381,7 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         PersonalMemoryCorrect { .. } => None,
         PersonalMemoryForget { .. } => None,
         PersonalNoticesSeen { .. } => None,
+        PersonalPushInfo { .. } => None,
         PersonalPushRegister { .. } => None,
         PersonalSendblueStatus { .. } => None,
         PersonalSendblueConfigure { .. } => None,
@@ -673,6 +674,7 @@ pub(crate) mod tests {
             ("project_memory_forget", true, json!({"assistant":{"hostId":"owner","assistantId":"asst-1"},"project":{"hostId":"owner","workspaceId":"w","cwd":"/p"},"id":"note-1","expectedVersion":1})),
             ("project_memory_stage", true, json!({"assistant":{"hostId":"owner","assistantId":"asst-1"},"project":{"hostId":"owner","workspaceId":"w","cwd":"/p"},"taskId":"task-1","attempt":1,"runId":"run-1","expectedTaskRevision":1,"text":"x","kind":"fact"})),
             ("project_memory_promote", true, json!({"assistant":{"hostId":"owner","assistantId":"asst-1"},"project":{"hostId":"owner","workspaceId":"w","cwd":"/p"},"taskId":"task-1","attempt":1,"runId":"run-1","expectedTaskRevision":1,"scratchId":"scratch-1","promotionId":"delivery-1"})),
+            ("personal_push_info", true, json!({})),
             ("personal_push_register", true, json!({ "assistantId": "asst-1", "token": "ab", "topic": "dev.apexdeck.phone.nightly" })),
             ("personal_machine_link", true, json!({ "assistantId": "asst-1", "hostId": "mac", "name": "Mac", "folder": "/x" })),
             ("personal_machine_unlink", true, json!({ "assistantId": "asst-1", "hostId": "mac" })),

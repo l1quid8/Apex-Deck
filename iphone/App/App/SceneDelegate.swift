@@ -217,14 +217,38 @@ class AppBridgeViewController: MainViewController {
     }
 }
 
-/// Exposes the sealed iOS bundle identity (bundle ID, channel, URL scheme, push topic) to JS.
+/// Exposes the sealed iOS bundle identity (bundle ID, channel, URL scheme, push topic) to JS
+/// and handles direct native HTTPS registration with the stateless APNs push gateway.
 @objc(ApexAppInfoPlugin)
 public class ApexAppInfoPlugin: CAPPlugin, CAPBridgedPlugin {
     public let identifier = "ApexAppInfoPlugin"
     public let jsName = "ApexAppInfo"
     public let pluginMethods: [CAPPluginMethod] = [
-        CAPPluginMethod(name: "getInfo", returnType: CAPPluginReturnPromise)
+        CAPPluginMethod(name: "getInfo", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "registerPushGateway", returnType: CAPPluginReturnPromise),
     ]
+
+    private static let pushGatewayBase = "https://push.apexdeck.ai"
+    private static let pushGatewayRegisterURL = URL(string: "https://push.apexdeck.ai/v1/register")!
+    private static let supportedPushTopics: Set<String> = [
+        "dev.apexdeck.phone",
+        "dev.apexdeck.phone.nightly",
+    ]
+    private static let pushGatewaySession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 15
+        config.httpCookieAcceptPolicy = .never
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
+        return URLSession(configuration: config)
+    }()
+
+    private static func isLowerHex(_ value: String) -> Bool {
+        !value.isEmpty && value.unicodeScalars.allSatisfy { scalar in
+            (scalar.value >= 48 && scalar.value <= 57) || (scalar.value >= 97 && scalar.value <= 102)
+        }
+    }
 
     @objc func getInfo(_ call: CAPPluginCall) {
         let bundle = Bundle.main
@@ -243,6 +267,78 @@ public class ApexAppInfoPlugin: CAPPlugin, CAPBridgedPlugin {
             "urlScheme": urlScheme,
             "pushTopic": bundleId,
         ])
+    }
+
+    @objc func registerPushGateway(_ call: CAPPluginCall) {
+        let bundleId = Bundle.main.bundleIdentifier ?? ""
+        guard Self.supportedPushTopics.contains(bundleId) else {
+            call.reject("This app bundle is not eligible for push gateway registration.")
+            return
+        }
+        let hostKey = (call.getString("hostKey") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard hostKey.count == 64, Self.isLowerHex(hostKey) else {
+            call.reject("Invalid host push key.")
+            return
+        }
+        let deviceToken = (call.getString("deviceToken") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard (32...200).contains(deviceToken.count), Self.isLowerHex(deviceToken) else {
+            call.reject("Invalid APNs device token.")
+            return
+        }
+        if let rawGateway = call.getString("gatewayUrl") {
+            let trimmed = rawGateway.trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard trimmed == Self.pushGatewayBase else {
+                call.reject("Unsupported push gateway URL.")
+                return
+            }
+        }
+
+        let payload: [String: Any] = [
+            "hostKey": hostKey,
+            "deviceToken": deviceToken,
+            "topic": bundleId,
+            "sandbox": false,
+        ]
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
+            call.reject("Could not encode push gateway request.")
+            return
+        }
+
+        var request = URLRequest(url: Self.pushGatewayRegisterURL)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = body
+
+        Self.pushGatewaySession.dataTask(with: request) { data, response, error in
+            if error != nil {
+                call.reject("Could not reach push gateway.")
+                return
+            }
+            guard let http = response as? HTTPURLResponse else {
+                call.reject("Invalid push gateway response.")
+                return
+            }
+            guard http.statusCode == 200,
+                  let data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (json["ok"] as? Bool) == true,
+                  let receipt = json["receipt"] as? String, !receipt.isEmpty,
+                  let expiresAt = (json["expiresAt"] as? NSNumber)?.int64Value, expiresAt > 0 else {
+                call.reject("Push gateway answered \(http.statusCode).")
+                return
+            }
+            let topic = (json["topic"] as? String).flatMap { Self.supportedPushTopics.contains($0) ? $0 : nil } ?? bundleId
+            call.resolve([
+                "receipt": receipt,
+                "expiresAt": expiresAt,
+                "topic": topic,
+            ])
+        }.resume()
     }
 }
 
