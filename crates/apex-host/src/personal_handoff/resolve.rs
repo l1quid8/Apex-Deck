@@ -157,11 +157,40 @@ impl Choices {
     /// named after "keep", so these count as chosen and never as rejected.
     fn kept_agents(&self, text: &str) -> Vec<String> {
         let norm = text.to_lowercase().replace('’', "'");
+        let wanted = Self::after_leading_no(&norm);
+        let named = self.agent_names();
+        let turned_down = wanted.map(|rest| intent::negated_workers(rest, &named)).unwrap_or_default();
         self.agents
             .iter()
-            .filter(|p| refine::clause_keeps(&norm, &[p.display_name.to_lowercase().as_str()]))
-            .map(|p| p.id.to_string())
+            .zip(&named)
+            .filter(|(p, name)| {
+                refine::clause_keeps(&norm, &[p.display_name.to_lowercase().as_str()])
+                    || wanted.is_some_and(|rest| !turned_down.contains(&name.id) && intent::mentions_worker(rest, std::slice::from_ref(*name)))
+            })
+            .map(|(p, _)| p.id.to_string())
             .collect()
+    }
+
+    /// What follows a leading "no" that turns down the plan on the table
+    /// ("no, Negron", "nah — Negron.", "no thanks, I want Negron"), when the
+    /// rest is only a short statement of who the person wants. "No Opussy"
+    /// has no break after the "no": there it negates the name, as before.
+    fn after_leading_no(norm: &str) -> Option<&str> {
+        const FILLER: &[&str] = &["actually", "wait", "hmm", "um", "uh", "oh", "well"];
+        const WANT: &[&str] = &["i", "i'd", "want", "wanted", "said", "meant", "mean", "like", "prefer", "would", "rather", "just", "only", "still", "please", "it's", "use", "the", "agent", "for", "me", "though"];
+        let breaks = |c: char| !c.is_alphanumeric() && c != '\'';
+        let mut rest = norm.trim_start_matches(breaks);
+        while let Some(after) = FILLER.iter().find_map(|word| rest.strip_prefix(word).filter(|after| after.starts_with(breaks))) {
+            rest = after.trim_start_matches(breaks);
+        }
+        let (cue, after) = ["no thank you", "no thanks", "nope", "nah", "no"].iter().find_map(|cue| rest.strip_prefix(cue).map(|after| (*cue, after)))?;
+        if !after.starts_with(breaks) || (cue == "no" && !after.trim_start().starts_with(|c: char| breaks(c) && !c.is_whitespace())) {
+            return None;
+        }
+        let rest = after.trim_start_matches(breaks);
+        let words = rest.split(breaks).filter(|word| !word.is_empty()).collect::<Vec<_>>();
+        let extra = words.iter().filter(|word| !WANT.contains(word)).count();
+        (!words.is_empty() && words.len() <= 6 && extra <= 2).then_some(rest)
     }
 
     fn separate_copy_capable(
