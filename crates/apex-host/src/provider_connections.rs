@@ -428,7 +428,8 @@ impl Host {
         let used = self.used_key_names(&others)?;
         let shared = |name: &String| used.contains(name);
         if let Some(name) = row.key_name.filter(|name| keys::made_for(name, &row.base_url) && !shared(name)) {
-            let threads = if anyway { 0 } else { self.copies_on_key(&name)? };
+            // A thread that can't be read may still need the key, so say so and let the person decide.
+            let threads = if anyway { 0 } else { self.copies_on_key(&name).map_err(|_| format!("A thread that can't be read may have an agent on {}.", row.name))? };
             if threads > 0 {
                 return Err(format!("{threads} {} {} an agent on {}.", if threads == 1 { "thread" } else { "threads" }, if threads == 1 { "has" } else { "have" }, row.name));
             }
@@ -700,7 +701,7 @@ mod tests {
         let path = store.room_reader().unwrap().file("legacy");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"{}").unwrap();
-        assert!(host.provider_remove(row.id.clone(), false).is_err());
+        assert_eq!(host.provider_remove(row.id.clone(), false).unwrap_err(), "A thread that can't be read may have an agent on Lab.");
         assert!(keys::present(row.key_name.as_deref().unwrap()));
 
         // Deletion records the tombstone before removing the file.
