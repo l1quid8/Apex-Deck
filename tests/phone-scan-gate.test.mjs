@@ -161,6 +161,7 @@ test("a link is refused while the camera control is open, and the scan still pai
     await act(async () => { root.render(createElement(ScanCodeButton, props)); });
     const button = findButton(document.body, "Scan QR code");
     assert.ok(button, "the real Scan QR code button is mounted");
+    assert.equal(resolveScan, undefined, "mounting never auto-opens the camera");
     await click(button);
     assert.equal(typeof resolveScan, "function", "scan() is in flight");
     app.emit(other);
