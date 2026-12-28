@@ -1973,7 +1973,7 @@ mod tests {
             let fresh = runtime.begin_post("new request", Some(vec![aid.clone()]), &|_| {}).await.unwrap();
             let late = runtime.begin_turn(vec![aid.clone(), bid.clone()], Some(0)).await.unwrap();
             let helpers = scope.admit(late, 1).unwrap();
-            assert_eq!(helpers.recipients(), vec![bid]);
+            assert_eq!(helpers.recipients(), vec![bid.clone()]);
             runtime.run(helpers, &|_| {}).await;
             runtime.run(fresh, &|_| {}).await;
             assert_eq!(a.requests().len(), 1);
@@ -1982,8 +1982,9 @@ mod tests {
             assert!(scope.admit(next, 1).is_none());
             let later = runtime.begin_turn(vec![aid.clone()], Some(0)).await.unwrap();
             let current = later.helper_scope();
-            let follow_up = runtime.begin_turn(vec![aid.clone()], Some(0)).await.unwrap();
+            let follow_up = runtime.begin_turn(vec![aid.clone(), bid], Some(0)).await.unwrap();
             let allowed = current.admit(follow_up, 1).unwrap();
+            assert_eq!(allowed.recipients(), vec![aid.clone()]);
             drop(later);
             runtime.stop(Some(&aid));
             runtime.run(allowed, &|_| {}).await;

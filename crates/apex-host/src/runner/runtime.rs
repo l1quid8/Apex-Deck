@@ -408,10 +408,11 @@ impl Host {
             .begin_turn(vec![ParticipantId::new(worker)], Some(0))
             .await?
             .with_runner_context(context, false);
-        if reserved.kind == RunnerKind::Goal {
+        let is_goal = reserved.kind == RunnerKind::Goal;
+        if is_goal {
             batch = batch.with_runner_delegation();
         }
-        let helper_scope = (reserved.kind == RunnerKind::Goal).then(|| batch.helper_scope());
+        let helper_scope = is_goal.then(|| batch.helper_scope());
         let assigned_workers = batch.assigned_workers_handle();
         // Again, now the turn holds the room: see `mark_archiving`.
         if self.refuse_archived_task_thread(room).is_err() {
@@ -443,7 +444,6 @@ impl Host {
         let sink = self.turn_sink(room, &handle, &error);
         let key = dispatch.key.clone();
         let worker_id = ParticipantId::new(worker);
-        let is_goal = reserved.kind == RunnerKind::Goal;
         let observed = |event: RoomEvent| {
             if is_goal {
                 if let RoomEvent::HopLimitReached { next, .. } = &event {
