@@ -1622,7 +1622,8 @@ async fn stop_task_kills_the_running_command_and_everything_it_started() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(pids.iter().all(|pid| !alive(*pid)), "the command and its child were killed: {pids:?}");
-    assert!(started.elapsed() < Duration::from_secs(3), "stopped promptly, not after the command would have ended");
+    // The command would run 300 s. A Mac busy with the whole suite can need several just to be asked.
+    assert!(started.elapsed() < Duration::from_secs(30), "stopped promptly, not after the command would have ended");
     let task = fixture.task();
     assert_eq!(task.status, TaskStatus::Cancelled);
     assert_eq!(task.receipts.len(), 1, "it ran once and wasn't started again");
