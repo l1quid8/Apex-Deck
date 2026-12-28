@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { ConnectionSetupApi, ConnectionSetupReview, ConnectionSetupTrust, HostConnectionFields, HostEntry, HostPairingState } from "./backend";
 import { ipcWords as words } from "./electronShell";
+import { parsePairingLink } from "./phone/pairing";
 
 export function AddHostSheet({ api, hosts, fill, onClose, onSaved }: {
   api: ConnectionSetupApi; hosts: HostEntry[]; fill?: Partial<HostConnectionFields>;
@@ -16,6 +17,7 @@ export function AddHostSheet({ api, hosts, fill, onClose, onSaved }: {
   const [busy, setBusy] = useState("");
   const [problem, setProblem] = useState("");
   const [invitation, setInvitation] = useState("");
+  const [customRelayPrompt, setCustomRelayPrompt] = useState<string | null>(null);
   const [pair, setPair] = useState<HostPairingState>({ kind: "idle" });
   const [pairActive, setPairActive] = useState(false);
   const dialog = useRef<HTMLFormElement>(null);
@@ -69,15 +71,30 @@ export function AddHostSheet({ api, hosts, fill, onClose, onSaved }: {
     sequence.current++;
     void api.cancel().catch(() => {});
     void api.pairCancel().catch(() => {});
-    setPairActive(false); setPair({ kind: "idle" });
+    setPairActive(false); setPair({ kind: "idle" }); setCustomRelayPrompt(null);
     setReview(null); setProblem(""); setPage(next);
   };
-  const pairHost = () => run("Opening the host invitation…", async () => {
-    const ticket = sequence.current;
-    await api.pairStart(invitation.trim());
-    if (ticket !== sequence.current) { void api.pairCancel().catch(() => {}); return; }
-    setPair({ kind: "dialing" }); setPairActive(true);
-  });
+  const pairHost = (allowCustomRelay = false) => {
+    const trimmed = invitation.trim();
+    if (!allowCustomRelay) {
+      try {
+        const preview = parsePairingLink(trimmed, undefined, { allowCustomRelay: true });
+        if (preview.customRelay) {
+          setCustomRelayPrompt(preview.relay);
+          setProblem("");
+          return;
+        }
+      } catch { /* let the host bridge reject malformed links */ }
+    }
+    setCustomRelayPrompt(null);
+    void run("Opening the host invitation…", async () => {
+      const ticket = sequence.current;
+      if (allowCustomRelay) await api.pairStart(trimmed, { allowCustomRelay: true });
+      else await api.pairStart(trimmed);
+      if (ticket !== sequence.current) { void api.pairCancel().catch(() => {}); return; }
+      setPair({ kind: "dialing" }); setPairActive(true);
+    });
+  };
   const run = async (label: string, action: () => Promise<void>) => {
     if (busyRef.current) return;
     busyRef.current = true;
@@ -117,8 +134,9 @@ export function AddHostSheet({ api, hosts, fill, onClose, onSaved }: {
       </>}
       {page === "pair" && <>
         <p className="muted">On the other machine, open Deck’s pairing invitation and copy its link here. Pair a phone in Settings › Machines › Phones also creates invitations for desktops. For a server, use <code>apex-daemon pair</code>.</p>
-        <label>Pairing link<input value={invitation} disabled={!!busy || pairActive} onChange={event => { setInvitation(event.target.value); setPair({ kind: "idle" }); setProblem(""); }} placeholder="apexdeck://pair?p=…" autoComplete="off" spellCheck={false} autoCapitalize="off" /></label>
+        <label>Pairing link<input value={invitation} disabled={!!busy || pairActive} onChange={event => { setInvitation(event.target.value); setCustomRelayPrompt(null); setPair({ kind: "idle" }); setProblem(""); }} placeholder="apexdeck://pair?p=…" autoComplete="off" spellCheck={false} autoCapitalize="off" /></label>
         <p className="muted">The host chooses this desktop’s access and which threads it can see. This flow uses a pasted link; it does not open a camera.</p>
+        {customRelayPrompt && <div className="conn-review" role="status"><strong>Custom relay server</strong><p>This pairing link routes through <code>{customRelayPrompt}</code> instead of Apex Deck’s relay. Traffic stays end-to-end encrypted, but that relay sees your IP address and connection times.</p><button type="button" onClick={() => pairHost(true)}>Use this relay</button></div>}
         {pair.kind === "code" && <div className="conn-review" role="status"><strong>{pair.hostName} wants to pair</strong><p>Compare code <b className="mono">{pair.code.replace(/(.{3})(?=.)/g, "$1 ")}</b> on the other machine, then approve this desktop there.</p></div>}
         {(pair.kind === "dialing" || pair.kind === "verifying") && <p role="status">{pair.kind === "dialing" ? "Connecting to the invitation’s host…" : "Host approved. Verifying the paired connection…"}</p>}
         {pair.kind === "failed" && <p className="conn-test bad" role="alert">{pair.message}</p>}

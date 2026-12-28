@@ -1,4 +1,5 @@
 import { validHost } from './hosts.mjs';
+import { normalizeRelayUrl } from '../shared/relayUrl.mjs';
 
 export function checkWelcome(expectedId, welcome) {
   if (!welcome || welcome.protocol !== 1) throw new Error('The host protocol is incompatible.');
@@ -11,7 +12,14 @@ export function bindHostIdentity(state, hostId, welcome) {
   if (!host) throw new Error('There is no such host.');
   const daemonHostId = checkWelcome(host.daemonHostId, welcome);
   if (state.hosts.some(h => h.id !== hostId && h.daemonHostId === daemonHostId)) throw new Error('This machine is already saved under another host.');
-  return { ...state, hosts: state.hosts.map(h => h.id === hostId ? { ...h, daemonHostId } : h) };
+  const nextRelay = host.transport === 'paired' && typeof welcome.relay === 'string' ? normalizeRelayUrl(welcome.relay) : null;
+  const relayChanged = nextRelay !== null && nextRelay !== host.relay;
+  return {
+    ...state,
+    hosts: state.hosts.map(h => h.id === hostId
+      ? { ...h, daemonHostId, ...(relayChanged ? { relay: nextRelay } : {}) }
+      : h),
+  };
 }
 /** Main observes the actual hello; commands cannot precede identity persistence. */
 export async function verifiedLink({ open, handlers, accept, remote }) {

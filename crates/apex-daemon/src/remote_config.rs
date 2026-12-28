@@ -49,6 +49,39 @@ pub fn save_port(data: &Path, port: u16) -> Result<(), String> {
     write(data, fields)
 }
 
+/// The custom relay URL saved in `remote.json`, if any. Missing, invalid, or
+/// equal to the built-in default relay returns `None`.
+pub fn relay(data: &Path) -> Option<String> {
+    let saved = read(data).get("relay").and_then(Value::as_str)?.to_owned();
+    let canonical = apex_pairing::normalize_relay_url(&saved).ok()?;
+    (canonical != apex_pairing::RELAY).then_some(canonical)
+}
+
+/// Save or clear a custom relay URL. Passing `None`, blank text, or the
+/// built-in default relay URL clears the override so the host uses the default
+/// relay. Invalid URLs return `Err` without modifying `remote.json`.
+pub fn set_relay(data: &Path, relay: Option<&str>) -> Result<Option<String>, String> {
+    let next = match relay.map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) => {
+            let canonical = apex_pairing::normalize_relay_url(raw)?;
+            (canonical != apex_pairing::RELAY).then_some(canonical)
+        }
+    };
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut fields = read(data);
+    match &next {
+        None => {
+            fields.remove("relay");
+        }
+        Some(url) => {
+            fields.insert("relay".into(), json!(url));
+        }
+    }
+    write(data, fields)?;
+    Ok(next)
+}
+
 /// The advertised addresses, as saved. Anything in the file that doesn't
 /// pass `check_addr` is left out.
 pub fn advertised(data: &Path) -> Vec<String> {
@@ -151,5 +184,34 @@ mod tests {
         assert_eq!((port(&data.0), advertised(&data.0)), (Some(5000), Vec::<String>::new()));
         let too_many: Vec<String> = (1..=MAX_ADVERTISE as u16 + 1).map(|p| format!("h.example:{p}")).collect();
         assert!(set_advertised(&data.0, &too_many).is_err());
+    }
+
+    #[test]
+    fn custom_relay_is_validated_and_saved_beside_port_and_addresses() {
+        let data = crate::devices::tests::folder();
+        save_port(&data.0, 41641).unwrap();
+        set_advertised(&data.0, &["myhome.ddns.net:41641".into()]).unwrap();
+        assert_eq!(relay(&data.0), None);
+
+        assert_eq!(
+            set_relay(&data.0, Some(" https://Relay.SelfHosted.Example:8443 ")).unwrap(),
+            Some("https://relay.selfhosted.example:8443/".into())
+        );
+        assert_eq!(relay(&data.0), Some("https://relay.selfhosted.example:8443/".into()));
+        assert_eq!(port(&data.0), Some(41641));
+        assert_eq!(advertised(&data.0), vec!["myhome.ddns.net:41641".to_string()]);
+
+        // An invalid URL leaves the existing file untouched.
+        assert!(set_relay(&data.0, Some("http://insecure.example/")).is_err());
+        assert_eq!(relay(&data.0), Some("https://relay.selfhosted.example:8443/".into()));
+
+        // Saving the default relay or None clears the custom override.
+        assert_eq!(set_relay(&data.0, Some(apex_pairing::RELAY)).unwrap(), None);
+        assert_eq!(relay(&data.0), None);
+        assert_eq!(set_relay(&data.0, Some(apex_pairing::LEGACY_RELAY)).unwrap(), Some(apex_pairing::LEGACY_RELAY.into()));
+        assert_eq!(set_relay(&data.0, None).unwrap(), None);
+        assert_eq!(relay(&data.0), None);
+        assert_eq!(port(&data.0), Some(41641));
+        assert_eq!(advertised(&data.0), vec!["myhome.ddns.net:41641".to_string()]);
     }
 }

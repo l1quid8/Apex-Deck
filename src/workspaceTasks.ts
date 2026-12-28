@@ -1,5 +1,5 @@
 import { assistantIdentityKey, projectIdentityKey, type AssistantRef, type ProjectRef } from './assistantIdentity.ts';
-import { assistantTasksForOwner, taskDisplayStatus, canReconcileTask, type AssistantTask, type AssistantTaskOwner, type AssistantTaskSnapshot } from './assistantTaskModel.ts';
+import { assistantTasksForOwner, taskDisplayStatus, canReconcileTask, isTaskOwnedBy, type AssistantTask, type AssistantTaskOwner, type AssistantTaskSnapshot } from './assistantTaskModel.ts';
 import type { Backend } from './backend.ts';
 import { LOCAL_HOST_NAME } from './hostFacts.ts';
 import type { PersonalTask, PersonalTodo, Schedule, PersonalAssistantRecord } from './personalAssistant.ts';
@@ -139,6 +139,17 @@ export function personalTaskForRow(row: WorkspaceTaskRow, record: Pick<PersonalA
   if (row.source !== 'personal' || !row.assistant || !record || assistantIdentityKey(row.assistant) !== assistantIdentityKey({ hostId: record.hostId, assistantId: record.id })) return null;
   return record.tasks.find(task => task.id === row.taskId) ?? null;
 }
+/** Only the visible assistant's exact delegated task on its authenticated project may show a worker decision. */
+export function delegatedDecisionRow(rows: readonly WorkspaceTaskRow[], task: AssistantTask, assistant: AssistantRef | null | undefined): WorkspaceTaskRow | null {
+  if (!assistant || !task.lineage || !task.executionThreadId || task.resultData?.archivedAtMs != null || task.resultData?.deletedAtMs != null || task.resultData?.dismissedAtMs != null) return null;
+  if (assistantIdentityKey(assistant) !== assistantIdentityKey(task.lineage.assistant)) return null;
+  if (task.desiredState === 'cancelled' || !['running', 'needs_you', 'ready_for_review', 'done'].includes(task.status)) return null;
+  return rows.find(row => row.source === 'project' && row.taskId === task.id && row.revision === task.revision && !row.offline && !row.dismissed
+    && !!row.owner && isTaskOwnedBy(task, row.owner) && !!row.assistant && assistantIdentityKey(row.assistant) === assistantIdentityKey(assistant)
+    && !!row.project && projectIdentityKey(row.project) === projectIdentityKey(task.lineage!.project)
+    && row.verifiedHostId === task.lineage!.project.hostId) ?? null;
+}
+
 export function workspaceTaskHostMatches(row: Pick<WorkspaceTaskRow, 'verifiedHostId'>, status: { kind: string; hostId?: string } | undefined): boolean {
   return !!row.verifiedHostId && status?.kind === 'connected' && status.hostId === row.verifiedHostId;
 }

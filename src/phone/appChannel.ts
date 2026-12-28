@@ -63,7 +63,7 @@ function isNativePlatform(): boolean {
   return Capacitor.isNativePlatform();
 }
 
-function appInfoPlugin(): AppInfoPlugin | null {
+export function appInfoPlugin(): AppInfoPlugin | null {
   const fromGlobal = (globalThis as unknown as { Capacitor?: { Plugins?: { ApexAppInfo?: AppInfoPlugin } } }).Capacitor?.Plugins?.ApexAppInfo;
   if (fromGlobal?.getInfo) return fromGlobal;
   if (Capacitor.isPluginAvailable("ApexAppInfo")) {

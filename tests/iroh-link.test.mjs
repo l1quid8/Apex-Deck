@@ -286,3 +286,29 @@ test("revoked, then paired again by QR code, the machine connects on a fresh con
   assert.equal(second.statuses.at(-1).kind, "connected");
   assert.equal(plugin.dials, 2);
 });
+
+test("irohConnect forwards the machine's saved relay URL when present", async () => {
+  const calls = [];
+  const plugin = new FakePlugin();
+  plugin.connect = async (...args) => {
+    calls.push(args);
+    return plugin.next++;
+  };
+  let saved = { hostEndpointId: HOST, addrs: ["203.0.113.7:41641"] };
+  const connect = irohConnect(() => saved, plugin);
+  const first = connect();
+  await tick();
+  plugin.emit({ type: "opened", handle: 1 });
+  (await first).close();
+
+  saved = { hostEndpointId: HOST, addrs: ["203.0.113.7:41641"], relay: "https://relay.selfhosted.example:8443/" };
+  const second = connect();
+  await tick();
+  plugin.emit({ type: "opened", handle: 2 });
+  (await second).close();
+
+  assert.deepEqual(calls, [
+    [HOST, ["203.0.113.7:41641"]],
+    [HOST, ["203.0.113.7:41641"], "https://relay.selfhosted.example:8443/"],
+  ]);
+});

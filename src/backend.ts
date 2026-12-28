@@ -438,7 +438,7 @@ export interface ConnectionSetupApi {
   trust(ticket: string): Promise<ConnectionSetupReady>;
   finish(ticket: string): Promise<HostEntry[]>;
   cancel(): Promise<void>;
-  pairStart(link: string): Promise<void>;
+  pairStart(link: string, options?: { allowCustomRelay?: boolean }): Promise<void>;
   pairStatus(): Promise<HostPairingState>;
   pairCancel(): Promise<void>;
 }
