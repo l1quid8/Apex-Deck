@@ -456,7 +456,7 @@ impl Isolation {
         };
         if relative == "home/.gemini/antigravity-cli/antigravity-oauth-token" {
             let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_|failed("cannot verify credential lifetime"))?.as_secs();
-            bytes=antigravity_auth_document(&bytes,now,agy_spare)?;
+            bytes=antigravity_auth_document(&bytes,now,agy_spare,agy_renewal())?;
         }
         if relative == "home/.codex/auth.json" {
             let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_|failed("cannot verify Codex credential lifetime"))?.as_secs();
@@ -779,17 +779,27 @@ pub(crate) fn bwrap_args(
 /// Under five minutes, so whenever this refuses, `agy` is ready to renew it.
 const OWN_AGY_SPARE_SECONDS: u64 = 240;
 
-/// A private Antigravity run cannot rotate the authoritative login. `spare` is how long its access must still last.
-pub(crate) fn antigravity_auth_document(input: &[u8], now: u64, spare: u64) -> Result<Vec<u8>, ParticipantError> {
+/// How to sign in again on a gateway machine, whose private turns never use the person's own Antigravity login.
+/// Not `/login`: that only signs in Codex and Claude.
+pub(crate) const GATEWAY_AGY_SIGN_IN: &str = "Antigravity's sign-in needs renewing. This agent's machine keeps a separate Antigravity sign-in for Deck. On that machine, run `agy` with HOME set to the folder in APEX_GATEWAY_AGY_HOME, sign in if asked, then send your message again.";
+
+/// What to say when the sign-in a private Antigravity turn copies has run out.
+fn agy_renewal() -> &'static str {
+    if std::env::var_os("APEX_GATEWAY_AGY_HOME").is_some() {
+        GATEWAY_AGY_SIGN_IN
+    } else {
+        "Antigravity's sign-in needs renewing. Run `agy` in a terminal on this agent's machine, sign in if asked, then try again."
+    }
+}
+
+/// A private Antigravity run cannot rotate the authoritative login. `spare` is how long its access must still last, and
+/// `renewal` what to say when it won't.
+pub(crate) fn antigravity_auth_document(input: &[u8], now: u64, spare: u64, renewal: &str) -> Result<Vec<u8>, ParticipantError> {
     let doc:serde_json::Value=serde_json::from_slice(input).map_err(|_|failed("invalid Antigravity sign-in"))?;
     let token=&doc["token"];
     let expiry=crate::grok_usage::expiry_unix(&token["expiry"]);
     if !expiry.and_then(|expiry|expiry.checked_sub(now)).is_some_and(|remaining|remaining>spare) {
-        return Err(failed(if spare == OWN_AGY_SPARE_SECONDS {
-            "Antigravity's sign-in needs renewing. Run `agy` in a terminal, sign in if asked, then try again."
-        } else {
-            "Antigravity connection needs refreshing in its gateway-owned login home"
-        }));
+        return Err(failed(renewal));
     }
     let access=token["access_token"].as_str().filter(|s|!s.is_empty()).ok_or_else(||failed("missing Antigravity access credential"))?;
     serde_json::to_vec(&serde_json::json!({"token":{"access_token":access,"token_type":"Bearer","expiry":token["expiry"]},
@@ -1236,18 +1246,59 @@ printf 'DIRECTORIES_OK_PRIVATE_MCP_AND_KEYCHAIN_BLOCKED'
         );
     }
 
+    /// Runs itself again with the gateway's login folder set, which other tests must not see.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_gateway_sign_in_that_runs_out_mid_turn_names_the_gateways_own_login() {
+        #[cfg(target_os = "linux")]
+        if find_bwrap(None).is_none() {
+            return;
+        }
+        const NAME: &str = "gateway_sandbox::tests::a_gateway_sign_in_that_runs_out_mid_turn_names_the_gateways_own_login";
+        if std::env::var_os("APEX_TEST_AGY_CHILD").is_none() {
+            let home = Staged::new().unwrap();
+            let dir = home.dir.join(".gemini/antigravity-cli");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("antigravity-oauth-token"), r#"{"token":{"access_token":"a","expiry":"2001-01-01T00:00:00Z"}}"#).unwrap();
+            for (gateway, home_var) in [(true, "APEX_GATEWAY_AGY_HOME"), (false, "HOME")] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.args([NAME, "--exact"]).env_remove("APEX_GATEWAY_AGY_HOME").env(home_var, &home.dir)
+                    .env("APEX_TEST_AGY_CHILD", if gateway { "gateway" } else { "own" });
+                let output = child.output().unwrap();
+                let shown = String::from_utf8_lossy(&output.stdout);
+                assert!(output.status.success() && shown.contains("1 passed"), "gateway {gateway}: {shown}");
+            }
+            return;
+        }
+        let gateway = std::env::var("APEX_TEST_AGY_CHILD").unwrap() == "gateway";
+        let isolation = Isolation::new(&apex_core::Backend::Scripted { lines: vec![] }).unwrap();
+        let error = isolation.restage_agy().unwrap_err();
+        assert!(Isolation::blames_sign_in(&error));
+        let error = error.to_string();
+        assert!(error.contains("`agy`"), "{error}");
+        assert_eq!(error.contains("APEX_GATEWAY_AGY_HOME"), gateway, "{error}");
+        // The terminal app adds "Run /login" to this phrase, and /login can't sign in to Antigravity.
+        assert!(!error.contains("connection needs refreshing"), "{error}");
+        // The same advice when `agy` itself says it is signed out in a private turn.
+        let config: apex_core::ParticipantConfig = serde_json::from_value(serde_json::json!({"id":"g","display_name":"G","backend":{"kind":"agent","tool":"gemini"},"access":"read"})).unwrap();
+        let mut turn = crate::cli::CliParticipant::new(config);
+        assert!(!turn.sign_in_hint("agy", "not signed in").unwrap().contains("APEX_GATEWAY_AGY_HOME"), "a worker uses the person's own login");
+        turn.isolate_for_test(isolation);
+        assert_eq!(turn.sign_in_hint("agy", "not signed in").unwrap().contains("APEX_GATEWAY_AGY_HOME"), gateway);
+    }
+
     #[test]
     fn antigravity_stages_access_without_refresh_or_unrelated_secrets() {
         let input=br#"{"token":{"access_token":"access","refresh_token":"NEVER_COPY","expiry":"2099-01-01T00:00:00Z","token_type":"Bearer"},"auth_method":"google","id_token_email":"owner@example.test","private_mcp":"NEVER_COPY"}"#;
-        let bytes=antigravity_auth_document(input, 100, 1200).unwrap();
+        let bytes=antigravity_auth_document(input, 100, 1200, "").unwrap();
         let doc:serde_json::Value=serde_json::from_slice(&bytes).unwrap();
         assert_eq!(doc["token"]["access_token"],"access");
         assert!(!String::from_utf8(bytes).unwrap().contains("NEVER_COPY"));
-        assert!(antigravity_auth_document(input,u64::MAX,OWN_AGY_SPARE_SECONDS).is_err());
+        assert!(antigravity_auth_document(input,u64::MAX,OWN_AGY_SPARE_SECONDS,"").is_err());
         // The person's own login may start a turn near its end; the gateway's may not.
         let end = crate::grok_usage::expiry_unix(&serde_json::json!("2099-01-01T00:00:00Z")).unwrap();
-        assert!(antigravity_auth_document(input, end - 300, OWN_AGY_SPARE_SECONDS).is_ok());
-        assert!(antigravity_auth_document(input, end - 300, 1200).is_err());
+        assert!(antigravity_auth_document(input, end - 300, OWN_AGY_SPARE_SECONDS, "").is_ok());
+        assert!(antigravity_auth_document(input, end - 300, 1200, "").is_err());
     }
 
     #[test]

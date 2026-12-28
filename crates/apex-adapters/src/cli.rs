@@ -256,12 +256,21 @@ impl CliParticipant {
         self.isolation.is_none() && !(self.own_login && self.tools_disabled) && crate::linux_jail::should_jail(self.config.access)
     }
 
+    #[cfg(test)]
+    pub(crate) fn isolate_for_test(&mut self, isolation: crate::gateway_sandbox::Isolation) {
+        self.isolation = Some(std::sync::Arc::new(isolation));
+    }
+
     /// `sign_in_hint`, naming Deck's own login when the jail used it.
-    fn sign_in_hint(&self, program: &str, summary: &str) -> Option<&'static str> {
+    pub(crate) fn sign_in_hint(&self, program: &str, summary: &str) -> Option<&'static str> {
         let hint = sign_in_hint(program, summary)?;
         #[cfg(unix)]
         if self.jailed() {
             return Some("To fix: this agent runs below Full access, so it signs in with Deck's own login, not your terminal one. Run `apex`, type /login, sign in to this provider, then send your message again.");
+        }
+        // A private Antigravity turn on a gateway machine copies the gateway's login, not the person's.
+        if self.isolation.is_some() && hint.contains("`agy`") && std::env::var_os("APEX_GATEWAY_AGY_HOME").is_some() {
+            return Some(crate::gateway_sandbox::GATEWAY_AGY_SIGN_IN);
         }
         Some(hint)
     }
