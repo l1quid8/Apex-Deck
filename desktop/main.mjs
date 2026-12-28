@@ -714,7 +714,7 @@ function hostPairing(entry) {
   if (pairing) return pairing;
   pairing = createHostPairing({
     open: (link, onEvent, options) => {
-      const trimmed = typeof link === 'string' ? link.trim() : '';
+      const trimmed = typeof link === 'string' ? link.trim().replace(/^apexdeck-dev:\/\/pair\?p=/, 'apexdeck://pair?p=') : '';
       if (!trimmed || trimmed.length > 16384 || (!trimmed.startsWith('apexdeck://pair?p=') && !trimmed.startsWith('apexdeck-nightly://pair?p='))) {
         throw new Error('Paste an Apex Deck pairing invitation.');
       }

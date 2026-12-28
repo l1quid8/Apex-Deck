@@ -120,20 +120,17 @@ impl RemoteController {
         if matches!(self.source, RelaySource::Configured) {
             if let Some(running) = state.running.as_mut() {
                 let next_str = saved.clone().unwrap_or_else(|| crate::remote::RELAY.to_string());
-                if running.active_relay.as_deref() != Some(next_str.as_str()) {
-                    let next_url: RelayUrl = next_str.parse().map_err(|e| format!("relay {next_str}: {e}"))?;
-                    daemon.invites.cancel_open();
-                    let previous = running.active_relay.as_deref().and_then(|u| u.parse::<RelayUrl>().ok());
-                    running.endpoint.insert_relay(next_url.clone(), Arc::new(RelayConfig::from(next_url.clone()))).await;
-                    if let Some(old_url) = previous {
-                        if old_url != next_url {
-                            let _ = running.endpoint.remove_relay(&old_url).await;
-                        }
-                    }
-                    running.active_relay = Some(next_str);
-                    running.started_at = Instant::now();
-                }
+                swap_running_relay(daemon, running, next_str).await?;
             }
+        }
+        Ok(state_value(state.running.as_ref(), &daemon.data))
+    }
+
+    #[cfg(test)]
+    async fn swap_relay_for_test(&self, daemon: &Arc<Daemon>, next_str: String) -> Result<Value, String> {
+        let mut state = self.inner.lock().await;
+        if let Some(running) = state.running.as_mut() {
+            swap_running_relay(daemon, running, next_str).await?;
         }
         Ok(state_value(state.running.as_ref(), &daemon.data))
     }
@@ -235,22 +232,48 @@ async fn disable(guard: &mut Option<Running>, daemon: &Arc<Daemon>) -> Result<Va
     Ok(state_value(None, &daemon.data))
 }
 
+async fn swap_running_relay(daemon: &Arc<Daemon>, running: &mut Running, next_str: String) -> Result<(), String> {
+    if running.active_relay.as_deref() == Some(next_str.as_str()) {
+        return Ok(());
+    }
+    let next_url: RelayUrl = next_str.parse().map_err(|e| format!("relay {next_str}: {e}"))?;
+    daemon.invites.cancel_open();
+    let previous = running.active_relay.as_deref().and_then(|u| u.parse::<RelayUrl>().ok());
+    running.endpoint.insert_relay(next_url.clone(), Arc::new(RelayConfig::from(next_url.clone()))).await;
+    if let Some(old_url) = previous {
+        if old_url != next_url {
+            let _ = running.endpoint.remove_relay(&old_url).await;
+        }
+    }
+    running.active_relay = Some(next_str);
+    running.started_at = Instant::now();
+    Ok(())
+}
+
 /// Binding a UDP socket does not prove the relay is reachable. Read iroh's
 /// current status without waiting for WAN access: LAN pairing must keep working
 /// while the relay is offline. Errors describe this machine's relay connection,
 /// not whether a particular phone is online or authorized.
 fn relay_status(running: &Running, relay: Option<&str>) -> Value {
-    if relay.is_none() {
+    let Some(relay) = relay else {
         return json!({ "state": "disabled", "error": null });
-    }
+    };
+    let expected: Option<RelayUrl> = relay.parse().ok();
     let statuses = running.endpoint.home_relay_status().get();
-    if statuses.iter().any(|status| status.is_connected()) {
+    // Only trust status entries for the active relay URL: after a live
+    // `insert_relay`/`remove_relay` swap, iroh's watcher keeps reporting the
+    // previous relay until its background net_report settles.
+    let matching: Vec<_> = match expected.as_ref() {
+        Some(url) => statuses.iter().filter(|status| status.url() == url).collect(),
+        None => Vec::new(),
+    };
+    if matching.iter().any(|status| status.is_connected()) {
         return json!({ "state": "connected", "error": null });
     }
-    if let Some(reason) = statuses.iter().find_map(|status| status.auth_denied_reason()) {
+    if let Some(reason) = matching.iter().find_map(|status| status.auth_denied_reason()) {
         return json!({ "state": "denied", "error": reason });
     }
-    if let Some(error) = statuses.iter().find_map(|status| status.last_error()) {
+    if let Some(error) = matching.iter().find_map(|status| status.last_error()) {
         return json!({ "state": "unavailable", "error": format!("{error:#}") });
     }
     // A failed /ping or DNS lookup can prevent home relay selection entirely.
@@ -634,5 +657,108 @@ mod tests {
         assert!(reset.get("custom_relay").is_none(), "{reset}");
 
         switched(&daemon, false, false).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_relay_swap_ignores_stale_status_and_moves_to_new_relay() {
+        use futures::{SinkExt, StreamExt};
+        use iroh::endpoint::{presets, PortmapperConfig};
+        use iroh::{EndpointAddr, RelayMap, RelayMode};
+
+        let (_map_a, relay_a, _srv_a) = iroh::test_utils::run_relay_server_with(false).await.unwrap();
+        let (_map_b, relay_b, _srv_b) = iroh::test_utils::run_relay_server_with(false).await.unwrap();
+        // A listener that accepts TCP but never answers /ping so iroh keeps no
+        // status for it while the old relay's status may still sit in the watcher.
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_relay = format!("http://{}/", dead_listener.local_addr().unwrap());
+
+        let data = crate::devices::tests::folder();
+        let mut daemon = daemon(&data.0);
+        let relay_a_str: &'static str = Box::leak(relay_a.to_string().into_boxed_str());
+        Arc::get_mut(&mut daemon).unwrap().remote = RemoteController::new(Some(relay_a_str));
+
+        let host_ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(RelayMap::from(relay_a.clone())))
+            .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
+            .portmapper_config(PortmapperConfig::Disabled)
+            .alpns(vec![ALPN.to_vec()])
+            .clear_ip_transports()
+            .bind()
+            .await
+            .unwrap();
+        let host_id = host_ep.id();
+        daemon.remote.attach(Arc::clone(&daemon), host_ep.clone()).await;
+
+        let connected_a = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let snap = daemon.remote.snapshot(&data.0).await;
+                if snap["relay_status"]["state"] == "connected" {
+                    break snap;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("host must connect to Relay A");
+        assert_eq!(connected_a["relay"], relay_a.to_string());
+
+        // Swapping to an unreachable relay must never report stale "connected"
+        // from Relay A even before iroh's background net_report clears Relay A.
+        let swapped_dead = daemon.remote.swap_relay_for_test(&daemon, dead_relay.clone()).await.unwrap();
+        assert_eq!(swapped_dead["relay"], dead_relay);
+        assert_eq!(swapped_dead["relay_status"]["state"], "connecting", "stale Relay A status must not leak: {swapped_dead}");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let still_dead = daemon.remote.snapshot(&data.0).await;
+        assert_ne!(still_dead["relay_status"]["state"], "connected", "unreachable relay must not look connected: {still_dead}");
+
+        // Now swap live to Relay B and verify iroh actually moves to Relay B
+        // and serves a relay-only client dialing ONLY Relay B.
+        let swapped_b = daemon.remote.swap_relay_for_test(&daemon, relay_b.to_string()).await.unwrap();
+        assert_eq!(swapped_b["relay"], relay_b.to_string());
+        let connected_b = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let snap = daemon.remote.snapshot(&data.0).await;
+                if snap["relay_status"]["state"] == "connected" {
+                    break snap;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("host must move live to Relay B");
+        assert_eq!(connected_b["relay"], relay_b.to_string());
+        assert!(
+            host_ep.home_relay_status().get().iter().any(|s| s.url() == &relay_b && s.is_connected()),
+            "endpoint home_relay_status must report Relay B connected"
+        );
+
+        let phone_key = SecretKey::generate();
+        daemon.devices.add(&phone_key.public().to_string(), "Phone", false).unwrap();
+        let client = Endpoint::builder(presets::Minimal)
+            .secret_key(phone_key)
+            .relay_mode(RelayMode::Custom(RelayMap::from(relay_b.clone())))
+            .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
+            .portmapper_config(PortmapperConfig::Disabled)
+            .clear_ip_transports()
+            .bind()
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), client.online()).await.expect("client relay B online");
+
+        let addr_b = EndpointAddr::new(host_id).with_relay_url(relay_b.clone());
+        let conn = tokio::time::timeout(Duration::from_secs(15), client.connect(addr_b, ALPN)).await.unwrap().unwrap();
+        let (send, recv) = conn.open_bi().await.unwrap();
+        let (mut input, mut output) = crate::protocol::lines(recv, send);
+        output.send(json!({ "id": 0, "cmd": "hello", "args": { "protocol": 1 } }).to_string()).await.unwrap();
+        let hello_raw = tokio::time::timeout(Duration::from_secs(10), input.next()).await.unwrap().unwrap().unwrap();
+        let hello: Value = serde_json::from_str(&hello_raw).unwrap();
+        assert_eq!(hello["ok"]["host_id"], "host-1", "{hello}");
+        assert_eq!(hello["ok"]["relay"], relay_b.to_string(), "welcome must advertise the new relay: {hello}");
+        assert!(conn.paths().iter().any(|p| p.is_selected() && p.is_relay()));
+
+        conn.close(0u32.into(), b"bye");
+        client.close().await;
+        switched(&daemon, false, false).await.unwrap();
+        drop(dead_listener);
     }
 }

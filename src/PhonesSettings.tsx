@@ -140,6 +140,7 @@ export function PhonesSettings({ backend }: { backend: Backend }) {
   const status = on === null || devices === null ? null : phonesStatus(on, devices.length, pollProblem ? undefined : info?.relay_status);
   const changed = info ? addresses.trim() !== info.advertise.join(", ") : addresses.trim() !== "";
   const relayChanged = info ? relayDraft.trim() !== (info.custom_relay ?? "") : relayDraft.trim() !== "";
+  const relayOverride = !!info?.relay && info.relay !== (info.custom_relay ?? DEFAULT_RELAY);
   return (<>
     <TrustHostSettings backend={backend} />
     <div className="settings-actions phones-status">
@@ -192,11 +193,11 @@ export function PhonesSettings({ backend }: { backend: Backend }) {
         <div className="settings-label">
           <strong>Relay server</strong>
           <input aria-label="Relay server" placeholder={DEFAULT_RELAY} spellCheck={false} value={relayDraft} onChange={(e) => { setRelayDraft(e.target.value); setRelaySavedNote(""); }} onKeyDown={(e) => { if (e.key === "Enter" && relayChanged && !relayBusy) saveRelay(relayDraft.trim() || null); }} />
-          <small className="muted">{info.custom_relay ? `Active: ${info.relay ?? info.custom_relay}` : `Default (${info.relay ?? DEFAULT_RELAY}). Enter an https:// URL for a self-hosted iroh-relay.`}</small>
+          <small className="muted">{relayOverride ? `Active override (${info.relay}). Started with --remote-relay; save an https:// URL to persist or use default.` : info.custom_relay ? `Active: ${info.relay ?? info.custom_relay}` : `Default (${info.relay ?? DEFAULT_RELAY}). Enter an https:// URL for a self-hosted iroh-relay.`}</small>
           {relaySavedNote && <small className="muted" role="status">{relaySavedNote}</small>}
         </div>
         <span className="host-actions">
-          {info.custom_relay && <button className="ghost" disabled={relayBusy} onClick={() => saveRelay(null)}>Use default</button>}
+          {(info.custom_relay || relayOverride) && <button className="ghost" disabled={relayBusy} onClick={() => saveRelay(null)}>Use default</button>}
           <button disabled={!relayChanged || relayBusy} onClick={() => saveRelay(relayDraft.trim() || null)}>Save</button>
         </span>
       </div>

@@ -17,6 +17,56 @@ test('identity binding refuses an existing alias and preserves the command',()=>
   assert.throws(()=>mod.bindHostIdentity(bound,'at',{...welcome,host_id:'daemon-b'}),/identity|different/i);
   assert.throws(()=>mod.bindHostIdentity(state,'at',{...welcome,host_id:'daemon-b'}),/already/i);
 });
+test('identity binding follows valid relay changes for paired hosts and ignores invalid ones', async () => {
+  const { loadHosts, saveHosts } = await import('../desktop/hosts.mjs');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const paired = {
+    id: 'p1',
+    name: 'Studio',
+    transport: 'paired',
+    hostEndpointId: 'a'.repeat(64),
+    addrs: ['192.0.2.10:41641'],
+    relay: 'https://connect.apexdeck.ai/',
+    tier: 'full',
+    daemonHostId: 'daemon-a',
+  };
+  const sshHost = { id: 's1', name: 'SSH Box', ssh: 'me@box.example', command: 'apex-daemon', daemonHostId: 'daemon-ssh' };
+  const state = { version: 1, hosts: [paired, sshHost], last: 'local' };
+
+  // Moving from connect.apexdeck.ai to a self-hosted relay updates and canonicalizes relay.
+  const moved = mod.bindHostIdentity(state, 'p1', { ...welcome, relay: 'https://Relay.SelfHosted.Example:8443' });
+  assert.equal(moved.hosts[0].relay, 'https://relay.selfhosted.example:8443/');
+  assert.equal(state.hosts[0].relay, 'https://connect.apexdeck.ai/', 'does not mutate input state');
+
+  // Legacy paired host (no relay saved) learns the upgraded host's relay.
+  const legacy = { ...state, hosts: [{ ...paired, relay: undefined }, sshHost] };
+  const migrated = mod.bindHostIdentity(legacy, 'p1', { ...welcome, relay: 'https://connect.apexdeck.ai/' });
+  assert.equal(migrated.hosts[0].relay, 'https://connect.apexdeck.ai/');
+
+  // Invalid or unsafe relay URLs in welcome leave the saved relay untouched.
+  for (const badRelay of ['http://insecure.example/', 'https://127.0.0.1:8443/', 'https://localhost/', 'not-a-url', '', null, 42]) {
+    const kept = mod.bindHostIdentity(moved, 'p1', { ...welcome, relay: badRelay });
+    assert.equal(kept.hosts[0].relay, 'https://relay.selfhosted.example:8443/', `bad relay ${JSON.stringify(badRelay)} must be ignored`);
+  }
+
+  // SSH hosts never pick up a relay field from welcome.
+  const sshBound = mod.bindHostIdentity(state, 's1', { ...welcome, host_id: 'daemon-ssh', relay: 'https://relay.selfhosted.example/' });
+  assert.equal(sshBound.hosts[1].relay, undefined);
+
+  // Persisted hosts.json with the updated relay reloads cleanly through loadHosts.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-relay-bind-'));
+  try {
+    const file = path.join(dir, 'hosts.json');
+    saveHosts(file, moved);
+    const loaded = loadHosts(file);
+    assert.deepEqual(loaded.warnings, []);
+    assert.equal(loaded.state.hosts[0].relay, 'https://relay.selfhosted.example:8443/');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 test('only a persisted accepted welcome unlocks commands',async()=>{
   assert.equal(typeof mod.verifiedLink,'function');
   let incoming;const sent=[];const heard=[];let accepted=false;
