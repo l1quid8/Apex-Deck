@@ -1483,6 +1483,17 @@ impl Host {
                 host_written=true;
             }
         }
+        // Safety gate: these are Alfred's own words, he took no action this
+        // turn and Deck saved no job or plan for it. If they still say work
+        // started, the person would be told about a job that doesn't exist.
+        if !host_written && human_turn && resolved.is_none() && reply.delegations.is_empty() && reply.task.is_none()
+            && reply.schedule.is_none() && reply.helpers.is_empty() && !screen && !details.tried_change
+            && !details.followed_step && !details.read_for_status
+            && !crate::personal_handoff::intent::clearly_not_work(asked) && start_claims::claims_start(&reply.reply) {
+            next_steps.clear();
+            reply.reply=start_claims::NOT_STARTED.into();
+            host_written=true;
+        }
         if needs_ok && !std::mem::take(&mut reply.helpers).is_empty() {dropped.push("start the helpers");}
         // Normalize once before saving; recovery consumes exactly this payload.
         let bulk_error=reply.task.as_mut().and_then(|task|self.personal_normalize_bulk_delete(&initial,task).err());
@@ -3447,6 +3458,7 @@ pub(crate) mod connectors;
 mod sandbox_mail;
 mod context;
 mod interpret;
+mod start_claims;
 pub mod health;
 mod admin;
 pub(crate) mod reply_details;
