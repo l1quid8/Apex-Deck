@@ -8,19 +8,49 @@ type Checkout = Arc<Mutex<Option<crate::WriteLease>>>;
 /// since only the host knows how to start a provider and the machine-wide limit.
 pub type MakeCopy<'a> = dyn Fn(crate::ParticipantConfig) -> Result<Arc<dyn crate::Participant>, String> + Send + Sync + 'a;
 
+/// Handle to cancel still-running delegated children of a turn via their
+/// per-batch cancel flags without touching unrelated agents or newer turns
+/// on the same participant.
+#[derive(Clone, Default)]
+pub struct AssignedWorkersHandle {
+    cancels: Arc<Mutex<Vec<Arc<AtomicBool>>>>,
+}
+
+/// Completion signal for one delegated child turn.
+pub struct DelegationCompletion {
+    sender: Option<oneshot::Sender<Result<(), String>>>,
+}
+
+impl DelegationCompletion {
+    pub fn send(mut self, result: Result<(), String>) -> Result<(), Result<(), String>> {
+        match self.sender.take() {
+            Some(sender) => sender.send(result),
+            None => Err(result),
+        }
+    }
+}
+
 /// All accepted children of one original post, across its concurrent speakers.
 /// Host can acknowledge each child after its final checkpoint. Dropping a
 /// child before acknowledgment interrupts the original post.
 #[derive(Clone, Default)]
 pub(super) struct AssignedWorkers {
     completions: Arc<Mutex<Vec<oneshot::Receiver<Result<(), String>>>>>,
+    tracked: AssignedWorkersHandle,
 }
 
 impl AssignedWorkers {
-    fn register(&self) -> oneshot::Sender<Result<(), String>> {
+    fn register(&self, cancel: Arc<AtomicBool>) -> DelegationCompletion {
         let (sender, receiver) = oneshot::channel();
         self.completions.lock().unwrap().push(receiver);
-        sender
+        self.tracked.cancels.lock().unwrap().push(cancel);
+        DelegationCompletion {
+            sender: Some(sender),
+        }
+    }
+
+    pub(super) fn handle(&self) -> AssignedWorkersHandle {
+        self.tracked.clone()
     }
 
     pub(super) async fn finish(&self) -> Result<(), String> {
@@ -51,11 +81,12 @@ struct ActiveTurn {
     assigned: HashMap<ParticipantId, String>,
     workers: AssignedWorkers,
     reply_to_client_message: Option<String>,
+    runner: bool,
 }
 
 pub(super) struct DelegatedAssignment {
     source_done: Ready,
-    pub(super) completion: Option<oneshot::Sender<Result<(), String>>>,
+    pub(super) completion: Option<DelegationCompletion>,
 }
 
 pub(super) struct TurnGuard {
@@ -110,11 +141,13 @@ impl ConcurrentRoom {
         effective_access: Access,
     ) -> Option<TurnGuard> {
         let cutoff = batch.input_cutoff?;
-        if !batch.human_dispatch
-            || batch.sequential
-            || batch.limit == Some(0)
+        let allowed_batch = batch.runner_delegation
+            || (batch.human_dispatch
+                && !batch.sequential
+                && batch.limit != Some(0)
+                && batch.runner_context.is_none());
+        if !allowed_batch
             || batch.access_override.is_some()
-            || batch.runner_context.is_some()
             || ticket.origin.is_some()
             || effective_access != Access::Full
             || !profile.has_deck_cli()
@@ -125,6 +158,14 @@ impl ConcurrentRoom {
         let room = self.room.lock().await;
         // A copy is a leaf: it never assigns work.
         if !room.kind().is_work() || room.configs().len() < 2 || room.is_agent_copy(&ticket.id) {
+            return None;
+        }
+        if batch.runner_delegation
+            && (room.plan_handle().load(Ordering::SeqCst)
+                || room.options().policy == TurnPolicy::RoundRobin
+                || room.options().max_bot_hops == Some(0)
+                || room.participant_holds().get(&ticket.id).is_some())
+        {
             return None;
         }
         let mut bytes = [0u8; 24];
@@ -151,6 +192,7 @@ impl ConcurrentRoom {
                 assigned: HashMap::new(),
                 workers: batch.assigned_workers.clone(),
                 reply_to_client_message: batch.client_message_id.clone(),
+                runner: batch.runner_delegation,
             },
         );
         request.delegation_turn = Some(token.clone());
@@ -335,9 +377,10 @@ impl ConcurrentRoom {
         };
         batch.input_cutoff = Some(active.input_cutoff);
         batch.hop_seqs.push(message.seq);
+        let cancel = batch.cancel_handle();
         batch.assignment = Some(DelegatedAssignment {
             source_done: active.source_done.clone(),
-            completion: Some(active.workers.register()),
+            completion: Some(active.workers.register(cancel)),
         });
         batch.client_message_id = active.reply_to_client_message.clone();
         batch.checkout = active.checkout.clone();
@@ -351,6 +394,26 @@ impl ConcurrentRoom {
         }
         sink(RoomEvent::MessageAdded { message });
         Ok(Some(batch))
+    }
+
+    /// Whether `(sender, turn)` is a live delegation capability belonging to a
+    /// runner turn rather than an ordinary human-dispatched turn.
+    pub fn is_runner_delegation(&self, sender: &ParticipantId, turn: &str) -> bool {
+        let turns = self.delegations.turns.lock().unwrap();
+        turns.get(sender).is_some_and(|active| {
+            active.runner
+                && active.token == turn
+                && active.source_generation == self.slot(sender).generation.load(Ordering::SeqCst)
+        })
+    }
+
+    /// Cancel only delegated children of a turn via their per-batch cancel
+    /// flags, never touching unrelated agents or newer turns on the same slot.
+    pub fn stop_assigned(&self, handle: &AssignedWorkersHandle) {
+        let cancels = handle.cancels.lock().unwrap().clone();
+        for cancel in cancels {
+            cancel.store(true, Ordering::SeqCst);
+        }
     }
 
     /// Freeze the worker's normal profile and transcript together, just as a
@@ -370,8 +433,12 @@ impl ConcurrentRoom {
         &self,
         ticket: &Ticket,
         assignment: &DelegatedAssignment,
+        cancel: &AtomicBool,
     ) -> Result<ReservedEditor, Option<String>> {
-        let stopped = || ticket.generation != ticket.slot.generation.load(Ordering::SeqCst);
+        let stopped = || {
+            cancel.load(Ordering::SeqCst)
+                || ticket.generation != ticket.slot.generation.load(Ordering::SeqCst)
+        };
         let done = assignment.source_done.clone();
         while !stopped() && done.clone().now_or_never().is_none() {
             futures::future::select(

@@ -64,6 +64,8 @@ pub struct YieldOutcome {
     pub interrupted: bool,
     /// The request the interrupted attempt was waiting on, still unanswered.
     pub awaiting: Option<String>,
+    /// All unanswered requests for the interrupted attempt (including helpers).
+    pub awaiting_all: Vec<String>,
 }
 
 impl YieldOutcome {
@@ -72,19 +74,31 @@ impl YieldOutcome {
         Self {
             interrupted: false,
             awaiting: None,
+            awaiting_all: Vec::new(),
         }
     }
 }
 
 pub struct RunnerService {
     store: RunnerStore,
-    // Track mutations receipts in memory to avoid reading file repeatedly? store already handles.
+    /// Open approval/question waits for each room's active attempt so multiple
+    /// concurrent helpers cannot clear each other's pending prompt tracking.
+    active_waits: std::sync::Mutex<
+        std::collections::HashMap<
+            String,
+            (
+                crate::runner::scheduler::RunnerAttemptKey,
+                Vec<(String, RunnerReason)>,
+            ),
+        >,
+    >,
 }
 
 impl RunnerService {
     pub fn new(data_dir: PathBuf) -> Self {
         Self {
             store: RunnerStore::new(data_dir),
+            active_waits: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -200,7 +214,10 @@ impl RunnerService {
             .store
             .commit(snapshot.clone(), Some(expected), Some(input.request_id))?
         {
-            CommitResult::Applied(s) => Ok(RunnerMutation::Applied(s)),
+            CommitResult::Applied(s) => {
+                self.active_waits.lock().unwrap().remove(&input.id);
+                Ok(RunnerMutation::Applied(s))
+            }
             CommitResult::Conflict(cur) => Ok(RunnerMutation::Conflict(Some(cur))),
             CommitResult::ConflictMissing => Ok(RunnerMutation::Conflict(None)),
         }
@@ -357,7 +374,12 @@ impl RunnerService {
             Some(input.expected_revision),
             Some(input.request_id),
         )? {
-            CommitResult::Applied(s) => Ok(RunnerMutation::Applied(s)),
+            CommitResult::Applied(s) => {
+                if input.action.action == "end" {
+                    self.active_waits.lock().unwrap().remove(&input.id);
+                }
+                Ok(RunnerMutation::Applied(s))
+            }
             CommitResult::Conflict(cur) => Ok(RunnerMutation::Conflict(Some(cur))),
             CommitResult::ConflictMissing => Ok(RunnerMutation::Conflict(None)),
         }
@@ -543,6 +565,7 @@ impl RunnerService {
         });
         cp.next="The previous approval or question was cancelled by Pause. It was NOT approved or answered. Re-present any unresolved need before taking the dependent action.".into();
         self.save(s, previous)?;
+        self.active_waits.lock().unwrap().remove(room);
         Ok(())
     }
 
@@ -577,33 +600,118 @@ impl RunnerService {
         key: &super::scheduler::RunnerAttemptKey,
         time: u64,
     ) -> Result<bool, String> {
+        self.reserve_helper(room, key, time, true)
+    }
+
+    /// Reserve `count` invocations for teammates assisting an in-flight attempt
+    /// (checker, mentioned helpers, or delegated child). Enforces spend, call,
+    /// and deadline limits atomically without counting as extra runner turns.
+    /// Returns the new runner revision when reserved, or `None` when stale or
+    /// capped.
+    pub fn reserve_helpers(
+        &self,
+        room: &str,
+        key: &super::scheduler::RunnerAttemptKey,
+        time: u64,
+        count: u32,
+        count_unknown_cost: bool,
+    ) -> Result<Option<u64>, String> {
+        if count == 0 {
+            return Ok(None);
+        }
         let Some(mut s) = self.store.load(room)? else {
-            return Ok(false);
+            return Ok(None);
         };
+        let fits_invocations = s
+            .limits
+            .max_invocations
+            .is_none_or(|cap| s.usage.invocations.saturating_add(count) <= cap);
         if s.id != key.runner_id
             || s.generation != key.generation
             || s.in_flight.as_deref() != Some(key.attempt_id.as_str())
             || s.is_terminal()
             || time >= s.deadline_at
-            || s.limits
-                .max_cost_micros
-                .zip(s.usage.cost_micros)
-                .is_some_and(|(cap, used)| used >= cap)
-            || s.limits
-                .max_invocations
-                .is_some_and(|c| s.usage.invocations >= c)
+            || s.spend_cap_reached()
+            || !fits_invocations
         {
-            return Ok(false);
+            return Ok(None);
         }
         let previous = s.revision;
-        s.usage.invocations += 1;
-        s.usage.unknown_cost_turns += 1;
+        s.usage.invocations = s.usage.invocations.saturating_add(count);
+        if count_unknown_cost {
+            s.usage.unknown_cost_turns = s.usage.unknown_cost_turns.saturating_add(count);
+        }
+        s.revision += 1;
+        let saved = self.save(s, previous)?;
+        Ok(Some(saved.revision))
+    }
+
+    /// Reserve one invocation for a teammate assisting an in-flight attempt.
+    pub fn reserve_helper(
+        &self,
+        room: &str,
+        key: &super::scheduler::RunnerAttemptKey,
+        time: u64,
+        count_unknown_cost: bool,
+    ) -> Result<bool, String> {
+        Ok(self
+            .reserve_helpers(room, key, time, 1, count_unknown_cost)?
+            .is_some())
+    }
+
+    /// Roll back unused helper reservations when starting a helper turn or
+    /// delegation fails before any provider call runs.
+    pub fn release_helper(
+        &self,
+        room: &str,
+        key: &super::scheduler::RunnerAttemptKey,
+        count: u32,
+        count_unknown_cost: bool,
+    ) -> Result<(), String> {
+        if count == 0 {
+            return Ok(());
+        }
+        let Some(mut s) = self.store.load(room)? else {
+            return Ok(());
+        };
+        if s.id != key.runner_id || s.is_terminal() {
+            return Ok(());
+        }
+        let previous = s.revision;
+        s.usage.invocations = s.usage.invocations.saturating_sub(count);
+        if count_unknown_cost {
+            s.usage.unknown_cost_turns = s.usage.unknown_cost_turns.saturating_sub(count);
+        }
         s.revision += 1;
         self.save(s, previous)?;
-        Ok(true)
+        Ok(())
+    }
+
+    /// All currently tracked pending approval/question request IDs for `room`'s
+    /// active runner (combining persisted `pending_request_id` and any
+    /// concurrent helper waits).
+    pub fn pending_wait_ids(&self, room: &str) -> Vec<String> {
+        let Ok(Some(s)) = self.store.load(room) else {
+            return Vec::new();
+        };
+        let mut ids = Vec::new();
+        if let Some(id) = s.pending_request_id {
+            ids.push(id);
+        }
+        if let Some((stored_key, waits)) = self.active_waits.lock().unwrap().get(room) {
+            if stored_key.runner_id == s.id {
+                for (id, _) in waits {
+                    if !ids.contains(id) {
+                        ids.push(id.clone());
+                    }
+                }
+            }
+        }
+        ids
     }
 
     pub fn remove(&self, room: &str) -> Result<(), String> {
+        self.active_waits.lock().unwrap().remove(room);
         self.store.remove(room)
     }
 
@@ -671,7 +779,26 @@ impl RunnerService {
         }
         let previous = s.revision;
         let interrupted = s.in_flight.take().is_some();
-        let awaiting = s.pending_request_id.clone();
+        let mut awaiting_all = Vec::new();
+        if let Some(id) = s.pending_request_id.clone() {
+            awaiting_all.push(id);
+        }
+        if let Some((stored_key, waits)) = self.active_waits.lock().unwrap().get(room) {
+            if stored_key.runner_id == s.id {
+                for (id, _) in waits {
+                    if !awaiting_all.contains(id) {
+                        awaiting_all.push(id.clone());
+                    }
+                }
+            }
+        }
+        let awaiting = s
+            .pending_request_id
+            .clone()
+            .or_else(|| awaiting_all.first().cloned());
+        if s.pending_request_id.is_none() {
+            s.pending_request_id = awaiting.clone();
+        }
         s.generation += 1;
         s.revision += 1;
         if awaiting.is_some() {
@@ -694,6 +821,7 @@ impl RunnerService {
         Ok(YieldOutcome {
             interrupted,
             awaiting,
+            awaiting_all,
         })
     }
 
@@ -723,20 +851,118 @@ impl RunnerService {
         }
         let previous = s.revision;
         if let Some((id, reason)) = request {
-            s.pending_request_id = Some(id);
-            if s.phase != RunnerPhase::Paused {
-                s.phase = RunnerPhase::Waiting;
-                s.reason = reason;
+            let next_list = {
+                let map = self.active_waits.lock().unwrap();
+                let mut list = match map.get(room) {
+                    Some((stored_key, existing)) if stored_key == key => existing.clone(),
+                    _ => Vec::new(),
+                };
+                if !list.iter().any(|(existing, _)| existing == &id) {
+                    list.push((id, reason));
+                }
+                list
+            };
+            let (head_id, head_reason) = next_list[0].clone();
+            let snapshot_changed = s.pending_request_id.as_deref() != Some(head_id.as_str())
+                || (s.phase != RunnerPhase::Paused
+                    && (s.phase != RunnerPhase::Waiting || s.reason != head_reason));
+            if snapshot_changed {
+                s.pending_request_id = Some(head_id);
+                if s.phase != RunnerPhase::Paused {
+                    s.phase = RunnerPhase::Waiting;
+                    s.reason = head_reason;
+                }
+                s.revision += 1;
+                self.save(s, previous)?;
             }
+            self.active_waits
+                .lock()
+                .unwrap()
+                .insert(room.to_string(), (key.clone(), next_list));
         } else {
             s.pending_request_id = None;
             if s.phase == RunnerPhase::Waiting {
                 s.phase = RunnerPhase::Running;
                 s.reason = RunnerReason::None;
             }
+            s.revision += 1;
+            self.save(s, previous)?;
+            self.active_waits.lock().unwrap().remove(room);
+        }
+        Ok(())
+    }
+
+    /// Clear one resolved approval/question request without clobbering other
+    /// concurrently open waits belonging to the same runner attempt.
+    pub fn resolve_waiting(
+        &self,
+        room: &str,
+        key: &super::scheduler::RunnerAttemptKey,
+        request_id: &str,
+    ) -> Result<(), String> {
+        let Some(mut s) = self.store.load(room)? else {
+            return Ok(());
+        };
+        if s.is_terminal()
+            || s.id != key.runner_id
+            || s.generation != key.generation
+            || s.in_flight.as_deref() != Some(key.attempt_id.as_str())
+        {
+            return Ok(());
+        }
+        let (remaining, found_in_active) = {
+            let map = self.active_waits.lock().unwrap();
+            match map.get(room) {
+                Some((stored_key, list)) if stored_key == key => {
+                    let before = list.len();
+                    let next: Vec<_> = list
+                        .iter()
+                        .filter(|(id, _)| id != request_id)
+                        .cloned()
+                        .collect();
+                    let found = next.len() != before;
+                    (Some(next), found)
+                }
+                _ => (None, false),
+            }
+        };
+        if let Some(next) = remaining {
+            if !next.is_empty() {
+                let (head_id, head_reason) = next[0].clone();
+                let snapshot_changed = s.pending_request_id.as_deref() != Some(head_id.as_str())
+                    || (s.phase != RunnerPhase::Paused
+                        && (s.phase != RunnerPhase::Waiting || s.reason != head_reason));
+                if snapshot_changed {
+                    let previous = s.revision;
+                    s.pending_request_id = Some(head_id);
+                    if s.phase != RunnerPhase::Paused {
+                        s.phase = RunnerPhase::Waiting;
+                        s.reason = head_reason;
+                    }
+                    s.revision += 1;
+                    self.save(s, previous)?;
+                }
+                self.active_waits
+                    .lock()
+                    .unwrap()
+                    .insert(room.to_string(), (key.clone(), next));
+                return Ok(());
+            }
+            if !found_in_active && s.pending_request_id.as_deref() != Some(request_id) {
+                return Ok(());
+            }
+        } else if s.pending_request_id.as_deref() != Some(request_id) {
+            return Ok(());
+        }
+        let previous = s.revision;
+        s.pending_request_id = None;
+        if s.phase == RunnerPhase::Waiting {
+            s.phase = RunnerPhase::Running;
+            s.reason = RunnerReason::None;
         }
         s.revision += 1;
         self.save(s, previous)?;
+        self.active_waits.lock().unwrap().remove(room);
         Ok(())
     }
 
@@ -857,6 +1083,7 @@ impl RunnerService {
         }
         s.revision += 1;
         self.save(s, previous)?;
+        self.active_waits.lock().unwrap().remove(room);
         Ok(true)
     }
 
@@ -902,6 +1129,7 @@ impl RunnerService {
         next.next_run_at = None;
         next.usage.elapsed_ms = now_ms.saturating_sub(next.started_at);
         let _ = self.store.commit(next, Some(existing.revision), None)?;
+        self.active_waits.lock().unwrap().remove(room_id);
         Ok(())
     }
 }
@@ -1023,6 +1251,99 @@ mod regression_tests {
         assert!(!service
             .finish_attempt("r", &dispatch.key, "old reply", None, None, 1200)
             .unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_waits_resolve_individually_and_release_helper_rolls_back() {
+        let root = std::env::temp_dir().join(format!("runner-waits-rollback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let service = RunnerService::new(root.clone());
+        service
+            .start(
+                RunnerStartInput {
+                    id: "r".into(),
+                    request_id: "start".into(),
+                    expected_room_revision: None,
+                    runner: RunnerStartPayload {
+                        schema_version: 1,
+                        kind: RunnerKind::Goal,
+                        objective: Some("Collaborate".into()),
+                        prompt: None,
+                        interval_seconds: None,
+                        workers: vec!["w".into()],
+                        checker: None,
+                        limits: RunnerLimits {
+                            max_invocations: Some(3),
+                            ..RunnerLimits::default_limits()
+                        },
+                        checks: vec![],
+                    },
+                },
+                1000,
+            )
+            .unwrap();
+        let dispatch = service
+            .reconcile("r", super::super::scheduler::RunnerWake::Timer, 1000)
+            .unwrap()
+            .unwrap();
+        service.reserve_dispatch(&dispatch, 1000).unwrap();
+
+        // Two concurrent waits: resolving the first promotes the second, and resolving
+        // an unrelated request ID never clears the tracked wait.
+        service
+            .waiting("r", &dispatch.key, Some(("req-a".into(), RunnerReason::Approval)))
+            .unwrap();
+        service
+            .waiting("r", &dispatch.key, Some(("req-b".into(), RunnerReason::Question)))
+            .unwrap();
+        assert_eq!(service.pending_wait_ids("r"), vec!["req-a", "req-b"]);
+        service
+            .resolve_waiting("r", &dispatch.key, "unrelated")
+            .unwrap();
+        let after_unrelated = service.state("r").unwrap().unwrap();
+        assert_eq!(after_unrelated.phase, RunnerPhase::Waiting);
+        assert_eq!(after_unrelated.pending_request_id.as_deref(), Some("req-a"));
+
+        service.resolve_waiting("r", &dispatch.key, "req-a").unwrap();
+        let after_first = service.state("r").unwrap().unwrap();
+        assert_eq!(after_first.phase, RunnerPhase::Waiting);
+        assert_eq!(after_first.reason, RunnerReason::Question);
+        assert_eq!(after_first.pending_request_id.as_deref(), Some("req-b"));
+        assert_eq!(service.pending_wait_ids("r"), vec!["req-b"]);
+
+        service.resolve_waiting("r", &dispatch.key, "req-b").unwrap();
+        let after_second = service.state("r").unwrap().unwrap();
+        assert_eq!(after_second.phase, RunnerPhase::Running);
+        assert_eq!(after_second.pending_request_id, None);
+        assert!(service.pending_wait_ids("r").is_empty());
+
+        // Atomic multi-helper reservation rejects counts exceeding max_invocations,
+        // and release_helper rolls back unused slots even after pause bumps generation.
+        assert!(service
+            .reserve_helpers("r", &dispatch.key, 1050, 3, true)
+            .unwrap()
+            .is_none());
+        let before_reserve = service.state("r").unwrap().unwrap();
+        assert_eq!(before_reserve.usage.invocations, 1);
+        assert_eq!(before_reserve.usage.unknown_cost_turns, 1);
+
+        assert!(service
+            .reserve_helpers("r", &dispatch.key, 1050, 2, true)
+            .unwrap()
+            .is_some());
+        let reserved = service.state("r").unwrap().unwrap();
+        assert_eq!(reserved.usage.invocations, 3);
+        assert_eq!(reserved.usage.unknown_cost_turns, 3);
+
+        // Even if a stop pauses the runner right before rollback, release_helper restores counts.
+        service.pause_reason("r", RunnerReason::Human, 1060).unwrap();
+        service.release_helper("r", &dispatch.key, 2, true).unwrap();
+        let rolled_back = service.state("r").unwrap().unwrap();
+        assert_eq!(rolled_back.usage.invocations, 1);
+        assert_eq!(rolled_back.usage.unknown_cost_turns, 1);
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }
