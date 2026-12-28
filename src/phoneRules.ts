@@ -11,6 +11,7 @@ import { mediaKind } from "./media.ts";
 import { providerForConfig } from "./providers.ts";
 import { applyTurnChange, withTurnSettings } from "./participantSettings.ts";
 import { supportsSpeed } from "./speed.ts";
+import { normalizeRelayUrl } from "../shared/relayUrl.mjs";
 import type { Access, AgentTool, ApiModel, ModelChoice, ParticipantConfig, PlanWindow, Speed, ToolServer } from "./types.ts";
 
 export type MachineKind = "mac" | "server";
@@ -35,6 +36,8 @@ export interface PairedMachine {
   hostEndpointId: string;
   /** Addresses to try directly, newest from the machine's welcome. */
   addrs: string[];
+  /** Canonical relay URL for this machine (official or confirmed self-hosted). Absent on pre-v1.2.0 entries. */
+  relay?: string;
   pairedAt: number;
   /** Present when SSH set this machine up. Holds no secret. */
   setup?: MachineSetup;
@@ -67,10 +70,17 @@ export function connectionKey(machines: Machine[]): string {
 }
 
 /** The machine's welcome lists where it can be dialed now; those replace the saved ones. */
-export function withHints(machine: PairedMachine, addrs: unknown): PairedMachine {
-  if (!Array.isArray(addrs) || !addrs.every((addr) => typeof addr === "string")) return machine;
-  if (addrs.length === machine.addrs.length && addrs.every((addr, at) => addr === machine.addrs[at])) return machine;
-  return { ...machine, addrs: addrs.slice(0, 16) };
+export function withHints(machine: PairedMachine, addrs: unknown, relay?: unknown): PairedMachine {
+  const nextAddrs = Array.isArray(addrs) && addrs.every((addr) => typeof addr === "string") ? addrs.slice(0, 16) : null;
+  const addrsChanged = nextAddrs !== null && (nextAddrs.length !== machine.addrs.length || nextAddrs.some((addr, at) => addr !== machine.addrs[at]));
+  const nextRelay = typeof relay === "string" ? normalizeRelayUrl(relay) : null;
+  const relayChanged = nextRelay !== null && nextRelay !== machine.relay;
+  if (!addrsChanged && !relayChanged) return machine;
+  return {
+    ...machine,
+    ...(addrsChanged ? { addrs: nextAddrs } : {}),
+    ...(relayChanged ? { relay: nextRelay } : {}),
+  };
 }
 
 export interface LinkView {
@@ -105,7 +115,13 @@ export function addMachine(list: Machine[], next: Machine): Machine[] {
   if (isPaired(next)) {
     if (!/^[0-9a-f]{64}$/.test(next.hostEndpointId)) throw new Error("The machine's endpoint ID is malformed.");
     if (!Array.isArray(next.addrs) || !next.addrs.every((addr) => typeof addr === "string")) throw new Error("The machine's addresses are malformed.");
-    made = { id, name, kind: next.kind, transport: "iroh", hostEndpointId: next.hostEndpointId, addrs: next.addrs.slice(0, 16), pairedAt: next.pairedAt, ...(next.setup ? { setup: next.setup } : {}) };
+    let relay: string | undefined;
+    if (next.relay !== undefined) {
+      const canonical = normalizeRelayUrl(next.relay);
+      if (!canonical) throw new Error("The machine's relay URL is malformed.");
+      relay = canonical;
+    }
+    made = { id, name, kind: next.kind, transport: "iroh", hostEndpointId: next.hostEndpointId, addrs: next.addrs.slice(0, 16), ...(relay ? { relay } : {}), pairedAt: next.pairedAt, ...(next.setup ? { setup: next.setup } : {}) };
   } else {
     const url = next.url.trim();
     const token = next.token.trim();
@@ -285,7 +301,8 @@ export function loadMachines(raw: string | null): Machine[] {
         if (candidate.transport === "iroh") {
           if (typeof candidate.hostEndpointId !== "string" || !Array.isArray(candidate.addrs)) return [];
           const pairedAt = typeof candidate.pairedAt === "number" ? candidate.pairedAt : 0;
-          return [addMachine([], { id: candidate.id, name: candidate.name, kind: candidate.kind, transport: "iroh", hostEndpointId: candidate.hostEndpointId, addrs: candidate.addrs as string[], pairedAt, ...(validSetup(candidate.setup) ? { setup: candidate.setup } : {}) })[0]];
+          const relay = typeof candidate.relay === "string" ? normalizeRelayUrl(candidate.relay) ?? undefined : undefined;
+          return [addMachine([], { id: candidate.id, name: candidate.name, kind: candidate.kind, transport: "iroh", hostEndpointId: candidate.hostEndpointId, addrs: candidate.addrs as string[], ...(relay ? { relay } : {}), pairedAt, ...(validSetup(candidate.setup) ? { setup: candidate.setup } : {}) })[0]];
         }
         if (typeof candidate.url !== "string" || typeof candidate.token !== "string") return [];
         return [addMachine([], { id: candidate.id, name: candidate.name, kind: candidate.kind, url: candidate.url, token: candidate.token })[0]];

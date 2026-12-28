@@ -86,6 +86,10 @@ export function inverse(record: PersonalAssistantRecord, change: Change): Change
     const settings: Record<string, unknown> = {};
     for (const key of Object.keys(change.settings)) {
       if (key === "policy") settings.policy = Object.fromEntries(Object.keys(change.settings.policy!).map(k => [k, k === "preferences" ? now.preferences.map(p => p.text) : now[k as keyof AlfredPolicy]])) as AlfredPolicyPatch;
+      else if (key === "privacy" && change.settings.privacy && "pushPreviews" in change.settings.privacy) {
+        const cur = record.privacy ?? { localOnly: false, allowedEndpoints: [] };
+        settings.privacy = { ...cur, pushPreviews: Boolean(cur.pushPreviews) };
+      }
       else settings[key] = key === "quietHours" ? record.quietHours ?? null : record[key as keyof PersonalAssistantRecord];
     }
     old.settings = settings as Change["settings"];

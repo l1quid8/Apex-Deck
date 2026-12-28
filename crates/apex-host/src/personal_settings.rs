@@ -19,6 +19,19 @@ fn validated_push_topic(topic: Option<&str>) -> Result<Option<String>, String> {
     }
 }
 
+/// Privacy patch for settings updates. Omitting `pushPreviews` preserves the
+/// saved value so older clients don't accidentally clear it.
+#[derive(schemars::JsonSchema, Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivacyPatch {
+    #[serde(default)]
+    pub local_only: bool,
+    #[serde(default)]
+    pub allowed_endpoints: Vec<String>,
+    #[serde(default, deserialize_with = "some")]
+    pub push_previews: Option<bool>,
+}
+
 /// Only what's given changes.
 #[derive(schemars::JsonSchema, Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,7 +46,7 @@ pub struct Settings {
     pub quiet_hours: Option<Option<QuietHours>>,
     pub modes: Option<ActionModes>,
     pub budget: Option<Budget>,
-    pub privacy: Option<Privacy>,
+    pub privacy: Option<PrivacyPatch>,
     pub context_budget_chars: Option<u64>,
     pub policy: Option<crate::alfred::policy::PolicyPatch>,
 }
@@ -207,7 +220,11 @@ pub(crate) fn apply_settings(assistant: &mut PersonalAssistant, settings: Settin
         assistant.modes = modes;
     }
     if let Some(privacy) = settings.privacy {
-        assistant.privacy = Privacy { local_only: privacy.local_only, allowed_endpoints: privacy.allowed_endpoints.into_iter().map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty()).collect() };
+        assistant.privacy = Privacy {
+            local_only: privacy.local_only,
+            allowed_endpoints: privacy.allowed_endpoints.into_iter().map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty()).collect(),
+            push_previews: privacy.push_previews.unwrap_or(assistant.privacy.push_previews),
+        };
     }
     if let Some(patch) = settings.policy { crate::alfred::policy::apply(assistant, patch, now())?; }
     if let Some(chars) = settings.context_budget_chars { assistant.context_budget_chars = chars.clamp(4_000, 400_000); }
@@ -348,15 +365,50 @@ impl crate::Host {
         })
     }
 
-    pub fn personal_push_register(&self, id: &str, token: &str, topic: Option<&str>) -> Result<Changed, String> {
+    pub fn personal_push_register(&self, id: &str, token: &str, topic: Option<&str>, receipt: Option<&str>) -> Result<Changed, String> {
         let token = token.trim();
         if token.len() < 32 || token.len() > 200 || !token.chars().all(|c| c.is_ascii_hexdigit()) { return Err("That isn't an Apple push token.".into()); }
+        let token_lower = token.to_ascii_lowercase();
         let topic = validated_push_topic(topic)?;
+        let validated_receipt = match receipt.map(str::trim).filter(|r| !r.is_empty()) {
+            Some(raw) => {
+                let (_, host_key) = crate::personal_worker::push::load_or_create_host_key(self.data_dir())?;
+                Some(crate::personal_worker::push::validate_gateway_receipt(
+                    raw,
+                    &host_key,
+                    &token_lower,
+                    topic.as_deref(),
+                    now() / 1000,
+                )?)
+            }
+            None => None,
+        };
         self.changed(id, |assistant| {
-            if let Some(existing) = assistant.push_devices.iter_mut().find(|d| d.token == token) {
-                if topic.is_some() { existing.topic = topic; }
+            if let Some(existing) = assistant.push_devices.iter_mut().find(|d| d.token.eq_ignore_ascii_case(&token_lower)) {
+                existing.token = token_lower.clone();
+                if let Some((raw_receipt, resolved_topic, expires_at)) = validated_receipt {
+                    existing.topic = Some(resolved_topic);
+                    existing.receipt = Some(raw_receipt);
+                    existing.receipt_expires_at = Some(expires_at);
+                } else if let Some(new_topic) = topic {
+                    if existing.topic.as_deref() != Some(new_topic.as_str()) {
+                        existing.receipt = None;
+                        existing.receipt_expires_at = None;
+                    }
+                    existing.topic = Some(new_topic);
+                }
             } else {
-                assistant.push_devices.push(PushDevice { token: token.to_owned(), added_at: now(), topic });
+                let (stored_topic, stored_receipt, stored_exp) = match validated_receipt {
+                    Some((raw_receipt, resolved_topic, expires_at)) => (Some(resolved_topic), Some(raw_receipt), Some(expires_at)),
+                    None => (topic, None, None),
+                };
+                assistant.push_devices.push(PushDevice {
+                    token: token_lower,
+                    added_at: now(),
+                    topic: stored_topic,
+                    receipt: stored_receipt,
+                    receipt_expires_at: stored_exp,
+                });
                 if assistant.push_devices.len() > 10 { assistant.push_devices.remove(0); }
             }
             Ok(())
@@ -1042,12 +1094,12 @@ mod personal_workspace_tests {
         let nightly_token = "b".repeat(64);
         let legacy_token = "c".repeat(64);
 
-        host.personal_push_register("asst-1", &legacy_token, None).unwrap();
-        host.personal_push_register("asst-1", &stable_token, Some("dev.apexdeck.phone")).unwrap();
-        host.personal_push_register("asst-1", &nightly_token, Some("dev.apexdeck.phone.nightly")).unwrap();
+        host.personal_push_register("asst-1", &legacy_token, None, None).unwrap();
+        host.personal_push_register("asst-1", &stable_token, Some("dev.apexdeck.phone"), None).unwrap();
+        host.personal_push_register("asst-1", &nightly_token, Some("dev.apexdeck.phone.nightly"), None).unwrap();
         let vpstest_token = "d".repeat(64);
-        assert!(host.personal_push_register("asst-1", &vpstest_token, Some("dev.apexdeck.phone.vpstest")).is_err());
-        assert!(host.personal_push_register("asst-1", &nightly_token, Some("com.example.other")).is_err());
+        assert!(host.personal_push_register("asst-1", &vpstest_token, Some("dev.apexdeck.phone.vpstest"), None).is_err());
+        assert!(host.personal_push_register("asst-1", &nightly_token, Some("com.example.other"), None).is_err());
 
         let devices = host.personal_get("asst-1").unwrap().push_devices;
         assert_eq!(devices.len(), 3);
@@ -1057,10 +1109,85 @@ mod personal_workspace_tests {
         assert!(!devices.iter().any(|device| device.token == vpstest_token));
 
         // Re-registering an existing token with a topic updates it in place.
-        host.personal_push_register("asst-1", &legacy_token, Some("dev.apexdeck.phone.nightly")).unwrap();
+        host.personal_push_register("asst-1", &legacy_token, Some("dev.apexdeck.phone.nightly"), None).unwrap();
         let updated = host.personal_get("asst-1").unwrap().push_devices;
         assert_eq!(updated.len(), 3);
         assert_eq!(updated[0].topic.as_deref(), Some("dev.apexdeck.phone.nightly"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn personal_push_register_validates_receipt_binding_and_redacts_receipt_from_view() {
+        let (root, host, _) = fixture().await;
+        let info = host.personal_push_info().unwrap();
+        assert_eq!(info.host_key.len(), 64);
+        assert!(!info.local_apns);
+
+        let token = "A".repeat(64);
+        let now_secs = crate::personal::now() / 1000;
+        let exp = now_secs + 86_400;
+        let make_receipt = |host_key: &str, tok: &str, topic: &str, iat: u64, exp: u64| {
+            use base64::Engine;
+            let payload = serde_json::to_vec(&json!({
+                "v": 1,
+                "hostKey": host_key,
+                "token": tok,
+                "topic": topic,
+                "sandbox": false,
+                "iat": iat,
+                "exp": exp,
+            })).unwrap();
+            let p_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);
+            let s_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 64]);
+            format!("v1.{p_b64}.{s_b64}")
+        };
+
+        // Wrong hostKey, wrong token, wrong topic, and expired receipts are all rejected.
+        let wrong_host = make_receipt(&"0".repeat(64), &"a".repeat(64), "dev.apexdeck.phone.nightly", now_secs, exp);
+        assert!(host.personal_push_register("asst-1", &token, Some("dev.apexdeck.phone.nightly"), Some(&wrong_host)).is_err());
+        let wrong_token = make_receipt(&info.host_key, &"b".repeat(64), "dev.apexdeck.phone.nightly", now_secs, exp);
+        assert!(host.personal_push_register("asst-1", &token, Some("dev.apexdeck.phone.nightly"), Some(&wrong_token)).is_err());
+        let wrong_topic = make_receipt(&info.host_key, &"a".repeat(64), "dev.apexdeck.phone", now_secs, exp);
+        assert!(host.personal_push_register("asst-1", &token, Some("dev.apexdeck.phone.nightly"), Some(&wrong_topic)).is_err());
+        let expired = make_receipt(&info.host_key, &"a".repeat(64), "dev.apexdeck.phone.nightly", now_secs.saturating_sub(120), now_secs.saturating_sub(60));
+        assert!(host.personal_push_register("asst-1", &token, Some("dev.apexdeck.phone.nightly"), Some(&expired)).is_err());
+
+        // Valid receipt stores normalized lowercase token + receipt on disk, and redacts receipt in client view.
+        let valid = make_receipt(&info.host_key, &"a".repeat(64), "dev.apexdeck.phone.nightly", now_secs, exp);
+        let changed = host.personal_push_register("asst-1", &token, Some("dev.apexdeck.phone.nightly"), Some(&valid)).unwrap();
+        let stored = &host.personal_get("asst-1").unwrap().push_devices;
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].token, "a".repeat(64));
+        assert_eq!(stored[0].topic.as_deref(), Some("dev.apexdeck.phone.nightly"));
+        assert_eq!(stored[0].receipt.as_deref(), Some(valid.as_str()));
+        assert_eq!(stored[0].receipt_expires_at, Some(exp));
+
+        let view = serde_json::to_value(&changed).unwrap();
+        let view_device = &view["assistant"]["pushDevices"][0];
+        assert_eq!(view_device["token"], "a".repeat(64));
+        assert_eq!(view_device["receiptExpiresAt"], exp);
+        assert!(view_device.get("receipt").is_none(), "client view must not leak raw signed receipt");
+
+        // Switching topic without a new receipt clears the stale topic-bound receipt.
+        host.personal_push_register("asst-1", &token, Some("dev.apexdeck.phone"), None).unwrap();
+        let after_topic_change = &host.personal_get("asst-1").unwrap().push_devices[0];
+        assert_eq!(after_topic_change.topic.as_deref(), Some("dev.apexdeck.phone"));
+        assert_eq!(after_topic_change.receipt, None);
+        assert_eq!(after_topic_change.receipt_expires_at, None);
+
+        // Privacy pushPreviews defaults to false, updates explicitly, and survives legacy privacy patches that omit it.
+        assert!(!host.personal_get("asst-1").unwrap().privacy.push_previews);
+        let rev = host.personal_get("asst-1").unwrap().revision;
+        configure(&host, json!({"assistantId": "asst-1", "expectedRevision": rev, "settings": {"privacy": {"localOnly": false, "allowedEndpoints": [], "pushPreviews": true}}})).await.unwrap();
+        assert!(host.personal_get("asst-1").unwrap().privacy.push_previews);
+        let rev = host.personal_get("asst-1").unwrap().revision;
+        configure(&host, json!({"assistantId": "asst-1", "expectedRevision": rev, "settings": {"privacy": {"localOnly": false, "allowedEndpoints": ["127.0.0.1"]}}})).await.unwrap();
+        assert!(host.personal_get("asst-1").unwrap().privacy.push_previews, "omitting pushPreviews must preserve existing setting");
+        let rev = host.personal_get("asst-1").unwrap().revision;
+        assert!(configure(&host, json!({"assistantId": "asst-1", "expectedRevision": rev, "settings": {"privacy": {"localOnly": false, "allowedEndpoints": [], "pushPreviews": null}}})).await.is_err());
+        assert!(serde_json::from_value::<super::PrivacyPatch>(json!({"localOnly": false, "allowedEndpoints": [], "pushPreviews": null})).is_err());
+        assert_eq!(serde_json::from_value::<super::PrivacyPatch>(json!({"localOnly": false, "allowedEndpoints": []})).unwrap().push_previews, None);
+
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -36,6 +36,10 @@ export interface RemoteInfo {
   endpoint_id: string | null;
   port: number | null;
   advertise: string[];
+  /** The relay URL currently active while phone connections are on. */
+  relay?: string | null;
+  /** Saved custom self-hosted relay URL, when overriding the default. */
+  custom_relay?: string | null;
   /** Older hosts report the switch without relay reachability. */
   relay_status?: RemoteRelayStatus | null;
 }
@@ -50,6 +54,7 @@ export function pairingApi(backend: Caller) {
     cancel: (invitation: string) => backend.call<null>("pair_cancel", { invitation }),
     info: () => backend.call<RemoteInfo>("remote_info", {}),
     advertise: (addrs: string[]) => backend.call<{ advertise: string[] }>("remote_advertise", { addrs }),
+    setRelay: (relay: string | null) => backend.call<RemoteInfo>("remote_relay", { relay }),
   };
 }
 

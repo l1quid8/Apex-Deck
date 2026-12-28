@@ -25,10 +25,20 @@ fn run() -> Result<(), String> {
     runtime.block_on(bridge.set_mode(key, Mode::Automatic))?;
     let handle = if config["op"] == "pair" {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs();
-        bridge.pair(config["link"].as_str().ok_or("Missing invitation")?, config["label"].as_str().unwrap_or("Apex Deck desktop"), now)?
+        let allow_custom_relay = config["allowCustomRelay"].as_bool().unwrap_or(false);
+        bridge.pair_with_options(
+            config["link"].as_str().ok_or("Missing invitation")?,
+            config["label"].as_str().unwrap_or("Apex Deck desktop"),
+            now,
+            allow_custom_relay,
+        )?
     } else if config["op"] == "connect" {
         let addrs = config["addrs"].as_array().ok_or("Missing addresses")?.iter().map(|a| a.as_str().map(String::from).ok_or("Invalid address")).collect::<Result<Vec<_>, _>>()?;
-        bridge.connect(config["hostEndpointId"].as_str().ok_or("Missing host")?, &addrs)?
+        bridge.connect_with_relay(
+            config["hostEndpointId"].as_str().ok_or("Missing host")?,
+            &addrs,
+            config["relay"].as_str(),
+        )?
     } else { return Err("Invalid operation".into()); };
     for line in input {
         let line = line.map_err(|e| e.to_string())?;

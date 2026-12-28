@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use iroh::{Endpoint, Watcher};
+use iroh::{Endpoint, RelayConfig, RelayUrl, Watcher};
 use serde_json::{json, Value};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -19,15 +19,28 @@ struct Running {
     endpoint: Endpoint,
     accept: JoinHandle<()>,
     port: u16,
+    active_relay: Option<String>,
     started_at: Instant,
+}
+
+#[derive(Default)]
+struct ControllerState {
+    running: Option<Running>,
+    boot_relay: Option<String>,
+}
+
+enum RelaySource {
+    Disabled,
+    Fixed(String),
+    Configured,
 }
 
 const RELAY_CONNECT_GRACE_PERIOD: Duration = Duration::from_secs(20);
 
-/// The phone endpoint. `relay` is `None` in tests, so they never use the public relay.
+/// The phone endpoint. `Disabled` in tests, so they never use the public relay.
 pub struct RemoteController {
-    inner: tokio::sync::Mutex<Option<Running>>,
-    relay: Option<&'static str>,
+    inner: tokio::sync::Mutex<ControllerState>,
+    source: RelaySource,
 }
 
 impl Default for RemoteController {
@@ -38,66 +51,136 @@ impl Default for RemoteController {
 
 impl RemoteController {
     pub fn new(relay: Option<&'static str>) -> Self {
-        Self { inner: tokio::sync::Mutex::new(None), relay }
+        let source = match relay {
+            Some(url) => RelaySource::Fixed(url.to_string()),
+            None => RelaySource::Disabled,
+        };
+        Self { inner: tokio::sync::Mutex::new(ControllerState::default()), source }
     }
 
-    /// The endpoint a packaged or dev daemon serves with: the public relay.
+    /// The endpoint a packaged or dev daemon serves with: the configured custom
+    /// relay (if any) or the default public relay (`connect.apexdeck.ai`).
     pub fn serving() -> Self {
-        Self::new(Some(crate::remote::RELAY))
+        Self { inner: tokio::sync::Mutex::new(ControllerState::default()), source: RelaySource::Configured }
+    }
+
+    fn resolve_relay(&self, data: &Path, boot_relay: Option<&str>) -> Option<String> {
+        match &self.source {
+            RelaySource::Disabled => None,
+            RelaySource::Fixed(url) => Some(url.clone()),
+            RelaySource::Configured => Some(
+                boot_relay
+                    .map(String::from)
+                    .or_else(|| remote_config::relay(data))
+                    .unwrap_or_else(|| crate::remote::RELAY.to_string()),
+            ),
+        }
     }
 
     /// `remote_set`. An import is applied only when no settings file exists.
     /// The whole request runs under the lock, so requests settle in order.
     pub async fn set(&self, daemon: &Arc<Daemon>, enabled: bool, import: bool) -> Result<Value, String> {
-        let mut guard = self.inner.lock().await;
+        let mut state = self.inner.lock().await;
         if import && remote_settings::present(&daemon.data) {
-            return Ok(state_value(guard.as_ref(), &daemon.data, self.relay));
+            return Ok(state_value(state.running.as_ref(), &daemon.data));
         }
         // An explicit choice is always saved, even when the endpoint already
         // matches: a saved "on" that failed to bind at boot, or `--remote`
         // over a saved "off", must not come back on the next start.
         if enabled {
-            self.enable(&mut guard, daemon, true, None).await
+            let relay = self.resolve_relay(&daemon.data, state.boot_relay.as_deref());
+            self.enable(&mut state.running, daemon, true, None, relay).await
         } else {
-            disable(&mut guard, daemon).await
+            disable(&mut state.running, daemon).await
         }
     }
 
     /// Boot. `--remote` and a saved "on" both come here. Nothing is written:
     /// the flag must not change the file, and a saved "on" is already on disk.
     pub async fn boot(&self, daemon: &Arc<Daemon>, port: Option<u16>) -> Result<Value, String> {
-        let mut guard = self.inner.lock().await;
-        self.enable(&mut guard, daemon, false, port).await
+        self.boot_with_relay(daemon, port, None).await
+    }
+
+    /// Boot with an optional process-scoped `--remote-relay` override (never
+    /// written to `remote.json`).
+    pub async fn boot_with_relay(&self, daemon: &Arc<Daemon>, port: Option<u16>, relay_override: Option<String>) -> Result<Value, String> {
+        let mut state = self.inner.lock().await;
+        state.boot_relay = relay_override;
+        let relay = self.resolve_relay(&daemon.data, state.boot_relay.as_deref());
+        self.enable(&mut state.running, daemon, false, port, relay).await
+    }
+
+    /// Save or clear a custom self-hosted relay URL and apply it live when
+    /// remote access is running in `Configured` mode. Open pairing invitations
+    /// are cancelled when the active relay changes so no QR carries a stale URL.
+    pub async fn set_relay(&self, daemon: &Arc<Daemon>, relay: Option<String>) -> Result<Value, String> {
+        let mut state = self.inner.lock().await;
+        let saved = remote_config::set_relay(&daemon.data, relay.as_deref())?;
+        state.boot_relay = None;
+        if matches!(self.source, RelaySource::Configured) {
+            if let Some(running) = state.running.as_mut() {
+                let next_str = saved.clone().unwrap_or_else(|| crate::remote::RELAY.to_string());
+                swap_running_relay(daemon, running, next_str).await?;
+            }
+        }
+        Ok(state_value(state.running.as_ref(), &daemon.data))
+    }
+
+    #[cfg(test)]
+    async fn swap_relay_for_test(&self, daemon: &Arc<Daemon>, next_str: String) -> Result<Value, String> {
+        let mut state = self.inner.lock().await;
+        if let Some(running) = state.running.as_mut() {
+            swap_running_relay(daemon, running, next_str).await?;
+        }
+        Ok(state_value(state.running.as_ref(), &daemon.data))
     }
 
     /// A test, or a caller that already bound, stores that endpoint and accepts on it.
     pub async fn attach(&self, daemon: Arc<Daemon>, endpoint: Endpoint) {
         let port = bound_port(&endpoint);
         let accept = spawn_accept(Arc::clone(&daemon), endpoint.clone());
-        *self.inner.lock().await = Some(Running { endpoint, accept, port, started_at: Instant::now() });
+        let mut state = self.inner.lock().await;
+        let active_relay = self.resolve_relay(&daemon.data, state.boot_relay.as_deref());
+        state.running = Some(Running { endpoint, accept, port, active_relay, started_at: Instant::now() });
     }
 
     /// Run `body` while the endpoint is on, under the controller lock.
     /// `None` when phone connections are off.
     pub async fn with_running<T>(&self, body: impl FnOnce(&Endpoint) -> T) -> Option<T> {
-        let guard = self.inner.lock().await;
-        guard.as_ref().map(|running| body(&running.endpoint))
+        let state = self.inner.lock().await;
+        state.running.as_ref().map(|running| body(&running.endpoint))
+    }
+
+    /// Run `body` with the running endpoint and its active relay URL.
+    /// `None` when phone connections are off.
+    pub async fn with_running_relay<T>(&self, body: impl FnOnce(&Endpoint, &str) -> T) -> Option<T> {
+        let state = self.inner.lock().await;
+        state.running.as_ref().map(|running| {
+            let relay = running.active_relay.as_deref().unwrap_or(crate::remote::RELAY);
+            body(&running.endpoint, relay)
+        })
+    }
+
+    /// The relay URL the running endpoint is currently connected to, if any.
+    pub async fn active_relay(&self) -> Option<String> {
+        let state = self.inner.lock().await;
+        state.running.as_ref().and_then(|running| running.active_relay.clone())
     }
 
     /// `remote_info`: the controller's state now, never a cached value.
     pub async fn snapshot(&self, data: &Path) -> Value {
-        let guard = self.inner.lock().await;
-        state_value(guard.as_ref(), data, self.relay)
+        let state = self.inner.lock().await;
+        state_value(state.running.as_ref(), data)
     }
 
-    async fn enable(&self, guard: &mut Option<Running>, daemon: &Arc<Daemon>, save: bool, port_flag: Option<u16>) -> Result<Value, String> {
+    async fn enable(&self, guard: &mut Option<Running>, daemon: &Arc<Daemon>, save: bool, port_flag: Option<u16>, relay: Option<String>) -> Result<Value, String> {
         if let Some(running) = guard.as_ref() {
             if save {
                 remote_settings::save(&daemon.data, true)?;
             }
-            return Ok(state_value(Some(running), &daemon.data, self.relay));
+            return Ok(state_value(Some(running), &daemon.data));
         }
-        let endpoint = self.bind(&daemon.data, port_flag).await?;
+        let endpoint = self.bind(&daemon.data, port_flag, relay.as_deref()).await?;
         let port = bound_port(&endpoint);
         if save {
             if let Err(error) = remote_settings::save(&daemon.data, true) {
@@ -111,20 +194,20 @@ impl RemoteController {
             tracing::warn!(port, "could not remember UDP port {port}: {error}");
         }
         let accept = spawn_accept(Arc::clone(daemon), endpoint.clone());
-        let running = Running { endpoint, accept, port, started_at: Instant::now() };
-        let value = state_value(Some(&running), &daemon.data, self.relay);
+        let running = Running { endpoint, accept, port, active_relay: relay, started_at: Instant::now() };
+        let value = state_value(Some(&running), &daemon.data);
         *guard = Some(running);
         Ok(value)
     }
 
-    async fn bind(&self, data: &Path, port_flag: Option<u16>) -> Result<Endpoint, String> {
+    async fn bind(&self, data: &Path, port_flag: Option<u16>, relay: Option<&str>) -> Result<Endpoint, String> {
         let port = crate::remote::port(data, port_flag);
-        let first = crate::remote::bind(crate::remote::key(data)?, self.relay, port).await;
+        let first = crate::remote::bind(crate::remote::key(data)?, relay, port).await;
         match first {
             Ok(endpoint) => Ok(endpoint),
             Err(error) if port != 0 && address_in_use(&error) => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                crate::remote::bind(crate::remote::key(data)?, self.relay, port)
+                crate::remote::bind(crate::remote::key(data)?, relay, port)
                     .await
                     .map_err(|_| format!("UDP port {port} is in use"))
             }
@@ -138,7 +221,7 @@ impl RemoteController {
 async fn disable(guard: &mut Option<Running>, daemon: &Arc<Daemon>) -> Result<Value, String> {
     remote_settings::save(&daemon.data, false)?;
     if guard.is_none() {
-        return Ok(state_value(None, &daemon.data, None));
+        return Ok(state_value(None, &daemon.data));
     }
     let Some(Running { endpoint, accept, .. }) = guard.take() else { unreachable!() };
     daemon.invites.cancel_open();
@@ -146,7 +229,25 @@ async fn disable(guard: &mut Option<Running>, daemon: &Arc<Daemon>) -> Result<Va
     let _ = accept.await;
     endpoint.close().await;
     drop(endpoint);
-    Ok(state_value(None, &daemon.data, None))
+    Ok(state_value(None, &daemon.data))
+}
+
+async fn swap_running_relay(daemon: &Arc<Daemon>, running: &mut Running, next_str: String) -> Result<(), String> {
+    if running.active_relay.as_deref() == Some(next_str.as_str()) {
+        return Ok(());
+    }
+    let next_url: RelayUrl = next_str.parse().map_err(|e| format!("relay {next_str}: {e}"))?;
+    daemon.invites.cancel_open();
+    let previous = running.active_relay.as_deref().and_then(|u| u.parse::<RelayUrl>().ok());
+    running.endpoint.insert_relay(next_url.clone(), Arc::new(RelayConfig::from(next_url.clone()))).await;
+    if let Some(old_url) = previous {
+        if old_url != next_url {
+            let _ = running.endpoint.remove_relay(&old_url).await;
+        }
+    }
+    running.active_relay = Some(next_str);
+    running.started_at = Instant::now();
+    Ok(())
 }
 
 /// Binding a UDP socket does not prove the relay is reachable. Read iroh's
@@ -154,17 +255,25 @@ async fn disable(guard: &mut Option<Running>, daemon: &Arc<Daemon>) -> Result<Va
 /// while the relay is offline. Errors describe this machine's relay connection,
 /// not whether a particular phone is online or authorized.
 fn relay_status(running: &Running, relay: Option<&str>) -> Value {
-    if relay.is_none() {
+    let Some(relay) = relay else {
         return json!({ "state": "disabled", "error": null });
-    }
+    };
+    let expected: Option<RelayUrl> = relay.parse().ok();
     let statuses = running.endpoint.home_relay_status().get();
-    if statuses.iter().any(|status| status.is_connected()) {
+    // Only trust status entries for the active relay URL: after a live
+    // `insert_relay`/`remove_relay` swap, iroh's watcher keeps reporting the
+    // previous relay until its background net_report settles.
+    let matching: Vec<_> = match expected.as_ref() {
+        Some(url) => statuses.iter().filter(|status| status.url() == url).collect(),
+        None => Vec::new(),
+    };
+    if matching.iter().any(|status| status.is_connected()) {
         return json!({ "state": "connected", "error": null });
     }
-    if let Some(reason) = statuses.iter().find_map(|status| status.auth_denied_reason()) {
+    if let Some(reason) = matching.iter().find_map(|status| status.auth_denied_reason()) {
         return json!({ "state": "denied", "error": reason });
     }
-    if let Some(error) = statuses.iter().find_map(|status| status.last_error()) {
+    if let Some(error) = matching.iter().find_map(|status| status.last_error()) {
         return json!({ "state": "unavailable", "error": format!("{error:#}") });
     }
     // A failed /ping or DNS lookup can prevent home relay selection entirely.
@@ -177,15 +286,16 @@ fn relay_status(running: &Running, relay: Option<&str>) -> Value {
     json!({ "state": "connecting", "error": null })
 }
 
-fn state_value(running: Option<&Running>, data: &Path, relay: Option<&str>) -> Value {
+fn state_value(running: Option<&Running>, data: &Path) -> Value {
     let advertise = remote_config::advertised(data);
-    match running {
+    let custom_relay = remote_config::relay(data);
+    let mut value = match running {
         Some(running) => json!({
             "enabled": true,
             "endpoint_id": running.endpoint.id().to_string(),
             "port": running.port,
-            "relay": crate::remote::RELAY,
-            "relay_status": relay_status(running, relay),
+            "relay": running.active_relay.as_deref().unwrap_or(crate::remote::RELAY),
+            "relay_status": relay_status(running, running.active_relay.as_deref()),
             "advertise": advertise,
         }),
         None => json!({
@@ -194,7 +304,11 @@ fn state_value(running: Option<&Running>, data: &Path, relay: Option<&str>) -> V
             "port": remote_config::port(data),
             "advertise": advertise,
         }),
+    };
+    if let Some(custom) = custom_relay {
+        value["custom_relay"] = json!(custom);
     }
+    value
 }
 
 /// The accept loop serves phones, whose commands can reach `remote_set`, which
@@ -504,5 +618,147 @@ mod tests {
         assert_eq!(remote_settings::enabled(&data.0), Some(false));
         let ignored = switched(&daemon, true, true).await.unwrap();
         assert_eq!(ignored["enabled"], false);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn set_relay_updates_live_endpoint_cancels_stale_invites_and_resets_to_default() {
+        let data = crate::devices::tests::folder();
+        let mut daemon = daemon(&data.0);
+        Arc::get_mut(&mut daemon).unwrap().remote = RemoteController::serving();
+        // Pre-seed a custom relay in remote.json so boot picks it without hitting public DNS.
+        remote_config::set_relay(&data.0, Some("https://relay-a.invalid/")).unwrap();
+        let on = switched(&daemon, true, false).await.unwrap();
+        assert_eq!(on["relay"], "https://relay-a.invalid/");
+        assert_eq!(on["custom_relay"], "https://relay-a.invalid/");
+        assert_eq!(daemon.remote.active_relay().await.as_deref(), Some("https://relay-a.invalid/"));
+
+        let started = crate::pair_commands::run(Arc::clone(&daemon), crate::pair_commands::PairRequest::PairStart {}).await.unwrap();
+        let invite = apex_pairing::Invite::parse_link_allowing_custom_relay(started["link"].as_str().unwrap(), now_ms() / 1000).unwrap();
+        assert_eq!(invite.relay, "https://relay-a.invalid/");
+
+        // Changing relay live cancels the open invitation carrying the old relay.
+        let waiting = tokio::spawn({
+            let invites = Arc::clone(&daemon.invites);
+            let id = invite.inv;
+            async move { invites.wait(&id).await }
+        });
+        let changed = daemon.remote.set_relay(&daemon, Some("https://relay-b.invalid:8443".into())).await.unwrap();
+        assert_eq!(changed["relay"], "https://relay-b.invalid:8443/");
+        assert_eq!(changed["custom_relay"], "https://relay-b.invalid:8443/");
+        assert_eq!(waiting.await.unwrap(), Err(PairError::Cancelled));
+
+        let next_started = crate::pair_commands::run(Arc::clone(&daemon), crate::pair_commands::PairRequest::PairStart {}).await.unwrap();
+        let next_invite = apex_pairing::Invite::parse_link_allowing_custom_relay(next_started["link"].as_str().unwrap(), now_ms() / 1000).unwrap();
+        assert_eq!(next_invite.relay, "https://relay-b.invalid:8443/");
+
+        // Resetting to default switches back to connect.apexdeck.ai and clears custom_relay.
+        let reset = daemon.remote.set_relay(&daemon, None).await.unwrap();
+        assert_eq!(reset["relay"], crate::remote::RELAY);
+        assert!(reset.get("custom_relay").is_none(), "{reset}");
+
+        switched(&daemon, false, false).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_relay_swap_ignores_stale_status_and_moves_to_new_relay() {
+        use futures::{SinkExt, StreamExt};
+        use iroh::endpoint::{presets, PortmapperConfig};
+        use iroh::{EndpointAddr, RelayMap, RelayMode};
+
+        let (_map_a, relay_a, _srv_a) = iroh::test_utils::run_relay_server_with(false).await.unwrap();
+        let (_map_b, relay_b, _srv_b) = iroh::test_utils::run_relay_server_with(false).await.unwrap();
+        // A listener that accepts TCP but never answers /ping so iroh keeps no
+        // status for it while the old relay's status may still sit in the watcher.
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_relay = format!("http://{}/", dead_listener.local_addr().unwrap());
+
+        let data = crate::devices::tests::folder();
+        let mut daemon = daemon(&data.0);
+        let relay_a_str: &'static str = Box::leak(relay_a.to_string().into_boxed_str());
+        Arc::get_mut(&mut daemon).unwrap().remote = RemoteController::new(Some(relay_a_str));
+
+        let host_ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(RelayMap::from(relay_a.clone())))
+            .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
+            .portmapper_config(PortmapperConfig::Disabled)
+            .alpns(vec![ALPN.to_vec()])
+            .clear_ip_transports()
+            .bind()
+            .await
+            .unwrap();
+        let host_id = host_ep.id();
+        daemon.remote.attach(Arc::clone(&daemon), host_ep.clone()).await;
+
+        let connected_a = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let snap = daemon.remote.snapshot(&data.0).await;
+                if snap["relay_status"]["state"] == "connected" {
+                    break snap;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("host must connect to Relay A");
+        assert_eq!(connected_a["relay"], relay_a.to_string());
+
+        // Swapping to an unreachable relay must never report stale "connected"
+        // from Relay A even before iroh's background net_report clears Relay A.
+        let swapped_dead = daemon.remote.swap_relay_for_test(&daemon, dead_relay.clone()).await.unwrap();
+        assert_eq!(swapped_dead["relay"], dead_relay);
+        assert_eq!(swapped_dead["relay_status"]["state"], "connecting", "stale Relay A status must not leak: {swapped_dead}");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let still_dead = daemon.remote.snapshot(&data.0).await;
+        assert_ne!(still_dead["relay_status"]["state"], "connected", "unreachable relay must not look connected: {still_dead}");
+
+        // Now swap live to Relay B and verify iroh actually moves to Relay B
+        // and serves a relay-only client dialing ONLY Relay B.
+        let swapped_b = daemon.remote.swap_relay_for_test(&daemon, relay_b.to_string()).await.unwrap();
+        assert_eq!(swapped_b["relay"], relay_b.to_string());
+        let connected_b = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let snap = daemon.remote.snapshot(&data.0).await;
+                if snap["relay_status"]["state"] == "connected" {
+                    break snap;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("host must move live to Relay B");
+        assert_eq!(connected_b["relay"], relay_b.to_string());
+        assert!(
+            host_ep.home_relay_status().get().iter().any(|s| s.url() == &relay_b && s.is_connected()),
+            "endpoint home_relay_status must report Relay B connected"
+        );
+
+        let phone_key = SecretKey::generate();
+        daemon.devices.add(&phone_key.public().to_string(), "Phone", false).unwrap();
+        let client = Endpoint::builder(presets::Minimal)
+            .secret_key(phone_key)
+            .relay_mode(RelayMode::Custom(RelayMap::from(relay_b.clone())))
+            .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
+            .portmapper_config(PortmapperConfig::Disabled)
+            .clear_ip_transports()
+            .bind()
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), client.online()).await.expect("client relay B online");
+
+        let addr_b = EndpointAddr::new(host_id).with_relay_url(relay_b.clone());
+        let conn = tokio::time::timeout(Duration::from_secs(15), client.connect(addr_b, ALPN)).await.unwrap().unwrap();
+        let (send, recv) = conn.open_bi().await.unwrap();
+        let (mut input, mut output) = crate::protocol::lines(recv, send);
+        output.send(json!({ "id": 0, "cmd": "hello", "args": { "protocol": 1 } }).to_string()).await.unwrap();
+        let hello_raw = tokio::time::timeout(Duration::from_secs(10), input.next()).await.unwrap().unwrap().unwrap();
+        let hello: Value = serde_json::from_str(&hello_raw).unwrap();
+        assert_eq!(hello["ok"]["host_id"], "host-1", "{hello}");
+        assert_eq!(hello["ok"]["relay"], relay_b.to_string(), "welcome must advertise the new relay: {hello}");
+        assert!(conn.paths().iter().any(|p| p.is_selected() && p.is_relay()));
+
+        conn.close(0u32.into(), b"bye");
+        client.close().await;
+        switched(&daemon, false, false).await.unwrap();
+        drop(dead_listener);
     }
 }

@@ -37,7 +37,6 @@ test("SharePicker renders preview, warnings, Alfred, New thread, Recent + More s
       React.createElement(SharePicker, {
         note: { batchId: 'b1', text: 'Default is cramped.', files, warnings: ['clip.mov wasn’t attached (over 5 MB).'] },
         alfred: { name: 'Alfred', avatar: React.createElement('span', null, 'A'), detail: 'Your assistant on MacBook Pro', ready: true },
-        fresh: { detail: 'apex-deck on MacBook Pro', ready: true },
         threads,
         workspaceOf: (pane) => workspaces.find((w) => w.id === pane.workspaceId),
         hostOf: (pane) => workspaces.find((w) => w.id === pane.workspaceId)?.hostId ?? 'local',
@@ -46,7 +45,7 @@ test("SharePicker renders preview, warnings, Alfred, New thread, Recent + More s
         machineIcon: () => React.createElement('span', null, 'M'),
         now,
         onAlfred: () => f.picks.push('alfred'),
-        onNew: () => f.picks.push('new'),
+        onChooseProject: () => f.picks.push('choose-project'),
         onThread: (pane) => f.picks.push('thread:' + pane.id),
       }),
       React.createElement(DraftFiles, {
@@ -131,7 +130,7 @@ test("SharePicker renders preview, warnings, Alfred, New thread, Recent + More s
         assert.equal(await run(() => document.querySelector('.ph-share-none').textContent), 'No threads match.');
 
         await run(() => document.querySelector('.ph-draft-files .attachment-remove').click());
-        assert.deepEqual(await run(() => window.fixture.picks), ['alfred', 'new', 'thread:t5']);
+        assert.deepEqual(await run(() => window.fixture.picks), ['alfred', 'choose-project', 'thread:t5']);
         assert.deepEqual(await run(() => window.fixture.removed), ['share:b1:f0']);
         app.exit(0);
       } catch (error) { console.error(error); app.exit(1); } });

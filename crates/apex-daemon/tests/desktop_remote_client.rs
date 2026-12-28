@@ -68,13 +68,14 @@ async fn desktop_stdio_invitation_approval_reconnect_and_hello() {
     let done = event(&mut output, "pairDone").await;
     assert_eq!(done["tier"], "full");
     assert_eq!(done["hostEndpointId"], endpoint.id().to_string());
+    assert_eq!(done["relay"], apex_pairing::RELAY);
     drop(input);
     tokio::time::timeout(Duration::from_secs(10), pair.wait()).await.unwrap().unwrap();
 
     let mut connection = spawn();
     let mut input = connection.stdin.take().unwrap();
     let mut output = BufReader::new(connection.stdout.take().unwrap()).lines();
-    input.write_all(format!("{}\n", json!({"op":"connect","key":key.to_bytes(),"hostEndpointId":endpoint.id().to_string(),"addrs":[addr]})).as_bytes()).await.unwrap();
+    input.write_all(format!("{}\n", json!({"op":"connect","key":key.to_bytes(),"hostEndpointId":endpoint.id().to_string(),"addrs":[addr],"relay":apex_pairing::RELAY})).as_bytes()).await.unwrap();
     event(&mut output, "opened").await;
     input.write_all(b"{\"id\":0,\"cmd\":\"hello\",\"args\":{\"protocol\":1}}\n").await.unwrap();
     let line = event(&mut output, "line").await;

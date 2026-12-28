@@ -3434,7 +3434,7 @@ pub(crate) mod gateway;
 pub(crate) mod machine;
 pub(crate) mod notify;
 mod process;
-mod push;
+pub mod push;
 pub(crate) mod rooms;
 
 #[cfg(test)]

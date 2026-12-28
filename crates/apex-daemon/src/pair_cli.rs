@@ -24,6 +24,7 @@ usage: apex-daemon pair [--json]
        apex-daemon remote info
        apex-daemon remote on
        apex-daemon remote advertise <host:port>… | --clear
+       apex-daemon remote relay <https://url> | --default
 
   pair       show a QR code for the Apex Deck phone app to scan, then approve the
              phone that claims it (the daemon must be running with --remote)
@@ -31,11 +32,13 @@ usage: apex-daemon pair [--json]
              After the claim event, `approve CODE` on stdin approves that phone;
              a different code or anything else cancels
   remote info
-             whether remote access is on, its endpoint ID, UDP port and advertised addresses
+             whether remote access is on, its endpoint ID, UDP port, relay and advertised addresses
   remote on  turn remote access on, now and at every start
   remote advertise
              addresses a phone may also dial (a DDNS name with a forwarded UDP port, say);
-             they go into the QR code. --clear removes them";
+             they go into the QR code. --clear removes them
+  remote relay
+             set a self-hosted https:// iroh-relay URL, or --default to use connect.apexdeck.ai";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairOptions {
@@ -50,6 +53,8 @@ pub enum RemoteAction {
     On,
     /// Replace the advertised addresses; empty clears them.
     Advertise(Vec<String>),
+    /// Set a custom self-hosted relay URL, or `None` for the default relay.
+    Relay(Option<String>),
 }
 
 fn usage(why: impl std::fmt::Display) -> String {
@@ -86,7 +91,12 @@ pub fn parse_remote(args: &[String]) -> Result<RemoteAction, String> {
             let addrs = remote_config::check_all(&args[1..]).map_err(usage)?;
             Ok(RemoteAction::Advertise(addrs))
         }
-        _ => Err(usage("say remote info, remote on, remote advertise <host:port>… or remote advertise --clear")),
+        Some("relay") if args.len() == 2 && args[1] == "--default" => Ok(RemoteAction::Relay(None)),
+        Some("relay") if args.len() == 2 => {
+            let url = apex_pairing::normalize_relay_url(&args[1]).map_err(usage)?;
+            Ok(RemoteAction::Relay(Some(url)))
+        }
+        _ => Err(usage("say remote info, remote on, remote advertise <host:port>…|--clear, or remote relay <https://url>|--default")),
     }
 }
 
@@ -98,11 +108,18 @@ pub fn run_remote(data_dir: Option<PathBuf>, action: RemoteAction) -> Result<(),
         RemoteAction::Info => json!({ "cmd": "remote_info", "args": {} }),
         RemoteAction::On => json!({ "cmd": "remote_set", "args": { "enabled": true } }),
         RemoteAction::Advertise(addrs) => json!({ "cmd": "remote_advertise", "args": { "addrs": addrs } }),
+        RemoteAction::Relay(relay) => json!({ "cmd": "remote_relay", "args": { "relay": relay } }),
     };
     let answer = match ipc::endpoint(&paths.data).and_then(|path| ipc::connect_blocking(&path)) {
         Ok(socket) => local_call::through_daemon(socket, request)?,
         Err(_) => match action {
-            RemoteAction::Info => json!({ "enabled": false, "endpoint_id": null, "port": remote_config::port(&paths.data), "advertise": remote_config::advertised(&paths.data) }),
+            RemoteAction::Info => {
+                let mut value = json!({ "enabled": false, "endpoint_id": null, "port": remote_config::port(&paths.data), "advertise": remote_config::advertised(&paths.data) });
+                if let Some(custom) = remote_config::relay(&paths.data) {
+                    value["custom_relay"] = json!(custom);
+                }
+                value
+            }
             RemoteAction::On => {
                 std::fs::create_dir_all(&paths.data).map_err(|e| format!("could not create {}: {e}", paths.data.display()))?;
                 crate::remote_settings::save(&paths.data, true)?;
@@ -111,6 +128,15 @@ pub fn run_remote(data_dir: Option<PathBuf>, action: RemoteAction) -> Result<(),
             RemoteAction::Advertise(addrs) => {
                 std::fs::create_dir_all(&paths.data).map_err(|e| format!("could not create {}: {e}", paths.data.display()))?;
                 json!({ "advertise": remote_config::set_advertised(&paths.data, &addrs)? })
+            }
+            RemoteAction::Relay(relay) => {
+                std::fs::create_dir_all(&paths.data).map_err(|e| format!("could not create {}: {e}", paths.data.display()))?;
+                let saved = remote_config::set_relay(&paths.data, relay.as_deref())?;
+                let mut value = json!({ "relay": saved.as_deref().unwrap_or(apex_pairing::RELAY) });
+                if let Some(custom) = saved {
+                    value["custom_relay"] = json!(custom);
+                }
+                value
             }
         },
     };
@@ -346,10 +372,14 @@ mod tests {
         assert!(parse_remote(&["advertise", "nonsense"]).unwrap_err().contains("host:port"));
         assert!(parse_remote(&["advertise"]).is_err());
         assert!(parse_remote(&["advertise", "a.example:1", "--clear"]).is_err());
+        assert_eq!(parse_remote(&["relay", "--default"]), Ok(RemoteAction::Relay(None)));
+        assert_eq!(parse_remote(&["relay", "https://Relay.SelfHosted.Example:8443"]), Ok(RemoteAction::Relay(Some("https://relay.selfhosted.example:8443/".into()))));
+        assert!(parse_remote(&["relay", "http://insecure.example/"]).is_err());
+        assert!(parse_remote(&["relay"]).is_err());
         assert!(parse_remote(&[]).unwrap_err().contains("remote info"));
     }
 
-    /// Without a daemon, `remote advertise` changes the file itself.
+    /// Without a daemon, `remote advertise` and `remote relay` change the file itself.
     #[test]
     fn without_a_daemon_advertise_changes_the_file() {
         let data = crate::devices::tests::folder();
@@ -357,6 +387,10 @@ mod tests {
         assert_eq!(remote_config::advertised(&data.0), vec!["a.example:1".to_string()]);
         run_remote(Some(data.0.clone()), RemoteAction::Advertise(vec![])).unwrap();
         assert!(remote_config::advertised(&data.0).is_empty());
+        run_remote(Some(data.0.clone()), RemoteAction::Relay(Some("https://relay.selfhosted.example/".into()))).unwrap();
+        assert_eq!(remote_config::relay(&data.0), Some("https://relay.selfhosted.example/".into()));
+        run_remote(Some(data.0.clone()), RemoteAction::Relay(None)).unwrap();
+        assert_eq!(remote_config::relay(&data.0), None);
     }
 
     /// The QR's width in columns for a link with `addrs`.

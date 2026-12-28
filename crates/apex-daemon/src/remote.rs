@@ -34,10 +34,11 @@ pub const PAIR_ALPN: &[u8] = b"apex-deck/pair/1";
 /// context, 32 bytes).
 pub const PAIR_EKM_LABEL: &[u8] = b"EXPORTER-apex-deck-pair-v1";
 
-/// The relay remote access uses. iroh dials `<url>/relay` and probes
-/// `<url>/ping`; Caddy forwards both to the relay server. The main site's
-/// name, not `relay.apex-terminal.xyz`, which some ISPs block by name.
-pub const RELAY: &str = "https://apex-terminal.xyz/";
+/// The default relay remote access uses. iroh dials `<url>/relay` and probes
+/// `<url>/ping`. Uses `connect.apexdeck.ai` (not a `relay.` subdomain, which
+/// some ISPs block by name); users may configure a custom self-hosted relay in
+/// `remote.json` or via `--remote-relay`.
+pub const RELAY: &str = apex_pairing::RELAY;
 
 /// The endpoint's secret key, owner-only. On a Mac this moves to the
 /// Keychain before release.
@@ -1155,5 +1156,76 @@ mod tests {
         let conn_fail = c_fail.connect(local_addr(&server2), super::ALPN).await.unwrap();
         let closed_fail = super::pair_phone::closed_with(&conn_fail).await;
         assert_eq!(closed_fail.0, close::NOT_PAIRED, "failed confinement must refuse: {closed_fail:?}");
+    }
+
+    /// Multi-relay interoperability: a client whose home relay is Relay A
+    /// (e.g. connect.apexdeck.ai) reaches a relay-only host on Relay B (e.g.
+    /// apex-terminal.xyz or a custom self-hosted relay), both when dialing B
+    /// directly and when racing [A, B] for a pre-v1.2.0 saved machine.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn client_on_relay_a_reaches_relay_only_host_on_relay_b() {
+        let (_map_a, relay_a, _srv_a) = iroh::test_utils::run_relay_server_with(false).await.unwrap();
+        let (_map_b, relay_b, _srv_b) = iroh::test_utils::run_relay_server_with(false).await.unwrap();
+
+        let host = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(RelayMap::from(relay_b.clone())))
+            .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
+            .portmapper_config(PortmapperConfig::Disabled)
+            .alpns(vec![ALPN.to_vec()])
+            .clear_ip_transports()
+            .bind()
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), host.online()).await.expect("host relay B online");
+
+        let client = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(RelayMap::from(relay_a.clone())))
+            .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
+            .portmapper_config(PortmapperConfig::Disabled)
+            .clear_ip_transports()
+            .bind()
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), client.online()).await.expect("client relay A online");
+
+        let accept_task = tokio::spawn({
+            let host = host.clone();
+            async move {
+                for _ in 0..2 {
+                    let incoming = host.accept().await.unwrap();
+                    let conn = incoming.await.unwrap();
+                    let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                    let msg = recv.read_to_end(64).await.unwrap();
+                    send.write_all(&msg).await.unwrap();
+                    send.finish().unwrap();
+                    let _ = send.stopped().await;
+                    conn.close(0u32.into(), b"done");
+                }
+            }
+        });
+
+        // 1. Direct target on Relay B (new/custom relay host).
+        let addr_b = EndpointAddr::new(host.id()).with_relay_url(relay_b.clone());
+        let conn1 = tokio::time::timeout(Duration::from_secs(15), client.connect(addr_b, ALPN)).await.unwrap().unwrap();
+        let (mut send1, mut recv1) = conn1.open_bi().await.unwrap();
+        send1.write_all(b"ping-b").await.unwrap();
+        send1.finish().unwrap();
+        assert_eq!(recv1.read_to_end(64).await.unwrap(), b"ping-b");
+        assert!(conn1.paths().iter().any(|p| p.is_selected() && p.is_relay()));
+        conn1.close(0u32.into(), b"bye");
+
+        // 2. Racing [Relay A, Relay B] (legacy saved machine with no stored relay).
+        let addr_ab = EndpointAddr::new(host.id()).with_relay_url(relay_a.clone()).with_relay_url(relay_b.clone());
+        let conn2 = tokio::time::timeout(Duration::from_secs(15), client.connect(addr_ab, ALPN)).await.unwrap().unwrap();
+        let (mut send2, mut recv2) = conn2.open_bi().await.unwrap();
+        send2.write_all(b"ping-ab").await.unwrap();
+        send2.finish().unwrap();
+        assert_eq!(recv2.read_to_end(64).await.unwrap(), b"ping-ab");
+        assert!(conn2.paths().iter().any(|p| p.is_selected() && p.is_relay()));
+        conn2.close(0u32.into(), b"bye");
+
+        tokio::time::timeout(Duration::from_secs(10), accept_task).await.unwrap().unwrap();
+        client.close().await;
+        host.close().await;
     }
 }

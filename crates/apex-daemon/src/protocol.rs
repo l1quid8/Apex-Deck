@@ -41,7 +41,7 @@ pub const PROTOCOL: u64 = 1;
 /// Full configuration is the sole grant, so a separate revoke would be misleading.
 /// `voice_server_v1` is added at
 /// runtime where the platform supports local voice (see `OPTIONAL_CAPABILITIES`).
-pub const CAPABILITIES: &[&str] = &["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "alfred_home_v1", "personal_machine_threads_v1", "alfred_delivery_v1", "alfred_worker_health_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_all_providers_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "auto_compact_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "auto_resets_v1", "finance_v1", "skills_v1"];
+pub const CAPABILITIES: &[&str] = &["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "alfred_home_v1", "personal_machine_threads_v1", "alfred_delivery_v1", "alfred_worker_health_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_all_providers_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "auto_compact_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "auto_resets_v1", "finance_v1", "skills_v1", "push_gateway_v1"];
 /// Capabilities a daemon lists only when it has them.
 pub const OPTIONAL_CAPABILITIES: &[&str] = &["voice_server_v1", "maintenance_v1", "phone_thread_git_v1"];
 
@@ -76,6 +76,9 @@ pub struct Welcome {
     /// The addresses advertised for this machine, for a paired device to refresh its saved hints.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub addrs: Option<Vec<String>>,
+    /// The relay URL this machine uses, for a paired device to keep its saved relay current.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
 }
 
 fn linux_nightly_build_identity() -> Option<Value> {
@@ -843,6 +846,7 @@ where
         build_identity: linux_nightly_build_identity(),
         access: None,
         addrs: None,
+        relay: None,
     };
     let welcome_frame = json!({ "id": hello_id, "ok": welcome }).to_string();
     if let Err(end) = machine_send(&mut guard, &mut output, welcome_frame).await {
@@ -1100,6 +1104,18 @@ where
     if device.is_some() && cfg!(any(target_os = "macos", target_os = "windows")) {
         capabilities.push("phone_thread_git_v1");
     }
+    let relay = if device.is_some() {
+        #[cfg(feature = "remote")]
+        {
+            daemon.remote.active_relay().await
+        }
+        #[cfg(not(feature = "remote"))]
+        {
+            None
+        }
+    } else {
+        None
+    };
     let welcome = Welcome {
         max_frame_bytes: if guard.is_some() { DEVICE_MAX_FRAME } else { MAX_FRAME },
         host_id: daemon.host_id.clone(), boot_id: daemon.boot_id.clone(), protocol: PROTOCOL, last_seq: written, resumed,
@@ -1110,6 +1126,7 @@ where
         // Delete once every iPhone is on a TestFlight build containing Task 4.
         access: device.as_ref().map(|_| DeviceAccess::FULL),
         addrs: device.is_some().then(|| crate::remote_config::advertised(&daemon.data)),
+        relay,
     };
     let welcome = json!({ "id": hello.id, "ok": welcome });
     if let Err(stop) = send(&mut output, &mut guard, welcome.to_string()).await {
@@ -2929,6 +2946,7 @@ mod tests {
             json!({ "id": 1, "cmd": "remote_info", "args": {} }),
             json!({ "id": 1, "cmd": "remote_set", "args": { "enabled": true } }),
             json!({ "id": 1, "cmd": "remote_advertise", "args": { "addrs": ["evil.example:1"] } }),
+            json!({ "id": 1, "cmd": "remote_relay", "args": { "relay": "https://evil.example/" } }),
         ]
     }
 
@@ -3000,6 +3018,19 @@ mod tests {
         assert_eq!(local.until_reply(1).await.pop().unwrap()["ok"]["advertise"], addrs);
         local.send(json!({ "id": 2, "cmd": "remote_advertise", "args": { "addrs": [] } })).await;
         assert_eq!(local.until_reply(2).await.pop().unwrap()["ok"], json!({ "advertise": [] }));
+
+        // Custom relay validation, persistence across restarts, and reset to default.
+        local.send(json!({ "id": 3, "cmd": "remote_relay", "args": { "relay": "http://bad.example/" } })).await;
+        let bad_relay = local.until_reply(3).await.pop().unwrap();
+        assert_eq!(bad_relay["reason"], "bad_relay", "{bad_relay}");
+        local.send(json!({ "id": 4, "cmd": "remote_relay", "args": { "relay": "https://Relay.Home.Example:8443" } })).await;
+        let saved_relay = local.until_reply(4).await.pop().unwrap();
+        assert_eq!(saved_relay["ok"]["custom_relay"], "https://relay.home.example:8443/");
+        local.send(json!({ "id": 5, "cmd": "remote_info" })).await;
+        assert_eq!(local.until_reply(5).await.pop().unwrap()["ok"]["custom_relay"], "https://relay.home.example:8443/");
+        local.send(json!({ "id": 6, "cmd": "remote_relay", "args": { "relay": null } })).await;
+        let cleared = local.until_reply(6).await.pop().unwrap();
+        assert!(cleared["ok"].get("custom_relay").is_none(), "{cleared}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

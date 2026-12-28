@@ -160,6 +160,11 @@ pub struct Privacy {
     /// Model hosts it may call. Empty means any.
     #[serde(default)]
     pub allowed_endpoints: Vec<String>,
+    /// Include message excerpts and quick-reply question choices in phone push
+    /// notifications. Defaults to `false` (opaque generic alerts) and is ignored
+    /// while `local_only` is on.
+    #[serde(default)]
+    pub push_previews: bool,
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -428,6 +433,26 @@ pub struct PushDevice {
     /// Absent for devices saved before per-device topics; falls back to `apns.json`'s topic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic: Option<String>,
+    /// Signed push gateway receipt (`v1.<payload>.<sig>`) obtained from the push gateway
+    /// and bound to this host's Ed25519 push key. Redacted from client-facing views.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<String>,
+    /// Unix epoch seconds when `receipt` expires, exposed so the phone can refresh early.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_expires_at: Option<u64>,
+}
+
+impl PushDevice {
+    /// Client-facing view: exposes expiry for refresh checks without returning the raw signed receipt.
+    pub fn for_client(&self) -> Self {
+        Self {
+            token: self.token.clone(),
+            added_at: self.added_at,
+            topic: self.topic.clone(),
+            receipt: None,
+            receipt_expires_at: self.receipt.as_ref().and(self.receipt_expires_at),
+        }
+    }
 }
 
 /// A machine besides the host that may run this assistant's operations,
@@ -1224,7 +1249,7 @@ impl From<&PersonalAssistant> for PersonalAssistantView {
             costs: a.costs.clone(),
             machines: a.machines.clone(),
             remote_jobs: a.remote_jobs.clone(),
-            push_devices: a.push_devices.clone(),
+            push_devices: a.push_devices.iter().map(PushDevice::for_client).collect(),
             announcement_receipts: a.announcement_receipts.clone(),
             pending_handoffs: a.pending_handoffs.clone(),
             policy: a.policy.clone(),
