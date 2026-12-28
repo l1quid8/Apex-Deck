@@ -512,7 +512,7 @@ fn phrase_occurs(text: &str, phrase: &str) -> bool {
     })
 }
 
-fn thread_framed(text: &str, mut at: usize, mut end: usize) -> bool {
+pub(in crate::personal_handoff) fn thread_framed(text: &str, mut at: usize, mut end: usize) -> bool {
     let before_char = text[..at].chars().next_back();
     let after_char = text[end..].chars().next();
     let wrapped = match (before_char, after_char) {
