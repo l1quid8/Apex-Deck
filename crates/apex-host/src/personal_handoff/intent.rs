@@ -42,12 +42,15 @@ pub(in crate::personal_handoff) const RENAME_CUES: &[&str] = &[
     "rename the chat to ",
     "rename the conversation to ",
     "rename the room to ",
+    "rename the title to ",
+    "rename the name to ",
     "rename to ",
     "retitle it to ",
     "retitle the thread to ",
     "retitle the chat to ",
     "retitle the conversation to ",
     "retitle the room to ",
+    "retitle the title to ",
     "retitle to ",
     "change the title to ",
     "change the name to ",
@@ -211,7 +214,14 @@ pub fn named_workers(text: &str, agents: &[Named], bare: bool) -> Vec<String> {
     while index < tokens.len() {
         let (word, at_sign) = &tokens[index];
         if let Some((id, used)) = agent_at(&tokens, index, agents) {
-            if (listing || *at_sign) && !negated && !out.contains(&id) {
+            let for_agent_to = !listing
+                && !negated
+                && index > 0
+                && tokens[index - 1].0 == "for"
+                && tokens
+                    .get(index + used)
+                    .is_some_and(|(w, _)| w == "to");
+            if (listing || *at_sign || for_agent_to) && !negated && !out.contains(&id) {
                 out.push(id);
             }
             negated = false;
@@ -236,8 +246,9 @@ pub fn named_workers(text: &str, agents: &[Named], bare: bool) -> Vec<String> {
 }
 
 /// Agents the human explicitly rejected or excluded ("don't use Methos",
-/// "not Methos", "without Methos", "skip agent Methos"). Thread-framed mentions
-/// ("not in the Methos thread", "don't add it to the Methos thread") are excluded.
+/// "not Methos", "without Methos", "skip agent Methos", "leave Methos out").
+/// Thread-framed mentions ("not in the Methos thread", "don't add it to the
+/// Methos thread", "keep it out of the Methos thread") are excluded.
 pub fn negated_workers(text: &str, agents: &[Named]) -> Vec<String> {
     let clean = super::language::strip_quoted_speech(text);
     let folded = fold(&clean);
@@ -256,19 +267,52 @@ pub fn negated_workers(text: &str, agents: &[Named]) -> Vec<String> {
                     tokens[index - 1].0.as_str(),
                     "called" | "named" | "titled" | "thread" | "conversation" | "chat" | "room"
                 );
-            if negated && !followed_by_thread && !preceded_by_thread_cue && !out.contains(&id) {
+            let left_out = tokens
+                .get(index + used)
+                .is_some_and(|(w, _)| w == "out")
+                && tokens[index.saturating_sub(4)..index]
+                    .iter()
+                    .any(|(w, _)| matches!(w.as_str(), "leave" | "leaving" | "keep" | "keeping"));
+            if (negated || left_out)
+                && !followed_by_thread
+                && !preceded_by_thread_cue
+                && !out.contains(&id)
+            {
                 out.push(id);
             }
             index += used;
             continue;
         }
-        if NEGATE.contains(&word.as_str()) {
+        if NEGATE.contains(&word.as_str())
+            || matches!(word.as_str(), "drop" | "dropping" | "remove" | "removing" | "omit" | "omitting")
+        {
             negated = true;
         } else if ASSIGN.contains(&word.as_str())
-            || matches!(word.as_str(), "agent" | "agents" | "worker" | "workers" | "assistant" | "assistants" | "give" | "hand" | "send" | "pass" | "delegate" | "route" | "it" | "this" | "that" | "the")
+            || matches!(
+                word.as_str(),
+                "agent"
+                    | "agents"
+                    | "worker"
+                    | "workers"
+                    | "assistant"
+                    | "assistants"
+                    | "give"
+                    | "hand"
+                    | "send"
+                    | "pass"
+                    | "delegate"
+                    | "route"
+                    | "leave"
+                    | "leaving"
+                    | "out"
+                    | "it"
+                    | "this"
+                    | "that"
+                    | "the"
+            )
         {
             // Negation carries through assignment framing ("don't use Methos",
-            // "don't assign it to Methos", "skip agent Methos").
+            // "don't assign it to Methos", "skip agent Methos", "leave out Methos").
         } else if JOIN.contains(&word.as_str()) || word == "or" {
             // Compound exclusion ("not Methos or Negron").
         } else {
@@ -1008,6 +1052,119 @@ fn extract_existing_thread_refs(clean: &str, folded: &str, threads: &[Named]) ->
     kept
 }
 
+/// Structurally match new-conversation references in `folded` without relying on
+/// a brittle phrase allowlist:
+/// - `(new|fresh|separate|dedicated|standalone|brand-new) [clean|empty] (thread[s]|conversation[s]|chat[s]|room[s]|one[s])`
+/// - `(its|their|his|her|my|our|a) own (thread[s]|conversation[s]|chat[s]|room[s])`
+/// - `a (thread|conversation|chat|room) (called|named|titled)`
+/// Never matches `"separate copy"` / `"own copy"` (since `"copy"` is not a conversation noun).
+fn scan_new_thread_mentions(folded: &str) -> (bool, bool) {
+    let mut words: Vec<(usize, usize, &str)> = Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, c) in folded.char_indices() {
+        if c.is_alphanumeric() || c == '\'' {
+            if start.is_none() {
+                start = Some(i);
+            }
+        } else if let Some(s) = start.take() {
+            let w = folded[s..i].trim_matches('\'');
+            if !w.is_empty() {
+                words.push((s, i, w));
+            }
+        }
+    }
+    if let Some(s) = start {
+        let w = folded[s..].trim_matches('\'');
+        if !w.is_empty() {
+            words.push((s, folded.len(), w));
+        }
+    }
+    let is_conv_noun = |w: &str| {
+        matches!(
+            w,
+            "thread"
+                | "threads"
+                | "conversation"
+                | "conversations"
+                | "chat"
+                | "chats"
+                | "room"
+                | "rooms"
+        )
+    };
+    let is_new_mod = |w: &str| {
+        matches!(w, "new" | "fresh" | "separate" | "dedicated" | "standalone")
+    };
+    let same_clause = |a_end: usize, b_start: usize| -> bool {
+        !folded[a_end..b_start].contains(['.', '!', '?', '\n', ',', ';', ':', '(', ')'])
+    };
+
+    let mut positive = false;
+    let mut excluded = false;
+    let mut i = 0;
+    while i < words.len() {
+        let (span_start, matched_next) = if is_new_mod(words[i].2) {
+            let mut j = i + 1;
+            if j < words.len()
+                && same_clause(words[j - 1].1, words[j].0)
+                && matches!(words[j].2, "clean" | "empty")
+            {
+                j += 1;
+            }
+            if j < words.len()
+                && same_clause(words[j - 1].1, words[j].0)
+                && (is_conv_noun(words[j].2) || matches!(words[j].2, "one" | "ones"))
+            {
+                // Include preceding "brand" in "brand new thread" for negation span.
+                let start = if i > 0
+                    && words[i].2 == "new"
+                    && words[i - 1].2 == "brand"
+                    && same_clause(words[i - 1].1, words[i].0)
+                {
+                    words[i - 1].0
+                } else {
+                    words[i].0
+                };
+                (Some(start), j + 1)
+            } else {
+                (None, i + 1)
+            }
+        } else if words[i].2 == "own"
+            && i > 0
+            && same_clause(words[i - 1].1, words[i].0)
+            && matches!(
+                words[i - 1].2,
+                "its" | "their" | "his" | "her" | "my" | "our" | "a"
+            )
+            && i + 1 < words.len()
+            && same_clause(words[i].1, words[i + 1].0)
+            && is_conv_noun(words[i + 1].2)
+        {
+            (Some(words[i - 1].0), i + 2)
+        } else if words[i].2 == "a"
+            && i + 2 < words.len()
+            && same_clause(words[i].1, words[i + 1].0)
+            && same_clause(words[i + 1].1, words[i + 2].0)
+            && matches!(words[i + 1].2, "thread" | "conversation" | "chat" | "room")
+            && matches!(words[i + 2].2, "called" | "named" | "titled")
+        {
+            (Some(words[i].0), i + 3)
+        } else {
+            (None, i + 1)
+        };
+
+        if let Some(at) = span_start {
+            if is_negated_before(folded, at) {
+                excluded = true;
+            } else {
+                positive = true;
+            }
+        }
+        i = matched_next;
+    }
+    (positive, excluded)
+}
+
 /// Complete thread routing analysis: positive target (`Absent`, `Unresolved`,
 /// or `Picked`) plus explicit thread/new-thread exclusions kept separately.
 pub fn thread_intent(text: &str, threads: &[Named]) -> ThreadIntent {
@@ -1021,36 +1178,7 @@ pub fn thread_intent(text: &str, threads: &[Named]) -> ThreadIntent {
     }
     let folded = fold(&clean);
 
-    let mut positive_new = false;
-    let mut excluded_new_thread = false;
-    for phrase in [
-        "new thread",
-        "new chat",
-        "new conversation",
-        "a thread called",
-        "a thread named",
-        "a thread titled",
-        "new one",
-        "fresh thread",
-        "separate thread",
-    ] {
-        for (at, found) in folded.match_indices(phrase) {
-            let before = folded[..at].chars().next_back();
-            let rest = &folded[at + found.len()..];
-            let after_ok = rest.chars().next().is_none_or(|c| !c.is_alphanumeric())
-                || rest
-                    .strip_prefix('s')
-                    .is_some_and(|after_s| after_s.chars().next().is_none_or(|c| !c.is_alphanumeric()));
-            if before.is_some_and(char::is_alphanumeric) || !after_ok {
-                continue;
-            }
-            if is_negated_before(&folded, at) {
-                excluded_new_thread = true;
-            } else {
-                positive_new = true;
-            }
-        }
-    }
+    let (mut positive_new, excluded_new_thread) = scan_new_thread_mentions(&folded);
     let title = new_title(&clean);
     if title.is_some() {
         positive_new = true;
@@ -1161,6 +1289,66 @@ fn is_existing_thread_prefix(before: &str) -> bool {
     })
 }
 
+/// True when a `call it / name it / title it` cue is actually a deferred naming
+/// statement ("I'll name it in a moment", "we'll call it something later") rather
+/// than supplying a concrete thread title.
+fn is_deferred_title_cue(cue: &str, before: &str, after: &str) -> bool {
+    if !matches!(cue, "call it " | "name it " | "title it ") {
+        return false;
+    }
+    let trimmed_after = after.trim_start();
+    if super::language::quoted(trimmed_after).is_some() {
+        return false;
+    }
+    let clause = before
+        .rsplit(['.', ';', '!', '?', '\n', ',', '—', '–'])
+        .next()
+        .unwrap_or(before);
+    let prev_words: Vec<String> = clause
+        .split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
+        .map(|w| w.replace('’', "'").to_ascii_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let deferred_modal = prev_words.last().is_some_and(|w| {
+        matches!(
+            w.as_str(),
+            "i'll" | "we'll" | "will" | "gonna" | "might" | "may" | "ll"
+        )
+    }) || (prev_words.len() >= 2
+        && matches!(
+            (
+                prev_words[prev_words.len() - 2].as_str(),
+                prev_words[prev_words.len() - 1].as_str()
+            ),
+            ("going", "to") | ("about", "to") | ("can", "still")
+        ));
+    if deferred_modal {
+        return true;
+    }
+    let lower_after = trimmed_after.to_ascii_lowercase();
+    [
+        "in a sec",
+        "in a second",
+        "in a moment",
+        "in a bit",
+        "in a minute",
+        "in a while",
+        "later",
+        "soon",
+        "shortly",
+        "afterward",
+        "after ",
+        "next",
+        "something ",
+    ]
+    .iter()
+    .any(|p| {
+        lower_after.strip_prefix(p).is_some_and(|rest| {
+            p.ends_with(' ') || rest.chars().next().is_none_or(|c| !c.is_alphanumeric())
+        })
+    })
+}
+
 fn find_title_cue(text: &str, existing_only: Option<bool>) -> Option<&str> {
     // ASCII lowercasing keeps byte offsets, so the title is cut from the text as typed.
     let lower = text.to_ascii_lowercase();
@@ -1169,6 +1357,10 @@ fn find_title_cue(text: &str, existing_only: Option<bool>) -> Option<&str> {
         let always_new = matches!(*cue, "call it " | "name it " | "title it ");
         for (at, _) in lower.match_indices(cue) {
             if lower[..at].ends_with(|c: char| c.is_alphanumeric()) {
+                continue;
+            }
+            let after = &text[at + cue.len()..];
+            if is_deferred_title_cue(cue, &lower[..at], after) {
                 continue;
             }
             let existing = !always_new && is_existing_thread_prefix(&lower[..at]);
@@ -1186,6 +1378,37 @@ fn find_title_cue(text: &str, existing_only: Option<bool>) -> Option<&str> {
         .map(|(at, len)| &text[at + len..])
 }
 
+/// Extract a concrete title from an explicit rename/retitle cue ("rename it to
+/// Avatar Check", "retitle it to QA-émoji 🎯", "change the title to Pixel Audit"),
+/// skipping negated cues and trimming any trailing `in/for/under <project>`.
+pub(in crate::personal_handoff) fn rename_title_in(
+    text: &str,
+    projects: &[Named],
+) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let mut matches = Vec::new();
+    for cue in RENAME_CUES {
+        for (at, _) in lower.match_indices(cue) {
+            if lower[..at].ends_with(|c: char| c.is_alphanumeric())
+                || is_negated_before(&lower, at)
+            {
+                continue;
+            }
+            let after = &text[at + cue.len()..];
+            if is_deferred_title_cue(cue, &lower[..at], after) {
+                continue;
+            }
+            matches.push((at, cue.len()));
+        }
+    }
+    let (at, len) = matches.into_iter().min_by_key(|(at, _)| *at)?;
+    let raw = &text[at + len..];
+    if let Some(title) = super::language::title_value(raw) {
+        return Some(title.to_owned());
+    }
+    tidy_title(raw).and_then(|title| trim_project_tail(&title, projects))
+}
+
 fn title_value_spans(text: &str, projects: &[Named], quoted_only: bool) -> Vec<(usize, usize)> {
     // ASCII lowercasing preserves UTF-8 byte offsets 1:1.
     let lower = text.to_ascii_lowercase();
@@ -1197,6 +1420,9 @@ fn title_value_spans(text: &str, projects: &[Named], quoted_only: bool) -> Vec<(
             }
             let val_start = at + cue.len();
             let rest = &text[val_start..];
+            if is_deferred_title_cue(cue, &lower[..at], rest) {
+                continue;
+            }
             let trimmed = rest.trim_start();
             let start = val_start + (rest.len() - trimmed.len());
             if let Some((_, tail)) = super::language::quoted(trimmed) {
@@ -1598,6 +1824,11 @@ pub(in crate::personal_handoff) fn thread_framed(text: &str, mut at: usize, mut 
 /// "without editing in ...", "no file changes in ...", "without a separate copy
 /// in ...", or "do not edit in ...", so the destination after the preposition
 /// stays positive instead of being excluded.
+/// Structural access-restriction scope check: when a negation marker (`no`,
+/// `without`, `don't`, `not`, ...) precedes a location preposition (`in`, `into`,
+/// `inside`, `under`, `on`, `at`) and the intervening span expresses an access or
+/// tool restriction (without any routing verb or destination noun), the negation
+/// scopes to access only and leaves the destination positive.
 fn is_access_restriction_before_location(negator: &str, between: &[&str]) -> bool {
     let Some(prep_idx) = between
         .iter()
@@ -1608,142 +1839,200 @@ fn is_access_restriction_before_location(negator: &str, between: &[&str]) -> boo
     if prep_idx == 0 {
         return false;
     }
-    let action = &between[..prep_idx];
-    const CORE_ACCESS: &[&str] = &[
-        "edit",
-        "editing",
-        "edits",
-        "modify",
-        "modifying",
-        "modifications",
-        "write",
-        "writing",
-        "writes",
-        "change",
-        "changing",
-        "changes",
-        "touch",
-        "touching",
-        "tools",
-    ];
-    let has_separate_copy = action.windows(2).any(|w| w == ["separate", "copy"]);
-    let has_core = has_separate_copy || action.iter().any(|w| CORE_ACCESS.contains(w));
-    if !has_core {
+    if !matches!(
+        negator,
+        "no" | "without"
+            | "not"
+            | "don't"
+            | "dont"
+            | "never"
+            | "cannot"
+            | "can't"
+            | "cant"
+            | "won't"
+            | "wont"
+            | "shouldn't"
+            | "shouldnt"
+            | "wouldn't"
+            | "wouldnt"
+    ) {
         return false;
     }
-    match negator {
-        "no" => action.iter().all(|w| {
-            CORE_ACCESS.contains(w)
-                || matches!(
-                    *w,
-                    "file" | "files" | "code" | "source" | "repo" | "separate" | "copy" | "local" | "any"
-                )
-        }),
-        "without" => action.iter().all(|w| {
-            CORE_ACCESS.contains(w)
-                || matches!(
-                    *w,
-                    "using"
-                        | "making"
-                        | "doing"
-                        | "having"
-                        | "creating"
-                        | "any"
-                        | "a"
-                        | "an"
-                        | "the"
-                        | "file"
-                        | "files"
-                        | "code"
-                        | "source"
-                        | "repo"
-                        | "anything"
-                        | "it"
-                        | "them"
-                        | "separate"
-                        | "copy"
-                )
-        }),
-        "not" | "don't" | "dont" | "never" | "cannot" | "can't" | "cant" | "won't" | "wont"
-        | "shouldn't" | "shouldnt" | "wouldn't" | "wouldnt" => action.iter().all(|w| {
-            CORE_ACCESS.contains(w)
-                || matches!(
-                    *w,
-                    "want"
-                        | "wanting"
-                        | "need"
-                        | "needing"
-                        | "use"
-                        | "using"
-                        | "make"
-                        | "making"
-                        | "do"
-                        | "doing"
-                        | "allow"
-                        | "allowing"
-                        | "create"
-                        | "creating"
-                        | "any"
-                        | "a"
-                        | "an"
-                        | "the"
-                        | "file"
-                        | "files"
-                        | "code"
-                        | "source"
-                        | "repo"
-                        | "anything"
-                        | "it"
-                        | "them"
-                        | "separate"
-                        | "copy"
-                )
-        }),
-        _ => false,
+    let action = &between[..prep_idx];
+    let has_separate_copy = action
+        .windows(2)
+        .any(|w| matches!(w, ["separate", "copy"] | ["own", "copy"]));
+    let has_access_concept = has_separate_copy
+        || action.iter().any(|w| {
+            w.starts_with("edit")
+                || w.starts_with("modif")
+                || w.starts_with("writ")
+                || w.starts_with("chang")
+                || w.starts_with("touch")
+                || w.starts_with("tool")
+                || w.starts_with("command")
+                || matches!(*w, "worktree" | "worktrees")
+        });
+    if !has_access_concept {
+        return false;
     }
+    let has_routing_or_target = action.iter().any(|w| {
+        matches!(
+            *w,
+            "put" | "putting"
+                | "post"
+                | "posting"
+                | "add"
+                | "adding"
+                | "reuse"
+                | "reusing"
+                | "run"
+                | "running"
+                | "start"
+                | "starting"
+                | "open"
+                | "opening"
+                | "send"
+                | "sending"
+                | "move"
+                | "moving"
+                | "place"
+                | "placing"
+                | "continue"
+                | "continuing"
+                | "work"
+                | "working"
+                | "spin"
+                | "spinning"
+                | "launch"
+                | "launching"
+                | "delegate"
+                | "delegating"
+                | "assign"
+                | "assigning"
+                | "route"
+                | "routing"
+                | "keep"
+                | "keeping"
+                | "stay"
+                | "staying"
+                | "leave"
+                | "leaving"
+                | "thread"
+                | "threads"
+                | "conversation"
+                | "conversations"
+                | "chat"
+                | "chats"
+                | "room"
+                | "rooms"
+                | "project"
+                | "projects"
+                | "repo"
+                | "workspace"
+                | "folder"
+                | "agent"
+                | "agents"
+                | "worker"
+                | "workers"
+        )
+    });
+    !has_routing_or_target
 }
 
 pub(in crate::personal_handoff) fn is_negated_before(text: &str, at: usize) -> bool {
     const SINGLE_NEGATORS: &[&str] = &[
-        "not", "no", "never", "without", "avoid", "avoiding", "skip", "skipping",
-        "don't", "dont", "cannot", "can't", "cant", "doesn't", "doesnt",
-        "won't", "wont", "shouldn't", "shouldnt", "wouldn't", "wouldnt",
-        "except", "excluding", "exclude", "besides",
+        "not", "no", "never", "neither", "nor", "without", "avoid", "avoiding", "skip",
+        "skipping", "don't", "dont", "cannot", "can't", "cant", "doesn't", "doesnt", "won't",
+        "wont", "shouldn't", "shouldnt", "wouldn't", "wouldnt", "except", "excluding", "exclude",
+        "besides", "omit", "omitting", "ignore", "ignoring", "outside",
     ];
     const DIRECT_OBJECT_NEGATORS: &[&str] = &[
-        "avoid", "avoiding", "skip", "skipping", "exclude", "excluding",
+        "avoid", "avoiding", "skip", "skipping", "exclude", "excluding", "omit", "omitting",
+        "ignore", "ignoring",
     ];
     const NO_IMPERATIVE_FOLLOW: &[&str] = &[
-        "put", "use", "have", "ask", "send", "move", "add", "start", "create", "open",
-        "run", "call", "name", "rename", "switch", "keep", "do", "make", "let", "give", "hand",
+        "put", "use", "have", "ask", "send", "move", "add", "start", "create", "open", "run",
+        "call", "name", "rename", "retitle", "switch", "keep", "do", "make", "let", "give",
+        "hand",
+    ];
+    const EXCLUSION_BEFORE_BUT: &[&str] = &[
+        "anywhere", "anything", "anyone", "anybody", "everyone", "everybody", "all", "else",
+        "everywhere", "nothing", "someone",
     ];
     if at > text.len() || !text.is_char_boundary(at) {
         return false;
     }
-    let clause = text[..at]
-        .rsplit(['.', '!', '?', '\n', ',', ';'])
-        .next()
-        .unwrap_or(&text[..at]);
+    let before = &text[..at];
+    let punct_cut = before
+        .rfind(['.', '!', '?', '\n', ',', ';', '—', '–', ':', '(', ')'])
+        .map_or(0, |i| i + before[i..].chars().next().unwrap().len_utf8());
+    // Also treat spaced hyphen (" - ", including folded em/en-dash) as a clause boundary.
+    let dash_cut = before
+        .rfind(" - ")
+        .map_or(0, |i| i + " - ".len());
+    let clause = &before[punct_cut.max(dash_cut)..];
     let folded_clause = clause.to_lowercase().replace(['’', '‘'], "'");
     let words = folded_clause
         .split(|c: char| !c.is_alphanumeric() && c != '\'')
         .filter(|w| !w.is_empty())
         .collect::<Vec<_>>();
-    // A positive contrast ("not in hem but in slice") starts a fresh polarity scope.
+    // A positive contrast ("not in hem but in slice") starts a fresh polarity scope,
+    // whereas an exclusion-but ("anywhere but the Methos chat") stays in the same scope.
     let sub_start = words
         .iter()
-        .rposition(|w| matches!(*w, "but" | "however"))
-        .map_or(0, |i| i + 1);
+        .enumerate()
+        .rev()
+        .find_map(|(i, w)| {
+            if *w == "however" {
+                Some(i + 1)
+            } else if *w == "but" {
+                let is_excl_but =
+                    i > 0 && EXCLUSION_BEFORE_BUT.contains(&words[i - 1]);
+                (!is_excl_but).then_some(i + 1)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
     let sub = &words[sub_start..];
-    for idx in 0..sub.len() {
-        if idx + 1 < sub.len()
-            && matches!(
-                (sub[idx], sub[idx + 1]),
-                ("instead", "of") | ("rather", "than") | ("other", "than") | ("outside", "of")
+    /// True when `between` already completed a negated conversation object
+    /// ("instead of the Methos thread in ...", "don't reuse the Methos thread in ...")
+    /// before a trailing project-scope preposition (`in`, `under`, `for`).
+    fn ended_negated_conversation_before_scope(between: &[&str]) -> bool {
+        let Some(noun_idx) = between.iter().position(|w| {
+            matches!(
+                *w,
+                "thread" | "threads" | "conversation" | "conversations" | "chat" | "chats" | "room" | "rooms"
             )
-        {
+        }) else {
+            return false;
+        };
+        between[noun_idx + 1..]
+            .first()
+            .is_some_and(|w| matches!(*w, "in" | "under" | "for"))
+    }
+
+    for idx in 0..sub.len() {
+        if idx + 1 < sub.len() {
+            let pair = (sub[idx], sub[idx + 1]);
+            let is_pair_exclusion = matches!(
+                pair,
+                ("instead", "of")
+                    | ("rather", "than")
+                    | ("other", "than")
+                    | ("apart", "from")
+                    | ("aside", "from")
+                    | ("outside", "of")
+                    | ("out", "of")
+                    | ("away", "from")
+                    | ("clear", "of")
+            ) || (pair.1 == "but" && EXCLUSION_BEFORE_BUT.contains(&pair.0));
             let between = &sub[idx + 2..];
-            if between.len() <= 10 {
+            if is_pair_exclusion
+                && between.len() <= 10
+                && !ended_negated_conversation_before_scope(between)
+            {
                 return true;
             }
         }
@@ -1764,7 +2053,9 @@ pub(in crate::personal_handoff) fn is_negated_before(text: &str, at: usize) -> b
         if between.len() > 10 {
             continue;
         }
-        if is_access_restriction_before_location(w, between) {
+        if is_access_restriction_before_location(w, between)
+            || ended_negated_conversation_before_scope(between)
+        {
             continue;
         }
         // "No use Opussy" / "No call it QA" (missing comma after rejecting prior offer).
@@ -2137,5 +2428,137 @@ mod tests {
         assert_eq!(project_pick(&stripped_rename, &projects), None, "{stripped_rename}");
         let stripped_rename_with_proj = strip_title_spans("Should I rename the thread to QA in hem?", &projects);
         assert_eq!(project_pick(&stripped_rename_with_proj, &projects).as_deref(), Some("w2"), "{stripped_rename_with_proj}");
+
+        // Structural new-thread recognition, deferred naming rejection, general
+        // exclusion idioms, access-restriction scope, conversation-before-project
+        // boundary, rename cues, and Unicode/Turkish case safety.
+        assert_eq!(
+            thread_intent(
+                "Could we spin up a separate conversation in slice for Methos to look over login? Hold on, I'll name it in a moment — read-only.",
+                &threads,
+            ),
+            ThreadIntent {
+                target: ThreadTarget::Picked(ThreadPick::New { title: None }),
+                excluded_threads: vec![],
+                excluded_new_thread: false,
+            }
+        );
+        assert_eq!(
+            named_workers(
+                "Could we spin up a separate conversation in slice for Methos to look over login?",
+                &a,
+                false,
+            ),
+            ["mythos"]
+        );
+        assert_eq!(
+            thread_intent(
+                "Have Methos review the avatar in its own conversation under slice. I'll name it later.",
+                &threads,
+            ),
+            ThreadIntent {
+                target: ThreadTarget::Picked(ThreadPick::New { title: None }),
+                excluded_threads: vec![],
+                excluded_new_thread: false,
+            }
+        );
+        assert_eq!(
+            thread_intent("Have Opussy edit in a separate copy of slice.", &threads),
+            ThreadIntent {
+                target: ThreadTarget::Absent,
+                excluded_threads: vec![],
+                excluded_new_thread: false,
+            }
+        );
+        for text in [
+            "Have Methos review the avatar with no edits or tool calls in the Methos thread in slice.",
+            "Have Methos review the avatar without making any file changes or edits in the Methos thread in slice.",
+            "Have Methos review the avatar — zero edits, read only — in the Methos thread in slice.",
+        ] {
+            assert_eq!(
+                thread_pick(text, &threads),
+                Some(ThreadPick::Existing("tm".into())),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            thread_intent(
+                "Have Opussy review the avatar, don't edit or post in the Methos thread in slice.",
+                &threads,
+            ),
+            ThreadIntent {
+                target: ThreadTarget::Absent,
+                excluded_threads: vec!["tm".into()],
+                excluded_new_thread: false,
+            }
+        );
+        for text in [
+            "Have Methos review the avatar in the Methos thread in slice — don't spin up a separate conversation.",
+            "Have Methos review the avatar in the Methos thread in slice, avoiding a fresh chat.",
+            "Have Methos review the avatar in the Methos thread in slice, please don't open its own thread.",
+        ] {
+            assert_eq!(
+                thread_intent(text, &threads),
+                ThreadIntent {
+                    target: ThreadTarget::Picked(ThreadPick::Existing("tm".into())),
+                    excluded_threads: vec![],
+                    excluded_new_thread: true,
+                },
+                "{text}"
+            );
+        }
+        for text in [
+            "Have Opussy review the avatar in slice — keep it out of the Methos thread.",
+            "Have Opussy review the avatar in slice, staying away from the Methos conversation.",
+            "Have Opussy review the avatar in slice, anywhere but the Methos chat.",
+        ] {
+            assert_eq!(
+                thread_intent(text, &threads),
+                ThreadIntent {
+                    target: ThreadTarget::Absent,
+                    excluded_threads: vec!["tm".into()],
+                    excluded_new_thread: false,
+                },
+                "{text}"
+            );
+        }
+        // Negated conversation before trailing project scope keeps the project positive.
+        assert_eq!(
+            project_pick(
+                "Have Opussy review the avatar in Cedar Work instead of the Methos thread in slice.",
+                &projects,
+            )
+            .as_deref(),
+            Some("w1")
+        );
+        assert!(negated_projects(
+            "Have Opussy review the avatar in Cedar Work instead of the Methos thread in slice.",
+            &projects,
+        )
+        .is_empty());
+        assert_eq!(
+            project_pick(
+                "Have Opussy review the avatar, don't reuse the Methos thread in hem.",
+                &projects,
+            )
+            .as_deref(),
+            Some("w2")
+        );
+        assert_eq!(
+            negated_workers("Sure, call it Icon Pass, definitely leave Methos out.", &a),
+            ["mythos"]
+        );
+        assert_eq!(
+            rename_title_in("Don't name it مرحبا, retitle it to QA-émoji 🎯", &projects),
+            Some("QA-émoji 🎯".into())
+        );
+        assert_eq!(
+            rename_title_in("Don't rename it to İstanbul, rename the title to QA-中文 in hem", &projects),
+            Some("QA-中文".into())
+        );
+        assert_eq!(
+            new_title("Yes, skip calling it 日本語🚀, name it Café — résumé #2"),
+            Some("Café — résumé #2".into())
+        );
     }
 }

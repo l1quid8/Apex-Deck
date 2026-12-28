@@ -12,7 +12,9 @@ mod refine;
 mod initial;
 pub(crate) use initial::InitialHandoff;
 mod start;
-use super::{ClarificationThread, HandoffClarification, HandoffSlot, PendingHandoff};
+use super::{
+    ClarificationThread, HandoffClarification, HandoffConstraints, HandoffSlot, PendingHandoff,
+};
 use crate::assistant_tasks::{TaskDestination, TaskMode};
 use crate::personal::{EventSource, PersonalAssistant};
 use crate::personal_workspace::ProjectRef;
@@ -392,9 +394,17 @@ impl crate::Host {
         };
         let brief = clean.as_ref().map(|p| p.brief.trim().to_owned()).filter(|b| !b.is_empty() && b.len() <= 16_000).unwrap_or_else(|| text.clone());
         let at = crate::personal::now();
+        let mut constraints = HandoffConstraints::default();
+        constraints.merge_exclusions(
+            &excluded_threads,
+            excluded_new_thread,
+            &excluded_workers,
+            &excluded_projects,
+            refine::human_avoided_separate_copy(authored),
+        );
         let draft = PendingHandoff {
             id: format!("handoff-{event_id}"), revision: 1, source_event_id: event_id.into(), reference_event_id: None, original_request: text.clone(),
-            brief, mode, project, destination, missing: HandoffSlot::Project, plan: None, clarification: None, confirm_required,
+            brief, mode, project, destination, missing: HandoffSlot::Project, plan: None, clarification: None, constraints, confirm_required,
             selection_event_ids: vec![], assistant_id: assistant.id.clone(), host_id: assistant.host_id.clone(),
             created_at_ms: at, updated_at_ms: at,
         };
@@ -428,7 +438,7 @@ impl crate::Host {
             };
             Settled::Wait(waiting, ask)
         } else {
-            self.settle_handoff(&choices, draft)
+            self.settle_handoff(assistant, &choices, draft)
         };
         match settled {
             Settled::Start(draft) => {
@@ -464,7 +474,7 @@ impl crate::Host {
         if !draft.confirm_required || draft.missing!=HandoffSlot::Workers || draft.destination.as_ref().is_none_or(|d| d.workers.is_empty()) {
             return Ok(draft);
         }
-        match self.settle_handoff(&self.handoff_choices(a)?,draft){
+        match self.settle_handoff(a, &self.handoff_choices(a)?, draft){
             Settled::Wait(next,_)=>Ok(next),
             Settled::Refuse(why)=>Err(why),
             Settled::Start(_)=>Err("This request still needs your confirmation.".into()),
@@ -573,13 +583,42 @@ impl crate::Host {
         }
     }
 
-    /// Decide the next step for a draft whose filled slots are already checked.
-    fn settle_handoff(&self, choices: &Choices, mut draft: PendingHandoff) -> Settled {
+    /// Decide the next step for a draft whose filled slots are already checked,
+    /// enforcing live assistant access ceiling, project/thread validity, room
+    /// membership, isolated capability, and persistent human exclusions.
+    fn settle_handoff(&self, assistant: &PersonalAssistant, choices: &Choices, mut draft: PendingHandoff) -> Settled {
         draft.plan = None;
         draft.clarification = None;
+        if assistant.workspace_config_version.is_some()
+            && assistant
+                .profile
+                .as_ref()
+                .is_some_and(|p| p.access == apex_core::Access::Read)
+            && draft.mode != TaskMode::ReadOnly
+        {
+            draft.mode = TaskMode::ReadOnly;
+            draft.confirm_required = true;
+        }
+        if draft
+            .project
+            .as_ref()
+            .is_some_and(|p| draft.constraints.excluded_projects.contains(&p.workspace_id))
+        {
+            draft.project = None;
+            draft.confirm_required = true;
+            if let Some(d) = &mut draft.destination {
+                d.thread_id = None;
+            }
+        }
         let Some(project) = draft.project.clone() else {
             draft.missing = HandoffSlot::Project;
-            let labels = choices.projects.iter().map(|(_, l)| l.clone()).take(4).collect::<Vec<_>>();
+            let labels = choices
+                .projects
+                .iter()
+                .filter(|(p, _)| !draft.constraints.excluded_projects.contains(&p.workspace_id))
+                .map(|(_, l)| l.clone())
+                .take(4)
+                .collect::<Vec<_>>();
             if labels.is_empty() {
                 return Settled::Refuse("I haven’t started yet. Assign me a project in my settings on your computer, then ask again.".into());
             }
@@ -589,21 +628,62 @@ impl crate::Host {
             draft.project=None;
             draft.confirm_required=true;
             if let Some(d)=&mut draft.destination {d.thread_id=None;}
-            return self.settle_handoff(choices,draft);
+            return self.settle_handoff(assistant, choices, draft);
         }
         let label = choices.project_label(&project);
         let project_names = choices.project_names().into_iter().filter(|n| n.id == project.workspace_id).collect::<Vec<_>>();
         let threads = choices.threads_in(Some(&project));
-        // A project with no threads yet can only take a new one; agents named so far come along.
-        if threads.is_empty() && !choices.skipped_thread && draft.destination.as_ref().is_none_or(|d| !d.new_thread && d.thread_id.is_none()) {
+        if let Some(d) = &mut draft.destination {
+            if d.thread_id
+                .as_ref()
+                .is_some_and(|id| draft.constraints.excluded_threads.contains(id))
+            {
+                d.thread_id = None;
+                draft.confirm_required = true;
+            }
+            if d.new_thread && draft.constraints.excluded_new_thread {
+                d.new_thread = false;
+                d.new_thread_title = None;
+                draft.confirm_required = true;
+            }
+            if !draft.constraints.excluded_workers.is_empty()
+                && d.workers
+                    .iter()
+                    .any(|id| draft.constraints.excluded_workers.contains(id))
+            {
+                d.workers
+                    .retain(|id| !draft.constraints.excluded_workers.contains(id));
+                draft.confirm_required = true;
+            }
+        }
+        // A project with no threads yet can only take a new one unless the human excluded new threads.
+        if threads.is_empty()
+            && !choices.skipped_thread
+            && !draft.constraints.excluded_new_thread
+            && draft.destination.as_ref().is_none_or(|d| !d.new_thread && d.thread_id.is_none())
+        {
             let workers = draft.destination.take().map(|d| d.workers).unwrap_or_default();
             draft.destination = Some(TaskDestination { thread_id: None, workers, new_thread: true, new_thread_title: intent::new_title_in(language::authored_words(&draft.original_request), &project_names).or_else(|| intent::topic_title(language::authored_words(&draft.original_request))) });
         }
         let Some(mut destination) = draft.destination.clone().filter(|d| d.new_thread || d.thread_id.is_some()) else {
             draft.missing = HandoffSlot::Thread;
-            if threads.is_empty() { return Settled::Wait(draft, choices.ask_where(&project)); }
-            let recent = threads.iter().rev().take(2).map(|t| t.name.clone()).collect::<Vec<_>>();
-            return Settled::Wait(draft, format!("New thread, or add it to {}?", join_names(&recent, "or")));
+            if threads.is_empty() {
+                if draft.constraints.excluded_new_thread {
+                    return Settled::Wait(draft, format!("There aren’t any existing conversations in {label} yet. Should I start a new thread?"));
+                }
+                return Settled::Wait(draft, choices.ask_where(&project));
+            }
+            let eligible_recent = threads
+                .iter()
+                .rev()
+                .filter(|t| !draft.constraints.excluded_threads.contains(&t.id))
+                .take(2)
+                .map(|t| t.name.clone())
+                .collect::<Vec<_>>();
+            if eligible_recent.is_empty() {
+                return Settled::Wait(draft, format!("Should I start a new thread in {label}?"));
+            }
+            return Settled::Wait(draft, format!("New thread, or add it to {}?", join_names(&eligible_recent, "or")));
         };
 
         if destination.new_thread && destination.new_thread_title.as_ref().is_some_and(|s| s.len() > 200 || s.chars().any(char::is_control)) {
@@ -752,14 +832,17 @@ impl crate::Host {
         let naming = draft.missing == HandoffSlot::Thread && draft.destination.as_ref().is_some_and(|d| d.new_thread && d.new_thread_title.is_none());
         let text = language::authored_words(text);
         let agents = choices.agent_names();
+        let all_project_names = choices.project_names();
+        let rename_title = intent::rename_title_in(text, &all_project_names);
         let title = if naming && !intent::requests_work(text) && !intent::confirms(text)
             && (language::title_value(text).is_some() || intent::named_workers(text, &agents, false).is_empty()) {
             language::literal_title(text)
         } else { None };
-        if intent::clearly_not_work(text) && !(title.is_some() && language::title_value(text).is_some()) {
-            return Ok(None);
-        }
-        if naming && title.is_none() && intent::title_after_cue(text).is_none()
+        let has_explicit_title_or_rename =
+            (title.is_some() && language::title_value(text).is_some())
+                || rename_title.is_some()
+                || intent::new_title(text).is_some();
+        if naming && title.is_none() && intent::title_after_cue(text).is_none() && rename_title.is_none()
             && !language::clear_assignment(text,&agents) && Self::current_handoff_question(assistant,event_id).is_some() {
             return Ok(None);
         }
@@ -772,7 +855,6 @@ impl crate::Host {
         let mut named = intent::named_workers(&route, &agents, bare);
         let explicitly_assigned =
             !named.is_empty() && intent::named_workers(&route, &agents, false) == named;
-        let all_project_names = choices.project_names();
         let project_route = if title.is_some() {
             String::new()
         } else {
@@ -822,6 +904,7 @@ impl crate::Host {
             }
         };
         if title.is_none()
+            && rename_title.is_none()
             && matches!(target, Target::Absent)
             && pick == ThreadTarget::Absent
             && draft.missing == HandoffSlot::Confirm
@@ -841,10 +924,11 @@ impl crate::Host {
                 )));
             }
         }
-        // "no file changes" in a follow-up can only lower access.
+        // Pure questions or non-assignment worker mentions hand off to Alfred's dialogue.
+        let pure_question = text.trim_end().ends_with('?') && !intent::requests_work(&route);
         if !named.is_empty()
             && !language::clear_assignment(&route, &agents)
-            && !((intent::requests_work(&route) || affirms_read_only) && explicitly_assigned)
+            && !((!pure_question || affirms_read_only) && explicitly_assigned)
         {
             return Ok(None);
         }
@@ -857,7 +941,7 @@ impl crate::Host {
                 }
                 ThreadTarget::Picked(ThreadPick::New { title: pick_title }) => {
                     let explicit_title =
-                        intent::new_title_in(text, &choices.project_names()).or(pick_title);
+                        intent::new_title_in(text, &all_project_names).or(rename_title.clone()).or(pick_title);
                     let patch = if draft.destination.as_ref().is_some_and(|d| d.new_thread) {
                         match explicit_title {
                             Some(t) => ClarificationThread::RenameNew { title: t },
@@ -871,7 +955,13 @@ impl crate::Host {
                     (Some(patch), false)
                 }
                 ThreadTarget::Unresolved => (None, true),
-                ThreadTarget::Absent => (None, false),
+                ThreadTarget::Absent => {
+                    if let Some(t) = rename_title {
+                        (Some(ClarificationThread::RenameNew { title: t }), false)
+                    } else {
+                        (None, false)
+                    }
+                }
             }
         };
         let (project_patch, unclear_project) = match target {
@@ -906,10 +996,25 @@ impl crate::Host {
             rejected_threads: all_thread_intent.excluded_threads,
             rejected_new_thread: all_thread_intent.excluded_new_thread,
             rejected_projects: intent::negated_projects(&project_route, &all_project_names),
+            avoid_separate_copy: refine::human_avoided_separate_copy(text),
             keep,
             affirms_clarification: refine::affirms_clarification_lead(text),
             explicit_choice: false,
+            human_authored: true,
         };
+        // Only treat clearly_not_work as a handoff exit when the user did NOT
+        // supply an explicit handoff correction (e.g. "Don't name it X, retitle it to Y").
+        if intent::clearly_not_work(text)
+            && !has_explicit_title_or_rename
+            && !patch.has_action()
+        {
+            return Ok(None);
+        }
+        // Pure questions ("Rename the title to hem?", "What about hem?") always
+        // go to Alfred's dialogue rather than mutating the draft directly.
+        if pure_question {
+            return Ok(None);
+        }
         let mut suggestion: Option<String> = None;
         let outcome = match choices.apply_reply_patch(draft, &patch, true, false) {
             refine::PatchOutcome::NoChange if named.is_empty() && bare => {
@@ -924,6 +1029,13 @@ impl crate::Host {
             }
             other => other,
         };
+        if matches!(outcome, refine::PatchOutcome::NoChange)
+            && !patch.has_action()
+            && draft.missing == HandoffSlot::Confirm
+            && refine::affirms_keep_current_plan(text)
+        {
+            return self.represent_handoff(assistant, event_id, false).map(Some);
+        }
         let (mut next, applied_clarification) = match outcome {
             refine::PatchOutcome::Applied {
                 next,
@@ -972,7 +1084,7 @@ impl crate::Host {
                 format!("I can’t find that conversation in {label}. Which thread should I use? You can say “new thread”."),
             )
         } else {
-            self.settle_handoff(&choices, next)
+            self.settle_handoff(assistant, &choices, next)
         };
         match settled {
             Settled::Start(ready) => self.start_handoff_draft(assistant, &choices, ready, event_id).map(Some),
@@ -1028,11 +1140,12 @@ impl crate::Host {
     /// thread or project may have changed since it was shown. The inner `Err`
     /// is the reply to give when it changed or can no longer start.
     fn recheck_confirmed(&self, assistant_id: &str, choices: &Choices, draft: &PendingHandoff, reply_event: Option<&str>) -> Result<Result<PendingHandoff, String>, String> {
-        if !draft.retained(&self.personal_get(assistant_id)?) {
+        let live_assistant = self.personal_get(assistant_id)?;
+        if !draft.retained(&live_assistant) {
             self.replace_handoff_draft(assistant_id,draft,None)?;
             return Ok(Err("That earlier request is no longer here. What would you like me to ask the agent?".into()));
         }
-        let (mut ready,question) = match self.settle_handoff(choices, draft.clone()) {
+        let (mut ready,question) = match self.settle_handoff(&live_assistant, choices, draft.clone()) {
             Settled::Start(ready) => (ready,"What would you like to change?".to_owned()),
             Settled::Wait(ready, question) => (ready,question),
             Settled::Refuse(why) => {

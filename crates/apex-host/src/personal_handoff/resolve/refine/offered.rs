@@ -19,7 +19,7 @@ impl crate::Host {
         draft: &PendingHandoff,
         choices: &Choices,
     ) -> Option<&'a str> {
-        let Settled::Wait(ready, question) = self.settle_handoff(choices, draft.clone()) else {
+        let Settled::Wait(ready, question) = self.settle_handoff(a, choices, draft.clone()) else {
             return None;
         };
         if ready.missing != HandoffSlot::Workers || question.chars().count() > 700 {

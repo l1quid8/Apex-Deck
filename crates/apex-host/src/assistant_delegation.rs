@@ -75,7 +75,7 @@ pub(crate) fn human_handoff_mode(text: &str, proposed: TaskMode) -> TaskMode {
         || words.windows(3).any(|w|w==["do","not","edit"] || w==["do","not","modify"] || w==["do","not","write"])
         || words.windows(2).any(|w|w==["don't","edit"] || w==["don't","modify"] || w==["don't","write"])
         || words.windows(3).any(|w|matches!(w,["no","file","changes"]|["no","code","changes"]))
-        || words.windows(2).any(|w|matches!(w,["without","editing"|"modifying"|"writing"]|["no","tools"|"edits"|"writes"]));
+        || words.windows(2).any(|w|matches!(w,["without","editing"|"modifying"|"writing"]|["no"|"zero","tools"|"edits"|"writes"|"changes"]));
     if constrained { TaskMode::ReadOnly } else { proposed }
 }
 
@@ -345,6 +345,11 @@ impl crate::host::Host {
             self.saved_handoff_profiles()?
         } else {
             let id = destination.thread_id.as_deref().filter(|id| bounded_identifier(id)).ok_or("Choose a saved project chat.")?;
+            if self.store().deleted_threads()?.iter().any(|deleted| deleted == id)
+                || self.store().chat_meta(id)?.is_some_and(|m| m.trashed_at.is_some() || m.archived)
+            {
+                return Err("The destination chat is in Trash or archived.".into());
+            }
             let room = self.store().room(id)?.ok_or("The destination chat is unavailable.")?;
             if !room.cwd.as_deref().is_some_and(|cwd| same_project_path(cwd, &owner.cwd)) {
                 return Err("Handoff destination is outside the assigned project.".into());

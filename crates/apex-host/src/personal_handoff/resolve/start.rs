@@ -140,7 +140,7 @@ impl crate::Host {
             .ok_or("The request changed.")?;
         draft.updated_at_ms = at;
         let Settled::Wait(next, question) =
-            self.settle_handoff(&self.handoff_choices(&current)?, draft)
+            self.settle_handoff(&current, &self.handoff_choices(&current)?, draft)
         else {
             return Ok(false);
         };

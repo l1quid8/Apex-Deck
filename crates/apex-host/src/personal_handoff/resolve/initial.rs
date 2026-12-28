@@ -237,7 +237,12 @@ impl InitialHandoff {
         if has_proposal && self.work && (!seen || self.thread || self.assigned) {
             return None;
         }
-        if has_proposal && self.thread && self.assigned && !self.question {
+        if has_proposal
+            && self.thread
+            && self.assigned
+            && !self.question
+            && recent(a, event_id).is_empty()
+        {
             return None;
         }
         if !has_proposal && !self.has_destination() {

@@ -223,6 +223,11 @@ pub(super) fn ambiguous_agent_or_thread(
     }
     let clean = trimmed.trim_end_matches(['.', '!']).trim();
     let lower = clean.to_ascii_lowercase();
+    let without_lead = ["actually,", "actually ", "wait,", "wait "]
+        .iter()
+        .find_map(|prefix| lower.strip_prefix(*prefix).map(|_| clean[prefix.len()..].trim()))
+        .unwrap_or(clean);
+    let lower_lead = without_lead.to_ascii_lowercase();
     let candidate = [
         "switch to ",
         "change to ",
@@ -232,9 +237,18 @@ pub(super) fn ambiguous_agent_or_thread(
         "try ",
     ]
     .iter()
-    .find_map(|prefix| lower.strip_prefix(*prefix).map(|_| &clean[prefix.len()..]))
-    .unwrap_or(clean)
+    .find_map(|prefix| lower_lead.strip_prefix(*prefix).map(|_| &without_lead[prefix.len()..]))
+    .unwrap_or(without_lead)
     .trim();
+    let lower_cand = candidate.to_ascii_lowercase();
+    let candidate = [", please", " please"]
+        .iter()
+        .find_map(|suffix| {
+            lower_cand
+                .strip_suffix(*suffix)
+                .map(|_| candidate[..candidate.len() - suffix.len()].trim())
+        })
+        .unwrap_or(candidate);
     if candidate.is_empty() {
         return None;
     }

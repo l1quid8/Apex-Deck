@@ -3763,7 +3763,8 @@ async fn multibyte_utf8_negated_title_correction_does_not_panic_and_uses_new_tit
 
 #[tokio::test]
 async fn rejected_worker_and_project_never_return_via_model_or_direct_reply() {
-    // 1. Model handoffUpdate echoing an explicitly rejected worker ("skip Methos") is rejected.
+    // 1a. Direct rename + explicit worker rejection ("Sure, rename the chat to QA, skip Methos.")
+    //     handles the correction cleanly in Host without switching to Methos.
     let (f, fake, _, _) = pending_avatar_with_methos_thread(&["jigga", "mythos"]).await;
     let d = f.get().pending_handoffs[0].clone();
     alfred_says(
@@ -3777,18 +3778,38 @@ async fn rejected_worker_and_project_never_return_via_model_or_direct_reply() {
     let _ = say(&f, &fake, "other", "What about the other agent?").await;
     let c = f.get().pending_handoffs[0].clone();
     assert!(c.clarification.is_some());
-    alfred_says(
-        &fake,
-        serde_json::json!({
-            "reply": "",
-            "handoffUpdate": {"draftId": c.id, "revision": c.revision, "newThreadTitle": "QA", "workers": ["mythos"]}
-        }),
-    );
     let plan = say(&f, &fake, "rename", "Sure, rename the chat to QA, skip Methos.").await;
     let next = f.get().pending_handoffs[0].clone();
     assert_eq!(next.destination.as_ref().unwrap().workers, ["jigga"], "{plan}");
-    assert!(!next.ready_for_consent(), "{plan}");
+    assert_eq!(next.destination.as_ref().unwrap().new_thread_title.as_deref(), Some("QA"), "{plan}");
     assert!(f.host.assistant_tasks.list(None).unwrap().is_empty(), "{plan}");
+
+    // 1b. Model handoffUpdate echoing an explicitly rejected worker ("skip Methos") is rejected.
+    let (fm, fakem, _, _) = pending_avatar_with_methos_thread(&["jigga", "mythos"]).await;
+    let dm = fm.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fakem,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "Should I have Methos review it instead?",
+            "proposedUpdate": {"draftId": dm.id, "revision": dm.revision, "workers": ["mythos"]}
+        }),
+    );
+    let _ = say(&fm, &fakem, "other", "What about the other agent?").await;
+    let cm = fm.get().pending_handoffs[0].clone();
+    assert!(cm.clarification.is_some());
+    alfred_says(
+        &fakem,
+        serde_json::json!({
+            "reply": "",
+            "handoffUpdate": {"draftId": cm.id, "revision": cm.revision, "newThreadTitle": "QA", "workers": ["mythos"]}
+        }),
+    );
+    let plan_m = say(&fm, &fakem, "rename", "Sure, give it a shorter name, skip Methos.").await;
+    let next_m = fm.get().pending_handoffs[0].clone();
+    assert_eq!(next_m.destination.as_ref().unwrap().workers, ["jigga"], "{plan_m}");
+    assert!(!next_m.ready_for_consent(), "{plan_m}");
+    assert!(fm.host.assistant_tasks.list(None).unwrap().is_empty(), "{plan_m}");
 
     // 2. Direct project rejection ("Yes, but not in hem, call it QA.") keeps slice and applies QA.
     let (f2, fake2, proj, _) = pending_avatar_with_methos_thread(&["jigga", "mythos"]).await;
@@ -3984,4 +4005,157 @@ async fn excluded_and_ambiguous_or_quoted_destinations_never_auto_dispatch_wrong
         assert!(f3.host.assistant_tasks.list(None).unwrap().is_empty(), "{id}: {ask3}");
         assert_eq!(f3.get().pending_handoffs[0].missing, HandoffSlot::Thread, "{id}: {ask3}");
     }
+}
+
+#[tokio::test]
+async fn persistent_constraints_block_model_overrides_across_turns_and_allow_explicit_human_override() {
+    // 1. Thread excluded on Turn 1 stays blocked on Turn 2 model handoffUpdate,
+    //    and is lifted only when the human explicitly picks it on a later turn.
+    let f = Fixture::new();
+    let fake = Fake::new(true);
+    let project = phone_agents(&f);
+    alfred_says(
+        &fake,
+        serde_json::json!({
+            "reply": "Checking.",
+            "delegations": [{"project": project, "brief": "Review the grid", "destination": {"workers": ["jigga"], "threadId": THREAD}, "mode": "read_only"}]
+        }),
+    );
+    let ask = say(&f, &fake, "t1", "Have Opussy review the grid in slice — keep it out of the Checkout fix thread.").await;
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty(), "{ask}");
+    let d1 = f.get().pending_handoffs[0].clone();
+    assert!(d1.constraints.excluded_threads.contains(&THREAD.to_string()));
+    alfred_says(
+        &fake,
+        serde_json::json!({
+            "reply": "",
+            "handoffUpdate": {"draftId": d1.id, "revision": d1.revision, "threadId": THREAD}
+        }),
+    );
+    let blocked = say(&f, &fake, "t2", "Just put it somewhere sensible.").await;
+    assert_ne!(
+        f.get().pending_handoffs[0].destination.as_ref().and_then(|d| d.thread_id.as_deref()),
+        Some(THREAD),
+        "model handoffUpdate must not bypass Turn 1 thread exclusion: {blocked}"
+    );
+    // Explicit human override lifts the exclusion and selects Checkout fix.
+    let override_plan = say(&f, &fake, "t3", "Actually put it in the Checkout fix thread.").await;
+    assert_eq!(
+        f.get().pending_handoffs[0].destination.as_ref().and_then(|d| d.thread_id.as_deref()),
+        Some(THREAD),
+        "{override_plan}"
+    );
+
+    // 2. Worker excluded on Turn 1 stays blocked on Turn 2 proposedUpdate, and
+    //    project excluded on Turn 1 stays blocked on Turn 2 model handoffUpdate.
+    let (f2, fake2, proj, _) = pending_avatar_with_methos_thread(&["jigga", "mythos"]).await;
+    let hem = second_project(&f2);
+    let d2 = f2.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake2,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "Sure, leaving Methos and hem out. Want to keep Opussy in slice?",
+            "proposedUpdate": {"draftId": d2.id, "revision": d2.revision, "workers": ["mythos"]}
+        }),
+    );
+    let _ = say(&f2, &fake2, "t1-excl", "Definitely leave Methos out and not in hem — what else?").await;
+    let after_excl = f2.get().pending_handoffs[0].clone();
+    assert!(after_excl.constraints.excluded_workers.contains(&"mythos".to_string()));
+    assert!(after_excl.constraints.excluded_projects.contains(&hem.workspace_id));
+    alfred_says(
+        &fake2,
+        serde_json::json!({
+            "reply": "",
+            "handoffUpdate": {"draftId": after_excl.id, "revision": after_excl.revision, "workspaceId": hem.workspace_id}
+        }),
+    );
+    let blocked_proj = say(&f2, &fake2, "t2-proj", "Use the other project.").await;
+    assert_eq!(
+        f2.get().pending_handoffs[0].project.as_ref().unwrap().workspace_id,
+        proj.workspace_id,
+        "Turn 1 excluded project slipped back in: {blocked_proj}"
+    );
+}
+
+#[tokio::test]
+async fn dispatch_revalidation_blocks_trashed_thread_and_downgraded_read_only_assistant() {
+    // 1. Trashing the destination room before confirmation blocks dispatch and re-asks for Thread.
+    let (f, fake, _, tid) = pending_avatar_with_methos_thread(&["jigga"]).await;
+    let plan = say(&f, &fake, "pick-thread", "Put it in the existing conversation called Methos.").await;
+    assert_eq!(f.get().pending_handoffs[0].missing, HandoffSlot::Confirm, "{plan}");
+    assert_eq!(
+        f.get().pending_handoffs[0].destination.as_ref().and_then(|d| d.thread_id.as_deref()),
+        Some(tid.as_str())
+    );
+    f.host.room_set_trashed(tid.clone(), true).unwrap();
+    let refused = say(&f, &fake, "confirm-trashed", "Yes").await;
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty(), "dispatched to trashed thread: {refused}");
+    assert_eq!(f.get().pending_handoffs[0].missing, HandoffSlot::Thread, "{refused}");
+
+    // 2. Downgrading the assistant to Read access before confirming an Isolated plan blocks Isolated dispatch.
+    let (f2, fake2) = setup_negron_fallback_draft().await;
+    assert_eq!(f2.get().pending_handoffs[0].mode, TaskMode::Isolated);
+    assert_eq!(f2.get().pending_handoffs[0].missing, HandoffSlot::Confirm);
+    f2.host
+        .change_assistant(&f2.id, |a| {
+            if let Some(p) = a.profile.as_mut() {
+                p.access = apex_core::Access::Read;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let downgraded = say(&f2, &fake2, "confirm-downgraded", "Yes").await;
+    assert!(f2.host.assistant_tasks.list(None).unwrap().is_empty(), "downgraded read-only assistant dispatched isolated plan: {downgraded}");
+    assert_eq!(f2.get().pending_handoffs[0].mode, TaskMode::ReadOnly, "{downgraded}");
+    assert_eq!(f2.get().pending_handoffs[0].missing, HandoffSlot::Confirm, "{downgraded}");
+}
+
+#[tokio::test]
+async fn unseen_paraphrases_preserve_fields_and_avoid_source_attribution_and_edit_contradictions() {
+    // 1. "feedback written by Methos" never reassigns worker; "Actually Methos." asks namesake question.
+    let (f, fake, _, _) = pending_avatar_with_methos_thread(&["jigga", "mythos"]).await;
+    alfred_says(
+        &fake,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "Should I look at the feedback written by Methos before starting?"
+        }),
+    );
+    let _ = say(&f, &fake, "fb", "What about earlier feedback?").await;
+    let plan = say(&f, &fake, "fb-yes", "Yes").await;
+    assert_eq!(f.get().pending_handoffs[0].destination.as_ref().unwrap().workers, ["jigga"], "{plan}");
+
+    let amb = say(&f, &fake, "amb", "Actually Methos.").await;
+    assert!(amb.contains("agent Methos") && amb.contains("existing conversation"), "{amb}");
+    assert!(f.get().pending_handoffs[0].plan.is_none());
+
+    // 2. Unseen constraint explanation + read-only paraphrase ("Editing needs its own copy.
+    //    Want Methos to just look it over?") with incomplete proposedUpdate never becomes Isolated.
+    let (f2, fake2) = setup_negron_fallback_draft().await;
+    let d2 = f2.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake2,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "Editing needs its own copy. Want Methos to just look it over?",
+            "proposedUpdate": {"draftId": d2.id, "revision": d2.revision, "workers": ["mythos"]}
+        }),
+    );
+    let offer = say(&f2, &fake2, "avoid", "I don't want a separate copy.").await;
+    assert!(f2.get().pending_handoffs[0].constraints.avoid_separate_copy);
+    assert!(f2.get().pending_handoffs[0].clarification.is_none(), "{offer}");
+
+    // 3. Multi-sentence "make changes in a separate copy" rejects contradictory readOnly:true proposedUpdate.
+    let d3 = f2.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake2,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "I can have Methos make changes in a separate copy. Ready for him to go?",
+            "proposedUpdate": {"draftId": d3.id, "revision": d3.revision, "workers": ["mythos"], "readOnly": true}
+        }),
+    );
+    let offer3 = say(&f2, &fake2, "edit-offer", "What other options do I have?").await;
+    assert!(f2.get().pending_handoffs[0].clarification.is_none(), "{offer3}");
 }

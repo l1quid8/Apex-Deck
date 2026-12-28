@@ -323,7 +323,7 @@ impl Host {
         &self,
         assistant: &PersonalAssistant,
     ) -> Result<(Vec<(Target, Vec<apex_core::ParticipantConfig>)>, bool), String> {
-        let (rooms, skipped) = self.room_catalog(assistant, false, true)?;
+        let (rooms, skipped) = self.room_catalog(assistant, false, false)?;
         Ok((
             rooms
                 .into_iter()

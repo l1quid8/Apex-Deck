@@ -33,9 +33,11 @@ pub(super) struct HandoffPatch {
     pub rejected_threads: Vec<String>,
     pub rejected_new_thread: bool,
     pub rejected_projects: Vec<String>,
+    pub avoid_separate_copy: bool,
     pub keep: KeepFlags,
     pub affirms_clarification: bool,
     pub explicit_choice: bool,
+    pub human_authored: bool,
 }
 
 impl HandoffPatch {
@@ -113,6 +115,11 @@ fn mentions_unnegated_edit_verb(norm: &str) -> bool {
         || mentions_unnegated(norm, "allow edits", true)
         || mentions_unnegated(norm, "allow editing", true)
         || mentions_unnegated(norm, "make edits", true)
+        || mentions_unnegated(norm, "make changes", true)
+        || mentions_unnegated(norm, "making changes", true)
+        || mentions_unnegated(norm, "change files", true)
+        || mentions_unnegated(norm, "change code", true)
+        || mentions_unnegated(norm, "write code", true)
         || mentions_unnegated(norm, "do edits", true)
         || mentions_unnegated(norm, "do editing", true)
         || mentions_unnegated(norm, "with edits", true)
@@ -192,6 +199,11 @@ pub(super) fn prefers_read_only_review(text: &str) -> bool {
     ["review", "inspect", "check", "read"]
         .iter()
         .any(|w| mentions_unnegated_bounded(&norm, w, true, true))
+}
+
+pub(super) fn affirms_keep_current_plan(text: &str) -> bool {
+    let norm = normalize_text(super::language::authored_words(text));
+    clause_keeps(&norm, &["plan", "draft", "proposal", "handoff"])
 }
 
 pub(super) fn extract_keep_flags(text: &str) -> KeepFlags {
@@ -317,6 +329,11 @@ fn text_offers_read_only(raw: &str, normalized: &str) -> bool {
             "without touching",
             "just inspect",
             "just review",
+            "just look",
+            "look it over",
+            "look over",
+            "take a look",
+            "read only inspection",
             "only inspect",
             "only review",
             "only read",
@@ -577,10 +594,39 @@ fn clearly_worker_role(text: &str, name: &str) -> bool {
                     | "tell"
                     | "put"
                     | "get"
-                    | "by"
             )
         }) {
             return true;
+        }
+        if prev_word == Some("by") {
+            let clause = before
+                .rsplit(['.', '!', '?', '\n', ',', ';'])
+                .next()
+                .unwrap_or(before);
+            let words: Vec<&str> = clause
+                .split(|c: char| !c.is_alphanumeric() && c != '\'')
+                .filter(|w| !w.is_empty())
+                .collect();
+            let before_by = words.len().checked_sub(2).map(|i| words[i]);
+            if before_by.is_some_and(|w| {
+                matches!(
+                    w,
+                    "done"
+                        | "handled"
+                        | "reviewed"
+                        | "checked"
+                        | "inspected"
+                        | "fixed"
+                        | "built"
+                        | "run"
+                        | "executed"
+                        | "performed"
+                        | "taken"
+                        | "audited"
+                )
+            }) {
+                return true;
+            }
         }
         if prev_word == Some("to") {
             let clause = before
@@ -833,23 +879,30 @@ fn is_bare_confirmation_question(question: &str) -> bool {
 }
 
 /// True when `sentence` merely states a constraint or rule ("Editing requires
-/// a separate copy.") rather than offering to perform editing.
+/// a separate copy.", "Editing needs its own copy.") rather than offering to
+/// perform editing.
 fn is_constraint_explanation(sentence: &str) -> bool {
-    let norm = normalize_text(sentence);
-    [
-        "requires a separate copy",
-        "needs a separate copy",
-        "must use a separate copy",
-        "must run in a separate copy",
-        "always runs in a separate copy",
-        "always uses a separate copy",
-        "only works in a separate copy",
-        "can only edit in a separate copy",
-        "can't edit without a separate copy",
-        "cannot edit without a separate copy",
+    let trimmed = sentence.trim();
+    if trimmed.ends_with('?') {
+        return false;
+    }
+    let norm = normalize_text(trimmed);
+    let has_copy_rule = norm.contains("separate copy") || norm.contains("own copy");
+    let has_modal_rule = [
+        "requires",
+        "needs",
+        "must ",
+        "always ",
+        "only works",
+        "can only",
+        "can't edit",
+        "cannot edit",
+        "without a separate copy",
+        "without its own copy",
     ]
     .iter()
-    .any(|cue| norm.contains(cue))
+    .any(|cue| norm.contains(cue));
+    has_copy_rule && has_modal_rule
 }
 
 /// True when the reply actually offers editing / a separate copy, ignoring
@@ -894,9 +947,10 @@ fn reply_contrasts_review_against_editing_constraint(trimmed: &str) -> bool {
             .any(|verb| mentions_unnegated_bounded(&question, verb, true, true))
 }
 
-fn human_avoided_separate_copy(text: &str) -> bool {
+pub(super) fn human_avoided_separate_copy(text: &str) -> bool {
     let normalized = normalize_text(super::language::authored_words(text));
-    normalized.contains("separate copy") && !mentions_unnegated(&normalized, "separate copy", false)
+    (normalized.contains("separate copy") && !mentions_unnegated(&normalized, "separate copy", false))
+        || (normalized.contains("own copy") && !mentions_unnegated(&normalized, "own copy", false))
 }
 
 fn is_open_ended_question(question: &str) -> bool {
@@ -1759,7 +1813,8 @@ impl Choices {
 
         if draft.mode != TaskMode::ReadOnly {
             let offers_read_only = text_offers_read_only(trimmed, &normalized);
-            let avoided_separate_copy = human_avoided_separate_copy(human_text);
+            let avoided_separate_copy =
+                draft.constraints.avoid_separate_copy || human_avoided_separate_copy(human_text);
             let either_or = is_either_or_mode_question(&question)
                 || ((offers_read_only || avoided_separate_copy)
                     && trimmed
@@ -1912,12 +1967,13 @@ impl Choices {
         // in a separate copy. Proceed?"), while ignoring pure rule explanations
         // like "Editing requires a separate copy. Should I have Methos review it instead?".
         let offers_editing = reply_offers_editing_or_separate_copy(trimmed);
+        let avoided_copy =
+            current.constraints.avoid_separate_copy || human_avoided_separate_copy(human_text);
         if current.mode != TaskMode::ReadOnly && next.mode != TaskMode::ReadOnly {
             if reply_offers_read_only || reply_avoids_separate_copy {
                 return None;
             }
-            if (human_avoided_separate_copy(human_text)
-                || reply_contrasts_review_against_editing_constraint(trimmed))
+            if (avoided_copy || reply_contrasts_review_against_editing_constraint(trimmed))
                 && !offers_editing
             {
                 return None;
@@ -2082,6 +2138,26 @@ impl Choices {
             ) {
                 return None;
             }
+        }
+
+        // Reject proposedUpdate if it violates persistent human constraints
+        // (unless the current human message positively overrode that exact entity).
+        if project_delta
+            .as_ref()
+            .is_some_and(|p| current.constraints.excluded_projects.contains(&p.workspace_id))
+            || matches!(
+                &thread_delta,
+                Some(ClarificationThread::Existing { thread_id })
+                    if current.constraints.excluded_threads.contains(thread_id)
+            )
+            || (matches!(&thread_delta, Some(ClarificationThread::New { .. }))
+                && current.constraints.excluded_new_thread)
+            || workers_delta.as_ref().is_some_and(|ws| {
+                ws.iter()
+                    .any(|id| current.constraints.excluded_workers.contains(id))
+            })
+        {
+            return None;
         }
 
         let choose_mode =
@@ -2294,6 +2370,43 @@ impl Choices {
 
         let mut next = current.clone();
         next.clarification = None;
+        next.constraints.merge_exclusions(
+            &patch.rejected_threads,
+            patch.rejected_new_thread,
+            &patch.rejected_workers,
+            &patch.rejected_projects,
+            patch.avoid_separate_copy,
+        );
+        if patch.keep.mode && !patch.avoid_separate_copy {
+            next.constraints.avoid_separate_copy = false;
+        }
+        // Only a direct human-authored positive choice may lift a previously
+        // persisted exclusion; a model handoffUpdate cannot override Turn 1 exclusions.
+        if patch.human_authored {
+            if let Some(p) = &patch.project {
+                if !patch.rejected_projects.contains(&p.workspace_id) {
+                    next.constraints.lift_project(&p.workspace_id);
+                }
+            }
+            match &patch.thread {
+                Some(ClarificationThread::Existing { thread_id })
+                    if !patch.rejected_threads.contains(thread_id) =>
+                {
+                    next.constraints.lift_thread(thread_id);
+                }
+                Some(ClarificationThread::New { .. }) if !patch.rejected_new_thread => {
+                    next.constraints.lift_new_thread();
+                }
+                _ => {}
+            }
+            if let Some(ids) = &patch.workers {
+                for id in ids {
+                    if !patch.rejected_workers.contains(id) {
+                        next.constraints.lift_worker(id);
+                    }
+                }
+            }
+        }
         if accept_clarification {
             if let Some(c) = current.clarification.as_deref() {
                 c.apply_to(&mut next);
@@ -2439,23 +2552,30 @@ impl Choices {
             dest.workers = ids.clone();
         }
 
-        // Final invariant validation against human exclusions and keep flags on
-        // the complete resulting proposal.
+        // Final invariant validation against both current-turn and persisted
+        // human exclusions and keep flags on the complete resulting proposal.
+        let excl_proj = |id: &String| {
+            patch.rejected_projects.contains(id) || next.constraints.excluded_projects.contains(id)
+        };
+        let excl_thread = |id: &String| {
+            patch.rejected_threads.contains(id) || next.constraints.excluded_threads.contains(id)
+        };
+        let excl_new = patch.rejected_new_thread || next.constraints.excluded_new_thread;
+        let excl_worker = |id: &String| {
+            patch.rejected_workers.contains(id) || next.constraints.excluded_workers.contains(id)
+        };
         if (next.project != current.project
-            && next
-                .project
-                .as_ref()
-                .is_some_and(|p| patch.rejected_projects.contains(&p.workspace_id)))
+            && next.project.as_ref().is_some_and(|p| excl_proj(&p.workspace_id)))
             || (next.destination.as_ref().and_then(|d| d.thread_id.as_ref())
                 != current.destination.as_ref().and_then(|d| d.thread_id.as_ref())
                 && next
                     .destination
                     .as_ref()
                     .and_then(|d| d.thread_id.as_ref())
-                    .is_some_and(|id| patch.rejected_threads.contains(id)))
+                    .is_some_and(excl_thread))
             || (next.destination.as_ref().is_some_and(|d| d.new_thread)
                 && !current.destination.as_ref().is_some_and(|d| d.new_thread)
-                && patch.rejected_new_thread)
+                && excl_new)
             || (patch.keep.thread
                 && diff_thread(current.destination.as_ref(), next.destination.as_ref()).is_some())
         {
@@ -2470,14 +2590,12 @@ impl Choices {
             if dest
                 .workers
                 .iter()
-                .any(|id| patch.rejected_workers.contains(id) && !current_workers.contains(id))
+                .any(|id| excl_worker(id) && !current_workers.contains(id))
             {
                 return PatchOutcome::Invalid;
             }
-            if patch.workers.is_none()
-                && dest.workers.iter().any(|id| patch.rejected_workers.contains(id))
-            {
-                dest.workers.retain(|id| !patch.rejected_workers.contains(id));
+            if patch.workers.is_none() && dest.workers.iter().any(excl_worker) {
+                dest.workers.retain(|id| !excl_worker(id));
                 next.confirm_required = true;
             }
         }
@@ -2580,9 +2698,11 @@ impl Choices {
             rejected_threads: thread_intent.excluded_threads,
             rejected_new_thread: thread_intent.excluded_new_thread,
             rejected_projects: super::intent::negated_projects(&project_route, &project_names),
+            avoid_separate_copy: human_avoided_separate_copy(human_text),
             keep,
             affirms_clarification: explicit_choice && affirms_clarification_lead(human_text),
             explicit_choice,
+            human_authored: false,
         })
     }
 
@@ -2683,6 +2803,9 @@ impl crate::Host {
         if let Some(clarification) = &draft.clarification {
             reference["pendingClarification"] = serde_json::to_value(clarification).unwrap_or(serde_json::Value::Null);
         }
+        if !draft.constraints.is_empty() {
+            reference["constraints"] = serde_json::to_value(&draft.constraints).unwrap_or(serde_json::Value::Null);
+        }
         let question = self.offered_question(a, draft, &choices, question, &mut reference);
         let active_thread = draft.destination.as_ref().and_then(|d| d.thread_id.as_deref());
         choices.add_catalog(&mut reference, a, draft.project.as_ref(), active_thread, question);
@@ -2761,6 +2884,14 @@ impl crate::Host {
                 keep_request,
             }) if !reply.trim().is_empty() => {
                 let choices = self.handoff_choices(a)?;
+                let authored_human = super::language::authored_words(&human_text);
+                let human_route = super::language::routing_words(authored_human);
+                let all_proj_names = choices.project_names();
+                let human_proj_route = super::intent::strip_title_spans(authored_human, &all_proj_names);
+                let human_ti = super::intent::thread_intent(authored_human, &choices.threads_in(None));
+                let human_excl_workers = super::intent::negated_workers(&human_route, &choices.agent_names());
+                let human_excl_projects = super::intent::negated_projects(&human_proj_route, &all_proj_names);
+                let human_avoided_copy = human_avoided_separate_copy(&human_text);
                 if let Some(raw_proposed) = proposed_update {
                     let structured = serde_json::from_value::<Update>(raw_proposed)
                         .ok()
@@ -2774,6 +2905,13 @@ impl crate::Host {
                         .ok_or("The request changed.")?;
                     paused.confirm_required = true;
                     paused.plan = None;
+                    paused.constraints.merge_exclusions(
+                        &human_ti.excluded_threads,
+                        human_ti.excluded_new_thread,
+                        &human_excl_workers,
+                        &human_excl_projects,
+                        human_avoided_copy,
+                    );
                     paused.selection_event_ids.push(format!("reply:{event_id}"));
                     paused.updated_at_ms = crate::personal::now();
                     if let Some(clarification) = structured {
@@ -2799,6 +2937,13 @@ impl crate::Host {
                     .ok_or("The request changed.")?;
                 paused.confirm_required = true;
                 paused.plan = None;
+                paused.constraints.merge_exclusions(
+                    &human_ti.excluded_threads,
+                    human_ti.excluded_new_thread,
+                    &human_excl_workers,
+                    &human_excl_projects,
+                    human_avoided_copy,
+                );
                 paused.clarification = inferred.map(Box::new);
                 paused.selection_event_ids.push(format!("reply:{event_id}"));
                 paused.updated_at_ms = crate::personal::now();
@@ -2836,7 +2981,7 @@ impl crate::Host {
                 clarification.apply_to(&mut next);
             }
         }
-        match self.settle_handoff(&self.handoff_choices(a)?, next) {
+        match self.settle_handoff(a, &self.handoff_choices(a)?, next) {
             Settled::Wait(draft, question) => {
                 self.replace_handoff_draft(&a.id, current, Some(draft))?;
                 Ok(question)
@@ -2917,7 +3062,7 @@ impl crate::Host {
             next.mode = TaskMode::ReadOnly;
         }
         next.selection_event_ids.push(format!("reply:{event_id}"));
-        let (ready, question) = match self.settle_handoff(&choices, next) {
+        let (ready, question) = match self.settle_handoff(a, &choices, next) {
             Settled::Wait(draft, question) => (Some(draft), question),
             Settled::Refuse(why) => (None, why),
             Settled::Start(_) => return unchanged(),
