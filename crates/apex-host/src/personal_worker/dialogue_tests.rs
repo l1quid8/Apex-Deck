@@ -4832,3 +4832,36 @@ async fn core_worker_exclusion_survives_rename_project_and_worker_corrections() 
     assert!(!r_ro.contains("Opussy") && r_ro.contains("Negron") && r_ro.contains("read-only"), "{r_ro}");
     assert!(f3.get().pending_handoffs[0].constraints.excluded_workers.iter().any(|w| w == "jigga"));
 }
+
+#[tokio::test]
+async fn core_leading_no_choice_never_hijacks_namesake_threads_complaints_or_questions() {
+    // 1. Namesake thread: "No, the Methos thread." switches to the existing "Methos"
+    //    thread without reassigning the worker from Opussy to Methos.
+    let (f, fake, _, methos_room) = pending_avatar_with_methos_thread(&["jigga"]).await;
+    let reply = say(&f, &fake, "no-namesake-thread", "No, the Methos thread.").await;
+    let draft = f.get().pending_handoffs[0].clone();
+    let dest = draft.destination.as_ref().expect("destination kept");
+    assert_eq!(dest.thread_id.as_deref(), Some(methos_room.as_str()), "{reply}");
+    assert!(!dest.new_thread, "{reply}");
+    assert_eq!(dest.workers, ["jigga"], "must keep Opussy instead of assigning Methos: {reply}");
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+
+    // 2. Short complaint / question after leading "no," does not pick Negron or exclude Opussy.
+    let ask = "Have Negron add a remember-me checkbox to the sign-in form in a new thread called Login polish in slice.";
+    for words in ["No, Negron failed.", "No, drop Negron.", "No, Negron?"] {
+        let (f2, fake2, _, _) = setup_scripted_two_project_git_fixture().await;
+        let _ = say(&f2, &fake2, "no-comp-1", ask).await;
+        alfred_says(&fake2, serde_json::json!({"reply": "Got it, what would you like to change?"}));
+        let r = say(&f2, &fake2, "no-comp-2", words).await;
+        assert!(f2.host.assistant_tasks.list(None).unwrap().is_empty(), "{words}: {r}");
+        let drafts = f2.get().pending_handoffs;
+        assert!(
+            !drafts.iter().any(|d| d.destination.as_ref().is_some_and(|x| x.workers.iter().any(|w| w == "forge"))),
+            "{words} must not put Negron on the job: {drafts:?}"
+        );
+        assert!(
+            !drafts.iter().any(|d| d.constraints.excluded_workers.iter().any(|w| w == "jigga")),
+            "{words} must not rule out Opussy: {drafts:?}"
+        );
+    }
+}

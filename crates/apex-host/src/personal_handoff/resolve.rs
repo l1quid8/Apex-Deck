@@ -159,13 +159,25 @@ impl Choices {
         let norm = text.to_lowercase().replace('’', "'");
         let wanted = Self::after_leading_no(&norm);
         let named = self.agent_names();
-        let turned_down = wanted.map(|rest| intent::negated_workers(rest, &named)).unwrap_or_default();
+        let turned_down = wanted
+            .as_ref()
+            .map(|(rest, _)| intent::negated_workers(rest, &named))
+            .unwrap_or_default();
         self.agents
             .iter()
             .zip(&named)
             .filter(|(p, name)| {
                 refine::clause_keeps(&norm, &[p.display_name.to_lowercase().as_str()])
-                    || wanted.is_some_and(|rest| !turned_down.contains(&name.id) && intent::mentions_worker(rest, std::slice::from_ref(*name)))
+                    || wanted.as_ref().is_some_and(|(rest, words)| {
+                        !turned_down.contains(&name.id)
+                            && intent::mentions_worker(rest, std::slice::from_ref(*name))
+                            && Self::after_no_words_only_name_choice(
+                                words,
+                                name,
+                                &named,
+                                &turned_down,
+                            )
+                    })
             })
             .map(|(p, _)| p.id.to_string())
             .collect()
@@ -175,9 +187,11 @@ impl Choices {
     /// ("no, Negron", "nah — Negron.", "no thanks, I want Negron"), when the
     /// rest is only a short statement of who the person wants. "No Opussy"
     /// has no break after the "no": there it negates the name, as before.
-    fn after_leading_no(norm: &str) -> Option<&str> {
+    fn after_leading_no(norm: &str) -> Option<(&str, Vec<&str>)> {
         const FILLER: &[&str] = &["actually", "wait", "hmm", "um", "uh", "oh", "well"];
-        const WANT: &[&str] = &["i", "i'd", "want", "wanted", "said", "meant", "mean", "like", "prefer", "would", "rather", "just", "only", "still", "please", "it's", "use", "the", "agent", "for", "me", "though"];
+        if norm.contains('?') {
+            return None;
+        }
         let breaks = |c: char| !c.is_alphanumeric() && c != '\'';
         let mut rest = norm.trim_start_matches(breaks);
         while let Some(after) = FILLER.iter().find_map(|word| rest.strip_prefix(word).filter(|after| after.starts_with(breaks))) {
@@ -189,8 +203,53 @@ impl Choices {
         }
         let rest = after.trim_start_matches(breaks);
         let words = rest.split(breaks).filter(|word| !word.is_empty()).collect::<Vec<_>>();
-        let extra = words.iter().filter(|word| !WANT.contains(word)).count();
-        (!words.is_empty() && words.len() <= 6 && extra <= 2).then_some(rest)
+        (!words.is_empty() && words.len() <= 6).then_some((rest, words))
+    }
+
+    /// Every word after a leading "no" must be a short preference word, the
+    /// chosen agent's own name/id words, or a negated other agent ("no, not
+    /// Opussy, Negron"). That keeps namesake threads ("no, the Methos thread.")
+    /// and short complaints ("no, Negron failed.") from being treated as
+    /// picking that agent.
+    fn after_no_words_only_name_choice(
+        words: &[&str],
+        chosen: &Named,
+        all_agents: &[Named],
+        turned_down: &[String],
+    ) -> bool {
+        const WANT: &[&str] = &[
+            "i", "i'd", "want", "wanted", "said", "meant", "mean", "like", "prefer",
+            "would", "rather", "just", "only", "still", "please", "it's", "use",
+            "the", "agent", "for", "me", "though",
+        ];
+        const TURN_DOWN: &[&str] = &[
+            "not", "no", "never", "without", "except", "dont", "don't", "skip", "avoid",
+        ];
+        let breaks = |c: char| !c.is_alphanumeric() && c != '\'';
+        let tokens_of = |agent: &Named| -> Vec<String> {
+            let mut out = Vec::new();
+            for raw in [agent.name.as_str(), agent.id.as_str()] {
+                let lower = raw.to_lowercase().replace('’', "'");
+                for w in lower.split(breaks).filter(|w| !w.is_empty()) {
+                    if !out.iter().any(|existing| existing == w) {
+                        out.push(w.to_owned());
+                    }
+                }
+            }
+            out
+        };
+        let chosen_tokens = tokens_of(chosen);
+        let declined_tokens: Vec<String> = all_agents
+            .iter()
+            .filter(|a| turned_down.contains(&a.id))
+            .flat_map(tokens_of)
+            .collect();
+        words.iter().all(|w| {
+            WANT.contains(w)
+                || chosen_tokens.iter().any(|t| t == w)
+                || (!turned_down.is_empty()
+                    && (TURN_DOWN.contains(w) || declined_tokens.iter().any(|t| t == w)))
+        })
     }
 
     fn separate_copy_capable(
