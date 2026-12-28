@@ -637,8 +637,28 @@ impl crate::Host {
             return Ok(None);
         }
         let mut next = draft.clone();
+        let clarification = next.clarification.take();
         let mut changed = false;
         let route = language::routing_words(if title.is_some() { "" } else { text });
+        let capped = crate::assistant_delegation::human_handoff_mode(&route, draft.mode);
+        let affirms_read_only =
+            crate::assistant_delegation::human_handoff_mode(&route, TaskMode::Isolated)
+                == TaskMode::ReadOnly;
+        let mut applied_clarification = false;
+        if let Some(c) = clarification.as_deref() {
+            if !c.choose_mode || affirms_read_only {
+                if c.mode == Some(TaskMode::ReadOnly) {
+                    next.mode = TaskMode::ReadOnly;
+                }
+                if let Some(project) = &c.project {
+                    next.project = Some(project.clone());
+                }
+                if let Some(destination) = &c.destination {
+                    next.destination = Some(destination.clone());
+                }
+                applied_clarification = true;
+            }
+        }
         let target = language::project(&route, &choices.projects, &choices.project_names(), draft.missing == HandoffSlot::Project);
         let selected = match target {
             Target::Absent => next.project.clone(),
@@ -694,19 +714,32 @@ impl crate::Host {
             None => {}
         }
         // "no file changes" in a follow-up can only lower access.
-        let capped = crate::assistant_delegation::human_handoff_mode(&route, next.mode);
         let bare = matches!(draft.missing, HandoffSlot::Workers | HandoffSlot::Confirm);
         let mut named = intent::named_workers(&route, &agents, bare);
-        if !named.is_empty() && !language::clear_assignment(&route, &agents)
-            && !(intent::requests_work(&route) && intent::named_workers(&route, &agents, false) == named) {
+        let explicitly_assigned = !named.is_empty() && intent::named_workers(&route, &agents, false) == named;
+        if !named.is_empty()
+            && !language::clear_assignment(&route, &agents)
+            && !((intent::requests_work(&route) || affirms_read_only) && explicitly_assigned)
+        {
             return Ok(None);
         }
-        if capped != next.mode {
-            if !changed && named.is_empty() && draft.missing == HandoffSlot::Workers
-                && Self::current_handoff_question(assistant, event_id).is_some() {
+        let clarification_applied_change = applied_clarification
+            && (next.mode != draft.mode
+                || next.project != draft.project
+                || next.destination != draft.destination);
+        let mode_changed = capped != draft.mode || (affirms_read_only && clarification_applied_change);
+        if mode_changed {
+            let has_clarified_workers = applied_clarification
+                && next.destination.as_ref().is_some_and(|d| !d.workers.is_empty());
+            if !changed
+                && named.is_empty()
+                && !has_clarified_workers
+                && draft.missing == HandoffSlot::Workers
+                && Self::current_handoff_question(assistant, event_id).is_some()
+            {
                 return Ok(None);
             }
-            next.mode = capped;
+            next.mode = if affirms_read_only { TaskMode::ReadOnly } else { capped };
             changed = true;
         }
         let suggestion = if named.is_empty() && bare && !changed {
@@ -723,6 +756,9 @@ impl crate::Host {
         }
         if !changed {
             return Ok(None);
+        }
+        if applied_clarification {
+            next.confirm_required = true;
         }
         next.revision = next.revision.checked_add(1).ok_or("The request changed.")?;
         next.updated_at_ms = crate::personal::now();

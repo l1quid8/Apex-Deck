@@ -2079,3 +2079,273 @@ async fn existing_thread_worker_separate_copy_uses_actual_room_participant_confi
         "room participant backend must override saved profile backend for that existing thread: {forge_entry}"
     );
 }
+
+async fn setup_negron_fallback_draft() -> (Fixture, Arc<Fake>) {
+    let f = Fixture::new();
+    let project = phone_agents(&f);
+    let mut session = f.host.store().session().unwrap().unwrap();
+    for profile in session["profiles"].as_array_mut().unwrap() {
+        if profile["id"] == "forge" {
+            profile["backend"] = serde_json::json!({
+                "kind": "open_ai_compatible",
+                "base_url": "http://127.0.0.1:9/v1",
+                "model": "text"
+            });
+        }
+    }
+    f.host.store().save_session(&session).unwrap();
+    let fake = Fake::new(true);
+    alfred_says(
+        &fake,
+        serde_json::json!({
+            "reply": "Checking.",
+            "handoffDraft": {
+                "brief": "Fix the model picker in slice",
+                "project": project,
+                "destination": {"newThread": true, "newThreadTitle": "Model picker", "workers": ["forge"]},
+                "mode": "isolated"
+            }
+        }),
+    );
+    let first = say(
+        &f,
+        &fake,
+        "edit-req",
+        "Have Negron fix the model picker in a new thread called “Model picker” in slice.",
+    )
+    .await;
+    assert!(first.contains("separate copy") && first.contains("Opussy"), "{first}");
+    assert_eq!(f.get().pending_handoffs[0].destination.as_ref().unwrap().workers, ["jigga"]);
+    (f, fake)
+}
+
+#[tokio::test]
+async fn qualified_read_only_confirmation_preserves_proposed_worker_instead_of_fallback() {
+    let (f, fake) = setup_negron_fallback_draft().await;
+    let draft = f.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "I can have Negron do a read-only review instead. Should I proceed?",
+            "proposedUpdate": {
+                "draftId": draft.id,
+                "revision": draft.revision,
+                "workers": ["forge"],
+                "readOnly": true
+            }
+        }),
+    );
+    let _ = say(&f, &fake, "no-copy", "I don't want a separate copy.").await;
+    let plan = say(&f, &fake, "yes-ro", "Yes, read-only").await;
+    assert!(
+        plan.contains("Negron")
+            && !plan.contains("Opussy")
+            && plan.contains("read-only access")
+            && !plan.contains("separate copy"),
+        "qualified read-only reply must preserve proposed Negron worker: {plan}"
+    );
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    let _ = say(&f, &fake, "confirm", "Yes").await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].workers, ["forge"]);
+    assert_eq!(tasks[0].mode, TaskMode::ReadOnly);
+}
+
+#[tokio::test]
+async fn prose_read_only_offer_preserves_worker_and_mode_across_varied_wording() {
+    for (reply_text, user_answer) in [
+        ("I can have Negron do a read-only review instead. Should I proceed?", "Yes"),
+        ("I can have Negron do a read-only review instead. Should I proceed?", "Yes, read-only"),
+        ("Negron can look over the files without making edits. Ready?", "Yes"),
+        ("Since you don't want a separate copy, how about a read-only pass with Negron?", "Yes"),
+    ] {
+        let (f, fake) = setup_negron_fallback_draft().await;
+        alfred_says(
+            &fake,
+            serde_json::json!({
+                "keepRequest": true,
+                "reply": reply_text
+            }),
+        );
+        let _ = say(&f, &fake, "no-copy", "I don't want a separate copy.").await;
+        let plan = say(&f, &fake, "answer", user_answer).await;
+        assert!(
+            plan.contains("Negron")
+                && !plan.contains("Opussy")
+                && plan.contains("read-only access")
+                && !plan.contains("separate copy"),
+            "({reply_text} -> {user_answer}) must propose Negron read-only, got: {plan}"
+        );
+        assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+        let _ = say(&f, &fake, "confirm", "Yes").await;
+        let tasks = f.host.assistant_tasks.list(None).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].workers, ["forge"], "{reply_text} -> {user_answer}");
+        assert_eq!(tasks[0].mode, TaskMode::ReadOnly, "{reply_text} -> {user_answer}");
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_question_after_separate_copy_objection_never_reverts_to_editing() {
+    let (f, fake) = setup_negron_fallback_draft().await;
+    alfred_says(
+        &fake,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "We can handle this another way with Negron. Okay?"
+        }),
+    );
+    let _ = say(&f, &fake, "avoid", "I don't want a separate copy.").await;
+    let ask_again = say(&f, &fake, "bare-yes", "Yes").await;
+    assert!(
+        ask_again.contains("read-only access") && ask_again.contains("separate copy"),
+        "ambiguous question after separate-copy objection must ask to choose: {ask_again}"
+    );
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    let ro_plan = say(&f, &fake, "pick-ro", "Read-only").await;
+    assert!(
+        ro_plan.contains("Negron") && ro_plan.contains("read-only access"),
+        "{ro_plan}"
+    );
+    let _ = say(&f, &fake, "start-ro", "Yes").await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].workers, ["forge"]);
+    assert_eq!(tasks[0].mode, TaskMode::ReadOnly);
+}
+
+#[tokio::test]
+async fn either_or_clarification_preserves_read_only_worker_when_read_only_chosen() {
+    let (f, fake) = setup_negron_fallback_draft().await;
+    alfred_says(
+        &fake,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "Would you like Negron to do a read-only review, or keep Opussy editing in a separate copy?"
+        }),
+    );
+    let _ = say(&f, &fake, "avoid", "I don't want a separate copy.").await;
+    let choose = say(&f, &fake, "bare-yes", "Yes").await;
+    assert!(
+        choose.contains("read-only access") && choose.contains("separate copy"),
+        "{choose}"
+    );
+    let picked = say(&f, &fake, "yes-ro", "Yes, read-only").await;
+    assert!(
+        picked.contains("Negron") && !picked.contains("Opussy") && picked.contains("read-only access"),
+        "{picked}"
+    );
+}
+
+#[tokio::test]
+async fn incomplete_proposed_update_omitting_worker_preserves_named_worker() {
+    let (f, fake) = setup_negron_fallback_draft().await;
+    let d = f.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "I can have Negron do a read-only review instead. Should I proceed?",
+            "proposedUpdate": {
+                "draftId": d.id,
+                "revision": d.revision,
+                "readOnly": true
+            }
+        }),
+    );
+    let _ = say(&f, &fake, "no-copy", "I don't want a separate copy.").await;
+    let plan = say(&f, &fake, "yes-ro", "Yes, read-only").await;
+    assert!(
+        plan.contains("Negron") && !plan.contains("Opussy") && plan.contains("read-only access"),
+        "{plan}"
+    );
+}
+
+#[tokio::test]
+async fn invalid_or_unexecutable_proposed_updates_are_rejected_safely() {
+    for (tag, bad_update) in [
+        (
+            "missing-readonly",
+            serde_json::json!({"workers": ["forge"]}),
+        ),
+        (
+            "missing-revision",
+            serde_json::json!({"workers": ["forge"], "readOnly": true}),
+        ),
+        (
+            "unknown-worker",
+            serde_json::json!({"workers": ["ghost"], "readOnly": true}),
+        ),
+    ] {
+        let (f, fake) = setup_negron_fallback_draft().await;
+        let d = f.get().pending_handoffs[0].clone();
+        let mut proposed = bad_update;
+        if tag != "missing-revision" {
+            proposed["draftId"] = serde_json::json!(d.id);
+            proposed["revision"] = serde_json::json!(d.revision);
+        }
+        alfred_says(
+            &fake,
+            serde_json::json!({
+                "keepRequest": true,
+                "reply": "I can have Negron do a read-only review instead. Should I proceed?",
+                "proposedUpdate": proposed
+            }),
+        );
+        let reply = say(&f, &fake, "no-copy", "I don't want a separate copy.").await;
+        assert!(
+            reply.contains("What would you like to change?") && !reply.contains("Should I proceed?"),
+            "{tag}: invalid/incomplete proposedUpdate must be replaced by host clarification, got: {reply}"
+        );
+        let paused = f.get().pending_handoffs[0].clone();
+        assert!(paused.clarification.is_none(), "{tag}");
+        assert!(!paused.ready_for_consent(), "{tag}");
+        assert!(f.host.assistant_tasks.list(None).unwrap().is_empty(), "{tag}");
+    }
+}
+
+#[tokio::test]
+async fn partial_handoff_update_during_dialogue_preserves_full_pending_clarification() {
+    for (tag, partial) in [
+        ("only-readonly", serde_json::json!({"readOnly": true})),
+        ("only-worker", serde_json::json!({"workers": ["forge"]})),
+    ] {
+        let (f, fake) = setup_negron_fallback_draft().await;
+        let d = f.get().pending_handoffs[0].clone();
+        alfred_says(
+            &fake,
+            serde_json::json!({
+                "keepRequest": true,
+                "reply": "I can have Negron do a read-only review instead. Should I proceed?",
+                "proposedUpdate": {
+                    "draftId": d.id,
+                    "revision": d.revision,
+                    "workers": ["forge"],
+                    "readOnly": true
+                }
+            }),
+        );
+        let _ = say(&f, &fake, "no-copy", "I don't want a separate copy.").await;
+        let paused = f.get().pending_handoffs[0].clone();
+        let mut update = partial;
+        update["draftId"] = serde_json::json!(paused.id);
+        update["revision"] = serde_json::json!(paused.revision);
+        alfred_says(
+            &fake,
+            serde_json::json!({
+                "reply": "",
+                "handoffUpdate": update
+            }),
+        );
+        let plan = say(&f, &fake, "agree", "Sounds great, let's proceed with that").await;
+        assert!(
+            plan.contains("Negron")
+                && !plan.contains("Opussy")
+                && plan.contains("read-only access")
+                && !plan.contains("separate copy"),
+            "{tag}: partial handoffUpdate must keep full pendingClarification, got: {plan}"
+        );
+    }
+}
