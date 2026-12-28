@@ -4299,3 +4299,61 @@ async fn avoid_separate_copy_and_direct_exclusions_never_fall_back_to_prohibited
     assert!(f3.host.assistant_tasks.list(None).unwrap().is_empty(), "auto-started separate copy: {no_copy}");
     assert!(no_copy.contains("read-only access without a separate copy"), "{no_copy}");
 }
+
+#[tokio::test]
+async fn affirming_rename_and_clause_bounded_source_attributions_preserve_intent() {
+    // 1. Natural affirming lead ("Great, just call it Icon Pass") accepts pending read-only
+    //    clarification while applying the orthogonal rename instead of reverting to isolated.
+    let (f1, fake1) = setup_negron_fallback_draft().await;
+    let d1 = f1.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake1,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "Negron cannot edit in a separate copy. I can have Negron do a read-only review instead. Proceed?",
+            "proposedUpdate": {"draftId": d1.id, "revision": d1.revision, "workers": ["forge"], "readOnly": true}
+        }),
+    );
+    let _ = say(&f1, &fake1, "great-ask", "Can you explain why?").await;
+    let d1b = f1.get().pending_handoffs[0].clone();
+    assert!(d1b.clarification.is_some());
+    alfred_says(
+        &fake1,
+        serde_json::json!({
+            "reply": "",
+            "handoffUpdate": {"draftId": d1b.id, "revision": d1b.revision, "newThreadTitle": "Icon Pass"}
+        }),
+    );
+    let plan = say(&f1, &fake1, "great-rename", "Great, just call it Icon Pass").await;
+    let next1 = f1.get().pending_handoffs[0].clone();
+    assert_eq!(next1.mode, TaskMode::ReadOnly, "{plan}");
+    assert_eq!(next1.destination.as_ref().unwrap().new_thread_title.as_deref(), Some("Icon Pass"), "{plan}");
+    assert_eq!(next1.destination.as_ref().unwrap().workers, ["forge"], "{plan}");
+
+    // 2. Clause-bounded "written by <agent>. Should I ..." and "written by <agent>. Instead, ..."
+    //    never bleed across the sentence boundary into a worker role (namesake or non-namesake).
+    let (f2, fake2, _, _) = pending_avatar_with_methos_thread(&["jigga"]).await;
+    let d2 = f2.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake2,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "I see the earlier feedback written by Methos. Should I keep Opussy on this?",
+            "proposedUpdate": {"draftId": d2.id, "revision": d2.revision, "workers": ["mythos"]}
+        }),
+    );
+    let _ = say(&f2, &fake2, "src-period-1", "Check the notes first.").await;
+    assert!(f2.get().pending_handoffs[0].clarification.is_none());
+
+    let d2b = f2.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake2,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "I read the notes written by Negron. Instead, keep Opussy on this?",
+            "proposedUpdate": {"draftId": d2b.id, "revision": d2b.revision, "workers": ["forge"]}
+        }),
+    );
+    let _ = say(&f2, &fake2, "src-period-2", "Check Negron's notes too.").await;
+    assert!(f2.get().pending_handoffs[0].clarification.is_none());
+}

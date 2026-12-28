@@ -12,6 +12,8 @@ const NEGATORS: &[&str] = &[
     "can't", "doesn't", "won't", "never",
 ];
 
+const CLAUSE_SEPS: &[char] = &['.', '!', '?', '\n', ',', ';', ':', '—', '–', '(', ')'];
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct KeepFlags {
     pub mode: bool,
@@ -237,9 +239,19 @@ pub(super) fn affirms_clarification_lead(text: &str) -> bool {
         "sure",
         "ok",
         "okay",
+        "great",
+        "perfect",
+        "awesome",
+        "alright",
+        "all right",
+        "fine",
+        "cool",
+        "good",
+        "agreed",
         "sounds good",
         "sounds great",
         "go ahead",
+        "go for it",
         "please do",
         "that works",
         "works for me",
@@ -301,7 +313,8 @@ pub(super) fn affirms_clarification_lead(text: &str) -> bool {
 }
 
 fn followed_by_negation(after: &str) -> bool {
-    let next = after
+    let clause = after.split(CLAUSE_SEPS).next().unwrap_or("");
+    let next = clause
         .split(|c: char| !c.is_alphanumeric() && c != '\'')
         .find(|w| !w.is_empty());
     next.is_some_and(|w| {
@@ -579,7 +592,8 @@ fn clearly_worker_role(text: &str, name: &str) -> bool {
             return true;
         }
         let before = text[..at].trim_end();
-        let prev_word = before
+        let before_clause = before.rsplit(CLAUSE_SEPS).next().unwrap_or(before);
+        let prev_word = before_clause
             .rsplit(|c: char| !c.is_alphanumeric() && c != '\'')
             .find(|w| !w.is_empty());
         if prev_word.is_some_and(|w| {
@@ -682,7 +696,7 @@ fn clearly_worker_role(text: &str, name: &str) -> bool {
                 }
             }
         }
-        let after = text[end..].trim_start();
+        let after = text[end..].split(CLAUSE_SEPS).next().unwrap_or("").trim_start();
         let mut after_words = after
             .split(|c: char| !c.is_alphanumeric() && c != '\'')
             .filter(|w| !w.is_empty());
@@ -751,7 +765,7 @@ fn suggestion_worker_role(text: &str, name: &str) -> bool {
             .filter(|w| !w.is_empty())
             .collect();
         let prev = prev_words.last().copied();
-        if prev.is_some_and(|w| matches!(w, "from" | "of" | "than" | "like" | "unlike" | "what" | "who" | "whose")) {
+        if prev.is_some_and(|w| matches!(w, "from" | "by" | "of" | "than" | "like" | "unlike" | "what" | "who" | "whose")) {
             return false;
         }
         if prev == Some("about") {
@@ -771,7 +785,8 @@ fn suggestion_worker_role(text: &str, name: &str) -> bool {
         {
             return true;
         }
-        let after_word = text[end..]
+        let after_clause = text[end..].split(CLAUSE_SEPS).next().unwrap_or("");
+        let after_word = after_clause
             .split(|c: char| !c.is_alphanumeric() && c != '\'')
             .find(|w| !w.is_empty());
         if after_word == Some("instead") {

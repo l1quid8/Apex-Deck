@@ -191,7 +191,21 @@ fn asks_for_action(text: &str) -> bool {
 }
 
 /// Words that put the agents after them on the job.
-const ASSIGN: &[&str] = &["with", "use", "using", "have", "ask", "get", "put", "assign", "to", "by", "let", "add", "include", "tell"];
+const ASSIGN: &[&str] = &["with", "use", "using", "have", "ask", "get", "put", "assign", "to", "let", "add", "include", "tell"];
+/// Words before "by" that introduce a task assignee ("review by Methos",
+/// "handled by Opussy") rather than a source attribution ("written by Methos",
+/// "feedback by Methos").
+const BY_ASSIGN_PRECEDERS: &[&str] = &[
+    "done", "handled", "reviewed", "review", "checked", "check", "inspected", "inspection",
+    "fixed", "fix", "built", "run", "executed", "performed", "taken", "audited", "audit",
+    "investigated", "tested", "implemented", "pass", "work", "worked",
+];
+/// Words before "to" that introduce a source or comparison rather than assignment
+/// ("according to Methos", "compared to Opussy").
+const NON_ASSIGN_TO_PRECEDERS: &[&str] = &[
+    "according", "compared", "similar", "thanks", "due", "prior", "referring", "reference",
+    "replying", "responding", "related", "relative", "back", "up", "next", "close",
+];
 /// Words that keep a list of agents going.
 const JOIN: &[&str] = &["and", "&", "+", "plus", "also"];
 /// Words that take the next agent off the job.
@@ -231,6 +245,21 @@ pub fn named_workers(text: &str, agents: &[Named], bare: bool) -> Vec<String> {
         if NEGATE.contains(&word.as_str()) {
             negated = true;
             listing = false;
+        } else if word == "by" {
+            let prev = index.checked_sub(1).map(|i| tokens[i].0.as_str());
+            if prev.is_some_and(|w| BY_ASSIGN_PRECEDERS.contains(&w)) {
+                listing = !negated;
+            } else {
+                listing = false;
+                negated = false;
+            }
+        } else if word == "to"
+            && index
+                .checked_sub(1)
+                .is_some_and(|i| NON_ASSIGN_TO_PRECEDERS.contains(&tokens[i].0.as_str()))
+        {
+            listing = false;
+            negated = false;
         } else if ASSIGN.contains(&word.as_str()) {
             listing = !negated;
             // "don't use Negron": the negation carries through the verb.
@@ -2236,6 +2265,9 @@ mod tests {
         assert_eq!(named_workers("@opussy please take bug 4", &a, false), ["jigga"]);
         assert_eq!(named_workers("Opussy + Methos", &a, true), ["jigga", "mythos"]);
         assert!(named_workers("Opussy + Methos", &a, false).is_empty());
+        assert!(named_workers("I see the earlier feedback written by Methos.", &a, false).is_empty());
+        assert!(named_workers("Notes by Opussy and according to Negron.", &a, false).is_empty());
+        assert_eq!(named_workers("Any chance of a quick review by Methos?", &a, false), ["mythos"]);
     }
 
     #[test]
