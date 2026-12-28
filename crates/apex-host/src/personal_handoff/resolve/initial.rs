@@ -157,6 +157,18 @@ impl Interpretation {
                 return None;
             }
         }
+        if let Some(tid) = change.thread_id.as_deref() {
+            if let Some((proj, ..)) = choices.thread(tid) {
+                if exclusions.projects.contains(&proj.workspace_id) {
+                    return None;
+                }
+                if let Target::Assigned(named) = target {
+                    if *proj != *named {
+                        return None;
+                    }
+                }
+            }
+        }
         if change
             .workspace_id
             .as_ref()
@@ -218,12 +230,17 @@ pub(crate) struct InitialHandoff {
     assigned: bool,
     thread: bool,
     mentioned: bool,
+    anaphoric: bool,
     question: bool,
 }
 
 impl InitialHandoff {
     pub(crate) fn has_destination(&self) -> bool {
-        self.assigned || self.thread || self.mentioned || matches!(self.named, Target::Assigned(_))
+        self.assigned
+            || self.thread
+            || self.mentioned
+            || matches!(self.named, Target::Assigned(_))
+            || (self.work && self.anaphoric)
     }
 
     pub(crate) fn prompt(
@@ -295,12 +312,14 @@ impl crate::Host {
         }
         let route = language::routing_words(text);
         let agents = choices.agent_names();
+        let all_threads = choices.threads_in(None);
         Some(InitialHandoff {
             named: language::project(&route, &choices.projects, &choices.project_names(), false),
             work: intent::requests_work(&route),
             assigned: !intent::named_workers(&route, &agents, false).is_empty(),
             mentioned: intent::mentions_worker(&route, &agents),
-            thread: intent::thread_pick(text, &choices.threads_in(None)).is_some(),
+            thread: intent::thread_pick(text, &all_threads).is_some(),
+            anaphoric: !all_threads.is_empty() && intent::references_prior_context(&route),
             question: kind == intent::RequestKind::Question,
             choices,
         })

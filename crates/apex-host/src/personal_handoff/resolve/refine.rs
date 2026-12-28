@@ -1156,7 +1156,9 @@ impl Choices {
                 return None;
             }
             let (project, _, _, _) = self.thread(&id)?;
-            if next.project.as_ref() != Some(project) {
+            if next.project.is_none() {
+                next.project = Some(project.clone());
+            } else if next.project.as_ref() != Some(project) {
                 return None;
             }
             d.new_thread = false;
@@ -2729,6 +2731,7 @@ impl Choices {
         let project_route = super::intent::strip_title_spans(authored, &project_names);
         let thread_intent = super::intent::thread_intent(authored, &self.threads_in(None));
         let prefers_read_only = !keep.mode && prefers_read_only_review(human_text);
+        let kept_workers = self.kept_agents(human_text);
         Some(HandoffPatch {
             mode: (update.read_only == Some(true)).then_some(TaskMode::ReadOnly),
             prefers_read_only,
@@ -2737,7 +2740,10 @@ impl Choices {
             thread,
             unclear_thread: false,
             workers: update.workers,
-            rejected_workers: super::intent::negated_workers(&route, &self.agent_names()),
+            rejected_workers: super::intent::negated_workers(&route, &self.agent_names())
+                .into_iter()
+                .filter(|id| !kept_workers.contains(id))
+                .collect(),
             rejected_threads: thread_intent.excluded_threads,
             rejected_new_thread: thread_intent.excluded_new_thread,
             rejected_projects: super::intent::negated_projects(&project_route, &project_names),
@@ -2782,7 +2788,7 @@ impl Choices {
     }
 }
 
-fn declines_blocked_plan(text: &str) -> bool {
+pub(super) fn declines_blocked_plan(text: &str) -> bool {
     let norm = normalize_text(super::language::authored_words(text));
     let trimmed = norm.trim_start();
     [
@@ -3012,7 +3018,12 @@ impl crate::Host {
                 let all_proj_names = choices.project_names();
                 let human_proj_route = super::intent::strip_title_spans(authored_human, &all_proj_names);
                 let human_ti = super::intent::thread_intent(authored_human, &choices.threads_in(None));
-                let human_excl_workers = super::intent::negated_workers(&human_route, &choices.agent_names());
+                let kept_workers = choices.kept_agents(&human_text);
+                let human_excl_workers: Vec<String> =
+                    super::intent::negated_workers(&human_route, &choices.agent_names())
+                        .into_iter()
+                        .filter(|id| !kept_workers.contains(id))
+                        .collect();
                 let human_excl_projects = super::intent::negated_projects(&human_proj_route, &all_proj_names);
                 let human_avoided_copy = human_avoided_separate_copy(&human_text);
                 let mut paused = draft.clone();
@@ -3073,6 +3084,27 @@ impl crate::Host {
                         || super::intent::rename_title_in(authored_human, &all_proj_names)
                             .is_some()
                         || looks_like_handoff_correction(authored_human);
+                if draft.missing == HandoffSlot::Project
+                    && choices.projects.is_empty()
+                    && !choices.disabled_projects.is_empty()
+                {
+                    if declines_blocked_plan(&human_text) {
+                        self.replace_handoff_draft(&a.id, draft, None)?;
+                        return Ok(Some("Okay, I dropped that request.".into()));
+                    }
+                    let names: Vec<String> = choices
+                        .disabled_projects
+                        .iter()
+                        .map(|(_, l)| l.clone())
+                        .take(4)
+                        .collect();
+                    paused.clarification = None;
+                    self.replace_handoff_draft(&a.id, draft, Some(paused))?;
+                    return Ok(Some(format!(
+                        "I haven’t started anything: {} is switched off in my settings. Turn it on in Settings and let me know, or tell me to drop this request.",
+                        super::join_names(&names, "and")
+                    )));
+                }
                 let access_block = draft
                     .project
                     .as_ref()

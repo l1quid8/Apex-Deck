@@ -4654,3 +4654,181 @@ async fn core_d3_casual_correction_preserves_draft_even_when_model_only_chats() 
     assert_eq!(f2.get().pending_handoffs.len(), 1);
     assert_eq!(f2.get().pending_handoffs[0].missing, HandoffSlot::Project);
 }
+
+#[tokio::test]
+async fn core_a5_anaphoric_pronoun_followup_derives_project_and_respects_exclusions() {
+    let (f, fake, _slice, _hem) = setup_scripted_two_project_git_fixture().await;
+    let _ = say(&f, &fake, "a5-1", "Can we start a new thread? Read-only, no file changes.").await;
+    let _ = say(&f, &fake, "a5-2", "slice").await;
+    let _ = say(&f, &fake, "a5-3", "Login polish").await;
+    let _ = say(&f, &fake, "a5-4", "Methos").await;
+    let _ = say(&f, &fake, "a5-5", "yes").await;
+    wait_tasks_settled(&f, &fake).await;
+    let first = f.host.assistant_tasks.list(None).unwrap().into_iter().next().unwrap();
+    let thread = first.execution_thread_id.clone().unwrap();
+
+    // 1. Interpreter returns threadId + workers without workspaceId: derives project from thread.
+    let brief = "ok now have him check the sign-in form for accessibility problems in that thread, no file changes";
+    alfred_says(&fake, serde_json::json!({"reply":"On it."}));
+    alfred_says(&fake, serde_json::json!({"intent":"handoff","threadId":thread,"workers":["mythos"],"readOnly":true}));
+    let plan = say(&f, &fake, "a5-6", brief).await;
+    assert!(plan.contains("Login polish") && plan.contains("Methos") && plan.contains("read-only"), "{plan}");
+    let draft = f.get().pending_handoffs[0].clone();
+    assert_eq!(draft.project.as_ref().unwrap().workspace_id, "w1");
+    assert_eq!(draft.destination.as_ref().unwrap().thread_id.as_deref(), Some(thread.as_str()));
+    assert_eq!(draft.mode, TaskMode::ReadOnly);
+
+    let _ = say(&f, &fake, "a5-7", "yes").await;
+    wait_tasks_settled(&f, &fake).await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 2);
+    let second = tasks.iter().find(|t| t.id != first.id).unwrap();
+    assert_eq!(second.destination.as_ref().unwrap().thread_id.as_deref(), Some(thread.as_str()));
+    assert_eq!(second.workspace_id, "w1");
+    assert_eq!(second.workers, ["mythos"]);
+    assert_eq!(second.mode, TaskMode::ReadOnly);
+    assert_eq!(second.attempts.len(), 1);
+
+    // 2. If the human explicitly excluded slice ("not in slice"), interpreter returning slice's
+    //    thread without workspaceId must still be rejected.
+    alfred_says(&fake, serde_json::json!({"reply":"On it."}));
+    alfred_says(&fake, serde_json::json!({"intent":"handoff","threadId":thread,"workers":["mythos"],"readOnly":true}));
+    let refused = say(&f, &fake, "a5-8", "now have him check that thread, not in slice").await;
+    assert!(f.get().pending_handoffs.is_empty(), "{refused}");
+    assert_eq!(f.host.assistant_tasks.list(None).unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn core_c3_disabled_project_refuses_cleanly_without_fallback_and_recovers() {
+    // 1. With slice Off and hem Full, naming slice must NEVER silently route into hem.
+    let (f, fake, _slice, _hem) = setup_scripted_two_project_git_fixture().await;
+    f.host
+        .change_assistant(&f.id, |a| {
+            limit_project(a, crate::personal_workspace::ProjectTools::Off);
+            Ok(())
+        })
+        .unwrap();
+    let ask = "Have Methos add a remember-me checkbox to the sign-in form in a new thread called Login polish in slice.";
+    alfred_says(&fake, serde_json::json!({"reply":"Methos is starting on that now in Login polish."}));
+    let reply = say(&f, &fake, "c3-two-1", ask).await;
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    assert!(!reply.contains("is starting"), "{reply}");
+    assert!(reply.contains("slice") && reply.contains("hem"), "{reply}");
+    let d = f.get().pending_handoffs[0].clone();
+    assert_eq!(d.missing, HandoffSlot::Project);
+    assert!(d.project.is_none());
+    assert!(!d.ready_for_consent());
+
+    // Replying "hem" pivots cleanly without losing brief, title, or worker.
+    let hem_plan = say(&f, &fake, "c3-two-2", "hem").await;
+    assert!(hem_plan.contains("hem") && hem_plan.contains("Login polish") && hem_plan.contains("Methos"), "{hem_plan}");
+    assert_eq!(f.get().pending_handoffs[0].project.as_ref().unwrap().workspace_id, "w2");
+
+    // 2. With slice as the ONLY project and Off: holds paused draft, blocks "yes", drops on "drop it",
+    //    and resumes if turned back on.
+    let f2 = Fixture::new();
+    let _p2 = phone_agents(&f2);
+    let fake2 = Fake::new(true);
+    f2.host
+        .change_assistant(&f2.id, |a| {
+            limit_project(a, crate::personal_workspace::ProjectTools::Off);
+            Ok(())
+        })
+        .unwrap();
+    alfred_says(&fake2, serde_json::json!({"reply":"Methos is starting on that now in Login polish."}));
+    let r1 = say(&f2, &fake2, "c3-one-1", ask).await;
+    assert!(f2.host.assistant_tasks.list(None).unwrap().is_empty());
+    assert!(!r1.contains("is starting") && r1.contains("slice"), "{r1}");
+    assert_eq!(f2.get().pending_handoffs.len(), 1);
+    assert!(!f2.get().pending_handoffs[0].ready_for_consent());
+
+    let r_yes = say(&f2, &fake2, "c3-one-2", "yes").await;
+    assert!(f2.host.assistant_tasks.list(None).unwrap().is_empty());
+    assert!(r_yes.contains("slice"), "{r_yes}");
+
+    let r_drop = say(&f2, &fake2, "c3-one-3", "drop it").await;
+    assert!(f2.get().pending_handoffs.is_empty(), "{r_drop}");
+    assert!(f2.host.assistant_tasks.list(None).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn core_worker_exclusion_survives_rename_project_and_worker_corrections() {
+    let (f, fake, _slice, _hem) = setup_scripted_two_project_git_fixture().await;
+    let ask = "Have Negron add a remember-me checkbox to the sign-in form in a new thread called Login polish in slice.";
+
+    // Turn 1: Negron can't work in a separate copy -> Alfred offers Opussy.
+    let offer = say(&f, &fake, "ex-1", ask).await;
+    assert!(offer.contains("Negron") && offer.contains("Opussy"), "{offer}");
+
+    // Turn 2: Decline Opussy by keeping Negron -> Opussy excluded, read-only offered with Negron.
+    let kept = say(&f, &fake, "ex-2", "no, keep Negron").await;
+    assert!(!kept.contains("Opussy") && kept.contains("Negron") && kept.contains("read-only"), "{kept}");
+    assert!(f.get().pending_handoffs[0].constraints.excluded_workers.iter().any(|w| w == "jigga"));
+
+    // Turn 3: Rename thread -> Opussy MUST remain excluded and never be re-offered.
+    let renamed = say(&f, &fake, "ex-3", "no wait, call it Sign-in polish").await;
+    assert!(!renamed.contains("Opussy") && renamed.contains("Negron"), "{renamed}");
+    let d3 = f.get().pending_handoffs[0].clone();
+    assert_eq!(d3.destination.as_ref().unwrap().new_thread_title.as_deref(), Some("Sign-in polish"));
+    assert_eq!(d3.destination.as_ref().unwrap().workers, ["forge"]);
+    assert!(d3.constraints.excluded_workers.iter().any(|w| w == "jigga"));
+
+    // Turn 4: Switch project to hem -> Opussy MUST remain excluded and never be re-offered.
+    let proj_sw = say(&f, &fake, "ex-4", "put it in hem instead").await;
+    assert!(!proj_sw.contains("Opussy") && proj_sw.contains("Negron") && proj_sw.contains("hem"), "{proj_sw}");
+    let d4 = f.get().pending_handoffs[0].clone();
+    assert_eq!(d4.project.as_ref().unwrap().workspace_id, "w2");
+    assert!(d4.constraints.excluded_workers.iter().any(|w| w == "jigga"));
+
+    // Turn 5: Casual worker correction to Methos -> switches directly to Methos isolated,
+    // preserves brief/title/project, AND Opussy MUST still remain excluded!
+    let to_methos = say(&f, &fake, "ex-5", "actually, make that Methos").await;
+    assert!(to_methos.contains("Methos") && to_methos.contains("Sign-in polish") && to_methos.contains("hem"), "{to_methos}");
+    assert!(!to_methos.contains("Opussy"), "{to_methos}");
+    let d5 = f.get().pending_handoffs[0].clone();
+    assert_eq!(d5.destination.as_ref().unwrap().workers, ["mythos"]);
+    assert_eq!(d5.mode, TaskMode::Isolated);
+    assert_eq!(d5.brief, ask);
+    assert!(d5.constraints.excluded_workers.iter().any(|w| w == "jigga"));
+
+    // Turn 6: Model tries to push excluded Opussy back via handoffUpdate -> rejected!
+    alfred_says(&fake, serde_json::json!({
+        "reply": "Switching to Opussy.",
+        "handoffUpdate": {"draftId": d5.id, "revision": d5.revision, "workers": ["jigga"]}
+    }));
+    let resisted = say(&f, &fake, "ex-6", "what do you think?").await;
+    assert!(!resisted.contains("Opussy"), "{resisted}");
+    assert_eq!(f.get().pending_handoffs[0].destination.as_ref().unwrap().workers, ["mythos"]);
+    assert!(f.get().pending_handoffs[0].constraints.excluded_workers.iter().any(|w| w == "jigga"));
+
+    // Turn 7: Switch back to Negron -> neither Opussy nor Methos is re-offered; asks read-only with Negron.
+    let back_negron = say(&f, &fake, "ex-7", "actually, switch back to Negron").await;
+    assert!(!back_negron.contains("Opussy") && !back_negron.contains("Methos") && back_negron.contains("Negron") && back_negron.contains("read-only"), "{back_negron}");
+    let d7 = f.get().pending_handoffs[0].clone();
+    assert!(d7.constraints.excluded_workers.iter().any(|w| w == "jigga"));
+    assert!(d7.constraints.excluded_workers.iter().any(|w| w == "mythos"));
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+
+    // Also verify model-interpreted decline ("no, I'd rather keep Negron") records Opussy as excluded
+    // instead of mis-negating Negron.
+    let (f2, fake2, _, _) = setup_scripted_two_project_git_fixture().await;
+    let _ = say(&f2, &fake2, "exm-1", ask).await;
+    let dm = f2.get().pending_handoffs[0].clone();
+    alfred_says(&fake2, serde_json::json!({
+        "reply": "",
+        "handoffUpdate": {"draftId": dm.id, "revision": dm.revision, "workers": ["forge"]}
+    }));
+    let r_model = say(&f2, &fake2, "exm-2", "no, I'd rather keep Negron").await;
+    assert!(!r_model.contains("Opussy") && r_model.contains("Negron") && r_model.contains("read-only"), "{r_model}");
+    let dm2 = f2.get().pending_handoffs[0].clone();
+    assert_eq!(dm2.destination.as_ref().unwrap().workers, ["forge"]);
+    assert!(dm2.constraints.excluded_workers.iter().any(|w| w == "jigga"));
+
+    // Also verify declining while picking read-only in the same turn ("no, keep Negron, read-only")
+    // still records Opussy as excluded.
+    let (f3, fake3, _, _) = setup_scripted_two_project_git_fixture().await;
+    let _ = say(&f3, &fake3, "exr-1", ask).await;
+    let r_ro = say(&f3, &fake3, "exr-2", "no, keep Negron, read-only").await;
+    assert!(!r_ro.contains("Opussy") && r_ro.contains("Negron") && r_ro.contains("read-only"), "{r_ro}");
+    assert!(f3.get().pending_handoffs[0].constraints.excluded_workers.iter().any(|w| w == "jigga"));
+}

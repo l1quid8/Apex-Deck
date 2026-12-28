@@ -188,6 +188,69 @@ pub(super) fn mentions_worker(text: &str, agents: &[Named]) -> bool {
     agents.iter().any(|a| phrase_occurs(&text, &fold(&a.name)) || phrase_occurs(&text, &fold(&a.id)))
 }
 
+/// True when verified human text contains a non-negated anaphoric back-reference
+/// to a recent thread or worker ("have him ... in that thread", "put her on it
+/// in there") so the initial-handoff interpreter can resolve it against catalog.
+pub(super) fn references_prior_context(text: &str) -> bool {
+    const PHRASES: &[&str] = &[
+        "that thread",
+        "this thread",
+        "same thread",
+        "the thread",
+        "that conversation",
+        "this conversation",
+        "same conversation",
+        "the conversation",
+        "that chat",
+        "this chat",
+        "same chat",
+        "in there",
+        "over there",
+        "back there",
+        "there too",
+        "there as well",
+        "there again",
+        "have him",
+        "have her",
+        "have them",
+        "ask him",
+        "ask her",
+        "ask them",
+        "get him",
+        "get her",
+        "get them",
+        "tell him",
+        "tell her",
+        "tell them",
+        "let him",
+        "let her",
+        "let them",
+        "put him",
+        "put her",
+        "put them",
+        "send him",
+        "send her",
+        "send them",
+        "use him",
+        "use her",
+        "use them",
+        "assign him",
+        "assign her",
+        "assign them",
+    ];
+    let folded = fold(text);
+    PHRASES.iter().any(|phrase| {
+        folded.match_indices(phrase).any(|(at, found)| {
+            let end = at + found.len();
+            let before = folded[..at].chars().next_back();
+            let after = folded[end..].chars().next();
+            before.is_none_or(|c| !c.is_alphanumeric())
+                && after.is_none_or(|c| !c.is_alphanumeric())
+                && !is_negated_before(&folded, at)
+        })
+    })
+}
+
 /// "Can you…/could we…?" asks for action even with a question mark.
 fn asks_for_action(text: &str) -> bool {
     ["can you ", "could you ", "can we ", "could we ", "will you ", "would you "].iter().any(|p| text.starts_with(p))
@@ -266,7 +329,42 @@ pub fn named_workers(text: &str, agents: &[Named], bare: bool) -> Vec<String> {
         } else if ASSIGN.contains(&word.as_str()) {
             listing = !negated;
             // "don't use Negron": the negation carries through the verb.
-        } else if JOIN.contains(&word.as_str()) || word == "," {
+        } else if word == "," {
+            // A comma keeps comma-separated lists going ("with Opussy, Methos,
+            // and Negron" or "not Opussy, Methos, or Negron"), but resets
+            // negation after a standalone "no," or before a new positive clause
+            // ("no, use Negron", "not Methos, use Opussy").
+            let after_no = index > 0
+                && matches!(tokens[index - 1].0.as_str(), "no" | "nope" | "nah");
+            let before_positive_clause = tokens.get(index + 1).is_some_and(|(w, _)| {
+                ASSIGN.contains(&w.as_str())
+                    || matches!(
+                        w.as_str(),
+                        "keep"
+                            | "stick"
+                            | "stay"
+                            | "make"
+                            | "switch"
+                            | "change"
+                            | "swap"
+                            | "go"
+                            | "try"
+                            | "pick"
+                            | "choose"
+                            | "give"
+                            | "hand"
+                            | "i"
+                            | "let's"
+                            | "lets"
+                            | "we"
+                            | "just"
+                    )
+            });
+            if negated && (after_no || before_positive_clause) {
+                negated = false;
+                listing = false;
+            }
+        } else if JOIN.contains(&word.as_str()) {
             // Keeps the current list (or negation) going.
         } else {
             listing = false;
@@ -294,6 +392,8 @@ pub(in crate::personal_handoff) fn bare_assignment_workers(
         return None;
     }
     let lower = part.to_ascii_lowercase();
+    let mut requires_explicit_cue = false;
+    let mut matched_lead = false;
     for lead in [
         "on second thought,",
         "on second thought ",
@@ -301,6 +401,8 @@ pub(in crate::personal_handoff) fn bare_assignment_workers(
         "no wait ",
         "actually,",
         "actually ",
+        "instead,",
+        "instead ",
         "wait,",
         "wait ",
         "hmm,",
@@ -314,19 +416,49 @@ pub(in crate::personal_handoff) fn bare_assignment_workers(
     ] {
         if lower.starts_with(lead) {
             part = part[lead.len()..].trim();
+            matched_lead = true;
             break;
         }
     }
+    if !matched_lead {
+        for lead in ["no,", "nah,", "nope,"] {
+            if lower.starts_with(lead) {
+                part = part[lead.len()..].trim();
+                requires_explicit_cue = true;
+                break;
+            }
+        }
+    }
     let lower = part.to_ascii_lowercase().replace('’', "'");
+    let mut matched_cue = false;
     for cue in [
+        "let's switch back to ",
+        "lets switch back to ",
+        "let's go back to ",
+        "lets go back to ",
         "let's go with ",
         "lets go with ",
+        "let's stick with ",
+        "lets stick with ",
+        "let's stay with ",
+        "lets stay with ",
         "let's use ",
         "lets use ",
+        "let's try ",
+        "lets try ",
+        "switch back to ",
+        "change back to ",
+        "go back to ",
+        "back to ",
         "switch it to ",
         "switch that to ",
         "change it to ",
         "change that to ",
+        "give it to ",
+        "hand it to ",
+        "stick with ",
+        "stay with ",
+        "just use ",
         "make that ",
         "make it ",
         "switch to ",
@@ -335,8 +467,11 @@ pub(in crate::personal_handoff) fn bare_assignment_workers(
         "swap to ",
         "swap in ",
         "i meant ",
+        "i want ",
         "choose ",
         "with ",
+        "keep ",
+        "just ",
         "pick ",
         "use ",
         "try ",
@@ -349,8 +484,12 @@ pub(in crate::personal_handoff) fn bare_assignment_workers(
                 .map(|(i, _)| i)
                 .unwrap_or(part.len());
             part = part[cut..].trim();
+            matched_cue = true;
             break;
         }
+    }
+    if requires_explicit_cue && !matched_cue {
+        return None;
     }
     loop {
         let lower_tail = part.to_ascii_lowercase();
@@ -456,8 +595,19 @@ pub fn negated_workers(text: &str, agents: &[Named]) -> Vec<String> {
         {
             // Negation carries through assignment framing ("don't use Methos",
             // "don't assign it to Methos", "skip agent Methos", "leave out Methos").
-        } else if JOIN.contains(&word.as_str()) || word == "or" {
-            // Compound exclusion ("not Methos or Negron").
+        } else if word == "," {
+            let after_no = index > 0
+                && matches!(tokens[index - 1].0.as_str(), "no" | "nope" | "nah");
+            let continues_list = !after_no
+                && tokens.get(index + 1).is_some_and(|(w, _)| {
+                    matches!(w.as_str(), "or" | "nor" | "and" | "&")
+                        || agent_at(&tokens, index + 1, agents).is_some()
+                });
+            if !continues_list {
+                negated = false;
+            }
+        } else if JOIN.contains(&word.as_str()) || matches!(word.as_str(), "or" | "nor") {
+            // Compound exclusion ("not Methos or Negron", "not Opussy, Methos, or Negron").
         } else {
             negated = false;
         }
@@ -2988,5 +3138,37 @@ mod tests {
             vec!["mythos"]
         );
         assert!(named_workers("make it null in slice", &agents_with_null, false).is_empty());
+
+        // Comma negation reset & refusal-lead safety: "no, use Negron" and "Not Methos, use Opussy"
+        // assign the positive worker without falsely negating it, while bare "no, Opussy" never assigns.
+        let agents_all = vec![
+            Named { id: "jigga".into(), name: "Opussy".into() },
+            Named { id: "mythos".into(), name: "Methos".into() },
+            Named { id: "forge".into(), name: "Negron".into() },
+        ];
+        assert_eq!(named_workers("no, use Negron", &agents_all, true), vec!["forge"]);
+        assert!(negated_workers("no, use Negron", &agents_all).is_empty());
+        assert_eq!(named_workers("Not Methos, use Opussy", &agents_all, true), vec!["jigga"]);
+        assert_eq!(negated_workers("Not Methos, use Opussy", &agents_all), vec!["mythos"]);
+        assert_eq!(
+            negated_workers("not Opussy, Methos, or Negron", &agents_all),
+            vec!["jigga", "mythos", "forge"]
+        );
+        assert!(named_workers("not Opussy, Methos, or Negron", &agents_all, false).is_empty());
+        assert_eq!(bare_assignment_workers("no, Opussy", &agents_all), None);
+        assert_eq!(bare_assignment_workers("no, don't use Methos", &agents_all), None);
+        assert_eq!(
+            bare_assignment_workers("no, I want Negron", &agents_all),
+            Some(vec!["forge".into()])
+        );
+        assert_eq!(
+            bare_assignment_workers("actually, switch back to Negron", &agents_all),
+            Some(vec!["forge".into()])
+        );
+        assert!(references_prior_context(
+            "ok now have him check the sign-in form for accessibility problems in that thread, no file changes"
+        ));
+        assert!(!references_prior_context("fix the login bug"));
+        assert!(!references_prior_context("don't use that thread"));
     }
 }
