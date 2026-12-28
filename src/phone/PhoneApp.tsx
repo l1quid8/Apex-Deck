@@ -119,6 +119,7 @@ import type { HostConnection } from "../hostConnections";
 import { workspaceFamily, workspaceHost } from "../hostSession";
 import { PullMark } from "../PullMark";
 import { openPhoneHost, type PhoneHost } from "../phoneBackend";
+import { watchBackgroundCommands } from "./watchBackgroundCommands";
 import { PhoneTerminal } from "./PhoneTerminal";
 import { phoneShell } from "../phoneShell";
 import { giveBack, queueHears, queueSync, queuedSticky, queuedViews, type QueuedView } from "../phoneQueue";
@@ -1093,9 +1094,17 @@ export function PhoneApp() {
         if (event.type === "approval_requested") setWaiting((all) => ({ ...all, [at]: [...(all[at] ?? []).filter((request) => request !== event.request), event.request] }));
         if (event.type === "approval_resolved") setWaiting((all) => ({ ...all, [at]: (all[at] ?? []).filter((request) => request !== event.request) }));
       }).then((stop) => { if (live) stops.push(stop); else stop(); }).catch(() => {});
-      host.backend.onRoomBackgroundCommandsChanged?.((id, commands, hostNow) => {
-        if (!live) return;
-        const at = queueKey(host.machine.id, id);
+      const hostId = host.machine.id;
+      const syncClock = (hostNow?: number) => {
+        if (typeof hostNow !== "number") return;
+        const offset = hostNow - Date.now();
+        setBgHostOffset((all) => ({ ...all, [hostId]: offset }));
+      };
+      stops.push(watchBackgroundCommands(host, (rooms, hostNow) => {
+        setBgCommands((all) => replaceHostBackgroundCommands(all, hostId, rooms));
+        syncClock(hostNow);
+      }, (id, commands, hostNow) => {
+        const at = queueKey(hostId, id);
         setBgCommands((all) => {
           if (commands.length === 0) {
             if (!(at in all)) return all;
@@ -1104,8 +1113,8 @@ export function PhoneApp() {
           }
           return { ...all, [at]: commands };
         });
-        if (typeof hostNow === "number") setBgHostOffset((all) => ({ ...all, [host.machine.id]: hostNow - Date.now() }));
-      }).then((stop) => { if (live) stops.push(stop); else stop(); }).catch(() => {});
+        syncClock(hostNow);
+      }));
     });
     return () => { live = false; stops.forEach((stop) => stop()); };
   }, [hosts]);
@@ -1213,13 +1222,6 @@ export function PhoneApp() {
     let live = true;
     for (const hostId of back) {
       const host = phoneHost(hostId);
-      if (host?.backend.roomBackgroundCommandsList) {
-        void host.backend.roomBackgroundCommandsList().then(({ commands, hostNow }) => {
-          if (!live) return;
-          setBgCommands((all) => replaceHostBackgroundCommands(all, hostId, commands));
-          setBgHostOffset((all) => ({ ...all, [hostId]: hostNow - Date.now() }));
-        }).catch(() => {});
-      }
       if (!host?.backend.roomState) continue;
       const there = (session?.panes ?? []).filter((pane) => linkOfPane(pane)?.id === hostId && ((busy[queueKey(hostId, pane.id)]?.length ?? 0) > 0 || (queued[queueKey(hostId, pane.id)]?.items.length ?? 0) > 0));
       for (const pane of there) {
