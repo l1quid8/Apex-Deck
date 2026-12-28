@@ -154,11 +154,16 @@ test('creation defaults to a verified text API ahead of a missing Claude install
 });
 test('creation never starts on an API known only by its saved key while a subscription works',async()=>{
  const asked=[];
- const h=mount({lane:undefined,backend:{supports:()=>true,sessionLoad:async()=>({profiles:[profile]}),apiKeyStatus:async names=>names.map(()=>'saved'),apiModels:async url=>{asked.push(url);return[{id:'paid'}];}}});
+ const h=mount({lane:undefined,backend:{supports:()=>true,sessionLoad:async()=>({profiles:[profile]}),apiKeyStatus:async names=>names.map(()=>'saved'),apiModels:async url=>{if(!url.includes('11434'))asked.push(url);return[{id:'paid'}];}}});
  const tree=await h.ready();assert.equal(input(tree,'Assistant provider').props.value,0);assert.equal(input(tree,'Assistant model').props.value,'old');assert.deepEqual(asked,[]);
  assert.ok(all(input(tree,'Assistant provider'),n=>n.type==='option').map(text).includes('OpenAI API · api'));
  const none=mount({lane:undefined,backend:{supports:()=>true,sessionLoad:async()=>({profiles:[profile]}),detectAgents:async()=>[],apiKeyStatus:async names=>names.map(()=>'saved'),apiModels:async url=>{if(!url.includes('11434'))asked.push(url);throw Error('refused');}}});
  await none.ready();assert.deepEqual(asked,[],'not even when no subscription works');
+});
+test('the new-assistant form lists Ollama only while it is running',async()=>{
+ const choices=async apiModels=>{const h=mount({lane:undefined,backend:{supports:()=>true,sessionLoad:async()=>({profiles:[profile,textApi]}),apiKeyStatus:async names=>names.map(name=>name==='SAVED'?'saved':'missing'),apiModels}});return all(input(await h.ready(),'Assistant provider'),n=>n.type==='option').map(text).filter(label=>label.startsWith('Ollama')).length;};
+ assert.equal(await choices(async()=>[{id:'configured-text'}]),1);
+ assert.equal(await choices(async url=>{if(url.includes('11434'))throw Error('connection refused');return[{id:'configured-text'}];}),0);
 });
 test('creation skips missing API credentials and image-only catalogs before using an installed Claude provider',async()=>{
  const missing={...textApi,id:'missing',backend:{...textApi.backend,base_url:'https://missing.test/v1',api_key_env:'MISSING'}};

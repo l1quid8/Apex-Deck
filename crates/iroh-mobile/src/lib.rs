@@ -35,8 +35,10 @@ use tokio_util::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-/// Our relay; no other is ever used.
+/// Our default relay; `LEGACY_RELAY` is also trusted as an official relay.
 pub const RELAY: &str = apex_pairing::RELAY;
+/// The previous official relay, still accepted for older hosts and upgrades.
+pub const LEGACY_RELAY: &str = apex_pairing::LEGACY_RELAY;
 /// A paired phone's session with the daemon.
 pub const ALPN: &[u8] = b"apex-deck/1";
 /// Pairing with a code from the daemon.
@@ -356,13 +358,20 @@ impl Bridge {
 
     /// Connect to a paired host. Returns the handle before dialing.
     pub fn connect(&self, host: &str, addrs: &[String]) -> Result<u64, String> {
+        self.connect_with_relay(host, addrs, None)
+    }
+
+    /// Connect to a paired host, optionally pinning its saved relay URL
+    /// (official or previously confirmed self-hosted `https://` relay).
+    pub fn connect_with_relay(&self, host: &str, addrs: &[String], relay: Option<&str>) -> Result<u64, String> {
         #[cfg(feature = "soak")]
         if let Some(plan) = host.strip_prefix("soak:") {
             return soak::start(self, plan);
         }
         let (mode, endpoint) = self.endpoint()?;
         let host: PublicKey = host.parse().map_err(|_| "hostEndpointId isn't an endpoint ID".to_string())?;
-        let addr = target(host, addrs, mode, self.0.relay.as_ref())?;
+        let host_relay = parse_host_relay(relay, self.0.relay.as_ref())?;
+        let addr = target(host, addrs, mode, self.0.relay.as_ref(), host_relay.as_ref())?;
         let (slot, out_rx) = self.allocate(true)?;
         let handle = slot.handle;
         let inner = Arc::clone(&self.0);
@@ -397,12 +406,23 @@ impl Bridge {
         }
     }
 
-    /// Pair with the machine in `link`. Returns the handle before dialing.
+    /// Pair with the machine in `link` (official relays only). Returns the handle before dialing.
     pub fn pair(&self, link: &str, label: &str, now_s: u64) -> Result<u64, String> {
+        self.pair_with_options(link, label, now_s, false)
+    }
+
+    /// Pair with the machine in `link`. Set `allow_custom_relay` only after the
+    /// user has explicitly confirmed a custom self-hosted `https://` relay URL.
+    pub fn pair_with_options(&self, link: &str, label: &str, now_s: u64, allow_custom_relay: bool) -> Result<u64, String> {
         let (mode, endpoint) = self.endpoint()?;
-        let invite = Secret(Invite::parse_link(link, now_s)?);
+        let invite = Secret(if allow_custom_relay {
+            Invite::parse_link_allowing_custom_relay(link, now_s)?
+        } else {
+            Invite::parse_link(link, now_s)?
+        });
         let host = PublicKey::from_bytes(&invite.0.host).map_err(|_| "the code names a malformed machine ID".to_string())?;
-        let addr = target(host, &invite.0.addrs, mode, self.0.relay.as_ref())?;
+        let invite_relay: RelayUrl = invite.0.relay.parse().map_err(|_| "the code names a malformed relay URL".to_string())?;
+        let addr = target_for_pair(host, &invite.0.addrs, mode, self.0.relay.as_ref(), &invite_relay)?;
         let (slot, _) = self.allocate(false)?;
         let handle = slot.handle;
         let inner = Arc::clone(&self.0);
@@ -422,23 +442,118 @@ impl Drop for Secret {
     }
 }
 
-/// The address to dial: the given IPs, plus our relay in Automatic. A relay
-/// hint is only accepted if it is ours, and dropped in Direct only.
-fn target(host: PublicKey, addrs: &[String], mode: Mode, relay: Option<&RelayUrl>) -> Result<EndpointAddr, String> {
+fn official_relay_urls() -> Vec<RelayUrl> {
+    apex_pairing::OFFICIAL_RELAYS
+        .iter()
+        .map(|u| u.parse::<RelayUrl>().expect("official relay URL parses"))
+        .collect()
+}
+
+fn parse_host_relay(relay: Option<&str>, home_relay: Option<&RelayUrl>) -> Result<Option<RelayUrl>, String> {
+    let Some(raw) = relay.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if let Ok(parsed) = raw.parse::<RelayUrl>() {
+        if Some(&parsed) == home_relay {
+            return Ok(Some(parsed));
+        }
+    }
+    let canonical = apex_pairing::normalize_relay_url(raw)?;
+    canonical.parse::<RelayUrl>().map(Some).map_err(|e| format!("invalid relay URL {canonical}: {e}"))
+}
+
+/// The address to dial for a pairing attempt: direct IPs plus the exact relay
+/// named in the invitation (dropped in Direct only or relay-disabled tests).
+fn target_for_pair(
+    host: PublicKey,
+    addrs: &[String],
+    mode: Mode,
+    home_relay: Option<&RelayUrl>,
+    invite_relay: &RelayUrl,
+) -> Result<EndpointAddr, String> {
+    let official = official_relay_urls();
     let mut addr = EndpointAddr::new(host);
     for a in addrs {
         if let Ok(ip) = a.parse::<SocketAddr>() {
             addr = addr.with_ip_addr(ip);
         } else if let Ok(url) = a.parse::<RelayUrl>() {
-            if Some(&url) != relay && url != RELAY.parse::<RelayUrl>().expect("our relay URL parses") {
+            let allowed = Some(&url) == home_relay || &url == invite_relay || official.iter().any(|u| u == &url);
+            if !allowed {
                 return Err("the address names a relay that isn't ours".into());
             }
         } else {
             return Err(format!("{a:?} isn't an address"));
         }
     }
-    if let (Mode::Automatic, Some(url)) = (mode, relay) {
-        addr = addr.with_relay_url(url.clone());
+    if mode == Mode::Automatic && home_relay.is_some() {
+        addr = addr.with_relay_url(invite_relay.clone());
+    }
+    if addr.addrs.is_empty() {
+        return Err("no address to try; Direct only needs the machine's IP and UDP port".into());
+    }
+    Ok(addr)
+}
+
+/// The address to dial: the given IPs, plus the machine's relay in Automatic.
+/// A relay hint inside `addrs` is only accepted if it is official, the bridge's
+/// home relay, or the machine's saved `host_relay`, and all relays are dropped
+/// in Direct only.
+fn target(
+    host: PublicKey,
+    addrs: &[String],
+    mode: Mode,
+    home_relay: Option<&RelayUrl>,
+    host_relay: Option<&RelayUrl>,
+) -> Result<EndpointAddr, String> {
+    let official = official_relay_urls();
+    let mut addr = EndpointAddr::new(host);
+    let mut hinted_relays: Vec<RelayUrl> = Vec::new();
+    for a in addrs {
+        if let Ok(ip) = a.parse::<SocketAddr>() {
+            addr = addr.with_ip_addr(ip);
+        } else if let Ok(url) = a.parse::<RelayUrl>() {
+            let allowed = Some(&url) == home_relay
+                || Some(&url) == host_relay
+                || official.iter().any(|u| u == &url);
+            if !allowed {
+                return Err("the address names a relay that isn't ours".into());
+            }
+            if !hinted_relays.contains(&url) {
+                hinted_relays.push(url);
+            }
+        } else {
+            return Err(format!("{a:?} isn't an address"));
+        }
+    }
+    if mode == Mode::Automatic {
+        if let Some(explicit) = host_relay {
+            if home_relay.is_some() {
+                addr = addr.with_relay_url(explicit.clone());
+                let legacy: RelayUrl = LEGACY_RELAY.parse().expect("legacy relay URL parses");
+                // A host previously paired on apex-terminal.xyz may have upgraded
+                // to connect.apexdeck.ai without re-pairing: try both official
+                // relays so it reconnects seamlessly and updates from Welcome.relay.
+                if explicit == &legacy {
+                    if let Some(home) = home_relay {
+                        if home != explicit {
+                            addr = addr.with_relay_url(home.clone());
+                        }
+                    }
+                }
+            }
+        } else if let Some(home) = home_relay {
+            for hinted in hinted_relays {
+                addr = addr.with_relay_url(hinted);
+            }
+            addr = addr.with_relay_url(home.clone());
+            // Saved pre-v1.2.0 machines have no stored relay: race both built-in
+            // official relays so phones reach both upgraded and older hosts.
+            let default_relay: RelayUrl = RELAY.parse().expect("our relay URL parses");
+            if home == &default_relay {
+                let legacy: RelayUrl = LEGACY_RELAY.parse().expect("legacy relay URL parses");
+                addr = addr.with_relay_url(legacy);
+            }
+        }
     }
     if addr.addrs.is_empty() {
         return Err("no address to try; Direct only needs the machine's IP and UDP port".into());
@@ -644,7 +759,7 @@ async fn pair(inner: Arc<Inner>, slot: Arc<Slot>, endpoint: Endpoint, addr: Endp
         &inner,
         json!({
             "type": "pairDone", "handle": slot.handle,
-            "hostEndpointId": host_hex, "addrs": invite.0.addrs, "name": invite.0.name,
+            "hostEndpointId": host_hex, "relay": invite.0.relay, "addrs": invite.0.addrs, "name": invite.0.name,
             "hostId": ok.get("host_id"), "hostName": ok.get("host_name"),
             "tier": ok.get("tier"), "threads": ok.get("threads"),
         }),
@@ -788,7 +903,8 @@ pub unsafe extern "C" fn apex_remote_call(input: *const std::ffi::c_char) -> *mu
         match v.get("op").and_then(Value::as_str).unwrap_or("") {
             "connect" => {
                 let addrs: Vec<String> = v.get("addrs").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-                bridge.connect(s("hostEndpointId")?, &addrs).map(|h| json!({ "handle": h }))
+                let relay = v.get("relay").and_then(Value::as_str);
+                bridge.connect_with_relay(s("hostEndpointId")?, &addrs, relay).map(|h| json!({ "handle": h }))
             }
             "send" => bridge.send(h()?, s("line")?.to_string()).map(|_| json!({})),
             "close" | "pairCancel" => {
@@ -797,7 +913,8 @@ pub unsafe extern "C" fn apex_remote_call(input: *const std::ffi::c_char) -> *mu
             }
             "pair" => {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                bridge.pair(s("link")?, v.get("label").and_then(Value::as_str).unwrap_or("iPhone"), now).map(|h| json!({ "handle": h }))
+                let allow_custom_relay = v.get("allowCustomRelay").and_then(Value::as_bool).unwrap_or(false);
+                bridge.pair_with_options(s("link")?, v.get("label").and_then(Value::as_str).unwrap_or("iPhone"), now, allow_custom_relay).map(|h| json!({ "handle": h }))
             }
             other => Err(format!("unknown operation {other:?}")),
         }

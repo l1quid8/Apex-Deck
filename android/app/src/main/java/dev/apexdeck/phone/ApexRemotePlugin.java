@@ -220,6 +220,8 @@ public class ApexRemotePlugin extends Plugin implements ApexRemoteNative.Listene
         JSONObject input = new JSONObject();
         try {
             input.put("op", "connect").put("hostEndpointId", host).put("addrs", addrs);
+            String relay = call.getString("relay");
+            if (relay != null) input.put("relay", relay);
         } catch (Exception e) {
             call.reject(message(e));
             return;
@@ -266,6 +268,9 @@ public class ApexRemotePlugin extends Plugin implements ApexRemoteNative.Listene
             input.put("op", "pair").put("link", link);
             String label = call.getString("label");
             if (label != null) input.put("label", label);
+            if (Boolean.TRUE.equals(call.getBoolean("allowCustomRelay", false))) {
+                input.put("allowCustomRelay", true);
+            }
         } catch (Exception e) {
             call.reject(message(e));
             return;

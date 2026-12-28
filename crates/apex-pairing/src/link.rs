@@ -1,7 +1,121 @@
+use std::net::{Ipv4Addr, Ipv6Addr};
+
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use serde::{Deserialize, Serialize};
 
-pub const RELAY: &str = "https://apex-terminal.xyz/";
+/// The default relay for new pairings and hosts.
+pub const RELAY: &str = "https://connect.apexdeck.ai/";
+/// The previous official relay, kept accepted so existing hosts and paired
+/// devices continue working across upgrades.
+pub const LEGACY_RELAY: &str = "https://apex-terminal.xyz/";
+/// Built-in official relays trusted without extra confirmation.
+pub const OFFICIAL_RELAYS: &[&str] = &[RELAY, LEGACY_RELAY];
+
+fn bad_ipv4(v4: Ipv4Addr) -> bool {
+    v4.is_unspecified() || v4.is_loopback() || v4.is_link_local() || v4.is_broadcast() || v4.is_multicast()
+}
+
+fn bad_ipv6(v6: Ipv6Addr) -> bool {
+    v6.is_unspecified()
+        || v6.is_loopback()
+        || v6.is_multicast()
+        || v6.is_unicast_link_local()
+        || v6.to_ipv4_mapped().is_some_and(bad_ipv4)
+}
+
+fn parse_port(text: &str) -> Option<u16> {
+    if text.is_empty() || text.starts_with('0') || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u16>().ok().filter(|p| *p != 0)
+}
+
+/// Validate and canonicalize a relay server URL (`https://<host>[:port]/`).
+/// Rejects non-HTTPS schemes, credentials, paths, query/fragment components,
+/// loopback/link-local/unspecified addresses, and single-label hostnames.
+pub fn normalize_relay_url(input: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    let refuse = || format!("{trimmed:?} is not a valid relay URL; use https://host or https://host:port");
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.contains(['@', '?', '#', '\\'])
+    {
+        return Err(refuse());
+    }
+    let (scheme, after_scheme) = trimmed.split_once("://").ok_or_else(refuse)?;
+    if !scheme.eq_ignore_ascii_case("https") || after_scheme.is_empty() {
+        return Err(refuse());
+    }
+    let (authority, path) = match after_scheme.split_once('/') {
+        Some((auth, rest)) => (auth, rest),
+        None => (after_scheme, ""),
+    };
+    if authority.is_empty() || !path.is_empty() {
+        return Err(refuse());
+    }
+    let (canonical_host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (addr_str, after_bracket) = rest.split_once(']').ok_or_else(refuse)?;
+        let v6: Ipv6Addr = addr_str.parse().map_err(|_| refuse())?;
+        if bad_ipv6(v6) {
+            return Err(refuse());
+        }
+        let port = if after_bracket.is_empty() {
+            None
+        } else if let Some(p) = after_bracket.strip_prefix(':') {
+            Some(parse_port(p).ok_or_else(refuse)?)
+        } else {
+            return Err(refuse());
+        };
+        (format!("[{v6}]"), port)
+    } else {
+        let (host_raw, port) = match authority.rsplit_once(':') {
+            Some((h, p)) => {
+                if h.contains(':') {
+                    return Err(refuse());
+                }
+                (h, Some(parse_port(p).ok_or_else(refuse)?))
+            }
+            None => (authority, None),
+        };
+        if let Ok(v4) = host_raw.parse::<Ipv4Addr>() {
+            if bad_ipv4(v4) {
+                return Err(refuse());
+            }
+            (v4.to_string(), port)
+        } else {
+            let host = host_raw.strip_suffix('.').unwrap_or(host_raw).to_ascii_lowercase();
+            let label_ok = |l: &str| {
+                !l.is_empty()
+                    && l.len() <= 63
+                    && !l.starts_with('-')
+                    && !l.ends_with('-')
+                    && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            };
+            let labels: Vec<&str> = host.split('.').collect();
+            let last_is_number = labels.last().is_some_and(|l| l.bytes().all(|b| b.is_ascii_digit()));
+            if host.is_empty()
+                || host.len() > 253
+                || labels.len() < 2
+                || host == "localhost"
+                || host.ends_with(".localhost")
+                || !labels.iter().all(|l| label_ok(l))
+                || last_is_number
+            {
+                return Err(refuse());
+            }
+            (host, port)
+        }
+    };
+    Ok(match port {
+        Some(p) if p != 443 => format!("https://{canonical_host}:{p}/"),
+        _ => format!("https://{canonical_host}/"),
+    })
+}
+
+/// Whether `url` normalizes to one of Apex Deck's built-in official relays.
+pub fn is_official_relay(url: &str) -> bool {
+    normalize_relay_url(url).is_ok_and(|canonical| OFFICIAL_RELAYS.contains(&canonical.as_str()))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invite {
@@ -78,6 +192,16 @@ impl Invite {
     }
 
     pub fn parse_link(link: &str, now_s: u64) -> Result<Invite, String> {
+        Self::parse_link_with_policy(link, now_s, false)
+    }
+
+    /// Parse a pairing link, also permitting a validated custom self-hosted
+    /// `https://` relay URL (call only after explicit user confirmation).
+    pub fn parse_link_allowing_custom_relay(link: &str, now_s: u64) -> Result<Invite, String> {
+        Self::parse_link_with_policy(link, now_s, true)
+    }
+
+    fn parse_link_with_policy(link: &str, now_s: u64, allow_custom_relay: bool) -> Result<Invite, String> {
         let trimmed = link.trim();
         let p = PREFIXES
             .iter()
@@ -88,7 +212,8 @@ impl Invite {
         if w.v != 1 {
             return Err(format!("unsupported pairing link version {}", w.v));
         }
-        if w.relay != RELAY {
+        let relay = normalize_relay_url(&w.relay).map_err(|_| "pairing link names an unknown relay".to_string())?;
+        if !allow_custom_relay && !OFFICIAL_RELAYS.contains(&relay.as_str()) {
             return Err("pairing link names an unknown relay".into());
         }
         if now_s > w.exp.saturating_add(SKEW_S) {
@@ -98,7 +223,7 @@ impl Invite {
             v: w.v,
             host: unhex32(&w.host)?,
             name: w.name,
-            relay: w.relay,
+            relay,
             addrs: w.addrs,
             inv: unb64("inv", &w.inv)?,
             secret: unb64("secret", &w.secret)?,
@@ -164,6 +289,54 @@ mod tests {
     fn rejects_other_relay() {
         let l = json_with(|v| v["relay"] = "https://evil.example/".into());
         assert!(Invite::parse_link(&l, 0).is_err());
+    }
+
+    #[test]
+    fn accepts_both_official_relays_and_opt_in_custom_relay() {
+        assert_eq!(RELAY, "https://connect.apexdeck.ai/");
+        assert_eq!(LEGACY_RELAY, "https://apex-terminal.xyz/");
+        assert!(is_official_relay(RELAY));
+        assert!(is_official_relay(LEGACY_RELAY));
+        assert!(is_official_relay("https://CONNECT.ApexDeck.AI:443"));
+        assert!(!is_official_relay("https://relay.selfhosted.example/"));
+
+        let legacy = json_with(|v| v["relay"] = LEGACY_RELAY.into());
+        assert_eq!(Invite::parse_link(&legacy, 0).unwrap().relay, LEGACY_RELAY);
+
+        let custom = json_with(|v| v["relay"] = "https://Relay.SelfHosted.Example:8443".into());
+        assert!(Invite::parse_link(&custom, 0).is_err());
+        assert_eq!(
+            Invite::parse_link_allowing_custom_relay(&custom, 0).unwrap().relay,
+            "https://relay.selfhosted.example:8443/"
+        );
+
+        for bad in [
+            "http://relay.example.com/",
+            "https://localhost/",
+            "https://a.localhost/",
+            "https://127.0.0.1/",
+            "https://169.254.169.254/",
+            "https://0.0.0.0/",
+            "https://[::1]/",
+            "https://[::ffff:127.0.0.1]/",
+            "https://[fe80::1]/",
+            "https://relay.example.com/path",
+            "https://user@relay.example.com/",
+            "https://relay.example.com/?q=1",
+            "https://relay.example.com/#frag",
+            "https://relay.example.com:0/",
+            "https://relay.example.com:0443/",
+            "https://foobar/",
+            "https://0x7f000001/",
+            "https://2130706433/",
+            "https://0177.0.0.1/",
+        ] {
+            assert!(normalize_relay_url(bad).is_err(), "{bad:?} should be rejected");
+            let l = json_with(|v| v["relay"] = bad.into());
+            assert!(Invite::parse_link_allowing_custom_relay(&l, 0).is_err(), "{bad:?} should be rejected even with custom relay enabled");
+        }
+        assert_eq!(normalize_relay_url(" https://203.0.113.10:8443 ").unwrap(), "https://203.0.113.10:8443/");
+        assert_eq!(normalize_relay_url("https://[2001:db8::1]:443/").unwrap(), "https://[2001:db8::1]/");
     }
 
     #[test]

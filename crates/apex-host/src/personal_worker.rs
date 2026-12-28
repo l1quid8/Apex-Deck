@@ -3460,7 +3460,7 @@ pub(crate) fn bounded_file_read(a: &PersonalAssistant, op: &OperationSpec) -> bo
 pub(crate) mod machine;
 pub(crate) mod notify;
 mod process;
-mod push;
+pub mod push;
 pub(crate) mod rooms;
 
 #[cfg(test)]

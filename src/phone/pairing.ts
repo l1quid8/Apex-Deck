@@ -3,10 +3,11 @@
 // from dialing to the machine's Approve or Deny.
 
 import { addMachine, isPaired, withHints, type Machine, type MachineKind, type PairedMachine } from "../phoneRules.ts";
+import { isOfficialRelay, LEGACY_RELAY, normalizeRelayUrl, OFFICIAL_RELAYS, RELAY } from "../../shared/relayUrl.mjs";
 import { CLOSE, type RemotePlugin } from "./remotePlugin.ts";
 
-/** Our relay. A link naming any other is refused (crates/apex-pairing/src/link.rs). */
-export const RELAY = "https://apex-terminal.xyz/";
+/** Built-in official relays (crates/apex-pairing/src/link.rs). */
+export { isOfficialRelay, LEGACY_RELAY, normalizeRelayUrl, OFFICIAL_RELAYS, RELAY };
 const PREFIXES = ["apexdeck://pair?p=", "apexdeck-nightly://pair?p="] as const;
 /** Clock skew allowed past a link's expiry, as on the native side. */
 const SKEW_S = 120;
@@ -17,6 +18,10 @@ export interface PairingPreview {
   name: string;
   /** Its endpoint ID, 64 hex characters. */
   host: string;
+  /** Canonical relay URL carried by the link. */
+  relay: string;
+  /** True when `relay` is a self-hosted relay outside Apex Deck's official relays. */
+  customRelay: boolean;
   addrs: string[];
   /** Seconds since 1970 when the code stops working. */
   exp: number;
@@ -39,7 +44,7 @@ function base64url(text: string): string {
  * Read a pairing link from the camera or from paste; both come here. Throws
  * a sentence for the person when it isn't one of ours or has expired.
  */
-export function parsePairingLink(text: string, nowS = Date.now() / 1000): PairingPreview {
+export function parsePairingLink(text: string, nowS = Date.now() / 1000, options?: { allowCustomRelay?: boolean }): PairingPreview {
   const trimmed = invitationLink(text);
   const prefix = PREFIXES.find((candidate) => trimmed.startsWith(candidate));
   if (!prefix) throw new Error(NOT_OURS);
@@ -49,13 +54,17 @@ export function parsePairingLink(text: string, nowS = Date.now() / 1000): Pairin
   } catch {
     throw new Error(NOT_OURS);
   }
-  if (!wire || typeof wire !== "object" || wire.v !== 1 || wire.relay !== RELAY) throw new Error(NOT_OURS);
+  if (!wire || typeof wire !== "object" || wire.v !== 1) throw new Error(NOT_OURS);
+  const relay = normalizeRelayUrl(wire.relay);
+  if (!relay) throw new Error(NOT_OURS);
+  const official = isOfficialRelay(relay);
+  if (!official && !options?.allowCustomRelay) throw new Error(NOT_OURS);
   const { name, host, addrs, exp, inv, secret, os } = wire;
   if (typeof host !== "string" || !/^[0-9a-f]{64}$/.test(host)) throw new Error(NOT_OURS);
   if (typeof name !== "string" || typeof exp !== "number" || typeof inv !== "string" || typeof secret !== "string") throw new Error(NOT_OURS);
   if (!Array.isArray(addrs) || !addrs.every((addr) => typeof addr === "string")) throw new Error(NOT_OURS);
   if (nowS > exp + SKEW_S) throw new Error("This code has expired. Press Pair phone on the machine for a new one.");
-  return { name, host, addrs, exp, os: typeof os === "string" ? os : "" };
+  return { name, host, relay, customRelay: !official, addrs, exp, os: typeof os === "string" ? os : "" };
 }
 
 /** What the machine sent once you pressed Approve on it. */
@@ -63,6 +72,7 @@ export interface Paired {
   hostEndpointId: string;
   addrs: string[];
   name: string;
+  relay?: string;
 }
 
 export type PairState =
@@ -96,7 +106,13 @@ export function pairingDeviceLabel(platform: string = "ios"): string {
  * "failed" it hears nothing more. `cancel` stops the attempt at any point,
  * including before the native call has answered.
  */
-export function startPairing(plugin: RemotePlugin, link: string, label: string, onState: (state: PairState) => void): { cancel(): void } {
+export function startPairing(
+  plugin: RemotePlugin,
+  link: string,
+  label: string,
+  onState: (state: PairState) => void,
+  options?: { allowCustomRelay?: boolean },
+): { cancel(): void } {
   let over = false;
   let cancelled = false;
   let handle: number | null = null;
@@ -109,7 +125,10 @@ export function startPairing(plugin: RemotePlugin, link: string, label: string, 
     onState(state);
   };
   onState({ kind: "dialing" });
-  plugin.pair(invitationLink(link), label).then((h) => {
+  const call = options?.allowCustomRelay
+    ? plugin.pair(invitationLink(link), label, { allowCustomRelay: true })
+    : plugin.pair(invitationLink(link), label);
+  call.then((h) => {
     handle = h;
     if (cancelled) {
       void plugin.pairCancel(h).catch(() => {});
@@ -119,7 +138,8 @@ export function startPairing(plugin: RemotePlugin, link: string, label: string, 
       if (over) return;
       if (event.type === "pairCode") onState({ kind: "code", code: event.code, hostName: event.hostName });
       else if (event.type === "pairDone") {
-        done = { hostEndpointId: event.hostEndpointId, addrs: event.addrs, name: event.hostName || event.name };
+        const relay = typeof event.relay === "string" ? normalizeRelayUrl(event.relay) ?? undefined : undefined;
+        done = { hostEndpointId: event.hostEndpointId, addrs: event.addrs, name: event.hostName || event.name, ...(relay ? { relay } : {}) };
       } else if (event.type === "closed") {
         // The machine closes with BYE after its ok; any other close means it didn't finish.
         finish(done ? { kind: "done", paired: done } : { kind: "failed", message: pairFailure(event.code, event.reason) });
@@ -177,7 +197,7 @@ export function identityFor(list: Machine[], preview: Pick<PairingPreview, "name
  */
 export function withPairedMachine(list: Machine[], made: PairedMachine): Machine[] {
   const same = list.findIndex((machine) => isPaired(machine) && machine.hostEndpointId === made.hostEndpointId);
-  if (same >= 0) return list.map((machine, at) => (at === same ? { ...withHints(machine as PairedMachine, made.addrs), pairedAt: made.pairedAt, ...(made.setup ? { setup: made.setup } : {}) } : machine));
+  if (same >= 0) return list.map((machine, at) => (at === same ? { ...withHints(machine as PairedMachine, made.addrs, made.relay), pairedAt: made.pairedAt, ...(made.setup ? { setup: made.setup } : {}) } : machine));
   const id = made.id.trim();
   const stale = list.findIndex((machine) => (made.kind === "mac" ? machine.kind === "mac" : !isPaired(machine) && machine.id === id));
   if (stale < 0) return addMachine(list, made);

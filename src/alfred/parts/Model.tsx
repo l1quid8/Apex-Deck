@@ -1,6 +1,6 @@
 // Which model the assistant uses, and how hard it thinks.
 import { useEffect, useState } from "react";
-import { assistantProviderProfile, assistantRuntimeModels, foundProvider, loadAssistantRuntimeProviders } from "../../assistantRuntime.ts";
+import { assistantProviderProfile, assistantRuntimeModels, loadAssistantRuntimeProviders } from "../../assistantRuntime.ts";
 import type { Backend } from "../../backend.ts";
 import type { ModelChoice, ParticipantConfig } from "../../types.ts";
 import { Row, Select } from "../kit.tsx";
@@ -64,8 +64,7 @@ async function discover(backend: Backend, saved: ParticipantConfig | null): Prom
   // A paired device asks for an API's models by id, and the saved agent's id is the one sure to match.
   const ask = (key: string, profile: ParticipantConfig) => profile.backend.kind === "open_ai_compatible" ? found.find((row) => providerKey(row) === key) ?? profile : profile;
   const rows = await Promise.all([...all].map(([key, profile]) => assistantRuntimeModels(backend, ask(key, profile)).then((models) => ({ key, profile, models, why: "" }), (cause) => ({ key, profile, models: null, why: whyNot(cause) }))));
-  // Ollama is only a guess until it answers, so one that isn't running is no problem to report.
-  const lists: Lists = { offers: rows.flatMap(({ key, profile, models }) => models ? [{ key, profile, models }] : []), failed: rows.filter((row) => !row.models).map((row) => row.key), problems: rows.filter((row) => !row.models && !(foundProvider(row.profile) && address(row.profile.backend) === "localhost")).map(({ key, profile, why }) => ({ key, group: groupName(profile.backend), why })) };
+  const lists: Lists = { offers: rows.flatMap(({ key, profile, models }) => models ? [{ key, profile, models }] : []), failed: rows.filter((row) => !row.models).map((row) => row.key), problems: rows.filter((row) => !row.models).map(({ key, profile, why }) => ({ key, group: groupName(profile.backend), why })) };
   cache.set(backend, lists);
   return lists;
 }

@@ -3,6 +3,10 @@
   "ApexScanner": { "ios": "ApexScannerPlugin.swift", "methods": ["scan"] },
   "ApexSsh": { "ios": "ApexSshPlugin.swift", "methods": ["connect", "exec", "open", "write", "closeStream", "disconnect", "saveSignIn", "readSignIn", "forgetSignIn"] },
   "ApexAppInfo": { "ios": "SceneDelegate.swift", "methods": ["getInfo"] },
+  "ApexPushGateway": {
+    "ios": "SceneDelegate.swift", "methods": ["registerPushGateway"],
+    "exception": { "owner": "Push and voice availability", "target": "13", "reason": "APNs push gateway registration is iOS-only", "fallback": "Skip APNs push gateway registration on Android" }
+  },
   "ApexLock": {
     "ios": "AppLock.swift", "methods": ["status", "setEnabled", "unlock"],
     "exception": { "owner": "Identity and SSH", "target": "09", "reason": "No native privacy cover", "fallback": "Hide the lock switch" }

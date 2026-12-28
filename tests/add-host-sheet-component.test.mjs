@@ -17,7 +17,7 @@ test('desktop Add host connects in one action after trust, cancels stale work an
       mount(edit=false){if(edit==='paired')host.transport='paired';root.render(React.createElement(ConnectionDialog,{key:Math.random(),mode:edit?{kind:'edit',hostId:'one'}:{kind:'add'},hosts:[host],api,onClose:()=>{f.closed++;root.render(null)},onSaved:list=>{f.saved.push(list);root.render(null)}}))}};
     const host={id:'one',name:'Existing',remote:true,ssh:'old-box',command:'apex-daemon',port:2222,sshOs:'Windows',daemonHostId:'one-daemon'};
     const api={list:async()=>[host],add:async()=>{throw Error('legacy add must not run')},check:async fields=>{f.calls.push(['editCheck',fields]);return {daemonHostId:'one-daemon',version:'0.9.20'}},update:async(id,fields)=>{f.calls.push(['update',fields]);return {ok:true,hosts:[host]}},
-      setup:{pairStart:async link=>{f.calls.push(['pairStart',link]);f.pairState={kind:'code',code:'482916',hostName:'Studio Mac'}},pairStatus:async()=>f.pairState,pairCancel:async()=>{f.calls.push(['pairCancel'])},cancel:async()=>{f.calls.push(['cancel'])},check:async fields=>{f.calls.push(['check',fields]);if(f.scenario==='error')throw Error('Permission denied (publickey).');if(f.scenario==='known')return {kind:'ready',ticket:'t2',name:'box',os:'Windows'};if(f.scenario==='checking')return new Promise(resolve=>{f.checked=resolve});return {kind:'trust',ticket:'t1',fingerprint:'SHA256:real-test-fingerprint',algorithm:'ED25519'}},
+      setup:{pairStart:async (link,options)=>{f.calls.push(['pairStart',link,options??null]);f.pairState={kind:'code',code:'482916',hostName:'Studio Mac'}},pairStatus:async()=>f.pairState,pairCancel:async()=>{f.calls.push(['pairCancel'])},cancel:async()=>{f.calls.push(['cancel'])},check:async fields=>{f.calls.push(['check',fields]);if(f.scenario==='error')throw Error('Permission denied (publickey).');if(f.scenario==='known')return {kind:'ready',ticket:'t2',name:'box',os:'Windows'};if(f.scenario==='checking')return new Promise(resolve=>{f.checked=resolve});return {kind:'trust',ticket:'t1',fingerprint:'SHA256:real-test-fingerprint',algorithm:'ED25519'}},
       trust:async ticket=>{f.calls.push(['trust',ticket]);return {kind:f.scenario==='ready'?'ready':'install',ticket:'t1',name:'box',os:'Linux'}},
       finish:async ticket=>{f.calls.push(['finish',ticket]);if(f.scenario==='slow')return new Promise(resolve=>{f.finish=resolve});if(f.scenario==='install-error')throw Error('Verified download unavailable. Install Deck on the host.');return [{id:'new',name:'box'}]}}};
     window.ready=true;
@@ -96,6 +96,22 @@ test('desktop Add host connects in one action after trust, cancels stale work an
         assert.ok(await run(()=>window.fixture.calls.filter(c=>c[0]==='pairCancel').length>0));
         await run(()=>{window.fixture.pairState={kind:'done',hosts:[{id:'late'}]}});
         await new Promise(r=>setTimeout(r,500));assert.equal(await run(()=>window.fixture.saved.length),4);
+        await click('Cancel');
+        // Custom self-hosted relay links require explicit confirmation before calling pairStart.
+        const customWire = Buffer.from(JSON.stringify({ v: 1, host: 'ab'.repeat(32), name: 'Home Lab', relay: 'https://relay.selfhosted.example:8443/', addrs: [], inv: 'BwcHBwcHBwcHBwcHBwcHBw', secret: 'CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk', exp: Math.floor(Date.now() / 1000) + 300 })).toString('base64url');
+        const customLink = 'apexdeck://pair?p=' + customWire;
+        await run(()=>window.fixture.mount());await wait(()=>document.querySelector('.conn-route'));
+        await click('QR code / pairing link →Deck already running there? Pair from its invitation.');await wait(()=>document.querySelector('input'));
+        const beforeCustom = await run(()=>window.fixture.calls.filter(c=>c[0]==='pairStart').length);
+        await win.webContents.executeJavaScript('(()=>{const input=document.querySelector("input");Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(input,'+JSON.stringify(customLink)+');input.dispatchEvent(new Event("input",{bubbles:true}));})()');
+        await click('Pair host');
+        await wait(()=>document.body.innerText.includes('Custom relay server'));
+        assert.equal(await run(()=>window.fixture.calls.filter(c=>c[0]==='pairStart').length), beforeCustom, 'must not dial custom relay before confirmation');
+        await click('Use this relay');
+        await wait(()=>document.body.innerText.includes('482 916'));
+        const lastCall = await run(()=>window.fixture.calls.filter(c=>c[0]==='pairStart').at(-1));
+        assert.equal(lastCall[1], customLink);
+        assert.deepEqual(lastCall[2], { allowCustomRelay: true });
         await click('Cancel');
         await run(()=>window.fixture.mount('paired'));await wait(()=>document.body.innerText.includes('Paired connection'));
         assert.equal(await run(()=>document.querySelectorAll('input').length),0);

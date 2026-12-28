@@ -404,11 +404,14 @@ pub enum Command {
         assistant_id: String,
         up_to: u64,
     },
+    PersonalPushInfo {},
     PersonalPushRegister {
         assistant_id: String,
         token: String,
         #[serde(default)]
         topic: Option<String>,
+        #[serde(default)]
+        receipt: Option<String>,
     },
     /// Sendblue (iMessage) as a second way to reach one assistant.
     PersonalSendblueStatus {
@@ -1910,6 +1913,7 @@ impl Command {
             | PersonalAvatarStatus { .. }
             | PersonalAvatarAsset { .. }
             | PersonalNoticesSeen { .. }
+            | PersonalPushInfo { .. }
             | PersonalPushRegister { .. }
             | PersonalMachineResult { .. }
             | PersonalMachineAllowed { .. }
@@ -2805,11 +2809,18 @@ impl Host {
                 assistant_id,
                 up_to,
             } => reply(self.personal_notices_seen(&assistant_id, up_to)?),
+            PersonalPushInfo {} => reply(self.personal_push_info()?),
             PersonalPushRegister {
                 assistant_id,
                 token,
                 topic,
-            } => reply(self.personal_push_register(&assistant_id, &token, topic.as_deref())?),
+                receipt,
+            } => reply(self.personal_push_register(
+                &assistant_id,
+                &token,
+                topic.as_deref(),
+                receipt.as_deref(),
+            )?),
             PersonalSendblueStatus { assistant_id } => {
                 reply(self.personal_sendblue_status(&assistant_id)?)
             }
@@ -4587,8 +4598,9 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 338);
+        assert_eq!(names.len(), 339);
         for name in [
+            "personal_push_info",
             "alfred_selection",
             "deck_viewer_offer",
             "deck_viewer_desktop",

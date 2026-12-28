@@ -23,6 +23,10 @@ pub enum PairRequest {
     PairCancel { invitation: String },
     RemoteInfo {},
     RemoteAdvertise { addrs: Vec<String> },
+    RemoteRelay {
+        #[serde(default)]
+        relay: Option<String>,
+    },
     RemoteSet {
         enabled: bool,
         #[serde(default)]
@@ -59,6 +63,13 @@ pub async fn run(daemon: Arc<Daemon>, request: PairRequest) -> Result<Value, Ref
             let saved = tokio::task::spawn_blocking(move || remote_config::set_advertised(&data, &addrs)).await.map_err(|_| Refusal::new("saving the addresses failed unexpectedly", "io"))?;
             saved.map(|list| json!({ "advertise": list })).map_err(|why| Refusal::new(why, "io"))
         }
+        PairRequest::RemoteRelay { relay } => {
+            let normalized = match relay.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                None => None,
+                Some(raw) => Some(apex_pairing::normalize_relay_url(raw).map_err(|why| Refusal::new(why, "bad_relay"))?),
+            };
+            set_relay(&daemon, normalized).await
+        }
         #[cfg(feature = "remote")]
         other => pairing::run(daemon, other).await,
         #[cfg(not(feature = "remote"))]
@@ -76,8 +87,33 @@ async fn info(daemon: &Daemon) -> Value {
     }
     #[cfg(not(feature = "remote"))]
     {
-        json!({ "enabled": false, "endpoint_id": null, "port": remote_config::port(&daemon.data), "advertise": remote_config::advertised(&daemon.data) })
+        let mut value = json!({ "enabled": false, "endpoint_id": null, "port": remote_config::port(&daemon.data), "advertise": remote_config::advertised(&daemon.data) });
+        if let Some(custom) = remote_config::relay(&daemon.data) {
+            value["custom_relay"] = json!(custom);
+        }
+        value
     }
+}
+
+/// `remote_relay`. Saves or clears the custom self-hosted relay URL and
+/// applies it live when remote access is running.
+#[cfg(feature = "remote")]
+async fn set_relay(daemon: &Arc<Daemon>, relay: Option<String>) -> Result<Value, Refusal> {
+    daemon.remote.set_relay(daemon, relay).await.map_err(|why| Refusal::new(why, "io"))
+}
+
+#[cfg(not(feature = "remote"))]
+async fn set_relay(daemon: &Arc<Daemon>, relay: Option<String>) -> Result<Value, Refusal> {
+    let data = daemon.data.clone();
+    let saved = tokio::task::spawn_blocking(move || remote_config::set_relay(&data, relay.as_deref()))
+        .await
+        .map_err(|_| Refusal::new("saving the relay failed unexpectedly", "io"))?
+        .map_err(|why| Refusal::new(why, "io"))?;
+    let mut value = json!({ "enabled": false, "endpoint_id": null, "port": remote_config::port(&daemon.data), "advertise": remote_config::advertised(&daemon.data) });
+    if let Some(custom) = saved {
+        value["custom_relay"] = json!(custom);
+    }
+    Ok(value)
 }
 
 /// `remote_set`. An import is applied only when the daemon has no saved setting.
@@ -144,7 +180,7 @@ mod pairing {
                 let inv = id16("invitation", &invitation)?;
                 daemon.invites.cancel(&inv).map(|()| Value::Null).map_err(refused)
             }
-            PairRequest::RemoteInfo {} | PairRequest::RemoteAdvertise { .. } | PairRequest::RemoteSet { .. } => unreachable!("answered by super::run"),
+            PairRequest::RemoteInfo {} | PairRequest::RemoteAdvertise { .. } | PairRequest::RemoteRelay { .. } | PairRequest::RemoteSet { .. } => unreachable!("answered by super::run"),
         }
     }
 
@@ -172,14 +208,14 @@ mod pairing {
         let now = now_ms();
         // Held across `invites.start`, so an off cannot cancel this one out
         // from under the start, and the endpoint clone does not outlive the lock.
-        let made = daemon.remote.with_running(|endpoint| {
+        let made = daemon.remote.with_running_relay(|endpoint, relay| {
             let mut addrs: Vec<String> = endpoint.addr().ip_addrs().filter(|a| dialable(a.ip())).take(MAX_LAN_ADDRS).map(|a| a.to_string()).collect();
             for addr in &extra {
                 if !addrs.contains(addr) {
                     addrs.push(addr.clone());
                 }
             }
-            let host = HostInfo { host: *endpoint.id().as_bytes(), name: name.clone(), relay: crate::remote::RELAY.to_string(), addrs };
+            let host = HostInfo { host: *endpoint.id().as_bytes(), name: name.clone(), relay: relay.to_string(), addrs };
             let invite = daemon.invites.start(host, now);
             let link = invite.to_link_with_scheme(apex_provenance::channel::URL_SCHEME);
             json!({ "invitation": B64.encode(invite.inv), "link": link, "expires_at": now.saturating_add(LIFETIME_MS) })
@@ -227,20 +263,22 @@ mod tests {
 
     #[test]
     fn channel_pairing_link_uses_active_url_scheme_and_round_trips() {
-        let invite = crate::pairing::Invite {
-            v: 1,
-            host: [7; 32],
-            name: "Mac".into(),
-            relay: "https://apex-terminal.xyz/".into(),
-            addrs: vec!["127.0.0.1:41641".into()],
-            inv: [1; 16],
-            secret: [2; 32],
-            exp: 1_900_000_000,
-            os: "macos".into(),
-        };
-        let link = invite.to_link_with_scheme(apex_provenance::channel::URL_SCHEME);
-        let expected_prefix = format!("{}://pair?p=", apex_provenance::channel::URL_SCHEME);
-        assert!(link.starts_with(&expected_prefix), "{link}");
-        assert_eq!(crate::pairing::Invite::parse_link(&link, 1_800_000_000).unwrap(), invite);
+        for relay in [apex_pairing::RELAY, apex_pairing::LEGACY_RELAY] {
+            let invite = apex_pairing::Invite {
+                v: 1,
+                host: [7; 32],
+                name: "Mac".into(),
+                relay: relay.into(),
+                addrs: vec!["127.0.0.1:41641".into()],
+                inv: [1; 16],
+                secret: [2; 32],
+                exp: 1_900_000_000,
+                os: "macos".into(),
+            };
+            let link = invite.to_link_with_scheme(apex_provenance::channel::URL_SCHEME);
+            let expected_prefix = format!("{}://pair?p=", apex_provenance::channel::URL_SCHEME);
+            assert!(link.starts_with(&expected_prefix), "{link}");
+            assert_eq!(apex_pairing::Invite::parse_link(&link, 1_800_000_000).unwrap(), invite);
+        }
     }
 }

@@ -192,7 +192,7 @@ export function openIncomingLinks(
       return;
     }
     try {
-      parsePairingLink(url);
+      parsePairingLink(url, undefined, { allowCustomRelay: true });
     } catch (error) {
       hooks.invalid(error instanceof Error ? error.message : String(error));
       return;

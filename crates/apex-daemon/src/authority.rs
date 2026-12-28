@@ -33,7 +33,7 @@ pub fn command_needs(command: &Command) -> Need {
         | PersonalAvatarOptions { .. } | PersonalAvatarGenerate { .. } | PersonalAvatarStatus { .. } | PersonalAvatarCancel { .. } | PersonalAvatarAsset { .. } | PersonalList {} | PersonalChatReplyChecked { .. } | PersonalDecideChecked { .. } | PersonalCancelChecked { .. } | PersonalTransfer { .. } | PersonalGet { .. } | PersonalWorkerHealth { .. } | PersonalCreate { .. } | PersonalSend { .. } | PersonalSendChecked { .. } | PersonalReact { .. } | PersonalApprovalOptions { .. } | PersonalDecideAlways { .. } | PersonalDecide { .. } | PersonalCancel { .. } | PersonalTaskLifecycle { .. } | PersonalTodo { .. } | PersonalArchive { .. } | PersonalReplyCancel { .. } | PersonalPause { .. } | PersonalConversationNew { .. }
         | PersonalHandoffOptions { .. } | PersonalHandoffQuestion { .. } | PersonalHandoffSelect { .. } | PersonalHandoffControl { .. } | PersonalProjectDelegate { .. } | PersonalProjectDelegateUi { .. } | PersonalProjectProposeUi { .. } | PersonalScheduleCancel { .. } | PersonalWorkspaceConfigure { .. } | PersonalConfigure { .. } | PersonalPermissionSet { .. } | PersonalRuleAdd { .. } | PersonalRuleRemove { .. }
         | PersonalMemoryAdd { .. } | PersonalMemoryCorrect { .. } | PersonalMemoryForget { .. } | PersonalNoticesSeen { .. }
-        | PersonalPushRegister { .. } | PersonalSendblueStatus { .. } | PersonalSendblueConfigure { .. } | PersonalSendblueTest { .. } | PersonalSendblueDisconnect { .. }
+        | PersonalPushInfo { .. } | PersonalPushRegister { .. } | PersonalSendblueStatus { .. } | PersonalSendblueConfigure { .. } | PersonalSendblueTest { .. } | PersonalSendblueDisconnect { .. }
         | PersonalMachineCopy { .. } | PersonalMachineService { .. } | PersonalMachineLink { .. } | PersonalMachineUnlink { .. } | PersonalMachineClaim { .. }
         | PersonalProjectBridge { .. } | PersonalProjectRequest { .. }
         | PersonalMachineResult { .. } | PersonalMachineAllow { .. } | PersonalMachineAllowed {} | PersonalExecuteLocal { .. }
@@ -388,6 +388,7 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         PersonalMemoryCorrect { .. } => None,
         PersonalMemoryForget { .. } => None,
         PersonalNoticesSeen { .. } => None,
+        PersonalPushInfo { .. } => None,
         PersonalPushRegister { .. } => None,
         PersonalSendblueStatus { .. } => None,
         PersonalSendblueConfigure { .. } => None,
@@ -690,6 +691,7 @@ pub(crate) mod tests {
             ("project_memory_forget", true, json!({"assistant":{"hostId":"owner","assistantId":"asst-1"},"project":{"hostId":"owner","workspaceId":"w","cwd":"/p"},"id":"note-1","expectedVersion":1})),
             ("project_memory_stage", true, json!({"assistant":{"hostId":"owner","assistantId":"asst-1"},"project":{"hostId":"owner","workspaceId":"w","cwd":"/p"},"taskId":"task-1","attempt":1,"runId":"run-1","expectedTaskRevision":1,"text":"x","kind":"fact"})),
             ("project_memory_promote", true, json!({"assistant":{"hostId":"owner","assistantId":"asst-1"},"project":{"hostId":"owner","workspaceId":"w","cwd":"/p"},"taskId":"task-1","attempt":1,"runId":"run-1","expectedTaskRevision":1,"scratchId":"scratch-1","promotionId":"delivery-1"})),
+            ("personal_push_info", true, json!({})),
             ("personal_push_register", true, json!({ "assistantId": "asst-1", "token": "ab", "topic": "dev.apexdeck.phone.nightly" })),
             ("personal_project_bridge", true, json!({"assistantId":"a","expectedHostId":"vps","grantId":"test-project-grant","request":{"kind":"poll"}})),
             ("personal_project_request", true, json!({"assistantId":"a","expectedHostId":"vps","grantId":"test-project-grant","request":{"kind":"queue","eventId":"pe-1","messageId":"pm-1","mode":"readOnly"}})),

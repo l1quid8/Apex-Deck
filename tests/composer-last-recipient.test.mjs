@@ -28,5 +28,5 @@ test('deselecting the final recipient restores the single composer and Undo rest
     await frame();
     assert.equal(await run('window.multiDraft.current().on'),false);
     await until('!!document.querySelector(".composer-dock textarea")');
-  `,{width:1512,height:945,plugins:[probe]});
+  `,{width:1512,height:945,plugins:[probe],timeoutMs:50000}); // two launches must fit in 120 s, or a hung one is never retried
 });

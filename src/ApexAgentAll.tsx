@@ -13,6 +13,7 @@ import { AssistantWorkingTurn } from './phone/AssistantWorkingTurn';
 import { ArrowUp, PhoneHandset } from './phone/icons';
 import './phone/voice-call.css';
 import './phone/alfred-dot.css';
+import { HandoffPullRequestDecision } from './HandoffPullRequestDecision';
 import { observeDesignContext, captureDesignContext, type CapturedDesign } from './designContext';
 import { useComposerHistory } from "./useComposerHistory";
 import { LOCAL_HOST_REFERENCE } from "./hostFacts.ts";
@@ -87,12 +88,13 @@ function evidenceList(items: MonitorEvidence[], open?: (item: MonitorEvidence) =
   return <ul className="apex-agent-all-evidence">{items.map((item, index) => <li key={index}><button type="button" onClick={() => open?.(item)} disabled={!open}><strong>{item.label}</strong></button>{item.excerpt && <span> · “{item.excerpt}”</span>}</li>)}</ul>;
 }
 
-export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp, onClose, onHide, onCustomize, clearedAt = 0, onClear, fullScreen = false, onFullScreen, offlineWorkspaceIds = [], onOpenEvidence, onOverview, overviewEntries = [], tasks, taskNodes, filterWorkspaceId = null, onClearFilter, taskContext = null, onClearTaskContext, personal = null, localExchange: projectExchange, onSubmitPersonalDraft, personalLaneId = 'personal', onNavigatePanel, embedded = false, phone = false, phoneTab = false, phoneReply, phoneCovered = false, phoneVoiceBusy = false, assistantAvatar, alfredAvatarActions, phoneAssistantBackend, draftKey, onReact, saveAttachment, pickAttachmentFolder, pickFolderUnavailableReason, serversByLane = {}, serverStatusByLane = {}, onCommand, landingTexture, thinkingIndicator = DEFAULT_THINKING_INDICATOR, focusTask = null, onFocusHandled, voiceBackend, voiceSettings, onVoiceSettings, voiceHeader, phoneCall, onOpenBrowser, onVoiceFocus, delegatedTasks=[], onAlfredThread, onAlfredSettings }: {
+export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp, onClose, onHide, onCustomize, clearedAt = 0, onClear, fullScreen = false, onFullScreen, offlineWorkspaceIds = [], onOpenEvidence, onOverview, overviewEntries = [], tasks, taskNodes, filterWorkspaceId = null, onClearFilter, taskContext = null, onClearTaskContext, personal = null, localExchange: projectExchange, onSubmitPersonalDraft, personalLaneId = 'personal', onNavigatePanel, embedded = false, phone = false, phoneTab = false, phoneReply, phoneCovered = false, phoneVoiceBusy = false, assistantAvatar, alfredAvatarActions, phoneAssistantBackend, draftKey, onReact, saveAttachment, pickAttachmentFolder, pickFolderUnavailableReason, serversByLane = {}, serverStatusByLane = {}, onCommand, landingTexture, thinkingIndicator = DEFAULT_THINKING_INDICATOR, focusTask = null, onFocusHandled, voiceBackend, voiceSettings, onVoiceSettings, voiceHeader, phoneCall, onOpenBrowser, onVoiceFocus, delegatedTasks=[], decisionBackendForTask, onAlfredThread, onAlfredSettings }: {
   onAlfredThread?: (id: string) => void;
   onAlfredSettings?: () => void;
   /** The personal assistant on its durable host, shown as one more lane in this conversation. */
   delegatedTasks?: AssistantTask[];
   onVoiceFocus?: () => void;
+  decisionBackendForTask?: (task: AssistantTask) => Backend | null;
   voiceBackend?: Backend;
   voiceSettings?: VoiceSettings;
   onVoiceSettings?: (settings: VoiceSettings) => void;
@@ -995,6 +997,14 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
           {dayDivider(entryIndex, message.at)}
           {row}
         </div> : row;
+      })}
+      {assistant && personal?.handoffControl && !personal.offline && decisionBackendForTask && delegatedTasks.map(task => {
+        const owner = task.lineage?.assistant;
+        if (owner?.hostId !== assistant.hostId || owner.assistantId !== assistant.id || !task.executionThreadId) return null;
+        const backend = decisionBackendForTask(task);
+        return backend && <HandoffPullRequestDecision
+          key={JSON.stringify([owner.hostId, owner.assistantId, task.owner.hostId, task.owner.workspaceId, task.id, task.executionThreadId])}
+          task={task} backend={backend} phone={phone} />;
       })}
       {machineCopy.problem && <p role="status" className="assistant-chat-message assistant">{machineCopy.problem}</p>}
       {personal && localExchange && <>

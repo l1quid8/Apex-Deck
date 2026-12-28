@@ -62,6 +62,7 @@ import { retainedConversationMessages } from "../assistantConversation";
 import { assistantDisplayName } from "../assistantName";
 import { ApexAgentSources } from "../ApexAgentSources";
 import { ApexAgentAll } from "../ApexAgentAll";
+import { delegatedDecisionRow } from "../workspaceTasks";
 import "../apex-agent-dock.css";
 import { PhoneAssistantEditor, PhoneAssistantRoster, type EditorTarget } from "./PhoneAssistantRoster";
 import { PairedAlfred, UnavailableAlfred } from "../alfred/SharedAlfred";
@@ -70,7 +71,7 @@ import { isWorkAnswer } from "../alfred/chatWork.ts";
 import { usePhoneProjectChanges } from "./usePhoneProjectChanges.ts";
 import { usePersonalAssistants } from "../usePersonalAssistants.ts";
 import { formatAppBuildLine, formatDevServerLine } from "./buildSummary";
-import { collectPhoneTasks, phoneHandoffTasks, onAlfredThreadRoute, backReturnsToAlfred, type AlfredThreadRoute } from "./taskFeed.ts";
+import { collectPhoneTasks, phoneTaskBackend, phoneHandoffTasks, onAlfredThreadRoute, backReturnsToAlfred, type AlfredThreadRoute } from "./taskFeed.ts";
 import { currentAssistantRegistry, emptyAssistantRegistry, jobThreadProps, mergeAssistantPanes, reduceAssistantSnapshot, type AssistantRegistryState, type AssistantVisiblePane } from "../assistantRegistry";
 import { ReasoningSlider } from "../ReasoningSlider";
 import { SPEED_OPTIONS, speedHint } from "../speed";
@@ -624,18 +625,22 @@ export function PhoneApp() {
       let stopped = false;
       ready.then(() => {
         if (stopped) return;
+        let allowCustomRelay = false;
+        try {
+          allowCustomRelay = parsePairingLink(link, undefined, { allowCustomRelay: true }).customRelay;
+        } catch { /* native side still validates */ }
         attempt = startPairing(plugin, link, deviceLabel, (state) => {
           if (state.kind === "code") onCode(state.code).catch((error: Error) => { attempt?.cancel(); settle.reject(error); });
           else if (state.kind === "done") settle.resolve(state.paired);
           else if (state.kind === "failed") settle.reject(new Error(state.message));
-        });
+        }, allowCustomRelay ? { allowCustomRelay: true } : undefined);
       }, (error: Error) => settle.reject(error));
       return { done, cancel() { stopped = true; attempt?.cancel(); settle.reject(new Error("Setup was stopped.")); } };
     },
     save(paired, request, os) {
       setPairedEndpoint(paired.hostEndpointId);
       setMachines((list) => {
-        const made: PairedMachine = { ...identityFor(list, { name: request.label || paired.name, host: paired.hostEndpointId, os }), transport: "iroh", hostEndpointId: paired.hostEndpointId, addrs: paired.addrs, pairedAt: Date.now(), setup: { host: request.host, port: request.port, user: request.user, kept: request.keep, ...(request.channel ? { channel: request.channel } : {}) } };
+        const made: PairedMachine = { ...identityFor(list, { name: request.label || paired.name, host: paired.hostEndpointId, os }), transport: "iroh", hostEndpointId: paired.hostEndpointId, addrs: paired.addrs, ...(paired.relay ? { relay: paired.relay } : {}), pairedAt: Date.now(), setup: { host: request.host, port: request.port, user: request.user, kept: request.keep, ...(request.channel ? { channel: request.channel } : {}) } };
         try { return withPairedMachine(list, made); } catch (error) { setNotice(words(error)); return list; }
       });
     },
@@ -647,7 +652,7 @@ export function PhoneApp() {
   const machinesRef = useRef(machines);
   machinesRef.current = machines;
   const scanner = useMemo(() => qrScanner(), []);
-  const [pairing, setPairing] = useState<{ link: string; kind: MachineKind; id: string; name: string; attempt: number } | null>(null);
+  const [pairing, setPairing] = useState<{ link: string; kind: MachineKind; id: string; name: string; customRelay?: string; attempt: number } | null>(null);
   const pairingRef = useRef(pairing);
   pairingRef.current = pairing;
   const attemptSeq = useRef(0);
@@ -746,6 +751,8 @@ export function PhoneApp() {
   pendingRef.current = pending;
   const [pendingShares, setPendingShares] = useState<SharedNote[]>([]);
   const shared = pendingShares[0] ?? null;
+  // Null shows destinations. An empty string shows all projects before any search.
+  const [shareProjectQuery, setShareProjectQuery] = useState<string | null>(null);
   const [shareUndo, setShareUndo] = useState<SharedNote | null>(null);
   const shareUndoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const shareUndoRef = useRef<SharedNote | null>(null);
@@ -786,6 +793,7 @@ export function PhoneApp() {
     if (!restored) return;
     if (shareUndoTimer.current) { clearTimeout(shareUndoTimer.current); shareUndoTimer.current = null; }
     setShareUndo(null);
+    setShareProjectQuery(null);
     setPendingShares((list) => [restored, ...list.filter((item) => !restored.batchId || item.batchId !== restored.batchId)]);
   };
   // TL;DR mode is a per-thread switch, kept on the phone like the desktop keeps it per chat.
@@ -1029,7 +1037,7 @@ export function PhoneApp() {
       phoneShell({ machineName: machine.name, openExternal: (url) => window.open(url, "_blank", "noopener") }),
       (welcome) => {
         if (!isPaired(machine)) return;
-        setMachines((list) => list.map((item) => item.id === machine.id && isPaired(item) ? withHints(item, welcome.addrs) : item));
+        setMachines((list) => list.map((item) => item.id === machine.id && isPaired(item) ? withHints(item, welcome.addrs, welcome.relay) : item));
       },
     ));
     setHosts(opened);
@@ -1598,6 +1606,7 @@ export function PhoneApp() {
     seed={alfredLook?.seed ?? alfredFallback.seed} color={alfredLook?.color ?? alfredFallback.color} size="sm"
     assistant={personal.ref} image={alfredLook?.kind === "image" ? alfredLook.image : undefined} avatarApi={alfredAvatarApi}
   />;
+  const taskHosts = useCallback(() => hostsRef.current, []);
   const taskRows = collectPhoneTasks({ assistants: personalCollection.assistants, registry: assistantRegistry, projects: assistantProjects, hosts, problems: assistantRegistryErrors });
   const handoffTasks = phoneHandoffTasks(taskRows, visibleAssistantRegistry, personal?.assistant ? {hostId:personal.assistant.hostId,assistantId:personal.assistant.id} : null);
   const linkedWorkerHost = questionLink && personal?.assistant && !personal.offline && personalRef
@@ -2448,6 +2457,7 @@ export function PhoneApp() {
       if (id) {
         shareDrafts.place(note, { kind: "new", key: id, hostId: workspaceHost(workspace), workspaceId: workspace.id }, { workspaceId: workspace.id });
         intoBox(id, note);
+        setShareProjectQuery(null);
         setPendingShares((list) => list.filter((item) => item !== note));
       }
     });
@@ -4653,7 +4663,7 @@ export function PhoneApp() {
                 render: (button, disabled, header, banner) => <VoiceCall voice={phoneVoice} hostId={alfredHostRoute} roomId={alfredRoomId} who={alfredCallWho}
                   machine={alfredHost.machine.name} link={alfredHost.voice} canSetUp disabled={disabled} Sheet={Sheet} button={button} header={header} banner={banner} inHeaderBanner/>,
               } : undefined}
-              workspaces={workspaces} delegatedTasks={handoffTasks}
+              workspaces={workspaces} delegatedTasks={handoffTasks} decisionBackendForTask={task => { const row = delegatedDecisionRow(taskRows, task, personalRef); return row && phoneHost(row.routeHostId)?.supports("phone_thread_git_v1") ? phoneTaskBackend(row, taskHosts) : null; }}
               offlineWorkspaceIds={assistantProjects.filter(project => project.link?.status !== 'online' || !project.allowed || !!assistantRegistryErrors[project.workspace.id]).map(project => project.workspace.id)}
               monitors={[]} personal={personal}
               onSubmitPersonalDraft={!personal ? undefined : async (text, design) => {
@@ -5244,27 +5254,35 @@ export function PhoneApp() {
           </div>
         )}
         {shared && (() => {
-          const started = pending && draftVisible(draftFor(pending.id).text, draftFor(pending.id).files.length) ? workspaces.find((item) => item.id === pending.workspaceId) : undefined;
-          const place = started ?? pickerRows(workspaces, panes, "", (id) => linkOf(id)?.status !== "online").find((item) => !item.offline)?.workspace;
-          const gate = place
-            ? canStartOn(place)
-            : {
-                ok: false as const,
-                reason: machines.length === 0
-                  ? "Pair a machine first."
-                  : links.some((l) => l.status === "connecting")
-                    ? "Connecting to your machine…"
-                    : "Your machine is offline.",
-              };
+          // Keep Undo reachable while a different share is choosing its destination.
+          const undo = shareUndo && (
+            <div className="ph-share-undo" role="status">
+              <span>Shared note removed.</span>
+              <button type="button" onClick={undoDropShared}>Undo</button>
+            </div>
+          );
+          if (shareProjectQuery !== null) {
+            const draft = pending && draftFor(pending.id);
+            const draftProject = pending && draft && draftVisible(draft.text, draft.files.length) ? pending.workspaceId : "";
+            const rows = pickerRows(workspaces, panes, draftProject, (id) => linkOf(id)?.status !== "online");
+            const blockedReason = (workspace: Workspace) => canStartOn(workspace).reason
+              || (draftProject && workspace.id !== draftProject ? "Send or clear your current draft first." : "");
+            const draftRow = rows.find((row) => row.current);
+            return (
+              <Sheet key="share-project" title="New thread in…" onClose={() => setShareProjectQuery(null)}>
+                {undo}
+                {draftProject && <p className="ph-sheet-text">{draftRow && !blockedReason(draftRow.workspace)
+                  ? "Choose your current project to add this share to its unsent draft."
+                  : "Your draft’s project is unavailable. Close this picker to choose another destination."}</p>}
+                {rows.length > 0
+                  ? <ProjectSheet rows={rows} links={links} query={shareProjectQuery} machineIcon={machineIcon} onQuery={setShareProjectQuery} onPick={shareToNew} blockedReason={blockedReason} />
+                  : <p className="ph-sheet-text">{machines.length === 0 ? "Pair a machine first." : "No projects available."}</p>}
+              </Sheet>
+            );
+          }
           return (
-            <Sheet title="Send to" onClose={dropShared}>
-              {/* The one just dismissed: its Undo would otherwise be behind this sheet. */}
-              {shareUndo && (
-                <div className="ph-share-undo" role="status">
-                  <span>Shared note removed.</span>
-                  <button type="button" onClick={undoDropShared}>Undo</button>
-                </div>
-              )}
+            <Sheet key="share-destination" title="Send to" onClose={dropShared}>
+              {undo}
               <SharePicker
                 note={shared}
                 threads={panes.filter((pane) => pane.kind === "chat" && !pane.archived && linkOf(sessionHost(pane)) !== null)}
@@ -5273,10 +5291,6 @@ export function PhoneApp() {
                   avatar: alfredAvatar || <Avatar seed={alfredFallback.seed} color={alfredFallback.color} size="sm" />,
                   ready: Boolean(personal?.assistant && !personal.offline) && !tooLongForAssistant(shared.text),
                   detail: tooLongForAssistant(shared.text) ? `Too long for ${alfredName}. A thread can take it.` : !personal?.assistant ? "Looking for your assistant…" : personal.offline ? `${personal.hostName} is offline` : `Your assistant on ${personal.hostName}`,
-                }}
-                fresh={{
-                  ready: gate.ok,
-                  detail: !place || !gate.ok ? (gate.ok ? "" : gate.reason) : started ? `Adds to your unsent draft in ${place.name}` : `${place.name} on ${hostOf(place)?.name ?? ""}`,
                 }}
                 workspaceOf={(pane) => workspaces.find((item) => item.id === pane.workspaceId)}
                 hostOf={sessionHost}
@@ -5294,7 +5308,7 @@ export function PhoneApp() {
                 machineIcon={machineIcon}
                 now={Date.now()}
                 onAlfred={shareToAlfred}
-                onNew={() => place && shareToNew(place)}
+                onChooseProject={() => setShareProjectQuery("")}
                 onThread={shareToThread}
               />
             </Sheet>
@@ -5314,8 +5328,8 @@ export function PhoneApp() {
         {!pairing && pairedRoute && <PairedAlfred collection={personalCollection} routeId={pairedRoute} onOpen={openAlfred} onClose={() => setPairedEndpoint(null)} />}
         {pairing && plugin && (
           <Sheet title={`Pair ${pairing.name}`} onClose={() => endLink("cancelled")}>
-            <PairSheet key={pairing.attempt} plugin={plugin} link={pairing.link} label={deviceLabel} nameForEndpoint={endpoint => pairedMachineFor(endpoint)?.name} ready={ready} onFailed={() => settle("failed", false)} onClose={(why) => endLink(why === "failed" ? "failed" : "cancelled")} onPaired={(paired) => {
-              const made: PairedMachine = { id: pairing.id, name: pairing.name, kind: pairing.kind, transport: "iroh", hostEndpointId: paired.hostEndpointId, addrs: paired.addrs, pairedAt: Date.now() };
+            <PairSheet key={pairing.attempt} plugin={plugin} link={pairing.link} label={deviceLabel} customRelay={pairing.customRelay} nameForEndpoint={endpoint => pairedMachineFor(endpoint)?.name} ready={ready} onFailed={() => settle("failed", false)} onClose={(why) => endLink(why === "failed" ? "failed" : "cancelled")} onPaired={(paired) => {
+              const made: PairedMachine = { id: pairing.id, name: pairing.name, kind: pairing.kind, transport: "iroh", hostEndpointId: paired.hostEndpointId, addrs: paired.addrs, ...(paired.relay ? { relay: paired.relay } : {}), pairedAt: Date.now() };
               setMachines((list) => { try { return withPairedMachine(list, made); } catch (error) { setNotice(words(error)); return list; } });
               setPairedEndpoint(paired.hostEndpointId);
               settle("paired", false);
@@ -7346,7 +7360,7 @@ function ThreadView(props: {
   );
 }
 
-function ProjectSheet({ rows, links, query, machineIcon, onQuery, onPick }: { rows: PickerRow[]; links: LinkView[]; query: string; machineIcon(hostId: string, size?: number): ReactNode; onQuery(value: string): void; onPick(workspace: Workspace): void }) {
+function ProjectSheet({ rows, links, query, machineIcon, onQuery, onPick, blockedReason }: { rows: PickerRow[]; links: LinkView[]; query: string; machineIcon(hostId: string, size?: number): ReactNode; onQuery(value: string): void; onPick(workspace: Workspace): void; blockedReason?(workspace: Workspace): string }) {
   const shown = rows.filter((row) => pickerMatches(row, links.find((link) => link.id === row.hostId)?.name ?? row.hostId, query));
   return (
     <>
@@ -7354,12 +7368,14 @@ function ProjectSheet({ rows, links, query, machineIcon, onQuery, onPick }: { ro
       {shown.length === 0 && <p className="ph-sheet-text">No projects match.</p>}
       {shown.map((row) => {
         const link = links.find((item) => item.id === row.hostId);
+        const reason = blockedReason?.(row.workspace);
+        const detail = reason || (row.offline && link ? downLine(link) : "");
         return (
-          <button key={row.workspace.id} type="button" className="ph-srow" disabled={row.offline && !row.current} onClick={() => onPick(row.workspace)}>
+          <button key={row.workspace.id} type="button" className="ph-srow" disabled={Boolean(reason) || (row.offline && !row.current)} onClick={() => onPick(row.workspace)}>
             <span className="ph-srow-icon"><Folder size={18} /></span>
             <span className="ph-grow">
               <strong>{row.workspace.name}</strong>
-              <small>{link?.name ?? row.hostId} · {homeShort(row.workspace.path) || "no folder"}{row.offline && link ? ` · ${downLine(link)}` : ""}</small>
+              <small>{link?.name ?? row.hostId} · {homeShort(row.workspace.path) || "no folder"}{detail && ` · ${detail}`}</small>
             </span>
             {row.current ? <span className="ph-srow-icon"><Check size={18} /></span> : machineIcon(row.hostId)}
           </button>
@@ -7440,7 +7456,7 @@ function Machines({ machines, links, routes, covered, machineIcon, missing, pair
   /** The slot was taken, then the link was rejected before a sheet opened. */
   giveBack(link: string): void;
   onSelect(id: string): void;
-  onAdd(machine: DirectMachine): void; onPair(request: { link: string; kind: MachineKind; id: string; name: string }): void;
+  onAdd(machine: DirectMachine): void; onPair(request: { link: string; kind: MachineKind; id: string; name: string; customRelay?: string }): void;
   onRetry(id: string): void; onError(message: string): void;
 }) {
   const hasMac = machines.some((machine) => machine.kind === "mac");
@@ -7459,11 +7475,11 @@ function Machines({ machines, links, routes, covered, machineIcon, missing, pair
     // A link already holds the slot. Camera and paste take it here, or leave the open sheet alone.
     if (!held && !reserve(trimmed)) return false;
     try {
-      const preview = parsePairingLink(trimmed);
+      const preview = parsePairingLink(trimmed, undefined, { allowCustomRelay: true });
       const { kind, name, id } = identityFor(machines, preview);
       // Checked now, so a bad name or id doesn't surface only after the machine approved.
-      withPairedMachine(machines, { id, name, kind, transport: "iroh", hostEndpointId: preview.host, addrs: preview.addrs, pairedAt: 0 });
-      onPair({ link: trimmed, kind, id, name });
+      withPairedMachine(machines, { id, name, kind, transport: "iroh", hostEndpointId: preview.host, addrs: preview.addrs, relay: preview.relay, pairedAt: 0 });
+      onPair({ link: trimmed, kind, id, name, ...(preview.customRelay ? { customRelay: preview.relay } : {}) });
       setAdding(false);
       setPasted("");
       return true;

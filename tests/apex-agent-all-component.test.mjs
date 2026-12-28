@@ -82,6 +82,7 @@ function harness(props, { effects = false, voice = {} } = {}) {
   const bindings = { messageWork, useMachineCopy: () => ({ submit: () => undefined }), draftTurn,editDraft,draftProblem, DocumentReader: documentReader(hooks.useState), cancellationPending, operationArguments, observeDesignContext, captureDesignContext, HandoffPillView: HandoffPillStub, HandoffDraftView: HandoffDraftStub, HandoffTaskQuestion: HandoffQuestionStub, HandoffControlConfirmationView: () => null, useShipOffers: () => ({ offers: [], refresh() {} }), ShipOfferCard: () => null, projectTaskKey, useComposerHistory: historyHookFor(hooks), assistantHistoryTexts, PersonalTaskTiming: () => null, retainedConversationMessages, PersonalAlwaysPermission: () => null, assistantComposerDraftFor, useAssistantComposerDraftState: draftHookFor(hooks), React, Markdown: MarkdownStub, LegacyBadge: LegacyBadgeStub, ...hooks, mergeProjectConversations, replyTarget, laneMentions, mentionedLane, mentionsAll, withoutLaneMentions, PersonalPanels: PersonalPanelsStub, PersonalCall: PersonalCallStub, TaskViewContext, personalTaskGroup, personalTaskKey, ApexAgentMessageActions: ApexAgentMessageActionsStub, ApexAgentReplyQuote: ApexAgentReplyQuoteStub, ApexAgentComposerTools: ApexAgentComposerToolsStub, findTrigger, mentionFor, parseComposer, assistantDisplayName, formatApexAgentQuote, messageStateKey, retryMessageText, LandingTexture: LandingTextureStub, useAssistantVoice, composerButton, withTldr, ThreadComposerBox, ComposerModeControls, VoiceCallBar: VoiceCallBarStub, VoiceCallControls: VoiceCallControlsStub, VoiceCallCapsule: VoiceCallCapsuleStub, VoiceSessionStrip: VoiceSessionStripStub, createPortal: children => children };
   Object.assign(bindings, { PhoneComposerRow: 'phone-composer-row', PhoneHandset: 'phone-handset', CompactMenu: 'compact-menu', ArrowUp: 'arrow-up', Plan: 'plan-icon', Bell: 'bell-icon', Clock: 'clock-icon', Coins: 'coins-icon', useSuggestionsMode: () => ({ mode: null }), getSpeech, mergeDictatedDraft });
   Object.assign(bindings, { AlfredProvider: 'alfred-provider', AssistantWorkspaceAvatar: 'assistant-avatar', workspaceAvatarLook: () => ({look:{color:'#123456'}}), DEFAULT_THINKING_INDICATOR, WorkingReplyActions: 'working-reply-actions', ParticleActivity: 'particle-activity' });
+  bindings.HandoffPullRequestDecision = 'worker-decision';
   bindings.MachineWaiting = 'machine-waiting';
   const component = new Function(...Object.keys(bindings), `${compiled}\nreturn ApexAgentAll;`)(...Object.values(bindings));
   const replies = [], mutations = [];
@@ -1384,6 +1385,29 @@ test('attachment ownership takes priority over a different mentioned project dur
   assert.equal(input.props.value, 'Message mobile');
 });
 
+
+test('desktop and phone show a delegated decision only for the active assistant and a verified worker', () => {
+  const { lane } = personalLane([], [], { handoffControl: async () => {} });
+  const task = { id: 'task', owner: { hostId: 'mac', workspaceId: 'mobile' }, executionThreadId: 'room',
+    lineage: { assistant: { hostId: 'vps', assistantId: 'asst-1' } } };
+  const backend = {};
+  for (const mode of [{ embedded: true }, { phone: true, phoneTab: true }]) {
+    const h = harness({ ...mode, workspaces: projects, monitors: [], personal: lane, delegatedTasks: [task],
+      decisionBackendForTask: job => job === task ? backend : null });
+    const decision = () => find(h.render(), node => node.type === 'worker-decision');
+    const card = decision();
+    assert.equal(card.props.backend, backend);
+    assert.equal(card.props.task, task);
+    assert.equal(!!card.props.phone, !!mode.phone);
+    h.props.decisionBackendForTask = () => null;
+    assert.equal(decision(), null);
+    h.props.decisionBackendForTask = () => backend;
+    h.props.personal = { ...lane, offline: true };
+    assert.equal(decision(), null);
+    h.props.personal = { ...lane, assistant: { ...lane.assistant, id: 'other' } };
+    assert.equal(decision(), null);
+  }
+});
 
 test('delegated work never inserts separate Stop or Retry controls in personal chat', () => {
  const {lane}=personalLane();const controls=[];lane.handoffControl=async input=>{controls.push(input);return {taskId:input.taskId,outcome:'stopped'}};
