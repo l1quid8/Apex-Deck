@@ -11,18 +11,18 @@ use crate::personal_handoff::{HandoffSlot, PendingHandoff};
 
 /// One recorded conversation. Every human turn stores Alfred's committed reply
 /// and the saved state, so a failure prints the transcript as evidence.
-struct Convo {
-    f: Fixture,
-    fake: Arc<Fake>,
+pub(super) struct Convo {
+    pub(super) f: Fixture,
+    pub(super) fake: Arc<Fake>,
     log: Vec<String>,
     turn: usize,
     problems: Vec<String>,
     /// Everything Alfred posted in the latest turn, oldest first.
-    last_said: Vec<String>,
+    pub(super) last_said: Vec<String>,
 }
 
 impl Convo {
-    fn new() -> (Convo, crate::personal_workspace::ProjectRef) {
+    pub(super) fn new() -> (Convo, crate::personal_workspace::ProjectRef) {
         let f = Fixture::new();
         let project = phone_agents(&f);
         // Opussy and Methos are scripted workers, so a confirmed job really
@@ -41,11 +41,11 @@ impl Convo {
 
     /// What the model would say on its next call. The host must stay correct
     /// whatever this is.
-    fn model(&self, value: serde_json::Value) {
+    pub(super) fn model(&self, value: serde_json::Value) {
         alfred_says(&self.fake, value);
     }
 
-    async fn human(&mut self, text: &str) -> String {
+    pub(super) async fn human(&mut self, text: &str) -> String {
         self.turn += 1;
         let id = format!("turn-{}", self.turn);
         let before_messages = self.f.get().counters.message;
@@ -70,14 +70,14 @@ impl Convo {
     }
 
     /// Model's ordinary reply, then what the tool-free interpreter would return.
-    fn model_then_interpreter(&self, reply: &str, interpretation: serde_json::Value) {
+    pub(super) fn model_then_interpreter(&self, reply: &str, interpretation: serde_json::Value) {
         self.model(serde_json::json!({"reply": reply}));
         self.model(interpretation);
     }
 
     /// Wait for the launcher to settle every started job, then let the owner
     /// bring results back into Alfred's chat.
-    async fn settle(&mut self) {
+    pub(super) async fn settle(&mut self) {
         use crate::assistant_tasks::TaskStatus as S;
         for _ in 0..600 {
             if !self.tasks().iter().any(|t| matches!(t.status, S::Queued | S::Running | S::Applying)) { break; }
@@ -93,15 +93,15 @@ impl Convo {
         self.last_said = said;
     }
 
-    fn drafts(&self) -> Vec<PendingHandoff> {
+    pub(super) fn drafts(&self) -> Vec<PendingHandoff> {
         self.f.get().pending_handoffs
     }
 
-    fn draft(&self) -> Option<PendingHandoff> {
+    pub(super) fn draft(&self) -> Option<PendingHandoff> {
         self.drafts().into_iter().next()
     }
 
-    fn tasks(&self) -> Vec<AssistantTask> {
+    pub(super) fn tasks(&self) -> Vec<AssistantTask> {
         self.f.host.assistant_tasks.list(None).unwrap()
     }
 
@@ -153,13 +153,13 @@ impl Convo {
 
     /// A soft check: record the problem and carry on, so one run shows every
     /// place the conversation went wrong.
-    fn expect(&mut self, ok: bool, what: &str) {
+    pub(super) fn expect(&mut self, ok: bool, what: &str) {
         if !ok {
             self.problems.push(format!("turn {}: {what}", self.turn));
         }
     }
 
-    fn finish(self, scenario: &str) {
+    pub(super) fn finish(self, scenario: &str) {
         let transcript = self.log.join("\n");
         eprintln!("\n=== {scenario} ===\n{transcript}\n");
         assert!(self.problems.is_empty(), "\n{scenario} FAILED\n- {}\n\nTranscript:\n{transcript}\n", self.problems.join("\n- "));
@@ -170,7 +170,7 @@ const START: &str = "Can we start a new thread?";
 const FEATURE: &str = "add a remember-me checkbox to the sign-in form";
 
 impl Convo {
-    fn said(&self) -> String {
+    pub(super) fn said(&self) -> String {
         self.last_said.last().cloned().unwrap_or_default()
     }
 
@@ -180,14 +180,14 @@ impl Convo {
         ["Which project", "call the new thread", "Who should take"].iter().any(|q| said.contains(q))
     }
 
-    fn expect_no_job(&mut self, why: &str) {
+    pub(super) fn expect_no_job(&mut self, why: &str) {
         let n = self.tasks().len();
         self.expect(n == 0, &format!("{why}: {n} job(s) were started"));
     }
 
     /// Scenario A, first half: the natural request, then project, short
     /// title, worker and one yes. Returns the thread the launcher opened.
-    async fn open_login_polish(&mut self, first: &str, mode: TaskMode) -> String {
+    pub(super) async fn open_login_polish(&mut self, first: &str, mode: TaskMode) -> String {
         second_project(&self.f);
         self.model(serde_json::json!({"reply":"Sure. Which project is it for?"}));
         let reply = self.human(first).await;
