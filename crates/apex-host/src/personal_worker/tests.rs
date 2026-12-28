@@ -16,6 +16,8 @@ mod chat_reply_tests;
 mod dialogue_tests;
 #[path = "conversation_acceptance_tests.rs"]
 mod conversation_acceptance_tests;
+#[path = "handoff_safety_gate_tests.rs"]
+mod handoff_safety_gate_tests;
 #[path = "read_control_tests.rs"]
 mod read_control_tests;
 #[path = "connectors_tests.rs"]
