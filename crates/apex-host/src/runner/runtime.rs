@@ -411,6 +411,7 @@ impl Host {
         if reserved.kind == RunnerKind::Goal {
             batch = batch.with_runner_delegation();
         }
+        let helper_scope = (reserved.kind == RunnerKind::Goal).then(|| batch.helper_scope());
         let assigned_workers = batch.assigned_workers_handle();
         // Again, now the turn holds the room: see `mark_archiving`.
         if self.refuse_archived_task_thread(room).is_err() {
@@ -571,7 +572,7 @@ impl Host {
             if !candidates.is_empty() && !handle.plan.load(Ordering::SeqCst) {
                 let gate = self.runner_gate(room);
                 let helper_guard = gate.lock().await;
-                let mut helpers = if self.runner_current(room, &key)
+                let candidates = if self.runner_current(room, &key)
                     && !handle.plan.load(Ordering::SeqCst)
                 {
                     let current = handle.room.lock().await;
@@ -615,36 +616,26 @@ impl Host {
                         )
                     })
                     .unwrap_or(0);
-                helpers.truncate(capacity);
-                let started = if !helpers.is_empty() {
-                    match handle.runtime.begin_turn(helpers.clone(), Some(0)).await {
-                        Ok(helper_batch) => {
-                            let reserved_rev = self
-                                .runner_service
-                                .lock()
-                                .unwrap()
-                                .reserve_helpers(
-                                    room,
-                                    &key,
-                                    now(),
-                                    helpers.len() as u32,
-                                    true,
-                                )?;
-                            if let Some(reservation_rev) = reserved_rev {
-                                self.runner_changed(room);
-                                Some((helper_batch, reservation_rev))
-                            } else {
-                                drop(helper_batch);
-                                None
-                            }
-                        }
-                        Err(_) => None,
-                    }
+                let helper_batch = if capacity > 0 && !candidates.is_empty() {
+                    handle.runtime.begin_turn(candidates, Some(0)).await.ok()
+                        .and_then(|batch| helper_scope.as_ref()?.admit(batch, capacity))
+                } else {
+                    None
+                };
+                let started = if let Some(batch) = helper_batch {
+                    let helpers = batch.recipients();
+                    let revision = self.runner_service.lock().unwrap().reserve_helpers(
+                        room, &key, now(), helpers.len() as u32, true,
+                    )?;
+                    revision.map(|rev| {
+                        self.runner_changed(room);
+                        (batch, helpers, rev)
+                    })
                 } else {
                     None
                 };
                 drop(helper_guard);
-                if let Some((helper_batch, reservation_rev)) = started {
+                if let Some((helper_batch, helpers, reservation_rev)) = started {
                     let helper_cancel = helper_batch.cancel_handle();
                     let helper_error = Mutex::new(None);
                     let helper_sink = self.turn_sink(room, &handle, &helper_error);
@@ -2100,7 +2091,7 @@ mod review_tests {
     #[tokio::test]
     async fn running_another_agent_while_goal_is_in_flight_does_not_interrupt_goal() {
         let (data, host, _) = test_host("concurrent-other-agent");
-        let turn1 = "Step 1 done.\n```apex-runner\n{\"version\":1,\"disposition\":\"working\",\"done\":\"Step 1\",\"next\":\"Step 2\",\"blocker\":null,\"criteria\":[{\"id\":\"c1\",\"status\":\"pending\",\"evidence\":[]}]}\n```";
+        let turn1 = "Ask @other to help.\n```apex-runner\n{\"version\":1,\"disposition\":\"working\",\"done\":\"Step 1\",\"next\":\"Step 2\",\"blocker\":null,\"criteria\":[{\"id\":\"c1\",\"status\":\"pending\",\"evidence\":[]}]}\n```";
         let turn2 = "Step 2 done.\n```apex-runner\n{\"version\":1,\"disposition\":\"done\",\"done\":\"Step 2\",\"next\":\"\",\"blocker\":null,\"criteria\":[{\"id\":\"c1\",\"status\":\"done\",\"evidence\":[\"Verified\"]}]}\n```";
 
         let worker_started = Arc::new(tokio::sync::Notify::new());
@@ -2283,7 +2274,9 @@ mod review_tests {
             "worker must not be cancelled when running or stopping another agent"
         );
 
-        // Release worker turns 1 and 2; goal completes cleanly.
+        // The worker's late mention must not restart the stopped participant.
+        // Wait for positive progress instead of a sleep to prove no helper ran.
+        let calls_at_stop = other.requests.lock().unwrap().len();
         worker_release.notify_one();
         tokio::time::timeout(Duration::from_secs(4), worker_started.notified())
             .await
@@ -2306,6 +2299,7 @@ mod review_tests {
         })
         .await
         .expect("goal should finish after both turns");
+        assert_eq!(other.requests.lock().unwrap().len(), calls_at_stop);
 
         host.shutdown();
         drop(host);

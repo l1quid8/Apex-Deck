@@ -104,6 +104,20 @@ impl Drop for Ticket {
         }
     }
 }
+/// The participant stop generations at the start of a goal turn. A mention
+/// in its reply is still part of that turn, even though it runs in a new batch.
+pub struct HelperScope(HashMap<ParticipantId, u64>);
+
+impl HelperScope {
+    /// Compare generations captured at reservation, under the same slots lock
+    /// as Stop. A later Stop still invalidates the ticket at execution time.
+    pub fn admit(&self, mut batch: TurnBatch, capacity: usize) -> Option<TurnBatch> {
+        batch.tickets.retain(|ticket| self.0.get(&ticket.id) == Some(&ticket.generation));
+        batch.tickets.truncate(capacity);
+        (!batch.tickets.is_empty()).then_some(batch)
+    }
+}
+
 /// A chain owns its reservation from human-message acceptance until all hops
 /// finish. Dropping a chain also releases the room-wide busy reservation.
 pub struct TurnBatch {
@@ -207,6 +221,9 @@ impl TurnBatch {
     pub fn with_runner_delegation(mut self) -> Self {
         self.runner_delegation = true;
         self
+    }
+    pub fn helper_scope(&self) -> HelperScope {
+        HelperScope(self.generations.clone())
     }
     /// Handle for stopping only still-running delegated children of this batch.
     pub fn assigned_workers_handle(&self) -> AssignedWorkersHandle {
@@ -1940,6 +1957,39 @@ impl Drop for EditorGuard<'_> {
 mod tests {
     use super::*;
     use crate::RoomOptions;
+
+    #[test]
+    fn stale_mentions_skip_stopped_helpers_without_consuming_capacity_or_cancelling_a_new_post() {
+        futures::executor::block_on(async {
+            let worker = Arc::new(crate::testing::ScriptedParticipant::new("worker", &["ok"]));
+            let a = Arc::new(crate::testing::ScriptedParticipant::new("a", &["fresh"]));
+            let b = Arc::new(crate::testing::ScriptedParticipant::new("b", &["help"]));
+            let runtime = ConcurrentRoom::new(Room::new(vec![worker, a.clone(), b.clone()], RoomOptions::default()));
+            let turn = runtime.begin_turn(vec![ParticipantId::new("worker")], Some(0)).await.unwrap();
+            let scope = turn.helper_scope();
+            let aid = ParticipantId::new("a");
+            let bid = ParticipantId::new("b");
+            runtime.stop(Some(&aid));
+            let fresh = runtime.begin_post("new request", Some(vec![aid.clone()]), &|_| {}).await.unwrap();
+            let late = runtime.begin_turn(vec![aid.clone(), bid.clone()], Some(0)).await.unwrap();
+            let helpers = scope.admit(late, 1).unwrap();
+            assert_eq!(helpers.recipients(), vec![bid]);
+            runtime.run(helpers, &|_| {}).await;
+            runtime.run(fresh, &|_| {}).await;
+            assert_eq!(a.requests().len(), 1);
+            assert_eq!(b.requests().len(), 1);
+            let next = runtime.begin_turn(vec![aid.clone()], Some(0)).await.unwrap();
+            assert!(scope.admit(next, 1).is_none());
+            let later = runtime.begin_turn(vec![aid.clone()], Some(0)).await.unwrap();
+            let current = later.helper_scope();
+            let follow_up = runtime.begin_turn(vec![aid.clone()], Some(0)).await.unwrap();
+            let allowed = current.admit(follow_up, 1).unwrap();
+            drop(later);
+            runtime.stop(Some(&aid));
+            runtime.run(allowed, &|_| {}).await;
+            assert_eq!(a.requests().len(), 1);
+        });
+    }
 
     #[test]
     fn review_turn_keeps_read_access_and_rejects_a_replaced_reviewer() {
