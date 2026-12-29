@@ -49,7 +49,7 @@ test('a worktree is named by its branch, or by its folder when it has none', () 
 const { transform } = createRequire(import.meta.url)('sucrase');
 const source = fs.readFileSync(new URL('../src/phone/PhoneApp.tsx', import.meta.url), 'utf8');
 const start = source.indexOf('      if (viewingPending && pending) {', source.indexOf('  async function send()'));
-const end = source.indexOf('      } else if (pane && room?.id !== pane.id)', start);
+const end = source.indexOf('      } else if (pane && ', start);
 assert.ok(start >= 0 && end > start);
 const code = transform(source.slice(start, end) + '\n}', { transforms: ['typescript'] }).code;
 const create = new Function('env', `with(env){return (async()=>{${code}})()}`);
