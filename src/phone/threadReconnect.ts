@@ -41,9 +41,11 @@ export function watchThreadReconnect(
     }
     if (pending.get(id) !== read) return;
     pending.delete(id);
-    const sameQueue = queue && queues.get(key) === queue;
-    if (sameQueue && read.holdsChanged) {
-      // Coalesce hold changes. Never drain using the superseded pause list.
+    const current = queues.get(key);
+    const sameQueue = queue && current === queue;
+    if ((!queue && current?.items.length) || (sameQueue && read.holdsChanged)) {
+      // A first send or a changed pause list needs a snapshot taken after it.
+      // Never carry a read from a removed queue to its replacement.
       void refresh(id);
       return;
     }

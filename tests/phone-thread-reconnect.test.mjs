@@ -196,3 +196,21 @@ test('a bot reply hides activity but only recipient idle frees the queue', async
   assert.deepEqual(sent, []);
   a.dispose();
 });
+
+test('a first send during reconnect waits for a fresh snapshot of its new queue', async () => {
+  const queues = new Map(), sent = [];
+  const a = machine('mac', queues);
+  a.connect();
+  const q = new ParticipantQueues(async () => ['bot'], async text => { sent.push(text); }, async () => {}, () => {});
+  q.started('bot');
+  queues.set(a.key, q);
+  await q.send('first');
+  a.reads[0].resolve(state([]));
+  await tick();
+  assert.deepEqual(sent, []);
+  assert.equal(a.reads.length, 2);
+  a.reads[1].resolve(state([]));
+  await tick();
+  assert.deepEqual(sent, ['first']);
+  a.dispose();
+});

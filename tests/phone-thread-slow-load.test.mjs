@@ -108,3 +108,20 @@ test('the open thread and list retain a newer turn while a delayed snapshot cann
   assert.deepEqual(seen.busy[JSON.stringify(['mac', 'big'])], ['other']);
   assert.deepEqual(sent, ['first']);
 });
+
+test('a queue first created while the thread loads reconciles once from a fresh read', async t => {
+  const first = Promise.withResolvers(), fresh = Promise.withResolvers(), sent = [];
+  const {env, seen} = await openBigThread(t, n => n === 1 ? first.promise : fresh.promise);
+  const queue = new ParticipantQueues(async () => ['bot'], async text => { sent.push(text); }, async () => {}, () => {});
+  queue.started('bot');
+  env.queues.current.set(JSON.stringify(['mac', 'big']), queue);
+  await queue.send('new reply');
+  first.resolve(thread(1));
+  await settle();
+  assert.deepEqual(sent, []);
+  assert.equal(seen.requests, 2);
+  fresh.resolve(thread(2));
+  await settle();
+  assert.deepEqual(sent, ['new reply']);
+  assert.equal(seen.requests, 2);
+});

@@ -1066,7 +1066,8 @@ export function PhoneApp() {
   const reconnectRooms = useEffectEvent((hostId: string) => (session?.panes ?? []).filter(pane => {
     if (linkOfPane(pane)?.id !== hostId) return false;
     const key = queueKey(hostId, pane.id);
-    return busy[key]?.length || queues.current.get(key)?.items.length;
+    // The open thread already reloads on its own connection change.
+    return key !== openPaneRef.current && (busy[key]?.length || queues.current.get(key)?.items.length);
   }).map(pane => pane.id));
 
   // Every machine reports every thread's events, so the list can show activity and waiting approvals.
@@ -2667,6 +2668,12 @@ export function PhoneApp() {
       if (queue && queue === loadQueue) {
         queue.syncHostHolds(Object.keys(state.snapshot.participantHolds?.participants ?? {}));
         queueSync(queue, state.active, unchanged);
+      } else if (!loadQueue && queue?.items.length) {
+        // A first send can be waiting on cached activity. Finish applying this
+        // snapshot before starting one that can safely reconcile the new queue.
+        queueMicrotask(() => {
+          if (live && queues.current.get(at) === queue) void recovery.refresh();
+        });
       }
       setCuts((all) => all[key] ? { ...all, [key]: resumeCut(all[key], state.active, state.snapshot.transcript, state.streams, state.progress) } : all);
       const working = workingFrom(state.active, Date.now(), state.progress, state.streams, state.activity);
