@@ -134,7 +134,7 @@ import {
 } from "../phoneRules";
 import { asksOnlyNewCopyOf, mentionTarget, recipientName } from "../recipients";
 import { mentionFor } from "../slug";
-import { ageWords, homeShort, hostTints, noteActive, sidebarSections } from "../sidebarModel";
+import { ageWords, homeShort, hostTints, sidebarSections } from "../sidebarModel";
 import { webSocketConnect } from "../daemon/webSocketLink";
 import { FinalError, LOST, type Connect } from "../daemon/client";
 import { irohConnect } from "../daemon/irohLink";
@@ -184,7 +184,7 @@ import { stepDraft } from "./stepDraft";
 import { edgeSwipe, neighbour, roomFits, stripPlace, swipeBlocked, swipeIntent, swipeLostCapture, swipeRelease } from "./threadSwipe";
 import { afterClose, openKeyParts, openStrip, pruneOpenThreads, readOpenThreads, withOpenThread, withoutOpenThread, writeOpenThreads, type OpenKey } from "./openThreads";
 import { removeProjectFrom, removeProjectWords, restoreProjectTo, type RemovedProject } from "./projectRemoval";
-import { serialEdits, stopProjectPanes } from "./sessionEdits";
+import { recordThreadSend, serialEdits, stopProjectPanes } from "./sessionEdits";
 import { UNDO_MS } from "../closing";
 import type { PhoneLibraryMachine } from "./libraryMachines";
 import { identityFor, pairingDeviceLabel, parsePairingLink, scansAtLaunch, startPairing, withPairedMachine, type Paired } from "./pairing";
@@ -1061,8 +1061,8 @@ export function PhoneApp() {
       const offscreenReads = new Map<string, ReturnType<typeof createRoomTotalsRefresh<RoomState>>>();
       stops.push(() => offscreenReads.forEach(read => read.dispose()));
       host.backend.onRoomEvent((id, event) => {
-        if (event.type === "message_added") setSeen((all) => ({ ...all, [id]: Date.now() }));
         const at = queueKey(host.machine.id, id);
+        if (event.type === "message_added") setSeen((all) => ({ ...all, [at]: Date.now() }));
         setBusy((all) => { const now = all[at] ?? []; const next = busyAfter(now, event); return next === now ? all : { ...all, [at]: next }; });
         const queue = queues.current.get(at);
         if (queue) queueHears(queue, event);
@@ -1275,8 +1275,9 @@ export function PhoneApp() {
   const [workFlags, setWorkFlags] = useState(readWorkFlags);
   const humanPanes = useMemo(() => presentation.panes.map(pane => {
     const hostId = linkOfPane(pane)?.id;
-    const flags = hostId ? workFlags[machineThreadKey(hostId, pane.id)] : null;
-    const activeAt = seen[pane.id] ?? 0;
+    const key = hostId && machineThreadKey(hostId, pane.id);
+    const flags = key ? workFlags[key] : null;
+    const activeAt = key ? seen[key] ?? 0 : 0;
     return {
       ...pane,
       ...(flags?.pinned !== undefined && { pinned: flags.pinned || undefined }),
@@ -2253,12 +2254,14 @@ export function PhoneApp() {
       return threadId;
     });
   }
-  function saveSession(change: (current: AppSession) => AppSession | Promise<AppSession>) {
+  function saveSession(change: (current: AppSession) => AppSession | null | Promise<AppSession>) {
     return sessionEdits.current(async () => {
       if (!macHost) throw new Error(mac ? downLine(mac) : "Pair this phone with your Mac before saving a thread.");
       const fresh = await macHost.backend.sessionLoad();
       if (!fresh) throw new Error("The Mac has no saved threads.");
-      const next = { ...await change(fresh), savedBy: `${phoneSaveTag.current}:${++phoneSaveSeq.current}` };
+      const changed = await change(fresh);
+      if (changed === null) return fresh;
+      const next = { ...changed, savedBy: `${phoneSaveTag.current}:${++phoneSaveSeq.current}` };
       await macHost.backend.sessionSave(next);
       const updated = macLayout(next);
       sessionRef.current = updated;
@@ -2955,8 +2958,10 @@ export function PhoneApp() {
     let sharesQueued = false;
     try {
       const serverCatalog = host.machine.kind === "server" && host.supports("chat_rooms");
+      const connection = host.connection.get().status;
+      const daemonId = connection.kind === "connected" ? connection.hostId : undefined;
       let pane = openPane;
-      const loaded = room && pane && room.id === pane.id ? room : null;
+      const loaded = room && pane && room.id === pane.id && room.hostId === host.machine.id ? room : null;
       let participants = loaded ? loaded.participants : [];
       let transcriptLength = loaded ? loaded.messages.length : 0;
       if (viewingPending && pending) {
@@ -3033,7 +3038,7 @@ export function PhoneApp() {
         setPendingDraftPlans((all) => { const next = { ...all }; delete next[pending.id]; return next; });
         setOpenHost(null);
         setOpenId(made.id);
-      } else if (pane && room?.id !== pane.id) {
+      } else if (pane && !loaded) {
         const state = await loadRoomState(host.backend, pane.id, [], NEW_THREAD, openPath);
         participants = state.snapshot.participants.map(toPerson);
         transcriptLength = state.snapshot.transcript.length;
@@ -3095,14 +3100,13 @@ export function PhoneApp() {
       setNotice("");
       if (talk) { outcome ??= await talk.act(); showOutcome(outcome); }
       if (serverCatalog && (viewingPending || !macOnline)) {
-        setSeen(all => ({ ...all, [sentPane.id]: Date.now() }));
+        setSeen(all => ({ ...all, [sentBox]: Date.now() }));
         return;
       }
       // One save for the title and Recents, so the two can't overwrite each other.
       const title = !talk && (transcriptLength === 0 || sentPane.title === "New thread") ? threadTitleFromMessage(draft.text) : "New thread";
-      await saveSession((current) => ({
-        ...current,
-        panes: noteActive(current.panes, sentPane.id, Date.now()).map((item) => item.id === sentPane.id && title !== "New thread" ? { ...item, title } : item),
+      await saveSession(current => recordThreadSend(current, {
+        hostId: host.machine.id, daemonId, roomId: sentPane.id, title, at: Date.now(),
       })).catch(() => {});
     } catch (error) {
       setNotice(words(error));

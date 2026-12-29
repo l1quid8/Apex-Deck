@@ -230,3 +230,19 @@ test('Trash and archived chats leave the phone open-thread set', () => {
   new Function('env', `with(env){${code}}`)(env);
   assert.deepEqual(open, [keys[0]]);
 });
+
+test('a remote message only moves its own Work row in Recents when room IDs match', () => {
+  const { env, render } = phone();
+  env.links.push({ id: 'vps', status: 'online' });
+  env.session.workspaces = [...workspaces, { id: 'away', hostId: 'vps', name: 'Remote', path: '/repo' }];
+  env.session.panes = [{ ...pane, activeAt: 5 }, { ...pane, workspaceId: 'away', activeAt: 6 }];
+  const marker = 'host.backend.onRoomEvent((id, event) => {';
+  const begin = source.indexOf(marker);
+  const finish = source.indexOf('        setBusy(', begin);
+  assert.ok(begin >= 0 && finish > begin);
+  const receive = new Function('host', 'id', 'event', 'queueKey', 'setSeen', source.slice(begin + marker.length, finish));
+  receive({ machine: { id: 'vps' } }, pane.id, { type: 'message_added' }, machineThreadKey, change => { env.seen = change(env.seen); });
+  const rows = render().panes;
+  assert.equal(rows.find(row => row.workspaceId === 'w').activeAt, 5);
+  assert.ok(rows.find(row => row.workspaceId === 'away').activeAt > 6);
+});
