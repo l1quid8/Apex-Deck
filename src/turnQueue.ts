@@ -618,6 +618,14 @@ export class ParticipantQueues {
     const m = this.making.get(id);
     if (m) this.cancelMaking(m, new Unsent("Stopped waiting"));
   }
+  /** A delayed room read may reconcile only lanes unchanged since the request.
+   * An idle event can release a message and reserve the same worker again. */
+  activityGuard() {
+    const revisions = new Map(this.activityRevision);
+    const before = { ...this.state };
+    return (id: string) => revisions.get(id) === this.activityRevision.get(id) && before[id] === this.state[id];
+  }
+
   started(id: string) {
     if (this.closed) return;
     this.activityRevision.set(id, (this.activityRevision.get(id) ?? 0) + 1);

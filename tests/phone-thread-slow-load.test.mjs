@@ -2,6 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { interruptedWorkReplies } from '../src/workParticipantHolds.ts';
+import { applyTurnEvent, busyAfter } from '../src/phoneWorking.ts';
+import { queueHears, queueSync } from '../src/phoneQueue.ts';
+import { ParticipantQueues } from '../src/turnQueue.ts';
 import { createRequire } from 'node:module';
 
 // A big thread on a slow link must still arrive, however long it takes. These run PhoneApp's own load
@@ -14,7 +17,7 @@ const settle = async () => { for (let i = 0; i < 5; i++) await new Promise((reso
 const thread = (count) => ({ snapshot: { transcript: Array.from({ length: count }, (_, i) => ({ seq: i + 1 })), participants: [], options: { policy: 'everyone' } }, approvals: [], active: [], live: true, cwd: '/p' });
 
 /** Opens thread "big" on a stand-in Mac. `answer(n)` is what the Mac's nth thread request returns. */
-async function openBigThread(t, answer) {
+async function openBigThread(t, answer, queue) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { createRoomRecovery, createRoomTotalsRefresh, representedRoomEvent } = await import(new URL('../src/roomRecovery.ts', import.meta.url).href);
   const { createStepsIndexLoader } = await import(new URL('../src/workSteps.ts', import.meta.url).href);
@@ -28,7 +31,7 @@ async function openBigThread(t, answer) {
     connection: { get: () => ({ status: { kind: 'connected' } }) },
     // "Are you there?": the Mac is busy sending the thread, so it can't answer in time.
     check: async (ms) => { seen.checks.push(ms); return 'replaced'; },
-    backend: { roomSteps: async () => null, onRoomEvent: async () => () => {} },
+    backend: { roomSteps: async () => null, onRoomEvent: async receive => { seen.receive = event => receive('big', event); return () => {}; } },
   };
   const env = {
     ...helpers, ...progress, ...access, accessHeld: new Map(), keepAccessHeld: () => {}, interruptedWorkReplies, cardSession: 'mac-session',
@@ -42,7 +45,9 @@ async function openBigThread(t, answer) {
     loadRoomState: () => answer(++seen.requests), NEW_THREAD: {}, LOST: 'lost',
     createRoomRecovery, createRoomTotalsRefresh, representedRoomEvent, createStepsIndexLoader,
     loadedSteps: { current: new Map() }, refreshSteps: { current: () => {} }, setSavedSteps: () => {},
-    setWaiting: () => {}, setBusy: () => {}, setCuts: () => {}, queues: { current: new Map() },
+    setWaiting: () => {}, setBusy: update => { seen.busy = update(seen.busy ?? {}); }, setCuts: () => {},
+    queues: { current: new Map(queue ? [[JSON.stringify(['mac', 'big']), queue]] : []) },
+    applyTurnEvent, busyAfter, queueSync, applyQuestionEvent: asks => asks,
     restoreQuestions: () => ({}), NO_ASKS: {}, workingFrom: () => ({}), toPerson: (config) => config,
     phoneTrace: () => ({ add() {} }), roughKb: () => 0, words: (error) => String(error?.message ?? error),
     requestAnimationFrame: () => 0, setNotice: () => {}, useEffect: (run) => run(),
@@ -81,4 +86,25 @@ test('a thread load that really fails is tried again after a wait', async (t) =>
   assert.equal(env.room?.messages.length, 2);
   assert.equal(seen.loads.at(-1), null);
   assert.deepEqual(seen.checks, []);
+});
+
+test('the open thread and list retain a newer turn while a delayed snapshot cannot release a second message', async t => {
+  const sent = [];
+  const queue = new ParticipantQueues(async () => ['bot'], async text => { sent.push(text); }, async () => {}, () => {});
+  queue.started('bot');
+  await queue.send('first');
+  await queue.send('second');
+  const read = Promise.withResolvers();
+  const {env, seen} = await openBigThread(t, () => read.promise, queue);
+  for (const event of [{ type: 'participant_idle', id: 'bot', recovery_seq: 2 }, { type: 'turn_started', id: 'other', recovery_seq: 3 }]) {
+    queueHears(queue, event);
+    seen.receive(event);
+  }
+  await settle();
+  assert.deepEqual(sent, ['first']);
+  read.resolve({ ...thread(1), recovery_seq: 1 });
+  await settle();
+  assert.deepEqual(Object.keys(env.room.working), ['other']);
+  assert.deepEqual(seen.busy[JSON.stringify(['mac', 'big'])], ['other']);
+  assert.deepEqual(sent, ['first']);
 });

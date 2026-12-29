@@ -37,7 +37,7 @@ import { VoiceCall, PhoneCallBar, usePhoneCallSlot, type PhoneVoiceWho } from '.
 import { composerButton } from '../voice/callView.ts';
 import { Capacitor } from "@capacitor/core";
 import { App } from "@capacitor/app";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from "react";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from "react";
 
 import { botChangeGate, botSendGate } from "../phoneBots";
 import { AppearanceSettings } from "../AppearanceSettings";
@@ -120,6 +120,7 @@ import { buildNotice, dotState, helperNotice } from "../hostFacts";
 import type { HostConnection } from "../hostConnections";
 import { workspaceFamily, workspaceHost } from "../hostSession";
 import { PullMark } from "../PullMark";
+import { watchThreadReconnect } from "./threadReconnect";
 import { openPhoneHost, type PhoneHost } from "../phoneBackend";
 import { PhoneTerminal } from "./PhoneTerminal";
 import { phoneShell } from "../phoneShell";
@@ -1062,17 +1063,28 @@ export function PhoneApp() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [machineKey]);
 
+  const reconnectRooms = useEffectEvent((hostId: string) => (session?.panes ?? []).filter(pane => {
+    if (linkOfPane(pane)?.id !== hostId) return false;
+    const key = queueKey(hostId, pane.id);
+    return busy[key]?.length || queues.current.get(key)?.items.length;
+  }).map(pane => pane.id));
+
   // Every machine reports every thread's events, so the list can show activity and waiting approvals.
   useEffect(() => {
     let live = true;
     const stops: (() => void)[] = [];
     hosts.forEach((host) => {
+      const reconnect = watchThreadReconnect(host, reconnectRooms, queues.current, (key, active) => {
+        setBusy(all => ({ ...all, [key]: active }));
+      });
+      stops.push(reconnect.dispose);
       const offscreenReads = new Map<string, ReturnType<typeof createRoomTotalsRefresh<RoomState>>>();
       stops.push(() => offscreenReads.forEach(read => read.dispose()));
       host.backend.onRoomEvent((id, event) => {
         const at = queueKey(host.machine.id, id);
         if (event.type === "message_added") setSeen((all) => ({ ...all, [at]: Date.now() }));
         setBusy((all) => { const now = all[at] ?? []; const next = busyAfter(now, event); return next === now ? all : { ...all, [at]: next }; });
+        reconnect.hear(id, event);
         const queue = queues.current.get(at);
         if (queue) queueHears(queue, event);
         if (event.type === "state_changed" && host.supports("participant_holds_v1") && queue?.items.length && openPaneRef.current !== at) {
@@ -1186,41 +1198,9 @@ export function PhoneApp() {
     return () => { live = false; stop(); };
   }, [macHost, macOnline]);
 
-  // A machine that comes back may have finished, or started, turns while it was away:
-  // ask it again for every thread the phone last saw working there.
   const onlineKey = links.filter((link) => link.status === "online").map((link) => link.id).join("\n");
   // A machine that drops holds its threads' queued messages until the person resumes them.
   useEffect(() => { queues.current.forEach((queue) => queue.availabilityChanged()); }, [onlineKey]);
-  const wasOnline = useRef<Set<string>>(new Set());
-  useEffect(() => {
-    const now = new Set(onlineKey ? onlineKey.split("\n") : []);
-    const back = [...now].filter((id) => !wasOnline.current.has(id));
-    wasOnline.current = now;
-    let live = true;
-    for (const hostId of back) {
-      const host = phoneHost(hostId);
-      if (!host?.backend.roomState) continue;
-      const there = (session?.panes ?? []).filter((pane) => linkOfPane(pane)?.id === hostId && ((busy[queueKey(hostId, pane.id)]?.length ?? 0) > 0 || (queued[queueKey(hostId, pane.id)]?.items.length ?? 0) > 0));
-      for (const pane of there) {
-        const settle = (active: readonly string[], holds?: RoomSnapshot["participantHolds"]) => {
-          if (!live) return;
-          setBusy((all) => ({ ...all, [queueKey(hostId, pane.id)]: active }));
-          const queue = queues.current.get(queueKey(hostId, pane.id));
-          if (queue) {
-            queue.syncHostHolds(Object.keys(holds?.participants ?? {}));
-            queueSync(queue, active);
-          }
-        };
-        host.backend.roomState(pane.id)
-          .then((state) => settle(state.active, state.snapshot.participantHolds))
-          // A thread the machine no longer has open has nothing running.
-          .catch(() => settle([]));
-      }
-    }
-    return () => { live = false; };
-    // Runs when the set of online machines changes, with the busy list as it stood then.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [onlineKey]);
 
   const presentation = useMemo(() => workPresentation(session?.workspaces ?? [], session?.panes ?? [], catalog, hostId => linkOf(hostId)?.status === 'online'), [session, catalog, onlineKey]);
   const workspaces = presentation.workspaces;
@@ -2667,6 +2647,8 @@ export function PhoneApp() {
     refreshSteps.current = () => { void stepsLoader.refresh(); };
     const settingsHeard = new Map<string, ParticipantConfig>();
     let rosterHeard: ParticipantConfig[] | null = null;
+    let loadQueue: ParticipantQueues | undefined;
+    let unchanged: ((id: string) => boolean) | undefined;
     const applyState = (state: RoomState) => {
       if (!live) return;
       tries = 0;
@@ -2682,9 +2664,9 @@ export function PhoneApp() {
       setWaiting((all) => ({ ...all, [at]: state.approvals.map((card) => card.request) }));
       setBusy((all) => ({ ...all, [at]: state.active }));
       const queue = queues.current.get(at);
-      if (queue) {
+      if (queue && queue === loadQueue) {
         queue.syncHostHolds(Object.keys(state.snapshot.participantHolds?.participants ?? {}));
-        queueSync(queue, state.active);
+        queueSync(queue, state.active, unchanged);
       }
       setCuts((all) => all[key] ? { ...all, [key]: resumeCut(all[key], state.active, state.snapshot.transcript, state.streams, state.progress) } : all);
       const working = workingFrom(state.active, Date.now(), state.progress, state.streams, state.activity);
@@ -2781,6 +2763,8 @@ export function PhoneApp() {
         // Connection log: how long the thread took and how big it was. One still on its way after 10 s says
         // "Still loading…" and keeps waiting for the same answer. Asking the machine whether it is there, or
         // asking for the thread again, would only queue behind the thread it is still sending.
+        loadQueue = queues.current.get(copyKey);
+        unchanged = loadQueue?.activityGuard();
         const trace = phoneTrace();
         const began = Date.now();
         trace.add(`${traceName}: loading`);
@@ -2800,7 +2784,16 @@ export function PhoneApp() {
         }
       },
       apply: applyState,
-      event: applyEvent,
+      event: event => {
+        // applyState also replaced the list row. Replay newer activity there
+        // without repeating queue events heard by the machine listener.
+        setBusy(all => {
+          const before = all[copyKey] ?? [];
+          const after = busyAfter(before, event);
+          return before === after ? all : { ...all, [copyKey]: after };
+        });
+        applyEvent(event);
+      },
       represented: representedRoomEvent,
       fail: (error) => {
         if (!live) return;
