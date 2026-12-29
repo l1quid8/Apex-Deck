@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { interruptedWorkReplies } from '../src/workParticipantHolds.ts';
 import { applyTurnEvent, busyAfter } from '../src/phoneWorking.ts';
-import { queueHears, queueSync } from '../src/phoneQueue.ts';
+import { needsFirstQueueRead, queueHears, queueSync } from '../src/phoneQueue.ts';
 import { ParticipantQueues } from '../src/turnQueue.ts';
 import { createRequire } from 'node:module';
 
@@ -47,7 +47,7 @@ async function openBigThread(t, answer, queue) {
     loadedSteps: { current: new Map() }, refreshSteps: { current: () => {} }, setSavedSteps: () => {},
     setWaiting: () => {}, setBusy: update => { seen.busy = update(seen.busy ?? {}); }, setCuts: () => {},
     queues: { current: new Map(queue ? [[JSON.stringify(['mac', 'big']), queue]] : []) },
-    applyTurnEvent, busyAfter, queueSync, applyQuestionEvent: asks => asks,
+    applyTurnEvent, busyAfter, needsFirstQueueRead, queueSync, applyQuestionEvent: asks => asks,
     restoreQuestions: () => ({}), NO_ASKS: {}, workingFrom: () => ({}), toPerson: (config) => config,
     phoneTrace: () => ({ add() {} }), roughKb: () => 0, words: (error) => String(error?.message ?? error),
     requestAnimationFrame: () => 0, setNotice: () => {}, useEffect: (run) => run(),
@@ -124,4 +124,24 @@ test('a queue first created while the thread loads reconciles once from a fresh 
   await settle();
   assert.deepEqual(sent, ['new reply']);
   assert.equal(seen.requests, 2);
+});
+
+test('a first send still resolving recipients at load time does not get stuck on cached activity', async t => {
+  const first = Promise.withResolvers(), fresh = Promise.withResolvers(), targets = Promise.withResolvers(), sent = [];
+  const {env, seen} = await openBigThread(t, n => n === 1 ? first.promise : fresh.promise);
+  const queue = new ParticipantQueues(() => targets.promise, async text => { sent.push(text); }, async () => {}, () => {});
+  queue.started('bot');
+  env.queues.current.set(JSON.stringify(['mac', 'big']), queue);
+  const sending = queue.send('first');
+  await settle();
+  assert.equal(queue.items.length, 0);
+  first.resolve(thread(1));
+  await settle();
+  targets.resolve(['bot']);
+  await sending;
+  assert.deepEqual(sent, []);
+  assert.equal(seen.requests, 2);
+  fresh.resolve(thread(2));
+  await settle();
+  assert.deepEqual(sent, ['first']);
 });

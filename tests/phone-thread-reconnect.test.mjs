@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
 import { hostConnectionStore } from '../src/hostConnections.ts';
 import { machineThreadKey } from '../src/phone/chatRoutes.ts';
 import { watchThreadReconnect } from '../src/phone/threadReconnect.ts';
-import { queueHears } from '../src/phoneQueue.ts';
+import { queueHears, queueSync } from '../src/phoneQueue.ts';
 import { ParticipantQueues } from '../src/turnQueue.ts';
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -212,5 +214,68 @@ test('a first send during reconnect waits for a fresh snapshot of its new queue'
   a.reads[1].resolve(state([]));
   await tick();
   assert.deepEqual(sent, ['first']);
+  a.dispose();
+});
+
+test('a fresh queue read covers a first send still resolving recipients', async () => {
+  const queues = new Map(), sent = [], targets = Promise.withResolvers();
+  const a = machine('mac', queues);
+  a.connect();
+  const q = new ParticipantQueues(() => targets.promise, async text => { sent.push(text); }, async () => {}, () => {});
+  q.started('bot');
+  queues.set(a.key, q);
+  const sending = q.send('first');
+  await tick();
+  assert.equal(q.items.length, 0);
+  a.reads[0].resolve(state([]));
+  await tick();
+  targets.resolve(['bot']);
+  await sending;
+  assert.deepEqual(sent, []);
+  assert.equal(a.reads.length, 2);
+  a.reads[1].resolve(state([]));
+  await tick();
+  assert.deepEqual(sent, ['first']);
+  a.dispose();
+});
+
+test('an older list read does not request another idle after the open thread released a message', async () => {
+  const queues = new Map(), sent = [];
+  const a = machine('mac', queues);
+  a.connect();
+  const q = new ParticipantQueues(async () => ['bot'], async text => { sent.push(text); }, async () => {}, () => {});
+  q.started('bot');
+  queues.set(a.key, q);
+  await q.send('one');
+  await q.send('two');
+  queueSync(q, [], q.activityGuard());
+  await tick();
+  a.reads[0].resolve(state([]));
+  await tick();
+  assert.equal(a.reads.length, 1);
+  assert.deepEqual(sent, ['one']);
+  a.dispose();
+});
+
+test('leaving an open thread before reconnect finishes still clears the list row on its machine', async () => {
+  const source = readFileSync(new URL('../src/phone/PhoneApp.tsx', import.meta.url), 'utf8');
+  const start = source.indexOf('  const reconnectRooms =');
+  const end = source.indexOf('  // Every machine reports', start);
+  assert.ok(start >= 0 && end > start);
+  const key = machineThreadKey('mac', 'shared');
+  const openPaneRef = {current: key};
+  const queues = new Map();
+  const rooms = new Function('useEffectEvent', 'session', 'linkOfPane', 'queueKey', 'busy', 'queues', 'openPaneRef',
+    stripTypeScriptTypes(source.slice(start, end)) + 'return reconnectRooms;')(
+      fn => fn, {panes: [{id: 'shared', owner: 'mac'}, {id: 'shared', owner: 'vps'}, {id: 'quiet', owner: 'mac'}]},
+      pane => ({id: pane.owner}), machineThreadKey, {[key]: ['worker']}, {current: queues}, openPaneRef);
+  const a = machine('mac', queues, rooms);
+  a.connect();
+  openPaneRef.current = null;
+  assert.deepEqual(a.reads.map(read => read.room), ['shared']);
+  assert.deepEqual(rooms('vps'), []);
+  a.reads[0].resolve(state([]));
+  await tick();
+  assert.deepEqual(a.updates, [[key, []]]);
   a.dispose();
 });

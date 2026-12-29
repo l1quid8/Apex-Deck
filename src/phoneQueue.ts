@@ -20,8 +20,17 @@ export function queueHears(queue: ParticipantQueues, event: RoomEvent) {
   }
 }
 
+// A thread can have both a list read and an open-thread load in flight when
+// its first send creates a queue. Only request a fresh snapshot until one
+// actually reaches that queue, including while it is still choosing recipients.
+const reconciled = new WeakSet<ParticipantQueues>();
+export function needsFirstQueueRead(queue: ParticipantQueues) {
+  return !reconciled.has(queue);
+}
+
 /** Match the queue to who the machine says is working, after a reload or a reconnect. */
 export function queueSync(queue: ParticipantQueues, active: readonly string[], unchanged: (id: string) => boolean = () => true) {
+  reconciled.add(queue);
   for (const id of active) if (queue.state[id] !== "working" && unchanged(id)) queue.started(id);
   for (const [id, state] of Object.entries(queue.state)) if (state === "working" && !active.includes(id) && unchanged(id)) queue.idle(id);
 }

@@ -2,7 +2,7 @@ import type { PhoneHost } from "../phoneBackend";
 import type { RoomEvent, RoomState } from "../types";
 import type { ParticipantQueues } from "../turnQueue";
 import { busyAfter } from "../phoneWorking.ts";
-import { queueSync } from "../phoneQueue.ts";
+import { needsFirstQueueRead, queueSync } from "../phoneQueue.ts";
 import { roomDeletedForGood } from "../roomRecovery.ts";
 import { machineThreadKey } from "./chatRoutes.ts";
 
@@ -43,7 +43,7 @@ export function watchThreadReconnect(
     pending.delete(id);
     const current = queues.get(key);
     const sameQueue = queue && current === queue;
-    if ((!queue && current?.items.length) || (sameQueue && read.holdsChanged)) {
+    if ((!queue && current && needsFirstQueueRead(current)) || (sameQueue && read.holdsChanged)) {
       // A first send or a changed pause list needs a snapshot taken after it.
       // Never carry a read from a removed queue to its replacement.
       void refresh(id);

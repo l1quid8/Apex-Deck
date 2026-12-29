@@ -124,7 +124,7 @@ import { watchThreadReconnect } from "./threadReconnect";
 import { openPhoneHost, type PhoneHost } from "../phoneBackend";
 import { PhoneTerminal } from "./PhoneTerminal";
 import { phoneShell } from "../phoneShell";
-import { giveBack, queueHears, queueSync, queuedSticky, queuedViews, type QueuedView } from "../phoneQueue";
+import { giveBack, needsFirstQueueRead, queueHears, queueSync, queuedSticky, queuedViews, type QueuedView } from "../phoneQueue";
 import { ParticipantQueues, type ParticipantMessage } from "../turnQueue";
 import { applyProgressEvent, restoreProgress, type TurnProgress } from "../turnProgress.ts";
 import { applyCutEvent, applyTurnEvent, busyAfter, cutLine, cutOff, endedLine, resumeCut, turnWords, workingFrom, type PhoneCuts, type PhoneWorking } from "../phoneWorking";
@@ -1066,8 +1066,8 @@ export function PhoneApp() {
   const reconnectRooms = useEffectEvent((hostId: string) => (session?.panes ?? []).filter(pane => {
     if (linkOfPane(pane)?.id !== hostId) return false;
     const key = queueKey(hostId, pane.id);
-    // The open thread already reloads on its own connection change.
-    return key !== openPaneRef.current && (busy[key]?.length || queues.current.get(key)?.items.length);
+    // Keep the list read alive even if the user leaves the thread during its load.
+    return busy[key]?.length || queues.current.get(key)?.unsent();
   }).map(pane => pane.id));
 
   // Every machine reports every thread's events, so the list can show activity and waiting approvals.
@@ -2668,11 +2668,11 @@ export function PhoneApp() {
       if (queue && queue === loadQueue) {
         queue.syncHostHolds(Object.keys(state.snapshot.participantHolds?.participants ?? {}));
         queueSync(queue, state.active, unchanged);
-      } else if (!loadQueue && queue?.items.length) {
+      } else if (!loadQueue && queue && needsFirstQueueRead(queue)) {
         // A first send can be waiting on cached activity. Finish applying this
         // snapshot before starting one that can safely reconcile the new queue.
         queueMicrotask(() => {
-          if (live && queues.current.get(at) === queue) void recovery.refresh();
+          if (live && queues.current.get(at) === queue && needsFirstQueueRead(queue)) void recovery.refresh();
         });
       }
       setCuts((all) => all[key] ? { ...all, [key]: resumeCut(all[key], state.active, state.snapshot.transcript, state.streams, state.progress) } : all);
