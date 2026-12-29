@@ -54,14 +54,30 @@ export function renderedInstaller(channel, arch, root = repo) {
     });
 }
 
-function checkIdentity(id) {
+export function checkIdentity(id) {
   if (!['stable', 'nightly'].includes(id.channel)) throw new Error('channel must be stable or nightly');
   if (!/^[a-zA-Z0-9.-]{1,64}$/.test(id.version)) throw new Error('version is malformed');
+  if (id.channel === 'stable') {
+    const parts = id.version.split('.');
+    if (parts.length !== 3 || parts.some((part) => !/^(0|[1-9][0-9]*)$/.test(part) || Number(part) > 65535) || parts.every((part) => part === '0')) {
+      throw new Error('Stable version must be canonical X.Y.Z, nonzero, with components at most 65535');
+    }
+    if (id.buildNumber !== undefined) throw new Error('Stable releases must not have a buildNumber');
+  }
   if (!/^[a-f0-9]{40}$/.test(id.commit)) throw new Error('commit must be a full lowercase SHA');
   if (!['x64', 'arm64'].includes(id.arch)) throw new Error('arch must be x64 or arm64');
   if (!/^[A-Za-z0-9._-]+\.AppImage$/.test(id.appImage)) throw new Error('appimage name is malformed');
   if (!/^\d{8}$/.test(id.date)) throw new Error('date must be YYYYMMDD');
   if (id.channel === 'nightly' && !(Number.isSafeInteger(id.buildNumber) && id.buildNumber > 0)) throw new Error('build number must be a positive integer');
+}
+
+export function checkManifest(manifest, expected) {
+  if (expected.channel === 'stable' && Object.hasOwn(manifest, 'buildNumber')) {
+    throw new Error('Stable manifest must not have a buildNumber');
+  }
+  const wrong = Object.keys(expected).filter((key) => manifest[key] !== expected[key]);
+  if (wrong.length) throw new Error(`the manifest does not match this build: ${wrong.join(', ')}`);
+  if (!Array.isArray(manifest.files) || manifest.files.length === 0) throw new Error('the manifest lists no files');
 }
 
 /** Only `<top>/`, `<top>/apex-deck-install`, `<top>/release/` and its manifest and payload, as plain files and folders. */
@@ -119,9 +135,7 @@ export function seal({ unsigned, keyPath, out, dataRoot = repo, keysFile = path.
       archiveSize: statSync(payloadPath).size, archiveSha256: hashFile(payloadPath),
       ...(id.channel === 'nightly' ? { buildNumber: id.buildNumber } : {}),
     };
-    const wrong = Object.keys(expected).filter((key) => manifest[key] !== expected[key]);
-    if (wrong.length) throw new Error(`the manifest does not match this build: ${wrong.join(', ')}`);
-    if (!Array.isArray(manifest.files) || manifest.files.length === 0) throw new Error('the manifest lists no files');
+    checkManifest(manifest, expected);
 
     // Sign the bytes exactly as the build wrote them, then check the signature
     // the way the broker will: against the committed public key.

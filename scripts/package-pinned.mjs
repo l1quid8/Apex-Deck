@@ -175,7 +175,7 @@ function main() {
     const app = apps.find((candidate) => basename(candidate) === expectedBundle) ?? apps[0];
     buildUpgrade(app, stagingPackage(release, activeChannel).pkg, activeChannel);
     // Only now, with a verified package on disk, is the fixed name replaced.
-    const extra = activeChannel.nightly ? { channel: activeChannel.name, buildNumber, fullCommit } : {};
+    const extra = activeChannel.nightly ? { channel: activeChannel.name, buildNumber, fullCommit } : { fullCommit };
     const { pkg, previous, sidecar } = commitPackage(release, { commit: stamp.commit, dirty: stamp.dirty, extra }, activeChannel);
     log(`wrote ${pkg} (version ${sidecar.version}, stamp ${stamp.commit}${buildNumber ? `, build ${buildNumber}` : ''})`);
     if (previous) log(`kept the package it replaced as ${previous}`);
