@@ -79,6 +79,8 @@ struct DraftState {
     assistant_id: String,
     event_id: String,
     stream: bool,
+    /// The message may be a request, so a start is true only once Deck saves a job.
+    hold_claims: bool,
     text: ReplyText,
     sent: String,
     sent_at: Option<Instant>,
@@ -103,6 +105,7 @@ impl DraftState {
 
     fn show(&mut self, finished: bool) {
         let mut text = safe_draft(self.text.text(), finished);
+        if self.hold_claims { text = super::start_claims::before_claim(text); }
         if text.len() > MAX_TEXT_BYTES {
             let mut end = MAX_TEXT_BYTES;
             while !text.is_char_boundary(end) { end -= 1; }
@@ -138,7 +141,7 @@ impl DraftState {
             Ok(out) => {
                 let reply = super::parse_reply(&out.text);
                 out.computer_used || reply.task.is_some() || reply.schedule.is_some() || !reply.helpers.is_empty()
-                    || !reply.delegations.is_empty() || reply.handoff_draft.is_some() || reply.bad_delegations > 0
+                    || !reply.delegations.is_empty() || reply.handoff_draft.is_some() || reply.handoff_update.is_some() || reply.bad_delegations > 0
             }
             Err(_) => true,
         };
@@ -208,6 +211,7 @@ pub(super) fn listen(
     assistant_id: &str,
     event_id: &str,
     stream: bool,
+    hold_claims: bool,
 ) -> (AdminTurn, Arc<Mutex<ReplySteps>>, Draft) {
     let steps = Arc::new(Mutex::new(ReplySteps {
         by: ParticipantId::new(assistant_id),
@@ -224,7 +228,7 @@ pub(super) fn listen(
     let assistant_id = assistant_id.to_owned();
     let event_id = event_id.to_owned();
     let draft = Draft(Arc::new(Mutex::new(DraftState {
-        host: host.clone(), assistant_id: assistant_id.clone(), event_id: event_id.clone(), stream,
+        host: host.clone(), assistant_id: assistant_id.clone(), event_id: event_id.clone(), stream, hold_claims,
         text: ReplyText::default(), sent: String::new(), sent_at: None, called_at: Instant::now(), first_text: None,
     })));
     let writing = draft.clone();
@@ -293,6 +297,7 @@ pub(super) fn take_next_steps(reply: &mut ModelReply, eligible_turn: bool) -> Ve
         && reply.delegations.is_empty()
         && reply.bad_delegations == 0
         && reply.handoff_draft.is_none()
+        && reply.handoff_update.is_none()
         && reply.task.is_none()
         && reply.schedule.is_none()
         && reply.helpers.is_empty()

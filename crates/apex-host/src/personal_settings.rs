@@ -331,8 +331,11 @@ impl crate::Host {
         if host_id.is_empty() || name.is_empty() || name.len() > 64 || !folder.starts_with('/') { return Err("Linking a machine needs its id, a name and a full folder path.".into()); }
         self.changed(id, |assistant| {
             if host_id == assistant.host_id { return Err("The assistant already lives on this machine.".into()); }
+            if assistant.machines.iter().any(|m| m.host_id == host_id && m.service.is_some()) {
+                return Err("Remove the paired folder grant on that computer first.".into());
+            }
             assistant.machines.retain(|m| m.host_id != host_id);
-            assistant.machines.push(MachineLink { host_id: host_id.to_owned(), name: name.to_owned(), folder: folder.to_owned(), last_seen: None });
+            assistant.machines.push(MachineLink { host_id: host_id.to_owned(), name: name.to_owned(), folder: folder.to_owned(), last_seen: None, service: None });
             Ok(())
         })
     }
@@ -340,7 +343,7 @@ impl crate::Host {
     pub fn personal_machine_unlink(&self, id: &str, host_id: &str) -> Result<Changed, String> {
         self.changed(id, |assistant| {
             let before = assistant.machines.len();
-            assistant.machines.retain(|m| m.host_id != host_id);
+            crate::personal_worker::machine::service::revoke(assistant, host_id, now());
             if before == assistant.machines.len() { return Err("That machine isn't linked.".into()); }
             Ok(())
         })
@@ -353,10 +356,7 @@ impl crate::Host {
     /// On this machine: let a remote assistant run commands here, in one
     /// folder. The remote host's approval is necessary but not enough.
     pub fn personal_machine_allow(&self, assistant_id: &str, assistant_host_id: &str, folder: &str) -> Result<MachineAllow, String> {
-        let folder = match folder.trim().strip_prefix("~/") {
-            Some(rest) => std::path::PathBuf::from(std::env::var_os("HOME").ok_or("This machine has no home folder set.")?).join(rest),
-            None => std::path::PathBuf::from(folder.trim()),
-        };
+        let folder = crate::personal::expand_assistant_folder(folder, |name| std::env::var_os(name))?;
         if !folder.is_absolute() { return Err("The folder must be a full path on this machine.".into()); }
         std::fs::create_dir_all(&folder).map_err(|e| format!("Could not make the folder: {e}"))?;
         let folder = folder.canonicalize().map_err(|e| format!("Could not open the folder: {e}"))?.to_string_lossy().into_owned();

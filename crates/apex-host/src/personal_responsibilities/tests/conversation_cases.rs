@@ -61,7 +61,7 @@ async fn standalone_watch_reports_risk_without_offering_or_permitting_a_send() {
     let a = f.host.personal_get("a").unwrap();
     let report = a.messages.last().unwrap();
     assert!(report.text.contains("signing receipt"));
-    assert!(!report.text.contains("Should I ask"));
+    assert!(!report.text.contains("Say “Ask"));
     assert!(a.responsibilities[0].decision.is_none());
     assert!(a.tasks.is_empty() && a.allowed_folders.is_empty());
     assert!(f.host.personal_room_target(&a, "qa").is_err());
@@ -187,6 +187,8 @@ async fn exact_decision_rejects_stale_questions_and_cannot_dispatch_twice() {
     let a = f.host.personal_get("a").unwrap();
     let d = a.responsibilities[0].decision.as_ref().unwrap();
     let current = format!("watch-decision:{}", d.message_id);
+    assert!(a.messages.iter().any(|m| m.id == d.message_id && m.text.contains("Say “Ask Maya”")));
+    assert!(!reply(&f, "question", "Ask Maya?"));
     assert!(reply(&f, "watch-decision:obsolete", "Ask Maya"));
     assert!(!reply(&f, "quote", "> Ask Maya"));
     assert!(f.host.personal_get("a").unwrap().tasks.is_empty());

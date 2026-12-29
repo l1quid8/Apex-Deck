@@ -3,6 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { EventEmitter } from 'node:events';
+import { runInNewContext } from 'node:vm';
+import { installProjectService } from '../desktop/projectDesktop.mjs';
+import { createMachineService } from '../desktop/machineService.mjs';
 import { validHost, sshArgs, loadHosts, saveHosts, windowsAtLaunch, assertHostUnused, LOCAL } from '../desktop/hosts.mjs';
 
 test('a host needs a plain SSH destination', () => {
@@ -39,6 +43,69 @@ function temp() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'deck-hosts-'));
   return { file: path.join(dir, 'hosts.json'), done: () => fs.rmSync(dir, { recursive: true, force: true }) };
 }
+
+test('host removal keeps the route and grants on failed cleanup or save, then retires them before refreshing the menu', async t => {
+  const { file, done } = temp();
+  t.after(done);
+  const dir = path.dirname(file), id = 'route';
+  const projectsFile = path.join(dir, 'alfred-projects.v1');
+  const rows = [{ routeId: id, grantId: 'job', assistantId: 'assistant', computerId: 'pc', revoking: true }];
+  fs.writeFileSync(projectsFile, JSON.stringify(rows));
+  const grant = { routeId: id, grantId: 'folder', enabled: false };
+  let saved = grant, fail, remove;
+  const projects = installProjectService({
+    app: Object.assign(new EventEmitter(), { getPath: () => dir, hasSingleInstanceLock: () => true }),
+    powerMonitor: Object.assign(new EventEmitter(), { getSystemIdleState: () => 'active' }),
+    safeStorage: { isEncryptionAvailable: () => fail !== 'projects', encryptString: raw => raw, decryptString: data => data.toString() },
+    platform: 'win32', route: () => null, handle() {},
+  });
+  t.after(projects.shutdown);
+  const folders = createMachineService({
+    availability: () => 'ready', store: { load: () => saved, save: next => {
+      if (fail === 'folder' || (fail === 'restore' && next)) throw new Error('folder unavailable');
+      saved = next;
+    } },
+  });
+  folders.power();
+  t.after(folders.shutdown);
+  const source = fs.readFileSync(new URL('../desktop/main.mjs', import.meta.url), 'utf8');
+  const handler = source.match(/handle\('connection:remove',[\s\S]*?\n\}\);/)?.[0];
+  assert.ok(handler);
+  const events = [];
+  const context = {
+    fs, path, bin: '', dataDir: dir, dataFolder: () => dir, ensureLocal() {}, knownHost() {}, assertHostUnused, LOCAL,
+    handle: (_, run) => { remove = () => run({ references: [] }, id); },
+    projects, folders, hosts: { hosts: [{ id }] }, hostsFile: () => file,
+    saveHosts(file, state) {
+      if (fail === 'hosts' || fail === 'restore') throw new Error('host save failed');
+      saveHosts(file, state);
+      events.push('saved');
+    },
+    links: { removeHost: () => events.push('closed') },
+    menu: () => context.hosts.hosts.length, Menu: { setApplicationMenu: count => events.push('menu ' + count) },
+    hostList: () => context.hosts.hosts.length,
+  };
+  runInNewContext(handler, context);
+  for (fail of ['projects', 'folder', 'hosts']) {
+    await assert.rejects(remove(), /project links|folder unavailable|host save failed/);
+    assert.equal(context.hosts.hosts.length, 1);
+    assert.deepEqual(events, []);
+    assert.deepEqual(saved, grant);
+    assert.deepEqual(JSON.parse(fs.readFileSync(projectsFile)), rows);
+  }
+  fail = 'restore';
+  await assert.rejects(remove(), /server was kept.*could not be restored/);
+  assert.equal(context.hosts.hosts.length, 1);
+  assert.deepEqual(events, []);
+  assert.deepEqual(JSON.parse(fs.readFileSync(projectsFile)), rows);
+  assert.equal(folders.status(grant).state, 'off');
+  assert.equal(saved, null);
+  fail = null;
+  assert.equal(await remove(), 0);
+  assert.deepEqual(events, ['saved', 'closed', 'menu 0']);
+  assert.equal(saved, null);
+  assert.deepEqual(JSON.parse(fs.readFileSync(projectsFile)), []);
+});
 
 test('hosts.json: missing means only This Mac', () => {
   const t = temp();

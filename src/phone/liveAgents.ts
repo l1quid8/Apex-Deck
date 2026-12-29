@@ -54,12 +54,12 @@ export class LiveAgents {
   }
 
   accept(session: AppSession | null) {
-    if (!this.active || (session?.profileRevision ?? 0) < this.revision) return;
+    if (!this.active || (session?.profileRevision ?? 0) < this.revision) return false;
     this.request++;
     // Layout-only events should not restart open chat pickers.
     if (this.ready && !this.problem && session?.profileRevision === this.revision) {
       this.disabledProviders = session.disabledProviders;
-      return;
+      return true;
     }
     this.revision = session?.profileRevision ?? 0;
     this.profiles = session?.profiles ?? [];
@@ -67,18 +67,31 @@ export class LiveAgents {
     this.ready = true;
     this.problem = "";
     this.changed();
+    return true;
   }
 
   async refresh() {
+    if (!this.active) return;
     const request = ++this.request;
-    try {
-      const session = await this.host.backend.sessionLoad();
-      if (request === this.request) this.accept(session);
-    } catch {
-      if (!this.active || request !== this.request) return;
-      this.problem = "Couldn’t load agents. Reconnect to try again.";
+    if (this.problem) {
+      this.problem = "";
       this.changed();
     }
+    let session: AppSession | null | undefined;
+    try { session = await this.host.backend.sessionLoad(); }
+    catch { session = undefined; }
+    if (!this.active || request !== this.request) return;
+    if (session !== undefined) {
+      const accepted = this.accept(session);
+      if (!accepted && !this.ready && this.revision >= 0) {
+        this.ready = true;
+        this.changed();
+      }
+      return;
+    }
+    this.ready = false;
+    this.problem = "Couldn’t load agents. Reconnect to try again.";
+    this.changed();
   }
 
   async save(edit: (profiles: AppSession["profiles"]) => AppSession["profiles"], savedBy: string) {
@@ -97,6 +110,23 @@ export class LiveAgents {
       throw new Error("Agents changed on this machine. Check the latest list and try again.");
     }
   }
+}
+
+export function threadAgentOptions(owner: LiveAgents | undefined, members: readonly { id: string }[]) {
+  const machine = owner?.host.machine.name || "this machine";
+  const available = owner?.active && owner.ready && !owner.problem
+    ? owner.profiles.filter(profile => !members.some(member => member.id === profile.id))
+    : [];
+  const status = !owner?.active ? "Reconnect to see saved agents."
+    : owner.problem ? `Couldn’t load agents from ${machine}.`
+    : !owner.ready ? `Loading agents from ${machine}…`
+    : !owner.profiles.length ? `No saved agents on ${machine}. Check this machine in More → Agents.`
+    : !available.length ? `All saved agents on ${machine} are already here. Open More → Agents to create another on this machine.`
+    : "";
+  const retry = owner?.active && owner.problem ? () => {
+    if (owner.active && owner.problem) return owner.refresh();
+  } : undefined;
+  return { available, status, retry };
 }
 
 // Observe transitions directly. React may batch a disconnect and reconnect into one render.

@@ -181,6 +181,7 @@ dependencies = [
  "jiff",
  "libc",
  "portable-pty",
+ "quick-xml",
  "reqwest",
  "ring",
  "schemars",

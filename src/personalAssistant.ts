@@ -10,7 +10,7 @@ import type { AssistantLook, AssistantProjectBinding } from "./assistantIdentity
 import type { ProjectMemoryApi } from "./projectMemory.ts";
 
 export type PersonalLegacyMarker = { sourceSha256: string; importedAtMs: number; originalId?: string; originalStatus?: string; verified: false };
-export type PersonalMessage = { id: string; role: "human" | "assistant" | "system"; kind: "chat" | "approval" | "result" | "update" | "helper" | "notice" | "delegation_failed"; text: string; at: number; taskId?: string; eventId?: string; reactions?: string[]; legacy?: PersonalLegacyMarker; stepCount?: number; nextSteps?: string[]; /** Drawn as a card. Only the host sets it. */ card?: AlfredCard };
+export type PersonalMessage = { outside?: "screen" | "report" | null; id: string; role: "human" | "assistant" | "system"; kind: "chat" | "approval" | "asked" | "result" | "update" | "progress" | "helper" | "notice" | "delegation_failed"; text: string; at: number; taskId?: string; eventId?: string; reactions?: string[]; legacy?: PersonalLegacyMarker; stepCount?: number; nextSteps?: string[]; /** Drawn as a card. Only the host sets it. */ card?: AlfredCard };
 /** Alfred's saved policy, home and cards, as the host sends them (crates/apex-host/src/alfred). */
 export type { AlfredAsk, AlfredAttention, AlfredPolicyPatch } from "./generated/protocol";
 type AlfredAskId = import("./generated/protocol").AlfredAsk;
@@ -29,7 +29,7 @@ export type AlfredHomeWork = { threadId: string; title: string; who: string[]; p
 export type AlfredHomeWatch = { id: string; title: string; note: string; on: boolean; repeats: boolean; threadId: string | null };
 export type AlfredHomeAction = { id: string; text: string; place: string; at: number; undo: string | null; undone: boolean; fixed: string | null };
 export type AlfredHomeJob = { id: string; workspace: string; thread: string | null; title: string; status: string; needsYou: boolean; listedInNeeds?: boolean; at: number };
-export type AlfredHome = { at: number; jobs?: AlfredHomeJob[]; needs: AlfredHomeNeed[]; finished: AlfredHomeWork[]; running: AlfredHomeWork[]; watches: AlfredHomeWatch[]; actions: AlfredHomeAction[] };
+export type AlfredHome = { at: number; jobs?: AlfredHomeJob[]; activity?: { needsYou: number; text: string }; needs: AlfredHomeNeed[]; finished: AlfredHomeWork[]; running: AlfredHomeWork[]; watches: AlfredHomeWatch[]; actions: AlfredHomeAction[] };
 export type ToolClass = "read" | "write" | "send" | "spend";
 /** Dot's four rule choices: do it without asking, only when I say so, ask first, hand it to me. */
 export type ActionMode = "auto" | "onRequest" | "ask" | "handOff";
@@ -38,7 +38,7 @@ export type PersonalReceipt = { opId: string; phase: "attempted" | "verified" | 
 export type StopCondition = { exitCode?: number; outputContains?: string; outputLacks?: string };
 /** When and how often an approved operation runs. Part of what an approval covers. */
 export type RunPlan = { startAt?: number; everyMs?: number; maxRuns?: number; until?: StopCondition; timeoutMs?: number; deadlineAt?: number; after?: string };
-export type TaskWait = { kind: "timer"; at: number } | { kind: "dependency"; taskId: string } | { kind: "machine"; hostId: string };
+export type TaskWait = { kind: "timer"; at: number } | { kind: "dependency"; taskId: string } | { kind: "machine"; hostId: string } | { kind: "children"; taskIds: string[] };
 export type PersonalTodo = { id: string; text: string; status: 'open' | 'done'; createdAt: number; updatedAt: number; dueAt?: number; remindAt?: number };
 export type PersonalTask = {
   deletedAt?: number;
@@ -47,7 +47,7 @@ export type PersonalTask = {
   /** What kind of action it is, which decides whether it asks first. */
   class?: ToolClass;
   /** `helper`: a research job that only reads and reports back. */
-  kind?: "command" | "helper";
+  kind?: "command" | "helper" | "parallelRead" | "goal";
   operation?: { tool: string; host: string; cwd: string; argv: string[]; plan?: RunPlan };
   decision?: PersonalDecision; receipts: PersonalReceipt[]; lastUpdate?: string; updatedAt: number; createdAt?: number;
   wait?: TaskWait; runsDone?: number; parent?: string; scheduleId?: string;
@@ -81,20 +81,33 @@ export type PersonalSettings = {
 };
 export type HandoffProjectRef = { hostId: string; workspaceId: string; cwd: string };
 export type PendingHandoff = {
-  id: string; revision: number; sourceEventId: string; originalRequest: string; brief: string;
+  id: string; revision: number; sourceEventId: string; referenceEventId?: string; originalRequest: string; brief: string;
   project?: HandoffProjectRef; destination?: import('./assistantTaskModel').AssistantTaskDestination;
   missing: 'project' | 'thread' | 'workers' | 'confirm'; plan?: string; assistantId: string; hostId: string;
 };
 export type HandoffSelection = "back" | "confirm" | "cancel" | { project: { project: HandoffProjectRef } } | { thread: { thread_id: string } } | { newThread: { title: string } } | { workers: { worker_ids: string[] } };
 export type HandoffSelectReceipt = { draft?: PendingHandoff | null; taskId?: string | null; taskRevision?: number | null; duplicate: boolean };
 export type HandoffOptions = { projects: { project: HandoffProjectRef; label: string }[]; threads: { id: string; title: string }[]; workers: { id: string; name: string }[] };
-export type ControlConfirmation = {assistantId:string;taskId:string;runId:string;questionId:string;questionRevision:number;controlRevision:number};
-export type PendingControlConfirmation = {eventId:string;action:"stop"|"continue";expectedTaskRevision:number;binding:ControlConfirmation;label:string};
+export type ControlConfirmation = {assistantId:string;taskId:string;runId:string;questionId:string;questionRevision:number;controlRevision:number;participantId?:string};
+export type PendingControlConfirmation = {eventId:string;action:"stop"|"continue";expectedTaskRevision:number;binding:ControlConfirmation;label:string;natural?:boolean;questionText?:string};
 export type HandoffControlInput = { taskId: string; expectedTaskRevision: number; action: 'stop' | 'continue' | 'retry'; confirmation?: ControlConfirmation; questionId?: string; expectedQuestionRevision?: number };
 export type HandoffControlReceipt = { taskId: string; controlRevision: number; runId?: string | null; outcome: 'stopping' | 'stopped' | 'continued' | 'needs_you' | 'failed' | 'retried' | 'already_settled'; observedProgress?: string };
 export type HandoffQuestion = { questionId: string; questionRevision: number; runId: string; workerName: string; text: string; canContinue: boolean };
 
+export type DelegatedWorkLink = {
+  taskId: string;
+  sourceEventId: string;
+  revision: number;
+  executionThreadId?: string | null;
+  status: string;
+  canStop: boolean;
+  canRemove: boolean;
+  deleted: boolean;
+};
+
 export type PersonalAssistantRecord = PersonalSettings & {
+  ownerTransfer?: { phase: "frozen" | "active" | "released" | "restored"; attempt: string; peer: import("./assistantIdentity.ts").AssistantRef };
+  remoteProjects?: import('./alfred/projectLinks').ProjectBook;
   responsibilities?: {
     id: string; threadId: string; state: 'watching' | 'paused' | 'cancelled' | 'finished';
     decision?: {messageId: string; workerName: string; status: 'pending' | 'wait' | 'requested'} | null;
@@ -113,18 +126,28 @@ export type PersonalAssistantRecord = PersonalSettings & {
   /** Missing on older hosts; assignments do not create machine/folder grants. */
   projects?: AssistantProjectBinding[];
   counters?: { event: number; message: number };
+  chatReplyTarget?: import("./generated/protocol").ChatReplyTarget | null;
+  chatCancelTarget?: import("./generated/protocol").ChatReplyTarget | null;
+  chatReviewNeeded?: boolean;
+  chatPrompt?: {messageId: string; text: string; replaces: string[]} | null;
   messages: PersonalMessage[]; tasks: PersonalTask[];
   pendingHandoffs?: PendingHandoff[];
   handoffControlConfirmations?: PendingControlConfirmation[];
+  threadActionConfirmation?: {
+    eventId: string;
+    label: string;
+    binding: { assistantId: string; hostId: string; taskId: string; taskRevision?: number; tool: string };
+  };
   taskManagerTodos?: PersonalTodo[];
   pushDevices?: { token: string; addedAt: number; topic?: string; receiptExpiresAt?: number }[];
   purgedDelegatedTaskIds?: string[];
   taskLifecycleSnapshotRevision?: number;
+  delegatedWork?: DelegatedWorkLink[];
   deletedDelegatedTasks?: import("./assistantTaskModel.ts").AssistantTask[];
   events?: { id: string; requestId: string; state: 'received' | 'processing' | 'held' | 'done' | 'failed'; error?: string; source?: { kind: string; text?: string; viewContext?: import("./generated/protocol.ts").PersonalViewContext }; receivedAt?: number }[];
   permissions?: {revision:number;grants:CapabilityGrant[];audit?:{actor:string;thread:string;request:string;operationHash:string;capability:AssistantCapability;grantIds:string[];revision:number;at:number;result:string}[]};
   rules?: StandingRule[]; facts?: Fact[]; schedules?: Schedule[]; notices?: Notice[]; costs?: CostEntry[];
-  machines?: { hostId: string; name: string; folder: string; lastSeen?: number }[];
+  machines?: { hostId: string; name: string; folder: string; lastSeen?: number; service?: { availability: "ready" | "locked" | "asleep" | "stopped" } }[];
 };
 
 /** Versioned transaction: callers retain the revision from their editor draft. */
@@ -139,13 +162,17 @@ export type PersonalWorkspaceConfigure = {
 
 /** What the ApexAgent conversation needs to show and talk to the personal assistant. */
 export type PersonalLane = {
+  previousDraftKey?: string;
+  previousDraft?: { id: string; text: string };
+  transferReviews?: import("./alfred/delivery").TransferReview[];
+  requestProject?(grantId: string, request: import('./generated/protocol').RemoteProjectAction): Promise<void>;
   /** Host-qualified keys for composer drafts and attachment ownership. */
   ref?: import("./assistantIdentity.ts").AssistantRef;
   /** Phone/desktop transport route for the authenticated host in ref. */
   routeHostId?: string;
   draftKey?: string;
   attachmentKey?: string;
-  shared?: { enabled: boolean; blockedReason?: string; set(enabled: boolean): void };
+  shared?: { enabled: boolean; computer?: boolean; quitStopsWork?: boolean; blockedReason?: string; replyProblem?: string; set(enabled: boolean): void };
   currentThread?: { id: string; title: string; project?: {hostId:string;cwd:string} };
   name: string;
   hostName: string;
@@ -157,12 +184,13 @@ export type PersonalLane = {
   designRoute?: string;
   delivery?: import("./alfred/delivery").DeliveryControls;
   queueMessage?(text: string, design?: import("./designContext").CapturedDesign, batchIds?: string[], requestId?: string): Promise<void>;
-  send(text: string, design?: import("./designContext").CapturedDesign): Promise<void>;
+  send(text: string, design?: import("./designContext").CapturedDesign, requestId?: string): Promise<void>;
   readSteps?(eventId: string): Promise<import("./types").ReplySteps | null>;
   answerResponsibility?(messageId: string, text: string): Promise<void>;
   handoffSelect?(draft: PendingHandoff, selection: HandoffSelection): Promise<HandoffSelectReceipt>;
   handoffOptions?(draftId: string): Promise<HandoffOptions>;
   handoffQuestion?(taskId: string): Promise<HandoffQuestion | null>;
+  manageChatWork?(action: 'stop' | 'delete' | 'restore', work: DelegatedWorkLink): Promise<void>;
   handoffControl?(input: HandoffControlInput): Promise<HandoffControlReceipt>;
   undoAdmin?(receiptId: string): Promise<unknown>;
   /** Missing on hosts without `alfred_home_v1`; those keep a plain chat. */
@@ -178,8 +206,12 @@ export type PersonalLane = {
   /** The card's Merge tap, for the commit it showed. */
   ship?(pr: number, head: string, repo: string): Promise<{ message: string }>;
   cancelShip?(room: string, expected: import("./generated/protocol").WorkflowKey): Promise<{ message: string }>;
+  voiceEpoch?: number;
   sendRequest?(text: string, requestId: string): Promise<{eventId: string}>;
-  cancelReply?(eventId: string): Promise<void>;
+  cancelReply?(eventId: string, expectedRequestId?: string): Promise<void>;
+  taskControls?: boolean;
+  canAnswerWork?: boolean;
+  workQuestion?: NonNullable<PersonalAssistantRecord["chatPrompt"]> & { sourceText?: string };
   archiveAssistant?(expectedRevision: number): Promise<void>;
   react(messageId: string, emoji: string, enabled: boolean): Promise<void>;
   saveAttachment(name: string, bytes: Uint8Array): Promise<string>;
@@ -194,6 +226,8 @@ export type PersonalLane = {
   pause?(paused: boolean): Promise<void>;
   /** Start fresh: earlier messages leave the view and the model's context, nothing is deleted. */
   newConversation?(): Promise<void>;
+  settingsReadOnly?: string;
+  actionLimits?: ReturnType<typeof import("./alfred/desktopActions.ts").desktopActionLimits>;
   /** Change name, style, modes, quiet hours, budget or privacy. Only what's given changes. */
   configure?(settings: Partial<PersonalSettings>): Promise<void>;
   /** Only available when the authenticated route advertises assistant_workspace_v4. */
@@ -211,6 +245,8 @@ export type PersonalLane = {
   seeNotices?(): Promise<void>;
   /** Let the assistant run commands on this Mac, in one folder, while Deck is open here. */
   linkThisMac?(folder: string): Promise<void>;
+  machineFolder?: import("./machineFolder").MachineTarget;
+  copyMachineFile?(taskId: string, expectedRevision: number, text: string): Promise<void>;
   unlinkMachine?(hostId: string): Promise<void>;
   /** This Mac's host id, when known, to tell whether it's linked. */
   localHostId?: string;
@@ -229,7 +265,7 @@ export type PersonalLane = {
   /** The shared browser on this assistant's machine. */
   browserCall?: import("./backend").Backend["call"];
 };
-export type ConnectorState = { kind: "github" | "gmail" | "drive" | "browser"; connected: boolean; keys: string[] };
+export type ConnectorState = { kind: "github" | "gmail" | "drive" | "browser" | "document" | "sandbox"; connected: boolean; keys: string[] };
 /** What the Sendblue panel shows. Never the keys themselves. */
 export type SendblueStatus = {
   configured: boolean;

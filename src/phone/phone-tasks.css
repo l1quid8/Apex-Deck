@@ -7,6 +7,7 @@
 .ph-tasks button, .ph-tasks select, .ph-tasks input:not([type="checkbox"]) { min-height: 44px; }
 .ph-tasks input[type="checkbox"] { width: 24px; height: 24px; margin: 10px; }
 .ph-tasks .workspace-task-row { min-width: 0; }
+.ph-tasks .workspace-task-owner { color: var(--text); font-size: 13px; line-height: 1.4; }
 .ph-tasks .assistant-tasks { overflow: visible; min-height: 0; height: auto; }
 .ph-tasks .assistant-task-list, .ph-tasks .assistant-task-card, .ph-tasks .assistant-task-detail-scroll { height: auto; overflow: visible; min-width: 0; }
 .ph-tasks .assistant-task-card > header, .ph-tasks .assistant-task-actions { flex-wrap: wrap; }

@@ -87,3 +87,44 @@ test('only schedules can be cancelled, including paused and unconfirmed ones', (
   assert.deepEqual(cancelled, ['active','paused','pending']);
   assert.equal(rows.filter(n => n.type === 'switch').length, 3);
 });
+
+test('the final Alfred Home confirmation shows the complete payload outside collapsed details', () => {
+  const state = [];
+  let cursor = 0;
+  const { NeedCard } = load('../home/Home.tsx', 'NeedCard', {
+    useState(value) {
+      const index = cursor++;
+      if (!(index in state)) state[index] = value;
+      return [state[index], next => { state[index] = next; }];
+    },
+    useRef: current => ({ current }), useEffect() {}, useAlfred: () => ({ name: 'Alfred' }),
+    Confirm: 'confirmation', Button: 'button',
+  });
+  const detail = 'Sandbox only.\nTo: fixture@example.invalid\nSubject: Quote\n\nHi Sam,\nUSD 510.';
+  const need = { id: 'pd-1', from: 'alfred', risky: true, decisionKind: 'approve', title: 'Sandbox', detail };
+  const acts = { done: new Map(), sending: new Set(), approve() { assert.fail('Must review before approval'); } };
+  const render = () => { cursor = 0; return nodes(NeedCard({ need, acts })); };
+  render().find(n => n.type === 'button' && n.props.children === 'Approve').props.onClick();
+  const confirmation = render();
+  assert.ok(confirmation.some(n => n.type === 'confirmation'));
+  assert.ok(!confirmation.some(n => n.type === 'details'));
+  const visible = confirmation.find(n => n.type === 'p' && n.props.children === detail);
+  assert.equal(visible.props.style.whiteSpace, 'pre-wrap');
+});
+
+test('Connections only advertises available readers and keeps local sandbox mail separate', () => {
+  for (const localOnly of [true, false]) {
+    const list = [{ kind: 'document', connected: true }, { kind: 'sandbox', connected: true }];
+    const { Connections } = load('Connections.tsx', 'Connections', {
+      useState: initial => [initial && typeof initial === 'object' ? { list } : initial, () => {}],
+      useRef: current => ({ current }), useEffect() {}, useCallback: fn => fn,
+      useAlfred: () => ({ lane: {}, record: { hostId: 'owner', privacy: { localOnly } }, machineName: 'Owner' }),
+      Group: 'group', Row: 'row', LinkRow: 'link-row', Status: 'status', GitBranch: 'git', Globe: 'globe', Laptop: 'laptop', TITLE: {},
+    });
+    const rows = nodes(Connections()).filter(n => n.type === 'row');
+    assert.equal(rows.length, 2);
+    const doc = rows.find(n => n.props.label === 'Document reader');
+    assert.match(doc.props.note, localOnly ? /Paused/ : /text after approval/);
+    assert.match(rows.find(n => n.props.label === 'Sandbox mail').props.note, /No external email/);
+  }
+});

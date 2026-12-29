@@ -42,7 +42,9 @@ let current;
 const laneFor = fixture => ({
   name: 'Alfred', hostName: 'This Mac', ref: { hostId: 'local', assistantId: 'alfred' }, offline: false,
   assistant: { id: 'alfred', hostId: 'local', name: 'Alfred', profile: null, allowedFolders: ['/project'], revision: 1, events: [{ id: 'request', requestId: 'human-request', state: 'done', receivedAt: 1 }], ...fixture },
-  send: async () => {}, decide: async (...args) => window.calls.push(args), cancel: async () => {},
+  canAnswerWork: true,
+  workQuestion: fixture === fixtures.ask ? { messageId: 'ask', text: prompt, replaces: ['old'] } : undefined,
+  send: async text => window.calls.push({type:'send',text}), decide: async (...args) => window.calls.push(args), cancel: async () => {},
   answerResponsibility: async (...args) => window.calls.push(args),
 });
 const floatState = () => ({ ...assistantFloatState({ lane: laneFor(current), ref: { hostId: 'local', assistantId: 'alfred' }, draft: '', error: '', alwaysOnTop: false, voice: { status: 'idle', muted: false } }), presentation: 'chat' });

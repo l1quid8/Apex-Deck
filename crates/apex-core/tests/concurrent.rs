@@ -10,6 +10,22 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[test]
+fn delegated_hops_cannot_enlist_a_teammate_outside_this_turn() {
+    block_on(async {
+        for restricted in [true, false] {
+            let first = Arc::new(ScriptedParticipant::new("first", &["@second check this"]));
+            let second = Arc::new(ScriptedParticipant::new("second", &["checked"]));
+            let room = ConcurrentRoom::new(Room::new(vec![first.clone(), second.clone()], RoomOptions::default()));
+            let batch = room.begin_post("@first start", None, &|_| {}).await.unwrap();
+            let batch = if restricted { batch.limit_hops_to_recipients() } else { batch };
+            room.run(batch, &|_| {}).await;
+            assert_eq!(first.requests().len(), 1);
+            assert_eq!(second.requests().len(), if restricted { 0 } else { 1 });
+        }
+    });
+}
+
+#[test]
 fn committed_post_failure_rolls_back_message_and_routing_without_publication() {
     block_on(async {
         let runtime = ConcurrentRoom::new(Room::new(vec![

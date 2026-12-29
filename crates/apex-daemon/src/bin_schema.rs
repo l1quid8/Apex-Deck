@@ -10,6 +10,7 @@ fn main() {
         "capabilities": capabilities,
         "schemas": {
             "Command": schemars::schema_for!(apex_host::Command),
+            "AlfredTransferReport": schemars::schema_for!(apex_host::owner_transfer::Report),
             "RoomEvent": schemars::schema_for!(apex_core::RoomEvent),
             "PersonalWorkerHealth": schemars::schema_for!(apex_host::personal_worker::health::PersonalWorkerHealth),
             "HostEvent": schemars::schema_for!(apex_host::events::HostEvent),

@@ -32,6 +32,9 @@ pub const KNOWN_AGENTS: &[KnownAgent] = &[
     KnownAgent { key: "aider", label: "Aider", program: "aider", candidates: &["aider"] },
 ];
 
+pub const WINDOWS_ANTIGRAVITY_ASSISTANT_UNSUPPORTED: &str =
+    "Antigravity can't answer as an assistant on Windows yet. Choose another provider.";
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AgentInfo {
     pub key: String,
@@ -41,6 +44,9 @@ pub struct AgentInfo {
     /// Native isolated assistant executable; Threads keep their existing preference.
     #[serde(rename="assistantProgram",skip_serializing_if="Option::is_none")]
     pub assistant_program: Option<String>,
+    /// Why this installed tool cannot answer as an assistant on this host (Threads unaffected).
+    #[serde(rename="assistantUnsupported",skip_serializing_if="Option::is_none")]
+    pub assistant_unsupported: Option<String>,
 }
 
 /// The user's shell, used both to find tools and to launch them. Desktop
@@ -364,6 +370,10 @@ pub fn detect() -> Vec<AgentInfo> {
 }
 
 fn detected_from(from_shell:&[String],path:&str)->Vec<AgentInfo> {
+    detected_from_os(from_shell, path, cfg!(windows))
+}
+
+fn detected_from_os(from_shell:&[String],path:&str,windows:bool)->Vec<AgentInfo> {
     KNOWN_AGENTS
         .iter()
         .map(|agent| {
@@ -371,12 +381,19 @@ fn detected_from(from_shell:&[String],path:&str)->Vec<AgentInfo> {
                 .candidates
                 .iter()
                 .find(|&&p| from_shell.iter().any(|s| s == p) || on_path(p, &path));
+            let found = found_prog.is_some();
+            let windows_gemini_unsupported = windows && agent.key == "gemini";
             AgentInfo {
                 key: agent.key.to_string(),
                 label: agent.label.to_string(),
                 program: found_prog.unwrap_or(&agent.program).to_string(),
-                found: found_prog.is_some(),
-                assistant_program: (agent.key=="gemini"&&(from_shell.iter().any(|program|program=="gemini")||on_path("gemini",path))).then(||"gemini".into()),
+                found,
+                assistant_program: (!windows_gemini_unsupported
+                    && agent.key == "gemini"
+                    && (from_shell.iter().any(|program| program == "gemini") || on_path("gemini", path)))
+                    .then(|| "gemini".into()),
+                assistant_unsupported: (windows_gemini_unsupported && found)
+                    .then(|| WINDOWS_ANTIGRAVITY_ASSISTANT_UNSUPPORTED.into()),
             }
         })
         .collect()
@@ -410,6 +427,30 @@ mod windows_path_tests {
             Some(r"C:\Users\me\AppData\Roaming\npm"),
         ]);
         assert_eq!(merged, r"C:\Windows;C:\Tools\;C:\Program Files\nodejs;C:\Users\me\AppData\Roaming\npm");
+    }
+
+    #[test]
+    fn windows_marks_installed_antigravity_unsupported_for_assistants_without_hiding_threads() {
+        let win = super::detected_from_os(&["agy".into(), "gemini".into(), "codex".into()], "/no-provider-binaries", true);
+        let gemini = win.iter().find(|agent| agent.key == "gemini").unwrap();
+        assert!(gemini.found, "Threads on Windows still see installed Antigravity");
+        assert_eq!(gemini.program, "agy");
+        assert_eq!(gemini.assistant_program, None);
+        assert_eq!(
+            gemini.assistant_unsupported.as_deref(),
+            Some(super::WINDOWS_ANTIGRAVITY_ASSISTANT_UNSUPPORTED)
+        );
+        let codex = win.iter().find(|agent| agent.key == "codex").unwrap();
+        assert!(codex.found && codex.assistant_unsupported.is_none());
+
+        let missing = super::detected_from_os(&[], "/no-provider-binaries", true);
+        let missing_gemini = missing.iter().find(|agent| agent.key == "gemini").unwrap();
+        assert!(!missing_gemini.found && missing_gemini.assistant_unsupported.is_none());
+
+        let unix = super::detected_from_os(&["agy".into(), "gemini".into()], "/no-provider-binaries", false);
+        let unix_gemini = unix.iter().find(|agent| agent.key == "gemini").unwrap();
+        assert!(unix_gemini.found && unix_gemini.assistant_unsupported.is_none());
+        assert_eq!(unix_gemini.assistant_program.as_deref(), Some("gemini"));
     }
 }
 

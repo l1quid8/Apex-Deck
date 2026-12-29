@@ -1,6 +1,8 @@
 import type { PersonalAssistantRecord } from '../personalAssistant.ts';
 import type { BridgeEvent, CallScope, ThreadVoiceBridge, VoiceTurn } from './types.ts';
 
+const voiceRequest = (id: string) => `voice:${id}`;
+
 /** The personal host accepts a human event immediately and commits its reply
  * later. Correlate by that durable event, never by "the next message". */
 export function createPersonalVoiceBridge(deps: {
@@ -8,7 +10,7 @@ export function createPersonalVoiceBridge(deps: {
   /** The authenticated assistant host when the call scope uses a transport route ID. */
   recordHostId?: string;
   send(text: string, requestId: string): Promise<{ eventId: string }>;
-  stop(eventId: string): Promise<void>;
+  stop(eventId: string, requestId: string): Promise<void>;
   read(): Promise<PersonalAssistantRecord>;
   schedule?(poll: () => Promise<void>): () => void;
 }): ThreadVoiceBridge & { dispose(): void; update(record: PersonalAssistantRecord): void } {
@@ -78,7 +80,7 @@ export function createPersonalVoiceBridge(deps: {
       const r: Request = { accepting: Promise.resolve(), done: false, canceled: false, seen: new Set() };
       requests.set(turn.requestId, r);
       // Preserve the voice transport ID and identify the Host event as speech.
-      r.accepting = deps.send(turn.text, `voice:${turn.requestId}`).then(result => { if (!result.eventId) throw Error('Host did not correlate the assistant reply'); r.eventId = result.eventId; emit(turn.requestId, 'started'); });
+      r.accepting = deps.send(turn.text, voiceRequest(turn.requestId)).then(result => { if (!result.eventId) throw Error('Host did not correlate the assistant reply'); r.eventId = result.eventId; emit(turn.requestId, 'started'); });
       try { await r.accepting; watch(); void poll(); }
       catch (error) { r.done = true; throw error; }
       return { requestId: turn.requestId };
@@ -90,7 +92,7 @@ export function createPersonalVoiceBridge(deps: {
       // host has durably prevented this exact event from committing work.
       r.canceled = true;
       await r.accepting;
-      if (r.eventId) await deps.stop(r.eventId);
+      if (r.eventId) await deps.stop(r.eventId, voiceRequest(id));
       r.done = true;
       emit(id, 'canceled'); idle();
     },

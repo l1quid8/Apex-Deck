@@ -33,7 +33,7 @@ export const Switch = ({ on, onChange, label, disabled }: { on: boolean; onChang
   return <span className="al-switch-hit"><input type="checkbox" role="switch" className="assistant-switch al-switch" aria-label={label} checked={on} disabled={disabled || offline} onChange={(e) => onChange(e.target.checked)} /></span>;
 };
 /** Pick one of a few. The app's own segmented control, equal widths on the phone. */
-export const Segments = <T extends string>({ value, options, onChange, label }: { value: T; options: { id: T; label: string }[]; onChange: (id: T) => void; label: string }) => {
+export const Segments = <T extends string>({ value, options, onChange, label, disabled }: { disabled?: boolean; value: T; options: { id: T; label: string }[]; onChange: (id: T) => void; label: string }) => {
   const { offline } = useAlfred();
   return <div className="segmented al-segments" role="radiogroup" aria-label={label} onKeyDown={(e) => {
     const step = ({ ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 } as Record<string, number>)[e.key]; if (!step) return;
@@ -41,7 +41,7 @@ export const Segments = <T extends string>({ value, options, onChange, label }: 
     const all = [...e.currentTarget.querySelectorAll<HTMLButtonElement>("button")], at = all.indexOf(document.activeElement as HTMLButtonElement);
     all[(at + step + all.length) % all.length]?.focus();
   }}>
-    {options.map((o) => <button key={o.id} type="button" role="radio" aria-checked={o.id === value} tabIndex={o.id === value ? 0 : -1} className={`seg${o.id === value ? " on" : ""}`} disabled={offline} onClick={() => onChange(o.id)}>{o.label}</button>)}
+    {options.map((o) => <button key={o.id} type="button" role="radio" aria-checked={o.id === value} tabIndex={o.id === value ? 0 : -1} className={`seg${o.id === value ? " on" : ""}`} disabled={offline || disabled} onClick={() => onChange(o.id)}>{o.label}</button>)}
   </div>;
 };
 /** A drop-down. Children are <option>/<optgroup>. */

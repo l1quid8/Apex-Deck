@@ -362,7 +362,12 @@ test('failed startup preflight retries the same exact worker room without creati
 
 test('compact project management shows connection and access without repeating Work tasks or boilerplate',async()=>{
  const h=harness({compact:true,taskScopes:[{project,owner}],lane:{assistant:record,name:'Ada',offline:false,configureWorkspace:async()=>{}}},[{...baseTask,id:'active',brief:'Active task'}, {...baseTask,id:'done',brief:'Finished task',status:'done'}]);h.render();await tick();const tree=h.render();
- assert.equal(find(tree,node=>node.type==='button'&&node.props.className==='assistant-project-task'),null);assert.doesNotMatch(text(tree),/Finished task|No project goal recorded|No active assignments|Completed and previous assignments/);assert.match(text(tree),/Connected/);assert.match(text(tree),/Ask first/);assert.match(text(tree),/\/work\/project/);assert.ok(button(tree,'Assign projects'));assert.ok(button(tree,'Manage access'));assert.equal(find(tree,node=>node.type==='button'&&node.props.className==='assistant-project-job')?.children.length,2);assert.match(text(tree),/Active task/);assert.ok(button(tree,'Delegate a task'));
+ assert.equal(find(tree,node=>node.type==='button'&&node.props.className==='assistant-project-task'),null);assert.doesNotMatch(text(tree),/Finished task|No project goal recorded|No active assignments|Completed and previous assignments/);assert.match(text(tree),/Connected/);assert.match(text(tree),/Ask first/);assert.match(text(tree),/\/work\/project/);assert.ok(button(tree,'Assign projects'));assert.ok(button(tree,'Manage access'));assert.equal(find(tree,node=>node.props.className==='assistant-project-job'),null);
+ assert.doesNotMatch(text(tree),/Active task|Watchdog on|Waiting for approval|Delegate a task/);
+ button(tree,'Manage access').props.onClick();
+ const assignment=find(h.render(),node=>node.props.className==='assistant-project-assignment');
+ assert.equal(find(assignment,node=>node.type==='input'&&node.props.type==='checkbox').props.disabled,true);
+
 });
 
 test('creation requests open the normal modal while management is collapsed, once across rerender and remount',async()=>{
@@ -398,13 +403,19 @@ function watchHarness(extra={},initialTask=null,start=null){
 const dialogOf=tree=>find(tree,node=>node.type?.name==='AssistantWatchDialog');
 const settings={text:'Keep it on track',files:[],threads:[],profile};
 const settle=async h=>{let tree=h.render();for(let i=0;i<4;i++){await tick();tree=h.render();}return tree;};
-test('delegating from the compact list connects the project without touching watch settings',async()=>{
-  let ensured=0;const h=watchHarness({onEnsureCoordinator:async()=>{ensured++;return {project,owner};}});
-  let tree=await settle(h);assert.match(text(tree),/Not watching/);
-  await button(tree,'Delegate a task').props.onClick();tree=await settle(h);
-  assert.equal(ensured,1);assert.ok(find(tree,node=>node.props.role==='dialog'));
-  assert.equal(h.calls.some(call=>['monitor_watch_save','monitor_assign'].includes(call.cmd)),false);
+test('compact project settings ignore delegated work, detail and creation requests without changing the watch',async()=>{
+  let ensured=0;
+  const h=watchHarness({managementOpen:true,taskScopes:[{project,owner}],focusTask:{project,taskId:'task',nonce:42},
+    delegateRequest:5,onEnsureCoordinator:async()=>{ensured++;return {project,owner};}},baseTask);
+  await settle(h);
+  h.props.newTaskRequest=3002;
+  const tree=await settle(h);
   assert.match(text(tree),/Not watching/);
+  assert.ok(button(tree,'Watch project'));
+  assert.equal(button(tree,'Delegate a task'),null);
+  assert.equal(find(tree,node=>node.props.role==='dialog'||node.props.className==='assistant-project-detail'),null);
+  assert.equal(ensured,0);
+  assert.equal(h.calls.some(call=>['monitor_watch_save','monitor_assign','personal_project_delegate_ui'].includes(call.cmd)),false);
 });
 test('Start watching connects a new project, then saves with the fresh watch revision and start on',async()=>{
   const seen=[];const h=watchHarness({onEnsureCoordinator:async()=>{h.connect();return {project,owner};},onWatchChanged:monitor=>seen.push(monitor)});
@@ -426,7 +437,7 @@ test('a form opened with no coordinator refuses to overwrite watching set up mea
 test('saving a watched project keeps checks as they are and Stop watching leaves its job alone',async()=>{
   const live={workspaceId:'workspace',cwd:'/work/project',hostId:'route-host',conversationId:'monitor',profileId:'worker',responsibility:'Old duty',checksOff:false,paused:false,watchRevision:7,threads:[],files:[]};
   const h=watchHarness({taskScopes:[{project,owner}]},baseTask,live);
-  let tree=await settle(h);assert.match(text(tree),/Inspect login/);assert.match(text(tree),/Watchdog on/);
+  let tree=await settle(h);assert.doesNotMatch(text(tree),/Inspect login|Watchdog on/);
   await button(tree,'Watch settings').props.onClick();tree=await settle(h);
   dialogOf(tree).props.onSubmit(settings);tree=await settle(h);
   const save=h.calls.find(call=>call.cmd==='monitor_watch_save');assert.equal(save.args.start,false);assert.equal(save.args.watchRevision,7);
@@ -434,7 +445,7 @@ test('saving a watched project keeps checks as they are and Stop watching leaves
   dialogOf(tree).props.onStop();tree=await settle(h);
   assert.ok(h.calls.some(call=>call.cmd==='monitor_watch_stop'));
   assert.equal(h.calls.some(call=>call.cmd==='assistant_task_action'),false,'stopping sends the job nothing');
-  assert.match(text(tree),/Not watching/);assert.match(text(tree),/Inspect login/);assert.match(text(tree),/Running jobs carry on/);
+  assert.match(text(tree),/Not watching/);assert.match(text(tree),/Checks are off/);assert.doesNotMatch(text(tree),/Inspect login|Running jobs/);
 });
 test('a stopped project starts again only through the form, with its kept settings',async()=>{
   const stopped={workspaceId:'workspace',cwd:'/work/project',hostId:'route-host',conversationId:'monitor',profileId:'worker',responsibility:'Old duty',checksOff:true,paused:true,watchRevision:3,threads:[],files:[]};
@@ -447,8 +458,8 @@ test('a host without the watch capability offers no Watch button',async()=>{
   const h=harness({compact:true});const tree=await settle(h);
   assert.equal(button(tree,'Watch project'),null);assert.equal(h.calls.some(call=>call.cmd==='monitor_get'),false);
 });
-test('a chat request opens the Delegate form once',async()=>{
-  let handled=0;const h=harness({compact:true,delegateRequest:5,onDelegateHandled:()=>{handled++;h.props.delegateRequest=null;},onEnsureCoordinator:async()=>({project,owner})});
+test('the generic project manager still handles an explicit delegation request once',async()=>{
+  let handled=0;const h=harness({compact:false,delegateRequest:5,onDelegateHandled:()=>{handled++;h.props.delegateRequest=null;},onEnsureCoordinator:async()=>({project,owner})});
   const tree=await settle(h);assert.equal(handled,1);assert.ok(find(tree,node=>node.props.role==='dialog'));
 });
 test('job rows say what is running, what waits for approval and what the Watchdog covers',()=>{

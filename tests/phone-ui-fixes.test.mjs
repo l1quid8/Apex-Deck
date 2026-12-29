@@ -299,10 +299,10 @@ test('mobile UI fixes: assistant inset, machine detail margins, tasks heading, p
           assert.ok(rowAlignment.alfredLeft >= 18, 'Alfred Dev row is inset from the left screen edge: ' + JSON.stringify(rowAlignment));
           assert.ok(Math.abs(rowAlignment.alfredLeft - rowAlignment.siblingLeft) <= 1, 'Alfred Dev text aligns with sibling rows: ' + JSON.stringify(rowAlignment));
 
-          // Back to More via < More button, then check Tasks, Library, and Code all show < More.
+          // Back to More via < More button, then check Library and Code all show < More.
           await run(() => document.querySelector('.ph-head .ph-back').click());
           await wait(() => document.querySelector('.ph-more-tile'), 'back on More');
-          for (const title of ['Tasks', 'Library', 'Code']) {
+          for (const title of ['Library', 'Code']) {
             await win.webContents.executeJavaScript(\`[...document.querySelectorAll('.ph-more-tile')].find(t => t.querySelector('strong').textContent === \${JSON.stringify(title)}).click()\`);
             for (let i = 0; i < 400; i++) {
               if (await run(() => document.querySelector('.ph-head h1')?.textContent) === title) break;

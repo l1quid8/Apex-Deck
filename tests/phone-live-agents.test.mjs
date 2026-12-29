@@ -1,18 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { LiveAgents, loadSheetTemplates, cacheLayout, layoutOnly, watchAgents } from '../src/phone/liveAgents.ts';
+import { LiveAgents, loadSheetTemplates, cacheLayout, layoutOnly, watchAgents, threadAgentOptions } from '../src/phone/liveAgents.ts';
 
 const session = (id, profileRevision = 1) => ({
   version: 1, workspaces: [{ id: 'work' }], panes: [{ id: 'thread' }],
   profiles: id ? [{ id }] : [], profileRevision, profileSavedBy: 'desktop:1',
 });
-function connect(load) {
+function connect(load, changed = () => {}) {
   let emit;
   const host = { machine: { id: 'local' }, backend: {
     sessionLoad: load,
     onSessionChanged: async cb => { emit = cb; return () => {}; },
   }};
-  const roster = new LiveAgents(host, () => {});
+  const roster = new LiveAgents(host, changed);
   roster.start();
   return { roster, host, emit };
 }
@@ -37,6 +37,73 @@ test('profile events beat delayed reads, including deletion and stale revisions'
   emit(session(null, 3));
   emit(session('stale', 2));
   assert.deepEqual(roster.profiles, []);
+});
+
+test('thread Agents reports the owner’s load, retry, empty and already-present states separately', async () => {
+  const first = Promise.withResolvers(), next = Promise.withResolvers();
+  let reads = 0;
+  const updates = [];
+  const { roster, host, emit } = connect(() => ++reads === 1 ? first.promise : next.promise,
+    () => updates.push(threadAgentOptions(roster, []).status));
+  host.machine.name = 'Studio VPS';
+  const choices = (members = []) => threadAgentOptions(roster, members);
+  assert.match(choices().status, /Loading.*Studio VPS/);
+  first.reject(new Error('private transport details'));
+  await Promise.resolve();
+  const { retry, status } = choices();
+  assert.match(status, /Couldn’t load.*Studio VPS/);
+  assert.doesNotMatch(status, /private/);
+  const finished = retry();
+  retry();
+  assert.equal(reads, 2);
+  assert.match(choices().status, /Loading/);
+  next.resolve(session('Ash'));
+  await finished;
+  assert.deepEqual(updates, [status, 'Loading agents from Studio VPS…', '']);
+  assert.deepEqual(choices().available, [{ id: 'Ash' }]);
+  assert.match(choices([{ id: 'Ash' }]).status, /Studio VPS.*already here/);
+  emit(session(null, 2));
+  assert.match(choices().status, /No saved agents.*Studio VPS.*More → Agents/);
+  assert.deepEqual(choices().available, []);
+});
+
+test('a successful older or unversioned read keeps the newer connected roster, including on Retry', async () => {
+  let reply = session('latest', 2);
+  const { roster } = connect(async () => reply);
+  await Promise.resolve();
+  const choices = () => threadAgentOptions(roster, []);
+  for (reply of [session('old', 1), { profiles: [{ id: 'unversioned' }] }]) {
+    await roster.refresh();
+    assert.equal(choices().status, '');
+    assert.deepEqual(choices().available, [{ id: 'latest' }]);
+  }
+  reply = undefined;
+  await roster.refresh();
+  assert.deepEqual(choices().available, []);
+  reply = session('stale', 1);
+  await choices().retry();
+  assert.equal(choices().status, '');
+  assert.deepEqual(choices().available, [{ id: 'latest' }]);
+});
+
+test('thread Agents hides add choices after a failed reload and never retries a replaced owner', async () => {
+  let reads = 0;
+  const { roster } = connect(async () => {
+    if (++reads === 1) return session('old', 2);
+    throw new Error('offline');
+  });
+  await Promise.resolve();
+  await roster.refresh();
+  const choices = () => threadAgentOptions(roster, []);
+  assert.deepEqual(choices().available, []);
+  const { retry } = choices();
+  roster.close();
+  const current = connect(async () => session('current'));
+  await retry();
+  assert.equal(reads, 2);
+  assert.match(choices().status, /Reconnect/);
+  assert.equal(threadAgentOptions(undefined, []).retry, undefined);
+  assert.deepEqual(threadAgentOptions(current.roster, []).available, [{ id: 'current' }]);
 });
 
 test('same ID reconnect cannot revive a disconnected host through events, loads or queued writes', async () => {

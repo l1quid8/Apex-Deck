@@ -40,3 +40,17 @@
   cursor: pointer;
 }
 .ph-app .al-delivery button { min-height: 44px; }
+.al-transfer-review {
+  flex: none;
+  max-height: min(35vh, 20rem);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: 8px 14px;
+  font-size: 14px;
+  line-height: 1.4;
+  color: var(--text);
+  border-bottom: 1px solid var(--line);
+}
+.al-transfer-review summary { cursor: pointer; }
+.al-transfer-review .al-delivery { width: 100%; }
+.al-transfer-review > p { margin: 6px 0; color: var(--muted); }

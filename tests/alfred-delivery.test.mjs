@@ -19,7 +19,7 @@ function device() {
   };
 }
 
-async function setup() {
+async function setup(deviceType = 'phone') {
   const storage = device(), calls = [];
   const server = id => {
     const connection = hostConnectionStore(id,id);
@@ -53,7 +53,7 @@ async function setup() {
   };
   const a = server('one'), b = server('two'), routes = {one:a,two:b};
   const options = {
-    device:'phone', deviceStorage:storage,
+    device:deviceType, deviceStorage:storage,
     hosts:Object.keys(routes).map(id => ({id, name:'Work', remote:true})),
     hostBackend:id => routes[id],
     offlineHost:id => routes[id].host.connection.get().status.kind !== 'connected',
@@ -86,6 +86,68 @@ test('the float keeps its original request identity and cannot replace an unconf
   assert.equal(f.calls.length,1);
 });
 
+test('a cold phone can review and remove a message for its unpinned offline laptop without opening a conversation', async () => {
+  const f = await setup();
+  f.options.hosts = [{ id: 'local', name: 'Work', remote: true, transport: 'paired', tier: 'full' }];
+  f.routes.local = f.a;
+  const warm = f.reopen();
+  await warm.refresh();
+  sleep(f.a);
+  await warm.refresh();
+  await warm.lane(original).queueMessage('Remove while asleep');
+  assert.deepEqual(warm.snapshot().unavailableQueues, []);
+  const cold = f.reopen();
+  await cold.refresh();
+  const { roster, selected, shared, unavailableQueues } = cold.snapshot();
+  assert.deepEqual(roster, []);
+  assert.equal(selected, null);
+  assert.equal(shared, null);
+  assert.equal(cold.pendingLane(), null);
+  assert.deepEqual(JSON.parse(JSON.stringify(unavailableQueues)), [{ ref: original, count: 1 }]);
+  const delivery = unavailableQueues[0].review();
+  const [{ id, text, state }] = delivery.pending;
+  assert.deepEqual([text, state], ['Remove while asleep', 'queued']);
+  delivery.discard(id);
+  assert.deepEqual(cold.snapshot().unavailableQueues, []);
+  assert.equal(cold.snapshot().selected, null);
+  assert.deepEqual(f.storage.queued(), []);
+  reconnect(f.a);
+  await cold.refresh();
+  await tick();
+  assert.deepEqual(f.calls, []);
+});
+
+test('offline review keeps matching assistant IDs on same-name machines separate and leaves the other queue untouched', async () => {
+  const f = await setup();
+  for (const host of f.options.hosts) host.transport = 'paired';
+  sleep(f.a); sleep(f.b);
+  await f.lane().queueMessage('First');
+  await f.collection.lane(ref('two')).queueMessage('Second');
+  const paired = f.options.hosts;
+  f.options.hosts = paired.slice(1);
+  assert.deepEqual(f.reopen().snapshot().unavailableQueues.map(q => q.ref), [ref('two')]);
+  f.options.hosts = paired;
+  const cold = f.reopen();
+  await cold.refresh();
+  const queues = cold.snapshot().unavailableQueues;
+  assert.deepEqual(queues.map(q => q.ref), [ref('one'), ref('two')]);
+  const first = queues[0].review();
+  assert.deepEqual(first.pending.map(p => p.text), ['First']);
+  first.discard(first.pending[0].id);
+  assert.deepEqual(cold.snapshot().unavailableQueues.map(q => q.ref), [ref('two')]);
+  assert.deepEqual(f.storage.queued().map(q => q.envelope.text), ['Second']);
+  reconnect(f.a);
+  await cold.refresh();
+  await tick();
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(cold.snapshot().unavailableQueues.map(q => q.ref), [ref('two')]);
+  reconnect(f.b);
+  await cold.refresh();
+  await tick();
+  assert.deepEqual(cold.snapshot().unavailableQueues, []);
+  assert.deepEqual(f.calls.map(([host, , args]) => [host, args.text]), [['two', 'Second']]);
+});
+
 test('a pinned laptop can receive a text queued on a cold phone only after verified reconnect',async()=>{
   const f = await setup();
   f.lane().shared.set(true);
@@ -103,6 +165,7 @@ test('a pinned laptop can receive a text queued on a cold phone only after verif
   const second=f.reopen();
   await second.refresh();
   assert.equal(second.snapshot().sharedDelivery.pending[0].state,'queued');
+  assert.deepEqual(second.snapshot().unavailableQueues, []);
   second.select(ref('two'));
   assert.equal(second.lane(ref('two')).delivery.pending.length,0);
   f.a.host.connection.setStatus({kind:'connected',hostId:'one'});
@@ -611,4 +674,293 @@ test('a mismatched request snapshot allows review even if the old RPC has no rep
   gate.reject(new Error(LOST));
   await tick();
   assert.equal(f.calls.length, 2);
+});
+
+const original = ref('one'), moved = {hostId:'two', assistantId:'alfred-transfer1'};
+function transfer(f, rollback = false, attempt = 'transfer1') {
+  const mark = (record, phase, peer, archived) => {
+    record.revision++;
+    record.ownerTransfer = {phase, attempt, peer};
+    if (archived) record.archivedAt = 100;
+    else delete record.archivedAt;
+  };
+  f.b.record.id = moved.assistantId;
+  mark(f.a.record, rollback ? 'restored' : 'frozen', moved, !rollback);
+  mark(f.b.record, rollback ? 'released' : 'active', original, rollback);
+}
+const reconnect = server => server.host.connection.setStatus({kind:'connected', hostId:server.record.hostId});
+const sleep = server => server.host.connection.setStatus({kind:'reconnecting'});
+const reviews = lane => lane.transferReviews?.flatMap(group => group.pending.map(m => m.text)) ?? [];
+
+for (const device of ['phone', 'mac']) test(device + ' holds old queued sends through verified transfer and rollback without blocking new work', async () => {
+  const f = await setup();
+  f.options.device = device;
+  f.options.hosts[0].name = 'Laptop';
+  f.options.hosts[1].name = 'Server';
+  for (const host of f.options.hosts) host.transport = 'paired';
+  f.lane().shared.set(true);
+  sleep(f.a);
+  const old = f.reopen();
+  await old.refresh();
+  const enqueue = old.snapshot().queueOffline;
+  enqueue('Review quote');
+  const [before] = f.storage.queued();
+  transfer(f);
+  reconnect(f.a);
+  const next = f.reopen();
+  await next.refresh();
+  assert.deepEqual(next.snapshot().shared.ref, moved);
+  assert.deepEqual(next.lane(moved).delivery.pending, []);
+  assert.deepEqual(reviews(next.lane(moved)), ['Review quote']);
+  const [review] = next.lane(moved).transferReviews;
+  assert.equal(review.hostName, 'Laptop');
+  assert.equal(review.retry, undefined);
+  assert.deepEqual(f.storage.queued()[0].envelope, before.envelope);
+  assert.equal(f.storage.queued()[0].state, 'review');
+  old.snapshot().sharedDelivery.retry(before.envelope.requestId);
+  assert.equal(f.storage.queued()[0].state, 'review');
+  sleep(f.a);
+  const serverOnly = f.reopen();
+  await serverOnly.refresh();
+  assert.deepEqual(reviews(serverOnly.lane(moved)), ['Review quote']);
+  sleep(f.b);
+  const sleeping = f.reopen();
+  await sleeping.refresh();
+  assert.deepEqual(sleeping.snapshot().unavailableQueues, []);
+  sleeping.snapshot().queueOffline('Hold on the return move');
+  transfer(f, true);
+  reconnect(f.a); reconnect(f.b);
+  const restored = f.reopen();
+  await restored.refresh(); await tick();
+  assert.deepEqual(restored.snapshot().shared.ref, original);
+  assert.deepEqual(reviews(restored.lane(original)), ['Review quote','Hold on the return move']);
+  assert.deepEqual(f.calls, []);
+  await restored.lane(original).queueMessage('Start fresh');
+  await tick();
+  assert.deepEqual(f.calls.map(([host,,args])=>[host,args.text]), [['one','Start fresh']]);
+  assert.equal(f.storage.queued().length,2);
+  for (const group of restored.lane(original).transferReviews) group.discard(group.pending[0].id);
+  await tick();
+  assert.deepEqual(f.storage.queued(), []);
+  assert.equal(f.calls.length,1);
+});
+
+test('a device asleep for an entire move holds earlier sends but can queue new texts in the restored generation', async () => {
+  const f = await setup();
+  f.lane().shared.set(true);
+  sleep(f.a);
+  const old = f.reopen();
+  await old.refresh();
+  const enqueue = old.snapshot().queueOffline;
+  enqueue('Before move');
+  transfer(f, true);
+  reconnect(f.a);
+  const restored = f.reopen();
+  await restored.refresh(); await tick();
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(reviews(restored.lane(original)), ['Before move']);
+  sleep(f.a);
+  const cold = f.reopen();
+  await cold.refresh();
+  assert.throws(() => enqueue('Stale sender'), /changed/i);
+  cold.snapshot().queueOffline('After move');
+  reconnect(f.a);
+  const ready = f.reopen();
+  await ready.refresh(); await tick();
+  assert.deepEqual(f.calls.map(([host,,args])=>[host,args.text]), [['one','After move']]);
+  assert.deepEqual(reviews(ready.lane(original)), ['Before move']);
+});
+
+test('a reciprocal merge reconciles accepted replies and keeps mismatched machines from seeing old text', async () => {
+  const f = await setup();
+  f.a.fail = 'after';
+  await f.lane().queueMessage('Already accepted');
+  await tick();
+  sleep(f.a);
+  await f.lane().queueMessage('Local only');
+  transfer(f);
+  f.b.record.ownerTransfer.attempt = 'wrong';
+  reconnect(f.a);
+  const next = f.reopen();
+  await next.refresh();
+  assert.deepEqual(f.storage.queued().map(item=>item.envelope.text),['Local only']);
+  assert.deepEqual(reviews(next.lane(moved)), []);
+  f.b.record.ownerTransfer.attempt = 'transfer1';
+  f.b.record.revision++;
+  await next.refresh();
+  assert.deepEqual(reviews(next.lane(moved)), ['Local only']);
+  assert.equal(f.calls.length,1);
+});
+
+test('a frozen pin stays read-only and shows its held text when only the laptop is reachable', async () => {
+  const f = await setup();
+  f.lane().shared.set(true);
+  sleep(f.a);
+  await f.lane().queueMessage('Saved locally');
+  transfer(f);
+  reconnect(f.a); sleep(f.b);
+  f.options.storage = {getItem:()=>null, setItem(){}};
+  const pending = f.reopen();
+  await pending.refresh();
+  assert.equal(pending.snapshot().queueOffline, undefined);
+  assert.equal(pending.snapshot().selected, null);
+  assert.match(pending.pendingLane().problem, /read-only/);
+  assert.deepEqual(reviews(pending.pendingLane()), ['Saved locally']);
+  pending.select(pending.snapshot().roster[0].ref);
+  assert.deepEqual(pending.pendingLane().ref,original);
+  await assert.rejects(pending.pendingLane().send('wait'), /read-only/);
+  reconnect(f.b);
+  await pending.refresh();
+  assert.deepEqual(pending.snapshot().selected, moved);
+  assert.deepEqual(reviews(pending.lane(moved)), ['Saved locally']);
+  assert.deepEqual(f.calls, []);
+});
+
+test('old uncertain and never-started shares retain their distinct removal behavior and cannot be retried', async () => {
+  const f = await setup(), actions = [];
+  f.options.onQueuedShares = (ids,status) => actions.push([ids,status]);
+  f.a.fail = 'before';
+  await f.lane().queueMessage('Unknown delivery',undefined,['first']);
+  await tick();
+  sleep(f.a);
+  await f.lane().queueMessage('Unsent',undefined,['second']);
+  const envelopes = f.storage.queued().map(i=>i.envelope);
+  transfer(f);
+  reconnect(f.a);
+  const next = f.reopen();
+  await next.refresh();
+  assert.deepEqual(f.storage.queued().map(i=>i.envelope),envelopes);
+  const [review] = next.lane(moved).transferReviews;
+  assert.deepEqual(review.pending.map(i=>i.shareOnRemove), ['discarded','return']);
+  assert.match(review.pending[0].problem, /unconfirmed/i);
+  assert.deepEqual(actions,[]);
+  for (const item of review.pending) review.discard(item.id);
+  assert.deepEqual(actions,[[['first'],'discarded'],[['second'],'return']]);
+  assert.equal(f.calls.length,1);
+});
+
+test('failed device storage during a move cannot release a stale envelope on rollback', async () => {
+  const f = await setup();
+  sleep(f.a);
+  await f.lane().queueMessage('Review after storage recovery');
+  const before = f.storage.queued();
+  transfer(f);
+  reconnect(f.a);
+  const save = f.storage.setItem;
+  f.storage.setItem = () => { throw Error('full'); };
+  await f.collection.refresh();
+  transfer(f, true);
+  await f.reopen().refresh();
+  await tick();
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(f.storage.queued(),before);
+  f.storage.setItem = save;
+  const recovered = f.reopen();
+  await recovered.refresh();
+  assert.deepEqual(reviews(recovered.lane(original)), ['Review after storage recovery']);
+  assert.deepEqual(f.calls, []);
+});
+
+test('desktop review survives a laptop going offline in the same session and leaves unrelated pins unchanged', async () => {
+  const { setAssistantComposerField } = await import('../src/assistantComposerDrafts.ts');
+  const f = await setup('mac');
+  const sourceKey = f.lane().draftKey;
+  const unrelated = {hostId:'two',assistantId:'a'};
+  f.collection.lane(unrelated).shared.set(true);
+  setAssistantComposerField(sourceKey,'text','Local notes\n\nAttached file: /private/user.pdf');
+  transfer(f);
+  await f.collection.refresh();
+  const prior = f.collection.lane(moved).previousDraft;
+  assert.equal(prior?.text,'Local notes');
+  assert.deepEqual(f.collection.snapshot().shared.ref, unrelated);
+  sleep(f.a);
+  await f.collection.refresh();
+  assert.equal(f.collection.lane(moved).previousDraftKey,undefined);
+  assert.deepEqual(f.collection.lane(moved).previousDraft, prior);
+  assert.deepEqual(f.collection.snapshot().shared.ref, unrelated);
+  assert.equal(f.storage.length,1);
+  assert.equal(f.calls.length,0);
+  reconnect(f.a);
+  f.a.record.ownerTransfer.attempt = 'conflicting';
+  f.a.record.revision++;
+  await f.collection.refresh();
+  assert.equal(f.collection.lane(moved).previousDraft, undefined);
+  sleep(f.a);
+  await f.collection.refresh();
+  assert.equal(f.collection.lane(moved).previousDraft, undefined);
+  reconnect(f.a);
+  f.a.record.ownerTransfer.attempt = 'transfer1';
+  f.a.record.revision++;
+  await f.collection.refresh();
+  assert.deepEqual(f.collection.lane(moved).previousDraft, prior);
+  sleep(f.a);
+  f.b.record.ownerTransfer.attempt = 'other';
+  f.b.record.revision++;
+  await f.collection.refresh();
+  assert.equal(f.collection.lane(moved).previousDraft, undefined);
+  f.b.record.ownerTransfer.attempt = 'transfer1';
+  f.b.record.revision++;
+  f.collection.forgetRoute('one',['one']);
+  await f.collection.refresh();
+  assert.equal(f.collection.lane(moved).previousDraft, undefined);
+  setAssistantComposerField(sourceKey,'text','');
+});
+
+for (const missing of ['source link','source row','destination row','destination peer']) {
+  test('a verified draft is hidden after an authoritative roster loses its ' + missing, async () => {
+    const {setAssistantComposerField} = await import('../src/assistantComposerDrafts.ts');
+    const f = await setup('mac'), sourceKey = f.lane().draftKey;
+    setAssistantComposerField(sourceKey,'text','Earlier draft');
+    transfer(f);
+    await f.collection.refresh();
+    assert.equal(f.collection.lane(moved).previousDraft.text,'Earlier draft');
+    if (missing === 'source link') {
+      delete f.a.record.ownerTransfer;
+    } else if (missing === 'destination peer') {
+      f.b.record.ownerTransfer.peer = {...original, assistantId:'different'};
+      f.b.record.name = 'Stale display name';
+    } else {
+      const server = missing === 'source row' ? f.a : f.b;
+      server.call = async () => [];
+    }
+    await f.collection.refresh();
+    sleep(f.a);
+    if (missing === 'destination row') f.b.call = async () => [structuredClone(f.b.record)];
+    await f.collection.refresh();
+    assert.equal(f.collection.lane(moved).previousDraft, undefined);
+    assert.equal(f.collection.lane(moved).name,'Alfred');
+    setAssistantComposerField(sourceKey,'text','');
+  });
+}
+
+test('unpair hides the previous phone draft immediately and retries failed receipt cleanup', async () => {
+  const { setAssistantComposerField } = await import('../src/assistantComposerDrafts.ts');
+  const f = await setup('phone');
+  const key = f.lane().draftKey;
+  setAssistantComposerField(key,'text','Old notes');
+  try {
+    transfer(f);
+    await f.collection.refresh();
+    assert.equal(f.collection.lane(moved).previousDraft?.text,'Old notes');
+    const receipt = Array.from({length:f.storage.length},(_,i)=>f.storage.key(i))
+      .find(k=>k.startsWith('apex-deck.phone.alfred-draft-move.v1:'));
+    assert.ok(receipt);
+    const remove = f.storage.removeItem, save = f.storage.setItem;
+    f.storage.removeItem = k=>{if(k===receipt) throw Error('denied'); remove(k)};
+    f.storage.setItem = (k,v)=>{if(k===receipt) throw Error('denied'); save(k,v)};
+    sleep(f.a);
+    assert.equal(f.collection.forgetRoute('one',['one']),false);
+    assert.equal(f.collection.lane(moved).previousDraft,undefined);
+    assert.ok(f.storage.getItem(receipt));
+    f.storage.removeItem = remove;
+    f.storage.setItem = save;
+    assert.equal(f.collection.forgetRoute('one',['one']),true);
+    assert.equal(f.storage.getItem(receipt),null);
+    const reopened = f.reopen();
+    await reopened.refresh();
+    assert.equal(reopened.lane(moved).previousDraft,undefined);
+    assert.equal(f.calls.length,0);
+  } finally {
+    setAssistantComposerField(key,'text','');
+  }
 });

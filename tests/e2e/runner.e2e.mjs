@@ -31,7 +31,16 @@ test('runner dispatch: completion, blocked, stuck, limits, stale End, restart, e
  await room(c,'blocked',[bot('w',[report('blocked')])]);await start(c,'blocked');assert.equal((await phase(c,'blocked','paused')).reason,'blocked');
  await room(c,'stuck',[bot('w',Array(5).fill(report('working','Same checkpoint',[])))]);await start(c,'stuck');const stuck=await phase(c,'stuck','paused');assert.equal(stuck.reason,'stuck');assert.equal(stuck.usage.invocations,3);
  await room(c,'cap',[bot('w',[report('working'),report()])]);await start(c,'cap','goal',{limits:{...limits,maxTurns:1}});const capped=await phase(c,'cap','paused');assert.equal(capped.reason,'limit');assert.equal(capped.usage.invocations,1);
- await assert.rejects(action(c,'cap','resume'),/limit/i);await action(c,'cap','update_limits',{limits:{...limits,maxTurns:3}});await action(c,'cap','resume');assert.equal((await phase(c,'cap','completed')).usage.invocations,2);
+ assert.equal(capped.limitKind,'check_in');
+ const resumed=await action(c,'cap','resume');
+ assert.equal(resumed.windowTurns,0);assert.equal(resumed.limits.maxTurns,1);assert.equal(resumed.usage.invocations,1);
+ assert.equal((await phase(c,'cap','completed')).usage.invocations,2);
+ await room(c,'calls',[bot('w',[report('working'),report()])]);await start(c,'calls','goal',{limits:{...limits,maxInvocations:1}});
+ const calls=await phase(c,'calls','paused');assert.equal(calls.reason,'limit');assert.equal(calls.limitKind,'invocations');
+ await assert.rejects(action(c,'calls','resume'),/raise the call cap/i);
+ assert.equal((await state(c,'calls')).usage.invocations,1);
+ await action(c,'calls','update_limits',{limits:{...limits,maxInvocations:3}});await action(c,'calls','resume');
+ assert.equal((await phase(c,'calls','completed')).usage.invocations,2);
  await room(c,'end',[bot('w',[report('working')])]);await start(c,'end','loop');await phase(c,'end','scheduled');const ended=await action(c,'end','end');await assert.rejects(c.call('room_decide',{id:'end',request:'stale-request',approve:true}));await sleep(250);assert.equal((await state(c,'end')).generation,ended.generation);assert.equal((await state(c,'end')).phase,'ended');
  await room(c,'restart',[bot('w',[report('done')])]);await start(c,'restart','loop');await until('first run settles',async()=>{const s=await state(c,'restart');return s.phase==='scheduled'&&s.usage.turns===1;});await f.restart();c=f.client;const recovered=await state(c,'restart');assert.equal(recovered.phase,'paused');assert.equal(recovered.inFlight,null);assert.equal(recovered.reason,'recovery');await sleep(250);assert.equal((await state(c,'restart')).usage.invocations,1);
  // Checks execute under the selected worker's Full access in a temporary cwd.
@@ -60,10 +69,16 @@ test('review regressions: configuration cancel, old End replay, limit lowering, 
  const f=await setup(t);let c=f.client;
  const counter=path.join(f.data,'config-count');
  const shell={id:'w',display_name:'w',access:'read',backend:{kind:'cli',program:'/bin/sh',args:['-c',`echo invocation >> '${counter}'; sleep 1; printf '%s' '${report().replaceAll("'","'\\''")}'`]}};
- await room(c,'config',[shell]);await start(c,'config');await until('config worker accepted',()=>fs.existsSync(counter));
- await c.call('room_update_participant',{id:'config',participant:{...shell,display_name:'Renamed'}});
- const paused=await state(c,'config');assert.equal(paused.phase,'paused');assert.equal(paused.inFlight,null);assert.equal(paused.usage.unknownCostTurns,1);
+ const config={...shell,backend:{...shell.backend,args:['-c',`if [ ! -e '${counter}' ]; then echo invocation > '${counter}'; exec sleep 30; fi; ${shell.backend.args[1]}`]}};
+ await room(c,'config',[config]);await start(c,'config');await until('config worker accepted',()=>fs.existsSync(counter));
+ const running=await state(c,'config');assert.ok(running.inFlight);
+ await c.call('room_update_participant',{id:'config',participant:{...config,display_name:'Renamed'}});
+ const renamed=await state(c,'config');assert.equal(renamed.phase,'running');assert.equal(renamed.inFlight,running.inFlight);
+ await c.call('room_set_plan',{id:'config',on:true});
+ const paused=await state(c,'config');assert.equal(paused.phase,'paused');assert.equal(paused.reason,'configuration');assert.equal(paused.inFlight,null);assert.equal(paused.usage.unknownCostTurns,1);
+ await c.call('room_set_plan',{id:'config',on:false});
  await action(c,'config','resume');assert.equal((await phase(c,'config','completed')).usage.invocations,2);
+ assert.equal(fs.readFileSync(counter,'utf8').trim().split('\n').length,2);
  await room(c,'replay',[shell]);let old=await start(c,'replay');const oldEnd={id:'replay',runnerId:old.id,expectedRevision:old.revision,requestId:'old-end-receipt',action:{action:'end'}};
  await c.call('room_runner_action',oldEnd);const fresh=await start(c,'replay');await until('replacement attempt accepted',async()=>Boolean((await state(c,'replay')).inFlight));
  await c.call('room_runner_action',oldEnd);assert.equal((await phase(c,'replay','completed')).id,fresh.id);

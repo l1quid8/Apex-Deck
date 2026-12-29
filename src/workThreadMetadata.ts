@@ -23,6 +23,13 @@ export function workPresentation<T extends Pane>(workspaces: Workspace[], panes:
     const host = workspaceHost(workspace), list = catalog.hosts[host];
     if (!workspace.path || !online(host) || list?.listedAt === undefined) continue;
     const rows = list.rooms.filter(row => row.kind === 'work' && row.cwd === workspace.path);
+    if (rows.length && rows.every(row => row.assistantTaskMode === 'isolated' && row.projectCwd && row.projectCwd !== workspace.path)
+      && !list.projects?.some(project => project.path === workspace.path || project.aliases?.includes(workspace.path))
+      && (workspace.hostProjectRevision ?? 1) === 1 && !workspace.pinned && (workspace.family == null || workspace.family === workspace.name) && !workspace.collapsed && workspace.sidebarOrder === undefined && !workspace.hidden
+      && workspace.name === workspace.path.split(/[\\/]/).pop() && !panes.some(pane => pane.workspaceId === workspace.id)) {
+      missing.add(workspace.id);
+      continue;
+    }
     // A missing row is not a missing directory. Unknown/conflicting checks
     // preserve the project until its owning host can confirm the folder.
     const liveMount = panes.some(pane => pane.workspaceId === workspace.id && pane.kind === 'chat' && rowOf(pane)?.cwdAvailable === true);
@@ -62,7 +69,7 @@ export function discoverWorkspaces(workspaces: Workspace[], catalog: ChatCatalog
 }
 
 /** Reconcile only host-confirmed Work metadata with its owning desktop pane. */
-export function reconcileWorkPanes(panes: Pane[], workspaces: readonly Workspace[], catalog: ChatCatalog, previous: ChatCatalog, online: (host: string) => boolean): Pane[] {
+export function reconcileWorkPanes(panes: Pane[], workspaces: readonly Workspace[], catalog: ChatCatalog, previous: ChatCatalog, online: (host: string) => boolean, allowOtherMachines = false): Pane[] {
   let changed=false;
   const route=(pane:Pane)=>(pane as Pane & {hostId?:string}).hostId??workspaceHost(workspaces.find(w=>w.id===pane.workspaceId)??{id:'',name:'',path:''});
   const next=panes.flatMap(pane=>{
@@ -93,7 +100,7 @@ export function reconcileWorkPanes(panes: Pane[], workspaces: readonly Workspace
   for(const [host,list]of Object.entries(catalog.hosts)){
     if(!online(host)||list.listedAt===undefined)continue;
     for(const row of list.rooms){
-      if(row.kind!=='work'||!row.cwd||row.cwdAvailable===false||row.trashedAt||list.deletedThreads?.includes(row.id)||next.some(p=>p.id===row.id))continue;
+      if(row.kind!=='work'||!row.cwd||row.cwdAvailable===false||row.trashedAt||list.deletedThreads?.includes(row.id)||next.some(p=>p.id===row.id && (!allowOtherMachines || !row.assistantTaskId || route(p)===host)))continue;
       const workspace=workspaces.find(w=>workspaceHost(w)===host&&w.path===projectPath(list,row.projectCwd??row.cwd!));
       if(!workspace)continue;
       next.push({id:row.id,workspaceId:workspace.id,...(row.cwd !== workspace.path && {mount:row.cwd}),kind:'chat',title:row.title,activeAt:row.updatedAt || undefined,closed:true,archived:row.archived||undefined,hostMetadataRevision:row.metadataRevision,...(row.parentId ? {parentId:row.parentId} : {}),...(row.pr ? {pr:row.pr} : {})});changed=true;

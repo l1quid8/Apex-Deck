@@ -46,6 +46,7 @@ final class Server {
   lazy var activity = ActivityTap(latch)
   var input: Input { Input(ax: ax, latch: latch, fullAccess: turns.isFullAccess(activeState.token), trace: activeTrace) }
   let queue = DispatchQueue(label: "unified-computer.actions")
+  let selectionQueue = DispatchQueue(label: "unified-computer.textedit")
   let lease = ActionLease()
   let output = NSLock()
   #if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
@@ -112,7 +113,7 @@ final class Server {
     // Ensure enabled flag mirrors isEnabled
     cursorOverlayDict["enabled"] = CursorOverlaySettings.isEnabled
     cursorOverlayDict["labelsEnabled"] = CursorOverlaySettings.showLabel
-    return ["accessibilityTrusted": ax.trusted(), "screenCaptureAccess": CGPreflightScreenCaptureAccess(),
+    return ["textEditSelectionV1": true, "accessibilityTrusted": ax.trusted(), "screenCaptureAccess": CGPreflightScreenCaptureAccess(),
       "listenEventAccess": CGPreflightListenEventAccess(), "tapHealthy": state.2,
       "skyLightAvailable": SkyLight.isAvailable, "skyLightKeyboardAuth": SkyLight.isKeyboardAuthAvailable,
       "cursorOverlayEnabled": CursorOverlaySettings.isEnabled,
@@ -163,6 +164,7 @@ final class Server {
     let stopOnly = !authenticated && DriverRegistry.authenticApp(client)
     var reservation: String?
     #endif
+    var selectionOnly = false
     var protocolStarted = false
     defer {
       #if APEXDRIVER_PREVIEW && !APEX_NIGHTLY
@@ -173,7 +175,8 @@ final class Server {
       if let token = state.token { _ = lease.release(token) }
       activity.remove(listener)
       shutdown(client, SHUT_RDWR)
-      queue.async { state.clearObservations(); close(client) }
+      let cleanup = selectionOnly ? selectionQueue : queue
+      cleanup.async { state.clearObservations(); close(client) }
     }
     // Only the daemon sends frames as large as a screenshot.
     Wire.lines(fd: client, limit: authenticated ? Wire.screenshotResponseLineLimit : Wire.requestLineLimit) { data in
@@ -205,6 +208,17 @@ final class Server {
         return
       }
       #endif
+      if selectionOnly { shutdown(client, SHUT_RDWR); return }
+      if method == "unified/share-textedit" {
+        guard authenticated, !protocolStarted, controlToken == nil, state.token == nil,
+          let id = object["id"], let scope = try? SelectionScope(params),
+          let token = try? self.turns.register(params,control:client) else { shutdown(client, SHUT_RDWR); return }
+        selectionOnly = true
+        controlToken = token
+        let deadline = ProcessInfo.processInfo.systemUptime + scope.lifetime
+        self.selectionQueue.async { self.reviewSelection(scope,token:token,deadline:deadline,id:id,client:client) }
+        return
+      }
       if method == "notifications/cancelled" { if let id = params["requestId"] { state.latch.cancel(String(describing: id)) }; return }
       if method == "unified/browser-result" {
         if authenticated, controlToken != nil, params["turnToken"] as? String == controlToken { self.browser.deliver(params) }

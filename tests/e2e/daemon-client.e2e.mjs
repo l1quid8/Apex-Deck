@@ -98,15 +98,19 @@ test('VPS first send uses its saved credential with the Mac offline and its rost
   const data = fs.mkdtempSync('/tmp/ade-vps-');
   const daemon = await serve(data, { ...process.env, DECK_TEST_PROFILE_KEY: 'fixture-token' });
   const phone = new DaemonClient(() => socketLink(path.join(data, 'daemon.sock')));
-  let authenticatedPosts = 0;
-  const provider = http.createServer((req, res) => {
-    req.resume();
+  const authenticatedTitles = [], authenticatedReplies = [];
+  const provider = http.createServer(async (req, res) => {
     if (req.headers.authorization !== 'Bearer fixture-token') {
       res.writeHead(401).end();
     } else if (req.method === 'POST') {
-      authenticatedPosts++;
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw);
+      const title = body.messages[0].content.startsWith('You write concise thread titles');
+      (title ? authenticatedTitles : authenticatedReplies).push(body);
+      const content = title ? 'Authenticated Thread Title' : 'Authenticated reply';
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-      res.end('data: {"choices":[{"delta":{"content":"Authenticated reply"}}]}\n\ndata: [DONE]\n\n');
+      res.end(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\ndata: [DONE]\n\n`);
     } else {
       res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ data: [{ id: 'fixture' }] }));
     }
@@ -141,7 +145,27 @@ test('VPS first send uses its saved credential with the Mac offline and its rost
   await phone.call('room_post', { id, text: '@api hello' });
   const { snapshot } = await phone.call('room_state', { id });
   assert.equal(snapshot.transcript.at(-1).text, 'Authenticated reply');
-  assert.equal(authenticatedPosts, 1);
+  const checkCalls = async (roomId, text, total) => {
+    await until('the automatic title', async () =>
+      (await phone.call('chat_list', {})).rooms.find(room => room.id === roomId)?.title === 'Authenticated Thread Title');
+    assert.equal(authenticatedReplies.length, total);
+    assert.equal(authenticatedReplies.at(-1).messages.at(-1).content, '[User]: ' + text);
+    assert.equal(authenticatedTitles.length, total);
+    const title = authenticatedTitles.at(-1);
+    assert.equal(title.messages.length, 2);
+    assert.equal(title.messages[0].role, 'system');
+    assert.equal(title.messages[1].role, 'user');
+    assert.equal(title.messages[1].content, `<message>\n${text}\n</message>`);
+    assert.ok(!title.tools?.length);
+  };
+  await checkCalls(id, '@api hello', 1);
+  const targeted = { id: 'targeted-chat', text: '@api targeted hello', targets: ['api'], client_message_id: 'typed-1', max_bot_hops: 0 };
+  await phone.call('chat_create', { id: targeted.id, title: 'New chat', participants: [{ profile: 'api' }], options });
+  await phone.call('room_post_to', targeted);
+  await phone.call('room_post_to', targeted);
+  await until('the targeted text reply after replay', async () =>
+    (await phone.call('room_state', { id: targeted.id })).snapshot.transcript.at(-1)?.text === 'Authenticated reply');
+  await checkCalls(targeted.id, targeted.text, 2);
 });
 
 test('a saved custom CLI appears in the VPS Work picker and answers the first message', async t => {

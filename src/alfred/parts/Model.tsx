@@ -45,6 +45,7 @@ export function whyNot(cause: unknown): string {
   if (/not installed/.test(text)) return "Not installed on this machine";
   if (/credential is missing/.test(text)) return "API key missing on this machine";
   if (/^Update /.test(text)) return "Update Deck on this machine to use it";
+  if (/on Windows yet/i.test(text)) return "Not supported on Windows yet";
   return "Couldn't load its models";
 }
 
@@ -124,6 +125,7 @@ export default function Model({ quick }: { quick?: boolean }) {
   const { lists, choices, value, levels, key } = useModels(), saved = record.profile, effort = saved?.effort ?? "";
 
   const pick = (next: string) => {
+    if (lane.settingsReadOnly) return;
     const choice = choices.find((item) => item.value === next);
     if (!choice?.offer || !choice.model || next === value) return;
     const profile = withModel(saved, name, choice.offer, choice.model.id);
@@ -145,15 +147,16 @@ export default function Model({ quick }: { quick?: boolean }) {
     : lists.failed.includes(key) && saved ? `Couldn't check ${groupName(saved.backend)}. The saved model stays selected, but it may not answer.`
     : gone ? "The saved model isn't in the list any more. Pick another one if it stops answering." : null);
   const note = stuck ? <>{stuck === "local" ? "Local only is on, so this model can't answer." : "This model isn't on your allowed list, so it can't answer."}{" "}
-    {quick ? "Pick another one or open All settings." : <>Pick another one or <button type="button" className="al-inline-link al-model-link" onClick={() => go("advanced")}>open Advanced</button>.</>}</>
+    {lane.settingsReadOnly ? null : quick ? "Pick another one or open All settings." : <>Pick another one or <button type="button" className="al-inline-link al-model-link" onClick={() => go("advanced")}>open Advanced</button>.</>}</>
     : failed || undefined;
   // The saved provider's own trouble is in the note below the list.
   const problems = offline ? [] : (lists?.problems ?? []).filter((problem) => problem.key !== key);
   const groups = [...new Set([...choices, ...problems].map((row) => row.group))];
 
   return <>
+    {quick && lane.settingsReadOnly && <p className="al-group-note">{lane.settingsReadOnly}</p>}
     <Row label="Model" note={note && <span role="status">{note}</span>}>
-      <Select label="Model" value={value} onChange={pick}>
+      <Select label="Model" disabled={!!lane.settingsReadOnly} value={value} onChange={pick}>
         {!value && <option value="" disabled>Choose a model</option>}
         {groups.map((group) => <optgroup key={group} label={group}>
           {choices.filter((choice) => choice.group === group).map((choice) => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
@@ -163,7 +166,7 @@ export default function Model({ quick }: { quick?: boolean }) {
       </Select>
     </Row>
     {(levels ? levels.length > 0 : !!effort) && <Row label="Thinking" note="Higher takes longer and uses more of your plan.">
-      <Select label="Thinking" disabled={!levels} value={!levels || levels.includes(effort) ? effort : ""} onChange={(level) => { if (level && level !== effort) void save({ profile: { effort: level } }, `Thinking is now ${word(level)}`); }}>
+      <Select label="Thinking" disabled={!!lane.settingsReadOnly || !levels} value={!levels || levels.includes(effort) ? effort : ""} onChange={(level) => { if (level && level !== effort) void save({ profile: { effort: level } }, `Thinking is now ${word(level)}`); }}>
         {!levels ? <option value={effort}>{word(effort)}</option> : <>
           {!levels.includes(effort) && <option value="" disabled>Default</option>}
           {levels.map((level) => <option key={level} value={level}>{word(level)}</option>)}

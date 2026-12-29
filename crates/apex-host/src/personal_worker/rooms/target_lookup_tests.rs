@@ -3,17 +3,17 @@ use crate::{HostPaths, personal::PersonalAssistant};
 use std::{path::PathBuf, time::Instant};
 
 struct Fixture {
-    root: PathBuf,
+    root: tempfile::TempDir,
     host: Arc<Host>,
     assistant: PersonalAssistant,
 }
 
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("apex-target-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let host = Host::new(HostPaths { data: root.join("data"), downloads: None }, tokio::runtime::Handle::current());
-        std::fs::write(root.join("data/host-id"), "owner").unwrap();
-        let cwd = root.join("project");
+        let root = tempfile::tempdir().unwrap();
+        let host = Host::new(HostPaths { data: root.path().join("data"), downloads: None }, tokio::runtime::Handle::current());
+        std::fs::write(root.path().join("data/host-id"), "owner").unwrap();
+        let cwd = root.path().join("project");
         std::fs::create_dir_all(&cwd).unwrap();
         let cwd = cwd.canonicalize().unwrap().to_string_lossy().into_owned();
         let worker = serde_json::from_value(json!({"id":"worker","display_name":"Worker","backend":{"kind":"open_ai_compatible","base_url":"http://127.0.0.1:9/v1","model":"text"}})).unwrap();
@@ -24,12 +24,8 @@ impl Fixture {
     }
 
     fn room_file(&self, id: &str) -> PathBuf {
-        self.root.join("data/saved-chats-v1/rooms").join(format!("{}.json", id.bytes().map(|b| format!("{b:02x}")).collect::<String>()))
+        self.root.path().join("data/saved-chats-v1/rooms").join(format!("{}.json", id.bytes().map(|b| format!("{b:02x}")).collect::<String>()))
     }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.root); }
 }
 
 #[tokio::test]
@@ -51,10 +47,10 @@ async fn exact_target_rechecks_current_project_and_archive_boundaries() {
         match change {
             "off" => f.assistant.projects[0].tools = ProjectTools::Off,
             "unassigned" => f.assistant.projects.clear(),
-            "workspace-moved" => f.host.store().save_session(&json!({"workspaces":[{"id":"project","path":f.root}],"panes":[]})).unwrap(),
+            "workspace-moved" => f.host.store().save_session(&json!({"workspaces":[{"id":"project","path":f.root.path()}],"panes":[]})).unwrap(),
             "room-moved" => {
                 let mut saved = f.host.store().room("selected").unwrap().unwrap();
-                saved.cwd = Some(f.root.canonicalize().unwrap().to_string_lossy().into_owned());
+                saved.cwd = Some(f.root.path().canonicalize().unwrap().to_string_lossy().into_owned());
                 f.host.store().save_room("selected", &saved).unwrap();
             }
             "session-archived" => {
@@ -111,7 +107,7 @@ async fn exact_target_keeps_closed_room_access_and_current_title_precedence() {
     let target = f.host.personal_room_target(&f.assistant, "selected").unwrap();
     assert_eq!(target.title, "Current title");
     assert_eq!(target.tools, ProjectTools::Ask);
-    assert_eq!(target.project.cwd, f.root.join("project").canonicalize().unwrap().to_string_lossy());
+    assert_eq!(target.project.cwd, f.root.path().join("project").canonicalize().unwrap().to_string_lossy());
 }
 
 #[tokio::test]
@@ -128,17 +124,17 @@ async fn exact_target_requires_the_selected_rooms_protected_authority() {
 #[tokio::test]
 async fn exact_target_uses_canonical_folders_and_protected_room_fields() {
     let mut f = Fixture::new();
-    let alias = f.root.join("alias");
-    std::os::unix::fs::symlink(f.root.join("project"), &alias).unwrap();
+    let alias = f.root.path().join("alias");
+    std::os::unix::fs::symlink(f.root.path().join("project"), &alias).unwrap();
     f.assistant.projects[0].project.cwd = alias.to_string_lossy().into_owned();
     f.assistant.allowed_folders = vec![alias.to_string_lossy().into_owned()];
     let path = f.room_file("selected");
     let mut untrusted: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    untrusted["cwd"] = json!(f.root);
+    untrusted["cwd"] = json!(f.root.path());
     untrusted["snapshot"]["participants"] = json!([]);
     std::fs::write(path, serde_json::to_vec(&untrusted).unwrap()).unwrap();
     let target = f.host.personal_room_target(&f.assistant, "selected").unwrap();
-    assert_eq!(target.project.cwd, f.root.join("project").canonicalize().unwrap().to_string_lossy());
+    assert_eq!(target.project.cwd, f.root.path().join("project").canonicalize().unwrap().to_string_lossy());
     assert_eq!(target.workers, vec![("worker".into(), "Worker".into())]);
 }
 

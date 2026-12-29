@@ -133,17 +133,12 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         await wait(menuOpen);
         await run(()=>document.querySelector('.message-menu:not([hidden]) [aria-label="Reply to this message"], .message-menu:not([hidden]) .quote').click());
         await wait(()=>!!document.querySelector('.apex-agent-reply-quote'));
-        await run(()=>{const a=window.fixture.personal.assistant;window.fixture.saved={messages:a.messages,receipts:a.adminReceipts};
-          a.messages=a.messages.map(m=>({...m,eventId:'e1'}));
-          a.adminReceipts=[{id:'r1',tool:'app.assistant.list',summary:'Listed assistants',ok:true,at:Date.now(),eventId:'e1'},{id:'r2',tool:'app.assistant.schedule_list',summary:'Listed schedules',ok:true,at:Date.now(),eventId:'e1'}];
-          window.fixture.render();});
-        await wait(()=>!!document.querySelector('.admin-notes'));
-        assert.deepEqual(await run(()=>[...document.querySelectorAll('.admin-notes')].map(n=>[n.closest('article').classList.contains('assistant')?'reply':'yours',n.textContent])),[['reply','Listed assistants · Listed schedules']],'Alfred actions sit once under his reply, not in your message');
-        await run(()=>{const a=window.fixture.personal.assistant;a.messages=a.messages.filter(m=>m.role==='human');window.fixture.render();});
-        await wait(()=>!!document.querySelector('.admin-notes')?.closest('article.human'));
-        assert.equal(await run(()=>!!document.querySelector('.admin-notes').closest('.assistant-chat-message')),false,'notes waiting under your message sit outside your bubble');
-        await run(()=>{const a=window.fixture.personal.assistant;a.messages=window.fixture.saved.messages;a.adminReceipts=window.fixture.saved.receipts;window.fixture.render();});
-        await wait(()=>!document.querySelector('.admin-notes'));
+        await run(()=>{const f=window.fixture;const a=f.personal.assistant;
+          f.saved=a.messages;
+          f.personal.assistant={...a,messages:a.messages.map(m=>({...m,eventId:'e1'})),adminReceipts:[{id:'r1',tool:'app.assistant.list',summary:'Listed assistants',ok:true,at:Date.now(),eventId:'e1'}]};f.render()});
+        await run(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+        assert.equal(await run(()=>!!document.querySelector('.admin-notes')),false);
+        await run(()=>{const f=window.fixture;f.personal.assistant={...f.personal.assistant,messages:f.saved,adminReceipts:[]};f.render()});
         await run(()=>document.querySelector('[aria-label="TL;DR mode"]').click());
         assert.equal(await run(()=>document.querySelector('[aria-label="TL;DR mode"]').getAttribute('aria-pressed')),'true');
         await run(()=>{const input=document.querySelector('textarea');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(input,Array(12).fill('A long message typed into the narrow phone composer.').join(String.fromCharCode(10)));input.dispatchEvent(new Event('input',{bubbles:true}));});
@@ -160,7 +155,8 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         for(const r of await run(geometry))assert.ok(r.left>=-1&&r.right<=321,JSON.stringify(r));
         await run(()=>document.querySelector('.attachment-remove').click());
         await run(()=>{window.fixture.taskContext={id:'t',project:'A very long project name for this compact screen',label:'Check the long destination and task reply layout',send:async text=>window.fixture.sent.push(text)};window.fixture.render();window.fixture.setPlan();});
-        await wait(()=>!!document.querySelector('.plan-chip')&&!!document.querySelector('.assistant-composer-heading'));
+        await wait(()=>!!document.querySelector('.plan-chip'));
+        assert.equal(await run(()=>!!document.querySelector('.assistant-composer-heading')),false);
         for(const r of await run(geometry))assert.ok(r.left>=-1&&r.right<=321,JSON.stringify(r));
         assert.ok(await run(()=>document.documentElement.scrollWidth<=innerWidth));
         await run(()=>{window.fixture.taskContext=null;window.fixture.render();document.querySelector('.plan-chip').click();document.querySelector('[aria-label=\"TL;DR mode\"]').click();});
@@ -168,20 +164,16 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         await wait(()=>!!document.querySelector('.ph-live'));
         assert.equal(await run(()=>document.querySelectorAll('.assistant-reply-progress').length),0);
         assert.ok(await run(()=>!!document.querySelector('.assistant-chat-transcript .ph-live')));
-        assert.match(await run(()=>document.querySelector('.ph-live').textContent),/Alfred is working.*1 queued/);
+        assert.doesNotMatch(await run(()=>document.querySelector('.ph-live').textContent),/queued|steps|\d+s/);
         assert.ok(await run(()=>!!document.querySelector('.ph-live .thinking-glyph + .lc-phrase[aria-hidden=true]')));
-        assert.equal(await run(()=>document.querySelector('.ph-live [role=status]').textContent),'Alfred is working…');
+        assert.equal(await run(()=>document.querySelector('.ph-live [role=status]').textContent),'Thinking');
         assert.ok(await run(()=>!!document.querySelector('.ph-live .identicon.working')));
         for(const [width,height] of [[320,640],[393,852],[430,932],[393,430]]){
           await resize(width,height);
           assert.ok(await run(()=>document.querySelector('.ph-composer').getBoundingClientRect().height<=65));
           for(const r of await run(()=>[...document.querySelectorAll('.ph-working,.ph-working-toggle,.ph-stop')].map(e=>({left:e.getBoundingClientRect().left,right:e.getBoundingClientRect().right}))))assert.ok(r.left>=0&&r.right<=width,JSON.stringify(r));
         }
-        await run(()=>document.querySelector('.ph-working-toggle').click());
-        await wait(()=>document.querySelector('.ph-working-toggle').getAttribute('aria-expanded')==='true');
-        assert.match(await run(()=>document.querySelector('.ph-progress').textContent),/preparing a reply/);
-        const order=await run(()=>{const box=s=>document.querySelector('.ph-live '+s).getBoundingClientRect();return {name:box('.ph-by').bottom,top:box('.ph-progress').top,bottom:box('.ph-progress').bottom,line:box('.ph-working').top,lineEnd:box('.ph-working').bottom,queued:box('.ph-queued-count').top};});
-        assert.ok(order.name<=order.top&&order.bottom<=order.line&&order.lineEnd<=order.queued,'the work opens above the working line and the queue stays below: '+JSON.stringify(order));
+        assert.equal(await run(()=>!!document.querySelector('.ph-working-toggle,.ph-progress,.ph-steps,.ph-queued')),false);
         await run(()=>document.querySelector('.ph-stop').click());
         await wait(()=>window.fixture.stopped.length===1);
         assert.deepEqual(await run(()=>window.fixture.stopped),['active']);
@@ -190,10 +182,10 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         assert.equal(await run(()=>!!document.querySelector('.ph-live .identicon.working')),false);
         assert.match(await run(()=>document.querySelector('.ph-live').textContent),/Waiting for connection/);
         await run(()=>{window.fixture.personal.offline=false;window.fixture.personal.assistant.events[1].state='done';window.fixture.render()});
-        await wait(()=>document.querySelector('.ph-live').textContent.includes('Alfred is waiting'));
+        await wait(()=>document.querySelector('.ph-live').textContent.includes('Waiting for a reply'));
         await run(()=>{window.fixture.personal.assistant.events[0].state='processing';window.fixture.render()});
-        await wait(()=>document.querySelector('.ph-live').textContent.includes('Alfred is working'));
-        assert.equal(await run(()=>document.querySelector('.ph-working-toggle').getAttribute('aria-expanded')),'false');
+        await wait(()=>!!document.querySelector('.ph-live .thinking-glyph'));
+        assert.equal(await run(()=>!!document.querySelector('.ph-working-toggle')),false);
         await resize(393,852);
         fs.writeFileSync(${JSON.stringify(process.env.APEX_LAYOUT_SCREENSHOT ?? path.join(temp,'layout.png'))},(await win.webContents.capturePage()).toPNG());
         await run(()=>{window.fixture.cancelReply=window.fixture.personal.cancelReply;window.fixture.personal.cancelReply=undefined;window.fixture.render()});
@@ -233,15 +225,10 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         await run(()=>{window.fixture.phoneTab=true;window.fixture.render()});
         await wait(()=>!!document.querySelector('.alfred-dot-header'));
         assert.equal(await run(()=>document.querySelector('.alfred-dot-header h1').textContent),'Alfred');
-        assert.equal(await run(()=>getComputedStyle(document.querySelector('.alfred-dot-header summary')).borderRadius),'50%');
+        assert.ok(await run(()=>!!document.querySelector('.alfred-dot-header .alfred-dot-call')));
         assert.equal(await run(()=>document.querySelectorAll('.alfred-dot-day').length),1);
         assert.ok(await run(()=>getComputedStyle(document.querySelector('.apex-agent-dot .human .ph-msg')).backgroundImage.includes('linear-gradient')));
-        await run(()=>document.querySelector('.alfred-dot-header summary').click());
-        await run(()=>[...document.querySelectorAll('.alfred-dot-header [role="menuitem"]')].find(b=>b.textContent==='Tasks').click());
-        await wait(()=>!!document.querySelector('.alfred-dot-header [aria-label="Back to chat"]'));
-        await run(()=>document.querySelector('.alfred-dot-header [aria-label="Back to chat"]').click());
-        await wait(()=>!!document.querySelector('.alfred-dot-day'));
-        assert.equal(await run(()=>document.querySelector('.alfred-dot-header details').open),false);
+        assert.equal(await run(()=>!!document.querySelector('.alfred-dot-header details, .alfred-dot-menu, [data-task-id]')),false);
         await run(()=>{
           const f=window.fixture;
           f.oldMessage={id:'m1',eventId:'older',role:'human',kind:'chat',at:1,text:'First outgoing'};
@@ -262,7 +249,7 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         await wait(()=>document.querySelector('.ph-live')?.textContent.includes('Waiting for connection'));
         assert.deepEqual(await run(seenBy),[],'offline cached work does not mark a message Seen');
         await run(()=>{const f=window.fixture;f.setTranscript([f.oldMessage,f.newMessage,f.unrelatedReply],[f.newActive]);});
-        await wait(()=>document.querySelector('.ph-live')?.textContent.includes('Alfred is working'));
+        await wait(()=>!!document.querySelector('.ph-live .thinking-glyph'));
         assert.deepEqual(await run(seenBy),['m2'],'Host processing marks only the matched newest outgoing message Seen');
         await run(()=>{const f=window.fixture;f.setTranscript([f.oldMessage,f.newMessage,f.unrelatedReply,{id:'a2',eventId:'newer',role:'assistant',kind:'chat',at:4,text:'Reply to latest outgoing'}],[]);});
         await wait(()=>!!document.querySelector('[data-message-id="a2"]') && !document.querySelector('.ph-live'));
@@ -280,13 +267,9 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         await run(()=>{const f=window.fixture;f.setTranscript(f.longTranscript,[f.newActive]);});
         await wait(()=>!!document.querySelector('.ph-live'));
         const settled=()=>run(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve([document.querySelector('.ph-working').getBoundingClientRect().bottom,document.querySelector('.ph-composer').getBoundingClientRect().top])))));
-        const [folded]=await settled();
-        for(const expanded of ['true','false']){
-          await run(()=>document.querySelector('.ph-working-toggle').click());
-          await wait(expanded==='true'?()=>!!document.querySelector('.ph-live .ph-progress'):()=>!document.querySelector('.ph-live .ph-progress'));
-          const [line,composer]=await settled();
-          assert.ok(Math.abs(line-folded)<=1&&line<=composer,'opening or folding the work leaves the working line under the thumb: '+JSON.stringify({expanded,folded,line,composer}));
-        }
+        const [line,composer]=await settled();
+        assert.ok(line<=composer,'the live reply indicator stays above the composer');
+        assert.equal(await run(()=>!!document.querySelector('.ph-working-toggle')),false);
         await run(()=>{const f=window.fixture;f.setTranscript(f.longTranscript,[]);});
         await wait(()=>!document.querySelector('.ph-live'));
         await run(()=>{const list=document.querySelector('.apex-agent-tabpanel');list.dispatchEvent(new WheelEvent('wheel',{bubbles:true}));list.scrollTop=0;list.dispatchEvent(new Event('scroll'));window.fixture.type('Return to the newest message');});
@@ -407,15 +390,17 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
           f.flushSync(f.render);
           await frame();
           const notice=document.querySelector('.al-home-toast .al-toast-box[data-problem]');
+          const [model,access]=document.querySelectorAll('.al-pill > span');
           const status={writes,notice:!!notice,undo:!!notice?.querySelector('.al-toast-undo'),
-            saved:f.personal.assistant.profile.access,shown:document.querySelector('.al-pill span:last-of-type').textContent};
+            saved:f.personal.assistant.profile.access,shown:access.textContent,
+            separated:access.getBoundingClientRect().left-model.getBoundingClientRect().right>=8};
           Object.assign(f.personal,{assistant:saved,home:undefined,configureWorkspace:undefined});
           f.online=false;
           f.flushSync(f.render);
           await frame();
           return status;
         });
-        assert.deepEqual(saving,{writes:['read'],notice:true,undo:false,saved:'read',shown:'Read only'},'an interrupted setting prompts a check and never replays the queued change');
+        assert.deepEqual(saving,{writes:['read'],notice:true,undo:false,saved:'read',shown:'Read only',separated:true},'an interrupted setting prompts a check and never replays the queued change');
 
         // Landscape Alfred + menu stays inside the viewport, clear of the header, and does not raise the keyboard on tap.
         await resize(874,402);
@@ -598,7 +583,7 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         await run(()=>{document.documentElement.dataset.deckTheme='clay'});
         assert.equal(await run(()=>Math.round(document.querySelector('.bot-row > .identicon-md.working').getBoundingClientRect().width)),21);
         assert.equal(await run(()=>getComputedStyle(document.querySelector('.bubble.writing')).getPropertyValue('--agent-color').trim()),'#12835c');
-        assert.match(await run(()=>document.querySelector('.working-right .working-time').textContent),/^1 queued · [0-9]+s$/);
+        assert.equal(await run(()=>!!document.querySelector('.working-right .working-time')),false);
 
         await run(()=>{window.fixture.stopButton=document.querySelector('.working-right .bubble-stop');window.fixture.stream('Partial reply')});
         await wait(()=>document.querySelector('.bubble.writing .draft-text')?.textContent==='Partial reply');
@@ -610,9 +595,9 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         assert.deepEqual(await run(()=>window.fixture.stopped.slice(-2)),['desktop-active','desktop-active']);
         assert.equal(await run(()=>document.querySelector('textarea').value),'Keep this draft');
         await run(()=>{window.fixture.personal.assistant.events[0].state='received';window.fixture.render()});
-        await wait(()=>document.querySelector('.working-line.quiet .working-status')?.textContent==='Queued');
+        await wait(()=>document.querySelector('.working-line.quiet .working-status')?.textContent==='Waiting for a reply…');
         await run(()=>{window.fixture.personal.queueMessage=async()=>{};window.fixture.render()});
-        await wait(()=>document.querySelector('.working-line.quiet .working-status')?.textContent==='Accepted · Queued');
+        await wait(()=>document.querySelector('.working-line.quiet .working-status')?.textContent==='Waiting for a reply…');
         await run(()=>{
           const f=window.fixture;
           f.deliveryActions=[];
@@ -659,7 +644,7 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         await run(()=>{window.fixture.personal.assistant.events[0].state='processing';window.fixture.personal.offline=true;window.fixture.render()});
         await wait(()=>document.querySelector('.working-line.quiet .working-status')?.textContent==='Waiting for connection');
         assert.equal(await run(()=>document.querySelectorAll('.working-line-companion, .bot-row > .identicon.working').length),0);
-        assert.equal(await run(()=>document.querySelector('.working-right .working-time').textContent),'1 queued');
+        assert.equal(await run(()=>!!document.querySelector('.working-right .working-time')),false);
         assert.equal(await run(()=>document.querySelector('.working-right .bubble-stop').disabled),true);
         await run(()=>{window.fixture.personal.assistant.events=[];window.fixture.render()});
         await wait(()=>!document.querySelector('.working-line .bubble-stop'));
@@ -808,10 +793,9 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
           f.history[426]={...f.history[426],taskId:'approve',kind:'approval',role:'system'};
           f.setTranscript(f.history.slice(1),[]);
         });
-        await wait(()=>!!document.querySelector('[data-task-id="approve"]'));
-        assert.equal(await run(earlierLabel),'Show 1 earlier message');
-        await run(()=>{const f=window.fixture;f.focusTask={key:JSON.stringify(['personal','paged-2','b','approve']),nonce:28};f.render()});
-        await wait(()=>!!document.querySelector('[data-task-id="approve"] > article.is-highlighted'));
+        await wait(()=>!!document.querySelector('[data-message-id="page-500"]'));
+        assert.equal(await run(()=>!!document.querySelector('[data-task-id], .assistant-task-detail')),false);
+        assert.equal(await run(()=>document.body.innerText.includes('Earlier decision')),false);
         await run(()=>{
           const f=window.fixture;
           f.personal.assistant={...f.personal.assistant,id:'c',tasks:[],conversationFrom:0};

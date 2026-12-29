@@ -31,7 +31,6 @@ export type BackAction =
   | "tab-settings-return"
   | "tab-machines-return"
   | "terminal-home"
-  | "tab-tasks-return"
   | "finance-home"
   | "tab-more"
   | "minimize";
@@ -54,7 +53,6 @@ export function resolveBackAction(state: BackState): BackAction {
     case "settings": return "tab-settings-return";
     case "machines": return "tab-machines-return";
     case "code": return state.terminalViewing ? "terminal-home" : "tab-more";
-    case "tasks": return "tab-tasks-return";
     case "finance": return state.financePage !== "home" ? "finance-home" : "tab-more";
     case "agents":
     case "library":

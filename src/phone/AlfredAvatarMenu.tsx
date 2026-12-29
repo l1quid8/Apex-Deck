@@ -16,6 +16,7 @@ export type AlfredAvatarActions = {
   startsOnAlfred: boolean;
   onToggleStartScreen: () => void;
   onEdit?: () => void;
+  onPhoneActions?: () => void;
 };
 
 type Props = AlfredAvatarActions & {
@@ -25,7 +26,6 @@ type Props = AlfredAvatarActions & {
   onTogglePause?: () => void;
   onOpenBrowser: () => void;
   onOpenMemory: () => void;
-  onOpen: () => void;
 };
 
 const reachability: Record<AlfredComputerStatus, string> = {
@@ -36,7 +36,7 @@ const reachability: Record<AlfredComputerStatus, string> = {
 };
 
 export function AlfredAvatarMenu({ name, avatar, computers, homeRouteId, showHostName, modern, startsOnAlfred, paused,
-  onToggleStartScreen, onEdit, onTogglePause, onOpenBrowser, onOpenMemory, onOpen }: Props) {
+  onToggleStartScreen, onEdit, onPhoneActions, onTogglePause, onOpenBrowser, onOpenMemory }: Props) {
   const [open, setOpen] = useState(false);
   const [computersOpen, setComputersOpen] = useState(false);
   const identity = useRef<HTMLDivElement>(null);
@@ -82,7 +82,7 @@ export function AlfredAvatarMenu({ name, avatar, computers, homeRouteId, showHos
       aria-describedby={homeLabel ? homeLabelId : undefined}
       aria-expanded={open} aria-controls={menuId} onClick={() => {
         if (open) close();
-        else { onOpen(); setOpen(true); }
+        else setOpen(true);
       }}>
       {avatar && <span className="alfred-dot-avatar">{avatar}</span>}
       <span className="alfred-dot-name">
@@ -111,6 +111,10 @@ export function AlfredAvatarMenu({ name, avatar, computers, homeRouteId, showHos
       <button type="button" disabled={!onEdit} onClick={() => onEdit && choose(onEdit)}>
         {modern ? <><Settings size={22}/><span>Settings</span></> : <><MenuIcon><path d="m4 20 4-1L19 8l-3-3L5 16z"/></MenuIcon><span>Edit {name}</span></>}
       </button>
+      {onPhoneActions && <button type="button" onClick={() => choose(onPhoneActions)}>
+        <MenuIcon><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18m-9 3v5m-2.5-2.5h5"/></MenuIcon>
+        <span>iPhone actions</span>
+      </button>}
       <button type="button" onClick={() => choose(onOpenMemory)}>
         <Files size={22}/><span>{name}'s memory</span>
       </button>

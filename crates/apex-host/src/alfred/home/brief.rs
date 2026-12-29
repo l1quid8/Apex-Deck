@@ -20,13 +20,18 @@ pub(super) fn words(home: &Home, name: &str, spoken: bool) -> (String, bool) {
     };
     let waiting = home.jobs.iter().filter(|job| job.needs_you).count();
     let extra = home.jobs.iter().filter(|job| job.needs_you && !job.listed_in_needs).count();
-    let mut out: String = match home.needs.len() + extra {
+    let needs = home.needs.len() + extra + home.activity.as_ref().map_or(0, |a| a.needs_you);
+    let mut out: String = match needs {
         0 => "Nothing needs you right now.".into(),
         1 => "One thing needs you".into(),
         n => format!("{} things need you", number(n)),
     };
-    if !home.needs.is_empty() || waiting > 0 {
+    if needs > 0 {
         out.push(if spoken { '.' } else { ':' });
+    }
+    if let Some(activity) = &home.activity {
+        out.push(' ');
+        out.push_str(&activity.text);
     }
     if let Some(job) = home.jobs.first() {
         out.push_str(&format!(" {} delegated task{} ({} need{} attention). {} — {}.", home.jobs.len(), if home.jobs.len() == 1 { "" } else { "s" }, waiting, if waiting == 1 { "s" } else { "" }, short(&job.title, 64), job.status));
@@ -64,7 +69,7 @@ pub(super) fn words(home: &Home, name: &str, spoken: bool) -> (String, bool) {
     let counts: Vec<String> = [(home.finished.len() - failed, "finished"), (failed, "failed"), (home.running.len(), "running")]
         .into_iter().filter(|(n, _)| *n > 0).map(|(n, what)| format!("{n} {what}")).collect();
     match counts.split_last() {
-        None if home.needs.is_empty() && home.jobs.is_empty() => out.push_str(" Nothing is running."),
+        None if home.needs.is_empty() && home.jobs.is_empty() && home.activity.is_none() => out.push_str(" Nothing is running."),
         None => {}
         Some((last, rest)) if spoken && !rest.is_empty() => out.push_str(&format!(" {} and {last}.", rest.join(", "))),
         Some(_) => out.push_str(&format!(" {}.", counts.join(". "))),
@@ -127,7 +132,7 @@ const LOOK_AGAIN_MS: u64 = 5 * 60_000;
 pub(super) fn tick(
     assistant: &mut PersonalAssistant,
     at: u64,
-    board: impl FnOnce(&PersonalAssistant) -> Result<Home, String>,
+    board: impl FnOnce(&PersonalAssistant, u64) -> Result<Home, String>,
 ) -> Option<u64> {
     if assistant.paused || assistant.archived_at.is_some() {
         return None;
@@ -146,13 +151,14 @@ pub(super) fn tick(
         return Some(next);
     }
     let attention = policy.attention;
-    let Ok(home) = board(assistant) else { return Some(at + 60_000) };
+    let Ok(home) = board(assistant, due.saturating_sub(LOOK_AGAIN_MS)) else { return Some(at + 60_000) };
     let quiet = assistant.extra.get(QUIET_DAY).and_then(serde_json::Value::as_u64) == Some(today);
     let nothing = if quiet {
         // What he asks for himself is already in the chat, where he asked it.
-        home.needs.iter().all(|need| matches!(need.need, NeedKind::Alfred { .. }))
+        home.activity.as_ref().is_none_or(|a| a.needs_you == 0)
+            && home.needs.iter().all(|need| matches!(need.need, NeedKind::Alfred { .. }))
     } else {
-        home.jobs.is_empty() && home.needs.is_empty() && home.finished.is_empty() && home.running.is_empty()
+        home.activity.is_none() && home.jobs.is_empty() && home.needs.is_empty() && home.finished.is_empty() && home.running.is_empty()
     };
     if nothing {
         if !quiet { assistant.extra.insert(QUIET_DAY.into(), today.into()); }

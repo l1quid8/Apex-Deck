@@ -41,6 +41,7 @@ export type AlfredEnv = {
   /** What to call the computer it runs on: "This Mac" there, its name on the phone. */
   machineName: string;
   open(place: Place): void;
+  openScheduled?(): void;
   openThread(threadId: string): void;
   openJob?(workspace: string, id: string): void;
   /** The assistant was removed; leave its screens. */
@@ -220,6 +221,7 @@ export function AlfredProvider({ children, ...props }: (AlfredEnv | { disabled: 
         let before = owner.latest, sent = pending.change, skipped = false;
         const write = () => {
           if (!here() || owner.lane.offline) throw new Error(`${machineName} is offline.`);
+          if (owner.lane.settingsReadOnly) throw new Error(owner.lane.settingsReadOnly);
           const configure = owner.lane.configureWorkspace; if (!configure) throw new Error(`Update Deck on ${machineName} to change this.`);
           before = owner.latest; sent = rebase(pending.change, pending.base, before, pending.undo);
           const { profile, ...rest } = sent;
@@ -253,7 +255,7 @@ export function AlfredProvider({ children, ...props }: (AlfredEnv | { disabled: 
     toast, say, hold: () => clearTimeout(timer.current), release: () => later(6_000), dismiss: () => { clearTimeout(timer.current); setToast(null); }, run,
     // Bound to the record this render shows, which is what the person's choice was made from.
     save: (change, text, undoable = true) => commit({ owner, change, base: record, undo: false }, text, undoable),
-  }), [owner, env?.lane, record?.revision, waiting, page, toast, env?.phone, machineName, env?.open, env?.openThread, env?.openJob, env?.onRemoved, env?.backend, commit, run]);
+  }), [owner, env?.lane, record?.revision, waiting, page, toast, env?.phone, machineName, env?.open, env?.openScheduled, env?.openThread, env?.openJob, env?.onRemoved, env?.backend, commit, run]);
   return <Context.Provider value={value}>{children}</Context.Provider>;
 }
 /** "10:00 PM" from "22:00". */

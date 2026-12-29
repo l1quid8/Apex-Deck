@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { MessageQuote, MessageReaction } from './apexAgentModel.ts';
+import type { WorkMenu } from './alfred/messageWork.ts';
 import { DeckIcon } from './DeckIcon.tsx';
 import { messageTime } from './messageActions.ts';
 import { ReadAloudAction } from './ReadAloudAction.tsx';
@@ -13,7 +14,8 @@ const editIcon = <svg width="20" height="20" viewBox="0 0 24 24" fill="none" str
 const revertIcon = <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4v3.5h3.5M3.4 7.3A5 5 0 1 1 4.5 11.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/></svg>;
 
 /** Shared message controls. They sit under the bubble, the same way a thread's action row does. A reaction is shown as selected only after the host snapshot confirms it. */
-export function ApexAgentMessageActions({ reactions = [], onToggleReaction, onReply, disabled = false, text, at, stateKey, onRetry, onRevert, mine = false, compact = false }: {
+export function ApexAgentMessageActions({ work, reactions = [], onToggleReaction, onReply, disabled = false, text, at, stateKey, onRetry, onRevert, mine = false, compact = false }: {
+  work?: WorkMenu;
   text?: string;
   at?: number;
   stateKey?: string;
@@ -34,8 +36,13 @@ export function ApexAgentMessageActions({ reactions = [], onToggleReaction, onRe
   const [failure, setFailure] = useState('');
   const [pending, setPending] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const [confirmation, setConfirmation] = useState('');
+  useEffect(() => setConfirmation(''), [work?.key]);
   useEffect(() => { root.current?.closest('article')?.classList.toggle('apex-agent-message-pinned', pinned); }, [pinned]);
-  if (compact) return <CompactMessageMenu {...{ reactions, onToggleReaction, onReply, disabled, text, at, stateKey, onRetry, onRevert, mine, pinned, setPinned }} />;
+  useLayoutEffect(() => {
+    if (expanded && work) root.current?.querySelector('.alfred-message-work')?.scrollIntoView({block:'nearest'});
+  }, [expanded, confirmation]);
+  if (compact) return <CompactMessageMenu {...{ work, reactions, onToggleReaction, onReply, disabled, text, at, stateKey, onRetry, onRevert, mine, pinned, setPinned }} />;
   const reply = onReply && <button key="reply" type="button" className="msg-action quote" onClick={onReply} disabled={disabled} aria-label="Reply to this message" title="Reply"><DeckIcon name="reply" size={18} /></button>;
   const copy = text !== undefined && <button key="copy" type="button" className="msg-action copy" aria-label={copied ? 'Copied' : 'Copy message'} title={copied ? 'Copied' : 'Copy'} onClick={async () => { try { await deckClipboard.writeText(text); setCopied(true); setFailure(''); setTimeout(() => setCopied(false), 1600); } catch { setFailure('Could not copy message.'); } }}>{copied ? <span className="copied">Copied</span> : <DeckIcon name="copy" size={16} />}</button>;
   const pin = stateKey && <button key="pin" type="button" className="msg-action pin-action" aria-label={pinned ? 'Unpin message' : 'Pin message'} aria-pressed={pinned} title={pinned ? 'Unpin (this device)' : 'Pin (this device)'} onClick={(event) => { try { localStorage.setItem(`apex-agent-pin:${stateKey}`, String(!pinned)); setPinned(!pinned); event.currentTarget.closest('article')?.classList.toggle('apex-agent-message-pinned', !pinned); } catch { setFailure('Could not save pin.'); } }}><svg width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M8 3h8l-1 7 4 4v2H5v-2l4-4Z" fill={pinned ? 'currentColor' : 'none'}/><path d="M12 16v6" /></svg></button>;
@@ -43,7 +50,7 @@ export function ApexAgentMessageActions({ reactions = [], onToggleReaction, onRe
   const revert = onRevert && <button key="revert" type="button" className="msg-action revert" disabled={disabled} aria-label="Revert to composer" title="Restore message to composer; history and files are preserved" onClick={onRevert}>{revertIcon}</button>;
   // Like a thread's row: the chevron reveals or hides the extra actions, never the message text.
   const pointsLeft = mine === expanded;
-  const disclosure = <button type="button" className="msg-action action-disclosure" aria-label={expanded ? 'Hide message actions' : 'Show message actions'} aria-expanded={expanded} title={expanded ? 'Hide message actions' : 'Show message actions'} onClick={() => setExpanded(!expanded)}>{compact ? <span aria-hidden="true">•••</span> : <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={pointsLeft ? 'M15 6 9 12l6 6' : 'm9 6 6 6-6 6'} /></svg>}</button>;
+  const disclosure = <button type="button" className="msg-action action-disclosure" aria-label={expanded ? 'Hide message actions' : 'Show message actions'} aria-expanded={expanded} title={expanded ? 'Hide message actions' : 'Show message actions'} onClick={() => { setConfirmation(''); setExpanded(!expanded); }}>{compact ? <span aria-hidden="true">•••</span> : <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={pointsLeft ? 'M15 6 9 12l6 6' : 'm9 6 6 6-6 6'} /></svg>}</button>;
   const readAloud = text !== undefined && text.trim() !== '' && <ReadAloudAction key="read-aloud" text={text} />;
   const stamp = at !== undefined && <time className="message-time" dateTime={new Date(at).toISOString()} title={new Date(at).toLocaleString()} aria-label={new Date(at).toLocaleString()}>{compact ? new Date(at).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }) : messageTime(at)}</time>;
   const primary = [reply, copy, readAloud, pin].filter(Boolean) as ReactNode[];
@@ -62,11 +69,33 @@ export function ApexAgentMessageActions({ reactions = [], onToggleReaction, onRe
       {open && (!compact || expanded) && <div className="apex-agent-reaction-options" role="group" aria-label="Choose reaction">{REACTIONS.map((emoji) => <button type="button" key={emoji} className="msg-action apex-agent-reaction" aria-label={`React ${emoji}`} aria-pressed={reactions.includes(emoji)} disabled={disabled} onClick={() => { setOpen(false); void onToggleReaction(emoji, !reactions.includes(emoji)); }}>{emoji}</button>)}</div>}
       {reactions.map((emoji) => <button type="button" key={emoji} className="msg-action apex-agent-reaction-selected" aria-label={`Remove reaction ${emoji}`} aria-pressed="true" disabled={disabled} onClick={() => { void onToggleReaction(emoji as MessageReaction, false); }}>{emoji}</button>)}
     </div>}
+    {expanded && work && <WorkActions work={work} disabled={disabled} confirmation={confirmation} ask={setConfirmation} close={() => setExpanded(false)} />}
     {failure && <span role="alert">{failure}</span>}
   </div>;
 }
 
+function WorkActions({ work, disabled, confirmation, ask, close, menu = false }: {
+  work: WorkMenu; disabled: boolean; confirmation: string; ask: (key: string) => void; close: () => void; menu?: boolean;
+}) {
+  const choice = (label: string, action: () => void, danger = false) =>
+    <button type="button" role={menu ? 'menuitem' : undefined} className={danger ? 'danger-text' : undefined}
+      disabled={disabled} onClick={() => { close(); action(); }}>{label}</button>;
+  return <div className="alfred-message-work">
+    {work.remove && confirmation === work.key ? <>
+      <span>Remove this work from Alfred? Your request, thread and files stay. Restore it from the original request.</span>
+      <button type="button" role={menu ? 'menuitem' : undefined} onClick={() => ask('')}>Cancel</button>
+      {choice('Remove', work.remove, true)}
+    </> : <>
+      {work.open && choice('Open thread', work.open)}
+      {work.stop && choice('Stop work', work.stop)}
+      {work.remove && <button type="button" role={menu ? 'menuitem' : undefined} disabled={disabled} onClick={() => ask(work.key)}>Remove from Alfred…</button>}
+      {work.restore && choice('Restore to Alfred', work.restore)}
+    </>}
+  </div>;
+}
+
 type MenuProps = {
+  work?: WorkMenu;
   reactions: string[]; onToggleReaction?: (emoji: MessageReaction, enabled: boolean) => Promise<void>; onReply?: () => void;
   disabled: boolean; text?: string; at?: number; stateKey?: string; onRetry?: () => Promise<void>; onRevert?: () => void;
   mine: boolean; pinned: boolean; setPinned: (value: boolean) => void;
@@ -75,9 +104,11 @@ type MenuProps = {
 /** The phone's message tools: one quiet line (time and •••), and one menu card that opens under it.
  * Reactions sit on the card's top row, labelled actions below. The rest of the chat dims; nothing moves.
  * The card stays mounted while closed so Read aloud keeps playing after it closes. */
-function CompactMessageMenu({ reactions, onToggleReaction, onReply, disabled, text, at, stateKey, onRetry, onRevert, mine, pinned, setPinned }: MenuProps) {
+function CompactMessageMenu({ work, reactions, onToggleReaction, onReply, disabled, text, at, stateKey, onRetry, onRevert, mine, pinned, setPinned }: MenuProps) {
   const root = useRef<HTMLDivElement>(null);
   const menu = useRef<HTMLDivElement>(null);
+  const [confirmation, setConfirmation] = useState('');
+  useEffect(() => setConfirmation(''), [work?.key]);
   const opener = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -118,7 +149,7 @@ function CompactMessageMenu({ reactions, onToggleReaction, onReply, disabled, te
     }
     card.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true });
     return restore;
-  }, [open]);
+  }, [open, confirmation, work?.key]);
   const act = (run: () => void) => () => { setOpen(false); run(); };
   const stamp = at !== undefined && <time className="message-time" dateTime={new Date(at).toISOString()} title={new Date(at).toLocaleString()} aria-label={new Date(at).toLocaleString()}>{new Date(at).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}</time>;
   const item = (key: string, label: string, icon: ReactNode, onClick: () => void, extra: { disabled?: boolean; pressed?: boolean; title?: string } = {}) =>
@@ -133,7 +164,7 @@ function CompactMessageMenu({ reactions, onToggleReaction, onReply, disabled, te
   ].filter(Boolean) as ReactNode[];
   return <div ref={root} className={`apex-agent-message-actions message-actions compact-actions message-menu-row${open ? ' held' : ''}`} aria-label="Message actions">
     {stamp}
-    <button ref={opener} type="button" className="msg-action action-disclosure" aria-label={open ? 'Hide message actions' : 'Show message actions'} aria-haspopup="menu" aria-expanded={open} title="Message actions" onClick={() => setOpen(!open)}><span aria-hidden="true">•••</span></button>
+    <button ref={opener} type="button" className="msg-action action-disclosure" aria-label={open ? 'Hide message actions' : 'Show message actions'} aria-haspopup="menu" aria-expanded={open} title="Message actions" onClick={() => { setConfirmation(''); setOpen(!open); }}><span aria-hidden="true">•••</span></button>
     {copied && <span className="copied" role="status">Copied</span>}
     {onToggleReaction && reactions.length > 0 && <span className="apex-agent-reactions" aria-label="Reactions">
       {reactions.map((emoji) => <button type="button" key={emoji} className="msg-action apex-agent-reaction-selected" aria-label={`Remove reaction ${emoji}`} aria-pressed="true" disabled={disabled} onClick={() => { void onToggleReaction(emoji as MessageReaction, false); }}>{emoji}</button>)}
@@ -142,6 +173,7 @@ function CompactMessageMenu({ reactions, onToggleReaction, onReply, disabled, te
     <div ref={menu} className={`message-menu ${mine ? 'mine' : 'theirs'}`} role="menu" aria-label="Message actions" hidden={!open}>
       {onToggleReaction && <div className="message-menu-reactions" role="group" aria-label="Choose reaction">{REACTIONS.map((emoji) => <button type="button" key={emoji} className="msg-action apex-agent-reaction" aria-label={`React ${emoji}`} aria-pressed={reactions.includes(emoji)} disabled={disabled} onClick={act(() => { void onToggleReaction(emoji, !reactions.includes(emoji)); })}>{emoji}</button>)}</div>}
       <div className="message-menu-actions">{items}</div>
+      {open && work && <WorkActions menu work={work} disabled={disabled} confirmation={confirmation} ask={setConfirmation} close={() => close(true)} />}
     </div>
     {failure && <span role="alert">{failure}</span>}
   </div>;

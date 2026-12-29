@@ -18,6 +18,7 @@ export type ProjectScratch = ProjectScratchInput & { id: string; assistant: Assi
 export type ProjectPromotionInput = Pick<ProjectScratchInput, 'project' | 'taskId' | 'attempt' | 'runId' | 'expectedTaskRevision'> & { id: string; promotionId: string; expectedVersion?: number };
 export type ProjectPromotionReceipt = { project: ProjectRef; assistant: AssistantRef; taskId: string; attempt: number; runId: string; scratchId: string; expectedTaskRevision: number; promotionId: string; noteId: string; noteVersion: number; promotedAt: number };
 export type ProjectMemoryApi = {
+  writeProblem?: string;
   stage?(input: ProjectScratchInput): Promise<ProjectScratch>;
   promote?(input: ProjectPromotionInput): Promise<ProjectPromotionReceipt>;
   /** Explains unavailable reads without probing a host or issuing a mutation. */
@@ -49,7 +50,8 @@ function checkNote(note: ProjectNote, project: ProjectRef): ProjectNote {
 
 /** A notebook keeps its authenticated transport and both owners when views change.
  * Cross-machine project assignments remain unavailable until verified routing is supported. */
-export function createProjectMemoryClient({ assistant: owner, route, assertAvailable, assertBinding }: {
+export function createProjectMemoryClient({ assistant: owner, route, assertAvailable, assertBinding, writeProblem }: {
+  writeProblem?: string;
   assistant: AssistantRef; route: Pick<Backend, "call" | "supports">;
   assertAvailable: () => void; assertBinding: (project: ProjectRef) => void;
 }): ProjectMemoryApi {
@@ -63,7 +65,12 @@ export function createProjectMemoryClient({ assistant: owner, route, assertAvail
     assertBinding(project);
   };
   const capturedProject = (project: ProjectRef) => { projectIdentityKey(project); return { hostId: project.hostId, workspaceId: project.workspaceId, cwd: project.cwd }; };
+  const needWrite = (project: ProjectRef) => {
+    need(project);
+    if (writeProblem) throw new Error(writeProblem);
+  };
   return {
+    writeProblem,
     unavailable: project => { try { need(project); return undefined; } catch (error) { return error instanceof Error ? error.message : String(error); } },
     list: async projectRef => {
       const project = capturedProject(projectRef); need(project);
@@ -80,7 +87,7 @@ export function createProjectMemoryClient({ assistant: owner, route, assertAvail
       return { project, notes, sources, readAt: result.readAt };
     },
     save: async input => {
-      const project = capturedProject(input.project); need(project);
+      const project = capturedProject(input.project); needWrite(project);
       if (input.id !== undefined && (!nonempty(input.id) || !version(input.expectedVersion))) throw new Error("Correcting a project note requires its inspected version.");
       if (input.id === undefined && input.expectedVersion !== undefined) throw new Error("A new project note cannot include an existing version.");
       if (!nonempty(input.text) || !kinds.has(input.kind)) throw new Error("Enter a project note and a valid note kind.");
@@ -93,7 +100,7 @@ export function createProjectMemoryClient({ assistant: owner, route, assertAvail
       return checkNote(result, project);
     },
     stage: async input => {
-      const project = capturedProject(input.project); need(project);
+      const project = capturedProject(input.project); needWrite(project);
       if (!nonempty(input.taskId) || !nonempty(input.runId) || !version(input.attempt) || !version(input.expectedTaskRevision) || !nonempty(input.text) || !kinds.has(input.kind)) throw new Error("Choose a completed result excerpt with its inspected task revision and attempt.");
       const result = await route.call<ProjectScratch>("project_memory_stage", {assistant:{...assistant},project,taskId:input.taskId,attempt:input.attempt,runId:input.runId,expectedTaskRevision:input.expectedTaskRevision,text:input.text.trim(),kind:input.kind});
       need(project);
@@ -101,7 +108,7 @@ export function createProjectMemoryClient({ assistant: owner, route, assertAvail
       return structuredClone(result);
     },
     promote: async input => {
-      const project = capturedProject(input.project); need(project);
+      const project = capturedProject(input.project); needWrite(project);
       if (!nonempty(input.id) || !nonempty(input.promotionId) || !nonempty(input.taskId) || !nonempty(input.runId) || !version(input.attempt) || !version(input.expectedTaskRevision) || (input.expectedVersion!==undefined&&!version(input.expectedVersion))) throw new Error("Review the staged note and its task revision before saving.");
       const result = await route.call<ProjectPromotionReceipt>("project_memory_promote", {assistant:{...assistant},project,taskId:input.taskId,attempt:input.attempt,runId:input.runId,scratchId:input.id,expectedTaskRevision:input.expectedTaskRevision,promotionId:input.promotionId,...(input.expectedVersion===undefined?{}:{expectedVersion:input.expectedVersion})});
       need(project);
@@ -109,7 +116,7 @@ export function createProjectMemoryClient({ assistant: owner, route, assertAvail
       return structuredClone(result);
     },
     forget: async input => {
-      const project = capturedProject(input.project); need(project);
+      const project = capturedProject(input.project); needWrite(project);
       if (!nonempty(input.id) || !version(input.expectedVersion)) throw new Error("Forgetting a project note requires its inspected version.");
       const result = await route.call<ProjectNote>("project_memory_forget", { assistant: { ...assistant }, project, id: input.id, expectedVersion: input.expectedVersion });
       need(project);

@@ -15,9 +15,9 @@ export function AssistantFloat({token}:{token:string}){
   const bridge=window.apexDeck?.popout;
   const [state,setState]=useState<AssistantFloatState|null>(null);
   const [appearance,setAppearance]=useState<AppearanceValues|AppearanceSettings>(DEFAULT_APPEARANCE);
-  const submission=useRef<{requestId:string;text:string;edited:boolean}|null>(null);
+  const submission=useRef<{requestId:string;replyVersion?:number;text:string;edited:boolean}|null>(null);
   const localEdit=useRef<string|null>(null);
-  const retry=useRef<{requestId:string;text:string}|null>(null);
+  const retry=useRef<{requestId:string;replyVersion?:number;text:string}|null>(null);
   const [saving,setSaving]=useState(false);
   const [sendError,setSendError]=useState('');
   const [draft,setDraft]=useState(''),[query,setQuery]=useState(''),[more,setMore]=useState(false);
@@ -58,7 +58,7 @@ export function AssistantFloat({token}:{token:string}){
   useLayoutEffect(()=>{void bridge?.assistantLayout?.(token,more&&presentation==='pill'?'menu':presentation)},[bridge,token,presentation,more]);
   useEffect(()=>{if(presentation==='threads')search.current?.focus();else if(presentation==='chat')box.current?.focus();else avatar.current?.focus()},[presentation]);
   const latestLine=state?.lines.at(-1);
-  useEffect(()=>{log.current?.scrollTo({top:log.current.scrollHeight})},[presentation,state?.lines.length,latestLine?.id,latestLine?.text,latestLine?.approval]);
+  useEffect(()=>{log.current?.scrollTo({top:log.current.scrollHeight})},[presentation,state?.lines.length,latestLine?.id,latestLine?.text,latestLine?.literal]);
   useEffect(()=>{if(!more)return;menu.current?.querySelector<HTMLButtonElement>('button')?.focus();const outside=(e:PointerEvent)=>{if(!menu.current?.contains(e.target as Node)&&!moreButton.current?.contains(e.target as Node))setMore(false)};document.addEventListener('pointerdown',outside);return()=>document.removeEventListener('pointerdown',outside)},[more]);
   const unconfirmed=(requestId:string)=>{
     const pending=submission.current;
@@ -78,12 +78,14 @@ export function AssistantFloat({token}:{token:string}){
   const send=()=>{
     if(sendDisabled||!bridge)return;
     const text=draft.trim();
-    const requestId=retry.current?.text===text?retry.current.requestId:'mac:float-'+crypto.randomUUID();
-    submission.current={requestId,text,edited:false};
+    const repeat=retry.current?.text===text?retry.current:null;
+    const requestId=repeat?.requestId??'mac:float-'+crypto.randomUUID();
+    const replyVersion=repeat?repeat.replyVersion:state.replyVersion;
+    submission.current={requestId,replyVersion,text,edited:false};
     setSaving(true);
     setSendError('');
     box.current?.focus({preventScroll:true});
-    void bridge.sendAction(token,{type:'assistant-send',text,requestId}).catch(()=>unconfirmed(requestId));
+    void bridge.sendAction(token,{type:'assistant-send',text,requestId,replyVersion}).catch(()=>unconfirmed(requestId));
   };
   const onDragStart=(e:ReactPointerEvent)=>{
     const target=e.target as Element;
@@ -110,11 +112,13 @@ export function AssistantFloat({token}:{token:string}){
         <header><strong>{state?.name??'Assistant'}</strong>{state?.hostName&&<span className="assistant-float-host" title={state.hostName}><bdi>{state.hostName}</bdi></span>}<button type="button" aria-label="Collapse conversation" onClick={()=>present('pill')}>⌄</button></header>
         <div className="assistant-float-log" ref={log} role="log" aria-live="polite">
           {!state?.lines.length&&<p className="assistant-float-empty">Talk it through with {state?.name??'your assistant'}.</p>}
-          {state?.lines.map(line=><div key={line.id} className="assistant-float-message" data-role={line.role}>{line.approval?<p>{line.text||'Your approval is needed.'}</p>:<Markdown text={line.text} onOpen={()=>act({type:'assistant-details'})}/>}{(line.approval||line.problem)&&<button type="button" onClick={()=>act({type:'assistant-details'})}>Review in Deck</button>}</div>)}
+          {state?.lines.map(line=><div key={line.id} className="assistant-float-message" data-role={line.role}>
+            {line.literal?<p style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{line.text}</p>:<Markdown text={line.text} onOpen={()=>act({type:'assistant-details'})}/>}
+          </div>)}
         </div>
         {state?.pendingLabel&&<button type="button" className="assistant-float-pending" onClick={()=>act({type:'assistant-details'})}>{state.pendingLabel} · Review in Deck</button>}
         {(sendError||state?.error)&&<p className="assistant-float-problem" role="alert">{sendError||state?.error}</p>}
-        <form className="assistant-float-composer" onSubmit={e=>{e.preventDefault();send()}}><textarea ref={box} rows={2} aria-label={`Message ${state?.name??'assistant'}`} value={draft} placeholder={`Message ${state?.name??'assistant'}…`} maxLength={100_000} onChange={e=>{if(submission.current)submission.current.edited=true;retry.current=null;localEdit.current=e.target.value;setDraft(e.target.value);act({type:'assistant-draft',text:e.target.value})}} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}}}/><button type="submit" aria-label="Send message" disabled={sendDisabled}><FloatIcon name="up"/></button></form>
+        <form className="assistant-float-composer" onSubmit={e=>{e.preventDefault();send()}}><textarea ref={box} rows={2} aria-label={`Message ${state?.name??'assistant'}`} value={draft} placeholder={`Message ${state?.name??'assistant'}…`} maxLength={100_000} onChange={e=>{if(submission.current)submission.current.edited=true;retry.current=null;localEdit.current=e.target.value;setDraft(e.target.value);act({type:'assistant-draft',text:e.target.value,replyVersion:state?.replyVersion})}} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}}}/><button type="submit" aria-label="Send message" disabled={sendDisabled}><FloatIcon name="up"/></button></form>
       </section>}
       {!minimized&&<div className="assistant-float-context" role="status">
         <span>Following {followed.length}</span><span className="separator">|</span><span className="assistant-float-context-title">{title?`Here: ${title}`:'Choose context'}</span>

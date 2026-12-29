@@ -258,6 +258,7 @@ export function useDesktopChats({ machines, backendOf, connectionOf, onError, st
         if (now === "connected") soon(hostId);
       }));
       const backend = live.current.backendOf(hostId);
+      backend?.onAssistantTasksChanged?.(() => soon(hostId)).then(stop => { if (on) stops.push(stop); else stop(); }).catch(() => {});
       backend?.onThreadCatalogChanged?.(() => { if (on) void refresh(hostId); }).then(stop => { if (on) stops.push(stop); else stop(); }).catch(() => {});
       backend?.onRoomEvent((room, raw) => {
         const event: RoomEvent = raw.type === "voice_event" ? raw.event : raw;

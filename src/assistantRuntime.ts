@@ -85,6 +85,7 @@ export async function assistantRuntimeModels(backend: Pick<Backend, 'detectAgent
     if (provider.tool !== 'claude_code' && backend.supports?.('assistant_provider_conversations_v1') === false) throw new Error('Update this assistant’s machine to use its other connected providers.');
     const installed=(await backend.detectAgents()).find(agent => agent.key === provider.tool || (provider.tool === 'claude_code' && agent.key === 'claude'));
     if (!installed?.found) throw new Error(`${provider.tool} is not installed on this machine. Connect it in Settings or choose another provider.`);
+    if (installed.assistantUnsupported) throw new Error(installed.assistantUnsupported);
     if (provider.tool === 'gemini' && (installed.assistantProgram ?? installed.program ?? 'gemini') !== 'gemini' && backend.supports?.(ALL_PROVIDERS) === false) throw new Error('Update Deck on this assistant’s machine to use Antigravity here.');
     const nativeGemini = provider.tool === 'gemini' && installed.assistantProgram === 'gemini' && installed.program !== 'gemini';
     models = nativeGemini ? [] : await backend.agentModels(provider.tool);

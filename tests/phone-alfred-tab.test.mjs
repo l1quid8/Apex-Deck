@@ -17,6 +17,7 @@ const fixture = `<meta name="viewport" content="width=device-width,initial-scale
   import '/src/clay-theme.css';
   import '/src/appearance-settings.css';
   import '/src/bot-chip-styles.css';
+  import { AlfredOutbox } from '/src/alfred/delivery.ts';
   import { PhoneApp } from '/src/phone/PhoneApp.tsx';
   import '/src/phone/phone.css';
   import '/src/phone/composer-panel.css';
@@ -70,6 +71,9 @@ const fixture = `<meta name="viewport" content="width=device-width,initial-scale
     q('changed', 'maya', 'Choose the updated option'),
     q('request-2', 'maya', 'Which database?'),
   ], snapshot: { participants: [{ id: 'maya', display_name: 'Maya', backend: {kind:'agent',tool:'codex'} }] } };
+  window.changeWorkerOption = () => {
+    replies.room_state.questions.find(row => row.request === 'changed').questions[0].options[0].label = 'Postgres';
+  };
   if (new URLSearchParams(location.search).has('worker')) {
     const workspace = { id: 'project', name: 'Installer QA', path: '/project', hostId: 'local' };
     const owner = { hostId: 'local', cwd: workspace.path, workspaceId: workspace.id, conversationId: 'conversation' };
@@ -89,6 +93,19 @@ const fixture = `<meta name="viewport" content="width=device-width,initial-scale
   }
   const params = new URLSearchParams(location.search);
   const second = { ...backup, id: 'studio', name: 'Studio Mac', url: 'ws://studio' };
+  if (params.has('offlineQueue')) {
+    if (params.has('asleep')) machine.url = 'ws://unreachable';
+    else new AlfredOutbox(localStorage).add('studio', { expectedHostId: 'studio-host', assistantId: 'alfred',
+      requestId: 'phone:saved', afterEvent: 5, text: 'Keep private until review' });
+    const lock = { enabled: true, locked: true, available: true };
+    window.Capacitor.PluginHeaders = [{ name: 'ApexLock', methods: [{ name: 'status', rtype: 'promise' },
+      { name: 'addListener', rtype: 'callback' }, { name: 'removeListener', rtype: 'callback' }] }];
+    window.Capacitor.nativePromise = async () => lock;
+    window.Capacitor.nativeCallback = async (_, method, options, callback) => {
+      if (method === 'addListener') window.changeLock = locked => { lock.locked = locked; callback(lock); };
+      return 1;
+    };
+  }
   if (params.has('sameName')) {
     machine.name = 'Downstairs Development Computer';
     second.name = machine.name + ' 2';
@@ -113,6 +130,13 @@ const fixture = `<meta name="viewport" content="width=device-width,initial-scale
     close() { this.dispatchEvent(new Event('close')); }
     send(line) {
       const { id, cmd, args } = JSON.parse(line);
+      if (cmd === 'room_answer' && window.failWorkerReply) {
+        window.refuseReply = () => {
+          window.failWorkerReply = false;
+          this.dispatchEvent(new MessageEvent('message', { data:JSON.stringify({id, err:'The worker paused before receiving your reply.'}) }));
+        };
+        return;
+      }
       if (cmd === 'room_answer') {
         (window.workerAnswers ??= []).push(args);
         window.workerAnswer = args;
@@ -137,7 +161,14 @@ const fixture = `<meta name="viewport" content="width=device-width,initial-scale
             ? [{ ...assistant, hostId: 'studio-host', messages: [{ ...assistant.messages[0], text: 'Studio only.' }] }]
           : cmd === 'personal_pause' ? { assistant } : replies[cmd] ?? null }),
       }));
-      if (cmd === "room_state" && window.deferSnapshot) window.releaseSnapshot = () => { window.deferSnapshot = false; respond(); };
+      if (cmd === "room_state" && window.deferSnapshot) {
+        window.releaseSnapshot = () => { window.deferSnapshot = false; respond(); };
+        window.workerIdle = () => {
+          window.deferSnapshot = false;
+          this.dispatchEvent(new MessageEvent('message', {data:JSON.stringify({ seq:this.seq = (this.seq ?? 0) + 1, event:'room-event',
+            payload:{room:'room',event:{type:'participant_idle',id:'maya'}} })}));
+        };
+      }
       else if (cmd === "room_answer" && window.deferAnswer) window.releaseAnswer = () => { window.deferAnswer = false; respond(); };
       else queueMicrotask(respond);
     }
@@ -249,7 +280,7 @@ async function scenario(url) {
     await run(() => document.querySelector('.ph-tabs [aria-label="Alfred"]').click());
     await wait(() => document.querySelector('.ph-alfred [aria-label="Message Alfred"]'));
     await checkFloatingTabs('Alfred');
-    await wait(() => window.stepReads > 0);
+    assert.equal(await run(() => window.stepReads ?? 0), 0);
     assert.equal(await run(() => !!document.querySelector('.work-steps-toggle')), false);
     assert.equal(await run(() => getComputedStyle(document.querySelector('.ph-alfred .apex-agent-all-composer')).paddingBottom), '2px', 'Alfred composer skips extra bottom safe-area padding above visible floating tabs');
     win.setContentSize(320, 700);
@@ -298,15 +329,8 @@ async function scenario(url) {
       document.documentElement.removeAttribute('data-keyboard');
       document.documentElement.style.removeProperty('--ph-height');
     });
-    // Memory lives in the avatar menu; the ☰ menu keeps only Tasks, Notifications and Scheduled.
-    await run(() => {
-      document.querySelector('.alfred-dot-header .apex-agent-more').open = true;
-    });
-    assert.deepEqual(await run(() => [...document.querySelectorAll('.alfred-dot-header .apex-agent-more [role="menuitem"]')].map(button => button.querySelector('span')?.textContent)), ['Tasks', 'Notifications', 'Scheduled']);
-    await run(() => {
-      document.querySelector('.alfred-dot-header .apex-agent-more').open = false;
-      document.querySelector('.alfred-avatar-trigger').click();
-    });
+    assert.equal(await run(() => Boolean(document.querySelector('.alfred-dot-header .apex-agent-more, .ph-tasks, .workspace-tasks, .alfred-dot-actions'))), false);
+    await run(() => document.querySelector('.alfred-avatar-trigger').click());
     await wait(() => document.querySelector('.alfred-avatar-menu:not([hidden])'));
     await run(() => [...document.querySelectorAll('.alfred-avatar-menu button')].find(button => button.textContent.endsWith('memory')).click());
     await wait(() => document.querySelector('dialog[open] [aria-label="Search notes"]'));
@@ -321,18 +345,10 @@ async function scenario(url) {
     await wait(() => !document.querySelector('dialog[open]'));
     assert.equal(await run(() => document.querySelector('[aria-label="Message Alfred"]').value), 'Keep this draft');
 
-    // ☰ → Tasks opens the one Tasks list across assistants; Back returns to Alfred with the unsent draft.
-    await run(() => {
-      const menu = document.querySelector('.alfred-dot-header .apex-agent-more');
-      menu.open = true;
-      [...menu.querySelectorAll('[role="menuitem"]')].find(button => button.querySelector('span')?.textContent === 'Tasks').click();
-    });
-    await wait(() => document.querySelector('.ph-head h1')?.textContent === 'Tasks');
-    assert.ok(await run(() => !!document.querySelector('.ph-tasks .workspace-tasks')), 'the shared phone Tasks list opens');
-    await run(() => document.querySelector('.ph-back[aria-label="Back to Alfred"]').click());
-    await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.ariaLabel === 'Alfred');
-    assert.equal(await run(() => document.querySelector('[aria-label="Message Alfred"]').value), 'Keep this draft');
-
+    await run(() => document.querySelector('.ph-tabs [aria-label^="More"]').click());
+    await wait(() => document.querySelector('.ph-more-tile'));
+    assert.equal(await run(() => [...document.querySelectorAll('.ph-more-tile strong')].some(title => title.textContent === 'Tasks')), false);
+    assert.equal(await run(() => !!document.querySelector('[aria-label*="Tasks are waiting"]')), false);
     await openFromMore('Agents');
     await wait(() => document.querySelector('.ph-assistant-row .ph-srow:not(:disabled)'));
     await run(() => document.querySelector('.ph-assistant-row .ph-srow').click());
@@ -342,12 +358,8 @@ async function scenario(url) {
     await wait(() => document.querySelector('.ph-head h1')?.textContent === 'Agents');
     assert.equal(await run(() => document.querySelector('.ph-tabs [aria-current="page"]')?.ariaLabel), 'More', 'More stays lit on screens it opens');
 
-    await openFromMore('Tasks');
-    await wait(() => document.querySelector('[aria-label="Open Alfred"]'));
-    assert.ok(await run(() => !!document.querySelector('.ph-back[aria-label="Back to More"]')), 'Tasks opened from More goes back to More');
-    await run(() => document.querySelector('[aria-label="Open Alfred"]').click());
+    await run(() => document.querySelector('.ph-tabs [aria-label="Alfred"]').click());
     await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.ariaLabel === 'Alfred');
-
     await openFromMore('Library');
     await wait(() => document.querySelector('.ph-head h1')?.textContent === 'Library');
     await run(() => window.openAssistantNotification('maya'));
@@ -357,23 +369,35 @@ async function scenario(url) {
     await run(() => window.openAssistantNotification('alfred'));
     await wait(() => document.querySelector('[aria-label="Alfred options"]'));
     await run(() => window.openAssistantNotification('alfred', { hostId: 'fixture-host', roomId: 'room', taskId: 'task', runId: 'run-2', request: 'request-2' }));
-    await wait(() => document.querySelector('.qform-ask')?.textContent.includes('Which database?'));
-    assert.equal(await run(() => document.querySelector('.qform-ask').textContent.includes('Wrong question?')), false);
-    await run(() => document.querySelector('.qform-options button').click());
+    await wait(() => document.querySelector('.ph-worker-reply')?.textContent.includes('Which database?'));
+    assert.equal(await run(() => document.querySelector('.ph-worker-reply').textContent.includes('Wrong question?')), false);
+    assert.equal(await run(() => !!document.querySelector('.qform-ask,dialog[open]')), false);
+    assert.equal(await run(() => document.querySelector('.ph-tabs [aria-current="page"]')?.ariaLabel), 'Alfred');
+    assert.ok(await run(() => document.querySelector('[aria-label="Message Alfred"]').closest('form').hidden));
+    assert.equal(await run(() => document.querySelector('.ph-worker-reply').textContent.includes('/1')), false);
+    const replyToMaya = async () => {
+      await run(() => {
+        const input = document.querySelector('.ph-worker-reply [aria-label="Reply to Maya"]');
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, 'sqlite');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await wait(() => document.querySelector('.ph-worker-reply .ph-send:enabled'));
+      await run(() => document.querySelector('.ph-worker-reply .ph-send').click());
+    };
+    await replyToMaya();
     await wait(() => window.workerAnswer?.request === 'request-2');
     assert.deepEqual(await run(() => window.workerAnswer.answers), [['SQLite']]);
-    await wait(() => document.body.innerText.includes('This question is no longer waiting for an answer.'));
-    await run(() => window.openAssistantNotification('alfred'));
+    await wait(() => !document.querySelector('.ph-worker-reply') && document.body.innerText.includes('Sent your reply to Maya.'));
     await wait(() => document.querySelector('[aria-label="Message Alfred"]')?.value === 'Keep this draft');
 
     await run(() => { window.deferSnapshot = true; window.deferAnswer = true; });
     await run(() => window.openAssistantNotification('alfred', { hostId: 'fixture-host', roomId: 'room', taskId: 'task', runId: 'run-2', request: 'request-1' }, 'apex.question.choice.0', ['SQLite']));
     await wait(() => !!window.releaseSnapshot);
-    assert.equal(await run(() => !!document.querySelector('.qform-ask,dialog[open]')), false, 'no manual form while the notification answer is pending');
+    assert.equal(await run(() => !!document.querySelector('.ph-worker-reply,.qform-ask,dialog[open]')), false, 'no manual form while the notification answer is pending');
     await run(() => window.releaseSnapshot());
     await wait(() => !!window.releaseAnswer);
     await run(() => window.openAssistantNotification('alfred', { hostId: 'fixture-host', roomId: 'room', taskId: 'task', runId: 'run-2', request: 'request-1' }, 'apex.question.choice.0', ['SQLite']));
-    assert.equal(await run(() => !!document.querySelector('.qform-ask,dialog[open]')), false, 'a duplicate tap cannot race the pending acknowledgement');
+    assert.equal(await run(() => !!document.querySelector('.ph-worker-reply,.qform-ask,dialog[open]')), false, 'a duplicate tap cannot race the pending acknowledgement');
     await run(() => window.releaseAnswer());
     await wait(() => !document.querySelector('dialog[open]'));
     assert.equal(await run(() => document.body.innerText.includes('Answer sent.')), false);
@@ -386,17 +410,47 @@ async function scenario(url) {
     await wait(() => document.querySelector('[aria-label="Message Alfred"]')?.value === 'Keep this draft');
 
     await run(() => window.openAssistantNotification('alfred', { hostId: 'fixture-host', roomId: 'room', taskId: 'task', runId: 'run-2', request: 'changed' }, 'apex.question.choice.0', ['Older label']));
-    await wait(() => document.querySelector('.qform-ask')?.textContent.includes('Choose the updated option'));
-    assert.equal(await run(() => window.workerAnswers.length), 2, 'changed choices require a fresh tap');
+    await wait(() => document.querySelector('.ph-worker-reply')?.textContent.includes('Choose the updated option'));
+    assert.equal(await run(() => window.workerAnswers.length), 2, 'changed choices require a fresh answer');
+    await run(() => window.changeWorkerOption());
+    await replyToMaya();
+    await wait(() => document.querySelector('.ph-worker-reply')?.textContent.includes('Postgres'));
+    assert.equal(await run(() => document.querySelector('.ph-worker-reply textarea').value), '');
+    assert.equal(await run(() => window.workerAnswers.length), 2, 'the earlier selection cannot authorize the new choice');
+    await run(() => { window.releaseSnapshot = null; window.deferSnapshot = true; });
+    await replyToMaya();
+    await wait(() => !!window.releaseSnapshot);
+    await run(() => window.workerIdle());
+    await run(() => new Promise(resolve => requestAnimationFrame(() => resolve(true))));
+    await run(() => window.releaseSnapshot());
+    await wait(() => document.querySelector('.ph-worker-reply .ph-send:enabled'));
+    assert.equal(await run(() => document.querySelector('.ph-worker-reply textarea').value), 'sqlite');
+    assert.ok(await run(() => document.body.innerText.includes('Check the question before sending again.')));
+    await run(() => { window.failWorkerReply = true; });
+    await replyToMaya();
+    await wait(() => !!window.refuseReply);
+    await run(() => window.workerIdle());
+    await run(() => new Promise(resolve => requestAnimationFrame(() => resolve(true))));
+    await run(() => window.refuseReply());
+    await wait(() => document.querySelector('.ph-worker-reply .ph-send:enabled'));
+    assert.ok(await run(() => document.body.innerText.includes('The worker paused before receiving your reply.')));
+    assert.equal(await run(() => document.querySelector('.ph-worker-reply textarea').value), 'sqlite');
+    assert.equal(await run(() => window.workerAnswers.length), 2);
+    await run(() => { window.releaseSnapshot = null; window.deferSnapshot = true; });
+    await replyToMaya();
+    await wait(() => !!window.releaseSnapshot);
     await run(() => window.openAssistantNotification('alfred'));
-    await wait(() => !document.querySelector('dialog[open]'));
+    await wait(() => !document.querySelector('.ph-worker-reply'));
+    await run(() => window.releaseSnapshot());
+    await run(() => new Promise(resolve => requestAnimationFrame(() => resolve(true))));
+    assert.equal(await run(() => window.workerAnswers.length), 2, 'leaving the worker conversation discards an in-flight read');
 
     await run(() => { window.workerDeleted = true; });
     for (const action of [undefined, 'apex.question.choice.0']) {
       await win.webContents.executeJavaScript(`window.openAssistantNotification('alfred', {hostId:'fixture-host', roomId:'room', taskId:'task', runId:'run-2', request:'request-1'}, ${JSON.stringify(action)}, ['SQLite'])`);
-      await wait(() => document.querySelector('[aria-label="Worker question"] [role="alert"]')?.textContent === 'This thread is no longer available.');
-      await run(() => [...document.querySelectorAll('[aria-label="Worker question"] button')].find(button => button.textContent === 'Back to Alfred').click());
-      await wait(() => !document.querySelector('[aria-label="Worker question"]'));
+      await wait(() => document.querySelector('.ph-question-route [role="alert"]')?.textContent === 'This thread is no longer available.');
+      await run(() => [...document.querySelectorAll('.ph-question-route button')].find(button => button.textContent === 'Back to Alfred').click());
+      await wait(() => !document.querySelector('.ph-question-route'));
       assert.equal(await run(() => window.workerAnswers.length), 2);
     }
     await run(() => { window.workerDeleted = false; });
@@ -412,10 +466,10 @@ async function scenario(url) {
       const trigger = document.querySelector('.alfred-avatar-trigger');
       const machine = document.getElementById(trigger.getAttribute('aria-describedby'));
       const label = machine?.getBoundingClientRect();
-      const menu = document.querySelector('.alfred-dot-header summary').getBoundingClientRect();
+      const header = document.querySelector('.alfred-dot-header').getBoundingClientRect();
       const call = document.querySelector('.alfred-dot-call').getBoundingClientRect();
       return { machine: machine?.textContent, visible: !!label && label.width > 0 && machine.scrollWidth <= machine.clientWidth,
-        fits: trigger.getBoundingClientRect().left >= menu.right && trigger.getBoundingClientRect().right <= call.left };
+        fits: trigger.getBoundingClientRect().left >= header.left && trigger.getBoundingClientRect().right <= call.left };
     }), { machine:'Test Mac', visible:true, fits:true }, 'multi-machine chats name the selected host before sending');
     await openAvatar();
     assert.equal(await run(() => document.querySelector('.alfred-avatar-menu').innerText.includes('Backup Server')), false);
@@ -493,11 +547,14 @@ async function scenario(url) {
     await run(() => document.querySelector('.ph-tabs [aria-label="Alfred"]').click());
     await wait(() => document.querySelector('[aria-label="Message Alfred"]'));
     await run(() => window.openAssistantNotification('alfred', { hostId: 'fixture-host', roomId: 'room', taskId: 'task', runId: 'run-2', request: 'request-2' }));
-    await wait(() => document.querySelector('.ph-nav-back[aria-label="Back to Alfred"]'));
+    await wait(() => document.querySelector('.ph-alfred .ph-worker-reply')?.textContent.includes('Which database?'));
+    assert.equal(await run(() => document.querySelector('.ph-tabs [aria-current="page"]')?.ariaLabel), 'Alfred');
+    assert.equal(await run(() => !!document.querySelector('dialog[open],.qform-ask,.qform-options button')), false);
     await run(() => window.disconnectWorker());
     await wait(() => document.querySelector('.ph-question-route')?.textContent.includes('Connecting to the worker thread'));
-    assert.equal(await run(() => !!document.querySelector('.qform-options button')), false, 'offline keeps unrelated questions out of this route');
-    await run(() => document.querySelector('[aria-label="Back to Alfred"]').click());
+    assert.equal(await run(() => !!document.querySelector('.ph-worker-reply,.qform-options button')), false, 'offline keeps unrelated questions out of this route');
+    await run(() => document.querySelector('.ph-question-route button').click());
+    await wait(() => !document.querySelector('.ph-question-route'));
     await wait(() => document.querySelector('.ph-tabs [aria-current="page"]')?.ariaLabel === 'Alfred');
 
     for (const multi of [true, false]) {
@@ -521,6 +578,53 @@ async function scenario(url) {
     await wait(() => [...document.querySelectorAll('button')].some(button => button.textContent === 'Pair a machine'));
     await run(() => [...document.querySelectorAll('button')].find(button => button.textContent === 'Pair a machine').click());
     await wait(() => document.querySelector('[aria-label="Back to Alfred"]'));
+    await win.loadURL(url + '?shared&multi&away&delivery&offlineQueue');
+    await wait(() => document.querySelector('.ph-tabs [aria-label="Alfred"]'));
+    await run(() => document.querySelector('.ph-tabs [aria-label="Alfred"]').click());
+    await wait(() => document.querySelector('.ph-offline-queue > button') && document.querySelector('[aria-label="Message Alfred"]'));
+    const toggleQueue = () => run(() => document.querySelector('.ph-offline-queue > button').click());
+    assert.equal(await run(() => document.querySelector('.ph-offline-queue').innerText), 'Review outgoing messages (1)');
+    await toggleQueue();
+    await wait(() => document.querySelector('.ph-offline-queue [role="status"]')?.innerText.includes('Unlock'));
+    assert.equal(await run(() => document.body.textContent.includes('Keep private until review')), false);
+    await run(() => window.changeLock(false));
+    await toggleQueue();
+    await wait(() => document.querySelector('.ph-offline-queue .al-delivery p')?.innerText === 'Keep private until review');
+    assert.deepEqual(await run(() => [...document.querySelectorAll('.ph-offline-queue code')].map(el => el.innerText)), ['studio-host','alfred']);
+    assert.equal(await run(() => document.querySelector('.ph-offline-queue').innerText.includes('Retry')), false);
+    assert.equal(await run(() => {
+      const queue = document.querySelector('.ph-offline-queue').getBoundingClientRect();
+      const composer = document.querySelector('[aria-label="Message Alfred"]').getBoundingClientRect();
+      const tabs = document.querySelector('.ph-tabs').getBoundingClientRect();
+      return innerWidth === 320 && composer.height > 0 && queue.top >= composer.bottom && queue.bottom <= tabs.top + 1;
+    }), true);
+    assert.ok(await run(() => {
+      document.documentElement.setAttribute('data-keyboard', '');
+      const hidden = !document.querySelector('.ph-offline-queue').getClientRects().length;
+      document.documentElement.removeAttribute('data-keyboard');
+      return hidden && document.querySelector('.ph-alfred').innerText.includes('Good morning.');
+    }));
+    await run(() => window.changeLock(true));
+    await wait(() => !document.body.textContent.includes('Keep private until review'));
+    await run(() => window.changeLock(false));
+    await toggleQueue();
+    await wait(() => document.querySelector('.ph-offline-queue .al-delivery'));
+    await run(() => document.dispatchEvent(new Event('visibilitychange')));
+    await wait(() => !document.querySelector('.ph-offline-queue .al-delivery'));
+    await win.loadURL(url + '?shared&multi&away&delivery&offlineQueue&asleep');
+    await wait(() => document.querySelector('.ph-tabs [aria-label="Alfred"]'));
+    await run(() => document.querySelector('.ph-tabs [aria-label="Alfred"]').click());
+    await wait(() => document.querySelector('.ph-offline-queue > button') && !!window.changeLock);
+    assert.equal(await run(() => !!document.querySelector('[aria-label="Message Alfred"]')), false);
+    await run(() => window.changeLock(false));
+    await toggleQueue();
+    await wait(() => document.querySelector('.ph-offline-queue .al-delivery'));
+    await run(() => [...document.querySelectorAll('.ph-offline-queue button')].find(button => button.innerText === 'Remove…').click());
+    await run(() => [...document.querySelectorAll('.ph-offline-queue button')].find(button => button.innerText === 'Remove from queue').click());
+    await wait(() => !document.querySelector('.ph-offline-queue'));
+    assert.equal(await run(() => Object.keys(localStorage).some(key => key.startsWith('apex.alfred.outbox.'))), false);
+    assert.equal(await run(() => !!document.querySelector('[aria-label="Message Alfred"]')), false);
+
     async function sharedSettings(query) {
       await win.loadURL(url + '?shared&multi' + query);
       await wait(() => document.querySelector('.ph-tabs [aria-label="Alfred"]'));
@@ -564,6 +668,7 @@ async function scenario(url) {
     await wait(() => document.querySelector('.al-delivery')?.innerText.includes('Queued on this device'));
     assert.equal(await run(() => document.querySelector('[aria-label="Draft for Alfred"]').value),'');
     assert.equal(await run(() => document.querySelector('.al-delivery p').innerText),'Keep for Studio');
+    assert.equal(await run(() => !!document.querySelector('.ph-offline-queue')), false);
     await run(() => [...document.querySelectorAll('.al-delivery button')].find(b => b.innerText === 'Remove…').click());
     await run(() => [...document.querySelectorAll('.al-delivery button')].find(b => b.innerText === 'Remove from queue').click());
     await wait(() => !document.querySelector('.al-delivery'));
@@ -603,7 +708,7 @@ async function scenario(url) {
   }
 }
 
-test('the phone Alfred tab owns its conversation and opens from Agents and Tasks', { timeout: 120000 }, async () => {
+test('the phone Alfred tab opens from Agents, keeps drafts and leaves work in the conversation', { timeout: 120000 }, async () => {
   const temp = await mkdtemp(path.join(os.tmpdir(), 'phone-alfred-tab-'));
   const server = await createServer({
     cacheDir: path.join(temp, 'vite-cache'), server: { port: 0 }, logLevel: 'error',

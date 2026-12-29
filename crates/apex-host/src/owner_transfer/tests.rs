@@ -1,0 +1,1356 @@
+use super::*;
+use crate::{
+    personal::{EventState, ScheduleStatus},
+    HostPaths,
+};
+use serde_json::json;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const ID: &str = "asst-1";
+
+#[derive(Default)]
+struct TestSigner {
+    serial: AtomicUsize,
+    issued: std::sync::Mutex<Vec<Vec<u8>>>,
+}
+struct Link {
+    local: Arc<TestSigner>,
+    peer: Arc<TestSigner>,
+}
+impl Identity for Link {
+    fn sign(&self, bytes: &[u8]) -> String {
+        assert!(bytes.starts_with(DOMAIN));
+        let mut issued = self.local.issued.lock().unwrap();
+        issued.push(bytes.to_vec());
+        (issued.len() - 1).to_string()
+    }
+    fn verify_peer(&self, bytes: &[u8], signature: &str) -> bool {
+        let Some(index) = signature.parse::<usize>().ok() else {
+            return false;
+        };
+        self.peer
+            .issued
+            .lock()
+            .unwrap()
+            .get(index)
+            .is_some_and(|packet| packet.as_slice() == bytes)
+    }
+    fn attempt(&self) -> Result<String> {
+        Ok(self
+            .local
+            .serial
+            .fetch_add(1, Ordering::Relaxed)
+            .to_string())
+    }
+}
+
+struct Pair {
+    home: tempfile::TempDir,
+    source: Arc<TestSigner>,
+    destination: Arc<TestSigner>,
+    route: Route,
+    max_packet: usize,
+}
+impl Pair {
+    fn new() -> Self {
+        let pair = Self {
+            home: tempfile::tempdir().unwrap(),
+            source: Default::default(),
+            destination: Default::default(),
+            max_packet: 8 * 1024 * 1024,
+            route: Route {
+                source_host_id: "laptop".into(),
+                destination_host_id: "server".into(),
+                source_endpoint_id: "source-key".into(),
+                destination_endpoint_id: "destination-key".into(),
+                source_assistant_id: ID.into(),
+                profile_assistant_id: ID.into(),
+                client_endpoint_id: "paired-client".into(),
+            },
+        };
+        for role in [Role::Source, Role::Destination] {
+            let host = pair.boot(role, false);
+            assert!(host.personal_transfer(Request::Inspect).is_err());
+            let input = json!({"name":"Alfred","style":"Careful","folder":host.data_dir().join("local-work"),
+                "profile":{"id":"profile","display_name":"Synthetic provider","access":"full","persona":"PRIVATE_PERSONA",
+                "backend":{"kind":"open_ai_compatible","base_url":"http://127.0.0.1:1/v1","model":"synthetic"}}});
+            assert_eq!(
+                host.personal_create(serde_json::from_value(input).unwrap())
+                    .unwrap()
+                    .id,
+                ID
+            );
+        }
+        pair
+    }
+    fn boot(&self, role: Role, enabled: bool) -> Arc<Host> {
+        let (name, local, peer) = match role {
+            Role::Source => ("laptop", &self.source, &self.destination),
+            Role::Destination => ("server", &self.destination, &self.source),
+        };
+        let path = self.home.path().join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("host-id"), name).unwrap();
+        let host = Host::new(
+            HostPaths {
+                data: path,
+                downloads: None,
+            },
+            tokio::runtime::Handle::current(),
+        );
+        if enabled {
+            host.enable_owner_transfer(
+                role,
+                self.route.clone(),
+                Arc::new(Link {
+                    local: local.clone(),
+                    peer: peer.clone(),
+                }),
+                self.max_packet,
+            )
+            .unwrap();
+        }
+        host
+    }
+    fn local(&self) -> Arc<Host> {
+        self.boot(Role::Source, true)
+    }
+    fn remote(&self) -> Arc<Host> {
+        self.boot(Role::Destination, true)
+    }
+    fn run(&self, role: Role, request: Request) -> Report {
+        self.boot(role, true).personal_transfer(request).unwrap()
+    }
+    fn inspect(&self, role: Role) -> Report {
+        self.run(role, Request::Inspect)
+    }
+    fn offer(&self) -> Report {
+        let ready = self.inspect(Role::Destination).ready.unwrap();
+        let approval = self.inspect(Role::Source).approval;
+        self.run(
+            Role::Source,
+            Request::Offer {
+                files: vec![],
+                approval,
+                ready,
+                confirm_copy: true,
+            },
+        )
+    }
+    fn stage(&self) -> Report {
+        let offer = self.inspect(Role::Source).proof.unwrap();
+        let approval = self.inspect(Role::Destination).approval;
+        self.run(Role::Destination, Request::Stage { offer, approval })
+    }
+    fn freeze(&self) -> Report {
+        let staged = self.inspect(Role::Destination).proof.unwrap();
+        let approval = self.inspect(Role::Source).approval;
+        self.run(
+            Role::Source,
+            Request::Freeze {
+                approval,
+                staged,
+                confirm_read_only: true,
+            },
+        )
+    }
+    fn activate(&self) -> Report {
+        let frozen = self.inspect(Role::Source).proof.unwrap();
+        let approval = self.inspect(Role::Destination).approval;
+        self.run(
+            Role::Destination,
+            Request::Activate {
+                approval,
+                frozen,
+                confirm_provider: true,
+                confirm_new_access: true,
+            },
+        )
+    }
+    fn receive_preview(&self, files: &[Asset]) -> Proof {
+        let source = self.inspect(Role::Source);
+        let target = self.inspect(Role::Destination);
+        let read = |index| {
+            self.run(
+                Role::Destination,
+                Request::PrepareReturn {
+                    approval: target.approval.clone(),
+                    files: files.to_vec(),
+                    index,
+                },
+            )
+            .proof
+            .unwrap()
+        };
+        let preview = read(None);
+        assert!(preview.count > 0);
+        let skip = if source.received_batch.as_ref() == Some(&preview.body) {
+            source.received
+        } else {
+            0
+        };
+        for index in skip..preview.count {
+            let proof = read(Some(index));
+            assert_eq!(proof.body, preview.body);
+            let request = Request::AcceptPiece {
+                approval: source.approval.clone(),
+                proof,
+                index,
+            };
+            let command = json!({"cmd":"personal_transfer", "args":{"request":request}});
+            let issue = json!({"op":"issue","dataDir":self.home.path(),"command":command});
+            let payload = json!({"receipt":{"key":"0".repeat(64),"dataDir":self.home.path(),"command":command}}).to_string();
+            let receipt = json!({"payload":payload,"signature":"0".repeat(88)});
+            for frame in [
+                issue,
+                receipt.clone(),
+                json!({"cmd":"provenance_execute","args":{"receipt":receipt}}),
+            ] {
+                assert!(frame.to_string().len() < 1024 * 1024 - 64 * 1024);
+            }
+            assert_eq!(self.run(Role::Source, request).received, index + 1);
+        }
+        preview
+    }
+    fn check_return(&self, preview: Proof) -> String {
+        let approval = self.inspect(Role::Source).approval;
+        self.run(Role::Source, Request::CheckReturn { approval, preview })
+            .accepted_return
+            .unwrap()
+    }
+    fn release_files(&self, files: Vec<Asset>) -> Report {
+        let approval = self.inspect(Role::Destination).approval;
+        let accepted_return = (approval.phase == Phase::Active)
+            .then(|| self.check_return(self.receive_preview(&files)));
+        self.run(
+            Role::Destination,
+            Request::Release {
+                files,
+                approval,
+                accepted_return,
+                confirm_read_only: true,
+            },
+        )
+    }
+    fn release(&self) -> Report {
+        self.release_files(vec![])
+    }
+    fn restore(&self) -> Report {
+        let released = self.inspect(Role::Destination).proof.unwrap();
+        let approval = self.inspect(Role::Source).approval;
+        self.run(
+            Role::Source,
+            Request::Restore {
+                approval,
+                released,
+                confirm_restore: true,
+            },
+        )
+    }
+}
+
+fn chat(host: &Host, id: &str, request: &str, body: &str) {
+    host.personal_send(id, request, body).unwrap();
+    host.change_assistant(id, |a| {
+        let event = a.events.last_mut().unwrap();
+        event.state = EventState::Done;
+        let event_id = event.id.clone();
+        a.post(
+            "assistant",
+            "chat",
+            format!("Reply to {body}"),
+            None,
+            Some(event_id),
+            personal::now(),
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[tokio::test]
+async fn interrupted_after_every_commit_only_the_proven_owner_accepts_writes() {
+    let pair = Pair::new();
+    let host = pair.local();
+    assert!(host.owner_transfer_admitted(None));
+    assert!(!host.owner_transfer_admitted(Some("paired-client")));
+    assert!(pair.remote().owner_transfer_admitted(Some("paired-client")));
+    assert!(!pair.remote().owner_transfer_admitted(None));
+    assert!(!pair.remote().owner_transfer_admitted(Some("different")));
+    chat(&host, ID, "original-request", "first");
+    host.personal_memory_add(ID, "PRIVATE_FORGOTTEN").unwrap();
+    host.personal_memory_forget(ID, "f-1").unwrap();
+    host.personal_memory_add(ID, "PRIVATE_CORRECTED").unwrap();
+    host.personal_memory_correct(ID, "f-2", "current memory")
+        .unwrap();
+    host.change_assistant(ID, |a| {
+        a.extra.insert(
+            "alwaysApprovalReceipts".into(),
+            json!({"key":"PRIVATE_GRANT"}),
+        );
+        a.push_devices.push(personal::PushDevice {
+            token: "PRIVATE_PUSH".into(),
+            topic: None,
+            added_at: 1,
+            receipt: None,
+            receipt_expires_at: None,
+        });
+        a.schedules.push(
+            serde_json::from_value(
+                json!({"id":"s-1","goal":"Work","argv":["PRIVATE_COMMAND"],"dailyAt":"08:00",
+            "nextAt":1,"status":"active","createdAt":1,"paramsHash":"PRIVATE_OPERATION","runs":2}),
+            )
+            .unwrap(),
+        );
+        a.counters.schedule = 1;
+        Ok(())
+    })
+    .unwrap();
+    let source = host.personal_get(ID).unwrap();
+    let report = pair.offer();
+    assert!(!report.proof.as_ref().unwrap().body.contains("PRIVATE_"));
+    assert!(!report.proof.as_ref().unwrap().body.contains("local-work"));
+    let summary = report.summary.unwrap();
+    assert_eq!(
+        (
+            summary.messages,
+            summary.corrections,
+            summary.deletions,
+            summary.occurrences
+        ),
+        (source.messages.len(), 1, 1, 2)
+    );
+    let target = pair.stage().target_id.unwrap();
+    assert!(pair.remote().personal_get(&target).is_err());
+    assert_eq!(host.personal_get(ID).unwrap(), source);
+    let frozen = pair.freeze();
+    assert!(pair.remote().personal_get(&target).is_err());
+    for enabled in [true, false] {
+        let stale = pair.boot(Role::Source, enabled);
+        let locked = stale.personal_get(ID).unwrap();
+        assert!(locked.paused && locked.archived_at.is_some());
+        assert!(stale.personal_send(ID, "offline-outbox", "stale").is_err());
+        assert!(stale.personal_pause(ID, "old-pause", false).is_err());
+        assert!(stale.personal_archive(ID, locked.revision, false).is_err());
+        assert!(stale.personal_memory_add(ID, "stale").is_err());
+        stale.personal_recover().unwrap();
+        stale.personal_tick(personal::now()).unwrap();
+        assert_eq!(stale.personal_get(ID).unwrap(), locked);
+    }
+    let sibling = host
+        .personal_create(
+            serde_json::from_value(json!({
+              "name":"Another assistant","style":"","folder":host.data_dir().join("sibling"),
+              "profile":source.profile
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(sibling.id, "asst-2");
+    host.personal_memory_add(&sibling.id, "still writable")
+        .unwrap();
+    let active = pair.activate();
+    assert!(active.approval.phase == Phase::Active);
+    let replay = Request::Activate {
+        approval: active.approval,
+        frozen: frozen.proof.unwrap(),
+        confirm_provider: true,
+        confirm_new_access: true,
+    };
+    assert!(pair.remote().personal_transfer(replay).is_err());
+    let moved = pair.remote().personal_get(&target).unwrap();
+    assert!(
+        moved.allowed_folders.is_empty()
+            && moved.push_devices.is_empty()
+            && moved.schedules.is_empty()
+    );
+    assert!(moved.profile.as_ref().unwrap().access == apex_core::Access::Read);
+    assert_eq!(
+        moved.policy.as_ref().unwrap().always_ask,
+        crate::alfred::policy::EVERY
+    );
+    assert_eq!(moved.messages, source.messages);
+    assert_eq!(moved.counters, source.counters);
+    assert_eq!(
+        moved
+            .facts
+            .iter()
+            .filter(|f| f.current(personal::now()))
+            .count(),
+        1
+    );
+    assert!(moved.facts[0].text.is_empty() && moved.facts[1].text.is_empty());
+    assert_eq!(
+        pair.remote()
+            .personal_send(&target, "original-request", "first")
+            .unwrap()
+            .event_id,
+        "pe-1"
+    );
+    assert_eq!(
+        pair.remote().personal_get(&target).unwrap().messages.len(),
+        source.messages.len()
+    );
+    chat(&pair.remote(), &target, "new-request", "second");
+    pair.remote()
+        .personal_memory_forget(&target, "f-3")
+        .unwrap();
+    assert!(pair
+        .local()
+        .personal_send(ID, "queued", "do not retry")
+        .is_err());
+    pair.release();
+    assert!(pair
+        .remote()
+        .personal_send(&target, "after", "late")
+        .is_err());
+    assert!(pair.local().personal_send(ID, "after", "late").is_err());
+    pair.restore();
+    let local = pair.local();
+    let restored = local.personal_get(ID).unwrap();
+    assert_eq!(
+        local.personal_get(&sibling.id).unwrap().facts[0].text,
+        "still writable"
+    );
+    assert_eq!(restored.messages.len(), source.messages.len() + 2);
+    assert_eq!(restored.events.len(), 2);
+    assert_eq!(restored.counters.event, 2);
+    assert!(restored.facts.iter().all(|f| !f.current(personal::now())));
+    assert_eq!(restored.allowed_folders, source.allowed_folders);
+    assert_eq!(restored.schedules[0].runs, 2);
+    assert_eq!(restored.schedules[0].status, ScheduleStatus::Proposed);
+    assert!(restored.schedules[0].paused && restored.schedules[0].decision.is_none());
+    assert_eq!(
+        local
+            .personal_send(ID, "new-request", "second")
+            .unwrap()
+            .event_id,
+        "pe-2"
+    );
+    assert_eq!(
+        local.personal_send(ID, "third", "third").unwrap().event_id,
+        "pe-3"
+    );
+    assert!(pair
+        .boot(Role::Destination, false)
+        .personal_send(&target, "stale", "late")
+        .is_err());
+    assert_eq!(pair.remote().personal_list().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn confirmation_identity_attempt_and_stage_are_all_required() {
+    let pair = Pair::new();
+    let ready = pair.inspect(Role::Destination).ready.unwrap();
+    let approval = pair.inspect(Role::Source).approval;
+    assert!(pair
+        .local()
+        .personal_transfer(Request::Offer {
+            files: vec![],
+            ready: ready.clone(),
+            approval: approval.clone(),
+            confirm_copy: false
+        })
+        .is_err());
+    let mut wrong = approval.clone();
+    wrong.route.destination_host_id = "wrong".into();
+    assert!(pair
+        .local()
+        .personal_transfer(Request::Offer {
+            files: vec![],
+            ready,
+            approval: wrong,
+            confirm_copy: true
+        })
+        .is_err());
+    let offer = pair.offer().proof.unwrap();
+    let mut altered = offer.clone();
+    altered.body.push(' ');
+    let approval = pair.inspect(Role::Destination).approval;
+    assert!(pair
+        .remote()
+        .personal_transfer(Request::Stage {
+            offer: altered,
+            approval
+        })
+        .is_err());
+    let staged = pair.stage();
+    let freeze_approval = pair.inspect(Role::Source).approval;
+    assert!(pair
+        .local()
+        .personal_transfer(Request::Freeze {
+            approval: freeze_approval,
+            staged: staged.proof.unwrap(),
+            confirm_read_only: false
+        })
+        .is_err());
+    let frozen = pair.freeze().proof.unwrap();
+    for (proof, confirm_provider, confirm_new_access) in [
+        (frozen.clone(), false, true),
+        (frozen.clone(), true, false),
+        (offer.clone(), true, true),
+    ] {
+        assert!(pair
+            .remote()
+            .personal_transfer(Request::Activate {
+                approval: staged.approval.clone(),
+                frozen: proof,
+                confirm_provider,
+                confirm_new_access
+            })
+            .is_err());
+    }
+    let released = pair.release().proof.unwrap();
+    pair.restore();
+    let approval = pair.inspect(Role::Destination).approval;
+    assert!(pair
+        .remote()
+        .personal_transfer(Request::Stage { offer, approval })
+        .is_err());
+    pair.offer();
+    pair.stage();
+    pair.freeze();
+    let approval = pair.inspect(Role::Destination).approval;
+    assert!(pair
+        .remote()
+        .personal_transfer(Request::Activate {
+            frozen,
+            approval,
+            confirm_provider: true,
+            confirm_new_access: true
+        })
+        .is_err());
+    let approval = pair.inspect(Role::Source).approval;
+    assert!(pair
+        .local()
+        .personal_transfer(Request::Restore {
+            released,
+            approval,
+            confirm_restore: true
+        })
+        .is_err());
+    assert!(pair.local().personal_send(ID, "stale", "late").is_err());
+    pair.activate();
+}
+
+#[tokio::test]
+async fn local_only_undrained_and_changed_records_fail_closed_and_can_be_retried() {
+    let pair = Pair::new();
+    let host = pair.local();
+    host.change_assistant(ID, |a| {
+        a.privacy.local_only = true;
+        Ok(())
+    })
+    .unwrap();
+    let report = pair.inspect(Role::Source);
+    assert!(report.blocker.is_some() && report.proof.is_none());
+    let ready = pair.inspect(Role::Destination).ready.unwrap();
+    assert!(host
+        .personal_transfer(Request::Offer {
+            files: vec![],
+            ready,
+            approval: report.approval,
+            confirm_copy: true
+        })
+        .is_err());
+    host.change_assistant(ID, |a| {
+        a.privacy.local_only = false;
+        a.extra.insert("sendblue".into(), json!({"enabled":true}));
+        Ok(())
+    })
+    .unwrap();
+    assert!(pair
+        .inspect(Role::Source)
+        .blocker
+        .unwrap()
+        .contains("iMessage"));
+    host.change_assistant(ID, |a| {
+        a.extra.remove("sendblue");
+        Ok(())
+    })
+    .unwrap();
+    pair.offer();
+    let staged = pair.stage();
+    host.personal_send(ID, "during", "new work").unwrap();
+    let changed = pair.inspect(Role::Source);
+    assert!(changed.blocker.is_some());
+    assert!(host
+        .personal_transfer(Request::Freeze {
+            approval: changed.approval.clone(),
+            staged: staged.proof.unwrap(),
+            confirm_read_only: true
+        })
+        .is_err());
+    assert!(host.personal_get(ID).unwrap().archived_at.is_none());
+    pair.release();
+    pair.run(
+        Role::Source,
+        Request::Discard {
+            approval: changed.approval,
+        },
+    );
+    host.change_assistant(ID, |a| {
+        a.events[0].state = EventState::Done;
+        Ok(())
+    })
+    .unwrap();
+    pair.offer();
+    pair.stage();
+    let frozen = pair.freeze();
+    pair.remote()
+        .personal_memory_add(ID, "template changed")
+        .unwrap();
+    let blocked = pair.inspect(Role::Destination);
+    assert!(blocked.blocker.is_some());
+    assert!(blocked.proof.is_none());
+    let approval = blocked.approval;
+    assert!(pair
+        .remote()
+        .personal_transfer(Request::Activate {
+            approval,
+            frozen: frozen.proof.unwrap(),
+            confirm_provider: true,
+            confirm_new_access: true
+        })
+        .is_err());
+    pair.release();
+    pair.restore();
+    assert_eq!(
+        host.personal_get(ID).unwrap().messages.last().unwrap().text,
+        "new work"
+    );
+}
+
+#[tokio::test]
+async fn attached_paths_and_design_payloads_never_enter_the_staged_copy() {
+    let pair = Pair::new();
+    let source = pair.local();
+    chat(
+        &source,
+        ID,
+        "files",
+        "photo\n\nAttached image: /PRIVATE_IMAGE.png\nAttached folder: C:\\PRIVATE_FOLDER",
+    );
+    source.change_assistant(ID,|a|{
+        let personal::EventSource::Human{view_context,..}=&mut a.events[0].source else{panic!("missing user event")};
+        *view_context=Some(serde_json::from_value(json!({
+            "hostId":"laptop","design":{"host":"laptop","cwd":"/PRIVATE_DESIGN","designPath":"page",
+                "pageId":"page","dirty":false,"explicitlyAttached":true,"files":{"page":"PRIVATE_CONTENTS"},
+                "attachments":{"page":{"name":"PRIVATE_ASSET","sha256":"synthetic"}}}
+        })).unwrap());
+        Ok(())
+    }).unwrap();
+    let offered = pair.offer();
+    assert_eq!(offered.local_artifacts, 4);
+    assert!(!offered.proof.unwrap().body.contains("PRIVATE_"));
+    let target = pair.stage().target_id.unwrap();
+    pair.freeze();
+    pair.activate();
+    let moved = pair.remote().personal_get(&target).unwrap();
+    assert!(moved
+        .messages
+        .iter()
+        .all(|m| !m.text.contains("Attached image: ")));
+    let pending = pair.remote();
+    pending
+        .personal_send(&target, "waiting", "new question")
+        .unwrap();
+    let status = pair.inspect(Role::Destination);
+    assert!(status.blocker.is_some());
+    assert!(pending
+        .personal_transfer(Request::Release {
+            files: vec![],
+            accepted_return: None,
+            approval: status.approval,
+            confirm_read_only: true
+        })
+        .is_err());
+    assert!(source.personal_send(ID, "old", "old queue").is_err());
+    assert!(pending.personal_get(&target).unwrap().archived_at.is_none());
+}
+
+#[tokio::test]
+async fn only_one_of_two_simultaneous_freeze_and_outbox_writes_can_commit() {
+    let pair = Pair::new();
+    pair.offer();
+    let staged = pair.stage().proof.unwrap();
+    let approval = pair.inspect(Role::Source).approval;
+    let host = pair.local();
+    let started = std::sync::Barrier::new(2);
+    let (queued, locked) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            started.wait();
+            host.personal_send(ID, "outbox", "queued").is_ok()
+        });
+        let b = scope.spawn(|| {
+            started.wait();
+            host.personal_transfer(Request::Freeze {
+                approval,
+                staged,
+                confirm_read_only: true,
+            })
+            .is_ok()
+        });
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert_ne!(queued, locked);
+    let saved = host.personal_get(ID).unwrap();
+    assert_eq!(saved.archived_at.is_some(), locked);
+    assert_eq!(
+        saved.events.iter().any(|e| e.request_id == "outbox"),
+        queued
+    );
+    assert_eq!(pair.remote().personal_list().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_admin_undo_or_unconfirmed_operation_keeps_the_source_writable() {
+    let pair = Pair::new();
+    pair.offer();
+    let staged = pair.stage().proof.unwrap();
+    let approval = pair.inspect(Role::Source).approval;
+    let host = pair.local();
+    let held = host.personal_admin.admission.lock().await;
+    assert!(host
+        .personal_transfer(Request::Freeze {
+            approval,
+            staged,
+            confirm_read_only: true
+        })
+        .is_err());
+    drop(held);
+    assert!(host.personal_get(ID).unwrap().archived_at.is_none());
+    host.change_assistant(ID, |a| {
+        a.admin_receipts.push(
+            serde_json::from_value(
+                json!({"id":"operation","tool":"synthetic","ok":false,"at":1,"summary":"pending"}),
+            )
+            .unwrap(),
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert!(pair
+        .inspect(Role::Source)
+        .blocker
+        .unwrap()
+        .contains("no confirmed outcome"));
+}
+
+#[tokio::test]
+async fn only_selected_managed_files_survive_interruption_readback_and_return() {
+    let pair = Pair::new();
+    let host = pair.local();
+    let text = host.save_attachment(ID, "note.txt", b"selected").unwrap();
+    let pdf = host
+        .save_attachment(ID, "paper.pdf", b"%PDF-1.7\nsynthetic\n%%EOF\n")
+        .unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 1)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let photo = host
+        .save_attachment(ID, "image.png", png.get_ref())
+        .unwrap();
+    let bad = host
+        .save_attachment(ID, "invalid.txt", b"secret\0payload")
+        .unwrap();
+    let malformed = host.save_attachment(ID, "invalid.pdf", b"secret").unwrap();
+    let outside = host
+        .save_attachment("asst-2", "other.txt", b"other assistant")
+        .unwrap();
+    let unselected = host
+        .save_attachment(ID, "PRIVATE_FILE.txt", b"untouched")
+        .unwrap();
+    let mut body=format!("Files\n\nAttached file: {text}\nAttached image: {photo}\nAttached file: {pdf}\nAttached file: {bad}\nAttached file: {malformed}\nAttached file: {outside}\nAttached file: {unselected}");
+    #[cfg(unix)]
+    {
+        let link = host.attachment_dir(ID).unwrap().join("linked.txt");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        body.push_str(&format!("\nAttached file: {}", link.display()));
+    }
+    chat(&host, ID, "files", &body);
+    let preview = pair.inspect(Role::Source);
+    assert!(preview.selected_files.is_empty());
+    assert_eq!(
+        preview
+            .assets
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["note.txt", "image.png", "paper.pdf", "PRIVATE_FILE.txt"]
+    );
+    let offer = |files| Request::Offer {
+        files,
+        approval: preview.approval.clone(),
+        ready: pair.inspect(Role::Destination).ready.unwrap(),
+        confirm_copy: true,
+    };
+    let mut forged = preview.assets[0].clone();
+    forged.name = "other.txt".into();
+    assert!(host.personal_transfer(offer(vec![forged])).is_err());
+    assert!(host
+        .personal_transfer(offer(vec![preview.assets[0].clone(); 2]))
+        .is_err());
+    let offered = host
+        .personal_transfer(offer(preview.assets[..3].to_vec()))
+        .unwrap();
+    assert!(!offered.proof.unwrap().body.contains("PRIVATE_FILE"));
+    let stage = pair.stage();
+    let target = stage.target_id.clone().unwrap();
+    assert_eq!(stage.verified_files, 3);
+    let remote = pair.remote();
+    assert!(!remote.data_dir().join("attachments").join(&target).exists());
+    std::fs::write(&text, b"modified").unwrap();
+    assert!(host
+        .personal_transfer(Request::Freeze {
+            approval: offered.approval,
+            staged: stage.proof.unwrap(),
+            confirm_read_only: true
+        })
+        .is_err());
+    assert!(host.personal_get(ID).unwrap().archived_at.is_none());
+    std::fs::write(&text, b"selected").unwrap();
+    let frozen = pair.freeze();
+    let conflict = remote
+        .attachment_dir(&target)
+        .unwrap()
+        .join(format!("alfred-{}.png", preview.assets[1].sha256));
+    std::fs::write(&conflict, b"wrong").unwrap();
+    assert!(remote
+        .personal_transfer(Request::Activate {
+            approval: stage.approval,
+            frozen: frozen.proof.unwrap(),
+            confirm_provider: true,
+            confirm_new_access: true
+        })
+        .is_err());
+    assert!(remote.personal_get(&target).is_err());
+    assert!(host.personal_send(ID, "stale", "late").is_err());
+    std::fs::remove_file(conflict).unwrap();
+    let activated = pair.activate();
+    assert_eq!(activated.verified_files, 3);
+    assert!(activated.assets.is_empty());
+    let active = remote.personal_get(&target).unwrap();
+    let incoming = &active
+        .messages
+        .iter()
+        .find(|m| m.role == "human")
+        .unwrap()
+        .text;
+    for (line, bytes) in incoming.lines().skip(2).take(3).zip([
+        b"selected".as_slice(),
+        png.get_ref().as_slice(),
+        b"%PDF-1.7\nsynthetic\n%%EOF\n".as_slice(),
+    ]) {
+        let path = line.split_once(": ").unwrap().1;
+        assert!(std::path::Path::new(path).starts_with(remote.attachment_dir(&target).unwrap()));
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+    let returning = remote.save_attachment(&target, "new.txt", b"new").unwrap();
+    chat(
+        &remote,
+        &target,
+        "on-new",
+        &format!("New\n\nAttached file: {returning}"),
+    );
+    let prepared = pair.inspect(Role::Destination);
+    assert_eq!(prepared.assets.len(), 1);
+    let preview = pair.receive_preview(&prepared.assets);
+    let dest = host
+        .attachment_dir(ID)
+        .unwrap()
+        .join(format!("alfred-{}.txt", prepared.assets[0].sha256));
+    std::fs::write(&dest, b"keep this").unwrap();
+    let failure = host.personal_transfer(Request::CheckReturn {
+        approval: pair.inspect(Role::Source).approval,
+        preview: preview.clone(),
+    });
+    assert!(failure.is_err());
+    assert_eq!(std::fs::read(&dest).unwrap(), b"keep this");
+    assert_eq!(
+        pair.inspect(Role::Destination).approval.phase,
+        Phase::Active
+    );
+    std::fs::remove_file(&dest).unwrap();
+    let accepted_return = Some(pair.check_return(preview));
+    assert!(!dest.exists());
+    assert!(std::fs::read_dir(dest.parent().unwrap())
+        .unwrap()
+        .all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".alfred-")));
+    let released = pair.run(
+        Role::Destination,
+        Request::Release {
+            approval: prepared.approval,
+            files: prepared.assets,
+            accepted_return,
+            confirm_read_only: true,
+        },
+    );
+    assert_eq!(released.selected_files.len(), 1);
+    let restored = pair.restore();
+    assert_eq!(restored.verified_files, 4);
+    let a = host.personal_get(ID).unwrap();
+    assert_eq!(
+        a.messages.iter().find(|m| m.role == "human").unwrap().text,
+        body
+    );
+    let path = a
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "human")
+        .unwrap()
+        .text
+        .split_once("Attached file: ")
+        .unwrap()
+        .1;
+    assert_eq!(std::fs::read(path).unwrap(), b"new");
+    assert_eq!(receipts(&a).unwrap().files.len(), 4);
+}
+
+fn relay(pair: &Pair, from: Role, to: Role) {
+    let sender = pair.inspect(from);
+    let manifest = sender.proof.unwrap();
+    assert!(manifest.count > 1);
+    for index in 0..manifest.count {
+        let receiver = pair.inspect(to);
+        assert_eq!(receiver.received, index);
+        if index > 0 {
+            assert_eq!(receiver.received_batch.as_ref(), Some(&manifest.body));
+        }
+        let premature = if to == Role::Source {
+            Request::Restore {
+                approval: receiver.approval.clone(),
+                released: manifest.clone(),
+                confirm_restore: true,
+            }
+        } else {
+            Request::Stage {
+                approval: receiver.approval.clone(),
+                offer: manifest.clone(),
+            }
+        };
+        assert!(pair.boot(to, true).personal_transfer(premature).is_err());
+        let page = pair
+            .run(
+                from,
+                Request::ReadPiece {
+                    approval: sender.approval.clone(),
+                    index,
+                },
+            )
+            .proof
+            .unwrap();
+        assert_eq!(page.body, manifest.body);
+        let upload = |proof| Request::AcceptPiece {
+            approval: receiver.approval.clone(),
+            proof,
+            index,
+        };
+        let mut wrong = page.clone();
+        wrong.part = Some("ZmFrZQ==".into());
+        assert!(pair
+            .boot(to, true)
+            .personal_transfer(upload(wrong))
+            .is_err());
+        assert_eq!(pair.run(to, upload(page.clone())).received, index + 1);
+        assert!(pair.boot(to, true).personal_transfer(upload(page)).is_err());
+    }
+}
+
+#[tokio::test]
+async fn resume_verified_chunks_both_ways_and_never_unpause_a_paused_owner() {
+    let mut pair = Pair::new();
+    pair.max_packet = 8192;
+    let source = pair.local();
+    chat(&source, ID, "long", &"a".repeat(4000));
+    source
+        .change_assistant(ID, |a| {
+            a.paused = true;
+            Ok(())
+        })
+        .unwrap();
+    pair.offer();
+    relay(&pair, Role::Source, Role::Destination);
+    assert_eq!(pair.stage().received, 0);
+    pair.freeze();
+    let target = pair.activate().target_id.unwrap();
+    let remote = pair.remote();
+    assert!(remote.personal_get(&target).unwrap().paused);
+    remote
+        .change_assistant(&target, |a| {
+            a.paused = false;
+            Ok(())
+        })
+        .unwrap();
+    chat(&remote, &target, "more", &"b".repeat(4000));
+    let released = pair.release().proof.unwrap();
+    assert!(released.count > 1);
+    let frozen = pair.inspect(Role::Source);
+    assert_eq!(frozen.received, released.count);
+    assert_eq!(frozen.received_batch, Some(released.body));
+    assert_eq!(pair.restore().received, 0);
+    let returned = source.personal_get(ID).unwrap();
+    assert!(returned.paused);
+    assert_eq!(returned.events.len(), 2);
+}
+
+#[tokio::test]
+async fn return_preview_cannot_restore_or_stop_a_writer_and_a_changed_copy_needs_a_fresh_check() {
+    let pair = Pair::new();
+    pair.offer();
+    pair.stage();
+    pair.freeze();
+    let target = pair.activate().target_id.unwrap();
+    let remote = pair.remote();
+    let file = remote
+        .save_attachment(&target, "new.txt", b"only by consent")
+        .unwrap();
+    chat(
+        &remote,
+        &target,
+        "new",
+        &format!("New\n\nAttached file: {file}"),
+    );
+    let approval = pair.inspect(Role::Source).approval;
+    let release = |accepted_return| Request::Release {
+        approval: pair.inspect(Role::Destination).approval,
+        files: vec![],
+        confirm_read_only: true,
+        accepted_return,
+    };
+    assert!(remote.personal_transfer(release(None)).is_err());
+    let old = pair.receive_preview(&[]);
+    assert!(pair
+        .local()
+        .personal_transfer(Request::Restore {
+            released: old.clone(),
+            approval: approval.clone(),
+            confirm_restore: true,
+        })
+        .is_err());
+    assert!(remote
+        .personal_transfer(release(Some(old.signature.clone())))
+        .is_err());
+    let accepted = pair.check_return(old.clone());
+    assert!(pair
+        .local()
+        .personal_transfer(Request::ClearPieces {
+            approval: approval.clone()
+        })
+        .is_err());
+    assert_eq!(pair.inspect(Role::Source).approval.phase, Phase::Frozen);
+    let items = pair.inspect(Role::Destination).assets;
+    assert_eq!(items.len(), 1);
+    let newer = pair.receive_preview(&items);
+    assert_ne!(newer.body, old.body);
+    assert!(pair
+        .local()
+        .personal_transfer(Request::CheckReturn {
+            approval: approval.clone(),
+            preview: old
+        })
+        .is_err());
+    assert!(remote.personal_transfer(release(Some(accepted))).is_err());
+    let ack = pair.check_return(newer.clone());
+    chat(&remote, &target, "changed", "A new request while moving");
+    assert!(remote
+        .personal_transfer(Request::Release {
+            approval: pair.inspect(Role::Destination).approval,
+            files: items.clone(),
+            confirm_read_only: true,
+            accepted_return: Some(ack)
+        })
+        .is_err());
+    assert_eq!(
+        pair.inspect(Role::Destination).approval.phase,
+        Phase::Active
+    );
+    assert!(remote.personal_get(&target).unwrap().archived_at.is_none());
+    let final_proof = pair.release_files(items).proof.unwrap();
+    assert_ne!(final_proof.body, newer.body);
+    assert!(pair
+        .local()
+        .personal_transfer(Request::Restore {
+            approval,
+            released: newer,
+            confirm_restore: true,
+        })
+        .is_err());
+    pair.restore();
+    let local = pair.local().personal_get(ID).unwrap();
+    assert!(local
+        .messages
+        .iter()
+        .any(|m| m.text == "A new request while moving"));
+    assert!(local.archived_at.is_none());
+}
+
+#[tokio::test]
+async fn invalid_staging_data_can_be_released_without_activating_or_resigning_it() {
+    let pair = Pair::new();
+    pair.offer();
+    pair.stage();
+    pair.freeze();
+    let remote = pair.remote();
+    let mut doc = remote.store().personal().unwrap().unwrap();
+    let mut records = read::<Checkpoint>(&doc).unwrap();
+    records.last_mut().unwrap().staged = None;
+    doc.extra
+        .insert(KEY.into(), serde_json::to_value(records).unwrap());
+    remote.store().save_personal(&doc).unwrap();
+    let blocked = pair.inspect(Role::Destination);
+    assert!(blocked.blocker.is_some());
+    assert!(blocked.proof.is_none());
+    assert!(remote.personal_get(&blocked.target_id.unwrap()).is_err());
+    pair.release();
+    pair.restore();
+    assert!(pair.local().personal_send(ID, "recovered", "hello").is_ok());
+}
+
+#[tokio::test]
+async fn receiving_machine_checks_the_whole_document_before_taking_return_pieces() {
+    let pair = Pair::new();
+    pair.offer();
+    pair.stage();
+    pair.freeze();
+    let target = pair.activate().target_id.unwrap();
+    let remote = pair.remote();
+    let path = remote
+        .save_attachment(&target, "large.txt", &vec![b'a'; 512 * 1024])
+        .unwrap();
+    chat(
+        &remote,
+        &target,
+        "size",
+        &format!("Large\n\nAttached file: {path}"),
+    );
+    let before = pair.inspect(Role::Destination);
+    pair.run(
+        Role::Destination,
+        Request::PrepareReturn {
+            approval: before.approval.clone(),
+            files: before.assets.clone(),
+            index: None,
+        },
+    );
+    let preview = pair.run(
+        Role::Destination,
+        Request::PrepareReturn {
+            approval: before.approval.clone(),
+            files: before.assets.clone(),
+            index: Some(0),
+        },
+    );
+    assert_eq!(preview.approval.phase, Phase::Active);
+    let local = pair.local();
+    let mut doc = local.store().personal().unwrap().unwrap();
+    let mut trial = doc.clone();
+    trial
+        .extra
+        .insert("other".into(), json!("\"".repeat(4 * 1024 * 1024)));
+    assert!(pieces::document_size(&trial).is_err());
+    doc.extra.insert(
+        "unrelated".into(),
+        json!("x".repeat(apex_provenance::MAX_BYTES - 768 * 1024)),
+    );
+    local.store().save_personal(&doc).unwrap();
+    let approval = pair.inspect(Role::Source).approval;
+    let result = local.personal_transfer(Request::AcceptPiece {
+        approval,
+        proof: preview.proof.unwrap(),
+        index: 0,
+    });
+    assert!(result
+        .err()
+        .is_some_and(|reason| reason.contains("enough room")));
+    assert_eq!(pair.inspect(Role::Source).received, 0);
+    assert!(remote.personal_get(&target).unwrap().archived_at.is_none());
+}
+
+#[tokio::test]
+async fn verified_restore_can_reclaim_its_inbox_after_other_data_uses_the_margin() {
+    let pair = Pair::new();
+    pair.offer();
+    pair.stage();
+    pair.freeze();
+    pair.activate();
+    let preview = pair.receive_preview(&[]);
+    let accepted = pair.check_return(preview.clone());
+    let local = pair.local();
+    let mut doc = local.store().personal().unwrap().unwrap();
+    doc.extra.insert(
+        "unrelated".into(),
+        json!("x".repeat(apex_provenance::MAX_BYTES - 160 * 1024)),
+    );
+    let prior = pieces::framed_document_size(&doc).unwrap();
+    assert!(prior < apex_provenance::MAX_BYTES);
+    assert!(pieces::check_commit(&doc, Some(prior - 1)).is_err());
+    local.store().save_personal(&doc).unwrap();
+    doc.extra
+        .insert("tooLarge".into(), json!("x".repeat(160 * 1024)));
+    assert!(pieces::check_commit(&doc, Some(usize::MAX)).is_err());
+    drop(doc);
+    assert!(!pair.check_return(preview).is_empty());
+    pair.run(
+        Role::Destination,
+        Request::Release {
+            approval: pair.inspect(Role::Destination).approval,
+            files: vec![],
+            confirm_read_only: true,
+            accepted_return: Some(accepted),
+        },
+    );
+    assert_eq!(pair.restore().approval.phase, Phase::Restored);
+    let restored = local.store().personal().unwrap().unwrap();
+    assert!(!restored.extra.contains_key(pieces::INBOX));
+    assert!(pieces::framed_document_size(&restored).unwrap() < prior);
+    assert!(pieces::document_size(&restored).is_err());
+    assert_eq!(
+        restored.extra["unrelated"].as_str().unwrap().len(),
+        apex_provenance::MAX_BYTES - 160 * 1024
+    );
+}
+
+#[tokio::test]
+async fn return_of_a_large_attachment_fits_the_desktop_receipts_before_release() {
+    let pair = Pair::new();
+    pair.offer();
+    pair.stage();
+    pair.freeze();
+    let target = pair.activate().target_id.unwrap();
+    let remote = pair.remote();
+    let contents = "reviewed payload\n".repeat(65_000);
+    let path = remote
+        .save_attachment(&target, "reviewed.txt", contents.as_bytes())
+        .unwrap();
+    chat(
+        &remote,
+        &target,
+        "big",
+        &format!("Large\n\nAttached file: {path}"),
+    );
+    let assets = pair.inspect(Role::Destination).assets;
+    assert_eq!(assets.len(), 1);
+    let preview = pair.receive_preview(&assets);
+    assert!(preview.count > 1);
+    let accepted_return = Some(pair.check_return(preview.clone()));
+    assert_eq!(
+        pair.inspect(Role::Destination).approval.phase,
+        Phase::Active
+    );
+    let released = pair
+        .run(
+            Role::Destination,
+            Request::Release {
+                approval: pair.inspect(Role::Destination).approval,
+                files: assets,
+                confirm_read_only: true,
+                accepted_return,
+            },
+        )
+        .proof
+        .unwrap();
+    assert_eq!(preview.body, released.body);
+    assert_ne!(preview.signature, released.signature);
+    assert_eq!(pair.restore().verified_files, 1);
+}
+
+#[tokio::test]
+async fn replacement_needs_local_folder_and_exact_review_then_new_decision_and_future_occurrence() {
+    let pair = Pair::new();
+    let source = pair.local();
+    source.change_assistant(ID,|a|{
+        let hash=personal::OperationSpec{tool:crate::personal_worker::COMMAND_TOOL.into(), host:a.host_id.clone(),cwd:a.allowed_folders[0].clone(),argv:vec!["PRIVATE_ORIGINAL".into()],plan:None}.hash();
+        a.schedules.push(serde_json::from_value(json!({"id":"s-1","goal":"Task","argv":["PRIVATE_ORIGINAL"],"everyMs":600000,"nextAt":1,"status":"active","createdAt":1,"paramsHash":hash,"runs":3,"decision":{"id":"pd-1","kind":"schedule","status":"approved","paramsHash":hash,"prompt":"PRIVATE_APPROVAL","openedAt":1,"decidedAt":2}})).unwrap());
+        a.counters.schedule=1;
+        a.counters.decision=1;
+        Ok(())
+    }).unwrap();
+    let offered = pair.offer();
+    assert_eq!(offered.jobs.len(), 1);
+    assert!(!offered.proof.unwrap().body.contains("PRIVATE_"));
+    pair.stage();
+    pair.freeze();
+    let active = pair.activate();
+    let target = active.target_id.unwrap();
+    let remote = pair.remote();
+    let folder = remote.data_dir().join("reviewed");
+    std::fs::create_dir_all(&folder).unwrap();
+    let folder = folder.to_string_lossy().into_owned();
+    let original = active.jobs[0].clone();
+    let review = |schedule, confirm_replacement| Request::ReviewSchedule {
+        approval: pair.inspect(Role::Destination).approval,
+        schedule,
+        folder: folder.clone(),
+        argv: vec!["echo".into(), "PRIVATE_REPLACEMENT".into()],
+        confirm_replacement,
+    };
+    assert!(remote
+        .personal_transfer(review(original.clone(), true))
+        .is_err());
+    remote
+        .change_assistant(&target, |a| {
+            a.allowed_folders.push(folder.clone());
+            Ok(())
+        })
+        .unwrap();
+    let mut altered = original.clone();
+    altered.every_ms = Some(900000);
+    assert!(remote.personal_transfer(review(altered, true)).is_err());
+    assert!(remote
+        .personal_transfer(review(original.clone(), false))
+        .is_err());
+    let proposed = remote
+        .personal_transfer(review(original.clone(), true))
+        .unwrap();
+    assert!(proposed.blocker.is_some());
+    assert_eq!(proposed.bindings.len(), 1);
+    assert_eq!(proposed.bindings[0].source_version, original.version);
+    assert!(remote
+        .personal_transfer(review(original.clone(), true))
+        .is_err());
+    let a = remote.personal_get(&target).unwrap();
+    let schedule = &a.schedules[0];
+    assert_eq!(schedule.status, ScheduleStatus::Proposed);
+    assert!(schedule.next_at.is_none());
+    let decision = schedule.decision.as_ref().unwrap();
+    remote
+        .personal_decide(
+            &target,
+            "new-review",
+            &decision.id,
+            &decision.params_hash,
+            true,
+        )
+        .unwrap();
+    let at = personal::now();
+    let tools = crate::personal_worker::WorkerTools {
+        reason: Arc::new(|_, _, _| panic!()),
+        execute: Arc::new(|_, _| panic!()),
+        tool: Arc::new(|_| Some(false)),
+    };
+    assert!(remote.personal_step(&tools).await.unwrap());
+    let a = remote.personal_get(&target).unwrap();
+    assert_eq!(a.schedules[0].status, ScheduleStatus::Active);
+    assert!(a.schedules[0].next_at.is_some_and(|t| t > at));
+    assert_eq!(a.schedules[0].runs, 0);
+    assert!(!remote.personal_step(&tools).await.unwrap());
+    assert!(remote.personal_transfer(review(original, true)).is_err());
+    assert!(!pair
+        .release()
+        .proof
+        .unwrap()
+        .body
+        .contains("PRIVATE_REPLACEMENT"));
+    let restored = pair.restore();
+    assert_eq!(restored.bindings.len(), 1);
+    let a = source.personal_get(ID).unwrap();
+    assert_eq!(a.schedules.len(), 1);
+    assert!(a.schedules[0].paused && a.schedules[0].next_at.is_none());
+}

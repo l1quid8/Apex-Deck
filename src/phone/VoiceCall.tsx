@@ -39,7 +39,8 @@ function usePhoneCall({ voice, hostId, roomId }: Base) {
   const candidate = here ? candidates.find((c) => c.participantId === scope!.participantId) : undefined;
   const name = candidate?.name ?? "Agent";
   const settings = voice.settingsFor(hostId);
-  let line = callLine(state, name);
+  const hold = here && voice.view().hold;
+  let line = callLine(hold ? { ...state, error: hold.label } : state, name);
   if (voice.view().weak && !state.muted && ["listening", "hearing"].includes(state.status))
     line = { ...line, status: "Weak connection", hint: "Weak connection · some words may be lost", tone: "warn" };
   return { state, here, live, candidates, candidate, name, settings, line };
@@ -87,6 +88,9 @@ function Clock({ since }: { since?: number }) {
   return <span className="ph-call-timer">{callClock(since ? now - since : 0)}</span>;
 }
 function Mute({ muted: m, voice, small }: { muted: boolean; voice: PhoneVoice; small?: boolean }) {
+  const hold = voice.view().hold;
+  if (hold) return <button type="button" className={`ph-call-round${small ? " small" : ""}`} disabled={!hold.ready}
+    aria-label={hold.ready ? "Resume call and unmute" : hold.label} onClick={() => void voice.resume()}>{Ico.play}</button>;
   return (
     <button type="button" className={`ph-call-round${small ? " small" : ""}`} aria-pressed={m} aria-label={m ? "Unmute" : "Mute"}
       onClick={() => voice.controller.mute(!m)}>
@@ -249,7 +253,18 @@ export function VoiceCall(props: Base & {
     );
 
   let sheet: ReactNode = null;
-  if (shown === "settings" && live && call.candidate) {
+  const hold = voice.view().hold;
+  if (shown === "settings" && live && hold) {
+    sheet = <Sheet title="Call paused" onClose={close}>
+      <div className="ph-voice-sheet">
+        <p className="ph-call-sheet-status warn" role="status">{hold.label}. Your microphone is off. Replies stay in chat.</p>
+        <div className="ph-call-actions">
+          <button type="button" disabled={!hold.ready} onClick={() => void voice.resume()}>{Ico.play}Resume and unmute</button>
+          <button type="button" className="hang" onClick={() => { close(); void voice.controller.end(); }}>{Ico.hang}End call</button>
+        </div>
+      </div>
+    </Sheet>;
+  } else if (shown === "settings" && live && call.candidate) {
     const c = call.candidate;
     // A voice picked here is for this chat only; "Default" follows the agent's form, then the machine's Settings.
     const s = voice.settingsFor(hostId);
@@ -416,12 +431,13 @@ export function PhoneCallBar({ voice, onOpen, who, last = false, hidden = false 
   const candidate = voice.candidates(s.hostId, s.roomId).find((c) => c.participantId === s.participantId);
   const agent = candidate?.name ?? s.participantId;
   const minutes = Math.floor((state.startedAt ? Date.now() - state.startedAt : 0) / 60_000);
-  const needs = voice.view().attention ? ", waiting for you" : "";
+  const hold = voice.view().hold;
+  const needs = hold ? `, ${hold.label}` : voice.view().attention ? ", waiting for you" : "";
   return (
     <div className={`ph-call-bar${last ? " last" : ""}`} role="group" aria-label={`Call with ${agent}`}>
       <button type="button" className="ph-call-bar-main" aria-label={`On call with ${agent}, ${minutes} minute${minutes === 1 ? "" : "s"}${needs}. Double tap to return to call`} onClick={() => onOpen(s.hostId, s.roomId)}>
         <i className="ph-call-live" aria-hidden="true" /><Face who={who} id={s.participantId} />
-        <span className="ph-call-bar-text">{needs ? `${agent} · waiting for you` : `On call with ${agent}`}</span>
+        <span className="ph-call-bar-text">{hold ? hold.label : needs ? `${agent} · waiting for you` : `On call with ${agent}`}</span>
         <Clock since={state.startedAt} />
       </button>
       <Mute muted={state.muted} voice={voice} small />

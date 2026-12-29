@@ -9,17 +9,25 @@ function machine(id, hostId) {
   const connection=hostConnectionStore(id,id);
   connection.setStatus({kind:'connected',hostId});
   const listeners=new Map();
-  const state={reads:0, revision:1, tasks:0};
+  const state={reads:0, revision:1, tasks:0, events:[], messages:[]};
+  const snapshot=()=>structuredClone({hostId,id:'asst',name:'Alfred',revision:state.revision,taskLifecycleSnapshotRevision:state.tasks,timezone:'UTC',utcOffsetMinutes:-new Date().getTimezoneOffset(),messages:state.messages,tasks:[],events:state.events,counters:{event:state.events.length,message:state.messages.length}});
   const route=commandBackend({
-    supports:cap=>cap==='personal_assistant',
+    supports:cap=>cap==='personal_assistant'||cap==='alfred_delivery_v1',
     listen:async(name,fn)=>{
       listeners.set(name,fn);
       return ()=>listeners.delete(name);
     },
-    call:async cmd=>{
+    call:async (cmd,args)=>{
+      if(cmd==='personal_send_checked'||cmd==='personal_send'){
+        const eventId='pe-'+(state.events.length+1);
+        state.events.push({id:eventId,requestId:args.requestId,state:'received',source:{kind:'human',text:args.text}});
+        state.messages.push({id:'pm-'+eventId,role:'human',kind:'chat',eventId,text:args.text});
+        state.revision++;
+        return {eventId,assistant:snapshot()};
+      }
       if(cmd!=='personal_list') return null;
       state.reads++;
-      const record={hostId,id:'asst',name:'Alfred',revision:state.revision,taskLifecycleSnapshotRevision:state.tasks,timezone:'UTC',utcOffsetMinutes:-new Date().getTimezoneOffset(),messages:[],tasks:[],events:[]};
+      const record=snapshot();
       if (state.hold) await state.hold;
       return [record];
     },
@@ -32,14 +40,162 @@ function fixture(t, device = 'mac') {
   t.mock.timers.enable({apis:['setTimeout','setInterval']});
   const a=machine('a','host1'), b=machine('b','host2');
   const routes={a:a.route,b:b.route};
-  const collection=new PersonalAssistantsCollection({
+  const data=new Map();
+  const options={
+    open:true, deviceStorage:{getItem:key=>data.get(key)??null,setItem:(key,value)=>data.set(key,value),removeItem:key=>data.delete(key)},
     device, hosts:[a,b].map(m=>({id:m.id,name:m.id,remote:true})),
     hostBackend:id=>routes[id],offlineHost:id=>routes[id].host.connection.get().status.kind!=='connected',
-  });
+  };
+  const collection=new PersonalAssistantsCollection(options);
   const stop=collection.watch();
   t.after(stop);
-  return {a,b,routes,collection,stop,async advance(ms=150){t.mock.timers.tick(ms);await tick()}};
+  return {a,b,routes,collection,stop,options,async advance(ms=150){t.mock.timers.tick(ms);await tick()}};
 }
+test('one early read recovers a lost approval notification for the accepted Mac turn',async t=>{
+  const {a,b,collection,advance}=fixture(t);
+  await tick();
+  await collection.lane(a.ref).queueMessage('Read my estimate');
+  await tick();
+  assert.equal(collection.lane(a.ref).delivery.pending.length,0);
+  a.state.events[0].state='processing';
+  a.changed(3);
+  await advance(500);
+  assert.equal(collection.lane(a.ref).assistant.events[0].state,'processing');
+  await advance(8000);
+  a.state.events[0].state='held';
+  a.state.messages.push({id:'approval',eventId:'pe-1',kind:'approval',role:'assistant',text:'Review the estimate?'});
+  a.state.revision++;
+  await advance(1499);
+  assert.equal(a.state.reads,2);
+  await advance(1);
+  await advance(50);
+  assert.equal(collection.lane(a.ref).assistant.messages.at(-1).kind,'approval');
+  assert.equal(a.state.reads,3);
+  assert.equal(a.state.events.length,1);
+  assert.equal(b.state.reads,1);
+});
+
+test('a slow phone reply gets one extra read and keeps the original 30 second fallback',async t=>{
+  const {a,collection,advance}=fixture(t,'phone');
+  await tick();
+  await collection.lane(a.ref).send('A longer question');
+  await advance(10_000);
+  await advance(50);
+  assert.equal(a.state.reads,2);
+  await advance(19_949);
+  assert.equal(a.state.reads,2);
+  a.state.events[0].state='done';
+  a.state.revision++;
+  await advance(1);
+  assert.equal(collection.lane(a.ref).assistant.events[0].state,'done');
+  assert.equal(a.state.reads,3);
+});
+
+test('coalesced float sends still refresh the unresolved turn when its sibling finishes first',async t=>{
+  const {a,b,collection,advance}=fixture(t);
+  await tick();
+  collection.select(b.ref);
+  for (const id of ['mac:first','mac:second']) {
+    await collection.lane(a.ref).queueMessage('Same text',undefined,undefined,id);
+    await tick();
+  }
+  a.state.events[1].state='done';
+  a.changed(4);
+  await advance(100);
+  a.state.events[0].state='done';
+  a.state.revision++;
+  await advance(9900);
+  await advance(50);
+  assert.deepEqual(collection.lane(a.ref).assistant.events.map(e=>e.state),['done','done']);
+  assert.equal(a.state.reads,3);
+  assert.equal(b.state.reads,1);
+  assert.deepEqual(collection.snapshot().selected,b.ref);
+});
+
+test('a later accepted turn still gets a check after the earlier turn was recovered',async t=>{
+  const {a,collection,advance}=fixture(t);
+  await tick();
+  await collection.lane(a.ref).send('First');
+  await advance(9000);
+  await collection.lane(a.ref).send('Second');
+  a.state.events[0].state='done';
+  a.state.revision++;
+  await advance(1000);
+  await advance(50);
+  assert.equal(a.state.reads,2);
+  a.state.events[1].state='held';
+  a.state.revision++;
+  await advance(8950);
+  await advance(50);
+  assert.equal(collection.lane(a.ref).assistant.events[1].state,'held');
+  assert.equal(a.state.reads,3);
+});
+
+test('simultaneous deadlines share a read, and a notification during it still gets a trailing read',async t=>{
+  const {a,collection,advance}=fixture(t);
+  await tick();
+  await collection.lane(a.ref).send('First');
+  await collection.lane(a.ref).send('Second');
+  let release;
+  a.state.hold=new Promise(done=>release=done);
+  await advance(10_000);
+  await advance(50);
+  assert.equal(a.state.reads,2);
+  a.state.events.forEach(event=>{event.state='done'});
+  a.changed(4);
+  await advance(50);
+  assert.equal(a.state.reads,2);
+  a.state.hold=null;
+  release();
+  await tick();
+  assert.equal(a.state.reads,3);
+  assert.equal(collection.lane(a.ref).assistant.revision,4);
+});
+
+test('an early check queued behind a slow one cannot postpone the safety poll',async t=>{
+  const {a,collection,advance}=fixture(t);
+  await tick();
+  await collection.lane(a.ref).send('First');
+  await advance(1000);
+  await collection.lane(a.ref).send('Second');
+  let release;
+  a.state.hold=new Promise(done=>release=done);
+  await advance(9000);
+  await advance(50);
+  await advance(950);
+  await advance(50);
+  assert.equal(a.state.reads,2);
+  a.state.hold=null;
+  release();
+  await tick();
+  assert.equal(a.state.reads,3);
+  await advance(18_950);
+  assert.equal(a.state.reads,4);
+});
+
+for (const reason of ['done','held','offline','reconnected','closed','hidden','stopped']) test('no early read for '+reason+' conversations',async t=>{
+  const doc=new EventTarget();
+  doc.hidden=false;
+  globalThis.document=doc;
+  t.after(()=>{delete globalThis.document});
+  const {a,collection,advance,options,stop}=fixture(t,'phone');
+  await tick();
+  await collection.lane(a.ref).send('Question');
+  if (reason==='done'||reason==='held') {
+    a.state.events[0].state=reason;
+    a.changed(3);
+  } else if(reason==='closed') options.open=false;
+  else if(reason==='hidden') doc.hidden=true;
+  else if(reason==='stopped') stop();
+  else {
+    a.connection.setStatus({kind:'reconnecting'});
+    if(reason==='reconnected') a.connection.setStatus({kind:'connected',hostId:a.ref.hostId});
+  }
+  await advance(100);
+  const reads=a.state.reads;
+  await advance(11_000);
+  assert.equal(a.state.reads,reads);
+});
 test('saved changes refresh only their owner, coalesce bursts and still read separate task lifecycle changes',async t=>{
   const {a,b,collection,advance}=fixture(t);
   await tick();

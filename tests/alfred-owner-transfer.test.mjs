@@ -1,0 +1,264 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { inspectMove, advanceMove, availableSteps, reviewSchedule } from '../src/alfred/transfer.ts';
+
+const route = {
+  sourceHostId: 'desktop', sourceEndpointId: 'desktop-key', sourceAssistantId: 'asst-1',
+  destinationHostId: 'vps', destinationEndpointId: 'vps-key', profileAssistantId: 'asst-2',
+  clientEndpointId: 'paired-desktop',
+};
+const phases = {source: 'ready', destination: 'ready'};
+function fixture() {
+  const calls = [], checks = [];
+  let received = 0;
+  const state = { ...phases };
+  const connections = { local: 'desktop', server: 'vps' };
+  const hosts = [{ id: 'server', remote: true, name: 'VPS', transport: 'paired', tier: 'full', hostEndpointId: 'vps-key', daemonHostId: 'vps' }];
+  const machine = (id, role) => ({
+    host: { name: id, connection: {get: () => ({status: {kind: 'connected', hostId: connections[id]}})} },
+    supports: cap => ['alfred_owner_transfer_v1', 'alfred_return_preview_v1'].includes(cap) || (id === 'server' && cap === 'alfred_paired_setup_v1'),
+    async call(cmd, {request,expectedHostId}) {
+      assert.equal(expectedHostId, role === 'destination' ? route.destinationHostId : undefined);
+      assert.equal(cmd, 'personal_transfer');
+      const step = request.step;
+      if (step === 'prepareReturn') {
+        assert.equal(role, 'destination');
+        assert.equal(state.destination,'active');
+        checks.push([role,step,request.index]);
+        return {proof:{body:'pending copy',signature:'preview only',count:1,...(request.index == null ? {} : {part:'encoded'})}};
+      }
+      if (step === 'acceptPiece' && state.destination === 'active') {
+        assert.equal(role,'source');
+        assert.equal(request.proof.body,'pending copy');
+        checks.push([role,step,request.index]);
+        return {receivedBatch:request.proof.body,received:++received};
+      }
+      if (step === 'checkReturn') {
+        assert.equal(role,'source');
+        assert.equal(request.preview.signature,'preview only');
+        assert.equal(received,1);
+        checks.push([role,step]);
+        return {acceptedReturn:'verified'};
+      }
+      if (step !== 'inspect') {
+        calls.push([role, step]);
+        if (step === 'release') assert.equal(request.acceptedReturn, state.destination === 'active' ? 'verified' : undefined);
+        assert.deepEqual(request.approval.route, route);
+        assert.equal(request.approval.phase, state[role]);
+        const peerKey = {offer:'ready',stage:'offer',freeze:'staged',activate:'frozen',restore:'released'}[step];
+        if (peerKey) assert.equal(request[peerKey].body, 'peer proof');
+        if (step === 'activate') assert.ok(request.confirmProvider && request.confirmNewAccess);
+        state[role] = {offer:'offered',stage:'staged',freeze:'frozen',activate:'active',release:'released',restore:'restored',discard:'discarded'}[step];
+      }
+      const phase = state[role];
+      const proof = {body:'peer proof',signature:'opaque',count:0};
+      return {role, approval:{route:{...route},phase,attempt:phase === 'ready' ? '' : 'id1',revision:3,digest:'history'},
+        targetId:phase === 'ready' ? null : 'alfred-id1', proof: phase === 'ready' ? null : proof,
+        ready: role === 'destination' && ['ready','released'].includes(phase) ? proof : null};
+    },
+  });
+  const backends = {local:machine('local','source'),server:machine('server','destination')};
+  return {state,calls,checks,hosts,backends,connections,live:()=>({hosts,backend:id=>backends[id]})};
+}
+
+test('each step can be resumed from a fresh inspection without automatically activating or returning a copy', async () => {
+  const {live,calls} = fixture();
+  for (const step of ['offer','stage','freeze','activate','release','restore']) {
+    const move = await inspectMove(live);
+    assert.ok(availableSteps(move).includes(step),step);
+    const count = calls.length;
+    await advanceMove(live,move,step);
+    assert.equal(calls.length, count + 1);
+  }
+  assert.deepEqual(calls, [['source','offer'],['destination','stage'],['source','freeze'],['destination','activate'],['destination','release'],['source','restore']]);
+});
+
+test('only the original computer can acknowledge the exact return before the VPS stops', async () => {
+  for (const outcome of ['lost','invalid','offline','accepted']) {
+    const f=fixture();
+    f.state.source='frozen'; f.state.destination='active';
+    const original=f.backends.local.call;
+    f.backends.local.call=async(cmd,input)=>{
+      const result=await original(cmd,input);
+      if (input.request.step === 'checkReturn') {
+        if (outcome==='lost') throw new Error('lost receipt');
+        if (outcome==='invalid') return {};
+        if (outcome==='offline') f.connections.server='different';
+      }
+      return result;
+    };
+    const run=advanceMove(f.live,await inspectMove(f.live),'release');
+    if(outcome==='accepted') await run;
+    else await assert.rejects(run,/lost|verify|changed|confirm/i);
+    assert.deepEqual(f.checks,[['destination','prepareReturn',undefined],['destination','prepareReturn',0],['source','acceptPiece',0],['source','checkReturn']]);
+    assert.equal(f.state.destination,outcome==='accepted'?'released':'active');
+    assert.deepEqual(f.calls,outcome==='accepted'?[['destination','release']]:[]);
+  }
+});
+
+test('discarding a staged copy requires no return check or activation', async () => {
+  const f=fixture();
+  f.state.source='offered'; f.state.destination='staged';
+  await advanceMove(f.live,await inspectMove(f.live),'release');
+  assert.deepEqual(f.checks,[]);
+  assert.deepEqual(f.calls,[['destination','release']]);
+});
+
+test('a destination must be a full verified pairing with checked setup support before inspection', async () => {
+  for (const invalid of [{tier:'chat'}, {tier:'read_only'}, {daemonHostId:undefined}, {old:true}]) {
+    const f = fixture();
+    Object.assign(f.hosts[0], invalid);
+    if (invalid.old) f.backends.server.supports = cap => cap === 'alfred_owner_transfer_v1';
+    let sent = false;
+    f.backends.server.call = async () => { sent = true; };
+    await assert.rejects(inspectMove(f.live), /full access|paired|update/i);
+    assert.equal(sent,false);
+  }
+});
+
+test('the transport rechecks the live return capability after reconnect', async () => {
+  const {daemonTransport} = await import('../src/daemon/transport.ts');
+  const sent = [];
+  const capabilities = new Set(['alfred_owner_transfer_v1', 'alfred_paired_setup_v1', 'alfred_return_preview_v1']);
+  const transport = daemonTransport({hasCapability: c => capabilities.has(c), call: cmd => sent.push(cmd)});
+  const args = {expectedHostId: 'server', request: {step: 'inspect'}};
+  transport.call('personal_transfer', args);
+  capabilities.delete('alfred_return_preview_v1');
+  assert.throws(() => transport.call('personal_transfer', args), /update/i);
+  assert.throws(() => transport.call('personal_transfer', {request: args.request}), /update/i);
+  assert.deepEqual(sent, ['personal_transfer']);
+});
+
+test('neither machine can start a new move with a peer too old to check a return', async () => {
+  for (const role of ['local', 'server']) {
+    const f = fixture();
+    const original = f.backends[role].supports;
+    f.backends[role].supports = cap => cap !== 'alfred_return_preview_v1' && original(cap);
+    f.backends[role].call = async () => assert.fail('should require a compatible machine before dispatch');
+    await assert.rejects(inspectMove(f.live), /update.*return/i);
+    assert.deepEqual(f.calls, []);
+  }
+});
+
+test('a changed route, capability, identity, stage or manifest cannot dispatch a move', async () => {
+  const f = fixture();
+  f.state.source = 'frozen';
+  f.state.destination = 'staged';
+  const move = await inspectMove(f.live);
+  f.connections.server = 'different-host';
+  await assert.rejects(advanceMove(f.live,move,'activate'));
+  f.connections.server = 'vps';
+  f.hosts[0].hostEndpointId = 'different-key';
+  await assert.rejects(advanceMove(f.live,move,'activate'));
+  f.hosts[0].hostEndpointId = 'vps-key';
+  f.backends.server.supports = () => false;
+  await assert.rejects(advanceMove(f.live,move,'activate'));
+  f.backends.server.supports = () => true;
+  move.destination.approval.digest = 'changed';
+  await assert.rejects(advanceMove(f.live,move,'activate'));
+  move.destination.approval.digest = 'history';
+  move.destination.approval.attempt = 'previous';
+  await assert.rejects(advanceMove(f.live,move,'restore'));
+  assert.deepEqual(f.calls, []);
+});
+
+test('a partial copy resumes after the last verified page without re-sending earlier pages in either direction', async () => {
+  for (const returning of [false,true]) {
+    const f = fixture();
+    f.state.source = returning ? 'frozen' : 'offered';
+    f.state.destination = returning ? 'released' : 'ready';
+    const sender = returning ? f.backends.server : f.backends.local;
+    const receiver = returning ? f.backends.local : f.backends.server;
+    const read = sender.call;
+    const write = receiver.call;
+    const received = [];
+    const indices = [];
+    let interrupt = true;
+    sender.call = async (cmd, input) => {
+      const status = await read(cmd, {...input,request:{step:'inspect'}});
+      status.proof.count = 3;
+      if (input.request.step === 'readPiece') {
+        indices.push(input.request.index);
+        status.proof.part = 'part-' + input.request.index;
+      }
+      return status;
+    };
+    receiver.call = async (cmd, input) => {
+      const req = input.request;
+      if (req.step === 'acceptPiece') {
+        assert.equal(req.index, received.length);
+        received.push(req.proof.part);
+        if (interrupt) {
+          interrupt = false;
+          throw new Error('lost acknowledgement');
+        }
+      } else if (req.step !== 'inspect') {
+        assert.equal(received.length, 3);
+        return write(cmd,input);
+      }
+      const status = await write(cmd,{...input,request:{step:'inspect'}});
+      return {...status, received:received.length, receivedBatch:received.length ? 'peer proof' : null};
+    };
+    const step = returning ? 'restore' : 'stage';
+    await assert.rejects(advanceMove(f.live,await inspectMove(f.live),step), /lost acknowledgement/);
+    assert.deepEqual(f.calls, []);
+    await advanceMove(f.live,await inspectMove(f.live),step);
+    assert.deepEqual(indices,[0,1,2]);
+    assert.deepEqual(received,['part-0','part-1','part-2']);
+    assert.equal(f.calls.length,1);
+  }
+});
+
+test('a changed batch or disconnected peer stops the relay before it can commit or continue', async () => {
+  for (const disconnect of [false,true]) {
+    const f = fixture();
+    f.state.source = 'offered';
+    const move = await inspectMove(f.live);
+    move.source.proof.count = 2;
+    f.backends.local.call = async () => {
+      if (disconnect) f.connections.server = 'new-server';
+      return {proof:{...move.source.proof,body:disconnect ? 'peer proof' : 'different proof',part:'data'}};
+    };
+    await assert.rejects(advanceMove(f.live,move,'stage'), /changed/);
+    assert.deepEqual(f.calls,[]);
+  }
+});
+
+test('files have to be selected and only one explicit selection is offered', async () => {
+  for (const files of [undefined,[{messageId:'m-1',line:3,name:'sample.txt',bytes:1,image:false,sha256:'hash'}]]) {
+    const f = fixture();
+    const move = await inspectMove(f.live);
+    const send = f.backends.local.call;
+    f.backends.local.call = (cmd,args) => {
+      if (args.request.step === 'offer') assert.deepEqual(args.request.files, files ?? []);
+      return send(cmd,args);
+    };
+    await advanceMove(f.live,move,'offer',files);
+  }
+});
+
+test('schedule replacement requires an active verified pair, a destination grant and a fresh new command', async () => {
+  const f = fixture();
+  f.state.source = 'frozen';
+  f.state.destination = 'active';
+  const move = await inspectMove(f.live);
+  const schedule = {sourceId:'s-1',version:'hash',runs:7,timezone:'UTC',dailyAt:'08:30'};
+  const argv = ['echo','sample'];
+  move.destination.jobs = [schedule];
+  move.destination.bindings = [];
+  await assert.rejects(reviewSchedule(f.live,move,schedule,argv));
+  move.destination.folder = '/synthetic';
+  await assert.rejects(reviewSchedule(f.live,move,schedule,[]));
+  await assert.rejects(reviewSchedule(f.live,move,{...schedule,version:'changed'},argv));
+  move.destination.bindings = [{attempt:'id1',sourceId:'s-1'}];
+  await assert.rejects(reviewSchedule(f.live,move,schedule,argv));
+  move.destination.bindings = [];
+  const send = f.backends.server.call;
+  const sent = [];
+  f.backends.server.call = async (cmd,args) => {
+    if (args.request.step === 'inspect') return send(cmd,args);
+    sent.push(args.request);
+  };
+  await reviewSchedule(f.live,move,schedule,argv);
+  assert.deepEqual(sent,[{step:'reviewSchedule',approval:move.destination.approval,folder:'/synthetic',argv,schedule,confirmReplacement:true}]);
+});

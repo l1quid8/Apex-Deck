@@ -12,10 +12,16 @@
 //! decision is applied only from a `personal_decide` event whose parameter
 //! hash matches the task's current operation.
 
+#[path = "personal_controls.rs"]
+pub mod controls;
+
 #[path = "personal_permissions.rs"]
 pub mod permissions;
 
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::marker::PhantomData;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 
 use apex_core::ParticipantConfig;
 use serde::{Deserialize, Serialize};
@@ -35,14 +41,101 @@ const MAX_ARGV: usize = 32;
 const MAX_ARG_BYTES: usize = 1024;
 const MESSAGE_REACTIONS: &[&str] = &["👍", "❤️", "😂", "🎉", "👀", "🙏"];
 
-/// One change to `personal-assistants.json` at a time. Never held across a
-/// model call or a command run.
-static PERSONAL: Mutex<()> = Mutex::new(());
-pub(crate) fn authority_guard() -> std::sync::MutexGuard<'static, ()> { PERSONAL.lock().unwrap_or_else(|p|p.into_inner()) }
+/// One change to a folder's `personal-assistants.json` at a time. Never held
+/// across a model call or a command run, and scoped per canonical store folder
+/// so separate Host instances do not serialize unrelated saves.
+struct FolderLock {
+    locked: Mutex<bool>,
+    ready: Condvar,
+}
+
+static PERSONAL_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<FolderLock>>>> = OnceLock::new();
+
+fn personal_locks() -> &'static Mutex<HashMap<PathBuf, Weak<FolderLock>>> {
+    PERSONAL_LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn canonical_personal_lock_key(folder: &Path) -> PathBuf {
+    let absolute = std::path::absolute(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let mut current = absolute.as_path();
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(resolved) = std::fs::canonicalize(current) {
+            let mut key = resolved;
+            for part in tail.into_iter().rev() {
+                match part {
+                    Component::CurDir => {}
+                    Component::ParentDir => { key.pop(); }
+                    Component::Normal(seg) => key.push(seg),
+                    Component::RootDir | Component::Prefix(_) => {}
+                }
+            }
+            return key;
+        }
+        let mut comps = current.components();
+        let Some(last) = comps.next_back() else {
+            return absolute;
+        };
+        let parent = comps.as_path();
+        if parent == current {
+            return absolute;
+        }
+        tail.push(last);
+        current = parent;
+    }
+}
+
+pub(crate) struct PersonalAuthorityGuard {
+    key: PathBuf,
+    lock: Option<Arc<FolderLock>>,
+    // Match `MutexGuard`'s `!Send` bound so blocking folder locks cannot be held across `.await`.
+    _not_send: PhantomData<MutexGuard<'static, ()>>,
+}
+
+impl Drop for PersonalAuthorityGuard {
+    fn drop(&mut self) {
+        if let Some(lock) = self.lock.take() {
+            {
+                let mut locked = lock.locked.lock().unwrap_or_else(|p| p.into_inner());
+                *locked = false;
+                lock.ready.notify_one();
+            }
+            let mut map = personal_locks().lock().unwrap_or_else(|p| p.into_inner());
+            drop(lock);
+            if map.get(&self.key).is_some_and(|w| w.strong_count() == 0) {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
+pub(crate) fn authority_guard(folder: &Path) -> PersonalAuthorityGuard {
+    let key = canonical_personal_lock_key(folder);
+    let lock = {
+        let mut map = personal_locks().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+            existing
+        } else {
+            let created = Arc::new(FolderLock {
+                locked: Mutex::new(false),
+                ready: Condvar::new(),
+            });
+            map.insert(key.clone(), Arc::downgrade(&created));
+            created
+        }
+    };
+    let mut locked = lock.locked.lock().unwrap_or_else(|p| p.into_inner());
+    while *locked {
+        locked = lock.ready.wait(locked).unwrap_or_else(|p| p.into_inner());
+    }
+    *locked = true;
+    drop(locked);
+    PersonalAuthorityGuard { key, lock: Some(lock), _not_send: PhantomData }
+}
 
 #[cfg(test)]
-pub(crate) fn with_personal_lock_for_test<T>(run: impl FnOnce() -> T) -> T {
-    let _held = PERSONAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+pub(crate) fn with_personal_lock_for_test<T>(folder: &Path, run: impl FnOnce() -> T) -> T {
+    let _held = authority_guard(folder);
     run()
 }
 
@@ -58,6 +151,22 @@ pub struct PersonalDocument {
     pub assistants: Vec<PersonalAssistant>,
     #[serde(default, flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl PersonalDocument {
+    const WORK_VIEWS: [&'static str; 4] = [
+        "delegatedWork", "deletedDelegatedTasks", "purgedDelegatedTaskIds", "taskLifecycleSnapshotRevision",
+    ];
+
+    pub(crate) fn has_work_views(&self) -> bool {
+        self.assistants.iter().any(|a| Self::WORK_VIEWS.iter().any(|key| a.extra.contains_key(*key)))
+    }
+
+    pub(crate) fn clear_work_views(&mut self) {
+        for assistant in &mut self.assistants {
+            for key in Self::WORK_VIEWS { assistant.extra.remove(key); }
+        }
+    }
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -254,6 +363,8 @@ pub enum ScheduleStatus {
 #[serde(rename_all = "camelCase")]
 pub struct Schedule {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_message_id: Option<String>,
     pub goal: String,
     pub argv: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -407,6 +518,8 @@ pub struct PersonalAssistant {
     /// Other machines this assistant may run things on, and where.
     #[serde(default)]
     pub machines: Vec<MachineLink>,
+    #[serde(default, skip_serializing_if = "crate::remote_projects::Book::is_empty")]
+    pub remote_projects: crate::remote_projects::Book,
     /// Phones that get its notices as pushes.
     #[serde(default)]
     pub push_devices: Vec<PushDevice>,
@@ -459,6 +572,8 @@ pub struct MachineLink {
     pub host_id: String,
     pub name: String,
     pub folder: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<crate::personal_worker::machine::service::Service>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen: Option<u64>,
 }
@@ -736,6 +851,7 @@ impl StopCondition {
 pub enum TaskWait {
     Timer { at: u64 },
     Dependency { task_id: String },
+    Children { task_ids: Vec<String> },
     Machine { host_id: String },
 }
 
@@ -747,6 +863,8 @@ pub enum TaskKind {
     /// A research job: one model call with only its assignment, read-only,
     /// whose answer comes back as evidence, never as instructions.
     Helper,
+    ParallelRead,
+    Goal,
 }
 
 impl OperationSpec {
@@ -893,6 +1011,15 @@ pub struct PersonalTask {
 }
 
 impl PersonalAssistant {
+    fn check_reserved_request(&self, request: &str) -> Result<(), String> {
+        let permission_key=format!("{:x}",Sha256::digest(request.as_bytes()));
+        if self.extra.get("alwaysApprovalReceipts").and_then(|v|v.get(&permission_key)).is_some() {return Err("That request belongs to a saved permission confirmation.".into())}
+        if self.extra.get("purgedTaskAuthority").and_then(serde_json::Value::as_object).is_some_and(|records|records.values().any(|record|record["requestId"].as_str()==Some(request))) {
+            return Err("This request belongs to a permanently deleted task and cannot run again.".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn next_admin_receipt_id(&mut self) -> Result<String, String> {
         self.counters.admin_receipt = self.counters.admin_receipt.checked_add(1).ok_or("Admin receipt counter overflow")?;
         Ok(format!("ar-{}", self.counters.admin_receipt))
@@ -985,14 +1112,33 @@ impl PersonalAssistant {
         self.tasks.iter_mut().find(|task| task.id == id)
     }
 
+    pub(crate) fn has_unfinished_receipt(&self, task: &PersonalTask) -> bool {
+        let unfinished = |t: &PersonalTask| t.receipts.iter().any(|r| r.finished_at.is_none());
+        unfinished(task) || (task.kind == TaskKind::Goal && self.tasks.iter().any(|child| {
+            child.parent.as_ref() == Some(&task.id) && unfinished(child)
+        }))
+    }
+
     /// Old finished tasks go, oldest first, and long receipt lists are cut,
     /// so a daily schedule can't grow the record forever.
     pub(crate) fn prune_tasks(&mut self) {
         let settled = self.tasks.iter().filter(|t| t.status.settled() && t.deleted_at.is_none()).count();
         let mut extra = settled.saturating_sub(MAX_SETTLED_TASKS);
-        self.tasks.retain(|t| {
-            if extra > 0 && t.status.settled() && t.deleted_at.is_none() { extra -= 1; false } else { true }
-        });
+        if extra > 0 {
+            let active: std::collections::HashSet<_> = self.tasks.iter()
+                .filter(|task| task.kind == TaskKind::Goal && (!task.status.settled() || self.has_unfinished_receipt(task)))
+                .map(|task| task.id.clone()).collect();
+            self.tasks.retain(|t| {
+                if extra == 0 || !t.status.settled() || t.deleted_at.is_some()
+                    || active.contains(&t.id)
+                    || t.parent.as_ref().is_some_and(|id| active.contains(id))
+                    || t.receipts.last().is_some_and(|receipt| receipt.phase == OpPhase::Attempted) {
+                    return true;
+                }
+                extra -= 1;
+                false
+            });
+        }
         for task in &mut self.tasks {
             if task.receipts.len() > MAX_RECEIPTS {
                 let cut = task.receipts.len() - MAX_RECEIPTS;
@@ -1011,16 +1157,24 @@ impl PersonalAssistant {
         referenced.extend(self.events.iter().filter(|event|event.saved_reply.as_ref().is_some_and(|saved|!saved.delegations.is_empty())).map(|event|event.id.clone()));
         let stops:Vec<_>=self.events.iter().filter_map(|event|match &event.source {EventSource::Internal {what}=>what.strip_prefix("reply-stop:").filter(|source|referenced.contains(*source)).map(|_|event.id.clone()),_=>None}).collect();
         referenced.extend(stops);
-        let settled = self.events.iter().filter(|e| !referenced.contains(&e.id) && matches!(e.state, EventState::Done | EventState::Failed)).count();
-        let mut extra = settled.saturating_sub(MAX_SETTLED_EVENTS);
-        self.events.retain(|e| {
-            if extra > 0 && !referenced.contains(&e.id) && matches!(e.state, EventState::Done | EventState::Failed) {
-                extra -= 1;
-                false
-            } else {
+        let mut slots = MAX_SETTLED_EVENTS;
+        let mut keep = Vec::with_capacity(self.events.len());
+        let mut next_human = None;
+        for event in self.events.iter().rev() {
+            let retained = if let Some((human, _)) = controls::draft::proof(event) {
+                next_human == Some(human)
+            } else if !matches!(event.state, EventState::Done | EventState::Failed) || referenced.contains(&event.id) {
                 true
-            }
-        });
+            } else if slots > 0 {
+                slots -= 1;
+                true
+            } else {
+                false
+            };
+            next_human = (retained && matches!(event.source, EventSource::Human { .. })).then_some(event.id.as_str());
+            keep.push(retained);
+        }
+        self.events.retain(|_| keep.pop().expect("one retention decision per event"));
     }
 
     /// After a restart: a claimed event goes back to be processed again, and
@@ -1046,10 +1200,25 @@ impl PersonalAssistant {
             self.post("system", "update", note.into(), None, Some(id), now());
         }
         for task in &mut self.tasks {
+            if task.status == TaskStatus::Cancelled || task.kind == TaskKind::Goal {
+                for receipt in task.receipts.iter_mut().filter(|r| r.phase == OpPhase::Attempted) {
+                    receipt.phase = OpPhase::Uncertain;
+                    receipt.finished_at = Some(now());
+                    task.updated_at = now();
+                    let note = if task.status == TaskStatus::Cancelled {
+                        "The host restarted during cancellation. Check the result before trying again."
+                    } else { "The host restarted while preparing the answer." };
+                    receipt.note.get_or_insert_with(|| note.into());
+                    task.last_update = Some(note.into());
+                    changed = true;
+                }
+            }
             if task.status == TaskStatus::Running {
+                if self.machines.iter().any(|m| m.service.as_ref().is_some_and(|s| s.owns(task))) { continue; }
                 for receipt in &mut task.receipts {
                     if receipt.phase == OpPhase::Attempted {
                         receipt.phase = OpPhase::Uncertain;
+                        receipt.finished_at = Some(now());
                         receipt.note.get_or_insert_with(|| "The service restarted before this finished.".into());
                     }
                 }
@@ -1114,6 +1283,14 @@ impl From<&PersonalEvent> for PersonalEventView {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersonalAssistantView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_reply_target: Option<controls::ChatReplyTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_cancel_target: Option<controls::ChatReplyTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_prompt: Option<controls::ChatPrompt>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub chat_review_needed: bool,
     #[serde(default)]
     pub admin_trust: crate::personal_admin::AdminTrustTier,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1175,6 +1352,8 @@ pub struct PersonalAssistantView {
     pub costs: Vec<CostEntry>,
     #[serde(default)]
     pub machines: Vec<MachineLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_projects: Option<crate::remote_projects::View>,
     #[serde(default)]
     pub push_devices: Vec<PushDevice>,
     #[serde(default)]
@@ -1188,7 +1367,12 @@ pub struct PersonalAssistantView {
 
 impl From<&PersonalAssistant> for PersonalAssistantView {
     fn from(a: &PersonalAssistant) -> Self {
+        let chat = controls::chat_actions(a, now());
         Self {
+            chat_reply_target: chat.reply,
+            chat_cancel_target: chat.cancel,
+            chat_prompt: chat.prompt,
+            chat_review_needed: chat.review_needed,
             admin_trust: a.admin_trust,
             admin_receipts: a.admin_receipts.iter().map(|r|r.for_client()).collect(),
             responsibilities: a.responsibilities.iter().map(Into::into).collect(),
@@ -1226,6 +1410,7 @@ impl From<&PersonalAssistant> for PersonalAssistantView {
             notices: a.notices.clone(),
             costs: a.costs.clone(),
             machines: a.machines.clone(),
+            remote_projects: a.remote_projects.view(a),
             push_devices: a.push_devices.iter().map(PushDevice::for_client).collect(),
             announcement_receipts: a.announcement_receipts.clone(),
             pending_handoffs: a.pending_handoffs.clone(),
@@ -1292,6 +1477,21 @@ pub struct CreateInput {
     #[serde(default)] pub avatar_asset_id: Option<String>,
 }
 
+pub(crate) fn expand_assistant_folder(
+    input: &str,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<std::path::PathBuf, String> {
+    let path = input.trim();
+    let Some(rest) = path.strip_prefix("~/") else {
+        return Ok(path.into());
+    };
+    let home = ["HOME", "USERPROFILE"]
+        .into_iter()
+        .find_map(|name| env(name).filter(|value| !value.to_string_lossy().trim().is_empty()))
+        .ok_or("This machine has no home folder set.")?;
+    Ok(std::path::PathBuf::from(home).join(rest))
+}
+
 pub(crate) struct DeliveryWindow {
     pub expected_host_id: String,
     pub after_event: u64,
@@ -1315,11 +1515,24 @@ impl crate::Host {
     }
 
     pub(crate) fn change_personal<T>(&self, change: impl FnOnce(&mut Vec<PersonalAssistant>) -> Result<T, String>) -> Result<T, String> {
-        let _held = PERSONAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.edit_personal(|assistants, _, _| change(assistants))
+    }
+
+    fn edit_personal<T>(&self, change: impl FnOnce(&mut Vec<PersonalAssistant>, &[PersonalAssistant], &std::collections::BTreeSet<String>) -> Result<T, String>) -> Result<T, String> {
+        let _held = authority_guard(self.store().folder());
         let mut document = self.store().personal()?.unwrap_or_default();
         let before = document.assistants.clone();
-        let out = change(&mut document.assistants)?;
+        let locked = crate::owner_transfer::reserved(&document)?;
+        let frozen = crate::owner_transfer::withhold(&mut document, &locked);
+        let out = change(&mut document.assistants, &before, &locked)?;
+        crate::owner_transfer::put_back(&mut document, frozen, &locked)?;
         if document.assistants != before {
+            for assistant in &mut document.assistants {
+                let previous = before.iter().find(|a| a.id == assistant.id);
+                if previous != Some(assistant) && assistant.archived_at.is_none() {
+                    crate::personal_worker::long_work::reconcile(assistant, now());
+                }
+            }
             self.store().save_personal(&PersonalDocument { version: document.version.max(1), assistants: document.assistants.clone(), extra: document.extra.clone() })?;
             for (assistant, previous) in document.assistants.iter().map(|a| (a, before.iter().find(|b| b.id == a.id))) {
                 if previous != Some(assistant) {
@@ -1335,7 +1548,7 @@ impl crate::Host {
     /// document. An assistant id already in it keeps its protected record.
     pub(crate) fn import_legacy_personal(&self, plan: crate::legacy_personal::LegacyPersonalPlan, mut mark: crate::legacy_import::LedgerImport) -> Result<crate::assistant_tasks::LegacyImportOutcome, String> {
         use crate::assistant_tasks::LegacyImportOutcome;
-        let _held = PERSONAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _held = authority_guard(self.store().folder());
         let mut document = self.store().personal()?.unwrap_or_default();
         if let Some(existing) = document.extra.get("legacyImport") {
             let existing: crate::legacy_import::LedgerImport = serde_json::from_value(existing.clone()).map_err(|e| e.to_string())?;
@@ -1344,8 +1557,9 @@ impl crate::Host {
         let mut added = vec![];
         mark.skipped += plan.skipped_ids.len();
         mark.skipped_ids.extend(plan.skipped_ids);
+        let locked = crate::owner_transfer::reserved(&document)?;
         for assistant in plan.assistants {
-            if document.assistants.iter().any(|a| a.id == assistant.id) {
+            if locked.contains(&assistant.id) || document.assistants.iter().any(|a| a.id == assistant.id) {
                 mark.skipped += 1;
                 mark.skipped_ids.push(format!("assistant:{}", assistant.id));
                 continue;
@@ -1386,26 +1600,15 @@ impl crate::Host {
     }
 
     pub fn personal_list(&self) -> Result<Vec<PersonalAssistant>, String> {
-        let mut assistants = self.store().personal()?.unwrap_or_default().assistants;
-        let mut tasks = self.assistant_tasks.list(None).map_err(|error|error.to_string())?;
-        // This polled lifecycle list carries the same summary data as
-        // assistant_tasks_list without include_diffs. Keep patches in the
-        // authoritative task ledger for explicit review and restoration.
-        for task in &mut tasks {
-            if let Some(data) = task.result_data.as_mut().and_then(serde_json::Value::as_object_mut) {
-                data.remove("diff");
-                data.remove("reviewDiff");
-            }
-        }
-        for assistant in &mut assistants {
-            let deleted: Vec<_> = tasks.iter().filter(|task|task.lineage.as_ref().is_some_and(|lineage|lineage.assistant.assistant_id==assistant.id && lineage.assistant.host_id==assistant.host_id) && task.result_data.as_ref().is_some_and(|data|data["deletedAtMs"].is_number())).collect();
-            // Derived from the authoritative ledger, including projects no longer
-            // assigned. Never save a second copy of execution authority here.
-            let purged=self.assistant_tasks.purged_for_assistant(&crate::personal_workspace::AssistantRef{host_id:assistant.host_id.clone(),assistant_id:assistant.id.clone()});
-            if !deleted.is_empty() || !purged.is_empty() || assistant.extra.contains_key("taskLifecycleRevision") { assistant.extra.insert("taskLifecycleSnapshotRevision".into(),serde_json::json!(self.assistant_tasks.snapshot_revision())); }
-            if deleted.is_empty() { assistant.extra.remove("deletedDelegatedTasks"); } else { assistant.extra.insert("deletedDelegatedTasks".into(), serde_json::to_value(deleted).map_err(|error|error.to_string())?); }
-            if purged.is_empty() { assistant.extra.remove("purgedDelegatedTaskIds"); } else { assistant.extra.insert("purgedDelegatedTaskIds".into(),serde_json::json!(purged)); }
-        }
+        let mut doc = self.store().personal()?.unwrap_or_default();
+        crate::owner_transfer::annotate(&mut doc)?;
+        let mut assistants = doc.assistants;
+        let mut active = self.checkout_owners();
+        let runs = self.assistant_runs.lock().unwrap();
+        active.extend(runs.iter().filter(|(_, run)| !run.finished.load(std::sync::atomic::Ordering::SeqCst))
+            .map(|(id, _)| id.clone()));
+        drop(runs);
+        self.assistant_tasks.attach_personal_work(&mut assistants, self.local_host_id().ok().as_deref(), &active)?;
         Ok(assistants)
     }
 
@@ -1424,10 +1627,7 @@ impl crate::Host {
         if input.style.len() > 2_000 {
             return Err("That style is too long.".into());
         }
-        let folder = match input.folder.trim().strip_prefix("~/") {
-            Some(rest) => std::path::PathBuf::from(std::env::var_os("HOME").ok_or("This machine has no home folder set.")?).join(rest),
-            None => std::path::PathBuf::from(input.folder.trim()),
-        };
+        let folder = expand_assistant_folder(&input.folder, |name| std::env::var_os(name))?;
         let folder = folder.as_path();
         if !folder.is_absolute() {
             return Err("The assistant's folder must be a full path on this machine.".into());
@@ -1444,12 +1644,12 @@ impl crate::Host {
             _=>return Err("Apply a complete avatar candidate before creating the assistant.".into())
         };
         let owner=crate::assistant_avatar::Owner::Creation{host_id:host_id.clone(),draft_id:input.avatar_draft_id.clone().unwrap_or_else(||"pixel-create".into())};
-        self.with_avatar_selection(owner, selection, |image| self.change_personal(|assistants| {
+        self.with_avatar_selection(owner, selection, |image| self.edit_personal(|assistants, all, locked| {
             if let Some(draft) = input.avatar_draft_id.as_ref() {
-                if assistants.iter().any(|a|a.extra.get("avatarCreationDraftId").and_then(serde_json::Value::as_str)==Some(draft.as_str())) {return Err("This avatar creation draft was already attached. Refresh the assistant list.".into())}
+                if all.iter().any(|a|a.extra.get("avatarCreationDraftId").and_then(serde_json::Value::as_str)==Some(draft.as_str())) {return Err("This avatar creation draft was already attached. Refresh the assistant list.".into())}
             }
-            let n = assistants.len() + 1;
-            let id = (n..).map(|n| format!("asst-{n}")).find(|id| !assistants.iter().any(|a| &a.id == id)).unwrap();
+            let n = all.len() + 1;
+            let id = (n..).map(|n| format!("asst-{n}")).find(|id| !locked.contains(id) && !all.iter().any(|a| &a.id == id)).unwrap();
             let assistant = PersonalAssistant {
                 admin_trust: Default::default(),
                 admin_receipts: Vec::new(),
@@ -1465,6 +1665,7 @@ impl crate::Host {
                 look: None, timezone: utc(), utc_offset_minutes: 0, quiet_hours: None,
                 modes: ActionModes::default(), permissions: permissions::PermissionPolicy::default(), conversation_from: 0, rules: vec![], budget: Budget::default(), privacy: Privacy::default(),
                 context_budget_chars: default_context_budget(), facts: vec![], schedules: vec![], notices: vec![], costs: vec![],
+                remote_projects: Default::default(),
                 machines: vec![], push_devices: vec![], announcement_receipts: Default::default(),
                 pending_handoffs: vec![],
                 policy: None,
@@ -1487,7 +1688,7 @@ impl crate::Host {
         }))
     }
 
-    fn personal_accept(&self, id: &str, request: &str, source: EventSource, window: Option<DeliveryWindow>) -> Result<Accepted, String> {
+    fn personal_accept(&self, id: &str, request: &str, source: EventSource, window: Option<DeliveryWindow>, draft: Option<&controls::CheckedChatReply>) -> Result<Accepted, String> {
         let request = request_id(request)?;
         let attachment_check = match &source {
             EventSource::Human { view_context: Some(view), .. } => view.design.as_ref().map(|design| {
@@ -1503,7 +1704,7 @@ impl crate::Host {
                 }
             }
             if let Some(existing) = assistant.events.iter().find(|e| e.request_id == request) {
-                if existing.source != source {
+                if existing.source != source || !controls::draft::same_reply(assistant, existing, draft) {
                     return Err("That request id was already used for something else.".into());
                 }
                 return Ok((existing.id.clone(), true));
@@ -1520,16 +1721,34 @@ impl crate::Host {
             if assistant.extra.get("purgedTaskAuthority").and_then(serde_json::Value::as_object).is_some_and(|records|records.values().any(|record|record["requestId"].as_str()==Some(&request))) {
                 return Err("This request belongs to a permanently deleted task and cannot run again.".into());
             }
+            assistant.check_reserved_request(&request)?;
+            let at = now();
+            let clarification = if let Some(reply) = draft {
+                controls::draft::accept(self, assistant, reply, at)?;
+                None
+            } else {
+                controls::unbound_clarification(assistant, &source).or_else(|| {
+                    if window.is_some() || crate::personal_worker::reply_details::is_voice_request(&request) {
+                        controls::draft::unbound(assistant, &source)
+                    } else {
+                        None
+                    }
+                })
+            };
             assistant.counters.event += 1;
             let event_id = format!("pe-{}", assistant.counters.event);
-            let at = now();
             if let EventSource::Human { text, .. } = &source {
                 assistant.post("human", "chat", text.clone(), None, Some(event_id.clone()), at);
             }
             // Pausing is applied in this same save, so no task can start between
             // the request and the pause. Nothing about it needs the worker.
-            let state = match source {
-                EventSource::Pause { paused } => {
+            let state = match (&source, clarification) {
+                (EventSource::Human { .. }, Some(words)) => {
+                    controls::post_clarification(assistant, words, &event_id, at);
+                    EventState::Done
+                }
+                (EventSource::Pause { paused }, _) => {
+                    let paused = *paused;
                     let note = match (assistant.paused, paused) {
                         (false, true) => "Paused. I'll keep answering, but nothing new will start until you resume.",
                         (true, false) => "Resumed. Approved tasks can start now.",
@@ -1577,33 +1796,63 @@ impl crate::Host {
                 return Err("The view context contains too many or invalid thread identities.".into());
             }
         }
-        self.personal_accept(id, request_id, EventSource::Human { text, view_context }, window)
+        self.personal_accept(id, request_id, EventSource::Human { text, view_context }, window, None)
     }
 
     pub(crate) fn personal_decide(&self, id: &str, request_id: &str, decision_id: &str, params_hash: &str, approve: bool) -> Result<Accepted, String> {
         let source = EventSource::Decision { decision_id: decision_id.into(), params_hash: params_hash.into(), approve };
-        self.personal_accept(id, request_id, source, None)
+        self.personal_accept(id, request_id, source, None, None)
     }
 
     pub fn personal_cancel(&self, id: &str, request_id: &str, task_id: &str) -> Result<Accepted, String> {
-        self.personal_accept(id, request_id, EventSource::Cancel { task_id: task_id.into() }, None)
+        self.personal_accept(id, request_id, EventSource::Cancel { task_id: task_id.into() }, None, None)
     }
 
     /// Saved before the revoke, so a reply starting now reads the pause.
     pub fn personal_pause(&self, id: &str, request_id: &str, paused: bool) -> Result<Accepted, String> {
-        self.personal_accept(id, request_id, EventSource::Pause { paused }, None)
+        self.personal_accept(id, request_id, EventSource::Pause { paused }, None, None)
             .inspect(|_| if paused { self.computer.revoke(Some(&crate::personal_worker::computer_thread(id)), None); })
     }
 
     /// Cancel one schedule. Tasks it already started are left alone.
     pub fn personal_schedule_cancel(&self, id: &str, request_id: &str, schedule_id: &str) -> Result<Accepted, String> {
-        self.personal_accept(id, request_id, EventSource::CancelSchedule { schedule_id: schedule_id.into() }, None)
+        self.personal_accept(id, request_id, EventSource::CancelSchedule { schedule_id: schedule_id.into() }, None, None)
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn assistant_folder_uses_userprofile_when_home_is_missing_or_blank() {
+        let profile = if cfg!(windows) { r"C:\Users\Deck User" } else { "/Users/Deck User" };
+        let home = std::path::Path::new(profile).join("custom home");
+        let expand = |home: Option<&str>, profile: Option<&str>| {
+            expand_assistant_folder("~/apex-assistant", |key| match key {
+                "HOME" => home.map(Into::into),
+                "USERPROFILE" => profile.map(Into::into),
+                _ => None,
+            })
+        };
+        for missing in [None, Some(""), Some("  ")] {
+            let path = expand(missing, Some(profile)).unwrap();
+            assert!(path.is_absolute());
+            assert_eq!(path, std::path::Path::new(profile).join("apex-assistant"));
+        }
+        assert_eq!(expand(home.to_str(), Some(profile)).unwrap(), home.join("apex-assistant"));
+        assert!(expand(None, None).is_err());
+        assert!(expand(Some(""), Some(" ")).is_err());
+    }
+
+    #[test]
+    fn assistant_folder_leaves_explicit_paths_to_the_existing_absolute_path_check() {
+        let path = if cfg!(windows) { r"D:\Projects\My files" } else { "/Projects/My files" };
+        let resolve = |path: &str| expand_assistant_folder(path, |_| panic!("unexpected env lookup")).unwrap();
+        assert_eq!(resolve(path), std::path::Path::new(path));
+        assert!(!resolve("relative/folder").is_absolute());
+        assert!(!resolve(" ").is_absolute());
+    }
 
     #[test]
     fn human_event_retains_send_time_view_context() {
@@ -1675,7 +1924,7 @@ pub(crate) mod tests {
         drop(host); let _=std::fs::remove_dir_all(root);
     }
 
-    fn delivery_machine(label: &str) -> (std::sync::Arc<crate::Host>, std::path::PathBuf, String) {
+    pub(crate) fn delivery_machine(label: &str) -> (std::sync::Arc<crate::Host>, std::path::PathBuf, String) {
         let root = std::env::temp_dir().join(format!("assistant-{label}-{}-{}", std::process::id(), now()));
         let host = crate::Host::new(crate::HostPaths { data: root.clone(), downloads: None }, tokio::runtime::Handle::current());
         std::fs::write(root.join("host-id"), "original").unwrap();
@@ -1713,6 +1962,84 @@ pub(crate) mod tests {
         edited.focused_thread_id = Some("changed".into());
         assert!(send("request",edited).is_err());
         assert_eq!(host.personal_get(&id).unwrap().events.len(),1);
+        drop(host);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn checked_draft_proof_lives_exactly_as_long_as_its_human_reply() {
+        let (host, root, id) = delivery_machine("draft-window");
+        let source = host.personal_send(&id, "mac:source", "Review the quote.").unwrap().event_id;
+        host.change_assistant(&id, |a| {
+            a.events.last_mut().unwrap().state = EventState::Done;
+            a.pending_handoffs.push(serde_json::from_value(serde_json::json!({
+                "id":"handoff", "revision":1, "sourceEventId":source, "originalRequest":"Review the quote.",
+                "brief":"Review the quote.", "missing":"confirm", "plan":"Review the quote",
+                "assistantId":a.id, "hostId":a.host_id
+            })).unwrap());
+            a.post("assistant", "chat", "Review the quote. Say go to start.".into(), None, Some(source), now());
+            Ok(())
+        }).unwrap();
+        let a = host.personal_get(&id).unwrap();
+        let input = controls::CheckedChatReply {
+            expected_host_id: a.host_id.clone(),
+            assistant_id: id.clone(),
+            request_id: "phone:go".into(),
+            text: "go".into(),
+            expected_after_event: a.counters.event,
+            expected_after_message: a.counters.message,
+            target: PersonalAssistantView::from(&a).chat_reply_target.unwrap(),
+        };
+        let human = host.personal_chat_reply_checked(input.clone()).unwrap().event_id;
+        let retry = || {
+            let receipt = host.personal_chat_reply_checked(input.clone()).unwrap();
+            assert!(receipt.duplicate);
+            assert_eq!(receipt.event_id, human);
+        };
+        let append = |a: &mut PersonalAssistant| {
+            a.counters.event += 1;
+            let mut event = a.events.last().unwrap().clone();
+            event.id = format!("pe-{}", a.counters.event);
+            event.request_id = format!("ordinary-{}", a.counters.event);
+            event.state = EventState::Done;
+            a.events.push(event);
+        };
+        host.change_assistant(&id, |a| {
+            for _ in 1..MAX_SETTLED_EVENTS { append(a); }
+            a.prune_events();
+            Ok(())
+        }).unwrap();
+        retry();
+        assert_eq!(host.personal_get(&id).unwrap().events.len(), MAX_SETTLED_EVENTS + 2);
+        host.change_assistant(&id, |a| {
+            a.events.iter_mut().find(|e| e.id == human).unwrap().state = EventState::Done;
+            a.pending_handoffs.clear();
+            a.prune_events();
+            Ok(())
+        }).unwrap();
+        retry();
+        assert_eq!(host.personal_get(&id).unwrap().events.len(), MAX_SETTLED_EVENTS + 1);
+        assert!(host.personal_send(&id, &input.request_id, &input.text).is_err());
+        host.change_assistant(&id, |a| {
+            a.tasks.push(serde_json::from_value(serde_json::json!({
+                "id":"pt-1", "goal":"Review", "completionCriteria":[], "targetHost":"original",
+                "status":"cancelled", "fromEvent":human, "maxAttempts":3, "createdAt":0, "updatedAt":0, "deletedAt":1
+            })).unwrap());
+            append(a);
+            a.prune_events();
+            Ok(())
+        }).unwrap();
+        retry();
+        assert_eq!(host.personal_get(&id).unwrap().events.len(), MAX_SETTLED_EVENTS + 2);
+        host.change_assistant(&id, |a| {
+            a.tasks.clear();
+            a.prune_events();
+            Ok(())
+        }).unwrap();
+        let kept = host.personal_get(&id).unwrap();
+        assert_eq!(kept.events.len(), MAX_SETTLED_EVENTS);
+        assert!(kept.events.iter().all(|e| e.request_id.starts_with("ordinary-")));
+        assert!(host.personal_chat_reply_checked(input).unwrap_err().contains("Review"));
         drop(host);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1830,5 +2157,154 @@ pub(crate) mod tests {
         // Pruning tasks should not drop receipts
         assistant.prune_tasks();
         assert!(assistant.announcement_receipts.contains_key("ann-1"), "permanent announcement receipts survive pruning");
+    }
+
+    #[test]
+    fn personal_lock_serializes_same_folder_and_isolates_different_folders() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!("apex-personal-lock-test-{}-{stamp}", std::process::id()));
+        let dir_a = base.join("host-a");
+        let dir_b = base.join("host-b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(dir_a.join("host-id"), "host-a\n").unwrap();
+        std::fs::write(dir_b.join("host-id"), "host-b\n").unwrap();
+        #[cfg(unix)]
+        let alias_a = {
+            let link = base.join("host-a-link");
+            std::os::unix::fs::symlink(&dir_a, &link).unwrap();
+            link
+        };
+        #[cfg(not(unix))]
+        let alias_a = dir_a.join(".");
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let host_a1 = crate::Host::try_new(crate::HostPaths { data: dir_a.clone(), downloads: None }, rt.handle().clone()).unwrap();
+        let host_a2 = crate::Host::try_new(crate::HostPaths { data: alias_a.clone(), downloads: None }, rt.handle().clone()).unwrap();
+        let host_b = crate::Host::try_new(crate::HostPaths { data: dir_b.clone(), downloads: None }, rt.handle().clone()).unwrap();
+
+        // Pre-creation canonical key matches across direct path and symlink/equivalent alias,
+        // including for an uncreated leaf directory before and after creation.
+        let key_before_a1 = canonical_personal_lock_key(host_a1.store().folder());
+        let key_before_a2 = canonical_personal_lock_key(host_a2.store().folder());
+        assert_eq!(key_before_a1, key_before_a2);
+        assert_ne!(key_before_a1, canonical_personal_lock_key(host_b.store().folder()));
+        let uncreated_direct = dir_a.join("uncreated-store");
+        let uncreated_alias = alias_a.join("uncreated-store");
+        let key_uncreated = canonical_personal_lock_key(&uncreated_direct);
+        assert_eq!(key_uncreated, canonical_personal_lock_key(&uncreated_alias));
+        std::fs::create_dir_all(&uncreated_direct).unwrap();
+        assert_eq!(canonical_personal_lock_key(&uncreated_direct), key_uncreated);
+        assert_eq!(canonical_personal_lock_key(&uncreated_alias), key_uncreated);
+
+        let profile: ParticipantConfig = serde_json::from_value(serde_json::json!({
+            "id": "pa",
+            "display_name": "Assistant",
+            "backend": {"kind": "open_ai_compatible", "base_url": "http://127.0.0.1:9/v1", "model": "text"}
+        })).unwrap();
+
+        let a1 = host_a1.personal_create(CreateInput {
+            name: "Alpha".into(), style: String::new(), folder: dir_a.to_string_lossy().into_owned(),
+            profile: profile.clone(), workspace_version: None, look: None, projects: None,
+            avatar_draft_id: None, avatar_generation_id: None, avatar_asset_id: None,
+        }).unwrap();
+        // Post-creation canonical key remains identical to pre-creation key.
+        assert_eq!(canonical_personal_lock_key(host_a1.store().folder()), key_before_a1);
+        assert_eq!(canonical_personal_lock_key(host_a2.store().folder()), key_before_a1);
+        let b1 = host_b.personal_create(CreateInput {
+            name: "Beta".into(), style: String::new(), folder: dir_b.to_string_lossy().into_owned(),
+            profile, workspace_version: None, look: None, projects: None,
+            avatar_draft_id: None, avatar_generation_id: None, avatar_asset_id: None,
+        }).unwrap();
+
+        // Holding folder A's lock blocks another Host on folder A (via alias),
+        // while folder B proceeds without waiting.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (same_done_tx, same_done_rx) = std::sync::mpsc::channel();
+        let holder_folder = host_a1.store().folder().to_path_buf();
+        let holder = std::thread::spawn(move || {
+            let _guard = authority_guard(&holder_folder);
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let host_a2_clone = host_a2.clone();
+        let a1_id = a1.id.clone();
+        let same_waiter = std::thread::spawn(move || {
+            let res = host_a2_clone.change_assistant(&a1_id, |a| {
+                a.style = "serialized".into();
+                Ok(())
+            });
+            let _ = same_done_tx.send(res);
+        });
+
+        // Different folder saves immediately while folder A is locked.
+        let (diff_done_tx, diff_done_rx) = std::sync::mpsc::channel();
+        let host_b_clone = host_b.clone();
+        let b1_id = b1.id.clone();
+        let diff_worker = std::thread::spawn(move || {
+            let res = host_b_clone.change_assistant(&b1_id, |a| {
+                a.style = "independent".into();
+                Ok(())
+            });
+            let _ = diff_done_tx.send(res);
+        });
+        assert!(diff_done_rx.recv_timeout(Duration::from_secs(2)).expect("different folder must not block on folder A").is_ok());
+        assert!(same_done_rx.recv_timeout(Duration::from_millis(80)).is_err(), "same folder via alias must wait while folder A lock is held");
+
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        assert!(same_done_rx.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
+        same_waiter.join().unwrap();
+        diff_worker.join().unwrap();
+        assert_eq!(host_a1.personal_get(&a1.id).unwrap().style, "serialized");
+        assert_eq!(host_b.personal_get(&b1.id).unwrap().style, "independent");
+
+        // Concurrent saves across two Host objects on the same folder never overlap or lose updates.
+        let in_critical = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let mut joins = Vec::new();
+        for i in 0..8 {
+            let h = if i % 2 == 0 { host_a1.clone() } else { host_a2.clone() };
+            let id = a1.id.clone();
+            let active = in_critical.clone();
+            let peak = max_concurrent.clone();
+            joins.push(std::thread::spawn(move || {
+                h.change_assistant(&id, |a| {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(5));
+                    a.counters.fact += 1;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                }).unwrap();
+            }));
+        }
+        for j in joins { j.join().unwrap(); }
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+        assert_eq!(host_a1.personal_get(&a1.id).unwrap().counters.fact, 8);
+
+        // A panic while holding a folder lock releases it cleanly for subsequent callers.
+        let panic_folder = host_a1.store().folder().to_path_buf();
+        let panicked = std::thread::spawn(move || {
+            let _guard = authority_guard(&panic_folder);
+            panic!("simulated panic under personal lock");
+        }).join();
+        assert!(panicked.is_err());
+        let (post_tx, post_rx) = std::sync::mpsc::channel();
+        let after_folder = host_a1.store().folder().to_path_buf();
+        let after = std::thread::spawn(move || {
+            let _guard = authority_guard(&after_folder);
+            let _ = post_tx.send(());
+        });
+        post_rx.recv_timeout(Duration::from_secs(2)).expect("lock must recover after holder panic");
+        after.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
