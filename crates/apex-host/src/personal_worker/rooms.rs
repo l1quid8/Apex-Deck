@@ -951,8 +951,8 @@ impl Host {
         }
     }
 
-    fn personal_room_authority(&self,assistant_id:&str,task_id:&str,op:&OperationSpec)->Result<Option<std::sync::MutexGuard<'static,()>>,String> {
-        let guard=crate::personal::authority_guard();
+    fn personal_room_authority(&self,assistant_id:&str,task_id:&str,op:&OperationSpec)->Result<Option<crate::personal::PersonalAuthorityGuard>,String> {
+        let guard=crate::personal::authority_guard(self.store().folder());
         self.personal_room_delivery_check(assistant_id,task_id,op)?;
         Ok(Some(guard))
     }

@@ -6106,7 +6106,7 @@ impl Host {
         self: &Arc<Self>,
         id: String,
         participant: ParticipantConfig,
-        check: &(dyn Fn() -> Result<Option<std::sync::MutexGuard<'static, ()>>, String>
+        check: &(dyn Fn() -> Result<Option<crate::personal::PersonalAuthorityGuard>, String>
               + Send
               + Sync),
     ) -> Result<(), String> {
@@ -6118,7 +6118,7 @@ impl Host {
         id: String,
         participant: ParticipantConfig,
         direct: bool,
-        check: &(dyn Fn() -> Result<Option<std::sync::MutexGuard<'static, ()>>, String>
+        check: &(dyn Fn() -> Result<Option<crate::personal::PersonalAuthorityGuard>, String>
               + Send
               + Sync),
     ) -> Result<(), String> {
@@ -6170,7 +6170,7 @@ impl Host {
         self: &Arc<Self>,
         id: String,
         bot: crate::chat_bots::ChatBotRequest,
-        check: &(dyn Fn() -> Result<Option<std::sync::MutexGuard<'static, ()>>, String>
+        check: &(dyn Fn() -> Result<Option<crate::personal::PersonalAuthorityGuard>, String>
               + Send
               + Sync),
     ) -> Result<(), String> {
@@ -6517,7 +6517,7 @@ impl Host {
         &self,
         id: String,
         participant: ParticipantId,
-        check: &(dyn Fn() -> Result<Option<std::sync::MutexGuard<'static, ()>>, String>
+        check: &(dyn Fn() -> Result<Option<crate::personal::PersonalAuthorityGuard>, String>
               + Send
               + Sync),
     ) -> Result<(), String> {
@@ -6529,7 +6529,7 @@ impl Host {
         id: String,
         participant: ParticipantId,
         direct: bool,
-        check: &(dyn Fn() -> Result<Option<std::sync::MutexGuard<'static, ()>>, String>
+        check: &(dyn Fn() -> Result<Option<crate::personal::PersonalAuthorityGuard>, String>
               + Send
               + Sync),
     ) -> Result<(), String> {
@@ -6595,7 +6595,7 @@ impl Host {
         self: &Arc<Self>,
         id: String,
         participant: ParticipantId,
-        check: &(dyn Fn() -> Result<Option<std::sync::MutexGuard<'static, ()>>, String>
+        check: &(dyn Fn() -> Result<Option<crate::personal::PersonalAuthorityGuard>, String>
               + Send
               + Sync),
     ) -> Result<(), String> {
@@ -8141,7 +8141,7 @@ impl Host {
     pub(crate) async fn room_delete_owned_checked(
         self: &Arc<Self>,
         id: String,
-        check: &(dyn Fn() -> Result<Option<std::sync::MutexGuard<'static, ()>>, String>
+        check: &(dyn Fn() -> Result<Option<crate::personal::PersonalAuthorityGuard>, String>
               + Send
               + Sync),
     ) -> Result<(), String> {

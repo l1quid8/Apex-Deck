@@ -3924,7 +3924,7 @@ mod tests {
         let task_id=task.id.clone();
         let (monitor_tx,monitor_rx)=std::sync::mpsc::channel();
         let (approval_tx,approval_rx)=std::sync::mpsc::channel();
-        let observed=crate::personal::with_personal_lock_for_test(|| {
+        let observed=crate::personal::with_personal_lock_for_test(f.host.store().folder(), || {
             let host=f.host.clone();let runtime=f.runtime.handle().clone();let owner=f.owner.clone();
             std::thread::spawn(move || {
                 let result=runtime.block_on(host.assistant_task_action(AssistantActionInput {task_id:task.id,revision:task.revision,owner,action:"approve".into(),mode:Some(TaskMode::ReadOnly),text:None,destination:task.destination,new_worker_profiles:vec![],checks:None,spend_limit_micros:None}));
@@ -4373,7 +4373,7 @@ mod tests {
         {
             // Assistant tools delete under this lock; notification must not
             // re-enter personal result reconciliation and deadlock.
-            let _authority = crate::personal::authority_guard();
+            let _authority = crate::personal::authority_guard(f.host.store().folder());
             f.host.room_delete("parent".into()).unwrap();
         }
 
