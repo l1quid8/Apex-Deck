@@ -5749,22 +5749,31 @@ mod tests {
         let before = serde_json::to_value(f.host.store().room(&child).unwrap().unwrap().snapshot).unwrap();
         let handle = f.host.handle(&child).unwrap();
         for curate in [false, true] {
-            let held = f.runtime.block_on(handle.lock_checkout_exclusive());
-            let clones = Arc::strong_count(&handle.room);
-            let (host, id) = (f.host.clone(), child.clone());
-            let command = f.runtime.spawn(async move {
-                if curate { host.room_curate(id).await.map(|_| ()) } else { host.room_compact(id).await }
+            let result = f.runtime.block_on(async {
+                let held = handle.lock_checkout_exclusive().await;
+                let mut command = Box::pin(async {
+                    if curate {
+                        f.host.room_curate(child.clone()).await.map(|_| ())
+                    } else {
+                        f.host.room_compact(child.clone()).await
+                    }
+                });
+                // Polling once drives the command synchronously past its first
+                // archive check and registers its wait on `handle.lock_checkout()`,
+                // without relying on `Arc::strong_count` while prior attempt
+                // teardown can drop its own room handle concurrently.
+                if let std::task::Poll::Ready(early) = futures::poll!(&mut command) {
+                    panic!("curate: {curate} finished before waiting on checkout: {early:?}");
+                }
+                let mark = f.host.mark_archiving(&child);
+                drop(held);
+                let res = tokio::time::timeout(TASK_WAIT, command)
+                    .await
+                    .unwrap_or_else(|_| panic!("curate: {curate} timed out waiting after checkout release"));
+                drop(mark);
+                res
             });
-            // Past the first check once it has cloned the handle.
-            let deadline = std::time::Instant::now() + TASK_WAIT;
-            while Arc::strong_count(&handle.room) == clones {
-                assert!(std::time::Instant::now() < deadline);
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            let mark = f.host.mark_archiving(&child);
-            drop(held);
-            assert_eq!(f.runtime.block_on(command).unwrap(), Err(ARCHIVED.to_string()), "curate: {curate}");
-            drop(mark);
+            assert_eq!(result, Err(ARCHIVED.to_string()), "curate: {curate}");
         }
         assert_eq!(serde_json::to_value(f.host.store().room(&child).unwrap().unwrap().snapshot).unwrap(), before);
     }
