@@ -4879,7 +4879,7 @@ export function PhoneApp() {
             draft={pending && draftVisible(draftFor(pending.id).text, draftFor(pending.id).files.length) ? { ...pending, text: draftFor(pending.id).text } : null}
             waiting={waiting}
             busy={busy}
-            nameOf={(id) => rosterFor(openHostId)?.profiles.find((profile) => profile.id === id)?.display_name ?? id}
+            nameOf={(id, hostId) => rosterFor(hostId)?.profiles.find((profile) => profile.id === id)?.display_name ?? id}
             loaded={session !== null}
             showPulls={threadPulls}
             covered={covered}
