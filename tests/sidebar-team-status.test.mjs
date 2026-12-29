@@ -22,10 +22,12 @@ test('ready row has no subtitle', () => {
   assert.equal(find(tree, n => n.props.className === 'assistant-team-subtitle'), null);
 });
 
-test('needs-you row shows words and count', () => {
-  const sub = find(row(status('needs_you', 'Waiting for you · 1')), n => n.props.className === 'assistant-team-subtitle');
-  assert.equal(text(sub), 'Waiting for you · 1');
-  assert.equal(sub.props['data-state'], 'needs_you');
+test('the sidebar keeps task counters out of titles, accessible names and subtitles', () => {
+  for (const state of ['needs_you','failed','working']) {
+    const tree = row(status(state, 'Waiting for you · 1'));
+    const button = find(tree, n => n.props.className === 'assistant-team-row');
+    assert.doesNotMatch([text(tree),button.props.title,button.props['aria-label']].join(' '), /Waiting for you|· 1/);
+  }
 });
 
 test('offline row says Offline and never says Assistant ·', () => {

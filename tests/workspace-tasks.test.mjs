@@ -16,6 +16,20 @@ test('global collection includes three projects regardless of focused pane and l
   assert.deepEqual(rows.map(row=>row.project.workspaceId).sort(),['p1','p2','p3']);
   assert.ok(rows.every(row=>row.assistant===null && row.source==='project'));
 });
+test('chat-only assistants keep their own execution and approval history out of the workspace list', () => {
+  const modern = personal(assistant(), {conversationOnly:true,
+    tasks:[{id:'read', goal:'Private chat request', status:'needsYou', scheduleId:'daily', updatedAt:90, receipts:[]}],
+    schedules:[{id:'daily',goal:'Reminder',status:'cancelled',createdAt:1}],
+    todos:[{id:'todo',text:'Manual note',status:'open',updatedAt:12}]});
+  const legacy = personal(assistant('older'));
+  const rows = collectWorkspaceTasks([modern,legacy],[source()]);
+  assert.deepEqual(rows.map(row=>row.source).sort(), ['personal','project','schedule','todo']);
+  assert.equal(rows.find(row=>row.source==='personal').assistant.hostId, 'older');
+  assert.ok(rows.find(row=>row.source==='schedule').purgeBlocked);
+  assert.deepEqual(filterWorkspaceTasks(rows,{query:'Private chat request'}), []);
+  assert.equal(modern.tasks.length,1);
+});
+
 test('duplicate local IDs on separate hosts and assistants never collide', () => {
   const rows=collectWorkspaceTasks([personal(assistant('h1')),personal(assistant('h2')),personal(assistant('h1','asst-2'))],[source(),source(project('p1','h2'))]);
   assert.equal(new Set(rows.map(row=>row.key)).size,5);
@@ -221,6 +235,14 @@ test('task search includes authoritative reported results',()=>{
  const p=project();const rows=collectWorkspaceTasks([],[source(p,[task('result',p,{status:'done',result:'Unique result excerpt'})])]);assert.equal(filterWorkspaceTasks(rows,{query:'unique result'}).length,1);
 });
 
+test('a cancelled goal and its running child remain active until the receipt closes', () => {
+  const parent = { id:'p', kind:'goal', status:'cancelled', goal:'Report', updatedAt:10, receipts:[] };
+  const step = { id:'s', parent:'p', status:'cancelled', goal:'Read', updatedAt:10, receipts:[{ phase:'attempted' }] };
+  const rows = () => collectWorkspaceTasks([personal(assistant(), { tasks:[parent, step] })], []);
+  assert.ok(rows().every(row => row.group === 'working' && row.status === 'cancelling' && row.purgeBlocked));
+  step.receipts[0] = { phase:'failed', finishedAt:12 };
+  assert.ok(rows().every(row => row.group === 'done' && row.status === 'cancelled' && !row.purgeBlocked));
+});
 
 test('delegated PR decisions resolve only the exact assistant, task owner and authenticated project', () => {
   const a=assistant(), p=project(), other=project('p1','h2');

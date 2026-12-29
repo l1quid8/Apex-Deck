@@ -71,3 +71,63 @@ test('offline says so and offers nothing to press',()=>{
  assert.equal(all.some(n=>n.type==='button'),false);
  assert.ok(all.some(n=>Array.isArray(n.props.children)&&n.props.children.includes('Studio')));
 });
+
+test('the removal notice points to an available schedule destination, otherwise explains the restriction',()=>{
+ for(const [phone,available,expected] of [[true,true,'under Scheduled'],[false,true,'under Watches and schedules'],[true,false,'a device with full access to Studio']]){
+  const cancelSchedule=()=>{};
+  const alfred={lane:{archiveAssistant(){},cancelSchedule},name:'Max',machineName:'Studio',phone,openScheduled:phone && available?()=>{}:undefined,
+   record:{schedules:[{status:'proposed'},{status:'cancelled'}],profile:null}};
+  const state=[false,'',false,true,false];let i=0;
+  const Advanced=load('Advanced.tsx',{...hooks,useState:()=>[state[i++],()=>{}],...kit,useAlfred:()=>alfred}).default;
+  const page=nodes(Advanced()),notice=page.find(row=>row.props?.note?.props?.role==='alert').props.note.props.children;
+  assert.ok(notice.includes(expected),notice);
+  assert.match(notice,/cancel the remaining schedule\b/);
+  assert.ok(!page.some(row=>row.type==='Confirm'));
+ }
+});
+
+test('phone schedule management opens only the current full-access owner via Settings',()=>{
+ const assistant={hostId:'studio',assistantId:'a'}, target={hostId:'studio',routeId:'paired',assistant};
+ const status={kind:'connected',hostId:'studio'}, connection={status,revision:1,seenAt:100};
+ const host={machine:{id:'paired',transport:'iroh'},tier:'full',connection:{get:()=>({...connection})},backend:{}};
+ const lane={routeHostId:'paired',home(){},cancelSchedule(){},assistant:{hostId:'studio',id:'a',schedules:[{status:'active'}]}};
+ const collection={hosts:[{...target,routeHostId:'paired',state:'ready'}],lane:ref=>{assert.equal(ref,assistant);return lane;}};
+ const state=[];let i;
+ const {PhoneAssistantEditor}=load('../../phone/PhoneAssistantRoster.tsx',{...hooks,useEffect:effect=>{effect();},
+  useState:initial=>{const key=i++;return [state[key]??initial,value=>{state[key]=value;}];},
+  AlfredSettingsPhone:'Settings',AlfredPanelScreen:'Screen',AlfredMemory:'Memory',isPaired:m=>m.transport==='iroh'});
+ const page=()=>{i=0;return nodes(PhoneAssistantEditor({target,collection,hosts:[host]}));};
+ const settings=()=>page().find(n=>n.type==='Settings').props;
+ const screen=()=>page().find(n=>n.type==='Screen')?.props;
+ assert.equal(screen(),undefined);
+ settings().openScheduled();
+ assert.equal(screen().section,'scheduled');
+ assert.equal(screen().lane,lane);
+ lane.assistant.revision=2;
+ assert.equal(screen().lane,lane,'ordinary assistant updates keep the screen open');
+ for(const [obj,field,value] of [[status,'kind','reconnecting'],[status,'hostId','other'],[lane,'routeHostId','other'],[lane.assistant,'id','other'],[host,'tier','chat'],[host,'tier',undefined],
+  [lane,'cancelSchedule',undefined],[lane,'offline',true],[host.machine,'transport',undefined]]){
+  const old=obj[field];obj[field]=value;
+  assert.equal(settings().openScheduled,undefined);
+  assert.equal(screen(),undefined);
+  obj[field]=old;
+  assert.equal(screen(),undefined,`restoring ${field} must not reopen Scheduled`);
+  settings().openScheduled();
+  assert.equal(screen().lane,lane);
+ }
+ for(const field of ['seenAt','revision']){
+  connection[field]++;
+  assert.equal(screen(),undefined,`a new connection (${field}) requires a fresh tap`);
+  settings().openScheduled();
+ }
+ lane.assistant.schedules[0].status='cancelled';
+ assert.equal(screen(),undefined);
+ assert.equal(settings().openScheduled,undefined);
+ lane.assistant.schedules.push({status:'active'});
+ assert.equal(screen(),undefined);
+ settings().openScheduled();
+ screen().onClose();
+ assert.equal(screen(),undefined);
+ settings().open('memory');
+ assert.ok(page().some(n=>n.type==='Memory'));
+});

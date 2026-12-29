@@ -1,6 +1,7 @@
 import {createRequire} from 'node:module';
 const {transform}=createRequire(import.meta.url)('sucrase');
 import test from 'node:test';
+import React from 'react';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 
@@ -32,7 +33,28 @@ test('global Agents leaves the assistant view and manages only reusable worker p
 test('Memory and Settings route into the assistant main canvas', () => {
  assert.match(app,/lane=\{selectedAssistant\} section=\{mainView.section\}/);
  assert.match(app,/onNavigatePanel=\{panel=>navigateAssistant\(panel==='activity'\?'chat':panel\)\}/);
- assert.match(app,/editor=\{assistantBackend \? <AssistantEditor/);
+ const editor=app.match(/<AssistantWorkspace\b[\s\S]*?\beditor=\{([\s\S]*?)\}\s+chat=\{/)?.[1];
+ assert.ok(editor, 'the assistant workspace receives the settings editor');
+ const code=transform(`return (${editor});`,{transforms:['typescript','jsx'],jsxRuntime:'classic'}).code;
+ const owner={assistantId:'one',hostId:'host'}, selectedAssistant={hostName:'Host'}, assistantBackend={};
+ const AssistantEditor=()=>null, opened=[];
+ const scope={React,AssistantEditor,mainView:{assistant:owner},selectedAssistant,assistantBackend,window:{},settings:{},profiles:[],disabledProviders:[],workspaces:[],
+   assistantIdentityKey:JSON.stringify,openAssistantBrowser(){},openAlfredThread(){},openAlfredPlace:place=>opened.push(place),transferButton:()=>null};
+ const render=()=>new Function(...Object.keys(scope),code)(...Object.values(scope));
+ for(const enabled of [false,true]){
+   scope.transferButton=ref=>{assert.equal(ref,owner);return enabled && React.createElement('button');};
+   const children=React.Children.toArray(render().props.children);
+   assert.equal(children.some(child=>child.type==='button'),enabled);
+   const editors=children.filter(child=>child.type===AssistantEditor);
+   assert.equal(editors.length,1);
+   assert.equal(editors[0].props.lane,selectedAssistant);
+   assert.equal(editors[0].props.backend,assistantBackend);
+   assert.equal(editors[0].props.hostId,owner.hostId);
+   editors[0].props.onOpenMemory();
+ }
+ assert.deepEqual(opened,['memory','memory']);
+ scope.assistantBackend=null;
+ assert.equal(render().props.role,'status');
 });
 test('project source setup occupies the main canvas without a floating dock', () => {
  assert.match(app,/<aside className="assistant-source-view"/);

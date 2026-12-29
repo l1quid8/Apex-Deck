@@ -49,8 +49,7 @@ import { AgentsSection } from "./AgentsSection";
 import { addRenames, renamedAgents, renameNotes, type CopyOutcome, type CopyRename } from "./agentRenames";
 import { ApexAgentSources } from "./ApexAgentSources";
 import { assistantDisplayName } from "./assistantName.ts";
-import { ApexAgentTasks } from "./lazyViews";
-import { overviewOwner, overviewOwnerKey, loadHandoffBatches, saveHandoffBatches, visibleHandoffChildren } from "./apexAgentOverview.ts";
+import { overviewOwnerKey } from "./apexAgentOverview.ts";
 import { ApexAgentAll, type MonitorCommand, type MonitorMutation } from "./ApexAgentAll";
 import { PairedAlfred, UnavailableAlfred } from "./alfred/SharedAlfred";
 import { sameAssistant } from "./alfred/sharedOwner";
@@ -59,6 +58,8 @@ import { assistantViewContext } from "./assistantViewContext.ts";
 import { deriveCompanionCatalog, reconcileCompanionSelection, companionFloatContext, companionViewContext, companionNewThreadTarget, loadCompanionSelection, saveCompanionSelection, type CompanionCatalog, type CompanionSelection } from "./assistantCompanionContext.ts";
 import { AssistantProjects } from './AssistantProjects';
 import { AssistantCreationDialog } from './AssistantCreationDialog';
+import { TransferDialog } from './alfred/TransferDialog';
+import { TRANSFER } from './alfred/transfer';
 import { AssistantWorkspaceAvatar } from "./AssistantWorkspaceAvatar";
 import { AssistantWorkspace, AssistantEditor } from "./AssistantWorkspace";
 import type { Place } from "./alfred/useAlfred";
@@ -119,10 +120,9 @@ import type { MessageTarget, RecentPlace, SearchPort } from "./globalSearch.ts";
 import { CATALOG_ENTRIES, CATALOG_SECTIONS, entryPlace, searchSettings } from "./settingsCatalog.ts";
 import { monitorAttentionEntries, reconcileMonitorHost, withMonitorSnapshot, type MonitorAttentionState } from "./monitorAttention.ts";
 import { assistantTaskAttentionCount, assistantTaskAttentionSignal } from "./monitorAttention.ts";
-import { currentAssistantRegistry as selectCurrentAssistantRegistry, emptyAssistantRegistry, jobThreadProps, mergeAssistantPanes, reduceAssistantSnapshot, type AssistantRegistryState } from "./assistantRegistry.ts";
-import { assistantMessageArgs, clearPendingRequest, loadPendingRequest, savePendingRequest, type AssistantTaskOwner, type AssistantTaskSnapshot, type PendingAssistantRequest, type AssistantTask, type HandoffBatch, handoffPreparationArgs, taskChatRemovalBlock } from "./assistantTaskModel.ts";
-import { assistantStatus, assistantWorkItems, delegatedTasksForAssistant, type WorkItem } from "./assistantStatus";
-import { personalTaskKey, projectTaskKey } from "./apexAgentTaskView";
+import { currentAssistantRegistry as selectCurrentAssistantRegistry, emptyAssistantRegistry, assistantTaskOfPane, jobThreadProps, mergeAssistantPanes, reduceAssistantSnapshot, type AssistantRegistryState, type AssistantVisiblePane } from "./assistantRegistry.ts";
+import { assistantMessageArgs, clearPendingRequest, loadPendingRequest, savePendingRequest, type AssistantTaskOwner, type AssistantTaskSnapshot, type PendingAssistantRequest, taskChatRemovalBlock } from "./assistantTaskModel.ts";
+import { assistantStatus, delegatedTasksForAssistant } from "./assistantStatus";
 import { prefillAssistantComposer } from "./assistantComposerDrafts";
 import type { MonitorEvidence, ProjectMonitor } from "./apexAgentModel.ts";
 import { ConfirmDialog, type Ask, type Question } from "./ConfirmDialog";
@@ -161,6 +161,7 @@ import { readOpenChat, restoredChat, saveOpenChat, useDesktopChats, chatKey, wor
 import { ChatRail, NewChatDialog } from "./DesktopChatsUI.tsx";
 import { TalkOnlyChat } from "./TalkOnlyChat.tsx";
 import { ThreadTrash } from "./ThreadTrashPanel";
+import { WORKER_THREADS, matchesAlfredThread, workerControlBlock, workerTrashBlock } from "./workerThread.ts";
 import { closeTrashedPanes, withoutTrashedPanes } from "./threadTrash.ts";
 import { findRoom, type ChatEntry } from "./chatCatalog.ts";
 import { pullUrl } from "./pullRequest.ts";
@@ -261,6 +262,7 @@ export function App() {
   const [assistantProjectAliases,setAssistantProjectAliases]=useState<Record<string,{route:Backend;project:ProjectRef}>>({});
   const [assistantProjectDiscoveryProblems,setAssistantProjectDiscoveryProblems]=useState<Record<string,string>>({});
   const [creatingAssistant, setCreatingAssistant] = useState(false);
+  const [transfer, setTransfer] = useState<AssistantRef | "all" | null>(null);
   const [restoringAssistant,setRestoringAssistant]=useState<string|null>(null);
   const [assistantNotebookProject,setAssistantNotebookProject]=useState<ProjectRef>();
   const [creationHost, setCreationHost] = useState("local");
@@ -342,7 +344,6 @@ export function App() {
   const [, setAssistantTaskNeedsDetails] = useState<Record<string, string[]>>({});
   const [, setAssistantTaskCounts] = useState<Record<string, number>>({});
   // Why each project task's worker chat can't be deleted yet (null when it can), keyed by project and task, for its menu.
-  const [taskChatBlocks, setTaskChatBlocks] = useState<Record<string, string | null>>({});
   const [assistantTaskErrors, setAssistantTaskErrors] = useState<Record<string, string>>({});
   const currentAssistantRegistry = useMemo(() => selectCurrentAssistantRegistry(
     assistantRegistry,
@@ -353,12 +354,16 @@ export function App() {
   ), [assistantRegistry, assistantOwners, workspaces]);
   // Task worker panes are host-owned, so × is remembered here on this Mac.
   const [closedTaskPanes, setClosedTaskPanes] = useState<string[]>(() => { try { const ids = JSON.parse(localStorage.getItem("apex-agent-closed-task-panes") ?? "[]"); return Array.isArray(ids) ? ids.filter((id) => typeof id === "string") : []; } catch { return []; } });
-  const setTaskPaneClosed = (id: string, closed: boolean) => setClosedTaskPanes((ids) => {
-    if (ids.includes(id) === closed) return ids;
-    const next = closed ? [...ids, id] : ids.filter((other) => other !== id);
-    try { localStorage.setItem("apex-agent-closed-task-panes", JSON.stringify(next)); } catch { /* Lasts for this window. */ }
-    return next;
-  });
+  const [openedTaskPanes, setOpenedTaskPanes] = useState<ReadonlySet<string>>(() => new Set());
+  const setTaskPaneClosed = (id: string, closed: boolean) => {
+    if (!closed) setOpenedTaskPanes(ids => ids.has(id) ? ids : new Set(ids).add(id));
+    setClosedTaskPanes((ids) => {
+      if (ids.includes(id) === closed) return ids;
+      const next = closed ? [...ids, id] : ids.filter(other => other !== id);
+      try { localStorage.setItem("apex-agent-closed-task-panes", JSON.stringify(next)); } catch {}
+      return next;
+    });
+  };
   // A task pane's name is also this Mac's own; the task keeps its name on the host.
   const [taskPaneTitles, setTaskPaneTitles] = useState<Record<string, string>>(() => { try { const saved = JSON.parse(localStorage.getItem("apex-agent-task-pane-titles") ?? "{}"); return saved && typeof saved === "object" && !Array.isArray(saved) ? Object.fromEntries(Object.entries(saved).filter(([, title]) => typeof title === "string")) as Record<string, string> : {}; } catch { return {}; } });
   const setTaskPaneTitle = (id: string, title: string) => setTaskPaneTitles((all) => {
@@ -372,12 +377,12 @@ export function App() {
   const keepAssistantThread=(pane:Pane&{hostId?:string})=>setKeptAssistantThreads(old=>{const next=new Set(old);next.add(assistantThreadKey(pane));localStorage.setItem('apex-assistant-kept-threads',JSON.stringify([...next]));return next;});
   const allViewPanes = useMemo(() => {
     const closed = new Set(closedTaskPanes);
-    return mergeAssistantPanes(presentation.panes, currentAssistantRegistry).map((pane) => {
+    return mergeAssistantPanes(presentation.panes, currentAssistantRegistry, workspaces, chats.catalog).map((pane) => {
       if (!pane.assistantTaskId) return pane;
       const title = taskPaneTitles[pane.id];
-      return { ...pane, ...(title ? { title } : {}), ...(closed.has(pane.id) ? { closed: true } : {}) };
+      return { ...pane, ...(title ? { title } : {}), closed: closed.has(pane.id) || (pane.closed === true && !openedTaskPanes.has(pane.id)) };
     });
-  }, [presentation.panes, currentAssistantRegistry, closedTaskPanes, taskPaneTitles]);
+  }, [presentation.panes, currentAssistantRegistry, workspaces, chats.catalog, closedTaskPanes, openedTaskPanes, taskPaneTitles]);
   /** The newest lists, for work that finishes after a folder picker or a host call. */
   const latest = useRef({ workspaces: savedWorkspaces, panes });
   const saveTag = useRef(Math.random().toString(36).slice(2));
@@ -398,13 +403,6 @@ export function App() {
   const [, refreshAssistantRequests] = useState(0);
   // Requests this window is sending right now; they show as your chat message, not as an unconfirmed card.
   const assistantSending = useRef(new Set<string>());
-  /** Clearing hides earlier messages on this Mac only; each project's assistant keeps its memory and open findings. */
-  const [apexAgentClearedAt] = useState(() => { try { return Number(localStorage.getItem("apex-agent-cleared-at")) || 0; } catch { return 0; } });
-  const [handoffBatches, setHandoffBatches] = useState<HandoffBatch[]>(() => loadHandoffBatches(localStorage));
-  const handoffHistory = useRef(handoffBatches);
-  const handoffBusy = useRef(new Set<string>());
-  const [handoffWorking, setHandoffWorking] = useState<string[]>([]);
-  const [assistantTaskContext, setAssistantTaskContext] = useState<{ id: string; project: string; label: string; owner: AssistantTaskOwner; send: (text: string) => Promise<void> } | null>(null);
 
   // Only an explicit project pick (project list, notification jump) filters the conversation; ⌘K opens it unfiltered.
   const openApexAgent = (workspaceId: string, _filterToProject = false) => {
@@ -1894,25 +1892,26 @@ export function App() {
     })();
   };
 
-  /** Delete a task's worker chat. The task and its result stay in Tasks; the host marks the chat deleted so it can't come back. */
-  const deleteTaskThread = (pane: Pane) => {
+  const deleteTaskThread = (pane: AssistantVisiblePane) => {
     setQuestion({
       title: `Delete ${pane.title}?`,
-      body: "The worker's chat is removed from every device and won't come back. The task and its result stay in Tasks. This can't be undone.",
+      body: "This permanently deletes the thread from every device. It keeps the work result. To keep the option to restore the thread, move it to Trash instead.",
       action: "Delete chat",
       onConfirm: () => {
         setDeleting((set) => new Set(set).add(pane.id));
-        takeOff(pane.id);
         void (async () => {
           try {
             await backendFor(pane).roomDelete(pane.id);
+            takeOff(pane.id);
             setTaskPaneClosed(pane.id, false);
             setTaskPaneTitle(pane.id, "");
             setAssistantRegistry((state) => ({ owners: Object.fromEntries(Object.entries(state.owners).map(([key, entry]) => {
+              if (entry.owner.hostId !== pane.hostId || entry.owner.workspaceId !== pane.workspaceId ||
+                  entry.panes[pane.id]?.assistantTaskId !== pane.assistantTaskId) return [key, entry];
               const { [pane.id]: _gone, ...rest } = entry.panes;
               return [key, { ...entry, panes: rest, tombstonedChildIds: [...new Set([...entry.tombstonedChildIds, pane.id])] }];
             })) }));
-            toast(`Deleted ${pane.title}. Its task is still in Tasks.`);
+            toast(`Deleted ${pane.title}.`);
           } catch (error) {
             setStorageError(`Could not delete ${pane.title}: ${String(error)}`);
           }
@@ -2368,19 +2367,23 @@ export function App() {
   };
 
   /** A pane's ⋯ menu, on its head or its sidebar row. */
-  const paneMenuEntries = (pane: Pane, from: "rail" | "head"): MenuEntry[] => {
-    const taskId = (pane as Pane & { assistantTaskId?: string }).assistantTaskId;
-    if (taskId) {
-      const key = `${pane.workspaceId}\u0000${taskId}`;
-      const blocked = (key in taskChatBlocks ? taskChatBlocks[key] : taskChatRemovalBlock(undefined)) ?? undefined;
+  const paneMenuEntries = (pane: AssistantVisiblePane, from: "rail" | "head"): MenuEntry[] => {
+    if (pane.assistantTaskId) {
+      const {hostId} = hostOfPane(pane);
+      const tier = hostList.find(host => host.id === hostId)?.tier;
+      const supported = chats.backendOf(hostId)?.supports?.(WORKER_THREADS) === true;
+      const unavailable = workerControlBlock(!offlineHost(hostId), supported, !tier || tier === "full");
+      const blocked = unavailable ?? taskChatRemovalBlock(assistantTaskOfPane(currentAssistantRegistry, pane)) ?? undefined;
+      const trash = unavailable ?? workerTrashBlock(pane, threadStatus[pane.id]?.busy)
+        ?? (findRoom(chats.catalog, hostId, pane.id)?.assistantTaskId !== pane.assistantTaskId ? "Waiting for this machine’s thread list." : undefined);
       return [
         pane.closed
           ? { key: "open", label: "Reopen", onSelect: () => runPaneMenu(pane, "open", from) }
           : { key: "close", label: "Close", onSelect: () => runPaneMenu(pane, "close", from) },
         { key: "rename", label: "Rename", onSelect: () => runPaneMenu(pane, "rename", from) },
-        { key: "delete", label: "Delete", danger: true, separated: true, disabled: !!blocked, reason: blocked,
+        ...threadTrashEntries(pane, trash),
+        { key: "delete", label: "Delete permanently…", danger: true, disabled: !!blocked, reason: blocked,
           onSelect: () => runPaneMenu(pane, "delete", from) },
-        ...threadTrashEntries(pane, blocked),
       ];
     }
     const { workspace, hostId } = hostOfPane(pane);
@@ -2505,11 +2508,6 @@ export function App() {
         const snapshot = await route.call<AssistantTaskSnapshot>("assistant_tasks_list", { owner, includeDiffs: true });
         if (!current()) return;
         setAssistantRegistry((state) => reduceAssistantSnapshot(state, owner, snapshot, Date.now(), authenticatedHostId));
-        setTaskChatBlocks((all) => {
-          const next = Object.fromEntries(Object.entries(all).filter(([key]) => !key.startsWith(`${workspaceId}\u0000`)));
-          for (const task of snapshot.tasks) next[`${workspaceId}\u0000${task.id}`] = taskChatRemovalBlock(task);
-          return JSON.stringify(next) === JSON.stringify(all) ? all : next;
-        });
         const signal = assistantTaskAttentionSignal(snapshot.tasks, owner);
         setAssistantTaskNeedsDetails((all) => {
           const details = snapshot.tasks
@@ -2619,42 +2617,6 @@ export function App() {
     const source = evidence.sourceId.replace(/^file:/, '');
     if (!evidence.sourceId.startsWith('git:') && (!source || source.startsWith('/') || source.split(/[\\/]/).some((part) => part === '..') || /^[a-zA-Z]:/.test(source))) throw new Error("That evidence path is outside the project.");
     await hostBackend(workspaceHost(workspace)).openTarget(evidence.sourceId.startsWith('git:') ? workspace.path : source, workspace.path || null, false);
-  };
-  const updateHandoffBatches = (batches: HandoffBatch[]) => {
-    saveHandoffBatches(localStorage, batches);
-    handoffHistory.current = batches; setHandoffBatches(batches);
-  };
-  const prepareHandoffBatch = async (batchId: string) => {
-    if (handoffBusy.current.has(batchId)) return;
-    handoffBusy.current.add(batchId); setHandoffWorking([...handoffBusy.current]);
-    try {
-      const batch = handoffHistory.current.find((item) => item.id === batchId);
-      if (!batch) throw new Error('The handoff plan is unavailable.');
-      for (let index = 0; index < batch.children.length; index++) {
-        const child = handoffHistory.current.find((item) => item.id === batchId)!.children[index];
-        if (child.status === 'proposed' || child.status === 'failed') continue;
-        const owner = child.payload.owner;
-        let status: HandoffBatch['children'][number]['status'] = 'uncertain'; let error = ''; let taskId: string | undefined;
-        try {
-          const workspace = latest.current.workspaces.find((item) => item.id === owner.workspaceId && !item.hidden);
-          if (!workspace || workspace.path !== owner.cwd || workspaceHost(workspace) !== owner.hostId) { status = 'failed'; throw new Error('The project owner changed. Reconfirm this work.'); }
-          if (!reachable(owner.hostId)) { status = 'offline'; throw new Error('Project machine is offline. Reconnect, then retry this saved proposal.'); }
-          const route = hostBackend(owner.hostId), version = monitorOwnerVersion(owner.workspaceId);
-          const bound = () => {
-            const current = latest.current.workspaces.find((item) => item.id === owner.workspaceId && !item.hidden);
-            return current && current.path === owner.cwd && workspaceHost(current) === owner.hostId
-              && monitorOwnerVersion(owner.workspaceId) === version && reachable(owner.hostId) && hostBackend(owner.hostId) === route;
-          };
-          const monitor = await route.call<ProjectMonitor | null>('monitor_get', { workspaceId: owner.workspaceId });
-          if (!bound() || !monitor || overviewOwnerKey(overviewOwner(monitor)) !== overviewOwnerKey(owner)) { status = 'failed'; throw new Error('The assignment or connection changed. Reconfirm this work.'); }
-          // The destination host reconciles the request receipt before checking a stale revision.
-          const receipt = await route.call<{ task: AssistantTask }>('assistant_handoff_prepare', { ...handoffPreparationArgs(child, overviewOwner(monitor)) });
-          if (!bound() || !receipt.task || overviewOwnerKey(receipt.task.owner) !== overviewOwnerKey(owner)) throw new Error('The preparation reply is uncertain. Retry the saved proposal.');
-          status = 'proposed'; taskId = receipt.task.id;
-        } catch (cause) { error = cause instanceof Error ? cause.message : String(cause); }
-        updateHandoffBatches(handoffHistory.current.map((item) => item.id !== batchId ? item : { ...item, children: item.children.map((saved, childIndex) => childIndex !== index ? saved : { ...saved, status, error, taskId }) }));
-      }
-    } finally { handoffBusy.current.delete(batchId); setHandoffWorking([...handoffBusy.current]); }
   };
   // This computer, and every other machine it is connected to.
   const autoResetHosts = [{ id: "local", name: hostNameFor("local") }, ...hostList.filter(host => host.remote && host.id !== "local")]
@@ -2787,19 +2749,20 @@ export function App() {
   const personal = assistants.pendingLane() ?? (assistants.selected ? assistants.lane(assistants.selected) : assistants.emptyLane());
   const taskRouteStatus = (id: string) => { try { return hostBackend(id).host?.connection.get().status; } catch { return undefined; } };
   const workspaceTaskProblems = Object.entries(assistantTaskErrors).filter(([id]) => workspaces.some(workspace => workspace.id === id && !workspace.hidden)).map(([id, error]) => `${workspaces.find(workspace => workspace.id === id)?.name ?? id}: ${error}`);
-  const workspacePersonalSources = assistants.assistants.flatMap(summary => {
+  const workspaceAssistantSources = assistants.assistants.flatMap(summary => {
     const lane = assistants.lane(summary.ref);
     const host = assistants.hosts.find(host => host.hostId === summary.ref.hostId);
-    return lane?.assistant ? [{assistant:summary.ref,name:summary.name,hostName:summary.hostName,tasks:lane.assistant.tasks,todos:lane.assistant.taskManagerTodos,schedules:lane.assistant.schedules,revision:lane.assistant.revision,offline:summary.offline,observedAt:summary.lastSeen,routeHostId:host?.routeHostId}] : [];
+    return lane?.assistant ? [{
+      assistant: summary.ref, name: summary.name, hostName: summary.hostName, conversationOnly: summary.conversationOnly,
+      tasks: lane.assistant.tasks, todos: lane.assistant.taskManagerTodos, schedules: lane.assistant.schedules,
+      revision: lane.assistant.revision, offline: summary.offline, observedAt: summary.lastSeen, routeHostId: host?.routeHostId,
+    }] : [];
   });
+  const workspacePersonalSources = workspaceAssistantSources.map(source => source.conversationOnly ? { ...source, tasks: [] } : source);
   const workspaceDelegationTargets = assistants.assistants.flatMap(summary => (assistants.lane(summary.ref)?.assistant?.projects ?? []).filter(binding => binding.tools !== 'off').map(binding => ({assistant:summary.ref,project:binding.project,name:workspaces.find(workspace => workspace.id === binding.project.workspaceId)?.name ?? binding.project.cwd})));
   let workspaceTaskRows: WorkspaceTaskRow[] = [];
   try {
-    workspaceTaskRows = collectWorkspaceTasks(assistants.assistants.flatMap(summary => {
-      const lane = assistants.lane(summary.ref);
-      const host = assistants.hosts.find(host => host.hostId === summary.ref.hostId);
-      return lane?.assistant ? [{ assistant: summary.ref, name: summary.name, hostName: summary.hostName, tasks: lane.assistant.tasks, todos: lane.assistant.taskManagerTodos, schedules: lane.assistant.schedules, revision: lane.assistant.revision, offline: summary.offline, observedAt: summary.lastSeen, routeHostId: host?.routeHostId }] : [];
-    }), Object.values(currentAssistantRegistry.owners).flatMap(entry => entry.snapshot ? [{
+    workspaceTaskRows = collectWorkspaceTasks(workspaceAssistantSources, Object.values(currentAssistantRegistry.owners).flatMap(entry => entry.snapshot ? [{
       project: entry.snapshot.project ?? { hostId: entry.authenticatedHostId ?? entry.owner.hostId, workspaceId: entry.owner.workspaceId, cwd: entry.owner.cwd }, owner: entry.owner, authenticatedHostId: entry.authenticatedHostId,
       name: workspaces.find(workspace => workspace.id === entry.owner.workspaceId)?.name ?? entry.owner.workspaceId, hostName: entry.owner.hostId === 'local' ? LOCAL_HOST_NAME : hostNameFor(entry.owner.hostId),
       snapshot: entry.snapshot, offline: offlineHost(entry.owner.hostId) || !!assistantTaskErrors[entry.owner.workspaceId] || !workspaceTaskHostMatches({ verifiedHostId: entry.snapshot.project?.hostId ?? entry.authenticatedHostId ?? null }, taskRouteStatus(entry.owner.hostId)), observedAt: entry.observedAt ?? 0,
@@ -2814,15 +2777,21 @@ export function App() {
   }, [globalTaskFeedVersion, poppedTabs]);
   const [assistantBrowser,setAssistantBrowser]=useState<AssistantBrowserPresentation>('closed');
   const [assistantVoiceHost,setAssistantVoiceHost]=useState<HTMLElement|null>(null);
-  const [workDetailOrigin,setWorkDetailOrigin]=useState<'chat'|'work'>('work');
   function hostsChanged(list: HostEntry[], removedId?: string) {
     if (removedId && !assistants.forgetRoute(removedId)) setStorageError("Some Alfred messages couldn’t be removed from this device. Check storage before pairing this machine again.");
     const added = list.find(host => host.remote && !hostList.some(previous => previous.id === host.id));
     setPairedRoute(added?.id ?? null);
     setHostList(list);
   }
+  const transferButton = (expected: AssistantRef | "all") => backend?.supports?.(TRANSFER) &&
+    <button type="button" className="assistant-transfer-open" onClick={() => { setCreatingAssistant(false); setTransfer(expected); }}>Move or restore Alfred</button>;
   const selectedAssistant = mainView.kind === 'assistant' ? assistants.lane(mainView.assistant) : null;
   const openAssistant = (ref:AssistantRef) => { assistants.select(ref); setMainView({kind:'assistant',assistant:ref,section:'chat'}); setCreatingAssistant(false); setSettingsOpen(null); closeApexAgent(); };
+  const movedAssistant = !selectedAssistant && mainView.kind === 'assistant' && assistants.selected
+    && assistants.lane(assistants.selected)?.previousDraftKey === assistantIdentityKey(mainView.assistant) ? assistants.selected : null;
+  useEffect(() => {
+    if (movedAssistant) setMainView({kind:'assistant',assistant:movedAssistant,section:'chat'});
+  }, [movedAssistant?.hostId, movedAssistant?.assistantId]);
   const assistantHost = mainView.kind === 'assistant' ? assistants.hosts.find(host=>host.hostId===mainView.assistant.hostId) : undefined;
   const assistantBackend = assistantHost ? hostBackend(assistantHost.routeHostId) : null;
   function authenticatedProjectHost(routeHostId:string):string|undefined {
@@ -2842,13 +2811,8 @@ export function App() {
     try {return alias?.route===hostBackend(workspaceHost(workspace))?alias.project:undefined;}catch{return undefined;}
   }
   const projectUnavailable = (project:ProjectRef):string|undefined => resolveAssistantProject(project,workspaces,authenticatedProjectHost,canonicalProjectForWorkspace) ? undefined : 'This exact project is unavailable. Reconnect its machine or restore its assigned folder.';
-  const [workFocus,setWorkFocus]=useState<{project:ProjectRef;taskId:string;nonce:number}|null>(null);
   const workFocusOwner=mainView.kind==='assistant'?assistantIdentityKey(mainView.assistant):'';
-  const [chatFocus,setChatFocus]=useState<{key:string;nonce:number;origin?:'chat'|'work'}|null>(null);
-  useEffect(()=>{setWorkFocus(null);setChatFocus(null);setWorkDetailOrigin('work');setAssistantBrowser('closed');},[workFocusOwner]);
-  const assistantProjectName=(project:ProjectRef)=>workspaces.find(workspace=>workspace.id===project.workspaceId)?.name??pathBase(project.cwd);
-  /** Work opens delegated tasks in their project card and personal tasks in Chat's task details. */
-  const openWorkItem=(item:WorkItem,origin:'chat'|'work'='work')=>{setWorkDetailOrigin(origin);if(item.source==='delegated'&&item.project){setWorkFocus({project:item.project,taskId:item.taskId,nonce:Date.now()});navigateAssistant('projects');return;}const owner=selectedAssistant?.assistant;if(owner)setChatFocus({key:personalTaskKey(owner.hostId,item.taskId,selectedAssistant?.ref?.assistantId),nonce:Date.now(),origin});navigateAssistant('chat');};
+  useEffect(()=>{setAssistantBrowser('closed');},[workFocusOwner]);
   const navigateAssistant = (section: AssistantSection, notebook?: ProjectRef) => {
     if (section === 'memory') setAssistantNotebookProject(notebook);
     setMainView(before => assistantNavigation({ mainView: before }, { kind: 'section', section }).mainView);
@@ -2861,6 +2825,11 @@ export function App() {
     const owner = selectedAssistant?.assistant;
     if (!owner || !assistantHost || authenticatedProjectHost(assistantHost.routeHostId) !== owner.hostId) {
       toast("Reconnect the assistant’s machine to open this thread.");
+      return;
+    }
+    const pane = viewPanes.find(p => p.id === id && p.kind === 'chat' && hostOfPane(p).hostId === assistantHost.routeHostId);
+    if (!matchesAlfredThread(id, pane, { hostId: owner.hostId, assistantId: owner.id }, selectedDelegatedTasks, owner.delegatedWork)) {
+      toast("This worker thread is unavailable. Refresh the project on its machine.");
       return;
     }
     try { openListedThread(assistantHost.routeHostId, id); }
@@ -3767,7 +3736,7 @@ export function App() {
             scheduled={scheduled}
             onOpenScheduled={(roomId) => { const pane = viewPanes.find((p) => p.id === roomId && p.kind === "chat"); if (pane) { setOpenChat(null); setMainView({ kind: "workspace" }); focusPane(pane); } }}
             section={section}
-            panes={assistantSidebarPanes(viewPanes,currentAssistantRegistry,keptAssistantThreads)}
+            panes={assistantSidebarPanes(viewPanes, keptAssistantThreads)}
             workspaces={workspaces}
             deleting={deleting}
             activeWorkspace={reviewProject?.id ?? activeWorkspace}
@@ -3931,7 +3900,7 @@ export function App() {
                         visible, focusedPane, picking, settingsOpen, panel, detailsTarget, artifactsSlot, overlayDetails, goalSlot, loopSlot,
                         multiOn, multiWaiting, multiAllowed, batches.failed.length, composerTarget?.id, composerSlot, apiRevision,
                         threadRequests[pane.id], reveal, citationReveal,
-                      ]} draw={() => <ChatPane {...subThreadPaneProps(pane, paneBackend)} {...jobThreadProps(currentAssistantRegistry, pane)} goalSlot={goalSlot} loopSlot={loopSlot} onOpenRunnerControls={(kind) => openRunnerControls(pane.id, kind)} onRunner={onRunner} onRunnerStarted={(objective) => { const name = runThreadName(pane.title, objective); if (name) renamePane(pane.id, name); }} onManageSkills={() => openSkills(hostOfPane(pane).hostId)} onCreateSkill={skillCreator(hostOfPane(pane).hostId)} tagThreads={(multiAllowed ? [...multiThreads.values()] : []).map(t => ({paneId:t.paneId,hostId:t.hostId,title:t.title,project:t.project??"",outside:!t.open}))} onTagThread={onTagThread} multiWaiting={multiWaiting} onOpenMulti={openMulti} multiBlocked={batches.failed.length > 0} onSendApi={sendApis.register} dock={{ target: !multiOn && composerTarget?.id === pane.id, slot: composerSlot, since: dockSince.current, multi: multiOn }} onWantComposer={onWantComposer} onPlanRuns={onPlanRuns} onOpenPlan={openPlan} voiceSettings={settings.voice} onVoiceSettings={voice => setSettings(s => ({...s,voice}))} onVoiceFocus={id => { const target=viewPanes.find(p=>p.id===id); if(target)focusPane(target); }} visible={visible && section !== "agents"} onStatus={onThreadStatus} onCopy={onThreadCopy} menuRequest={(pane as Pane & { assistantTaskId?: string }).assistantTaskId ? undefined : threadRequests[pane.id]} onMenuDone={(id) => setThreadRequests((all) => all[pane.id]?.id === id ? { ...all, [pane.id]: undefined } : all)} reveal={reveal && reveal.room === pane.id && reveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? reveal : undefined} onRevealed={onRevealed} citationReveal={citationReveal && citationReveal.room === pane.id && citationReveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? citationReveal : undefined} onCitationRevealed={onCitationRevealed} onOpenThreadCitation={(target) => openThreadCitation(workspace ? workspaceHost(workspace) : "local", pane.id, target)} onSeen={onThreadSeen} details={detailsHost} artifactsHost={artifactsHost} onOpenDesign={(path, originCwd) => {
+                      ]} draw={() => <ChatPane {...subThreadPaneProps(pane, paneBackend)} {...jobThreadProps(currentAssistantRegistry, pane)} workerTier={hostList.find(host => host.id === paneBackend.host?.id)?.tier} goalSlot={goalSlot} loopSlot={loopSlot} onOpenRunnerControls={(kind) => openRunnerControls(pane.id, kind)} onRunner={onRunner} onRunnerStarted={(objective) => { const name = runThreadName(pane.title, objective); if (name) renamePane(pane.id, name); }} onManageSkills={() => openSkills(hostOfPane(pane).hostId)} onCreateSkill={skillCreator(hostOfPane(pane).hostId)} tagThreads={(multiAllowed ? [...multiThreads.values()] : []).map(t => ({paneId:t.paneId,hostId:t.hostId,title:t.title,project:t.project??"",outside:!t.open}))} onTagThread={onTagThread} multiWaiting={multiWaiting} onOpenMulti={openMulti} multiBlocked={batches.failed.length > 0} onSendApi={sendApis.register} dock={{ target: !multiOn && composerTarget?.id === pane.id, slot: composerSlot, since: dockSince.current, multi: multiOn }} onWantComposer={onWantComposer} onPlanRuns={onPlanRuns} onOpenPlan={openPlan} voiceSettings={settings.voice} onVoiceSettings={voice => setSettings(s => ({...s,voice}))} onVoiceFocus={id => { const target=viewPanes.find(p=>p.id===id); if(target)focusPane(target); }} visible={visible && section !== "agents"} onStatus={onThreadStatus} onCopy={onThreadCopy} menuRequest={(pane as Pane & { assistantTaskId?: string }).assistantTaskId ? undefined : threadRequests[pane.id]} onMenuDone={(id) => setThreadRequests((all) => all[pane.id]?.id === id ? { ...all, [pane.id]: undefined } : all)} reveal={reveal && reveal.room === pane.id && reveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? reveal : undefined} onRevealed={onRevealed} citationReveal={citationReveal && citationReveal.room === pane.id && citationReveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? citationReveal : undefined} onCitationRevealed={onCitationRevealed} onOpenThreadCitation={(target) => openThreadCitation(workspace ? workspaceHost(workspace) : "local", pane.id, target)} onSeen={onThreadSeen} details={detailsHost} artifactsHost={artifactsHost} onOpenDesign={(path, originCwd) => {
                         const origin = designOrigin(pane, workspace);
                         openDesign(path, { ...origin, cwd: originCwd ?? origin.cwd });
                       }} onFork={(title, upto, at) => (pane as Pane & { assistantTaskId?: string }).assistantTaskId ? Promise.resolve("") : forkThread(pane, title, upto, at)} moveAsk={askFor(pane)} work={workFor(pane)} pane={pane} cwd={chatFolder(pane, workspace)} onFolder={cwd => setChatFolder(pane.id, cwd)} onWorktrees={() => setPanel(p => openTab({...p, open:true}, "worktrees", Date.now()))} workspaceName={workspace?.name ?? ""} agents={hostAgents} backend={paneBackend} profiles={profiles} copyRenames={copyRenames} onCopyRenamed={onCopyRenamed} disabledProviders={disabledProviders} newThread={settings.newThread} newBotAccess={settings.newBotAccess} confirmSteer={settings.confirmSteer} chipParts={settings.botChips} thinkingIndicator={settings.thinkingIndicator} workingPhrases={findRoom(chats.catalog, hostOfPane(pane).hostId, pane.id)?.workingPhrases} codeRunButtons={settings.codeRunButtons} replyNames={settings.replyNames} onOpenTerminal={(command) => openTerminalWith(pane.workspaceId, command)} landingTexture={effectiveLandingTexture(settings.landingTexture ?? DEFAULT_LANDING_TEXTURE, appearance)} onConfirmSteer={(confirmSteer) => setSettings((s) => ({ ...s, confirmSteer }))} onProfilesChange={saveAgents} focused={pane.id === focusedPane && visible && !picking && !settingsOpen} onActivity={onActivity} onSignal={onSignal} onApprovals={onApprovals} onServer={onServer} onPreview={(address, auto) => openPreview(address, pane.id, auto)} />} />
@@ -3951,7 +3920,7 @@ export function App() {
           {keeperOwner && keeperLane && <AssistantVoiceKeeper key={assistantIdentityKey(keeperOwner)} lane={keeperLane} backend={keeperBackend} settings={settings.voice} onSettings={voice=>setSettings(s=>({...s,voice}))}/>}
           {mainView.kind==='assistant' && selectedAssistant && <AssistantWorkspace onPopOut={window.apexDeck?.popout&&selectedAssistant.ref?popOutAssistant:undefined} detailsOpen={detailsOpen&&detailsTabActive} onToggleDetails={toggleAssistantDetails} onOpenBrowser={openAssistantBrowser} onStartCall={startAssistantCall} callControls={<span ref={setAssistantVoiceHost}/>} browser={<AssistantBrowser lane={selectedAssistant} presentation={assistantBrowser} onExpand={()=>setAssistantBrowser('expanded')} onReturnToChat={()=>{navigateAssistant('chat');setAssistantBrowser('popup');}} onClose={()=>setAssistantBrowser('closed')}/>} key={assistantIdentityKey(mainView.assistant)} delegatedTasks={selectedDelegatedTasks} backend={assistantBackend??undefined} lane={selectedAssistant} section={mainView.section} onNavigate={navigateAssistant} previousSection={mainView.previousSections?.at(-1)} onSubviewBack={()=>setMainView(before=>assistantNavigation({mainView:before},{kind:'back'}).mainView)}
             memoryProject={assistantNotebookProject} onOpenPlace={openAlfredPlace} onOpenThread={openAlfredThread}
-            projects={assistantBackend&&selectedAssistant.assistant ? <AssistantProjects compact managementOpen assignmentRequest={assignmentRequest?.assistantId===selectedAssistant.assistant.id && assignmentRequest?.hostId===selectedAssistant.assistant.hostId ? assignmentRequest.nonce : null} onAssignmentHandled={()=>setAssignmentRequest(null)} onDetailChange={()=>{}} detailBackLabel={workDetailOrigin==='chat'?'Chat':'Projects & access'} onDetailBack={()=>{if(workDetailOrigin==='chat')navigateAssistant('chat');}} focusTask={workFocus} onFocusHandled={()=>setWorkFocus(null)} lane={selectedAssistant} backend={assistantBackend} profiles={profiles.filter(profile=>!profile.media)}
+            projects={assistantBackend&&selectedAssistant.assistant ? <AssistantProjects compact managementOpen assignmentRequest={assignmentRequest?.assistantId===selectedAssistant.assistant.id && assignmentRequest?.hostId===selectedAssistant.assistant.hostId ? assignmentRequest.nonce : null} onAssignmentHandled={()=>setAssignmentRequest(null)} onDetailChange={()=>{}} lane={selectedAssistant} backend={assistantBackend} profiles={profiles.filter(profile=>!profile.media)}
               onEnsureCoordinator={async(project)=>{
                 const workspace=resolveAssistantProject(project,workspaces,authenticatedProjectHost,canonicalProjectForWorkspace);
                 if(!workspace)throw new Error('Reconnect the assigned project before delegating.');
@@ -3986,48 +3955,30 @@ export function App() {
               onKeepThread={(project,id)=>{const pane=viewPanes.find(p=>p.id===id&&p.workspaceId===project.workspaceId);if(pane)keepAssistantThread(pane);else toast('Reconnect this task conversation before keeping it.');}}
               onOpenThread={(project,id)=>{const workspace=resolveAssistantProject(project,workspaces,authenticatedProjectHost,canonicalProjectForWorkspace);const destination=workspace?assistantWorkerThreadDestination(workspace,id,viewPanes,new Set([...deleting,...poppedIds])):null;if(!destination?.pane){toast('Reconnect this project or return its worker thread to Deck to open it.');return;}focusPane(destination.pane);setMaximized(destination.maximized);}}
             />:undefined}
-            editor={assistantBackend ? <AssistantEditor onPopOut={window.apexDeck?.popout&&selectedAssistant.ref?popOutAssistant:undefined} onArchived={()=>setMainView({kind:'workspace'})} onOpenBrowser={openAssistantBrowser} machineName={selectedAssistant.hostName} voiceSettings={settings.voice} onVoiceSettings={voice=>setSettings(s=>({...s,voice}))} key={assistantIdentityKey(mainView.assistant)} onOpenMemory={()=>openAlfredPlace("memory")} onOpenPlace={openAlfredPlace} onOpenThread={openAlfredThread} backend={assistantBackend} profiles={profiles} disabledProviders={disabledProviders} lane={selectedAssistant} hostId={mainView.assistant.hostId} projects={workspaces.filter(workspace=>!workspace.hidden && workspaceHost(workspace)===assistantHost?.routeHostId).map(workspace=>{const canonical=canonicalProjectForWorkspace(workspace);return canonical?{...workspace,path:canonical.cwd}:workspace;}).filter(workspace=>Boolean(workspace.path?.trim()))} onCommitted={()=>{void assistants.refresh();}} onSaved={()=>{const owner=mainView.assistant;setMainView(before=>assistantSettingsSaved(before,owner));}}/> : <p role="status">Reconnect the assistant's machine to edit Settings.</p>}
-            chat={<ApexAgentAll onAlfredThread={openAlfredThread} onAlfredSettings={()=>openAlfredPlace("settings")} thinkingIndicator={settings.thinkingIndicator} onAdminTarget={openAdminTarget} delegatedTasks={selectedDelegatedTasks} decisionBackendForTask={task=>{ const row=delegatedDecisionRow(workspaceTaskRows,task,selectedAssistant.ref); if(!row) return null; try { const route=hostBackend(row.routeHostId); return workspaceTaskHostMatches(row,route.host?.connection.get().status) ? route : null; } catch { return null; } }} voiceBackend={assistantBackend??undefined} voiceSettings={settings.voice} onVoiceSettings={voice=>setSettings(s=>({...s,voice}))} voiceHeader={assistantVoiceHost} onVoiceFocus={()=>navigateAssistant('chat')} onOpenBrowser={openAssistantBrowser} onOpenProjectTask={key=>{const task=selectedDelegatedTasks.find(t=>projectTaskKey(t.owner.hostId,t.owner.workspaceId,t.id)===key);if(!task)return false;const lists=assistantWorkItems([], [task],assistantProjectName);const item=Object.values(lists).flat().find(i=>i.taskId===task.id);if(!item)return false;openWorkItem(item,'chat');return true;}} key={selectedAssistant.draftKey} focusTask={chatFocus} onFocusHandled={()=>setChatFocus(null)} landingTexture={effectiveLandingTexture(settings.landingTexture ?? DEFAULT_LANDING_TEXTURE, appearance)} draftKey={selectedAssistant.draftKey} assistantAvatar={<AssistantWorkspaceAvatar lane={selectedAssistant} backend={assistantBackend??undefined}/>} embedded personalLaneId={selectedAssistant.draftKey} onNavigatePanel={panel=>navigateAssistant(panel==='activity'?'chat':panel)} workspaces={scopedAssistantWorkspaces} monitors={scopedAssistantMonitors} serversByLane={serversByLane} serverStatusByLane={serverStatusByLane} onReply={replyToAssistant} onMutate={mutateAssistant} onReact={(id,message,emoji,enabled)=>id===selectedAssistant.draftKey?selectedAssistant.react(message,emoji,enabled):reactToAssistant(id,message,emoji,enabled)} saveAttachment={(id,name,bytes)=>id===selectedAssistant.draftKey?selectedAssistant.saveAttachment(name,bytes):saveAssistantAttachment(id,name,bytes)} pickAttachmentFolder={id=>id===selectedAssistant.draftKey?selectedAssistant.pickFolder():pickAssistantAttachmentFolder(id)} onSetUp={openApexAgentProject}  onClose={()=>setMainView({kind:'workspace'})}
+            editor={assistantBackend ? <>{transferButton(mainView.assistant)}<AssistantEditor onPopOut={window.apexDeck?.popout&&selectedAssistant.ref?popOutAssistant:undefined} onArchived={()=>setMainView({kind:'workspace'})} onOpenBrowser={openAssistantBrowser} machineName={selectedAssistant.hostName} voiceSettings={settings.voice} onVoiceSettings={voice=>setSettings(s=>({...s,voice}))} key={assistantIdentityKey(mainView.assistant)} onOpenMemory={()=>openAlfredPlace("memory")} onOpenPlace={openAlfredPlace} onOpenThread={openAlfredThread} backend={assistantBackend} profiles={profiles} disabledProviders={disabledProviders} lane={selectedAssistant} hostId={mainView.assistant.hostId} projects={workspaces.filter(workspace=>!workspace.hidden && workspaceHost(workspace)===assistantHost?.routeHostId).map(workspace=>{const canonical=canonicalProjectForWorkspace(workspace);return canonical?{...workspace,path:canonical.cwd}:workspace;}).filter(workspace=>Boolean(workspace.path?.trim()))} onCommitted={()=>{void assistants.refresh();}} onSaved={()=>{const owner=mainView.assistant;setMainView(before=>assistantSettingsSaved(before,owner));}}/></> : <p role="status">Reconnect the assistant's machine to edit Settings.</p>}
+            chat={<ApexAgentAll onAlfredThread={openAlfredThread} onAlfredSettings={()=>openAlfredPlace("settings")} thinkingIndicator={settings.thinkingIndicator} delegatedTasks={selectedDelegatedTasks} decisionBackendForTask={task=>{ const row=delegatedDecisionRow(workspaceTaskRows,task,selectedAssistant.ref); if(!row) return null; try { const route=hostBackend(row.routeHostId); return workspaceTaskHostMatches(row,route.host?.connection.get().status) ? route : null; } catch { return null; } }} voiceBackend={assistantBackend??undefined} voiceSettings={settings.voice} onVoiceSettings={voice=>setSettings(s=>({...s,voice}))} voiceHeader={assistantVoiceHost} onVoiceFocus={()=>navigateAssistant('chat')} onOpenBrowser={openAssistantBrowser} key={selectedAssistant.draftKey} landingTexture={effectiveLandingTexture(settings.landingTexture ?? DEFAULT_LANDING_TEXTURE, appearance)} draftKey={selectedAssistant.draftKey} assistantAvatar={<AssistantWorkspaceAvatar lane={selectedAssistant} backend={assistantBackend??undefined}/>} embedded personalLaneId={selectedAssistant.draftKey} onNavigatePanel={panel=>navigateAssistant(panel==='activity'?'chat':panel)} workspaces={scopedAssistantWorkspaces} monitors={scopedAssistantMonitors} serversByLane={serversByLane} serverStatusByLane={serverStatusByLane} onReply={replyToAssistant} onMutate={mutateAssistant} onReact={(id,message,emoji,enabled)=>id===selectedAssistant.draftKey?selectedAssistant.react(message,emoji,enabled):reactToAssistant(id,message,emoji,enabled)} saveAttachment={(id,name,bytes)=>id===selectedAssistant.draftKey?selectedAssistant.saveAttachment(name,bytes):saveAssistantAttachment(id,name,bytes)} pickAttachmentFolder={id=>id===selectedAssistant.draftKey?selectedAssistant.pickFolder():pickAssistantAttachmentFolder(id)} onSetUp={openApexAgentProject}  onClose={()=>setMainView({kind:'workspace'})}
             offlineWorkspaceIds={workspaces.filter((workspace) => offlineHost(workspaceHost(workspace))).map((workspace) => workspace.id)} onOpenEvidence={openAssistantEvidence}  overviewEntries={[]} personal={selectedAssistant}
-            taskContext={assistantTaskContext && scopedAssistantMonitors.some((monitor) => overviewOwnerKey(overviewOwner(monitor)) === overviewOwnerKey(assistantTaskContext.owner)) ? assistantTaskContext : null} onClearTaskContext={() => setAssistantTaskContext(null)}
-            tasks={[...handoffBatches.map((batch) => ({ ...batch, visibleChildren: visibleHandoffChildren(batch, scopedAssistantMonitors) })).filter((batch) => batch.visibleChildren.length > 0).map((batch) => <article className="assistant-chat-message assistant" key={batch.id}>
-              <small>Task plan · {batch.children.length} assignment{batch.children.length === 1 ? '' : 's'}</small><p>{batch.visibleChildren.length === batch.children.length ? batch.originalRequest : 'Saved proposals for available projects. Changed project assignments need a new plan.'}</p>
-              {batch.visibleChildren.map((child) => <div key={child.payload.requestId}><strong>{child.project} · {child.payload.destination.workers.map(id => profiles.find(profile => profile.id === id)?.display_name ?? id).join(', ')}</strong><p>{child.payload.brief}</p><small>{child.status === 'proposed' ? 'Prepared · task progress and review below' : child.status} · {child.payload.mode === 'isolated' ? 'Separate worktree' : 'Read only'}</small>{child.error && <p role="status">{child.error}</p>}</div>)}
-              {batch.visibleChildren.some((child) => child.status !== 'proposed' && child.status !== 'failed') && <button type="button" disabled={handoffWorking.includes(batch.id)} onClick={() => void prepareHandoffBatch(batch.id)}>Retry saved proposals</button>}
-            </article>), ...scopedAssistantMonitors.map((monitor) => {
-              if (offlineHost(monitor.hostId)) return <article className="assistant-chat-message assistant" key={monitor.workspaceId}><small>{workspaces.find((workspace) => workspace.id === monitor.workspaceId)?.name} · Offline</small><p>Reconnect this machine to load and respond to delegated work.</p></article>;
-              let route: Backend; try { route = hostBackend(monitor.hostId); } catch { return null; }
-              const requestOwner = overviewOwner(monitor);
-              const saved = loadPendingRequest(localStorage, requestOwner);
-              const pending = saved && !assistantSending.current.has(saved.requestId) ? saved : null;
-              const requestVersion = monitorOwnerVersion(monitor.workspaceId);
-              const requestRecovery = {
-                pending,
-                retry: async () => {
-                  if (!pending) return;
-                  if (monitorOwnerVersion(monitor.workspaceId) !== requestVersion || hostBackend(monitor.hostId) !== route) throw new Error('The project connection changed. Reopen the assistant before retrying.');
-                  await replyToAssistant(monitor.workspaceId, pending.text, pending);
-                },
-                discard: () => {
-                  const workspace = latest.current.workspaces.find((item) => item.id === monitor.workspaceId && !item.hidden);
-                  if (!workspace || workspace.path !== monitor.cwd || workspaceHost(workspace) !== monitor.hostId || monitorOwnerVersion(monitor.workspaceId) !== requestVersion || hostBackend(monitor.hostId) !== route) return;
-                  if (pending && loadPendingRequest(localStorage, requestOwner)?.requestId === pending.requestId) {
-                    clearPendingRequest(localStorage, requestOwner);
-                    refreshAssistantRequests((version) => version + 1);
-                  }
-                },
-              };
-              return <ApexAgentTasks key={JSON.stringify([monitor.workspaceId, monitor.hostId, monitor.cwd, monitor.conversationId, monitorOwnerVersion(monitor.workspaceId)])} backend={route} assistantIdentity={{ref:mainView.assistant,name:selectedAssistant.name,avatar:<AssistantWorkspaceAvatar lane={selectedAssistant} backend={assistantBackend??undefined}/>}} requestRecovery={requestRecovery} projectName={workspaces.find((workspace) => workspace.id === monitor.workspaceId)?.name} owner={overviewOwner(monitor)} panes={viewPanes} profiles={profiles} view="conversation" clearedAt={apexAgentClearedAt} onSelectTask={(task, send) => setAssistantTaskContext({ id: task.id, project: workspaces.find((workspace) => workspace.id === monitor.workspaceId)?.name ?? 'Project', label: task.originalRequest, owner: task.owner, send })} onTaskClosed={(id) => setAssistantTaskContext((current) => current?.id === id ? null : current)} onOpenThread={(id) => { const pane = viewPanes.find((item) => item.id === id && item.workspaceId === monitor.workspaceId); if (pane) focusPane(pane); }} onMonitorUpdate={guardedMonitorChange({ workspaceId: monitor.workspaceId, hostId: monitor.hostId, cwd: monitor.cwd, version: monitorOwnerVersion(monitor.workspaceId) }).bind(null, monitor.workspaceId, monitor.hostId)} />;
-            })]}
             />} />}
           {mainView.kind==='assistant' && !selectedAssistant && (sameAssistant(mainView.assistant, assistants.shared?.ref)
             ? <UnavailableAlfred collection={assistants} onOpen={openAssistant} onClose={() => setMainView({kind:'workspace'})} />
-            : <div className="picker"><p role="status">This assistant is unavailable. Refresh or reconnect its machine.</p><button onClick={()=>setMainView({kind:'workspace'})}>Back to Workspaces</button></div>)}
+            : <div className="picker">{transferButton(mainView.assistant)}<p role="status">This assistant is unavailable. Refresh or reconnect its machine.</p><button onClick={()=>setMainView({kind:'workspace'})}>Back to Workspaces</button></div>)}
+          {transfer && <TransferDialog hosts={hostList} backend={hostBackend} expected={transfer === "all" ? undefined : transfer}
+            refresh={assistants.refresh} onClose={() => setTransfer(null)} onOpen={ref => {openAssistant(ref);setTransfer(null);}}/>}
           {creatingAssistant && <AssistantCreationDialog onClose={()=>setCreatingAssistant(false)}>{(()=>{
-            const machinePicker=<label className="assistant-setting-row"><span>Machine</span><select aria-label="Assistant machine" value={creationHost} onChange={e=>setCreationHost(e.target.value)}>{assistants.hosts.map(host=><option key={host.routeHostId} value={host.routeHostId} disabled={!host.hostId||host.state==='offline'}>{host.name}</option>)}</select></label>;
-            const host=assistants.hosts.find(host=>host.routeHostId===creationHost);
-            return host?.hostId ? <AssistantEditor key={host.hostId} backend={hostBackend(host.routeHostId)} profiles={profiles} disabledProviders={disabledProviders} hostId={host.hostId} projects={[]} machineName={host.name} machinePicker={machinePicker} onCreate={async input=>{const {request,brief}=splitFirstBrief(input);const ref=await assistants.create(host.routeHostId,request);if(brief)prefillAssistantComposer(assistantIdentityKey(ref),brief);return ref;}} onSaved={ref=>{if(ref)openAssistant(ref);}}/> : <>{machinePicker}<p role="status">Connect a machine with assistant workspace support to create a teammate.</p></>;
-          })()}<details className="assistant-archived-list"><summary>Archived assistants ({assistants.archivedAssistants.length})</summary><p className="muted">Restore keeps the same history and projects. Restored assistants stay paused.</p>{assistants.archivedAssistants.map(item=><div className="assistant-archived-row" key={assistantIdentityKey(item.ref)}><span><strong>{item.name}</strong><small>{item.hostName}{item.offline?' · Offline':''}</small></span><button type="button" disabled={item.offline||restoringAssistant!==null} onClick={()=>{setRestoringAssistant(assistantIdentityKey(item.ref));void assistants.restoreAssistant(item.ref,item.revision).then(()=>toast('Assistant restored and paused. Open it from Your team.')).catch(error=>toast(String(error))).finally(()=>setRestoringAssistant(null));}}>Restore</button></div>)}{!assistants.archivedAssistants.length&&<p className="muted">No archived assistants.</p>}</details></AssistantCreationDialog>}
+            const machines = assistants.hosts.map(host => ({
+              ...host, setupProblem: host.hostId && (host.state === "ready" || host.state === "empty")
+                ? assistants.creationProblem(host.routeHostId, host.hostId)
+                : host.problem || "Connect this machine first.",
+            }));
+            const machinePicker = <label className="assistant-setting-row"><span>Machine</span>
+              <select aria-label="Assistant machine" value={creationHost} onChange={e=>setCreationHost(e.target.value)}>
+                {machines.map(machine=><option key={machine.routeHostId} value={machine.routeHostId} disabled={!!machine.setupProblem}>
+                  {machine.name}{machine.setupProblem && ` — ${machine.setupProblem}`}
+                </option>)}
+              </select></label>;
+            const host = machines.find(machine=>machine.routeHostId===creationHost);
+            return host?.hostId && !host.setupProblem ? <AssistantEditor key={host.hostId} backend={hostBackend(host.routeHostId)} profiles={profiles} disabledProviders={disabledProviders} hostId={host.hostId} projects={[]} machineName={host.name} machinePicker={machinePicker} onCreate={async input=>{const {request,brief}=splitFirstBrief(input);const ref=await assistants.create(host.routeHostId,request,host.hostId);if(brief)prefillAssistantComposer(assistantIdentityKey(ref),brief);return ref;}} onSaved={ref=>{if(ref)openAssistant(ref);}}/> : <>{machinePicker}<p role="status">{host?.setupProblem || "Connect a machine with assistant workspace support to create a teammate."}</p></>;
+          })()}{transferButton("all")}<details className="assistant-archived-list"><summary>Archived assistants ({assistants.archivedAssistants.length})</summary><p className="muted">Restore keeps the same history and projects. Restored assistants stay paused.</p>{assistants.archivedAssistants.map(item=><div className="assistant-archived-row" key={assistantIdentityKey(item.ref)}><span><strong>{item.name}</strong><small>{item.hostName}{item.offline?' · Offline':''}</small></span>{item.transferLocked ? <span>Read-only transfer copy</span> : <button type="button" disabled={item.offline||restoringAssistant!==null} onClick={()=>{setRestoringAssistant(assistantIdentityKey(item.ref));void assistants.restoreAssistant(item.ref,item.revision).then(()=>toast('Assistant restored and paused. Open it from Your team.')).catch(error=>toast(String(error))).finally(()=>setRestoringAssistant(null));}}>Restore</button>}</div>)}{!assistants.archivedAssistants.length&&<p className="muted">No archived assistants.</p>}</details></AssistantCreationDialog>}
         {apexAgentWorkspace && typeof apexAgentWorkspace!=='string' && !apexWorkspace && <aside className="assistant-source-view"><p role="alert">This exact project is unavailable. Reconnect its machine or restore its assigned folder.</p><button onClick={closeApexAgentAndReturnFocus}>Back</button></aside>}
         {apexWorkspace && <aside className="assistant-source-view" aria-label={`${assistantDisplayName(selectedAssistant?.name)} for ${apexWorkspace.name}`}>
           {apexAgentBackend
@@ -4067,7 +4018,7 @@ export function App() {
             style={overlayDetails ? { right: `calc(min(${detailsWidth}px, 100% - 2 * var(--deck-gap, 0px)) + var(--deck-gap, 0px))` } : undefined}
           />}
           <aside id="thread-details" tabIndex={-1} ref={asideRef} role={overlayDetails ? "dialog" : undefined} className={`thread-details ${overlayDetails ? "overlay" : "docked"}${sidePanelFull ? " full" : ""}${planStacked ? " plan-stacked" : ""}`} style={sidePanelFull ? undefined : planStacked ? { width: `calc(${availableWidth}px - 2 * var(--deck-gap, 0px))` } : { width: overlayDetails ? `min(${detailsWidth}px, 100% - 2 * var(--deck-gap, 0px))` : detailsWidth }} aria-label="Side panel">
-            <RightPanel state={reviewProject ? { ...panel, open: false } : panel} onChange={changePanel} onClose={closeDetails} onFull={setSidePanelFull} onOpenTool={(kind) => {
+            <RightPanel inAssistant={mainView.kind === "assistant"} state={reviewProject ? { ...panel, open: false } : panel} onChange={changePanel} onClose={closeDetails} onFull={setSidePanelFull} onOpenTool={(kind) => {
               if (kind !== "design") { setPanel((p) => openTab(p, kind, Date.now())); return; }
               // Add tool on a detached design reopens that design, so it keeps the detached
               // tab's own worktree and host instead of pinning to whichever room has focus.
@@ -4142,7 +4093,7 @@ export function App() {
               goal: (_tab, visible) => runnerTab("goal", setGoalSlot, visible),
               loop: (_tab, visible) => runnerTab("loop", setLoopSlot, visible),
               details: (_tab, visible) => mainView.kind === "assistant" && selectedAssistant
-                ? <AssistantDetails lane={selectedAssistant} backend={assistantBackend??undefined} profiles={profiles} tasks={selectedDelegatedTasks} outputs={assistantOutputsState.outputs} outputsLoading={assistantOutputsState.loading} outputsProblem={assistantOutputsState.problem} onOpenFile={(path, cwd) => { void assistantBackend?.openTarget(path, cwd, false); }} onClose={closeDetails} onNavigate={navigateAssistant} onOpenBrowser={openAssistantBrowser} onOpenBrowserTab={openAssistantBrowserTab} onRefresh={() => void assistants.refresh()} onStartCall={startAssistantCall} onGoToChat={() => { if (overlayDetails) closeDetails(); }} />
+                ? <AssistantDetails lane={selectedAssistant} backend={assistantBackend??undefined} profiles={profiles} outputs={assistantOutputsState.outputs} outputsLoading={assistantOutputsState.loading} outputsProblem={assistantOutputsState.problem} onOpenFile={(path, cwd) => { void assistantBackend?.openTarget(path, cwd, false); }} onClose={closeDetails} onNavigate={navigateAssistant} onOpenBrowser={openAssistantBrowser} onOpenBrowserTab={openAssistantBrowserTab} onStartCall={startAssistantCall} />
                 : detailsTarget
                 ? <div ref={setDetailsSlot} tabIndex={-1} className="right-details-slot" hidden={!visible} />
                 : <p className="muted right-panel-empty">Open a thread to see its details.</p>,

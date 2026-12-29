@@ -45,10 +45,20 @@
 	<string>Scan the pairing code shown on your computer.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>Saves pictures and videos you choose from the Library to Photos.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Talk to your assistant in a voice call.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Your words are turned into text on this iPhone so you can talk to your assistant.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Add the event you approve and check that Calendar saved it.</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>Add the reminder you approve and check that Reminders saved it.</string>
+	<key>NSAlarmKitUsageDescription</key>
+	<string>Schedule the alarm you approve on this iPhone.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>$(APP_DISPLAY_NAME) connects to your Mac and servers on this network.</string>
 	<key>UIApplicationSceneManifest</key>

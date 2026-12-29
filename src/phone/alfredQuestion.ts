@@ -1,6 +1,6 @@
 import type { AssistantRef } from "../assistantIdentity";
 import type { AssistantTask } from "../assistantTaskModel";
-import type { FormView, ThreadAsks } from "../questions";
+import type { Question, RoomState } from "../types";
 
 export type AlfredQuestionTarget = {
   taskId: string;
@@ -33,11 +33,16 @@ export function sameNotificationChoice(current: AlfredQuestionLink | null, next:
 
 type ChoiceResult = { kind: "answer"; answers: string[][] } | { kind: "changed" } | { kind: "resolved" };
 
-export function notificationDecision(snapshot: import("../types").RoomState, target: AlfredQuestionLink): ChoiceResult {
+function linkedAsk(snapshot: RoomState, target: AlfredQuestionLink) {
   if (snapshot.runId !== target.runId || snapshot.assistantTaskId !== target.taskId
     || snapshot.assistantOwner?.hostId !== target.assistant.hostId
-    || snapshot.assistantOwner.assistantId !== target.assistant.assistantId) return { kind: "resolved" };
-  const ask = snapshot.questions?.find(question => question.request === target.request);
+    || snapshot.assistantOwner.assistantId !== target.assistant.assistantId) return;
+  const [ask, duplicate] = snapshot.questions?.filter(row => row.request === target.request) ?? [];
+  if (!duplicate) return ask;
+}
+
+export function notificationDecision(snapshot: RoomState, target: AlfredQuestionLink): ChoiceResult {
+  const ask = linkedAsk(snapshot, target);
   if (!ask) return { kind: "resolved" };
   const choice = target.choice;
   if (!choice || ask.questions.length !== 1 || ask.questions[0].multi_select) return { kind: "changed" };
@@ -65,13 +70,6 @@ export function taskQuestionLinks(task: AssistantTask): AlfredQuestionTarget[] {
   });
 }
 
-export function linkedQuestionForm(asks: ThreadAsks | undefined, liveRunId: string | undefined, link: AlfredQuestionTarget): FormView {
-  if (liveRunId !== link.runId || !asks) return { kind: "none" };
-  const position = asks.questions.findIndex(ask => ask.request === link.request);
-  const ask = asks.questions[position];
-  return ask ? { kind: "question", ask, position: position + 1, of: asks.questions.length } : { kind: "none" };
-}
-
 export function missingQuestionThread(message: string, roomId: string): boolean {
   return message === `no group chat with id ${roomId}`
     || message === "This thread was permanently deleted. Create a new thread instead."
@@ -79,3 +77,25 @@ export function missingQuestionThread(message: string, roomId: string): boolean 
 }
 
 export const missingThreadNotice = "This thread is no longer available.";
+
+export function workerPrompt(snapshot: RoomState, target: AlfredQuestionLink) {
+  const ask = linkedAsk(snapshot, target);
+  if (!ask?.id || !ask.questions.length) return null;
+  const name = snapshot.snapshot.participants.find(person => person.id === ask.id)?.display_name || ask.id;
+  const key = JSON.stringify([ask.id, name, ask.request, ask.questions]);
+  return { id: ask.id, name, key, questions: ask.questions };
+}
+
+export function workerAnswers(questions: Question[], drafts: string[]): string[][] | undefined {
+  if (!questions.length || questions.length !== drafts.length) return;
+  const answers = questions.map((question, index) => {
+    const draft = drafts[index].trim();
+    const lines = question.multi_select ? draft.split("\n") : [draft];
+    const choices = lines.map(line => line.trim()).filter(Boolean).map(line => {
+      const matches = question.options.filter(option => option.label.toLowerCase() === line.toLowerCase());
+      return matches.length === 1 ? matches[0].label : line;
+    });
+    return [...new Set(choices)];
+  });
+  if (answers.every(picks => picks.length)) return answers;
+}

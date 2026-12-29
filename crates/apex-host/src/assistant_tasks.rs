@@ -4,6 +4,7 @@
 //! small, serialized updates and cannot be overwritten by a stale UI session.
 
 mod conversation_progress;
+mod personal_links;
 pub use conversation_progress::{TaskConversationProgress, TaskConversationEvent};
 
 use crate::authority_file::VersionedDocument;
@@ -31,6 +32,17 @@ pub struct TaskDestination {
     pub new_thread: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_thread_title: Option<String>,
+}
+
+impl TaskDestination {
+    pub(crate) fn validate_thread_title(&self) -> Result<(), String> {
+        let Some(title) = self.new_thread_title.as_deref() else { return Ok(()) };
+        if !self.new_thread { return Err("A saved destination cannot have a new-thread title.".into()); }
+        if title.trim().is_empty() || title.len() > 200 || title.chars().any(char::is_control) {
+            return Err("Give the new thread a short, single-line title.".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +144,8 @@ pub fn budget_pause_text(result_data: Option<&serde_json::Value>, usage: Option<
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskAttempt {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipients: Vec<AttemptRecipient>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
     pub number: u64,
@@ -141,6 +155,42 @@ pub struct TaskAttempt {
     pub finished_at_ms: Option<u64>,
     pub review_revision: Option<u64>,
     pub usage: Option<TaskUsage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttemptRecipient {
+    pub id: String,
+    pub name: String,
+}
+
+impl From<&apex_core::ParticipantConfig> for AttemptRecipient {
+    fn from(profile: &apex_core::ParticipantConfig) -> Self {
+        Self { id: profile.id.to_string(), name: profile.display_name.clone() }
+    }
+}
+
+impl TaskAttempt {
+    pub(crate) fn recipients(&self, job: &AssistantTask) -> std::borrow::Cow<'_, [AttemptRecipient]> {
+        if self.recipients.is_empty() {
+            std::borrow::Cow::Owned(job.original_recipients())
+        } else {
+            std::borrow::Cow::Borrowed(&self.recipients)
+        }
+    }
+}
+
+impl AssistantTask {
+    fn original_recipients(&self) -> Vec<AttemptRecipient> {
+        let profiles = self.result_data.as_ref().and_then(|data| data["workerProfiles"].as_array());
+        self.workers.iter().map(|id| {
+            let name = profiles.and_then(|all| all.iter().find(|p| p["id"].as_str() == Some(id)))
+                .and_then(|profile| profile["display_name"].as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(id);
+            AttemptRecipient { id: id.clone(), name: name.to_owned() }
+        }).collect()
+    }
 }
 
 /// Optional only for legacy records. New personal delegations bind immutable owners.
@@ -236,6 +286,14 @@ pub struct AssistantTask {
     pub legacy: Option<crate::legacy_import::LegacyMarker>,
 }
 
+impl AssistantTask {
+    pub(crate) fn new_thread_title(&self) -> Option<String> {
+        let destination = self.destination.as_ref()?;
+        destination.validate_thread_title().ok()?;
+        Some(destination.new_thread_title.as_deref()?.trim().to_owned())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskOrigin {
@@ -256,6 +314,23 @@ pub struct ExecutionEntry {
 impl ExecutionEntry {
     pub fn is_tombstoned(&self) -> bool {
         self.tombstoned_at_ms.is_some()
+    }
+
+    pub(crate) fn matches_task(&self, task: &AssistantTask, thread: &str) -> bool {
+        !self.is_tombstoned() && self.thread_id == thread
+            && self.task_id == task.id && self.mode == task.mode
+            && task.execution_thread_id.as_deref() == Some(thread)
+            && self.workspace_id == task.workspace_id && self.workspace_id == task.owner.workspace_id
+    }
+
+    pub(crate) fn matches_room(&self, task: &AssistantTask, thread: &str, cwd: Option<&str>) -> bool {
+        let Some(cwd) = cwd else { return false };
+        let path = task.result_data.as_ref().and_then(|data| data["executionPath"].as_str());
+        self.matches_task(task, thread) && task.legacy.is_none() && Path::new(&task.owner.cwd).is_absolute()
+            && match self.mode {
+                TaskMode::Isolated => path == Some(cwd) && cwd != task.owner.cwd && Path::new(cwd).is_absolute(),
+                TaskMode::ReadOnly | TaskMode::InPlace => cwd == task.owner.cwd && path.is_none_or(|p| p == cwd),
+            }
     }
 }
 
@@ -407,6 +482,29 @@ impl AssistantTasks {
         jobs
     }
 
+    /// True when an active delegated task for `assistant` is waiting on an
+    /// approval, clarification, or answer (`NeedsYou`, `Proposed`, or
+    /// `NeedsClarification`). Completed (`ReadyForReview`), failed, and
+    /// interrupted jobs appear on Home for review, but they do not have an
+    /// open chat question that a plain "yes" could mistakenly answer.
+    pub(crate) fn has_pending_decision(&self, assistant: &crate::personal::PersonalAssistant) -> bool {
+        let document = self.inner.document.lock().unwrap();
+        document.tasks.values().any(|t| {
+            !is_deleted(t)
+                && t.result_data.as_ref().is_none_or(|data| data["archivedAtMs"].is_null())
+                && t.lineage.as_ref().is_some_and(|l| {
+                    l.assistant.assistant_id == assistant.id && l.assistant.host_id == assistant.host_id
+                })
+                && t.announcement_gate
+                    .as_ref()
+                    .is_none_or(|gate| gate.released_at_ms.is_some())
+                && matches!(
+                    t.status,
+                    TaskStatus::NeedsYou | TaskStatus::Proposed | TaskStatus::NeedsClarification
+                )
+        })
+    }
+
     pub fn list(&self, workspace_id: Option<&str>) -> Result<Vec<AssistantTask>, TaskError> {
         let document = self.inner.document.lock().unwrap();
         Ok(document
@@ -445,14 +543,18 @@ impl AssistantTasks {
         let result=task.clone();save_mutation(&self.inner,&mut document,before)?;Ok(result)
     }
 
-    /// Delete is a presentation lifecycle after cancellation has settled. Restore never
+    /// Delete is a presentation lifecycle after work has settled. Restore never
     /// changes status, grants, approved scope or the execution registry.
     pub(crate) fn lifecycle(&self, id: &str, revision: u64, owner: &TaskOwner, restore: bool) -> Result<AssistantTask, TaskError> {
         let mut document = self.inner.document.lock().unwrap();
         let before = document.clone();
         let task = document.tasks.get_mut(id).ok_or_else(|| TaskError::new(TaskErrorKind::NotFound, "Task not found."))?;
         if &task.owner != owner || task.revision != revision { return Err(TaskError::new(TaskErrorKind::StaleRevision, "Task ownership or revision is stale.")); }
-        if !matches!(task.status, TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Interrupted) { return Err(TaskError::new(TaskErrorKind::InvalidTransition, "Cancel this task before deleting it.")); }
+        if !matches!(task.status, TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Interrupted)
+            && !settled_read_only_review(task)
+        {
+            return Err(TaskError::new(TaskErrorKind::InvalidTransition, "Cancel this task before deleting it."));
+        }
         let data = task.result_data.get_or_insert_with(|| serde_json::json!({}));
         if restore {
             if data["deletedAtMs"].is_null() { return Err(TaskError::new(TaskErrorKind::InvalidTransition, "This task is not deleted.")); }
@@ -467,13 +569,25 @@ impl AssistantTasks {
     pub(crate) fn purge_deleted(&self, assistant: &crate::personal_workspace::AssistantRef, expected: &[String]) -> Result<(), TaskError> {
         let mut document = self.inner.document.lock().unwrap();
         let before = document.clone();
-        let ids: std::collections::BTreeSet<_> = document.tasks.values().filter(|task| task.lineage.as_ref().is_some_and(|lineage| &lineage.assistant == assistant) && task.result_data.as_ref().is_some_and(|data| data["deletedAtMs"].is_number())).map(|task|task.id.clone()).collect();
+        let ids: std::collections::BTreeSet<_> = document.tasks.values()
+            .filter(|task| is_deleted(task) && task.lineage.as_ref().is_some_and(|lineage| &lineage.assistant == assistant))
+            .map(|task| task.id.clone()).collect();
         if ids != expected.iter().cloned().collect() || ids.len() != expected.len() { return Err(TaskError::new(TaskErrorKind::StaleRevision, "Deleted tasks changed. Review the new exact count before emptying.")); }
         for id in &ids {
             let task = &document.tasks[id];
-            ensure_purge_settled(task)?;
+            if settled_read_only_review(task) {
+                if !owned_by_assistant(task, &assistant.assistant_id, &assistant.host_id) {
+                    return Err(TaskError::new(TaskErrorKind::NotOwner, "Task belongs to a different assistant or machine."));
+                }
+            } else {
+                ensure_purge_settled(task)?;
+            }
         }
-        for id in &ids { if let Some(lineage)=document.tasks.get(id).and_then(|task|task.lineage.clone()) {document.purged_tasks.insert(id.clone(),lineage);} document.tasks.remove(id); }
+        for id in &ids {
+            let task = document.tasks.remove(id).unwrap();
+            document.purged_task_owners.insert(id.clone(), task.owner);
+            if let Some(lineage) = task.lineage { document.purged_tasks.insert(id.clone(), lineage); }
+        }
         for entry in document.executions.values_mut().filter(|entry| ids.contains(&entry.task_id)) { entry.tombstoned_at_ms.get_or_insert(now_ms()); }
         save_mutation(&self.inner, &mut document, before)
     }
@@ -506,10 +620,6 @@ impl AssistantTasks {
             entry.tombstoned_at_ms.get_or_insert(now_ms());
         }
         save_mutation(&self.inner, &mut document, before)
-    }
-
-    pub(crate) fn purged_for_assistant(&self, assistant: &crate::personal_workspace::AssistantRef) -> Vec<String> {
-        self.inner.document.lock().unwrap().purged_tasks.iter().filter(|(_,lineage)|&lineage.assistant==assistant).map(|(id,_)|id.clone()).collect()
     }
 
     /// Keep the source revision stable until a notebook snapshot/receipt is durable.
@@ -839,7 +949,7 @@ impl AssistantTasks {
         expected_revision: u64,
         owner: &TaskOwner,
     ) -> Result<(AssistantTask, String), TaskError> {
-        self.claim_attempt(task_id, expected_revision, owner, false, |_| {})
+        self.claim_attempt(task_id, expected_revision, owner, false, Vec::new(), |_| {})
     }
 
     /// `begin_attempt`, with what that attempt starts from saved in the same
@@ -852,6 +962,7 @@ impl AssistantTasks {
         expected_revision: u64,
         owner: &TaskOwner,
         reopen: bool,
+        recipients: Vec<AttemptRecipient>,
         start: impl FnOnce(&mut serde_json::Value),
     ) -> Result<(AssistantTask, String), TaskError> {
         let mut document = self.inner.document.lock().unwrap();
@@ -862,7 +973,7 @@ impl AssistantTasks {
         } else {
             Ok(expected_revision)
         };
-        let claimed = match reopened.and_then(|revision| begin_in(&mut document, task_id, revision, owner, start)) {
+        let claimed = match reopened.and_then(|revision| begin_in(&mut document, task_id, revision, owner, recipients, start)) {
             Ok(claimed) => claimed,
             Err(error) => {
                 *document = before;
@@ -1396,6 +1507,47 @@ impl AssistantTasks {
         save_mutation(&self.inner,&mut document,before)?;Ok(count)
     }
 
+    /// Cancel one specific unstarted, unannounced task when its source reply
+    /// settles without publishing an announcement for it. Keeps the gate closed
+    /// and never touches a task that was already announced or started.
+    pub(crate) fn cancel_unannounced_delegation(
+        &self,
+        task_id: &str,
+        expected: &AnnouncementGate,
+        reason: &str,
+    ) -> Result<bool, TaskError> {
+        let mut document = self.inner.document.lock().unwrap();
+        let before = document.clone();
+        let Some(task) = document.tasks.get_mut(task_id) else {
+            return Ok(false);
+        };
+        let Some(gate) = task.announcement_gate.as_ref() else {
+            return Ok(false);
+        };
+        if !same_announcement_source(gate, expected) || gate.released_at_ms.is_some() {
+            return Ok(false);
+        }
+        if !task.attempts.is_empty()
+            || matches!(
+                task.status,
+                TaskStatus::Cancelled
+                    | TaskStatus::Done
+                    | TaskStatus::Failed
+                    | TaskStatus::Interrupted
+            )
+        {
+            return Ok(false);
+        }
+        task.status = TaskStatus::Cancelled;
+        task.control.desired_state = DesiredState::Cancelled;
+        task.control.control_revision += 1;
+        task.revision += 1;
+        task.updated_at_ms = now_ms();
+        task.result = Some(format!("Delegation cancelled before launch: {reason}"));
+        save_mutation(&self.inner, &mut document, before)?;
+        Ok(true)
+    }
+
 
 
     pub fn execution(&self, thread_id: &str) -> Result<Option<ExecutionEntry>, TaskError> {
@@ -1407,6 +1559,13 @@ impl AssistantTasks {
             .executions
             .get(thread_id)
             .cloned())
+    }
+
+    pub(crate) fn for_execution_room<T>(&self, thread: &str, cwd: Option<&str>, select: impl FnOnce(&AssistantTask) -> T) -> Option<T> {
+        let document = self.inner.document.lock().unwrap();
+        let entry = document.executions.get(thread)?;
+        let task = document.tasks.get(&entry.task_id)?;
+        entry.matches_room(task, thread, cwd).then(|| select(task))
     }
 
     pub fn list_executions(&self, workspace_id: Option<&str>) -> Vec<ExecutionEntry> {
@@ -1573,6 +1732,49 @@ pub(crate) const DELETED_TASK: &str = "Restore this deleted task before acting."
 
 pub(crate) fn is_deleted(task: &AssistantTask) -> bool {
     task.result_data.as_ref().is_some_and(|data| data["deletedAtMs"].is_number())
+}
+
+pub(crate) fn can_stop(task: &AssistantTask) -> bool {
+    !is_deleted(task)
+        && matches!(task.status, TaskStatus::Proposed | TaskStatus::Queued | TaskStatus::Running | TaskStatus::NeedsYou)
+        && task.control.desired_state != DesiredState::Cancelled
+}
+
+pub(crate) fn settled_read_only_review(task: &AssistantTask) -> bool {
+    task.status == TaskStatus::ReadyForReview
+        && task.mode == TaskMode::ReadOnly
+        && task.legacy.is_none()
+        && !task.linked_project_request()
+        && task.control.desired_state == DesiredState::Running
+        && task.announcement_gate.as_ref().is_none_or(|gate| gate.released_at_ms.is_some())
+        && task.attempts.last().is_some_and(|attempt| {
+            attempt.status == TaskStatus::ReadyForReview
+                && attempt.review_revision.is_some_and(|rev| rev > 0 && rev <= task.revision)
+        })
+        && task.attempts.iter().all(|attempt| attempt.finished_at_ms.is_some())
+        && task.result_data.as_ref().is_some_and(|data| {
+            data.is_object()
+                && (data["leaseHeld"].is_null() || data["leaseHeld"] == false)
+                && data["integrationPlan"].is_null()
+                && data["applyJournal"].is_null()
+                && ["pendingApprovals", "pendingQuestions"].iter().all(|&key| {
+                    data[key].is_null() || data[key].as_array().is_some_and(Vec::is_empty)
+                })
+        })
+}
+
+pub(crate) fn can_remove(task: &AssistantTask, active: bool) -> bool {
+    !active && !is_deleted(task) && (settled_read_only_review(task) || ensure_purge_settled(task).is_ok())
+}
+
+pub(crate) fn owned_by_assistant(task: &AssistantTask, assistant_id: &str, host_id: &str) -> bool {
+    task.legacy.is_none()
+        && task.workspace_id == task.owner.workspace_id
+        && (task.owner.host_id == "local" || task.owner.host_id == host_id)
+        && task.lineage.as_ref().is_some_and(|lineage| {
+            lineage.assistant.assistant_id == assistant_id && lineage.assistant.host_id == host_id
+                && lineage.project.host_id == host_id && lineage.project.workspace_id == task.workspace_id
+        })
 }
 
 fn check_owner_revision(
@@ -1837,7 +2039,7 @@ fn reopen_in(document: &mut Document, id: &str, revision: u64, owner: &TaskOwner
 }
 
 /// Adds one attempt in the open document, for the caller to save.
-fn begin_in(document: &mut Document, task_id: &str, expected_revision: u64, owner: &TaskOwner, start: impl FnOnce(&mut serde_json::Value)) -> Result<(AssistantTask, String), TaskError> {
+fn begin_in(document: &mut Document, task_id: &str, expected_revision: u64, owner: &TaskOwner, recipients: Vec<AttemptRecipient>, start: impl FnOnce(&mut serde_json::Value)) -> Result<(AssistantTask, String), TaskError> {
     let current = document
         .tasks
         .get(task_id)
@@ -1885,7 +2087,9 @@ fn begin_in(document: &mut Document, task_id: &str, expected_revision: u64, owne
         previous.review_revision = None;
     }
     let number = task.attempts.len() as u64 + 1;
+    let recipients = if recipients.is_empty() { task.original_recipients() } else { recipients };
     task.attempts.push(TaskAttempt {
+        recipients,
         result: None,
         number,
         run_id: run_id.clone(),
@@ -2028,12 +2232,62 @@ mod tests {
     }
 
     #[test]
+    fn settled_read_only_review_requires_a_final_receipt_and_no_open_work() {
+        use serde_json::json;
+        let path = folder();
+        let store = AssistantTasks::open(ledger(&path)).unwrap();
+        let task = store.submit_human_request(request("read", "Read"), "Read".into(), Some(destination())).unwrap();
+        let task = store.bind_execution(&task.id, task.revision, &owner(), "room".into(), TaskMode::ReadOnly, None).unwrap();
+        let (running, run) = store.begin_attempt(&task.id, task.revision, &owner()).unwrap();
+        let ready = store.finish_attempt(&task.id, &run, TaskOutcome {
+            status: TaskStatus::ReadyForReview,
+            result: Some("Findings".into()),
+            result_data: Some(json!({"leaseHeld":false})),
+            usage: None,
+        }).unwrap();
+        assert!(!can_remove(&running, false));
+        assert!(can_remove(&ready, false));
+        assert!(!can_remove(&ready, true));
+        let mut blocked = ready.clone();
+        blocked.attempts.clear();
+        assert!(!can_remove(&blocked, false));
+        let mut blocked = ready.clone();
+        blocked.attempts[0].finished_at_ms = None;
+        assert!(!can_remove(&blocked, false));
+        let mut blocked = ready.clone();
+        blocked.attempts[0].review_revision = None;
+        assert!(!can_remove(&blocked, false));
+        for mode in [TaskMode::Isolated, TaskMode::InPlace] {
+            let mut blocked = ready.clone();
+            blocked.mode = mode;
+            assert!(!can_remove(&blocked, false));
+        }
+        for (key, value) in [
+            ("leaseHeld", json!(true)),
+            ("pendingQuestions", json!([{"id":"q"}])),
+            ("pendingApprovals", json!([{"id":"a"}])),
+            ("integrationPlan", json!({})),
+            ("applyJournal", json!("open")),
+            ("delegationContext", json!([{"source":"projectRequest"}])),
+        ] {
+            let mut data = ready.result_data.clone().unwrap();
+            data[key] = value;
+            let current = store.get(&task.id).unwrap().unwrap();
+            let blocked = store.set_result_data(&task.id, current.revision, &owner(), Some(data)).unwrap();
+            assert!(!can_remove(&blocked, false), "{key}");
+            assert!(store.lifecycle(&task.id, blocked.revision, &owner(), false).is_err(), "{key}");
+        }
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn lifecycle_exact_project_purge_validates_whole_batch_and_preserves_ownership() {
         let path=folder();let store=AssistantTasks::open(ledger(&path)).unwrap();
         let make=|key| {let task=store.submit_human_request(request(key,"Inspect"),"Inspect".into(),Some(destination())).unwrap();store.transition(&task.id,task.revision,&owner(),TaskStatus::Cancelled,None).unwrap()};
         let selected=make("selected");let untouched=make("untouched");
         for data in [serde_json::json!({"leaseHeld":true}),serde_json::json!({"leaseHeld":false})] {
             let task=store.set_result_data(&selected.id,store.get(&selected.id).unwrap().unwrap().revision,&owner(),Some(data.clone())).unwrap();
+            assert_eq!(can_remove(&task, false), data["leaseHeld"] == false);
             if data["leaseHeld"]==true { assert!(store.purge_exact(&[(task.id.clone(),task.revision,owner())],None).is_err()); }
         }
         let selected=store.get(&selected.id).unwrap().unwrap();
@@ -2055,9 +2309,10 @@ mod tests {
         let task=store.transition(&task.id,task.revision,&owner(),TaskStatus::Cancelled,None).unwrap();
         {let mut doc=store.inner.document.lock().unwrap();let saved=doc.tasks.get_mut(&task.id).unwrap();saved.mode=TaskMode::Isolated;saved.status=TaskStatus::Interrupted;saved.result_data=Some(serde_json::json!({"integrationPlan":{},"applyJournal":"pending.json"}));}
         assert!(store.purge_exact(&[(task.id.clone(),task.revision,owner())],None).unwrap_err().message.contains("integration"));
-        {let mut doc=store.inner.document.lock().unwrap();let saved=doc.tasks.get_mut(&task.id).unwrap();saved.result_data=None;saved.attempts.push(TaskAttempt{result:None,number:1,run_id:"live".into(),status:TaskStatus::Running,started_at_ms:1,finished_at_ms:None,review_revision:None,usage:None});}
+        assert!(!can_remove(&store.get(&task.id).unwrap().unwrap(), false));
+        {let mut doc=store.inner.document.lock().unwrap();let saved=doc.tasks.get_mut(&task.id).unwrap();saved.result_data=None;saved.attempts.push(TaskAttempt{recipients:vec![],result:None,number:1,run_id:"live".into(),status:TaskStatus::Running,started_at_ms:1,finished_at_ms:None,review_revision:None,usage:None});}
         assert!(store.purge_exact(&[(task.id.clone(),task.revision,owner())],None).is_err());
-        assert!(store.get(&task.id).unwrap().is_some());
+        assert!(!can_remove(&store.get(&task.id).unwrap().unwrap(), false));
     }
 
     fn folder() -> PathBuf {
@@ -2188,7 +2443,7 @@ mod tests {
             let (_, run) = store.begin_attempt(&task.id, task.revision, &owner()).unwrap();
             store.finish_attempt(&task.id, &run, TaskOutcome {status,result:None,result_data:Some(serde_json::json!({"integrationPlan":{},"applyJournal":"apply.json","checkResults":[{"success":true}],"baselineSnapshot":{"commit":"before","root":"/project"},"resultSnapshot":{"commit":"after","root":"/worktree"}})),usage:None}).unwrap()
         };
-        let reopen = |task: &AssistantTask, revision: u64| store.claim_attempt(&task.id, revision, &owner(), true, |data| data["leaseHeld"] = serde_json::json!(true));
+        let reopen = |task: &AssistantTask, revision: u64| store.claim_attempt(&task.id, revision, &owner(), true, Vec::new(), |data| data["leaseHeld"] = serde_json::json!(true));
         let stopped = attempt("reopen-stopped", TaskStatus::Cancelled);
         assert!(stop_can_retry(&stopped));
         let (reopened, run) = reopen(&stopped, stopped.revision).unwrap();

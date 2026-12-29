@@ -36,7 +36,8 @@ export function ProjectMemoryPanel({ lane, embedded = false, selectedProject, in
   const current = state.scope === scope ? state : undefined;
   const read = current?.read;
   const busy = busyScope === scope;
-  const locked = !!unavailable || busy || !!current?.loading;
+  const readingBlocked = !!unavailable || busy || !!current?.loading;
+  const locked = readingBlocked || !!api?.writeProblem;
 
   const refresh = async () => {
     if (!api || !project || unavailable) return;
@@ -98,14 +99,14 @@ export function ProjectMemoryPanel({ lane, embedded = false, selectedProject, in
   return (
     <section className={embedded ? "assistant-project-notebook" : undefined}>
       {!embedded && <><h4>Shared project memory</h4><p className="personal-panels-muted">Notes belong to the selected project and are shared with its assigned assistants. Memory text never grants tools or machine access.</p></>}
-      {unavailable && <p className="personal-panels-muted" role="status">{unavailable}</p>}
+      {(unavailable || api?.writeProblem) && <p className="personal-panels-muted" role="status">{unavailable || api?.writeProblem}</p>}
       {!project ? <p className="personal-panels-muted">No projects assigned to this assistant.</p> : <>
         <div className={embedded ? "assistant-memory-controls" : "personal-panels-inline"}>
           {notebookControl ?? <select aria-label="Project notebook" value={projectKey} onChange={event => setSelection({ owner: ownerKey, project: event.target.value })}>
             {projects.map(binding => <option key={projectIdentityKey(binding.project)} value={projectIdentityKey(binding.project)}>{binding.project.cwd} · {binding.project.hostId} · {binding.project.workspaceId}</option>)}
           </select>}
           {embedded && <button type="button" disabled={locked} onClick={() => setAdding(value => !value)}>＋ Add note</button>}
-          {!embedded && <button type="button" disabled={locked} onClick={() => void refresh()}>Refresh notes</button>}
+          {!embedded && <button type="button" disabled={readingBlocked} onClick={() => void refresh()}>Refresh notes</button>}
         </div>
         {embedded && <p className="assistant-memory-scope-info">Shared by assistants and workers assigned to this project. Notes from other projects are excluded.</p>}
         {embedded && <input className="assistant-memory-search" type="search" aria-label="Search notes" placeholder="Search saved notes…" value={query} onChange={event => setQuery(event.target.value)} />}
@@ -114,7 +115,7 @@ export function ProjectMemoryPanel({ lane, embedded = false, selectedProject, in
           {current?.loading && <p className="personal-panels-muted" role="status">Reading project memory…</p>}
           {current?.error && <p role="alert">{current.error}</p>}
           {read && <>
-            <details className="assistant-notebook-inspection" open={!embedded}><summary>Notebook inspection</summary><p className="personal-panels-muted">Project {project.workspaceId} · {project.hostId} · {project.cwd}<br />Read at {when(read.readAt)} from {read.project.hostId} · {read.project.workspaceId}</p>{embedded && <button type="button" disabled={locked} onClick={() => void refresh()}>Refresh notes</button>}</details>
+            <details className="assistant-notebook-inspection" open={!embedded}><summary>Notebook inspection</summary><p className="personal-panels-muted">Project {project.workspaceId} · {project.hostId} · {project.cwd}<br />Read at {when(read.readAt)} from {read.project.hostId} · {read.project.workspaceId}</p>{embedded && <button type="button" disabled={readingBlocked} onClick={() => void refresh()}>Refresh notes</button>}</details>
             {(!embedded || adding) && <form className="personal-panels-inline" onSubmit={event => {
               event.preventDefault();
               if (!draft.trim() || !api) return;

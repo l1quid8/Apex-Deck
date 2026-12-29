@@ -1,3 +1,4 @@
+import { cancellationPending } from './alfred/taskControls.ts';
 import { assistantIdentityKey, projectIdentityKey, type AssistantRef, type ProjectRef } from './assistantIdentity.ts';
 import { assistantTasksForOwner, taskDisplayStatus, canReconcileTask, isTaskOwnedBy, type AssistantTask, type AssistantTaskOwner, type AssistantTaskSnapshot } from './assistantTaskModel.ts';
 import type { Backend } from './backend.ts';
@@ -9,6 +10,7 @@ export interface PersonalTaskSource {
   name: string;
   hostName?: string;
   tasks: readonly PersonalTask[];
+  conversationOnly?: boolean;
   todos?: readonly PersonalTodo[];
   schedules?: readonly Schedule[];
   offline: boolean;
@@ -108,12 +110,14 @@ export function collectWorkspaceTasks(personalSnapshots: readonly PersonalTaskSo
       rows.set(key, { key, source: 'todo', assistant: source.assistant, project: null, taskId: todo.id, title: todo.text, machineName: source.hostName ?? (source.routeHostId === 'local' ? LOCAL_HOST_NAME : 'Assistant machine'), status: todo.status, updatedAt: todo.updatedAt, observedAt: source.observedAt, offline: source.offline,
         group: todo.status === 'done' ? 'done' : (todo.dueAt ?? todo.remindAt ?? 0) > Date.now() ? 'scheduled' : 'waiting', todo, assistantRevision: source.revision, assistantName: source.name, projectName: 'Personal', owner: null, revision: null, routeHostId: source.routeHostId ?? source.assistant.hostId, verifiedHostId: source.assistant.hostId });
     }
+    if (source.conversationOnly) continue;
     for (const task of source.tasks) {
+      const stopping = cancellationPending(task, source.tasks);
       const key = workspaceTaskKey('personal', source.assistant, task.id);
       rows.set(key, { key, source: 'personal', assistant: source.assistant, project: null, taskId: task.id, title: task.goal, searchText: [task.lastUpdate, ...task.receipts?.map(receipt => receipt.outputExcerpt) ?? []].filter(Boolean).join(' '), machineName: source.hostName ?? (source.routeHostId === 'local' ? LOCAL_HOST_NAME : 'Assistant machine'),
-        status: task.status, updatedAt: task.updatedAt, observedAt: source.observedAt, offline: source.offline,
-        dismissed: task.deletedAt != null, assistantRevision: source.revision, purgeBlocked: task.receipts?.some(receipt => receipt.finishedAt == null),
-        group: task.deletedAt != null ? 'done' : task.status === 'failed' ? 'waiting' : task.status === 'waiting' && task.wait?.kind === 'timer' ? 'scheduled' : task.status === 'needsYou' && task.decision?.status === 'open' ? 'waiting' : ['queued', 'running', 'waiting', 'blocked', 'needsYou'].includes(task.status) ? 'working' : 'done',
+        status: stopping ? 'cancelling' : task.status, updatedAt: task.updatedAt, observedAt: source.observedAt, offline: source.offline,
+        dismissed: task.deletedAt != null, assistantRevision: source.revision, purgeBlocked: stopping || task.receipts?.some(receipt => receipt.finishedAt == null),
+        group: task.deletedAt != null ? 'done' : stopping ? 'working' : task.status === 'failed' ? 'waiting' : task.status === 'waiting' && task.wait?.kind === 'timer' ? 'scheduled' : task.status === 'needsYou' && task.decision?.status === 'open' ? 'waiting' : ['queued', 'running', 'waiting', 'blocked', 'needsYou'].includes(task.status) ? 'working' : 'done',
         assistantName: source.name, projectName: 'Personal', owner: null, revision: null, routeHostId: source.routeHostId ?? source.assistant.hostId, verifiedHostId: source.assistant.hostId });
     }
   }

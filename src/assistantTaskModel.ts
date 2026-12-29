@@ -199,14 +199,12 @@ export function isTerminalTask(status: AssistantTaskStatus | string): boolean {
   return status === 'done' || status === 'failed' || status === 'cancelled' || status === 'interrupted';
 }
 
-/** Why a task's worker chat can't be deleted or moved to Trash yet, or null when it can. The machine
- * cancels an unfinished task to delete its chat, so work that could still continue is finished in Tasks first. */
 export function taskChatRemovalBlock(task: Pick<AssistantTask, 'status' | 'resultData'> | undefined): string | null {
-  if (!task) return "Still loading this task's status.";
+  if (!task) return "Checking whether the work has finished.";
   if (task.status === 'done' || task.status === 'cancelled') return null;
-  if (!isTerminalTask(task.status)) return 'This task is still going. Stop it in Tasks first.';
+  if (!isTerminalTask(task.status)) return 'Finish or stop the work before deleting this thread.';
   if (isArchivedTask(task)) return null;
-  return typeof task.resultData?.deletedAtMs === 'number' ? 'Restore this deleted task in Tasks first.' : 'This task can still continue. Finish or cancel it in Tasks first.';
+  return typeof task.resultData?.deletedAtMs === 'number' ? 'Restore the work before permanently deleting this thread.' : 'This work can still continue. Move the thread to Trash instead.';
 }
 
 /** How many attempts a stopped or finished job had, when a message in its thread would start it again.

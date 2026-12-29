@@ -1,6 +1,37 @@
 import { validHost } from './hosts.mjs';
 import { normalizeRelayUrl } from '../shared/relayUrl.mjs';
 
+const pairedAlfredCommands = new Map([
+  ['personal_handoff_control', 'assistant_conversation_handoff_v1'],
+  ['personal_task_lifecycle', 'assistant_task_lifecycle_v1'],
+  ['personal_chat_reply_checked', 'alfred_chat_work_v1'],
+  ['personal_decide_checked', 'alfred_task_controls_v1'],
+  ['personal_cancel_checked', 'alfred_task_controls_v1'],
+  ['personal_send_checked', 'alfred_delivery_v1'],
+  ['personal_reply_cancel', 'alfred_reply_stop_v1'],
+  ['personal_create', 'assistant_workspace_v4'],
+  ['personal_transfer', 'alfred_owner_transfer_v1'],
+  ['personal_machine_copy', 'alfred_machine_v2'],
+  ['personal_project_request', 'alfred_remote_projects_v1'],
+]);
+export const usesPairedAlfred = cmd => pairedAlfredCommands.has(cmd);
+
+const revision = value => Number.isSafeInteger(value) && value >= 0;
+const identifier = value => typeof value === 'string' && !!value.trim();
+function pairedWorkAction({ cmd, args }) {
+  if (!identifier(args.assistantId) || !revision(args.expectedRevision)) return false;
+  const common = ['expectedHostId', 'assistantId', 'expectedRevision', 'action'];
+  if (cmd === 'personal_handoff_control') {
+    const fields = [...common, 'requestId', 'taskId', 'expectedTaskRevision'];
+    return args.action === 'stop' && identifier(args.requestId) && identifier(args.taskId)
+      && revision(args.expectedTaskRevision) && Object.keys(args).every(key => fields.includes(key));
+  }
+  const task = args.task;
+  return ['delete', 'restore'].includes(args.action) && task?.source === 'delegated'
+    && identifier(task.taskId) && revision(task.revision) && Object.keys(task).every(key => ['source', 'taskId', 'revision'].includes(key))
+    && Object.keys(args).every(key => key === 'task' || common.includes(key));
+}
+
 export function checkWelcome(expectedId, welcome) {
   if (!welcome || welcome.protocol !== 1) throw new Error('The host protocol is incompatible.');
   if (typeof welcome.host_id !== 'string' || !welcome.host_id.trim()) throw new Error('The host has no valid daemon identity.');
@@ -23,9 +54,9 @@ export function bindHostIdentity(state, hostId, welcome) {
 }
 /** Main observes the actual hello; commands cannot precede identity persistence. */
 export async function verifiedLink({ open, handlers, accept, remote }) {
-  const endpoint = remote?.transport === 'paired' ? remote.hostEndpointId : null;
+  const endpoint = remote?.transport === 'paired' && typeof remote.hostEndpointId === 'string' && remote.hostEndpointId.trim() ? remote.hostEndpointId : null;
   const pairedId = endpoint && remote.daemonHostId;
-  let deliveryOwner;
+  let pairedCapabilities = new Set(), fullAccess = false, chatAccess = false;
   let hello = null; let ready = false; let link; let ended = false;
   link = await open({
     onClose: reason => { ended = true; handlers.onClose(reason); },
@@ -39,8 +70,11 @@ export async function verifiedLink({ open, handlers, accept, remote }) {
       try {
         accept(frame.ok);
         ready = true;
-        if (pairedId && pairedId === frame.ok.host_id && Array.isArray(frame.ok.capabilities)
-          && frame.ok.capabilities.includes('alfred_delivery_v1')) deliveryOwner = pairedId;
+        if (pairedId && pairedId === frame.ok.host_id && Array.isArray(frame.ok.capabilities)) {
+          pairedCapabilities = new Set(frame.ok.capabilities);
+          fullAccess = remote.tier === 'full' && frame.ok.access?.tier === 'full';
+          chatAccess = remote.tier !== 'read_only' && frame.ok.access?.tier !== 'read_only';
+        }
         handlers.onLine(line);
       }
       catch (error) {
@@ -56,11 +90,26 @@ export async function verifiedLink({ open, handlers, accept, remote }) {
       if (!ready) { if (frame.cmd !== 'hello' || hello !== null) return; hello = frame.id; }
       link.send(line);
     },
-    sendPairedMessage(frame, current) {
-      if (ended || !ready || !deliveryOwner || frame?.cmd !== 'personal_send_checked'
-        || frame.args?.expectedHostId !== deliveryOwner || current?.transport !== 'paired'
-        || current.daemonHostId !== deliveryOwner || current.hostEndpointId !== endpoint) return false;
-      link.send(JSON.stringify({id:frame.id, cmd:frame.cmd, args:frame.args}));
+    sendPairedAlfred(frame, current) {
+      const capability = pairedAlfredCommands.get(frame?.cmd);
+      if (ended || !ready || !pairedId || !capability || !pairedCapabilities.has(capability)
+        || (frame.cmd === 'personal_project_request' && frame.args?.request?.kind === 'chat' && !pairedCapabilities.has('alfred_chat_work_v1'))
+        || frame.args?.expectedHostId !== pairedId || current?.transport !== 'paired'
+        || (frame.cmd === 'personal_reply_cancel' && (typeof frame.args.expectedRequestId !== 'string' || !frame.args.expectedRequestId))
+        || current.daemonHostId !== pairedId || current.hostEndpointId !== endpoint
+        || (frame.cmd === 'personal_send_checked' ? !chatAccess || current.tier === 'read_only' : !fullAccess || current.tier !== 'full')) return false;
+      if ((frame.cmd === 'personal_handoff_control' || frame.cmd === 'personal_task_lifecycle')
+          && (!pairedCapabilities.has('alfred_worker_threads_v1') || !pairedWorkAction(frame))) return false;
+      if (frame.cmd === 'personal_create' || frame.cmd === 'personal_transfer') {
+        if (!pairedCapabilities.has('alfred_paired_setup_v1')) return false;
+        if (frame.cmd === 'personal_create' && frame.args.workspaceVersion !== 4) return false;
+        if (frame.cmd === 'personal_transfer' && !pairedCapabilities.has('alfred_return_preview_v1')) return false;
+        if (frame.cmd === 'personal_transfer' && frame.args.request?.step !== 'inspect') {
+          const route = frame.args.request?.approval?.route;
+          if (route?.destinationHostId !== pairedId || route.destinationEndpointId !== endpoint) return false;
+        }
+      }
+      link.send(JSON.stringify({ id: frame.id, cmd: frame.cmd, args: frame.args }));
       return true;
     },
     close() { ended = true; link.close(); },

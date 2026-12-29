@@ -20,6 +20,9 @@ function fixture(platform, { packaged = true, updaterStarting = false } = {}) {
     app: { name: 'Apex Deck', isPackaged: packaged },
     process: { platform },
     Menu: { buildFromTemplate: (template) => template },
+    viewer: { active: () => false, start: (window) => events.push({ window, share: true }) },
+    BrowserWindow: { getFocusedWindow: () => ({ id: focused }) },
+    windows: { get: id => ({ win: id }) },
     frontWindow: () => ({ win: { webContents: { send: (channel, action) => events.push({ window: focused, channel, action }) } } }),
     updater: updaterStarting ? null : { check: (options) => {
       events.push({ manual: options.manual });
@@ -32,6 +35,16 @@ function fixture(platform, { packaged = true, updaterStarting = false } = {}) {
 
 const topMenu = (template, label) => template.find((item) => item.label === label);
 const command = (menu, label) => menu?.submenu.find((item) => item.label === label);
+
+test('Share Alfred asks for the focused Deck window on the two supported computers', () => {
+  for (const platform of ['darwin', 'win32']) {
+    const { template, events, focus } = fixture(platform);
+    focus('second');
+    command(topMenu(template, 'View'), 'Share Alfred…').click();
+    assert.deepEqual(events, [{ window: 'second', share: true }]);
+  }
+  assert.equal(command(topMenu(fixture('linux').template, 'View'), 'Share Alfred…'), undefined);
+});
 
 test('Windows File menu exposes Settings and the native quit command', () => {
   const { template, events } = fixture('win32');
@@ -94,7 +107,8 @@ for (const platform of ['darwin', 'win32']) {
       assert.deepEqual(Array.from(topMenu(template, 'Edit').submenu, (item) => item.role ?? item.type), [
         'undo', 'redo', 'separator', 'cut', 'copy', 'paste', 'pasteAndMatchStyle', 'delete', 'selectAll',
       ]);
-      assert.deepEqual(Array.from(topMenu(template, 'View').submenu, (item) => item.role ?? item.type), [
+      assert.deepEqual(Array.from(topMenu(template, 'View').submenu, (item) => item.role ?? item.type ?? item.label), [
+        'Share Alfred…', 'separator',
         'reload', ...(!packaged ? ['toggleDevTools'] : []), 'separator',
         'resetZoom', 'zoomIn', 'zoomOut', 'separator', 'togglefullscreen',
       ]);
@@ -145,6 +159,7 @@ test('Electron builds both platform menus and dispatches their existing pane com
           const built = vm.runInNewContext(${JSON.stringify(`${menuSource}\nmenu()`)} , {
             app: { name: 'Apex Deck', isPackaged: true },
             process: { platform }, Menu,
+            viewer: { active: () => false },
             frontWindow: () => ({ win: { webContents: { send: (channel, action) => events.push({ channel, action }) } } }),
             updater: { check: (options) => events.push({ manual: options.manual }) },
           });

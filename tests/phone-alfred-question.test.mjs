@@ -1,16 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { linkedQuestionForm, readAlfredQuestion, taskQuestionLinks } from '../src/phone/alfredQuestion.ts';
+import { readAlfredQuestion, taskQuestionLinks, workerAnswers, workerPrompt } from '../src/phone/alfredQuestion.ts';
 
 const target = { hostId: 'worker-host', roomId: 'worker-room', taskId: 'task', runId: 'run-2', request: 'request-2' };
 const first = { id: 'sam', request: 'request-1', questions: [], at: 1 };
-const second = { id: 'maya', request: target.request, questions: [], at: 2 };
-
-test('an Alfred link chooses exactly one pending question in its original attempt', () => {
-  const asks = { questions: [first, second], offer: null };
-  assert.deepEqual(linkedQuestionForm(asks, target.runId, target), { kind: 'question', ask: second, position: 2, of: 2 });
-  assert.deepEqual(linkedQuestionForm(asks, 'run-3', target), { kind: 'none' });
-  assert.deepEqual(linkedQuestionForm({ ...asks, questions: [first] }, target.runId, target), { kind: 'none' });
+test('an Alfred link requires a worker run', () => {
   assert.equal(readAlfredQuestion({ ...target, runId: null }), null);
 });
 
@@ -41,4 +35,39 @@ test('a notification choice must match the live single-choice question, run, tas
   assert.equal(readNotificationChoice('tap', labels), undefined);
   assert.equal(readNotificationChoice('apex.question.choice.2', labels), undefined);
   assert.equal(readNotificationChoice('apex.question.choice.1', ['same','same']), undefined);
+});
+
+const ask = {id:'maya',request:target.request,questions:[
+  {question:'Choose one', options:[{label:'back'}, {label:'No change'}], multi_select:false},
+  {question:'Include which rooms?', options:[{label:'Kitchen'}, {label:'Dining room'}], multi_select:true},
+]};
+const link = {...target, assistant:{hostId:'owner',assistantId:'alfred'}};
+const room = {runId:link.runId, assistantOwner:link.assistant, assistantTaskId:link.taskId,
+  snapshot:{participants:[{id:'maya',display_name:'Maya'}]}, questions:[first,ask]};
+
+test('replying in chat keeps ordinary words, exact choice labels, order and multiple answers',()=>{
+  const answers=(a,b)=>workerAnswers(ask.questions,[a,b]);
+  assert.deepEqual(answers('no change',' Dining room\nkitchen\nKitchen\nmy own words '),[['No change'],['Dining room','Kitchen','my own words']]);
+  assert.deepEqual(answers('back','skip\nprevious'),[['back'],['skip','previous']]);
+  assert.deepEqual(answers('/skip','/1\n/back'),[['/skip'],['/1','/back']]);
+  assert.deepEqual(answers('Two\nlines','Kitchen'),[['Two\nlines'],['Kitchen']]);
+  assert.equal(answers('back',' '),undefined);
+  assert.equal(answers('','Kitchen'),undefined);
+  assert.equal(workerAnswers(ask.questions,['back']),undefined);
+  assert.equal(workerAnswers([],[]),undefined);
+});
+
+test('the worker reply identifies only the original question, preserving every displayed choice',async()=>{
+  const prompt=workerPrompt(room,link);
+  assert.equal(prompt.name,'Maya');
+  assert.deepEqual(prompt.questions,ask.questions);
+  assert.equal(workerPrompt({...room, questions:[ask]},link).key,prompt.key);
+  for(const change of [{assistantOwner:{...link.assistant,assistantId:'other'}},{assistantOwner:{...link.assistant,hostId:'other'}},
+    {runId:'other'},{assistantTaskId:'other'},{questions:[first]},{questions:[ask,{...ask,id:'sam'}]}]){
+    assert.equal(workerPrompt({...room,...change},link),null);
+  }
+  for(const change of [{id:'sam'},{questions:[{...ask.questions[0],question:'Another question?'}]},
+    {questions:ask.questions.toReversed()},{questions:[ask.questions[0],{...ask.questions[1],options:[{label:'New room'}]}]}]){
+    assert.notEqual(workerPrompt({...room,questions:[{...ask,...change}]},link).key,prompt.key);
+  }
 });

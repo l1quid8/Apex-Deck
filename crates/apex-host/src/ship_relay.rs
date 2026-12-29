@@ -362,7 +362,7 @@ impl Host {
                 return Err(format!("{} is paused. Use the Merge button in the pull request's thread.", assistant.name));
             }
             if !crate::personal::permissions::full_access(&assistant) {
-                return Err(format!("{} doesn't have saved Full access, so Deck won't merge on words said here. Tap Merge on the card instead.", assistant.name));
+                return Err(format!("{} doesn't have saved Full access, so I can’t merge it here. Review the pull request in its original thread.", assistant.name));
             }
         }
         self.ship_relay.finds.lock().unwrap().retain(|(owner, number, _), _| !(owner == assistant_id && *number == pr));
@@ -372,7 +372,7 @@ impl Host {
             Lookup::No(why) => return Err(format!("{why}. Nothing was merged.")),
         };
         if by_words && crate::alfred::policy::holds(&assistant, crate::alfred::policy::Ask::Send) {
-            return Err("\"Sending or publishing\" is on your Always ask list. Tap Merge on the card instead. Nothing was merged.".into());
+            return Err("\"Sending or publishing\" is on your Always ask list. Review the pull request in its original thread. Nothing was merged.".into());
         }
         if shown.is_some_and(|(repo, _)| repo != workflow.repo) { return Err("The repository changed. Refresh the card.".into()); }
         if shown.is_some_and(|(_, head)| head != workflow.head) {

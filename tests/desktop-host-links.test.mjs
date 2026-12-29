@@ -42,7 +42,7 @@ test('only a matching current paired welcome admits a checked Alfred message', a
     }),
   });
   const frame = {id:4,cmd:'personal_send_checked',args:{expectedHostId:'owner',assistantId:'a',requestId:'one',text:'One',afterEvent:2}};
-  const send = (gen,message=frame,current=saved) => pool.sendPairedMessage(1,'vps',gen,message,current);
+  const send = (gen,message=frame,current=saved) => pool.sendPairedAlfred(1,'vps',gen,message,current);
   const greet = (gen,capabilities=['alfred_delivery_v1']) => {
     pool.send(1,'vps',gen,JSON.stringify({id:1,cmd:'hello',args:{protocol:1}}));
     receive(JSON.stringify({id:1,ok:{protocol:1,host_id:'owner',capabilities}}));
@@ -107,7 +107,7 @@ test('the desktop and daemon client carry paired link changes as retryable and S
     send(data){
       const frame=JSON.parse(data);
       if(frame.cmd==='hello')pool.send(1,'qa',gen,data);
-      else pool.sendPairedMessage(1,'qa',gen,frame,current);
+      else pool.sendPairedAlfred(1,'qa',gen,frame,current);
     },
     onLine:cb=>{line=cb},onClose:()=>{},close:()=>pool.destroy(1),
   }));
@@ -123,4 +123,116 @@ test('the desktop and daemon client carry paired link changes as retryable and S
   await pool.connect(1,'qa');
   await assert.rejects(send(),{reason:'alfred_link_changed'});
   assert.equal(received,1);
+});
+
+test('task responses, moves and setup require the live full pairing, verified host and matching generation', async () => {
+  const { needsAttestation } = await import('../desktop/provenance.mjs');
+  const { verifiedLink, checkWelcome, usesPairedAlfred } = await import('../desktop/hostIdentity.mjs');
+  const remote = { id: 'home', transport: 'paired', tier: 'full', hostEndpointId: 'peer-1', daemonHostId: 'host' };
+  const welcome = { protocol: 1, host_id: 'host', capabilities: ['alfred_task_controls_v1','alfred_reply_stop_v1','alfred_chat_work_v1','alfred_owner_transfer_v1','alfred_return_preview_v1','assistant_workspace_v4','alfred_paired_setup_v1','alfred_worker_threads_v1','assistant_task_lifecycle_v1','assistant_conversation_handoff_v1'], access: { tier: 'full' } };
+  const create = { id: 6, cmd: 'personal_create', args: { expectedHostId: 'host', workspaceVersion: 4, name: 'Alfred' } };
+  const inspect = { id: 7, cmd: 'personal_transfer', args: { expectedHostId: 'host', request: { step: 'inspect' } } };
+  const stage = (extra = {}) => ({ ...inspect, id: 8, args: { ...inspect.args, request: { step: 'stage', approval: {
+    route: { destinationHostId: 'host', destinationEndpointId: 'peer-1', ...extra }
+  } } } });
+  const common = { expectedHostId:'host', assistantId:'a', expectedRevision:3 };
+  const stopWork = { id:9, cmd:'personal_handoff_control', args:{...common, action:'stop', requestId:'r', taskId:'t', expectedTaskRevision:4} };
+  const removeWork = { id:10, cmd:'personal_task_lifecycle', args:{...common, action:'delete', task:{source:'delegated', taskId:'t', revision:4}} };
+  const restoreWork = { ...removeWork, id:11, args:{...removeWork.args, action:'restore'} };
+  const workActions = [stopWork, removeWork, restoreWork];
+  const setup = [create, inspect, stage()];
+  for (const {cmd} of [...setup, ...workActions]) {
+    assert.ok(usesPairedAlfred(cmd), cmd);
+    assert.ok(needsAttestation(cmd, false), cmd);
+  }
+  const chat = { id: 5, cmd: 'personal_chat_reply_checked', args: { expectedHostId: 'host', text: 'what needs approval?', target: { kind: 'review' } } };
+  const answer = { id: 2, cmd: 'personal_decide_checked', args: { expectedHostId: 'host', approve: true } };
+  const cancel = { id: 3, cmd: 'personal_cancel_checked', args: { expectedHostId: 'host', taskId: 'pt-1' } };
+  const stop = { id: 4, cmd:'personal_reply_cancel', args:{ assistantId:'a', eventId:'pe-2', requestId:'stop', expectedHostId:'host', expectedRequestId:'voice:turn' } };
+  let handshake, route;
+  const sent = [], events = [];
+  const pool = mod.createHostLinks({
+    open: (_, handlers) => verifiedLink({
+      remote: route, handlers, accept: ok => checkWelcome(remote.daemonHostId, ok),
+      open: async callbacks => {
+        handshake = ok => callbacks.onLine(JSON.stringify({ id: 1, ok }));
+        return { send: line => { const frame = JSON.parse(line); if (frame.cmd !== 'hello') sent.push(frame); }, close() {} };
+      },
+    }),
+    emit: (...event) => events.push(event),
+  });
+  const trySend = (gen, frame = answer, current = remote) => pool.sendPairedAlfred(1, 'home', gen, frame, current);
+  const connect = async (selected = remote) => {
+    route = selected;
+    const gen = await pool.connect(1, 'home');
+    pool.send(1, 'home', gen, JSON.stringify({ id: 1, cmd: 'hello' }));
+    assert.equal(trySend(gen), false);
+    return gen;
+  };
+  for (const unsupported of [{ access: null }, { access: { tier: 'read_only' } }, { capabilities: [] }, { host_id: 'other' }]) {
+    const gen = await connect();
+    handshake({ ...welcome, ...unsupported });
+    assert.equal(trySend(gen), false);
+    assert.equal(trySend(gen,stop), false);
+    assert.equal(trySend(gen,chat), false);
+    for (const frame of [...setup, ...workActions]) assert.equal(trySend(gen,frame), false);
+  }
+  for (const [missing, frames] of [['alfred_worker_threads_v1',workActions], ['assistant_task_lifecycle_v1',[removeWork,restoreWork]], ['assistant_conversation_handoff_v1',[stopWork]], ['alfred_paired_setup_v1', setup], ['assistant_workspace_v4', [create]], ['alfred_owner_transfer_v1', [inspect, stage()]], ['alfred_return_preview_v1', [inspect, stage()]]]) {
+    const gen = await connect();
+    handshake({ ...welcome, capabilities: welcome.capabilities.filter(name => name !== missing) });
+    for (const frame of frames) assert.equal(trySend(gen, frame), false);
+  }
+  for (const invalid of [{ transport: 'ssh' }, { hostEndpointId: '' }, { daemonHostId: null }]) {
+    const gen = await connect({ ...remote, ...invalid });
+    handshake(welcome);
+    assert.equal(trySend(gen), false);
+  }
+  const old = await connect();
+  handshake(welcome);
+  const replaced = await connect();
+  handshake(welcome);
+  assert.equal(trySend(old), false);
+  pool.removeHost('home');
+  const gen = await connect();
+  handshake(welcome);
+  assert.equal(trySend(old), false);
+  assert.equal(trySend(replaced), false);
+  assert.equal(trySend(gen, { ...answer, args: { expectedHostId: 'other' } }), false);
+  assert.equal(trySend(gen, { ...stop, args:{...stop.args,expectedRequestId:undefined} }), false);
+  for (const cmd of ['personal_decide', 'personal_cancel', 'personal_decide_always', 'personal_send_checked', 'room_post']) {
+    assert.equal(trySend(gen, { ...answer, cmd }), false);
+  }
+  for (const changed of [{ id: 'different' }, { tier: 'chat' }, { hostEndpointId: 'other' }, { daemonHostId: 'other' }, { transport: 'ssh' }]) {
+    assert.equal(trySend(gen, cancel, { ...remote, ...changed }), false);
+    assert.equal(trySend(gen, stop, { ...remote, ...changed }), false);
+    assert.equal(trySend(gen, chat, { ...remote, ...changed }), false);
+    for (const frame of [...setup,...workActions]) assert.equal(trySend(gen, frame, { ...remote, ...changed }), false);
+  }
+  for (const extra of [{ action:'retry' }, { action:'continue' }, { confirmation:{} }, { requestId:'' }, { expectedTaskRevision:-1 }]) {
+    assert.equal(trySend(gen, {...stopWork, args:{...stopWork.args,...extra}}),false);
+  }
+  for (const extra of [{ action:'empty' }, { tasks:[removeWork.args.task] }, { expectedDeleted:['t'] },
+    { task:{...removeWork.args.task,source:'personal'} }, { task:{...removeWork.args.task,revision:undefined} }]) {
+    assert.equal(trySend(gen, {...removeWork, args:{...removeWork.args,...extra}}),false);
+  }
+  for (const frame of [...setup, ...workActions]) {
+    if (workActions.includes(frame)) for (const extra of [{expectedRevision:undefined},{assistantId:' '}])
+      assert.equal(trySend(gen,{...frame,args:{...frame.args,...extra}}),false);
+    assert.equal(trySend(old, frame), false);
+    assert.equal(trySend(gen, { ...frame, args: { ...frame.args, expectedHostId: 'another' } }), false);
+  }
+  assert.equal(trySend(gen, { ...create, args: { expectedHostId: 'host' } }), false);
+  assert.equal(trySend(gen, stage({ destinationHostId: 'another' })), false);
+  assert.equal(trySend(gen, stage({ destinationEndpointId: 'other' })), false);
+  assert.equal(trySend(gen, { ...inspect, args: { ...inspect.args, request: { step: 'release' } } }), false);
+  assert.ok(events.some(event => String(event.at(-1)).includes('full access')));
+  assert.deepEqual(sent, []);
+  assert.equal(trySend(gen, { ...answer, extra: 'ignored' }), true);
+  assert.equal(trySend(gen, cancel), true);
+  assert.equal(trySend(gen, stop), true);
+  assert.equal(trySend(gen, chat), true);
+  for (const frame of [...setup,...workActions]) assert.equal(trySend(gen, frame), true);
+  pool.close(1, 'home', gen);
+  assert.equal(trySend(gen, cancel), false);
+  assert.deepEqual(sent, [answer, cancel, stop, chat, ...setup, ...workActions]);
 });

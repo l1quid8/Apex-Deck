@@ -69,9 +69,9 @@ test('phone Tasks uses the shared list, complete detail, and owner-qualified thr
  detail.props.onOpenProject({workspaceId:'p'});
  assert.deepEqual(calls.slice(1),[['create',rows[0],{workspaceId:'p'},{id:'worker'}],['project',rows[0],{workspaceId:'p'}]]);
  const app=await readFile(new URL('../src/phone/PhoneApp.tsx',import.meta.url),'utf8');
- assert.match(app,/const moreAttention = taskAttention \|\| terminalNeedsAnswer \|\| reviewAttention/);
+ assert.match(app,/const moreAttention = terminalNeedsAnswer \|\| reviewAttention/);
  const more=await readFile(new URL('../src/phone/PhoneMore.tsx',import.meta.url),'utf8');
- assert.match(more,/item: "tasks", title: "Tasks"/);
+ assert.doesNotMatch(more,/item: "tasks"|taskAttention|taskCount/);
  assert.match(more,/item: "review", title: "Code Review"/);
 });
 
@@ -89,7 +89,7 @@ test('standalone personal schedules keep owner-qualified routes and disconnect c
  assert.ok(phoneTaskBackend(row,()=>f.input.hosts));f.disconnect();assert.equal(phoneTaskBackend(row,()=>f.input.hosts),null);
 });
 
-test('phone conversation projects only its selected assistant tasks and wires shared controls', async()=>{
+test('phone conversation projects only its selected assistant work with no dashboard or detail sheet', async()=>{
  const f=fixture(); const ref={hostId:'real-host',assistantId:'a'};
  f.input.registry.owners.one.snapshot.tasks[0]={...task,lineage:{assistant:ref,project:{hostId:'real-host',workspaceId:'p',cwd:'/p'},sourceEventId:'e',delegationId:'d'}};
  const rows=collectPhoneTasks(f.input);
@@ -97,11 +97,8 @@ test('phone conversation projects only its selected assistant tasks and wires sh
  assert.deepEqual(phoneHandoffTasks(rows,f.input.registry,{...ref,assistantId:'other'}),[]);
  const app=await (await import('node:fs/promises')).readFile(new URL('../src/phone/PhoneApp.tsx',import.meta.url),'utf8');
  assert.match(app,/delegatedTasks=\{handoffTasks\}/);
- assert.match(app,/onOpenProjectTask=\{openHandoffTask\}/);
- assert.match(app,/WorkspaceTaskDetails row=\{handoffDetail\}/);
- const phoneFrame = app.slice(app.indexOf('<div className="phone-frame">'), app.indexOf('{assistantWorkspace && assistantWorkspaceHost'));
- assert.match(phoneFrame, /<main className="ph-alfred" inert=\{covered\}>[\s\S]*?\{showAlfredConversation && handoffDetail && <Sheet/, 'task sheet and its inert conversation share the phone frame');
- assert.doesNotMatch(phoneFrame, /className="apex-agent-backdrop"/);
+ assert.doesNotMatch(app,/onOpenProjectTask=|WorkspaceTaskDetails|<PhoneTasks|taskAttention|phoneTasks=|tab === "tasks"/);
+ assert.match(app,/<main className="ph-alfred" inert=\{covered\}>/);
 });
 
 test('an Alfred handoff waiting on you opens its thread; other handoffs open details',()=>{

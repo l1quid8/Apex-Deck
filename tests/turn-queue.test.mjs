@@ -719,3 +719,19 @@ test('a message still being prepared when its job is stopped is held too', async
   assert.deepEqual(f.sent, []);
   assert.deepEqual(f.q.items.map(item => item.held), [true, true]);
 });
+
+test('stopping a single active worker holds only their follow-ups while a teammate keeps working', async () => {
+  const f = await jobQueue();
+  f.q.started('a'); f.q.started('b');
+  f.q.attempts = () => 3;
+  await f.q.sendTo('follow A', ['a']);
+  await f.q.sendTo('follow B', ['b']);
+  await f.q.haltParticipant('a', true);
+  assert.deepEqual(f.stops, ['a']);
+  assert.equal(f.q.written(), null);
+  f.q.idle('a'); await tick();
+  assert.deepEqual(f.sent, []);
+  f.q.idle('b'); await tick();
+  assert.deepEqual(f.sent, [['follow B', undefined]]);
+  assert.equal(f.q.holdOf(f.q.items[0]), 'stopped');
+});

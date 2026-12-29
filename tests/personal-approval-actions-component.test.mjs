@@ -15,3 +15,15 @@ function fixture(extra={}){const calls=[];return{calls,props:{task:{id:'task',de
 test('Always opens a clear scoped confirmation and saves only on explicit final confirmation',async()=>{const h=harness(),f=fixture();h.render(f.props);await tick();let tree=h.render();button(tree,'Always allow…').props.onClick();tree=h.render();assert.equal(f.calls.length,0);assert.match(text(tree),/Permanently delete threads/);assert.match(text(tree),/permanently remove history/);assert.match(text(tree),/Existing.*limits/);nodes(tree).find(n=>n.type==='select').props.onChange({target:{value:'1'}});tree=h.render();await button(tree,'Always allow permanent deletion in this scope').props.onClick();assert.deepEqual(f.calls,[[options,options.scopes[1].scope]]);});
 test('unsupported current requests keep Always disabled and never grant',async()=>{const h=harness(),f=fixture({approvalOptions:async()=>({...options,scopes:[],reason:'This request supports one-time approval only.'})});h.render(f.props);await tick();const tree=h.render();assert.equal(button(tree,'Always allow…').props.disabled,true);assert.match(text(tree),/one-time approval only/);assert.equal(f.calls.length,0);});
 test('a late options response cannot cross assistant owners',async()=>{let resolve;const pending=new Promise(r=>resolve=r);const h=harness(),a=fixture({approvalOptions:()=>pending}),b=fixture({assistant:{id:'b',hostId:'h2',permissions:{revision:7}},approvalOptions:async()=>({...options,label:'Create threads',capability:'threadCreate'})});h.render(a.props);h.render(b.props);await tick();resolve(options);await tick();let tree=h.render();button(tree,'Always allow…').props.onClick();tree=h.render();assert.match(text(tree),/Create threads/);assert.doesNotMatch(text(tree),/Permanently delete threads/);assert.equal(a.calls.length,0);});
+
+test('sandbox mail and the public document reader offer no standing permission', async () => {
+  for (const tool of ['sandbox.draft', 'sandbox.send', 'document.read']) {
+    const h = harness();
+    let lookedUp = false;
+    const f = fixture({ approvalOptions: async () => { lookedUp = true; return options; } });
+    f.props.task.operation = { tool };
+    assert.equal(h.render(f.props), null);
+    await tick();
+    assert.equal(lookedUp, false);
+  }
+});

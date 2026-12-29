@@ -13,7 +13,7 @@ pub(super) struct LiveRoomState {
 #[derive(Default)]
 struct WorkerActivity {
     last_activity_ms: u64,
-    running_commands: HashSet<String>,
+    running_tools: HashSet<(apex_core::ParticipantId, String)>,
 }
 
 #[derive(Default)]
@@ -30,7 +30,7 @@ impl LiveRoomState {
     pub(super) fn worker_activity(&self) -> (u64, bool) {
         (
             self.worker.last_activity_ms,
-            !self.worker.running_commands.is_empty(),
+            !self.worker.running_tools.is_empty(),
         )
     }
 
@@ -68,20 +68,24 @@ impl WorkerActivity {
         ) {
             self.last_activity_ms = crate::personal::now();
         }
-        if let RoomEvent::WorkStep { id, step } = event {
-            let key = format!("{id}:{}", step.key);
-            if step.status == apex_core::work_steps::StepStatus::Running {
-                self.running_commands.insert(key);
-            } else {
-                self.running_commands.remove(&key);
+        match event {
+            RoomEvent::WorkStep { id, step } => {
+                use apex_core::work_steps::{StepKind, StepStatus};
+                let key = (id.clone(), step.key.clone());
+                if step.status == StepStatus::Running && step.kind != StepKind::Thinking {
+                    self.running_tools.insert(key);
+                } else {
+                    self.running_tools.remove(&key);
+                }
             }
-        }
-        if let RoomEvent::TurnStarted { id } = event {
-            let own = format!("{id}:");
-            self.running_commands.retain(|key| !key.starts_with(&own));
-        }
-        if matches!(event, RoomEvent::Idle | RoomEvent::Stopped) {
-            self.running_commands.clear();
+            RoomEvent::TurnStarted { id }
+            | RoomEvent::ParticipantIdle { id }
+            | RoomEvent::Passed { id }
+            | RoomEvent::Failed { id, .. } => {
+                self.running_tools.retain(|(owner, _)| owner != id);
+            }
+            RoomEvent::Idle | RoomEvent::Stopped => self.running_tools.clear(),
+            _ => {}
         }
     }
 }
@@ -187,6 +191,36 @@ impl RoomView {
 mod tests {
     use super::*;
     use apex_core::{Message, ParticipantId};
+
+    #[test]
+    fn watchdog_grace_tracks_only_the_live_workers_running_tools() {
+        use apex_core::work_steps::{StepKind, StepStatus, WorkStep};
+        let mut live = LiveRoomState::default();
+        let open = |id: &str, kind| RoomEvent::WorkStep {
+            id: ParticipantId::new(id),
+            step: WorkStep {
+                key: "step".into(), parent: None, kind, label: "work".into(), folder: None,
+                detail: String::new(), output: None, status: StepStatus::Running,
+                exit_code: None, duration_ms: None, output_cut: false,
+            },
+        };
+        live.observe(&open("a", StepKind::Thinking));
+        assert!(!live.worker_activity().1);
+        for end in [
+            RoomEvent::ParticipantIdle { id: ParticipantId::new("a") },
+            RoomEvent::Failed { id: ParticipantId::new("a"), error: "stopped".into() },
+            RoomEvent::Passed { id: ParticipantId::new("a") },
+            RoomEvent::TurnStarted { id: ParticipantId::new("a") },
+        ] {
+            live.observe(&open("a", StepKind::Helper));
+            assert!(live.worker_activity().1);
+            live.observe(&open("a:other", StepKind::Command));
+            live.observe(&end);
+            assert!(live.worker_activity().1);
+            live.observe(&RoomEvent::ParticipantIdle { id: ParticipantId::new("a:other") });
+            assert!(!live.worker_activity().1);
+        }
+    }
 
     fn added(speaker: serde_json::Value) -> RoomEvent {
         let message: Message = serde_json::from_value(serde_json::json!({ "seq": 3, "speaker": speaker, "text": "Merged PR #42. Your Mac is updated. Awaiting your test." })).unwrap();

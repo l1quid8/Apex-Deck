@@ -43,6 +43,15 @@ pub enum Command {
         receipt: apex_provenance::Signed,
     },
     SessionLoad {},
+    AlfredSelection { request: crate::textedit::Request },
+    DeckViewerOffer { id: String },
+    DeckViewerDesktop { request: crate::deck_viewer::DesktopRequest },
+    DeckViewerPhone {
+        expected_host_id: String,
+        request: crate::deck_viewer::PhoneRequest,
+        #[serde(skip)]
+        endpoint: Option<String>,
+    },
     AgentProfileList {},
     ProviderSetupBegin {
         provider: String,
@@ -190,6 +199,8 @@ pub enum Command {
         event_id: String,
     },
     PersonalCreate {
+        #[serde(default)]
+        expected_host_id: Option<String>,
         #[serde(flatten)]
         input: crate::personal::CreateInput,
     },
@@ -242,12 +253,25 @@ pub enum Command {
         capability: crate::personal::permissions::Capability,
         scope: crate::personal::permissions::Scope,
     },
+    PersonalChatReplyChecked {
+        #[serde(flatten)]
+        input: crate::personal::controls::CheckedChatReply,
+    },
+    PersonalDecideChecked {
+        #[serde(flatten)]
+        input: crate::personal::controls::CheckedDecision,
+    },
     PersonalDecide {
         assistant_id: String,
         request_id: String,
         decision_id: String,
         params_hash: String,
         approve: bool,
+    },
+    PersonalTransfer {
+        #[serde(default)]
+        expected_host_id: Option<String>,
+        request: crate::owner_transfer::Request,
     },
     PersonalArchive {
         assistant_id: String,
@@ -266,6 +290,14 @@ pub enum Command {
         assistant_id: String,
         request_id: String,
         event_id: String,
+        #[serde(default)]
+        expected_host_id: Option<String>,
+        #[serde(default)]
+        expected_request_id: Option<String>,
+    },
+    PersonalCancelChecked {
+        #[serde(flatten)]
+        input: crate::personal::controls::CheckedCancellation,
     },
     PersonalCancel {
         assistant_id: String,
@@ -395,6 +427,36 @@ pub enum Command {
     },
     PersonalSendblueDisconnect {
         assistant_id: String,
+    },
+    PersonalMachineCopy {
+        #[serde(flatten)]
+        input: crate::personal_worker::machine::service::MachineCopy,
+        #[serde(skip)]
+        endpoint: Option<String>,
+    },
+    PersonalMachineService {
+        assistant_id: String,
+        host_id: String,
+        grant_id: String,
+        request: crate::personal_worker::machine::service::MachineRequest,
+        #[serde(skip)]
+        endpoint: Option<String>,
+    },
+    PersonalProjectBridge {
+        assistant_id: String,
+        expected_host_id: String,
+        grant_id: String,
+        request: crate::remote_projects::Bridge,
+        #[serde(skip)]
+        endpoint: Option<String>,
+    },
+    PersonalProjectRequest {
+        assistant_id: String,
+        expected_host_id: String,
+        grant_id: String,
+        request: crate::remote_projects::Action,
+        #[serde(skip)]
+        endpoint: Option<String>,
     },
     PersonalMachineLink {
         assistant_id: String,
@@ -1593,6 +1655,16 @@ impl Policy {
 }
 
 impl Command {
+    fn from_device_json(intent: Value, peer: &str) -> Result<Self, String> {
+        let mut command = Self::from_json(intent)?;
+        if let Self::PersonalMachineService { endpoint, .. } | Self::PersonalMachineCopy { endpoint, .. }
+            | Self::PersonalProjectBridge { endpoint, .. } | Self::PersonalProjectRequest { endpoint, .. }
+            | Self::DeckViewerPhone { endpoint, .. } = &mut command {
+            *endpoint = Some(peer.to_owned());
+        }
+        Ok(command)
+    }
+
     /// How the host admits this command. Every variant is named here on
     /// purpose, with no catch-all arm: a new command does not compile until
     /// someone has decided both answers for it. "Open" is a decision, never
@@ -1605,6 +1677,8 @@ impl Command {
             // receipt. The same-user terminal/jail exception is insufficient.
             PrintGrantCreate { .. } | PrintGrantRevoke { .. } => Policy::PROTECTED,
             PrintGrantList {} => Policy::OPEN,
+            AlfredSelection { .. } | DeckViewerOffer { .. } => Policy::PROTECTED,
+            DeckViewerDesktop { .. } | DeckViewerPhone { .. } => Policy::OPEN,
             // Protected, and the Linux terminal app may submit them (room-scoped,
             // see `local_linux_cli_room`).
             ProviderSetupBegin { .. }
@@ -1643,11 +1717,15 @@ impl Command {
             | PersonalSend { .. }
             | PersonalSendChecked { .. }
             | PersonalDecideAlways { .. }
+            | PersonalChatReplyChecked { .. }
+            | PersonalDecideChecked { .. }
             | PersonalDecide { .. }
+            | PersonalTransfer { .. }
             | PersonalArchive { .. }
             | PersonalTaskLifecycle { .. }
             | PersonalTodo { .. }
             | PersonalReplyCancel { .. }
+            | PersonalCancelChecked { .. }
             | PersonalCancel { .. }
             | PersonalPause { .. }
             | PersonalScheduleCancel { .. }
@@ -1663,6 +1741,10 @@ impl Command {
             | PersonalMemoryAdd { .. }
             | PersonalMemoryCorrect { .. }
             | PersonalMemoryForget { .. }
+            | PersonalMachineService { .. }
+            | PersonalMachineCopy { .. }
+            | PersonalProjectBridge { .. }
+            | PersonalProjectRequest { .. }
             | PersonalMachineLink { .. }
             | PersonalMachineUnlink { .. }
             | PersonalMachineClaim { .. }
@@ -2199,7 +2281,7 @@ impl Host {
     /// Called only with the peer ID from the daemon's authenticated iroh
     /// session. Ordinary local/CLI calls retain the public receipt gate above.
     pub async fn call_from_device(self: &Arc<Self>, intent: Value, endpoint: String, session: String, request_id: u64, capability: apex_core::GeneratedUiCapability) -> Result<Value, String> {
-        let command = Command::from_json(intent.clone())?;
+        let command = Command::from_device_json(intent.clone(), &endpoint)?;
         if matches!(command, Command::PrintGrantCreate { .. } | Command::PrintGrantRevoke { .. } | Command::PrintGrantList {}) {
             return Err("Print grant management requires the local installed app or signed terminal.".into());
         }
@@ -2246,10 +2328,10 @@ impl Host {
     /// supplied by the daemon, never deserialized from the command, and reads
     /// the current grant, trust epoch and confinement state again at mutation.
     pub async fn call_from_confined_device(
-        self: &Arc<Self>, intent: Value, caller: Caller,
+        self: &Arc<Self>, intent: Value, caller: Caller, endpoint: String,
         check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
     ) -> Result<Value, String> {
-        let command = Command::from_json(intent)?;
+        let command = Command::from_device_json(intent, &endpoint)?;
         if matches!(command, Command::PrintGrantCreate { .. } | Command::PrintGrantRevoke { .. } | Command::PrintGrantList {}) {
             return Err("Print grant management requires the local installed app or signed terminal.".into());
         }
@@ -2263,7 +2345,7 @@ impl Host {
             }
             Command::RoomAddParticipant { id, participant } => {
                 let authorize = || { check()?; Ok(None) };
-                reply(self.room_add_participant_checked(id, participant, &authorize).await?)
+                reply(self.room_add_participant_from(id, participant, true, &authorize).await?)
             }
             command => {
                 // Folder picks retain the machine's explicit allowed-root
@@ -2355,7 +2437,15 @@ impl Host {
         reply(accepted)
     }
 
-    async fn dispatch_command(
+    fn dispatch_command(
+        self: &Arc<Self>,
+        command: Command,
+        caller: Caller,
+    ) -> impl std::future::Future<Output = Result<Value, String>> + '_ {
+        Box::pin(self.dispatch_command_inner(command, caller))
+    }
+
+    async fn dispatch_command_inner(
         self: &Arc<Self>,
         command: Command,
         caller: Caller,
@@ -2367,6 +2457,13 @@ impl Host {
                 return Err("Nested provenance commands are forbidden".into())
             }
             SessionLoad {} => reply(self.session_load()?),
+            AlfredSelection { request } => self.alfred_selection(request, caller.cancel.ok_or("Use the local Mac app.")?).await,
+            DeckViewerOffer { id } => self.deck_viewer.open(caller.session.as_deref().ok_or("Open a Deck window.")?, id, std::time::Instant::now()),
+            DeckViewerDesktop { request } => self.deck_viewer.desktop(caller.session.as_deref().ok_or("Open a Deck window.")?, request, std::time::Instant::now()),
+            DeckViewerPhone { expected_host_id, request, endpoint } => {
+                if self.local_host_id()? != expected_host_id { return Err("The paired computer changed.".into()); }
+                self.deck_viewer.phone(caller.session.as_deref().ok_or("Pair this device.")?, endpoint.as_deref().ok_or("Pair this device.")?, request, std::time::Instant::now())
+            }
             SessionSave { session } => reply(self.session_save(session)?),
             SessionSaveLayout { session } => reply(self.session_save_layout(session)?),
             AgentProfileList {} => self.agent_profile_list(),
@@ -2462,7 +2559,11 @@ impl Host {
                 let host = Arc::clone(self);
                 reply(blocking(move || host.personal_steps(&assistant_id, &event_id)).await?)
             }
-            PersonalCreate { mut input } => {
+            PersonalCreate { mut input, expected_host_id } => {
+                if let Some(expected) = expected_host_id {
+                    if self.local_host_id()? != expected { return Err("The paired machine changed. Reopen setup.".into()); }
+                    if input.workspace_version != Some(4) { return Err("Use workspace setup to create on a paired machine.".into()); }
+                }
                 if input.workspace_version == Some(4) {
                     // Validate the complete runtime selection before any durable insertion.
                     let snapshot: crate::personal::PersonalAssistant = serde_json::from_value(serde_json::json!({"id":"creation-validation","hostId":self.local_host_id()?,"name":input.name,"style":"","profile":null,"allowedFolders":[],"paused":false,"revision":0,"createdAt":0,"counters":{"message":0,"event":0,"task":0,"decision":0},"messages":[],"events":[],"tasks":[]})).map_err(|e|e.to_string())?;
@@ -2536,6 +2637,14 @@ impl Host {
                 capability,
                 scope,
             )?),
+            PersonalChatReplyChecked { input } => {
+                if matches!(&input.target, crate::personal::controls::ChatReplyTarget::Handoff { .. }) {
+                    reply(self.personal_handoff_chat_checked(input).await?)
+                } else {
+                    reply(self.personal_chat_reply_checked(input)?)
+                }
+            }
+            PersonalDecideChecked { input } => reply(self.personal_decide_checked(input)?),
             PersonalDecide {
                 assistant_id,
                 request_id,
@@ -2549,6 +2658,12 @@ impl Host {
                 &params_hash,
                 approve,
             )?),
+            PersonalTransfer { request, expected_host_id } => {
+                if let Some(expected) = expected_host_id {
+                    if self.local_host_id()? != expected { return Err("The paired machine changed. Reopen setup.".into()); }
+                }
+                reply(self.personal_transfer(request)?)
+            }
             PersonalArchive {
                 assistant_id,
                 expected_revision,
@@ -2561,7 +2676,16 @@ impl Host {
                 assistant_id,
                 request_id,
                 event_id,
-            } => reply(self.personal_reply_cancel(&assistant_id, &request_id, &event_id)?),
+                expected_host_id,
+                expected_request_id,
+            } => match (expected_host_id, expected_request_id) {
+                (None, None) => reply(self.personal_reply_cancel(&assistant_id, &request_id, &event_id)?),
+                (Some(host), Some(original)) => reply(self.personal_reply_cancel_guarded(
+                    &assistant_id, &request_id, &event_id, Some((&host, &original)),
+                )?),
+                _ => Err("Verify both the assistant machine and the original reply before stopping it.".into()),
+            },
+            PersonalCancelChecked { input } => reply(self.personal_cancel_checked(input)?),
             PersonalCancel {
                 assistant_id,
                 request_id,
@@ -2712,6 +2836,22 @@ impl Host {
             }
             PersonalSendblueDisconnect { assistant_id } => {
                 reply(self.personal_sendblue_disconnect(&assistant_id).await?)
+            }
+            PersonalMachineCopy { input, endpoint } => {
+                let endpoint = endpoint.ok_or("Attach a copy from a paired device.")?;
+                reply(self.personal_machine_copy(&endpoint, input)?)
+            }
+            PersonalMachineService { assistant_id, host_id, grant_id, request, endpoint } => {
+                let endpoint = endpoint.ok_or("Use a verified paired computer for folder requests.")?;
+                reply(self.personal_machine_service(&assistant_id, &host_id, &endpoint, &grant_id, request)?)
+            }
+            PersonalProjectBridge { assistant_id, expected_host_id, grant_id, request, endpoint } => {
+                let peer = endpoint.ok_or("Link projects only from a paired computer.")?;
+                reply(self.remote_project_bridge(&assistant_id, &expected_host_id, &peer, &grant_id, request)?)
+            }
+            PersonalProjectRequest { assistant_id, expected_host_id, grant_id, request, endpoint } => {
+                if endpoint.is_none() { return Err("Request project work from a paired device.".into()); }
+                reply(self.remote_project_request(&assistant_id, &expected_host_id, &grant_id, request)?)
             }
             PersonalMachineLink {
                 assistant_id,
@@ -3548,7 +3688,7 @@ impl Host {
             ),
             RoomStop { id, participant, steer_attempt } => {
                 if !steer_attempt.is_some_and(|attempts| self.steer_task(&id, attempts)) {
-                    self.room_stop(id, participant);
+                    self.room_stop_checked(id, participant)?;
                 }
                 reply(())
             }
@@ -3568,7 +3708,7 @@ impl Host {
             RoomForgetAllowed { id, rule } => reply(self.room_forget_allowed(id, rule)?),
             RoomSetOptions { id, options } => reply(self.room_set_options(id, options).await?),
             RoomAddParticipant { id, participant } => {
-                reply(self.room_add_participant(id, participant).await?)
+                reply(self.room_add_participant_from(id, participant, true, &|| Ok(None)).await?)
             }
             RoomUpdateParticipant {
                 id,
@@ -3580,7 +3720,7 @@ impl Host {
                     .await?,
             ),
             RoomRemoveParticipant { id, participant } => {
-                reply(self.room_remove_participant(id, participant).await?)
+                reply(self.room_remove_participant_from(id, participant, true, &|| Ok(None)).await?)
             }
             RoomDismissAgentCopy { id, participant } => {
                 reply(self.room_dismiss_agent_copy(id, participant).await?)
@@ -3862,6 +4002,10 @@ mod tests {
             ),
             (
                 probe("computer_set_enabled", json!({"enabled":true})),
+                Policy::PROTECTED,
+            ),
+            (
+                probe("alfred_selection", json!({"request":{"kind":"check"}})),
                 Policy::PROTECTED,
             ),
             // An agent's tool path must never switch app prompts off for itself.
@@ -4454,10 +4598,23 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 327);
+        assert_eq!(names.len(), 339);
         for name in [
             "personal_push_info",
+            "alfred_selection",
+            "deck_viewer_offer",
+            "deck_viewer_desktop",
+            "deck_viewer_phone",
             "personal_worker_health",
+            "personal_send_checked",
+            "personal_machine_service",
+            "personal_machine_copy",
+            "personal_project_request",
+            "personal_project_bridge",
+            "personal_chat_reply_checked",
+            "personal_decide_checked",
+            "personal_cancel_checked",
+            "personal_transfer",
             "personal_home",
             "personal_watch_set",
             "personal_proposal_decide",

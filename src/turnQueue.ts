@@ -859,8 +859,6 @@ export class ParticipantQueues {
     return item.kind === "message" && !item.voice &&
       item.to.some(id => this.participantHolds.has(id) || behind?.has(id));
   }
-  /** Stop in a job's thread ends the job, whoever it was pressed for. What was queued was written for
-   * the work that ended, so it waits. The next message is a new decision, and goes straight in. */
   private holdJob(): boolean {
     if (this.job() === undefined) return false;
     this.jobStops++;
@@ -868,9 +866,11 @@ export class ParticipantQueues {
     for (const item of this.waiting()) item.held = true;
     return true;
   }
-  async haltParticipant(id: string) {
+  async haltParticipant(id: string, independent = false) {
     if (this.closed) return;
-    if (!this.holdJob()) this.participantHolds.add(id);
+    if (independent && this.job() !== undefined && Object.keys(this.state).some(other => other !== id && this.state[other] === 'working')) {
+      for (const item of this.waiting()) if (item.to.includes(id)) item.held = true;
+    } else if (!this.holdJob()) this.participantHolds.add(id);
     this.publish();
     await this.requestStop(id);
   }

@@ -813,6 +813,12 @@
 .ph-sheet-title-app-permissions h3 { white-space: normal; overflow-wrap: anywhere; }
 .ph-sheet-text { font-size: 14px; color: var(--muted); line-height: 1.5; margin-bottom: 10px !important; }
 .ph-sheet-text svg { vertical-align: -2px; }
+.ph-worker-caption, .ph-worker-actions { display: flex; align-items: center; gap: 4px; }
+.ph-worker-caption span { flex: 1; min-width: 0; padding-left: 6px; color: var(--muted); font-size: 14px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ph-worker-caption button, .ph-worker-actions button { display: grid; place-items: center; min-height: 44px; min-width: 44px; padding: 0 8px; color: var(--mint); border: 0; background: transparent; }
+.ph-worker-text { max-height: min(26dvh, 180px); overflow: auto; overscroll-behavior: contain; padding: 0 6px; margin-bottom: 10px; }
+.ph-worker-text p { margin: 0; line-height: 1.4; overflow-wrap: anywhere; white-space: pre-wrap; }
+.ph-worker-text p.ph-worker-choice { margin-top: 4px; color: var(--muted); font-size: 15px; }
 
 .ph-srow.ph-srow {
   width: 100%;
@@ -1282,7 +1288,7 @@
   .ph-said .message-actions:has(.sub-thread) .message-time-label { display: none; }
   .ph-said .message-actions:has(.sub-thread) .message-time-compact { display: inline; }
 }
-@container (max-width: 348px) {
+@container (max-width: 340px) {
   .ph-said .message-actions:has(.sub-thread) .msg-action { width: 28px; min-width: 28px; }
 }
 .ph-said:not(.mine) > .message-actions { margin-left: -9px; }
@@ -1327,8 +1333,8 @@
 .ph-app .selection-actions:is(.above, .below) { width: max-content; }
 .ph-app .selection-actions button { min-height: 36px; padding: 0 12px; font-size: 13px; }
 /* With Add to sub-thread there are three: tighter sides keep them on one line on the smallest phones. */
-@container (max-width: 348px) {
-  .ph-app .selection-actions button { padding: 0 7px; }
+@container (max-width: 356px) {
+  .ph-app .selection-actions button { padding: 0 5px; }
 }
 .ph-app .selection-actions button:active:not(:disabled) { background: var(--panel-2); }
 
@@ -1342,7 +1348,14 @@
 
 /* Alfred fills the space above the section tabs like any phone section. */
 .ph-alfred { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
-.ph-app .ph-task-alfred { gap: 6px; max-width: 40cqw; color: var(--mint); font-size: 14px; }
+.ph-alfred:has(.ph-offline-queue) > .ph-empty { min-height: 0; overflow-y: auto; }
+.ph-offline-queue { display: flex; flex-direction: column; flex: none; max-height: clamp(44px, 38%, 23rem); border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.ph-offline-queue > button { flex: none; min-height: 44px; border: 0; background: transparent; color: var(--mint); font-size: 14px; }
+.ph-offline-queue > div { overflow-y: auto; padding: 0 16px; overscroll-behavior: contain; }
+.ph-offline-queue .al-delivery { width: 100%; margin: 8px auto 16px; }
+:root[data-keyboard] .ph-offline-queue { display: none; }
+.ph-head:has(.ph-task-alfred) .ph-head-title { min-width: max-content; }
+.ph-app .ph-task-alfred { flex-shrink: 1; gap: 6px; max-width: 40cqw; color: var(--mint); font-size: 14px; }
 .ph-tabs .identicon { width: 26px; height: 26px; border-radius: 7px; }
 .ph-tabs button:not(.on) .identicon { filter: grayscale(1) brightness(.75); }
 
@@ -1478,7 +1491,7 @@
   overflow-wrap: anywhere;
 }
 .ph-app .apex-agent-all .assistant-chat-message > p { margin: 5px 0 0; }
-.ph-app .apex-agent-all .apex-agent-message-meta { font-size: 11px; line-height: 1.35; }
+.ph-app .apex-agent-all .apex-agent-message-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 11px; line-height: 1.35; }
 .ph-app .apex-agent-all .apex-agent-project-tag { min-height: 44px; padding: 0 4px; font-size: inherit; vertical-align: middle; }
 /* Assistant uses the same phone Threads composer row and controls. */
 .ph-app .apex-agent-all .apex-agent-all-composer { display: block; min-width: 0; }

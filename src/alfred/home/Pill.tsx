@@ -7,6 +7,7 @@ import Access, { levelOf } from "../parts/Access.tsx";
 import Model, { useModelNow } from "../parts/Model.tsx";
 import Toast from "../parts/Toast.tsx";
 import { ACCESS, useAlfred } from "../useAlfred.tsx";
+import "./home.css";
 
 function Body({ close, phone }: { close: () => void; phone?: boolean }) {
   const { open } = useAlfred();

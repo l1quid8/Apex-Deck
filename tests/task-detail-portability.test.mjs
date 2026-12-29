@@ -1,3 +1,4 @@
+import { desktopActionLimits } from "../src/alfred/desktopActions.ts";
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -15,7 +16,7 @@ test('portable task notebook opens the assigned project locally and returns to t
  const state=[record];let index=0;
  const useState=initial=>{const slot=index++;if(!(slot in state))state[slot]=initial;return[state[slot],value=>{state[slot]=value;}];};
  const Projects=()=>null, Notebook=()=>null;
- const Component=new Function('React','useState','useMemo','useEffect','AssistantProjects','ProjectMemoryPanel','workspaceTaskHostMatches','guardWorkspaceTaskBackend','projectIdentityKey','PROJECT_MEMORY_CAPABILITY',`${code};return WorkspaceTaskDetails;`)(React,useState,fn=>fn(),()=>{},Projects,Notebook,workspaceTaskHostMatches,guardWorkspaceTaskBackend,projectIdentityKey,'assistant_project_memory_v1');
+ const Component=new Function('React','useState','useMemo','useEffect','AssistantProjects','ProjectMemoryPanel','workspaceTaskHostMatches','guardWorkspaceTaskBackend','projectIdentityKey','PROJECT_MEMORY_CAPABILITY','desktopActionLimits',`${code};return WorkspaceTaskDetails;`)(React,useState,fn=>fn(),()=>{},Projects,Notebook,workspaceTaskHostMatches,guardWorkspaceTaskBackend,projectIdentityKey,'assistant_project_memory_v1',desktopActionLimits);
  const render=()=>{index=0;return Component({row,backend,profiles:[]});};
  const detail=render();assert.equal(typeof detail.props.onOpenNotebook,'function');detail.props.onFocusHandled();detail.props.onOpenNotebook(project);
  const notebook=render();const children=React.Children.toArray(notebook.props.children);
@@ -71,4 +72,30 @@ test('popout quick add keeps supplied empty-assistant sources and empty-project 
  const tree=Component(props);assert.equal(tree.props.personalSources,sources);assert.equal(tree.props.delegationTargets,targets);
  const cleared=Component({...props,taskRows:[row],taskPersonalSources:[],taskDelegationTargets:[]});
  assert.deepEqual(cleared.props.personalSources,[]);assert.deepEqual(cleared.props.delegationTargets,[]);
+});
+
+test('remote desktop schedule review remains available with checked decisions, while cancellation stays local', () => {
+  const Detail = new Function('React', 'useState', code + ';return WorkspaceScheduleDetail;')(React, value => [value, () => {}]);
+  const schedule = { id: 'task', status: 'proposed', goal: 'Review', runs: 0, decision: { id: 'decision', status: 'open' } };
+  const commands = [];
+  const run = (limits, checked) => {
+    const tree = Detail({ row, record: { ...record, schedules: [schedule] }, act: cmd => commands.push(cmd), cancelProblem: limits?.schedule, checked });
+    const buttons = [];
+    const walk = element => {
+      if (!React.isValidElement(element)) return;
+      if (element.type === 'button') buttons.push(element);
+      else React.Children.forEach(element.props.children, walk);
+    };
+    walk(tree);
+    for (const button of buttons) button.props.onClick();
+    return buttons.map(button => button.props.disabled);
+  };
+  assert.deepEqual(run(desktopActionLimits('remote', true), false), [true, true, true]);
+  assert.deepEqual(commands, []);
+  assert.deepEqual(run(desktopActionLimits('remote', true), true), [false, false, true]);
+  assert.deepEqual(commands, ['personal_decide', 'personal_decide']);
+  for (const limits of [desktopActionLimits('local', true), desktopActionLimits('remote', false)]) {
+    assert.deepEqual(run(limits, false), [false, false, false]);
+    assert.equal(commands.at(-1), 'personal_schedule_cancel');
+  }
 });

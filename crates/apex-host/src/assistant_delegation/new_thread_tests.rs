@@ -15,10 +15,34 @@ fn new_thread(f: &Fixture) -> DelegationInput {
     input
 }
 
+fn assert_worker_opening(f: &Fixture, task: &AssistantTask, since: u64, policy: &str) {
+    let id = task.execution_thread_id.as_ref().unwrap();
+    let state = f.host.room_state(id.clone()).unwrap();
+    let saved = f.host.store().room(id).unwrap().unwrap();
+    let mut expected = saved.snapshot.transcript[0].clone();
+    assert_eq!(expected.speaker, apex_core::Speaker::Human);
+    assert!(expected.text.contains(policy));
+    assert!(expected.text.contains(&task.brief));
+    assert_eq!(task.original_request, "Please fix login in this project");
+    expected.text = task.original_request.clone();
+    assert_eq!(state["snapshot"]["transcript"][0], json!(expected));
+    let events = f.host.events().since(since).unwrap();
+    let opening = events.iter().find_map(|envelope| match &envelope.event {
+        crate::events::HostEvent::Room {
+            room,
+            event: apex_core::RoomEvent::MessageAdded { message },
+            ..
+        } if room == id && message.seq == 0 => Some(message),
+        _ => None,
+    });
+    assert_eq!(opening, Some(&expected));
+}
+
 #[test]
 fn personal_new_thread_uses_selected_profiles_once() {
     let f = fixture(Access::Full, ProjectTools::Full, Some(4));
     let input = new_thread(&f);
+    let since = f.host.events().last_seq();
     let receipt = f.host.prepare_personal_delegation(input.clone()).unwrap();
     let queued = task(&f, &receipt);
     assert_eq!(queued.workers, vec!["lead", "first"]);
@@ -26,6 +50,7 @@ fn personal_new_thread_uses_selected_profiles_once() {
     f.host.redispatch_recovered_queued().unwrap();
     let finished = wait_for(&f, &queued.id);
     assert_eq!(finished.status, TaskStatus::ReadyForReview, "{:?}", finished.result);
+    assert_worker_opening(&f, &finished, since, "saved Full access");
     let execution = f.host.store().room(finished.execution_thread_id.as_deref().unwrap()).unwrap().unwrap();
     assert_eq!(execution.snapshot.participants.iter().map(|p| p.id.to_string()).collect::<Vec<_>>(), vec!["lead", "first"]);
     assert!(execution.snapshot.participants.iter().all(|p| p.access == Access::Read));
@@ -62,6 +87,37 @@ fn new_thread_recovery_reuses_bound_execution() {
             break;
         }
         assert!(Instant::now() < deadline, "recovered task did not settle");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    recovered.redispatch_recovered_queued().unwrap();
+    assert_eq!(recovered.assistant_tasks.list_executions(None).len(), 1);
+    assert_eq!(recovered.assistant_tasks.list(None).unwrap().len(), 1);
+}
+
+#[test]
+fn existing_thread_recovery_reuses_bound_execution() {
+    let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+    let mut input = f.input.clone();
+    input.mode = TaskMode::ReadOnly;
+    let receipt = f.host.prepare_personal_delegation(input).unwrap();
+    let queued = task(&f, &receipt);
+    let child = format!("assistant-{}", queued.id);
+    // Simulate a concurrent redispatch or crash after durable binding but before room creation.
+    f.host.assistant_tasks.bind_execution(&queued.id, queued.revision, &queued.owner, child.clone(), queued.mode, queued.result_data.clone()).unwrap();
+    let bound = f.host.assistant_tasks.get(&queued.id).unwrap().unwrap();
+    f.host.validate_standing_delegation(&bound).expect("bound existing-thread task before room creation must validate against source thread");
+    let recovered = Host::try_new(HostPaths { data:f.base.join("data"), downloads:None }, f._runtime.handle().clone()).unwrap();
+    recovered.redispatch_recovered_queued().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let task = recovered.assistant_tasks.get(&queued.id).unwrap().unwrap();
+        if !matches!(task.status, TaskStatus::Queued | TaskStatus::Running) {
+            assert_eq!(task.status, TaskStatus::ReadyForReview, "{:?}", task.result);
+            assert_eq!(task.execution_thread_id.as_deref(), Some(child.as_str()));
+            assert_eq!(task.attempts.len(), 1);
+            break;
+        }
+        assert!(Instant::now() < deadline, "recovered existing-thread task did not settle");
         std::thread::sleep(Duration::from_millis(5));
     }
     recovered.redispatch_recovered_queued().unwrap();
@@ -110,11 +166,13 @@ fn personal_new_thread_full_runs_in_one_isolated_execution() {
     let f = fixture(Access::Full, ProjectTools::Full, Some(4));
     let mut input = new_thread(&f);
     input.mode = TaskMode::Isolated;
+    let since = f.host.events().last_seq();
     let receipt = f.host.prepare_personal_delegation(input.clone()).unwrap();
     let queued = task(&f, &receipt);
     f.host.redispatch_recovered_queued().unwrap();
     let finished = wait_for(&f, &queued.id);
     assert_eq!(finished.status, TaskStatus::ReadyForReview, "{:?}", finished.result);
+    assert_worker_opening(&f, &finished, since, "saved Full access");
     let execution = f.host.store().room(finished.execution_thread_id.as_deref().unwrap()).unwrap().unwrap();
     assert_ne!(execution.cwd.as_deref(), Some(input.project.cwd.as_str()));
     assert_eq!(execution.snapshot.participants.iter().map(|p|p.id.to_string()).collect::<Vec<_>>(), vec!["lead", "first"]);
@@ -129,6 +187,7 @@ fn personal_new_thread_full_runs_in_one_isolated_execution() {
 fn ask_new_thread_approval_resolves_saved_profiles_without_client_authority() {
     let f = fixture(Access::Ask, ProjectTools::Full, Some(4));
     let input = new_thread(&f);
+    let since = f.host.events().last_seq();
     let receipt = f.host.prepare_personal_delegation(input).unwrap();
     let proposed = task(&f, &receipt);
     assert_eq!(proposed.status, TaskStatus::Proposed);
@@ -139,6 +198,7 @@ fn ask_new_thread_approval_resolves_saved_profiles_without_client_authority() {
     })).unwrap();
     let finished = wait_for(&f, &approved.id);
     assert_eq!(finished.status, TaskStatus::ReadyForReview, "{:?}", finished.result);
+    assert_worker_opening(&f, &finished, since, "explicitly approved this task proposal");
     assert_eq!(finished.workers, vec!["lead", "first"]);
     assert_eq!(finished.attempts.len(), 1);
 }
@@ -183,7 +243,7 @@ fn restart_new_thread_preserves_preparation_revision_and_atomic_gate() {
     // preparation, even when no child existed at the crash boundary.
     f.host.change_monitor("workspace", |current,_| { current.revision += 1; Ok(()) }).unwrap();
     input.expected_revision = f.host.personal_get(&input.assistant_id).unwrap().revision;
-    let receipt = f.host.prepare_personal_delegation_with_preparation(input.clone(), Some(0), owner.clone(), monitor.revision, false).unwrap();
+    let receipt = f.host.prepare_personal_delegation_with_preparation(input.clone(), Some(0), owner.clone(), monitor.revision, false, None).unwrap();
     let admitted = task(&f, &receipt);
     assert_eq!(admitted.status, TaskStatus::Queued);
     assert_eq!(admitted.owner, owner);
@@ -200,7 +260,7 @@ fn restart_new_thread_preserves_preparation_revision_and_atomic_gate() {
     let held = recovered.assistant_tasks.get(&admitted.id).unwrap().unwrap();
     assert!(held.execution_thread_id.is_none());
     assert!(held.attempts.is_empty());
-    assert!(f.host.prepare_personal_delegation_with_preparation(input.clone(), Some(0), owner, monitor.revision + 1, false).is_err(), "a retry cannot replace the captured revision");
+    assert!(f.host.prepare_personal_delegation_with_preparation(input.clone(), Some(0), owner, monitor.revision + 1, false, None).is_err(), "a retry cannot replace the captured revision");
     drop(recovered);
     // A crash after release followed by durable reply Stop must also remain
     // inert on startup, before the personal worker's reconciliation pass.
@@ -238,7 +298,7 @@ fn frozen_ask_before_first_child_does_not_upgrade_to_full() {
         Ok(())
     }).unwrap();
     input.expected_revision=f.host.personal_get(&input.assistant_id).unwrap().revision;
-    let receipt=f.host.prepare_personal_delegation_with_preparation(input,Some(0),owner,monitor.revision, false).unwrap();
+    let receipt=f.host.prepare_personal_delegation_with_preparation(input,Some(0),owner,monitor.revision, false, None).unwrap();
     assert_eq!(task(&f,&receipt).status,TaskStatus::Proposed,"saved Ask preparation must still require approval after an access upgrade");
 }
 

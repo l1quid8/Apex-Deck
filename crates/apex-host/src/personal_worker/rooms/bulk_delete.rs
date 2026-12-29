@@ -156,7 +156,7 @@ impl Host {
                 return Ok(journal.result(&targets, Some(&format!("Stopped before deletion because progress could not be saved: {why}"))));
             }
             let check = || {
-                let guard = crate::personal::authority_guard();
+                let guard = crate::personal::authority_guard(self.store().folder());
                 self.bulk_delete_check(assistant_id, task_id, op, &targets, &journal.completed_ids)?;
                 Ok(Some(guard))
             };

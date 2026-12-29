@@ -391,6 +391,9 @@ impl crate::Host {
                 Some(p) => (p.chat, p.project_cwd.clone(), p.cwd.clone(), &p.names),
                 None => (facts.chat, facts.project_cwd.clone(), facts.cwd.clone(), &facts.names),
             };
+            let execution = self.assistant_tasks.for_execution_room(&id, cwd.as_deref(), |task| {
+                (task.owner.clone(), task.new_thread_title())
+            });
             let Ok(location) = RoomLocation::from_paths(&reader, &id, chat, project_cwd, cwd) else { continue };
             let binding = location.resolve(&assistant.host_id, &bindings, true);
             let (project, tools, in_scope) = match binding {
@@ -415,7 +418,21 @@ impl crate::Host {
                 .or_insert_with(|| can_auto_read_context(assistant, &target, tool, asked));
             if !may(STATUS) { continue; }
             let readable = in_scope && may(READ);
-            let project = target.bound_project().cloned();
+            let mut project = target.bound_project().cloned();
+            let mut title = target.title;
+            if let Some((owner, chosen)) = execution {
+                if let Some(binding) = bindings.iter().find(|b| {
+                    b.tools != ProjectTools::Off && b.project.host_id == assistant.host_id
+                        && (owner.host_id == "local" || owner.host_id == assistant.host_id)
+                        && b.project.workspace_id == owner.workspace_id
+                        && crate::assistant_delegation::same_project_path(&b.project.cwd, &owner.cwd)
+                }) {
+                    project = Some(binding.project.clone());
+                    if let Some(chosen) = chosen.filter(|_| meta.is_none_or(|m| m.can_name_task_thread())) {
+                        title = chosen;
+                    }
+                }
+            }
             let project_name = project.as_ref().map(|p| {
                 catalog.projects.get(&p.workspace_id).filter(|n| !n.is_empty()).cloned()
                     .unwrap_or_else(|| PathBuf::from(&p.cwd).file_name().map_or_else(|| p.cwd.clone(), |n| n.to_string_lossy().into_owned()))
@@ -467,7 +484,7 @@ impl crate::Host {
             }
             let reply = facts.reply.as_ref().filter(|r| readable && !r.line.is_empty());
             rows.push((since.max(facts.last_at), Row { readable, status: ThreadStatus {
-                thread_id: id, title: target.title, project, project_name, state, since,
+                thread_id: id, title, project, project_name, state, since,
                 working: who, progress, now: doing.filter(|_| readable),
                 latest: reply.map(|r| r.line.clone()), latest_by: reply.map(|r| name(&r.by)),
                 // A question's payload and an approval's detail are also

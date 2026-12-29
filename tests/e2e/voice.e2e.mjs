@@ -127,6 +127,8 @@ test(
       ),
     );
     assert.equal(apiBodies.length, 0, "everyone policy must not fan out voice");
+    const title = async () => (await c.call("chat_list", {})).rooms.find(room => room.id === "voice")?.title;
+    assert.equal(await title(), "Remember the test phrase lunar apricot");
     await post("v1", "Remember the test phrase lunar apricot.", "cli");
     assert.equal(
       events.filter(
@@ -144,6 +146,12 @@ test(
           e.event.type === "participant_idle",
       ),
     );
+    assert.equal(apiBodies.length, 1, "only the explicit API turn may contact this provider");
+    assert.deepEqual(
+      events.filter(e => e.type === "voice_event" && e.event.type === "turn_started").map(e => [e.client_turn_id, e.id]),
+      [["v1", "cli"], ["v2", "api"]],
+    );
+    assert.equal(await title(), "Remember the test phrase lunar apricot");
     assert.ok(JSON.stringify(apiBodies[0]).includes("lunar apricot"));
     assert.ok(JSON.stringify(apiBodies[0]).includes("This is a voice call"));
     assert.ok(

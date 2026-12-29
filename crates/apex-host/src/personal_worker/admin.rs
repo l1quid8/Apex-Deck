@@ -147,7 +147,7 @@ fn next_action(text: &str) -> Option<AdminToolCall> {
 /// reads, and replies that propose anything else, keep the queued behaviour.
 pub(super) fn queued_read_call(text: &str) -> Option<AdminToolCall> {
     let reply = parse_reply(text);
-    if !reply.delegations.is_empty() || reply.handoff_draft.is_some() || reply.schedule.is_some() || !reply.helpers.is_empty() {
+    if reply.handoff_update.is_some() || !reply.delegations.is_empty() || reply.handoff_draft.is_some() || reply.schedule.is_some() || !reply.helpers.is_empty() {
         return None;
     }
     let task = reply.task?;
@@ -201,6 +201,7 @@ impl Host {
         asked: &str,
         call: &AdminToolCall,
         outside: bool,
+        turn: &AdminTurn,
     ) -> Result<(Value, String, StepStatus), String> {
         let assistant = self.personal_get(owner)?;
         let args = &call.args;
@@ -212,16 +213,6 @@ impl Host {
                 .ok_or_else(|| format!("Missing {key}"))
         };
         let thread = field("id")?;
-        let room = if call.tool == "app.thread.read" {
-            self.personal_room_operation_target(&assistant, &thread, rooms::READ)
-        } else {
-            self.personal_room_target(&assistant, &thread)
-        }.map_err(|_| crate::personal_admin::ASSIGN_PROJECT.to_owned())?;
-        let read_summary = if !room.title.trim().is_empty() && room.title != room.thread {
-            cap_label(&format!("Read {}", room.title.trim()))
-        } else {
-            "Read thread".to_owned()
-        };
         let mut argv = vec![thread.clone()];
         let tool = match call.tool.as_str() {
             "app.thread.read" => {
@@ -260,6 +251,13 @@ impl Host {
         };
         let task: ProposedTask =
             serde_json::from_value(json!({"tool":tool,"argv":argv})).map_err(|e| e.to_string())?;
+        if turn.read_outside
+            && (self.is_task_owned_handoff_control(owner, tool, &task.argv)?
+                || matches!(tool, rooms::ADD | rooms::REMOVE | rooms::TRASH | rooms::RESTORE)
+                    && self.assistant_tasks.execution(&thread).map_err(|e| e.to_string())?.is_some())
+        {
+            return Err("I didn’t make that change. I just read outside text, so please ask me for the thread change in a separate message.".into());
+        }
         if let Some(control) =
             self.propose_model_handoff_control(owner, event_id, tool, &task.argv)?
         {
@@ -269,6 +267,16 @@ impl Host {
                 StepStatus::Done,
             ));
         }
+        let room = if call.tool == "app.thread.read" {
+            self.personal_room_operation_target(&assistant, &thread, rooms::READ)
+        } else {
+            self.personal_room_target(&assistant, &thread)
+        }.map_err(|_| crate::personal_admin::ASSIGN_PROJECT.to_owned())?;
+        let read_summary = if !room.title.trim().is_empty() && room.title != room.thread {
+            cap_label(&format!("Read {}", room.title.trim()))
+        } else {
+            "Read thread".to_owned()
+        };
         let native = self.personal_management_request(&assistant, &room, event_id, asked, &task);
         let routine = self.personal_routine_request(&assistant, &room, event_id, asked, &task);
         let local = self.local_host_id()?;
@@ -638,7 +646,7 @@ impl Host {
             if native {
                 let started = std::time::Instant::now();
                 let result = self
-                    .native_admin_room_task(tools, owner, event_id, asked, &call, seen_outside)
+                    .native_admin_room_task(tools, owner, event_id, asked, &call, seen_outside, &turn)
                     .await;
                 let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 match result {

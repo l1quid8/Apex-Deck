@@ -9,17 +9,38 @@ test('the direct exit path awaits voice shutdown without relying on will-quit', 
   const source = readFileSync(new URL('../desktop/main.mjs', import.meta.url), 'utf8');
   const quit = source.match(/async function finishQuit\(\) \{[\s\S]*?\n\}/)?.[0];
   assert.ok(quit);
-  let voiceStopped = false, daemonStopped = false;
+  let viewerStopped = false, foldersStopped = false, projectsStopped = false, voiceStopped = false, daemonStopped = false;
   const context = {
     finishing: false,
+    viewer: { stop() { viewerStopped = true; } },
+    folders: { shutdown() { foldersStopped = true; } },
+    projects: { shutdown() { projectsStopped = true; } },
     gate: { confirm() {} },
-    localVoice: { async shutdown() { await Promise.resolve(); voiceStopped = true; } },
+    localVoice: { async shutdown() { assert.ok(viewerStopped); await Promise.resolve(); voiceStopped = true; } },
     flushProfile: async () => {},
     local: { owned: true, async stop() { daemonStopped = true; } },
     app: { exit(code) { assert.equal(code, 0); assert.ok(voiceStopped, 'voice helper stopped before app.exit'); assert.ok(daemonStopped); } },
   };
   await runInNewContext(`${quit}\nfinishQuit()`, context);
+  assert.ok(foldersStopped);
+  assert.ok(projectsStopped);
   assert.ok(voiceStopped);
+});
+
+test('system shutdown stops the viewer and both services before allowing logout', async () => {
+  const source = readFileSync(new URL('../desktop/main.mjs', import.meta.url), 'utf8');
+  const shutdown = source.match(/let systemQuitting = false;[\s\S]*?\n\}\)\);/)?.[0];
+  assert.ok(shutdown);
+  const stopped = new Set();
+  await runInNewContext(shutdown, {
+    app: { whenReady: async () => {} },
+    powerMonitor: { on(event, run) { assert.equal(event, 'shutdown'); run(); } },
+    viewer: { stop() { stopped.add('viewer'); } },
+    folders: { shutdown() { stopped.add('folders'); } },
+    projects: { shutdown() { stopped.add('projects'); } },
+    gate: { confirm() { assert.deepEqual(stopped, new Set(['viewer', 'folders', 'projects'])); stopped.add('confirmed'); } },
+  });
+  assert.ok(stopped.has('confirmed'));
 });
 
 function fakeTimers() {
@@ -88,6 +109,8 @@ function quitting({ windows, popoutWindows, tail = '', ...rest }) {
     windows,
     popoutWindows,
     handle: (channel, run) => handlers.set(channel, run),
+    viewer: { stop() {} },
+    folders: { shutdown() {}, background() { return false; } },
     localVoice: { async shutdown() {} },
     flushProfile: async () => {},
     local: null,

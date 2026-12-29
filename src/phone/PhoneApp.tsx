@@ -3,8 +3,6 @@ import { phoneCompanionMode } from './phoneCompanion';
 import { LinkedMedia } from '../media/LinkedMedia';
 import { PhoneComposerRow } from '../ThreadComposer';
 import { fitPhoneComposer } from '../fit';
-import { WorkspaceTaskDetails } from '../WorkspaceTaskDetails';
-import { projectTaskKey } from '../apexAgentTaskView.ts';
 import { addTokenUsage } from "../tokenUsage";
 import { resetKeys, spendOnce } from "../resetCredits";
 import { gatewayPlan, planProvider, planModel } from "../gatewayTelemetry";
@@ -29,12 +27,12 @@ import { shareThreadFile } from "./threadShare";
 import { EMPTY_FEEDBACK_NOTICE, FEEDBACK_NOTICE_MS, expireFeedbackNotice, nextFeedbackNotice, type FeedbackNotice } from "./feedbackNotice";
 import { alfredComputers } from "./alfredComputers";
 import { discardAlfredTextDraftsForMachine, moveAlfredDraftMachine, rememberAlfredDraftHost } from "./alfredTextDraft";
-import { createPhoneVoice, type PhoneVoice } from './phoneVoice.ts';
+import { createPhoneVoice, personalVoiceLane, type PhoneVoice } from './phoneVoice.ts';
 import { setMachineReader } from '../voice/coordinator.ts';
 import { PhoneInterruptedWorkReply, PhoneParticipantHold, type PhoneHoldAction } from "./PhoneParticipantHold";
 import { interruptedWorkReplies } from "../workParticipantHolds";
 import { postFromPhone } from './phonePost.ts';
-import { keepAwake } from './callScreen.ts';
+import { keepAwake, observeCalls, callAvailable, restoreCapture } from './callScreen.ts';
 import { VoiceCall, PhoneCallBar, usePhoneCallSlot, type PhoneVoiceWho } from './VoiceCall.tsx';
 import { composerButton } from '../voice/callView.ts';
 import { Capacitor } from "@capacitor/core";
@@ -55,9 +53,12 @@ import type { ChipStyle } from "../botChip";
 import { ApprovalCard } from "../ApprovalCard";
 import { Avatar } from "../Avatar";
 import { createAssistantAvatarApi } from "../assistantAvatar";
-import { AlfredQuestionSheet } from "./AlfredQuestionSheet";
-import { linkedQuestionForm, missingQuestionThread, missingThreadNotice, notificationDecision, sameNotificationChoice, taskQuestionLinks, type AlfredQuestionLink } from "./alfredQuestion";
+import { hasPhoneActions, observeShortcuts, PhoneActions } from "./PhoneActions";
+import type { PhoneLaunch } from "./phonePlan";
+import { AlfredWorkerReply } from "./AlfredWorkerReply";
+import { missingQuestionThread, notificationDecision, sameNotificationChoice, type AlfredQuestionLink } from "./alfredQuestion";
 import { assistantIdentityKey } from "../assistantIdentity";
+import { retainedConversationMessages } from "../assistantConversation";
 import { assistantDisplayName } from "../assistantName";
 import { ApexAgentSources } from "../ApexAgentSources";
 import { ApexAgentAll } from "../ApexAgentAll";
@@ -66,10 +67,11 @@ import "../apex-agent-dock.css";
 import { PhoneAssistantEditor, PhoneAssistantRoster, type EditorTarget } from "./PhoneAssistantRoster";
 import { PairedAlfred, UnavailableAlfred } from "../alfred/SharedAlfred";
 import { sameAssistant } from "../alfred/sharedOwner";
+import { isWorkAnswer } from "../alfred/chatWork.ts";
+import { usePhoneProjectChanges } from "./usePhoneProjectChanges.ts";
 import { usePersonalAssistants } from "../usePersonalAssistants.ts";
-import { PhoneTasks } from "./PhoneTasks";
 import { formatAppBuildLine, formatDevServerLine } from "./buildSummary";
-import { collectPhoneTasks, phoneTaskBackend, phoneTasksNeedAttention, phonePersonalTaskSources, phoneHandoffTasks, handoffQuestionThread, onAlfredThreadRoute, backReturnsToAlfred, type AlfredThreadRoute } from "./taskFeed.ts";
+import { collectPhoneTasks, phoneTaskBackend, phoneHandoffTasks, onAlfredThreadRoute, backReturnsToAlfred, type AlfredThreadRoute } from "./taskFeed.ts";
 import { currentAssistantRegistry, emptyAssistantRegistry, jobThreadProps, mergeAssistantPanes, reduceAssistantSnapshot, type AssistantRegistryState, type AssistantVisiblePane } from "../assistantRegistry";
 import { ReasoningSlider } from "../ReasoningSlider";
 import { SPEED_OPTIONS, speedHint } from "../speed";
@@ -134,7 +136,7 @@ import {
 } from "../phoneRules";
 import { asksOnlyNewCopyOf, mentionTarget, recipientName } from "../recipients";
 import { mentionFor } from "../slug";
-import { ageWords, homeShort, hostTints, noteActive, sidebarSections } from "../sidebarModel";
+import { ageWords, homeShort, hostTints, sidebarSections } from "../sidebarModel";
 import { webSocketConnect } from "../daemon/webSocketLink";
 import { FinalError, LOST, type Connect } from "../daemon/client";
 import { irohConnect } from "../daemon/irohLink";
@@ -157,11 +159,12 @@ import { PhoneArtifacts } from "./ArtifactSheet";
 import { MediaPinContext } from "../media/MediaView";
 import { usePhonePins } from "../media/artifactPins";
 import { LockRow } from "./LockRow";
+import { PhoneOfflineQueue } from "./PhoneOfflineQueue";
 import { deleteThreadGate, deleteThreadWords, removeThreadFrom } from "./threadDelete";
 import { canNavigateThreadCitation, isThreadCitationUrl, messageAtOrigin, noteStartedHere, ONE_LEVEL_MAX, originRef, parentThread, type ParentThread, type ParsedThreadCitationLink, parseOriginRef, parseThreadCitationLink, placeSubThreads, startedAtPlace, type StartedHere, SUB_THREADS_ANCHOR_CAPABILITY, START_NEW_SUB_THREAD, SUB_THREADS_CAPABILITY, subThreadAnchor, subThreadKey, subThreadTargets, subThreadUsed, type SubThreadAnchor, type SubThreadDeletePreview, type SubThreadRequest, type SubThreadRow, type SubThreadTarget } from "../subThreads";
 import { ParentThreadLink, SubThreadLinks } from "../SubThreadLinks";
 import { AgentSheet } from "./AgentSheet";
-import { cacheLayout, layoutOnly, LiveAgents, watchAgents, loadSheetTemplates } from "./liveAgents";
+import { cacheLayout, layoutOnly, LiveAgents, watchAgents, loadSheetTemplates, threadAgentOptions } from "./liveAgents";
 import { draftAgents, resolveDraftRoster, workDraftRoster, removeAgent, saveAgentDraft, type AgentSave } from "./agentEdit";
 import { createPhoneChatDelivery } from "./phoneChatDelivery";
 import { carriedEntry } from "../threadState";
@@ -179,12 +182,13 @@ import { failedLine, saveGoBackAlways, type GoBack } from "../revertConfirm";
 import { archivedDetail, foldChoice, machineNote, readFolds, threadState } from "./threadListRules";
 import { discoverWorkspaces, reconcileWorkPanes, workPresentation } from "../workThreadMetadata.ts";
 import { changeProject } from "../projectLifecycle.ts";
-import { closeTrashedPanes, withoutTrashedPanes } from "../threadTrash.ts";
+import { closeTrashedPanes, setThreadTrashed, trashRows, withoutTrashedPanes } from "../threadTrash.ts";
+import { WORKER_THREADS, confirmOriginalRemoval, matchesAlfredThread, originalAgent, teammate, teammateBlock, teammateHint, workerControlBlock, workerMemberBlock, workerTrashBlock } from "../workerThread.ts";
 import { stepDraft } from "./stepDraft";
 import { edgeSwipe, neighbour, roomFits, stripPlace, swipeBlocked, swipeIntent, swipeLostCapture, swipeRelease } from "./threadSwipe";
 import { afterClose, openKeyParts, openStrip, pruneOpenThreads, readOpenThreads, withOpenThread, withoutOpenThread, writeOpenThreads, type OpenKey } from "./openThreads";
 import { removeProjectFrom, removeProjectWords, restoreProjectTo, type RemovedProject } from "./projectRemoval";
-import { serialEdits, stopProjectPanes } from "./sessionEdits";
+import { recordThreadSend, serialEdits, stopProjectPanes } from "./sessionEdits";
 import { UNDO_MS } from "../closing";
 import type { PhoneLibraryMachine } from "./libraryMachines";
 import { identityFor, pairingDeviceLabel, parsePairingLink, scansAtLaunch, startPairing, withPairedMachine, type Paired } from "./pairing";
@@ -273,7 +277,7 @@ async function machineNewThread(backend: PhoneHost["backend"]): Promise<RoomOpti
   return { ...NEW_THREAD, status_emojis: await hostStatusEmojis(backend) };
 }
 
-type Tab = "alfred" | "more" | "review" | "tasks" | "threads" | "agents" | "code" | "library" | "usage" | "finance" | "machines" | "machine" | "computer" | "app-permissions" | "settings" | "appearance" | "log";
+type Tab = "alfred" | "more" | "review" | "threads" | "agents" | "code" | "library" | "usage" | "finance" | "machines" | "machine" | "computer" | "app-permissions" | "settings" | "appearance" | "log";
 type Draft = { text: string; files: ComposerAttachment[]; skills?: string[] };
 /** A message on its way, as it was in the box: its text and files, and the quotes with their Send to. */
 type QueuedDraft = { draft: Draft; quotes: ReplyQuote[]; inBox: boolean; imageWarning?: string; failed?: boolean };
@@ -296,6 +300,7 @@ type SavedStepsFor = { id: string; hostId: string; index: import("../types").Ste
 type Room = {
   /** Authenticated connection that delivered this snapshot. Never inferred from a cached transcript. */
   cardSession?: string;
+  assistantTaskId?: string | null;
   holds?: RoomSnapshot["participantHolds"];
   interrupted?: ReturnType<typeof interruptedWorkReplies>;
   /** The room and the machine it came from: two machines can each have a room with the same id. */
@@ -329,7 +334,7 @@ type Room = {
 type PillMeter = { context: number | null; low: boolean; planLow: boolean };
 /** Long-press or ⋯ on a row, + at the top of Threads, renaming a thread, or checking it for updates. */
 type Menu = { kind: "thread"; id: string; hostId?: string } | { kind: "project"; id: string } | { kind: "new" } | { kind: "fork"; id: string; hostId?: string } | { kind: "draft-bots" } | { kind: "rename"; id: string; hostId?: string; text: string } | { kind: "bots"; id: string; hostId?: string }
-  | { kind: "artifacts"; id: string; hostId?: string; artifact?: string } | { kind: "delete"; id: string; hostId?: string; preview?: SubThreadDeletePreview; previewLoading?: boolean; previewError?: string } | { kind: "archived" } | { kind: "remove"; id: string };
+  | { kind: "artifacts"; id: string; hostId?: string; artifact?: string } | { kind: "delete"; id: string; hostId?: string; preview?: SubThreadDeletePreview; previewLoading?: boolean; previewError?: string } | { kind: "archived" } | { kind: "trash" } | { kind: "remove"; id: string };
 /** What a chat adds to the thread view: its banner and the messages its outbox still holds. */
 interface ChatThreadExtras {
   banner: ReactNode;
@@ -697,23 +702,22 @@ export function PhoneApp() {
   };
   const [alfredEditor, setAlfredEditor] = useState<EditorTarget | null>(null);
   const [chooseAlfredHome, setChooseAlfredHome] = useState(false);
+  const [phoneActionsOpen, setPhoneActionsOpen] = useState(false);
+  const [phoneLaunch, setPhoneLaunch] = useState<PhoneLaunch | "blocked" | null>(null);
+  useEffect(() => observeShortcuts(setPhoneLaunch), []);
   const [alfredCallVisible, setAlfredCallVisible] = useState(false);
   const [alfredCallReturn, setAlfredCallReturn] = useState<string | null>(null);
   const alfredReturn = useRef<Tab>("threads");
-  // Tasks opens from More or from Alfred's ☰; Back returns to whichever one opened it.
-  const tasksReturn = useRef<"more" | "alfred">("more");
   const [questionLink, setQuestionLink] = useState<AlfredQuestionLink | null>(null);
-  const [handoffDetailKey, setHandoffDetailKey] = useState<string | null>(null);
   // A thread opened from Alfred's home or a handoff goes Back to Alfred.
   // Holds that exact thread, so a different thread opened afterwards never inherits the route.
   const threadFromAlfred = useRef<AlfredThreadRoute | null>(null);
-  const openAlfred = () => {
+  const openAlfred = useCallback(() => {
     setAlfredEditor(null);
     setQuestionLink(null);
     if (tab !== "alfred") alfredReturn.current = tab;
-    setHandoffDetailKey(null);
     setTab("alfred");
-  };
+  }, [tab]);
   const linkResolve = useRef<((outcome: LinkOutcome) => void) | null>(null);
   const linkSeq = useRef(0);
   const [incomingLink, setIncomingLink] = useState<{ id: number; url: string; adding: true } | null>(null);
@@ -840,6 +844,7 @@ export function PhoneApp() {
       invalid: (message) => setNotice(message),
       broken: (message) => setNotice(message),
       onShare: () => { void syncShareInboxRef.current(); },
+      onAlfred: hasPhoneActions() ? setPhoneLaunch : undefined,
     }, gateRef.current!);
     let live = true;
     void opened.launch.then((url) => {
@@ -861,8 +866,9 @@ export function PhoneApp() {
   const [botChange, setBotChange] = useState<{ roomId: string; botId: string; error: string; pending: boolean } | null>(null);
   const botChangeLock = useRef(false);
   /** The agent just kicked from its card, until Undo runs out. */
-  const [kickUndo, setKickUndo] = useState<{ room: Room; chat: ChatEntry | null; config: ParticipantConfig } | null>(null);
+  const [kickUndo, setKickUndo] = useState<{ room: Room; chat: ChatEntry | null; config: ParticipantConfig; pending?: boolean; error?: string } | null>(null);
   const kickUndoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const kickSession = useRef(0);
   const [sheet, setSheet] = useState<SheetKind | null>(null);
   /** The machine whose skills are open. */
   const [skillsOn, setSkillsOn] = useState<string | null>(null);
@@ -1033,7 +1039,10 @@ export function PhoneApp() {
       },
     ));
     setHosts(opened);
-    const offs = opened.map((host) => host.connection.subscribe(() => setTick((value) => value + 1)));
+    const offs = opened.map((host) => host.connection.subscribe(() => {
+      phoneVoiceRef.current?.checkPersonalScope();
+      setTick((value) => value + 1);
+    }));
     // Connection log: each change of a machine's connection, with why it dropped.
     opened.forEach((host) => {
       let was = "";
@@ -1061,8 +1070,8 @@ export function PhoneApp() {
       const offscreenReads = new Map<string, ReturnType<typeof createRoomTotalsRefresh<RoomState>>>();
       stops.push(() => offscreenReads.forEach(read => read.dispose()));
       host.backend.onRoomEvent((id, event) => {
-        if (event.type === "message_added") setSeen((all) => ({ ...all, [id]: Date.now() }));
         const at = queueKey(host.machine.id, id);
+        if (event.type === "message_added") setSeen((all) => ({ ...all, [at]: Date.now() }));
         setBusy((all) => { const now = all[at] ?? []; const next = busyAfter(now, event); return next === now ? all : { ...all, [at]: next }; });
         const queue = queues.current.get(at);
         if (queue) queueHears(queue, event);
@@ -1262,7 +1271,7 @@ export function PhoneApp() {
     const projects = discoverWorkspaces(saved, catalog, hostId => hostId !== "local" && linkOf(hostId)?.status === "online", workSpace, folderName);
     if (!session && projects.length === 0) return;
     const base: PhoneSession = session ?? { version: 1, workspaces: [], panes: [], profiles: [], macPaneIds: [], activeWorkspace: null, focusedPane: null, section: "threads" };
-    const reconciled = reconcileWorkPanes(base.panes, projects, catalog, previous, (hostId) => linkOf(hostId)?.status === "online");
+    const reconciled = reconcileWorkPanes(base.panes, projects, catalog, previous, (hostId) => linkOf(hostId)?.status === "online", true);
     const nextPanes = closeTrashedPanes(reconciled, projects, catalog);
     if (nextPanes === base.panes && projects === saved) return;
     // Host metadata updates the phone's cache, never writes a stale layout back to the Mac.
@@ -1275,8 +1284,9 @@ export function PhoneApp() {
   const [workFlags, setWorkFlags] = useState(readWorkFlags);
   const humanPanes = useMemo(() => presentation.panes.map(pane => {
     const hostId = linkOfPane(pane)?.id;
-    const flags = hostId ? workFlags[machineThreadKey(hostId, pane.id)] : null;
-    const activeAt = seen[pane.id] ?? 0;
+    const key = hostId && machineThreadKey(hostId, pane.id);
+    const flags = key ? workFlags[key] : null;
+    const activeAt = key ? seen[key] ?? 0 : 0;
     return {
       ...pane,
       ...(flags?.pinned !== undefined && { pinned: flags.pinned || undefined }),
@@ -1284,8 +1294,8 @@ export function PhoneApp() {
       ...(activeAt > (pane.activeAt ?? 0) && { activeAt }),
     };
   }), [presentation, seen, workFlags, hosts]);
-  const panes = useMemo(() => withoutTrashedPanes(mergeAssistantPanes(humanPanes, visibleAssistantRegistry), workspaces, catalog), [humanPanes, visibleAssistantRegistry, workspaces, catalog]);
-  const sections = useMemo(() => sidebarSections(panes, workspaces, "threads", new Set()), [panes, workspaces]);
+  const panes = useMemo(() => withoutTrashedPanes(mergeAssistantPanes(humanPanes, visibleAssistantRegistry, workspaces, catalog, true), workspaces, catalog), [humanPanes, visibleAssistantRegistry, workspaces, catalog]);
+  const sections = useMemo(() => sidebarSections(panes.filter(pane => !pane.assistantTaskHidden && !pane.assistantDraftFor), workspaces, "threads", new Set()), [panes, workspaces]);
   // The queue outlives renders, so it reads the machines and who is working as they are now.
   const hostsRef = useRef(hosts);
   hostsRef.current = hosts;
@@ -1356,7 +1366,7 @@ export function PhoneApp() {
     for (const [hostId, host] of Object.entries(chatView.hosts)) {
       places.workspaces.push({ id: chatSpace(hostId), name: "Chat", path: "", hostId });
       for (const row of host.rooms) {
-        if (row.trashedAt || row.archived || row.movedTo) continue;
+        if (row.trashedAt || row.archived || row.movedTo || row.assistantTaskId) continue;
         if (row.kind === "chat") { places.panes.push({ id: row.id, workspaceId: chatSpace(hostId), kind: "chat", title: row.title, hostId, executionPath: "" }); continue; }
         if (!row.cwd) continue;
         const space = workSpace(hostId, row.cwd);
@@ -1388,7 +1398,7 @@ export function PhoneApp() {
   /** The open chat's row, when the open thread is a chat. Null for every Work thread. */
   const openChat = openPane && isChatSpace(openPane.workspaceId) && openPane.hostId ? findRoom(chatView, openPane.hostId, openPane.id) : null;
   /** The open Work thread when it was made from a chat: the machine lists it, not the Mac's saved session. */
-  const openWork = openPane && !openChat && openPane.hostId && !panes.some((pane) => pane.id === openPane.id) ? findRoom(chatView, openPane.hostId, openPane.id) : null;
+  const openWork = openPane && !openChat && openPane.hostId && !panes.some((pane) => pane.id === openPane.id && sessionHost(pane) === openPane.hostId) ? findRoom(chatView, openPane.hostId, openPane.id) : null;
   const hostOf = (workspace: Workspace | null) => links.find((link) => link.id === (workspace ? workspaceHost(workspace) : "")) ?? null;
   const openHostId = openPane?.hostId ?? (openWorkspace ? workspaceHost(openWorkspace) : "");
   /** Where the open thread's draft, quotes and TL;DR are kept: its machine and its id, so a same-id thread
@@ -1442,6 +1452,17 @@ export function PhoneApp() {
   const cardConnection = cardHost?.connection.get();
   const cardSession = cardConnection?.status.kind === "connected"
     ? JSON.stringify([cardConnection.status.hostId, cardConnection.seenAt, cardConnection.revision]) : undefined;
+  function clearKickTimer() {
+    if (kickUndoTimer.current !== null) clearTimeout(kickUndoTimer.current);
+    kickUndoTimer.current = null;
+  }
+  useLayoutEffect(() => {
+    setKickUndo(null);
+    return () => {
+      kickSession.current++;
+      clearKickTimer();
+    };
+  }, [openHostId, openPane?.id, openPane?.assistantTaskId, cardSession]);
   const runnerBackend=phoneHost(openHostId)?.backend;
   const [runner,setRunner,runnerHostOffset]=useRunner(runnerBackend,openPane?.id??null);
   const [runnerMode,setRunnerMode]=useState<RunnerKind|null>(null);
@@ -1517,7 +1538,8 @@ export function PhoneApp() {
       transport: isPaired(host.machine) ? "paired" : undefined, tier: host.tier })),
     hostBackend: (id) => { const host = phoneHost(id); if (!host) throw new Error("That machine isn't paired with this phone."); return host.backend; },
     offlineHost: (id) => phoneHost(id)?.connection.get().status.kind !== "connected",
-    open: tab === "agents" || tab === "tasks" || tab === "alfred", device: "phone",
+    open: tab === "agents" || tab === "alfred", device: "phone",
+    showChanges: (...args) => projectChanges.show(...args),
     onQueuedShares: (ids, status) => {
       if (status === "return") reofferShares((_, id) => ids.includes(id));
       else {
@@ -1563,9 +1585,12 @@ export function PhoneApp() {
       setNotice("This thread is no longer available on this phone.");
       return;
     }
+    if (!source && !matchesAlfredThread(id, pane, owner, handoffTasks, personal?.assistant?.delegatedWork)) {
+      setNotice("This worker thread is unavailable. Refresh the project on its machine.");
+      return;
+    }
     if (source) personalCollection.select(owner);
     setAlfredEditor(null);
-    setHandoffDetailKey(null);
     setQuestionLink(null);
     threadFromAlfred.current = { hostId: route, id };
     setOpenHost(route);
@@ -1580,13 +1605,9 @@ export function PhoneApp() {
     seed={alfredLook?.seed ?? alfredFallback.seed} color={alfredLook?.color ?? alfredFallback.color} size="sm"
     assistant={personal.ref} image={alfredLook?.kind === "image" ? alfredLook.image : undefined} avatarApi={alfredAvatarApi}
   />;
+  const taskHosts = useCallback(() => hostsRef.current, []);
   const taskRows = collectPhoneTasks({ assistants: personalCollection.assistants, registry: assistantRegistry, projects: assistantProjects, hosts, problems: assistantRegistryErrors });
-  const phoneTaskSources = phonePersonalTaskSources(personalCollection.assistants, hosts);
-  const taskAttention = phoneTasksNeedAttention(taskRows);
-  // One count for every Tasks door: the More tile, Alfred's ☰ row and its dot.
-  const waitingTaskCount = taskRows.filter(row => row.group === "waiting").length;
   const handoffTasks = phoneHandoffTasks(taskRows, visibleAssistantRegistry, personal?.assistant ? {hostId:personal.assistant.hostId,assistantId:personal.assistant.id} : null);
-  const handoffDetail = tab === "alfred" ? taskRows.find(row => row.key === handoffDetailKey) : undefined;
   const linkedWorkerHost = questionLink && personal?.assistant && !personal.offline && personalRef
     && assistantIdentityKey(questionLink.assistant) === assistantIdentityKey(personalRef)
     ? hosts.find(candidate => {
@@ -1630,42 +1651,10 @@ export function PhoneApp() {
       else { setQuestionLink(null); setNotice(words(error)); }
     });
   }, [questionLink, linkedWorkerHost]);
-  const linkedWorkerPane = linkedWorkerHost && questionLink && handoffTasks.some(job => job.id === questionLink.taskId
-    && job.executionThreadId === questionLink.roomId && job.lineage?.project.hostId === questionLink.hostId)
-    && panes.some(pane => pane.id === questionLink.roomId && pane.assistantTaskId === questionLink.taskId
-      && sessionHost(pane) === linkedWorkerHost.machine.id);
-  useEffect(() => {
-    if (!questionLink || questionLink.choice || tab !== "alfred" || !linkedWorkerHost || !linkedWorkerPane) return;
-    threadFromAlfred.current = { hostId: linkedWorkerHost.machine.id, id: questionLink.roomId };
-    setOpenHost(linkedWorkerHost.machine.id);
-    setOpenId(questionLink.roomId);
-    setTab("threads");
-  }, [questionLink, tab, linkedWorkerHost, linkedWorkerPane]);
-  const openHandoffTask = (key: string) => {
-    const row = taskRows.find(row => row.source === 'project' && row.owner && projectTaskKey(row.owner.hostId,row.owner.workspaceId,row.taskId) === key && row.assistant?.hostId === personal?.assistant?.hostId && row.assistant?.assistantId === personal?.assistant?.id);
-    if (!row) return false;
-    const task = handoffTasks.find(job => job.id === row.taskId);
-    const pending = task ? taskQuestionLinks(task) : [];
-    if (pending.length === 1 && personalRef && !row.offline) {
-      setHandoffDetailKey(null);
-      setQuestionLink({ ...pending[0], assistant: personalRef });
-      return true;
-    }
-    const thread = handoffQuestionThread(handoffTasks.find(task => task.id === row.taskId));
-    if (thread && !row.offline) {
-      // Land on the waiting question; Back from that thread returns to Alfred.
-      threadFromAlfred.current = { hostId: row.routeHostId, id: thread };
-      setHandoffDetailKey(null); setOpenHost(row.routeHostId); setOpenId(thread); setTab("threads");
-      return true;
-    }
-    setHandoffDetailKey(row.key); return true;
-  };
   // Leaving that thread any other way ends the Back-to-Alfred route.
   useEffect(() => {
     if (!onAlfredThreadRoute(threadFromAlfred.current, openId, openHost)) threadFromAlfred.current = null;
   }, [openId, openHost]);
-  const taskHosts = useCallback(() => hostsRef.current, []);
-  const taskBackend = (row: import('../workspaceTasks.ts').WorkspaceTaskRow) => phoneTaskBackend(row, taskHosts);
   const assistantWorkspaceHost = assistantWorkspace ? phoneHost(workspaceHost(assistantWorkspace)) : null;
 
   useEffect(() => {
@@ -1775,6 +1764,8 @@ export function PhoneApp() {
     for (const hostId of ids) {
       const host = phoneHost(hostId);
       if (!host?.backend.onThreadCatalogChanged) continue;
+      if (host.supports(WORKER_THREADS)) void host.backend.onAssistantTasksChanged?.(() => soon(hostId))
+        .then(stop => { if (live) stops.push(stop); else stop(); }).catch(() => {});
       void host.backend.onThreadCatalogChanged(() => { soon(hostId); })
         .then((stop) => { if (live) stops.push(stop); else stop(); })
         .catch(() => {});
@@ -2050,14 +2041,8 @@ export function PhoneApp() {
   voiceRoomsRef.current = { panes, workspaces };
   const jobsRef = useRef(visibleAssistantRegistry);
   jobsRef.current = visibleAssistantRegistry;
-  const resolvePersonalVoiceRoute = (hostId: string, roomId: string) => {
-    const owner = personalCollection.hosts.find(home => home.routeHostId === hostId)?.hostId;
-    const connection = phoneHost(hostId)?.connection.get().status;
-    if (!owner || !connection || (connection.kind === "connected" && connection.hostId !== owner)) return null;
-    const assistantId = roomId.slice("assistant:".length);
-    const lane = assistantId ? personalCollection.lane({ hostId: owner, assistantId }) : null;
-    return lane?.routeHostId === hostId ? lane : null;
-  };
+  const resolvePersonalVoiceRoute = (hostId: string, roomId: string) =>
+    personalVoiceLane(personalCollection.lane, hostId, roomId, phoneHost(hostId)?.connection.get().status);
   const personalVoiceRoute = useRef(resolvePersonalVoiceRoute);
   personalVoiceRoute.current = resolvePersonalVoiceRoute;
   const participantsRef = useRef(new Map<string, {id:string;display_name:string;media?:unknown}[]>());
@@ -2072,7 +2057,8 @@ export function PhoneApp() {
   if (room) rostersRef.current.set(queueKey(room.hostId, room.id), { participants: room.participants, policy: room.policy });
   const phoneVoiceRef = useRef<PhoneVoice | null>(null);
   if (!phoneVoiceRef.current) phoneVoiceRef.current=createPhoneVoice({
-    host:id=> {const h=hostsRef.current.find(h=>h.machine.id===id); if(!h)return null;return {name:h.machine.name,backend:h.backend,voice:h.voice,canCall:()=>h.supports('voice_server_v1'),whenConnected:ms=>new Promise<void>((resolve,reject)=>{if(h.connection.get().status.kind==='connected'){resolve();return;}const timer=setTimeout(()=>{off();reject(Error(`Can't reach ${h.machine.name} right now.`));},ms);const off=h.connection.subscribe(()=>{if(h.connection.get().status.kind==='connected'){clearTimeout(timer);off();resolve();}});})};},
+    callAvailable, restoreCapture,
+    host:id=> {const h=hostsRef.current.find(h=>h.machine.id===id); if(!h)return null;return {name:h.machine.name,backend:h.backend,voice:h.voice,connectedOwner:()=>{const status=h.connection.get().status;return status.kind==="connected"?status.hostId:undefined;},canCall:()=>h.supports('voice_server_v1'),whenConnected:ms=>new Promise<void>((resolve,reject)=>{if(h.connection.get().status.kind==='connected'){resolve();return;}const timer=setTimeout(()=>{off();reject(Error(`Can't reach ${h.machine.name} right now.`));},ms);const off=h.connection.subscribe(()=>{if(h.connection.get().status.kind==='connected'){clearTimeout(timer);off();resolve();}});})};},
     queue:(host,room)=>queueFor(room,host),participants:(host,room)=>participantsRef.current.get(JSON.stringify([host,room]))??[],onScreen:(host,room)=>screenRef.current.shown&&screenRef.current.hostId===host&&screenRef.current.roomId===room,storage:localStorage,keepAwake,
     personalAssistant: (host, room) => personalVoiceRoute.current(host, room),
     roomTitle:(host,room)=>{
@@ -2088,7 +2074,10 @@ export function PhoneApp() {
     if (tab === "alfred" && alfredCallVisible && alfredHostRoute && alfredRoomId && phoneVoice.canCall(alfredHostRoute))
       phoneVoice.threadOpened(alfredHostRoute, alfredRoomId);
   }, [tab, alfredCallVisible, alfredHostRoute, alfredRoomId, phoneVoice]);
-  useEffect(()=>{const left=()=>{if(document.hidden)phoneVoice.leftScreen();};document.addEventListener('visibilitychange',left);return()=>{document.removeEventListener('visibilitychange',left);phoneVoice.leftScreen();};},[phoneVoice]);
+  useEffect(() => {
+    const off = observeCalls(phoneVoice.signal);
+    return () => { off(); phoneVoice.leftScreen(); };
+  }, [phoneVoice]);
   useEffect(()=>{if(openPane&&openHostId)phoneVoice.threadOpened(openHostId,openPane.id);},[openPane?.id,openHostId]);
   // Read aloud speaks with the Kokoro voice of the machine behind the chat on screen.
   const readAloudTarget = useRef<{ hostId: string; roomId: string } | null>(null);
@@ -2240,25 +2229,14 @@ export function PhoneApp() {
   }
 
   const sessionEdits = useRef(serialEdits());
-  function createPhoneTaskWorker(project: import('../assistantIdentity.ts').ProjectRef, profile: ParticipantConfig, assistant: import('../assistantIdentity.ts').AssistantRef) {
-    return sessionEdits.current(async () => {
-      const source = phoneTaskSources.find(source => source.assistant.hostId === assistant.hostId && source.assistant.assistantId === assistant.assistantId);
-      const route = source && phoneTaskBackend({verifiedHostId:assistant.hostId,routeHostId:source.routeHostId ?? assistant.hostId,offline:source.offline}, taskHosts);
-      if (!route || project.hostId !== assistant.hostId) throw new Error('Reconnect the owning machine before choosing a worker.');
-      const threadId = `pane-${crypto.randomUUID()}`;
-      await route.roomCreate(threadId, [profile], await machineNewThread(route), project.cwd);
-      const fresh = await route.sessionLoad();
-      if (!fresh) throw new Error('The owning machine has no saved workspace.');
-      await route.sessionSave({ ...fresh, panes: [...fresh.panes, { id: threadId, workspaceId: project.workspaceId, kind: 'chat', assistantDraftFor: assistant, title: `${profile.display_name} · Task worker` }] });
-      return threadId;
-    });
-  }
-  function saveSession(change: (current: AppSession) => AppSession | Promise<AppSession>) {
+  function saveSession(change: (current: AppSession) => AppSession | null | Promise<AppSession>) {
     return sessionEdits.current(async () => {
       if (!macHost) throw new Error(mac ? downLine(mac) : "Pair this phone with your Mac before saving a thread.");
       const fresh = await macHost.backend.sessionLoad();
       if (!fresh) throw new Error("The Mac has no saved threads.");
-      const next = { ...await change(fresh), savedBy: `${phoneSaveTag.current}:${++phoneSaveSeq.current}` };
+      const changed = await change(fresh);
+      if (changed === null) return fresh;
+      const next = { ...changed, savedBy: `${phoneSaveTag.current}:${++phoneSaveSeq.current}` };
       await macHost.backend.sessionSave(next);
       const updated = macLayout(next);
       sessionRef.current = updated;
@@ -2717,6 +2695,7 @@ export function PhoneApp() {
         id: openPane.id,
         hostId: openHostId,
         cardSession: state.live ? cardSession : undefined,
+        assistantTaskId: state.assistantTaskId,
         holds: state.snapshot.participantHolds,
         interrupted: interruptedWorkReplies(state.snapshot),
         messages: state.snapshot.transcript,
@@ -2806,18 +2785,13 @@ export function PhoneApp() {
         const began = Date.now();
         trace.add(`${traceName}: loading`);
         try {
-          const state = await whenSlow(chatHost || (questionLink?.roomId === paneId && questionLink.taskId === openPane.assistantTaskId)
+          const state = await whenSlow(chatHost || openPane.assistantTaskId
             ? (async () => ({ ...await (host.backend.roomState ? host.backend.roomState(paneId) : host.backend.call<RoomState>("room_state", { id: paneId })), live: true }))()
             : loadRoomState(host.backend, openPane.id, [], NEW_THREAD, openPath), SLOW_LOAD_MS, () => {
             if (!live) return;
             trace.add(`${traceName}: still loading after ${SLOW_LOAD_MS / 1000} s; waiting for it`);
             setThreadLoad({ key: copyKey, failed: null, slow: true });
           });
-          if (questionLink?.roomId === paneId && (state.assistantTaskId !== questionLink.taskId
-            || state.assistantOwner?.hostId !== questionLink.assistant.hostId
-            || state.assistantOwner.assistantId !== questionLink.assistant.assistantId)) {
-            throw new Error("This worker thread is no longer available for this assistant.");
-          }
           trace.add(`${traceName}: loaded ${state.snapshot.transcript.length} messages (~${roughKb(state.snapshot.transcript)} KB of text) in ${Date.now() - began} ms${live ? "" : ", but this thread was already closed"}`);
           return state;
         } catch (error) {
@@ -2832,10 +2806,6 @@ export function PhoneApp() {
         if (!live) return;
         // A lost connection is put right by reconnecting, which loads the thread again: keep saying Loading.
         const lost = error instanceof Error && error.message === LOST;
-        if (questionLink?.roomId === openPane.id && missingQuestionThread(words(error), openPane.id)) {
-          setThreadLoad({ key: copyKey, failed: missingThreadNotice });
-          return;
-        }
         setThreadLoad({ key: copyKey, failed: lost ? null : words(error) });
         tries += 1;
         if (tries > 6) { phoneTrace().add(`${traceName}: stopped trying; Try again loads it`); return; }
@@ -2865,7 +2835,7 @@ export function PhoneApp() {
     return () => { live = false; if (retryTimer) clearTimeout(retryTimer); holdRefresh.dispose(); recovery.dispose(); stop(); refreshSteps.current = () => {}; retryThreadLoad.current = () => {}; };
     // Reloading follows the open thread and that machine's connection, not every keystroke.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [openPane?.id, openWorkspace?.id, openLink?.status, openHostId, openPath, cardSession, questionLink]);
+  }, [openPane?.id, openPane?.assistantTaskId, openWorkspace?.id, openLink?.status, openHostId, openPath, cardSession]);
 
   // The thread itself doesn't carry its agents' plans, so ask for them: once it has loaded, on coming
   // back to the app, and every so often while it is on screen. The answers arrive as plan_usage events.
@@ -2955,8 +2925,10 @@ export function PhoneApp() {
     let sharesQueued = false;
     try {
       const serverCatalog = host.machine.kind === "server" && host.supports("chat_rooms");
+      const connection = host.connection.get().status;
+      const daemonId = connection.kind === "connected" ? connection.hostId : undefined;
       let pane = openPane;
-      const loaded = room && pane && room.id === pane.id ? room : null;
+      const loaded = room && pane && room.id === pane.id && room.hostId === host.machine.id ? room : null;
       let participants = loaded ? loaded.participants : [];
       let transcriptLength = loaded ? loaded.messages.length : 0;
       if (viewingPending && pending) {
@@ -3033,7 +3005,7 @@ export function PhoneApp() {
         setPendingDraftPlans((all) => { const next = { ...all }; delete next[pending.id]; return next; });
         setOpenHost(null);
         setOpenId(made.id);
-      } else if (pane && room?.id !== pane.id) {
+      } else if (pane && !loaded) {
         const state = await loadRoomState(host.backend, pane.id, [], NEW_THREAD, openPath);
         participants = state.snapshot.participants.map(toPerson);
         transcriptLength = state.snapshot.transcript.length;
@@ -3095,14 +3067,13 @@ export function PhoneApp() {
       setNotice("");
       if (talk) { outcome ??= await talk.act(); showOutcome(outcome); }
       if (serverCatalog && (viewingPending || !macOnline)) {
-        setSeen(all => ({ ...all, [sentPane.id]: Date.now() }));
+        setSeen(all => ({ ...all, [sentBox]: Date.now() }));
         return;
       }
       // One save for the title and Recents, so the two can't overwrite each other.
       const title = !talk && (transcriptLength === 0 || sentPane.title === "New thread") ? threadTitleFromMessage(draft.text) : "New thread";
-      await saveSession((current) => ({
-        ...current,
-        panes: noteActive(current.panes, sentPane.id, Date.now()).map((item) => item.id === sentPane.id && title !== "New thread" ? { ...item, title } : item),
+      await saveSession(current => recordThreadSend(current, {
+        hostId: host.machine.id, daemonId, roomId: sentPane.id, title, at: Date.now(),
       })).catch(() => {});
     } catch (error) {
       setNotice(words(error));
@@ -3154,18 +3125,17 @@ export function PhoneApp() {
     if (!openPane || !openLink || !stillShown(from)) return;
     const host = phoneHost(openLink.id);
     if (!host || openLink.status !== "online") { setNotice(downLine(openLink)); return; }
-    const state = roomRef.current;
-    if (questionLink && state?.id === questionLink.roomId) {
-      const identity = host.connection.get().status;
-      if (identity.kind !== "connected" || identity.hostId !== questionLink.hostId || state.stale
-        || linkedQuestionForm(state.asks, state.runId, questionLink).kind !== "question" || request !== questionLink.request) {
-        setNotice("This question is no longer waiting for an answer.");
-        return;
-      }
-      if (questionLink.choice) return;
-    }
     try { await host.backend.roomAnswer(openPane.id, request, answers); }
     catch (error) { setNotice(words(error)); }
+  }
+
+  function workerProblem(pane: AssistantVisiblePane, shown?: Room) {
+    const host = phoneHost(sessionHost(pane));
+    const live = host?.connection.get().status.kind === "connected";
+    const reason = workerControlBlock(live, !!host?.supports(WORKER_THREADS), host?.tier === "full");
+    if (reason) return reason;
+    if (shown && (shown.stale || !cardSession || shown.cardSession !== cardSession || shown.hostId !== host?.machine.id ||
+      shown.id !== pane.id || shown.assistantTaskId !== pane.assistantTaskId)) return "Wait for this thread to reconnect.";
   }
 
   /** Whether the thread a button was drawn for is still the one open and on screen. */
@@ -3195,10 +3165,19 @@ export function PhoneApp() {
   }
 
   /** Stop one bot's turn; the machine then sends its ending like any other. What was queued for it waits for Resume. */
-  async function stopBot(id: string) {
+  async function stopBot(id?: string) {
     if (!openPane || !openLink) return;
     const host = phoneHost(openLink.id);
     if (!host || openLink.status !== "online") { setNotice(downLine(openLink)); return; }
+    if (openPane.assistantTaskId || openRoom?.assistantTaskId) {
+      const blocked = openRoom && workerProblem(openPane, openRoom);
+      if (blocked || !openRoom || (id && !openRoom.working[id])) { setNotice(blocked || "This reply is no longer active."); return; }
+      const queue = queueFor(openPane.id, openLink.id);
+      if (id) await queue.haltParticipant(id, true);
+      else await queue.halt();
+      return;
+    }
+    if (!id) return;
     // A chat has no Work queue: its waiting messages are in the outbox, so only the turn stops.
     if (openChat) { await host.backend.roomStop(openPane.id, id).catch((error) => setNotice(words(error))); return; }
     if (!openPane.assistantTaskId && host.supports("participant_holds_v1")) {
@@ -3207,51 +3186,94 @@ export function PhoneApp() {
     } else await queueFor(openPane.id, openLink.id).halt(id);
   }
 
+  function rosterState(at: Room, chat: ChatEntry | null) {
+    const host = phoneHost(at.hostId), pane = openPane;
+    const current = openRoom ?? at;
+    const worker = !!pane?.assistantTaskId || !!at.assistantTaskId;
+    const stale = !pane || !openRoom || current.stale || current.id !== at.id || current.hostId !== at.hostId ||
+      current.cardSession !== at.cardSession || current.assistantTaskId !== at.assistantTaskId ||
+      !!openChat !== !!chat || (chat && (chat.id !== at.id || chat.hostId !== at.hostId));
+    const blocked = stale ? "Reopen this thread before changing its agents."
+      : !host || toLink(host.connection.get().status) !== "online" ? "This thread's machine isn't connected. Nothing changed."
+      : worker ? workerProblem(pane, current) ?? workerMemberBlock(pane)
+      : chat && !rightsOf(at.hostId).post ? rightsOf(at.hostId).postWhy
+      : undefined;
+    const original = (id: string) => !!pane && originalAgent(pane, id);
+    const copyOf = (config: ParticipantConfig) => original(config.id) ? null : copyIn(current.configs, config.id);
+    const working = (id: string) => !!current.working[id] || (busy[queueKey(at.hostId, at.id)] ?? []).includes(id);
+    const waiting = current.approvals.length > 0 || current.asks.questions.length > 0 || current.configs.some(config => working(config.id));
+    const reasonFor = (config: ParticipantConfig, member: boolean) => blocked
+      ?? (member !== current.configs.some(c => c.id === config.id) ? "The agents in this thread changed. Open the list again." : undefined)
+      ?? (chat && member && current.configs.length < 2 ? "A chat needs at least one agent." : undefined)
+      ?? (worker && pane ? member ? workerMemberBlock(pane, config.id, waiting) : teammateBlock(pane, config) : undefined)
+      ?? botChangeGate(!!host, member && !copyOf(config) && working(config.id), !!botChange?.pending);
+    return { host, pane, worker, blocked, original, copyOf, working, reasonFor };
+  }
+
   /** Add or remove one agent on the thread's machine, then in the open thread. A copy is dismissed, which also stops it. */
   async function changeRoster(at: Room, chat: ChatEntry | null, config: ParticipantConfig, remove: boolean) {
-    const host = phoneHost(at.hostId);
-    if (!host || toLink(host.connection.get().status) !== "online") throw new Error("This thread's machine isn't connected. Nothing changed.");
-    if (remove && copyIn(at.configs, config.id)) await host.backend.call("room_dismiss_agent_copy", { id: at.id, participant: config.id });
+    const { host, pane, original, copyOf, reasonFor } = rosterState(at, chat);
+    const reason = reasonFor(config, remove);
+    if (!host || !pane || reason) throw new Error(reason || "Reopen this thread before changing its agents.");
+    const assigned = original(config.id);
+    if (remove && assigned && !confirmOriginalRemoval(config.display_name)) return false;
+    const dismiss = remove && copyOf(config) !== null;
+    if (dismiss) await host.backend.call("room_dismiss_agent_copy", { id: at.id, participant: config.id });
     else if (chat && remove) await host.backend.call("chat_remove_participant", { id: at.id, participant: config.id });
     else if (chat) {
       const model = "model" in config.backend ? config.backend.model : null;
       await host.backend.call("chat_add_participant", { id: at.id, participant: { profile: chat.profiles[config.id] ?? config.id, id: config.id, display_name: config.display_name, model, effort: config.effort, speed: config.speed ?? null } });
     } else if (remove) await host.backend.roomRemoveParticipant(at.id, config.id);
-    else await host.backend.roomAddParticipant(at.id, config);
-    setRoom((current) => current && current.id === at.id && current.hostId === at.hostId ? {
+    else {
+      config = teammate(pane, config);
+      await host.backend.roomAddParticipant(at.id, config);
+    }
+    setRoom((current) => current && current.id === at.id && current.hostId === at.hostId &&
+      current.cardSession === at.cardSession && current.assistantTaskId === at.assistantTaskId ? {
       ...current,
       configs: remove ? current.configs.filter((item) => item.id !== config.id) : [...current.configs.filter((item) => item.id !== config.id), config],
       participants: remove ? current.participants.filter((item) => item.id !== config.id) : [...current.participants.filter((item) => item.id !== config.id), toPerson(config)],
     } : current);
     if (chat) await refreshChats(at.hostId).catch(() => {});
+    return remove && !assigned && !dismiss;
   }
 
   /** Kick from the agent's card: out at once, with Undo instead of a confirm box, like the desktop's ×. */
   async function kickAgent(at: Room, chat: ChatEntry | null, config: ParticipantConfig) {
     if (botChangeLock.current) return;
+    const session = kickSession.current;
     botChangeLock.current = true;
     setBotPanel(null);
     try {
-      await changeRoster(at, chat, config, true);
-      // A dismissed copy can't be added back, so it has no Undo.
-      if (copyIn(at.configs, config.id)) return;
-      if (kickUndoTimer.current) clearTimeout(kickUndoTimer.current);
+      if (!await changeRoster(at, chat, config, true) || session !== kickSession.current) return;
+      clearKickTimer();
       setKickUndo({ room: at, chat, config });
-      kickUndoTimer.current = setTimeout(() => setKickUndo(null), UNDO_MS);
+      kickUndoTimer.current = setTimeout(() => {
+        kickUndoTimer.current = null;
+        setKickUndo(null);
+      }, UNDO_MS);
     } catch (error) {
-      setNotice(`Could not kick ${config.display_name}: ${words(error)}`);
+      if (session === kickSession.current) setNotice(`Could not kick ${config.display_name}: ${words(error)}`);
     } finally { botChangeLock.current = false; }
   }
 
   async function undoKick() {
     const kicked = kickUndo;
-    if (!kicked || botChangeLock.current) return;
+    if (!kicked || botChangeLock.current || kickUndoTimer.current === null) return;
+    const session = kickSession.current;
     botChangeLock.current = true;
-    if (kickUndoTimer.current) clearTimeout(kickUndoTimer.current);
-    setKickUndo(null);
-    try { await changeRoster(kicked.room, kicked.chat, kicked.config, false); }
-    catch (error) { setNotice(`Could not bring ${kicked.config.display_name} back: ${words(error)}`); }
-    finally { botChangeLock.current = false; }
+    setKickUndo({ ...kicked, pending: true, error: undefined });
+    try {
+      await changeRoster(kicked.room, kicked.chat, kicked.config, false);
+      if (session !== kickSession.current) return;
+      clearKickTimer();
+      setKickUndo(null);
+    } catch (error) {
+      if (session !== kickSession.current) return;
+      const reason = `Could not bring ${kicked.config.display_name} back: ${words(error)}`;
+      if (kickUndoTimer.current === null) setNotice(reason);
+      else setKickUndo({ ...kicked, pending: false, error: reason });
+    } finally { botChangeLock.current = false; }
   }
 
   /** Send a queued message now: its bots stop mid-turn, and it goes as soon as they have. */
@@ -4272,14 +4294,30 @@ export function PhoneApp() {
   const started = Boolean(openPane && (openPane.assistantTaskId || (room && room.id === openPane.id ? room.messages.length : 0) > (openPane.fork?.at ?? 0) || openPane.activeAt));
   const inChat = tab === "threads" && openId !== null && (openPane !== null || viewingPending) && openWorkspace !== null && openLink !== null;
   const fromAlfred = backReturnsToAlfred(threadFromAlfred.current, openId, openHost, openPane?.id);
-  const linkedQuestion = questionLink && fromAlfred && inChat && openId === questionLink.roomId
-    && openPane?.assistantTaskId === questionLink.taskId ? questionLink : null;
-  const targetedForm = linkedQuestion && linkedWorkerHost && openRoom && !openRoom.stale
-    ? linkedQuestionForm(openRoom.asks, openRoom.runId, linkedQuestion) : { kind: "none" as const };
   const showAlfredConversation = tab === "alfred" && Boolean(personal?.assistant || personal?.problem);
-  const showQuestionSheet = tab === "alfred" && !!questionLink && !questionLink.choice && !!linkedWorkerHost && !linkedWorkerPane;
-  const covered = shared !== null || showQuestionSheet || chatSheet !== null || composerOpen || sheet !== null || menu !== null || ask !== null || browse !== null || botSheet !== null || pairing !== null || assistantWorkspaceId !== null || Boolean(handoffDetail) || agentSheet !== null || worktreesOpen || subThreadPick !== null;
-  // These two aren't Sheets, so they join Back's layers here.
+  const projectChanges = usePhoneProjectChanges({
+    active: showAlfredConversation && !alfredEditor && !personal?.offline && !phoneActionsOpen && !questionLink,
+    record:personal?.assistant, hosts:() => hostsRef.current, rows: taskRows, registry:visibleAssistantRegistry,
+  });
+  const replyingToWorker = tab === "alfred" && !!questionLink && !questionLink.choice;
+  useBackLayer(() => setQuestionLink(null), replyingToWorker && !alfredEditor);
+  const covered = phoneActionsOpen || shared !== null || chatSheet !== null || composerOpen || sheet !== null || menu !== null || ask !== null || browse !== null || botSheet !== null || pairing !== null || assistantWorkspaceId !== null || agentSheet !== null || worktreesOpen || subThreadPick !== null;
+  useEffect(() => {
+    if (!phoneLaunch) return;
+    if (covered || alfredEditor || replyingToWorker) {
+      if (phoneLaunch !== "blocked") setPhoneLaunch(phoneLaunch === "actions" && phoneActionsOpen ? null : "blocked");
+      return;
+    }
+    if (phoneLaunch === "blocked") {
+      if (notice) return;
+      setPhoneLaunch(null);
+      setNotice("Another screen was open, so Deck didn’t switch views. Try the shortcut or widget again.");
+      return;
+    }
+    setPhoneLaunch(null);
+    openAlfred();
+    if (phoneLaunch === "actions") setPhoneActionsOpen(true);
+  }, [phoneLaunch, covered, alfredEditor, replyingToWorker, phoneActionsOpen, notice, setNotice, openAlfred]);
   useBackLayer(() => setRunnerDiff(null), runnerDiff !== null);
   useBackLayer(() => setAssistantWorkspaceId(null), Boolean(assistantWorkspace && assistantWorkspaceHost));
   const backHandlerRef = useRef<() => void>(() => {});
@@ -4304,7 +4342,6 @@ export function PhoneApp() {
         setQuestionLink(null);
         threadFromAlfred.current = null;
         if (returnToAlfred) {
-          if (questionLink) personalCollection.select(questionLink.assistant);
           setTab("alfred");
         }
         return;
@@ -4316,7 +4353,6 @@ export function PhoneApp() {
       case "tab-settings-return": setTab(settingsReturn.current); return;
       case "tab-machines-return": setOpenId(null); setSheet(null); setTab(machinesReturn.current); return;
       case "terminal-home": setTerminalHomeSignal((n) => n + 1); return;
-      case "tab-tasks-return": setTab(tasksReturn.current); return;
       case "finance-home": setFinancePage("home"); return;
       case "tab-more": setTab("more"); return;
       case "minimize": void App.minimizeApp().catch(() => {}); return;
@@ -4334,9 +4370,9 @@ export function PhoneApp() {
   const inMachinesFlow = tab === "machines" || tab === "machine" || tab === "computer" || tab === "app-permissions";
   const shownTab = inMachinesFlow ? machinesReturn.current : tab;
   const litTab = shownTab === "settings" || shownTab === "appearance" || shownTab === "log" ? settingsReturn.current : shownTab;
-  // Agents, Code, Tasks, Library, Code Review, Usage and Finance open from More, so More stays lit on them.
-  const inMore = litTab === "more" || litTab === "agents" || litTab === "code" || litTab === "tasks" || litTab === "library" || litTab === "review" || litTab === "usage" || litTab === "finance";
-  const moreAttention = taskAttention || terminalNeedsAnswer || reviewAttention;
+  // Agents, Code, Library, Code Review, Usage and Finance open from More, so More stays lit on them.
+  const inMore = litTab === "more" || litTab === "agents" || litTab === "code" || litTab === "library" || litTab === "review" || litTab === "usage" || litTab === "finance";
+  const moreAttention = terminalNeedsAnswer || reviewAttention;
   const selectedMachine = selectedMachineId ? machines.find((item) => item.id === selectedMachineId) ?? null : null;
   const selectedHost = selectedMachine ? phoneHost(selectedMachine.id) : null;
   const selectedLink = selectedMachine ? linkOf(selectedMachine.id) : null;
@@ -4347,11 +4383,31 @@ export function PhoneApp() {
   }, [tab, selectedMachine]);
   const menuPane = menu && (menu.kind === "thread" || menu.kind === "rename" || menu.kind === "bots" || menu.kind === "artifacts" || menu.kind === "delete" || menu.kind === "fork") ? panes.find((pane) => pane.id === menu.id && (!menu.hostId || sessionHost(pane) === menu.hostId)) ?? null : null;
   // A Bots sheet that can't show (thread closed or its room not loaded) must not leave the screen covered.
-  const botsStale = menu?.kind === "bots" && !(menuPane && room && room.id === menuPane.id);
+  const botsStale = menu?.kind === "bots" && !(menuPane && openRoom && openRoom.id === menuPane.id && openRoom.hostId === sessionHost(menuPane));
   useEffect(() => { if (botsStale) setMenu(null); }, [botsStale]);
   // Same for a thread menu whose thread isn't in the Mac's saved list: it would cover the screen with no sheet.
   const menuLost = (menu?.kind === "thread" || menu?.kind === "rename" || menu?.kind === "artifacts" || menu?.kind === "delete" || menu?.kind === "fork") && !menuPane;
   useEffect(() => { if (menuLost) setMenu(null); }, [menuLost]);
+  const workerTrash = trashRows(catalog).filter(row => row.assistantTaskId);
+  const [trashBusy, setTrashBusy] = useState(false);
+  async function changeWorkerTrash(row: ChatEntry, trashed: boolean) {
+    const host = phoneHost(row.hostId);
+    if (!host || trashBusy) return;
+    const current = findRoom(catalogRef.current, row.hostId, row.id);
+    if (!row.assistantTaskId || row.assistantTaskId !== current?.assistantTaskId || !!current.trashedAt === trashed ||
+        !host.supports(WORKER_THREADS) || host.tier !== "full") return setNotice("Refresh this thread on the project machine.");
+    setTrashBusy(true);
+    try {
+      const updated = await setThreadTrashed(host.backend, current, trashed, host.connection.get().status.kind === "connected");
+      if (!hostsRef.current.includes(host)) return;
+      setCatalog(list => withRoom(list, row.hostId, host.machine.name, updated));
+      if (trashed && openPaneRef.current === queueKey(row.hostId, row.id)) setOpenId(null);
+      setMenu(null);
+      setNotice(trashed ? "Moved to Trash. Restore it from Threads." : "Restored to the project.");
+      void refreshChats(row.hostId).catch(() => {});
+    } catch (error) { setNotice(words(error)); }
+    finally { setTrashBusy(false); }
+  }
   const menuProject = menu?.kind === "project" ? workspaces.find((workspace) => workspace.id === menu.id) ?? null : null;
   const askTarget = ask ? workspaces.find((workspace) => workspace.id === ask.workspaceId) ?? null : null;
 
@@ -4380,7 +4436,7 @@ export function PhoneApp() {
   const fromChats = Object.entries(chatView.hosts).map(([hostId, host]) => ({
     hostId, name: linkOf(hostId)?.name ?? host.name,
     rows: promotedWork(chatView, hostId)
-      .filter(row => !panes.some(pane => pane.id === row.id && sessionHost(pane) === hostId))
+      .filter(row => !row.assistantTaskId && !panes.some(pane => pane.id === row.id && sessionHost(pane) === hostId))
       .map((row) => (
       <WithPull key={row.id} pull={threadPulls ? row.pr : undefined}><button type="button" className="ph-tl-thread" onClick={() => openChatRow(row)}
         onContextMenu={(event) => { event.preventDefault(); setChatSheet({ kind: "work-menu", hostId: row.hostId, id: row.id }); }}>
@@ -4512,8 +4568,8 @@ export function PhoneApp() {
       )}
       {kickUndo && kickUndo.room.id === openPane?.id && kickUndo.room.hostId === openHostId && (
         <div className="ph-feedback ph-undo" role="status">
-          <span>{kickUndo.config.display_name} was kicked.</span>
-          <button type="button" onClick={() => void undoKick()}>Undo</button>
+          <span>{kickUndo.error ?? `${kickUndo.config.display_name} was kicked.`}</span>
+          <button type="button" disabled={kickUndo.pending} onClick={() => void undoKick()}>Undo</button>
         </div>
       )}
       {notice && (
@@ -4543,15 +4599,12 @@ export function PhoneApp() {
               ? <BackButton label={tabName(machinesReturn.current)} onClick={() => { setOpenId(null); setSheet(null); setTab(machinesReturn.current); }} />
               : tab === "code" && terminalViewing
               ? <BackButton label="Code" onClick={() => setTerminalHomeSignal((n) => n + 1)} />
-              : tab === "tasks"
-              ? <><BackButton label={tasksReturn.current === "alfred" ? alfredName : "More"} onClick={() => setTab(tasksReturn.current)} /><h1 className="ph-head-title">{tabName(tab)}</h1></>
               : tab === "finance" && financePage !== "home"
               ? <><BackButton label="Finance" onClick={() => setFinancePage("home")} /><h1 className="ph-head-title">{financePage === "net-worth" ? "Net worth" : "Spending"}</h1></>
               : tab === "agents" || tab === "library" || tab === "code" || tab === "usage" || tab === "finance"
               ? <><BackButton label="More" onClick={() => setTab("more")} /><h1 className="ph-head-title">{tabName(tab)}</h1></>
               : <h1 className="ph-large"><img className="ph-mark" src="/branding/mark.svg" alt="" width="26" height="26" />{tabName(tab)}</h1>}
             <span className="ph-head-actions">
-              {tab === "tasks" && <button type="button" className="ph-icon ph-task-alfred" aria-label={`Open ${alfredName}`} onClick={openAlfred}>{alfredAvatar}<span className="ph-ellipsis">{alfredName}</span></button>}
               {tab === "finance" && <button type="button" className="ph-icon ph-fin-toggle" aria-pressed={showFinanceBalances} aria-label={showFinanceBalances ? "Hide balances" : "Show balances"} onClick={toggleFinanceBalances}>{showFinanceBalances ? <Eye size={20} /> : <EyeOff size={20} />}</button>}
               {tab === "threads" && <button type="button" className="ph-icon" aria-label="New chat or thread" onClick={() => { setQuery(""); setChatSheet({ kind: "new" }); }}><Plus size={22} /></button>}
               {/* Machines is part of Settings, so it has no way back into Settings of its own. */}
@@ -4566,11 +4619,19 @@ export function PhoneApp() {
             </div>}
             {sharedUnavailable ? <UnavailableAlfred collection={personalCollection} phone hasSharedItems={key => shareDrafts.hasDraftFor(key)}
               onOpen={ref => { personalCollection.select(ref); openAlfred(); }} onClose={() => setTab("agents")} />
-            : showAlfredConversation ? <ApexAgentAll
+            : showAlfredConversation ? <ApexAgentAll localExchange={projectChanges.exchange}
               thinkingIndicator={thinkingIndicator}
               onAlfredThread={openAlfredThread} onAlfredSettings={openAlfredEditor}
-              phone phoneTab phoneCovered={covered} phoneVoiceBusy={Boolean(activeCall)} key={personal?.draftKey ?? 'legacy'} draftKey={personal?.draftKey} assistantAvatar={alfredAvatar}
+              phoneReply={replyingToWorker && questionLink && linkedWorkerHost && !alfredEditor ? <AlfredWorkerReply
+                key={JSON.stringify([linkedWorkerHost.machine.id, linkedWorkerHost.connection.get().revision, linkedWorkerHost.connection.get().seenAt, questionLink])}
+                host={linkedWorkerHost} target={questionLink} onClose={message => {
+                  if (notificationTarget.current !== questionLink) return;
+                  setQuestionLink(null);
+                  if (message) setNotice(message);
+                }} /> : null}
+              phone phoneTab phoneCovered={covered || replyingToWorker} phoneVoiceBusy={Boolean(activeCall)} key={personal?.draftKey ?? 'legacy'} draftKey={personal?.draftKey} assistantAvatar={alfredAvatar}
               alfredAvatarActions={{
+                onPhoneActions: hasPhoneActions() ? () => setPhoneActionsOpen(true) : undefined,
                 modern: !!personal?.home,
                 computers: alfredComputers({
                   paired: links.map(link => {
@@ -4596,7 +4657,7 @@ export function PhoneApp() {
                 onToggleStartScreen: toggleAlfredStartScreen,
                 onEdit: openAlfredEditor,
               }}
-              subscribeToAssistantSteps={alfredBackend?.onAssistantStream} phoneAssistantBackend={alfredBackend}
+              phoneAssistantBackend={alfredBackend}
               phoneCall={alfredCall && alfredHost && alfredHostRoute ? {
                 ...alfredCallSlot,
                 onVisibility: setAlfredCallVisible,
@@ -4604,12 +4665,13 @@ export function PhoneApp() {
                 render: (button, disabled, header, banner) => <VoiceCall voice={phoneVoice} hostId={alfredHostRoute} roomId={alfredRoomId} who={alfredCallWho}
                   machine={alfredHost.machine.name} link={alfredHost.voice} canSetUp disabled={disabled} Sheet={Sheet} button={button} header={header} banner={banner} inHeaderBanner/>,
               } : undefined}
-              workspaces={workspaces} delegatedTasks={handoffTasks} decisionBackendForTask={task => { const row = delegatedDecisionRow(taskRows, task, personalRef); return row && phoneHost(row.routeHostId)?.supports("phone_thread_git_v1") ? taskBackend(row) : null; }} onOpenProjectTask={openHandoffTask}
-              phoneTasks={{ count: waitingTaskCount, onOpen: () => { tasksReturn.current = "alfred"; setOpenId(null); setTab("tasks"); } }}
-              onOpenQuestion={personalRef ? target => setQuestionLink({ ...target, assistant: personalRef }) : undefined}
+              workspaces={workspaces} delegatedTasks={handoffTasks} decisionBackendForTask={task => { const row = delegatedDecisionRow(taskRows, task, personalRef); return row && phoneHost(row.routeHostId)?.supports("phone_thread_git_v1") ? phoneTaskBackend(row, taskHosts) : null; }}
               offlineWorkspaceIds={assistantProjects.filter(project => project.link?.status !== 'online' || !project.allowed || !!assistantRegistryErrors[project.workspace.id]).map(project => project.workspace.id)}
               monitors={[]} personal={personal}
               onSubmitPersonalDraft={!personal ? undefined : async (text, design) => {
+                if (projectChanges.exchange && isWorkAnswer(text) && personal.workQuestion)
+                  throw new Error("Ask what needs approval before answering. Viewing changes does not approve them.");
+                projectChanges.clear();
                 const key = personal.draftKey;
                 const sent = key ? heldAlfredShares.current.get(key) : undefined;
                 if (personal.queueMessage) await personal.queueMessage(text, design, sent);
@@ -4648,6 +4710,9 @@ export function PhoneApp() {
                 <button type="button" className="primary" onClick={() => setTab("agents")}>Open Agents</button>
               </>}
             </div>}
+            {!covered && !alfredEditor && personalCollection.unavailableQueues?.length > 0 &&
+              <PhoneOfflineQueue key={JSON.stringify(personalCollection.unavailableQueues.map(queue => queue.ref))}
+                queues={personalCollection.unavailableQueues} />}
           </main>
         ) : inChat && openWorkspace && openLink ? (
           <MediaPinContext.Provider value={openPane && !openChat ? pinFor(openHostId, openPane.id) : null}>
@@ -4662,6 +4727,7 @@ export function PhoneApp() {
             callSlot={callSlot}
             title={openPane?.title ?? "New thread"}
             draftThread={viewingPending}
+            emptyWorkerThread={!!openRoom?.assistantTaskId && openRoom.participants.length === 0}
             project={openChat ? "Chat" : openWorkspace.name}
             machine={openLink.name}
             path={openPath}
@@ -4781,11 +4847,10 @@ export function PhoneApp() {
               setQuestionLink(null);
               threadFromAlfred.current = null;
               if (fromAlfred) {
-                if (questionLink) personalCollection.select(questionLink.assistant);
                 setTab("alfred");
               }
             }}
-            onMenu={() => { if (openChat) setChatSheet({ kind: "menu" }); else if (openWork) setChatSheet({ kind: "work-menu", hostId: openWork.hostId, id: openWork.id }); else if (openPane && !openPane.assistantTaskId) setMenu({ kind: "thread", id: openPane.id, hostId: openHostId }); }}
+            onMenu={() => { if (openChat) setChatSheet({ kind: "menu" }); else if (openWork) setChatSheet({ kind: "work-menu", hostId: openWork.hostId, id: openWork.id }); else if (openPane) setMenu({ kind: "thread", id: openPane.id, hostId: openHostId }); }}
             pins={openRoom ? openRoom.pins : []}
             pinning={pinning}
             onUnpin={(index) => { if (openPane) changePin(openPane.id, { kind: "unpin", index }); }}
@@ -4825,9 +4890,7 @@ export function PhoneApp() {
               const view = formView(openRoom?.asks, 3);
               return view.kind === "steps" && openRoom ? { offer: view.offer, onStep: (step: NextStep, by: string) => { void sendStep(step, by, { id: openRoom.id, hostId: openRoom.hostId }); } } : null;
             })()}
-            form={linkedQuestion && targetedForm.kind === "none" ? <div className="ph-question-route" role="status">
-              {!linkedWorkerHost || !openRoom || openRoom.stale ? "Connecting to the worker thread…" : "This question is no longer waiting for an answer."}
-            </div> : <QuestionForm key={linkedQuestion?.request} phone view={linkedQuestion ? targetedForm : questionOnly(formView(openRoom?.asks))} nameOf={(pid) => openRoom?.participants.find((p) => p.id === pid)?.display_name ?? pid}
+            form={<QuestionForm phone view={questionOnly(formView(openRoom?.asks))} nameOf={(pid) => openRoom?.participants.find((p) => p.id === pid)?.display_name ?? pid}
               highlighted={-1} collapsed={false} notice={null} onHighlight={() => {}} onExpand={() => {}}
               onAnswer={(request, answers) => { if (openRoom) void answer(request, answers, { id: openRoom.id, hostId: openRoom.hostId }); }}
               onStep={(step, by) => { if (openRoom) void sendStep(step, by, { id: openRoom.id, hostId: openRoom.hostId }); }}
@@ -4891,31 +4954,19 @@ export function PhoneApp() {
             onPick={() => { setQuery(""); setMenu({ kind: "new" }); }}
             onThreadMenu={({ id, workspaceId }) => {
               const pane = panes.find((item) => item.id === id && item.workspaceId === workspaceId);
-              if (pane && !pane.assistantTaskId) setMenu({ kind: "thread", id, hostId: sessionHost(pane) });
+              if (pane) setMenu({ kind: "thread", id, hostId: sessionHost(pane) });
             }}
             onProjectMenu={(id) => setMenu({ kind: "project", id })}
             onMachines={() => { machinesReturn.current = "threads"; setTab("machines"); }}
             onRetry={(id) => phoneHost(id)?.connection.retryNow()}
             archived={sections.archived.length}
             onArchived={() => setMenu({ kind: "archived" })}
+            trash={workerTrash.length > 0 && <button type="button" className="ph-tl-archived" onClick={() => setMenu({ kind: "trash" })}>Trash ({workerTrash.length})</button>}
           />
         ) : tab === "more" ? (
-          <PhoneMore voiceBusy={Boolean(activeCall)} hosts={hosts} workspaces={workspaces} agentCount={agentOwner?.profiles.length} taskCount={waitingTaskCount} onOpenSearchHit={openSearchHit} covered={covered} taskAttention={taskAttention} terminalNeedsAnswer={terminalNeedsAnswer}
-            onOpen={(item) => { if (item === "tasks") tasksReturn.current = "more"; setTab(item); setOpenId(null); }}
+          <PhoneMore voiceBusy={Boolean(activeCall)} hosts={hosts} workspaces={workspaces} agentCount={agentOwner?.profiles.length} onOpenSearchHit={openSearchHit} covered={covered} terminalNeedsAnswer={terminalNeedsAnswer}
+            onOpen={(item) => { setTab(item); setOpenId(null); }}
             onCodeHold={() => { setTab("code"); setOpenId(null); setTerminalSwitcherOpen(true); }} />
-        ) : tab === "tasks" ? (
-          <PhoneTasks delegationTargets={personalCollection.assistants.flatMap(summary => (personalCollection.lane(summary.ref)?.assistant?.projects ?? []).filter(binding => binding.tools !== 'off').map(binding => ({assistant:summary.ref,project:binding.project,name:assistantProjects.find(item => item.workspace.id === binding.project.workspaceId)?.workspace.name ?? binding.project.cwd})))} onCreateTaskWorkerThread={createPhoneTaskWorker} personalSources={phoneTaskSources} rows={taskRows} problems={Object.values(assistantRegistryErrors)} covered={covered} backendForRow={taskBackend} profilesForHost={id => rosterFor(id)?.profiles ?? []} panes={panes}
-            onKeepThread={(row, project, id) => { void sessionEdits.current(async () => {
-              const route = taskBackend(row); if (!route) throw new Error('Reconnect to keep this conversation.');
-              const fresh = await route.sessionLoad(); if (!fresh) throw new Error('The owning machine has no saved workspace.');
-              const existing = fresh.panes.find(pane => pane.id === id);
-              if (existing && existing.workspaceId !== project.workspaceId) throw new Error('This conversation belongs to another project.');
-              const pane = { ...(existing ?? {id,workspaceId:project.workspaceId,kind:'chat' as const,title:row.title}), closed:false,pinned:true,assistantDraftFor:undefined };
-              await route.sessionSave({...fresh,panes:[...fresh.panes.filter(item => item.id !== id),pane]});
-              setNotice('Conversation kept in Threads.');
-            }).catch(error => setNotice(words(error))); }}
-            onOpenProject={(row, project) => { const target = assistantProjects.find(item => item.workspace.id === project.workspaceId && item.workspace.path === project.cwd && workspaceHost(item.workspace) === row.routeHostId); if (target) setAssistantWorkspaceId(target.workspace.id); }}
-            onCreateWorkerThread={(row, project, profile) => { if (!row.assistant) return Promise.reject(new Error('This task has no assistant owner.')); return createPhoneTaskWorker(project, profile, row.assistant); }} onOpenThread={(row, id) => { setOpenHost(row.routeHostId); setOpenId(id); setTab("threads"); }} />
         ) : tab === "review" ? (
           <PhoneCodeReview hosts={hosts.filter(host => linkOf(host.machine.id)?.status === "online")} workspaces={workspaces} covered={covered}
             onClose={() => setTab("more")} onOpenRoom={(hostId, roomId) => {
@@ -5151,10 +5202,11 @@ export function PhoneApp() {
             agentStatus={agentOwner?.problem || (!agentOwner?.ready ? "Loading agents…" : "")}
             onMachine={setAgentMachine} />
         )}
-        {showQuestionSheet && questionLink && linkedWorkerHost &&
-          <Sheet title="Worker question" onClose={() => setQuestionLink(null)}>
-            <AlfredQuestionSheet host={linkedWorkerHost} target={questionLink} onBack={() => setQuestionLink(null)} />
-          </Sheet>}
+        {phoneActionsOpen && <Sheet title="iPhone actions" onClose={() => setPhoneActionsOpen(false)}>
+          <PhoneActions owner={personalRef ? assistantIdentityKey(personalRef) : ""}
+            messages={retainedConversationMessages(personal?.assistant, 0, handoffTasks, personal?.taskControls, personal ?? undefined)}
+            close={() => setPhoneActionsOpen(false)}/>
+        </Sheet>}
         {tab === "alfred" && alfredEditor && <PhoneAssistantEditor target={alfredEditor} collection={personalCollection} hosts={hosts}
           onThread={id => openAlfredThread(id, alfredEditor)}
           onOpen={ref => { personalCollection.select(ref); openAlfred(); }} onClose={() => setAlfredEditor(null)} />}
@@ -5186,7 +5238,7 @@ export function PhoneApp() {
             const attention = item === "more" && moreAttention;
             return (
               <button key={item} type="button" className={selected ? "on" : undefined} aria-current={selected ? "page" : undefined}
-                aria-label={attention ? `More, ${taskAttention ? "Tasks are waiting for you" : reviewAttention ? "Code Review needs you" : "A terminal is waiting for you"}` : label}
+                aria-label={attention ? `More, ${reviewAttention ? "Code Review needs you" : "A terminal is waiting for you"}` : label}
                 onClick={() => { if (item === "alfred") { openAlfred(); return; } setQuestionLink(null); setTab(item); if (item === "threads") setOpenId(null); }}>
                 {item === "alfred" && (alfredAvatar || <Avatar seed={alfredFallback.seed} color={alfredFallback.color} size="sm" />)}
                 {item === "threads" && <SectionThread size={24} />}
@@ -5262,9 +5314,6 @@ export function PhoneApp() {
             </Sheet>
           );
         })()}
-        {showAlfredConversation && handoffDetail && <Sheet title={handoffDetail.title} onClose={() => setHandoffDetailKey(null)}>
-          <WorkspaceTaskDetails row={handoffDetail} backend={taskBackend(handoffDetail)} profiles={rosterFor(handoffDetail.routeHostId)?.profiles ?? []} panes={panes} onOpenThread={id => { setOpenHost(handoffDetail.routeHostId); setOpenId(id); setTab("threads"); setHandoffDetailKey(null); }} />
-        </Sheet>}
         {assistantWorkspace && assistantWorkspaceHost && (
           <div className="apex-agent-backdrop"><ApexAgentSources
             key={JSON.stringify([assistantWorkspace.id, workspaceHost(assistantWorkspace), assistantWorkspace.path])}
@@ -5459,6 +5508,7 @@ export function PhoneApp() {
           const asking = room.approvals.some((card) => card.id === who.id);
           const next = answerers?.paneId === room.id && answerers.ids.includes(who.id);
           const compactAgent = Capacitor.getPlatform() === "ios";
+          const { copyOf, reasonFor } = rosterState(room, openChat);
           const sharing = provider ? room.configs.filter((other) => planProvider(other) === provider && planModel(other) === planModel(config)).length : 0;
           return (
             <BotSheet key={`${room.id}:${who.id}`} compact={compactAgent} pull={botPanel.pull} who={who} config={config} reported={reported} apiModels={apiModels}
@@ -5488,12 +5538,8 @@ export function PhoneApp() {
               onMention={() => { if (openKey) setDraft(openKey, { ...draft, text: tagFromBar(draft.text, who, room.participants) }); setBotPanel(null); }}
               onStop={() => { void stopBot(who.id); setBotPanel(null); }}
               kick={{
-                word: copyIn(room.configs, who.id) ? "Dismiss" : "Kick",
-                // The machine refuses to remove an agent mid-reply; a copy is stopped as it is dismissed.
-                blocked: openLink.status !== "online" ? downLine(openLink)
-                  : openChat && !rightsOf(openLink.id).post ? rightsOf(openLink.id).postWhy
-                  : openChat && room.configs.length < 2 ? "A chat needs at least one agent."
-                  : turn && !copyIn(room.configs, who.id) ? botChangeGate(true, true, false) : "",
+                word: copyOf(config) ? "Dismiss" : "Kick",
+                blocked: reasonFor(config, true),
                 run: () => void kickAgent(room, openChat, config),
               }}
               onClose={() => setBotPanel(null)} />
@@ -5516,6 +5562,29 @@ export function PhoneApp() {
         {menu?.kind === "thread" && menuPane && (() => {
           const workspace = workspaces.find((item) => item.id === menuPane.workspaceId) ?? null;
           const link = workspace ? hostOf(workspace) : null;
+          if (menuPane.assistantTaskId) {
+            const hostId = sessionHost(menuPane);
+            const row = findRoom(catalog, hostId, menuPane.id);
+            const shown = openRoom?.id === menuPane.id && openRoom.hostId === hostId ? openRoom : undefined;
+            const blocked = workerProblem(menuPane, shown);
+            const active = Object.keys(shown?.working ?? {});
+            const trash = blocked ?? (!phoneHost(hostId)?.supports("room_trash_v1") ? "Update Apex Deck on the project machine to use Trash." : undefined)
+              ?? workerTrashBlock(menuPane, active.length > 0)
+              ?? (row?.assistantTaskId !== menuPane.assistantTaskId ? "Waiting for this machine’s thread list." : undefined);
+            return <Sheet title={menuPane.title} onClose={() => setMenu(null)}>
+              <p className="ph-sheet-text">{[workspace?.name, link?.name, blocked].filter(Boolean).join(" · ")}</p>
+              {shown ? <>
+                <MenuRow label="Agents" detail="Add or remove agents" onClick={() => { setBotChange(null); setMenu({kind:"bots",id:menuPane.id,hostId}); }} />
+                {active.map(id => <MenuRow key={id} label={`Stop ${shown.participants.find(p => p.id === id)?.display_name ?? id}`}
+                  disabled={!!blocked} onClick={() => { setMenu(null); void stopBot(id); }} />)}
+                {(active.length > 0 || menuPane.assistantTaskStatus === "running") && <MenuRow label="Stop all" detail="Stop the work in this thread" disabled={!!blocked}
+                  onClick={() => { setMenu(null); void stopBot(); }} />}
+                <MenuRow label="Close thread" onClick={() => closeThread(threadKey(menuPane, hostId))} />
+              </> : <MenuRow label="Open thread" detail="Manage agents and stop replies" onClick={() => openThread(menuPane.id, hostId)} />}
+              <MenuRow label="Move to Trash" detail={trash ?? "Restore later from Threads"} danger disabled={!!trash || trashBusy}
+                onClick={() => { if (row) void changeWorkerTrash(row, true); }} />
+            </Sheet>;
+          }
           return (
             <Sheet title={menuPane.title} onClose={() => setMenu(null)}>
               <div className="ph-card">
@@ -5586,16 +5655,11 @@ export function PhoneApp() {
             <button type="button" className="primary ph-wide" onClick={() => { setMenu(null); setBotPanel(null); }}>Done</button>
           </Sheet>
         )}
-        {menu?.kind === "bots" && menuPane && room && room.id === menuPane.id && (() => {
-          const host = workspaces.find((item) => item.id === menuPane.workspaceId) ? phoneHost(workspaceHost(workspaces.find((item) => item.id === menuPane.workspaceId)!)) : null;
-          const full = !!host;
-          const absent = (rosterFor(openHostId)?.profiles ?? []).filter((profile) => !room.configs.some((config) => config.id === profile.id));
-          const working = (id: string) => (busy[queueKey(room.hostId, room.id)] ?? []).includes(id);
-          // A copy under its original: its ✕ stops it if working and dismisses it. Its branch and folder stay.
-          const copyOf = (config: ParticipantConfig) => copyIn(room.configs, config.id);
+        {menu?.kind === "bots" && menuPane && room && room.id === menuPane.id && room.hostId === sessionHost(menuPane) && (() => {
+          const { worker, blocked, copyOf, working, reasonFor } = rosterState(room, null);
+          const { available, status, retry } = threadAgentOptions(rosterFor(room.hostId), room.configs);
           const change = async (config: ParticipantConfig, remove: boolean) => {
-            const dismiss = remove && copyOf(config) !== null;
-            if (!host || botChangeLock.current || botChangeGate(full, remove && !dismiss && working(config.id), false)) return;
+            if (botChangeLock.current || reasonFor(config, remove)) return;
             botChangeLock.current = true;
             setBotChange({ roomId: room.id, botId: config.id, pending: true, error: "" });
             try {
@@ -5609,7 +5673,7 @@ export function PhoneApp() {
             const who = toPerson(config);
             const state = botChange?.roomId === room.id && botChange.botId === config.id ? botChange : null;
             const original = member ? copyOf(config) : null;
-            const reason = botChangeGate(full, member && !original && working(config.id), botChangeLock.current);
+            const reason = reasonFor(config, member);
             if (original) return <div className="ph-bot-entry ph-bot-copy" key={config.id}>
               <div className="ph-bot-row">
                 <button type="button" className="ph-bot-info" onClick={() => { setMenu(null); setBotPanel({ id: config.id }); }}>
@@ -5632,18 +5696,19 @@ export function PhoneApp() {
                   {state?.pending ? <span className="ph-bot-spinner" aria-label="Saving" /> : member ? <span aria-hidden="true">−</span> : <Plus size={18} />}
                 </button>
               </div>
-              {member && (busy[queueKey(room.hostId, room.id)] ?? []).includes(config.id) && <p className="ph-meta">Stop this agent’s reply before removing it.</p>}
+              {!blocked && reason && !botChangeLock.current && <p className="ph-meta">{reason}</p>}
               {state?.error && <p className="ph-bot-error" role="alert">{state.error} <button type="button" disabled={!!reason} onClick={() => void change(config, member)}>Retry</button></p>}
             </div>;
           };
           return (
             <Sheet title="Agents" onClose={() => setMenu(null)}>
-              {!full && <p className="ph-sheet-text">{botChangeGate(false, false, false)}</p>}
+              {(blocked || worker) && <p className="ph-sheet-text">{blocked || teammateHint(menuPane)}</p>}
               <div className="ph-section">In this thread</div>
-              {room.configs.length === 0 ? <div className="ph-card"><strong>No agents yet</strong><p className="ph-meta">Add an agent below to send a message.</p></div> : <div className="ph-bot-list">{copiesUnderOriginals(room.configs).map((config) => row(config, true))}</div>}
+              {room.configs.length === 0 ? <div className="ph-card"><strong>No agents yet</strong>{!blocked && available.length > 0 && <p className="ph-meta">Add an agent below to send a message.</p>}</div> : <div className="ph-bot-list">{copiesUnderOriginals(room.configs).map((config) => row(config, true))}</div>}
               <div className="ph-section">Add an agent</div>
-              <div className="ph-bot-list">{absent.map((profile) => row(profile, false))}</div>
-              {absent.length === 0 && <p className="ph-meta">Every saved agent is already here. Make new ones on the Mac.</p>}
+              {available.length > 0 && <div className="ph-bot-list">{available.map((profile) => row(profile, false))}</div>}
+              {retry ? <p className="ph-bot-error" role="alert">{status} <button type="button" onClick={() => void retry()}>Retry</button></p>
+                : status && <p className="ph-meta" role="status">{status}</p>}
             </Sheet>
           );
         })()}
@@ -5705,6 +5770,17 @@ export function PhoneApp() {
             </Sheet>
           );
         })()}
+        {menu?.kind === "trash" && (
+          <Sheet title="Trash" onClose={() => setMenu(null)}>
+            <p className="ph-sheet-text">Restore a thread to its project without restarting the work.</p>
+            {workerTrash.map(row => {
+              const host = phoneHost(row.hostId);
+              const blocked = workerControlBlock(host?.connection.get().status.kind === "connected", !!host?.supports(WORKER_THREADS) && host.supports("room_trash_v1"), host?.tier === "full");
+              return <MenuRow key={machineThreadKey(row.hostId, row.id)} label={`Restore ${row.title}`} disabled={!!blocked || trashBusy}
+                detail={[host?.machine.name, row.folderName, blocked].filter(Boolean).join(" · ")} onClick={() => void changeWorkerTrash(row, false)} />;
+            })}
+          </Sheet>
+        )}
         {menu?.kind === "archived" && (
           <Sheet title="Archived" onClose={() => setMenu(null)}>
             <p className="ph-sheet-text">{sections.archived.length === 0 ? "No archived threads." : "Tap one to bring it back to its project and open it."}</p>
@@ -5893,8 +5969,8 @@ export function PhoneApp() {
 }
 
 /** The phone's one back button: the iOS chevron, as in a thread's title bar, then where it goes. */
-function BackButton({ label, onClick, className }: { label: string; onClick(): void; className?: string }) {
-  return <button type="button" className={`ph-back${className ? ` ${className}` : ""}`} aria-label={`Back to ${label}`} onClick={onClick}><ChevronLeft size={26} />{label}</button>;
+function BackButton({ label, short, onClick, className }: { label: string; short?: boolean; onClick(): void; className?: string }) {
+  return <button type="button" className={`ph-back${className ? ` ${className}` : ""}`} aria-label={`Back to ${label}`} onClick={onClick}><ChevronLeft size={26} />{short ? "Back" : label}</button>;
 }
 
 function Sheet({ title, tag, onClose, children, variant, pull, header }: { title: string; tag?: ReactNode; onClose(): void; children: ReactNode; variant?: "location" | "app-permissions" | "agent-compact"; pull?: BotPull; header?: ReactNode }) {
@@ -6300,7 +6376,7 @@ function ThreadView(props: {
   /** The mic beside Send and the call's sheet; `button` is false while the box shows Send in its place. */
   call?: (button: boolean) => ReactNode;
   callSlot: { live: boolean; hint: string };
-  title: string; draftThread: boolean; project: string; machine: string; path: string; kind: MachineKind; link: LinkView;
+  title: string; draftThread: boolean; emptyWorkerThread: boolean; project: string; machine: string; path: string; kind: MachineKind; link: LinkView;
   /** The worktree this thread works in. Null in the project's own folder. */
   worktree: string | null;
   /** Where a new thread will start, to change under the opening question. Null when there is only the project's folder. */
@@ -6446,7 +6522,7 @@ function ThreadView(props: {
   const [shortOpen, setShortOpen] = useState(false);
   useEffect(() => { if (!short) setShortOpen(false); }, [short]);
   // A new thread keeps its bar open: with no agents yet there are no title-bar avatars to tap.
-  const crew = crewOpen(props.draftThread ? false : short ? !shortOpen : props.crewShut, typing);
+  const crew = crewOpen(props.draftThread || props.emptyWorkerThread ? false : short ? !shortOpen : props.crewShut, typing);
   const foldCrew = (shut: boolean) => { if (short) setShortOpen(!shut); else props.onCrew(shut); };
   const pill = usePillPress(JSON.stringify([props.link.id, props.paneId]));
   // Comparison settings stay read-only here. Built-in controls use local component state.
@@ -6831,7 +6907,7 @@ function ThreadView(props: {
           : <button type="button" className="ph-icon ph-menu-btn" aria-label={`Thread actions${props.worktreesNeedYou ? ". An agent copy needs you" : ""}`} onClick={props.onMenu}><More size={20} />{props.worktreesNeedYou && <i className="ph-wt-badge" />}</button>}
       </header>
       {/* The thread's bots, pinned under the title: tap to @tag, hold or pull down for details. Folds into the title bar, and while the keyboard is up. */}
-      {(props.participants.length > 0 || props.draftThread) && (
+      {(props.participants.length > 0 || props.draftThread || props.emptyWorkerThread) && (
         <div className={`ph-crew${crew ? "" : " shut"}`} data-chip-style={props.chipStyle ?? "classic"} inert={props.covered || !crew} aria-hidden={!crew}>
           <div className="ph-crew-row composer-bots" data-chip-style={props.chipStyle ?? "classic"} role="group" aria-label="Agents in this thread">
             {props.participants.length > 1 && (
@@ -6871,7 +6947,7 @@ function ThreadView(props: {
               <span className="ph-crew-chip chip chip-name"><span className="ph-crew-control-icon" aria-hidden="true"><Plus size={15} /></span><span className="ph-crew-name chip-label">Agents</span></span>
             </button>
           </div>
-          <button type="button" className="ph-icon ph-crew-fold" aria-label="Fold the agents into the title bar" onClick={() => foldCrew(true)}><ChevronUp size={18} /></button>
+          {!props.emptyWorkerThread && <button type="button" className="ph-icon ph-crew-fold" aria-label="Fold the agents into the title bar" onClick={() => foldCrew(true)}><ChevronUp size={18} /></button>}
         </div>
       )}
       {props.feedback}
@@ -7507,7 +7583,7 @@ function SideTab({ tab, link, codeMachineId, onCodeMachine, hosts, terminalCwd, 
         <div className="ph-list">
           {/* Making one comes first, so the agent you want is never hidden behind a scroll of the ones you have. */}
           <button type="button" className="ph-srow ph-project-assistant" disabled={!canEditAgents} onClick={onNewAgent}>
-            <span className="ph-grow"><strong>+ New agent</strong><small>Start from a saved agent on this machine, then name it.</small></span>
+            <span className="ph-grow"><strong>+ New agent</strong><small>Start from an agent or tool on this machine.</small></span>
             {canEditAgents && <ChevronRight size={15} />}
           </button>
           {bots.map((bot) => {

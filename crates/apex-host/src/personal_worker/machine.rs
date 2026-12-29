@@ -10,6 +10,8 @@ use super::{claim_run, finish_run, run_command, Claimed, ToolRun, WorkerTools, C
 use crate::personal::{now, OpPhase, OperationSpec, TaskStatus, TaskWait};
 use crate::Host;
 
+pub mod service;
+
 /// A claimed operation for the other machine to run.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -42,10 +44,11 @@ impl Host {
         self.change_assistant(assistant_id, |assistant| {
             let at = now();
             let link = assistant.machines.iter_mut().find(|m| m.host_id == machine).ok_or("That machine isn't linked to this assistant.")?;
+            if link.service.is_some() { return Err("This computer uses the paired folder service.".into()); }
             link.last_seen = Some(at);
             if assistant.paused { return Ok(vec![]); }
             let due: Vec<String> = assistant.tasks.iter()
-                .filter(|t| t.operation.as_ref().is_some_and(|op| op.host == machine))
+                .filter(|t| t.operation.as_ref().is_some_and(|op| op.host == machine && !service::known(&op.tool)))
                 .filter(|t| t.status == TaskStatus::Queued || (t.status == TaskStatus::Waiting && matches!(&t.wait, Some(TaskWait::Machine { host_id }) if host_id == machine)))
                 .map(|t| t.id.clone()).collect();
             let mut out = Vec::new();
@@ -67,6 +70,9 @@ impl Host {
         self.change_assistant(assistant_id, |assistant| {
             let task = assistant.tasks.iter().find(|t| t.id == result.task_id).ok_or("That task doesn't exist.")?;
             let operation = task.operation.clone().ok_or("That task has no operation.")?;
+            if service::known(&operation.tool) || assistant.machines.iter().any(|m| m.host_id == machine && m.service.is_some()) {
+                return Err("Results must come from the paired folder service.".into());
+            }
             if operation.host != machine { return Err("That task belongs to a different machine.".into()); }
             if !task.receipts.iter().any(|r| r.op_id == result.op_id && r.phase == OpPhase::Attempted) { return Ok(()); }
             let run = match (result.exit_code, result.error) {
@@ -102,9 +108,10 @@ impl Host {
 /// the task waits for its machine again (which then asks before repeating
 /// anything that isn't a read).
 pub(super) fn expire_remote(assistant: &mut crate::personal::PersonalAssistant, local: &str, at: u64) {
+    service::expire(assistant, at);
     for task in assistant.tasks.iter_mut().filter(|t| t.status == TaskStatus::Running) {
         let Some(op) = &task.operation else { continue };
-        if op.host == local || op.host == assistant.host_id { continue; }
+        if op.host == local || op.host == assistant.host_id || service::known(&op.tool) { continue; }
         let host = op.host.clone();
         let stale = task.receipts.last().is_some_and(|r| r.phase == OpPhase::Attempted && r.started_at + REMOTE_STALE_MS < at);
         if !stale { continue; }

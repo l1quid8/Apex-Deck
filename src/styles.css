@@ -4279,6 +4279,9 @@ button.mod-status:hover { color: var(--text); }
 .composer-bots .chip { border-color: color-mix(in srgb, var(--who) 30%, var(--line)); transition: background-color .15s, border-color .15s; }
 .composer-bots .chip.to { border-color: var(--who); background: color-mix(in srgb, var(--who) 13%, transparent); }
 /* Adding a bot is an empty seat with a person-plus, so it never reads as the attach button's +. */
+.composer-bots .chip-stop { flex: none; min-height: 24px; margin-inline: 3px; padding: 2px 8px; border: 1px solid color-mix(in srgb, var(--danger) 42%, transparent); border-radius: 999px; color: var(--danger); background: transparent; font-size: 12px; white-space: nowrap; }
+.composer-bots .chip-stop:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 11%, transparent); border-color: var(--danger); }
+@media (pointer: coarse) { .composer-bots .chip-stop { min-height: 32px; padding-inline: 10px; } }
 .composer-bots .quick-add-wrap.roster { flex: none; display: inline-flex; }
 .composer-bots .chip-add { width: auto; height: 23px; gap: 4px; margin-left: 2px; padding: 0 8px 0 6px; display: inline-flex; align-items: center; border: 1px dashed color-mix(in srgb, var(--muted) 55%, transparent); border-radius: 999px; font-size: 12px; }
 .composer-bots .chip-add:hover:not(:disabled), .composer-bots .chip-add[aria-expanded="true"] { border-style: solid; }

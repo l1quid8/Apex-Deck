@@ -41,9 +41,9 @@ pub const PROTOCOL: u64 = 1;
 /// Full configuration is the sole grant, so a separate revoke would be misleading.
 /// `voice_server_v1` is added at
 /// runtime where the platform supports local voice (see `OPTIONAL_CAPABILITIES`).
-pub const CAPABILITIES: &[&str] = &["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "alfred_home_v1", "alfred_delivery_v1", "alfred_worker_health_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_all_providers_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "auto_compact_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "auto_resets_v1", "finance_v1", "skills_v1", "push_gateway_v1"];
+pub const CAPABILITIES: &[&str] = &["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "alfred_home_v1", "alfred_delivery_v1", "alfred_reply_stop_v1", "alfred_worker_health_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_all_providers_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "auto_compact_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "auto_resets_v1", "finance_v1", "skills_v1", "alfred_machine_v2", "alfred_selection_v1", "alfred_task_controls_v1", "alfred_chat_work_v1", "alfred_remote_projects_v1", "alfred_worker_threads_v1", "push_gateway_v1"];
 /// Capabilities a daemon lists only when it has them.
-pub const OPTIONAL_CAPABILITIES: &[&str] = &["voice_server_v1", "maintenance_v1", "phone_thread_git_v1"];
+pub const OPTIONAL_CAPABILITIES: &[&str] = &["voice_server_v1", "maintenance_v1", "phone_thread_git_v1", "alfred_owner_transfer_v1", "alfred_return_preview_v1", "alfred_paired_setup_v1", "deck_viewer_v1"];
 
 /// The answer to `hello`. `apex-protocol-schema` prints its schema and
 /// `scripts/gen-protocol-types.mjs` gives the clients the matching type.
@@ -239,6 +239,8 @@ impl Daemon {
         }
         // The worker stamps operations with this machine's id, so make it first.
         let host_id = crate::identity::host_id(&paths.data)?;
+        #[cfg(feature="remote")]
+        crate::owner_transfer::configure(&host, &paths.data, &host_id);
         #[cfg(feature="test-support")]
         if crate::test_support::assumed() && crate::test_support::deterministic_images(){
             apex_host::test_support::register_deterministic_avatar_adapter(&host)?;
@@ -548,14 +550,22 @@ where
         None => (Vec::new(), bus.last_seq()),
     };
     let mut capabilities: Vec<&'static str> = CAPABILITIES.to_vec();
+    let move_allowed = match &trust {
+        Trust::Local => daemon.host.owner_transfer_admitted(None),
+        Trust::Device(id) => daemon.host.owner_transfer_admitted(Some(id)),
+        Trust::Token => false,
+    };
+    if move_allowed { capabilities.extend(["alfred_owner_transfer_v1", "alfred_return_preview_v1"]); }
     if daemon.voice.status().supported { capabilities.push("voice_server_v1"); }
     if cfg!(target_os = "linux") { capabilities.push("maintenance_v1"); }
     // A device also learns what it may do now (so the phone can hide what
     // it can't use; the host still checks everything) and the addresses
     // advertised for this machine, to refresh its saved hints.
     let device = guard.as_ref().and_then(Guard::device);
+    if device.is_some() { capabilities.push("alfred_paired_setup_v1"); }
     if device.is_some() && cfg!(any(target_os = "macos", target_os = "windows")) {
         capabilities.push("phone_thread_git_v1");
+        capabilities.push("deck_viewer_v1");
     }
     let relay = if device.is_some() {
         #[cfg(feature = "remote")]
@@ -669,6 +679,7 @@ where
                         // Treat this local relay frame exactly like input EOF:
                         // stop reading and drain replies already in flight.
                         daemon.host.search().close_session(&session);
+                        daemon.host.close_deck_viewer_session(&session);
                         session_cancel.cancel();
                         voice.close_all("connection closed");
                         reading = false;
@@ -917,6 +928,35 @@ where
                             daemon.require_confinement().await
                         } else { Ok(()) };
                         let allowed = match &guard {
+                            None if matches!(&*command, Command::PersonalMachineService { .. } | Command::PersonalMachineCopy { .. }) => {
+                                Err("Folder access requires a paired device.".into())
+                            }
+                            None if matches!(&*command, Command::PersonalCreate { expected_host_id: Some(_), .. }
+                                | Command::PersonalTransfer { expected_host_id: Some(_), .. }) => {
+                                Err("Pair this computer with the intended machine first.".into())
+                            }
+                            _ if matches!(&*command, Command::PersonalTransfer { .. }) && !move_allowed => {
+                                Err("This connection is not authorized to move Alfred.".into())
+                            }
+                            _ if trust == Trust::Token && matches!(&*command, Command::PersonalReplyCancel { expected_host_id: Some(_), .. }) => {
+                                Err("Pair this device with the assistant machine to stop this reply.".into())
+                            }
+                            _ if trust == Trust::Token && matches!(&*command,
+                                Command::PersonalChatReplyChecked { .. } | Command::PersonalDecideChecked { .. } | Command::PersonalCancelChecked { .. }) => {
+                                Err("Pair this device with the machine that owns the task to answer or cancel it.".into())
+                            }
+                            None if matches!(&*command, Command::PersonalProjectBridge { .. } | Command::PersonalProjectRequest { .. }) => {
+                                Err("Remote project work requires a paired device.".into())
+                            }
+                            _ if matches!(&*command, Command::AlfredSelection { .. }) && (!cfg!(target_os = "macos") || trust != Trust::Local) => {
+                                Err("Selection review requires the local Mac app.".into())
+                            }
+                            _ if trust != Trust::Local && matches!(&*command, Command::DeckViewerOffer { .. } | Command::DeckViewerDesktop { .. }) => {
+                                Err("Start sharing from the Deck window on the computer.".into())
+                            }
+                            _ if matches!(&*command, Command::DeckViewerPhone { .. }) && (guard.is_none() || !cfg!(any(target_os = "macos", target_os = "windows"))) => {
+                                Err("Viewing requires a device paired with this Mac or PC.".into())
+                            }
                             _ if trust != Trust::Local && matches!(&*command, Command::PrintTurn { .. }
                                 | Command::PrintGrantCreate { .. } | Command::PrintGrantRevoke { .. } | Command::PrintGrantList {}) => {
                                 Err("Print mode requires a local terminal connection.".into())
@@ -988,6 +1028,7 @@ where
                 None => {
                     tracing::debug!(in_flight, waiting = waiting.len(), "the client stopped sending; draining replies");
                     daemon.host.search().close_session(&session);
+                    daemon.host.close_deck_viewer_session(&session);
                     session_cancel.cancel();
                     voice.close_all("connection closed");
                     reading = false;
@@ -1098,6 +1139,7 @@ impl Drop for SearchSession {
     fn drop(&mut self) {
         self.host.search().close_session(&self.session);
         self.cancel.cancel();
+        self.host.close_deck_viewer_session(&self.session);
     }
 }
 
@@ -1116,8 +1158,9 @@ fn run(daemon: Arc<Daemon>, id: u64, command: Command, context: CommandContext, 
             let _maintenance = admission?;
             match device_intent {
                 Some((endpoint, _session, intent)) if daemon.uses_linux_device_policy() => {
+                    let peer = endpoint.clone();
                     let check = Arc::new(move || daemon.authorize_linux_device(&endpoint, &command));
-                    host.call_from_confined_device(intent, caller, check).await
+                    host.call_from_confined_device(intent, caller, peer, check).await
                 }
                 Some((endpoint, session, intent)) => host.call_from_device(intent, endpoint, session, id, caller.capability).await,
                 None if local_linux_cli => host.call_from_local_linux_cli(command, caller).await,
@@ -1481,6 +1524,18 @@ mod tests {
         assert_eq!(local.until_reply(5).await.last().unwrap()["ok"]["cancelled"], true);
         local.send(json!({"id":6,"cmd":"session_load"})).await;
         assert_eq!(local.until_reply(6).await.last().unwrap()["ok"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn checked_reply_stop_is_not_a_token_command() {
+        let mut token = connect(Trust::Token);
+        token.send(json!({"id":0,"cmd":"hello","args":{"protocol":1,"token":"secret"}})).await;
+        assert!(token.next().await.unwrap().get("ok").is_some());
+        token.send(json!({"id":1,"cmd":"personal_reply_cancel","args":{
+            "assistantId":"assistant", "requestId":"stop", "eventId":"pe-1",
+            "expectedHostId":"owner", "expectedRequestId":"voice:first"
+        }})).await;
+        assert!(token.until_reply(1).await.last().unwrap()["err"].as_str().unwrap().contains("Pair this device"));
     }
 
     #[tokio::test]
@@ -1973,6 +2028,138 @@ mod tests {
         client.send(json!({ "id": 3, "cmd": "session_load", "args": {} })).await;
         assert_eq!(client.next().await.unwrap()["id"], 1);
         assert_eq!(client.next().await, None);
+    }
+
+    #[tokio::test]
+    async fn paired_setup_requires_a_current_pair_and_the_expected_daemon_before_creating() {
+        let (daemon, data) = daemon();
+        std::fs::write(data.0.join("host-id"), &daemon.host_id).unwrap();
+        let endpoint = add(&daemon, 1);
+        let create = json!({"id":1, "cmd":"personal_create","args":{
+            "expectedHostId":daemon.host_id, "workspaceVersion":4, "name":"Sample",
+            "folder":data.0.join("test-home"),
+            "profile":{"id":"sample","display_name":"Sample","backend":{"kind":"open_ai_compatible","base_url":"http://127.0.0.1:9/v1","model":"test"}}
+        }});
+        for trust in [Trust::Local, Trust::Token] {
+            let mut client = connect_to(&daemon, trust);
+            client.send(json!({"id":0,"cmd":"hello","args":{"protocol":1,"token":"secret"}})).await;
+            assert!(!client.next().await.unwrap()["ok"]["capabilities"].as_array().unwrap().contains(&json!("alfred_paired_setup_v1")));
+            client.send(create.clone()).await;
+            assert_eq!(client.until_reply(1).await.last().unwrap()["err"], "Pair this computer with the intended machine first.");
+        }
+        let (mut client, _session) = connect_device(&daemon, &endpoint, 1 << 16);
+        let welcome = client.hello().await;
+        let capabilities = welcome["ok"]["capabilities"].as_array().unwrap();
+        assert!(capabilities.contains(&json!("alfred_paired_setup_v1")));
+        assert!(!capabilities.contains(&json!("alfred_owner_transfer_v1")));
+        assert!(!capabilities.contains(&json!("alfred_return_preview_v1")));
+        for expected in ["", "other-machine"] {
+            let mut stale = create.clone();
+            stale["args"]["expectedHostId"] = json!(expected);
+            client.send(stale).await;
+            assert_eq!(client.until_reply(1).await.last().unwrap()["err"], "The paired machine changed. Reopen setup.");
+        }
+        let mut legacy = create;
+        legacy["args"].as_object_mut().unwrap().remove("workspaceVersion");
+        client.send(legacy).await;
+        assert_eq!(client.until_reply(1).await.last().unwrap()["err"], "Use workspace setup to create on a paired machine.");
+        client.send(json!({"id":2, "cmd":"personal_transfer","args":{"expectedHostId":daemon.host_id,"request":{"step":"inspect"}}})).await;
+        assert_eq!(client.until_reply(2).await.last().unwrap()["err"], "This connection is not authorized to move Alfred.");
+        client.send(json!({"id":3,"cmd":"personal_list","args":{}})).await;
+        assert_eq!(client.until_reply(3).await.last().unwrap()["ok"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn machine_service_requires_live_pairing_and_binds_the_device_from_its_connection() {
+        let (daemon, data) = daemon();
+        std::fs::write(data.0.join("host-id"), &daemon.host_id).unwrap();
+        let assistant = daemon.host.personal_create(serde_json::from_value(json!({
+            "name":"Alfred", "folder":data.0.join("assistant"), "style":"",
+            "profile":{"id":"pa","display_name":"Alfred","backend":{"kind":"open_ai_compatible","base_url":"http://127.0.0.1:9/v1","model":"text"}}
+        })).unwrap()).unwrap();
+        let mac = add(&daemon, 1);
+        let other = add(&daemon, 2);
+        let link = json!({"id":1,"cmd":"personal_machine_service","args":{
+            "assistantId":assistant.id,"hostId":"computer","endpoint":mac,"grantId":"approved-folder-1",
+            "request":{"kind":"link","name":"Mac"}
+        }});
+        let copy = json!({"id":2,"cmd":"personal_machine_copy","args":{
+            "assistantId":assistant.id,"expectedHostId":daemon.host_id,"expectedRevision":1,
+            "taskId":"task","machineId":"computer","paramsHash":"reviewed","text":"copy"
+        }});
+        for trust in [Trust::Local, Trust::Token] {
+            let mut client = connect_to(&daemon, trust);
+            client.send(json!({"id":0,"cmd":"hello","args":{"protocol":1,"token":"secret"}})).await;
+            assert!(client.next().await.unwrap()["ok"]["capabilities"].as_array().unwrap().contains(&json!("alfred_machine_v2")));
+            for frame in [&link, &copy] {
+                client.send(frame.clone()).await;
+                assert_eq!(client.until_reply(frame["id"].as_u64().unwrap()).await.last().unwrap()["err"], "Folder access requires a paired device.");
+            }
+        }
+        let (mut desktop, _session) = connect_device(&daemon, &mac, 1 << 16);
+        assert_eq!(desktop.hello().await["ok"]["access"]["tier"], "full");
+        desktop.send(link.clone()).await;
+        let accepted = desktop.until_reply(1).await.pop().unwrap();
+        assert_eq!(accepted["ok"]["kind"], "accepted", "{accepted}");
+        let (mut phone, _session) = connect_device(&daemon, &other, 1 << 16);
+        phone.hello().await;
+        phone.send(link).await;
+        assert!(phone.until_reply(1).await.last().unwrap()["err"].as_str().unwrap().contains("old computer link"));
+    }
+
+    #[tokio::test]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    async fn deck_viewer_stays_on_the_presenting_socket_and_one_current_paired_session() {
+        let (daemon, data) = daemon();
+        std::fs::write(data.0.join("host-id"), &daemon.host_id).unwrap();
+        let peer = add(&daemon, 1);
+        let mut local = connect_to(&daemon, Trust::Local);
+        let (mut phone, connection) = connect_device(&daemon, &peer, 1 << 16);
+        local.hello().await;
+        let welcome = phone.hello().await;
+        assert!(welcome["ok"]["capabilities"].as_array().unwrap().contains(&json!("deck_viewer_v1")));
+        let id = "15f291b6-6759-41b3-a87c-dd5722e78305";
+        let offer = json!({"id":1,"cmd":"deck_viewer_offer","args":{"id":id}});
+        let ask = json!({"id":2,"cmd":"deck_viewer_phone","args":{"expectedHostId":"host-1","request":{"kind":"ask"}}});
+        let tick = json!({"id":3,"cmd":"deck_viewer_desktop","args":{"request":{"kind":"tick"}}});
+        let poll = json!({"id":4,"cmd":"deck_viewer_phone","args":{"expectedHostId":"host-1","request":{"kind":"poll","id":id}}});
+        let mut token = connect_to(&daemon, Trust::Token);
+        token.send(json!({"id":0,"cmd":"hello","args":{"protocol":1,"token":"secret"}})).await;
+        token.next().await.unwrap();
+        for client in [&mut token, &mut phone] {
+            client.send(offer.clone()).await;
+            assert!(client.next().await.unwrap()["err"].is_string());
+            client.send(tick.clone()).await;
+            assert!(client.next().await.unwrap()["err"].is_string());
+        }
+        local.send(offer).await;
+        assert_eq!(local.next().await.unwrap()["ok"]["opened"], true);
+        for client in [&mut token, &mut local] {
+            client.send(ask.clone()).await;
+            assert!(client.next().await.unwrap()["err"].is_string());
+        }
+        phone.send(ask).await;
+        assert_eq!(phone.next().await.unwrap()["ok"]["id"], id);
+        let mut other = connect_to(&daemon, Trust::Local);
+        other.hello().await;
+        other.send(tick.clone()).await;
+        assert!(other.next().await.unwrap()["err"].is_string());
+        local.send(tick.clone()).await;
+        assert_eq!(local.next().await.unwrap()["ok"]["endpoint"], peer);
+        local.send(json!({"id":5,"cmd":"deck_viewer_desktop","args":{"request":{"kind":"decide","controls":false,"allow":true}}})).await;
+        assert_eq!(local.next().await.unwrap()["ok"]["accepted"], true);
+        local.send(json!({"id":6,"cmd":"deck_viewer_desktop","args":{"request":{"kind":"frame","frame":1,"jpeg":"/9j/2v/Z"}}})).await;
+        assert_eq!(local.next().await.unwrap()["ok"]["accepted"], true);
+        let (mut second, _) = connect_device(&daemon, &peer, 1 << 16);
+        second.hello().await;
+        second.send(poll.clone()).await;
+        assert!(second.next().await.unwrap()["err"].is_string());
+        phone.send(poll).await;
+        assert_eq!(phone.next().await.unwrap()["ok"]["jpeg"], "/9j/2v/Z");
+        daemon.devices.revoke(&peer).unwrap();
+        assert_eq!(ended_within(connection, Duration::from_secs(1)).await, Ended::Revoked);
+        local.send(tick).await;
+        assert!(local.until_reply(3).await.last().unwrap()["err"].is_string());
     }
 
     #[tokio::test]

@@ -1,5 +1,24 @@
-import test from 'node:test';import assert from 'node:assert/strict';
-import {assistantSidebarPanes,assistantThreadKey} from '../src/assistantSidebar.ts';
-const human={id:'user',workspaceId:'w',kind:'chat',title:'Normal chat'},worker={id:'exec',workspaceId:'w',kind:'chat',title:'Any title',assistantTaskId:'t',hostId:'h'},routing={id:'route',workspaceId:'w',kind:'chat',title:'Routing',assistantDraftFor:{hostId:'h',assistantId:'a'}},registry={owners:{one:{owner:{hostId:'h',workspaceId:'w'},snapshot:{tasks:[{id:'t',lineage:{assistant:{hostId:'h',assistantId:'a'}}}]}}}};
-test('only durable named assistant lineage and draft ownership hide chats',()=>{assert.deepEqual(assistantSidebarPanes([human,worker,routing],registry,new Set()).map(p=>p.id),['user']);assert.deepEqual(assistantSidebarPanes([human,{...worker,assistantTaskId:'legacy'}],registry,new Set()).map(p=>p.id),['user','exec']);});
-test('explicit Keep survives rename and is scoped by host and workspace',()=>{const kept=new Set([assistantThreadKey(worker)]);assert.equal(assistantSidebarPanes([{...worker,title:'Renamed'}],registry,kept).length,1);assert.equal(assistantSidebarPanes([{...worker,hostId:'other'}],registry,kept).length,1);});
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { assistantSidebarPanes, assistantThreadKey } from '../src/assistantSidebar.ts';
+import { emptyAssistantRegistry, mergeAssistantPanes, reduceAssistantSnapshot } from '../src/assistantRegistry.ts';
+
+const owner = {hostId:'h', workspaceId:'w', cwd:'/project', conversationId:'owner'};
+const human = {id:'user',workspaceId:'w',kind:'chat',title:'Normal chat'};
+const routing = {...human,id:'route',assistantDraftFor:{hostId:'h',assistantId:'a'}};
+const panes = ['new','fork','legacy'].map(id => ({...human,id,title:id,assistantTaskId:id,hostId:'h',started:true,executionPath:'/project',participants:[],options:{}}));
+const tasks = panes.map(({id}) => ({id,owner,workspaceId:'w',executionThreadId:id,
+  destination:{newThread:id==='new'},lineage:id==='legacy'?null:{assistant:routing.assistantDraftFor}}));
+const registry = reduceAssistantSnapshot(emptyAssistantRegistry(), owner, {workspaceId:'w',revision:1,tasks,
+  executions:panes.map(pane => ({threadId:pane.id,taskId:pane.id,workspaceId:'w',pane}))});
+const visible = mergeAssistantPanes([human,routing], registry);
+
+test('new named worker threads appear with ordinary conversations while routing drafts and private forks stay hidden', () => {
+  assert.deepEqual(assistantSidebarPanes(visible,new Set()).map(p=>p.id), ['user','new','legacy']);
+});
+
+test('explicit Keep survives rename and is scoped by host and workspace', () => {
+  const fork = visible.find(p=>p.id==='fork');
+  const kept = new Set([assistantThreadKey(fork)]);
+  assert.deepEqual(assistantSidebarPanes([{...fork,title:'Renamed'},{...fork,hostId:'other'},{...fork,workspaceId:'other'}],kept).map(p=>p.title), ['Renamed']);
+});

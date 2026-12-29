@@ -1,3 +1,6 @@
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { desktopActionLimits } from '../src/alfred/desktopActions.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -8,7 +11,7 @@ async function load(path, deps = {}, createElement = () => null) {
   const source = await fs.readFile(new URL(path, import.meta.url), 'utf8');
   const { code } = transform(source, { transforms: ['typescript', 'jsx', 'imports'], jsxRuntime: 'classic', production: true });
   const exports = {};
-  new Function('require', 'exports', 'React', code)(name => deps[name] ?? {}, exports, { createElement });
+  new Function('require', 'exports', 'React', code)(name => deps[name] ?? {}, exports, { createElement, Fragment: React.Fragment });
   return exports;
 }
 const react = { createContext: () => ({}), useEffect: () => {}, useSyncExternalStore: (_, get) => get() };
@@ -422,4 +425,49 @@ test('a reopened thread with different approval details never inherits the compl
   await store.refresh();
   assert.equal(store.get().done.size, 0);
   assert.deepEqual(store.get().home.needs, [next]);
+});
+
+test('desktop watches show the route restriction and preserve the watch state and native local controls', async () => {
+  let lane = { actionLimits: desktopActionLimits('remote', true) };
+  const context = { useAlfred: () => ({ lane, record: {}, name: 'Alex', machineName: 'Remote' }) };
+  const kit = await load('../src/alfred/kit.tsx', { './useAlfred.tsx': context }, React.createElement);
+  const data = { ...home(), watches: [{ id: 'watch', title: 'Daily report', repeats: true, on: true }] };
+  const { HomePageDesktop } = await load('../src/alfred/home/Pages.tsx', {
+    react: React, '../useAlfred.tsx': context, '../kit.tsx': kit,
+    './homeData.ts': { useAlfredHome: () => ({ home: data }) },
+    '../parts/Toast.tsx': () => null,
+  }, React.createElement);
+  const render = () => renderToStaticMarkup(React.createElement(HomePageDesktop, { page: 'watches' }));
+  const html = render();
+  assert.match(html, /desktop app.*remote host/);
+  assert.doesNotMatch(html, /Update Deck/);
+  assert.match(html, /<input[^>]*role="switch"[^>]*disabled[^>]*checked/);
+  assert.match(html, /<button[^>]*disabled[^>]*>Cancel</);
+  lane = { setWatch() {}, cancelSchedule() {} };
+  assert.doesNotMatch(render(), /desktop app|Update Deck|disabled/);
+});
+
+test('the newest brief counts project questions and shows machine waits without creating task links', async () => {
+  const data = home();
+  const { Rich } = await load('../src/alfred/home/Home.tsx', {
+    react: React,
+    '../../phone/icons': { ChevronRight: () => null },
+    '../useAlfred.tsx': { useAlfred: () => ({}) },
+    './homeData.ts': { ago: () => 'now', useAlfredHome: () => ({ home: data }), useNeedActions: () => ({ done: new Set() }) },
+  }, React.createElement);
+  const message = { id: 'brief', card: { kind: 'brief' }, text: 'Old counts' };
+  const render = () => renderToStaticMarkup(React.createElement(Rich, { message, newest: true }));
+  assert.match(render(), /Nothing needs you right now/);
+  data.activity = { needsYou: 1, text: '1 project question to answer. 1 task waiting for a Mac to wake.' };
+  const html = render();
+  assert.match(html, /One thing needs you/);
+  assert.ok(html.includes(data.activity.text));
+  assert.doesNotMatch(html, /Old counts|al-work-row|al-need-actions|Running now/);
+  data.jobs = [{ id: 'local', title: 'Local job', needsYou: true, status: 'Needs your answer' }];
+  assert.match(render(), /Two things need you.*Local job/);
+  data.jobs[0].listedInNeeds = true;
+  assert.match(render(), /One thing needs you.*Local job/);
+  data.jobs = [];
+  data.activity = { needsYou: 0, text: '1 task waiting for a Mac to wake.' };
+  assert.match(render(), /Nothing needs you right now.*Mac to wake/);
 });

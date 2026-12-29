@@ -35,7 +35,7 @@ pub(crate) const RESTARTED_LABEL: &str = "Restarting a stuck job";
 const NUDGE: &str = "Deck's watchdog stopped your last attempt because nothing happened for a long time. Check how far the work got, then continue the original task. If a command hung, don't run it the same way again. If you are blocked, say what you need.";
 
 pub(crate) fn save_too_long_text(brief: &str) -> String {
-    format!("Saving your delegated job's result took too long, so I stopped that step: {brief}. The work is still in its folder. Open the task to retry or cancel it.")
+    format!("Saving the result for “{brief}” took too long, so I stopped the save. The work is still in its folder. Check what was saved before trying again.")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,7 +148,7 @@ impl crate::host::Host {
         let text = if saving {
             format!("Your delegated job is stuck saving its result: {brief}. That step has run for {minutes} minutes, past the time limit that should have ended it. Restarting it isn't safe while it runs, so I left it alone and its checkout stays reserved.")
         } else {
-            format!("Still stuck after a restart: {brief}. Nothing has happened for {minutes} minutes. I left it running, so open the task to cancel or retry it.")
+            format!("I restarted the worker on “{brief}”, but it’s been quiet for {minutes} minutes. I left it running. You can ask me to stop it.")
         };
         self.tell_human(task, &format!("watchdog:{}:{run_id}", task.id), text, at)?;
         // Worker usage may have moved the task on since this pass read it.

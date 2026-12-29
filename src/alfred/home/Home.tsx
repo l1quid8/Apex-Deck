@@ -81,6 +81,7 @@ function NeedCard({ need, acts }: { need: AlfredHomeNeed; acts: ReturnType<typeo
   const title = need.from === "thread" ? need.need.title : need.title;
   const who = ask?.who ?? name;
   const detail = need.from === "alfred" ? need.detail : need.need.kind === "approval" ? need.need.detail : "";
+  const payload = need.from === "thread" ? <code>{detail}</code> : <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{detail}</p>;
   const kind = need.from === "alfred" ? need.decisionKind : undefined;
   const yes = kind === "handOff" ? "I did it" : kind === "uncertain" ? "Run again" : kind === "schedule" ? "Confirm schedule" : "Approve";
   const no = kind === "handOff" ? "Skip" : "Decline";
@@ -102,7 +103,7 @@ function NeedCard({ need, acts }: { need: AlfredHomeNeed; acts: ReturnType<typeo
       {thread ? <button type="button" className="al-from" onClick={() => openThread(thread)}>{who} in {place}</button> : <span className="al-need-why">{who}</span>}
     </div>
     {question && question.question !== title && <p>{question.question}</p>}
-    {kind === "handOff" ? <p>{detail}</p> : detail && <details className="al-need-facts"><summary>What happens</summary>{need.from === "thread" ? <code>{detail}</code> : <p>{detail}</p>}</details>}
+    {kind === "handOff" || (need.from === "alfred" && risky && sure) ? payload : detail && <details className="al-need-facts"><summary>What happens</summary>{payload}</details>}
     {meanings.length > 0 && <details className="al-need-facts"><summary>What these mean</summary><ul>{meanings.map(option => <li key={option.label}><strong>{option.label}:</strong> {option.description}</li>)}</ul></details>}
     {sure ? <div onKeyDown={e => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); back("[data-yes] button", () => setSure(false)); } }}>
       <Confirm danger title={kind === "uncertain" ? "Run this again?" : "Approve this?"} actions={<>
@@ -163,8 +164,9 @@ function Brief({ message }: { message: PersonalMessage }) {
   const jobs = home.jobs ?? [];
   const watching = home.watches.filter(watch => watch.on).length;
   return <div className="al-brief" ref={box}>
-    <h3>{hello()}. {needing(home.needs.filter(need => !acts.done.has(need.id)).length + jobs.filter(job => job.needsYou && !job.listedInNeeds).length)}</h3>
+    <h3>{hello()}. {needing(home.needs.filter(need => !acts.done.has(need.id)).length + jobs.filter(job => job.needsYou && !job.listedInNeeds).length + (home.activity?.needsYou ?? 0))}</h3>
     {offline ? <p className="al-offline" role="status">{machineName} is offline. This is from before it went offline, and you can answer when it is back.</p> : error && problem("Couldn't refresh. This may be out of date.")}
+    {home.activity && <p className="al-text">{home.activity.text}</p>}
     {home.needs.length > 0 && <div className="al-needs">{home.needs.map(need => <NeedCard key={JSON.stringify([need.id, need.from === "thread" ? need.need : need.from === "alfred" ? [need.decisionId, need.paramsHash] : need.from])} need={need} acts={acts} />)}</div>}
     {!!jobs.length && <section className="al-work" aria-label="Delegated tasks">
       <h4>Delegated tasks</h4>
@@ -197,6 +199,7 @@ function WatchNote({ message, watchId }: { message: PersonalMessage; watchId: st
     {watch ? <div className="al-need" role="group" aria-label={watch.title}>
       <h4>{watch.title}</h4>
       <p>{watch.on ? watch.note : "Off. It is not being checked."}</p>
+      {lane.actionLimits?.watches && <small className="al-need-why">{lane.actionLimits.watches}</small>}
       <div className="al-need-actions">
         <span className="al-slot" data-toggle><Button disabled={busy || !lane.setWatch} onClick={() => void set(!watch.on)}>{watch.on ? "Stop watching" : "Watch again"}</Button></span>
         <Go onClick={() => open("watches")}>See all watches</Go>
@@ -241,7 +244,7 @@ function ProposalNote({ message, proposal: { change, accepted } }: { message: Pe
         <Button kind="main" disabled={off} onClick={() => void decide(true)}>{yes}</Button>
         <Button disabled={off} onClick={() => void decide(false)}>Not now</Button>
       </div>}
-      {!already && !lane.decideProposal && <small className="al-need-why">Update Deck on {machineName} to change this.</small>}
+      {!already && !lane.decideProposal && <small className="al-need-why">{lane.actionLimits?.proposal ?? "Update Deck on " + machineName + " to change this."}</small>}
     </div>}
   </div>;
 }

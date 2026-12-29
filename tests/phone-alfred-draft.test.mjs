@@ -14,6 +14,7 @@ test('phone Alfred restores text by Host and lane and clears only the acknowledg
     import React from 'react';
     import { createRoot } from 'react-dom/client';
     import { ApexAgentAll } from '/src/ApexAgentAll.tsx';
+    import { PersonalAssistantsCollection } from '/src/usePersonalAssistants.ts';
     import { assistantIdentityKey } from '/src/assistantIdentity.ts';
     import { prefillAssistantComposer } from '/src/assistantComposerDrafts.ts';
     import { discardAlfredTextDraftsForMachine, moveAlfredDraftMachine, rememberAlfredDraftHost } from '/src/phone/alfredTextDraft.ts';
@@ -49,6 +50,29 @@ test('phone Alfred restores text by Host and lane and clears only the acknowledg
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, text);
       input.dispatchEvent(new Event('input', { bubbles: true }));
     };
+    if (params.has('move')) {
+      const source = {hostId:'old-laptop', assistantId:'source'}, target = {hostId, assistantId:id};
+      const attempt = params.get('move') === 'different' ? 'other-move' : 'tested-move';
+      const rows = {
+        laptop:{...personal.assistant,id:source.assistantId,hostId:source.hostId,archivedAt:100,
+          ownerTransfer:{phase:'frozen',attempt:'tested-move',peer:target}},
+        server:{...personal.assistant,ownerTransfer:{phase:'active',attempt,peer:source}},
+      };
+      const routes = Object.fromEntries(Object.entries(rows).map(([route, row]) => [route, {
+        host:{connection:{get:()=>({status:{kind:'connected',hostId:row.hostId}})}},
+        call:async cmd => {
+          if (cmd !== 'personal_list') { fixture.sent.push(cmd); throw new Error(cmd); }
+          return [row];
+        },
+      }]));
+      const collection = new PersonalAssistantsCollection({
+        device:'phone',hosts:Object.keys(routes).map(id=>({id,name:id,remote:true,transport:'paired'})),
+        hostBackend:id => routes[id], offlineHost:id => id === 'laptop' && !params.has('both'),
+      });
+      await collection.refresh();
+      Object.assign(personal, collection.lane(target));
+      fixture.forget = () => collection.forgetRoute('server',[hostId]);
+    }
     if (params.has('brief')) prefillAssistantComposer(draftKey, 'Prepare the first brief');
     fixture.show();
   </script>`;
@@ -197,6 +221,35 @@ test('phone Alfred restores text by Host and lane and clears only the acknowledg
           await stored('Prepare the first brief');
           await open('?lane=created');
           assert.equal(await value(), 'Prepare the first brief', 'the roster prefill also survives relaunch');
+
+          const destination = '?host=new-server&lane=target';
+          const previous = () => run(() => document.querySelector('.assistant-prior-draft')?.textContent);
+          await open('?host=old-laptop&lane=source');
+          await type('Prior notes\\n\\nAttached file: /local-only/file.txt');
+          await stored('Prior notes');
+          await open(destination);
+          await type('Keep this draft');
+          await stored('Keep this draft');
+          await open(destination + '&move=unverified');
+          assert.equal(await previous(), undefined);
+          await open(destination + '&move=tested&both');
+          assert.match(await previous(), /Prior notes/);
+          await open(destination + '&move=tested');
+          assert.equal(await value(), 'Keep this draft');
+          assert.match(await previous(), /Prior notes/);
+          assert.doesNotMatch(await previous(), /local-only|file.txt/);
+          assert.equal(await run(() => Object.values(localStorage).filter(v => v.includes('Prior notes')).length), 1);
+          await type('Newer edit');
+          await run(() => document.querySelector('.assistant-prior-draft button').click());
+          assert.equal(await value(), 'Newer edit\\n\\nPrior notes');
+          assert.deepEqual(await run(() => window.fixture.sent), []);
+          await open(destination + '&move=different');
+          assert.equal(await previous(), undefined);
+          await open(destination + '&move=tested');
+          assert.equal(await value(), 'Newer edit\\n\\nPrior notes');
+          assert.equal(await run(() => window.fixture.forget()), true);
+          await open(destination + '&move=tested');
+          assert.equal(await previous(), undefined);
           win.destroy();
           app.exit(0);
         } catch (error) {

@@ -4,6 +4,70 @@
 
 const { contextBridge, ipcRenderer, webFrame, webUtils } = require('electron');
 
+let sharing;
+const takeoverEvents = ['pointerdown', 'wheel', 'keydown', 'visibilitychange'];
+function clearSharing() {
+  if (!sharing) return;
+  for (const name of takeoverEvents) window.removeEventListener(name, takeOver, true);
+  sharing.button.remove();
+  sharing = null;
+}
+function takeOver(event) {
+  if (!event.isTrusted || !sharing) return;
+  ipcRenderer.send('viewer:stop');
+  clearSharing();
+}
+function visibleRegion(label, action) {
+  const panels = document.querySelectorAll('.assistant-workspace [data-deck-viewer]');
+  if (document.hidden || panels.length !== 1) return null;
+  for (const modal of document.querySelectorAll('dialog[open], [aria-modal=true], [role=dialog], [role=menu], [role=listbox], input[type=password], .toasts .toast')) {
+    if (modal.getClientRects().length) return null;
+  }
+  const panel = panels[0];
+  if (panel.dataset.deckView !== 'chat') return null;
+  const owner = panel.dataset.deckViewer;
+  if (!sharing) {
+    if (action) return null;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.style.cssText = 'position:fixed;top:38px;left:50%;transform:translateX(-50%);z-index:2147483647;padding:8px 16px;border-radius:12px;background:#95192c;color:white;font-size:14px;font-weight:600;max-width:95vw;-webkit-app-region:no-drag';
+    button.addEventListener('click', takeOver);
+    document.body.append(button);
+    for (const name of takeoverEvents) window.addEventListener(name, takeOver, true);
+    sharing = { panel, owner, button };
+  }
+  if (sharing.panel !== panel || sharing.owner !== owner || !sharing.button.isConnected) return null;
+  sharing.button.textContent = label + ' · Stop sharing';
+  const banner = sharing.button.getBoundingClientRect();
+  if (banner.height < 20 || document.elementFromPoint(banner.left + banner.width / 2, banner.top + banner.height / 2) !== sharing.button) return null;
+  const bounds = panel.getBoundingClientRect();
+  const transcript = panel.querySelector('.assistant-chat-transcript')?.getBoundingClientRect();
+  const composer = panel.parentElement.querySelector('.assistant-thread-composer:not([hidden])')?.getBoundingClientRect();
+  if (!transcript || !composer || !composer.height) return null;
+  const left = Math.max(bounds.left, transcript.left, 0);
+  const top = Math.max(bounds.top, banner.bottom + 4, 0);
+  const right = Math.min(bounds.right, transcript.right, window.innerWidth);
+  const bottom = Math.min(bounds.bottom, composer.top, window.innerHeight);
+  if (right <= left || bottom <= top) return null;
+  for (const x of [left + 1, (left + right) / 2, right - 1]) {
+    for (const y of [top + 1, (top + bottom) / 2, bottom - 1]) {
+      if (!panel.contains(document.elementFromPoint(x, y))) return null;
+    }
+  }
+  if (action === 'scrollUp' || action === 'scrollDown') {
+    panel.scrollBy({ top: (bottom - top) * (action === 'scrollUp' ? -0.7 : 0.7), behavior: 'instant' });
+  } else if (action === 'chat') {
+    panel.dispatchEvent(new Event('deck-viewer-' + action));
+  } else if (action) return null;
+  const scale = webFrame.getZoomFactor();
+  const x = Math.ceil(left * scale), y = Math.ceil(top * scale);
+  return { owner, view: panel.dataset.deckView, rect: { x, y, width: Math.floor(right * scale) - x, height: Math.floor(bottom * scale) - y } };
+}
+ipcRenderer.on('viewer:probe', (_event, token, label, action) => {
+  ipcRenderer.send('viewer:region', token, visibleRegion(label, action));
+});
+ipcRenderer.on('viewer:stopped', clearSharing);
+
 /** Listen on `channel` until the returned function is called. */
 function subscribe(channel, cb) {
   const listener = (_event, ...args) => cb(...args);
@@ -57,6 +121,15 @@ contextBridge.exposeInMainWorld('apexDeck', {
       reveal: (...args) => args.length ? Promise.resolve(false) : ipcRenderer.invoke('apex-driver:reveal'),
     },
   } : {}),
+  ...(['darwin', 'win32'].includes(process.platform) && process.isMainFrame ? {
+    projects: {
+      status: ref => ipcRenderer.invoke('projects:status', ref),
+      choices: ref => ipcRenderer.invoke('projects:choices', ref),
+      link: (ref, choice, options) => ipcRenderer.invoke('projects:link', ref, choice, options),
+      review: (ref, id, expected) => ipcRenderer.invoke('projects:review', ref, id, expected),
+      remove: (ref, id) => ipcRenderer.invoke('projects:remove', ref, id),
+    },
+  } : {}),
   clipboard: { writeText: (text) => ipcRenderer.invoke('clipboard:write', text) },
   voice: {
     status: () => ipcRenderer.invoke('voice:status'),
@@ -87,6 +160,12 @@ contextBridge.exposeInMainWorld('apexDeck', {
     onChange: (cb) => subscribe('updates:changed', cb),
   },
   googleSignIn: (args) => ipcRenderer.invoke('google:signIn', args),
+  machine: ['darwin', 'win32'].includes(process.platform) ? {
+    status: ref => ipcRenderer.invoke('machine:status', ref),
+    start: ref => ipcRenderer.invoke('machine:start', ref),
+    stop: ref => ipcRenderer.invoke('machine:stop', ref),
+    remove: ref => ipcRenderer.invoke('machine:remove', ref),
+  } : undefined,
   daemon: {
     connect: (hostId) => ipcRenderer.invoke('daemon:connect', hostId),
     send: (hostId, gen, line) => ipcRenderer.send('daemon:send', hostId, gen, line),

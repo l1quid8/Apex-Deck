@@ -617,7 +617,7 @@ impl Host {
             [] => return None,
             _ => {
                 return Some(
-                    "Several watches are waiting. Use Ask or Wait on the question you mean.".into(),
+                    "Several watches need an answer. Which worker should I ask? I haven’t changed anything.".into(),
                 )
             }
         };

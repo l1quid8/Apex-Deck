@@ -2878,9 +2878,11 @@ mod tests {
     }
 
     async fn bridge_to(base: &str, enabled: bool, local_only: bool) -> Bridge {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let guard = crate::KEYS_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         std::env::set_var("SENDBLUE_API_BASE", base);
-        let dir = std::env::temp_dir().join(format!("sendblue-{}-{}", std::process::id(), now()));
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("sendblue-{}-{}-{seq}", std::process::id(), now()));
         let data = dir.join("data");
         std::fs::create_dir_all(&data).unwrap();
         std::fs::write(data.join("host-id"), "h").unwrap();

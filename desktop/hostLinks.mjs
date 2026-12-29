@@ -1,6 +1,7 @@
 /** Byte pipes are independent for every window and saved host. */
 export function createHostLinks({ open, emit }) {
   const windows = new Map();
+  let generation = 0;
   function slot(windowId, hostId) { return windows.get(windowId)?.get(hostId); }
   function stop(state) { if (!state) return; state.live = false; state.link?.close(); state.link = null; }
   return {
@@ -8,7 +9,7 @@ export function createHostLinks({ open, emit }) {
       let hosts = windows.get(windowId);
       if (!hosts) windows.set(windowId, hosts = new Map());
       const old = hosts.get(hostId); stop(old);
-      const state = { gen: (old?.gen ?? 0) + 1, live: true, link: null };
+      const state = { gen: ++generation, live: true, link: null };
       hosts.set(hostId, state);
       const publish = (channel, value) => {
         if (state.live && slot(windowId, hostId) === state) emit(windowId, hostId, state.gen, channel, value);
@@ -24,12 +25,14 @@ export function createHostLinks({ open, emit }) {
       } catch (error) { stop(state); throw error; }
     },
     send(windowId, hostId, gen, line) { const s = slot(windowId, hostId); if (s?.live && s.gen === gen) s.link?.send(line); },
-    sendPairedMessage(windowId, hostId, gen, frame, current) {
+    sendPairedAlfred(windowId, hostId, gen, frame, current) {
       const s = slot(windowId, hostId);
-      if (s?.live && s.gen === gen && current?.id === hostId && s.link?.sendPairedMessage(frame, current)) return true;
-      const failure = current?.transport === 'paired'
-        ? {reason:'alfred_link_changed', err:'Reconnect to the original paired machine to confirm this message.'}
-        : {err:'Shared messages need a paired connection. This SSH connection can only read this conversation.'};
+      if (s?.live && s.gen === gen && current?.id === hostId && s.link?.sendPairedAlfred(frame, current)) return true;
+      const failure = frame.cmd !== 'personal_send_checked'
+        ? { err: 'Reconnect to the original paired host with full access and check this action again.' }
+        : current?.transport === 'paired'
+          ? {reason:'alfred_link_changed', err:'Reconnect to the original paired machine to confirm this message.'}
+          : {err:'Shared messages need a paired connection. This SSH connection can only read this conversation.'};
       emit(windowId, hostId, gen, 'daemon:line', JSON.stringify({id:frame.id, ...failure}));
       return false;
     },

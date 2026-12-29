@@ -157,6 +157,9 @@ impl RoomHandle {
     pub(crate) async fn lock_checkout_exclusive(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
         self.checkout_action.write().await
     }
+    pub(crate) fn participant_active(&self, worker: &str) -> bool {
+        self.live.lock().unwrap().view.active.contains(worker)
+    }
     pub(crate) fn has_open_questions(&self) -> bool {
         !self.live.lock().unwrap().view.questions.is_empty()
     }
@@ -250,6 +253,7 @@ pub struct Host {
     pub(crate) ship_relay: crate::ship_relay::ShipRelay,
     pub(crate) alfred_projects: crate::alfred::projects::State,
     pub(crate) search: crate::search::Search,
+    pub(crate) deck_viewer: crate::deck_viewer::DeckViewer,
     snapshots: Arc<checkpoints::Snapshots>,
     quit: QuitGate,
     pub(crate) tool_inventory: crate::tool_inventory::ToolInventoryStore,
@@ -287,6 +291,7 @@ pub struct Host {
     pub(crate) project_memory: crate::project_memory::ProjectMemory,
     pub(crate) monitor_wake: Arc<tokio::sync::Notify>,
     pub(crate) monitor_clock: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    pub(crate) owner_transfer: std::sync::OnceLock<crate::owner_transfer::Authority>,
     pub(crate) personal_wake: Arc<tokio::sync::Notify>,
     pub(crate) responsibility_clock: Mutex<crate::personal_responsibilities::ResponsibilityClock>,
     pub(crate) personal_worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -498,7 +503,7 @@ impl Host {
                 "[apex-deck] protected ledgers unavailable ({reason}); starting with empty ledgers. Install or re-pin the provenance broker for this build."
             );
         }
-        let store = Store::new(paths.data.join("saved-chats-v1"));
+        let store = Store::new(paths.data.join("saved-chats-v1")).with_assistant_tasks(&assistant_tasks);
         let agent_instances = agent_instances::AgentInstances::new(store.settings().ok().flatten().as_ref());
         let telemetry_layer = telemetry_layer::TelemetryLayer::new(store.settings().ok().flatten().as_ref());
         let git_settings = git_settings::GitSettings::new(store.settings().ok().flatten().as_ref());
@@ -572,6 +577,7 @@ impl Host {
             ship_relay: Default::default(),
             alfred_projects: Default::default(),
             search: Default::default(),
+            deck_viewer: Default::default(),
             #[cfg(all(
                 target_os = "macos",
                 feature = "apexdriver-preview",
@@ -630,6 +636,7 @@ impl Host {
             archive_hook: Mutex::default(),
             monitor_wake: Arc::new(tokio::sync::Notify::new()),
             monitor_clock: Mutex::new(None),
+            owner_transfer: std::sync::OnceLock::new(),
             personal_wake: Arc::new(tokio::sync::Notify::new()),
             personal_worker: Mutex::new(None),
             personal_health: Mutex::default(),
@@ -889,6 +896,11 @@ impl Host {
         &self.paths.data
     }
 
+    pub(crate) fn checkout_owners(&self) -> std::collections::HashSet<String> {
+        let gates = self.write_gates.lock().unwrap().values().cloned().collect::<Vec<_>>();
+        gates.iter().filter_map(apex_core::CheckoutWriteGate::owner).collect()
+    }
+
     pub(crate) fn checkout_gate(&self, cwd: &Path) -> apex_core::CheckoutWriteGate {
         let key = crate::assistant_git::checkout_root(&self.paths.data, cwd)
             .unwrap_or_else(|_| std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf()));
@@ -1051,15 +1063,17 @@ impl Host {
     fn emit_room_event(
         &self,
         room: &str,
-        event: RoomEvent,
+        mut event: RoomEvent,
         handle: Option<&RoomHandle>,
         recovery_seq: Option<u64>,
     ) {
         let completed_steps = self.steps.observe(room, &event);
         // Approving a "Start the work?" card ends planning for the thread.
         let plan_off = handle.is_some_and(|handle| handle.live.lock().unwrap().observe(&event));
+        let mut opening_request = None;
         if let Some(handle) = handle {
-            self.observe_assistant_event(room, handle, &event, recovery_seq.unwrap_or(0));
+            opening_request =
+                self.observe_assistant_event(room, handle, &event, recovery_seq.unwrap_or(0));
             self.interruptions_room_event(room, &event);
         }
         self.watch_room_event(room, &event);
@@ -1121,6 +1135,9 @@ impl Host {
             } else if let Err(why) = self.store.save_ended_steps(room, &record) {
                 eprintln!("[apex-deck] could not save the steps of a turn that ended without a reply: {why}");
             }
+        }
+        if let (RoomEvent::MessageAdded { message }, Some(request)) = (&mut event, opening_request) {
+            message.text = request;
         }
         self.emit(HostEvent::Room {
             room: room.to_string(),
@@ -1200,7 +1217,7 @@ impl Host {
         &self,
         task: &crate::assistant_tasks::AssistantTask,
     ) -> serde_json::Value {
-        use crate::assistant_tasks::{DesiredState, TaskStatus as S};
+        use crate::assistant_tasks::TaskStatus as S;
         let active = self
             .assistant_runs
             .lock()
@@ -1219,11 +1236,7 @@ impl Host {
                 || (d["leaseHeld"] == true && task.status != S::Cancelled)
         });
         let mut actions = vec!["open"];
-        if matches!(
-            task.status,
-            S::Proposed | S::Queued | S::Running | S::NeedsYou
-        ) && task.control.desired_state != DesiredState::Cancelled
-        {
+        if crate::assistant_tasks::can_stop(task) {
             actions.insert(0, "stop");
         }
         if !active
@@ -1249,7 +1262,7 @@ impl Host {
                     .and_then(|d| d.thread_id.as_deref())
             })
             .and_then(|id| self.store().room(id).ok().flatten());
-        let names = task
+        let mut names = task
             .workers
             .iter()
             .map(|id| {
@@ -1274,6 +1287,11 @@ impl Host {
                 (id.clone(), name)
             })
             .collect::<std::collections::BTreeMap<_, _>>();
+        for recipient in task.attempts.iter().rev().flat_map(|attempt| &attempt.recipients) {
+            if !recipient.name.trim().is_empty() {
+                names.entry(recipient.id.clone()).or_insert_with(|| recipient.name.clone());
+            }
+        }
         let mut view = serde_json::to_value(task).unwrap_or(serde_json::Value::Null);
         if let Some(object) = view.as_object_mut() {
             object.insert("availableHandoffActions".into(), serde_json::json!(actions));
@@ -1288,18 +1306,12 @@ impl Host {
         handle: &RoomHandle,
         event: &RoomEvent,
         sequence: u64,
-    ) {
-        let Some(entry) = self.assistant_tasks.execution(room).ok().flatten() else {
-            return;
-        };
-        let Some(run_id) = handle.task_run_id.lock().unwrap().clone() else {
-            return;
-        };
-        let Some(task) = self.assistant_tasks.get(&entry.task_id).ok().flatten() else {
-            return;
-        };
+    ) -> Option<String> {
+        let entry = self.assistant_tasks.execution(room).ok()??;
+        let run_id = handle.task_run_id.lock().unwrap().clone()?;
+        let task = self.assistant_tasks.get(&entry.task_id).ok()??;
         if task.attempts.last().is_none_or(|a| a.run_id != run_id) {
-            return;
+            return None;
         }
         let mut changed = self
             .assistant_tasks
@@ -1404,6 +1416,13 @@ impl Host {
         }
         if changed {
             self.assistant_changed(&entry.workspace_id);
+        }
+        match event {
+            RoomEvent::MessageAdded { message } if handle.legacy.is_none() => {
+                let cwd = handle.context.cwd.as_deref().and_then(Path::to_str);
+                task.worker_opening_request(&entry, room, cwd, message)
+            }
+            _ => None,
         }
     }
 
@@ -2125,7 +2144,7 @@ impl Host {
         trashed: bool,
         expected: Option<u64>,
     ) -> Result<crate::storage::ChatRoomMeta, String> {
-        self.room_set_trashed_checked(id, trashed, expected, None)
+        self.room_set_trashed_checked(id, trashed, expected, None, None)
     }
 
     pub(crate) fn trash_unchanged_created_thread(
@@ -2134,7 +2153,7 @@ impl Host {
         signature: &str,
         revision: u64,
     ) -> Result<(), String> {
-        self.room_set_trashed_checked(id.to_owned(), true, Some(revision), Some(signature))
+        self.room_set_trashed_checked(id.to_owned(), true, Some(revision), Some(signature), None)
             .map(|_| ())
     }
 
@@ -2347,7 +2366,7 @@ impl Host {
     /// mode, gets the Deck CLI. `idle` and `limited` say why another is refused.
     pub(crate) fn check_full_agent(&self, room: &str, bot: &str, idle: &str, limited: &str) -> Result<(), String> {
         let handle = self.handle(room).map_err(|_| idle.to_string())?;
-        if !handle.live.lock().unwrap().view.active.contains(bot) {
+        if !handle.participant_active(bot) {
             return Err(idle.into());
         }
         let access = handle.checkpoint.lock().unwrap().snapshot.participants.iter()
@@ -2382,7 +2401,18 @@ impl Host {
         Ok(read(&parent_id, title, meta.branch_origin_seq, &parent.snapshot, pick))
     }
 
-    fn room_set_trashed_checked(&self, id: String, trashed: bool, expected: Option<u64>, created_room: Option<&str>) -> Result<crate::storage::ChatRoomMeta, String> {
+    pub(crate) fn room_set_trashed_checked(
+        &self,
+        id: String,
+        trashed: bool,
+        expected: Option<u64>,
+        created_room: Option<&str>,
+        check_one: Option<&dyn Fn() -> Result<(), String>>,
+    ) -> Result<crate::storage::ChatRoomMeta, String> {
+        let _execution = self.execution_change(&id)?;
+        if trashed && _execution.is_some() {
+            self.check_execution_trash(&id)?;
+        }
         let _lifecycle=self.room_lifecycle.lock().unwrap();
         let handle=self.handle(&id).ok();
         let _action=match &handle {Some(h)=>Some(h.checkout_action.try_write().map_err(|_|"Wait for the current room action to finish.")?),None=>None};
@@ -2475,6 +2505,12 @@ impl Host {
                 })
                 .collect()
         };
+        if let Some(check) = check_one {
+            if !child_updates.is_empty() {
+                return Err("Open the project to move this thread with its sub-threads.".into());
+            }
+            check()?;
+        }
         let (meta, applied_children) = self.store.update_chat_metas_atomic(
             &id,
             expected,
@@ -2761,29 +2797,14 @@ impl Host {
             saved.as_ref().and_then(|s| s.cwd.clone()).or(cwd)
         };
         self.recover_worker_cleanup(&id)?;
-        let cargo_target_dir = if kind.is_chat() {
-            None
-        } else {
-            self.assistant_tasks
-                .execution(&id)
-                .map_err(|e| e.to_string())?
-                .and_then(|entry| self.assistant_tasks.get(&entry.task_id).ok().flatten())
-                .and_then(|task| task.result_data)
-                .and_then(|data| data["cargoTargetDir"].as_str().map(PathBuf::from))
-        };
+        let worker_task = if kind.is_chat() { None } else { self.execution_task(&id)? };
+        let cargo_target_dir = worker_task.as_ref()
+            .and_then(|task| task.result_data.as_ref())
+            .and_then(|data| data["cargoTargetDir"].as_str().map(PathBuf::from));
         let context = BuildContext {
             live_sessions: std::env::var_os("APEX_DECK_ONE_SHOT_BOTS").as_deref()
                 != Some(std::ffi::OsStr::new("1")),
-            watchdog_managed: !kind.is_chat()
-                && self
-                    .assistant_tasks
-                    .execution(&id)
-                    .map_err(|e| e.to_string())?
-                    .and_then(|entry| self.assistant_tasks.get(&entry.task_id).ok().flatten())
-                    .is_some_and(|task| {
-                        task.lineage.is_some()
-                            && task.execution_thread_id.as_deref() == Some(id.as_str())
-                    }),
+            watchdog_managed: worker_task.as_ref().is_some_and(|task| task.lineage.is_some()),
             codex_hook: if !kind.is_chat() && cfg!(unix) {
                 std::env::current_exe().ok()
             } else {
@@ -2837,6 +2858,9 @@ impl Host {
                 p.access = Access::Read;
                 p.media = None;
             }
+        }
+        if let Some(task) = worker_task.as_ref() {
+            task.restore_worker_access(&mut participants)?;
         }
         self.read_plans(&id, &participants, &context);
         let roster = participants
@@ -2942,14 +2966,14 @@ impl Host {
             );
             runtime = runtime.with_copies(bot_copies);
             // Only ApexAgent task threads share the checkout gate; ordinary chat
-            // threads in the same folder run their turns concurrently.
-            if let Some(owner) = self
-                .assistant_tasks
-                .execution(&id)
-                .map_err(|e| e.to_string())?
-                .map(|entry| entry.task_id)
-            {
-                runtime = runtime.with_write_gate(self.checkout_gate(cwd), Some(owner));
+            // threads in the same folder run their turns concurrently. Only
+            // in-place tasks retain a lifecycle-owned checkout hold; isolated
+            // worktrees use transient per-turn serialization so settled jobs
+            // don't leak a permanent hold in `checkout_owners`.
+            if let Some(task) = worker_task {
+                let owner =
+                    (task.mode == crate::assistant_tasks::TaskMode::InPlace).then_some(task.id);
+                runtime = runtime.with_write_gate(self.checkout_gate(cwd), owner);
             }
         }
         self.tool_inventory.clear_room(&id);
@@ -3015,10 +3039,15 @@ impl Host {
             .assistant_tasks
             .execution(&id)
             .map_err(|e| e.to_string())?;
-        let assistant_owner = execution
-            .as_ref()
-            .and_then(|entry| self.assistant_tasks.get(&entry.task_id).ok().flatten())
-            .and_then(|task| task.lineage.map(|lineage| lineage.assistant));
+        let assistant_owner = execution.as_ref().and_then(|entry| {
+            let task = self.assistant_tasks.get(&entry.task_id).ok()??;
+            if let Some(message) = snapshot.transcript.first_mut().filter(|_| handle.legacy.is_none()) {
+                if let Some(request) = task.worker_opening_request(entry, &id, saved.cwd.as_deref(), message) {
+                    message.text = request;
+                }
+            }
+            task.lineage.map(|lineage| lineage.assistant)
+        });
         let runner = self
             .runner_service
             .lock()
@@ -4779,7 +4808,7 @@ impl Host {
         let _action = handle.lock_checkout().await?;
         check()?;
         // A resend of a message the chat already took still gets its record.
-        let (known, had_prior_human_prompt, participants) = {
+        let (known, had_prior_human_prompt, title_candidates) = {
             let checkpoint = handle.checkpoint.lock().unwrap();
             let transcript = &checkpoint.snapshot.transcript;
             (
@@ -4788,7 +4817,11 @@ impl Host {
                     .client_messages
                     .contains_key(&request_id),
                 crate::thread_titles::has_prior_human_prompt(transcript, transcript.len()),
-                checkpoint.snapshot.participants.clone(),
+                if voice {
+                    Vec::new()
+                } else {
+                    checkpoint.snapshot.participants.clone()
+                },
             )
         };
         if !known {
@@ -4867,7 +4900,7 @@ impl Host {
                     &id,
                     &human_message,
                     had_prior_human_prompt,
-                    participants,
+                    title_candidates,
                     preferred_targets,
                 );
             }
@@ -5506,23 +5539,43 @@ impl Host {
                     .and_then(shown)
             })
     }
-    /// The names agents go by now in `thread`, for text a person or a model
-    /// reads; an id stands in only for an agent the thread no longer has.
+    /// The names agents go by now in `thread` (falling back to former members
+    /// so kicked original workers still keep their names), for text a person or
+    /// a model reads; an id stands in only for an agent the thread never knew.
     pub(crate) fn agent_names(&self, thread: &str, ids: &[String]) -> Vec<String> {
-        let participants = self
+        let (participants, former) = self
             .handle(thread)
             .ok()
             .map(|handle| {
-                handle
-                    .checkpoint
-                    .lock()
-                    .unwrap()
-                    .snapshot
-                    .participants
-                    .clone()
+                let saved = handle.checkpoint.lock().unwrap();
+                (
+                    saved.snapshot.participants.clone(),
+                    saved.snapshot.former_participants.clone(),
+                )
+            })
+            .or_else(|| {
+                self.store()
+                    .room(thread)
+                    .ok()
+                    .flatten()
+                    .map(|saved| (saved.snapshot.participants, saved.snapshot.former_participants))
             })
             .unwrap_or_default();
-        names_of(&participants, ids)
+        ids.iter()
+            .map(|id| {
+                participants
+                    .iter()
+                    .find(|p| p.id.as_str() == id)
+                    .map(|p| p.display_name.clone())
+                    .or_else(|| {
+                        former
+                            .iter()
+                            .find(|p| p.id.as_str() == id)
+                            .map(|p| p.display_name.clone())
+                    })
+                    .unwrap_or_else(|| id.clone())
+            })
+            .collect()
     }
 
     /// Apply a saved access change now: stop `participant` and run it again under
@@ -5561,6 +5614,15 @@ impl Host {
     }
 
     pub fn room_stop(&self, id: String, participant: Option<ParticipantId>) {
+        let _ = self.room_stop_checked(id, participant);
+    }
+
+    pub(crate) fn room_stop_checked(&self, id: String, participant: Option<ParticipantId>) -> Result<(), String> {
+        if let Some(worker) = &participant {
+            if self.stop_execution_agent(&id, worker, None)? {
+                return Ok(());
+            }
+        }
         // Runner: Stop during countdown also pauses
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -5572,17 +5634,17 @@ impl Host {
             now_ms,
         );
         self.runner_changed(&id);
-        if let Some(entry) = self.assistant_tasks.execution(&id).ok().flatten() {
+        if let Some(entry) = self.assistant_tasks.execution(&id).map_err(|e| e.to_string())? {
             if let Some(run) = self.assistant_runs.lock().unwrap().get(&entry.task_id) {
-                run.stop.store(true, Ordering::SeqCst);
+                run.cancel();
             }
             // A message still waiting to start an attempt here is stopped too.
             for (_, run) in self.assistant_starting.lock().unwrap().iter().filter(|(thread, _)| *thread == id) {
-                run.stop.store(true, Ordering::SeqCst);
-                run.stop_tx.send_replace(true);
+                run.cancel();
             }
         }
         self.stop_turns(&id, participant.as_ref());
+        Ok(())
     }
 
     /// End the turns running in a thread, or one agent's, and what they were
@@ -6044,11 +6106,25 @@ impl Host {
         self: &Arc<Self>,
         id: String,
         participant: ParticipantConfig,
-        check: &(dyn Fn() -> Result<Option<std::sync::MutexGuard<'static, ()>>, String>
+        check: &(dyn Fn() -> Result<Option<crate::personal::PersonalAuthorityGuard>, String>
               + Send
               + Sync),
     ) -> Result<(), String> {
-        self.ensure_task_read_access(&id, &participant)?;
+        self.room_add_participant_from(id, participant, false, check).await
+    }
+
+    pub(crate) async fn room_add_participant_from(
+        self: &Arc<Self>,
+        id: String,
+        participant: ParticipantConfig,
+        direct: bool,
+        check: &(dyn Fn() -> Result<Option<crate::personal::PersonalAuthorityGuard>, String>
+              + Send
+              + Sync),
+    ) -> Result<(), String> {
+        let _execution = self.execution_change(&id)?;
+        self.check_execution_roster(&id, direct, &participant.id, Some(&participant))?;
+        self.ensure_task_worker_access(&id, &participant)?;
         let handle = self.handle(&id)?;
         if handle.checkpoint.lock().unwrap().snapshot.kind.is_chat() {
             return Err("Use chat_add_participant for talk-only chat rooms.".into());
@@ -6094,7 +6170,7 @@ impl Host {
         self: &Arc<Self>,
         id: String,
         bot: crate::chat_bots::ChatBotRequest,
-        check: &(dyn Fn() -> Result<Option<std::sync::MutexGuard<'static, ()>>, String>
+        check: &(dyn Fn() -> Result<Option<crate::personal::PersonalAuthorityGuard>, String>
               + Send
               + Sync),
     ) -> Result<(), String> {
@@ -6212,6 +6288,7 @@ impl Host {
         binding: Option<(Option<Access>, Option<String>)>,
         check: &(dyn Fn() -> Result<(), String> + Send + Sync),
     ) -> Result<ParticipantConfig, String> {
+        let _execution = self.execution_change(&id)?;
         let handle = self.handle(&id)?;
         if handle.checkpoint.lock().unwrap().snapshot.kind.is_chat() {
             return Err("Use chat_update_participant for talk-only chat rooms.".into());
@@ -6273,7 +6350,7 @@ impl Host {
                 return Err(why);
             }
         }
-        self.ensure_task_read_access(&id, &next)?;
+        self.ensure_task_worker_access(&id, &next)?;
         handle.observation_revision.fetch_add(1, Ordering::SeqCst);
         let replacement = apex_adapters::participant_for_room(room.kind(), next.clone(), &context);
         let access_changed = next.access != current.access;
@@ -6440,10 +6517,24 @@ impl Host {
         &self,
         id: String,
         participant: ParticipantId,
-        check: &(dyn Fn() -> Result<Option<std::sync::MutexGuard<'static, ()>>, String>
+        check: &(dyn Fn() -> Result<Option<crate::personal::PersonalAuthorityGuard>, String>
               + Send
               + Sync),
     ) -> Result<(), String> {
+        self.room_remove_participant_from(id, participant, false, check).await
+    }
+
+    pub(crate) async fn room_remove_participant_from(
+        &self,
+        id: String,
+        participant: ParticipantId,
+        direct: bool,
+        check: &(dyn Fn() -> Result<Option<crate::personal::PersonalAuthorityGuard>, String>
+              + Send
+              + Sync),
+    ) -> Result<(), String> {
+        let _execution = self.execution_change(&id)?;
+        self.check_execution_roster(&id, direct, &participant, None)?;
         drop(check()?);
         let handle = self.handle(&id)?;
         if handle.checkpoint.lock().unwrap().snapshot.kind.is_chat() {
@@ -6457,6 +6548,9 @@ impl Host {
         self.require_removable(&id, &handle, &participant)?;
         let room = self.room(&id)?;
         let mut room = room.lock().await;
+        if _execution.is_some() {
+            self.check_execution_roster(&id, direct, &participant, None)?;
+        }
         let _authority = check()?;
         self.require_removable(&id, &handle, &participant)?;
         if room
@@ -6501,7 +6595,7 @@ impl Host {
         self: &Arc<Self>,
         id: String,
         participant: ParticipantId,
-        check: &(dyn Fn() -> Result<Option<std::sync::MutexGuard<'static, ()>>, String>
+        check: &(dyn Fn() -> Result<Option<crate::personal::PersonalAuthorityGuard>, String>
               + Send
               + Sync),
     ) -> Result<(), String> {
@@ -8047,7 +8141,7 @@ impl Host {
     pub(crate) async fn room_delete_owned_checked(
         self: &Arc<Self>,
         id: String,
-        check: &(dyn Fn() -> Result<Option<std::sync::MutexGuard<'static, ()>>, String>
+        check: &(dyn Fn() -> Result<Option<crate::personal::PersonalAuthorityGuard>, String>
               + Send
               + Sync),
     ) -> Result<(), String> {
@@ -18367,7 +18461,7 @@ done
     fn words_to_an_assistant_ship_only_under_its_saved_full_access() {
         use crate::thread_git::{Checks, Phase};
         for (name, access, tools, why) in [
-            ("relay-ask", "ask", "full", "Couldn't ship PR #9003: Alfred doesn't have saved Full access, so Deck won't merge on words said here. Tap Merge on the card instead."),
+            ("relay-ask", "ask", "full", "Couldn't ship PR #9003: Alfred doesn't have saved Full access, so I can’t merge it here. Review the pull request in its original thread."),
             ("relay-tools", "full", "ask", "Couldn't ship PR #9003: none of Alfred's projects has saved Full access. Nothing was merged."),
         ] {
             let t = ship_thread(name, &["a"], &[("a", apex_core::Access::Full, &["Built.\nDeck built {sha:a}"])]);

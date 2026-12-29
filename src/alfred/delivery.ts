@@ -8,9 +8,12 @@ export const DELIVERY_CAPABILITY = "alfred_delivery_v1";
 const prefix = "apex.alfred.outbox.v1:";
 type Envelope = Commands["personal_send_checked"];
 type ShareOutcome = "accepted" | "return" | "discarded";
+type VerifiedMove = { ref: AssistantRef; attempt: string };
 export type QueuedShares = (ids: string[], status: ShareOutcome) => void;
 type Item = {
   batchIds?: string[];
+  ownerAttempt?: string;
+  held?: { hostName: string; verified?: VerifiedMove };
   routeId: string;
   createdAt: number;
   envelope: Envelope;
@@ -38,6 +41,8 @@ export type DeliveryControls = {
   discard(id: string): void;
 };
 
+export type TransferReview = Pick<DeliveryControls, "pending" | "discard"> & { owner: AssistantRef; hostName: string };
+
 function owner({ expectedHostId: hostId, assistantId }: Envelope) { return { hostId, assistantId }; }
 function storageKey(envelope: Envelope) {
   return prefix + JSON.stringify([assistantIdentityKey(owner(envelope)), envelope.requestId]);
@@ -47,6 +52,15 @@ function readItem(key: string, raw: string): Item | undefined {
   try {
     const item: Item = JSON.parse(raw);
     const e = item.envelope;
+    if (item.ownerAttempt !== undefined && (typeof item.ownerAttempt !== "string" || !item.ownerAttempt)) return;
+    if (item.held !== undefined) {
+      if (item.state !== "review" || !item.held || typeof item.held.hostName !== "string") return;
+      const verified = item.held.verified;
+      if (verified !== undefined) {
+        assistantIdentityKey(verified.ref);
+        if (!verified.attempt || typeof verified.attempt !== "string") return;
+      }
+    }
     if (!e || key !== storageKey(e) || e.expectedHostId === "local"
       || typeof e.requestId !== "string" || !/^[A-Za-z0-9:_-]{1,128}$/.test(e.requestId)
       || typeof e.text !== "string" || !e.text.trim()
@@ -124,16 +138,32 @@ export class AlfredOutbox {
     if (this.blocked.get(item) === "accepted") return "accepted";
     return attempted(item) ? "discarded" : "return";
   }
+  pendingOwners(routes: ReadonlySet<string>) {
+    const groups = new Map<string, { ref: AssistantRef; requests: Set<string> }>();
+    for (const item of this.items.values()) {
+      if (item.held || !routes.has(item.routeId)) continue;
+      const ref = owner(item.envelope), key = assistantIdentityKey(ref);
+      const group = groups.get(key) ?? { ref, requests: new Set<string>() };
+      group.requests.add(item.envelope.requestId);
+      groups.set(key, group);
+    }
+    return [...groups.values()];
+  }
   list(ref: AssistantRef): PendingMessage[] {
     const active = this.active(ref);
-    return this.rows(ref).map(item => ({
+    return this.rows(ref).filter(item => !item.held).map(item => this.message(item, active));
+  }
+  private message(item: Item, active?: Item): PendingMessage {
+    return {
       id: item.envelope.requestId, text: item.envelope.text,
       shareOnRemove: item.batchIds?.length ? this.shareOnRemove(item) : undefined,
       state: active === item ? "sending" : this.blocked.has(item) ? "review"
         : item.state === "unconfirmed" && !attempted(item) ? "queued" : item.state,
       problem: this.blocked.get(item) === "accepted" ? "Accepted. Check device storage and remove the local copy."
-        : this.blocked.has(item) ? "Couldn’t update the queue. Check device storage before retrying." : item.problem,
-    }));
+        : this.blocked.has(item) ? "Couldn’t update the queue. Check device storage before retrying."
+        : item.held ? attempted(item) ? "Delivery was unconfirmed. Check the conversation before sending again." : "Held on this device after the move."
+        : item.problem,
+    };
   }
 
   private save(item: Item) {
@@ -149,7 +179,7 @@ export class AlfredOutbox {
       return checked;
     } catch { throw new Error("Couldn’t save this message on this device. Check available storage and try again."); }
   }
-  add(routeId: string, envelope: Envelope, batchIds?: string[]) {
+  add(routeId: string, envelope: Envelope, batchIds?: string[], ownerAttempt?: string) {
     const key = storageKey(envelope);
     this.sync(key);
     const previous = this.items.get(key);
@@ -162,7 +192,7 @@ export class AlfredOutbox {
     }
     const rows = this.rows(owner(envelope));
     const createdAt = Math.max(Date.now(), (rows.at(-1)?.createdAt ?? 0) + 1);
-    this.save({routeId, createdAt, envelope, state:"queued", batchIds: batchIds?.length ? batchIds : undefined});
+    this.save({routeId, createdAt, envelope, state:"queued", batchIds: batchIds?.length ? batchIds : undefined, ownerAttempt});
     return true;
   }
   private current(item: Item) {
@@ -216,32 +246,70 @@ export class AlfredOutbox {
     const item = this.rows(ref).find(row => row.envelope.requestId === id);
     if (!item || this.active(ref) === item) return;
     if (action === "discard" || this.blocked.get(item) === "accepted") this.remove(item);
-    else if (this.current(item)) this.save({...item, state:item.state === "queued" ? "queued" : "unconfirmed", problem:undefined});
+    else if (!item.held && this.current(item)) this.save({...item, state:item.state === "queued" ? "queued" : "unconfirmed", problem:undefined});
   }
-  reconcile(record: PersonalAssistantRecord) {
+  private hold(item: Item, hostName: string, verified?: VerifiedMove) {
+    if (item.held && (!verified || (verified.attempt === item.held.verified?.attempt && sameAssistant(verified.ref, item.held.verified.ref)))) return;
+    if (this.blocked.get(item) === "accepted") return;
+    try {
+      if (this.current(item)) this.save({ ...item, state: "review", attempted: attempted(item), held: { hostName, verified } });
+    } catch {
+      if (this.blocked.has(item)) return;
+      this.blocked.set(item, "unsaved");
+      this.revision++;
+    }
+  }
+  transferReviews(record: PersonalAssistantRecord, changed: () => void): TransferReview[] {
+    const here = {hostId:record.hostId, assistantId:record.id};
+    const peer = record.archivedAt == null && record.ownerTransfer?.peer;
+    return (peer ? [here, peer] : [here]).flatMap(owner => {
+      const held = this.rows(owner).filter(({held}) => held && (sameAssistant(owner, here) ||
+        (held.verified && sameAssistant(held.verified.ref, here) && held.verified.attempt === record.ownerTransfer?.attempt)));
+      const first = held[0]?.held;
+      if (!first) return [];
+      return [{ owner, hostName: first.hostName, pending: held.map(item => this.message(item)), discard: (id: string) => {
+        const item = held.find(entry => entry.envelope.requestId === id);
+        if (item) this.remove(item);
+        changed();
+      } }];
+    });
+  }
+  reconcile(record: PersonalAssistantRecord, hostName = record.hostId, verifiedPeer?: AssistantRef) {
     const ref = {hostId:record.hostId, assistantId:record.id};
+    const move = record.ownerTransfer;
+    const locked = move?.phase === "frozen" || move?.phase === "released";
     for (const item of this.rows(ref)) {
       const event = record.events?.find(e => e.requestId === item.envelope.requestId);
-      if (!event) continue;
       const {text, viewContext} = item.envelope;
-      if (event.source?.kind !== "human" || event.source.text !== text.trim()
-        || contextKey(event.source.viewContext) !== contextKey(viewContext)) {
+      const matches = event?.source?.kind === "human" && event.source.text === text.trim()
+        && contextKey(event.source.viewContext) === contextKey(viewContext);
+      if (matches && !viewContext?.design) this.confirm(item);
+      else if (locked || item.ownerAttempt !== move?.attempt) {
+        this.hold(item, hostName, locked && verifiedPeer ? { ref: verifiedPeer, attempt: move.attempt } : undefined);
+      } else if (event && !matches) {
         this.failed(item, "This request ID belongs to a different message. Review the conversation.", false);
-      } else if (!viewContext?.design) this.confirm(item);
+      }
     }
   }
 
   async deliver(ref: AssistantRef, lane: () => {
     supported: boolean;
+    ownerAttempt?: string;
+    hostName?: string;
     afterEvent?: number;
     submit(envelope: Envelope): Promise<{eventId?: string}>;
   } | undefined, changed: () => void) {
     const key = assistantIdentityKey(ref);
     while (!this.active(ref)) {
-      let item = this.rows(ref)[0];
+      let item = this.rows(ref).find(row => !row.held);
       if (!item || item.state === "review" || this.blocked.has(item)) return;
       const target = lane();
       if (!target) return;
+      if (item.ownerAttempt !== target.ownerAttempt) {
+        this.hold(item, target.hostName ?? ref.hostId);
+        changed();
+        return;
+      }
       if (!target.supported) {
         this.failed(item, "Update the assistant’s machine, then retry this message.", false);
         changed();
