@@ -1,6 +1,6 @@
 //! Bind one payment to the person's words and to the control actually pressed.
 //! A follow-up can amend a detail. A model's question can only narrow it.
-use super::{consent, label_words, Observation, SIGNS};
+use super::{consent, label_words, Element, Observation, SIGNS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Amount {
@@ -27,7 +27,7 @@ fn currency(token: &str) -> Option<&'static str> {
     match token {
         "usd" | "dollars" | "dollar" | "bucks" => Some("$"),
         "eur" | "euro" | "euros" => Some("€"),
-        "gbp" | "pounds" => Some("£"),
+        "gbp" | "pound" | "pounds" => Some("£"),
         "cad" => Some("cad"),
         "aud" => Some("aud"),
         "nzd" => Some("nzd"),
@@ -40,13 +40,76 @@ fn currency(token: &str) -> Option<&'static str> {
 /// A price on its own or after a separator, not an amount in prose.
 pub(super) fn quoted_amount(text: &str) -> bool {
     let value = text.rsplit_once([':', ',']).map_or(text, |(_, v)| v.trim());
-    numeric_value(text) || numeric_value(value)
+    numeric_value(text, false) || numeric_value(value, false)
 }
 
-fn numeric_value(text: &str) -> bool {
+/// A quoted recurring rate must remain on the same billing interval.
+pub(super) fn interval(text: &str) -> Option<&'static str> {
+    let words = consent::plain(text);
+    let mut per = false;
+    for w in &words {
+        match w.as_str() {
+            "monthly" | "mo" => return Some("month"),
+            "annually" | "yearly" | "yr" => return Some("year"),
+            "weekly" => return Some("week"),
+            "daily" => return Some("day"),
+            "month" if per => return Some("month"),
+            "year" if per => return Some("year"),
+            "week" if per => return Some("week"),
+            "day" if per => return Some("day"),
+            _ => per = matches!(w.as_str(), "a" | "per" | "each"),
+        }
+    }
+    None
+}
+
+fn numeric_value(text: &str, bare: bool) -> bool {
     let lower = text.to_lowercase();
     lower.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty()).all(|w| currency(w).is_some())
-        && matches!(amount(text, false), Ok(Some(_)))
+        && matches!(amount(text, bare), Ok(Some(_)))
+}
+
+fn units(text: &str) -> impl Iterator<Item = &'static str> + '_ {
+    text.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '-' | '/' | ':'))
+        .filter_map(|w| currency(&w.to_lowercase()))
+}
+
+fn contents(e: &Element) -> (&str, &str) {
+    let value = e.value.as_deref().unwrap_or("").trim();
+    if e.label.trim().is_empty() { (value, "") } else { (e.label.trim(), value) }
+}
+
+fn adjacent(obs: &Observation, index: usize) -> Option<&str> {
+    let text = |e: &Element| matches!(e.role.as_str(), "AXStaticText" | "AXHeading" | "AXCell");
+    if !text(obs.elements.get(index)?) { return None }
+    Some(contents(obs.elements.get(index + 1).filter(|e| text(e))?).0)
+}
+
+fn split_field(text: &str) -> (&str, &str) {
+    if let Some((title, value)) = text.split_once(':') { return (title.trim(), value.trim()) }
+    let Some(start) = text.find(|c: char| c.is_ascii_digit() || matches!(c, '$' | '€' | '£' | '¥' | '₹')) else {
+        return (text, "");
+    };
+    let title = text[..start].trim_end();
+    if let Some(code) = title.split_whitespace().next_back().filter(|w| currency(&w.to_lowercase()).is_some()) {
+        return text.split_at(title.len() - code.len());
+    }
+    (title, &text[start..])
+}
+
+// A total of a component, quantity or discount is not the amount being charged.
+// If multiple final amounts are shown they must agree, including the button.
+fn final_amount(field: &str) -> bool {
+    let words = consent::plain(field);
+    if words.iter().any(|w| w == "total") {
+        let terms: Vec<_> = words.iter().map(String::as_str).collect();
+        let component = matches!(terms.as_slice(),
+            ["total", "before" | "savings" | "discount" | "saved" | "points" | "items" | "shipping" | "tax" | "fees", ..]
+            | ["sub" | "savings" | "discount" | "points" | "items" | "shipping" | "cart" | "tax" | "fees", "total"]);
+        return !component;
+    }
+    matches!(field, "amount" | "amount due" | "transfer amount" | "payment amount" | "due today"
+        | "balance due" | "you'll pay" | "you pay" | "amount payable" | "amount to pay")
 }
 
 /// Read a single decimal amount, without rounding or exchanging currencies.
@@ -102,7 +165,11 @@ pub(super) struct Terms {
     recipient: Vec<String>,
     transfer: bool,
     amendment: bool,
-    preference: bool,
+    ancillary: bool,
+    metadata: bool,
+    interval: Option<&'static str>,
+    /// Objects named only in the question must belong to the person's task.
+    referred: Vec<String>,
     unclear: bool,
 }
 
@@ -123,12 +190,16 @@ fn name(words: &[String]) -> Vec<String> {
     // An invoice isn't a person. Don't silently drop an unfamiliar description
     // of a payee such as "my brother Sam".
     let qualified = matches!(rest.first().map(String::as_str), Some("my" | "our" | "the" | "other"));
-    let mut object = rest.iter().map(String::as_str).skip_while(|w| matches!(*w, "the" | "other" | "my" | "our"));
-    let first = object.next();
-    // "Bill" may be a person's name. Only drop a qualified bill object.
-    if matches!(first, Some("invoice" | "order" | "balance" | "fee"))
-        || qualified && (first == Some("bill") || matches!(first, Some("electric" | "electricity" | "gas" | "water" | "utility" | "phone" | "internet"))
-            && object.next() == Some("bill")) {
+    let object: Vec<_> = rest.iter().map(String::as_str)
+        .skip_while(|w| matches!(*w, "the" | "other" | "my" | "our"))
+        .take_while(|w| !matches!(*w, "for" | "with" | "using" | "now" | "please") && currency(w).is_none()
+            && !w.starts_with(|c: char| c.is_ascii_digit())).collect();
+    // A qualified obligation is an object of "pay". An unqualified Bill
+    // or a named beneficiary still has to match a visible recipient.
+    if matches!(object.as_slice(), ["invoice" | "order" | "balance" | "fee"])
+        || qualified && matches!(object.as_slice(), ["bill" | "rent" | "insurance" | "mortgage" | "tuition" | "dues" | "premium"]
+            | ["electric" | "electricity" | "gas" | "water" | "utility" | "phone" | "internet", "bill"]
+            | ["car" | "auto" | "home" | "health" | "life" | "renters", "insurance"]) {
         return vec![];
     }
     rest.iter().skip_while(|w| w.as_str() == "the").take_while(|w| !w.starts_with(|c: char| c.is_ascii_digit()) && currency(w).is_none()
@@ -196,35 +267,99 @@ impl Terms {
             || currency(w).is_some() || matches!(w.as_str(), "please" | "thanks"));
         let amendment = !recipient.is_empty() || capped || value.is_some() && (correction || amount_only);
         let transfer = !recipient.is_empty() || transfer.is_some_and(|i| words[i] != "pay");
-        Self { exact: value.filter(|_| !capped), limit: value.filter(|_| capped).map(|v| (v, strict)), recipient, transfer, unclear, amendment, preference: false }
+        Self { exact: value.filter(|_| !capped), limit: value.filter(|_| capped).map(|v| (v, strict)), recipient, transfer, unclear, amendment,
+            interval: interval(text), ..Default::default() }
     }
 
     pub(super) fn answer(&mut self, text: &str, question: &str) {
         let words = consent::plain(question);
-        // A product option does not change a payment amount or recipient.
-        if words.iter().any(|w| matches!(w.as_str(), "color" | "colour" | "size" | "style" | "variant"))
-            && !words.iter().any(|w| transfer_verb(w) || matches!(w.as_str(), "who" | "whom" | "recipient" | "payee" | "much" | "amount"))
-            && self.exact.is_none() && self.limit.is_none() && self.recipient.is_empty()
-            && text.chars().all(|c| c.is_alphabetic() || c.is_whitespace() || c == '-') {
-            self.preference = true;
-        }
-        if self.recipient.is_empty() && words.iter().any(|w| matches!(w.as_str(), "who" | "whom" | "recipient" | "payee")) {
+        let who = words.iter().any(|w| matches!(w.as_str(), "who" | "whom" | "recipient" | "payee"));
+        let how_much = words.iter().any(|w| matches!(w.as_str(), "much" | "amount" | "price" | "cost" | "currency" | "budget" | "limit"));
+        if who && self.recipient.is_empty() {
             self.recipient = name(&consent::plain(text));
             self.unclear |= self.recipient.is_empty();
             self.amendment = true;
         }
-        if words.iter().any(|w| matches!(w.as_str(), "much" | "amount")) {
+        if how_much {
             self.unclear |= self.exact.is_none() && self.limit.is_none();
+        }
+        // Interpret a bare number in the slot the person was answering.
+        // Explicit money, a correction or a payee still counts in any reply.
+        let reply = consent::plain(text);
+        let terms = self.limit.is_some() || !self.recipient.is_empty() || self.transfer
+            || reply.iter().any(|w| currency(w).is_some() || matches!(w.as_str(),
+                "meant" | "recipient" | "payee" | "amount" | "instead" | "actually" | "only" | "maximum" | "limit" | "under"));
+        let financial = words.iter().any(|w| transfer_verb(w) || matches!(w.as_str(), "order" | "buy" | "purchase" | "checkout"));
+        let metadata = words.iter().any(|w| matches!(w.as_str(), "note" | "memo" | "message" | "card" | "account"));
+        let option = metadata || words.iter().any(|w| matches!(w.as_str(), "size" | "quantity" | "many" | "pack" | "address"
+            | "color" | "colour" | "style" | "variant" | "delivery" | "shipping" | "protection" | "warranty" | "gift" | "toppings"));
+        let choice = words.iter().any(|w| matches!(w.as_str(), "which" | "what" | "where" | "or"));
+        if !who && !how_much && !terms && !financial && (option || choice) {
+            self.ancillary = true;
+            self.metadata = metadata;
+            if option { self.exact = None; self.amendment = false; }
         }
     }
 
     pub(super) fn is_amendment(&self) -> bool { self.amendment }
 
-    pub(super) fn product_option(&self) -> bool {
-        self.preference && !self.unclear
+    pub(super) fn unrelated(&self, transfer: bool) -> bool {
+        !self.unclear && !self.transfer && self.recipient.is_empty() && self.exact.is_none()
+            && self.limit.is_none() && self.ancillary && (!transfer || self.metadata)
     }
 
     pub(super) fn is_transfer(&self) -> bool { self.transfer }
+
+    /// Only a single, current price in the displayed offer can authorize a
+    /// newly disclosed charge. Parse the currency-bearing amount separately
+    /// from incidental numbers (seat, quantity, date or card suffix).
+    pub(super) fn offer(question: &str, asks_payment: bool) -> Option<Self> {
+        let parts = consent::sentences(question);
+        let (last, true) = parts.last()? else { return None };
+        let words = consent::plain(last);
+        let all = consent::plain(question);
+        if parts.iter().filter(|(_, asks)| *asks).count() != 1
+            || all.iter().any(|w| matches!(w.as_str(), "or" | "if" | "unless" | "not" | "dont" | "never"
+                | "paid" | "spent" | "previously" | "yesterday" | "previous" | "last" | "was" | "were" | "wouldnt")) {
+            return None;
+        }
+        let Some(price) = amount(question, false).ok()? else {
+            // Without a new price, a clear payment question can still release
+            // a hold on an existing purchase within the person's terms.
+            return asks_payment.then(|| Self::read(question));
+        };
+        if all.iter().any(|w| matches!(w.as_str(), "saved" | "savings" | "discount" | "waived" | "refunded" | "refund" | "subtotal")) {
+            return None;
+        }
+        let priced = all.iter().any(|w| matches!(w.as_str(), "charge" | "charges" | "cost" | "costs" | "fee" | "fare" | "deposit"
+            | "bill" | "quote" | "total" | "price" | "month" | "monthly" | "year" | "annually" | "committing" | "ready"));
+        if !(priced || super::price(last)) { return None }
+        let mut terms = Self::read(last);
+        if !asks_payment {
+            // A generic continuation must refer back to the price, not name
+            // a different action or object ("continue looking", "confirm address").
+            let context = consent::plain(&parts[..parts.len()-1].iter().map(|(row, _)| row.as_str()).collect::<Vec<_>>().join(" "));
+            let i = words.iter().position(|w| matches!(w.as_str(), "confirm" | "register" | "submit" | "proceed"
+                | "continue" | "accept" | "book" | "change" | "switch" | "commit" | "committing" | "ahead" | "okay" | "ok"))?;
+            if words[i] == "ahead" && (i == 0 || words[i-1] != "go") { return None }
+            let describes = |w: &String| context.contains(w) || currency(w).is_some() || w.bytes().all(|b| b.is_ascii_digit())
+                || matches!(w.as_str(), "the" | "it" | "this" | "that" | "you" | "your" | "to" | "for" | "me" | "now"
+                    | "with" | "pay" | "go" | "ahead" | "committing" | "anyway" | "still" | "please");
+            terms.referred = words[i+1..].iter().filter(|w| !describes(w)).cloned().collect();
+        }
+        terms.interval = interval(question);
+        if terms.transfer {
+            // A named recipient is always a constraint, including in a question.
+            return Some(terms);
+        }
+        terms.exact = Some(price);
+        terms.unclear = false;
+        Some(terms)
+    }
+
+    pub(super) fn refers_to(&self, request: &[String]) -> bool {
+        self.referred.iter().all(|w| request.contains(w))
+    }
 
     pub(super) fn quoted_price(&self) -> bool {
         !self.unclear && !self.transfer && self.exact.is_some_and(|v| v.currency.is_some())
@@ -241,6 +376,7 @@ impl Terms {
     pub(super) fn amend(&mut self, newer: &Self) {
         self.unclear |= newer.unclear;
         self.transfer |= newer.transfer;
+        self.interval = newer.interval.or(self.interval);
         if !newer.recipient.is_empty() { self.recipient.clone_from(&newer.recipient) }
         if let Some(mut amount) = newer.exact {
             if amount.currency.is_none() { amount.currency = self.exact.and_then(|v| v.currency) }
@@ -272,60 +408,94 @@ impl Terms {
                 names.push(who)
             }
         }
+        let mut rate = interval(label);
+        let mut fees = None;
+        let mut fees_agree = true;
+        let mut record_unit = |code| unit.replace(code).is_none_or(|old| old == code);
         for (index, e) in obs.elements.iter().enumerate() {
-            let value = e.value.as_deref().unwrap_or("").trim();
-            // Web accessibility often exposes all visible text in AXValue,
-            // including both the field name and the number.
-            let (text, value) = if e.label.trim().is_empty() { (value, "") } else { (e.label.trim(), value) };
+            let (text, value) = contents(e);
+            let (title, inline) = split_field(text);
+            let field = label_words(title).join(" ");
+            let field = if needs_amount && field.starts_with("amount ") {
+                let units: Vec<_> = units(title).collect();
+                if units.is_empty() { field } else {
+                    if !units.into_iter().all(&mut record_unit) { return false }
+                    "amount".into()
+                }
+            } else { field };
+            let is_name = matches!(field.as_str(), "recipient" | "send to" | "payee" | "pay to" | "to");
+            if matches!(e.role.as_str(), "AXLink" | "AXImage") && !(is_name && (!inline.is_empty() || !value.is_empty())) { continue }
+            if is_name {
+                let values = [inline, value].into_iter().filter(|s| !s.is_empty());
+                let next = (inline.is_empty() && value.is_empty()).then(|| adjacent(obs, index)).flatten();
+                if inline.is_empty() && value.is_empty() && next.is_none() { return false }
+                for v in values.chain(next) {
+                    if multiple_payees(v) || v.is_empty() { return false }
+                    names.push(consent::plain(v));
+                }
+                continue;
+            }
+            if !needs_amount { continue }
+            if fee && e.role == "AXStaticText" {
+                if let Some(unit) = interval(text) {
+                    if rate.replace(unit).is_some_and(|v| v != unit) { return false }
+                }
+            }
             if matches!(e.role.as_str(), "AXPopUpButton" | "AXComboBox") {
                 for option in [text, value] {
-                    if let Some(code) = currency(&option.to_lowercase()) {
-                        if unit.replace(code).is_some_and(|previous| previous != code) { return false }
+                    for code in units(option) {
+                        if !record_unit(code) { return false }
                     }
                 }
             }
-            let (title, inline) = text.split_once(':').or_else(|| {
-                let start = text.find(|c: char| c.is_ascii_digit() || matches!(c, '$' | '€' | '£' | '¥' | '₹'))?;
-                let title = text[..start].trim_end();
-                if let Some(code) = title.split_whitespace().next_back().filter(|w| currency(&w.to_lowercase()).is_some()) {
-                    return Some(text.split_at(title.len() - code.len()));
-                }
-                Some(text.split_at(start))
-            }).unwrap_or((text, ""));
-            let field = label_words(title).join(" ");
-            let is_total = field.split_whitespace().any(|w| w == "total")
-                || matches!(field.as_str(), "amount" | "amount due" | "transfer amount" | "payment amount" | "due today" | "balance due" | "you'll pay");
-            let is_name = matches!(field.as_str(), "to" | "recipient" | "send to" | "payee" | "pay to");
             let is_currency = field.ends_with("currency");
-            if is_currency || is_total || is_name {
-                let mut values = [inline.trim(), value].into_iter().filter(|s| !s.is_empty()).peekable();
-                // Only an immediately adjacent static value can finish a split
-                // label. Never resolve an empty form field from another control.
-                let adjacent = if values.peek().is_none() && e.role == "AXStaticText" {
-                    obs.elements.get(index + 1).filter(|n| n.role == "AXStaticText")
-                        .map(|n| if n.label.trim().is_empty() { n.value.as_deref().unwrap_or("") } else { n.label.as_str() })
-                } else { None };
-                if adjacent.is_none() && values.peek().is_none() || is_total && adjacent.is_some_and(|s| !numeric_value(s)) { return false }
-                for v in values.chain(adjacent) {
-                    if is_name {
-                        if multiple_payees(v) || v.trim().is_empty() { return false }
-                        names.push(consent::plain(v));
-                    } else if is_currency {
-                        let Some(code) = currency(&v.trim().to_lowercase()) else { return false };
-                        if unit.replace(code).is_some_and(|previous| previous != code) { return false }
+            let total = final_amount(&field) || self.transfer && matches!(field.as_str(), "recipient gets" | "recipient receives");
+            if is_currency || total {
+                // Split static labels can be followed by a unit and then a value.
+                // A field must carry its own value, even if other prices are near it.
+                let split = inline.is_empty() && value.is_empty();
+                let mut next = if split { adjacent(obs, index) } else { None };
+                if total {
+                    let unit_before_value = next.is_some_and(|s| currency(&s.to_lowercase()).is_some());
+                    let amount_index = if split { index + 1 + usize::from(unit_before_value) } else { index };
+                    for n in [index.checked_sub(1), Some(index + 1), Some(amount_index + 1)].into_iter().flatten() {
+                        if let Some(other) = obs.elements.get(n) {
+                            let (label, value) = contents(other);
+                            for token in [label, value] {
+                                if let Some(code) = currency(&token.to_lowercase()) {
+                                    if !record_unit(code) { return false }
+                                }
+                            }
+                        }
+                    }
+                    if unit_before_value { next = adjacent(obs, index + 1); }
+                    if split && next.is_none_or(|s| !numeric_value(s, true)) { return false }
+                } else if split && next.is_none() { return false }
+                for v in [inline, value].into_iter().filter(|s| !s.is_empty()).chain(next) {
+                    if is_currency {
+                        let mut codes = units(v);
+                        if !codes.next().is_some_and(&mut record_unit) || !codes.all(&mut record_unit) { return false }
                     } else {
                         let Ok(Some(actual)) = amount(v, true) else { return false };
                         if !reconcile(&mut seen, actual) { return false }
                     }
                 }
             } else if fee && e.role == "AXStaticText" && super::price(text) {
-                // Only a separately agreed fee can use a standalone price.
-                // Discounts or subtotals never stand in for a missing total.
-                if !numeric_value(text) && !field.ends_with("fee") { return false }
-                let Ok(Some(actual)) = amount(text, false) else { return false };
-                if !reconcile(&mut seen, actual) { return false }
+                // An agreed service charge can be the only price displayed.
+                // Never use a component in place of an available final total.
+                let component = |row: &str| consent::plain(row).iter().any(|w|
+                    matches!(w.as_str(), "savings" | "subtotal" | "saved" | "discount" | "tax" | "shipping" | "before"));
+                let previous = index.checked_sub(1).and_then(|n| obs.elements.get(n)).map(contents);
+                let standalone = numeric_value(text, false) && !previous.is_some_and(|(s, _)| component(s));
+                let candidate = !component(text) && (standalone || field.ends_with("fee") || field.ends_with("charge")
+                    || field.ends_with("cost") || text.contains(',') && quoted_amount(text) || interval(text).is_some());
+                if candidate {
+                    fees_agree &= matches!(amount(text, false), Ok(Some(actual)) if reconcile(&mut fees, actual));
+                }
             }
         }
+        if fee && needs_amount && self.interval != rate { return false }
+        if seen.is_none() && fee && fees_agree { seen = fees }
         if let (Some(actual), Some(code)) = (&mut seen, unit) {
             if actual.currency.replace(code).is_some_and(|c| c != code) { return false }
         }

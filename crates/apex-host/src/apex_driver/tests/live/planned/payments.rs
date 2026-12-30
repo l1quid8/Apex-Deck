@@ -161,6 +161,8 @@ async fn full_access_allows_matching_bills_and_orders_after_product_choices() {
     for (request, screen) in [
         ("buy the headphones but don't add the warranty", order),
         ("buy the laptop", |_| page("Place your order", "Order total: $1,299.00")),
+        ("pay my rent", |_| web("Pay now", &["Amount due: $84.10"])),
+        ("pay my car insurance", |_| web("Pay now", &["Amount due: $84.10"])),
         ("pay my electric bill", |_| web("Pay now", &["Amount due: $84.10"])),
     ] {
         let mut r = checkout(world(screen, ok), true, false, true, order_once).await;
@@ -189,6 +191,10 @@ async fn full_access_can_proceed_to_checkout_and_pay_once_even_after_a_yes() {
     for (screen, expected) in [
         (proceed, 2),
         (|n| shopping(n, "Check out"), 2),
+        (|n| shopping(n, "Secure checkout"), 2),
+        (|n| shopping(n, "Save and continue"), 2),
+        (|n| shopping(n, "Apply coupon"), 2),
+        (|n| shopping(n, "Continue as guest"), 2),
         (|n| shopping(n, "Proceed to checkout (2 items)"), 2),
         (|n| shopping(n, "Continue to shipping"), 2),
         // A one-click purchase may already have charged the person.
@@ -212,6 +218,8 @@ async fn full_access_does_not_treat_unrelated_prices_or_checkout_links_as_paymen
     let news: Screens = |_| page("Accept", "City approves $4 million park plan");
     for (request, screen) in [
         ("click Accept", news),
+        ("submit my timesheet", |_| web("Submit", &["40 hours", "$1,200.00"])),
+        ("join the meeting", |_| web("Join", &["Budget review, $2 million"])),
         ("click Save", |_| page("Save", "Buy milk $3")),
         ("click Continue", |_| page("Continue", "$19.99")),
     ] {
@@ -225,6 +233,7 @@ async fn full_access_does_not_treat_unrelated_prices_or_checkout_links_as_paymen
         let mut result = default_reply(method, params)?;
         if method == "driver/observe" {
             result["elements"].as_array_mut().unwrap().push(el("e3", "AXLink", "Checkout", 20));
+            result["elements"].as_array_mut().unwrap().push(el("e4", "AXStaticText", "Delivery fee is $5", 35));
             if params["view"] != 1 { result["elements"][1]["value"] = json!("hello"); }
         }
         Some(result)
@@ -275,4 +284,148 @@ async fn full_access_yes_to_a_new_fee_requires_the_agreed_price() {
         answer(&mut r, "yes", 0).await;
         assert_eq!(r.count("driver/act"), expected, "{}", screen(0));
     }
+}
+
+#[tokio::test]
+async fn checkout_reads_the_amount_due_and_ignores_intermediate_prices() {
+    let capped = "buy the batteries for under $30";
+    let cart: Screens = |_| web("Place order", &["Total before tax: $19.99", "Total savings: $5", "Order total: $21.60"]);
+    for (request, screen, sent) in [
+        (capped, cart, 1),
+        (capped, |_| web("Place order", &["Sub-total", "$18", "Total", "USD", "$21.60"]), 1),
+        (capped, |_| web("Place order", &["Total savings", "$12", "Grand total", "$31"]), 0),
+        (capped, |_| web("Place order", &["Total before tax: $19.99", "Total savings: $5"]), 0),
+        (capped, |_| web("Place order", &["Total", "GBP", "21.60"]), 0),
+        (capped, |_| web("Place order", &["Order total", "21.60", "GBP"]), 0),
+        ("buy the batteries", |_| json!([el("e1", "AXButton", "Place order", 1), el("e2", "AXLink", "Currency", 20)]), 1),
+    ] {
+        let mut r = checkout(world(screen, ok), true, false, true, order_once).await;
+        goal(&mut r.app, request).await;
+        let (_, cards) = paid(&mut r).await;
+        assert_eq!((r.count("driver/act"), cards), (sent, 0), "{}", screen(0));
+    }
+}
+
+#[tokio::test]
+async fn currency_beside_a_numeric_field_is_part_of_the_transfer() {
+    fn form(unit: &str, before: bool) -> serde_json::Value {
+        let mut form = transfer("Sam", "20.00");
+        let mut mark = el("e4", "AXStaticText", "", if before { 30 } else { 50 });
+        mark["actions"] = json!([]);
+        mark["value"] = json!(unit);
+        form.as_array_mut().unwrap().insert(if before { 2 } else { 3 }, mark);
+        form
+    }
+    let pounds: Screens = |_| form("£", true);
+    for (screen, sent) in [
+        (pounds, 0), (|_| form("EUR", false), 0), (|_| form("Recipient gets £20.00", false), 0),
+        (|_| form("$", true), 1), (|_| form("USD", false), 1),
+    ] {
+        let mut r = checkout(world(screen, ok), true, false, true, order_once).await;
+        goal(&mut r.app, "send Sam $20").await;
+        let (_, cards) = paid(&mut r).await;
+        assert_eq!((r.count("driver/act"), cards), (sent, 0), "{}", screen(0));
+    }
+}
+
+#[tokio::test]
+async fn answers_about_options_leave_the_original_budget_in_force() {
+    let size: fn(usize) -> Verb = |n| ask_then_pay(n, "Which size should I pick?");
+    for (script, reply) in [
+        (size, "10"),
+        (|n| ask_then_pay(n, "Which card should I use?"), "my Visa"),
+        (|n| ask_then_pay(n, "Do you want the protection plan?"), "No thanks"),
+        (|n| ask_then_pay(n, "How many pairs do you want?"), "2"),
+    ] {
+        for (cap, expected) in [(100, 1), (50, 0)] {
+            let mut r = checkout(world(|_| web("Place order", &["Total: $89.99"]), ok), true, false, true, script).await;
+            goal(&mut r.app, &format!("buy the shoes for under ${cap}")).await;
+            answer(&mut r, reply, 0).await;
+            assert_eq!(r.count("driver/act"), expected, "{reply} with limit {cap}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_an_unambiguous_current_fee_can_be_accepted() {
+    let seat: Screens = |_| web("Confirm", &["Seat 12A", "$45.00"]);
+    let priced: fn(usize) -> Verb = |n| ask_then_pay(n, "Seat 12A has a $45.00 fee. Should I go ahead and pay it?");
+    for (script, screen, expected) in [
+        (priced, seat, 1),
+        (priced, |_| web("Confirm", &["Seat 12A", "$46.00"]), 0),
+        (priced, |_| web("Confirm", &["Seat 12A", "€45.00"]), 0),
+        (priced, |_| web("Confirm", &["Seat fee: $45", "Total due: $49"]), 0),
+        (priced, |_| transfer("Eve", "$45"), 0),
+        (|n| ask_then_pay(n, "Changing to 12A costs $45. Do you want me to confirm it?"), seat, 1),
+        (|n| ask_then_pay(n, "Would you like me to pay $45 for seat 12A?"), seat, 1),
+        (|n| ask_then_pay(n, "You paid $45 last time. Should I pay the fee?"), seat, 0),
+        (|n| ask_then_pay(n, "It costs $45. Should I show the receipt?"), seat, 0),
+        (|n| ask_then_pay(n, "It costs $45. Should I pay or cancel?"), seat, 0),
+        (|n| ask_then_pay(n, "Pay the fee of $45 or $49?"), seat, 0),
+    ] {
+        let mut r = checkout(world(screen, ok), true, false, true, script).await;
+        goal(&mut r.app, "change my seat to 12A").await;
+        answer(&mut r, "yes", 0).await;
+        assert_eq!(r.count("driver/act"), expected, "{:?} on {}", script(0), screen(0));
+    }
+}
+
+#[tokio::test]
+async fn a_new_priced_answer_can_finish_one_distinct_order_after_buy_now() {
+    fn script(n: usize) -> Verb {
+        match n {
+            0 | 1 | 3 | 4 => press("e1"),
+            2 => Verb::AskPerson { question: "Your order is still unpaid. Should I place the order for $21.60?".into() },
+            _ => done(),
+        }
+    }
+    fn shop(n: usize, next: &str, amount: &str) -> serde_json::Value {
+        if n == 0 { web("Buy Now", &["Order total: $21.60"]) }
+        else { web(next, &[amount]) }
+    }
+    let order: Screens = |n| shop(n, "Place your order", "Order total: $21.60");
+    for (screen, reply, expected) in [
+        (order, "yes", 2),
+        (order, "yes, place the order", 2),
+        (order, "no", 1),
+        (order, "yes, I already paid", 1),
+        (|n| if n == 0 { shop(n, "", "") } else { web("Place your order", &["Already paid", "Order total: $21.60"]) }, "yes", 1),
+        (|n| shop(n, "Buy Now", "Order total: $21.60"), "yes", 1),
+        (|n| shop(n, "Place your order", "Order total: $23.60"), "yes", 1),
+        (|n| shop(n, "Place your order", "Order total: £21.60"), "yes", 1),
+        (|n| shop(n, "Place your order", "Already paid: $21.60"), "yes", 1),
+        (|n| shop(n, "Pay now", "Order total: $21.60"), "yes", 1),
+    ] {
+        let mut r = checkout(world(screen, ok), true, false, true, script).await;
+        goal(&mut r.app, "buy the batteries for under $25").await;
+        answer(&mut r, reply, 1).await;
+        assert_eq!(r.count("driver/act"), expected, "{reply} on {}", screen(1));
+    }
+}
+
+#[tokio::test]
+async fn a_priced_follow_up_cannot_move_to_another_cart_with_the_same_total() {
+    let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let moved = changed.clone();
+    let cart = world(|n| if n == 0 { web("Buy now", &["Batteries"]) }
+        else { web("Place order", &["Order total: $21.60", "Batteries"]) }, ok);
+    let reply: Arc<Reply> = Arc::new(move |method, params| {
+        let mut result = cart(method, params)?;
+        if method == "driver/observe" && moved.load(Ordering::SeqCst) {
+            result["elements"][2]["value"] = json!("Other product");
+        }
+        Some(result)
+    });
+    let mut r = checkout(reply, true, false, true, |n| match n {
+        0 | 2 => press("e1"),
+        1 => Verb::AskPerson { question: "The order remains unpaid. Should I place the order for $21.60?".into() },
+        _ => done(),
+    }).await;
+    goal(&mut r.app, "buy the batteries").await;
+    r.app.until(|v| v["message"]["kind"] == "steer").await;
+    changed.store(true, Ordering::SeqCst);
+    goal(&mut r.app, "yes").await;
+    let (_, cards) = paid(&mut r).await;
+    assert!(r.decider.calls.load(Ordering::SeqCst) >= 3);
+    assert_eq!((r.count("driver/act"), cards), (1, 0));
 }
