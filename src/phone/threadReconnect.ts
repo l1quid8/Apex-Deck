@@ -21,11 +21,11 @@ export function watchThreadReconnect(
     holdsChanged: boolean;
   }>();
 
-  async function refresh(id: string) {
+  async function refresh(id: string, retry?: { active: readonly string[]; guard?: (id: string) => boolean }) {
     if (!host.backend.roomState) return;
     const key = machineThreadKey(hostId, id);
     const queue = queues.get(key);
-    const unchanged = queue?.activityGuard();
+    const unchanged = retry?.guard ?? queue?.activityGuard();
     const read = { events: new Map<string | null, RoomEvent>(), queue, holdsChanged: false };
     pending.set(id, read);
     let state: RoomState;
@@ -36,30 +36,31 @@ export function watchThreadReconnect(
       pending.delete(id);
       // A failed read cannot authorize releasing queued messages.
       const message = error instanceof Error ? error.message : String(error);
-      if (!read.events.size && (message === `no group chat with id ${id}` || roomDeletedForGood(error))) publish(key, []);
+      if (read.events.size) return;
+      if (message === `no group chat with id ${id}` || roomDeletedForGood(error)) publish(key, []);
+      else if (retry) publish(key, retry.active);
       return;
     }
     if (pending.get(id) !== read) return;
     pending.delete(id);
     const current = queues.get(key);
     const sameQueue = queue && current === queue;
-    if ((!queue && current && needsFirstQueueRead(current)) || (sameQueue && read.holdsChanged)) {
-      // A first send or a changed pause list needs a snapshot taken after it.
-      // Never carry a read from a removed queue to its replacement.
-      void refresh(id);
-      return;
-    }
     let active: readonly string[] = state.active;
     for (const event of read.events.values()) {
       if (state.recovery_seq != null && event.recovery_seq != null && event.recovery_seq <= state.recovery_seq) continue;
       active = busyAfter(active, event);
     }
+    if ((!queue && current && needsFirstQueueRead(current)) || (sameQueue && read.holdsChanged)) {
+      // Retain the row if the retry fails. Keep the original queue guard too:
+      // a live idle during the first read may already have released a post.
+      void refresh(id, { active, guard: sameQueue ? unchanged : undefined });
+      return;
+    }
     publish(key, active);
     if (sameQueue) {
-      queue.syncHostHolds(Object.keys(state.snapshot.participantHolds?.participants ?? {}));
       // A reply can clear the row before the worker is idle. Live queue events
       // already reached queueHears, so apply only untouched snapshot lanes.
-      queueSync(queue, state.active, unchanged);
+      queueSync(queue, state.active, unchanged, Object.keys(state.snapshot.participantHolds?.participants ?? {}));
     }
   }
 
@@ -92,7 +93,7 @@ export function watchThreadReconnect(
           events.set(event.id, event);
           break;
         case "state_changed":
-          if (read.queue?.items.length) read.holdsChanged = true;
+          if (read.queue) read.holdsChanged = true;
           break;
       }
     },

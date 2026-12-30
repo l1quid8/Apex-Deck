@@ -7,6 +7,7 @@ import { machineThreadKey } from '../src/phone/chatRoutes.ts';
 import { watchThreadReconnect } from '../src/phone/threadReconnect.ts';
 import { queueHears, queueSync } from '../src/phoneQueue.ts';
 import { ParticipantQueues } from '../src/turnQueue.ts';
+import { queuedPair } from './helpers/phone-post.mjs';
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const state = (active, holds = {}, seq = 1) => ({
@@ -122,7 +123,7 @@ test('only the current queue on the receiving machine gets holds before active w
   const log = [];
   const queue = label => ({
     items: [{}], state: {old: 'working'}, activityGuard: () => () => true,
-    syncHostHolds: ids => log.push([label, 'holds', ids]),
+    syncHostHolds: (ids, syncActivity) => { log.push([label, 'holds', ids]); syncActivity(); },
     started: id => log.push([label, 'started', id]),
     idle: id => log.push([label, 'idle', id]),
   });
@@ -181,6 +182,130 @@ test('one idle during a slow read releases only one queued message, even after t
   assert.deepEqual(sent, ['one', 'two']);
   a.dispose();
 });
+
+test('a failed pause refresh keeps the last valid row without releasing queued work', async () => {
+  const { queue, sent } = await queuedPair('host');
+  const a = machine('mac', new Map([[machineThreadKey('mac', 'shared'), queue]]));
+  a.connect();
+  a.hear('shared', { type: 'state_changed' });
+  a.reads[0].resolve(state([]));
+  await tick();
+  a.reads[1].reject(new Error('Connection lost'));
+  await tick();
+  assert.deepEqual(a.updates, [[a.key, []]]);
+  assert.deepEqual(sent, []);
+  a.dispose();
+});
+
+test('a pending post protects just its recipient and a live idle still counts before the receipt', async () => {
+  const { queue, sent, receipt } = await queuedPair('host');
+  queue.started('other');
+  queue.idle('bot');
+  await tick();
+  const a = machine('mac', new Map([[machineThreadKey('mac', 'shared'), queue]]));
+  a.connect();
+  a.reads[0].resolve(state([]));
+  await tick();
+  assert.equal(queue.state.other, 'idle');
+  assert.equal(queue.state.bot, 'working');
+  queueHears(queue, { type: 'participant_idle', id: 'bot' });
+  receipt.resolve();
+  await tick();
+  assert.deepEqual(sent, ['one', 'two']);
+  a.dispose();
+});
+
+for (const delivery of ['host', 'plain']) for (const first of ['snapshot', 'receipt']) {
+  test(`a reconnect retry during a ${delivery} post waits for the next idle (${first} first)`, async () => {
+    const { queue, sent, receipt } = await queuedPair(delivery);
+    const a = machine('mac', new Map([[machineThreadKey('mac', 'shared'), queue]]));
+    a.connect();
+    a.hear('shared', { type: 'state_changed' });
+    queue.idle('bot');
+    await tick();
+    assert.deepEqual(sent, ['one']);
+    a.reads[0].resolve(state([]));
+    await tick();
+    assert.equal(a.reads.length, 2);
+    if (first === 'receipt') receipt.resolve();
+    else a.reads[1].resolve(state([]));
+    await tick();
+    if (first === 'snapshot') receipt.resolve();
+    else a.reads[1].resolve(state([]));
+    await tick();
+    assert.deepEqual(sent, ['one']);
+    assert.deepEqual(queue.items.map(item => item.text), ['two']);
+    queue.idle('bot');
+    await tick();
+    assert.deepEqual(sent, ['one', 'two']);
+    a.dispose();
+  });
+}
+
+test('a retry cannot release another message after the first post returned but before turn_started', async () => {
+  const { queue, sent, receipt } = await queuedPair('host');
+  const a = machine('mac', new Map([[machineThreadKey('mac', 'shared'), queue]]));
+  a.connect();
+  a.hear('shared', { type: 'state_changed' });
+  receipt.resolve();
+  queue.idle('bot');
+  await tick();
+  assert.deepEqual(sent, ['one']);
+  a.reads[0].resolve(state([]));
+  await tick();
+  a.reads[1].resolve(state([]));
+  await tick();
+  assert.deepEqual(sent, ['one']);
+  a.dispose();
+});
+
+test('pause changes during recipient lookup invalidate a held snapshot', async () => {
+  const targets = Promise.withResolvers(), sent = [];
+  const queue = new ParticipantQueues(() => targets.promise, async () => {}, async () => {}, () => {},
+    undefined, undefined, false, null, null, {
+      enabled: () => true,
+      post: async item => { sent.push(item.text); return { state: 'running' }; },
+    });
+  queue.started('bot');
+  const a = machine('mac', new Map([[machineThreadKey('mac', 'shared'), queue]]));
+  a.connect();
+  const sending = queue.send('one');
+  a.hear('shared', { type: 'state_changed' });
+  targets.resolve(['bot']);
+  await sending;
+  a.reads[0].resolve(state(['bot'], { bot: {} }));
+  await tick();
+  assert.deepEqual(sent, []);
+  a.reads[1].resolve(state([]));
+  await tick();
+  assert.deepEqual(sent, ['one']);
+  a.dispose();
+});
+
+for (const status of ['running', 'held']) {
+  test(`a reconnect transfers a held message before voice and respects its ${status} receipt`, async () => {
+    const sent = [];
+    const queue = new ParticipantQueues(async () => ['bot'], async text => { sent.push(text); }, async () => {}, () => {},
+      undefined, undefined, false, null, null, {
+        enabled: () => true,
+        post: async item => { sent.push(item.text); return { state: status }; },
+      });
+    // Even when another worker finishes first, do not drain a half-applied snapshot.
+    queue.started('other');
+    queue.started('bot');
+    await queue.send('typed');
+    await queue.sendTo('voice', ['bot'], { requestId: 'spoken' });
+    const a = machine('mac', new Map([[machineThreadKey('mac', 'shared'), queue]]));
+    a.connect();
+    a.reads[0].resolve(state([], { bot: {} }));
+    await tick();
+    assert.deepEqual(sent, status === 'running' ? ['typed'] : ['typed', 'voice']);
+    queue.idle('bot');
+    await tick();
+    assert.deepEqual(sent, ['typed', 'voice']);
+    a.dispose();
+  });
+}
 
 test('a bot reply hides activity but only recipient idle frees the queue', async () => {
   const sent = [];

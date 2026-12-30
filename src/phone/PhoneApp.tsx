@@ -1088,13 +1088,19 @@ export function PhoneApp() {
         reconnect.hear(id, event);
         const queue = queues.current.get(at);
         if (queue) queueHears(queue, event);
-        if (event.type === "state_changed" && host.supports("participant_holds_v1") && queue?.items.length && openPaneRef.current !== at) {
+        if (event.type === "state_changed" && host.supports("participant_holds_v1") && queue?.unsent() && openPaneRef.current !== at) {
           let read = offscreenReads.get(id);
           if (!read) {
+            let reading: ParticipantQueues | undefined;
             read = createRoomTotalsRefresh({
-              load: () => host.backend.call<RoomState>("room_state", { id }),
+              latestOnly: true,
+              load: () => {
+                reading = queues.current.get(at);
+                return host.backend.call<RoomState>("room_state", { id });
+              },
               apply: state => {
-                if (openPaneRef.current !== at) queues.current.get(at)?.syncHostHolds(Object.keys(state.snapshot.participantHolds?.participants ?? {}));
+                if (reading && queues.current.get(at) === reading && openPaneRef.current !== at)
+                  reading.syncHostHolds(Object.keys(state.snapshot.participantHolds?.participants ?? {}));
               },
               fail: error => setNotice(words(error)),
             });
@@ -2650,6 +2656,7 @@ export function PhoneApp() {
     let rosterHeard: ParticipantConfig[] | null = null;
     let loadQueue: ParticipantQueues | undefined;
     let unchanged: ((id: string) => boolean) | undefined;
+    let holdsChanged = false;
     const applyState = (state: RoomState) => {
       if (!live) return;
       tries = 0;
@@ -2665,9 +2672,11 @@ export function PhoneApp() {
       setWaiting((all) => ({ ...all, [at]: state.approvals.map((card) => card.request) }));
       setBusy((all) => ({ ...all, [at]: state.active }));
       const queue = queues.current.get(at);
-      if (queue && queue === loadQueue) {
-        queue.syncHostHolds(Object.keys(state.snapshot.participantHolds?.participants ?? {}));
-        queueSync(queue, state.active, unchanged);
+      // A buffered pause change invalidates both the transfer decision and
+      // the idle that could release a post. Replay will request fresh holds.
+      const staleHolds = holdsChanged;
+      if (queue && queue === loadQueue && !staleHolds) {
+        queueSync(queue, state.active, unchanged, Object.keys(state.snapshot.participantHolds?.participants ?? {}));
       } else if (!loadQueue && queue && needsFirstQueueRead(queue)) {
         // A first send can be waiting on cached activity. Finish applying this
         // snapshot before starting one that can safely reconcile the new queue.
@@ -2685,8 +2694,8 @@ export function PhoneApp() {
         hostId: openHostId,
         cardSession: state.live ? cardSession : undefined,
         assistantTaskId: state.assistantTaskId,
-        holds: state.snapshot.participantHolds,
-        interrupted: interruptedWorkReplies(state.snapshot),
+        holds: staleHolds ? undefined : state.snapshot.participantHolds,
+        interrupted: staleHolds ? undefined : interruptedWorkReplies(state.snapshot),
         messages: state.snapshot.transcript,
         approvals: state.approvals,
         participants: configs.map(toPerson),
@@ -2711,10 +2720,16 @@ export function PhoneApp() {
       requestAnimationFrame(() => requestAnimationFrame(() => phoneTrace().add(`${traceName}: drawn ${Date.now() - handed} ms after loading`)));
     };
     const holdRefresh = createRoomTotalsRefresh({
+      latestOnly: true,
       load: () => host.backend.call<RoomState>("room_state", { id: paneId }),
-      apply: ({ snapshot }) => {
+      apply: ({ snapshot, active }) => {
+        if (recovery.pending()) return;
         const holds = snapshot.participantHolds;
-        queues.current.get(copyKey)?.syncHostHolds(Object.keys(holds?.participants ?? {}));
+        const queue = queues.current.get(copyKey);
+        const ids = Object.keys(holds?.participants ?? {});
+        if (holdsChanged && queue && queue === loadQueue) queueSync(queue, active, unchanged, ids);
+        else queue?.syncHostHolds(ids);
+        holdsChanged = false;
         setRoom(current => current?.id === paneId && current.hostId === openHostId
           ? { ...current, holds, interrupted: interruptedWorkReplies(snapshot) } : current);
       },
@@ -2772,6 +2787,7 @@ export function PhoneApp() {
         // asking for the thread again, would only queue behind the thread it is still sending.
         loadQueue = queues.current.get(copyKey);
         unchanged = loadQueue?.activityGuard();
+        holdsChanged = false;
         const trace = phoneTrace();
         const began = Date.now();
         trace.add(`${traceName}: loading`);
@@ -2827,6 +2843,7 @@ export function PhoneApp() {
     host.backend.onRoomEvent((id, event) => {
       if (!live || id !== openPane.id) return;
       if (!recovery.capture(event)) applyEvent(event);
+      else if (event.type === "state_changed" && !chatHost && host.supports("participant_holds_v1")) holdsChanged = true;
     }).then((unlisten) => {
       if (!live) { unlisten(); return; }
       stop = unlisten;

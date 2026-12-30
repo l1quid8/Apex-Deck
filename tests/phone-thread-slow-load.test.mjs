@@ -5,6 +5,7 @@ import { interruptedWorkReplies } from '../src/workParticipantHolds.ts';
 import { applyTurnEvent, busyAfter } from '../src/phoneWorking.ts';
 import { needsFirstQueueRead, queueHears, queueSync } from '../src/phoneQueue.ts';
 import { ParticipantQueues } from '../src/turnQueue.ts';
+import { queuedPair } from './helpers/phone-post.mjs';
 import { createRequire } from 'node:module';
 
 // A big thread on a slow link must still arrive, however long it takes. These run PhoneApp's own load
@@ -108,6 +109,57 @@ test('the open thread and list retain a newer turn while a delayed snapshot cann
   assert.deepEqual(seen.busy[JSON.stringify(['mac', 'big'])], ['other']);
   assert.deepEqual(sent, ['first']);
 });
+
+for (const delivery of ['host', 'plain']) for (const first of ['snapshot', 'receipt']) {
+  test(`opening during a ${delivery} post waits for the next idle (${first} first)`, async t => {
+    const { queue, sent, receipt } = await queuedPair(delivery);
+    queue.idle('bot');
+    await settle();
+    assert.deepEqual(sent, ['one']);
+    const read = Promise.withResolvers();
+    await openBigThread(t, () => read.promise, queue);
+    if (first === 'receipt') receipt.resolve();
+    else read.resolve(thread(1));
+    await settle();
+    if (first === 'snapshot') receipt.resolve();
+    else read.resolve(thread(1));
+    await settle();
+    assert.deepEqual(sent, ['one']);
+    queue.idle('bot');
+    await settle();
+    assert.deepEqual(sent, ['one', 'two']);
+  });
+}
+
+for (const paused of [true, false]) {
+  test(`a pause change during load invalidates old ${paused ? 'held' : 'idle'} state until the latest refresh`, async t => {
+    const { queue, sent, receipt } = await queuedPair('host');
+    receipt.resolve();
+    const read = Promise.withResolvers(), next = Promise.withResolvers(), latest = Promise.withResolvers();
+    const { env, seen } = await openBigThread(t, () => read.promise, queue);
+    const host = env.phoneHost();
+    host.supports = capability => capability === 'participant_holds_v1';
+    const requests = [next, latest];
+    host.backend.call = () => requests.shift().promise;
+    seen.receive({ type: 'state_changed', recovery_seq: 2 });
+    seen.receive({ type: 'turn_started', id: 'other', recovery_seq: 3 });
+    const old = thread(1);
+    if (paused) old.snapshot.participantHolds = { participants: { bot: { pauseId: 'old' } } };
+    read.resolve({ ...old, active: paused ? ['bot'] : [], recovery_seq: 1 });
+    await settle();
+    assert.deepEqual(sent, []);
+    assert.ok(!env.room.holds?.participants.bot);
+    assert.ok(seen.busy[JSON.stringify(['mac', 'big'])].includes('other'));
+    seen.receive({ type: 'state_changed', recovery_seq: 4 });
+    next.resolve({ ...old, active: [], recovery_seq: 3 });
+    await settle();
+    assert.deepEqual(sent, []);
+    latest.resolve({ ...thread(2), active: ['other'], recovery_seq: 4 });
+    await settle();
+    assert.deepEqual(sent, ['one']);
+    assert.deepEqual(queue.items.map(item => item.text), ['two']);
+  });
+}
 
 test('a queue first created while the thread loads reconciles once from a fresh read', async t => {
   const first = Promise.withResolvers(), fresh = Promise.withResolvers(), sent = [];

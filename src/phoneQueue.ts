@@ -29,10 +29,16 @@ export function needsFirstQueueRead(queue: ParticipantQueues) {
 }
 
 /** Match the queue to who the machine says is working, after a reload or a reconnect. */
-export function queueSync(queue: ParticipantQueues, active: readonly string[], unchanged: (id: string) => boolean = () => true) {
+export function queueSync(queue: ParticipantQueues, active: readonly string[], unchanged: (id: string) => boolean = () => true, holds?: string[]) {
   reconciled.add(queue);
-  for (const id of active) if (queue.state[id] !== "working" && unchanged(id)) queue.started(id);
-  for (const [id, state] of Object.entries(queue.state)) if (state === "working" && !active.includes(id) && unchanged(id)) queue.idle(id);
+  const syncActivity = () => {
+    for (const id of active) if (queue.state[id] !== "working" && unchanged(id)) queue.started(id);
+    // Reconcile all workers before the first idle can start another post.
+    const finished = Object.keys(queue.state).filter(id => queue.state[id] === "working" && !active.includes(id) && unchanged(id));
+    if (finished.length) queue.idle(...finished);
+  };
+  if (holds) queue.syncHostHolds(holds, syncActivity);
+  else syncActivity();
 }
 
 

@@ -192,6 +192,7 @@ export class ParticipantQueues {
   paused = new Set<string>();
   private halted = new Set<string>();
   private activityRevision = new Map<string, number>();
+  private posting = new Set<string>();
   private hostHolds = new Set<string>();
   private hostDelivery?: HostWorkDelivery;
   private participantHolds = new Set<string>();
@@ -618,25 +619,29 @@ export class ParticipantQueues {
     const m = this.making.get(id);
     if (m) this.cancelMaking(m, new Unsent("Stopped waiting"));
   }
-  /** A delayed room read may reconcile only lanes unchanged since the request.
-   * An idle event can release a message and reserve the same worker again. */
+  /** A read begun while a post is in flight can predate its arrival at the
+   * machine, even if the receipt reaches us before the read completes. */
   activityGuard() {
     const revisions = new Map(this.activityRevision);
-    const before = { ...this.state };
-    return (id: string) => revisions.get(id) === this.activityRevision.get(id) && before[id] === this.state[id];
+    const pending = new Set(this.posting);
+    return (id: string) => !pending.has(id) && revisions.get(id) === this.activityRevision.get(id);
+  }
+
+  private setActivity(id: string, state: "working" | "idle") {
+    this.posting.delete(id);
+    this.activityRevision.set(id, (this.activityRevision.get(id) ?? 0) + 1);
+    this.state[id] = state;
   }
 
   started(id: string) {
     if (this.closed) return;
-    this.activityRevision.set(id, (this.activityRevision.get(id) ?? 0) + 1);
-    this.state[id] = "working";
+    this.setActivity(id, "working");
     if (!this.halted.has(id)) this.paused.delete(id);
     this.publish();
   }
-  idle(id: string) {
-    if (this.closed) return;
-    this.activityRevision.set(id, (this.activityRevision.get(id) ?? 0) + 1);
-    this.state[id] = "idle";
+  idle(...ids: string[]) {
+    if (this.closed || !ids.length) return;
+    for (const id of ids) this.setActivity(id, "idle");
     this.publish();
     void this.drain();
   }
@@ -850,12 +855,15 @@ export class ParticipantQueues {
   isParticipantHalted(id: string): boolean {
     return this.participantHolds.has(id);
   }
-  syncHostHolds(ids: string[]) {
+  syncHostHolds(ids: string[], syncActivity?: () => void) {
     this.hostHolds = new Set(ids);
     for (const item of this.items) {
       if (item.kind === "message" && !item.voice && item.to.some(id => this.hostHolds.has(id)))
         item.resumedRecipients = true;
     }
+    // A room snapshot must install holds before idle can release a message,
+    // and install activity before a transfer can start and receive a reply.
+    syncActivity?.();
     void this.drain();
   }
   private multiHoldRefusal(kind: TurnKind, to: string[]) {
@@ -1046,8 +1054,11 @@ export class ParticipantQueues {
         const deliver = hostTyped && item.to.length === 1 ? this.hostDelivery : undefined;
         const participant = item.to[0];
         const previousActivity = this.state[participant] ?? "idle";
+        if (!transferring) for (const target of item.to) {
+          this.setActivity(target, "working");
+          this.posting.add(target);
+        }
         const revision = this.activityRevision.get(participant);
-        if (!transferring) item.to.forEach((t) => (this.state[t] = "working"));
         this.items = this.items.filter((i) => i !== item);
         this.setState(id, "posting");
         this.publish();
@@ -1061,7 +1072,8 @@ export class ParticipantQueues {
               // gives it to the copy. The lane must not wait on a turn that never runs; the copy's own
               // turn events mark it busy.
               const got = receipt.recipients?.length ? receipt.recipients : [participant];
-              this.state[participant] = receipt.state === "running" && got.includes(participant) ? "working" : previousActivity;
+              if (receipt.state === "running" && got.includes(participant)) this.setActivity(participant, "working");
+              else if (!transferring) this.setActivity(participant, previousActivity);
               this.publish();
             }
           } else await this.post(
@@ -1077,12 +1089,12 @@ export class ParticipantQueues {
           );
           this.setState(id, "posted");
           if (wholeRoom(item.kind)) {
-            item.to.forEach((t) => (this.state[t] = "idle"));
+            item.to.forEach((t) => this.setActivity(t, "idle"));
             this.publish();
           }
         } catch (error) {
           item.to.forEach((t) => {
-            if (!transferring) this.state[t] = "idle";
+            if (!transferring) this.setActivity(t, "idle");
             if (!copyOnly) this.paused.add(t);
           });
           if (this.closed) {
@@ -1096,6 +1108,8 @@ export class ParticipantQueues {
           this.failed(error);
           this.publish();
           if (wholeRoom(item.kind)) break;
+        } finally {
+          this.posting.clear();
         }
       }
     } finally {
