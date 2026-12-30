@@ -259,7 +259,11 @@ esac
         let running = bot.respond(request, &|_| {});
         tokio::pin!(running);
         let stop = async {
-            while !dir.dir.join("relay.calls").is_file() {
+            // The shell creates this file before it writes to it, so wait for the
+            // line itself. Stopping in between left an empty file on a busy Mac.
+            while !std::fs::read_to_string(dir.dir.join("relay.calls"))
+                .is_ok_and(|calls| calls.ends_with('\n'))
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             bot.cancel_active_turn().await.unwrap();
@@ -348,9 +352,29 @@ echo '{"type":"result","is_error":true,"api_error_status":403,"result":"run grok
         }
     }
 
+    /// Runs itself again with an empty home folder. A private turn copies the Antigravity
+    /// sign-in it finds there and refuses one about to run out, so with this Mac's real
+    /// home the test failed whenever `agy` had not been used in the last hour.
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn isolated_agy_assistant_reads_accessibility_without_file_tools() {
+        const NAME: &str = "cli::computer_bridge::tests::unix::isolated_agy_assistant_reads_accessibility_without_file_tools";
+        if std::env::var_os("APEX_TEST_AGY_CHILD").is_none() {
+            let home = Staged::new().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact"])
+                .env_remove("APEX_GATEWAY_AGY_HOME")
+                .env("HOME", &home.dir)
+                .env("APEX_TEST_AGY_CHILD", "own")
+                .output()
+                .unwrap();
+            let shown = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && shown.contains("1 passed"),
+                "{shown}"
+            );
+            return;
+        }
         let (dir, bot, request) = fixture("agy", "read this app");
         let mut bot = bot.with_computer_tools_only();
         bot.isolation = Some(std::sync::Arc::new(
