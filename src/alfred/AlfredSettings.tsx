@@ -20,7 +20,7 @@ const Attention = lazy(() => import("./parts/Attention.tsx"));
 const PAGES: Record<Exclude<PageId, "main">, ReturnType<typeof lazy>> = {
   photo: lazy(() => import("./parts/Photo.tsx")), exceptions: lazy(() => import("./parts/Exceptions.tsx")), interruptions: lazy(() => import("./parts/Interruptions.tsx")),
   connections: lazy(() => import("./parts/Connections.tsx")), github: lazy(() => import("./parts/GitHub.tsx")), google: lazy(() => import("./parts/Google.tsx")),
-  imessage: lazy(() => import("./parts/IMessage.tsx")), mac: lazy(() => import("./parts/Mac.tsx")), advanced: lazy(() => import("./parts/Advanced.tsx")),
+  imessage: lazy(() => import("./parts/IMessage.tsx")), mac: lazy(() => import("./parts/Mac.tsx")), actions: lazy(() => import("./home/Pages.tsx").then(pages => ({ default: pages.RecentActions }))), advanced: lazy(() => import("./parts/Advanced.tsx")),
 };
 /** One broken part never takes the page down. */
 class Part extends Component<{ name: string; children: ReactNode; readOnly?: string }, { error?: Error }> {
@@ -57,11 +57,9 @@ function Main() {
       <LinkRow label="Connections" onClick={() => go("connections")} />
       <LinkRow label="Memory" onClick={() => open("memory")} />
       {phone && openScheduled && <LinkRow label="Scheduled" onClick={openScheduled} />}
-      {!phone && <>
-        <LinkRow label="Watches and schedules" onClick={() => open("watches")} />
-        <LinkRow label="Recent actions" onClick={() => open("actions")} />
-        <LinkRow label="Notifications" onClick={() => open("notices")} />
-      </>}
+      {!phone && <LinkRow label="Watches and schedules" onClick={() => open("watches")} />}
+      <LinkRow label="Recent actions" onClick={() => phone ? go("actions") : open("actions")} />
+      {!phone && <LinkRow label="Notifications" onClick={() => open("notices")} />}
       <LinkRow label="Advanced" note={`Daily spending limit, Local only, remove ${name}`} onClick={() => go("advanced")} />
     </Group>
   </div>;

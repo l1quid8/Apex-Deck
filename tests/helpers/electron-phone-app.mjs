@@ -30,20 +30,36 @@ function machineInPage(address, welcome, saved, extra) {
     room_post_to: ({ id, text, targets }) => post(['post', text, targets], id, text),
     ...extra(host),
   };
+  const answer = (line) => {
+    const { id, cmd, args } = JSON.parse(line);
+    setTimeout(async () => {
+      if (!commands[cmd]) host.unknown.push(cmd);
+      try { const reply = commands[cmd](args ?? {}); host.hear({ id, ok: (reply instanceof Promise ? await reply : reply) ?? null }); } catch (error) { host.hear({ id, err: String(error) }); }
+    });
+  };
+  if (saved.paired) {
+    // Paired by QR code: the same lines, through the native plugin instead of a socket.
+    let hear, handle = 0;
+    const native = {
+      connect: () => {
+        const mine = ++handle;
+        host.hear = (frame) => hear({ type: 'line', handle: mine, line: JSON.stringify(frame) });
+        setTimeout(() => hear({ type: 'opened', handle: mine }));
+        return { handle: mine };
+      },
+      send: ({ line }) => answer(line),
+    };
+    window.Capacitor = {
+      PluginHeaders: [{ name: 'ApexRemote', methods: [...['identity', 'setMode', 'connect', 'send', 'close'].map((name) => ({ name, rtype: 'promise' })), { name: 'addListener', rtype: 'callback' }] }],
+      nativePromise: async (_plugin, method, options) => native[method]?.(options) ?? { endpointId: 'phone' },
+      nativeCallback: (_plugin, _method, _options, callback) => { hear = callback; return 'listener'; },
+    };
+  }
   const Real = window.WebSocket;
   // Vite's own socket still goes through.
   window.WebSocket = Object.assign(function (url, protocols) {
     if (!String(url).startsWith(address)) return new Real(url, protocols);
-    const socket = Object.assign(new EventTarget(), {
-      close() {},
-      send(line) {
-        const { id, cmd, args } = JSON.parse(line);
-        setTimeout(async () => {
-          if (!commands[cmd]) host.unknown.push(cmd);
-          try { const answer = commands[cmd](args ?? {}); host.hear({ id, ok: (answer instanceof Promise ? await answer : answer) ?? null }); } catch (error) { host.hear({ id, err: String(error) }); }
-        });
-      },
-    });
+    const socket = Object.assign(new EventTarget(), { close() {}, send: answer });
     host.hear = (frame) => socket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(frame) }));
     setTimeout(() => socket.dispatchEvent(new Event('open')));
     return socket;
@@ -53,7 +69,8 @@ function machineInPage(address, welcome, saved, extra) {
 /**
  * Run `scenario` (source text for the body of an async function) against the real phone app in
  * Electron, paired with one machine. `machine` is what that machine holds: `session`, `rooms` by id
- * and `capabilities`; `commands(host)` answers daemon commands of the test's own,
+ * and `capabilities`, with a `hostId` if it owns an assistant and `paired` if the phone scanned its QR code;
+ * `commands(host)` answers daemon commands of the test's own,
  * at once or with a promise.
  * Inside the scenario: win, run(code), until(code), sleep(ms), shot(name), box, open(title),
  * type(text), send(), press(scope, label), calls() for what the machine was asked, and assert.
@@ -64,7 +81,7 @@ export async function withPhoneApp(name, machine, commands, scenario, { width = 
     cacheDir: path.join(temp, 'vite-cache'), server: { port: 0 }, logLevel: 'error',
     plugins: [{ name: 'phone-machine', transformIndexHtml: (_html, { server: { config } }) => {
       const app = JSON.parse(config.define.__APP_BUILD__);
-      const welcome = { protocol: PROTOCOL, host_id: 'local', boot_id: 'test', resumed: false, version: JSON.parse(config.define.__APP_VERSION__), build_commit: app.commit, build_dirty: app.dirty, capabilities: machine.capabilities ?? [] };
+      const welcome = { ...(machine.paired ? { access: { tier: 'full' } } : {}), protocol: PROTOCOL, host_id: machine.hostId ?? 'local', boot_id: 'test', resumed: false, version: JSON.parse(config.define.__APP_VERSION__), build_commit: app.commit, build_dirty: app.dirty, capabilities: machine.capabilities ?? [] };
       const args = [MACHINE, welcome, machine].map((value) => JSON.stringify(value).replaceAll('<', '\\u003c'));
       return [{ tag: 'script', injectTo: 'head-prepend', children: `(${machineInPage})(${args}, ${commands})` }];
     } }],
@@ -94,7 +111,7 @@ export async function withPhoneApp(name, machine, commands, scenario, { width = 
       const calls=()=>run('window.host.calls.splice(0)');
       try {
         await win.loadURL(${JSON.stringify(url)}+'branding/mark.svg');
-        await run('localStorage.setItem("apex-deck.phone.machines.v1",'+${JSON.stringify(JSON.stringify(JSON.stringify([{ id: 'local', name: 'Studio', kind: 'mac', url: MACHINE, token: 'test' }])))}+')');
+        await run('localStorage.setItem("apex-deck.phone.machines.v1",'+${JSON.stringify(JSON.stringify(JSON.stringify([{ id: 'local', name: 'Studio', kind: 'mac', ...(machine.paired ? { transport: 'iroh', hostEndpointId: 'ab'.repeat(32), addrs: [], pairedAt: 1 } : { url: MACHINE, token: 'test' }) }])))}+')');
         await win.loadURL(${JSON.stringify(url)}+'phone.html');
         await (async()=>{ ${scenario} })();
         app.exit(0);

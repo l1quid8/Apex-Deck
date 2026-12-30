@@ -106,6 +106,16 @@ test('desktop and popout chat keep work conversational, send typed answers, and 
       await noCards();
       await run('setScenario("unverified")');await frame();assert.match(await text(),/couldn.t verify/i);assert.doesNotMatch(await text(),/It is done|Permanently deleted all/);
       await run('setScenario("helperFailure")');await frame();assert.match(await text(),/The provider is unavailable/);await noCards();
+      await run('window.calls=[];setScenario("brief")');
+      if(companion){await frame();assert.match(await text(),/One thing needs you: Claude needs your OK\\. 2 finished\\./,'the pop-out keeps the brief as words');}
+      else{
+        for(let i=0;i<200&&!await run('!!document.querySelector(".al-brief .al-work-row")');i++)await new Promise(r=>setTimeout(r,25));
+        assert.deepEqual(await run('[...document.querySelectorAll(".al-brief button")].map(b=>b.querySelector(".al-work-text>span")?.textContent??b.textContent)'),['Publish the new prices','Signup form','Homepage copy','Search index'],'the newest brief names each thread, and nothing in it answers for you');
+        assert.match(await text(),/Nothing needs you right now\\. 1 finished\\./,'an older brief keeps its own words');
+        await run('[...document.querySelectorAll(".al-brief button")].find(b=>b.textContent.includes("Signup form")).click()');
+        assert.deepEqual(await run('window.calls'),[{type:'thread',id:'signup'}]);
+      }
+      await noCards();
       if(!companion){await run('setScenario("routine");popup()');await frame();assert.doesNotMatch(await text(),/Open details|Task ·|exited with|Completed IDs/);await noCards();await run('showTaskSidebar()');await frame();const timing=await run('document.querySelector(\".assistant-personal-task-detail\").textContent');assert.match(timing,/Request to plan3 ms/);assert.match(timing,/Waiting to start6 ms/);assert.match(timing,/Latest action10 ms/);await run('setScenario("pruned")');await frame();const pruned=await run('document.querySelector(\".assistant-personal-task-detail\").textContent');assert.doesNotMatch(pruned,/Waiting to start/);assert.match(pruned,/Latest action10 ms/);}
       win.destroy();
     }
