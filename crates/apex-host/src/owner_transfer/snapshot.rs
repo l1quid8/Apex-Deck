@@ -1,9 +1,6 @@
 use super::{Plan, Result, Summary};
 use crate::{
-    alfred::{
-        home::Card,
-        policy::{self, Attention, Brief, Policy, Preference},
-    },
+    alfred::policy::{self, Attention, Brief, Policy, Preference},
     personal::{
         now, Budget, Counters, DecisionStatus, EventSource, EventState, Fact, OpPhase,
         PersonalAssistant, PersonalEvent, PersonalMessage, QuietHours, ScheduleStatus,
@@ -102,9 +99,7 @@ pub(super) fn check_drain(host: &Host, a: &PersonalAssistant) -> Result<()> {
         || a.schedules
             .iter()
             .any(|s| s.status == ScheduleStatus::Proposed && !s.paused)
-        || a.messages.iter().any(
-            |m| matches!(&m.card, Some(Card::Proposal{proposal}) if proposal.accepted.is_none()),
-        )
+        || crate::alfred::proposals::waiting(a).is_some()
     {
         return Err("Finish pending handoffs and proposals, and stop active watches first.".into());
     }

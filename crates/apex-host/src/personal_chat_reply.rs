@@ -217,10 +217,7 @@ pub(crate) fn competing_non_handoff(a: &PersonalAssistant) -> bool {
                     state,
                     State::Question | State::Review | State::Proposed | State::Paused | State::Uncertain
                 )
-        }) || a.messages.iter().any(|m| {
-        m.at > a.conversation_from
-            && matches!(&m.card,Some(crate::alfred::home::Card::Proposal { proposal }) if proposal.accepted.is_none())
-    })
+        }) || crate::alfred::proposals::waiting(a).is_some()
 }
 
 fn in_flight(a: &PersonalAssistant) -> bool {
