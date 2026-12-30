@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import { transform } from 'sucrase';
 import { PersonalAssistantsCollection } from '../src/usePersonalAssistants.ts';
+import { reviewAgain } from '../src/assistantConversation.ts';
 
 async function load(path, deps = {}, createElement = () => null) {
   const source = await fs.readFile(new URL(path, import.meta.url), 'utf8');
@@ -447,27 +448,45 @@ test('desktop watches show the route restriction and preserve the watch state an
   assert.doesNotMatch(render(), /desktop app|Update Deck|disabled/);
 });
 
-test('the newest brief counts project questions and shows machine waits without creating task links', async () => {
+test('the newest brief counts project questions, shows machine waits and names every wait once', async () => {
   const data = home();
-  const { Rich } = await load('../src/alfred/home/Home.tsx', {
+  const lane = { hostName: 'Studio' };
+  const kit = await load('../src/alfred/kit.tsx', { './useAlfred.tsx': { useAlfred: () => ({}) } }, React.createElement);
+  const { Brief } = await load('../src/alfred/home/Home.tsx', {
     react: React,
-    '../../phone/icons': { ChevronRight: () => null },
-    '../useAlfred.tsx': { useAlfred: () => ({}) },
-    './homeData.ts': { ago: () => 'now', useAlfredHome: () => ({ home: data }), useNeedActions: () => ({ done: new Set() }) },
+    '../../phone/icons': { Check: () => null, ChevronRight: () => null, X: () => null },
+    '../../assistantConversation.ts': { reviewAgain },
+    '../kit.tsx': kit,
+    '../useAlfred.tsx': { useAlfred: () => ({ lane }) },
+    './homeData.ts': { ago: () => 'now', useAlfredHome: () => ({ home: data }) },
   }, React.createElement);
   const message = { id: 'brief', card: { kind: 'brief' }, text: 'Old counts' };
-  const render = () => renderToStaticMarkup(React.createElement(Rich, { message, newest: true }));
+  const render = () => renderToStaticMarkup(React.createElement(Brief, { message }));
+  const rows = html => [...html.matchAll(/<(button|div)[^>]*al-work-row[^>]*>.*?<span>(.*?)<\/span>/g)].map(([, tag, title]) => [tag, title]);
   assert.match(render(), /Nothing needs you right now/);
+  assert.doesNotMatch(render(), /Old counts|al-work-row|Needs you|Finished|Running now/);
   data.activity = { needsYou: 1, text: '1 project question to answer. 1 task waiting for a Mac to wake.' };
-  const html = render();
-  assert.match(html, /One thing needs you/);
-  assert.ok(html.includes(data.activity.text));
-  assert.doesNotMatch(html, /Old counts|al-work-row|al-need-actions|Running now/);
-  data.jobs = [{ id: 'local', title: 'Local job', needsYou: true, status: 'Needs your answer' }];
-  assert.match(render(), /Two things need you.*Local job/);
+  assert.match(render(), /One thing needs you/);
+  assert.ok(render().includes(data.activity.text));
+
+  // A job that already has its own request in the list is counted and named once.
+  data.jobs = [{ id: 'local', thread: 't9', title: 'Local job', needsYou: true, status: 'Needs your answer' }];
+  assert.match(render(), /Two things need you/);
+  assert.deepEqual(rows(render()), [['button', 'Local job']]);
   data.jobs[0].listedInNeeds = true;
-  assert.match(render(), /One thing needs you.*Local job/);
-  data.jobs = [];
-  data.activity = { needsYou: 0, text: '1 task waiting for a Mac to wake.' };
+  assert.match(render(), /One thing needs you/);
+  assert.deepEqual(rows(render()), []);
+
+  // A thread opens. Alfred's own question, and a job with no thread yet, have nowhere to go.
+  data.needs = [approval(), question(), own, { ...approval('w1'), from: 'waiting', need: undefined, why: 'Open the thread to see what needs your attention.' }];
+  data.jobs = [{ id: 'new', thread: null, title: 'Not started', needsYou: true, status: 'Proposed' }, { id: 'busy', thread: 't3', title: 'Busy job', needsYou: false, status: 'Running' }];
+  assert.match(render(), /6 things need you/);
+  assert.deepEqual(rows(render()), [['button', 'Publish'], ['button', 'Which?'], ['div', 'Rename'], ['button', 'Pricing'], ['div', 'Not started']]);
+  assert.match(render(), /Rename.*What needs approval\?/);
+  assert.doesNotMatch(render(), /Approve|Decline|<form|<textarea|Delegated tasks/);
+  lane.canAnswerWork = false;
+  assert.match(render(), /Rename.*Update Apex Deck on Studio to answer here/);
+
+  Object.assign(data, { needs: [], jobs: [], activity: { needsYou: 0, text: '1 task waiting for a Mac to wake.' } });
   assert.match(render(), /Nothing needs you right now.*Mac to wake/);
 });

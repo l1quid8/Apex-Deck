@@ -2,6 +2,7 @@ import { useHostConnection } from './useHostConnection';
 import { PendingMessages } from './alfred/PendingMessages';
 import { assistantIdentityKey } from './assistantIdentity.ts';
 import { AlfredProvider } from './alfred/useAlfred';
+import { Brief } from './alfred/home/Home';
 import { Pill } from './alfred/home/Pill';
 import AlfredToast from './alfred/parts/Toast';
 import { AlfredAvatarMenu, AlfredBrowserDialog, type AlfredAvatarActions } from './phone/AlfredAvatarMenu';
@@ -185,6 +186,8 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   const pendingReply=pendingReplies.find(e=>e.state==='processing')??pendingReplies[0];
   const replyWorking = pendingReply?.state === 'processing' && !personal?.offline;
   const homeEnabled = !!(assistant && personal?.home && alfredBackend);
+  // Drawn from how things stand now. Older briefs keep the words they were sent with.
+  const newestBrief = homeEnabled ? assistant?.messages?.filter(message => message.card?.kind === 'brief').at(-1)?.id : undefined;
   const [stream, setStream] = useState<{ backend: Backend; owner: string; event: string; text: string } | null>(null);
   useEffect(() => {
     setStream(null);
@@ -955,7 +958,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       {history.shown.map(({ workspaceId, project, message, ...entry }, entryIndex) => {
         const item = 'personal' in entry ? entry.personal as AssistantConversationMessage : null;
         if (item) {
-          const personalBubble = `${phone ? "ph-msg " : ""}assistant-chat-message ${message.role} apex-agent-personal`;
+          const personalBubble = `${phone ? "ph-msg " : ""}assistant-chat-message ${message.role} apex-agent-personal${item.id === newestBrief ? ' al-wide' : ''}`;
           const personalBody = <>
             <small className={`apex-agent-message-meta${phoneTab && lanes.length <= 1 && !item.legacy ? ' alfred-dot-redundant-author' : ''}`}>
               {embedded && item.role !== 'human' && assistantAvatar}
@@ -966,6 +969,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
             {item.role === 'human' ? <><p>{message.text}</p>{phone && phoneAssistantBackend && <PhonePictures paths={attachedImages(message.text)} read={phoneAssistantBackend.readAttachment} blocked={personal!.offline ? `${personal!.hostName} is offline.` : null} />}</>
               : item.kind === 'chat' && item.role === 'assistant' && !item.outside && !item.card
               ? <div className={`apex-agent-message-body${phone ? " ph-md" : ""}`}><Markdown text={message.text} onOpen={openMessageLink} /></div>
+              : item.id === newestBrief ? <Brief message={item} />
               : <p style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{message.text}</p>}
           </>;
           const personalActions = (item.role === 'human' || item.role === 'assistant') ? <ApexAgentMessageActions work={messageWork(item, currentMenu)} compact={phone} mine={item.role === 'human'} text={item.text} at={item.at} stateKey={messageStateKey(assistant!.hostId, PERSONAL, item.id)} onRetry={item.role === 'assistant' && sendPersonal ? () => sendPersonal(retryMessageText(item.text)) : undefined} onRevert={item.role === 'human' ? () => restoreMessage(PERSONAL, item.text) : undefined} reactions={item.reactions} disabled={busy || !!personal?.offline} onReply={!attachmentLane || attachmentLane === PERSONAL ? () => {
