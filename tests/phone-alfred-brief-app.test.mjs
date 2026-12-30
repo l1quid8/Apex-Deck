@@ -39,16 +39,20 @@ const machine = {
   },
 };
 
-const commands = (host) => ({
-  personal_list: () => [host.assistant],
-  personal_get: () => host.assistant,
-  personal_home: () => host.home,
-  personal_admin_undo: ({ assistantId, receiptId }) => {
-    host.calls.push(['undo', assistantId, receiptId]);
-    Object.assign(host.home.actions.find((item) => item.undo === receiptId), { undo: null, undone: true });
-    return { id: receiptId };
-  },
-});
+const commands = (host) => {
+  // What is going on now arrives only once the test calls host.wake(), however fast the computer running it is.
+  const awake = new Promise((resolve) => { host.wake = resolve; });
+  return {
+    personal_list: () => [host.assistant],
+    personal_get: () => host.assistant,
+    personal_home: () => awake.then(() => host.home),
+    personal_admin_undo: ({ assistantId, receiptId }) => {
+      host.calls.push(['undo', assistantId, receiptId]);
+      Object.assign(host.home.actions.find((item) => item.undo === receiptId), { undo: null, undone: true });
+      return { id: receiptId };
+    },
+  };
+};
 
 const alfred = String.raw`
     const text=selector=>run('document.querySelector('+JSON.stringify(selector)+')?.innerText.replace(/\\s+/g," ").trim()??null');
@@ -59,6 +63,9 @@ const alfred = String.raw`
 test('phone: the newest brief names each thread, and a tap opens it', { timeout: 150000 }, async () => {
   await withPhoneApp('phone-alfred-brief', machine, commands, alfred + String.raw`
     await until('!!document.querySelector(".al-brief")','the brief');
+    assert.equal(await text('.al-brief'),'Three things need you: Claude needs your OK. 5 finished. 1 running.','until the machine answers, it keeps the words it was sent with');
+    await run('window.host.wake()');
+    await until('!!document.querySelector(".al-brief h3")','the threads to load');
     assert.match(await text('.al-brief h3'),/Three things need you\.$/);
     await sleep(800); // It brings itself into view for the first 600 ms, and never again.
     const view=await run('(()=>{const box=s=>document.querySelector(s).getBoundingClientRect();return {header:box(".alfred-dot-header").bottom,top:box(".al-brief h3").top,bottom:box(".al-brief h3").bottom,screen:innerHeight};})()');
@@ -96,6 +103,7 @@ test('phone: Recent actions in Settings undoes what Alfred did', { timeout: 1500
     await press('.alfred-avatar-menu','Settings');
     await until('document.querySelector(".al-screen h1")?.textContent==="Settings"','Settings');
     await press('.al-screen','Recent actions');
+    await run('window.host.wake()');
     await until('document.querySelector(".al-screen h1").textContent==="Recent actions"&&document.querySelector(".al-screen").innerText.includes("Old launch plan")','the list');
     const row=words=>'[...document.querySelectorAll(".al-screen .al-row")].find(r=>r.innerText.includes('+JSON.stringify(words)+'))';
     assert.match(await run(row('Approved a request')+'.innerText'),/Already ran/);
