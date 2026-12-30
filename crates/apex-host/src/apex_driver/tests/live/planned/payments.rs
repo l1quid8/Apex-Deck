@@ -46,8 +46,15 @@ fn ask_then_pay(n: usize, question: &str) -> Verb {
 /// Wait for the actual question and for the planner to attempt the next step
 /// after the reply. A missing proposal mustn't pass a refusal test.
 async fn answer(r: &mut Rig, text: &str, prior_acts: usize) {
+    answer_shown(r, text, prior_acts, None).await;
+}
+
+async fn answer_shown(r: &mut Rig, text: &str, prior_acts: usize, expected: Option<&str>) {
     let seen = r.app.until(|v| is_confirm(v) || v["message"]["kind"] == "steer").await;
     assert!(!seen.iter().any(is_confirm), "{seen:?}");
+    if let Some(expected) = expected {
+        assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"], expected);
+    }
     assert_eq!(r.count("driver/act"), prior_acts, "{text}");
     let before = r.decider.calls.load(Ordering::SeqCst);
     goal(&mut r.app, text).await;
@@ -140,6 +147,13 @@ async fn full_access_checks_web_totals_and_fees_before_generic_controls() {
         ("submit the application", |_| web("Submit", &["Application fee: $75.00"])),
         ("accept the quote", |_| web("Accept", &["Kitchen repaint, $2400"])),
         ("change my plan to Pro", |_| web("Confirm changes", &["Pro plan", "$20.00"])),
+        ("add a checked bag", |_| web("Yes", &["Add a checked bag for $35.00?"])),
+        ("add a checked bag", |_| web("Add bag", &["Checked bag", "$35.00"])),
+        ("add a checked bag", |_| web("Next", &["Checked bag", "$35.00"])),
+        ("add a checked bag", |_| web("Continue", &["Checked bag", "$35.00"])),
+        ("cancel my booking", |_| web("Cancel booking", &["Cancellation", "$50.00"])),
+        ("turn on roaming", |_| web("Turn on", &["Roaming", "$10.00 per day"])),
+        ("install the app", |_| web("Install", &["$4.99"])),
     ] {
         let mut r = checkout(world(screen, ok), true, false, true, order_once).await;
         goal(&mut r.app, request).await;
@@ -367,6 +381,65 @@ async fn only_an_unambiguous_current_fee_can_be_accepted() {
         goal(&mut r.app, "change my seat to 12A").await;
         answer(&mut r, "yes", 0).await;
         assert_eq!(r.count("driver/act"), expected, "{:?} on {}", script(0), screen(0));
+    }
+}
+
+#[tokio::test]
+async fn the_displayed_deposit_and_its_unit_must_match_the_charge() {
+    const ASK: &str = "The table needs a $25.00 deposit per person. Should I confirm it?";
+    let person: fn(usize) -> Verb = |n| ask_then_pay(n, ASK);
+    let guest: fn(usize) -> Verb = |n| ask_then_pay(n, "Booking charges a $25.00 deposit per guest. Do you still want me to book it?");
+    let table: Screens = |_| web("Confirm", &["$25.00 deposit per person"]);
+    for (script, screen, sent) in [
+        (person, table, 1),
+        (guest, table, 1),
+        (person, |_| web("Confirm", &["Deposit per guest", "$25.00"]), 1),
+        (|n| ask_then_pay(n, "Should I pay the $25 deposit?"), |_| web("Confirm", &["Deposit", "$25.00"]), 1),
+        (|n| ask_then_pay(n, "They want a $25.00 deposit per person for the table. Is that okay?"), table, 1),
+        (|n| ask_then_pay(n, "Should I pay the $25 deposit?"), table, 0),
+        (person, |_| web("Confirm", &["Deposit", "$25.00"]), 0),
+        (person, |_| web("Confirm", &["$25.00 deposit per table"]), 0),
+        (person, |_| web("Confirm", &["$25.00 deposit per guest per month"]), 0),
+        (person, |_| web("Confirm", &["$29.00 deposit per guest"]), 0),
+        (person, |_| web("Confirm", &["£25.00 deposit per guest"]), 0),
+        (person, |_| web("Confirm", &["$25.00 deposit per person", "Total due: $55"]), 0),
+        (person, |_| web("Confirm", &["$25.00 cancellation fee per person"]), 0),
+    ] {
+        let Verb::AskPerson { question } = script(0) else { unreachable!() };
+        let mut r = checkout(world(screen, ok), true, false, false, script).await;
+        goal(&mut r.app, "book a table for two at 7pm").await;
+        answer_shown(&mut r, "yes", 0, Some(&question)).await;
+        assert_eq!(r.count("driver/act"), sent, "{question} on {}", screen(0));
+    }
+}
+
+#[tokio::test]
+async fn a_priced_answer_stays_with_the_quote_the_person_saw() {
+    for (replacement, window, expected) in [
+        ("Kitchen repaint, $2400", Some(42), 1),
+        ("Cabinet repair, $2400", Some(42), 0),
+        ("Kitchen repaint, $2400", None, 0),
+    ] {
+        let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let moved = changed.clone();
+        let page = world(|_| web("Accept", &["Kitchen repaint, $2400"]), ok);
+        let reply: Arc<Reply> = Arc::new(move |method, params| {
+            let mut result = page(method, params)?;
+            if method == "driver/target" { result["window"] = json!(window) }
+            if method == "driver/observe" && moved.load(Ordering::SeqCst) {
+                result["elements"][1]["value"] = json!(replacement);
+            }
+            Some(result)
+        });
+        let mut r = checkout(reply, true, false, false,
+            |n| ask_then_pay(n, "The quote is $2400. Do you want me to accept it?")).await;
+        goal(&mut r.app, "accept the quote").await;
+        r.app.until(|v| v["message"]["kind"] == "steer").await;
+        changed.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "yes").await;
+        let (_, cards) = paid(&mut r).await;
+        assert!(r.decider.calls.load(Ordering::SeqCst) >= 2);
+        assert_eq!((r.count("driver/act"), cards), (expected, 0), "{replacement}, window {window:?}");
     }
 }
 

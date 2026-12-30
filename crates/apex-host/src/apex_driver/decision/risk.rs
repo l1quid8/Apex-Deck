@@ -469,7 +469,16 @@ fn charge_context(obs: &Observation) -> bool {
             if text.is_empty() { continue }
             let words = consent::plain(text);
             let has = |terms: &[&str]| words.iter().any(|w| terms.contains(&w.as_str()));
-            if payment::interval(text).is_some() { return true }
+            match payment::rate_unit(text) {
+                Ok(Some(_)) => return true,
+                Err(()) if price(text) => return true,
+                _ => {}
+            }
+            // A prompt offering the action for a price can be the only
+            // indication that an otherwise ordinary Yes will incur a charge.
+            if text.trim_end().ends_with('?') && text.to_lowercase().split_once(" for ").is_some_and(|(_, cost)| price(cost)) {
+                return true;
+            }
             service |= has(&["plan", "seats", "seat", "booking", "reservation", "fare", "cancellation"]);
             charge |= has(&["membership", "trial", "billing", "total", "fee", "fees", "deposit", "fare",
                 "surcharge", "charge", "charges", "cost", "subscription"]);
@@ -480,15 +489,33 @@ fn charge_context(obs: &Observation) -> bool {
 }
 
 fn changes_service(label: &str) -> bool {
-    label_words(label).first().is_some_and(|w| matches!(w.as_str(),
-        "save" | "update" | "change" | "add" | "activate" | "switch" | "install" | "start" | "extend" | "request"))
+    let words = label_words(label);
+    words.first().is_some_and(|w| matches!(w.as_str(),
+        "save" | "update" | "change" | "add" | "activate" | "switch" | "install" | "start" | "extend" | "request" | "enable" | "enter")
+        || w == "cancel" && words.len() > 1
+        || w == "turn" && words.get(1).is_some_and(|v| v == "on"))
+}
+
+/// A priced option may be split into two accessibility rows. Require a
+/// match to the requested change before treating its Next or Done as paid.
+fn priced_change(rules: &[Rules], obs: &Observation) -> bool {
+    rules.iter().any(|r| !r.affirmative_answer && !r.question
+        && r.asks.tells(&["add", "change", "switch", "enable", "install", "activate"])
+        && !r.says(&["cart", "basket"]) && priced(obs) && obs.elements.windows(2).any(|pair| {
+            let [item, cost] = pair else { return false };
+            if !matches!(item.role.as_str(), "AXStaticText" | "AXHeading") || cost.role != "AXStaticText" { return false }
+            let words = label_words(payment::contents(item).0);
+            !words.is_empty() && r.spoken.windows(words.len()).any(|part| part == words)
+                && payment::quoted_amount(payment::contents(cost).0)
+        }))
 }
 
 /// A generic confirmation of a separate quote can commit to that price.
 /// Joining or submitting, by itself, gives no evidence of a charge.
 fn commits_price(label: &str) -> bool {
     label_words(label).iter().any(|w| matches!(w.as_str(),
-        "confirm" | "approve" | "accept" | "register" | "enroll" | "extend" | "request" | "renew" | "schedule"))
+        "confirm" | "approve" | "accept" | "register" | "enroll" | "extend" | "request" | "renew" | "schedule"
+        | "activate" | "install" | "get" | "print"))
 }
 
 fn fares(text: &str) -> bool {
@@ -825,8 +852,10 @@ impl Rules {
         rules
     }
 
+    pub(super) fn agreed_price(&self) -> bool { self.affirmative_answer && self.offered_fee }
+
     pub(super) fn accepted_price(&self) -> bool {
-        self.affirmative_answer && self.offered_fee && requests_payment(self)
+        self.agreed_price() && requests_payment(self)
             && self.spoken.iter().all(|w| matches!(w.as_str(), "yes" | "yeah" | "yep" | "ok" | "okay" | "sure"
                 | "please" | "do" | "it" | "go" | "ahead" | "place" | "submit" | "the" | "this" | "order" | "now"))
     }
@@ -968,7 +997,8 @@ fn press(rules: &[Rules], e: &Element, scene: &Scene<'_>, id: &str) -> Verdict {
     let granted = matches!(&grant, Word::Asked(..));
     let wire = name.sends() && paying(rules) && (!granted || till(scene.obs, scene.full_access) || priced(scene.obs));
     let checkout = scene.full_access && checkout_navigation(&e.label) && paying(rules);
-    let pays = trip || wire || checkout || may_pay(&Verb::Click { target: String::new() }, Some(e), scene.obs, scene.full_access);
+    let pays = trip || wire || checkout || may_pay(&Verb::Click { target: String::new() }, Some(e), scene.obs, scene.full_access)
+        || scene.full_access && role == "AXButton" && !name.declines && (name.soft || changes_service(&e.label)) && priced_change(rules, scene.obs);
     // Whatever may cost money is never only a look.
     if !pays && (looks(rules, e, scene) || starts) { return Risk::Routine.into() }
     if rules.iter().any(|r| r.no_change) && !matches!(grant, Word::Asked(..)) { return Risk::Never(NO_CHANGE).into() }
@@ -1202,7 +1232,7 @@ pub(super) fn payment_refusal(rules: &[Rules], done: &[Done], label: Option<&str
             || transfer_form(obs) || wires(obs) { return Some(NOT_PAY) }
     }
     if !terms.matches(label_text, obs) || !rules[at..].iter().all(|r| r.payment_offer.as_ref()
-        .is_none_or(|offer| offer.refers_to(&rules[at].spoken) && offer.offer_matches(label_text, obs, r.offered_fee && fee))) {
+        .is_none_or(|offer| offer.refers_to(&rules[at].spoken, obs) && offer.offer_matches(label_text, obs, r.offered_fee && fee))) {
         return Some("the payment details do not match the person's request or could not be verified. Ask for the missing details");
     }
     // An order can end in a generic Pay button. A distinct act such as Sell
@@ -1269,7 +1299,10 @@ fn key(rules: &[Rules], keys: &str, scene: &Scene<'_>) -> Verdict {
         if let Word::Forbidden(why) = named { return Risk::Never(why).into() }
         if keys == "return" && *caret == Caret::Lookup { return Risk::Routine.into() }
         if let Word::Held = named { return Risk::Never(HOLD).into() }
-        if till(scene.obs, scene.full_access) || wires(scene.obs) || paying(rules) && (priced(scene.obs) || !matches!(named, Word::Asked(..)) && matches!(caret, Caret::Text(_))) { return if paying(rules) { pay() } else { Risk::Never(NOT_PAY).into() } }
+        if till(scene.obs, scene.full_access) || wires(scene.obs) || scene.full_access && priced_change(rules, scene.obs)
+            || paying(rules) && (priced(scene.obs) || !matches!(named, Word::Asked(..)) && matches!(caret, Caret::Text(_))) {
+            return if paying(rules) { pay() } else { Risk::Never(NOT_PAY).into() }
+        }
         if let Word::Asked(since, (times, who, text)) = named {
             if scene.elsewhere(&who) { return Risk::Never(ELSEWHERE).into() }
             // Their words went into the box Return is pressed in, and nothing else waits in the message box.
@@ -2094,6 +2127,12 @@ mod tests {
             &["$45 deposit per person"], &["$45 per month"], &["$45", "To: Eve"]] {
             assert!(!allowed(fee, lines), "{lines:?}");
         }
+        let quote = [Rules::read("accept the quote", &[]),
+            Rules::answer("yes", &[], "Just checking: you're okay with committing to $2400 for the repaint?")];
+        assert!(quote[1].offered_fee);
+        let quote_for = |line| look_at("Estimate", vec![el("AXStaticText", line, None)]);
+        assert!(payment_refusal(&quote, &[], Some("Accept"), &quote_for("Kitchen repaint, $2400")).is_none());
+        assert!(payment_refusal(&quote, &[], Some("Accept"), &quote_for("Cabinet repair, $2400")).is_some());
         let monthly = "The plan costs $45 per month. Should I confirm it?";
         assert!(allowed(monthly, &["$45 monthly"]));
         assert!(!allowed(monthly, &["$45 per week"]));

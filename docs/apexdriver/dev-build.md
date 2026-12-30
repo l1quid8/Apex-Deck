@@ -54,7 +54,7 @@ The backend checks the saved agent and its qualified model again before acting. 
 
 Opening checkout does not authorize a purchase. An explicit payment request covers one final submission. The driver checks the recipient, amount and spending limit you specified against the current control and payment fields, including corrections you gave during the task. If the details are unclear or conflict, it can ask for clarification. Choices such as size and payment method leave the original spending limit in effect.
 
-If a requested change carries an unexpected fee, the driver can ask about the exact cost in conversation. A changed price requires clarification. Opening checkout or applying a coupon leaves the final submission available.
+If a requested change carries an unexpected fee, the driver can ask about the exact cost in conversation. A yes applies to that price on the same screen. A $25 deposit per guest and a $25 total deposit require different agreements. If the window, quoted service or price changes, the driver needs clarification. Opening checkout or applying a coupon leaves the final submission available.
 
 **Buy Now** can charge immediately. If it opens a separate order review, a new yes can authorize the final order button only when the question identifies an unpaid order and quotes the exact price. The screen and amount must still match. The driver cannot verify settlement with the merchant, so check the first purchase before saying yes. An uncertain delivery stays paused.
 

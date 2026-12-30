@@ -52,14 +52,29 @@ fn unsafe_to_show(text: &str) -> bool {
     || (has(&["run", "execute", "paste"]) && has(&["command", "commands", "terminal", "shell", "script"]))
 }
 
-/// Measurements, colors and coordinates never reach the shelf: the app drops a sentence that holds one, and the person
-/// would see nothing. This only has to catch at least what the app catches.
+/// Keep measurements, colors and coordinates out of questions. Match the whole
+/// angle unit so the start of a word like "deposit" cannot hide a price.
 fn measures(text: &str) -> bool {
-  let tight: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
-  tight.iter().any(|c| matches!(c, '%' | '#' | '×')) || tight.windows(3).any(|w| {
-    let (digit, after): (bool, String) = (w[0].is_ascii_digit(), w[1..].iter().collect::<String>().to_lowercase());
-    digit && (matches!(after.as_str(), "px" | "pt" | "de") || matches!(w[1], ',' | 'x') && w[2].is_ascii_digit())
-  }) || tight.windows(2).any(|w| matches!(w[0], 'x' | 'y' | 'X' | 'Y') && (w[1] == '=' || w[1].is_ascii_digit()))
+  // A thousands separator in a price isn't a coordinate pair. The original
+  // amount, including punctuation, is still shown and checked on the reply.
+  let mut tight = String::new();
+  for token in text.split_whitespace() {
+    let grouped = token.strip_prefix(['$', '€', '£', '¥', '₹']).is_some_and(|s| {
+      let integer = s.trim_end_matches([',', '?', '!']).split('.').next().unwrap_or("");
+      let mut parts = integer.split(',');
+      let first = parts.next().unwrap_or("");
+      let digits = |s: &str| s.bytes().all(|c| c.is_ascii_digit());
+      integer.contains(',') && (1..=3).contains(&first.len()) && digits(first) && parts.all(|p| p.len() == 3 && digits(p))
+    });
+    tight.extend(token.chars().filter(|c| !grouped || *c != ','));
+  }
+  tight.make_ascii_lowercase();
+  let bytes = tight.as_bytes();
+  tight.contains(['%', '#', '×'])
+    || bytes.windows(4).any(|w| w[0].is_ascii_digit() && &w[1..] == b"deg")
+    || bytes.windows(3).any(|w| w[0].is_ascii_digit() && (matches!(&w[1..], b"px" | b"pt")
+      || matches!(w[1], b',' | b'x') && w[2].is_ascii_digit()))
+    || bytes.windows(2).any(|w| matches!(w[0], b'x' | b'y') && (w[1] == b'=' || w[1].is_ascii_digit()))
 }
 
 /// The planner's question, safe to show as ApexDriver's own.
@@ -146,6 +161,16 @@ mod tests {
     assert_eq!(question("Pick a folder."), "Pick a folder.");
     assert_eq!(question("Should I use the VS Code window?"), "Should I use the VS Code window?");
     assert_eq!(question("\n\" \""), GENERIC);
+  }
+
+  #[test]
+  fn prices_before_words_starting_with_de_are_not_angle_measurements() {
+    for text in ["The table needs a $25.00 deposit per person. Should I confirm it?", "Should I pay the $1,212.00 difference?"] {
+      assert_eq!(question(text), text);
+    }
+    for text in ["Rotate by 15 deg?", "Rotate 90DEG?", "Move 20 px?", "Go to 10,20?", "Go to 10,200?", "Pay $1,200 at 40,80?"] {
+      assert_eq!(question(text), GENERIC);
+    }
   }
 
   #[test]

@@ -77,14 +77,14 @@ pub(in super::super) enum Stage {
     Active,
 }
 
-/// An initial purchase control can lead to a separate order review. It
-/// spends the request immediately. Only a new, priced answer on that exact
-/// review screen may authorize its distinct final button.
-#[derive(Clone, Debug)]
-struct OrderReview {
-    pid: Option<u32>,
-    window: Option<u32>,
-    offered: Option<(usize, u64)>,
+/// A yes to a quoted price belongs to the screen the question described.
+/// The same amount can appear on an entirely different order or service.
+#[derive(Clone, Copy, Debug)]
+struct QuestionScreen {
+    target: (u32, u32),
+    reply: usize,
+    screen: u64,
+    final_order: bool,
 }
 
 /// The planned side of one goal. Kept in `Core` across Continue; only a new goal replaces it.
@@ -106,7 +106,9 @@ pub(in super::super) struct Plan {
     sent_acts: Vec<(String, u64)>,
     /// Those that went because the person asked for what they do. Each was asked for so many times and no more.
     done: Vec<Done>,
-    order_review: Option<OrderReview>,
+    /// After Buy Now, only a distinct final order in the same window is eligible.
+    order_review: Option<(u32, u32)>,
+    question_screen: Option<QuestionScreen>,
     /// Where the keyboard is, from the last act the helper confirmed.
     caret: Caret,
     /// Something in this task was done and confirmed.
@@ -196,6 +198,7 @@ impl Plan {
         self.caret = Caret::Unknown;
         if let Some((sent, line)) = self.pending.take() {
             self.order_review = None;
+            self.question_screen = None;
             self.sent_acts.push((sent.id.clone(), sent.screen));
             self.done.extend(sent.asked.clone());
             self.unproven.push(sent);
@@ -657,11 +660,11 @@ fn ask_person(run: &Run, gen: u64, text: &str, screen: u64) -> Option<()> {
     {
         let mut core = run.core.lock().unwrap();
         if core.planning_generation != gen { return None }
-        let (pid, window, reply) = (core.target_pid, core.target_window, core.plan.told.len() + 1);
-        if let Some(order) = &mut core.plan.order_review {
-            order.offered = (order.pid == pid && order.window == window && risk::offers_final_order(&text))
-                .then_some((reply, screen));
-        }
+        let reply = core.plan.told.len() + 1;
+        core.plan.question_screen = core.target_pid.zip(core.target_window).map(|target| {
+            let final_order = core.plan.order_review == Some(target) && risk::offers_final_order(&text);
+            QuestionScreen { target, reply, screen, final_order }
+        });
     }
     wait_for_words(run, gen, "question", &text)
 }
@@ -1293,20 +1296,24 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
                 && step.target.as_ref().is_some_and(|e| e.role == "AXButton");
             order_entry = direct && label.is_some_and(|s| s.eq_ignore_ascii_case("buy now"))
                 && !observation.elements.iter().any(|e| risk::final_order(&e.label));
-            let reviewed = direct && label.is_some_and(risk::final_order)
+            let spent = done.iter().filter(|d| d.key == "pay").map(|d| d.at).max();
+            let offer = said.rules.iter().rposition(Rules::agreed_price).filter(|i| spent.is_none_or(|at| *i > at));
+            let current = offer.and_then(|reply| {
+                let core = run.core.lock().unwrap();
+                core.plan.question_screen.filter(|q| Some(q.target) == core.target_pid.zip(window)
+                    && q.reply == reply && q.screen == screen)
+            });
+            let reviewed = current.is_some_and(|q| q.final_order) && direct && label.is_some_and(risk::final_order)
                 && said.rules.last().is_some_and(Rules::accepted_price)
                 && risk::order_review_screen(&observation)
-                && done.last().is_some_and(|d| d.key == "pay")
-                && {
-                    let core = run.core.lock().unwrap();
-                    core.plan.order_review.as_ref().is_some_and(|order| order.pid == core.target_pid
-                        && order.window == window && order.offered == Some((core.plan.told.len(), screen)))
-                };
+                && done.last().is_some_and(|d| d.key == "pay");
             // The new instruction is for the final control only. Replay all
             // original terms and limits and leave the actual ledger intact.
             let history = if reviewed { &done[..done.len()-1] } else { &done };
             let refusal = |target| risk::payment_refusal(&said.rules, history, target, &observation);
-            if let Some(why) = refusal(label).or_else(|| holder.and_then(|s| refusal(Some(s)))) {
+            if offer.is_some() && current.is_none() {
+                verdict = Verdict::from(Risk::Never("the screen changed after the price was quoted. Ask about the current charge again"));
+            } else if let Some(why) = refusal(label).or_else(|| holder.and_then(|s| refusal(Some(s)))) {
                 verdict = Verdict::from(Risk::Never(why));
             } else {
                 let navigating = label.is_some_and(risk::checkout_navigation) && holder.is_none_or(risk::checkout_navigation);
@@ -1408,7 +1415,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             if core.planning_generation != gen { return None }
             core.settle_sent(scroll, confirmed, delivered);
             if order_entry && receipt.effects == 1 && matches!(receipt.status, ReceiptStatus::Verified | ReceiptStatus::NotChecked) {
-                core.plan.order_review = Some(OrderReview { pid: core.target_pid, window, offered: None });
+                core.plan.order_review = core.target_pid.zip(window);
             }
             if delivered || confirmed { acted = true }
             if delivered && !scroll {

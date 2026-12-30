@@ -13,7 +13,7 @@ fn el(id: &str, role: &str, label: &str, at: i64) -> serde_json::Value {
 fn world(screens: Screens, receipt: fn(usize) -> (&'static str, u32, &'static str)) -> Arc<Reply> {
     let acts = AtomicUsize::new(0);
     Arc::new(move |m, p| match m {
-        "driver/target" => Some(json!({"app":"Safari","window_title":"Page","bound":true,"bundle_id":"com.apple.Safari","pid":7,
+        "driver/target" => Some(json!({"app":"Safari","window_title":"Page","bound":true,"bundle_id":"com.apple.Safari","pid":7,"window":42,
             "preserved":p["preserve_window"]==true})),
         "driver/observe" => {
             let mut o = observation(p["view"].as_u64().unwrap());

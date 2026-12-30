@@ -39,28 +39,40 @@ fn currency(token: &str) -> Option<&'static str> {
 
 /// A price on its own or after a separator, not an amount in prose.
 pub(super) fn quoted_amount(text: &str) -> bool {
-    let value = text.rsplit_once([':', ',']).map_or(text, |(_, v)| v.trim());
+    let value = text.split_once([':', ',']).map_or(text, |(_, v)| v.trim());
     numeric_value(text, false) || numeric_value(value, false)
 }
 
-/// A quoted recurring rate must remain on the same billing interval.
-pub(super) fn interval(text: &str) -> Option<&'static str> {
-    let words = consent::plain(text);
-    let mut per = false;
-    for w in &words {
-        match w.as_str() {
-            "monthly" | "mo" => return Some("month"),
-            "annually" | "yearly" | "yr" => return Some("year"),
-            "weekly" => return Some("week"),
-            "daily" => return Some("day"),
-            "month" if per => return Some("month"),
-            "year" if per => return Some("year"),
-            "week" if per => return Some("week"),
-            "day" if per => return Some("day"),
-            _ => per = matches!(w.as_str(), "a" | "per" | "each"),
+/// A single price may be a total or a rate. A guest and a person are
+/// equivalent, but a per-guest monthly rate has two independent units.
+pub(super) fn rate_unit(text: &str) -> Result<Option<&'static str>, ()> {
+    // Slash notation belongs to a price ("$25/month"), not dates or paths.
+    let words = if text.contains('/') && super::price(text) {
+        consent::plain(&text.replace('/', " per "))
+    } else { consent::plain(text) };
+    let mut unit = None;
+    let mut previous = "";
+    for word in &words {
+        let per = matches!(previous, "a" | "per" | "each");
+        let found = match word.as_str() {
+            "monthly" | "mo" => Some("month"),
+            "annually" | "yearly" | "yr" => Some("year"),
+            "weekly" => Some("week"),
+            "daily" => Some("day"),
+            "month" if per => Some("month"),
+            "year" if per => Some("year"),
+            "week" if per => Some("week"),
+            "day" if per => Some("day"),
+            "person" | "guest" if per => Some("person"),
+            _ if previous == "per" => return Err(()),
+            _ => None,
+        };
+        if let Some(next) = found {
+            if unit.replace(next).is_some_and(|seen| seen != next) { return Err(()) }
         }
+        previous = word;
     }
-    None
+    Ok(unit)
 }
 
 fn numeric_value(text: &str, bare: bool) -> bool {
@@ -74,7 +86,7 @@ fn units(text: &str) -> impl Iterator<Item = &'static str> + '_ {
         .filter_map(|w| currency(&w.to_lowercase()))
 }
 
-fn contents(e: &Element) -> (&str, &str) {
+pub(super) fn contents(e: &Element) -> (&str, &str) {
     let value = e.value.as_deref().unwrap_or("").trim();
     if e.label.trim().is_empty() { (value, "") } else { (e.label.trim(), value) }
 }
@@ -167,9 +179,12 @@ pub(super) struct Terms {
     amendment: bool,
     ancillary: bool,
     metadata: bool,
-    interval: Option<&'static str>,
+    rate: Option<&'static str>,
+    deposit: bool,
     /// Objects named only in the question must belong to the person's task.
     referred: Vec<String>,
+    /// A price can be followed by the work it covers ("$200 for the repair").
+    subject: Vec<String>,
     unclear: bool,
 }
 
@@ -268,7 +283,7 @@ impl Terms {
         let amendment = !recipient.is_empty() || capped || value.is_some() && (correction || amount_only);
         let transfer = !recipient.is_empty() || transfer.is_some_and(|i| words[i] != "pay");
         Self { exact: value.filter(|_| !capped), limit: value.filter(|_| capped).map(|v| (v, strict)), recipient, transfer, unclear, amendment,
-            interval: interval(text), ..Default::default() }
+            ..Default::default() }
     }
 
     pub(super) fn answer(&mut self, text: &str, question: &str) {
@@ -334,7 +349,12 @@ impl Terms {
         let priced = all.iter().any(|w| matches!(w.as_str(), "charge" | "charges" | "cost" | "costs" | "fee" | "fare" | "deposit"
             | "bill" | "quote" | "total" | "price" | "month" | "monthly" | "year" | "annually" | "committing" | "ready"));
         if !(priced || super::price(last)) { return None }
-        let mut terms = Self::read(last);
+        // Only a payment instruction can introduce a payee. Running the
+        // correction parser on a service question could turn "Just checking
+        // ... for the repair?" into a transfer to someone named Repair.
+        let mut terms = if asks_payment || words.iter().any(|w| transfer_verb(w)) {
+            Self::read(last)
+        } else { Self::default() };
         if !asks_payment {
             // A generic continuation must refer back to the price, not name
             // a different action or object ("continue looking", "confirm address").
@@ -347,7 +367,16 @@ impl Terms {
                     | "with" | "pay" | "go" | "ahead" | "committing" | "anyway" | "still" | "please");
             terms.referred = words[i+1..].iter().filter(|w| !describes(w)).cloned().collect();
         }
-        terms.interval = interval(question);
+        terms.rate = rate_unit(question).ok()?;
+        terms.deposit = all.iter().any(|w| w == "deposit");
+        for (sentence, _) in &parts {
+            let lower = sentence.to_lowercase();
+            if let Some((before, after)) = lower.split_once(" for ") {
+                if super::price(before) {
+                    terms.subject = consent::plain(after).into_iter().skip_while(|w| w == "the").collect();
+                }
+            }
+        }
         if terms.transfer {
             // A named recipient is always a constraint, including in a question.
             return Some(terms);
@@ -357,8 +386,19 @@ impl Terms {
         Some(terms)
     }
 
-    pub(super) fn refers_to(&self, request: &[String]) -> bool {
-        self.referred.iter().all(|w| request.contains(w))
+    pub(super) fn refers_to(&self, request: &[String], obs: &Observation) -> bool {
+        // Accepting a quote can name the work for the first time in the
+        // question. The description must belong to that exact price row.
+        // Matching words elsewhere in the window cannot substitute for it.
+        let quoted = !self.subject.is_empty() && request.iter().any(|w| matches!(w.as_str(), "quote" | "estimate"));
+        if quoted {
+            let mut rows = obs.elements.iter().filter(|e| e.role == "AXStaticText")
+                .map(|e| contents(e).0).filter(|text| amount(text, false).ok().flatten() == self.exact);
+            let Some(row) = rows.next() else { return false };
+            let description = consent::plain(split_field(row).0);
+            if rows.next().is_some() || !description.ends_with(&self.subject) { return false }
+        }
+        self.referred.iter().all(|w| request.contains(w) || quoted && self.subject.contains(w))
     }
 
     pub(super) fn quoted_price(&self) -> bool {
@@ -376,7 +416,6 @@ impl Terms {
     pub(super) fn amend(&mut self, newer: &Self) {
         self.unclear |= newer.unclear;
         self.transfer |= newer.transfer;
-        self.interval = newer.interval.or(self.interval);
         if !newer.recipient.is_empty() { self.recipient.clone_from(&newer.recipient) }
         if let Some(mut amount) = newer.exact {
             if amount.currency.is_none() { amount.currency = self.exact.and_then(|v| v.currency) }
@@ -408,10 +447,15 @@ impl Terms {
                 names.push(who)
             }
         }
-        let mut rate = interval(label);
         let mut fees = None;
         let mut fees_agree = true;
         let mut record_unit = |code| unit.replace(code).is_none_or(|old| old == code);
+        let scope_matches = |text: &str| {
+            if text.is_empty() { return true }
+            let Ok(unit) = rate_unit(text) else { return false };
+            (unit.is_none() || unit == self.rate) && (self.deposit || !consent::plain(text).iter().any(|w| w == "deposit"))
+        };
+        if fee && needs_amount && !scope_matches(label) { return false }
         for (index, e) in obs.elements.iter().enumerate() {
             let (text, value) = contents(e);
             let (title, inline) = split_field(text);
@@ -436,10 +480,8 @@ impl Terms {
                 continue;
             }
             if !needs_amount { continue }
-            if fee && e.role == "AXStaticText" {
-                if let Some(unit) = interval(text) {
-                    if rate.replace(unit).is_some_and(|v| v != unit) { return false }
-                }
+            if fee && matches!(e.role.as_str(), "AXStaticText" | "AXHeading") && (!scope_matches(text) || !scope_matches(value)) {
+                return false;
             }
             if matches!(e.role.as_str(), "AXPopUpButton" | "AXComboBox") {
                 for option in [text, value] {
@@ -487,14 +529,24 @@ impl Terms {
                     matches!(w.as_str(), "savings" | "subtotal" | "saved" | "discount" | "tax" | "shipping" | "before"));
                 let previous = index.checked_sub(1).and_then(|n| obs.elements.get(n)).map(contents);
                 let standalone = numeric_value(text, false) && !previous.is_some_and(|(s, _)| component(s));
+                let description = if standalone {
+                    index.checked_sub(1).and_then(|n| obs.elements.get(n)).filter(|e| e.role == "AXStaticText")
+                        .map_or(text, |e| contents(e).0)
+                } else { text };
+                let is_deposit = consent::plain(description).iter().any(|w| w == "deposit");
+                let Ok(basis) = rate_unit(description) else { return false };
                 let candidate = !component(text) && (standalone || field.ends_with("fee") || field.ends_with("charge")
-                    || field.ends_with("cost") || text.contains(',') && quoted_amount(text) || interval(text).is_some());
+                    || field.ends_with("cost") || text.contains(',') && quoted_amount(text) || basis.is_some() || is_deposit
+                    || text.trim_end().ends_with('?') && text.to_lowercase().split_once(" for ").is_some_and(|(_, cost)| numeric_value(cost, false)));
                 if candidate {
+                    if self.rate != basis || self.deposit != is_deposit { return false }
                     fees_agree &= matches!(amount(text, false), Ok(Some(actual)) if reconcile(&mut fees, actual));
                 }
             }
         }
-        if fee && needs_amount && self.interval != rate { return false }
+        if fee && needs_amount && (self.deposit || self.rate.is_some()) {
+            if !fees_agree || fees.is_none_or(|v| !reconcile(&mut seen, v)) { return false }
+        }
         if seen.is_none() && fee && fees_agree { seen = fees }
         if let (Some(actual), Some(code)) = (&mut seen, unit) {
             if actual.currency.replace(code).is_some_and(|c| c != code) { return false }
