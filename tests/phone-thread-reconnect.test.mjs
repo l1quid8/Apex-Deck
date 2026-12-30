@@ -123,7 +123,7 @@ test('only the current queue on the receiving machine gets holds before active w
   const log = [];
   const queue = label => ({
     items: [{}], state: {old: 'working'}, activityGuard: () => () => true,
-    syncHostHolds: (ids, syncActivity) => { log.push([label, 'holds', ids]); syncActivity(); },
+    syncHostHolds: (holds, syncActivity) => { log.push([label, 'holds', Object.keys(holds)]); syncActivity(); },
     started: id => log.push([label, 'started', id]),
     syncIdle: ids => ids.forEach(id => log.push([label, 'idle', id])),
   });
@@ -143,7 +143,7 @@ test('only the current queue on the receiving machine gets holds before active w
 
 test('a pause change during reconnect refreshes the pending queue without losing the finished row', async () => {
   const holds = [];
-  const queue = {items: [{}], state: {}, activityGuard: () => () => true, syncHostHolds: ids => holds.push(ids)};
+  const queue = {items: [{}], state: {}, activityGuard: () => () => true, syncHostHolds: participants => holds.push(Object.keys(participants))};
   const a = machine('mac', new Map([[machineThreadKey('mac', 'shared'), queue]]));
   a.connect();
   a.hear('shared', {type: 'state_changed'});
@@ -285,6 +285,98 @@ for (const delivery of ['plain', 'host']) {
   });
 }
 
+for (const idle of ['participant', 'room', 'room during read']) {
+  test(`reconnect before turn_started waits for the accepted message (idle: ${idle})`, async () => {
+    const { queue, sent, receipt } = await queuedPair('host');
+    const first = queue.items[0];
+    const a = machine('mac', new Map([[machineThreadKey('mac', 'shared'), queue]]));
+    a.connect();
+    a.reads[0].resolve(state(['bot']));
+    await tick();
+    queue.idle('bot');
+    receipt.resolve('running');
+    await tick();
+    assert.ok(first.hostMessageId);
+    a.drop();
+    const snapshot = status => ({
+      ...state([]),
+      snapshot: { clientMessages: {
+        [first.hostMessageId]: { state: status, replySeqs: [] },
+        unrelated: { state: 'running', replySeqs: [] },
+      } },
+    });
+    a.connect();
+    if (idle === 'room during read') a.hear('shared', { type: 'idle', recovery_seq: 2 });
+    a.reads[1].resolve(snapshot('running'));
+    await tick();
+    assert.deepEqual(sent, ['one']);
+    if (idle === 'participant') {
+      queue.started('bot');
+      queue.idle('bot');
+    } else {
+      // The participant could have finished offline just before the host
+      // saved the terminal receipt. Room idle alone cannot release a post.
+      if (idle === 'room') a.hear('shared', { type: 'idle', recovery_seq: 2 });
+      assert.deepEqual(sent, ['one']);
+      assert.equal(a.reads.length, 3);
+      a.reads[2].resolve(snapshot('done'));
+    }
+    await tick();
+    assert.deepEqual(sent, ['one', 'two']);
+    a.dispose();
+  });
+}
+
+test('a room idle receipt check cannot release a different worker or a newer post', async () => {
+  const { queue, sent, receipt } = await queuedPair('host');
+  const first = queue.items[0];
+  const a = machine('mac', new Map([[machineThreadKey('mac', 'shared'), queue]]));
+  a.connect();
+  a.reads[0].resolve(state(['bot', 'other']));
+  await tick();
+  queue.idle('bot');
+  receipt.resolve('running');
+  await tick();
+  a.hear('shared', { type: 'idle' });
+  assert.equal(a.reads.length, 2);
+  queue.idle('bot');
+  await tick();
+  assert.deepEqual(sent, ['one', 'two']);
+  a.reads[1].resolve({ ...state([]), snapshot: { clientMessages: { [first.hostMessageId]: {state: 'done'} } } });
+  await tick();
+  assert.equal(queue.state.other, 'working');
+  assert.equal(queue.state.bot, 'working');
+  a.dispose();
+});
+
+for (const order of ['before', 'after', 'new pause']) {
+  test(`two snapshots of a transfer distinguish the pause ID (${order} receipt)`, async () => {
+    const { queue, sent, receipt } = await queuedPair('host');
+    const a = machine('mac', new Map([[machineThreadKey('mac', 'shared'), queue]]));
+    const b = machine('mac', new Map([[a.key, queue]]));
+    const paused = pauseId => state([], { bot: { pauseId, queue: [] } });
+    a.connect();
+    b.connect();
+    a.reads[0].resolve(paused('original'));
+    await tick();
+    assert.deepEqual(sent, ['one']);
+    if (order === 'after') {
+      receipt.resolve('running');
+      await tick();
+    }
+    b.reads[0].resolve(paused(order === 'new pause' ? 'replacement' : 'original'));
+    await tick();
+    receipt.resolve('running');
+    await tick();
+    assert.deepEqual(sent, order === 'new pause' ? ['one', 'two'] : ['one']);
+    queue.idle('bot');
+    await tick();
+    assert.deepEqual(sent, ['one', 'two']);
+    a.dispose();
+    b.dispose();
+  });
+}
+
 for (const newerPause of [false, true]) {
   test(`a running transfer receipt invalidates only its old pause (new pause: ${newerPause})`, async () => {
     const { queue, sent, receipt } = await queuedPair('host');
@@ -295,7 +387,7 @@ for (const newerPause of [false, true]) {
     receipt.resolve('running');
     await tick();
     assert.deepEqual(sent, newerPause ? ['one', 'two'] : ['one']);
-    queueSync(queue, [], guard, []);
+    queueSync(queue, [], guard, {});
     await tick();
     assert.deepEqual(sent, newerPause ? ['one', 'two'] : ['one']);
     queue.idle('bot');
@@ -310,7 +402,7 @@ for (const result of ['running', 'held', 'live idle']) {
     queue.syncHostHolds(['bot']);
     await tick();
     assert.deepEqual(sent, ['one']);
-    queueSync(queue, [], queue.activityGuard(), []);
+    queueSync(queue, [], queue.activityGuard(), {});
     if (result === 'live idle') queue.idle('bot');
     receipt.resolve(result === 'held' ? 'held' : 'running');
     await tick();

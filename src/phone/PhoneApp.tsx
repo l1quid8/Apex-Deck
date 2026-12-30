@@ -1100,7 +1100,7 @@ export function PhoneApp() {
               },
               apply: state => {
                 if (reading && queues.current.get(at) === reading && openPaneRef.current !== at)
-                  reading.syncHostHolds(Object.keys(state.snapshot.participantHolds?.participants ?? {}));
+                  reading.syncHostHolds(state.snapshot.participantHolds?.participants ?? {});
               },
               fail: error => setNotice(words(error)),
             });
@@ -2211,7 +2211,7 @@ export function PhoneApp() {
     for (const id of busyRef.current[queueKey(hostId, paneId)] ?? []) queue.started(id);
     queues.current.set(queueKey(hostId, paneId), queue);
     const shown = roomRef.current;
-    if (shown?.id === paneId && shown.hostId === hostId) queue.syncHostHolds(Object.keys(shown.holds?.participants ?? {}));
+    if (shown?.id === paneId && shown.hostId === hostId) queue.syncHostHolds(shown.holds?.participants ?? {});
     return queue;
   }
 
@@ -2655,7 +2655,7 @@ export function PhoneApp() {
     const settingsHeard = new Map<string, ParticipantConfig>();
     let rosterHeard: ParticipantConfig[] | null = null;
     let loadQueue: ParticipantQueues | undefined;
-    let unchanged: ((id: string) => boolean) | undefined;
+    let unchanged: ReturnType<ParticipantQueues["activityGuard"]> | undefined;
     let holdsChanged = false;
     const applyState = (state: RoomState) => {
       if (!live) return;
@@ -2676,7 +2676,7 @@ export function PhoneApp() {
       // the idle that could release a post. Replay will request fresh holds.
       const staleHolds = holdsChanged;
       if (queue && queue === loadQueue && !staleHolds) {
-        queueSync(queue, state.active, unchanged, Object.keys(state.snapshot.participantHolds?.participants ?? {}));
+        queueSync(queue, state.active, unchanged, state.snapshot);
       } else if (!loadQueue && queue && needsFirstQueueRead(queue)) {
         // A first send can be waiting on cached activity. Finish applying this
         // snapshot before starting one that can safely reconcile the new queue.
@@ -2726,9 +2726,8 @@ export function PhoneApp() {
         if (recovery.pending()) return;
         const holds = snapshot.participantHolds;
         const queue = queues.current.get(copyKey);
-        const ids = Object.keys(holds?.participants ?? {});
-        if (holdsChanged && queue && queue === loadQueue) queueSync(queue, active, unchanged, ids);
-        else queue?.syncHostHolds(ids);
+        if (holdsChanged && queue && queue === loadQueue) queueSync(queue, active, unchanged, snapshot);
+        else queue?.syncHostHolds(holds?.participants ?? {});
         holdsChanged = false;
         setRoom(current => current?.id === paneId && current.hostId === openHostId
           ? { ...current, holds, interrupted: interruptedWorkReplies(snapshot) } : current);

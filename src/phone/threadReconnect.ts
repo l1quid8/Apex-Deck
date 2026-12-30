@@ -21,7 +21,7 @@ export function watchThreadReconnect(
     holdsChanged: boolean;
   }>();
 
-  async function refresh(id: string, retry?: { active: readonly string[]; guard?: (id: string) => boolean }) {
+  async function refresh(id: string, retry?: { active?: readonly string[]; guard?: ReturnType<ParticipantQueues["activityGuard"]> }) {
     if (!host.backend.roomState) return;
     const key = machineThreadKey(hostId, id);
     const queue = queues.get(key);
@@ -38,7 +38,7 @@ export function watchThreadReconnect(
       const message = error instanceof Error ? error.message : String(error);
       if (read.events.size) return;
       if (message === `no group chat with id ${id}` || roomDeletedForGood(error)) publish(key, []);
-      else if (retry) publish(key, retry.active);
+      else if (retry?.active) publish(key, retry.active);
       return;
     }
     if (pending.get(id) !== read) return;
@@ -60,8 +60,17 @@ export function watchThreadReconnect(
     if (sameQueue) {
       // A reply can clear the row before the worker is idle. Live queue events
       // already reached queueHears, so apply only untouched snapshot lanes.
-      queueSync(queue, state.active, unchanged, Object.keys(state.snapshot.participantHolds?.participants ?? {}));
+      queueSync(queue, state.active, unchanged, state.snapshot);
+      if (read.events.get(null)?.type === "idle") checkReceipts(id);
     }
+  }
+
+  // The worker's idle can be missed offline while its batch still has a
+  // running receipt. The host emits room idle after saving the final receipt.
+  // Check that exact post again without releasing unrelated reservations.
+  function checkReceipts(id: string) {
+    const queue = queues.get(machineThreadKey(hostId, id));
+    if (online && queue?.awaitingHostStart) void refresh(id, { guard: queue.activityGuard("receipts") });
   }
 
   function update() {
@@ -78,7 +87,10 @@ export function watchThreadReconnect(
     // Retain at most the last transition per bot while waiting, even during a long stream.
     hear(id: string, event: RoomEvent) {
       const read = pending.get(id);
-      if (!read) return;
+      if (!read) {
+        if (event.type === "idle") checkReceipts(id);
+        return;
+      }
       const { events } = read;
       switch (event.type) {
         case "idle": case "stopped":
@@ -97,6 +109,6 @@ export function watchThreadReconnect(
           break;
       }
     },
-    dispose() { stop(); pending.clear(); },
+    dispose() { stop(); online = false; pending.clear(); },
   };
 }

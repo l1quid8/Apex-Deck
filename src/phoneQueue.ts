@@ -4,7 +4,7 @@
 // what the thread's machine reports and words each queued line.
 
 import type { ParticipantMessage, ParticipantQueues } from "./turnQueue";
-import type { RoomEvent } from "./types";
+import type { RoomEvent, RoomSnapshot } from "./types";
 export { queuedSticky } from "./turnQueue.ts";
 import { splitTldr } from "./tldr.ts";
 
@@ -29,15 +29,20 @@ export function needsFirstQueueRead(queue: ParticipantQueues) {
 }
 
 /** Match the queue to who the machine says is working, after a reload or a reconnect. */
-export function queueSync(queue: ParticipantQueues, active: readonly string[], unchanged: (id: string) => boolean = () => true, holds?: string[]) {
+export function queueSync(
+  queue: ParticipantQueues, active: readonly string[],
+  unchanged: ReturnType<ParticipantQueues["activityGuard"]> = () => true,
+  snapshot?: Pick<RoomSnapshot, "participantHolds" | "clientMessages">,
+) {
   reconciled.add(queue);
   const syncActivity = () => {
     for (const id of active) if (queue.state[id] !== "working" && unchanged(id)) queue.started(id);
     // Reconcile all workers before the first idle can start another post.
-    const finished = Object.keys(queue.state).filter(id => queue.state[id] === "working" && !active.includes(id) && unchanged(id));
+    const finished = Object.keys(queue.state).filter(id =>
+      queue.state[id] === "working" && !active.includes(id) && unchanged(id, snapshot?.clientMessages));
     if (finished.length) queue.syncIdle(finished);
   };
-  if (holds) queue.syncHostHolds(holds, syncActivity);
+  if (snapshot) queue.syncHostHolds(snapshot.participantHolds?.participants ?? {}, syncActivity);
   else syncActivity();
 }
 

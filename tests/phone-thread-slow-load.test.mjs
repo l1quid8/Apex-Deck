@@ -167,6 +167,31 @@ for (const delivery of ['plain', 'host']) {
   });
 }
 
+test('opening after a disconnect checks the accepted post before releasing its follow-up', async t => {
+  let online = true;
+  const sent = [];
+  const queue = new ParticipantQueues(async () => ['bot'], async () => {}, async () => {}, () => {},
+    undefined, () => online, false, null, null, {
+      enabled: () => true,
+      post: async (item, id) => { sent.push([item.text, id]); return { state: 'running' }; },
+    });
+  await queue.send('one');
+  await queue.send('two');
+  await settle();
+  online = false;
+  queue.availabilityChanged();
+  online = true;
+  queue.availabilityChanged();
+  const snapshot = thread(1);
+  snapshot.snapshot.clientMessages = { [sent[0][1]]: { state: 'running', replySeqs: [] } };
+  await openBigThread(t, async () => snapshot, queue);
+  assert.deepEqual(sent.map(([text]) => text), ['one']);
+  queue.started('bot');
+  queue.idle('bot');
+  await settle();
+  assert.deepEqual(sent.map(([text]) => text), ['one', 'two']);
+});
+
 test('a thread reopened after missing the entire turn can send again without a list refresh', async t => {
   let online = true;
   const sent = [];
