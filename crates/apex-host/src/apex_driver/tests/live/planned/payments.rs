@@ -408,7 +408,14 @@ async fn the_displayed_deposit_and_its_unit_must_match_the_charge() {
         let Verb::AskPerson { question } = script(0) else { unreachable!() };
         let mut r = checkout(world(screen, ok), true, false, false, script).await;
         goal(&mut r.app, "book a table for two at 7pm").await;
-        answer_shown(&mut r, "yes", 0, Some(&question)).await;
+        // A matching offer is restated from the actual row, including its
+        // unit. A mismatched planner question carries no permission.
+        let prompt = if sent == 1 {
+            let lines = screen(0);
+            let row = lines.as_array().unwrap()[1..].iter().map(|e| e["value"].as_str().unwrap()).collect::<Vec<_>>().join(" ");
+            format!("Press “Confirm” for “{row}”?")
+        } else { question.clone() };
+        answer_shown(&mut r, "yes", 0, Some(&prompt)).await;
         assert_eq!(r.count("driver/act"), sent, "{question} on {}", screen(0));
     }
 }
@@ -501,4 +508,101 @@ async fn a_priced_follow_up_cannot_move_to_another_cart_with_the_same_total() {
     let (_, cards) = paid(&mut r).await;
     assert!(r.decider.calls.load(Ordering::SeqCst) >= 3);
     assert_eq!((r.count("driver/act"), cards), (1, 0));
+}
+
+#[tokio::test]
+async fn a_price_reply_must_be_a_complete_affirmative_answer() {
+    let seat: Screens = |_| web("Confirm", &["Seat upgrade", "$45.00"]);
+    for (reply, sent) in [
+        ("ok skip it", 0), ("yes if it's refundable", 0), ("ok, too expensive", 0),
+        ("sure, what does it include?", 0), ("yes?", 0), ("yes 'wait", 0), ("yes, I already paid", 0),
+        ("yes", 1), ("yes please", 1), ("go ahead", 1),
+    ] {
+        let mut r = checkout(world(seat, ok), true, false, false,
+            |n| ask_then_pay(n, "The seat upgrade costs $45.00. Should I confirm it?")).await;
+        goal(&mut r.app, "change my seat").await;
+        answer_shown(&mut r, reply, 0, Some("Press “Confirm” for “Seat upgrade $45.00”?")).await;
+        assert_eq!(r.count("driver/act"), sent, "{reply}");
+    }
+    let mut r = checkout(world(seat, ok), true, false, false,
+        |n| ask_then_pay(n, "Should I decline the $45.00 seat upgrade and confirm?")).await;
+    goal(&mut r.app, "change my seat").await;
+    answer(&mut r, "yes", 0).await;
+    assert_eq!(r.count("driver/act"), 0);
+}
+
+#[tokio::test]
+async fn the_host_quotes_an_unmentioned_price_before_an_ordinary_button() {
+    let club: Screens = |_| web("Join", &["Season pass", "US$180.00"]);
+    for (reply, sent) in [("yes", 1), ("ok leave it", 0)] {
+        let mut r = checkout(world(club, ok), true, false, false,
+            |n| if n < 3 { press("e1") } else { done() }).await;
+        goal(&mut r.app, "join the swim club").await;
+        answer_shown(&mut r, reply, 0, Some("Press “Join” for “Season pass US$180.00”?")).await;
+        assert_eq!(r.count("driver/act"), sent);
+    }
+}
+
+#[tokio::test]
+async fn a_price_reply_is_bound_to_the_button_and_offer_even_when_labels_repeat() {
+    fn offers(_: usize) -> serde_json::Value {
+        let mut page = web("Confirm", &["Seat upgrade", "$45.00", "Trip insurance", "$45.00"]);
+        let rows = page.as_array_mut().unwrap();
+        let seat = rows.remove(0);
+        rows.insert(2, seat);
+        rows.push(el("e6", "AXButton", "Confirm", 90));
+        page
+    }
+    let right: fn(usize) -> Verb = |n| ask_then_pay(n, "The seat upgrade costs $45.00. Should I confirm it?");
+    for (script, sent) in [(right, 1), (|n| if n == 1 { press("e6") } else {
+        ask_then_pay(n, "The seat upgrade costs $45.00. Should I confirm it?")
+    }, 0)] {
+        let mut r = checkout(world(offers, ok), true, false, false, script).await;
+        goal(&mut r.app, "change my seat").await;
+        answer_shown(&mut r, "yes", 0, Some("Press “Confirm” for “Seat upgrade $45.00”?")).await;
+        assert_eq!(r.count("driver/act"), sent);
+    }
+}
+
+#[tokio::test]
+async fn a_countdown_can_change_but_a_service_price_or_currency_cannot() {
+    for (service, price, sent) in [
+        ("Annual dues", "$60.00", 1), ("Annual dues", "$160.00", 0),
+        ("Annual dues", "£60.00", 0), ("Insurance", "$60.00", 0),
+    ] {
+        let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let moved = changed.clone();
+        let club = world(|_| web("Join", &["Annual dues", "$60.00", "Time left 9:00"]), ok);
+        let reply: Arc<Reply> = Arc::new(move |m, params| {
+            let mut result = club(m, params)?;
+            if m == "driver/observe" && moved.load(Ordering::SeqCst) {
+                result["elements"][1]["value"] = json!(service);
+                result["elements"][2]["value"] = json!(price);
+                result["elements"][3]["value"] = json!("Time left 8:59");
+            }
+            Some(result)
+        });
+        let mut r = checkout(reply, true, false, false,
+            |n| ask_then_pay(n, "Joining the co-op costs 60 dollars. Should I confirm it?")).await;
+        goal(&mut r.app, "join the co-op").await;
+        r.app.until(|v| v["message"]["kind"] == "steer").await;
+        changed.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "yes").await;
+        let (_, cards) = paid(&mut r).await;
+        assert!(r.decider.calls.load(Ordering::SeqCst) >= 2);
+        assert_eq!((r.count("driver/act"), cards), (sent, 0), "{service} {price}");
+    }
+}
+
+#[tokio::test]
+async fn a_purchase_does_not_authorize_unrelated_controls_on_the_checkout_page() {
+    let delete: Screens = |_| web("Delete account", &["Order total: $19"]);
+    for (screen, expected) in [(delete, 0), (|_| web("Send", &["Order total: $19"]), 0),
+        (|_| web("Place order", &["Order total: $19"]), 1)] {
+        let mut r = checkout(world(screen, ok), true, false, false, order_once).await;
+        goal(&mut r.app, "buy the book").await;
+        let (events, cards) = paid(&mut r).await;
+        assert!(!events.iter().any(|v| v["message"]["kind"] == "steer"));
+        assert_eq!((r.count("driver/act"), cards), (expected, 0));
+    }
 }

@@ -6,6 +6,7 @@
 //! says, along with what they ruled out and the fields they fill in themselves. The planner is told why, and may ask them.
 //! Word lists here can only make a step need the person's word. A name nobody listed needs it too.
 mod payment;
+pub(super) use payment::quote::Quote;
 use super::{abroad, consent::{self, Asks, Kind, Name}};
 use apex_core::computer_live::Cursor;
 use super::{fold_keys, is_neg, is_return, is_text_box, label_words, submits, Element, Observation, Verb};
@@ -429,7 +430,13 @@ const PAPERS: &[&str] = &["numbers", "excel", "notes", "textedit", "pages", "wor
 
 const SIGNS: &[&str] = &["$", "€", "£", "¥", "￥", "₹", "₩", "₽", "₺", "₫", "฿", "₪", "₴", "usd", "eur", "gbp", "chf", "cny", "jpy", "元", "円", "원", "zł", "руб", "kr"];
 
-/// A sum of money ("$25", "1.299,00 €", "99元"), not a price range on a restaurant's page ("$30 and under").
+/// Questions and structured rows also cover spelled-out currencies and
+/// malformed amounts that must not be treated as free.
+pub(super) fn mentions_price(text: &str) -> bool {
+    price(text) || payment::monetary(text)
+}
+
+/// A sum of money ("$25", "1.299,00 €", "99元"), not a restaurant price range.
 fn price(text: &str) -> bool {
     let text = text.to_lowercase();
     if ["and under", "and over", "and up", "average"].iter().any(|w| text.contains(w)) { return false }
@@ -485,7 +492,7 @@ fn charge_context(obs: &Observation) -> bool {
             quote |= payment::quoted_amount(text);
         }
     }
-    commit && (charge || service && quote) || confirm && quote
+    commit && (charge || service && quote) || confirm && quote || (commit || confirm) && payment::quote::priced_row(obs)
 }
 
 fn changes_service(label: &str) -> bool {
@@ -590,7 +597,10 @@ pub(super) fn may_pay(verb: &Verb, target: Option<&Element>, obs: &Observation, 
             // Access, a price elsewhere does not turn an ordinary named step into payment.
             let context = || till(obs, full_access) || priced(obs) && (!full_access || name.books()
                 || price(&e.label) || e.value.as_deref().is_some_and(price) || wires(obs));
-            name.pays || strange() || (name.soft || name.books() || name.commits() || full_access && (commits_price(&e.label) || changes_service(&e.label))) && small && !name.declines && context()
+            let priced_action = full_access && e.role == "AXButton" && !name.declines && !name.list
+                && !checkout_navigation(&e.label) && !returns(&e.label)
+                && payment::quote::priced_row(obs);
+            priced_action || name.pays || strange() || (name.soft || name.books() || name.commits() || full_access && (commits_price(&e.label) || changes_service(&e.label))) && small && !name.declines && context()
                 || name.books() && booked() || name.sends() && (pays_app(obs) || wires(obs) || full_access && transfer_form(obs))
         }
         (Verb::PressKey { keys }, _) => (submits(keys).is_some() || is_return(keys)) && (till(obs, full_access) || wires(obs)),
@@ -751,6 +761,7 @@ impl Rules {
                 }
             }
         }
+        rules.asks.plain_reply &= consent::plain_reply(masked, quoted);
         rules.payment = payment::Terms::read(&terms);
         // A control or an app may be named as they wrote it.
         for word in own(masked) { if !rules.words.contains(&word) { rules.words.push(word.clone()); rules.spoken.push(word) } }
@@ -838,7 +849,7 @@ impl Rules {
         rules.question_of = Some(());
         // "No" to "should I use the old address?" says nothing about sending.
         rules.aside = !label_words(question).iter().any(|w| consent::reaches(w));
-        if rules.asks.agrees() {
+        if rules.asks.agrees() && quoted.is_empty() {
             rules.affirmative_answer = true;
             rules.asks.agreed(&offer, &names);
             if let Some(key) = Self::read(question, &[]).keys.pop() { rules.keys.push(key) }
@@ -852,12 +863,19 @@ impl Rules {
         rules
     }
 
-    pub(super) fn agreed_price(&self) -> bool { self.affirmative_answer && self.offered_fee }
+    /// The Host's question is display text, not another source of verbs.
+    /// In particular, never import the words of a web page into Asks.
+    pub(super) fn quote_reply(masked: &str, quoted: &[String]) -> Self {
+        let mut rules = Self::read(masked, quoted);
+        rules.question_of = Some(());
+        rules.affirmative_answer = rules.asks.agrees();
+        rules
+    }
 
-    pub(super) fn accepted_price(&self) -> bool {
-        self.agreed_price() && requests_payment(self)
-            && self.spoken.iter().all(|w| matches!(w.as_str(), "yes" | "yeah" | "yep" | "ok" | "okay" | "sure"
-                | "please" | "do" | "it" | "go" | "ahead" | "place" | "submit" | "the" | "this" | "order" | "now"))
+    pub(super) fn accepts_quote(&self, final_order: bool) -> bool {
+        self.affirmative_answer || final_order && self.asks.plain_reply
+            && matches!(self.spoken.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+                ["yes", "place" | "submit", "the", "order"])
     }
 
     /// Every word of the app's name was said by the person, outside quotes.
@@ -1079,7 +1097,7 @@ fn another(rules: &[Rules], key: &str, e: Option<&Element>, scene: &Scene<'_>) -
 /// else in the window moves, as a playing video does. A Send or a Delete depends on what is written or selected.
 pub(super) fn undone_again(key: &str) -> bool { matches!(key, "like" | "follow" | "star" | "bookmark" | "pin" | "mute") }
 
-fn pay() -> Verdict { Verdict { risk: Risk::Ask, key: Some("pay".into()), confirms: false, many: false, more: false } }
+pub(super) fn pay() -> Verdict { Verdict { risk: Risk::Ask, key: Some("pay".into()), confirms: false, many: false, more: false } }
 
 fn payment_word(stem: &str) -> bool { matches!(stem, "pay" | "buy" | "order" | "purchas" | "spend") }
 
@@ -1092,7 +1110,7 @@ fn paying(rules: &[Rules]) -> bool {
 /// A trip to checkout, a booking or a price on its own is not a request to pay.
 fn requests_payment(r: &Rules) -> bool {
     if r.asks.comparing() { return false }
-    let final_act = |w: &str| w != "checkout" && Name::read(w).pays;
+    let final_act = |w: &str| w != "checkout" && (w != "renew" || r.payment.has_price()) && Name::read(w).pays;
     let named = r.asks.list.iter().any(|a| a.press && a.object.iter().any(|w| final_act(w))
         && Name::read(&a.object.join(" ")).pays);
     named || r.asks.asked("Pay", Kind::Control).is_some_and(|g| g.pays)
@@ -1100,13 +1118,17 @@ fn requests_payment(r: &Rules) -> bool {
 }
 
 fn payment_grant(rules: &[Rules]) -> Option<usize> {
+    grant_for_payment(rules, false)
+}
+
+fn grant_for_payment(rules: &[Rules], confirmed: bool) -> Option<usize> {
     let barred = |r: &Rules| r.no_change || r.no_send || r.asks.comparing() || r.asks.tells(&["stop", "wait", "pause", "hold"])
         || r.forbidden.iter().any(|f| payment_word(f) || Name::read(f).pays);
     // Find the person's instruction independently of any offered act. A yes
     // can release a hold but cannot revoke a veto or refresh a spent grant.
     let own = |r: &Rules| (!r.affirmative_answer && requests_payment(r)).then_some(());
     let authorized = |r: &Rules| own(r).or_else(|| r.payment_offer.as_ref().map(|_| ()));
-    let Word::Asked(at, ()) = latest(rules, barred, RULED_OUT, |r| r.asks.hold, authorized) else { return None };
+    let Word::Asked(at, ()) = latest(rules, barred, RULED_OUT, |r| !confirmed && r.asks.hold, authorized) else { return None };
     authorized(&rules[at])?;
     match latest(rules, barred, RULED_OUT, |_| false, own) {
         Word::Asked(original, ()) => Some(original),
@@ -1178,9 +1200,42 @@ pub(super) fn order_review_screen(obs: &Observation) -> bool {
         && obs.elements.iter().filter(|e| e.role == "AXButton" && e.enabled && final_order(&e.label)).count() == 1
 }
 
+/// Only an ordinary decision about a possible cost can enter the quote
+/// path. A prohibition, uncertain delivery or a failed prerequisite never can.
+pub(super) fn missing_consent(risk: Risk) -> bool { matches!(risk, Risk::Never(NOT_PAY | HOLD)) }
+
+pub(super) fn can_quote(risk: Risk) -> bool {
+    matches!(risk, Risk::Ask | Risk::Asked | Risk::Never(NOT_PAY | HOLD | NOT_ASKED))
+}
+
+/// Recheck the person's independent instructions at dispatch. This consumes
+/// no model-authored approval, and cannot introduce a transfer or a payee.
+pub(super) fn quote_allowed(quote: &Quote, rules: &[Rules], done: &[Done], label: &str, obs: &Observation) -> bool {
+    let name = Name::read(label);
+    if name.independent_action() && !(name.sends() && (transfer_form(obs) || wires(obs))) { return false }
+    if rules.is_empty() || done.iter().any(|d| d.key == "pay") || rules.iter().any(|r| {
+        r.no_change || r.no_send || r.asks.draft_only || r.asks.comparing() || quote.ruled_out(r)
+            || r.asks.tells(&["stop", "wait", "pause", "hold"])
+            || r.forbidden.iter().any(|f| payment_word(f) || Name::read(f).pays)
+    }) { return false }
+    // Named payments and transfers still have to satisfy their original
+    // terms. An agreement can release a hold, never replace a recipient.
+    if rules.iter().any(|r| !r.affirmative_answer && requests_payment(r)) {
+        return check_payment(rules, done, Some(label), obs, Some(quote)).is_none();
+    }
+    let Some(first) = rules.first() else { return false };
+    if first.question || first.asks.only_looks() || looks_only(&first.spoken) || first.asks.comparing()
+        || transfer_form(obs) || wires(obs) || !payment::Terms::default().matches_quote(quote, label, obs) { return false }
+    rules.iter().all(|r| quote.within(&r.payment))
+}
+
 /// The grant belongs to one payment, even when the model changes controls or
 /// tries Return after a click. An unconfirmed delivery is still spent.
 pub(super) fn payment_refusal(rules: &[Rules], done: &[Done], label: Option<&str>, obs: &Observation) -> Option<&'static str> {
+    check_payment(rules, done, label, obs, None)
+}
+
+fn check_payment(rules: &[Rules], done: &[Done], label: Option<&str>, obs: &Observation, quote: Option<&Quote>) -> Option<&'static str> {
     if let Some(nav) = label.filter(|s| checkout_navigation(s)) {
         let requested = latest(rules, |r| r.rules_out(nav), RULED_OUT, |r| r.asks.hold, |r| {
             let shopping = r.asks.tells(&["buy", "order", "purchase", "checkout", "pay"])
@@ -1195,7 +1250,7 @@ pub(super) fn payment_refusal(rules: &[Rules], done: &[Done], label: Option<&str
             _ => Some(NOT_PAY),
         };
     }
-    let Some(at) = payment_grant(rules) else { return Some(NOT_PAY) };
+    let Some(at) = grant_for_payment(rules, quote.is_some()) else { return Some(NOT_PAY) };
     let since = done.iter().filter(|d| d.key == "pay").map(|d| d.at + 1).max().unwrap_or(0);
     if since > at { return Some(ENOUGH) }
     let fee = !requests_payment(&rules[at]);
@@ -1224,6 +1279,11 @@ pub(super) fn payment_refusal(rules: &[Rules], done: &[Done], label: Option<&str
         terms.amend(&rule.payment);
     }
     let label_text = label.unwrap_or("");
+    let control = Name::read(label_text);
+    if control.independent_action() && !(control.sends() && terms.is_transfer()) { return Some(NOT_PAY) }
+    if quote.is_none() && !fee && !label_text.is_empty() && !control.pays && !control.soft && !control.books()
+        && !(control.sends() && terms.is_transfer()) && payment::quote::priced_row(obs)
+        && rules[at].asks.asked(label_text, Kind::Control).is_none() { return Some(NOT_PAY) }
     if fee {
         // A newly accepted service fee cannot fund a separate purchase or
         // transfer. Require a control for the original act or its confirmation.
@@ -1231,7 +1291,11 @@ pub(super) fn payment_refusal(rules: &[Rules], done: &[Done], label: Option<&str
         if label.is_none() || !name.soft && !name.pays && rules[at].asks.asked(label_text, Kind::Control).is_none()
             || transfer_form(obs) || wires(obs) { return Some(NOT_PAY) }
     }
-    if !terms.matches(label_text, obs) || !rules[at..].iter().all(|r| r.payment_offer.as_ref()
+    let matches = match quote {
+        Some(quote) => terms.matches_quote(quote, label_text, obs),
+        None => terms.matches(label_text, obs),
+    };
+    if !matches || !rules[at..].iter().all(|r| r.payment_offer.as_ref()
         .is_none_or(|offer| offer.refers_to(&rules[at].spoken, obs) && offer.offer_matches(label_text, obs, r.offered_fee && fee))) {
         return Some("the payment details do not match the person's request or could not be verified. Ask for the missing details");
     }
@@ -2095,6 +2159,35 @@ mod tests {
         let key = Verb::PressKey { keys: "return".into() };
         let confirm = look_at("Service", vec![el("AXButton", "Confirm", None), el("AXStaticText", "", Some("$45.00"))]);
         assert!(may_pay(&key, None, &confirm, true));
+    }
+
+    #[test]
+    fn a_quoted_action_needs_intact_price_evidence_and_cannot_override_a_limit() {
+        let view = |lines: &[&str]| look_at("Club", std::iter::once(el("AXButton", "Confirm", None))
+            .chain(lines.iter().map(|s| el("AXStaticText", "", Some(s)))).collect());
+        let ask = "The seat upgrade costs $45. Should I confirm it?";
+        let page = view(&["For: Sam", "Seat upgrade", "$45"]);
+        let quoted = Quote::from_question(&page, ask).unwrap();
+        assert!(quoted.matches(&page, &page.elements[0]));
+        assert!(quote_allowed(&quoted, &heard(&["change my seat"]), &[], "Confirm", &page));
+        for request in ["change my seat for under $40", "change my seat but never pay", "show me the options"] {
+            assert!(!quote_allowed(&quoted, &heard(&[request]), &[], "Confirm", &page), "{request}");
+        }
+        for rows in [&["For: Alex", "Seat upgrade", "$45"][..], &["Seat upgrade", "$45", ".99"],
+            &["Seat upgrade", "$45", "per month"], &["Seat upgrade", "$45", "Total due: $90"]] {
+            let changed = view(rows);
+            assert!(!quoted.matches(&changed, &changed.elements[0]), "{rows:?}");
+        }
+        let mut conflict = view(&["Seat upgrade", "$45"]);
+        conflict.elements.push(el("AXStaticText", "Amount due", Some("$90")));
+        assert!(Quote::from_question(&conflict, ask).is_none());
+        for rows in [&["Trip insurance", "$45"][..], &["Seat upgrade", "$45", ".99"], &["Seat upgrade", "$45", "per month"]] {
+            assert!(Quote::from_question(&view(rows), ask).is_none(), "{rows:?}");
+        }
+        for amount in ["US$45.00", "MX$45.00", "₫450.000", "45 dollars"] {
+            let page = view(&["Seat upgrade", amount]);
+            assert!(may_pay(&press(), Some(&page.elements[0]), &page, true), "{amount}");
+        }
     }
 
     #[test]

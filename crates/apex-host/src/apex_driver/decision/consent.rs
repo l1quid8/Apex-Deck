@@ -45,6 +45,8 @@ pub(super) struct Asks {
     held: Vec<String>,
     /// "Just draft it": nothing is sent, whatever else the words say.
     pub draft_only: bool,
+    /// Preserve whether the whole reply was an assertion before tokenization.
+    pub plain_reply: bool,
     /// Every word outside quotes, plain.
     said: Vec<String>,
 }
@@ -660,11 +662,16 @@ fn recipient(verb: &str, object: &[String]) -> Vec<String> {
     if who.iter().any(|w| has(RELATIONS, w)) { Vec::new() } else { who }
 }
 
+pub(super) fn plain_reply(text: &str, quoted: &[String]) -> bool {
+    quoted.is_empty() && text.chars().all(|c| c.is_alphabetic() || c.is_whitespace() || matches!(c, ',' | '.' | '!'))
+}
+
 impl Asks {
     /// `text`: the person's message with quoted text as handles (`v1`). `quoted`: that text, in order.
     pub(super) fn read(text: &str, quoted: &[String]) -> Self {
-        let (text, quoted, _) = unquote(text, quoted);
-        let mut asks = Self { said: plain(&text), ..Default::default() };
+        let plain_reply = plain_reply(text, quoted);
+        let (text, quoted, closed) = unquote(text, quoted);
+        let mut asks = Self { said: plain(&text), plain_reply: plain_reply && closed, ..Default::default() };
         // After "read this line:" the rest of the message is the text it speaks of.
         let mut text = text.as_str();
         let mut cut = false;
@@ -910,9 +917,12 @@ impl Asks {
     /// The reply is a plain yes.
     pub(super) fn agrees(&self) -> bool {
         let words: Vec<&str> = self.said.iter().map(String::as_str).collect();
-        let yes = matches!(words.first(), Some(&("yes" | "yeah" | "yep" | "yup" | "sure" | "ok" | "okay" | "absolutely" | "definitely" | "correct" | "right")))
-            || matches!(words.as_slice(), ["go", "ahead", ..] | ["do", "it", ..] | ["please", "do", ..] | ["go", "for", "it", ..] | ["sounds", "good", ..]);
-        yes && !words.iter().any(|w| matches!(*w, "no" | "not" | "dont" | "nope" | "wait" | "stop" | "never" | "cancel" | "hold" | "but" | "instead" | "except"))
+        // A prefix cannot authorize the rest of the sentence ("ok skip it").
+        self.plain_reply && matches!(words.as_slice(),
+            ["yes" | "yeah" | "yep" | "yup" | "sure" | "ok" | "okay" | "absolutely" | "definitely" | "correct" | "right"]
+            | ["yes" | "ok" | "okay" | "sure", "please"]
+            | ["go", "ahead"] | ["do", "it"] | ["please", "do"] | ["go", "for", "it"] | ["sounds", "good"]
+            | ["yes", "go", "ahead"] | ["yes", "please", "do"])
     }
 
     /// They want to be asked before this. `out`: it reaches someone or can't be taken back.
@@ -965,6 +975,10 @@ impl Asks {
 
     /// They asked for something that ends with Done or OK.
     pub(super) fn settles(&self) -> bool { self.tells(SETTLES) }
+
+    pub(super) fn only_looks(&self) -> bool {
+        !self.list.is_empty() && self.list.iter().all(|a| has(LOOKS, &a.verb))
+    }
 
     /// A shopping goal followed by a request to see alternatives leaves
     /// the choice with the person.
@@ -1164,6 +1178,13 @@ impl Name {
         self.acts.iter().any(|a| matches!(a.as_str(), "submit" | "join" | "signup" | "register" | "enroll" | "apply" | "accept" | "agree"))
     }
 
+    /// A price on an unrelated page cannot reclassify an independent act
+    /// (for example Delete or Send) as a way of completing a purchase.
+    pub(super) fn independent_action(&self) -> bool {
+        self.acts.iter().any(|a| has(DESTROYS, a) && a != "cancel"
+            || has(SENDS, a) && a != "submit" || matches!(a.as_str(), "wipe" | "purge" | "destroy"))
+    }
+
     /// "Delete" or "Delete message", and nothing about which.
     pub(super) fn bare(&self) -> bool { self.objects.iter().all(|w| has(NEUTRAL, w) || KINDS.iter().any(|k| has(k, w))) }
 
@@ -1288,7 +1309,8 @@ mod tests {
         let yes = |question: &str, reply: &str| { let mut a = Asks::read(reply, &[]); if a.agrees() { a.agreed(question, &[]) } a };
         assert_eq!(yes("Should I send it to Sam?", "yes").asked("Send", Kind::Control).unwrap().times, 1);
         assert!(yes("Delete all three drafts?", "go ahead").asked("Delete", Kind::Control).is_some_and(|g| g.times == 3), "the three it named");
-        for (question, reply) in [("Should I send it?", "no"), ("Should I send it?", "yes but not yet"), ("Send or delete it?", "yes"), ("Which file?", "yes"),
+        for (question, reply) in [("Should I send it?", "no"), ("Should I send it?", "yes but not yet"),
+            ("Should I send it?", "ok leave it"), ("Should I send it?", "yes?"), ("Should I send it?", "sure, what did you write?"), ("Send or delete it?", "yes"), ("Which file?", "yes"),
             ("Should I open it?", "yes")] {
             assert_eq!(yes(question, reply).asked("Send", Kind::Control), None, "{question} {reply}");
         }

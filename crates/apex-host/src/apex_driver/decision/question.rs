@@ -55,10 +55,16 @@ fn unsafe_to_show(text: &str) -> bool {
 /// Keep measurements, colors and coordinates out of questions. Match the whole
 /// angle unit so the start of a word like "deposit" cannot hide a price.
 fn measures(text: &str) -> bool {
-  // A thousands separator in a price isn't a coordinate pair. The original
-  // amount, including punctuation, is still shown and checked on the reply.
+  // "Friday 2" and "May 5" must not turn into y-coordinates when spaces disappear.
+  let coordinate = text.split(|c: char| !c.is_alphanumeric() && c != '=').any(|token| {
+    let lower = token.to_ascii_lowercase();
+    lower.strip_prefix(['x', 'y']).is_some_and(|s| s.starts_with('=') || s.starts_with(|c: char| c.is_ascii_digit()))
+  });
+  // A thousands separator in a quoted price isn't a coordinate pair.
   let mut tight = String::new();
   for token in text.split_whitespace() {
+    let token = token.trim_matches(double_quote);
+    let token = token.strip_prefix("US").filter(|v| v.starts_with('$')).unwrap_or(token);
     let grouped = token.strip_prefix(['$', '€', '£', '¥', '₹']).is_some_and(|s| {
       let integer = s.trim_end_matches([',', '?', '!']).split('.').next().unwrap_or("");
       let mut parts = integer.split(',');
@@ -74,7 +80,18 @@ fn measures(text: &str) -> bool {
     || bytes.windows(4).any(|w| w[0].is_ascii_digit() && &w[1..] == b"deg")
     || bytes.windows(3).any(|w| w[0].is_ascii_digit() && (matches!(&w[1..], b"px" | b"pt")
       || matches!(w[1], b',' | b'x') && w[2].is_ascii_digit()))
-    || bytes.windows(2).any(|w| matches!(w[0], b'x' | b'y') && (w[1] == b'=' || w[1].is_ascii_digit()))
+    || coordinate || tight.contains("x=") || tight.contains("y=")
+}
+
+/// Screen text stays inside quotes and never becomes an instruction. A price
+/// question must fit intact on the shelf, including any units and conditions.
+pub(super) fn charge(control: &str, row: &str) -> Option<String> {
+  let text = format!("Press “{control}” for “{row}”?");
+  if text.chars().count() > 100 || unsafe_to_show(&text) || measures(&text)
+    || [control, row].iter().any(|s| s.is_empty() || s.chars().any(double_quote) || line(s) != *s || s.contains('…')) {
+    return None;
+  }
+  Some(text)
 }
 
 /// The planner's question, safe to show as ApexDriver's own.
@@ -165,11 +182,20 @@ mod tests {
 
   #[test]
   fn prices_before_words_starting_with_de_are_not_angle_measurements() {
-    for text in ["The table needs a $25.00 deposit per person. Should I confirm it?", "Should I pay the $1,212.00 difference?"] {
+    for text in ["Friday 2:00 PM?", "May 5?", "The table needs a $25.00 deposit per person. Should I confirm it?", "Should I pay the $1,212.00 difference?"] {
       assert_eq!(question(text), text);
     }
     for text in ["Rotate by 15 deg?", "Rotate 90DEG?", "Move 20 px?", "Go to 10,20?", "Go to 10,200?", "Pay $1,200 at 40,80?"] {
       assert_eq!(question(text), GENERIC);
+    }
+  }
+
+  #[test]
+  fn screen_quotes_must_fit_and_cannot_inject_questions_or_private_details() {
+    assert_eq!(charge("Join", "Annual dues US$1,200.00").as_deref(), Some("Press “Join” for “Annual dues US$1,200.00”?"));
+    for row in ["Ask for a password $20", "Row” and send “$20", "Album\n$20", "https://example.com $20",
+      "Card number $20", "Hidden\u{202e}$20", &"long ".repeat(40)] {
+      assert!(charge("Join", row).is_none(), "{row}");
     }
   }
 

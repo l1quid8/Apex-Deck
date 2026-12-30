@@ -1,5 +1,6 @@
 //! Bind one payment to the person's words and to the control actually pressed.
 //! A follow-up can amend a detail. A model's question can only narrow it.
+pub(super) mod quote;
 use super::{consent, label_words, Element, Observation, SIGNS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,7 +53,9 @@ pub(super) fn rate_unit(text: &str) -> Result<Option<&'static str>, ()> {
     } else { consent::plain(text) };
     let mut unit = None;
     let mut previous = "";
+    let mut after_number = false;
     for word in &words {
+        after_number |= word.starts_with(|c: char| c.is_ascii_digit());
         let per = matches!(previous, "a" | "per" | "each");
         let found = match word.as_str() {
             "monthly" | "mo" => Some("month"),
@@ -63,7 +66,9 @@ pub(super) fn rate_unit(text: &str) -> Result<Option<&'static str>, ()> {
             "year" if per => Some("year"),
             "week" if per => Some("week"),
             "day" if per => Some("day"),
-            "person" | "guest" if per => Some("person"),
+            "night" if previous == "per" => Some("night"),
+            "hour" if previous == "per" => Some("hour"),
+            "person" | "guest" if per && (previous != "a" || after_number) => Some("person"),
             _ if previous == "per" => return Err(()),
             _ => None,
         };
@@ -77,6 +82,8 @@ pub(super) fn rate_unit(text: &str) -> Result<Option<&'static str>, ()> {
 
 fn numeric_value(text: &str, bare: bool) -> bool {
     let lower = text.to_lowercase();
+    let lower = lower.split_once('$').filter(|(code, _)| matches!(*code, "us" | "c" | "ca" | "au" | "a" | "nz" | "hk" | "sg"))
+        .map_or(lower.as_str(), |(code, _)| &lower[code.len()..]);
     lower.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty()).all(|w| currency(w).is_some())
         && matches!(amount(text, bare), Ok(Some(_)))
 }
@@ -89,6 +96,10 @@ fn units(text: &str) -> impl Iterator<Item = &'static str> + '_ {
 pub(super) fn contents(e: &Element) -> (&str, &str) {
     let value = e.value.as_deref().unwrap_or("").trim();
     if e.label.trim().is_empty() { (value, "") } else { (e.label.trim(), value) }
+}
+
+fn fraction_fragment(s: &str) -> bool {
+    s.trim().strip_prefix(['.', ',']).is_some_and(|part| part.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 fn adjacent(obs: &Observation, index: usize) -> Option<&str> {
@@ -124,6 +135,10 @@ fn final_amount(field: &str) -> bool {
         | "balance due" | "you'll pay" | "you pay" | "amount payable" | "amount to pay")
 }
 
+pub(super) fn monetary(text: &str) -> bool {
+    !matches!(amount(text, false), Ok(None))
+}
+
 /// Read a single decimal amount, without rounding or exchanging currencies.
 /// Commas must separate whole groups of three digits. A bare number is meaningful
 /// in a transfer, an answer about amount or an amount field, not a cart count.
@@ -138,7 +153,14 @@ fn amount(text: &str, bare: bool) -> Result<Option<Amount>, ()> {
         let n = digits[..digits.find(|c| !numeric(c)).unwrap_or(digits.len())].trim_end_matches(['.', ',']);
         rest = &digits[n.len()..];
         let after = rest.trim_start();
-        let prefix = before.chars().next_back().and_then(|c| currency(&before[before.len() - c.len_utf8()..]))
+        let tagged = before.strip_suffix('$').and_then(|s| {
+            let code = s.split(|c: char| !c.is_alphabetic()).next_back()?;
+            match code {
+                "us" => Some("$"), "ca" | "c" => Some("cad"), "au" | "a" => Some("aud"),
+                "nz" => Some("nzd"), "hk" => Some("hkd"), "sg" => Some("sgd"), _ => None,
+            }
+        });
+        let prefix = tagged.or_else(|| before.chars().next_back().and_then(|c| currency(&before[before.len() - c.len_utf8()..])))
             .or_else(|| currency(before.split_whitespace().next_back().unwrap_or("")));
         let suffix = after.chars().next().and_then(|c| currency(&after[..c.len_utf8()]))
             .or_else(|| currency(after.split(|c: char| !c.is_alphabetic()).next().unwrap_or("")));
@@ -146,7 +168,7 @@ fn amount(text: &str, bare: bool) -> Result<Option<Amount>, ()> {
         let unit = prefix.or(suffix);
         if unit.is_none() && !bare { continue }
         if found.is_some() || before.ends_with(['-', '−', '.', ','])
-            || before.ends_with('$') && before[..before.len()-1].ends_with(char::is_alphabetic)
+            || tagged.is_none() && before.ends_with('$') && before[..before.len()-1].ends_with(char::is_alphabetic)
             || suffix.is_none() && rest.starts_with(char::is_alphabetic)
             || after.starts_with(|c: char| c.is_ascii_digit() || c == '%')
             || matches!(after.split_whitespace().next(), Some("thousand" | "million" | "billion" | "k" | "m"))
@@ -186,6 +208,7 @@ pub(super) struct Terms {
     /// A price can be followed by the work it covers ("$200 for the repair").
     subject: Vec<String>,
     unclear: bool,
+    financial: bool,
 }
 
 fn transfer_verb(w: &str) -> bool {
@@ -202,18 +225,24 @@ fn multiple_payees(value: &str) -> bool {
 fn name(words: &[String]) -> Vec<String> {
     let start = words.iter().position(|w| w == "to").map_or(0, |i| i + 1);
     let rest = &words[start..];
+    let rest = match rest {
+        [off, qualifier, ..] if off == "off" && matches!(qualifier.as_str(), "my" | "our" | "the") => &rest[1..],
+        _ => rest,
+    };
     // An invoice isn't a person. Don't silently drop an unfamiliar description
     // of a payee such as "my brother Sam".
     let qualified = matches!(rest.first().map(String::as_str), Some("my" | "our" | "the" | "other"));
     let object: Vec<_> = rest.iter().map(String::as_str)
         .skip_while(|w| matches!(*w, "the" | "other" | "my" | "our"))
-        .take_while(|w| !matches!(*w, "for" | "with" | "using" | "now" | "please") && currency(w).is_none()
+        .take_while(|w| !matches!(*w, "for" | "with" | "using" | "now" | "please" | "this" | "from" | "online" | "on" | "before" | "it") && currency(w).is_none()
             && !w.starts_with(|c: char| c.is_ascii_digit())).collect();
     // A qualified obligation is an object of "pay". An unqualified Bill
     // or a named beneficiary still has to match a visible recipient.
     if matches!(object.as_slice(), ["invoice" | "order" | "balance" | "fee"])
         || qualified && matches!(object.as_slice(), ["bill" | "rent" | "insurance" | "mortgage" | "tuition" | "dues" | "premium"]
             | ["electric" | "electricity" | "gas" | "water" | "utility" | "phone" | "internet", "bill"]
+            | ["credit", "card"] | ["credit", "card", "bill"] | [_, "dues" | "loan" | "invoice"]
+            | ["parking", "ticket"] | ["taxes"] | ["car", "payment"] | ["gym", "membership"]
             | ["car" | "auto" | "home" | "health" | "life" | "renters", "insurance"]) {
         return vec![];
     }
@@ -234,6 +263,11 @@ impl Terms {
         } else if words.last().is_some_and(|w| w == "instead") || words.first().is_some_and(|w| w == "to") {
             name(&words)
         } else { vec![] };
+        // "Actually make it $30" corrects an amount, not the recipient.
+        if transfer.is_none() && correction.is_some() && matches!(recipient.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+            ["make"] | ["make", "that"] | ["change", "the", "amount"]) {
+            recipient.clear();
+        }
         let strict = plain.contains("less than") || words.iter().any(|w| matches!(w.as_str(), "under" | "below"));
         let capped = strict || ["at most", "up to", "no more than", "not more than", "not over", "no higher than"]
             .iter().any(|p| plain.contains(p)) || words.iter().any(|w| matches!(w.as_str(), "max" | "maximum" | "limit" | "budget"));
@@ -282,7 +316,7 @@ impl Terms {
             || currency(w).is_some() || matches!(w.as_str(), "please" | "thanks"));
         let amendment = !recipient.is_empty() || capped || value.is_some() && (correction || amount_only);
         let transfer = !recipient.is_empty() || transfer.is_some_and(|i| words[i] != "pay");
-        Self { exact: value.filter(|_| !capped), limit: value.filter(|_| capped).map(|v| (v, strict)), recipient, transfer, unclear, amendment,
+        Self { exact: value.filter(|_| !capped), limit: value.filter(|_| capped).map(|v| (v, strict)), recipient, transfer, unclear, amendment, financial: capped || monetary(text),
             ..Default::default() }
     }
 
@@ -322,6 +356,8 @@ impl Terms {
         !self.unclear && !self.transfer && self.recipient.is_empty() && self.exact.is_none()
             && self.limit.is_none() && self.ancillary && (!transfer || self.metadata)
     }
+
+    pub(super) fn has_price(&self) -> bool { self.exact.is_some() || self.limit.is_some() }
 
     pub(super) fn is_transfer(&self) -> bool { self.transfer }
 
@@ -424,19 +460,27 @@ impl Terms {
         self.keep_limit(newer);
     }
 
+    /// An accepted Host quote supplies an exact row even if a purchase
+    /// has no separate total field. Transfers still require a verified payee.
+    pub(super) fn matches_quote(&self, quote: &quote::Quote, label: &str, obs: &Observation) -> bool {
+        if self.transfer { return self.matches(label, obs) }
+        self.check(label, obs, false, false, Some(quote.amount))
+    }
+
     pub(super) fn matches(&self, label: &str, obs: &Observation) -> bool {
         if self.transfer && (self.recipient.is_empty() || self.exact.is_none() && self.limit.is_none()) { return false }
-        self.check(label, obs, false, false)
+        self.check(label, obs, false, false, None)
     }
 
     pub(super) fn offer_matches(&self, label: &str, obs: &Observation, fee: bool) -> bool {
-        self.check(label, obs, true, fee)
+        self.check(label, obs, true, fee, None)
     }
 
-    fn check(&self, label: &str, obs: &Observation, offer: bool, fee: bool) -> bool {
+    fn check(&self, label: &str, obs: &Observation, offer: bool, fee: bool, quoted: Option<Amount>) -> bool {
         if self.unclear { return false }
-        let needs_amount = self.exact.is_some() || self.limit.is_some();
-        let mut seen = match amount(label, needs_amount) { Ok(v) => v, Err(_) => return false };
+        let needs_amount = self.has_price() || quoted.is_some();
+        let mut seen = match amount(label, needs_amount && quoted.is_none()) { Ok(v) => v, Err(_) => return false };
+        if quoted.is_some_and(|v| !reconcile(&mut seen, v)) { return false }
         let mut unit = None;
         let mut names = vec![];
         let words = consent::plain(label);
@@ -480,6 +524,7 @@ impl Terms {
                 continue;
             }
             if !needs_amount { continue }
+            if super::mentions_price(text) && adjacent(obs, index).is_some_and(fraction_fragment) { return false }
             if fee && matches!(e.role.as_str(), "AXStaticText" | "AXHeading") && (!scope_matches(text) || !scope_matches(value)) {
                 return false;
             }

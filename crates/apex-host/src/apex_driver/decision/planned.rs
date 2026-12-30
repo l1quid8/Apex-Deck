@@ -77,14 +77,19 @@ pub(in super::super) enum Stage {
     Active,
 }
 
-/// A yes to a quoted price belongs to the screen the question described.
-/// The same amount can appear on an entirely different order or service.
-#[derive(Clone, Copy, Debug)]
+/// An unanswered price question never becomes a reusable instruction.
+#[derive(Clone, Debug)]
 struct QuestionScreen {
     target: (u32, u32),
     reply: usize,
-    screen: u64,
+    quote: risk::Quote,
     final_order: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Question {
+    text: String,
+    priced: bool,
 }
 
 /// The planned side of one goal. Kept in `Core` across Continue; only a new goal replaces it.
@@ -109,14 +114,15 @@ pub(in super::super) struct Plan {
     /// After Buy Now, only a distinct final order in the same window is eligible.
     order_review: Option<(u32, u32)>,
     question_screen: Option<QuestionScreen>,
+    continued: Option<((u32, u32), risk::Quote)>,
     /// Where the keyboard is, from the last act the helper confirmed.
     caret: Caret,
     /// Something in this task was done and confirmed.
     worked: bool,
     /// What the person said after the request, and the question of the planner's it answered, if any.
-    told: Vec<(String, Option<String>)>,
+    told: Vec<(String, Option<Question>)>,
     /// The question the person is being asked. The task waits for the answer.
-    question: Option<String>,
+    question: Option<Question>,
     /// The words of the row this task clicked last, while nothing else went since.
     picked: Option<String>,
     /// The helper saw that click change the row.
@@ -171,9 +177,10 @@ impl Plan {
         let text = text.replace(BREAK, " ").trim().to_string();
         let answer = self.question.take();
         self.note(match &answer {
-            Some(asked) => question::answered(asked, &text),
+            Some(asked) => question::answered(&asked.text, &text),
             None => "The person added newer words. Where they differ from the older ones, the newer ones count.".into(),
         });
+        if !answer.as_ref().is_some_and(|q| q.priced) { self.question_screen = None }
         self.told.push((text, answer));
         // The person has had the keyboard, and the window may be another one now.
         (self.caret, self.picked) = (Caret::Unknown, None);
@@ -198,6 +205,7 @@ impl Plan {
         self.caret = Caret::Unknown;
         if let Some((sent, line)) = self.pending.take() {
             self.order_review = None;
+            self.continued = None;
             self.question_screen = None;
             self.sent_acts.push((sent.id.clone(), sent.screen));
             self.done.extend(sent.asked.clone());
@@ -556,7 +564,8 @@ impl Said {
         for (text, question) in &plan.told {
             let (message, quoted) = own(text);
             rules.push(match question {
-                Some(asked) => Rules::answer(&message, &quoted, asked),
+                Some(asked) if asked.priced => Rules::quote_reply(&message, &quoted),
+                Some(asked) => Rules::answer(&message, &quoted, &asked.text),
                 None => Rules::read(&message, &quoted),
             });
         }
@@ -655,31 +664,50 @@ async fn uncover(run: &Run, gen: u64, said: &Said, app: &str) -> Option<bool> {
 }
 
 /// Shows the question and waits: the next thing the person says is the answer.
-fn ask_person(run: &Run, gen: u64, text: &str, screen: u64) -> Option<()> {
-    let text = question::question(text);
-    {
-        let mut core = run.core.lock().unwrap();
-        if core.planning_generation != gen { return None }
-        let reply = core.plan.told.len() + 1;
-        core.plan.question_screen = core.target_pid.zip(core.target_window).map(|target| {
-            let final_order = core.plan.order_review == Some(target) && risk::offers_final_order(&text);
-            QuestionScreen { target, reply, screen, final_order }
-        });
+fn ask_person(run: &Run, gen: u64, text: &str, obs: &Observation) -> Option<()> {
+    let displayed = question::question(text);
+    if run.is_full_access() && (risk::mentions_price(text) || risk::mentions_price(&displayed)) {
+        let quote = (displayed == text).then(|| risk::Quote::from_question(obs, text)).flatten();
+        return ask_price(run, gen, &displayed, quote);
     }
-    wait_for_words(run, gen, "question", &text)
+    wait_for_words(run, gen, "question", &displayed)
+}
+
+fn ask_price(run: &Run, gen: u64, fallback: &str, quote: Option<risk::Quote>) -> Option<()> {
+    show_question(run, gen, "question", fallback, true, quote)
 }
 
 /// Shows this and waits for the person. The task keeps its place, so what they say next belongs to it. Nothing runs meanwhile.
 fn wait_for_words(run: &Run, gen: u64, code: &str, text: &str) -> Option<()> {
+    show_question(run, gen, code, text, false, None)
+}
+
+fn show_question(run: &Run, gen: u64, code: &str, fallback: &str, priced: bool, quote: Option<risk::Quote>) -> Option<()> {
+    let mut text = fallback.to_string();
     {
         let mut core = run.core.lock().unwrap();
         if core.planning_generation != gen { return None }
-        core.plan.question = Some(text.to_string());
+        // Install the displayed text and its evidence atomically. A question
+        // without intact evidence can collect details, never grant a charge.
+        core.plan.question_screen = quote.and_then(|quote| {
+            let target = core.target_pid.zip(core.target_window)?;
+            let final_order = core.plan.order_review == Some(target) && risk::offers_final_order(fallback);
+            let next = core.plan.continued.as_ref().is_some_and(|(t, q)| *t == target && quote.follows_continue(q));
+            let prompt = quote.prompt()?;
+            let prompt = if final_order || next {
+                format!("Only if still unpaid, {}", prompt.replacen("Press", "press", 1))
+            } else { prompt };
+            if prompt.chars().count() > 100 { return None }
+            text = prompt;
+            Some(QuestionScreen { target, reply: core.plan.told.len() + 1, quote, final_order })
+        });
+        if text.is_empty() { text = "I couldn't verify this price. What should I do next?".into() }
+        core.plan.question = Some(Question { text: text.clone(), priced });
         drop(run.rpc.fence_start(false, gen, core.intent_revision, None));
     }
     run.deps.activity.log("goal_end", json!({"kind":"steer","code":code}));
     run.emit(phase_event("ready"));
-    run.emit(shelf_event("steer", text));
+    run.emit(shelf_event("steer", &text));
     None
 }
 
@@ -806,7 +834,7 @@ fn nowhere(run: &Run, gen: u64) -> Option<Seen> {
 struct Next { verb: Verb, seen: Observation, frame: (u64, u64), tries: u8, extra: bool }
 
 pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()> {
-    let request = {
+    let (request, mut challenge) = {
         let mut core = run.core.lock().unwrap();
         if core.planning_generation != gen { return None }
         core.plan.stage = Stage::Active;
@@ -817,8 +845,10 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         // Kept while the task runs, so Continue after a takeover comes back here.
         core.goal = Some(core.plan.goal());
         // A question nobody answered: Continue looks again, and the planner may ask again.
-        core.plan.question = None;
-        Said::read(&core.plan)
+        if core.plan.question.take().is_some() { core.plan.question_screen = None }
+        // The answer belongs to this generation only. A takeover followed by
+        // Continue needs a fresh question, even if the page happens to match.
+        (Said::read(&core.plan), core.plan.question_screen.take())
     };
     run.deps.activity.log("planned", json!({}));
     let said = request;
@@ -1087,8 +1117,19 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
                     run.end(gen, "status", "finish", "All done")
                 };
             }
-            Verb::Ask { reason, .. } => return ask_person(run, gen, ask_sentence(*reason), screen),
-            Verb::AskPerson { question } => return ask_person(run, gen, question, screen),
+            Verb::Ask { reason, .. } => return ask_person(run, gen, ask_sentence(*reason), &observation),
+            Verb::AskPerson { question } => {
+                // The Host may already have asked about this very step when
+                // the planner proposed it. Don't ask twice for one answer.
+                if challenge.as_ref().is_some_and(|q| said.rules.last().is_some_and(|r| r.accepts_quote(q.final_order))
+                    && question::question(question) == *question
+                    && risk::Quote::from_question(&observation, question).as_ref() == Some(&q.quote)) {
+                    refuse("The person already answered this price question. Choose the matching control or stop.", "already_answered");
+                    rejected += 1;
+                    continue;
+                }
+                return ask_person(run, gen, question, &observation);
+            }
             Verb::NotFound { what } => {
                 let place = plain_label(&observation.window_title).or_else(|| app_label(&observation.app)).unwrap_or_else(|| "that window".into());
                 return wait_for_words(run, gen, "not_found", &question::missing(&said.messages.join(" "), what, &place));
@@ -1286,36 +1327,56 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             }
         }
         let mut order_entry = false;
-        if full_access && (verdict.risk == Risk::Ask || verdict.key.as_deref() == Some("pay")) {
+        let direct = step.target.as_ref().filter(|e| pressed.is_none() && matches!(step.verb, Verb::Click { .. }) && e.role == "AXButton");
+        let mut continued = None;
+        let reply = {
+            let core = run.core.lock().unwrap();
+            let plan = &core.plan;
+            if challenge.as_ref().is_some_and(|q| Some(q.target) != core.target_pid.zip(window) || q.reply != plan.told.len()) {
+                challenge = None;
+            }
+            plan.told.last().is_some_and(|(_, q)| q.as_ref().is_some_and(|q| q.priced))
+        };
+        let payment = verdict.risk == Risk::Ask || verdict.key.as_deref() == Some("pay");
+        let committing = matches!(step.verb, Verb::Click { .. } | Verb::ClickAt { .. })
+            || matches!(&step.verb, Verb::PressKey { keys } if is_return(keys) || submits(keys).is_some());
+        if full_access && reply && (payment || committing) {
+            // Any priced answer, including a non-answer or a quote that could
+            // not be bound, is checked even if the new control looks routine.
+            let allowed = challenge.as_ref().zip(direct).is_some_and(|(q, button)| {
+                let reviewed = q.final_order && risk::final_order(&button.label)
+                    && risk::order_review_screen(&observation) && done.last().is_some_and(|d| d.key == "pay");
+                let next = done.last().is_some_and(|d| d.key == "pay") && run.core.lock().unwrap().plan.continued
+                    .as_ref().is_some_and(|(target, previous)| *target == q.target && q.quote.follows_continue(previous));
+                let history = if reviewed || next { &done[..done.len()-1] } else { &done };
+                risk::can_quote(verdict.risk) && said.rules.last().is_some_and(|r| r.accepts_quote(reviewed))
+                    && q.quote.matches(&observation, button)
+                    && risk::quote_allowed(&q.quote, &said.rules[..q.reply], history, &button.label, &observation)
+            });
+            if allowed && direct.is_some_and(|e| e.label.eq_ignore_ascii_case("continue")) {
+                continued = challenge.as_ref().map(|q| (q.target, q.quote.clone()));
+            }
+            verdict = if allowed { risk::pay() } else {
+                Verdict::from(Risk::Never("the reply did not authorize this exact control and price"))
+            };
+        } else if full_access && (payment || risk::missing_consent(verdict.risk)) {
             let outer = step.target.as_ref().map(|e| e.label.as_str());
             let label = pressed.as_deref().or(outer);
-            // Text inside a Pay button cannot downgrade the button to navigation or
-            // hide conflicting transfer details. Check both when both carry risk.
             let holder = outer.filter(|s| Some(*s) != label && risk::may_pay(&step.verb, step.target.as_ref(), &observation, true));
-            let direct = pressed.is_none() && matches!(step.verb, Verb::Click { .. })
-                && step.target.as_ref().is_some_and(|e| e.role == "AXButton");
-            order_entry = direct && label.is_some_and(|s| s.eq_ignore_ascii_case("buy now"))
+            order_entry = direct.is_some() && label.is_some_and(|s| s.eq_ignore_ascii_case("buy now"))
                 && !observation.elements.iter().any(|e| risk::final_order(&e.label));
-            let spent = done.iter().filter(|d| d.key == "pay").map(|d| d.at).max();
-            let offer = said.rules.iter().rposition(Rules::agreed_price).filter(|i| spent.is_none_or(|at| *i > at));
-            let current = offer.and_then(|reply| {
-                let core = run.core.lock().unwrap();
-                core.plan.question_screen.filter(|q| Some(q.target) == core.target_pid.zip(window)
-                    && q.reply == reply && q.screen == screen)
-            });
-            let reviewed = current.is_some_and(|q| q.final_order) && direct && label.is_some_and(risk::final_order)
-                && said.rules.last().is_some_and(Rules::accepted_price)
-                && risk::order_review_screen(&observation)
-                && done.last().is_some_and(|d| d.key == "pay");
-            // The new instruction is for the final control only. Replay all
-            // original terms and limits and leave the actual ledger intact.
-            let history = if reviewed { &done[..done.len()-1] } else { &done };
-            let refusal = |target| risk::payment_refusal(&said.rules, history, target, &observation);
-            if offer.is_some() && current.is_none() {
-                verdict = Verdict::from(Risk::Never("the screen changed after the price was quoted. Ask about the current charge again"));
-            } else if let Some(why) = refusal(label).or_else(|| holder.and_then(|s| refusal(Some(s)))) {
+            let refusal = |target| risk::payment_refusal(&said.rules, &done, target, &observation);
+            if let Some(why) = refusal(label).or_else(|| holder.and_then(|s| refusal(Some(s)))) {
+                if !extra && !unverified_prereq && risk::can_quote(verdict.risk) {
+                    if let Some(button) = direct {
+                        if let Some(q) = risk::Quote::for_button(&observation, button).filter(|q| q.prompt().is_some()
+                            && q.matches(&observation, button) && risk::quote_allowed(q, &said.rules, &done, &button.label, &observation)) {
+                            return ask_price(run, gen, "", Some(q));
+                        }
+                    }
+                }
                 verdict = Verdict::from(Risk::Never(why));
-            } else {
+            } else if payment {
                 let navigating = label.is_some_and(risk::checkout_navigation) && holder.is_none_or(risk::checkout_navigation);
                 verdict.risk = Risk::Ask;
                 verdict.key = Some(if navigating { "checkout" } else { "pay" }.into());
@@ -1404,6 +1465,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         // the others act on, like a selection or a draft, may be the very thing that changed.
         let lasts = risk == Risk::Routine || risk == Risk::Asked && verdict.key.as_deref().is_some_and(risk::undone_again);
         let beside = step.target.as_ref().filter(|_| lasts).and_then(|e| outlasts_repaint(e, &observation));
+        challenge = None;
         let receipt = confirm_and_act(run, gen, view, Dispatch::Planned(bound, risk == Risk::Ask, beside), &step.doing, &step.ask,
             step.literal.as_deref(), None, false, frame_before, None).await;
         let receipt = receipt?;
@@ -1414,8 +1476,9 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             let mut core = run.core.lock().unwrap();
             if core.planning_generation != gen { return None }
             core.settle_sent(scroll, confirmed, delivered);
-            if order_entry && receipt.effects == 1 && matches!(receipt.status, ReceiptStatus::Verified | ReceiptStatus::NotChecked) {
-                core.plan.order_review = core.target_pid.zip(window);
+            if receipt.effects == 1 && matches!(receipt.status, ReceiptStatus::Verified | ReceiptStatus::NotChecked) {
+                if order_entry { core.plan.order_review = core.target_pid.zip(window) }
+                core.plan.continued = continued;
             }
             if delivered || confirmed { acted = true }
             if delivered && !scroll {
