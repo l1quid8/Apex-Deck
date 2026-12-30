@@ -1,4 +1,6 @@
 //! Planned tasks end to end: requests no exact command reads, against a fake app that changes as steps land.
+mod payments;
+
 use super::*;
 
 type Screens = fn(usize) -> serde_json::Value;

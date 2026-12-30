@@ -1212,7 +1212,8 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             let plan = &run.core.lock().unwrap().plan;
             (plan.typed, plan.wrote.clone(), plan.done.clone(), plan.picked.clone().filter(|_| plan.picked_seen || bundle.as_deref() != Some("com.apple.finder")), plan.sent_acts.last().zip(plan.done.last()).is_some_and(|((last, _), d)| *last == d.id))
         };
-        let scene = Scene { obs: &observation, bundle: bundle.as_deref(), caret: &caret, typed: typed_before,
+        let full_access = run.is_full_access();
+        let scene = Scene { full_access, obs: &observation, bundle: bundle.as_deref(), caret: &caret, typed: typed_before,
             wrote: wrote.as_ref().filter(|(w, _)| *w == window).map(|(_, b)| b.as_str()), done: &done, follows, picked: picked.as_deref() };
         // A list's row often has no name of its own: the words in it say what a press picks.
         let words = step.target.as_ref().filter(|_| matches!(step.verb, Verb::Click { .. } | Verb::ClickAt { .. }))
@@ -1257,14 +1258,19 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
                 verdict = Verdict::from(risk::TWICE);
             }
         }
-        let full_access = run.is_full_access();
         if full_access && (verdict.risk == Risk::Ask || verdict.key.as_deref() == Some("pay")) {
-            let label = pressed.as_deref().or_else(|| step.target.as_ref().map(|e| e.label.as_str()));
-            if let Some(why) = risk::payment_refusal(&said.rules, &done, label, &observation) {
+            let outer = step.target.as_ref().map(|e| e.label.as_str());
+            let label = pressed.as_deref().or(outer);
+            // Text inside a Pay button cannot downgrade the button to navigation or
+            // hide conflicting transfer details. Check both when both carry risk.
+            let holder = outer.filter(|s| Some(*s) != label && risk::may_pay(&step.verb, step.target.as_ref(), &observation, true));
+            let refusal = |target| risk::payment_refusal(&said.rules, &done, target, &observation);
+            if let Some(why) = refusal(label).or_else(|| holder.and_then(|s| refusal(Some(s)))) {
                 verdict = Verdict::from(Risk::Never(why));
             } else {
-                // Keep the same accounting even if the decisive verdict came from an inner control.
-                verdict.key = Some("pay".into());
+                let navigating = label.is_some_and(risk::checkout_navigation) && holder.is_none_or(risk::checkout_navigation);
+                verdict.risk = Risk::Ask;
+                verdict.key = Some(if navigating { "checkout" } else { "pay" }.into());
             }
         }
         let risk = verdict.risk;

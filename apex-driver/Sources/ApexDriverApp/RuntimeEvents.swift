@@ -21,6 +21,7 @@ enum DriverPhase: String, Sendable {
 
 enum EndReason: String, Sendable {
     case stop, revoked, timeout, error, finished
+    case accessChanged = "access_changed"
 }
 
 enum TakeoverReason: String, Sendable {

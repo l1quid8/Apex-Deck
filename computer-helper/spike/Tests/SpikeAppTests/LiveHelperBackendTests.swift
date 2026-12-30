@@ -69,6 +69,16 @@ final class LiveHelperBackendTests: XCTestCase {
     XCTAssertEqual(LiveProjector.deadline(now:11,budget:0.32,outer:nil),11.32)
   }
 
+  func testAXRefreshCanReachALateControlListedWithAnImage() {
+    let initial = LiveHelperBackend.observationOptions(detail: "ax+safe-image-v1")
+    let refresh = LiveHelperBackend.observationOptions(detail: "ax")
+    XCTAssertTrue(initial.image)
+    XCTAssertFalse(refresh.image)
+    XCTAssertEqual(initial.budget, 3)
+    XCTAssertEqual(refresh.budget, initial.budget)
+    XCTAssertEqual(LiveProjector.deadline(now: 10, budget: refresh.budget, outer: 12), 12)
+  }
+
   func testLinkReadsRequireExactOwnershipOnBothSidesOfValidation() {
     typealias Hit = LiveHelperBackend.LinkHit
     let cases: [([Hit], Bool, Int)] = [
@@ -1239,6 +1249,52 @@ final class LiveHelperBackendTests: XCTestCase {
     for role in ["", "AXUnknown", "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXSecureTextField", "AXWebArea", "AXDateField"] {
       XCTAssertFalse(LiveProjector.holdsNoText(role), role)
     }
+  }
+
+  func testMissingNativeButtonSubroleAgreesAcrossProjectionRevalidationAndClickProof() throws {
+    var failure = AXError.failure
+    let (status, value) = LiveProjector.NodeRead.decode(try XCTUnwrap(AXValueCreate(.axError, &failure)))
+    let observed = try XCTUnwrap(LiveProjector.decodeSubrole(status: status, value: value, role: "AXButton") { true })
+    XCTAssertEqual(observed, "")
+    let frame = CGRect(x: 0, y: 0, width: 100, height: 50)
+    let geometry = try LiveGeometry(windowFrame: frame, scale: 1, imageSize: IntSize(100, 50), generation: 1)
+    var button = LiveNode(role: "AXButton", subrole: observed, label: "Open", frame: frame, handle: 1)
+    button.titleRead = "Open"
+    let (look, table) = LiveObservationBuilder.build(view: 1, scene: 1, app: "Finder", windowTitle: "",
+      geometry: geometry, nodes: [button], image: nil)
+    XCTAssertEqual(look.elements.first?.label, "Open")
+
+    let current = LiveProjector.decodeSubrole(status: .failure, value: nil, role: "AXButton") {
+      LiveHelperBackend.nativeAncestors(1, window: 0, role: { _ in "AXToolbar" }, parent: { [1: 2, 2: 0][$0] }, same: ==)
+    }
+    let live = LiveHelperBackend.buildLiveRead(readRole: "AXButton", subrole: current, enabledRead: true,
+      readTitle: { "Open" }, readDescription: { nil }, readPlaceholder: { nil }, readValue: { nil })
+    XCTAssertFalse(live.secure)
+    XCTAssertTrue(LiveHelperBackend.exactHolds(table["e1"]?.exact, live.exact))
+    XCTAssertEqual(LiveHelperBackend.buildLiveState(readRole: "AXButton", subrole: current,
+      readTitle: { "Open" }, readDescription: { nil }, readValue: { nil }, readEnabled: { true }),
+      ["AXButton", nil, "Open", nil, nil, "1"])
+  }
+
+  func testGenericSubroleFailureStaysProtectedOutsideKnownNativeControls() {
+    for role in ["", "AXUnknown", "AXWebArea", "AXSecureTextField", "AXTextField", "AXTextArea",
+      "AXSearchField", "AXComboBox", "AXDateField", "AXTimeField"] {
+      XCTAssertNil(LiveProjector.decodeSubrole(status: .failure, value: nil, role: role) { true }, role)
+    }
+    for ancestor in ["AXWebArea", "AXUnknown", "", nil] {
+      XCTAssertNil(LiveProjector.decodeSubrole(status: .failure, value: nil, role: "AXButton") {
+        LiveHelperBackend.nativeAncestors(1, window: 0, role: { _ in ancestor }, parent: { [1: 2, 2: 0][$0] }, same: ==)
+      })
+    }
+    XCTAssertNil(LiveProjector.decodeSubrole(status: .failure, value: nil, role: "AXButton"))
+    for error in [AXError.cannotComplete, .invalidUIElement, .notImplemented, .illegalArgument] {
+      XCTAssertNil(LiveProjector.decodeSubrole(status: error, value: nil, role: "AXButton") {
+        XCTFail("Only a generic failure needs a native check"); return true
+      })
+    }
+    XCTAssertNil(LiveProjector.decodeSubrole(status: .success, value: NSNumber(value: 1), role: "AXButton") { true })
+    let secure = LiveProjector.decodeSubrole(status: .success, value: "AXSecureTextField" as CFString, role: "AXButton") { true }
+    XCTAssertNil(LiveProjector.displayValue(role: "AXButton", subrole: secure) { XCTFail("protected"); return nil })
   }
 
   func testALongScrollTakesFewBigTurnsOfTheWheel() throws {

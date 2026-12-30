@@ -18,18 +18,19 @@ final class LiveProjector {
     min(now + budget,outer ?? .infinity)
   }
 
-  /// Convert a direct `kAXSubroleAttribute` AX read into an optional string.
-  /// Only `.attributeUnsupported` / `.noValue` mean "no subrole"; failures and
-  /// non-string `.success` values return `nil` so callers treat them as protected.
-  static func decodeSubrole(status: AXError, value: CFTypeRef?) -> String? {
+  /// Native SwiftUI controls can report a missing subrole as .failure. Use the same narrow
+  /// exception for the picture, projection and click checks. Other callers stay strict.
+  static func decodeSubrole(status: AXError, value: CFTypeRef?, role: String = "",
+    native: () -> Bool = { false }) -> String? {
     switch status {
     case .success: return value as? String
     case .attributeUnsupported, .noValue: return ""
+    case .failure where value == nil && holdsNoText(role) && native(): return ""
     default: return nil
     }
   }
 
-  static func readSubrole(_ e: AXUIElement) -> String? {
+  static func readSubrole(_ e: AXUIElement, role: String = "", native: () -> Bool = { false }) -> String? {
     if let deadline = Thread.current.threadDictionary["axDeadline"] as? Double,
       ProcessInfo.processInfo.systemUptime >= deadline
     {
@@ -38,7 +39,7 @@ final class LiveProjector {
     AXUIElementSetMessagingTimeout(e, 0.1)
     var out: CFTypeRef?
     let status = AXUIElementCopyAttributeValue(e, kAXSubroleAttribute as CFString, &out)
-    return decodeSubrole(status: status, value: out)
+    return decodeSubrole(status: status, value: out, role: role, native: native)
   }
 
   // Values and placeholders must never enter a speculative batch. Read only after proving the role and subrole.
@@ -172,7 +173,7 @@ final class LiveProjector {
       if CFGetTypeID(v) == CFNullGetTypeID() { return (.noValue, nil) }
       if CFGetTypeID(v) == AXValueGetTypeID(), AXValueGetType(v as! AXValue) == .axError {
         var error = AXError.failure
-        guard AXValueGetValue(v as! AXValue, .axError, &error), error != .success else { return (.failure, nil) }
+        guard AXValueGetValue(v as! AXValue, .axError, &error), error != .success else { return (.illegalArgument, nil) }
         return (error, nil)
       }
       return (.success, v)
@@ -232,7 +233,7 @@ final class LiveProjector {
       }
     }
     // `area`: the nearest scroll area above `e` (`LiveArea`), carried down so a list records the one it sits in.
-    func walk(_ e: AXUIElement, depth: Int, zone inherited: LiveZone, area: LiveArea<AXUIElement>, side: Side, page: Bool = false) {
+    func walk(_ e: AXUIElement, depth: Int, zone inherited: LiveZone, area: LiveArea<AXUIElement>, side: Side, native: Bool) {
       guard depth <= Self.maxDepth else { scan.incomplete(.depthLimit); return }
       guard visited < Self.maxNodes else { scan.incomplete(.nodeLimit); return }
       guard ProcessInfo.processInfo.systemUptime < deadline else { scan.incomplete(.timeout); return }
@@ -240,11 +241,9 @@ final class LiveProjector {
       let seen = NodeRead(e, deadline: deadline, includeMetadata: includeMetadata)
       let role = seen.string(kAXRoleAttribute) ?? ""
       let (status, rawSubrole) = seen.copy(kAXSubroleAttribute)
-      let subrole = Self.decodeSubrole(status: status, value: rawSubrole)
+      let subrole = Self.decodeSubrole(status: status, value: rawSubrole, role: role) { native }
       if checkImage {
-        // The native no-text exception only affects the picture. Never infer a readable subrole for metadata or input.
-        let nativeEmpty = status == .failure && !forEdit && !requireWebArea && !page && Self.holdsNoText(role)
-        if role.isEmpty || (subrole == nil && !nativeEmpty) {
+        if role.isEmpty || subrole == nil {
           scan.incomplete(ProcessInfo.processInfo.systemUptime >= deadline ? .timeout : .incompleteAX)
         }
         if !role.isEmpty { scan.visit(role, subrole ?? "") }
@@ -276,7 +275,7 @@ final class LiveProjector {
         node.selected = includeMetadata && Self.picked.contains(role) && seen.attr(kAXSelectedAttribute) as? Bool == true
         nodes.append(node)
       }
-      let raw = checkImage ? imageAttribute(seen, kAXChildrenAttribute, emptyIf: !page && Self.foldedAway(role, seen.rect))
+      let raw = checkImage ? imageAttribute(seen, kAXChildrenAttribute, emptyIf: native && Self.foldedAway(role, seen.rect))
         : seen.attr(kAXChildrenAttribute)
       if let raw, !(raw is [AXUIElement]) { scan.incomplete() }
       // Read exactly as every check before a wheel event reads it, so the two compare like for like.
@@ -306,10 +305,11 @@ final class LiveProjector {
         if visited >= Self.maxNodes { scan.incomplete(.nodeLimit); break }
         // Only what comes first in a split view can be its sidebar.
         let first = role != "AXSplitGroup" || i == 0
-        walk(kid, depth: depth + 1, zone: zone, area: inner, side: first ? below : .none, page: page || role == "AXWebArea")
+        walk(kid, depth: depth + 1, zone: zone, area: inner, side: first ? below : .none,
+          native: native && Self.nativeAncestor(role))
       }
     }
-    walk(window, depth: 0, zone: .body, area: .outside, side: .none)
+    walk(window, depth: 0, zone: .body, area: .outside, side: .none, native: !forEdit && !requireWebArea)
     // At most `maxElements`, most useful first (focus, sheets, toolbar, sidebar, enabled controls), in reading order.
     let complete = forEdit && checkImage && editTree.count == visited && nodes.count <= LiveObservationBuilder.maxElements
     nodes = LiveObservationBuilder.prioritize(nodes)
@@ -324,9 +324,11 @@ final class LiveProjector {
       timedOut: scan.timedOut, editTree: complete ? editTree : nil)
   }
 
-  /// Finder, Font Book and other apps built with SwiftUI answer `.failure` for every attribute a control has no value
-  /// for, so for the subrole of one of these it means there is none (2026-12-22: no picture of a Finder window was ever
-  /// sent). A text box, an unknown role, a timeout and any other error still stop the picture.
+  static func nativeAncestor(_ role: String) -> Bool {
+    !role.isEmpty && role != "AXUnknown" && role != "AXWebArea"
+  }
+
+  /// Only known non-text roles qualify for the missing-subrole exception.
   static func holdsNoText(_ role: String) -> Bool {
     ["AXGroup", "AXToolbar", "AXSplitGroup"].contains(role)
       || LiveObservationBuilder.allowedRoles.contains(role) && !ActionCheck.textRoles.contains(role)

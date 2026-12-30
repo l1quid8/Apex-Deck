@@ -52,6 +52,8 @@ Selecting a tested, supervised **Full Access** agent under **Driver** allows it 
 
 The backend checks the saved agent and its qualified model again before acting. If that access changes, it stops. Live screen and mic still need session consent. Stop, takeover, protected fields and explicit exclusions still apply. If delivery is uncertain, the driver pauses. Check the result before continuing.
 
+Opening checkout does not authorize a purchase. An explicit payment request covers one final submission. The driver checks the recipient, amount and spending limit you specified against the current control and payment fields, including corrections you gave during the task. If the details are unclear or conflict, it can ask for clarification. A reply to a question cannot authorize a second payment.
+
 To test, use a disposable document and leave Autopilot off. Select a Full Access driver, ask it to type in the document and verify the text landed in the intended field without a prompt. Repeat with an ordinary supervised agent and check that the approval prompt appears. Use the simulated payment tests for checkout behavior.
 
 With screenshots enabled, the helper checks up to 40,000 accessibility elements, including controls outside the list shown to the model. A protected field or incomplete check withholds the image. Look for `screenshot_withheld` and its reason in the activity log. Only `screen_recording_off` indicates a missing Screen Recording permission.

@@ -452,6 +452,7 @@ struct IslandModel: Sendable {
         // The Host sends this for its limit on actions only, so the task may well be unfinished.
         case .finished: shelf = ShelfMessage(.warn, "That's my limit for this session. Open it again to go on.")
         case .revoked: shelf = ShelfMessage(.warn, "Computer use was turned off.")
+        case .accessChanged: shelf = ShelfMessage(.warn, "Full Access changed. Check the Driver menu before starting again.")
         case .timeout: shelf = ShelfMessage(.warn, "The session timed out. Open it again.")
         case .error: shelf = ShelfMessage(.warn, "Preview disconnected. Open it again to retry.")
         }

@@ -3,6 +3,7 @@
 //! Pure, fail-closed mapping from Deck's saved `ParticipantConfig`s and
 //! `driver-qualifications.json` records into non-secret wire payloads for
 //! `driver.sock`. Never serializes API keys or environment variable names.
+use super::decision::{resolve_profile, Level};
 use apex_adapters::live_decision::{subscription_origin, DecisionConfig, Route};
 #[cfg(test)]
 use apex_adapters::live_decision::{adapter_version_for, ADAPTER_VERSION, SCHEMA_VERSION};
@@ -137,18 +138,16 @@ fn route_for_origin(origin: &str) -> (Route, &'static str) {
     }
 }
 
-fn qual_level(quals: &[QualRecord], pid: &str) -> String {
-    quals
-        .iter()
-        .find(|r| {
-            r.current_version()
-                && origin_of(&r.base_url).as_deref() == Some(r.origin.as_str())
-                && matches!(r.level.as_str(), "preview" | "supervised")
-                && !(r.route == "subscription" && r.model.trim().eq_ignore_ascii_case("default"))
-                && profile_id(&r.provider_id, &r.origin, &r.route, &r.model) == pid
-        })
-        .map(|r| r.level.clone())
-        .unwrap_or_else(|| "none".to_string())
+fn qual_level(quals: &[QualRecord], pid: &str, base_url: &str) -> String {
+    // Profile IDs omit the path. Match the endpoint consent will actually use.
+    match resolve_profile(quals, pid) {
+        Some((config, level, _)) if config.base_url == base_url => match level {
+            Level::Preview => "preview",
+            Level::Supervised => "supervised",
+        },
+        _ => "none",
+    }
+    .into()
 }
 
 const MAX_MODEL_ID_CHARS: usize = 80;
@@ -247,7 +246,7 @@ pub(crate) fn load_driver_agents(
                 route_kind = Some("api".into());
                 let trimmed_model = clean_text(raw_model, 80);
                 if !trimmed_model.is_empty() {
-                    if let Some((_, origin)) = safe_base_url(base_url) {
+                    if let Some((cleaned_url, origin)) = safe_base_url(base_url) {
                         let (_, route_str) = route_for_origin(&origin);
                         let trimmed_key = api_key_env
                             .as_deref()
@@ -255,7 +254,7 @@ pub(crate) fn load_driver_agents(
                             .filter(|k| !k.is_empty());
                         let key_name = trimmed_key.unwrap_or("");
                         let pid = profile_id(key_name, &origin, route_str, &trimmed_model);
-                        level = qual_level(quals, &pid);
+                        level = qual_level(quals, &pid, &cleaned_url);
                         pid_out = Some(pid);
                         let key_ok = match trimmed_key {
                             Some(k) => has_key(k),
@@ -283,7 +282,7 @@ pub(crate) fn load_driver_agents(
                 if let Some(model_key) = concrete_subscription_model(raw_model.as_deref()) {
                     let origin = subscription_origin(*tool);
                     let pid = profile_id("", &origin, "subscription", &model_key);
-                    level = qual_level(quals, &pid);
+                    level = qual_level(quals, &pid, &origin);
                     pid_out = Some(pid);
                     qualifiable = true;
                     if candidates.len() < MAX_TARGETS {
@@ -327,9 +326,9 @@ pub(crate) fn load_driver_agents(
         if !has_key(preset.key_name) {
             continue;
         }
-        if let Some((_, origin)) = safe_base_url(preset.base_url) {
+        if let Some((cleaned_url, origin)) = safe_base_url(preset.base_url) {
             let pid = profile_id(preset.key_name, &origin, preset.route_str, preset.model);
-            let qualified = qual_level(quals, &pid);
+            let qualified = qual_level(quals, &pid, &cleaned_url);
             candidates.push(QualCandidate {
                 id: preset.id.to_string(),
                 name: preset.name.to_string(),
@@ -505,6 +504,39 @@ mod tests {
         let peer = api_agent("peer", "Peer", Access::Ask, "https://example.org/api", "m", None);
         assert!(!full_access_matches(&[agent.clone(), peer.clone()], "peer", &pid, &config));
         assert!(check(&[agent, peer]));
+    }
+
+    #[test]
+    fn readiness_requires_the_exact_endpoint_resolved_for_consent() {
+        let preset = &PRESET_TARGETS[0];
+        let saved = [
+            api_agent("tested", "Tested", Access::Full, "https://API.OPENAI.COM/other/", preset.model, Some(preset.key_name)),
+            api_agent("peer", "Peer", Access::Full, preset.base_url, preset.model, Some(preset.key_name)),
+        ];
+        let tested = QualRecord {
+            provider_id: preset.key_name.into(),
+            origin: "https://api.openai.com".into(),
+            route: preset.route_str.into(),
+            model: preset.model.into(),
+            adapter_version: adapter_version_for(preset.route_str),
+            schema_version: SCHEMA_VERSION,
+            level: "supervised".into(),
+            base_url: "https://api.openai.com/other".into(),
+            verified_at: 100,
+            vision: false,
+        };
+        // Even a duplicate record must not make the picker prefer a different
+        // endpoint than the one the host will actually resolve.
+        let duplicate = QualRecord { base_url: preset.base_url.into(), ..tested.clone() };
+        let (agents, targets) = load_driver_agents(&saved, &[tested, duplicate], |k| k == preset.key_name);
+        assert_eq!(agents[0].profile_id, agents[1].profile_id);
+        assert_eq!(agents[0].level, "supervised");
+        assert_eq!(agents[1].level, "none");
+        assert!(agents[1].qualifiable);
+        assert_eq!(targets[0].qualified, "supervised");
+        assert_eq!(targets[1].qualified, "none");
+        assert_eq!(targets[2].id, preset.id);
+        assert_eq!(targets[2].qualified, "none");
     }
 
     #[test]

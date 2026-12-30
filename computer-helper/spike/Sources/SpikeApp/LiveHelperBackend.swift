@@ -280,6 +280,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// Words read off the frame become items (docs/apexdriver/visible-text-targets.md).
   static let readsText = true
 
+  /// An AX-only refresh before a click must be able to reach every control the initial look could list.
+  static func observationOptions(detail: String) -> (image: Bool, budget: Double) {
+    (detail == "ax+safe-image-v1", 3.0)
+  }
+
   /// The app has an accessibility window with this number that holds something (a strip holds nothing).
   /// `seconds` is what is left of the bind's shared probe budget.
   private func usableWindow(_ row: LiveTargetChoice.Row, within seconds: Double) -> Bool {
@@ -887,7 +892,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     guard var t = target, let capture else { throw Refusal("target_unavailable") }
     self.frozen = nil
     lastImageSkip = nil
-    let wantImage = detail == "ax+safe-image-v1"
+    let (wantImage, budget) = Self.observationOptions(detail: detail)
     let state = windowState(t.windowID)
     let live = !t.app.isTerminated && windowNumber(t.window) == t.windowID && rect(t.window) != nil
     var withheld: LiveWithheld?
@@ -910,9 +915,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       // A toolbar alone cannot rule out a password field on our page.
       let wantOCR = Self.readsText && captureStarted
       let checkPixels = wantImage || wantOCR
-      let needsPage = checkPixels && ElectronAccess.bundled(t.app)
+      let needsPage = ElectronAccess.bundled(t.app)
       read = projector.read(window: t.window, windowID: t.windowID, frame: frame,
-        budget: wantImage ? 3.0 : 1.5, checkImage: checkPixels, requireWebArea: needsPage)
+        budget: budget, checkImage: checkPixels, requireWebArea: needsPage)
       func checkSample(_ sampleFrame: CGRect, budget: Double) -> LiveProjector.PixelCheck {
         let after = projector.read(window: t.window, windowID: t.windowID, frame: frame,
           budget: budget, checkImage: true, requireWebArea: needsPage, includeMetadata: false)
@@ -1085,7 +1090,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     AXUIElementSetMessagingTimeout(root, 0.1)
     guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &found) == .success, let e = found,
       let frame = rect(e), frame.insetBy(dx: -1, dy: -1).contains(point) else { throw Refusal("hit_test_failed") }
-    let live = Self.liveRead(e)
+    let live = Self.liveRead(e, in: target)
     try LiveClickAt.admit(LiveClickAt.Hit(inBoundWindow: belongs(e, to: window), role: live.rawRole, subrole: live.subrole,
       secure: live.secure))
     return (e, live.role, frame, live.signature, live.exact)
@@ -1134,10 +1139,26 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         title: title, description: description, subroleReadable: subroleReadable))
   }
 
-  static func liveRead(_ e: AXUIElement) -> (role: String, rawRole: String, subrole: String, subroleReadable: Bool,
+  /// Only a failed subrole on a known non-text control needs this extra check. Re-establish the
+  /// native ancestry now, since the element may have moved under a web area since the observation.
+  private static func controlSubrole(_ e: AXUIElement, role: String?, in target: WindowTarget?) -> String? {
+    LiveProjector.readSubrole(e, role: role ?? "") {
+      guard let target, pid(e) == target.app.processIdentifier, !ElectronAccess.bundled(target.app),
+        nativeAncestors(e, window: target.window, role: { string($0, kAXRoleAttribute) },
+          parent: { element($0, kAXParentAttribute) }, same: { CFEqual($0, $1) }) else { return false }
+      var writable: DarwinBoolean = false
+      switch AXUIElementIsAttributeSettable(e, kAXSelectedTextAttribute as CFString, &writable) {
+      case .success: return !writable.boolValue
+      case .attributeUnsupported: return true
+      default: return false
+      }
+    }
+  }
+
+  static func liveRead(_ e: AXUIElement, in target: WindowTarget? = nil) -> (role: String, rawRole: String, subrole: String, subroleReadable: Bool,
     enabled: Bool, secure: Bool, signature: String, readable: Bool, exact: LiveExact) {
-    let subrole = LiveProjector.readSubrole(e)
     let readRole = string(e, kAXRoleAttribute)
+    let subrole = controlSubrole(e, role: readRole, in: target)
     let enabledRead = attr(e, kAXEnabledAttribute) as? Bool
     return buildLiveRead(
       readRole: readRole,
@@ -1173,10 +1194,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   /// The element's own attributes for a click's proof (`ActionCheck.targetChanged`), one reading each: role, subrole,
   /// title, description, value (whole, never cleaned or cut) and enabled. nil when its role or subrole can't be read.
-  static func liveState(_ e: AXUIElement) -> [String?]? {
-    buildLiveState(
-      readRole: string(e, kAXRoleAttribute),
-      subrole: LiveProjector.readSubrole(e),
+  static func liveState(_ e: AXUIElement, in target: WindowTarget? = nil) -> [String?]? {
+    let role = string(e, kAXRoleAttribute)
+    return buildLiveState(
+      readRole: role,
+      subrole: controlSubrole(e, role: role, in: target),
       readTitle: { string(e, kAXTitleAttribute) },
       readDescription: { string(e, kAXDescriptionAttribute) },
       readValue: { LiveProjector.valueText(e) },
@@ -1658,11 +1680,15 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// this window, and none is a web area. A failed read is never that proof.
   static func outsidePage<E>(_ box: E, window: E, role: (E) -> String?, parent: (E) -> E?, same: (E, E) -> Bool) -> Bool {
     guard let own = role(box), ActionCheck.textRoles.contains(own) else { return false }
+    return nativeAncestors(box, window: window, role: role, parent: parent, same: same)
+  }
+
+  static func nativeAncestors<E>(_ box: E, window: E, role: (E) -> String?, parent: (E) -> E?, same: (E, E) -> Bool) -> Bool {
     var node = box
-    for _ in 0..<64 {
+    for _ in 0..<Policy.maxAncestry {
       guard let up = parent(node) else { return false }
       if same(up, window) { return true }
-      guard let kind = role(up), !kind.isEmpty, kind != "AXWebArea" else { return false }
+      guard let kind = role(up), LiveProjector.nativeAncestor(kind) else { return false }
       node = up
     }
     return false
@@ -1695,7 +1721,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   func stillReads(view: UInt64, ref: String) -> Bool {
     // Words read off the picture can't be read again this quickly, so they never vouch for a changed one.
     guard let entry = try? table.resolve(ref: ref, view: view), entry.recognized == nil else { return false }
-    let live = Self.liveRead(entry.handle)
+    let live = Self.liveRead(entry.handle, in: target)
     return live.readable && live.role == entry.role && Self.exactHolds(entry.exact, live.exact)
       && rect(entry.handle).map { Self.near($0, entry.frame) } == true
   }
@@ -1706,7 +1732,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     guard Self.near(windowFrame, observedWindowFrame) else { throw Refusal("moved") }
     try revalidateEditor(view:view,window:t,exempt:exempt)
     let entry = try table.resolve(ref: ref, view: view)
-    let live = Self.liveRead(entry.handle)
+    let live = Self.liveRead(entry.handle, in: t)
     guard !live.secure else { throw Refusal("protected_field") }
     let read = LiveElementRead(handle: entry.handle, role: live.role, enabled: live.enabled, frame: rect(entry.handle),
       windowFrame: windowFrame, signature: live.signature)
@@ -2267,7 +2293,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       // Exactly as approved: role, subrole, whole label and value, and the enabled state as read (primitive review of
       // the ab9f59fb candidate: a label changed past its first 120 characters or in a line break, or an enabled state
       // that stopped reading, still got mouse-down).
-      let live = Self.liveRead(entry.handle)
+      let live = Self.liveRead(entry.handle, in: t)
       guard live.readable, live.role == entry.role, !live.secure, !Policy.protectedRole(live.rawRole, live.subrole),
         Self.exactHolds(self.nativePlayer?.scene.control.exact ?? entry.exact, live.exact)
       else { throw LiveNotDelivered(code: "target_changed") }
@@ -2277,7 +2303,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       } catch let e as LiveNotDelivered { throw e } catch { throw LiveNotDelivered(code: Self.shortCode(error)) }
       // The reads above are slow; another control can take the point meanwhile (primitive review of 0a262acf).
       try landed()
-      if self.nativePlayer == nil { pressState = Self.liveState(entry.handle) }
+      if self.nativePlayer == nil { pressState = Self.liveState(entry.handle, in: t) }
       guard pressState != nil else { throw LiveNotDelivered(code: "target_changed") }
     }
     // The scroller every wheel event must reach, fixed before the pointer moves (primitive review of c83f2a78: a
@@ -2478,7 +2504,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         },
         observe: {
           var view = self.thumbnailView(t, id: id)
-          if let entry { view.targetState = Self.liveState(entry.handle) }
+          if let entry { view.targetState = Self.liveState(entry.handle, in: t) }
           if scrollBar != nil { view.targetScroll = boundPosition() }
           return view
         },

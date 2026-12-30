@@ -100,6 +100,9 @@ final class IslandController {
     }
 
     var fullAccessActions: Bool {
+        // A menu refresh can't add or remove the agent binding accepted at consent.
+        // The host still rechecks that agent's access before every action.
+        if model.isLive { return sessionActionAgentID != nil }
         guard let id = selectedActionAgentID else { return false }
         return runtime == nil || sessionActionAgentID == id
     }
@@ -274,7 +277,8 @@ final class IslandController {
                     selectedProfile = pid
                 }
             } else {
-                profiles = []
+                // Keep the last known model disclosure if the menu couldn't refresh.
+                if !model.isLive { profiles = [] }
                 agents = []
                 qualifyTargets = []
             }
@@ -304,7 +308,7 @@ final class IslandController {
             capabilities = ["decide": caps.decide, "supervised": caps.supervised, "autopilot": caps.autopilot,
                             "voice_local": caps.voiceLocal, "voice_cloud": caps.voiceCloud, "only_asked": caps.onlyAsked,
                             "full_access_actions": caps.fullAccessActions]
-        } else {
+        } else if !model.isLive {
             capabilities = [:]
         }
     }
@@ -742,8 +746,11 @@ final class IslandController {
         case .stop: stop(); return
         case .reserve: command = .reserve
         case .consent:
+            // A refresh while the sheet was open can invalidate the original
+            // candidate. Keep only the ID actually sent to the host.
+            if !fullAccessActions { sessionActionAgentID = nil }
             runtime?.setConsentOptions(.init(profile: selectedProfile, voice: voiceMode,
-                                             agentID: fullAccessActions ? sessionActionAgentID : nil))
+                                             agentID: sessionActionAgentID))
             command = .consent
         case .pause: command = .pause
         case .resume: command = .resume

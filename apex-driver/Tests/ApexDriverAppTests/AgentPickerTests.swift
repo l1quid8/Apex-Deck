@@ -751,7 +751,58 @@ struct AgentPickerControllerTests {
         #expect(ui.activeAgent?.id == "wiseup-full")
         ui.showDetails()
         #expect(ui.shelf?.words.contains("Full Access") == supported)
+        let consentedDetails = try #require(ui.shelf)
+
+        // A slow rules request can fall back to false. A later successful
+        // refresh also can't add a grant that wasn't sent at consent.
+        ui.readDriverSettings = {
+            var refreshed = settings
+            refreshed.capabilities?.fullAccessActions = !supported
+            return refreshed
+        }
+        ui.loadProfiles()
+        try await waitUntil { ui.capabilities["full_access_actions"] == !supported }
+        ui.showDetails()
+        #expect(ui.shelf == consentedDetails)
+
+        ui.readDriverSettings = { throw RuntimeFailure.disconnected }
+        ui.loadProfiles()
+        try await waitUntil { ui.agents.isEmpty }
+        ui.showDetails()
+        #expect(ui.shelf == consentedDetails)
         ui.stop()
+        #expect(!ui.fullAccessActions)
+    }
+
+    @Test func accessChangedAtConsentExplainsWhyPreviewStopped() async throws {
+        let (defaults, suite) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let daemon = try SocketPair(), helper = try SocketPair()
+        let ui = IslandController(connections: .init(
+            service: { daemon.client }, activate: { Issue.record("unexpected launch") }, helper: { helper.client }
+        ), defaults: defaults)
+        let agent = DriverAgent(id: "full", name: "Full", model: "Demo", seed: "f", color: "#2dd4bf",
+                                fullAccess: true, profileID: "p", level: "supervised", qualifiable: true)
+        ui.readDriverSettings = {
+            .init(profiles: [.init(id: "p", name: "Demo", level: "supervised")],
+                  capabilities: .init(decide: true, supervised: true, fullAccessActions: true), agents: [agent])
+        }
+        ui.loadProfiles()
+        try await waitUntil { ui.agents.count == 1 }
+        ui.chooseAgent("full")
+        ui.reveal()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "reserve")
+        try daemon.answer("reserved")
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["agent_id"] as? String == "full")
+        try daemon.server.sendLine(Data(#"{"version":1,"event":"ended","reason":"access_changed"}"#.utf8) + [10])
+        daemon.server.interrupt()
+        try await waitUntil { ui.model.phase == .ended }
+        #expect(!ui.isLive && !ui.busy)
+        #expect(ui.shelf?.kind == .warn)
+        #expect(ui.shelf?.words.contains("Full Access changed") == true)
+        #expect(ui.shelf?.words.contains("Driver menu") == true)
     }
 
     @Test(arguments: ["manual", "preset", "legacy", "standard", "duplicate", "preview", "fallback"])

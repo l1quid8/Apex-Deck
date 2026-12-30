@@ -2548,7 +2548,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 Verb::ClickAt { at } => admission::innermost(&observation, *at),
                 _ => None,
             };
-            risk::may_pay(&proposal.verb, pressed, &observation)
+            risk::may_pay(&proposal.verb, pressed, &observation, run.is_full_access())
         };
         let receipt = confirm_and_act(run, gen, view, Dispatch::Model(bound, pays.then_some(&observation)), &sentence, &ask, value.as_deref(), None, arm, frame_before, refreshed).await;
         {
@@ -2804,7 +2804,7 @@ async fn submit(run: &Run, gen: u64, keys: &str) -> Option<()> {
     run.deps.activity.log("submit", json!({}));
     let proposal = Proposal { view, verb: Verb::PressKey { keys: keys.into() }, note: None };
     let doing = format!("Pressing {key}");
-    let pays = risk::may_pay(&proposal.verb, None, &observation);
+    let pays = risk::may_pay(&proposal.verb, None, &observation, run.is_full_access());
     let receipt = confirm_and_act(run, gen, view, Dispatch::Submit(&proposal, pays.then_some(&observation)), &doing, &ask, None, Some(&target), false, frame_before, None).await?;
     match receipt.status {
         // Said only when the Return was seen to go in (review of 26332ff5: a verified receipt with no effect).
@@ -3458,8 +3458,8 @@ async fn confirm_and_act(
     }
     // The exact-command path can encounter a price on an otherwise routine
     // Return. Neither a price on screen nor a quoted draft is permission to pay.
-    let exact_payment = payment_view.filter(|_| run.is_full_access());
-    if let Some(obs) = exact_payment {
+    let mut spends_payment = false;
+    if let Some(obs) = payment_view.filter(|_| run.is_full_access()) {
         let (request, spent) = {
             let core = run.core.lock().unwrap();
             (core.plan.goal().text, core.exact_payment_sent)
@@ -3471,7 +3471,9 @@ async fn confirm_and_act(
             _ => None,
         };
         let rules = [risk::Rules::read(&masked, &quoted)];
-        if spent || risk::payment_refusal(&rules, &[], pressed.map(|e| e.label.as_str()), obs).is_some() {
+        let label = pressed.map(|e| e.label.as_str());
+        spends_payment = !label.is_some_and(risk::checkout_navigation);
+        if spent && spends_payment || risk::payment_refusal(&rules, &[], label, obs).is_some() {
             run.end(gen, "warn", "payment_not_requested", "I couldn't verify this payment against your request, so I stopped");
             return None;
         }
@@ -3668,7 +3670,7 @@ async fn confirm_and_act(
         };
         let queued = run.rpc.act_start(slot, frame, binding, wire, value, submit_into, arm, repaints, charge);
         if queued.is_ok() {
-            core.exact_payment_sent |= exact_payment.is_some();
+            core.exact_payment_sent |= spends_payment;
             core.spend_pending();
         }
         queued
