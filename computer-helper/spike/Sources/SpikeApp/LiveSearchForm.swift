@@ -64,14 +64,15 @@ struct LiveSearchForm<H: Equatable>: Equatable {
 
     init?(_ node: LiveNode<H>, in bounds: CGRect) {
       guard node.enabled, node.enabledRead == true, node.recognized == nil,
-        !Policy.protectedRole(node.role,node.subrole),
+        !node.isProtected,
         let box = node.frame, !box.isEmpty, !box.isInfinite, bounds.contains(box) else { return nil }
       handle = node.handle
       frame = box
       actions = node.actions
       focused = node.focused
       exact = LiveExact(role:node.role,subrole:node.subrole,label:node.label,value:node.value,
-        enabled:node.enabledRead,title:node.titleRead,description:node.descriptionRead)
+        enabled:node.enabledRead,title:node.titleRead,description:node.descriptionRead,
+        subroleReadable:node.subroleReadable)
     }
   }
   let field, button: Control

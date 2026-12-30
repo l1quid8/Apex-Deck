@@ -54,7 +54,7 @@ public enum LiveTextMerge {
                                room: Int) -> [LiveTextLine] {
     guard room > 0 else { return [] }
     let window = windowFrame.insetBy(dx: -LiveVerifier.frameTolerance, dy: -LiveVerifier.frameTolerance)
-    let secure = nodes.filter { $0.subrole == "AXSecureTextField" || $0.role == "AXSecureTextField" }.compactMap(\.frame)
+    let secure = nodes.filter { $0.isProtected }.compactMap(\.frame)
     let shown: [(frame: CGRect, keys: [String])] = nodes.compactMap { n in
       guard let f = n.frame, !containerRoles.contains(n.role) else { return nil }
       let keys = [key(n.label), n.value.map(key) ?? ""].filter { $0.count >= 2 }

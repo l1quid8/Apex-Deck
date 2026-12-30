@@ -759,6 +759,13 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                 if !special {
                     let mut object = state_line(name, Some(&session), Some(seq));
                     if matches!(effect, Some(Effect::Consent)) {
+                        // A stale Full selection cannot silently start under a different policy.
+                        let selected = ctx.core.lock().unwrap().agent_id.is_some();
+                        if selected && !deps.full_access_current(&ctx.core) {
+                            ctx.say(ended_event("access_changed"));
+                            reason = "access_changed";
+                            break 'session Some(());
+                        }
                         // The consented voice route needs its protected capability right now.
                         // Otherwise the session continues with voice off and says so.
                         let caps = (deps.caps)();

@@ -1,10 +1,11 @@
 //! Whether a planned step may go. One rule: a step that only looks around, selects, opens something or drafts text goes
 //! by itself; anything else goes only when the person asked for that act in their own words ([`consent`]).
 //!
-//! `Asked` steps go at once, because the person's words are the permission. `Ask` is paying: the one thing that shows a
-//! card, and only when they asked to pay. `Never` is everything they didn't ask for, whatever the screen or the model
+//! `Asked` steps go at once, because the person's words are the permission. `Ask` is a possible payment. Full Access
+//! needs an explicit, unused payment request. `Never` is everything they didn't ask for, whatever the screen or the model
 //! says, along with what they ruled out and the fields they fill in themselves. The planner is told why, and may ask them.
 //! Word lists here can only make a step need the person's word. A name nobody listed needs it too.
+mod payment;
 use super::{abroad, consent::{self, Asks, Kind, Name}};
 use apex_core::computer_live::Cursor;
 use super::{fold_keys, is_neg, is_return, is_text_box, label_words, submits, Element, Observation, Verb};
@@ -14,7 +15,7 @@ pub(super) enum Risk {
     Routine,
     /// Does something, and the person asked for exactly that.
     Asked,
-    /// Costs money, and the person asked for it: waits for ⌘↵, Autopilot included.
+    /// May cost money. Outside Full Access it waits for ⌘↵, Autopilot included.
     Ask,
     /// Refused, with what to tell the planner.
     Never(&'static str),
@@ -290,6 +291,7 @@ fn secret_box(e: &Element) -> bool {
 pub(super) struct Rules {
     /// What the person tells ApexDriver to do.
     asks: Asks,
+    payment: payment::Terms,
     /// Keys the person named to press ("press Return").
     keys: Vec<String>,
     /// The person's own words outside quotes.
@@ -418,9 +420,10 @@ const FARES: &[&str] = &["flight", "flights", "hotel", "hotels", "ticket", "tick
 const PAPERS: &[&str] = &["numbers", "excel", "notes", "textedit", "pages", "word", "keynote", "powerpoint", "mail", "messages", "slack", "finder",
     "preview", "calendar", "reminders", "outlook", "settings"];
 
+const SIGNS: &[&str] = &["$", "€", "£", "¥", "￥", "₹", "₩", "₽", "₺", "₫", "฿", "₪", "₴", "usd", "eur", "gbp", "chf", "cny", "jpy", "元", "円", "원", "zł", "руб", "kr"];
+
 /// A sum of money ("$25", "1.299,00 €", "99元"), not a price range on a restaurant's page ("$30 and under").
 fn price(text: &str) -> bool {
-    const SIGNS: &[&str] = &["$", "€", "£", "¥", "￥", "₹", "₩", "₽", "₺", "₫", "฿", "₪", "₴", "usd", "eur", "gbp", "chf", "cny", "jpy", "元", "円", "원", "zł", "руб", "kr"];
     let text = text.to_lowercase();
     if ["and under", "and over", "and up", "average"].iter().any(|w| text.contains(w)) { return false }
     let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
@@ -642,6 +645,12 @@ impl Rules {
             // Whatever it says, what would go out waits until they say it another way.
             _ => { let mut rules = Self::plain(&text, quoted); rules.asks.hold = true; return rules }
         };
+        // Compare the original amount, before tokenization drops punctuation and currency.
+        let named = rules.asks.list.iter().any(|a| a.press && Name::read(&a.object.join(" ")).pays);
+        if named || rules.asks.list.iter().any(|a| Name::read(&a.verb).pays) {
+            let terms = if named { format!("{} {}", masked, quoted.join(" ")) } else { masked.to_owned() };
+            rules.payment = payment::Terms::read(&terms);
+        }
         // A control or an app may be named as they wrote it.
         for word in own(masked) { if !rules.words.contains(&word) { rules.words.push(word.clone()); rules.spoken.push(word) } }
         rules
@@ -949,10 +958,58 @@ pub(super) fn undone_again(key: &str) -> bool { matches!(key, "like" | "follow" 
 
 fn pay() -> Verdict { Verdict { risk: Risk::Ask, key: Some("pay".into()), confirms: false, many: false, more: false } }
 
+fn payment_word(stem: &str) -> bool { matches!(stem, "pay" | "buy" | "order" | "purchas" | "spend") }
+
 /// The person asked to pay for something, and hasn't taken it back.
 fn paying(rules: &[Rules]) -> bool {
-    matches!(latest(rules, |r| r.forbidden.iter().any(|f| matches!(f.as_str(), "pay" | "buy" | "order" | "purchas" | "spend")), RULED_OUT, |_| false,
+    matches!(latest(rules, |r| r.forbidden.iter().any(|f| payment_word(f)), RULED_OUT, |_| false,
         |r| r.asks.asked("Pay", Kind::Control)), Word::Asked(..))
+}
+
+/// A payment card can resolve uncertainty about a price. Without one, a request to do
+/// something that *might* cost money (for example, reserving a table) isn't enough.
+fn payment_grant(rules: &[Rules]) -> Option<usize> {
+    let barred = |r: &Rules| r.no_change || r.forbidden.iter().any(|f| payment_word(f) || Name::read(f).pays);
+    let asks = |r: &Rules| {
+        // Selecting a price alone doesn't instruct us to pay that amount.
+        let named = r.asks.list.iter().any(|a| a.press && a.object.iter().any(|w| Name::read(w).pays)
+            && Name::read(&a.object.join(" ")).pays);
+        let pays = r.asks.asked("Pay", Kind::Control).is_some_and(|g| g.pays)
+            && r.asks.list.iter().any(|a| Name::read(&a.verb).pays);
+        ((named || pays) && !(r.question_of.is_some() && r.asks.agrees())).then_some(())
+    };
+    match latest(rules, barred, RULED_OUT, |r| r.asks.hold, asks) {
+        Word::Asked(at, ()) if asks(&rules[at]).is_some() => Some(at),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+fn explicit_payment(rules: &[Rules]) -> bool { payment_grant(rules).is_some() }
+
+/// The grant belongs to one payment, even when the model changes controls or
+/// tries Return after a click. An unconfirmed delivery is still spent.
+pub(super) fn payment_refusal(rules: &[Rules], done: &[Done], label: Option<&str>, obs: &Observation) -> Option<&'static str> {
+    let Some(at) = payment_grant(rules) else { return Some(NOT_PAY) };
+    if done.iter().any(|d| d.key == "pay" && d.at >= at) { return Some(ENOUGH) }
+    if !rules[at].payment.matches(label.unwrap_or(""), obs) {
+        return Some("the payment details do not match the person's request or could not be verified");
+    }
+    // An order can end in a generic Pay button. A distinct act such as Sell
+    // needs its own instruction, even though both would show a payment card.
+    if let Some(label) = label {
+        let asks = &rules[at].asks;
+        let purchase = |s: &str| matches!(s, "buy" | "order" | "purchase" | "checkout");
+        let buying = asks.list.iter().any(|a| purchase(&a.verb) || a.press && a.object.iter().any(|w| purchase(w)));
+        for word in consent::plain(label) {
+            let act = consent::foreign(&word).unwrap_or(&word);
+            if Name::read(act).pays && act != "pay" && !(buying && purchase(act)) && !asks.covers(act)
+                && !asks.list.iter().any(|a| a.press && a.object.contains(&word)) {
+                return Some(NOT_PAY);
+            }
+        }
+    }
+    None
 }
 
 fn settling(rules: &[Rules]) -> bool {
@@ -1234,6 +1291,24 @@ pub(super) fn harmless_twice(e: &Element) -> bool {
     let (role, words) = (e.role.as_str(), label_words(&e.label));
     is_text_box(e) || page_item(e, &words) || OPENERS.contains(&role) || SELECTS.contains(&role) || CHOICES.contains(&role)
         || looks_only(&words) || CONTENT.contains(&role) && !acts(&words)
+}
+
+/// Some routine actions (including typing into an empty box) still depend on
+/// the right record being selected. Check the resolved action, independently
+/// of whether the person asked for it or it would need approval.
+pub(super) fn requires_verified_prereq(verb: &Verb, target: Option<&Element>) -> bool {
+    match (verb, target) {
+        (Verb::Scroll { .. } | Verb::ScrollAt { .. }, _) => false,
+        (Verb::Click { .. } | Verb::ClickAt { .. }, Some(e)) => {
+            if is_text_box(e) { return false }
+            let (role, words) = (e.role.as_str(), label_words(&e.label));
+            heavy(role, &e.label) || acts(&words) || SWITCHES.contains(&role) || DIALS.contains(&role)
+                || !(OPENERS.contains(&role) || SELECTS.contains(&role) || looks_only(&words) || CONTENT.contains(&role))
+        }
+        (Verb::PressKey { keys }, _) => !matches!(keys.as_str(),
+            "pageup" | "pagedown" | "escape" | "cmd+f" | "cmd+a" | "ctrl+tab" | "ctrl+shift+tab"),
+        _ => true,
+    }
 }
 
 pub(super) const TWICE: Risk = Risk::Never(ENOUGH);
@@ -1620,6 +1695,61 @@ mod tests {
                 assert!(risk == Risk::Asked || risk == Risk::Routine && matches!(label, "Forward" | "Comment" | "Frobnicate"), "{request}: {role} {label}: {risk:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_payment_without_a_card_needs_an_unused_explicit_request() {
+        for text in ["buy AA batteries", "pay the invoice", "send Sam $20", "click Buy now"] {
+            assert!(explicit_payment(&heard(&[text])), "{text}");
+        }
+        for text in ["book a table", "install the app", "press OK", "select $20", "show the order history", "don't pay"] {
+            assert!(!explicit_payment(&heard(&[text])), "{text}");
+        }
+        let page = look_at("Test", vec![]);
+        let payment_refusal = |rules: &[Rules], done: &[Done], label: Option<&str>| super::payment_refusal(rules, done, label, &page);
+        let spent = [Done { key: "pay".into(), at: 0, id: "e1".into(), sure: false, confirms: false }];
+        assert_eq!(payment_refusal(&heard(&["pay the invoice", "don't buy anything"]), &[], Some("Pay")), Some(NOT_PAY));
+        assert_eq!(payment_refusal(&heard(&["pay the invoice", "show me the receipt"]), &spent, None), Some(ENOUGH));
+        assert_eq!(payment_refusal(&heard(&["pay the invoice", "pay the other invoice"]), &spent, Some("Pay")), None);
+        assert_eq!(payment_refusal(&heard(&["buy the book"]), &[], Some("Place your order")), None);
+        assert_eq!(payment_refusal(&heard(&["order a pizza"]), &[], Some("Checkout")), None);
+        assert_eq!(payment_refusal(&heard(&["buy the book"]), &[], Some("Sell")), Some(NOT_PAY));
+        assert_eq!(payment_refusal(&heard(&["sell my shares"]), &[], Some("Buy")), Some(NOT_PAY));
+        assert_eq!(payment_refusal(&heard(&["send Sam $20"]), &[], Some("Pay Sam $20.00")), None);
+        for wrong in ["Pay Eve $500", "Pay Eve $20", "Pay Sam $200", "Pay Sam $20.35", "Pay Sam €20", "Pay"] {
+            assert!(payment_refusal(&heard(&["send Sam $20"]), &[], Some(wrong)).is_some(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_generic_payment_control_needs_matching_fields_when_terms_were_given() {
+        let fields = |who, amount| look_at("Test", vec![el("AXTextField", "Recipient", Some(who)), el("AXTextField", "Amount", Some(amount))]);
+        let rules = heard(&["send Sam $20"]);
+        for label in [Some("Pay"), None] {
+            assert!(payment_refusal(&rules, &[], label, &fields("Sam", "$20.00")).is_none());
+            assert!(payment_refusal(&rules, &[], label, &fields("Eve", "$20")).is_some());
+            assert!(payment_refusal(&rules, &[], label, &fields("Sam", "$200")).is_some());
+        }
+    }
+
+    #[test]
+    fn a_routine_step_can_still_need_prior_verification() {
+        for (role, label, expected) in [
+            ("AXButton", "Save", true), ("AXLink", "Upload", true), ("AXCheckBox", "Public", true),
+            ("AXRow", "Shared Folder", false), ("AXPopUpButton", "Sort by", false),
+            ("AXButton", "Next page", false), ("AXTextField", "Search", false),
+        ] {
+            assert_eq!(requires_verified_prereq(&press(), Some(&el(role, label, None))), expected, "{role} {label}");
+        }
+        for verb in [
+            Verb::PressKey { keys: "return".into() },
+            Verb::TypeText { target: None, value: "v1".into() },
+            Verb::TypeText { target: Some("e1".into()), value: "v1".into() },
+            Verb::ReplaceField { target: "e1".into(), value: "v1".into() },
+        ] {
+            assert!(requires_verified_prereq(&verb, None), "{verb:?}");
+        }
+        assert!(!requires_verified_prereq(&Verb::PressKey { keys: "pageup".into() }, None));
     }
 
     #[test]

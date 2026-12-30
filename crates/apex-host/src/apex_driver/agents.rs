@@ -344,6 +344,28 @@ pub(crate) fn load_driver_agents(
     (agents, candidates)
 }
 
+/// Match the saved identity and the qualified endpoint, including its path.
+/// Presets and agents sharing a provider/model have the same profile hash.
+/// Never use that hash alone to select whose permission to apply.
+pub(super) fn full_access_matches(
+    saved: &[ParticipantConfig], id: &str, profile: &str, qualified: &DecisionConfig,
+) -> bool {
+    let mut matches = saved.iter().filter(|p| clean_text(p.id.as_str(), 128) == id);
+    let Some(agent) = matches.next() else { return false };
+    if matches.next().is_some() || id.is_empty() || agent.id.as_str() != id || agent.access != Access::Full {
+        return false;
+    }
+    if let Backend::OpenAiCompatible { model, .. } = &agent.backend {
+        if model.trim() != clean_text(model, MAX_MODEL_ID_CHARS) { return false }
+    }
+    let Some((config, route)) = resolve_qual_target(&format!("agent:{id}"), std::slice::from_ref(agent), |_| true)
+        else { return false };
+    let Some(origin) = origin_of(&config.base_url) else { return false };
+    config.route == qualified.route && config.base_url == qualified.base_url
+        && config.model == qualified.model && config.key_name == qualified.key_name
+        && profile_id(config.key_name.as_deref().unwrap_or(""), &origin, route, &config.model) == profile
+}
+
 pub(crate) fn resolve_qual_target(
     target_id: &str,
     saved: &[ParticipantConfig],
@@ -460,6 +482,29 @@ mod tests {
         .unwrap();
         p.media = None;
         p
+    }
+
+    #[test]
+    fn automatic_actions_require_the_exact_saved_full_agent_and_qualified_endpoint() {
+        let agent = api_agent("driver", "Driver", Access::Full, "https://example.org/api", "m", None);
+        let (config, route) = resolve_qual_target("agent:driver", &[agent.clone()], |_| true).unwrap();
+        let pid = profile_id("", "https://example.org", route, "m");
+        let check = |agents: &[ParticipantConfig]| full_access_matches(agents, "driver", &pid, &config);
+        assert!(check(&[agent.clone()]));
+        assert!(!check(&[]));
+        assert!(!check(&[agent.clone(), agent.clone()]));
+        assert!(!full_access_matches(&[agent.clone()], "other", &pid, &config));
+        assert!(!full_access_matches(&[agent.clone()], "driver", "not-qualified", &config));
+        let other = api_agent("driver", "Driver", Access::Full, "https://example.org/other", "m", None);
+        assert!(!check(&[other]));
+        for access in [Access::Read, Access::Ask, Access::Edits] {
+            let mut restricted = agent.clone();
+            restricted.access = access;
+            assert!(!check(&[restricted]));
+        }
+        let peer = api_agent("peer", "Peer", Access::Ask, "https://example.org/api", "m", None);
+        assert!(!full_access_matches(&[agent.clone(), peer.clone()], "peer", &pid, &config));
+        assert!(check(&[agent, peer]));
     }
 
     #[test]

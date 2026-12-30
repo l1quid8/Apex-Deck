@@ -9,7 +9,7 @@ struct LivePlayerButton: Equatable {
   /// Keep the optional subrole exactly as read for ActionCheck. The
   /// projector represents its absence with an empty subrole.
   func pressBaseline(_ raw: [String?]?) -> [String?]? {
-    guard let raw, raw.count == 6, exact.enabled == true, raw[5] == "1",
+    guard let raw, raw.count == 6, exact.subroleReadable, exact.enabled == true, raw[5] == "1",
       exact.role == "AXButton", raw[0] == exact.role, (raw[1] ?? "") == exact.subrole,
       raw[2].map({Array($0.utf16)}) == exact.title,
       raw[3].map({Array($0.utf16)}) == exact.description,
@@ -20,7 +20,8 @@ struct LivePlayerButton: Equatable {
   /// Only the first sample after the authorized pointer move may expand
   /// the button's existing, single-letter shortcut hint. Pin that sample.
   func holds(_ next: Self, pause: Bool, afterHover: Bool) -> Bool {
-    guard exact.role == "AXButton", exact.enabled == true, !Policy.protectedRole(exact.role,exact.subrole),
+    guard exact.subroleReadable, next.exact.subroleReadable, exact.role == "AXButton", exact.enabled == true,
+      !Policy.protectedRole(exact.role,exact.subrole),
       actions.contains("AXPress"), actions == next.actions else { return false }
     if exact == next.exact { return true }
     let current = next.exact
@@ -81,7 +82,7 @@ struct LivePlayer<H: Equatable> {
       pauseLabel(button.label) == pause, button.role == "AXButton", button.actions.contains("AXPress"),
       button.handle != seek.handle else { return nil }
     for node in [button,seek] {
-      guard node.enabledRead == true, node.recognized == nil, !Policy.protectedRole(node.role,node.subrole),
+      guard node.enabledRead == true, node.recognized == nil, !node.isProtected,
         let rect = node.frame, !rect.isEmpty, bounds.contains(rect) else { return nil }
     }
     return (button,seek)
@@ -290,7 +291,8 @@ extension LivePlayer where H == AXUIElement {
     return (Self(window:window,frame:read.ax.frame,document:doc.area,page:doc.page,bounds:doc.bounds,
       focus:focus,epoch:epoch,button:button.handle,buttonFrame:buttonFrame,
       control:LivePlayerButton(exact:LiveExact(role:button.role,subrole:button.subrole,label:button.label,
-        value:button.value,enabled:button.enabledRead,title:button.titleRead,description:button.descriptionRead),
+        value:button.value,enabled:button.enabledRead,title:button.titleRead,description:button.descriptionRead,
+        subroleReadable:button.subroleReadable),
         actions:button.actions),slider:seek.handle,sliderFrame:sliderFrame,
       groups:groups,playerFrame:box,playerName:Array(name.utf16),duration:duration,position:position),button)
   }

@@ -198,6 +198,40 @@ final class LiveObservationTests: XCTestCase {
     XCTAssertEqual(LiveArea<Int>.recorded, ["AXList", "AXTable", "AXOutline"])
   }
 
+  func testUnreadableSubrolePreservedThroughObservationAndTable() throws {
+    var field = node("AXTextField", "Password", value: "hunter2", subrole: "", handle: 7)
+    field.subroleReadable = false
+    field.focused = true; field.caret = .end; field.lines = true
+    let (obs, table) = LiveObservationBuilder.build(
+      view: 1, scene: 1, app: "A", windowTitle: "T", geometry: try geo(), nodes: [field], image: nil
+    )
+    XCTAssertEqual(obs.elements.first?.label, "secure field")
+    XCTAssertNil(obs.elements.first?.caret)
+    XCTAssertNil(obs.elements.first?.lines)
+    XCTAssertNil(obs.elements.first?.value)
+    let entry = try XCTUnwrap(table["e1"])
+    XCTAssertNil(entry.value)
+    XCTAssertEqual(entry.signature, LiveEntry<Int>.signature(label: "Password", value: nil, enabled: true, secure: true))
+    let exact = try XCTUnwrap(entry.exact)
+    XCTAssertFalse(exact.subroleReadable)
+    XCTAssertNil(exact.value)
+    let ordinary = LiveExact(role: "AXTextField", subrole: "", label: "Password", value: "hunter2", enabled: true,
+      title: nil, description: nil)
+    XCTAssertFalse(exact.sameKind(ordinary))
+    XCTAssertFalse(ordinary.sameKind(exact))
+    XCTAssertFalse(exact.sameKind(exact))
+    // An area whose subrole failed to read is unknown.
+    let areaExact = LiveExact(role: "AXScrollArea", subrole: "", label: "List", value: nil, enabled: true,
+      title: "List", description: nil, subroleReadable: false)
+    guard case .unknown = LiveArea<Int>.outside.below(role: "AXScrollArea", handle: 9, read: { areaExact }) else {
+      return XCTFail("unreadable scroll area subrole must yield .unknown")
+    }
+    // LiveExact also drops value for non-AXSecureTextField protected roles/subroles.
+    let customProtected = LiveExact(role: "AXTextField", subrole: "password", label: "Code", value: "secret",
+      enabled: true, title: "Code", description: nil)
+    XCTAssertNil(customProtected.value)
+  }
+
   func testImageEncodedAndNeverNullWhenGiven() throws {
     let (obs, _) = LiveObservationBuilder.build(view: 1, scene: 1, app: "A", windowTitle: "T", geometry: try geo(), nodes: [LiveNode<Int>](), image: LiveImage(base64: "QQ=="))
     let json = String(data: try JSONEncoder().encode(obs), encoding: .utf8)!

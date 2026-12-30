@@ -78,6 +78,7 @@ final class RuntimeSession: @unchecked Sendable {
         var rects: [[Int]]?
         var panel_id: String?
         var profile: String?
+        var agent_id: String?
         var voice: String?
         var route: String?
         // The app the person was in at Option+Space (goal only): pid, bundle id, front window number.
@@ -90,6 +91,13 @@ final class RuntimeSession: @unchecked Sendable {
     struct ConsentOptions: Sendable, Equatable {
         var profile: String?
         var voice: VoiceMode = .off
+        var agentID: String?
+
+        static func validAgentID(_ id: String) -> Bool {
+            (1...128).contains(id.unicodeScalars.count)
+                && id == id.trimmingCharacters(in: .whitespacesAndNewlines)
+                && !id.unicodeScalars.contains { $0.value <= 0x1f || (0x7f...0x9f).contains($0.value) }
+        }
     }
     private var consentOptions = ConsentOptions()
     func setConsentOptions(_ options: ConsentOptions) { gate.withLock { consentOptions = options } }
@@ -313,7 +321,10 @@ final class RuntimeSession: @unchecked Sendable {
             let options = gate.withLock { consentOptions }
             extra = {
                 $0.voice = options.voice.rawValue
-                if let id = options.profile, !id.isEmpty, id.utf8.count <= 128 { $0.profile = id }
+                if let id = options.profile, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, id.utf8.count <= 128 {
+                    $0.profile = id
+                    if let agent = options.agentID, ConsentOptions.validAgentID(agent) { $0.agent_id = agent }
+                }
             }
         case (.ready, .pause): op = "pause"; expected = .paused
         case (.paused, .resume): op = "resume"; expected = .ready
@@ -486,6 +497,8 @@ final class RuntimeSession: @unchecked Sendable {
         var autopilot = false
         /// The Host said that it does only what the person asked for (`rules` op). Not one of its switches.
         var onlyAsked = false
+        /// Older Hosts reject the optional agent_id on consent.
+        var fullAccessActions = false
     }
 
     struct DriverSettings: Equatable, Sendable {
@@ -503,7 +516,11 @@ final class RuntimeSession: @unchecked Sendable {
             try socket.sendLine(JSONSerialization.data(withJSONObject: ["version": 1, "op": "profiles"]) + [10])
             let data = try socket.nextLine(timeout: .seconds(5))
             var settings = try parseDriverSettings(data)
-            if settings.capabilities?.supervised == true { settings.capabilities?.onlyAsked = onlyAsked(client) }
+            if settings.capabilities?.supervised == true {
+                let rules = rules(client)
+                settings.capabilities?.onlyAsked = rules.onlyAsked
+                settings.capabilities?.fullAccessActions = rules.fullAccessActions
+            }
             return settings
         }.value
     }
@@ -530,17 +547,23 @@ final class RuntimeSession: @unchecked Sendable {
 
     /// `rules` op, on a connection of its own. A Host from before it hangs up without a word, and then the app says only
     /// what is true of any Host.
-    private static func onlyAsked(_ client: RuntimeSession) -> Bool {
+    private static func rules(_ client: RuntimeSession) -> (onlyAsked: Bool, fullAccessActions: Bool) {
         guard let socket = try? client.connectService(),
               (try? socket.sendLine(Data(#"{"version":1,"op":"rules"}"#.utf8) + [10])) != nil,
-              let data = try? socket.nextLine(timeout: .seconds(2)) else { return false }
-        return parseOnlyAsked(data)
+              let data = try? socket.nextLine(timeout: .seconds(2)) else { return (false, false) }
+        return parseRules(data)
     }
 
-    static func parseOnlyAsked(_ data: Data) -> Bool {
-        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              object["version"] as? Int == 1, object["state"] as? String == "rules" else { return false }
-        return object["only_asked"] as? Bool ?? false
+    static func parseRules(_ data: Data) -> (onlyAsked: Bool, fullAccessActions: Bool) {
+        struct Rules: Decodable {
+            let version: Int
+            let state: String
+            let only_asked: Bool?
+            let full_access_actions: Bool?
+        }
+        guard let reply = try? JSONDecoder().decode(Rules.self, from: data),
+              reply.version == 1, reply.state == "rules" else { return (false, false) }
+        return (reply.only_asked == true, reply.full_access_actions == true)
     }
 
     static func parseCapabilities(_ data: Data) throws -> Capabilities? {

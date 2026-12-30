@@ -606,7 +606,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             controller.setCapability("supervised", on: false)
         } else if confirm("Allow supervised clicks?",
                           "ApexDriver may click, scroll, fill one field at a time, switch apps and restore minimized windows. " +
-                          "Each action waits for you to press ⌘↵. Esc declines.", button: "Allow") {
+                          "By default, press ⌘↵ to approve each action or Esc to decline. " +
+                          "On supported versions, choosing a Full Access driver permits requested actions, including payments, without confirmation.", button: "Allow") {
             controller.setCapability("supervised", on: true)
         }
     }
@@ -616,7 +617,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             controller.setCapability("autopilot", on: false)
         } else if confirm("Turn on Autopilot?",
                           "ApexDriver will click, scroll, fill fields, switch apps and restore minimized windows without waiting for ⌘↵. " +
-                          "\(ConsentCopy.autopilotRule(onlyAsked: controller.capabilities["only_asked"] == true)) " +
+                          (controller.fullAccessActions ? ConsentCopy.fullAccessRule :
+                            ConsentCopy.autopilotRule(onlyAsked: controller.capabilities["only_asked"] == true)) + " " +
                           "It never types passwords, codes or payment details. " +
                           (controller.effectiveVoice == .live ? ConsentCopy.takingOverLive : ConsentCopy.takingOver), button: "Turn on") {
             controller.setCapability("autopilot", on: true)

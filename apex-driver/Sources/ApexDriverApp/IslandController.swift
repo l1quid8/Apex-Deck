@@ -78,6 +78,31 @@ final class IslandController {
     }
 
     @ObservationIgnored private var pendingSwitchNotice: String?
+    // Older versions also saved driverAgent when testing a preset happened to find the same model.
+    // Only a deliberate Driver menu selection can opt this agent and profile into automatic actions.
+    private var sessionActionAgentID: String?
+    private var fullActionCandidate: DriverAgent? {
+        guard capabilities["full_access_actions"] == true, capabilities["decide"] == true,
+              capabilities["supervised"] == true, let agent = activeAgent, agent.level == "supervised",
+              AgentSelectionPolicy.shouldSkipConsent(selectedAgentID: selectedAgentID, activeAgent: agent,
+                                                      selectedProfile: selectedProfile),
+              RuntimeSession.ConsentOptions.validAgentID(agent.id),
+              agents.filter({ $0.id == agent.id }).count == 1,
+              profiles.contains(where: { $0.id == selectedProfile && $0.level == "supervised" })
+        else { return nil }
+        return agent
+    }
+
+    private var selectedActionAgentID: String? {
+        guard let agent = fullActionCandidate, let profile = agent.profileID,
+              defaults.stringArray(forKey: "driverActionAgent") == [agent.id, profile] else { return nil }
+        return agent.id
+    }
+
+    var fullAccessActions: Bool {
+        guard let id = selectedActionAgentID else { return false }
+        return runtime == nil || sessionActionAgentID == id
+    }
 
     init(connections: InstalledRuntime.Connections = .installed, defaults: UserDefaults = .standard) {
         self.connections = connections
@@ -116,6 +141,11 @@ final class IslandController {
         let wasPaused = model.phase == .paused
         selectedAgentID = agent.id
         defaults.set(agent.id, forKey: "driverAgent")
+        if agent.fullAccess && agent.level == "supervised" {
+            defaults.set([agent.id, pid], forKey: "driverActionAgent")
+        } else {
+            defaults.removeObject(forKey: "driverActionAgent")
+        }
         selectedProfile = pid
         defaults.set(pid, forKey: "driverProfile")
         if wasPaused {
@@ -158,10 +188,6 @@ final class IslandController {
                                let agent = agents.first(where: {
                                    $0.id == candidateID && $0.canDrive && $0.profileID == outcome.profileID
                                }) {
-                                selectedAgentID = agent.id
-                                defaults.set(agent.id, forKey: "driverAgent")
-                            } else if let pid = outcome.profileID,
-                                      let agent = agents.first(where: { $0.profileID == pid && $0.canDrive }) {
                                 selectedAgentID = agent.id
                                 defaults.set(agent.id, forKey: "driverAgent")
                             }
@@ -214,12 +240,10 @@ final class IslandController {
         guard canChooseProfile else { return }
         selectedProfile = id
         defaults.set(id, forKey: "driverProfile")
-        if let selectedAgentID,
-           let agent = agents.first(where: { $0.id == selectedAgentID }),
-           agent.profileID != id {
-            self.selectedAgentID = nil
-            defaults.removeObject(forKey: "driverAgent")
-        }
+        // Picking a standalone model, even the same one, never chooses an agent's permissions.
+        selectedAgentID = nil
+        defaults.removeObject(forKey: "driverAgent")
+        defaults.removeObject(forKey: "driverActionAgent")
         refresh()
     }
 
@@ -278,7 +302,8 @@ final class IslandController {
         // The host is the authority; the mirror follows what it says.
         if let caps = settings.capabilities {
             capabilities = ["decide": caps.decide, "supervised": caps.supervised, "autopilot": caps.autopilot,
-                            "voice_local": caps.voiceLocal, "voice_cloud": caps.voiceCloud, "only_asked": caps.onlyAsked]
+                            "voice_local": caps.voiceLocal, "voice_cloud": caps.voiceCloud, "only_asked": caps.onlyAsked,
+                            "full_access_actions": caps.fullAccessActions]
         } else {
             capabilities = [:]
         }
@@ -299,7 +324,8 @@ final class IslandController {
         let name = profiles.first { $0.id == selectedProfile }?.name
         return ConsentCopy.text(voice: effectiveVoice, provider: cloudProvider, modelName: name,
                                 decide: capabilities["decide"] == true, supervised: capabilities["supervised"] == true, screenshots: sharingScreenshots,
-                                autopilot: capabilities["autopilot"] == true, onlyAsked: capabilities["only_asked"] == true)
+                                autopilot: capabilities["autopilot"] == true, onlyAsked: capabilities["only_asked"] == true,
+                                fullAccessActions: fullAccessActions)
     }
 
     var canBecomeKey: Bool { model.canBecomeKey }
@@ -574,7 +600,8 @@ final class IslandController {
         model.showDetails([.text(ConsentCopy.summary(voice: effectiveVoice, modelName: name,
                                                      decide: capabilities["decide"] == true,
                                                      supervised: capabilities["supervised"] == true, screenshots: sharingScreenshots,
-                                                     autopilot: capabilities["autopilot"] == true))])
+                                                     autopilot: capabilities["autopilot"] == true,
+                                                     fullAccessActions: fullAccessActions))])
         refresh()
     }
     func showShortcutNote(_ words: String, kind: ShelfKind = .warn) {
@@ -641,6 +668,7 @@ final class IslandController {
         if let textsBefore, runtime?.textsSent == textsBefore { model.textWasNotSent() }
         textsBefore = nil
         runtime = nil
+        sessionActionAgentID = nil
         voice.end()
         auxiliaryChain?.cancel()
         auxiliaryChain = nil
@@ -714,7 +742,8 @@ final class IslandController {
         case .stop: stop(); return
         case .reserve: command = .reserve
         case .consent:
-            runtime?.setConsentOptions(.init(profile: selectedProfile, voice: voiceMode))
+            runtime?.setConsentOptions(.init(profile: selectedProfile, voice: voiceMode,
+                                             agentID: fullAccessActions ? sessionActionAgentID : nil))
             command = .consent
         case .pause: command = .pause
         case .resume: command = .resume
@@ -780,6 +809,8 @@ final class IslandController {
                         return
                     }
                     guard self.attempt == id, self.model.phase == .consent else { return }
+                    // A settings refresh while a Live consent sheet is open cannot add new privileges.
+                    self.sessionActionAgentID = self.selectedActionAgentID
                     let profileConfirmed = self.selectedProfile.map { pid in
                         self.profiles.contains { $0.id == pid }
                     } ?? false
@@ -809,6 +840,10 @@ final class IslandController {
                     if let notice = self.pendingSwitchNotice {
                         self.pendingSwitchNotice = nil
                         self.model.showNotice(notice, kind: .status)
+                    } else if self.sessionActionAgentID == nil, self.fullActionCandidate != nil,
+                              !self.defaults.bool(forKey: "driverActionHintShown") {
+                        self.defaults.set(true, forKey: "driverActionHintShown")
+                        self.model.showNotice("Choose your driver again in the Driver menu to allow actions and payments without prompts.", kind: .status)
                     }
                     // The host refuses a voice route whose protected switch is off; then voice stays off.
                     let route: VoiceMode = runtime.lastRefusal == nil ? self.voiceMode : .off

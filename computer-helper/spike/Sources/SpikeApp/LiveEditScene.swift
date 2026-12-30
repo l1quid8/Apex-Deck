@@ -383,7 +383,7 @@ struct LiveEditScene<H> {
     guard complete, !tree.isEmpty, !frame.isEmpty, !nodes.isEmpty,
       tree.filter({ ActionCheck.textRoles.contains($0.role) }).count == expected,
       nodes.count <= LiveObservationBuilder.maxElements,
-      nodes.allSatisfy({ $0.recognized == nil && !Policy.protectedRole($0.role, $0.subrole) }),
+      nodes.allSatisfy({ $0.recognized == nil && !$0.isProtected }),
       fields.count == expected, let field = fields.first(where:{ !withSearch || $0.focused }),
       ["AXTextField", "AXTextArea"].contains(field.role),
       nodes.filter({ $0.focused }).count == 1, field.enabled,
@@ -468,7 +468,7 @@ struct LiveEditScene<H> {
       nodes.count == other.nodes.count else { return false }
     func exact(_ n: LiveNode<H>) -> LiveExact {
       LiveExact(role:n.role, subrole:n.subrole, label:n.label, value:n.value, enabled:n.enabledRead,
-        title:n.titleRead, description:n.descriptionRead)
+        title:n.titleRead, description:n.descriptionRead, subroleReadable:n.subroleReadable)
     }
     return zip(nodes,other.nodes).allSatisfy { a,b in
       same(a.handle,b.handle) && a.frame == b.frame && (afterFocusing || a.focused == b.focused) && a.enabled == b.enabled

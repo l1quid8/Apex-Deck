@@ -100,6 +100,9 @@ pub(super) struct Command {
     pub profile: Option<String>,
     #[serde(default, deserialize_with = "present")]
     pub voice: Option<String>,
+    /// Explicit Full selection. A provider profile alone never conveys agent permissions.
+    #[serde(default, deserialize_with = "present")]
+    pub agent_id: Option<String>,
     #[serde(default, deserialize_with = "present")]
     pub view: Option<u64>,
     #[serde(default, rename = "ref", deserialize_with = "present")]
@@ -173,12 +176,13 @@ impl Command {
             self.app_bundle.is_some(),
             self.app_window.is_some(),
             self.panel_id.is_some(),
+            self.agent_id.is_some(),
         ];
         // Order matches `has`: which fields an operation may carry.
         let allowed: &[usize] = match self.op.as_str() {
             "text" => &[0],
             "goal" => &[0, 1, 2, 3, 12, 13, 14],
-            "consent" => &[4, 5],
+            "consent" => &[4, 5, 16],
             "onset" => &[2, 3],
             "dial" => &[6, 7, 8, 9],
             "island_rects" => &[10, 15],
@@ -220,6 +224,11 @@ impl Command {
             }
             "consent" => {
                 self.profile.as_ref().is_none_or(|p| p.len() <= 128)
+                    && self.agent_id.as_deref().is_none_or(|id| {
+                        self.profile.as_deref().is_some_and(|p| !p.trim().is_empty())
+                            && !id.is_empty() && id == id.trim() && id.chars().count() <= 128
+                            && !id.chars().any(char::is_control)
+                    })
                     && self
                         .voice
                         .as_deref()
@@ -344,8 +353,9 @@ pub(super) fn confirm_event(action_id: &str, text: &str) -> Value {
 
 /// Which rules this Host goes by, for the words the app shows before a session. A question of its own: an app from before
 /// it takes no reply with a field it doesn't know, and a Host from before it hangs up, which is an answer too.
-/// `only_asked`: what the person asked for goes at once, nothing else goes, and only paying waits for ⌘↵.
-pub(super) fn rules_reply() -> Value { json!({"version":1,"state":"rules","only_asked":true}) }
+/// Ordinary Autopilot still asks before payment. Only a client that understands
+/// this rule sends the explicitly selected Full agent on consent.
+pub(super) fn rules_reply() -> Value { json!({"version":1,"state":"rules","only_asked":true,"full_access_actions":true}) }
 
 /// Untrusted UI text may only appear in a sentence when it is short and
 /// plain: no digits, quotes or control characters (By Feel copy rule).
@@ -491,7 +501,7 @@ mod tests {
         let opening = |v: Value| serde_json::from_value::<Opening>(v).is_ok_and(|o| o.shape_ok());
         assert!(opening(json!({"version":1,"op":"rules"})) && opening(json!({"version":1,"op":"profiles"})));
         assert!(!opening(json!({"version":1,"op":"rules","name":"decide","on":true})) && !opening(json!({"version":1,"op":"rules","extra":1})));
-        assert_eq!(rules_reply(), json!({"version":1,"state":"rules","only_asked":true}));
+        assert_eq!(rules_reply(), json!({"version":1,"state":"rules","only_asked":true,"full_access_actions":true}));
     }
 
     #[test]
@@ -506,6 +516,12 @@ mod tests {
         };
         assert!(cmd(base("consent")).shape_ok());
         assert!(with("consent", json!({"profile":"p","voice":"local"})).shape_ok());
+        assert!(with("consent", json!({"profile":"p","agent_id":"chosen"})).shape_ok());
+        assert!(!with("consent", json!({"agent_id":"chosen"})).shape_ok());
+        for bad in ["", " ", " chosen", "a\nb", &"a".repeat(129)] {
+            assert!(!with("consent", json!({"profile":"p","agent_id":bad})).shape_ok());
+        }
+        assert!(!with("goal", json!({"source":"typed","text":"hi","agent_id":"chosen"})).shape_ok());
         assert!(!with("consent", json!({"voice":"loud"})).shape_ok());
         assert!(!with("pause", json!({"text":"x"})).shape_ok());
         assert!(!cmd(base("approve")).shape_ok());

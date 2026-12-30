@@ -43,13 +43,21 @@ public enum LiveVerifier {
       && abs(a.width - b.width) <= t && abs(a.height - b.height) <= t
   }
 
+  /// Changes known even if the second walk stopped before reaching every element.
+  /// A matching window alone never authorizes pixels.
+  public static func windowChange<H>(before: LiveAXRead<H>, sampleWindowFrame: CGRect,
+                                    after: LiveAXRead<H>) -> LiveWithheld? {
+    if after.childSurfaces > before.childSurfaces { return .modalInserted }
+    guard before.windowID == after.windowID else { return .incoherent }
+    guard near(before.frame, after.frame), near(before.frame, sampleWindowFrame) else { return .incoherent }
+    return nil
+  }
+
   /// Is the observation internally consistent? nil = coherent. A new sheet/modal/child window
   /// wins over generic incoherence so the person hears the better reason.
   public static func coherence<H>(before: LiveAXRead<H>, sampleWindowFrame: CGRect, after: LiveAXRead<H>,
                                   same: (H, H) -> Bool) -> LiveWithheld? {
-    if after.childSurfaces > before.childSurfaces { return .modalInserted }
-    guard before.windowID == after.windowID else { return .incoherent }
-    guard near(before.frame, after.frame), near(before.frame, sampleWindowFrame) else { return .incoherent }
+    if let reason = windowChange(before: before, sampleWindowFrame: sampleWindowFrame, after: after) { return reason }
     guard before.elements.count == after.elements.count else { return .incoherent }
     for (b, a) in zip(before.elements, after.elements) {
       guard b.role == a.role, same(b.handle, a.handle) else { return .incoherent }

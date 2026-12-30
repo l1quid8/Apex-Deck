@@ -35,7 +35,7 @@ struct LiveTabLink<H: Equatable>: Equatable {
       guard named || child || possible else { continue }
       guard named || child, match == nil, let candidate, candidate.stillAtOrigin(origin), candidate.target != nil,
         candidate.query == nil, node.enabled, node.enabledRead == true, node.recognized == nil,
-        !Policy.protectedRole(node.role,node.subrole), node.actions.contains(kAXPressAction),
+        !node.isProtected, node.actions.contains(kAXPressAction),
         let frame = node.frame, !frame.isEmpty, !frame.isInfinite, bounds.contains(frame),
         safe(node.handle) else { return nil }
       match = (node,candidate)
@@ -54,7 +54,8 @@ struct LiveTabLink<H: Equatable>: Equatable {
     self.frame = frame
     actions = node.actions
     exact = LiveExact(role:node.role,subrole:node.subrole,label:node.label,value:node.value,
-      enabled:node.enabledRead,title:node.titleRead,description:node.descriptionRead)
+      enabled:node.enabledRead,title:node.titleRead,description:node.descriptionRead,
+      subroleReadable:node.subroleReadable)
     address = Array(target.address.utf8)
     title = link.title.map { Array($0.utf16) }
   }

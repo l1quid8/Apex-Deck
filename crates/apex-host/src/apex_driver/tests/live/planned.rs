@@ -449,3 +449,226 @@ async fn an_approval_nobody_answered_holds_the_task_instead_of_ending_it() {
     r.app.goal_over().await;
     assert_eq!((r.count("driver/act"), r.decider.calls.load(Ordering::SeqCst)), (0, 2));
 }
+
+#[tokio::test]
+async fn image_skip_reason_logs_exact_code_and_avoids_false_screen_recording_warning() {
+    for (wire_reason, expected_log, expected_warning, forbid_sr) in [
+        ("timeout", "timeout", "timed out", true),
+        ("node_limit", "node_limit", "too many elements", true),
+        ("incomplete_ax", "incomplete_ax", "could not finish", true),
+        ("protected_role", "protected_role", "protected field", true),
+        ("missing_web_area", "missing_web_area", "page content not visible", true),
+        ("screen_recording_off", "screen_recording_off", "Screen Recording", false),
+        ("MUST_STAY_OUT", "capture_unavailable_or_withheld", "Screenshots unavailable", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("activity.jsonl");
+        let reason_str = wire_reason.to_string();
+        let reply: Arc<Reply> = Arc::new(move |m, p| match m {
+            "driver/target" => Some(json!({"app":"Safari","window_title":"Page","bound":true,"bundle_id":"com.apple.Safari","pid":7,
+                "preserved":p["preserve_window"]==true})),
+            "driver/observe" => {
+                let mut o = observation(p["view"].as_u64().unwrap());
+                o["app"] = json!("Safari");
+                o["elements"] = library(0);
+                if p["detail"] == "ax+safe-image-v1" {
+                    o["image_skip_reason"] = json!(reason_str);
+                }
+                Some(o)
+            }
+            _ => default_reply(m, p),
+        });
+        let fake = decider(move |_, req| {
+            let body = serde_json::to_string(&req.observation).unwrap();
+            assert!(!body.contains("image_skip_reason") && !body.contains("MUST_STAY_OUT"));
+            Ok(prop(view_of(req), done()))
+        }, false);
+        let log_path = path.clone();
+        let mut r = rig(fake, Level::Supervised, true, reply, move |p| {
+            with_vision(true)(p);
+            p.deps.general = true;
+            p.deps.activity = crate::apex_driver::activity::Activity::at(log_path);
+        }).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, LOOK).await;
+        let seen = r.app.goal_over().await;
+        let warnings: Vec<&str> = seen.iter()
+            .filter(|e| e["event"] == "shelf" && e["message"]["kind"] == "warn")
+            .filter_map(|e| e["message"]["spans"][0]["text"].as_str())
+            .collect();
+        assert_eq!(warnings.len(), 1, "{wire_reason}: expected one warning, got {warnings:?}");
+        assert!(warnings[0].contains(expected_warning), "{wire_reason}: got {:?}", warnings[0]);
+        if forbid_sr {
+            assert!(!warnings[0].contains("Screen Recording"), "{wire_reason}: must not blame Screen Recording: {:?}", warnings[0]);
+        }
+        assert!(!warnings[0].contains("MUST_STAY_OUT"));
+        let activity = std::fs::read_to_string(&path).unwrap();
+        assert!(!activity.contains("MUST_STAY_OUT"));
+        let withheld = activity.lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .find(|e| e["event"] == "screenshot_withheld")
+            .expect("screenshot_withheld log event");
+        assert_eq!(withheld["reason"], expected_log, "{wire_reason}");
+    }
+}
+
+/// Drive a simulated checkout through the real consent decoder. Revoke at
+/// the helper fence to exercise the gap between admission and dispatch.
+async fn checkout(
+    reply: Arc<Reply>, selected: bool, revoke: bool, autopilot: bool, script: fn(usize) -> Verb,
+) -> Rig {
+    let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let check = active.clone();
+    let fence: Arc<Reply> = Arc::new(move |m, p| {
+        if revoke && m == "driver/fence" && p["open"] == true { active.store(false, Ordering::SeqCst); }
+        reply(m, p)
+    });
+    let fake = decider(move |n, req| Ok(prop(view_of(req), script(n))), false);
+    let (agent, profile) = saved_agent(apex_core::Access::Full);
+    let r = rig(fake, Level::Supervised, true, fence, move |p| {
+        with_saved_profile(true)(p);
+        p.deps.general = true;
+        let mut core = p.core.lock().unwrap();
+        core.profile = Some(profile);
+        core.agent_id = selected.then(|| agent.id.as_str().to_owned());
+        p.deps.saved_agents = Arc::new(move || {
+            let mut saved = agent.clone();
+            if !check.load(Ordering::SeqCst) { saved.access = apex_core::Access::Ask; }
+            vec![saved]
+        });
+    }).await;
+    r.autopilot.store(autopilot, Ordering::SeqCst);
+    r
+}
+
+fn order_once(n: usize) -> Verb { if n == 0 { press("e1") } else { done() } }
+
+#[tokio::test]
+async fn full_access_payment_requires_the_explicit_agent_not_a_shared_profile() {
+    for autopilot in [false, true] {
+        for selected in [false, true] {
+            let mut r = checkout(world(shop, ok), selected, false, autopilot, order_once).await;
+            goal(&mut r.app, BUY).await;
+            let (_, cards) = paid(&mut r).await;
+            assert_eq!(cards, usize::from(!selected));
+            assert_eq!(r.count("driver/act"), 1);
+            if selected { assert_eq!(r.count("driver/cue"), 0) }
+        }
+    }
+}
+
+#[tokio::test]
+async fn full_access_exact_command_pays_once_but_an_unrequested_payment_never_goes() {
+    fn buy_now(_: usize) -> serde_json::Value { json!([el("e1", "AXButton", "Buy now", 1)]) }
+    for (request, count) in [("click Buy now", 1), ("look at the available options but don't buy anything", 0)] {
+        let mut r = checkout(world(buy_now, proved), true, false, false, order_once).await;
+        goal(&mut r.app, request).await;
+        let (_, cards) = paid(&mut r).await;
+        assert_eq!((r.count("driver/act"), cards), (count, 0), "{request}");
+    }
+}
+
+#[tokio::test]
+async fn full_access_never_dispatches_a_conflicting_payment() {
+    fn wrong(_: usize) -> serde_json::Value { json!([el("e1", "AXButton", "Pay Eve $500", 1)]) }
+    let mut r = checkout(world(wrong, proved), true, false, false, order_once).await;
+    goal(&mut r.app, "send Sam $20").await;
+    let (_, cards) = paid(&mut r).await;
+    assert_eq!((r.count("driver/act"), cards), (0, 0));
+}
+
+#[tokio::test]
+async fn full_access_revoked_at_the_fence_never_falls_back_to_autopilot() {
+    let mut r = checkout(world(shop, ok), true, true, true, order_once).await;
+    goal(&mut r.app, BUY).await;
+    let seen = r.app.goal_over().await;
+    assert_eq!(last_shelf(&seen), "Full access changed, so I stopped");
+    assert_eq!((r.count("driver/act"), r.count("driver/cue")), (0, 0));
+}
+
+#[tokio::test]
+async fn full_access_one_purchase_cannot_pay_twice_even_with_a_different_control() {
+    fn page(n: usize) -> serde_json::Value {
+        if n == 0 { shop(0) } else { json!([el("e2", "AXButton", "Pay", 20)]) }
+    }
+    for receipt in [ok, proved] {
+        let mut r = checkout(world(page, receipt), true, false, true,
+            |n| match n { 0 => press("e1"), 1 => press("e2"), _ => done() }).await;
+        goal(&mut r.app, BUY).await;
+        let (_, cards) = paid(&mut r).await;
+        assert_eq!((r.count("driver/act"), cards), (1, 0));
+    }
+}
+
+#[tokio::test]
+async fn full_access_pauses_on_uncertain_payment_and_never_replays_it() {
+    let mut r = checkout(world(|_| shop(0), |_| ("uncertain", 1, "none")), true, false, false,
+        |n| if n < 2 { press("e1") } else { done() }).await;
+    goal(&mut r.app, BUY).await;
+    r.app.until(|v| v["phase"] == "held").await;
+    r.app.send("continue", json!({})).await;
+    r.app.goal_over().await;
+    assert_eq!((r.count("driver/act"), r.count("driver/cue")), (1, 0));
+}
+
+#[tokio::test]
+async fn full_access_rechecks_the_selected_agent_before_observation_and_inference() {
+    for (request, before_goal, move_endpoint) in [
+        (LOOK, true, false),
+        ("click Statements", false, false),
+        (LOOK, false, false),
+        (LOOK, false, true),
+    ] {
+        let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let change = changed.clone();
+        let page = world(library, ok);
+        let planning = std::sync::atomic::AtomicBool::new(false);
+        let reply: Arc<Reply> = Arc::new(move |m, p| {
+            if m == "driver/desktop" { planning.store(true, Ordering::SeqCst); }
+            // For LOOK let the exact path hand over first. Change the saved
+            // agent during the very observation the planner is about to send.
+            if m == "driver/observe" && (request != LOOK || planning.load(Ordering::SeqCst)) {
+                change.store(true, Ordering::SeqCst);
+            }
+            page(m, p)
+        });
+        let check = changed.clone();
+        let fake = decider(|_, req| Ok(prop(view_of(req), done())), false);
+        let mut r = rig(fake, Level::Supervised, true, reply, move |p| {
+            let (agent, _) = saved_agent(apex_core::Access::Full);
+            let profile = apex_core::computer_live::profile_id("KEY", "https://a.example", "chat_completions", "m");
+            let mut core = p.core.lock().unwrap();
+            core.profile = Some(profile.clone());
+            core.agent_id = Some(agent.id.as_str().to_owned());
+            p.deps.general = true;
+            // Both paths qualify under the same profile ID. A fresh grant
+            // for /v2 must never authorize a queued request to /v1.
+            let config = move |changed: bool| {
+                let mut config = model();
+                if move_endpoint && changed { config.base_url = "https://a.example/v2".into(); }
+                config
+            };
+            let current = check.clone();
+            p.deps.profile = Arc::new(move |id| (id == Some(profile.as_str())).then(||
+                (config(current.load(Ordering::SeqCst)), Level::Supervised, true)));
+            p.deps.saved_agents = Arc::new(move || {
+                let changed = check.load(Ordering::SeqCst);
+                let mut saved = agent.clone();
+                let target = config(changed);
+                saved.backend = apex_core::Backend::OpenAiCompatible {
+                    base_url: target.base_url, model: target.model, api_key_env: target.key_name,
+                };
+                if !move_endpoint && changed { saved.access = apex_core::Access::Ask; }
+                vec![saved]
+            });
+        }).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        if before_goal { changed.store(true, Ordering::SeqCst); }
+        goal(&mut r.app, request).await;
+        let seen = r.app.goal_over().await;
+        assert_eq!(last_shelf(&seen), "Full access changed, so I stopped");
+        assert_eq!(r.decider.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(r.count("driver/act"), 0);
+        assert_eq!(r.count("driver/observe") == 0, before_goal);
+    }
+}

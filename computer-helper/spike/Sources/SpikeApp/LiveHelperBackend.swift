@@ -215,6 +215,10 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private var timing = LiveObservationTiming()
   private var words = LiveWordsSeen<LiveCapture.ReadStamp>()
   func observationTiming(for view: UInt64) -> [String: Any]? { timing.fields(for: view) }
+  private var lastImageSkip: (view: UInt64, reason: LiveProjector.ImageSkipReason)?
+  func imageSkipReason(for view: UInt64) -> String? {
+    lastImageSkip?.view == view ? lastImageSkip?.reason.rawValue : nil
+  }
   private var appName = ""
   private var observedWindowFrame = CGRect.zero
   private var lastTitle = ""
@@ -618,7 +622,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       focusUnchanged(focus,before), focusUnchanged(responder,initial), same(focusedElement(t),responder),
       before.exact == LiveExact(role:scene.field.role, subrole:scene.field.subrole, label:scene.field.label,
         value:scene.field.value, enabled:scene.field.enabledRead, title:scene.field.titleRead,
-        description:scene.field.descriptionRead) else { return nil }
+        description:scene.field.descriptionRead, subroleReadable:scene.field.subroleReadable) else { return nil }
     if kind == "newline" && !canReturn(scene,in:t) { return nil }
     if kind == "selection" {
       guard scene.document != nil, let value = scene.field.value,
@@ -882,6 +886,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     matchedTitle = nil
     guard var t = target, let capture else { throw Refusal("target_unavailable") }
     self.frozen = nil
+    lastImageSkip = nil
     let wantImage = detail == "ax+safe-image-v1"
     let state = windowState(t.windowID)
     let live = !t.app.isTerminated && windowNumber(t.window) == t.windowID && rect(t.window) != nil
@@ -889,6 +894,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     var read: LiveProjector.Read
     var frozen: FrozenSample?
     var visual: LiveObservationTiming.Input?
+    var skipReason: LiveProjector.ImageSkipReason?
     if !live || !state.onScreen {
       withheld = .targetGone
       read = LiveProjector.Read(nodes: [], ax: LiveAXRead(windowID: t.windowID, frame: observedWindowFrame, elements: [], childSurfaces: 0))
@@ -902,9 +908,26 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       observedWindowFrame = frame
       // ElectronAccess may have found a page in a different window of this app.
       // A toolbar alone cannot rule out a password field on our page.
-      let needsPage = wantImage && ElectronAccess.bundled(t.app)
+      let wantOCR = Self.readsText && captureStarted
+      let checkPixels = wantImage || wantOCR
+      let needsPage = checkPixels && ElectronAccess.bundled(t.app)
       read = projector.read(window: t.window, windowID: t.windowID, frame: frame,
-        checkImage: wantImage, requireWebArea: needsPage)
+        budget: wantImage ? 3.0 : 1.5, checkImage: checkPixels, requireWebArea: needsPage)
+      func checkSample(_ sampleFrame: CGRect, budget: Double) -> LiveProjector.PixelCheck {
+        let after = projector.read(window: t.window, windowID: t.windowID, frame: frame,
+          budget: budget, checkImage: true, requireWebArea: needsPage, includeMetadata: false)
+        let current = windowState(t.windowID)
+        guard windowNumber(t.window) == t.windowID, current.onScreen else { return .withheld(.targetGone) }
+        guard !windowFullyCovered(t.windowID) else { return .withheld(.occluded) }
+        if after.timedOut {
+          // The expired walk couldn't read the window's final frame or child surfaces.
+          if ax.withDeadline(0.1, { LiveProjector.childSurfaces(t.window) }) > read.ax.childSurfaces {
+            return .withheld(.modalInserted)
+          }
+          guard let bounds = current.bounds, Self.near(bounds, frame) else { return .withheld(.incoherent) }
+        }
+        return read.pixelCheck(sampleWindowFrame: sampleFrame, after: after)
+      }
       if read.ax.elements.count != lastElementCount, lastElementCount >= 0 { capture.noteScene(.axStructure) }
       lastElementCount = read.ax.elements.count
       if windowFullyCovered(t.windowID) {
@@ -921,43 +944,47 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           return image
         }
         let stamp = capture.currentStamp
-        if #available(macOS 14.0, *), read.imageSafe, captureStarted,
-          !BackgroundSupport.isMinimized(t.window),
-          let image = freshWindow() {
-          // The words are read while the window is read again. The model gets the picture too, so doubtful ones are left out.
-          let found = Self.readsText ? LiveTextRecognizer.start(image, budget: 0.7) : nil
-          let after = projector.read(window: t.window, windowID: t.windowID, frame: frame,
-            checkImage: true, requireWebArea: needsPage)
-          withheld = LiveVerifier.coherence(before: read.ax, sampleWindowFrame: state.bounds ?? frame,
-            after: after.ax, same: Self.identical)
-          if withheld == nil, after.imageSafe, windowNumber(t.window) == t.windowID,
-            windowState(t.windowID).onScreen, !windowFullyCovered(t.windowID) {
-            let revisions = capture.revisions
-            frozen = FrozenSample(image: image, windowFrame: frame, scale: CGFloat(image.width) / frame.width,
-              sample: revisions.sample, scene: revisions.scene)
-            if let found {
-              read = withText(read, width: image.width, height: image.height, windowFrame: frame, window: t, exempt: exempt) {
-                let result = found()
-                if case .success(let lines) = result {
-                  words.keep(lines, stamp: stamp, frame: frame, at: ProcessInfo.processInfo.systemUptime)
+        if !read.imageSafe {
+          skipReason = read.imageSkipReason ?? .incompleteAX
+        } else if !captureStarted {
+          skipReason = CGPreflightScreenCaptureAccess() ? .captureNotStarted : .screenRecordingOff
+        } else if BackgroundSupport.isMinimized(t.window) {
+          skipReason = .minimized
+        } else if #available(macOS 14.0, *) {
+          if let image = freshWindow() {
+            switch checkSample(state.bounds ?? frame, budget: 2.0) {
+            case .withheld(let why): withheld = why
+            case .textOnly(let reason): skipReason = reason
+            case .safe:
+              let revisions = capture.revisions
+              frozen = FrozenSample(image: image, windowFrame: frame, scale: CGFloat(image.width) / frame.width,
+                sample: revisions.sample, scene: revisions.scene)
+              if wantOCR && read.nodes.count < LiveObservationBuilder.maxElements {
+                let found = LiveTextRecognizer.start(image, budget: 0.7)
+                read = withText(read, width: image.width, height: image.height, windowFrame: frame, window: t, exempt: exempt) {
+                  let result = found()
+                  if case .success(let lines) = result {
+                    words.keep(lines, stamp: stamp, frame: frame, at: ProcessInfo.processInfo.systemUptime)
+                  }
+                  return result
                 }
-                return result
               }
             }
+          } else {
+            skipReason = .captureFailed
           }
+        } else {
+          skipReason = .osUnsupported
         }
       }
-      // Words come off the stream frame whenever no image was published (a plain step, or an image withheld as unsafe).
-      if frozen == nil, withheld != .occluded, Self.readsText && captureStarted {
-        capture.noteWindow(frame: state.bounds ?? frame, visible: state.onScreen && !BackgroundSupport.isMinimized(t.window))
+      // An AX-only request or unavailable capture can still use stream OCR.
+      // A rejected privacy check must never fall back to another source of pixels.
+      if wantOCR, withheld == nil, read.canTryStreamOCR(wantImage: wantImage, skipped: skipReason),
+        !BackgroundSupport.isMinimized(t.window) {
+        capture.noteWindow(frame: state.bounds ?? frame, visible: state.onScreen)
         let stamp = capture.currentStamp
         if let shot = capture.freezeWithPixels() {
-          // Coherence: AX before capture, the frozen sample, and an AX re-read after it.
-          let after = projector.read(window: t.window, windowID: t.windowID, frame: frame)
-          let verdict = LiveVerifier.coherence(before: read.ax, sampleWindowFrame: shot.sample.windowFrame, after: after.ax,
-            same: Self.identical)
-          // Words join only a coherent read; otherwise this step is the plain accessibility one.
-          if verdict == nil {
+          if checkSample(shot.sample.windowFrame, budget: 1.5) == .safe {
             read = withText(read, width: CVPixelBufferGetWidth(shot.pixels), height: CVPixelBufferGetHeight(shot.pixels),
               windowFrame: shot.sample.windowFrame, window: t, exempt: exempt) {
                 let now = ProcessInfo.processInfo.systemUptime, place = shot.sample.windowFrame
@@ -976,10 +1003,14 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     let scene = capture.revisions.scene
     // Read once, so what the look says about the keyboard is exactly what a key sent on it is held to.
     let focus = focusedElement(t), held = focus.flatMap { focusState($0) }, cursor = caret(focus, held)
-    read = LiveProjector.Read(nodes: LiveObservationBuilder.placed(read.nodes, focus: focus, caret: cursor?.at,
-      lines: cursor?.lines == true, same: Self.identical), ax: read.ax, imageSafe: read.imageSafe)
+    read.nodes = LiveObservationBuilder.placed(read.nodes, focus: focus, caret: cursor?.at,
+      lines: cursor?.lines == true, same: Self.identical)
     let observation = try projector.project(view: view, scene: scene, app: appName, title: LiveText.clean(t.title), read: read,
       frozen: frozen, wantImage: wantImage, withheld: withheld, density: capture.density, table: &table)
+    if wantImage, observation.withheld == nil, observation.image == nil {
+      let resolvedReason = skipReason ?? (frozen != nil ? .jpegEncodeFailed : .incompleteAX)
+      lastImageSkip = (view, resolvedReason)
+    }
     searchBinding = LiveSearchBinding(observation)
     if observation.withheld == nil { webView = observeWeb(t,view:view,read:read) }
     resolved = nil
@@ -1034,7 +1065,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         nodes.append(node)
       }
     }
-    return LiveProjector.Read(nodes: nodes, ax: read.ax, imageSafe: read.imageSafe)
+    var merged = read
+    merged.nodes = nodes
+    return merged
   }
 
   /// The element under the line's centre, when it belongs to the bound window, holds that point, and is
@@ -1071,45 +1104,84 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   }
 
   /// Role, enabled state and signature of a live element, exactly as `revalidate` compares them. `readable` is false
-  /// when its role can't be read: then nothing else read here is evidence (primitive review of 0a262acf: failed reads
+  /// when its role or subrole can't be read: then nothing else read here is evidence (primitive review of 0a262acf: failed reads
   /// became empty values and an assumed "enabled", and that difference passed as a click's effect).
   /// `exact` is the whole read (`LiveExact`), the enabled state as read and never assumed (primitive review of the
   /// ab9f59fb candidate); `enabled` keeps the projection's display default.
-  static func liveRead(_ e: AXUIElement) -> (role: String, rawRole: String, subrole: String, enabled: Bool, secure: Bool,
+  static func buildLiveRead(
+    readRole: String?,
+    subrole: String?,
+    enabledRead: Bool?,
+    readTitle: () -> String?,
+    readDescription: () -> String?,
+    readPlaceholder: () -> String?,
+    readValue: () -> String?
+  ) -> (role: String, rawRole: String, subrole: String, subroleReadable: Bool, enabled: Bool, secure: Bool,
     signature: String, readable: Bool, exact: LiveExact) {
-    let subrole = string(e, kAXSubroleAttribute) ?? ""
-    let readRole = string(e, kAXRoleAttribute)
     let rawRole = readRole ?? ""
-    let enabledRead = attr(e, kAXEnabledAttribute) as? Bool
+    let subroleReadable = subrole != nil
+    let subroleValue = subrole ?? ""
     let enabled = enabledRead ?? true
-    let secure = subrole == "AXSecureTextField" || rawRole == "AXSecureTextField"
-    let title = string(e, kAXTitleAttribute), description = string(e, kAXDescriptionAttribute)
-    let label = LiveProjector.label(role:rawRole,subrole:subrole,title:title,description:description) {
-      string(e,kAXPlaceholderValueAttribute)
-    }
-    let value = secure ? nil : LiveProjector.valueText(e)
+    let secure = !subroleReadable || Policy.protectedRole(rawRole, subroleValue)
+    let title = readTitle(), description = readDescription()
+    let label = LiveProjector.label(role: rawRole, subrole: subrole, title: title, description: description,
+      placeholder: readPlaceholder)
+    let value = LiveProjector.displayValue(role: rawRole, subrole: subrole, read: readValue)
     let signature = LiveEntry<AXUIElement>.signature(label: label, value: value, enabled: enabled, secure: secure)
-    return (rawRole == "AXSecureTextField" ? "AXTextField" : rawRole, rawRole, subrole, enabled, secure, signature,
-      readRole.map { !$0.isEmpty } ?? false,
-      LiveExact(role: rawRole, subrole: subrole, label: label, value: value, enabled: enabledRead, title: title,
-        description: description))
+    return (rawRole == "AXSecureTextField" ? "AXTextField" : rawRole, rawRole, subroleValue, subroleReadable,
+      enabled, secure, signature, subroleReadable && !rawRole.isEmpty,
+      LiveExact(role: rawRole, subrole: subroleValue, label: label, value: value, enabled: enabledRead,
+        title: title, description: description, subroleReadable: subroleReadable))
+  }
+
+  static func liveRead(_ e: AXUIElement) -> (role: String, rawRole: String, subrole: String, subroleReadable: Bool,
+    enabled: Bool, secure: Bool, signature: String, readable: Bool, exact: LiveExact) {
+    let subrole = LiveProjector.readSubrole(e)
+    let readRole = string(e, kAXRoleAttribute)
+    let enabledRead = attr(e, kAXEnabledAttribute) as? Bool
+    return buildLiveRead(
+      readRole: readRole,
+      subrole: subrole,
+      enabledRead: enabledRead,
+      readTitle: { string(e, kAXTitleAttribute) },
+      readDescription: { string(e, kAXDescriptionAttribute) },
+      readPlaceholder: { string(e, kAXPlaceholderValueAttribute) },
+      readValue: { LiveProjector.valueText(e) }
+    )
   }
 
   /// The element reads now exactly as it was approved (`LiveExact`), its role readable and not disabled. Nothing
   /// approved, or nothing readable now, never holds.
   static func exactHolds(_ approved: LiveExact?, _ now: LiveExact?) -> Bool {
-    guard let approved, let now, !now.role.isEmpty else { return false }
+    guard let approved, let now, !now.role.isEmpty, approved.subroleReadable, now.subroleReadable else { return false }
     return now == approved && LiveExact.enabledHolds(approved.enabled, now.enabled)
   }
 
+  static func buildLiveState(
+    readRole: String?,
+    subrole: String?,
+    readTitle: () -> String?,
+    readDescription: () -> String?,
+    readValue: () -> String?,
+    readEnabled: () -> Bool?
+  ) -> [String?]? {
+    guard let role = readRole, !role.isEmpty, let subrole else { return nil }
+    let value = LiveProjector.displayValue(role: role, subrole: subrole, read: readValue)
+    let enabled = readEnabled().map { $0 ? "1" : "0" }
+    return [role, subrole.isEmpty ? nil : subrole, readTitle(), readDescription(), value, enabled]
+  }
+
   /// The element's own attributes for a click's proof (`ActionCheck.targetChanged`), one reading each: role, subrole,
-  /// title, description, value (whole, never cleaned or cut) and enabled. nil when its role can't be read.
+  /// title, description, value (whole, never cleaned or cut) and enabled. nil when its role or subrole can't be read.
   static func liveState(_ e: AXUIElement) -> [String?]? {
-    guard let role = string(e, kAXRoleAttribute), !role.isEmpty else { return nil }
-    let secure = role == "AXSecureTextField" || string(e, kAXSubroleAttribute) == "AXSecureTextField"
-    let enabled = (attr(e, kAXEnabledAttribute) as? Bool).map { $0 ? "1" : "0" }
-    return [role, string(e, kAXSubroleAttribute), string(e, kAXTitleAttribute), string(e, kAXDescriptionAttribute),
-      secure ? nil : LiveProjector.valueText(e), enabled]
+    buildLiveState(
+      readRole: string(e, kAXRoleAttribute),
+      subrole: LiveProjector.readSubrole(e),
+      readTitle: { string(e, kAXTitleAttribute) },
+      readDescription: { string(e, kAXDescriptionAttribute) },
+      readValue: { LiveProjector.valueText(e) },
+      readEnabled: { attr(e, kAXEnabledAttribute) as? Bool }
+    )
   }
 
   /// The element's whole value, UTF-16 unit by unit (as `LiveEntry.value`), or nil if it can't be read.
@@ -1341,7 +1413,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   }
 
   static func focusSame(_ observed: FocusState, _ now: FocusState) -> Bool {
-    now == observed && (!observed.editable || observed.exact.value != nil)
+    observed.exact.subroleReadable && now == observed && (!observed.editable || observed.exact.value != nil)
       && LiveExact.enabledHolds(observed.exact.enabled, now.exact.enabled)
   }
 
@@ -1406,8 +1478,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   }
 
   private func protectedElement(_ e: AXUIElement) -> Bool {
-    let live = Self.liveRead(e)
-    return live.secure || Policy.protectedRole(live.rawRole, live.subrole)
+    guard let role = string(e, kAXRoleAttribute), let subrole = LiveProjector.readSubrole(e) else { return true }
+    return Policy.protectedRole(role, subrole)
   }
 
   private func hitElement(_ point: CGPoint, pid: pid_t) -> AXUIElement? {
@@ -1635,7 +1707,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     try revalidateEditor(view:view,window:t,exempt:exempt)
     let entry = try table.resolve(ref: ref, view: view)
     let live = Self.liveRead(entry.handle)
-    guard !Policy.protectedRole(live.rawRole, live.subrole) else { throw Refusal("protected_field") }
+    guard !live.secure else { throw Refusal("protected_field") }
     let read = LiveElementRead(handle: entry.handle, role: live.role, enabled: live.enabled, frame: rect(entry.handle),
       windowFrame: windowFrame, signature: live.signature)
     switch LiveVerifier.revalidate(entry, live: read, exempt: exempt, same: Self.identical) {
@@ -2573,7 +2645,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
                 focused: { focusedElement(t) },
                 frontmost: { delivery == .background || NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier },
                 go: { try goingOut(delivery) }, same: { CFEqual($0, $1) },
-                protected: { Policy.protectedRole(string($0, kAXRoleAttribute) ?? "", string($0, kAXSubroleAttribute) ?? "") },
+                protected: { self.protectedElement($0) },
                 inWindow: { self.belongs($0, to: t.window) }, kind: { self.fieldKind($0) })
             })
           }
@@ -2852,9 +2924,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private func prepareTyping(entry: LiveEntry<AXUIElement>?, held: AXUIElement?, point: CGPoint, window t: WindowTarget, input: Input,
     id: String, pixel: Bool = false, mode: DeliveryMode, stillOpen: () throws -> Void, goingOut: () throws -> Void) throws -> KeyTarget<AXUIElement>? {
     guard let entry else { return nil }
-    let role = string(entry.handle, kAXRoleAttribute) ?? ""
-    let subrole = string(entry.handle, kAXSubroleAttribute) ?? ""
-    guard !Policy.protectedRole(role, subrole) else { throw Refusal("protected_field") }
+    guard let role = string(entry.handle, kAXRoleAttribute), let subrole = LiveProjector.readSubrole(entry.handle),
+      !Policy.protectedRole(role, subrole) else { throw Refusal("protected_field") }
     // An editable destination is proven before anything is focused or clicked (primitive review of 0a262acf: typing
     // aimed at a button or a link clicked it first). A named element must itself take text; a word or a pixel must sit
     // in something that does, with no other control (a button, a link) between it and that field.
@@ -2994,7 +3065,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     /// enabled state as read. A baseline read after approval is never one of its own (primitive review of the 011479e5
     /// candidate: the description changed after the look and before the act, and that new one became the baseline).
     func agrees(_ approved: LiveExact?) -> Bool {
-      guard let approved else { return false }
+      guard let approved, approved.subroleReadable else { return false }
       return role == approved.role && subrole == approved.subrole && enabled == approved.enabled
         && title.map { Array($0.utf16) } == approved.title && description.map { Array($0.utf16) } == approved.description
         && (title?.isEmpty == false || description?.isEmpty == false || fallbackLabel == approved.label)
@@ -3004,7 +3075,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// `e`'s kind now, or nil if its role can't be read.
   private func fieldKind(_ e: AXUIElement) -> FieldKind? {
     guard let role = string(e, kAXRoleAttribute), !role.isEmpty else { return nil }
-    let subrole = string(e,kAXSubroleAttribute) ?? ""
+    guard let subrole = LiveProjector.readSubrole(e), !Policy.protectedRole(role, subrole) else { return nil }
     let title = string(e,kAXTitleAttribute), description = string(e,kAXDescriptionAttribute)
     let label = LiveProjector.label(role:role,subrole:subrole,title:title,description:description) {
       string(e,kAXPlaceholderValueAttribute)
@@ -3142,9 +3213,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     batch: (AXUIElement, Bool) throws -> Void = { _, _ in },
     finalRead: (AXUIElement) throws -> Void = { _ in },
     stillOpen: () throws -> Void, goingOut: (DeliveryMode) throws -> Void) throws -> KeyTarget<AXUIElement> {
-    let refuses: (AXUIElement) -> Bool = {
-      Policy.protectedRole(string($0, kAXRoleAttribute) ?? "", string($0, kAXSubroleAttribute) ?? "") || !self.editable($0)
-    }
+    let refuses: (AXUIElement) -> Bool = { !self.editable($0) }
     return try Self.awaitKeys(target, wait: first ? 0.5 : 0.2, stillOpen: stillOpen, focused: { focusedElement(t) },
       frontmost: { mode == .background || NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier },
       go: { pinned in
@@ -3174,8 +3243,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   /// Keyboard input lands as text here: a text role, or an element that takes text at its caret.
   private func editable(_ e: AXUIElement) -> Bool {
-    let role = string(e, kAXRoleAttribute) ?? "", subrole = string(e, kAXSubroleAttribute) ?? ""
-    guard !Policy.protectedRole(role, subrole), role != "AXSecureTextField", subrole != "AXSecureTextField" else { return false }
+    let role = string(e, kAXRoleAttribute) ?? ""
+    guard let subrole = LiveProjector.readSubrole(e), !Policy.protectedRole(role, subrole) else { return false }
     return ActionCheck.textRoles.contains(role) || selectedTextSettable(e)
   }
 
@@ -3200,10 +3269,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     window t: WindowTarget, id: String, input: Input, mode: DeliveryMode, stillOpen: () throws -> Void,
     goingOut: (DeliveryMode) throws -> Void) throws -> (field: AXUIElement?, kind: FieldKind?) {
     let focused = focusedElement(t)
-    if let focused {
-      let role = string(focused, kAXRoleAttribute) ?? "", subrole = string(focused, kAXSubroleAttribute) ?? ""
-      guard !Policy.protectedRole(role, subrole) else { throw LiveNotDelivered(code: "protected_field") }
-    }
+    if let focused, protectedElement(focused) { throw LiveNotDelivered(code: "protected_field") }
     var keys: KeyTarget<AXUIElement>
     if let prepared { keys = prepared } else {
       guard let observed else { throw LiveNotDelivered(code: "focus_unknown") }
@@ -3350,7 +3416,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       pid(button.handle) == owner, belongs(button.handle,to:t.window), rect(button.handle) == button.frame,
       fieldHolds(field,approved,value:true) else { return nil }
     let expected = LiveExact(role:button.role, subrole:button.subrole, label:button.label, value:button.value,
-      enabled:button.enabledRead, title:button.titleRead, description:button.descriptionRead)
+      enabled:button.enabledRead, title:button.titleRead, description:button.descriptionRead,
+      subroleReadable:button.subroleReadable)
     let old = Self.liveRead(button.handle)
     guard old.readable, !old.secure, !Policy.protectedRole(old.rawRole,old.subrole),
       Self.exactHolds(expected,old.exact), let responder = focusedElement(t) else { return nil }

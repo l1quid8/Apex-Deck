@@ -6,10 +6,11 @@ enum ConsentCopy {
     static let sessionMinutes = 10
     static let takingOver = "Using the mouse or keyboard pauses it, and it may carry on a few seconds after you stop. Escape holds it until you tell it to go on. Stop ends it."
     static let takingOverLive = "Mute, pause or takeover ends Live."
-    /// Without Autopilot every one of these waits.
+    /// Without Autopilot or Full Access every one of these waits.
     static let eachAction = "sending, deleting, paying, installing, signing in or out, granting access, pasting or anything unclear"
     /// With Autopilot, what you ask for is the permission. Paying is the one thing that always shows a card.
     static let onlyWhatYouAsk = "It sends, posts, deletes or installs only what you ask for, and always waits for ⌘↵ before paying."
+    static let fullAccessRule = "With Full Access, this driver can carry out requested actions, including payments, without asking for confirmation, even when Autopilot is off."
 
     /// The Host didn't say which rule it goes by. An older one asks before anything with an effect of its own; a newer one
     /// that didn't answer in time doesn't. This is true of both.
@@ -20,7 +21,7 @@ enum ConsentCopy {
 
     static func text(voice: VoiceMode, provider: CloudProvider, modelName: String?,
                      decide: Bool, supervised: Bool, screenshots: Bool = false, autopilot: Bool = false,
-                     onlyAsked: Bool = false) -> String {
+                     onlyAsked: Bool = false, fullAccessActions: Bool = false) -> String {
         var lines = ["This preview reserves the desktop for up to \(sessionMinutes) minutes."]
         switch voice {
         case .off: lines.append("The microphone stays off.")
@@ -44,9 +45,13 @@ enum ConsentCopy {
         if !(decide && supervised) {
             lines.append("It cannot click or type; it can only point.")
         } else {
-            lines.append(autopilot
-                ? "Autopilot is on: it clicks, types, switches apps and restores minimized windows without asking. \(autopilotRule(onlyAsked: onlyAsked))"
-                : "It can click, type, switch apps and restore minimized windows. You press ⌘↵ before each action, including \(eachAction).")
+            if fullAccessActions {
+                lines.append(fullAccessRule)
+            } else {
+                lines.append(autopilot
+                    ? "Autopilot is on: it clicks, types, switches apps and restores minimized windows without asking. \(autopilotRule(onlyAsked: onlyAsked))"
+                    : "It can click, type, switch apps and restore minimized windows. You press ⌘↵ before each action, including \(eachAction).")
+            }
             lines.append("It never types passwords, codes or payment details.")
             if voice != .live { lines.append(takingOver) }
         }
@@ -55,7 +60,7 @@ enum ConsentCopy {
 
     /// One short line for the Island's details: what is on right now.
     static func summary(voice: VoiceMode, modelName: String?, decide: Bool, supervised: Bool, screenshots: Bool = false,
-                        autopilot: Bool = false) -> String {
+                        autopilot: Bool = false, fullAccessActions: Bool = false) -> String {
         let mic: String
         switch voice {
         case .off: mic = "Microphone off"
@@ -65,7 +70,10 @@ enum ConsentCopy {
         }
         let model = decide && modelName?.isEmpty == false
             ? (screenshots ? "Window pictures to \(modelName ?? "the model")" : "Model decides") : "No model"
-        let acts = !(decide && supervised) ? "Points only" : autopilot ? "Autopilot: acts without asking" : "Clicks need ⌘↵"
+        let acts: String
+        if !(decide && supervised) { acts = "Points only" }
+        else if fullAccessActions { acts = "Full Access including payments without prompts" }
+        else { acts = autopilot ? "Autopilot: acts without asking" : "Clicks need ⌘↵" }
         return [mic, model, acts].joined(separator: " · ")
     }
 }

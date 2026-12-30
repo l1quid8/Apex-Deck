@@ -553,7 +553,11 @@ import Carbon.HIToolbox
 struct IslandShortcutTests {
     @Test func requiresARealModifierAndReservesReviewKeys() {
         #expect(IslandShortcut.standard.isUsable)
+        #if APEX_DRIVER_DEV
+        #expect(IslandShortcut.standard.label == "⌃⌥Space")
+        #else
         #expect(IslandShortcut.standard.label == "⌥Space")
+        #endif
         #expect(IslandShortcut(keyCode: UInt32(kVK_Space), modifiers: UInt32(controlKey)).isUsable)
         #expect(!IslandShortcut(keyCode: UInt32(kVK_Space), modifiers: 0).isUsable)
         #expect(!IslandShortcut(keyCode: UInt32(kVK_ANSI_A), modifiers: UInt32(shiftKey)).isUsable)

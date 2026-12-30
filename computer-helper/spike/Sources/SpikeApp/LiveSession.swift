@@ -105,6 +105,7 @@ protocol LiveBackend: AnyObject {
   /// `exempt`: the Island's rects (global top-left points); nothing under them is published.
   func observe(view: UInt64, detail: String, crop: [Int]?, exempt: [CGRect]) throws -> [String: Any]
   func observationTiming(for view: UInt64) -> [String: Any]?
+  func imageSkipReason(for view: UInt64) -> String?
   /// Optional AX-only proposal followed by a native identity check and a
   /// fresh projection. Only the first read may fall back to ordinary vision.
   func observeResult(view: UInt64, position: UInt64, submittedFrom: UInt64?, from: UInt64?, exempt: [CGRect]) throws -> (String,[String:Any])?
@@ -157,6 +158,7 @@ extension LiveBackend {
   var playerNeedsReveal: Bool { false }
   func stillReads(view: UInt64, ref: String) -> Bool { false }
   func observationTiming(for view: UInt64) -> [String: Any]? { nil }
+  func imageSkipReason(for view: UInt64) -> String? { nil }
   func observeTab(_ title: LiveTabTitle, view: UInt64, from: UInt64?, exempt: [CGRect]) -> String? { nil }
   func observeItem(_ item: LiveItemRequest, view: UInt64, from: UInt64?, exempt: [CGRect]) -> String? { nil }
   func documentReady(_ operation: LiveDocumentOperation, view: UInt64, from: UInt64?) -> Bool { false }
@@ -870,10 +872,16 @@ final class LiveSession: @unchecked Sendable {
       else { return .fail("too_large") }
       if edit == nil, projection["withheld"] is NSNull, Self.uint(projection["view"]) == view,
         let requested = p["visual_timing"] as? NSNumber, CFGetTypeID(requested) == CFBooleanGetTypeID(), requested.boolValue,
-        data.count < Self.maxResponseLine - 512, let timing = backend.observationTiming(for: view),
-        Self.uint(timing["view"]) == view, JSONSerialization.isValidJSONObject(timing),
-        let encoded = try? JSONSerialization.data(withJSONObject: timing), encoded.count <= 256 {
-        result["visual_timing"] = timing
+        data.count < Self.maxResponseLine - 512 {
+        if let timing = backend.observationTiming(for: view),
+          Self.uint(timing["view"]) == view, JSONSerialization.isValidJSONObject(timing),
+          let encoded = try? JSONSerialization.data(withJSONObject: timing), encoded.count <= 256 {
+          result["visual_timing"] = timing
+        }
+        if detail == "ax+safe-image-v1", projection["image"] is NSNull,
+          let reason = backend.imageSkipReason(for: view), LiveProjector.ImageSkipReason(rawValue: reason) != nil {
+          result["image_skip_reason"] = reason
+        }
       }
       lock.lock()
       // A local document Return must first finish BOTH reads without a

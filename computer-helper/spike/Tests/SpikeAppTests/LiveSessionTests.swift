@@ -50,6 +50,8 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
   var projection: ((UInt64) -> [String: Any])?
   var timing: [String: Any]?
   func observationTiming(for view: UInt64) -> [String: Any]? { timing }
+  var imageSkip: String?
+  func imageSkipReason(for view: UInt64) -> String? { imageSkip }
   var exactField: String?
   var duringNativeRead: (() -> Void)?
   var documentFront: Bool?
@@ -279,6 +281,29 @@ final class LiveSessionTests: XCTestCase {
     backend.projection = nil
     backend.timing?["view"] = 7
     XCTAssertNil(read(7, ["visual_timing":1])["visual_timing"])
+  }
+
+  func testImageSkipReasonRequiresTimingAndAnUnwithheldMissingImageOnThisView() {
+    ready()
+    backend.imageSkip = "timeout"
+    backend.projection = { ["view":$0, "withheld":NSNull(), "image":NSNull()] }
+    func read(_ view: Int, _ detail: String = "ax+safe-image-v1", timing: Bool = true) -> [String: Any] {
+      result(call("driver/observe", ["view":view, "detail":detail, "visual_timing":timing, "planning_generation":1]))
+    }
+    let skipped = read(2)
+    XCTAssertNil(skipped["visual_timing"])
+    XCTAssertEqual(skipped["image_skip_reason"] as? String, "timeout")
+    XCTAssertNil(read(3, timing:false)["image_skip_reason"])
+    XCTAssertNil(read(4, "ax")["image_skip_reason"])
+    backend.projection = { ["view":$0, "withheld":"occluded", "image":NSNull()] }
+    XCTAssertNil(read(5)["image_skip_reason"])
+    backend.projection = { ["view":$0, "withheld":NSNull(), "image":["format":"jpeg"]] }
+    XCTAssertNil(read(6)["image_skip_reason"])
+    backend.projection = { ["view":$0 - 1, "withheld":NSNull(), "image":NSNull()] }
+    XCTAssertNil(read(7)["image_skip_reason"])
+    backend.imageSkip = "unexpected message"
+    backend.projection = { ["view":$0, "withheld":NSNull(), "image":NSNull()] }
+    XCTAssertNil(read(8)["image_skip_reason"])
   }
 
   func testFrameGuardPrecedesNoticeDeliveryAndRecoversOnlyOnFreshObservation() {

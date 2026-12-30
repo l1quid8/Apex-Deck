@@ -5,13 +5,21 @@ import Testing
 
 /// Shortcut rules: a global shortcut always needs a modifier, never a bare key
 /// or a lone modifier. Control-Space is a candidate only; the default stays
-/// Option-Space (spec §09).
+/// Option-Space (spec §09) with Control added in Dev to avoid collisions.
 struct ShortcutTests {
-    @Test func defaultShortcutIsOptionSpace() {
+    @Test func defaultShortcutMatchesBuild() {
         #expect(IslandShortcut.standard.keyCode == UInt32(kVK_Space))
+        #if APEX_DRIVER_DEV
+        #expect(IslandShortcut.standard.modifiers == UInt32(controlKey | optionKey))
+        #else
         #expect(IslandShortcut.standard.modifiers == UInt32(optionKey))
+        #endif
         #expect(IslandShortcut.standard.isUsable)
+        #if APEX_DRIVER_DEV
+        #expect(IslandShortcut.standard.label == "⌃⌥Space")
+        #else
         #expect(IslandShortcut.standard.label == "⌥Space")
+        #endif
     }
 
     @Test func bareKeysAndLoneModifiersAreNotUsable() {

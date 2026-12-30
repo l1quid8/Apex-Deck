@@ -67,6 +67,16 @@ final class LiveTextTargetsTests: XCTestCase {
     XCTAssertEqual(LiveTextMerge.select(lines, nodes: [password], windowFrame: win, exempt: [island], room: 400).map(\.text), ["Keep me"])
   }
 
+  func testOCRSkipsUnreadableAndProtectedSubroles() {
+    var field = node("AXTextField", "Field", CGRect(x: 190, y: 190, width: 300, height: 30))
+    field.subroleReadable = false
+    let protected = node("AXTextField", "Code", field.frame!, subrole: "password")
+    for item in [field, protected] {
+      XCTAssertTrue(LiveTextMerge.select([line("do not publish")], nodes: [item], windowFrame: win,
+        exempt: [], room: 10).isEmpty)
+    }
+  }
+
   func testDropsNoiseAndRespectsTheRoomLeft() {
     let noise = [line("x"), line("—", y: 230), line("•••", y: 260), line("OK", y: 290), line("42", y: 320)]
     XCTAssertEqual(LiveTextMerge.select(noise, nodes: [LiveNode<Int>](), windowFrame: win, exempt: [], room: 400).map(\.text), ["OK", "42"])

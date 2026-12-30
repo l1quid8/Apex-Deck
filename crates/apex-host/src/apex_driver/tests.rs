@@ -636,13 +636,20 @@ mod live {
         };
         prep(&mut preview);
         let core = preview.core.clone();
+        // Send any test selection through the real consent decoder and recheck.
+        let consent = {
+            let mut state = core.lock().unwrap();
+            let mut fields = json!({"profile":state.profile.take().unwrap_or_else(|| "p".into()),"voice":voice});
+            if let Some(id) = state.agent_id.take() { fields["agent_id"] = json!(id); }
+            fields
+        };
         let task = tokio::spawn(run(BufReader::new(server), BufReader::new(control), preview));
         let mut app = App { r: BufReader::new(app), session: String::new(), seq: 1, seen: VecDeque::new(), lines: Vec::new() };
         let first = app.next().await;
         assert_eq!(first["state"], "reserved");
         assert!(first.get("seq").is_none());
         app.session = first["session"].as_str().unwrap().to_string();
-        app.send("consent", json!({"profile":"p","voice":voice})).await;
+        app.send("consent", consent).await;
         let ready = app.next().await;
         assert_eq!((ready["state"].clone(), ready["seq"].clone()), (json!("ready"), json!(1)));
         Rig { app, log, raw, inject, task, core, decider, supervised: supervised_flag, autopilot: autopilot_flag, decide: decide_flag, consent_reply: ready }
@@ -671,6 +678,28 @@ mod live {
         assert_eq!(r.count("driver/target"), 0);
         assert_eq!(r.count("driver/observe"), 0);
         assert_eq!(r.decider.calls.load(Ordering::SeqCst), 0);
+    }
+
+    fn saved_agent(access: apex_core::Access) -> (apex_core::ParticipantConfig, String) {
+        let mut agent: apex_core::ParticipantConfig = serde_json::from_value(json!({
+            "id": "codex-sub",
+            "display_name": "Codex",
+            "backend": { "kind": "agent", "tool": "codex", "model": "gpt-6.1-terra" },
+            "persona": "",
+            "access": access,
+        })).unwrap();
+        agent.media = None;
+        let origin = apex_adapters::live_decision::subscription_origin(apex_core::AgentTool::Codex);
+        let pid = apex_core::computer_live::profile_id("", &origin, "subscription", "gpt-6.1-terra");
+        (agent, pid)
+    }
+
+    fn with_saved_profile(vision: bool) -> impl FnOnce(&mut Preview) {
+        move |p| {
+            let (agent, pid) = saved_agent(apex_core::Access::Full);
+            let (config, _) = crate::apex_driver::agents::resolve_qual_target("agent:codex-sub", &[agent], |_| true).unwrap();
+            p.deps.profile = Arc::new(move |id| (id == Some(pid.as_str())).then(|| (config.clone(), Level::Supervised, vision)));
+        }
     }
 
     fn model() -> DecisionConfig {

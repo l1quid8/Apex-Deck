@@ -390,6 +390,23 @@ struct RuntimeSessionTests {
         }
     }
 
+    #if APEX_DRIVER_DEV
+    @Test func devIgnoresInstalledStoreMarkers() throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let desktop = home.appendingPathComponent("Library/Application Support/dev.apexdeck.app")
+        try fm.createDirectory(at: desktop, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: home) }
+        let expected = home.appendingPathComponent("Library/Application Support/Apex Deck Test Data/Dev-HMR/driver.sock")
+        let marker = desktop.appendingPathComponent("shared-store-v1.json")
+        try Data(#"{"version":1,"store":"legacy-cli"}"#.utf8).write(to: marker)
+        #expect(try InstalledRuntime.serviceSocket(home: home) == expected)
+        let source = home.appendingPathComponent("other")
+        try fm.moveItem(at: marker, to: source)
+        try fm.createSymbolicLink(at: marker, withDestinationURL: source)
+        #expect(try InstalledRuntime.serviceSocket(home: home) == expected)
+    }
+    #else
     @Test func selectsOnlyExistingStoresWithoutFollowingMarkerLinks() throws {
         let fm = FileManager.default
         let home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -409,6 +426,7 @@ struct RuntimeSessionTests {
         try fm.createSymbolicLink(at: marker, withDestinationURL: source)
         #expect(throws: Failure.unavailable) { try InstalledRuntime.serviceSocket(home: home) }
     }
+    #endif
 }
 
 /// Exercise the shell through the wire protocol, including asynchronous loss

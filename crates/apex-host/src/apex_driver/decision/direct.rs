@@ -378,7 +378,8 @@ pub(super) async fn expose(run: &Run, gen: u64, rev: u64, level: Level,
     let matched = draft.validate_refresh(frame.0,baseline,current,reply,view,original).is_ok();
     run.deps.activity.log("native_refresh",json!({"view":view,"matched":matched,"repainted":frame.1!=current.1}));
     if !matched { return fail("player_changed","The playback controls changed before I could reveal them"); }
-    if !run.core.lock().unwrap().room_for_effects((run.deps.caps)().autopilot,2) {
+    let automatic = run.automatic_budget();
+    if !run.core.lock().unwrap().room_for_effects(automatic,2) {
         return fail("budget_limit","I need room for both the pointer move and the press");
     }
     let bound = Ready { view, operation:json!({"ref":draft.field}), kind:"reveal" };
@@ -507,7 +508,8 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
         if tab { return run.end(gen,"steer","tab_changed","The browser changed, so I stopped"); }
         return run.end(gen,"steer","document_changed","The document or selection changed, so I stopped");
     }
-    if !run.core.lock().unwrap().room_for_effects((run.deps.caps)().autopilot, if locating || phase == Some(AddressPhase::Stage) { 2 } else { 1 }) {
+    let automatic = run.automatic_budget();
+    if !run.core.lock().unwrap().room_for_effects(automatic, if locating || phase == Some(AddressPhase::Stage) { 2 } else { 1 }) {
         return run.end(gen,"warn","budget_limit","That's my limit for this session");
     }
     let bound = Ready { view, operation, kind };

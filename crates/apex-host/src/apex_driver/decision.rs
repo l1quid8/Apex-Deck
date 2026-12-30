@@ -87,6 +87,55 @@ fn take_visual_timing(raw: &mut Value, view: u64, requested_image: bool) -> Opti
     }
 }
 
+/// Optional non-sensitive reason why a requested screenshot was omitted.
+/// Stripped before strict `Observation` decoding; only allowlisted codes pass.
+fn take_image_skip_reason(raw: &mut Value, view: u64, requested_image: bool) -> Option<&'static str> {
+    if raw.get("native_kind").is_some() { return None; }
+    let value = raw.as_object_mut()?.remove("image_skip_reason")?;
+    if !requested_image || raw["view"].as_u64()? != view || !raw["withheld"].is_null() || !raw["image"].is_null() {
+        return None;
+    }
+    match value.as_str()? {
+        "screen_recording_off" => Some("screen_recording_off"),
+        "protected_role" => Some("protected_role"),
+        "timeout" => Some("timeout"),
+        "node_limit" => Some("node_limit"),
+        "depth_limit" => Some("depth_limit"),
+        "incomplete_ax" => Some("incomplete_ax"),
+        "missing_web_area" => Some("missing_web_area"),
+        "child_surface" => Some("child_surface"),
+        "capture_not_started" => Some("capture_not_started"),
+        "minimized" => Some("minimized"),
+        "capture_failed" => Some("capture_failed"),
+        "coherence_failed" => Some("coherence_failed"),
+        "window_changed" => Some("window_changed"),
+        "jpeg_encode_failed" => Some("jpeg_encode_failed"),
+        "os_unsupported" => Some("os_unsupported"),
+        _ => None,
+    }
+}
+
+pub(super) fn image_skip_sentence(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some("screen_recording_off") => "Screenshots unavailable — running text-only. Enable Screen Recording in System Settings",
+        Some("protected_role") => "Screenshot withheld for privacy (protected field in window) — running text-only",
+        Some("timeout") => "Screenshot skipped (window check timed out) — running text-only",
+        Some("node_limit") => "Screenshot skipped (window has too many elements to check) — running text-only",
+        Some("depth_limit") => "Screenshot skipped (window layout too deep to check) — running text-only",
+        Some("incomplete_ax") => "Screenshot skipped (could not finish checking window controls) — running text-only",
+        Some("missing_web_area") => "Screenshot skipped (page content not visible to accessibility yet) — running text-only",
+        Some("child_surface") => "Screenshot withheld (sheet or popover attached) — running text-only",
+        Some("capture_not_started") => "Screenshot unavailable (capture did not start) — running text-only",
+        Some("minimized") => "Screenshot unavailable (window is minimized) — running text-only",
+        Some("capture_failed") => "Screenshot unavailable (capture failed) — running text-only",
+        Some("coherence_failed") => "Screenshot withheld (window changed during safety check) — running text-only",
+        Some("window_changed") => "Screenshot skipped (window changed during capture) — running text-only",
+        Some("jpeg_encode_failed") => "Screenshot unavailable (image encoding failed) — running text-only",
+        Some("os_unsupported") => "Screenshot unavailable (requires macOS 14 or later) — running text-only",
+        _ => "Screenshots unavailable — running text-only",
+    }
+}
+
 fn find_element<'a>(o: &'a Observation, target: &str) -> Option<&'a apex_core::computer_live::Element> {
     o.elements.iter().find(|e| e.element_ref == target)
 }
@@ -239,6 +288,23 @@ pub(super) struct Deps {
 }
 
 impl Deps {
+    /// Resolve the same identity as the picker. Never upgrade an unbound profile.
+    pub(super) fn full_access_current(&self, core: &Shared) -> bool {
+        self.full_access_profile(core).is_some()
+    }
+
+    fn full_access_profile(&self, core: &Shared) -> Option<Resolved> {
+        let caps = (self.caps)();
+        if !caps.decide || !caps.supervised { return None }
+        let (id, profile) = {
+            let core = core.lock().unwrap();
+            (core.agent_id.clone()?, core.profile.clone()?)
+        };
+        let (qualified, Level::Supervised, vision) = (self.profile)(Some(&profile))? else { return None };
+        super::agents::full_access_matches(&(self.saved_agents)(), &id, &profile, &qualified)
+            .then_some((qualified, Level::Supervised, vision))
+    }
+
     /// Nothing allowed, nothing qualified: the PR 1 shell behaviour.
     pub(super) fn inert() -> Self {
         Self {
@@ -444,6 +510,30 @@ pub(super) struct Run {
 }
 
 impl Run {
+    /// Session choice, checked at consent. Re-read the grant before observation, inference and dispatch.
+    fn is_full_access(&self) -> bool {
+        self.core.lock().unwrap().agent_id.is_some()
+    }
+
+    fn full_access_model(&self, gen: u64, request: Option<(&DecisionConfig, bool)>) -> Option<Resolved> {
+        let current = self.deps.full_access_profile(&self.core);
+        // The saved agent and qualification may both have moved to a different
+        // path on the same origin while the helper was taking the picture.
+        if current.as_ref().is_some_and(|(now, _, vision)| request.is_none_or(|(config, image)| {
+            now.base_url == config.base_url && now.route == config.route
+                && now.model == config.model && now.key_name == config.key_name && (!image || *vision)
+        })) {
+            return current;
+        }
+        let (code, message) = Approval::Full.revoked();
+        self.end(gen, "warn", code, message);
+        None
+    }
+
+    fn automatic_budget(&self) -> bool {
+        (self.deps.caps)().autopilot || self.is_full_access()
+    }
+
     fn alive(&self, gen: u64) -> Option<()> {
         (self.core.lock().unwrap().planning_generation == gen).then_some(())
     }
@@ -1430,7 +1520,11 @@ fn model_ready(run: &Run, gen: u64) -> Option<(DecisionConfig, Level, bool, Opti
         { run.end(gen, "warn", "decisions_off", "Model decisions are switched off"); return None; }
     }
     let profile = run.core.lock().unwrap().profile.clone();
-    let resolved = (run.deps.profile)(profile.as_deref());
+    let resolved = if run.is_full_access() {
+        Some(run.full_access_model(gen, None)?)
+    } else {
+        (run.deps.profile)(profile.as_deref())
+    };
     run.deps.activity.log("profile", match &resolved {
         Some((c, level, vision)) => json!({"found":true,"vision":vision,"level":format!("{level:?}").to_lowercase(),"provider":c.key_name.as_deref().map(code),
             "model":code(&c.model),"route":format!("{:?}",c.route).to_lowercase()}),
@@ -1459,6 +1553,10 @@ struct Asked {
 async fn ask_model(run: &Run, gen: u64, config: &DecisionConfig, request: DecisionRequest, about: Asked,
     cancel: watch::Receiver<bool>) -> Option<Option<Result<Decision, DecisionError>>> {
     let Asked { step, view, allow_image, frame_before, observed_at, native, kept } = about;
+    if run.is_full_access() {
+        run.full_access_model(gen, Some((config, allow_image)))?;
+    }
+    run.alive(gen)?;
     let asked = std::time::Instant::now();
     // The model is raced against the window: a material repaint while it thinks drops the
     // request there and then, rather than waiting out an answer that describes a picture
@@ -1620,7 +1718,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
     let mut stale_frames = 0;
     for step in 0..MAX_STEPS_AUTOPILOT {
         run.alive(gen)?;
-        if step >= if (run.deps.caps)().autopilot { MAX_STEPS_AUTOPILOT } else { MAX_STEPS } { break; }
+        if step >= if run.automatic_budget() { MAX_STEPS_AUTOPILOT } else { MAX_STEPS } { break; }
         run.emit(phase_event("thinking"));
 
         let (config, level, vision, profile) = ready(run, gen, step).await?;
@@ -1803,6 +1901,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         };
         let observed_at = std::time::Instant::now();
         let timing = observed.as_mut().ok().and_then(|raw| take_visual_timing(raw, view, allow_image));
+        let image_skip = observed.as_mut().ok().and_then(|raw| take_image_skip_reason(raw, view, allow_image));
         let observed_code = match &observed {
             Ok(_) => "ok".to_string(),
             Err(e) => rpc_code(e),
@@ -1981,7 +2080,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             if !observation.image.as_ref().is_some_and(|i| i.format == "jpeg" && !i.base64.is_empty() && i.base64.len() <= 2_000_000) {
                 // The helper withheld the picture (a password field, a sheet, anything unsafe): this
                 // step is planned from the text list alone, and `at` is not allowed in it.
-                run.deps.activity.log("screenshot_withheld", json!({"step":step}));
+                run.deps.activity.log("screenshot_withheld", json!({"step":step,"reason":image_skip.unwrap_or("capture_unavailable_or_withheld")}));
                 observation.image = None;
                 allow_image = false;
             }
@@ -2408,7 +2507,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         }
         let video_submit = run.search_page.get().filter(|p| p.video.is_some()).map(|p| p.submit_view);
         let required = refreshed.as_ref().map_or(1,|proof| proof.remaining(video_submit));
-        if !run.core.lock().unwrap().room_for_effects((run.deps.caps)().autopilot,required) {
+        let automatic = run.automatic_budget();
+        if !run.core.lock().unwrap().room_for_effects(automatic, required) {
             run.alive(gen)?;
             run.deps.activity.log("goal_end", json!({"kind":"status","code":"budget_limit"}));
             run.emit(shelf_event("status", "That's my limit for this session"));
@@ -2450,7 +2550,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             };
             risk::may_pay(&proposal.verb, pressed, &observation)
         };
-        let receipt = confirm_and_act(run, gen, view, Dispatch::Model(bound, pays), &sentence, &ask, value.as_deref(), None, arm, frame_before, refreshed).await;
+        let receipt = confirm_and_act(run, gen, view, Dispatch::Model(bound, pays.then_some(&observation)), &sentence, &ask, value.as_deref(), None, arm, frame_before, refreshed).await;
         {
             let mut core = run.core.lock().unwrap();
             if core.planning_generation == gen {
@@ -2692,7 +2792,8 @@ async fn submit(run: &Run, gen: u64, keys: &str) -> Option<()> {
             return run.end(gen, "steer", "submit_field_gone", "Typed, but the box changed, so I didn't press Return");
         }
     };
-    if !run.core.lock().unwrap().budget_left_for((run.deps.caps)().autopilot) {
+    let automatic = run.automatic_budget();
+    if !run.core.lock().unwrap().budget_left_for(automatic) {
         return run.end(gen, "status", "budget_limit", "That's my limit for this session");
     }
     let key = key_label(keys);
@@ -2704,7 +2805,7 @@ async fn submit(run: &Run, gen: u64, keys: &str) -> Option<()> {
     let proposal = Proposal { view, verb: Verb::PressKey { keys: keys.into() }, note: None };
     let doing = format!("Pressing {key}");
     let pays = risk::may_pay(&proposal.verb, None, &observation);
-    let receipt = confirm_and_act(run, gen, view, Dispatch::Submit(&proposal, pays), &doing, &ask, None, Some(&target), false, frame_before, None).await?;
+    let receipt = confirm_and_act(run, gen, view, Dispatch::Submit(&proposal, pays.then_some(&observation)), &doing, &ask, None, Some(&target), false, frame_before, None).await?;
     match receipt.status {
         // Said only when the Return was seen to go in (review of 26332ff5: a verified receipt with no effect).
         ReceiptStatus::Verified if receipt.effects >= 1 =>
@@ -2765,10 +2866,10 @@ enum Handoff {
 /// then `driver/navigate`. It neither needs a bound window nor authorizes a keystroke, and never
 /// exposes the request or any window to a model. `None` means the goal already ended.
 async fn handoff(run: &Run, gen: u64, fields: Value, ask: &str, verb: &str) -> Option<Handoff> {
-    let initial_caps = (run.deps.caps)();
+    let automatic = run.automatic_budget();
     let (profile, rev, budget) = {
         let core = run.core.lock().unwrap();
-        (core.profile.clone(), core.intent_revision, core.budget_left_for(initial_caps.autopilot))
+        (core.profile.clone(), core.intent_revision, core.budget_left_for(automatic))
     };
     let allowed = || {
         let caps = (run.deps.caps)();
@@ -2793,29 +2894,31 @@ async fn handoff(run: &Run, gen: u64, fields: Value, ask: &str, verb: &str) -> O
         run.end(gen, "warn", "navigate_prepare_failed", "I couldn't prepare that request");
         return None;
     }
-    let (id, autopilot) = confirm_action(run, gen, ask, Some((fields, rev)), false, false).await?;
-    if !allowed() || (autopilot && !(run.deps.caps)().autopilot) {
+    let (id, approval) = confirm_action(run, gen, ask, Some((fields, rev)), false, false).await?;
+    let slot = run.rpc.act_slot().await;
+    run.alive(gen)?;
+    if !allowed() || !approval.current(run, &(run.deps.caps)()) {
         let _ = run.rpc.fence(false, gen, rev).await;
         run.end(gen, "warn", "access_changed", "Access changed, so I stopped");
         return None;
     }
-    let admitted = {
+    let pending = {
         let mut core = run.core.lock().unwrap();
         if core.planning_generation != gen || core.intent_revision != rev { return None; }
-        if core.budget_left_for(autopilot) {
+        if core.budget_left_for(approval != Approval::Manual) {
             core.acting = true;
             core.effects += 1; // A lost response must never make the action free or replayable.
-            true
-        } else { false }
+            Some(run.rpc.navigate_start(slot, &id, gen, rev))
+        } else { None }
     };
-    if !admitted {
+    let Some(pending) = pending else {
         let _ = run.rpc.fence(false, gen, rev).await;
         run.end(gen, "warn", "budget_limit", "That's my limit for this session");
         return None;
-    }
+    };
     run.emit(phase_event("acting"));
     run.deps.activity.log("act_sent", json!({"verb":verb}));
-    let result = run.rpc.navigate(&id, gen, rev).await;
+    let result = DriverRpc::wait(pending).await;
     run.deps.activity.log("act_result", json!({"verb":verb,"accepted":matches!(&result, Ok(v) if v["action_id"] == id && v["accepted"] == true),
         "frontmost":result.as_ref().ok().and_then(|v| v["frontmost"].as_bool())}));
     {
@@ -3080,11 +3183,34 @@ async fn launch_app(run: &Run, gen: u64, cancel: watch::Receiver<bool>, plan: su
 const SHELF_CHARS: usize = 160;
 const DRAWN_BY: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 1000 });
 
-/// `must_ask`: a step that may cost money (`risk`) waits for ⌘↵ under Autopilot too.
+/// Keep the source of authority through every await. Ordinary Autopilot
+/// cannot rescue a payment when the saved agent loses Full access.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Approval { Manual, Autopilot, Full }
+
+impl Approval {
+    fn current(self, run: &Run, caps: &Capabilities) -> bool {
+        match self {
+            Self::Manual => true,
+            Self::Autopilot => caps.autopilot,
+            Self::Full => run.deps.full_access_current(&run.core),
+        }
+    }
+
+    fn revoked(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Full => ("access_changed", "Full access changed, so I stopped"),
+            _ => ("autopilot_revoked", "Autopilot was switched off, so I didn't do it"),
+        }
+    }
+}
+
+/// `must_ask`: a payment waits under ordinary Autopilot. Only an explicitly
+/// selected Full agent can act without that cue, within the person's request.
 /// `typed`: this is the Return after a verified edit, so a declined or expired cue says the text stayed typed.
 async fn confirm_action(
     run: &Run, gen: u64, ask: &str, navigation: Option<(Value, u64)>, typed: bool, must_ask: bool,
-) -> Option<(String, bool)> {
+) -> Option<(String, Approval)> {
     // Everything done for the person starts here. The helper tells of a takeover only while it watches a window, so an
     // Escape pressed while none was bound yet is asked for.
     let begun = run.core.lock().unwrap().begun;
@@ -3100,8 +3226,10 @@ async fn confirm_action(
     }
     let action_id = random_hex(16)?;
     // The session's own limit is Autopilot's even for a step that asks.
-    let budget = (run.deps.caps)().autopilot;
-    let autopilot = budget && !must_ask;
+    let full = run.is_full_access();
+    let budget = full || (run.deps.caps)().autopilot;
+    let source = if full { Approval::Full } else if budget && !must_ask { Approval::Autopilot } else { Approval::Manual };
+    let autopilot = source != Approval::Manual;
     if !autopilot || navigation.is_some() {
         let slot = run.rpc.act_slot().await;
         let (answer, mut approval) = oneshot::channel();
@@ -3193,9 +3321,6 @@ async fn confirm_action(
             await_published_cue(run, gen, &action_id, typed, deadline, approval).await?;
         }
     }
-    if autopilot {
-        run.deps.activity.log("approval", json!({"outcome":"autopilot"}));
-    }
     run.alive(gen)?;
     // A capability pulled while the cue was pending voids the approval.
     let caps = (run.deps.caps)();
@@ -3205,13 +3330,17 @@ async fn confirm_action(
         run.end(gen, "warn", "supervised_revoked", "Supervised mode was switched off, so I didn't do it");
         return None;
     }
-    if autopilot && !caps.autopilot {
+    if !source.current(run, &caps) {
         let rev = run.core.lock().unwrap().intent_revision;
         let _ = run.rpc.fence(false, gen, rev).await;
-        run.end(gen, "warn", "autopilot_revoked", "Autopilot was switched off, so I didn't do it");
+        let (code, say) = source.revoked();
+        run.end(gen, "warn", code, say);
         return None;
     }
-    Some((action_id, autopilot))
+    if autopilot {
+        run.deps.activity.log("approval", json!({"outcome":if full { "full_access" } else { "autopilot" }}));
+    }
+    Some((action_id, source))
 }
 
 async fn await_published_cue(run: &Run, gen: u64, action_id: &str, typed: bool,
@@ -3252,13 +3381,13 @@ async fn await_published_cue(run: &Run, gen: u64, action_id: &str, typed: bool,
 }
 
 enum Dispatch<'a> {
-    /// An exact command: the person named that very step, and the Host proved it. `bool`: it may cost money, so it waits
-    /// for ⌘↵ even under Autopilot. Nothing else does.
-    Model(admission::Bound<'a>, bool),
-    /// A planned step the person asked for (`risk`). `bool`: as above. Then what else a repaint must leave as it is
+    /// An exact command. A potential payment carries the fresh view for matching the requested terms.
+    Model(admission::Bound<'a>, Option<&'a Observation>),
+    /// A planned step the person asked for (`risk`). The flag identifies a potential payment
+    /// already checked against the plan. Then what else a repaint must leave as it is
     /// (`outlasts_repaint`).
     Planned(admission::Bound<'a>, bool, Option<Vec<String>>),
-    Submit(&'a Proposal, bool),
+    Submit(&'a Proposal, Option<&'a Observation>),
     Direct(&'a direct::Ready),
 }
 
@@ -3294,7 +3423,11 @@ async fn confirm_and_act(
 ) -> Option<Receipt> {
     let local = match &dispatch { Dispatch::Direct(request) => Some(request.kind), _ => None };
     let planned = matches!(&dispatch, Dispatch::Planned(..));
-    let must_ask = matches!(&dispatch, Dispatch::Planned(_, true, _) | Dispatch::Model(_, true) | Dispatch::Submit(_, true));
+    let payment_view = match &dispatch {
+        Dispatch::Model(_, view) | Dispatch::Submit(_, view) => *view,
+        _ => None,
+    };
+    let must_ask = payment_view.is_some() || matches!(&dispatch, Dispatch::Planned(_, true, _));
     let beside = if let Dispatch::Planned(_, _, beside) = &dispatch { beside.clone() } else { None };
     let (wire, verb) = match dispatch {
         Dispatch::Planned(bound, ..) if submit_into.is_none() && !arm && refreshed.is_none() => {
@@ -3323,7 +3456,28 @@ async fn confirm_and_act(
     {
         return None;
     }
-    let (action_id, autopilot) = confirm_action(run, gen, ask, None, submit_into.is_some(), must_ask).await?;
+    // The exact-command path can encounter a price on an otherwise routine
+    // Return. Neither a price on screen nor a quoted draft is permission to pay.
+    let exact_payment = payment_view.filter(|_| run.is_full_access());
+    if let Some(obs) = exact_payment {
+        let (request, spent) = {
+            let core = run.core.lock().unwrap();
+            (core.plan.goal().text, core.exact_payment_sent)
+        };
+        let (masked, quoted) = super::protocol::extract_literals(&request);
+        let pressed = match verb {
+            Some(Verb::Click { target }) => find_element(obs, target),
+            Some(Verb::ClickAt { at }) => admission::innermost(obs, *at),
+            _ => None,
+        };
+        let rules = [risk::Rules::read(&masked, &quoted)];
+        if spent || risk::payment_refusal(&rules, &[], pressed.map(|e| e.label.as_str()), obs).is_some() {
+            run.end(gen, "warn", "payment_not_requested", "I couldn't verify this payment against your request, so I stopped");
+            return None;
+        }
+    }
+    let (action_id, approval) = confirm_action(run, gen, ask, None, submit_into.is_some(), must_ask).await?;
+    let autopilot = approval != Approval::Manual;
     let (rev, session, panel) = {
         let mut core = run.core.lock().unwrap();
         if core.planning_generation != gen {
@@ -3403,7 +3557,7 @@ async fn confirm_and_act(
         let bundle = run.core.lock().unwrap().target_bundle.clone();
         let caps = (run.deps.caps)();
         let verified = matches!(verb, Some(Verb::ReplaceField { .. } | Verb::Click { .. }))
-            && caps.decide && caps.supervised && (!autopilot || caps.autopilot)
+            && caps.decide && caps.supervised && approval.current(run, &caps)
             && page.ok().and_then(|p| SearchOrigin::read(&p,&origin.site,bundle)).as_ref() == Some(origin);
         if !verified {
             let _ = run.rpc.fence(false,gen,rev).await;
@@ -3418,7 +3572,7 @@ async fn confirm_and_act(
         run.alive(gen)?;
         let caps = (run.deps.caps)();
         let verified = matches!(verb, Some(Verb::Click { .. }))
-            && caps.decide && caps.supervised && (!autopilot || caps.autopilot)
+            && caps.decide && caps.supervised && approval.current(run, &caps)
             && run.core.lock().unwrap().target_bundle.as_ref() == Some(&request.bundle)
             && page.ok().filter(|p| p["loaded"] == true
                 && run.search_origin.get().is_none_or(|origin| p["host"] == origin.site
@@ -3443,7 +3597,7 @@ async fn confirm_and_act(
         let caps = (run.deps.caps)();
         let baseline = page.ok().as_ref().and_then(page_revision).filter(|_| {
             matches!(verb, Some(Verb::PressKey { keys }) if keys == "cmd+leftbracket")
-                && caps.decide && caps.supervised && (!autopilot || caps.autopilot)
+                && caps.decide && caps.supervised && approval.current(run, &caps)
                 && run.core.lock().unwrap().target_bundle.as_ref() == Some(&request.bundle)
         });
         let Some(revision) = baseline else {
@@ -3459,10 +3613,11 @@ async fn confirm_and_act(
     run.alive(gen)?;
     // A capability pulled while the fence request was outstanding voids the act, read again right before it goes.
     let caps = (run.deps.caps)();
-    if !(caps.decide && caps.supervised) || (autopilot && !caps.autopilot) {
+    let current = approval.current(run, &caps);
+    if !(caps.decide && caps.supervised) || !current {
         let _ = run.rpc.fence(false, gen, rev).await;
-        let (code, say) = if autopilot && !caps.autopilot {
-            ("autopilot_revoked", "Autopilot was switched off, so I didn't do it")
+        let (code, say) = if !current {
+            approval.revoked()
         } else {
             ("supervised_revoked", "Supervised mode was switched off, so I didn't do it")
         };
@@ -3486,7 +3641,7 @@ async fn confirm_and_act(
         }
         let video_submit = run.search_page.get().filter(|p| p.video.is_some()).map(|p| p.submit_view);
         let required = refreshed.as_ref().map_or(1,|proof| proof.remaining(video_submit));
-        if !core.room_for_effects(caps.autopilot,required) {
+        if !core.room_for_effects(caps.autopilot || approval == Approval::Full, required) {
             core.acting = false;
             drop(run.rpc.fence_start(false, gen, rev, None));
             drop(core);
@@ -3512,7 +3667,10 @@ async fn confirm_and_act(
             _ => None,
         };
         let queued = run.rpc.act_start(slot, frame, binding, wire, value, submit_into, arm, repaints, charge);
-        if queued.is_ok() { core.spend_pending(); }
+        if queued.is_ok() {
+            core.exact_payment_sent |= exact_payment.is_some();
+            core.spend_pending();
+        }
         queued
     };
     let pending = match pending {
@@ -3697,6 +3855,7 @@ pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) 
     let mut core = core.lock().unwrap();
     core.goal = goal;
     core.plan = Plan::new(text, core.acts_sent());
+    core.exact_payment_sent = false;
     core.submit = Submit::None;
     core.steps_done = 0;
     core.step_tried = false;

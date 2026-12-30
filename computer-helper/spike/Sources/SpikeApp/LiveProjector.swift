@@ -9,7 +9,7 @@ import UniformTypeIdentifiers
 /// The only SpikeApp piece of h4; every decision lives in SpikeCore and is tested there.
 final class LiveProjector {
   /// One depth for every look, with a picture or without: a step is checked on a look without one.
-  static let maxDepth = Policy.maxAncestry, maxNodes = 8000, maxJPEGBytes = 1_500_000
+  static let maxDepth = Policy.maxAncestry, maxNodes = 40_000, maxJPEGBytes = 1_500_000
   static let longEdge = 1280.0
   /// Which of a list's own children is drawn at a point. Tests answer for it.
   var drawn: (_ list: AXUIElement, _ point: CGPoint) -> AXUIElement? = LiveProjector.child
@@ -18,34 +18,128 @@ final class LiveProjector {
     min(now + budget,outer ?? .infinity)
   }
 
+  /// Convert a direct `kAXSubroleAttribute` AX read into an optional string.
+  /// Only `.attributeUnsupported` / `.noValue` mean "no subrole"; failures and
+  /// non-string `.success` values return `nil` so callers treat them as protected.
+  static func decodeSubrole(status: AXError, value: CFTypeRef?) -> String? {
+    switch status {
+    case .success: return value as? String
+    case .attributeUnsupported, .noValue: return ""
+    default: return nil
+    }
+  }
+
+  static func readSubrole(_ e: AXUIElement) -> String? {
+    if let deadline = Thread.current.threadDictionary["axDeadline"] as? Double,
+      ProcessInfo.processInfo.systemUptime >= deadline
+    {
+      return nil
+    }
+    AXUIElementSetMessagingTimeout(e, 0.1)
+    var out: CFTypeRef?
+    let status = AXUIElementCopyAttributeValue(e, kAXSubroleAttribute as CFString, &out)
+    return decodeSubrole(status: status, value: out)
+  }
+
+  // Values and placeholders must never enter a speculative batch. Read only after proving the role and subrole.
+  static func displayValue(role: String, subrole: String?, read: () -> String?) -> String? {
+    guard let subrole, !Policy.protectedRole(role, subrole) else { return nil }
+    return read()
+  }
+
   /// Some web inputs expose their only name in AXPlaceholderValue.
   /// Use the same precedence for observation and every later proof.
-  static func label(role: String, subrole: String, title: String?, description: String?,
+  static func label(role: String, subrole: String?, title: String?, description: String?,
     placeholder: () -> String?) -> String {
     if let title, !title.isEmpty { return title }
     if let description, !description.isEmpty { return description }
-    guard ActionCheck.textRoles.contains(role), !Policy.protectedRole(role, subrole),
+    guard let subrole, ActionCheck.textRoles.contains(role), !Policy.protectedRole(role, subrole),
       subrole != "AXSecureTextField" else { return "" }
     return placeholder() ?? ""
   }
 
+  enum ImageSkipReason: String, Equatable {
+    case protectedRole = "protected_role"
+    case timeout = "timeout"
+    case nodeLimit = "node_limit"
+    case depthLimit = "depth_limit"
+    case incompleteAX = "incomplete_ax"
+    case missingWebArea = "missing_web_area"
+    case childSurface = "child_surface"
+    case screenRecordingOff = "screen_recording_off"
+    case captureNotStarted = "capture_not_started"
+    case minimized = "minimized"
+    case captureFailed = "capture_failed"
+    case coherenceFailed = "coherence_failed"
+    case windowChanged = "window_changed"
+    case jpegEncodeFailed = "jpeg_encode_failed"
+    case osUnsupported = "os_unsupported"
+  }
+
+  enum PixelCheck: Equatable {
+    case safe
+    case textOnly(ImageSkipReason)
+    case withheld(LiveWithheld)
+  }
+
   struct Read {
-    let nodes: [LiveNode<AXUIElement>]
+    var nodes: [LiveNode<AXUIElement>]
     let ax: LiveAXRead<AXUIElement>
     var imageSafe = false
+    var imageSkipReason: ImageSkipReason? = nil
+    var timedOut = false
     var editTree: LiveEditScene<AXUIElement>.Tree?
+
+    func canTryStreamOCR(wantImage: Bool, skipped: ImageSkipReason?) -> Bool {
+      imageSafe && !timedOut && nodes.count < LiveObservationBuilder.maxElements
+        && (!wantImage || skipped == .captureFailed || skipped == .osUnsupported)
+    }
+
+    /// Both a screenshot and words from a frame require two safe reads. A
+    /// timed-out recheck can't establish that missing controls disappeared.
+    func pixelCheck(sampleWindowFrame: CGRect, after: Read) -> PixelCheck {
+      guard imageSafe, !timedOut else { return .textOnly(imageSkipReason ?? .incompleteAX) }
+      if after.timedOut {
+        if let reason = LiveVerifier.windowChange(before: ax, sampleWindowFrame: sampleWindowFrame, after: after.ax) {
+          return .withheld(reason)
+        }
+        return .textOnly(after.imageSkipReason ?? .timeout)
+      }
+      if let reason = LiveVerifier.coherence(before: ax, sampleWindowFrame: sampleWindowFrame,
+        after: after.ax, same: { CFEqual($0, $1) }) {
+        return .withheld(reason)
+      }
+      guard after.imageSafe else { return .textOnly(after.imageSkipReason ?? .incompleteAX) }
+      return .safe
+    }
   }
 
   /// Check the unfiltered tree, including nodes that won't fit the 400-element projection.
   struct ImageScan {
     private(set) var safe = true
+    private(set) var reason: ImageSkipReason?
+    private(set) var timedOut = false
     private var hasPage = false
     func permitsImage(requireWebArea: Bool) -> Bool { safe && (!requireWebArea || hasPage) }
+    func skipReason(requireWebArea: Bool, childSurfaces: Int = 0) -> ImageSkipReason? {
+      if let reason { return reason }
+      if !safe { return .incompleteAX }
+      if requireWebArea && !hasPage { return .missingWebArea }
+      if childSurfaces != 0 { return .childSurface }
+      return nil
+    }
     mutating func visit(_ role: String, _ subrole: String) {
       if role == "AXWebArea" { hasPage = true }
-      if Policy.protectedRole(role, subrole) { safe = false }
+      if Policy.protectedRole(role, subrole) {
+        safe = false
+        reason = .protectedRole
+      }
     }
-    mutating func incomplete() { safe = false }
+    mutating func incomplete(_ cause: ImageSkipReason = .incompleteAX) {
+      safe = false
+      if cause == .timeout { timedOut = true }
+      if reason == nil { reason = cause }
+    }
   }
 
   /// One element's attributes, asked for in one message instead of one each. Every attribute keeps its own answer or its
@@ -54,28 +148,41 @@ final class LiveProjector {
   struct NodeRead {
     static let keys = [kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXTitleAttribute,
       kAXDescriptionAttribute, kAXEnabledAttribute, kAXChildrenAttribute, kAXSelectedAttribute]
+    static let coherenceKeys = [kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute,
+      kAXEnabledAttribute, kAXChildrenAttribute]
     let element: AXUIElement
+    private let deadline: Double
     private var answers: [String: (AXError, CFTypeRef?)] = [:]
 
-    init(_ e: AXUIElement) {
+    init(_ e: AXUIElement, deadline: Double = .infinity, includeMetadata: Bool = true) {
       element = e
-      AXUIElementSetMessagingTimeout(e, 0.1)
+      self.deadline = deadline
+      let remaining = deadline - ProcessInfo.processInfo.systemUptime
+      guard remaining > 0 else { return }
+      AXUIElementSetMessagingTimeout(e, Float(min(remaining, 0.1)))
+      let keys = includeMetadata ? Self.keys : Self.coherenceKeys
       var raw: CFArray?
-      guard AXUIElementCopyMultipleAttributeValues(e, Self.keys as CFArray, [], &raw) == .success,
-        let values = raw as? [AnyObject], values.count == Self.keys.count else { return }
-      for (key, value) in zip(Self.keys, values) {
-        var error = AXError.success
-        let v = value as CFTypeRef
-        if CFGetTypeID(v) == CFNullGetTypeID() { error = .noValue }
-        else if CFGetTypeID(v) == AXValueGetTypeID(), AXValueGetType(v as! AXValue) == .axError {
-          AXValueGetValue(v as! AXValue, .axError, &error)
-          if error == .success { error = .failure }
-        }
-        answers[key] = (error, error == .success ? v : nil)
-      }
+      guard AXUIElementCopyMultipleAttributeValues(e, keys as CFArray, [], &raw) == .success,
+        let values = raw as? [AnyObject], values.count == keys.count else { return }
+      for (key, value) in zip(keys, values) { answers[key] = Self.decode(value) }
     }
+
+    static func decode(_ value: AnyObject) -> (AXError, CFTypeRef?) {
+      let v = value as CFTypeRef
+      if CFGetTypeID(v) == CFNullGetTypeID() { return (.noValue, nil) }
+      if CFGetTypeID(v) == AXValueGetTypeID(), AXValueGetType(v as! AXValue) == .axError {
+        var error = AXError.failure
+        guard AXValueGetValue(v as! AXValue, .axError, &error), error != .success else { return (.failure, nil) }
+        return (error, nil)
+      }
+      return (.success, v)
+    }
+
     func copy(_ key: String) -> (AXError, CFTypeRef?) {
       if let known = answers[key] { return known }
+      let remaining = deadline - ProcessInfo.processInfo.systemUptime
+      guard remaining > 0 else { return (.cannotComplete, nil) }
+      AXUIElementSetMessagingTimeout(element, Float(min(remaining, 0.1)))
       var result: CFTypeRef?
       let error = AXUIElementCopyAttributeValue(element, key as CFString, &result)
       return (error, error == .success ? result : nil)
@@ -92,8 +199,9 @@ final class LiveProjector {
   }
 
   /// Depth-first read of `window`. Elements appear only if on-screen within the window frame.
+  /// Coherence checks omit display metadata but still check protection and rank the same element identities.
   func read(window: AXUIElement, windowID: CGWindowID, frame: CGRect, budget: Double = 1.5, checkImage: Bool = false,
-    requireWebArea: Bool = false, forEdit: Bool = false, identify: Bool = false) -> Read {
+    requireWebArea: Bool = false, forEdit: Bool = false, identify: Bool = false, includeMetadata: Bool = true) -> Read {
     var nodes: [LiveNode<AXUIElement>] = []
     var editTree: LiveEditScene<AXUIElement>.Tree = []
     var remainingUnits = 200_000
@@ -114,55 +222,67 @@ final class LiveProjector {
     // Leaf nodes commonly lack these attributes. An AX timeout or failed read
     // must not be mistaken for a leaf or a non-secure subrole.
     func imageAttribute(_ e: NodeRead, _ key: String, emptyIf: Bool = false) -> CFTypeRef? {
-      guard ProcessInfo.processInfo.systemUptime < deadline else { scan.incomplete(); return nil }
+      guard ProcessInfo.processInfo.systemUptime < deadline else { scan.incomplete(.timeout); return nil }
       let (error, result) = e.copy(key)
       switch error {
       case .success: return result
       case .attributeUnsupported, .noValue: return nil
       case .failure where !forEdit && !requireWebArea && emptyIf: return nil
-      default: scan.incomplete(); return nil
+      default: scan.incomplete(ProcessInfo.processInfo.systemUptime >= deadline ? .timeout : .incompleteAX); return nil
       }
     }
     // `area`: the nearest scroll area above `e` (`LiveArea`), carried down so a list records the one it sits in.
     func walk(_ e: AXUIElement, depth: Int, zone inherited: LiveZone, area: LiveArea<AXUIElement>, side: Side, page: Bool = false) {
-      guard depth <= Self.maxDepth, visited < Self.maxNodes,
-        ProcessInfo.processInfo.systemUptime < deadline else { scan.incomplete(); return }
+      guard depth <= Self.maxDepth else { scan.incomplete(.depthLimit); return }
+      guard visited < Self.maxNodes else { scan.incomplete(.nodeLimit); return }
+      guard ProcessInfo.processInfo.systemUptime < deadline else { scan.incomplete(.timeout); return }
       visited += 1
-      let seen = NodeRead(e)
+      let seen = NodeRead(e, deadline: deadline, includeMetadata: includeMetadata)
       let role = seen.string(kAXRoleAttribute) ?? ""
-      let subrole = checkImage ? imageAttribute(seen, kAXSubroleAttribute, emptyIf: !page && Self.holdsNoText(role)) as? String : nil
-      if checkImage { scan.visit(role, subrole ?? "") }
+      let (status, rawSubrole) = seen.copy(kAXSubroleAttribute)
+      let subrole = Self.decodeSubrole(status: status, value: rawSubrole)
+      if checkImage {
+        // The native no-text exception only affects the picture. Never infer a readable subrole for metadata or input.
+        let nativeEmpty = status == .failure && !forEdit && !requireWebArea && !page && Self.holdsNoText(role)
+        if role.isEmpty || (subrole == nil && !nativeEmpty) {
+          scan.incomplete(ProcessInfo.processInfo.systemUptime >= deadline ? .timeout : .incompleteAX)
+        }
+        if !role.isEmpty { scan.visit(role, subrole ?? "") }
+      }
       if forEdit {
-        guard scan.safe, !role.isEmpty, visited <= LiveObservationBuilder.maxElements,
+        guard scan.safe, let subrole, !Policy.protectedRole(role, subrole), visited <= LiveObservationBuilder.maxElements,
           let attributes = LiveEditAttributes.read(e,remaining:&remainingUnits,identify:identify)
         else { scan.incomplete(); return }
-        editTree.append((e, role, subrole ?? "", depth, attributes))
+        editTree.append((e, role, subrole, depth, attributes))
       }
-      let zone = Self.zone(role: role, inherited: inherited) { seen.string(kAXSubroleAttribute) }
+      let zone = Self.zone(role: role, inherited: inherited) { subrole }
       if depth > 0, LiveObservationBuilder.allowedRoles.contains(role) || role == "AXSecureTextField",
         let f = seen.rect, f.intersects(frame) {
-        let actualSubrole = checkImage ? (subrole ?? "") : (seen.string(kAXSubroleAttribute) ?? "")
-        let value = Policy.protectedRole(role, actualSubrole) ? nil : Self.valueText(e)
-        let title = seen.string(kAXTitleAttribute), description = seen.string(kAXDescriptionAttribute)
-        let label = Self.label(role:role,subrole:actualSubrole,title:title,description:description) {
+        let value = includeMetadata ? Self.displayValue(role: role, subrole: subrole) { Self.valueText(e) } : nil
+        let title = includeMetadata ? seen.string(kAXTitleAttribute) : nil
+        let description = includeMetadata ? seen.string(kAXDescriptionAttribute) : nil
+        let label = includeMetadata ? Self.label(role:role,subrole:subrole,title:title,description:description) {
           string(e,kAXPlaceholderValueAttribute)
-        }
+        } : ""
         let enabledRead = seen.attr(kAXEnabledAttribute) as? Bool
-        var node = LiveNode(role: role, subrole: actualSubrole, label: label,
-                            value: value, enabled: enabledRead ?? true, frame: f, actions: actions(e), handle: e,
+        var node = LiveNode(role: role, subrole: subrole ?? "", label: label,
+                            value: value, enabled: enabledRead ?? true, frame: f, actions: includeMetadata ? actions(e) : [], handle: e,
                             zone: zone, focused: focusedElement.map { CFEqual($0, e) } ?? false)
+        node.subroleReadable = subrole != nil
         node.enabledRead = enabledRead
         node.titleRead = title; node.descriptionRead = description
-        if LiveArea<AXUIElement>.recorded.contains(role) { node.area = area }
+        if includeMetadata, LiveArea<AXUIElement>.recorded.contains(role) { node.area = area }
         node.sidebar = Self.picksPage(role: role, frame: f, side: side)
-        node.selected = Self.picked.contains(role) && seen.attr(kAXSelectedAttribute) as? Bool == true
+        node.selected = includeMetadata && Self.picked.contains(role) && seen.attr(kAXSelectedAttribute) as? Bool == true
         nodes.append(node)
       }
       let raw = checkImage ? imageAttribute(seen, kAXChildrenAttribute, emptyIf: !page && Self.foldedAway(role, seen.rect))
         : seen.attr(kAXChildrenAttribute)
       if let raw, !(raw is [AXUIElement]) { scan.incomplete() }
       // Read exactly as every check before a wheel event reads it, so the two compare like for like.
-      let inner = area.below(role: role, handle: e, read: { LiveHelperBackend.liveRead(e).exact })
+      let inner = includeMetadata
+        ? area.below(role: role, handle: e, read: { LiveHelperBackend.liveRead(e).exact })
+        : .outside
       var kids = (raw as? [AXUIElement]) ?? []
       // An edit's own proof counts every text box in the window, off screen or not.
       if !forEdit, role == "AXTable" || role == "AXOutline" {
@@ -182,6 +302,8 @@ final class LiveProjector {
         }
       }
       for (i, kid) in kids.enumerated() {
+        if scan.timedOut { break }
+        if visited >= Self.maxNodes { scan.incomplete(.nodeLimit); break }
         // Only what comes first in a split view can be its sidebar.
         let first = role != "AXSplitGroup" || i == 0
         walk(kid, depth: depth + 1, zone: zone, area: inner, side: first ? below : .none, page: page || role == "AXWebArea")
@@ -196,8 +318,10 @@ final class LiveProjector {
       .map { (handle: $0.handle, role: $0.role == "AXSecureTextField" ? "AXTextField" : $0.role) }
     let ax = LiveAXRead(windowID: windowID, frame: rect(window) ?? frame, elements: Array(projected),
                         childSurfaces: Self.childSurfaces(window))
-    return Read(nodes: nodes, ax: ax, imageSafe: checkImage && scan.permitsImage(requireWebArea: requireWebArea) && ax.childSurfaces == 0
-      && ProcessInfo.processInfo.systemUptime < deadline, editTree: complete ? editTree : nil)
+    if ProcessInfo.processInfo.systemUptime >= deadline { scan.incomplete(.timeout) }
+    let skip = checkImage ? scan.skipReason(requireWebArea: requireWebArea, childSurfaces: ax.childSurfaces) : nil
+    return Read(nodes: nodes, ax: ax, imageSafe: checkImage && skip == nil, imageSkipReason: skip,
+      timedOut: scan.timedOut, editTree: complete ? editTree : nil)
   }
 
   /// Finder, Font Book and other apps built with SwiftUI answer `.failure` for every attribute a control has no value

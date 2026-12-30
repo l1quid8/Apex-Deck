@@ -399,6 +399,97 @@ async fn an_unasked_second_step_of_a_batch_never_goes() {
     assert_eq!(r.count("driver/act"), 1, "only the harmless first step");
 }
 
+/// A model answer about the same controls throughout. Only the listed actions
+/// get a positive receipt, so a fresh view alone cannot prove a selection.
+async fn batch(request: &str, first: Vec<Verb>, verified: &'static [usize], full: bool) -> Vec<String> {
+    fn screen() -> serde_json::Value {
+        json!([el("e1", "AXRow", "Alice", 1), el("e2", "AXTextField", "Email", 10),
+            el("e3", "AXButton", "Upload", 20), el("e4", "AXButton", "Send", 30),
+            el("e5", "AXButton", "Delete draft", 40), el("e6", "AXButton", "Next page", 50)])
+    }
+    let base = world(Default::default(), screen);
+    let actions = AtomicUsize::new(0);
+    let reply: Arc<Reply> = Arc::new(move |m, p| {
+        let mut reply = base(m, p)?;
+        if m == "driver/act" && verified.contains(&actions.fetch_add(1, Ordering::SeqCst)) {
+            reply["status"] = json!("verified");
+            reply["detail"] = json!("changed");
+        }
+        Some(reply)
+    });
+    let script = Arc::new(Steps(Box::new(move |n| if n == 0 { first.clone() } else { vec![done()] }), 0.into()));
+    let (agent, profile) = saved_agent(apex_core::Access::Full);
+    let agent_id = agent.id.as_str().to_string();
+    let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |p| {
+        if full {
+            with_saved_profile(true)(p);
+            p.deps.saved_agents = Arc::new(move || vec![agent.clone()]);
+            let mut core = p.core.lock().unwrap();
+            core.profile = Some(profile);
+            core.agent_id = Some(agent_id);
+        } else { with_vision(true)(p) }
+        p.deps.general = true;
+        p.deps.decider = script.clone();
+    }).await;
+    r.autopilot.store(!full, Ordering::SeqCst);
+    goal(&mut r.app, request).await;
+    assert!(!settled(&mut r).await.iter().any(is_confirm));
+    assert_eq!(r.count("driver/cue"), 0);
+    assert_eq!(script.1.load(Ordering::SeqCst), 2, "one answer for the batch, one fresh look to finish");
+    pressed(&r)
+}
+
+#[tokio::test]
+async fn full_access_runs_an_asked_follow_up_only_after_a_verified_selection() {
+    for (request, target) in [
+        ("I want to pick Alice and upload the file", "e3"),
+        ("I want to select Alice and send the message", "e4"),
+    ] {
+        let steps = || vec![press("e1"), press(target)];
+        assert_eq!(batch(request, steps(), &[], true).await, ["e1"]);
+        assert_eq!(batch(request, steps(), &[0], true).await, ["e1", target]);
+        assert_eq!(batch(request, steps(), &[0], false).await, ["e1"], "ordinary Autopilot still replans");
+    }
+}
+
+#[tokio::test]
+async fn unverified_selection_blocks_normalized_typing_and_replacement() {
+    let request = "I want to pick Alice and update her Email field with Updated";
+    for replace in [false, true] {
+        let steps = || vec![press("e1"), Verb::TypeWords { target: Some("e2".into()), words: "Updated".into(), replace }];
+        for full in [false, true] {
+            assert_eq!(batch(request, steps(), &[], full).await, ["e1"]);
+            assert_eq!(batch(request, steps(), &[0], full).await, ["e1", "e2"]);
+        }
+    }
+    let quoted = r#"I want to pick Alice and update her Email field with "Updated""#;
+    for follow in [
+        Verb::TypeText { target: Some("e2".into()), value: "v1".into() },
+        Verb::ReplaceField { target: "e2".into(), value: "v1".into() },
+    ] {
+        let steps = || vec![press("e1"), follow.clone()];
+        assert_eq!(batch(quoted, steps(), &[], true).await, ["e1"]);
+        assert_eq!(batch(quoted, steps(), &[0], true).await, ["e1", "e2"]);
+    }
+}
+
+#[tokio::test]
+async fn a_verified_harmless_step_does_not_prove_an_earlier_selection() {
+    let request = "I want to pick Alice and update her Email field with Updated";
+    let steps = || vec![press("e1"), press("e2"), words("e2", "Updated")];
+    assert_eq!(batch(request, steps(), &[1], true).await, ["e1", "e2"]);
+    assert_eq!(batch(request, steps(), &[0, 1], true).await, ["e1", "e2", "e2"]);
+}
+
+#[tokio::test]
+async fn full_access_drops_the_batch_on_a_refusal_or_a_prohibited_app() {
+    let request = "Do not delete the draft, just check the next page";
+    for first in [press("e5"), Verb::ClickAt { at: [9999, 9999] }] {
+        assert!(batch(request, vec![first, press("e6")], &[], true).await.is_empty());
+    }
+    assert!(batch("Don't use Safari, just check the next page", vec![press("e6")], &[], true).await.is_empty());
+}
+
 #[tokio::test]
 async fn escape_never_drops_a_draft_unasked() {
     let mut r = start(|n| match n { 0 => words("e13", "harbour maps"), 1 => key("escape"), _ => done() },

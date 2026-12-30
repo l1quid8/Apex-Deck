@@ -881,6 +881,9 @@ pub(super) struct Core {
     /// This app says when a question is on screen.
     pub shows_cues: bool,
     pub profile: Option<String>,
+    pub agent_id: Option<String>,
+    /// A lost receipt or Continue cannot repeat a payment. Reset only on a new goal.
+    pub exact_payment_sent: bool,
     pub voice: String,
     /// Why the last target bind failed (a code), so the goal can say what went wrong.
     pub target_failure: Option<String>,
@@ -1019,6 +1022,8 @@ impl Core {
             cue_waits: false,
             shows_cues: false,
             profile: None,
+            agent_id: None,
+            exact_payment_sent: false,
             voice: "off".into(),
             target_failure: None,
             cue_window: CUE_WINDOW,
@@ -1167,6 +1172,7 @@ impl Preview {
                 self.phase = Ready;
                 let mut core = self.core.lock().unwrap();
                 core.profile = request.profile;
+                core.agent_id = request.agent_id;
                 core.voice = request.voice.unwrap_or_else(|| "off".into());
                 effect = Some(Effect::Consent);
             }

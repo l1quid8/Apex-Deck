@@ -321,8 +321,10 @@ impl DriverRpc {
         self.call("driver/page", json!({})).await
     }
 
-    pub(super) async fn navigate(&self, id: &str, gen: u64, rev: u64) -> Reply {
-        self.call("driver/navigate", json!({"action_id":id,"planning_generation":gen,"intent_revision":rev})).await
+    /// After waiting for the slot, the caller rechecks access and the current
+    /// generation before synchronously queueing the prepared navigation.
+    pub(super) fn navigate_start(&self, slot: OwnedMutexGuard<()>, id: &str, gen: u64, rev: u64) -> oneshot::Receiver<Reply> {
+        self.send("driver/navigate", json!({"action_id":id,"planning_generation":gen,"intent_revision":rev}), Some(slot))
     }
 
     pub(super) fn frame(&self) -> (u64, u64) {

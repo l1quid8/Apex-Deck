@@ -2,7 +2,7 @@
 //! step by what it does (`risk`), not by how the request was worded, and looks again after each one.
 //!
 //! What the person said is the permission: a step they asked for goes at once, one they didn't never does, and the
-//! planner is told so. Only paying shows a card. What is on the screen, and what the model makes of it, asks for nothing.
+//! planner is told so. Full Access skips the payment card only for an unused payment request.
 //!
 //! Exact commands stay the fast path. When one can't read a request or can't prove its own target, and this goal has
 //! sent nothing yet, the request comes here instead of ending ([`Plan::takes_over`]).
@@ -703,7 +703,7 @@ async fn let_go(run: &Run, gen: u64, since: std::time::Instant) -> Option<bool> 
     }
 }
 
-type Seen = (u64, (u64, u64), std::time::Instant, Observation);
+type Seen = (u64, (u64, u64), std::time::Instant, Observation, Option<&'static str>);
 /// Why a look showed nothing.
 enum Blind {
     /// It failed this time, with the helper's reason if it gave one.
@@ -728,6 +728,7 @@ async fn look(run: &Run, gen: u64, step: usize, image: bool, level: Level, profi
     let at = std::time::Instant::now();
     run.alive(gen)?;
     if let Ok(raw) = observed.as_mut() { let _ = take_visual_timing(raw, view, image); }
+    let image_skip = observed.as_mut().ok().and_then(|raw| take_image_skip_reason(raw, view, image));
     let rpc = match &observed { Ok(_) => "ok".to_string(), Err(e) => rpc_code(e) };
     let closed = matches!(&observed, Err(RpcError::Closed));
     let observation = observed.ok().and_then(|v| parse_observation(v, view));
@@ -753,11 +754,13 @@ async fn look(run: &Run, gen: u64, step: usize, image: bool, level: Level, profi
             return None;
         }
         if !observation.image.as_ref().is_some_and(|i| i.format == "jpeg" && !i.base64.is_empty() && i.base64.len() <= 2_000_000) {
-            run.deps.activity.log("screenshot_withheld", json!({"step":step}));
+            run.deps.activity.log("screenshot_withheld", json!({"step":step,"reason":image_skip.unwrap_or("capture_unavailable_or_withheld")}));
             observation.image = None;
+        } else {
+            run.deps.activity.log("screenshot_delivered", json!({"step":step,"view":view}));
         }
     }
-    Some(Ok((view, frame, at, observation)))
+    Some(Ok((view, frame, at, observation, image_skip)))
 }
 
 /// What there is to see while no window is bound: nothing. Only the list of windows says anything.
@@ -768,10 +771,11 @@ fn nowhere(run: &Run, gen: u64) -> Option<Seen> {
     core.next_view += 1;
     let nothing = Observation { view, scene: 0, app: String::new(), window_title: String::new(), image_size: [1, 1],
         elements: vec![], image: None, withheld: None };
-    Some((view, run.rpc.frame(), std::time::Instant::now(), nothing))
+    Some((view, run.rpc.frame(), std::time::Instant::now(), nothing, None))
 }
 
-/// A step the model already chose, and the look it chose it on.
+/// A step the model already chose, and the look it chose it on. A retry or a
+/// second half of OpenItem keeps the original step's position in the answer.
 struct Next { verb: Verb, seen: Observation, frame: (u64, u64), tries: u8, extra: bool }
 
 pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()> {
@@ -793,6 +797,9 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
     let said = request;
     let goal = said.goal();
     let mut queue: VecDeque<Next> = VecDeque::new();
+    // A verified intermediate step cannot prove an earlier selection from the same answer.
+    let mut unverified_prereq = false;
+    let mut text_only_notice = None;
     let mut desk: Option<Desk> = None;
     // The display picture is for choosing a window: sent at the start and after the window changes.
     let mut show_display = true;
@@ -819,7 +826,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
     let mut asked = run.core.lock().unwrap().begun;
     for _ in 0..ROUND_LIMIT {
         run.alive(gen)?;
-        if step_no >= if (run.deps.caps)().autopilot { MAX_STEPS_AUTOPILOT } else { MAX_STEPS } { break }
+        if step_no >= if run.automatic_budget() { MAX_STEPS_AUTOPILOT } else { MAX_STEPS } { break }
         run.emit(phase_event("thinking"));
         let windowless = {
             let mut target = run.target.clone();
@@ -856,7 +863,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             ready(run, gen, step_no).await?;
             continue;
         }
-        let picture = vision && (queue.is_empty() || matches!(queue[0].verb, Verb::ClickAt { .. }));
+        let picture = vision && queue.front().is_none_or(|next| at_of(&next.verb).is_some());
         let looked = if windowless { Ok(nowhere(run, gen)?) } else { look(run, gen, step_no, picture, level, profile.as_deref()).await? };
         if !windowless {
             // The helper tells of a takeover only once it watches a window. An Escape from before that, such as while one
@@ -868,7 +875,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
                 return pause(run, gen, "held_input", "Paused while you work · Type to continue");
             }
         }
-        let (mut view, mut frame_before, observed_at, mut observation) = match looked {
+        let (mut view, mut frame_before, observed_at, mut observation, image_skip) = match looked {
             Ok(seen) => seen,
             Err(Blind::Covered(app)) => {
                 queue.clear();
@@ -908,6 +915,17 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         (blind, covered) = (0, 0);
         if !windowless { gone = 0 }
         let allow_image = observation.image.is_some();
+        if picture && !windowless {
+            if allow_image {
+                text_only_notice = None;
+            } else {
+                let reason = image_skip.unwrap_or("unknown");
+                if text_only_notice != Some(reason) {
+                    run.emit(shelf_event("warn", image_skip_sentence(image_skip)));
+                    text_only_notice = Some(reason);
+                }
+            }
+        }
         let screen = fingerprint(&observation);
         if before.replace(screen).is_some_and(|old| old != screen) { stuck = 0 }
         if stuck >= STUCK_LIMIT || rejected >= REJECT_LIMIT {
@@ -917,12 +935,15 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         let live = run.core.lock().unwrap().voice == "live";
         let (verb, mut seen, tries, extra) = if let Some(next) = queue.pop_front() {
             // Chosen before, on an earlier look. It goes only if its control is still the one it was chosen for.
-            if live && next.frame != run.rpc.frame() {
+            let current = run.rpc.frame();
+            let pixel = at_of(&next.verb).is_some();
+            if next.frame.0 != frame_before.0 || frame_before.0 != current.0
+                || (live || pixel) && next.frame != current || pixel && next.seen.image.is_none() {
                 queue.clear();
                 continue;
             }
             let held = !hands_on(&next.verb) || matches!(next.verb, Verb::PressKey { .. }) && hands != Hands::Kept || hands.hold(&next.seen, &observation);
-            let Some(verb) = carry(&next.verb, &next.seen, &observation, next.frame == run.rpc.frame()).filter(|_| held) else {
+            let Some(verb) = carry(&next.verb, &next.seen, &observation, next.frame == current).filter(|_| held) else {
                 queue.clear();
                 run.core.lock().unwrap().plan.note("The window changed, so a planned step was dropped. Nothing was done for it.".into());
                 continue;
@@ -978,6 +999,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
                 return run.end(gen, "warn", "view_changed", "The screen changed before I could act");
             }
             // Only plain acts follow in one answer, and Return only as the very last of them.
+            unverified_prereq = false;
             let list: Vec<&Verb> = std::iter::once(&decision.proposal.verb).chain(decision.more.iter().map(|p| &p.verb)).collect();
             let returns = |v: &Verb| matches!(v, Verb::PressKey { keys } if is_return(keys) || submits(keys).is_some());
             if !list[..list.len() - 1].iter().any(|v| returns(v)) {
@@ -999,6 +1021,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         if let Some(at) = at_of(&proposal.verb) {
             let inside = at[0] < observation.image_size[0] && at[1] < observation.image_size[1];
             if !(allow_image && observation.image.is_some() && inside) {
+                queue.clear();
                 refuse("There was no picture of that spot, so nothing was done.", "at_without_screenshot");
                 rejected += 1;
                 continue;
@@ -1020,6 +1043,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
                 continue;
             }
             if matches!(proposal.verb, Verb::Finish { .. }) && !acted && !resumed {
+                queue.clear();
                 refuse("There is no window to see whether that is done. Switch to one from the list or open an app.", "no_window");
                 rejected += 1;
                 continue;
@@ -1058,6 +1082,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             }
             Verb::Inspect { target } => {
                 if inspect(run, gen, view, &observation, target, level).await? { return None }
+                queue.clear();
                 refuse("That can't be adjusted by dragging.", "not_adjustable");
                 rejected += 1;
                 continue;
@@ -1118,9 +1143,10 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         if let Some(old) = seen.take() {
             let picture = allow_image && matches!(verb, Verb::ClickAt { .. } | Verb::ScrollAt { .. } | Verb::TypeTextAt { .. });
             let looked = look(run, gen, step_no, picture, level, profile.as_deref()).await?.ok();
-            let aimed = looked.filter(|(_, _, _, fresh)| !hands_on(&verb) || same_hands(&old, fresh)).and_then(|(v, f, _, fresh)| {
-                let still = frame_before == f && f == run.rpc.frame();
-                if !still && (live || picture) { return None }
+            let aimed = looked.filter(|(_, _, _, fresh, _)| !hands_on(&verb) || same_hands(&old, fresh)).and_then(|(v, f, _, fresh, _)| {
+                let current = run.rpc.frame();
+                let still = frame_before == f && f == current;
+                if frame_before.0 != f.0 || f.0 != current.0 || !still && (live || picture) || picture && fresh.image.is_none() { return None }
                 carry(&verb, &old, &fresh, still).map(|aimed| (v, f, fresh, aimed))
             });
             let Some(aimed) = aimed else {
@@ -1148,7 +1174,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
                 // Finder can take a moment to show what the click selected.
                 (Ok((Opening::Select, name)), _) if blank && selecting.as_ref() == Some(&name) && !std::mem::replace(&mut waited, true) => {
                     queue.clear();
-                    queue.push_front(Next { verb: wanted, seen: observation, frame: frame_before, tries: 0, extra: false });
+                    queue.push_front(Next { verb: wanted, seen: observation, frame: frame_before, tries: 0, extra });
                     tokio::time::sleep(LOOK_AGAIN).await;
                     continue;
                 }
@@ -1206,6 +1232,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             }
         }
         if risk::app_out(&said.rules, &observation.app) { verdict = Verdict::from(Risk::Never("the person said not to use that app")) }
+        let mut needs_prereq = risk::requires_verified_prereq(&step.verb, step.target.as_ref());
         // A row or group is pressed at its middle, where a control of its own may sit: that one counts too.
         if let (Verb::Click { .. }, Some(e)) = (&step.verb, &step.target) {
             let [x, y, w, h] = e.frame;
@@ -1216,6 +1243,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
                     && (inner.role == "AXStaticText" && inner.actions.is_empty() || inner.role == "AXCell" && inner.label.trim().is_empty());
                 if !plain {
                     verdict = verdict.worst(risk::judge(&said.rules, &step.verb, Some(inner), &scene, &id));
+                    needs_prereq |= risk::requires_verified_prereq(&step.verb, Some(inner));
                     pressed = Some(says(inner).to_string());
                 } else if words.is_empty() && !says(inner).is_empty() {
                     verdict = verdict.worst(risk::row(&said.rules, e, &[says(inner)], &scene, &id).0);
@@ -1229,20 +1257,33 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
                 verdict = Verdict::from(risk::TWICE);
             }
         }
-        let risk = verdict.risk;
-        run.deps.activity.log("risk", json!({"risk":match risk { Risk::Routine => "routine", Risk::Asked => "asked", Risk::Ask => "ask", Risk::Never(_) => "never" }}));
-        // A step with an effect of its own is never carried along behind another one, except the Return that ends the
-        // words just typed: the helper read those back, in that very box.
-        let ends = matches!((&step.verb, &caret), (Verb::PressKey { .. }, Caret::Text(_)));
-        if extra && !(risk == Risk::Routine || risk == Risk::Asked && ends) {
-            queue.clear();
-            run.core.lock().unwrap().plan.note("The rest of your last answer was not done. Choose the next step from what is there now.".into());
-            continue;
+        let full_access = run.is_full_access();
+        if full_access && (verdict.risk == Risk::Ask || verdict.key.as_deref() == Some("pay")) {
+            let label = pressed.as_deref().or_else(|| step.target.as_ref().map(|e| e.label.as_str()));
+            if let Some(why) = risk::payment_refusal(&said.rules, &done, label, &observation) {
+                verdict = Verdict::from(Risk::Never(why));
+            } else {
+                // Keep the same accounting even if the decisive verdict came from an inner control.
+                verdict.key = Some("pay".into());
+            }
         }
+        let risk = verdict.risk;
+        needs_prereq |= risk != Risk::Routine;
+        run.deps.activity.log("risk", json!({"risk":match risk { Risk::Routine => "routine", Risk::Asked => "asked", Risk::Ask => "ask", Risk::Never(_) => "never" },
+            "full_access":full_access,"needs_prereq":needs_prereq}));
         if let Risk::Never(why) = risk {
             queue.clear();
             refuse(&format!("Not allowed: {why}. Nothing was done."), "ruled_out");
             rejected += 1;
+            continue;
+        }
+        // Outside Full Access, only a routine act or the key after verified typing can follow.
+        // No mode can carry a consequential step past an unverified prerequisite.
+        let ends = matches!((&step.verb, &caret), (Verb::PressKey { .. }, Caret::Text(_)));
+        let can_follow = full_access || risk == Risk::Routine || risk == Risk::Asked && ends;
+        if extra && (!can_follow || unverified_prereq && needs_prereq) {
+            queue.clear();
+            run.core.lock().unwrap().plan.note("The rest of your last answer was not done. Choose the next step from what is there now.".into());
             continue;
         }
         let typed = matches!(step.verb, Verb::TypeText { .. }) && step.target.as_ref().is_none_or(|e| e.value.as_deref() != Some(""));
@@ -1263,7 +1304,8 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             rejected += 1;
             continue;
         }
-        if !run.core.lock().unwrap().room_for_effects((run.deps.caps)().autopilot, 1) {
+        let automatic = run.automatic_budget();
+        if !run.core.lock().unwrap().room_for_effects(automatic, 1) {
             run.alive(gen)?;
             run.deps.activity.log("goal_end", json!({"kind":"status","code":"budget_limit"}));
             run.emit(shelf_event("status", "That's my limit for this session"));
@@ -1283,7 +1325,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             queue.clear();
             if moved > MOVED_LIMIT { return pause(run, gen, "held_moving", "The window keeps changing, so I paused") }
             if tries < AIM_LIMIT {
-                queue.push_front(Next { verb: wanted, seen: observation, frame: frame_before, tries: tries + 1, extra: false });
+                queue.push_front(Next { verb: wanted, seen: observation, frame: frame_before, tries: tries + 1, extra });
             }
             continue;
         }
@@ -1364,7 +1406,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             selecting = opens.as_ref().filter(|(how, ..)| matches!(how, Opening::Select)).map(|(_, item, _)| item.label.clone());
             waited = false;
             if selecting.is_some() {
-                queue.push_front(Next { verb: wanted.clone(), seen: observation.clone(), frame: frame_before, tries: 0, extra: false });
+                queue.push_front(Next { verb: wanted.clone(), seen: observation.clone(), frame: frame_before, tries: 0, extra });
             }
             if let (Some((Opening::Open, ..)), Some(desk)) = (&opens, desk.clone()) {
                 opened = Some((step.item.clone(), Desk { image: None, ..desk }));
@@ -1375,8 +1417,11 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         }
         match receipt.status {
             _ if confirmed => (stuck, moved, waits) = (0, 0, 0),
-            // Clicks and keys are seldom proven. What follows in the same answer still has to find its own control.
-            ReceiptStatus::NotChecked if receipt.effects >= 1 && !queue.is_empty() && same_place(&observation, &queue[0].seen) => (moved, waits) = (0, 0),
+            // A later verified step proves only itself. Keep this until a fresh model answer.
+            ReceiptStatus::NotChecked if receipt.effects >= 1 && !queue.is_empty() && same_place(&observation, &queue[0].seen) => {
+                unverified_prereq = true;
+                (moved, waits) = (0, 0);
+            }
             // Delivery may be partial: pause for the person, never go on by itself.
             ReceiptStatus::Uncertain => {
                 drop(run.rpc.fence_start(false, gen, run.core.lock().unwrap().intent_revision, None));
@@ -1395,7 +1440,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
                     if voided >= VOIDED_LIMIT { return pause(run, gen, "held_moving", "The window keeps changing, so I paused") }
                 }
                 if risk != Risk::Ask && tries < AIM_LIMIT {
-                    queue.push_front(Next { verb: wanted, seen: observation, frame: frame_before, tries: tries + 1, extra: false });
+                    queue.push_front(Next { verb: wanted, seen: observation, frame: frame_before, tries: tries + 1, extra });
                 }
             }
             _ => { queue.clear(); stuck += 1 }

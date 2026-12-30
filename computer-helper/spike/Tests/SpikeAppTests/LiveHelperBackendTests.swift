@@ -637,6 +637,239 @@ final class LiveHelperBackendTests: XCTestCase {
     scan.incomplete()
     XCTAssertFalse(scan.permitsImage(requireWebArea: true))
     XCTAssertFalse(scan.safe)
+    XCTAssertEqual(scan.skipReason(requireWebArea: true), .incompleteAX)
+  }
+
+  func testImageScanReportsExactSkipReasonsAndPriority() {
+    var missingPage = LiveProjector.ImageScan()
+    missingPage.visit("AXToolbar", "")
+    XCTAssertEqual(missingPage.skipReason(requireWebArea: true), .missingWebArea)
+    XCTAssertNil(missingPage.skipReason(requireWebArea: false))
+    XCTAssertEqual(missingPage.skipReason(requireWebArea: false, childSurfaces: 1), .childSurface)
+
+    var timedOut = LiveProjector.ImageScan()
+    timedOut.incomplete(.timeout)
+    XCTAssertTrue(timedOut.timedOut)
+    XCTAssertFalse(timedOut.safe)
+    XCTAssertEqual(timedOut.skipReason(requireWebArea: false), .timeout)
+    // A protected field discovered later still takes priority over an earlier limit/timeout.
+    timedOut.visit("AXSecureTextField", "")
+    XCTAssertEqual(timedOut.skipReason(requireWebArea: false), .protectedRole)
+
+    var nodeLimited = LiveProjector.ImageScan()
+    nodeLimited.incomplete(.nodeLimit)
+    XCTAssertFalse(nodeLimited.timedOut)
+    XCTAssertEqual(nodeLimited.skipReason(requireWebArea: false), .nodeLimit)
+
+    var depthLimited = LiveProjector.ImageScan()
+    depthLimited.incomplete(.depthLimit)
+    XCTAssertFalse(depthLimited.timedOut)
+    XCTAssertEqual(depthLimited.skipReason(requireWebArea: false), .depthLimit)
+
+    var axFailed = LiveProjector.ImageScan()
+    axFailed.incomplete(.incompleteAX)
+    XCTAssertEqual(axFailed.skipReason(requireWebArea: false), .incompleteAX)
+  }
+
+  func testTimedOutPixelRecheckKeepsTheAXProjectionUnlessTheWindowChanged() throws {
+    let frame = CGRect(x: 0, y: 0, width: 500, height: 400)
+    let handle = AXUIElementCreateSystemWide()
+    let node = LiveNode(role: "AXButton", label: "Next", frame: CGRect(x: 10, y: 10, width: 40, height: 30),
+      actions: ["AXPress"], handle: handle)
+    let original = LiveAXRead(windowID: 7, frame: frame, elements: [(handle, "AXButton")], childSurfaces: 0)
+    let before = LiveProjector.Read(nodes: [node], ax: original, imageSafe: true)
+    var partial = original
+    partial.elements = []
+    func recheck(_ ax: LiveAXRead<AXUIElement>) -> LiveProjector.PixelCheck {
+      let after = LiveProjector.Read(nodes: [], ax: ax, imageSkipReason: .timeout, timedOut: true)
+      return before.pixelCheck(sampleWindowFrame: frame, after: after)
+    }
+    XCTAssertEqual(recheck(partial), .textOnly(.timeout))
+    XCTAssertFalse(before.canTryStreamOCR(wantImage: true, skipped: .timeout))
+    var table = ViewTable<AXUIElement>()
+    let projection = try LiveProjector().project(view: 1, scene: 1, app: "Test", title: "Test",
+      read: before, frozen: nil, wantImage: true, withheld: nil, table: &table)
+    XCTAssertNil(projection.image)
+    XCTAssertEqual(projection.elements.map(\.label), ["Next"])
+    let complete = LiveProjector.Read(nodes: [], ax: partial, imageSafe: true)
+    XCTAssertEqual(before.pixelCheck(sampleWindowFrame: frame, after: complete), .withheld(.incoherent))
+    partial.childSurfaces = 1
+    XCTAssertEqual(recheck(partial), .withheld(.modalInserted))
+    partial.childSurfaces = 0
+    partial.windowID = 8
+    XCTAssertEqual(recheck(partial), .withheld(.incoherent))
+    partial.windowID = 7
+    partial.frame.origin.x += 10
+    XCTAssertEqual(recheck(partial), .withheld(.incoherent))
+  }
+
+  func testStreamOCRRequiresTwoSafeReadsEvenForAXOnlyRequests() {
+    let frame = CGRect(x: 0, y: 0, width: 300, height: 300)
+    let ax = LiveAXRead<AXUIElement>(windowID: 1, frame: frame, elements: [], childSurfaces: 0)
+    let safe = LiveProjector.Read(nodes: [], ax: ax, imageSafe: true)
+    XCTAssertTrue(safe.canTryStreamOCR(wantImage: false, skipped: nil))
+    XCTAssertTrue(safe.canTryStreamOCR(wantImage: true, skipped: .captureFailed))
+    XCTAssertFalse(safe.canTryStreamOCR(wantImage: true, skipped: nil))
+    XCTAssertEqual(safe.pixelCheck(sampleWindowFrame: frame, after: safe), .safe)
+    // A protected group outside the projection need not change the element list.
+    for cause in [LiveProjector.ImageSkipReason.protectedRole, .incompleteAX, .timeout, .nodeLimit, .depthLimit,
+      .missingWebArea, .childSurface] {
+      let unsafe = LiveProjector.Read(nodes: [], ax: ax, imageSkipReason: cause, timedOut: cause == .timeout)
+      XCTAssertFalse(unsafe.canTryStreamOCR(wantImage: false, skipped: nil))
+      XCTAssertFalse(safe.canTryStreamOCR(wantImage: true, skipped: cause))
+      XCTAssertEqual(unsafe.pixelCheck(sampleWindowFrame: frame, after: safe), .textOnly(cause))
+      XCTAssertEqual(safe.pixelCheck(sampleWindowFrame: frame, after: unsafe), .textOnly(cause))
+    }
+  }
+
+  func testProjectorBatchValueClassificationAndNodeCap() {
+    XCTAssertEqual(LiveProjector.maxNodes, 40_000)
+    func subrole(_ value: AnyObject) -> String? {
+      let (status, result) = LiveProjector.NodeRead.decode(value)
+      return LiveProjector.decodeSubrole(status: status, value: result)
+    }
+    XCTAssertEqual(subrole("AXSearchField" as CFString), "AXSearchField")
+    XCTAssertEqual(subrole(NSNull()), "")
+    var point = CGPoint(x: 10, y: 20)
+    let pointValue = AXValueCreate(.cgPoint, &point)!
+    XCTAssertEqual(LiveProjector.NodeRead.decode(pointValue).0, .success)
+    XCTAssertNil(subrole(pointValue))
+    for absentError in [AXError.noValue, AXError.attributeUnsupported] {
+      var err = absentError
+      XCTAssertEqual(subrole(AXValueCreate(.axError, &err)!), "")
+    }
+    for failedError in [AXError.cannotComplete, AXError.invalidUIElement, AXError.failure] {
+      var err = failedError
+      XCTAssertNil(subrole(AXValueCreate(.axError, &err)!))
+    }
+    XCTAssertNil(LiveProjector.decodeSubrole(status: .cannotComplete, value: nil))
+    XCTAssertNil(LiveProjector.decodeSubrole(status: .failure, value: nil))
+    XCTAssertNil(LiveProjector.decodeSubrole(status: .success, value: NSNumber(value: 1)))
+    XCTAssertEqual(LiveProjector.decodeSubrole(status: .attributeUnsupported, value: nil), "")
+    XCTAssertEqual(LiveProjector.decodeSubrole(status: .noValue, value: nil), "")
+    XCTAssertEqual(LiveProjector.decodeSubrole(status: .success, value: "AXSecureTextField" as CFString), "AXSecureTextField")
+  }
+
+  func testDisplayMetadataNeverRequestsValueForProtectedFields() {
+    for keys in [LiveProjector.NodeRead.keys, LiveProjector.NodeRead.coherenceKeys] {
+      XCTAssertFalse(keys.contains(kAXValueAttribute))
+      XCTAssertFalse(keys.contains(kAXPlaceholderValueAttribute))
+      XCTAssertTrue(keys.contains(kAXRoleAttribute))
+      XCTAssertTrue(keys.contains(kAXSubroleAttribute))
+      XCTAssertTrue(keys.contains(kAXChildrenAttribute))
+    }
+    for (role, subrole) in [("AXSecureTextField", ""), ("AXTextField", "AXSecureTextField"),
+      ("AXTextField", "password"), ("AXTextField", nil), ("", ""), ("", nil)] as [(String, String?)] {
+      XCTAssertNil(LiveProjector.displayValue(role: role, subrole: subrole) {
+        XCTFail("read a protected value"); return "value"
+      })
+      XCTAssertEqual(LiveProjector.label(role: role, subrole: subrole, title: nil, description: nil) {
+        XCTFail("read a protected placeholder"); return "hint"
+      }, "")
+    }
+    XCTAssertEqual(LiveProjector.displayValue(role: "AXTextField", subrole: "") { "hello" }, "hello")
+  }
+
+  func testLiveReadAndLiveStateBlockProtectedAndUnreadableSubroleValues() {
+    let protectedCases: [(String, String?)] = [
+      ("AXSecureTextField", ""),
+      ("AXTextField", "AXSecureTextField"),
+      ("AXTextField", "password"),
+      ("AXTextField", nil),
+      ("", ""),
+      ("", nil),
+    ]
+    let ordinary = LiveExact(role: "AXTextField", subrole: "", label: "Field", value: "hello", enabled: true,
+      title: "Field", description: nil)
+
+    for (role, subrole) in protectedCases {
+      var readValueCalled = false
+      var readPlaceholderCalled = false
+      let read = LiveHelperBackend.buildLiveRead(
+        readRole: role,
+        subrole: subrole,
+        enabledRead: true,
+        readTitle: { nil },
+        readDescription: { nil },
+        readPlaceholder: { readPlaceholderCalled = true; return "Password" },
+        readValue: { readValueCalled = true; return "secret" }
+      )
+      XCTAssertFalse(readValueCalled, "liveRead must not read value for \(role)/\(String(describing: subrole))")
+      XCTAssertFalse(readPlaceholderCalled, "liveRead must not read placeholder for \(role)/\(String(describing: subrole))")
+      XCTAssertNil(read.exact.value, "\(role)/\(String(describing: subrole))")
+      if subrole == nil {
+        XCTAssertFalse(read.subroleReadable)
+        XCTAssertTrue(read.secure)
+        XCTAssertFalse(read.exact.subroleReadable)
+        XCTAssertFalse(LiveHelperBackend.exactHolds(read.exact, read.exact))
+        XCTAssertFalse(LiveHelperBackend.exactHolds(ordinary, read.exact))
+        XCTAssertFalse(LiveHelperBackend.exactHolds(read.exact, ordinary))
+      }
+
+      var stateValueCalled = false
+      let state = LiveHelperBackend.buildLiveState(
+        readRole: role,
+        subrole: subrole,
+        readTitle: { "Title" },
+        readDescription: { nil },
+        readValue: { stateValueCalled = true; return "secret" },
+        readEnabled: { true }
+      )
+      XCTAssertFalse(stateValueCalled, "liveState must not read value for \(role)/\(String(describing: subrole))")
+      if role.isEmpty || subrole == nil {
+        XCTAssertNil(state)
+      } else {
+        XCTAssertEqual(state?.count, 6)
+        XCTAssertNil(state?[4])
+      }
+    }
+
+    // Nil role also fails closed in liveState without reading value.
+    var nilRoleValueCalled = false
+    XCTAssertNil(LiveHelperBackend.buildLiveState(
+      readRole: nil,
+      subrole: "",
+      readTitle: { nil },
+      readDescription: { nil },
+      readValue: { nilRoleValueCalled = true; return "secret" },
+      readEnabled: { true }
+    ))
+    XCTAssertFalse(nilRoleValueCalled)
+
+    // Genuinely absent subrole ("") still works for normal fields and preserves nil slot 1 in liveState.
+    let normalRead = LiveHelperBackend.buildLiveRead(
+      readRole: "AXTextField",
+      subrole: LiveProjector.decodeSubrole(status: .noValue, value: nil),
+      enabledRead: true,
+      readTitle: { "Field" },
+      readDescription: { nil },
+      readPlaceholder: { "Enter text" },
+      readValue: { "hello" }
+    )
+    XCTAssertTrue(normalRead.subroleReadable)
+    XCTAssertFalse(normalRead.secure)
+    XCTAssertEqual(normalRead.exact.value, Array("hello".utf16))
+    XCTAssertTrue(LiveHelperBackend.exactHolds(normalRead.exact, normalRead.exact))
+
+    let normalButtonState = LiveHelperBackend.buildLiveState(
+      readRole: "AXButton",
+      subrole: LiveProjector.decodeSubrole(status: .attributeUnsupported, value: nil),
+      readTitle: { "OK" },
+      readDescription: { nil },
+      readValue: { "1" },
+      readEnabled: { true }
+    )
+    XCTAssertEqual(normalButtonState, ["AXButton", nil, "OK", nil, "1", "1"])
+
+    let searchState = LiveHelperBackend.buildLiveState(
+      readRole: "AXTextField",
+      subrole: LiveProjector.decodeSubrole(status: .success, value: "AXSearchField" as CFString),
+      readTitle: { "Find" },
+      readDescription: { nil },
+      readValue: { "abc" },
+      readEnabled: { true }
+    )
+    XCTAssertEqual(searchState, ["AXTextField", "AXSearchField", "Find", nil, "abc", "1"])
   }
 
   func testCaptureSizeRoundsSoItNeverFallsShortOfTheGeometry() throws {
@@ -1098,7 +1331,8 @@ final class LiveHelperBackendTests: XCTestCase {
   /// Until this has run, a process answers no accessibility question, not even its own.
   private static let app: NSApplication = { NSApplication.shared.finishLaunching(); return .shared }()
   /// `drawn`: which of a list's children, by place, is drawn at each point down from its top.
-  private func look(at kids: [NSAccessibilityElement], picture: Bool, edit: Bool = false, drawn: [Int]? = nil) -> LiveProjector.Read {
+  private func look(at kids: [NSAccessibilityElement], picture: Bool, edit: Bool = false, drawn: [Int]? = nil,
+    includeMetadata: Bool = true, budget: Double = 1.5) -> LiveProjector.Read {
     Self.app.setAccessibilityChildren(kids)
     defer { Self.app.setAccessibilityChildren(nil) }
     let projector = LiveProjector()
@@ -1112,7 +1346,46 @@ final class LiveHelperBackendTests: XCTestCase {
       }
     }
     return projector.read(window: AXUIElementCreateApplication(getpid()), windowID: 0,
-      frame: CGRect(x: -1e5, y: -1e5, width: 2e5, height: 2e5), checkImage: picture, forEdit: edit)
+      frame: CGRect(x: -1e5, y: -1e5, width: 2e5, height: 2e5), budget: budget, checkImage: picture, forEdit: edit,
+      includeMetadata: includeMetadata)
+  }
+
+  // Exercise an actual AX tree past the former 8,000-node cutoff. The cap on the
+  // text projection must not limit either safety scan.
+  func testImageScanReadsPastEightThousandNodesAndStillFindsAProtectedField() {
+    let groups = (0..<81).map { _ in part(.group, "", (0..<100).map { _ in part(.group) }) }
+    let ordinary = part(.textField, "Search")
+    let first = look(at: groups + [ordinary], picture: true, budget: 12)
+    XCTAssertTrue(first.imageSafe, String(describing: first.imageSkipReason))
+    XCTAssertTrue(first.nodes.contains { $0.label == "Search" })
+    let protected = part(.textField, "Protected")
+    protected.setAccessibilitySubrole(.secureTextField)
+    let check = look(at: groups + [protected], picture: true, includeMetadata: false, budget: 12)
+    XCTAssertFalse(check.imageSafe)
+    XCTAssertEqual(check.imageSkipReason, .protectedRole)
+  }
+
+  func testCoherenceKeepsIdentityAndScansBeyondTheProjectionWithoutReadingDisplayMetadata() {
+    let field = part(.textField, "Search")
+    field.setAccessibilityValue("query")
+    let normal = look(at: [field], picture: true)
+    let check = look(at: [field], picture: true, includeMetadata: false)
+    XCTAssertEqual(normal.nodes.first?.value, "query")
+    XCTAssertEqual(check.nodes.first?.label, "")
+    XCTAssertNil(check.nodes.first?.value)
+    XCTAssertEqual(normal.ax.elements.map { $0.role }, check.ax.elements.map { $0.role })
+    XCTAssertTrue(check.imageSafe)
+    let hidden = part(.textField, "Protected")
+    hidden.setAccessibilitySubrole(.secureTextField)
+    let controls = (0..<LiveObservationBuilder.maxElements).map { part(.button, "Action \($0)") }
+    let blocked = look(at: controls + [hidden], picture: true, includeMetadata: false)
+    XCTAssertEqual(blocked.nodes.count, LiveObservationBuilder.maxElements)
+    XCTAssertEqual(blocked.imageSkipReason, .protectedRole)
+    XCTAssertFalse(blocked.imageSafe)
+    let expired = look(at: [field], picture: true, includeMetadata: false, budget: 0)
+    XCTAssertTrue(expired.timedOut)
+    XCTAssertEqual(expired.imageSkipReason, .timeout)
+    XCTAssertFalse(expired.imageSafe)
   }
 
   /// The model picks from a look with a picture, and the step is checked on one without: a control that only the first

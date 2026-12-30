@@ -673,8 +673,8 @@ struct AgentPickerControllerTests {
         }
     }
 
-    @Test(arguments: [true, false])
-    func fullAccessOnlySkipsConsentOutsideLive(_ live: Bool) async throws {
+    @Test(arguments: [true, false], [true, false])
+    func fullAccessOnlySkipsConsentOutsideLive(_ live: Bool, _ supported: Bool) async throws {
         let (defaults, suite) = isolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
 
@@ -700,7 +700,8 @@ struct AgentPickerControllerTests {
         )
         let settings = RuntimeSession.DriverSettings(
             profiles: [.init(id: "profile-full", name: "GPT-4o", level: "supervised")],
-            capabilities: .init(decide: true, supervised: true, voiceLocal: false, voiceCloud: live),
+            capabilities: .init(decide: true, supervised: true, voiceLocal: false, voiceCloud: live,
+                                onlyAsked: true, fullAccessActions: supported),
             agents: [fullAgent],
             qualifyTargets: []
         )
@@ -724,25 +725,82 @@ struct AgentPickerControllerTests {
             #expect(ui.model.phase == .consent)
             #expect(!daemon.server.hasPendingInput())
             #expect(ui.consentText().contains("Gemini Live"))
+            #expect(ui.consentText().contains("including payments, without asking") == supported)
             ui.chooseVoice(.off)
             #expect(ui.liveMedia)
-            ui.stop()
-            return
+            ui.consentGiven()
         }
 
         try await waitUntil { daemon.server.hasPendingInput() }
-        #expect(prompts == 0)
+        #expect(prompts == (live ? 1 : 0))
         let consentRequest = try daemon.request()
         #expect(consentRequest["op"] as? String == "consent")
         #expect(consentRequest["seq"] as? Int == 1)
         #expect(consentRequest["profile"] as? String == "profile-full")
+        #expect(consentRequest["agent_id"] as? String == (supported ? "wiseup-full" : nil))
+        if live {
+            // Never start the real voice route.
+            ui.stop()
+            return
+        }
         try daemon.answer("ready")
 
         try await waitUntil { ui.isLive && !ui.busy }
         #expect(ui.model.phase == .ready)
         #expect(ui.shelf == nil)
         #expect(ui.activeAgent?.id == "wiseup-full")
+        ui.showDetails()
+        #expect(ui.shelf?.words.contains("Full Access") == supported)
         ui.stop()
+    }
+
+    @Test(arguments: ["manual", "preset", "legacy", "standard", "duplicate", "preview", "fallback"])
+    func sharingTheProfileNeverGrantsFullAccess(_ choice: String) async throws {
+        let (defaults, suite) = isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        if choice == "legacy" {
+            defaults.set("full", forKey: "driverAgent")
+            defaults.set("p", forKey: "driverProfile")
+        }
+        let daemon = try SocketPair(), helper = try SocketPair()
+        let ui = IslandController(connections: .init(
+            service: { daemon.client }, activate: { Issue.record("unexpected launch") }, helper: { helper.client }
+        ), defaults: defaults)
+        let full = DriverAgent(id: "full", name: "Full", model: "Demo", seed: "f", color: "#2dd4bf",
+                               fullAccess: true, profileID: "p", level: "supervised", qualifiable: true)
+        let other = DriverAgent(id: choice == "duplicate" ? "full" : "other", name: "Other", model: "Demo",
+                                seed: "o", color: "#2dd4bf", fullAccess: false, profileID: "p", level: "supervised",
+                                qualifiable: true)
+        let settings = RuntimeSession.DriverSettings(
+            profiles: [.init(id: "p", name: "Demo", level: choice == "preview" ? "preview" : "supervised")],
+            capabilities: .init(decide: true, supervised: true, fullAccessActions: true), agents: [full, other],
+            qualifyTargets: [.init(id: "preset", name: "Demo", model: "Demo", qualified: "supervised")])
+        ui.readDriverSettings = { settings }
+        ui.loadProfiles()
+        try await waitUntil { ui.agents.count == 2 }
+        if choice != "legacy" && choice != "fallback" { ui.chooseAgent(choice == "standard" ? "other" : "full") }
+        if choice == "manual" {
+            ui.chooseProfile("p")
+            #expect(ui.selectedAgentID == nil)
+        } else if choice == "preset" {
+            ui.runQualify = { _ in QualifyOutcome(ok: true, profileID: "p", level: "supervised") }
+            ui.qualifyTarget("preset")
+            try await waitUntil { ui.qualifyingTargetID == nil }
+            #expect(ui.selectedAgentID == nil)
+        }
+        ui.onNeedsConsent = { ui.consentGiven() }
+        defer { ui.onNeedsConsent = nil; ui.stop() }
+        ui.reveal()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "reserve")
+        try daemon.answer("reserved")
+        try await waitUntil { daemon.server.hasPendingInput() }
+        let request = try daemon.request()
+        #expect(request["profile"] as? String == "p")
+        #expect(request["agent_id"] == nil)
+        try daemon.answer("ready")
+        try await waitUntil { ui.isLive && !ui.busy }
+        #expect((ui.shelf?.words.contains("Choose your driver again") == true) == (choice == "legacy"))
     }
 
     @Test func noSelectionWithFullAccessFirstAgentStillShowsConsentSheet() async throws {

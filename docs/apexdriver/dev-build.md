@@ -46,7 +46,15 @@ If the helper already had these for computer use in the dev build, it keeps them
 
 Settings, tested models and activity logs are separate. API keys come from the same Keychain items. Both apps can be open, but run one session at a time: each has its own helper, and neither knows the other is acting.
 
-What needs your approval is the same code in both.
+## Full Access and screenshots
+
+Selecting a tested, supervised **Full Access** agent under **Driver** allows it to carry out requested actions, including payments, without a confirmation prompt even with Autopilot off. After upgrading, choose the agent again once. An older selection may have come from testing a preset that used the same model. A preset or another agent sharing that model cannot inherit Full Access.
+
+The backend checks the saved agent and its qualified model again before acting. If that access changes, it stops. Live screen and mic still need session consent. Stop, takeover, protected fields and explicit exclusions still apply. If delivery is uncertain, the driver pauses. Check the result before continuing.
+
+To test, use a disposable document and leave Autopilot off. Select a Full Access driver, ask it to type in the document and verify the text landed in the intended field without a prompt. Repeat with an ordinary supervised agent and check that the approval prompt appears. Use the simulated payment tests for checkout behavior.
+
+With screenshots enabled, the helper checks up to 40,000 accessibility elements, including controls outside the list shown to the model. A protected field or incomplete check withholds the image. Look for `screenshot_withheld` and its reason in the activity log. Only `screen_recording_off` indicates a missing Screen Recording permission.
 
 ## What a release build trusts
 

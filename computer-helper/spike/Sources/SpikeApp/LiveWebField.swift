@@ -16,7 +16,7 @@ struct LiveWebOrigin<H: Equatable>: Equatable {
     guard noneditable, let groups, candidates.count == 1, let node = candidates.first,
       node.handle == focused, node.focused, node.recognized == nil,
       node.enabledRead == true, node.enabled, node.role == "AXButton",
-      !Policy.protectedRole(node.role,node.subrole), node.actions.contains("AXPress"),
+      !node.isProtected, node.actions.contains("AXPress"),
       let frame = node.frame, !frame.isEmpty, !frame.isInfinite, bounds.contains(frame)
     else { return nil }
     self.handle = focused
@@ -24,7 +24,8 @@ struct LiveWebOrigin<H: Equatable>: Equatable {
     self.groups = groups
     self.actions = node.actions
     self.exact = LiveExact(role:node.role,subrole:node.subrole,label:node.label,value:node.value,
-      enabled:node.enabledRead,title:node.titleRead,description:node.descriptionRead)
+      enabled:node.enabledRead,title:node.titleRead,description:node.descriptionRead,
+      subroleReadable:node.subroleReadable)
   }
 }
 
@@ -143,7 +144,7 @@ struct LiveWebField {
     let labels = Dictionary(grouping:visible,by:name)
     let handles = Dictionary(grouping:visible,by:{ $0.handle })
     return visible.filter {
-      $0.enabledRead == true && $0.value != nil && !Policy.protectedRole($0.role,$0.subrole)
+      $0.enabledRead == true && $0.value != nil && !$0.isProtected
         && !name($0).isEmpty && labels[name($0)]?.count == 1 && handles[$0.handle]?.count == 1
         && $0.frame.map { bounds.contains($0) } == true
     }

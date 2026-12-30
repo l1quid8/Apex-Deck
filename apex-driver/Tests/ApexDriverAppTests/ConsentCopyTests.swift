@@ -22,9 +22,9 @@ struct ConsentCopyTests {
         let older = ConsentCopy.text(voice: .off, provider: .openai, modelName: "Flash", decide: true, supervised: true, autopilot: true)
         #expect(older.contains("may send, post, delete or install without waiting for ⌘↵") && older.contains("always waits before paying"))
         #expect(!older.contains("before sending") && !older.contains("only what you ask for"))
-        #expect(RuntimeSession.parseOnlyAsked(Data(#"{"version":1,"state":"rules","only_asked":true}"#.utf8)))
+        #expect(RuntimeSession.parseRules(Data(#"{"version":1,"state":"rules","only_asked":true}"#.utf8)).onlyAsked)
         for reply in ["", "{}", #"{"version":1,"state":"rules"}"#, #"{"version":1,"state":"profiles","only_asked":true}"#, #"{"version":2,"state":"rules","only_asked":true}"#] {
-            #expect(!RuntimeSession.parseOnlyAsked(Data(reply.utf8)))
+            #expect(!RuntimeSession.parseRules(Data(reply.utf8)).onlyAsked)
         }
         #expect(ConsentCopy.summary(voice: .off, modelName: "Flash", decide: true, supervised: true, autopilot: true)
             .contains("Autopilot: acts without asking"))
@@ -33,6 +33,33 @@ struct ConsentCopyTests {
         // Autopilot can't act where clicking isn't allowed at all.
         #expect(ConsentCopy.text(voice: .off, provider: .openai, modelName: nil, decide: false, supervised: false, autopilot: true)
             .contains("only point"))
+    }
+
+    @Test func onlyAnExplicitHostRuleEnablesFullAccessActions() {
+        let supported = RuntimeSession.parseRules(Data(#"{"version":1,"state":"rules","only_asked":true,"full_access_actions":true}"#.utf8))
+        #expect(supported.onlyAsked && supported.fullAccessActions)
+        for reply in ["", "{}", #"{"version":1,"state":"rules","only_asked":true}"#,
+                      #"{"version":1,"state":"rules","full_access_actions":false}"#,
+                      #"{"version":1,"state":"rules","full_access_actions":1}"#,
+                      #"{"version":1,"state":"rules","full_access_actions":"true"}"#,
+                      #"{"version":1,"state":"profiles","full_access_actions":true}"#,
+                      #"{"version":2,"state":"rules","full_access_actions":true}"#] {
+            #expect(!RuntimeSession.parseRules(Data(reply.utf8)).fullAccessActions)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func fullAccessDisclosesPaymentsEvenWithoutAutopilot(_ autopilot: Bool) {
+        let text = ConsentCopy.text(voice: .live, provider: .gemini, modelName: "Flash", decide: true,
+                                    supervised: true, autopilot: autopilot, onlyAsked: true, fullAccessActions: true)
+        #expect(text.contains("Gemini Live") && text.contains("including payments, without asking"))
+        #expect(!text.contains("⌘↵") && text.contains("never types passwords, codes or payment details"))
+        let details = ConsentCopy.summary(voice: .off, modelName: "Flash", decide: true,
+                                          supervised: true, autopilot: autopilot, fullAccessActions: true)
+        #expect(details.contains("Full Access") && details.contains("payments") && !details.contains("⌘↵"))
+        let off = ConsentCopy.text(voice: .off, provider: .openai, modelName: "Flash", decide: true,
+                                   supervised: false, autopilot: autopilot, fullAccessActions: true)
+        #expect(off.contains("only point") && !off.contains("Full Access"))
     }
 
     @Test func theWholeDisplayAndWhatIsLeftOutAreSaidPlainly() {
