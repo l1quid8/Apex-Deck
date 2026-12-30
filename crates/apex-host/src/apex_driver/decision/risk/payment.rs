@@ -127,8 +127,11 @@ impl Terms {
         let unclear = parsed.is_err() || capped && value.is_none()
             || !capped && words.iter().any(|w| matches!(w.as_str(), "not" | "except" | "dont" | "neither" | "or"))
             || transfer.is_some() && words.windows(2).any(|p| p[0] == "and" && !consent::act(&p[1]));
-        let amendment = !recipient.is_empty() || capped || value.is_some() && (correction
-            || words.first().is_some_and(|w| w == "$" || w.starts_with(|c: char| c.is_ascii_digit())));
+        // A number in a story about a previous payment is not a new instruction,
+        // even when the planner asked how much to send.
+        let amount_only = words.iter().all(|w| w.bytes().all(|c| c.is_ascii_digit())
+            || currency(w).is_some() || matches!(w.as_str(), "please" | "thanks"));
+        let amendment = !recipient.is_empty() || capped || value.is_some() && (correction || amount_only);
         let transfer = !recipient.is_empty() || transfer.is_some_and(|i| words[i] != "pay");
         Self { exact: value.filter(|_| !capped), limit: value.filter(|_| capped).map(|v| (v, strict)), recipient, transfer, unclear, amendment }
     }
@@ -142,7 +145,6 @@ impl Terms {
         }
         if words.iter().any(|w| matches!(w.as_str(), "much" | "amount")) {
             self.unclear |= self.exact.is_none() && self.limit.is_none();
-            self.amendment = true;
         }
     }
 

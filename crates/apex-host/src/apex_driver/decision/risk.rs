@@ -1071,7 +1071,13 @@ pub(super) fn payment_refusal(rules: &[Rules], done: &[Done], label: Option<&str
             continue;
         }
         requested = true;
-        if !directive && !rule.affirmative_answer && !rule.payment.is_amendment() {
+        if rule.affirmative_answer {
+            // Agreement may confirm existing terms, never replace them with a
+            // different amount merely mentioned alongside the word "yes".
+            if !rule.payment.offer_matches(label.unwrap_or(""), obs) { return Some(NOT_PAY) }
+            continue;
+        }
+        if !directive && !rule.payment.is_amendment() {
             return Some("the person changed the instructions. Ask for the payment details again");
         }
         terms.amend(&rule.payment);

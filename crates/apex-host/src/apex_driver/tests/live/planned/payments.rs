@@ -45,6 +45,9 @@ async fn full_access_checks_the_answer_and_corrections_against_the_transfer() {
     for (request, reply, script, screen, sent) in [
         ("pay Sam", "$20", how_much, sam, 1),
         ("pay Sam", "$20", how_much, |_| transfer("Sam", "$200.00"), 0),
+        ("send Sam $20", "I paid $500 last time", how_much, |_| transfer("Sam", "$500"), 0),
+        ("send Sam $20", "$500 last time", how_much, |_| transfer("Sam", "$500"), 0),
+        ("send Sam $20", "yes, I paid $500 last time", how_much, |_| transfer("Sam", "$500"), 0),
         ("send $20", "Sam", who, eve, 0),
         ("send Sam $20", "only $5", details, sam, 0),
         ("send Sam $20", "I meant Eve", details, sam, 0),
