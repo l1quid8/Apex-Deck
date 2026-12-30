@@ -54,6 +54,8 @@ The backend checks the saved agent and its qualified model again before acting. 
 
 Opening checkout does not authorize a purchase. An explicit payment request covers one final submission. The driver checks the recipient, amount and spending limit you specified against the current control and payment fields, including corrections you gave during the task. If the details are unclear or conflict, it can ask for clarification. A reply to a question cannot authorize a second payment.
 
+If a requested change carries an unexpected fee, the driver can ask about the exact cost in conversation. A changed price requires clarification. The driver treats **Buy Now** as a possible final charge, so a site that opens a second checkout after that click may require a new instruction. Opening **Check out** or **Proceed to checkout** leaves the final submission available.
+
 To test, use a disposable document and leave Autopilot off. Select a Full Access driver, ask it to type in the document and verify the text landed in the intended field without a prompt. Repeat with an ordinary supervised agent and check that the approval prompt appears. Use the simulated payment tests for checkout behavior.
 
 With screenshots enabled, the helper checks up to 40,000 accessibility elements, including controls outside the list shown to the model. A protected field or incomplete check withholds the image. Look for `screenshot_withheld` and its reason in the activity log. Only `screen_recording_off` indicates a missing Screen Recording permission.

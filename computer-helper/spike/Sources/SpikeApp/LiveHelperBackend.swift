@@ -917,7 +917,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       let checkPixels = wantImage || wantOCR
       let needsPage = ElectronAccess.bundled(t.app)
       read = projector.read(window: t.window, windowID: t.windowID, frame: frame,
-        budget: budget, checkImage: checkPixels, requireWebArea: needsPage)
+        budget: budget, checkImage: checkPixels, requireWebArea: needsPage, scrollTarget: t)
       func checkSample(_ sampleFrame: CGRect, budget: Double) -> LiveProjector.PixelCheck {
         let after = projector.read(window: t.window, windowID: t.windowID, frame: frame,
           budget: budget, checkImage: true, requireWebArea: needsPage, includeMetadata: false)
@@ -1007,7 +1007,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     }
     let scene = capture.revisions.scene
     // Read once, so what the look says about the keyboard is exactly what a key sent on it is held to.
-    let focus = focusedElement(t), held = focus.flatMap { focusState($0) }, cursor = caret(focus, held)
+    let focus = focusedElement(t), held = focus.flatMap { focusState($0, in: t) }, cursor = caret(focus, held)
     read.nodes = LiveObservationBuilder.placed(read.nodes, focus: focus, caret: cursor?.at,
       lines: cursor?.lines == true, same: Self.identical)
     let observation = try projector.project(view: view, scene: scene, app: appName, title: LiveText.clean(t.title), read: read,
@@ -1147,12 +1147,13 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         nativeAncestors(e, window: target.window, role: { string($0, kAXRoleAttribute) },
           parent: { element($0, kAXParentAttribute) }, same: { CFEqual($0, $1) }) else { return false }
       var writable: DarwinBoolean = false
-      switch AXUIElementIsAttributeSettable(e, kAXSelectedTextAttribute as CFString, &writable) {
-      case .success: return !writable.boolValue
-      case .attributeUnsupported: return true
-      default: return false
-      }
+      let status = AXUIElementIsAttributeSettable(e, kAXSelectedTextAttribute as CFString, &writable)
+      return selectedTextReadOnly(status, writable: writable.boolValue)
     }
+  }
+
+  static func selectedTextReadOnly(_ status: AXError, writable: Bool) -> Bool {
+    status == .attributeUnsupported || (status == .success && !writable)
   }
 
   static func liveRead(_ e: AXUIElement, in target: WindowTarget? = nil) -> (role: String, rawRole: String, subrole: String, subroleReadable: Bool,
@@ -1406,8 +1407,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   }
 
   /// The focused element's state now, or nil if its role can't be read (then nothing about it is known).
-  private func focusState(_ e: AXUIElement) -> FocusState? {
-    let live = Self.liveRead(e)
+  private func focusState(_ e: AXUIElement, in target: WindowTarget? = nil) -> FocusState? {
+    let live = Self.liveRead(e, in: target)
     guard live.readable else { return nil }
     let selection = selectedRange(e).map { [$0.location, $0.length] }
     return FocusState(exact: live.exact, selection: selection, editable: editable(e))
@@ -1429,8 +1430,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   /// `e` reads exactly as `observed` did. Nothing observed, or nothing readable now, is never unchanged; nor is a field
   /// that takes text whose value couldn't be read (a missing value is not an empty draft).
-  private func focusUnchanged(_ e: AXUIElement, _ observed: FocusState?) -> Bool {
-    guard let observed, let now = focusState(e) else { return false }
+  private func focusUnchanged(_ e: AXUIElement, _ observed: FocusState?, in target: WindowTarget? = nil) -> Bool {
+    guard let observed, let now = focusState(e, in: target) else { return false }
     return Self.focusSame(observed, now)
   }
 
@@ -1499,8 +1500,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     }
   }
 
-  private func protectedElement(_ e: AXUIElement) -> Bool {
-    guard let role = string(e, kAXRoleAttribute), let subrole = LiveProjector.readSubrole(e) else { return true }
+  private func protectedElement(_ e: AXUIElement, in target: WindowTarget? = nil) -> Bool {
+    guard let role = string(e, kAXRoleAttribute),
+      let subrole = Self.controlSubrole(e, role: role, in: target) else { return true }
     return Policy.protectedRole(role, subrole)
   }
 
@@ -2063,6 +2065,14 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     let expected = typed ?? keyChar
     // What held focus when this view was observed, and how it read then.
     let observed = observedFocus.flatMap { $0.view == view ? $0 : nil }
+    // The same bound native controls as the observation. Typing and a Return after an edit
+    // still require the field's own strict subrole read.
+    func verifyStandalone() throws {
+      if let code = Self.standaloneReturnRefusal(observed: observed?.element, focused: { self.focusedElement(t) },
+        same: { CFEqual($0, $1) }, protected: { self.protectedElement($0, in: t) },
+        inWindow: { self.belongs($0, to: t.window) },
+        unchanged: { self.focusUnchanged($0, observed?.state, in: t) }) { throw LiveNotDelivered(code: code) }
+    }
     // Stop, a takeover or the input latch. Checked on every pass of a wait.
     func stillOpen() throws {
       try guardOpen()
@@ -2340,10 +2350,10 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     }()
     // The one guard for delivery and proof: the owner reads as it was bound, and so does the area it sits in.
     func wheelBound() -> Bool {
-      guard let owner = wheelOwner, Self.ownerHolds(wheelOwnerExact, now: Self.liveRead(owner).exact) else { return false }
+      guard let owner = wheelOwner, Self.ownerHolds(wheelOwnerExact, now: Self.liveRead(owner, in: t).exact) else { return false }
       guard let bound = wheelArea else { return wheelOwnerExact?.role == "AXScrollArea" }
       return Self.areaHolds(bound: bound, now: Self.areaAbove(owner, top: t.window, role: role, parent: parent,
-        same: { CFEqual($0, $1) }), read: { Self.liveRead($0).exact }, same: { CFEqual($0, $1) })
+        same: { CFEqual($0, $1) }), read: { Self.liveRead($0, in: t).exact }, same: { CFEqual($0, $1) })
     }
     // The bound bar's position, only while the owner and its area still read as they were bound (`ownedPosition`).
     func boundPosition() -> Double? {
@@ -2483,7 +2493,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
               }
             }
             guard let owner = wheelOwner else { throw LiveNotDelivered(code: "scroll_owner_unknown") }
-            let ownerRead = Self.liveRead(owner)
+            let ownerRead = Self.liveRead(owner, in: t)
             guard ownerRead.readable else { throw LiveNotDelivered(code: "scroll_owner_unknown") }
             guard ownerRead.exact.enabled != false else { throw LiveNotDelivered(code: "disabled") }
             // A named list is bound as it was approved, never as it reads after the look.
@@ -2495,7 +2505,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             if ownerRead.exact.role != "AXScrollArea" {
               guard containerScroll, let entry, entry.recognized == nil else { throw LiveNotDelivered(code: "scroll_owner_unknown") }
               wheelArea = try Self.bindArea(recorded: entry.area, owner: owner, top: t.window, role: role, parent: parent,
-                read: { Self.liveRead($0).exact }, same: { CFEqual($0, $1) })
+                read: { Self.liveRead($0, in: t).exact }, same: { CFEqual($0, $1) })
             }
             guard wheelBound() else { throw LiveNotDelivered(code: "target_changed") }
             if let direction = scrollDirection { scrollBar = self.scrollBar(owner, direction: direction) }
@@ -2612,12 +2622,6 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
                   kind: { self.fieldKind($0) })
               })
             case .unproven, nil:
-              func verifyStandalone() throws {
-                if let code = Self.standaloneReturnRefusal(observed: observed?.element, focused: { self.focusedElement(t) },
-                  same: { CFEqual($0, $1) }, protected: { self.protectedElement($0) },
-                  inWindow: { self.belongs($0, to: t.window) },
-                  unchanged: { self.focusUnchanged($0, observed?.state) }) { throw LiveNotDelivered(code: code) }
-              }
               if documentReturn {
                 guard delivery == .foreground, keys == "return" else { throw LiveNotDelivered(code:"bad_proposal") }
                 try input.focusedReturn(target:t,id:id,verify:{
@@ -2648,10 +2652,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             try self.pressKey(keys, window: t, id: id, input: input, mode: delivery, finalCheck:stillOpen, goingOut: {
               // Read before the check that holds it to what was observed, so this is what was approved.
               let kind = observed?.element.flatMap { self.fieldKind($0) }.flatMap { $0.agrees(observed?.state?.exact) ? $0 : nil }
-              if let code = Self.standaloneReturnRefusal(observed: observed?.element, focused: { self.focusedElement(t) },
-                same: { CFEqual($0, $1) }, protected: { self.protectedElement($0) },
-                inWindow: { self.belongs($0, to: t.window) },
-                unchanged: { self.focusUnchanged($0, observed?.state) }) { throw LiveNotDelivered(code: code) }
+              try verifyStandalone()
               if let field = observed?.element, let kind { destination = (field, kind) }
               try goingOut(delivery)
             })

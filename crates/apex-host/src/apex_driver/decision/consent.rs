@@ -471,7 +471,7 @@ pub(super) fn unquote(text: &str, quoted: &[String]) -> (String, Vec<String>, bo
 }
 
 /// Each sentence, and whether it ends as a question.
-fn sentences(text: &str) -> Vec<(String, bool)> {
+pub(super) fn sentences(text: &str) -> Vec<(String, bool)> {
     let (mut out, mut one) = (Vec::new(), String::new());
     let chars: Vec<char> = text.chars().collect();
     for (i, c) in chars.iter().enumerate() {
@@ -965,6 +965,13 @@ impl Asks {
 
     /// They asked for something that ends with Done or OK.
     pub(super) fn settles(&self) -> bool { self.tells(SETTLES) }
+
+    /// A shopping goal followed by a request to see alternatives leaves
+    /// the choice with the person.
+    pub(super) fn comparing(&self) -> bool {
+        self.list.last().is_some_and(|a| has(LOOKS, &a.verb) && (a.verb == "compare"
+            || a.object.iter().any(|w| matches!(w.as_str(), "options" | "alternatives" | "choices" | "prices"))))
+    }
 
     /// They want the text of the box with this name changed: "change the title to Budget", in the box "Title".
     pub(super) fn edits(&self, label: &str) -> bool {

@@ -19,7 +19,7 @@ final class LiveProjector {
   }
 
   /// Native SwiftUI controls can report a missing subrole as .failure. Use the same narrow
-  /// exception for the picture, projection and click checks. Other callers stay strict.
+  /// exception for projection and the bound native control checks. Other callers stay strict.
   static func decodeSubrole(status: AXError, value: CFTypeRef?, role: String = "",
     native: () -> Bool = { false }) -> String? {
     switch status {
@@ -202,7 +202,8 @@ final class LiveProjector {
   /// Depth-first read of `window`. Elements appear only if on-screen within the window frame.
   /// Coherence checks omit display metadata but still check protection and rank the same element identities.
   func read(window: AXUIElement, windowID: CGWindowID, frame: CGRect, budget: Double = 1.5, checkImage: Bool = false,
-    requireWebArea: Bool = false, forEdit: Bool = false, identify: Bool = false, includeMetadata: Bool = true) -> Read {
+    requireWebArea: Bool = false, forEdit: Bool = false, identify: Bool = false, includeMetadata: Bool = true,
+    scrollTarget: WindowTarget? = nil) -> Read {
     var nodes: [LiveNode<AXUIElement>] = []
     var editTree: LiveEditScene<AXUIElement>.Tree = []
     var remainingUnits = 200_000
@@ -280,7 +281,7 @@ final class LiveProjector {
       if let raw, !(raw is [AXUIElement]) { scan.incomplete() }
       // Read exactly as every check before a wheel event reads it, so the two compare like for like.
       let inner = includeMetadata
-        ? area.below(role: role, handle: e, read: { LiveHelperBackend.liveRead(e).exact })
+        ? area.below(role: role, handle: e, read: { LiveHelperBackend.liveRead(e, in: native ? scrollTarget : nil).exact })
         : .outside
       var kids = (raw as? [AXUIElement]) ?? []
       // An edit's own proof counts every text box in the window, off screen or not.

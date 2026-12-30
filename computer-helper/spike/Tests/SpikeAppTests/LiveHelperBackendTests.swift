@@ -2321,6 +2321,57 @@ final class LiveHelperBackendTests: XCTestCase {
   private func role(_ e: Int) -> String? { tree[e]?.0 }
   private func parent(_ e: Int) -> Int? { tree[e]?.1 }
 
+  /// SwiftUI reports .failure for the absent AXSubrole of the list, its area and its button.
+  private func nativeControl(_ id: Int, status: AXError = .failure, writable: Bool = false,
+    textStatus: AXError = .success, web: Bool = false) -> LiveExact {
+    let kind = role(id) ?? ""
+    let subrole = LiveProjector.decodeSubrole(status: status, value: nil, role: kind) {
+      LiveHelperBackend.nativeAncestors(id, window: 1, role: { web ? "AXWebArea" : self.role($0) },
+        parent: parent, same: ==) && LiveHelperBackend.selectedTextReadOnly(textStatus, writable: writable)
+    }
+    return LiveHelperBackend.buildLiveRead(readRole: kind, subrole: subrole, enabledRead: true,
+      readTitle: { "Items" }, readDescription: { nil }, readPlaceholder: { nil }, readValue: { nil }).exact
+  }
+
+  func testStandaloneKeyKeepsFocusOnANativeControlWithNoSubrole() {
+    typealias State = LiveHelperBackend.FocusState
+    for id in [3, 4] {
+      let observed = State(exact: nativeControl(id), selection: nil, editable: false)
+      func refusal(_ now: LiveExact, move: Bool = false) -> String? {
+        var focus = id
+        return LiveHelperBackend.standaloneReturnRefusal(observed: id, focused: { focus }, same: ==,
+          protected: { _ in !now.subroleReadable || Policy.protectedRole(now.role, now.subrole) },
+          inWindow: { _ in true }, unchanged: { _ in
+            if move { focus = 10 }
+            return LiveHelperBackend.focusSame(observed, State(exact: now, selection: nil, editable: false))
+          })
+      }
+      XCTAssertNil(refusal(nativeControl(id)))
+      XCTAssertEqual(refusal(nativeControl(id), move: true), "field_focus_changed")
+      XCTAssertEqual(refusal(nativeControl(id, status: .cannotComplete)), "protected_field")
+      XCTAssertEqual(refusal(nativeControl(id, writable: true)), "protected_field")
+      XCTAssertEqual(refusal(nativeControl(id, textStatus: .cannotComplete)), "protected_field")
+      XCTAssertEqual(refusal(nativeControl(id, web: true)), "protected_field")
+      XCTAssertEqual(refusal(nativeControl(10)), "protected_field")
+    }
+  }
+
+  func testNativeListAndItsAreaKeepTheirIdentityWithoutSubroles() throws {
+    let list = nativeControl(3)
+    let recorded = LiveArea<Int>.outside.below(role: role(2), handle: 2) { nativeControl(2) }
+    let bound = try LiveHelperBackend.bindArea(recorded: recorded, owner: 3, top: 1,
+      role: role, parent: parent, read: { self.nativeControl($0) }, same: ==)
+    func holds(_ owner: LiveExact, _ area: LiveExact, handle: Int = 2) -> Bool {
+      LiveHelperBackend.ownerHolds(list, now: owner) && LiveHelperBackend.areaHolds(bound: bound,
+        now: (handle, true), read: { _ in area }, same: ==)
+    }
+    XCTAssertTrue(holds(nativeControl(3), nativeControl(2, textStatus: .attributeUnsupported)))
+    XCTAssertFalse(holds(nativeControl(3, web: true), nativeControl(2)))
+    XCTAssertFalse(holds(nativeControl(3, writable: true), nativeControl(2)))
+    XCTAssertFalse(holds(nativeControl(3), nativeControl(2, status: .cannotComplete)))
+    XCTAssertFalse(holds(nativeControl(3), nativeControl(7), handle: 7))
+  }
+
   /// Primitive review of c83f2a78: at mouse-down the approved control, or a passive part of it, is under the pointer.
   func testPressLandsOnlyOnTheApprovedControlOrItsPassiveParts() {
     let lands = { (target: Int, hit: Int?) in
