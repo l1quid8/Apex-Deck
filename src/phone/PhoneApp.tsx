@@ -162,7 +162,7 @@ import { usePhonePins } from "../media/artifactPins";
 import { LockRow } from "./LockRow";
 import { PhoneOfflineQueue } from "./PhoneOfflineQueue";
 import { deleteThreadGate, deleteThreadWords, removeThreadFrom } from "./threadDelete";
-import { canNavigateThreadCitation, isThreadCitationUrl, messageAtOrigin, noteStartedHere, ONE_LEVEL_MAX, originRef, parentThread, type ParentThread, type ParsedThreadCitationLink, parseOriginRef, parseThreadCitationLink, placeSubThreads, startedAtPlace, type StartedHere, SUB_THREADS_ANCHOR_CAPABILITY, START_NEW_SUB_THREAD, SUB_THREADS_CAPABILITY, subThreadAnchor, subThreadKey, subThreadTargets, subThreadUsed, type SubThreadAnchor, type SubThreadDeletePreview, type SubThreadRequest, type SubThreadRow, type SubThreadTarget } from "../subThreads";
+import { canNavigateThreadCitation, isThreadCitationUrl, noteStartedHere, ONE_LEVEL_MAX, originRef, parentThread, type ParentThread, type ParsedThreadCitationLink, parseThreadCitationLink, placeSubThreads, resolveThreadCitationSeq, startedAtPlace, type StartedHere, SUB_THREADS_ANCHOR_CAPABILITY, START_NEW_SUB_THREAD, SUB_THREADS_CAPABILITY, subThreadAnchor, subThreadKey, subThreadTargets, subThreadUsed, type SubThreadAnchor, type SubThreadDeletePreview, type SubThreadRequest, type SubThreadRow, type SubThreadTarget } from "../subThreads";
 import { ParentThreadLink, SubThreadLinks } from "../SubThreadLinks";
 import { AgentSheet } from "./AgentSheet";
 import { cacheLayout, layoutOnly, LiveAgents, watchAgents, loadSheetTemplates, threadAgentOptions } from "./liveAgents";
@@ -381,8 +381,16 @@ function toLink(status: HostConnection["status"]): LinkStatus {
 }
 
 // A reconciled cache can include VPS catalog rows absent from the Mac layout.
-type PhoneSession = AppSession & { macPaneIds?: string[] };
-const macLayout = (session: AppSession): PhoneSession => ({ ...layoutOnly(session), macPaneIds: session.panes.map(pane => pane.id) });
+type PhoneSession = AppSession & { macPaneIds?: string[]; macPaneKeys?: string[] };
+const macLayout = (session: AppSession): PhoneSession => ({
+  ...layoutOnly(session),
+  macPaneIds: session.panes.map(pane => pane.id),
+  macPaneKeys: session.panes.map(pane => {
+    const workspace = session.workspaces.find(item => item.id === pane.workspaceId);
+    const hostId = (pane as AssistantVisiblePane).hostId ?? (workspace ? workspaceHost(workspace) : "");
+    return machineThreadKey(hostId, pane.id);
+  }),
+});
 const WORK_FLAGS_KEY = "apex-deck.phone.work-flags.v1";
 type WorkFlags = { pinned?: boolean; unread?: boolean };
 function readWorkFlags(): Record<string, WorkFlags> {
@@ -1257,7 +1265,7 @@ export function PhoneApp() {
     const saved = session?.workspaces ?? [];
     const projects = discoverWorkspaces(saved, catalog, hostId => hostId !== "local" && linkOf(hostId)?.status === "online", workSpace, folderName);
     if (!session && projects.length === 0) return;
-    const base: PhoneSession = session ?? { version: 1, workspaces: [], panes: [], profiles: [], macPaneIds: [], activeWorkspace: null, focusedPane: null, section: "threads" };
+    const base: PhoneSession = session ?? { version: 1, workspaces: [], panes: [], profiles: [], macPaneIds: [], macPaneKeys: [], activeWorkspace: null, focusedPane: null, section: "threads" };
     const reconciled = reconcileWorkPanes(base.panes, projects, catalog, previous, (hostId) => linkOf(hostId)?.status === "online", true);
     const nextPanes = closeTrashedPanes(reconciled, projects, catalog);
     if (nextPanes === base.panes && projects === saved) return;
@@ -2250,7 +2258,10 @@ export function PhoneApp() {
       const key = machineThreadKey(hostId, pane.id);
       const all = readWorkFlags();
       const flags = all[key];
-      const macOwnsPane = session?.macPaneIds?.includes(pane.id);
+      const macOwnsPane = session?.macPaneKeys
+        ? session.macPaneKeys.includes(key)
+        : Boolean(session?.macPaneIds?.includes(pane.id)
+          && session.panes.some(item => item.id === pane.id && item.workspaceId === pane.workspaceId && sessionHost(item) === hostId));
       if (flags || !macOwnsPane || !macOnline) {
         all[key] = {
           ...flags,
@@ -2270,11 +2281,11 @@ export function PhoneApp() {
       await refreshChats(hostId).catch(() => {});
     }
     await saveSession(current => {
-      if (!current.panes.some(item => item.id === pane.id)) throw new Error("This thread is no longer in the saved thread list.");
+      // Two machines can each have a thread with this id: always match workspace and host too.
+      const same = (item: Pane) => item.id === pane.id && item.workspaceId === pane.workspaceId && sessionHost(item) === hostId;
+      if (!current.panes.some(same)) throw new Error("This thread is no longer in the saved thread list.");
       const { archived, ...fields } = patch;
-      // Two machines can each have a thread with this id: change only the one meant.
-      const twins = current.panes.filter(item => item.id === pane.id).length > 1;
-      return { ...current, panes: current.panes.map(item => item.id === pane.id && (!twins || item.workspaceId === pane.workspaceId)
+      return { ...current, panes: current.panes.map(item => same(item)
         ? { ...item, ...fields, ...(archived !== undefined && { archived: archived || undefined, closed: true }) }
         : item) };
     });
@@ -2327,8 +2338,8 @@ export function PhoneApp() {
   }
 
   const searchJump = useRef<{ machineId: string; target: MessageTarget } | null>(null);
-  /** The parent's reply to land on once it opens, from a sub-thread's ↰. */
-  const replyJump = useRef<{ hostId: string; room: string; originSeq: number } | null>(null);
+  /** The cited reply to land on once its thread opens, from a sub-thread's ↰ or a source link. */
+  const replyJump = useRef<{ hostId: string; room: string; messageRef: string } | null>(null);
   function openSearchHit(hit: MergedHit) {
     const { target, machineId } = hit;
     if (target.type !== "message" && target.type !== "room") return;
@@ -2612,7 +2623,7 @@ export function PhoneApp() {
       if (kept && kept.machine.id === openHostId && kept.room === openPane.id) {
         const snap = kept.snapshot;
         setRoom({ id: openPane.id, hostId: openHostId, messages: snap.transcript, approvals: [], participants: snap.participants.map(toPerson), asks: NO_ASKS, plan: false, policy: snap.options.policy,
-          working: {}, configs: snap.participants, fill: {}, plans: {}, credits: {}, used: snap.usage ?? {}, pins: snap.pins ?? [], compaction: snap.compaction ? { by: null, ...snap.compaction } : null, startedFrom: snap.subThreadSeed ?? null });
+          working: {}, configs: snap.participants, fill: {}, plans: {}, credits: {}, used: snap.usage ?? {}, pins: snap.pins ?? [], compaction: snap.compaction ? { by: null, ...snap.compaction } : null, startedFrom: snap.subThreadSeed ?? null, stale: true });
         return;
       }
       const shown = roomRef.current;
@@ -3803,8 +3814,7 @@ export function PhoneApp() {
       setNotice(findRoom(chatView, host, target.roomId)?.archived ? "That thread is archived. Unarchive it to open it." : "Source unavailable.");
       return;
     }
-    const originSeq = parseOriginRef(target.messageRef);
-    replyJump.current = originSeq === null ? null : { hostId: host, room: target.roomId, originSeq };
+    replyJump.current = target.messageRef ? { hostId: host, room: target.roomId, messageRef: target.messageRef } : null;
     if (panes.some((pane) => pane.id === target.roomId && sessionHost(pane) === host)) openThread(target.roomId, host);
     else openChatRow({ hostId: host, id: target.roomId });
     // Two machines can each have a thread with this id: open the one on this machine.
@@ -4202,19 +4212,20 @@ export function PhoneApp() {
     if (element) landOn(element);
     else setNotice("The original message is no longer available at this location.");
   }, [tab, openId, openHost, openRoom]);
-  // A sub-thread's ↰ lands on the reply it was started from, once the parent has loaded. If that reply was
-  // reverted away the parent just opens.
+  // A sub-thread's ↰ or a linked-thread citation lands on the cited reply once it has loaded. If a
+  // sub-thread's reply was reverted away the parent just opens; a missing citation says so.
   useEffect(() => {
     const jump = replyJump.current;
     if (!jump) return;
     if (tab !== "threads" || openId !== jump.room || openHostId !== jump.hostId) { replyJump.current = null; return; }
     if (!openRoom) return;
-    const reply = messageAtOrigin(openRoom.messages, jump.originSeq);
+    const { seq, isOrigin } = resolveThreadCitationSeq(openRoom.messages, jump.messageRef);
     // The fresh copy is on its way. With the machine out of reach there is none, so the kept copy decides.
-    if (openRoom.stale && (openLink?.status !== "offline" || !reply)) return;
+    if (openRoom.stale && (openLink?.status !== "offline" || seq === null)) return;
     replyJump.current = null;
-    const element = reply && document.querySelector<HTMLElement>(`.ph-said[data-seq="${reply.seq}"]`);
+    const element = seq !== null ? document.querySelector<HTMLElement>(`.ph-said[data-seq="${seq}"]`) : null;
     if (element) landOn(element);
+    else if (!isOrigin) setNotice("Source unavailable.");
   }, [tab, openId, openHostId, openRoom, openLink?.status]);
   const openParentId = openPane && !openPane.assistantTaskId ? openPane.parentId ?? openChat?.parentId ?? openWork?.parentId ?? findRoom(chatView, openHostId, openPane.id)?.parentId : undefined;
   // The links between the open thread and its parent or sub-threads. They stay while the machine is away.
