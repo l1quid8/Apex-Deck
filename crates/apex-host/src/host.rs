@@ -18657,7 +18657,11 @@ done
                 && merging.relayed_by.as_deref() == Some("alfred"),
             "{merging:?}"
         );
-        assert_eq!(merging.phase, Phase::Preparing);
+        // The worker may already have moved on to waiting for the checks.
+        assert!(
+            matches!(merging.phase, Phase::Preparing | Phase::Checks),
+            "{merging:?}"
+        );
         assert_eq!(offers()[0]["state"].as_str(), Some("merging"));
         t.finish();
     }

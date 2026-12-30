@@ -258,6 +258,42 @@ test('section 7A exact workflow: 1 attempt, exact project location, same-chat 32
   ctx2.assertNoPanic();
 });
 
+test('an offered setting is saved by a typed yes, and one left unanswered never holds up a handoff', OPTS, async t => {
+  const ctx = await setupDaemon(t, 'full', { workerReply: '32 more pixels (81 - 49 = 32).' });
+  let a = await ctx.waitDone('offer-1', 'always ask me before you run commands');
+  assert.match(ctx.lastReply(a), /^I can lock that in\. .*Say “yes” to save it\.$/);
+  assert.equal(a.policy.alwaysAsk.includes('commands'), false, 'an offer saves nothing by itself');
+  a = await ctx.waitDone('offer-1-yes', 'yes');
+  assert.match(ctx.lastReply(a), /^Locked in\. Deck will ask you before I run commands/);
+  assert.equal(a.policy.alwaysAsk.includes('commands'), true);
+
+  a = await ctx.waitDone('offer-2', 'keep me posted');
+  assert.match(ctx.lastReply(a), /Say “yes” to save it\.$/);
+  assert.equal(ctx.prompts.length, 0, 'the Host answers all of this without a model');
+  const { attention } = a.policy;
+
+  // Left unanswered: the next request is about something else.
+  ctx.queue.push({ reply: 'What should I call the new conversation?' });
+  ctx.queue.push({ intent: 'handoff', workspaceId: 'apex-deck', workers: ['methos'], newThread: true, readOnly: true });
+  a = await ctx.waitDone(
+    'offer-2-next',
+    'How about we get Methos to double-check another avatar size in its own conversation under apex-deck? I’ll give you the name in a sec. Just tell me how many more pixels 9×9 has than 7×7. Read-only, no tools, no edits.',
+  );
+  const [draft] = a.pendingHandoffs;
+  ctx.queue.push({ reply: '', handoffUpdate: { draftId: draft.id, revision: draft.revision, newThreadTitle: 'QA Avatar Beta' } });
+  a = await ctx.waitDone('offer-2-name', 'Hmm, let’s go with “QA Avatar Beta”.');
+  assert.equal(a.pendingHandoffs[0].missing, 'confirm');
+  assert.equal(a.chatReplyTarget?.kind, 'draft', 'the app can tie a typed yes to this handoff');
+  a = await ctx.waitDone('offer-2-go', 'Sounds good!');
+  await eventually('the handoff ran once', async () => {
+    const rows = await ctx.listTasks();
+    return rows.length === 1 && rows[0].status === 'ready_for_review' && rows[0].attempts.length === 1 ? rows : null;
+  });
+  a = await readAssistant(ctx.host, ctx.assistantId);
+  assert.equal(a.policy.attention, attention, 'that yes was for the handoff, not the older offer');
+  ctx.assertNoPanic();
+});
+
 test('unseen paraphrases: indirect/Unicode/interruptions/multi-turn exclusions/full-access routing/mode contradictions', OPTS, async t => {
   // 1. Indirect "separate conversation" + deferred naming ("I'll name it in a moment")
   const ctx1 = await setupDaemon(t, 'full');
