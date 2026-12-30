@@ -183,6 +183,8 @@ interface HostWorkDelivery {
   newCopyOnly?(item: ParticipantMessage): boolean;
 }
 
+type DispatchState = "posting" | "awaiting-start" | "transfer";
+
 /** A recipient FIFO, shared by thread composers, slices, phone and voice. */
 export class ParticipantQueues {
   readonly instance = globalThis.crypto.randomUUID();
@@ -192,7 +194,7 @@ export class ParticipantQueues {
   paused = new Set<string>();
   private halted = new Set<string>();
   private activityRevision = new Map<string, number>();
-  private posting = new Set<string>();
+  private dispatch = new Map<string, DispatchState>();
   private hostHolds = new Set<string>();
   private hostDelivery?: HostWorkDelivery;
   private participantHolds = new Set<string>();
@@ -360,6 +362,9 @@ export class ParticipantQueues {
     if (this.closed) return;
     if (!this.available()) {
       this.availabilityEpoch++;
+      // The whole turn can happen offline. The next open-thread read must
+      // recover it even when the list has no busy row or queued work to read.
+      for (const [id, state] of this.dispatch) if (state === "awaiting-start") this.dispatch.delete(id);
       if (this.items.length || this.active) this.connectionPaused = true;
       this.publish();
       return;
@@ -621,14 +626,20 @@ export class ParticipantQueues {
   }
   /** A read begun while a post is in flight can predate its arrival at the
    * machine, even if the receipt reaches us before the read completes. */
-  activityGuard() {
+  activityGuard(connection: "continuous" | "reconnected" = "continuous") {
     const revisions = new Map(this.activityRevision);
-    const pending = new Set(this.posting);
+    const pending = new Set<string>();
+    for (const [id, state] of this.dispatch) {
+      // The host reports activity only after turn_started. Until then a
+      // connected phone waits. A reconnect can recover a missed idle.
+      if (state === "posting" || (connection === "continuous" && state === "awaiting-start")) pending.add(id);
+    }
     return (id: string) => !pending.has(id) && revisions.get(id) === this.activityRevision.get(id);
   }
 
-  private setActivity(id: string, state: "working" | "idle") {
-    this.posting.delete(id);
+  private setActivity(id: string, state: "working" | "idle", dispatch?: DispatchState) {
+    if (dispatch) this.dispatch.set(id, dispatch);
+    else this.dispatch.delete(id);
     this.activityRevision.set(id, (this.activityRevision.get(id) ?? 0) + 1);
     this.state[id] = state;
   }
@@ -639,11 +650,19 @@ export class ParticipantQueues {
     if (!this.halted.has(id)) this.paused.delete(id);
     this.publish();
   }
-  idle(...ids: string[]) {
+  idle(id: string) {
+    if (this.closed) return;
+    this.setActivity(id, "idle");
+    this.roomIdle();
+  }
+  syncIdle(ids: string[]) {
     if (this.closed || !ids.length) return;
-    for (const id of ids) this.setActivity(id, "idle");
-    this.publish();
-    void this.drain();
+    for (const id of ids) {
+      // A transfer never reserved this worker. Its eventual running receipt
+      // can supersede snapshot idle, but never a live participant_idle.
+      this.setActivity(id, "idle", this.dispatch.get(id) === "transfer" ? "transfer" : undefined);
+    }
+    this.roomIdle();
   }
   roomIdle() {
     if (this.closed) return;
@@ -1054,9 +1073,10 @@ export class ParticipantQueues {
         const deliver = hostTyped && item.to.length === 1 ? this.hostDelivery : undefined;
         const participant = item.to[0];
         const previousActivity = this.state[participant] ?? "idle";
-        if (!transferring) for (const target of item.to) {
-          this.setActivity(target, "working");
-          this.posting.add(target);
+        if (transferring) {
+          if (!copyOnly) this.dispatch.set(participant, "transfer");
+        } else {
+          for (const target of item.to) this.setActivity(target, "working", "posting");
         }
         const revision = this.activityRevision.get(participant);
         this.items = this.items.filter((i) => i !== item);
@@ -1067,13 +1087,14 @@ export class ParticipantQueues {
             item.hostMessageId ??= globalThis.crypto.randomUUID();
             const receipt = await deliver.post(item, item.hostMessageId);
             // An idle/start event may already describe a newer turn than this reply.
-            if (revision === this.activityRevision.get(participant)) {
+            if (revision === this.activityRevision.get(participant) || this.dispatch.get(participant) === "transfer") {
               // A message naming a new copy ("@thadious-2") queues in the original's lane, but the host
               // gives it to the copy. The lane must not wait on a turn that never runs; the copy's own
               // turn events mark it busy.
               const got = receipt.recipients?.length ? receipt.recipients : [participant];
-              if (receipt.state === "running" && got.includes(participant)) this.setActivity(participant, "working");
-              else if (!transferring) this.setActivity(participant, previousActivity);
+              if (receipt.state === "running" && got.includes(participant)) {
+                this.setActivity(participant, "working", "awaiting-start");
+              } else if (!transferring) this.setActivity(participant, previousActivity);
               this.publish();
             }
           } else await this.post(
@@ -1109,7 +1130,11 @@ export class ParticipantQueues {
           this.publish();
           if (wholeRoom(item.kind)) break;
         } finally {
-          this.posting.clear();
+          for (const target of item.to) {
+            const pending = this.dispatch.get(target);
+            if (pending === "posting") this.dispatch.set(target, "awaiting-start");
+            if (pending === "transfer") this.dispatch.delete(target);
+          }
         }
       }
     } finally {

@@ -125,7 +125,7 @@ test('only the current queue on the receiving machine gets holds before active w
     items: [{}], state: {old: 'working'}, activityGuard: () => () => true,
     syncHostHolds: (ids, syncActivity) => { log.push([label, 'holds', ids]); syncActivity(); },
     started: id => log.push([label, 'started', id]),
-    idle: id => log.push([label, 'idle', id]),
+    syncIdle: ids => ids.forEach(id => log.push([label, 'idle', id])),
   });
   const queues = new Map(['mac', 'vps'].map(id => [machineThreadKey(id, 'shared'), queue(id)]));
   const a = machine('mac', queues);
@@ -258,6 +258,49 @@ test('a retry cannot release another message after the first post returned but b
   assert.deepEqual(sent, ['one']);
   a.dispose();
 });
+
+for (const delivery of ['plain', 'host']) {
+  test(`a new queue's first ${delivery} post can finish before the reconnect retry begins`, async () => {
+    const queues = new Map();
+    const a = machine('mac', queues);
+    a.connect();
+    const { queue, sent, receipt } = await queuedPair(delivery);
+    queues.set(a.key, queue);
+    const idle = { type: 'participant_idle', id: 'bot', recovery_seq: 2 };
+    a.hear('shared', idle);
+    queueHears(queue, idle);
+    receipt.resolve();
+    await tick();
+    a.reads[0].resolve(state(['bot']));
+    await tick();
+    a.reads[1].resolve(state([], {}, 3));
+    await tick();
+    assert.deepEqual(sent, ['one']);
+    a.drop();
+    a.connect();
+    a.reads[2].resolve(state([], {}, 4));
+    await tick();
+    assert.deepEqual(sent, ['one', 'two'], 'a later reconnect still recovers missed idle');
+    a.dispose();
+  });
+}
+
+for (const result of ['running', 'held', 'live idle']) {
+  test(`an unpause snapshot during a transfer respects the ${result} outcome`, async () => {
+    const { queue, sent, receipt } = await queuedPair('host');
+    queue.syncHostHolds(['bot']);
+    await tick();
+    assert.deepEqual(sent, ['one']);
+    queueSync(queue, [], queue.activityGuard(), []);
+    if (result === 'live idle') queue.idle('bot');
+    receipt.resolve(result === 'held' ? 'held' : 'running');
+    await tick();
+    assert.deepEqual(sent, result === 'running' ? ['one'] : ['one', 'two']);
+    queue.idle('bot');
+    await tick();
+    assert.deepEqual(sent, ['one', 'two']);
+  });
+}
 
 test('pause changes during recipient lookup invalidate a held snapshot', async () => {
   const targets = Promise.withResolvers(), sent = [];

@@ -131,6 +131,57 @@ for (const delivery of ['host', 'plain']) for (const first of ['snapshot', 'rece
   });
 }
 
+for (const delivery of ['plain', 'host']) {
+  test(`opening just after a ${delivery} receipt still waits for the worker to start`, async t => {
+    const { queue, sent, receipt } = await queuedPair(delivery);
+    receipt.resolve();
+    queue.idle('bot');
+    await settle();
+    await openBigThread(t, async () => thread(1), queue);
+    assert.deepEqual(sent, ['one']);
+    queue.started('bot');
+    queue.idle('bot');
+    await settle();
+    assert.deepEqual(sent, ['one', 'two']);
+  });
+
+  test(`the first open-thread retry cannot release a second ${delivery} post before turn_started`, async t => {
+    const first = Promise.withResolvers(), fresh = Promise.withResolvers();
+    const { env, seen } = await openBigThread(t, n => n === 1 ? first.promise : fresh.promise);
+    const { queue, sent, receipt } = await queuedPair(delivery);
+    env.queues.current.set(JSON.stringify(['mac', 'big']), queue);
+    const idle = { type: 'participant_idle', id: 'bot', recovery_seq: 2 };
+    queueHears(queue, idle);
+    seen.receive(idle);
+    receipt.resolve();
+    await settle();
+    first.resolve({ ...thread(1), active: ['bot'], recovery_seq: 1 });
+    await settle();
+    assert.equal(seen.requests, 2);
+    fresh.resolve({ ...thread(2), recovery_seq: 3 });
+    await settle();
+    assert.deepEqual(sent, ['one']);
+    queue.idle('bot');
+    await settle();
+    assert.deepEqual(sent, ['one', 'two']);
+  });
+}
+
+test('a thread reopened after missing the entire turn can send again without a list refresh', async t => {
+  let online = true;
+  const sent = [];
+  const queue = new ParticipantQueues(async () => ['bot'], async text => { sent.push(text); },
+    async () => {}, () => {}, undefined, () => online);
+  await queue.send('one');
+  online = false;
+  queue.availabilityChanged();
+  online = true;
+  queue.availabilityChanged();
+  await openBigThread(t, async () => thread(2), queue);
+  await queue.send('two');
+  assert.deepEqual(sent, ['one', 'two']);
+});
+
 for (const paused of [true, false]) {
   test(`a pause change during load invalidates old ${paused ? 'held' : 'idle'} state until the latest refresh`, async t => {
     const { queue, sent, receipt } = await queuedPair('host');

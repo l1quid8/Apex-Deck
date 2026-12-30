@@ -5,8 +5,8 @@ export async function queuedPair(delivery) {
   const sent = [], receipt = Promise.withResolvers();
   const post = async text => {
     sent.push(text);
-    if (text === 'one') await receipt.promise;
-    return { state: 'running', recipients: ['bot'] };
+    const state = text === 'one' ? await receipt.promise : 'running';
+    return { state: state ?? 'running', recipients: ['bot'] };
   };
   const lookup = async () => ['bot'];
   const host = delivery === 'host' ? { enabled: () => true, post: item => post(item.text) } : undefined;

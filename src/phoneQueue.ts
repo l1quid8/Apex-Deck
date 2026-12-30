@@ -35,7 +35,7 @@ export function queueSync(queue: ParticipantQueues, active: readonly string[], u
     for (const id of active) if (queue.state[id] !== "working" && unchanged(id)) queue.started(id);
     // Reconcile all workers before the first idle can start another post.
     const finished = Object.keys(queue.state).filter(id => queue.state[id] === "working" && !active.includes(id) && unchanged(id));
-    if (finished.length) queue.idle(...finished);
+    if (finished.length) queue.syncIdle(finished);
   };
   if (holds) queue.syncHostHolds(holds, syncActivity);
   else syncActivity();

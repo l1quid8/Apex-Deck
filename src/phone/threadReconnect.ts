@@ -25,7 +25,7 @@ export function watchThreadReconnect(
     if (!host.backend.roomState) return;
     const key = machineThreadKey(hostId, id);
     const queue = queues.get(key);
-    const unchanged = retry?.guard ?? queue?.activityGuard();
+    const unchanged = retry?.guard ?? queue?.activityGuard("reconnected");
     const read = { events: new Map<string | null, RoomEvent>(), queue, holdsChanged: false };
     pending.set(id, read);
     let state: RoomState;
@@ -53,7 +53,7 @@ export function watchThreadReconnect(
     if ((!queue && current && needsFirstQueueRead(current)) || (sameQueue && read.holdsChanged)) {
       // Retain the row if the retry fails. Keep the original queue guard too:
       // a live idle during the first read may already have released a post.
-      void refresh(id, { active, guard: sameQueue ? unchanged : undefined });
+      void refresh(id, { active, guard: sameQueue ? unchanged : current?.activityGuard() });
       return;
     }
     publish(key, active);
