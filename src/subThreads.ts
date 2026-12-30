@@ -182,6 +182,27 @@ export function parseOriginRef(ref: string | null): number | null {
   return match ? Number(match[1]) : null;
 }
 
+/**
+ * Resolve an `apex-thread://<roomId>#<ref>` fragment to a message `seq`.
+ * Handles `origin:<n>` (sub-thread `↰` links), `seq:<n>`, and `clientMessageId` citations.
+ */
+export function resolveThreadCitationSeq<
+  T extends Pick<Message, "seq" | "originSeq" | "origin"> & Partial<Pick<Message, "speaker" | "clientMessageId">>,
+>(messages: readonly T[], ref: string | null): { seq: number | null; isOrigin: boolean } {
+  if (!ref) return { seq: null, isOrigin: false };
+  const origin = parseOriginRef(ref);
+  if (origin !== null) {
+    return { seq: messageAtOrigin(messages, origin)?.seq ?? null, isOrigin: true };
+  }
+  const seqMatch = /^seq:(\d+)$/.exec(ref);
+  if (seqMatch) {
+    const target = Number(seqMatch[1]);
+    return { seq: messages.find((message) => message.seq === target)?.seq ?? null, isOrigin: false };
+  }
+  const matched = messages.find((message) => message.clientMessageId === ref);
+  return { seq: matched?.seq ?? null, isOrigin: false };
+}
+
 export interface SubThreadLinkable {
   id: string;
   hostId?: string;

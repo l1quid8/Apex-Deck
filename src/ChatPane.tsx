@@ -158,7 +158,7 @@ import { queueSync } from "./phoneQueue";
 import { handOffChoices, handOffLabel, moreDetailsText, partQuote, quoteFor, quoteTarget, replyText, replyLead, replyWith, type ReplyQuote } from "./reply";
 import { SelectionActions } from "./SelectionActions";
 import { MenuList } from "./Menu";
-import { messageAtOrigin, originRef, type ParentThread, parseOriginRef, placeSubThreads, START_NEW_SUB_THREAD, SUB_THREAD_FROM_REPLY, subThreadAnchor, subThreadUsed, type SubThreadRequest, type SubThreadTarget } from "./subThreads";
+import { originRef, type ParentThread, placeSubThreads, resolveThreadCitationSeq, START_NEW_SUB_THREAD, SUB_THREAD_FROM_REPLY, subThreadAnchor, subThreadUsed, type SubThreadRequest, type SubThreadTarget } from "./subThreads";
 import { ParentThreadLink, SubThreadLinks } from "./SubThreadLinks";
 import { checkingImages, imageInputNotice } from "./imageInput";
 import { attachedAudio, attachedImages, attachedVideos, attachmentName, isImage, replyAudio, replyImages, replyVideos, withAttachments, type Attachment } from "./attachments";
@@ -3795,24 +3795,11 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
       onCitationRevealed?.(citationReveal.id, false);
       return;
     }
-    let seq: number | null = null;
-    const seqMatch = /^seq:(\d+)$/.exec(ref);
-    const origin = parseOriginRef(ref);
-    if (origin !== null) {
-      seq = messageAtOrigin(messagesOf(entries), origin)?.seq ?? null;
-    } else if (seqMatch) {
-      seq = Number(seqMatch[1]);
-    } else {
-      const matched = entries.find(
-        (entry): entry is Extract<Entry, { kind: "message" }> =>
-          entry.kind === "message" && entry.message.clientMessageId === ref,
-      );
-      if (matched) seq = matched.message.seq;
-    }
+    const { seq, isOrigin } = resolveThreadCitationSeq(messagesOf(entries), ref);
     const row = seq !== null ? scroller.current?.querySelector<HTMLElement>(`[data-seq="${seq}"]`) : null;
     if (!row) {
       // A sub-thread's link still opened its parent; the reply it came from may just be reverted away.
-      onCitationRevealed?.(citationReveal.id, origin === null);
+      onCitationRevealed?.(citationReveal.id, !isOrigin);
       return;
     }
     const calm = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
