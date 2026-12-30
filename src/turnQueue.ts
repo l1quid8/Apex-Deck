@@ -1073,6 +1073,7 @@ export class ParticipantQueues {
         const deliver = hostTyped && item.to.length === 1 ? this.hostDelivery : undefined;
         const participant = item.to[0];
         const previousActivity = this.state[participant] ?? "idle";
+        const transferHolds = transferring && !copyOnly && !item.hostMessageId ? this.hostHolds : undefined;
         if (transferring) {
           if (!copyOnly) this.dispatch.set(participant, "transfer");
         } else {
@@ -1086,13 +1087,17 @@ export class ParticipantQueues {
           if (deliver) {
             item.hostMessageId ??= globalThis.crypto.randomUUID();
             const receipt = await deliver.post(item, item.hostMessageId);
+            const got = receipt.recipients?.length ? receipt.recipients : [participant];
+            const running = receipt.state === "running" && got.includes(participant);
+            // A fresh transfer that actually started this worker proves its
+            // old pause was lifted. Never clear a newer hold or trust a replay.
+            if (running && transferHolds === this.hostHolds) this.hostHolds.delete(participant);
             // An idle/start event may already describe a newer turn than this reply.
             if (revision === this.activityRevision.get(participant) || this.dispatch.get(participant) === "transfer") {
               // A message naming a new copy ("@thadious-2") queues in the original's lane, but the host
               // gives it to the copy. The lane must not wait on a turn that never runs; the copy's own
               // turn events mark it busy.
-              const got = receipt.recipients?.length ? receipt.recipients : [participant];
-              if (receipt.state === "running" && got.includes(participant)) {
+              if (running) {
                 this.setActivity(participant, "working", "awaiting-start");
               } else if (!transferring) this.setActivity(participant, previousActivity);
               this.publish();

@@ -285,6 +285,25 @@ for (const delivery of ['plain', 'host']) {
   });
 }
 
+for (const newerPause of [false, true]) {
+  test(`a running transfer receipt invalidates only its old pause (new pause: ${newerPause})`, async () => {
+    const { queue, sent, receipt } = await queuedPair('host');
+    queue.syncHostHolds(['bot']);
+    await tick();
+    const guard = queue.activityGuard();
+    if (newerPause) queue.syncHostHolds(['bot']);
+    receipt.resolve('running');
+    await tick();
+    assert.deepEqual(sent, newerPause ? ['one', 'two'] : ['one']);
+    queueSync(queue, [], guard, []);
+    await tick();
+    assert.deepEqual(sent, newerPause ? ['one', 'two'] : ['one']);
+    queue.idle('bot');
+    await tick();
+    assert.deepEqual(sent, ['one', 'two']);
+  });
+}
+
 for (const result of ['running', 'held', 'live idle']) {
   test(`an unpause snapshot during a transfer respects the ${result} outcome`, async () => {
     const { queue, sent, receipt } = await queuedPair('host');
