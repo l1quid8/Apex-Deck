@@ -4,7 +4,7 @@
 // what the thread's machine reports and words each queued line.
 
 import type { ParticipantMessage, ParticipantQueues } from "./turnQueue";
-import type { RoomEvent } from "./types";
+import type { RoomEvent, RoomSnapshot } from "./types";
 export { queuedSticky } from "./turnQueue.ts";
 import { splitTldr } from "./tldr.ts";
 
@@ -20,10 +20,30 @@ export function queueHears(queue: ParticipantQueues, event: RoomEvent) {
   }
 }
 
+// A thread can have both a list read and an open-thread load in flight when
+// its first send creates a queue. Only request a fresh snapshot until one
+// actually reaches that queue, including while it is still choosing recipients.
+const reconciled = new WeakSet<ParticipantQueues>();
+export function needsFirstQueueRead(queue: ParticipantQueues) {
+  return !reconciled.has(queue);
+}
+
 /** Match the queue to who the machine says is working, after a reload or a reconnect. */
-export function queueSync(queue: ParticipantQueues, active: readonly string[]) {
-  for (const id of active) if (queue.state[id] !== "working") queue.started(id);
-  for (const [id, state] of Object.entries(queue.state)) if (state === "working" && !active.includes(id)) queue.idle(id);
+export function queueSync(
+  queue: ParticipantQueues, active: readonly string[],
+  unchanged: ReturnType<ParticipantQueues["activityGuard"]> = () => true,
+  snapshot?: Pick<RoomSnapshot, "participantHolds" | "clientMessages">,
+) {
+  reconciled.add(queue);
+  const syncActivity = () => {
+    for (const id of active) if (queue.state[id] !== "working" && unchanged(id)) queue.started(id);
+    // Reconcile all workers before the first idle can start another post.
+    const finished = Object.keys(queue.state).filter(id =>
+      queue.state[id] === "working" && !active.includes(id) && unchanged(id, snapshot?.clientMessages));
+    if (finished.length) queue.syncIdle(finished);
+  };
+  if (snapshot) queue.syncHostHolds(snapshot.participantHolds?.participants ?? {}, syncActivity);
+  else syncActivity();
 }
 
 
