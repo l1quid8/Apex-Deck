@@ -371,7 +371,7 @@ async fn conversation(case: Scenario) {
             &target,
             &server,
             &home_saved,
-            (&client, service, &pc_saved),
+            (&client, service, &pc_saved, agreement),
             (&mobile, phone, mobile_journal),
             &tools,
         )
@@ -599,7 +599,7 @@ async fn catchup(
     target: &str,
     server: &Endpoint,
     home_saved: &Saved,
-    (client, service, pc_saved): (&Endpoint, Installation<'_>, &Saved),
+    (client, service, pc_saved, agreement): (&Endpoint, Installation<'_>, &Saved, [u8; 16]),
     (mobile, phone, journal): (&Endpoint, Installation<'_>, Journal),
     tools: &WorkerTools,
 ) {
@@ -684,7 +684,7 @@ async fn catchup(
             Ok(())
         })
     );
-    assert_eq!((sent.unwrap(), read.unwrap()), (full - 2, full - 4));
+    assert_eq!((sent, read), (Ok(full - 2), Ok(full - 4)));
 
     // A reset retires the oldest pending question without another model call.
     dst.personal_conversation_new(target).unwrap();
@@ -707,15 +707,33 @@ async fn catchup(
             Ok(())
         })
     );
-    assert_eq!((sent.unwrap(), read.unwrap()), (full, 2));
+    assert_eq!((sent, read), (Ok(full), Ok(2)));
     let saved = pc_saved.0.borrow().clone();
     let (sent, read) = tokio::join!(
         deliver(),
         reader.receive_catchup(out.clone(), target, |_| panic!("Duplicate replay"))
     );
-    assert_eq!((sent.unwrap(), read.unwrap()), (full, 0));
+    assert_eq!((sent, read), (Ok(full), Ok(0)));
 
     assert_eq!(*pc_saved.0.borrow(), saved);
+
+    // The phone missed all earlier streams. It gets the entire bounded set.
+    let phone_saved = Saved::new(journal);
+    let phone_store = phone_saved.open(&roots.phone);
+    let mobile_reader = reads::Reader {
+        store: &phone_store,
+        local: phone,
+    };
+    let (peer, channel) = dial(mobile, server, reads::ALPN).await;
+    let (sent, read) = tokio::join!(
+        hub.deliver_catchup(channel.clone(), &dst, target),
+        mobile_reader.receive_catchup(peer.clone(), target, |rows| {
+            assert_eq!(rows.len(), full);
+            Ok(())
+        })
+    );
+    assert_eq!((sent, read), (Ok(full), Ok(full)));
+
     // Restore a different signed exchange into a full disposable home.
     drop(dst);
     let file = protected_fixture_path(&temp.0.join("home/saved-chats-v1/personal-assistants.json"));
@@ -740,25 +758,8 @@ async fn catchup(
             Ok(())
         })
     );
-    assert_eq!((sent.unwrap(), read.unwrap()), (full, 2));
+    assert_eq!((sent, read), (Ok(full), Ok(2)));
     assert_ne!(*pc_saved.0.borrow(), saved);
-
-    // The phone missed all earlier streams. It gets the entire bounded set.
-    let phone_saved = Saved::new(journal);
-    let phone_store = phone_saved.open(&roots.phone);
-    let mobile_reader = reads::Reader {
-        store: &phone_store,
-        local: phone,
-    };
-    let (peer, channel) = dial(mobile, server, reads::ALPN).await;
-    let (sent, read) = tokio::join!(
-        hub.deliver_catchup(channel.clone(), &dst, target),
-        mobile_reader.receive_catchup(peer.clone(), target, |rows| {
-            assert_eq!(rows.len(), full);
-            Ok(())
-        })
-    );
-    assert_eq!((sent.unwrap(), read.unwrap()), (full, full));
 
     store
         .try_lock()
@@ -779,6 +780,45 @@ async fn catchup(
         .find(|(k, _)| k.contains("alfred-checkpoints-v1.json"))
         .unwrap();
     assert_eq!(checkpoint["value"], json!({"owner":null,"entries":{}}));
+
+    // The computer's signed removal arrives at the home while the phone
+    // is reading. Wait for flow-control updates well past the challenge,
+    // with the 256-byte window still much smaller than the full snapshot.
+    let notice = store
+        .try_lock()
+        .unwrap()
+        .with_replica(1, "/source", roots, service.site, |r| {
+            r.removal_request(Target::Computer(agreement), service.signer)
+        })
+        .unwrap();
+    // The phone still has the pre-restore checkpoint and is missing one reply.
+    let prior = phone_saved.0.borrow().clone();
+    let interrupt = async {
+        use std::future::{poll_fn, Future};
+        let start = channel.stats().frame_rx.max_stream_data;
+        let mut sending = std::pin::pin!(hub.deliver_catchup(channel.clone(), &dst, target));
+        poll_fn(|cx| {
+            assert!(sending.as_mut().poll(cx).is_pending());
+            if channel.stats().frame_rx.max_stream_data >= start + 16 {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        home.try_lock()
+            .unwrap()
+            .with_replica(1, "/home", roots, Site::Home, |r| r.observe(notice))
+            .unwrap();
+        sending.await
+    };
+    let (sent, read) = tokio::join!(
+        interrupt,
+        mobile_reader.receive_catchup(peer, target, |_| panic!("Partial display"))
+    );
+    assert!(sent.unwrap_err().contains("no longer current"));
+    assert!(read.unwrap_err().contains("Incomplete Alfred history"));
+    assert_eq!(*phone_saved.0.borrow(), prior);
 }
 
 #[tokio::test]

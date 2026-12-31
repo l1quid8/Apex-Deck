@@ -65,7 +65,85 @@ enum Selection {
 
 enum Frame<'a> {
     Catchup(CatchupHeader),
-    Row(&'a History),
+    Quotes(&'a [History]),
+    Memory(&'a History),
+}
+
+// Catch-up quotes share one page revision and have no individual expiry.
+// Keep the same newline-delimited wire format, but don't reopen the Host
+// document and replay the signed roster for every short line in a burst.
+const CATCHUP_BATCH: usize = 16;
+const CATCHUP_BYTES: usize = 32 * 1024;
+
+impl Frame<'_> {
+    fn encode(&self, bytes: &mut Vec<u8>) -> Result<(), String> {
+        fn line(bytes: &mut Vec<u8>, row: &impl serde::Serialize) -> Result<(), String> {
+            serde_json::to_writer(&mut *bytes, row).map_err(|_| "Invalid Alfred history")?;
+            bytes.push(b'\n');
+            Ok(())
+        }
+        bytes.clear();
+        match self {
+            Self::Catchup(header) => line(bytes, header),
+            Self::Quotes(rows) => {
+                for row in *rows {
+                    if !matches!(row, History::Quote { .. } | History::SavedReply { .. }) {
+                        return Err("Unexpected Alfred history row".into());
+                    }
+                    line(bytes, row)?;
+                }
+                Ok(())
+            }
+            Self::Memory(row @ History::Memory { .. }) => line(bytes, row),
+            Self::Memory(_) => Err("Unexpected Alfred memory row".into()),
+        }
+    }
+
+    // Every non-blocking poll holds both locks. A short write or Pending
+    // ends the burst, so resuming always requires a fresh protected read.
+    fn write_locked(
+        &self,
+        cx: &mut Context<'_>,
+        stream: &mut SendStream,
+        bytes: &[u8],
+        gate: &mut Gate,
+        roster: &mut Replica<'_>,
+    ) -> Result<usize, String> {
+        let mut write_line = |line: &[u8]| -> Result<usize, String> {
+            let read = match self {
+                Self::Catchup(_) | Self::Quotes(_) => Read::Chat,
+                Self::Memory(_) => Read::Memory,
+            };
+            let mut written = 0;
+            gate.checked(roster, read, |_| {
+                if let Self::Memory(row) = self {
+                    check_expiry(row, crate::devices::now_ms())?;
+                }
+                match Pin::new(&mut *stream).poll_write(cx, line) {
+                    Poll::Ready(Err(_) | Ok(0)) => return Err("Alfred write failed".into()),
+                    Poll::Ready(Ok(n)) => written = n,
+                    Poll::Pending => (),
+                }
+                Ok(())
+            })?;
+            Ok(written)
+        };
+        if !matches!(self, Self::Quotes(rows) if rows.len() > 1) {
+            return write_line(bytes);
+        }
+        // JSON escapes embedded newlines. Check each row's live authority
+        // separately even when the whole batch fits the transport window.
+        let chunk = &bytes[..bytes.len().min(CATCHUP_BYTES)];
+        let mut count = 0;
+        for part in chunk.split_inclusive(|b| *b == b'\n') {
+            let n = write_line(part)?;
+            count += n;
+            if n < part.len() {
+                break;
+            }
+        }
+        Ok(count)
+    }
 }
 
 // A plain SendStream implicitly finishes on drop, even after a partial
@@ -198,49 +276,28 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Home<'_, F> {
                 rows: history.quotes.len(),
             })
         });
-        let rows = history
-            .quotes
-            .iter()
-            .chain(&history.memories)
-            .map(Frame::Row);
-        for entry in header.into_iter().chain(rows) {
-            let mut frame = match &entry {
-                Frame::Catchup(header) => serde_json::to_vec(header),
-                Frame::Row(row) => serde_json::to_vec(row),
-            }
-            .map_err(|_| "Invalid Alfred history")?;
-            frame.push(b'\n');
-            // One synchronous transport poll under both guards. Pending
-            // installs only a waker. Every wake and every short write must
-            // reacquire both guards before handing any further bytes to QUIC.
+        let batch = if header.is_some() { CATCHUP_BATCH } else { 1 };
+        let quotes = history.quotes.chunks(batch).map(Frame::Quotes);
+        let memories = history.memories.iter().map(Frame::Memory);
+        let mut frame = Vec::new();
+        for entry in header.into_iter().chain(quotes).chain(memories) {
+            entry.encode(&mut frame)?;
+            // Reader activity can wake this task while QUIC still has no
+            // send credit. A zero-byte poll can register the waker cheaply.
+            // Readiness is only a hint: even if the transport always returns
+            // ready, both guards must cover every data poll.
             let mut write = |cx: &mut Context<'_>, bytes: &[u8]| {
-                let mut progress = Poll::Pending;
-                history.with_current(host, id, || {
+                std::task::ready!(Pin::new(&mut output.stream).poll_write(cx, &[]))
+                    .map_err(|_| "Alfred write failed")?;
+                let written = history.with_current(host, id, || {
                     self.access(|roster| {
-                        let read = match &entry {
-                            Frame::Catchup(_)
-                            | Frame::Row(History::Quote { .. } | History::SavedReply { .. }) => {
-                                Read::Chat
-                            }
-                            Frame::Row(History::Memory { .. }) => Read::Memory,
-                            _ => return Err("Unexpected Alfred history row".into()),
-                        };
-                        gate.checked(roster, read, |_| {
-                            if let Frame::Row(row) = &entry {
-                                check_expiry(row, crate::devices::now_ms())?;
-                            }
-                            progress = match Pin::new(&mut output.stream).poll_write(cx, bytes) {
-                                Poll::Ready(Err(_) | Ok(0)) => {
-                                    return Err("Alfred write failed".into())
-                                }
-                                Poll::Ready(Ok(n)) => Poll::Ready(n),
-                                Poll::Pending => Poll::Pending,
-                            };
-                            Ok(())
-                        })
+                        entry.write_locked(cx, &mut output.stream, bytes, &mut gate, roster)
                     })
                 })?;
-                progress.map(Ok::<_, String>)
+                match written {
+                    0 => Poll::Pending,
+                    n => Poll::Ready(Ok::<_, String>(n)),
+                }
             };
             timeout(WAIT, async {
                 let mut remaining = frame.as_slice();
