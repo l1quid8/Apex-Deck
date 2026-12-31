@@ -33,6 +33,7 @@ enum End {
     Reconnect,
     Revoke,
     Removed,
+    NonContributorOff,
     ChangedTrust,
     TrustAfterPull,
     TrustDuringProof,
@@ -80,6 +81,14 @@ async fn revoking_and_repairing_the_phone_stops_a_live_provider_and_invalidates_
 #[tokio::test]
 async fn a_membership_suspension_retires_every_connection_including_idle_readers() {
     timeout(WAIT * 6, trial(End::Removed))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_verified_non_contributor_can_suspend_live_sharing_without_data_access() {
+    timeout(WAIT * 6, trial(End::NonContributorOff))
         .await
         .unwrap()
         .unwrap();
@@ -151,7 +160,33 @@ async fn trial(end: End) -> Result<(), String> {
     let lock = DataLock::acquire(&data, "Disposable home").unwrap();
     let mut home = Journal::new();
     let mut reader = Journal::new();
-    let (agreement, source) = join_at(author, phone, &mut home, &mut reader, None, folder);
+    let (agreement, mut source) = join_at(author, phone, &mut home, &mut reader, None, folder);
+    // Both computers renew the same list, but only the first hands off a chat.
+    let second_key = new_key()?;
+    let second = if end == End::NonContributorOff {
+        let peer = endpoint().await;
+        let member = Installation {
+            folder: "/second",
+            site: Site::Computer(Computer {
+                endpoint: *peer.id().as_bytes(),
+                service: signing_identity(&second_key),
+                link: signing_identity(&new_key()?),
+            }),
+            signer: &second_key,
+            ..author
+        };
+        let (id, journal) = join_at(
+            member,
+            phone,
+            &mut home,
+            &mut reader,
+            Some((author, &mut source)),
+            folder,
+        );
+        Some((peer, member, id, journal))
+    } else {
+        None
+    };
     let (pc_disk, home_disk, phone_disk) =
         (Saved::new(source), Saved::new(home), Saved::new(reader));
     let local = pc_disk.open(&device.service);
@@ -486,6 +521,41 @@ async fn trial(end: End) -> Result<(), String> {
                             assert_eq!(r.awaiting_off(), Some(Target::Computer(agreement)));
                             Ok(())
                         })?;
+                }
+                End::NonContributorOff => {
+                    let (peer, member, id, mut journal) = second.unwrap();
+                    for protocol in [service::ALPN, status::ALPN, reads::ALPN] {
+                        let reason = connect(&peer, protocol).await.closed().await;
+                        assert!(
+                            matches!(reason, iroh::endpoint::ConnectionError::ApplicationClosed(c)
+                            if c.error_code.into_inner() == u64::from(crate::remote::close::NOT_PAIRED))
+                        );
+                    }
+                    let mut replica =
+                        journal.alfred_replica(member.uid, member.folder, roots, member.site)?;
+                    replica.off()?;
+                    let notice = replica.removal_request(Target::Computer(id), member.signer)?;
+                    let suspend = || Frame::Suspend(Box::new(notice.clone()));
+                    assert!(
+                        notify_home(connect(&foreign, LIST).await, roots.home, suspend())
+                            .await
+                            .is_err()
+                    );
+                    notify_home(connect(&peer, LIST).await, roots.home, suspend())
+                        .await
+                        .expect("live home rejected Off from a verified non-contributor");
+                    let restored = home_disk.open(&roots.home);
+                    restored.try_lock().unwrap().with_replica(
+                        1,
+                        folder,
+                        roots,
+                        Site::Home,
+                        |r| {
+                            assert_eq!(json!(r.removals()), json!([notice]));
+                            assert!(r.current_until(now_ms())?.is_none());
+                            Ok(())
+                        },
+                    )?;
                 }
                 End::ChangedTrust => trust("replaced")?,
                 End::Budget | End::BudgetAfterPull => drop(control),

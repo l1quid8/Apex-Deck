@@ -51,6 +51,9 @@ pub struct Joined<'a, F> {
 #[derive(PartialEq, Eq)]
 struct Membership {
     head: Head,
+    // A listed computer can relay Off without contributing to this
+    // assistant. Keep it out of data access and queue synchronization.
+    suspension_peers: BTreeSet<Key>,
     sources: BTreeSet<Key>,
 }
 
@@ -113,6 +116,7 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Joined<'_, F> {
                 }
                 Ok(Membership {
                     head: r.head(),
+                    suspension_peers: r.suspension_peers(),
                     sources: sources.into_keys().collect(),
                 })
             })
@@ -253,12 +257,7 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Joined<'_, F> {
                 incoming = registration.pending.recv() => {
                     let link = incoming.ok_or(ENDED)?;
                     if link.alpn() == crate::alfred_link::ALPN {
-                        let peer = *link.remote_id().as_bytes();
-                        if peer == phone || membership.sources.contains(&peer) {
-                            changes.accept(link);
-                        } else {
-                            link.close(close::NOT_PAIRED.into(), b"");
-                        }
+                        changes.admit(link, phone, &membership.suspension_peers);
                         continue;
                     }
                     if !membership.allows(&link, phone) {

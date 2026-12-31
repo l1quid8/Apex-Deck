@@ -55,7 +55,7 @@ impl Inbox {
         self.waiting.is_empty()
     }
 
-    fn admit(&mut self, link: Connection, phone: Key, computers: &BTreeSet<Key>) {
+    pub(super) fn admit(&mut self, link: Connection, phone: Key, computers: &BTreeSet<Key>) {
         let peer = *link.remote_id().as_bytes();
         if link.alpn() == ALPN && (peer == phone || computers.contains(&peer)) {
             self.accept(link);
@@ -64,7 +64,7 @@ impl Inbox {
         }
     }
 
-    pub(super) fn accept(&mut self, connection: Connection) {
+    fn accept(&mut self, connection: Connection) {
         let peer = *connection.remote_id().as_bytes();
         if !self.peers.insert(peer) {
             connection.close(close::BYE.into(), b"busy");
