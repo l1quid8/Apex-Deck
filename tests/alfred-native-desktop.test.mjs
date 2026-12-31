@@ -4,7 +4,7 @@ import { generateKeyPairSync, sign } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import net from 'node:net';
 import { setImmediate as flush } from 'node:timers/promises';
-import { createAlfredEnrollment, testAlfredEnrollment } from '../desktop/alfredEnrollment.mjs';
+import { createAlfredEnrollment, enrollmentMenu, testAlfredEnrollment } from '../desktop/alfredEnrollment.mjs';
 import { channel } from '../desktop/channel.mjs';
 import { issue } from '../desktop/provenance.mjs';
 
@@ -75,6 +75,79 @@ function fixture(platform = 'darwin') {
   };
   return f;
 }
+
+function menu(f, focused = () => f.win) {
+  const notices = [];
+  const [, item] = enrollmentMenu({
+    focused, open: win => { assert.equal(win, f.win); return f.open(); },
+    dialog: { showMessageBox: async (win, options) => { assert.equal(win, f.win); notices.push(options.message); } },
+  });
+  return { check: item.submenu[0].click, off: item.submenu[1].click, notices };
+}
+
+test('the native menu shows signed states without implying that a match grants access', async () => {
+  const f = fixture();
+  const actions = menu(f);
+  for (const [phase, message] of [
+    ['off', /off on this computer/], ['matched', /alone does not enable/],
+    ['pending', /check is pending/], ['removalPending', /still needs to confirm removal/],
+  ]) {
+    f.state = { phase, attemptId, prompt: null };
+    await actions.check();
+    assert.match(actions.notices.pop(), message);
+  }
+  assert.deepEqual(f.mutations(), []);
+  f.state = { phase: 'pending', attemptId, prompt };
+  await actions.check();
+  assert.match(actions.notices.pop(), /still needs to finish/);
+  assert.deepEqual(f.mutations().map(r => r.action), ['yes']);
+});
+
+test('the menu requires a focused Deck window and checks it again after opening', async () => {
+  const f = fixture();
+  let focused;
+  const actions = menu(f, () => focused);
+  await actions.off();
+  focused = f.win;
+  const opening = actions.check();
+  focused = undefined;
+  await opening;
+  assert.deepEqual([f.calls, actions.notices], [[], []]);
+});
+
+test('a menu Off supersedes a pending biometric decision across clicks and windows', async () => {
+  for (const switchWindow of [false, true]) {
+    const f = fixture();
+    const other = fixture();
+    let current = f, finish;
+    const notices = [];
+    const [, { submenu: [check, off] }] = enrollmentMenu({
+      focused: () => current.win, open: () => current.open(),
+      dialog: { showMessageBox: async (_parent, options) => notices.push(options.message) },
+    });
+    f.touch = () => new Promise(resolve => { finish = resolve; });
+    const checking = check.click();
+    await flush();
+    assert.ok(finish);
+    if (switchWindow) current = other;
+    await check.click();
+    await off.click();
+    finish();
+    await checking;
+    assert.deepEqual([...f.mutations(), ...other.mutations()].map(r => r.op), ['alfred_off']);
+    assert.equal(notices.length, 1);
+    assert.match(notices[0], /Sharing is off here/);
+  }
+});
+
+test('a menu failure never displays raw broker errors or reports successful removal', async () => {
+  const f = fixture();
+  f.native.issue = async () => { throw new Error('private diagnostic'); };
+  const actions = menu(f);
+  await actions.off();
+  assert.match(actions.notices[0], /^Could not confirm/);
+  assert.doesNotMatch(actions.notices[0], /private diagnostic/);
+});
 
 test('only the packaged main process can open the live adapter', async () => {
   await assert.rejects(createAlfredEnrollment({}, '/synthetic'), /installed/);

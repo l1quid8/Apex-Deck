@@ -37,6 +37,7 @@ import { beginPdfExport, pdfPageSize, pdfRequestAllowed } from './pdfExport.mjs'
 import * as devTest from './dev-test/profile.mjs';
 import { createDeckViewer } from './deckViewer.mjs';
 import { assertTrustedStartup, attestFrame, needsAttestation, printGrantMutations, protectWindowsProcess, requestUpdate } from './provenance.mjs';
+import { createAlfredEnrollment, enrollmentMenu } from './alfredEnrollment.mjs';
 import { printGrantConfirmation } from './printGrantConfirmation.mjs';
 import { createLinuxSaves } from './linuxSaves.mjs';
 import { Updater, WINDOWS_FEED_URL, disabledReason, fetchDownload, fetchManifest, packageVerifier, teamFrom, windowsInstaller, windowsLauncher, windowsSigner, windowsVerifier } from './updater.mjs';
@@ -1104,6 +1105,16 @@ ipcMain.on('browser:bounds', (event, pane, bounds) => {
 /** The Deck window in front, or any. */
 const frontWindow = () => windows.get(BrowserWindow.getFocusedWindow()?.id) ?? [...windows.values()].at(-1) ?? null;
 
+// Keep a single owner across menu rebuilds and windows. Never route these
+// local decisions through a renderer, remote server or a fallback window.
+const localAlfred = app.isPackaged && !smoke && !devUrl && !plan.protectedSubmissionError
+  && (process.platform === 'linux' ? plan.scope?.role === 'app' : !dataDir && plan.kind === 'run')
+  ? enrollmentMenu({
+    focused: () => windows.get(BrowserWindow.getFocusedWindow()?.id)?.win,
+    open: async win => createAlfredEnrollment(win, plan.scope?.role === 'app' ? plan.dataDir : await dataFolder(bin, dataDir)),
+    dialog,
+  }) : [];
+
 function menu() {
   const toWindow = (action) => () => frontWindow()?.win.webContents.send('menu', action);
   const checkForUpdates = () => {
@@ -1158,7 +1169,7 @@ function menu() {
         { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { type: 'separator' }, { role: 'togglefullscreen' },
       ],
     },
-    { label: 'Servers', submenu: [{ label: 'Manage Servers…', click: toWindow('hosts') }] },
+    { label: 'Servers', submenu: [{ label: 'Manage Servers…', click: toWindow('hosts') }, ...localAlfred] },
     { role: 'windowMenu' },
     ...(process.platform === 'win32' ? [{
       label: 'Help',

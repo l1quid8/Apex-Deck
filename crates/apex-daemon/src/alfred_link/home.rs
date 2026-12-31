@@ -27,6 +27,11 @@ const TTL: u64 = 10 * 60 * 1000;
 const LIMIT: usize = 16 * 1024;
 type Key = [u8; 32];
 
+mod router;
+pub(crate) use router::{route, Router};
+#[cfg(unix)]
+pub mod sessions;
+
 #[cfg(any(unix, test))]
 #[allow(dead_code)] // No production SSH subsystem registers this yet.
 pub(crate) mod ssh;
@@ -336,3 +341,16 @@ fn recover(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, unix))]
+pub(in crate::alfred_link) fn adopt_fixture(
+    devices: &Devices,
+    key: &SecretKey,
+    phone: apex_provenance::alfred_membership::roster::enrollment::Installation<'_>,
+) -> Result<(), String> {
+    let login = Login::checked([5; 32], [5; 32], [6; 32])?;
+    let pending = login.begin(devices, key, phone.roots)?;
+    let decision = pending.challenge().verify_on_phone(&login, phone.roots)?;
+    pending.finish(apex_provenance::sign(phone.signer, &decision)?)?;
+    Ok(())
+}

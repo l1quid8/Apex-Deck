@@ -1,4 +1,4 @@
-//! Gated, local session owner. No listener or renderer command. The native
+//! Gated service. No renderer command. The native
 //! owner supplies a fresh snapshot of its connections on reconnect, local
 //! policy changes or a queue wake. A wake conveys no authority or payload.
 use super::*;
@@ -11,6 +11,28 @@ use tokio::sync::{watch, Notify};
 /// Distinct from explicit migration. A background wake must never start a
 /// handoff, send a sealed copy or install one, even after a restore.
 pub const ALPN: &[u8] = b"apex-deck/alfred-queue/1";
+
+/// A durable outbox change can wake the existing home connection. The empty
+/// unidirectional stream conveys no content or authority. On failure the
+/// source retains its signed note and the next connection drains it.
+pub async fn wake_home(connection: &Connection, home: [u8; 32]) -> Result<(), String> {
+    if connection.alpn() != ALPN || connection.remote_id().as_bytes() != &home {
+        return Err("Expected the pinned Alfred queue".into());
+    }
+    timeout(WAIT, async {
+        let mut signal = connection
+            .open_uni()
+            .await
+            .map_err(|_| "Alfred queue closed")?;
+        signal.finish().map_err(|_| "Alfred wake failed")?;
+        match signal.stopped().await {
+            Ok(None) => Ok(()),
+            _ => Err("Alfred wake interrupted".into()),
+        }
+    })
+    .await
+    .map_err(|_| "Alfred wake timed out")?
+}
 
 impl<F: FnMut(&mut Journal) -> Result<(), String>> Transfer<'_, F> {
     /// Wait without a deadline while idle. Bound every proof and exchange.
@@ -161,7 +183,8 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
         sessions: watch::Receiver<Vec<Connection>>,
         report: impl Fn(Event),
     ) -> Result<(), String> {
-        self.run_with(sessions, ReplyProvider::Direct, report).await
+        self.run_with(sessions, ReplyProvider::Direct, report, |_| true)
+            .await
     }
 
     #[cfg(test)]
@@ -171,15 +194,16 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
         tools: &apex_host::personal_worker::WorkerTools,
         report: impl Fn(Event),
     ) -> Result<(), String> {
-        self.run_with(sessions, ReplyProvider::fixture(tools), report)
+        self.run_with(sessions, ReplyProvider::fixture(tools), report, |_| true)
             .await
     }
 
-    async fn run_with(
+    pub(in crate::alfred_link) async fn run_with(
         &mut self,
         mut sessions: watch::Receiver<Vec<Connection>>,
         provider: ReplyProvider,
         report: impl Fn(Event),
+        live: impl Fn(&[Connection]) -> bool,
     ) -> Result<(), String> {
         let owner = &self.owner;
         let id = self.id;
@@ -212,6 +236,7 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
                         }
                     };
                     if !sessions.has_changed().unwrap_or(true) {
+                        let admit = admit && live(&links);
                         received.send_replace(Some(Ready {
                             links,
                             admit,
@@ -268,7 +293,7 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
                                 settled
                                     .borrow()
                                     .as_ref()
-                                    .is_some_and(|r| r.admit && r.current())
+                                    .is_some_and(|r| r.admit && r.current() && live(&r.links))
                             };
                             match owner.advance(id, &provider, synchronized).await {
                                 Ok(ReplyStep::Published(_)) => report(Event::Answered),

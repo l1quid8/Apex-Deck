@@ -135,6 +135,17 @@ fn join_computer(
     mobile: &mut Journal,
     earlier: Option<(Installation<'_>, &mut Journal)>,
 ) -> ([u8; 16], Journal) {
+    join_at(service, phone, server, mobile, earlier, "/home")
+}
+
+fn join_at(
+    service: Installation<'_>,
+    phone: Installation<'_>,
+    server: &mut Journal,
+    mobile: &mut Journal,
+    earlier: Option<(Installation<'_>, &mut Journal)>,
+    home_folder: &str,
+) -> ([u8; 16], Journal) {
     let mut computer = Journal::new();
     let Site::Computer(device) = service.site else {
         panic!()
@@ -146,7 +157,7 @@ fn join_computer(
         .alfred_replica(1, "/phone", phone.roots, Site::Phone)
         .unwrap();
     let mut home = server
-        .alfred_replica(1, "/home", service.roots, Site::Home)
+        .alfred_replica(1, home_folder, service.roots, Site::Home)
         .unwrap();
     let now = now_ms();
     while let Some(entry) = main.successor(pc.head()).unwrap() {
@@ -573,5 +584,7 @@ async fn loopback_wrong_protocol_oversized_proof_and_missing_link_key_cannot_pau
 mod chat;
 mod coordinator;
 mod drain;
+#[cfg(unix)]
+mod listener;
 mod routing;
 mod signed_status;

@@ -5,19 +5,21 @@ import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import electron from 'electron';
+import { enrollmentMenu } from '../desktop/alfredEnrollment.mjs';
 import { runElectronScenario } from './helpers/electron-test.mjs';
 
 // Exercise the main process's real menu without starting its daemon, windows,
 // updater, or protected-install checks. Electron consumes this template next.
 const source = fs.readFileSync(new URL('../desktop/main.mjs', import.meta.url), 'utf8');
-const menuSource = source.match(/^function menu\(\) \{[\s\S]*?^\}/m)?.[0];
+const menuSource = source.match(/^const localAlfred = [\s\S]*?^function menu\(\) \{[\s\S]*?^\}/m)?.[0];
 assert.ok(menuSource, 'main process defines its application menu');
 
-function fixture(platform, { packaged = true, updaterStarting = false } = {}) {
+function fixture(platform, { packaged = true, updaterStarting = false, plan = { kind: 'run' }, dataDir } = {}) {
   const events = [];
   let focused = 'first';
   const template = vm.runInNewContext(`${menuSource}\nmenu()`, {
     app: { name: 'Apex Deck', isPackaged: packaged },
+    plan, dataDir, enrollmentMenu, smoke: false, devUrl: '', dialog: {},
     process: { platform },
     Menu: { buildFromTemplate: (template) => template },
     viewer: { active: () => false, start: (window) => events.push({ window, share: true }) },
@@ -35,6 +37,18 @@ function fixture(platform, { packaged = true, updaterStarting = false } = {}) {
 
 const topMenu = (template, label) => template.find((item) => item.label === label);
 const command = (menu, label) => menu?.submenu.find((item) => item.label === label);
+
+test('local One Alfred actions are confined to the installed desktop menu', () => {
+  const local = (platform, options) => command(topMenu(fixture(platform, options).template, 'Servers'), 'One Alfred on this computer');
+  for (const platform of ['win32', 'darwin']) {
+    assert.deepEqual(Array.from(local(platform).submenu, item => item.label), ['Check device…', 'Turn off sharing…']);
+    assert.equal(local(platform, { packaged: false }), undefined);
+    assert.equal(local(platform, { plan: { kind: 'notice' } }), undefined);
+    assert.equal(local(platform, { dataDir: '/isolated' }), undefined);
+  }
+  assert.equal(local('linux'), undefined);
+  assert.ok(local('linux', { plan: { scope: { role: 'app' } } }));
+});
 
 test('Share Alfred asks for the focused Deck window on the two supported computers', () => {
   for (const platform of ['darwin', 'win32']) {
@@ -158,6 +172,8 @@ test('Electron builds both platform menus and dispatches their existing pane com
           const events = [];
           const built = vm.runInNewContext(${JSON.stringify(`${menuSource}\nmenu()`)} , {
             app: { name: 'Apex Deck', isPackaged: true },
+            plan: { kind: 'run' }, dataDir: undefined, smoke: false, devUrl: '', dialog: {},
+            enrollmentMenu: ${enrollmentMenu.toString()},
             process: { platform }, Menu,
             viewer: { active: () => false },
             frontWindow: () => ({ win: { webContents: { send: (channel, action) => events.push({ channel, action }) } } }),
@@ -172,6 +188,8 @@ test('Electron builds both platform menus and dispatches their existing pane com
           settings.click();
           help.submenu.items.find(item => item.label === 'Check for Updates…').click();
           built.items.find(item => item.label === 'Servers').submenu.items.find(item => item.label === 'Manage Servers…').click();
+          const local = built.items.find(item => item.label === 'Servers').submenu.items.find(item => item.label === 'One Alfred on this computer');
+          assert.deepEqual(local.submenu.items.map(item => item.label), ['Check device…', 'Turn off sharing…']);
           assert.deepEqual(events, [
             { channel: 'menu', action: 'settings' }, { manual: true },
             { channel: 'menu', action: 'updates' }, { channel: 'menu', action: 'hosts' },

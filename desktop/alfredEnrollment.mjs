@@ -22,6 +22,54 @@ export async function createAlfredEnrollment(win, dataDir) {
 // Electron development builds cannot inject replacements.
 export const testAlfredEnrollment = process.versions.electron ? undefined : open;
 
+const notices = {
+  off: 'One Alfred is off on this computer.',
+  pending: 'A device check is pending. Reopen the check when your phone is connected.',
+  matched: 'This computer matched your phone. The match alone does not enable sharing.',
+  removalPending: 'Sharing is off here. Your main phone still needs to confirm removal.',
+  queued: 'Deck received your decision. The device check still needs to finish.',
+  localOff: 'Sharing is off here. Your main phone may still need to confirm removal.',
+};
+
+/** Native menu actions only. Each click starts by reading the signed state.
+ * Rebuilding the application menu must not create a second pending check. */
+export function enrollmentMenu({ focused, open, dialog }) {
+  let active;
+  async function run(off) {
+    const win = focused();
+    const current = () => win && !win.isDestroyed() && win.isFocused() && focused() === win;
+    if (!current() || (active && (!off || active.off))) return;
+    const previous = active;
+    const task = { win, off };
+    active = task;
+    let message;
+    try {
+      if (previous && previous.win !== win) previous.adapter?.dismissCheck();
+      task.opening = previous?.win === win ? previous.opening : open(win);
+      const adapter = task.adapter = await task.opening;
+      if (active !== task || !current()) return;
+      const result = await (off ? adapter.turnOff() : adapter.check());
+      if (active !== task || result === 'cancelled' || !current()) return;
+      message = notices[result === 'idle' ? await adapter.status() : result];
+    } catch {
+      // An interrupted write can have committed. Do not imply a refusal,
+      // repeat a decision or put broker diagnostics in a dialog.
+      message = off ? 'Could not confirm that sharing is off. Check this computer again.'
+        : 'Could not verify the device check. Open it again from the Servers menu.';
+    } finally {
+      if (active === task) active = undefined;
+      else message = undefined;
+    }
+    if (message && current()) {
+      await dialog.showMessageBox(win, { type: 'info', message, buttons: ['OK'], defaultId: 0, cancelId: 0 });
+    }
+  }
+  return [{ type: 'separator' }, { label: 'One Alfred on this computer', submenu: [
+    { label: 'Check device…', click: () => run(false).catch(() => {}) },
+    { label: 'Turn off sharing…', click: () => run(true).catch(() => {}) },
+  ] }];
+}
+
 const kinds = {
   alfred_state: 'alfred.state.v1',
   alfred_answer: 'alfred.answered.v1',
@@ -235,5 +283,8 @@ async function open(win, dataDir, native) {
     }
   }
 
-  return { check: () => interact(false), turnOff: () => interact(true), status: async () => (await read()).phase };
+  return {
+    check: () => interact(false), turnOff: () => interact(true), status: async () => (await read()).phase,
+    dismissCheck: () => { if (active && !active.off) active.controller.abort(); },
+  };
 }
