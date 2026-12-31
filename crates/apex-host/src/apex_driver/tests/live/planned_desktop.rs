@@ -4,14 +4,18 @@ use super::*;
 use serde_json::Value;
 
 /// (app, bundle, pid, window, title, element labels). Bound at start: System Settings.
-const WINDOWS: [(&str, &str, u32, u32, &str, &[&str]); 3] = [
+const WINDOWS: [(&str, &str, u32, u32, &str, &[&str]); 5] = [
     ("Finder", "com.apple.finder", 101, 11, "Finder test", &["report old.txt", "report new.txt", "notes.txt"]),
     ("System Settings", "com.apple.systempreferences", 102, 22, "General", &["About", "Storage"]),
     ("Font Book", "com.apple.FontBook", 103, 33, "All Fonts", &["Helvetica", "Menlo"]),
+    ("TextEdit", "com.apple.TextEdit", 104, 44, "report new 2.txt", &["Other document"]),
+    ("TextEdit", "com.apple.TextEdit", 104, 55, "report new.txt", &["Requested document"]),
 ];
 const FINDER: usize = 0;
 const SETTINGS: usize = 1;
 const FONTS: usize = 2;
+const SIBLING: usize = 3;
+const DOCUMENT: usize = 4;
 
 #[derive(Default)]
 struct Mac {
@@ -22,6 +26,8 @@ struct Mac {
     clicked: Vec<(usize, String)>,
     /// Keys pressed, and what had been clicked last by then.
     keys: Vec<(String, String)>,
+    /// TextEdit windows that appear after the Finder open shortcut, sibling first.
+    documents: usize,
     /// The helper says which row is selected: whatever was clicked last, or this one whatever is clicked.
     tells: bool,
     /// The helper sees a click change what was clicked.
@@ -88,7 +94,8 @@ impl Mac {
         if self.escapes_during == Some(method) { (self.escapes_during, self.escaped_at) = (None, Some(std::time::Instant::now())) }
         Some(match method {
             "driver/desktop" => {
-                let windows: Vec<Value> = WINDOWS.iter().enumerate()
+                let count = if self.keys.iter().any(|(key, _)| key == "cmd+down") { self.documents } else { 0 };
+                let windows: Vec<Value> = WINDOWS.iter().take(SIBLING + count).enumerate()
                     .map(|(i, w)| json!({"id":format!("w{}", i + 1),"app":w.0,"bundle_id":w.1,"pid":w.2,"window":w.3,
                         "title":w.4,"minimized":i == FONTS && self.minimized,"bound":i == self.bound}))
                     .collect();
@@ -295,7 +302,9 @@ async fn a_file_is_selected_and_then_opened() {
         assert_eq!(mac.keys, want, "nothing is opened unless it is what is selected: {tells} {proves} {stuck_on:?}");
         if opened {
             assert_eq!(planner.calls.load(Ordering::SeqCst), 2);
-            assert!(planner.seen.lock().unwrap()[1].contains("Opened “report new.txt”"), "{:?}", planner.seen.lock().unwrap());
+            let history = planner.seen.lock().unwrap();
+            assert!(history[1].contains("Asked Finder to open “report new.txt”"), "{history:?}");
+            assert!(!history[1].contains("Opened “report new.txt”"), "{history:?}");
         }
     }
     // Ruled out, or not in Finder: nothing is touched.
@@ -305,6 +314,46 @@ async fn a_file_is_selected_and_then_opened() {
         r.app.goal_over().await;
         assert!(clicked(&mac).is_empty() && mac.lock().unwrap().keys.is_empty(), "{text}");
     }
+}
+
+#[tokio::test]
+async fn document_handoff_follows_only_the_new_report_and_discards_finder_steps() {
+    for (documents, expected) in [(2, DOCUMENT), (1, FINDER)] {
+        let (mut r, mac, planner) = start(|m| { m.tells = true; m.documents = documents }, None, |n, r| match n {
+            0 => vec![switch(r, "Finder")],
+            // This trailing click belongs to the old Finder view and must never run after opening.
+            1 => vec![Verb::OpenItem { target: "e2".into() }, press(3)],
+            _ => vec![done()],
+        }).await;
+        goal(&mut r.app, "In Finder I'd like to see what's in the newer one of the two reports").await;
+        ends_once(&mut r).await;
+        let mac = mac.lock().unwrap();
+        assert_eq!(mac.clicked, [hit(FINDER, "report new.txt")]);
+        assert_eq!(mac.keys, [("cmd+down".into(), "report new.txt".into())]);
+        assert_eq!(mac.bound, expected);
+        let history = planner.seen.lock().unwrap();
+        assert_eq!(history[2].contains("opened in “TextEdit”"), expected == DOCUMENT, "{history:?}");
+    }
+}
+
+#[tokio::test]
+async fn document_handoff_also_applies_to_the_finder_shortcut() {
+    let (mut r, mac, _) = start(|m| {
+        m.bound = FINDER;
+        m.tells = true;
+        m.stuck_on = Some("report new.txt");
+        m.documents = 2;
+    }, None, |n, _| match n {
+        0 => vec![Verb::Wait { predicate: apex_core::computer_live::WaitPredicate::WindowChanged, target: None, seconds: 1 },
+            Verb::PressKey { keys: "cmd+down".into() }, press(3)],
+        _ => vec![done()],
+    }).await;
+    goal(&mut r.app, "Please open the selected report in Finder").await;
+    ends_once(&mut r).await;
+    let mac = mac.lock().unwrap();
+    assert!(mac.clicked.is_empty());
+    assert_eq!(mac.keys.len(), 1);
+    assert_eq!(mac.bound, DOCUMENT);
 }
 
 #[tokio::test]

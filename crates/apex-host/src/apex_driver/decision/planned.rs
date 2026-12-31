@@ -445,24 +445,48 @@ enum Opening {
     Select,
 }
 
-/// How to open `target`, shown in a Finder window: selected with a click, then opened with the key for it. Whatever is
-/// selected is what the key opens, so it goes only while the look says that is this item, or
-/// while it doesn't say and the helper saw the click change this very row (`picked`). A click by itself proves nothing.
-fn opening(obs: &Observation, target: &str, finder: bool, picked: Option<&str>) -> Result<(Opening, String), String> {
+/// Kept only for the second half of a Finder open. The description in Plan::picked
+/// includes other words from the row and is not proof of an item's identity.
+struct FinderClick {
+    name: String,
+    role: String,
+    frame: [i64; 4],
+    verified_window: Option<u32>,
+}
+
+/// A row and its child can both report selection. Two icons can share a name
+/// and a vertical position without being the same selected item.
+fn selected_item(obs: &Observation, item: &Element) -> bool {
+    let name = called(obs, item);
+    let contains = |[x, y, w, h]: [i64; 4], [a, b, c, d]: [i64; 4]| {
+        x <= a && y <= b && x.saturating_add(w) >= a.saturating_add(c) && y.saturating_add(h) >= b.saturating_add(d)
+    };
+    let mut selected = obs.elements.iter().filter(|x| x.selected && !x.sidebar).peekable();
+    !name.is_empty() && selected.peek().is_some() && selected.all(|x| {
+        x.element_ref == item.element_ref || x.role != item.role && called(obs, x) == name
+            && (contains(item.frame, x.frame) || contains(x.frame, item.frame))
+    })
+}
+
+/// A raw Finder open shortcut must have a single visible selection of its own.
+fn selected_file(obs: &Observation) -> Option<(String, [i64; 4])> {
+    let item = obs.elements.iter().filter(|e| e.selected && !e.sidebar)
+        .max_by_key(|e| e.frame[2].saturating_mul(e.frame[3]))?;
+    selected_item(obs, item).then(|| (called(obs, item).to_owned(), item.frame))
+}
+
+fn opening(obs: &Observation, target: &str, finder: bool, window: Option<u32>, clicked: Option<&FinderClick>) -> Result<(Opening, String), String> {
     let e = obs.elements.iter().find(|e| e.element_ref == target).ok_or("That ref isn't in the current list, so nothing was done.")?;
     if !finder { return Err("Only items in a Finder window can be opened this way, so nothing was done. Open it the way this app does.".into()) }
     let name = called(obs, e).to_string();
     if name.is_empty() || e.sidebar { return Err("That isn't an item with a name in this folder, so nothing was done. Click it instead.".into()) }
-    let chosen: Vec<&str> = obs.elements.iter().filter(|x| x.selected && !x.sidebar).map(|x| called(obs, x)).collect();
-    // A row and its cell both say they are selected.
-    let mine = |n: &&str| *n == name;
-    let ready = if chosen.is_empty() { picked.is_some_and(|p| p.starts_with(&name)) } else { chosen.iter().all(mine) };
-    // Two items of one name: only the one on this row counts.
-    let twins = obs.elements.iter().filter(|x| x.selected && !x.sidebar && called(obs, x) == name).any(|x| {
-        let (top, bottom) = (e.frame[1], e.frame[1] + e.frame[3]);
-        x.frame[1] >= bottom || x.frame[1] + x.frame[3] <= top
-    });
-    Ok((if ready && !twins { Opening::Open } else { Opening::Select }, name))
+    let ready = if obs.elements.iter().any(|x| x.selected && !x.sidebar) {
+        selected_item(obs, e)
+    } else {
+        clicked.is_some_and(|c| window.is_some() && c.verified_window == window
+            && c.name == name && c.role == e.role && c.frame == e.frame)
+    };
+    Ok((if ready { Opening::Open } else { Opening::Select }, name))
 }
 
 /// The same act on the same thing, however it was aimed: in the same place, and by name alone. A key or typing at the
@@ -803,7 +827,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
     // The document this task just opened, and the windows there were before it.
     let mut opened: Option<(String, Desk)> = None;
     // The Finder item clicked to open it, until the key for that has gone.
-    let mut selecting: Option<String> = None;
+    let mut selecting: Option<FinderClick> = None;
     // One more look was taken for what that click selected.
     let mut waited = false;
     let mut acted = false;
@@ -830,6 +854,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         // No window to work in yet (all minimized, or the one in front is off limits). The list may still have one.
         let (config, level, vision, profile) = if windowless { model_ready(run, gen)? } else { ready(run, gen, step_no).await? };
         if queue.is_empty() {
+            selecting = None;
             let listed = run.rpc.desktop(vision && show_display).await;
             run.alive(gen)?;
             // A helper that can't list the windows leaves the planner with the one it is bound to.
@@ -915,7 +940,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         }
 
         let live = run.core.lock().unwrap().voice == "live";
-        let (verb, mut seen, tries, extra) = if let Some(next) = queue.pop_front() {
+        let (verb, original, reobserve, tries, extra) = if let Some(next) = queue.pop_front() {
             // Chosen before, on an earlier look. It goes only if its control is still the one it was chosen for.
             if live && next.frame != run.rpc.frame() {
                 queue.clear();
@@ -927,8 +952,10 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
                 run.core.lock().unwrap().plan.note("The window changed, so a planned step was dropped. Nothing was done for it.".into());
                 continue;
             };
-            (verb, None, next.tries, next.extra)
+            (verb, next.seen, false, next.tries, next.extra)
         } else {
+            // A later, unrelated window must not inherit an old request to open a file.
+            opened = None;
             let history = run.core.lock().unwrap().plan.history.clone();
             let rev = run.core.lock().unwrap().intent_revision;
             // Live steering and image decisions must never outlive their scene.
@@ -983,7 +1010,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             if !list[..list.len() - 1].iter().any(|v| returns(v)) {
                 queue.extend(decision.more.iter().map(|p| Next { verb: p.verb.clone(), seen: observation.clone(), frame: frame_before, tries: 0, extra: true }));
             }
-            (decision.proposal.verb, Some(observation.clone()), 0, false)
+            (decision.proposal.verb, observation.clone(), true, 0, false)
         };
         let proposal = Proposal { view, verb, note: None };
         {
@@ -1106,16 +1133,18 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         }
         // The model took seconds. Aim its step at what is there now, and judge that.
         let mut verb = proposal.verb;
+        let shortcut = matches!(&verb, Verb::PressKey { keys } if keys == "cmd+down")
+            && run.core.lock().unwrap().target_bundle.as_deref() == Some("com.apple.finder");
+        let selected_before = if shortcut { selected_file(&original) } else { None };
         // An answer that never made sense for what the model was shown isn't a window that changed.
-        if seen.is_some() {
+        if reobserve {
             if let Err(why) = resolve(verb.clone(), &observation, &said) {
                 queue.clear();
                 refuse(&why, "step_unusable");
                 rejected += 1;
                 continue;
             }
-        }
-        if let Some(old) = seen.take() {
+            let old = original;
             let picture = allow_image && matches!(verb, Verb::ClickAt { .. } | Verb::ScrollAt { .. } | Verb::TypeTextAt { .. });
             let looked = look(run, gen, step_no, picture, level, profile.as_deref()).await?.ok();
             let aimed = looked.filter(|(_, _, _, fresh)| !hands_on(&verb) || same_hands(&old, fresh)).and_then(|(v, f, _, fresh)| {
@@ -1135,25 +1164,37 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         }
         let screen = fingerprint(&observation);
         let wanted = verb.clone();
+        let mut opening_name = None;
+        if shortcut {
+            let selected_now = selected_file(&observation);
+            if selected_now.is_none() || selected_now != selected_before {
+                queue.clear();
+                refuse("I couldn't verify a single unchanged Finder selection. Use open_item on the item you mean.", "not_selected");
+                rejected += 1;
+                continue;
+            }
+            opening_name = selected_now.map(|(name, _)| name);
+        }
         // "Open this" is a click that selects it and then the key that opens what is selected, each judged and looked at
         // by itself. The name decides whether it may be opened at all, before anything is touched.
         let mut opens: Option<(Opening, Element, Vec<String>)> = None;
         if let Verb::OpenItem { target } = &verb {
-            let (finder, picked) = {
+            let (finder, window) = {
                 let core = run.core.lock().unwrap();
-                (core.target_bundle.as_deref() == Some("com.apple.finder"), core.plan.picked.clone().filter(|_| core.plan.picked_seen))
+                (core.target_bundle.as_deref() == Some("com.apple.finder"), core.target_window)
             };
             let blank = !observation.elements.iter().any(|e| e.selected && !e.sidebar);
-            match (opening(&observation, target, finder, picked.as_deref()), super::find_element(&observation, target)) {
+            let clicked = selecting.as_ref();
+            match (opening(&observation, target, finder, window, clicked), super::find_element(&observation, target)) {
                 // Finder can take a moment to show what the click selected.
-                (Ok((Opening::Select, name)), _) if blank && selecting.as_ref() == Some(&name) && !std::mem::replace(&mut waited, true) => {
+                (Ok((Opening::Select, _)), _) if blank && clicked.is_some() && !std::mem::replace(&mut waited, true) => {
                     queue.clear();
                     queue.push_front(Next { verb: wanted, seen: observation, frame: frame_before, tries: 0, extra: false });
                     tokio::time::sleep(LOOK_AGAIN).await;
                     continue;
                 }
                 // One click is enough to select it. A list that keeps something else selected isn't clicked again and again.
-                (Ok((Opening::Select, name)), _) if selecting.as_ref() == Some(&name) => {
+                (Ok((Opening::Select, name)), _) if clicked.is_some() => {
                     (selecting, stuck) = (None, stuck + 1);
                     queue.clear();
                     let why = if blank { "the window doesn't show what is selected" } else { "something else is still selected" };
@@ -1200,10 +1241,13 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             // Selecting it is harmless, and useless when it may not be opened.
             if matches!(how, Opening::Open) || matches!(open.risk, Risk::Never(_)) { (verdict, pressed) = (open, None) }
             if matches!(how, Opening::Open) {
-                step.doing = "Opening it".into();
-                step.done = format!("Opened {}", quoted(&item.label));
-                step.item = item.label.clone();
+                opening_name = Some(item.label.clone());
             }
+        }
+        if let Some(name) = &opening_name {
+            step.doing = "Opening it".into();
+            step.done = format!("Asked Finder to open {}", quoted(name));
+            step.item = name.clone();
         }
         if risk::app_out(&said.rules, &observation.app) { verdict = Verdict::from(Risk::Never("the person said not to use that app")) }
         // A row or group is pressed at its middle, where a control of its own may sit: that one counts too.
@@ -1296,6 +1340,13 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
                 step.ask = format!("Click the control in {}?", quoted(holder));
             }
         }
+        // The planner's desktop can be seconds old. A document already on screen
+        // before this shortcut is not evidence that Finder just opened it.
+        if opening_name.is_some() {
+            let listed = run.rpc.desktop(false).await;
+            run.alive(gen)?;
+            desk = listed.ok().as_ref().and_then(Desk::parse);
+        }
         let scroll = matches!(step.verb, Verb::Scroll { .. });
         let asked = verdict.key.clone().map(|key| Done { key, at: said.rules.len() - 1, id: id.clone(), sure: scene.sure(None), confirms: verdict.confirms });
         {
@@ -1361,13 +1412,18 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         if delivered {
             hands = hands.after(&step);
             // Selected: the same step again now opens it.
-            selecting = opens.as_ref().filter(|(how, ..)| matches!(how, Opening::Select)).map(|(_, item, _)| item.label.clone());
+            selecting = opens.as_ref().filter(|(how, ..)| matches!(how, Opening::Select)).map(|(_, item, _)| FinderClick {
+                name: item.label.clone(), role: item.role.clone(), frame: item.frame,
+                verified_window: window.filter(|_| confirmed && matches!(item.role.as_str(), "AXRow" | "AXCell" | "AXOutlineRow" | "AXImage" | "AXStaticText")),
+            });
             waited = false;
             if selecting.is_some() {
                 queue.push_front(Next { verb: wanted.clone(), seen: observation.clone(), frame: frame_before, tries: 0, extra: false });
             }
-            if let (Some((Opening::Open, ..)), Some(desk)) = (&opens, desk.clone()) {
-                opened = Some((step.item.clone(), Desk { image: None, ..desk }));
+            if let Some(name) = opening_name {
+                // The rest of this answer refers to Finder, not the document.
+                queue.clear();
+                opened = desk.take().map(|desk| (name, desk));
                 show_display = true;
             } else {
                 opened = None;
@@ -1410,6 +1466,35 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_handoff_needs_the_exact_finder_selection() {
+        let row = Element { element_ref: "e1".into(), role: "AXRow".into(), label: "Report".into(),
+            enabled: true, frame: [0, 0, 45, 16], value: None, actions: vec![], sidebar: false, focused: false,
+            selected: false, caret: None, lines: false };
+        let mut obs = Observation { view: 1, scene: 1, app: "Finder".into(), window_title: "Test".into(),
+            image_size: [100, 100], image: None, withheld: None, elements: vec![row.clone()] };
+        let mut click = FinderClick { name: row.label.clone(), role: row.role.clone(), frame: row.frame, verified_window: Some(12) };
+        let opens = |obs: &Observation, click: &FinderClick| matches!(opening(obs, "e1", true, Some(12), Some(click)), Ok((Opening::Open, _)));
+        assert!(opens(&obs, &click));
+        click.name = "Report Final.pdf".into();
+        assert!(!opens(&obs, &click));
+        click.name = row.label.clone();
+        click.verified_window = Some(13);
+        assert!(!opens(&obs, &click));
+        click.verified_window = Some(12);
+        click.frame = [50, 0, 45, 16];
+        assert!(!opens(&obs, &click));
+        click.frame = row.frame;
+        obs.elements.push(Element { element_ref: "e2".into(), frame: [50, 0, 45, 16], selected: true, ..row });
+        assert!(!opens(&obs, &click), "same name and height, different icon");
+        obs.elements[0].selected = true;
+        assert_eq!(selected_file(&obs), None, "two selected items");
+        obs.elements[1].role = "AXCell".into();
+        obs.elements[1].frame = [2, 1, 40, 14];
+        assert!(opens(&obs, &click));
+        assert!(selected_file(&obs).is_some(), "one row and its cell");
+    }
 
     /// Independent review, 2026-12-22: a mail list hands a row's control to another message while it repaints, and one
     /// Play button can be about another title a moment later.
