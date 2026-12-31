@@ -6,13 +6,19 @@ import { verifiedCalls } from './verifiedCalls.mjs';
 // the desktop already supports on a paired machine. Never replay a write.
 const actions = new Set([
   'room_thread_git_action', 'room_fork', 'room_mount', 'room_forget_allowed',
-  'sub_thread_create', 'refresh_tool_servers', 'search_open',
-  'room_add_participant', 'room_update_participant', 'room_set_options',
+  'sub_thread_create', 'refresh_tool_servers',
   'project_triage_review', 'project_triage_feedback', 'project_triage_dispatch_review',
   'project_triage_merge', 'project_triage_ready',
 ]);
-// Sidebar reads must never pop an enrollment dialog.
-const reads = new Set(['project_triage_queue', 'project_triage_diff', 'project_triage_reviewers', 'linked_thread_query']);
+// Linux also accepts these on its terminal surface. Keep existing SSH
+// functionality before enrollment and use Control once connected.
+const terminal = new Set([
+  'room_add_participant', 'room_update_participant', 'room_remove_participant',
+  'room_set_plan', 'room_set_options', 'room_runner_start', 'room_runner_action',
+  'room_decide', 'room_answer',
+]);
+// Sidebar reads and cross-machine search must never pop an enrollment dialog.
+const reads = new Set(['search_open', 'project_triage_queue', 'project_triage_diff', 'project_triage_reviewers', 'linked_thread_query']);
 const enrolling = new Set();
 const needsControl = () => Object.assign(new Error('Use a thread Git action to enable Control on this Mac first.'), { needsControl: true });
 
@@ -114,6 +120,7 @@ export function sshControlLink({ openSsh, handlers, current, ...deps }) {
     }
   }
   async function send({ cmd, args, id }) {
+    let dispatched = false;
     try {
       pinned ??= current();
       guard();
@@ -138,16 +145,21 @@ export function sshControlLink({ openSsh, handlers, current, ...deps }) {
           await opening;
         }
       }
-      const ok = await session.call(cmd, args, undefined, guard);
+      const ok = await session.call(cmd, args, undefined, () => { guard(); dispatched = true; });
       if (!signal.aborted) handlers.onLine(JSON.stringify({ id, ok }));
     } catch (error) {
-      if (!signal.aborted) handlers.onLine(JSON.stringify({ id, err: error.message }));
+      if (signal.aborted) return;
+      let err = error.message;
+      if (error.needsControl && cmd === 'search_open') err = 'Search needs this machine paired. Enable Control from a thread Git action.';
+      if (dispatched && (actions.has(cmd) || terminal.has(cmd)) && !error.refused) err = 'The connection closed before Deck received the result. Check the action on the host before retrying.';
+      handlers.onLine(JSON.stringify({ id, err }));
     }
   }
   return {
     send(line) {
       const frame = JSON.parse(line);
-      if (actions.has(frame.cmd) || reads.has(frame.cmd) || frame.cmd === 'search' || frame.cmd === 'search_cancel') void send(frame);
+      if (actions.has(frame.cmd) || reads.has(frame.cmd) || frame.cmd === 'search' || frame.cmd === 'search_cancel'
+          || (session?.connected && terminal.has(frame.cmd))) void send(frame);
       else ssh.send(line);
     },
     close() { controller.abort(); ssh.close(); },

@@ -84,6 +84,7 @@ for (const late of [false, true]) test('either code order grants once and sends 
 test('background reads do not enroll, a later click can, and existing grants need no prompt', async () => {
   const f = fixture();
   assert.match((await f.send('project_triage_queue', 3)).err, /enable Control/);
+  assert.match((await f.send('search_open', 4)).err, /Search needs this machine paired/);
   assert.equal(f.prompts, 0);
   assert.equal((await f.send()).ok, 'accepted');
   const existing = fixture({ answers: { devices_list: { devices: [{ endpointId: device }] } } });
@@ -116,7 +117,7 @@ for (const [label, options] of Object.entries({
 
 test('losing a reply never retries on either transport', async () => {
   const f = fixture({ disconnect: true });
-  assert.ok((await f.send()).err);
+  assert.match((await f.send()).err, /before retrying/);
   assert.equal(f.writes.length, 1);
   assert.deepEqual(f.ordinary, []);
 });
@@ -126,4 +127,37 @@ test('closing the original connection during consent cannot approve or publish a
   assert.equal(await f.send(), undefined);
   assert.ok(!f.commands.includes('pair_start'));
   assert.deepEqual(f.writes, []);
+});
+
+test('search alone cannot enroll and uses the paired session for the entire search lane', async () => {
+  const f = fixture();
+  assert.match((await f.send('search_open', 1)).err, /needs this machine paired/);
+  assert.equal(f.prompts, 0);
+  assert.ok(!f.commands.includes('pair_start'));
+  await f.send();
+  for (const [i, cmd] of ['search_open', 'search', 'search_cancel'].entries()) {
+    assert.equal((await f.send(cmd, i + 2)).ok, 'accepted');
+  }
+  assert.deepEqual(f.writes.map(w => w.cmd), [git, 'search_open', 'search', 'search_cancel']);
+});
+
+test('a concurrent action cannot share an enrollment confirmation', async () => {
+  const f = fixture({ late: true });
+  const first = f.send();
+  const second = f.send(git, 43);
+  assert.match((await second).err, /in progress/);
+  assert.equal((await first).ok, 'accepted');
+  assert.equal(f.writes.length, 1);
+});
+
+test('terminal controls keep working before enrollment and use the verified session after it', async () => {
+  const f = fixture();
+  await f.send('room_set_plan', 1);
+  assert.equal(f.ordinary[0].cmd, 'room_set_plan');
+  assert.equal(f.prompts, 0);
+  await f.send();
+  const commands = ['room_set_plan', 'room_runner_start', 'room_runner_action', 'room_remove_participant'];
+  for (const [i, cmd] of commands.entries()) await f.send(cmd, i + 2);
+  assert.deepEqual(f.writes.map(w => w.cmd), [git, ...commands]);
+  assert.equal(f.ordinary.length, 1);
 });
