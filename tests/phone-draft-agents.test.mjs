@@ -111,7 +111,7 @@ test('a new Work thread can choose its agents and its worktree before its first 
     window.renderList = (listing, error = '') => list.render(React.createElement(WorktreeSheet, {
       backend:{async worktreeAdd(root, request){
         window.added = [root, request];
-        if (window.refuse) throw Error('Branch already exists');
+        if (window.refuse) throw Error('Could not fetch before creating');
         return {path:'/trees/actual',branch:request.branch};
       }},
       state:{listing, error, mounted:'', async load(){window.reads++}, mountedTo(){}}, choices:listing?.items ?? [],
@@ -182,7 +182,7 @@ test('a new Work thread can choose its agents and its worktree before its first 
         await paint();
         const submit=async()=>{await run('document.querySelector("#list button[type=submit]").click()');await paint();};
         await submit();
-        assert.match(await run('document.querySelector("#list [role=alert]").textContent'),/Branch already exists/);
+        assert.match(await run('document.querySelector("#list [role=alert]").textContent'),/fetch from the remote/);
         assert.equal(await run('window.picked'),undefined);
         await run('window.refuse=false'); await submit();
         assert.deepEqual(await run('window.added'),['/p',{branch:'feat/new',newBranch:true,base:'main',folder:null}]);
