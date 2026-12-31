@@ -704,7 +704,7 @@ async fn a_restricted_removal_suppresses_retries_without_transferring_ownership(
             })
             .unwrap();
         source.personal_memory_forget(&s, &id).unwrap();
-        let exchange = |source: &Host, c: &mut Channel<'_>| {
+        let removal = |source: &Host, c: &mut Channel<'_>| {
             let next = path
                 .prepare_next(source, false, c, from_source)
                 .unwrap()
@@ -714,9 +714,32 @@ async fn a_restricted_removal_suppresses_retries_without_transferring_ownership(
                 .unwrap()
                 .contains("obsolete words"));
             let ack = path.receive(&home, &bytes, c, from_home).unwrap();
-            next.confirm(&path, source, &ack, c).unwrap();
+            (next, ack)
         };
-        exchange(&source, &mut c);
+        // The home has processed the removal, but the receipt is delayed
+        // across a privacy change. Neither COMMIT nor RETIRED may proceed.
+        let (early, early_ack) = removal(&source, &mut c);
+        source
+            .change_assistant(&s, |a| {
+                a.privacy.local_only = false;
+                Ok(())
+            })
+            .unwrap();
+        assert!(early.confirm(&path, &source, &early_ack, &mut c).is_err());
+        assert!(matches!(
+            state(&source.personal_get(&s).unwrap()).unwrap(),
+            Some(State::Sealed(_))
+        ));
+        source
+            .change_assistant(&s, |a| {
+                a.privacy.local_only = true;
+                Ok(())
+            })
+            .unwrap();
+        let mut other = Channel::fixture([10; 32], |_, _, _| Ok(()));
+        let (late, late_ack) = removal(&source, &mut other);
+        let (next, ack) = removal(&source, &mut c);
+        next.confirm(&path, &source, &ack, &mut c).unwrap();
         drop(source);
         let source = reopen(&sdir);
         let mut c = Channel::fixture([9; 32], |_, _, _| Ok(()));
@@ -729,9 +752,11 @@ async fn a_restricted_removal_suppresses_retries_without_transferring_ownership(
                 Ok(())
             })
             .unwrap();
+        assert!(late.confirm(&path, &source, &late_ack, &mut other).is_err());
         assert!(joined_route(&source.personal_get(&s).unwrap()).is_err());
         assert!(path.begin(&source, &mut c).is_err());
-        exchange(&source, &mut c);
+        let (fresh, ack) = removal(&source, &mut c);
+        fresh.confirm(&path, &source, &ack, &mut c).unwrap();
         let current = source.personal_get(&s).unwrap();
         assert!(quiet(&current));
         if committed {

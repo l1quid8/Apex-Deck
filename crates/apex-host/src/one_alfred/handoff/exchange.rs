@@ -184,7 +184,12 @@ impl Prepared {
         if expected != proof {
             return Err("Receipt does not match the pending Alfred transfer".into());
         }
-        path.confirm_verified(source, proof, channel)
+        path.confirm_verified(
+            source,
+            proof,
+            channel,
+            self.withdrawal_only.then_some(self.revision),
+        )
     }
 
     pub fn with_current<T>(
@@ -335,14 +340,15 @@ impl Handoff {
             Ok(check)
         };
         channel.authorize(Side::Source, &self.pins)?;
-        let check = current(&source.personal_get(&self.pins.source_id)?)?;
+        let observed = source.personal_get(&self.pins.source_id)?;
+        let check = current(&observed)?;
         let doc = self.check_document(CHECK, channel.binding, &check);
         let proof = sign(&doc)?;
         if verify(&self.pins.source, &proof)? != doc {
             return Err("Wrong Alfred recovery signature".into());
         }
         source.change_assistant(&self.pins.source_id, |a| {
-            if current(a)? != check {
+            if a.revision != observed.revision || current(a)? != check {
                 return Err("Alfred memory changed during recovery".into());
             }
             channel.authorize(Side::Source, &self.pins)?;
@@ -578,7 +584,7 @@ impl Handoff {
         channel: &mut Channel<'_>,
     ) -> Result<(), String> {
         let proof = verify(&self.pins.home, &decode::<Signed>(bytes, MAX_PROOF)?)?;
-        self.confirm_verified(source, proof, channel)
+        self.confirm_verified(source, proof, channel, None)
     }
 
     fn confirm_verified(
@@ -586,6 +592,7 @@ impl Handoff {
         source: &Host,
         proof: Value,
         channel: &mut Channel<'_>,
+        withdrawal_revision: Option<u64>,
     ) -> Result<(), String> {
         channel.authorize(Side::Source, &self.pins)?;
         source.change_assistant(&self.pins.source_id, |a| {
@@ -605,6 +612,12 @@ impl Handoff {
             };
             if manifest.route != self.pins {
                 return Err("Changed Alfred handoff".into());
+            }
+            // Removing a fact while local-only cannot also grant ownership
+            // if sharing is restored before the receipt arrives. Hold this
+            // check and the state transition under the same source lock.
+            if sealed && withdrawal_revision.is_some_and(|r| r != a.revision) {
+                return Err("Recheck Alfred sharing before changing ownership".into());
             }
             let binding = channel.binding;
             let matches = |cursor| proof == self.document(COMMIT, binding, manifest.digest, cursor);
