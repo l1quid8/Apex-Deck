@@ -304,16 +304,21 @@
   line-height: 1;
 }
 
+/* The worker reply owns its status, but only the input belongs at the bottom. */
 .ph-question-route {
+  order: -1;
+  flex: none;
+  overflow-wrap: anywhere;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 10px 16px;
+  padding: max(10px, env(safe-area-inset-top)) 16px 10px;
   background: var(--panel);
   color: var(--muted);
   font-size: 13px;
 }
+.ph-question-route button { flex: none; }
 
 /* Landscape: keep every part of Alfred's chat clear of the Dynamic Island and
    rounded corners. The insets sit on the outer wrapper once, so anything added

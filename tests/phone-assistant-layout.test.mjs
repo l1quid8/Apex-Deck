@@ -382,6 +382,7 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         assert.ok(Math.abs(continued.top-expanded.top)<1,'another keystroke preserves the scroll offset');
         assert.ok([reading,resumed].every(state=>Math.abs(state.top-360)<2),'reading position survives a capability change');
 
+        await resize(740,320);
         const saving=await run(async()=>{
           const f=window.fixture, saved=f.personal.assistant, writes=[];
           const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
@@ -417,13 +418,24 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
           const status={writes,above,notice:!!notice,undo:!!notice?.querySelector('.al-toast-undo'),
             saved:f.personal.assistant.profile.access,shown:access.textContent,
             separated:access.getBoundingClientRect().left-model.getBoundingClientRect().right>=8};
+          // A short sheet must keep Undo reachable after scrolling down to Access.
+          document.querySelector(".al-pill").click();
+          await frame();
+          const body=document.querySelector(".al-sheet .al-quick");
+          body.scrollTop=body.scrollHeight;
+          pick('Ask first');
+          await frame();
+          const undo=document.querySelector(".al-sheet .al-toast-undo");
+          const rect=undo?.getBoundingClientRect();
+          status.reachable=!!rect && body.scrollTop>0 && rect.bottom<=body.getBoundingClientRect().top &&
+            document.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2)===undo;
           Object.assign(f.personal,{assistant:saved,home:undefined,configureWorkspace:undefined});
           f.online=false;
           f.flushSync(f.render);
           await frame();
           return status;
         });
-        assert.deepEqual(saving,{writes:['read'],above:true,notice:true,undo:false,saved:'read',shown:'Read only',separated:true},'an interrupted setting prompts a check and never replays the queued change');
+        assert.deepEqual(saving,{writes:['read','ask'],reachable:true,above:true,notice:true,undo:false,saved:'read',shown:'Read only',separated:true},'an interrupted setting prompts a check and never replays the queued change');
 
         // Landscape Alfred + menu stays inside the viewport, clear of the header, and does not raise the keyboard on tap.
         await resize(874,402);
