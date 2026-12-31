@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ROWS_PER_GROUP, SEARCH_NEEDS_PAIRING, SEARCH_REFUSED, createSearch, emptyView, groupOrder, loadRecents, machineLine,
-  parseQuery, pushRecent, queryMatches, reduceSearch, resolveMessage, saveRecents, shownRows, showMoreLabel,
+  parseQuery, pushRecent, queryMatches, reduceSearch, resolveMessage, saveRecents, searchSpeaker, shownRows, showMoreLabel,
 } from '../src/globalSearch.ts';
 
 const machines = [{ id: 'local', name: 'MacBook Pro', offline: false }, { id: 'vps', name: 'Hetzner', offline: false }];
@@ -246,6 +246,20 @@ test('a search hit can still land on a departed or unknown speaker', () => {
   assert.deepEqual(resolveMessage(messages, target, new Map([['null', 'Nova']])), { seq: 0 });
   assert.deepEqual(resolveMessage(messages, target, new Map()), { changed: true });
   assert.deepEqual(resolveMessage(messages, { ...target, speaker: 'Former agent' }, new Map()), { seq: 0 });
+});
+
+test('an old host can identify a departed agent by id without displaying it in a search row', () => {
+  const original = 'agent-00000000-0000-4000-8000-000000000001';
+  for (const id of [original, original + '-copy2-123abc', 'forge-copy2-123abc']) {
+    const messages = [bot(3, 'ok', { speaker: { kind: 'bot', id }, clientMessageId: 'm' })];
+    const target = { clientMessageId: 'm', speaker: id };
+    const names = new Map([[id, 'Nova']]);
+    assert.equal(searchSpeaker(target.speaker), 'Former agent');
+    assert.deepEqual(resolveMessage(messages, target, names), { seq: 3 });
+    assert.deepEqual(resolveMessage(messages, { ...target, speaker: 'other' }, names), { changed: true });
+    assert.deepEqual(resolveMessage([said(3, 'ok', { clientMessageId: 'm' })], target, names), { changed: true });
+  }
+  assert.equal(searchSpeaker('Agent-Smith'), 'Agent-Smith');
 });
 
 test('duplicate_phrase_lands_on_the_clicked_one', () => {

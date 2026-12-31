@@ -1,4 +1,4 @@
-import { speakerLabel } from "./copyNames.ts";
+import { isCopyId, speakerLabel } from "./copyNames.ts";
 
 // Search Deck: one question asked of every machine, merged as each answers.
 //
@@ -355,12 +355,19 @@ export function queryMatches(query: Query | null, text: string): boolean {
 
 interface Said { seq: number; text: string; speaker: { kind: string; id?: string }; clientMessageId?: string | null; originSeq?: number | null }
 
+/** Older hosts and saved recent hits may supply an opaque id in place of a
+ * name. Keep the target intact for navigation, but hide the id in the row. */
+export function searchSpeaker(speaker: string): string {
+  return isCopyId(speaker) || /^agent-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(speaker)
+    ? "Former agent" : speaker;
+}
+
 /** Transcript positions can be reused after deletion. Only saved identities can verify a hit. */
 export function resolveMessage(messages: Said[], target: MessageTarget, names?: ReadonlyMap<string, string>): { seq: number } | { changed: true } {
   const fits = (m: Said) => {
     if (m.speaker.kind === "human" || target.speaker === "You") return m.speaker.kind === "human" && target.speaker === "You";
     if (!names || m.speaker.id == null) return true;
-    return speakerLabel(m.speaker.id, names.get(m.speaker.id)) === target.speaker;
+    return m.speaker.id === target.speaker || speakerLabel(m.speaker.id, names.get(m.speaker.id)) === target.speaker;
   };
   const one = (same: Said[]): { seq: number } | { changed: true } => (same.length === 1 ? { seq: same[0].seq } : { changed: true });
   if (target.clientMessageId) return one(messages.filter((m) => m.clientMessageId === target.clientMessageId && (target.originSeq == null || m.originSeq === target.originSeq) && fits(m)));
