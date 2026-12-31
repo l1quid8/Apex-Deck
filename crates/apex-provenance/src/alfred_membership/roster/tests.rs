@@ -604,6 +604,7 @@ fn removing_the_home_or_phone_stops_every_link_after_replay() {
         for node in [&mut home, &mut mac] {
             node.catch_up(&mut phone);
             node.restart();
+            assert!(node.open().suspension_peers().is_empty());
             assert_eq!(node.open().current_until(NOW).unwrap(), None);
             assert!(node.open().pins_for(pc.device()).is_err());
         }
@@ -706,6 +707,40 @@ fn signed_messages_follow_an_unbroken_agreement_across_unrelated_changes_only() 
     home.open()
         .check_message_origin(fresh, latest, true, NOW)
         .unwrap();
+}
+
+#[test]
+fn home_suspension_peers_follow_verified_membership_without_granting_work() {
+    let (mut phone, mut home, mut pc, mut other) = setup();
+    assert!(home.open().suspension_peers().is_empty());
+    pc.enroll(&mut phone);
+    home.catch_up(&mut phone);
+    let peer = pc.device().endpoint;
+    assert_eq!(home.open().suspension_peers(), BTreeSet::from([peer]));
+    assert!(home.open().work_routes(NOW).is_err());
+    assert!(phone.open().suspension_peers().is_empty());
+    assert!(pc.open().suspension_peers().is_empty());
+
+    let target = home.open().target(pc.device().service).unwrap();
+    pc.open().off().unwrap();
+    let notice = pc.remove(target).unwrap();
+    home.open().observe(wire(&notice)).unwrap();
+    other.catch_up(&mut phone);
+    other.enroll(&mut phone);
+    home.catch_up(&mut phone);
+    home.restart();
+    assert_eq!(
+        home.open().suspension_peers(),
+        BTreeSet::from([peer, other.device().endpoint])
+    );
+    assert_eq!(home.open().removals().len(), 1);
+    phone.leave(notice);
+    home.catch_up(&mut phone);
+    assert_eq!(
+        home.open().suspension_peers(),
+        BTreeSet::from([other.device().endpoint])
+    );
+    assert!(home.open().work_routes(NOW).is_err());
 }
 
 #[test]

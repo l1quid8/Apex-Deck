@@ -53,6 +53,17 @@ impl Journal {
 }
 
 impl Replica<'_> {
+    /// Transport filter for signed suspensions only. A computer can turn
+    /// sharing off without a live renewal and retry until the phone commits
+    /// its removal. These endpoints grant no read, work or renewal rights.
+    pub fn suspension_peers(&self) -> BTreeSet<Key> {
+        let view = self.view();
+        if self.site != Site::Home || view.stopped || self.state.conflict.is_some() {
+            return BTreeSet::new();
+        }
+        view.members.values().map(|m| m.device.endpoint).collect()
+    }
+
     /// Call under Store::with_replica before advertising even the list
     /// protocol. The old renewal stays retired across a backwards clock.
     pub fn begin_home_recovery(&mut self, now: u64) -> Result<(), String> {

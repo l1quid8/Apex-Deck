@@ -34,6 +34,8 @@ use tokio::{sync::mpsc, time::timeout};
 enum Case {
     Answer,
     Remove,
+    OffDuringRecovery,
+    OffInFlight,
     Replace,
     LostQueue,
     Shutdown,
@@ -47,6 +49,16 @@ async fn signed_send_after_recovery_saves_the_reservation_before_the_single_char
 #[tokio::test]
 async fn restart_waits_for_post_boot_renewal_and_preserves_off_across_reopen() {
     run(Case::Remove).await;
+}
+
+#[tokio::test]
+async fn recovery_persists_computer_off_before_a_previously_signed_renewal() {
+    run(Case::OffDuringRecovery).await;
+}
+
+#[tokio::test]
+async fn recovery_waits_for_a_computer_notice_already_in_flight_at_renewal() {
+    run(Case::OffInFlight).await;
 }
 
 #[tokio::test]
@@ -366,7 +378,17 @@ async fn trial(case: Case) -> Result<(), String> {
         };
         let closed = || async {
             assert!(pc.connect(addr.clone(), service::ALPN).await.is_err());
+            assert!(pc.connect(addr.clone(), status::ALPN).await.is_err());
             assert!(phone.connect(addr.clone(), reads::ALPN).await.is_err());
+        };
+        let off = || {
+            local
+                .try_lock()
+                .unwrap()
+                .with_replica(1, "/pc", roots, author.site, |r| {
+                    r.off()?;
+                    r.removal_request(Target::Computer(agreement), &service_key)
+                })
         };
         closed().await;
         assert!(notify_home(
@@ -393,6 +415,63 @@ async fn trial(case: Case) -> Result<(), String> {
         );
         closed().await;
         let fresh = renewal(&phone_list, now_ms())?;
+        if matches!(case, Case::OffDuringRecovery | Case::OffInFlight) {
+            let renew = || Frame::Renew(fresh.clone());
+            assert!(notify_home(connect(&pc).await, roots.home, renew())
+                .await
+                .is_err());
+            let notice = off()?;
+            let suspend = || Frame::Suspend(Box::new(notice.clone()));
+            let stranger = endpoint().await;
+            assert!(notify_home(connect(&stranger).await, roots.home, suspend())
+                .await
+                .is_err());
+            let mut invalid = json!(notice);
+            invalid["proof"]["signature"] = json!("invalid");
+            let forged = Frame::Suspend(Box::new(serde_json::from_value(invalid).unwrap()));
+            assert!(notify_home(connect(&pc).await, roots.home, forged)
+                .await
+                .is_err());
+            if case == Case::OffInFlight {
+                // A busy response proves one computer stream was admitted.
+                // Hold its bytes until the phone's renewal is acknowledged.
+                let a = connect(&pc).await;
+                let b = connect(&pc).await;
+                let (busy, held) = tokio::select! {
+                    reason = a.closed() => (reason, b),
+                    reason = b.closed() => (reason, a),
+                };
+                assert!(
+                    matches!(busy, iroh::endpoint::ConnectionError::ApplicationClosed(c)
+                    if c.reason.as_ref() == b"busy")
+                );
+                notify_home(connect(&phone).await, roots.home, renew()).await?;
+                closed().await;
+                notify_home(held, roots.home, suspend()).await?;
+            } else {
+                let saved = notify_home(connect(&pc).await, roots.home, suspend()).await;
+                let renewed = notify_home(connect(&phone).await, roots.home, renew()).await;
+                assert!(
+                    renewed.is_err(),
+                    "pre-Off renewal accepted after Off delivery {saved:?}"
+                );
+                saved?;
+            }
+            // A lost acknowledgement can cause a duplicate delivery.
+            notify_home(connect(&pc).await, roots.home, suspend()).await?;
+            assert!(notify_home(connect(&phone).await, roots.home, renew())
+                .await
+                .is_err());
+            closed().await;
+            assert!(events.try_recv().is_err());
+            let (_, mut journal) = Snapshot::open(&home)?;
+            let mut restored = journal.alfred_replica(uid, folder, roots, Site::Home)?;
+            assert_eq!(json!(restored.removals()), json!([notice]));
+            assert!(restored.renew(fresh, now_ms()).is_err());
+            assert!(restored.current_until(now_ms())?.is_none());
+            drop(control);
+            return Ok(());
+        }
         notify_home(connect(&phone).await, roots.home, Frame::Renew(fresh)).await?;
         if case == Case::LostQueue {
             closed().await;
@@ -425,14 +504,7 @@ async fn trial(case: Case) -> Result<(), String> {
         let reader = phone.connect(addr.clone(), reads::ALPN).await.unwrap();
         match case {
             Case::Remove => {
-                let notice =
-                    local
-                        .try_lock()
-                        .unwrap()
-                        .with_replica(1, "/pc", roots, author.site, |r| {
-                            r.off()?;
-                            r.removal_request(Target::Computer(agreement), &service_key)
-                        })?;
+                let notice = off()?;
                 notify_home(
                     connect(&pc).await,
                     roots.home,
@@ -441,13 +513,27 @@ async fn trial(case: Case) -> Result<(), String> {
                 .await?;
                 tokio::join!(worker.closed(), reader.closed());
                 closed().await;
-                let commit = phone_list.accept_removal(notice, &mobile, now_ms())?;
+                let commit = phone_list.accept_removal(notice.clone(), &mobile, now_ms())?;
+                assert!(notify_home(
+                    connect(&pc).await,
+                    roots.home,
+                    Frame::Update(Box::new(commit.clone())),
+                )
+                .await
+                .is_err());
                 notify_home(
                     connect(&phone).await,
                     roots.home,
                     Frame::Update(Box::new(commit)),
                 )
                 .await?;
+                assert!(notify_home(
+                    connect(&pc).await,
+                    roots.home,
+                    Frame::Suspend(Box::new(notice)),
+                )
+                .await
+                .is_err());
                 closed().await;
             }
             Case::Replace => {
@@ -457,7 +543,9 @@ async fn trial(case: Case) -> Result<(), String> {
                 tokio::join!(worker.closed(), reader.closed());
             }
             Case::Shutdown => (),
-            Case::Answer | Case::LostQueue => unreachable!(),
+            Case::Answer | Case::LostQueue | Case::OffDuringRecovery | Case::OffInFlight => {
+                unreachable!()
+            }
         }
         drop(control);
         tokio::join!(worker.closed(), reader.closed());
