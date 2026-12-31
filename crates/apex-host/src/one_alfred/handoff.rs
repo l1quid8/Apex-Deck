@@ -647,7 +647,15 @@ pub fn page(
             quotes.push((*at, id, row));
         }
     }
-    quotes.sort_by_key(|(at, id, _)| (*at, *id));
+    // Preserve the source sequence on timestamp ties. Keep the stable ID
+    // intact and order pe-9 before pe-10, including across page boundaries.
+    quotes.sort_by_key(|&(at, id, _)| {
+        let (origin, sequence) = id
+            .rsplit_once('-')
+            .and_then(|(prefix, suffix)| suffix.parse::<u64>().ok().map(|n| (prefix, n)))
+            .unwrap_or((id.as_str(), 0));
+        (at, origin, sequence, id)
+    });
     let mut memories = memories.into_values().collect::<Vec<_>>();
     memories.sort_by_key(|(at, id, _)| (std::cmp::Reverse(*at), *id));
     let quotes = quotes

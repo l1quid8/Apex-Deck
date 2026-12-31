@@ -30,6 +30,8 @@ test("iPhone server authorization belongs to a fresh private SSH stream and a na
   assert.match(session, /HostKeyCheck\(known: pins\.fingerprint\)[\s\S]+hostKeyValidator: \.custom\(check\), reconnect: \.never/);
   assert.doesNotMatch(session, /CAPPluginCall|connections\.|SavedSignIn|call\.get/);
   assert.match(session, /withExec\("apex-daemon alfred-home-ssh-v1"\)/);
+  assert.match(session, /withExec\([\s\S]+defer \{ if !completed \{ self\.close\(\) \} \}[\s\S]+for try await piece[\s\S]+case \.accepted = self\.phase[\s\S]+completed = true/);
+  assert.match(session, /phase = \.closed[\s\S]+authorization\?\.cancel\(\)[\s\S]+alert\?\.dismiss[\s\S]+auth\?\.invalidate/);
   assert.match(session, /trust\.isEnabled = false[\s\S]+present\(sheet[\s\S]+trust\.isEnabled = true/);
   assert.match(session, /evaluatePolicy\(\.deviceOwnerAuthenticationWithBiometrics[\s\S]+\.approveHome\([\s\S]+requireLive\(\)[\s\S]+output\.write/);
   assert.match(session, /try exchange\.accept\(line, expected: expected\)[\s\S]+\.expectation\([\s\S]+== expected/);

@@ -124,6 +124,11 @@ final class AlfredHomeSignIn {
         deadline(10)
         do {
             try await client.withExec("apex-daemon alfred-home-ssh-v1") { inbound, outbound in
+                // Citadel awaits channel close before propagating errors.
+                // Revoke the button and biometric callback first, even if
+                // the underlying SSH connection remains open.
+                var completed = false
+                defer { if !completed { self.close() } }
                 var line = Data()
                 for try await piece in inbound {
                     guard case .stdout(let bytes) = piece else { throw Failure.invalid }
@@ -132,7 +137,10 @@ final class AlfredHomeSignIn {
                         if byte == 10 {
                             try await self.receive(line, output: outbound)
                             line.removeAll(keepingCapacity: true)
-                            if case .accepted = self.phase { return }
+                            if case .accepted = self.phase {
+                                completed = true
+                                return
+                            }
                         } else { line.append(byte) }
                     }
                 }

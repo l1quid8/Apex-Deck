@@ -19,6 +19,33 @@ use std::{
 };
 use tokio::{sync::Mutex, time::timeout};
 
+// The page was checked before opening the roster. Replaying the protected
+// membership history can cross a memory's deadline, even on a short write.
+fn check_expiry(row: &History, at: u64) -> Result<(), String> {
+    if let History::Memory {
+        expires: Some(end), ..
+    } = row
+    {
+        if at == 0 || at >= *end {
+            return Err("Alfred memory expired before delivery".into());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn memory_expiring_during_roster_replay_stops_the_next_write() {
+    let row = History::Memory {
+        id: "m".into(),
+        text: "fixture".into(),
+        at: 1,
+        expires: Some(100),
+    };
+    assert!(check_expiry(&row, 99).is_ok());
+    assert!(check_expiry(&row, 100).is_err());
+    assert!(check_expiry(&row, 0).is_err());
+}
+
 /// All four values come from the installed home, never the reader.
 pub struct Home<'a, F> {
     pub store: &'a Mutex<Store<F>>,
@@ -124,6 +151,7 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Home<'_, F> {
                 history.with_current(host, id, || {
                     self.access(|roster| {
                         gate.dispatch(roster, item, |_, _| {
+                            check_expiry(row, crate::devices::now_ms())?;
                             progress = match Pin::new(&mut output.stream).poll_write(cx, bytes) {
                                 Poll::Ready(Err(_) | Ok(0)) => {
                                     return Err("Alfred write failed".into())

@@ -444,6 +444,13 @@ async fn lost_line_receipt_replays_the_same_quote_without_creating_work() {
         })
         .unwrap();
     source.personal_send(&s, "line", "yes").unwrap();
+    source
+        .change_assistant(&s, |a| {
+            assert_eq!(a.events[8].id, "pe-9");
+            a.events[8].received_at = a.created_at + 1;
+            Ok(())
+        })
+        .unwrap();
     let done = receive(&home, &final_copy, &mut channel);
     path.confirm(&source, &done, &mut channel).unwrap();
     let line = send(&source, &mut channel).unwrap();
@@ -459,6 +466,13 @@ async fn lost_line_receipt_replays_the_same_quote_without_creating_work() {
         .is_err());
     let lost = receive(&home, &line, &mut channel);
     source.personal_send(&s, "next", "next question").unwrap();
+    source
+        .change_assistant(&s, |a| {
+            assert_eq!(a.events[9].id, "pe-10");
+            a.events[9].received_at = a.events[8].received_at;
+            Ok(())
+        })
+        .unwrap();
     drop((home, source));
     let source = reopen(&sdir);
     let home = reopen(&hdir);
@@ -490,6 +504,12 @@ async fn lost_line_receipt_replays_the_same_quote_without_creating_work() {
         })
         .collect();
     assert_eq!(texts, ["yes", "next question"]);
+    for (offset, expected) in [(1, "yes"), (2, "next question")] {
+        let single = page(&home, &h, offset, 1, |_, _| Ok(())).unwrap();
+        assert!(
+            matches!(single.quotes.as_slice(), [History::Quote { text, .. }] if text == expected)
+        );
+    }
     assert!(quiet(&source.personal_get(&s).unwrap()));
     drop((source, home));
     std::fs::remove_dir_all(sdir).unwrap();
