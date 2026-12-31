@@ -29,6 +29,29 @@ fn reconnect(
 }
 
 #[tokio::test]
+async fn first_open_never_adopts_or_replaces_an_existing_home_queue() -> Result<(), String> {
+    trial("home-existing-queue", |host, id, session, keys, _, _| {
+        let queue = Home::open(keys.hub, session.home, keys.home, true)?;
+        let mut worker = Worker::open(host, id, keys.service, session, true, NOW)?;
+        let offer = worker.offer(session, THREAD, NOW)?;
+        let ticket = queue
+            .enqueue(session.home, [1; 16], &[offer], THREAD, NOW, NOW)?
+            .unwrap();
+        let path = keys.hub.store().root().join(QUEUE);
+        let original = authority_file::read(&path).unwrap();
+        let (attempt, writes) = authority_file::tests::track_writes(|| {
+            Home::open(keys.hub, session.home, keys.home, true)
+        });
+        assert!(attempt.is_err());
+        assert!(writes.is_empty());
+        assert_eq!(authority_file::read(&path).unwrap(), original);
+        let reopened = Home::open(keys.hub, session.home, keys.home, false)?;
+        assert!(reopened.pending(session.home, NOW)? == [ticket]);
+        Ok(())
+    })
+}
+
+#[tokio::test]
 async fn sleeping_route_is_sticky_across_reconnect_restart_and_lost_receipt() -> Result<(), String>
 {
     trial("home-status", |host, id, session, keys, _, _| {

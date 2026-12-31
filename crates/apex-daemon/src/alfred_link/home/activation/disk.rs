@@ -68,19 +68,42 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    pub(super) fn create(home: &Installation, journal: &Journal) -> Result<(), String> {
-        let bytes = encode(home, journal)?;
+    pub(super) fn create(
+        home: &Installation,
+        journal: Journal,
+        initialize: impl FnOnce(Journal) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let bytes = encode(home, &journal)?;
         let dir = &home.location.state;
+        let path = dir.join(FILE);
+        let uid = home.pins.uid;
+        // Reserve the name durably, but leave nothing a restart could
+        // accept until the new queue's creation has been confirmed.
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
             .mode(0o600)
-            .open(dir.join(FILE))
+            .open(&path)
             .map_err(|_| INVALID)?;
+        file.sync_all()
+            .and_then(|_| File::open(dir)?.sync_all())
+            .map_err(|_| INVALID)?;
+        let reserved = stamp(file.metadata().map_err(|_| INVALID)?, uid)?;
+        initialize(journal)?;
+        if stamp(path.symlink_metadata().map_err(|_| INVALID)?, uid)? != reserved {
+            return Err(INVALID.into());
+        }
+        // Commit through the original descriptor. Never replace a different
+        // file or clear an uncertain reservation for another first attempt.
         file.write_all(bytes.as_bytes())
             .and_then(|_| file.sync_all())
-            .and_then(|_| File::open(dir)?.sync_all())
-            .map_err(|_| INVALID.into())
+            .map_err(|_| INVALID)?;
+        let (saved, actual) = Self::read(&path, uid)?;
+        if saved != bytes.as_bytes() || actual != stamp(file.metadata().map_err(|_| INVALID)?, uid)?
+        {
+            return Err(INVALID.into());
+        }
+        Ok(())
     }
 
     fn read(file: &Path, uid: u32) -> Result<(Vec<u8>, Stamp), String> {

@@ -38,6 +38,9 @@ enum Case {
     OffInFlight,
     Replace,
     LostQueue,
+    ExistingQueue,
+    InterruptedSetup,
+    UnconfirmedQueue,
     Shutdown,
 }
 
@@ -69,6 +72,21 @@ async fn replacing_provision_ends_live_session_even_with_valid_pairing() {
 #[tokio::test]
 async fn lost_job_ledger_never_reinitializes_on_restart() {
     run(Case::LostQueue).await;
+}
+
+#[tokio::test]
+async fn initial_handoff_refuses_a_previous_ledger_for_the_same_home() {
+    run(Case::ExistingQueue).await;
+}
+
+#[tokio::test]
+async fn failed_ledger_setup_cannot_be_completed_by_restoring_the_queue() {
+    run(Case::InterruptedSetup).await;
+}
+
+#[tokio::test]
+async fn uncertain_ledger_creation_leaves_the_membership_reservation_closed() {
+    run(Case::UnconfirmedQueue).await;
 }
 
 #[tokio::test]
@@ -281,6 +299,46 @@ async fn trial(case: Case) -> Result<(), String> {
     mixed.committed();
     assert!(setup.finish_handoff(&hub, &lock, mixed).is_err());
     assert!(setup.finish_handoff(&hub, &lock, Journal::new()).is_err());
+    let queue = apex_host::test_support::protected_fixture_path(
+        &data.join("saved-chats-v1/alfred-home-jobs-v1.json"),
+    );
+    if matches!(
+        case,
+        Case::ExistingQueue | Case::InterruptedSetup | Case::UnconfirmedQueue
+    ) {
+        // The queue is genuine and even the owner matches. Its presence
+        // cannot authorize either a first install or a partial restore.
+        if case == Case::InterruptedSetup {
+            fs::create_dir(&queue).unwrap();
+            assert!(setup.finish_handoff(&hub, &lock, journal.clone()).is_err());
+            fs::remove_dir(&queue).unwrap();
+            assert!(setup.finish_handoff(&hub, &lock, journal.clone()).is_err());
+        }
+        let create_queue = || {
+            status::Home::open(&host, &copy, uid, folder, roots, &key, true)?;
+            Ok::<_, String>(())
+        };
+        if case == Case::UnconfirmedQueue {
+            let result = Snapshot::create(&setup, journal.clone(), |_| {
+                create_queue()?;
+                assert!(Snapshot::open(&setup).is_err());
+                Err("Lost queue acknowledgement".into())
+            });
+            assert_eq!(result, Err("Lost queue acknowledgement".into()));
+        } else {
+            create_queue()?;
+        }
+        let original = fs::read(&queue).unwrap();
+        if case == Case::ExistingQueue {
+            assert!(setup.finish_handoff(&hub, &lock, journal.clone()).is_err());
+        }
+        drop(setup);
+        let reopened = Installation::load(location(), &hub, &lock).await?;
+        assert!(Snapshot::open(&reopened).is_err());
+        assert!(reopened.finish_handoff(&hub, &lock, journal).is_err());
+        assert_eq!(fs::read(&queue).unwrap(), original);
+        return Ok(());
+    }
     setup.finish_handoff(&hub, &lock, journal.clone())?;
     assert!(setup.finish_handoff(&hub, &lock, journal).is_err());
     let disk = state.join("membership-v1.json");
@@ -315,9 +373,6 @@ async fn trial(case: Case) -> Result<(), String> {
     let home = Installation::load(location(), &hub, &lock).await?;
     let (control, active) = watch::channel(());
     let (tx, mut events) = mpsc::unbounded_channel();
-    let queue = apex_host::test_support::protected_fixture_path(
-        &data.join("saved-chats-v1/alfred-home-jobs-v1.json"),
-    );
     if case == Case::LostQueue {
         fs::remove_file(&queue).unwrap();
     }
@@ -543,9 +598,13 @@ async fn trial(case: Case) -> Result<(), String> {
                 tokio::join!(worker.closed(), reader.closed());
             }
             Case::Shutdown => (),
-            Case::Answer | Case::LostQueue | Case::OffDuringRecovery | Case::OffInFlight => {
-                unreachable!()
-            }
+            Case::Answer
+            | Case::LostQueue
+            | Case::ExistingQueue
+            | Case::InterruptedSetup
+            | Case::UnconfirmedQueue
+            | Case::OffDuringRecovery
+            | Case::OffInFlight => unreachable!(),
         }
         drop(control);
         tokio::join!(worker.closed(), reader.closed());

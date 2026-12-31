@@ -303,8 +303,8 @@ pub(crate) async fn startup(
 
 impl Installation {
     // Only the initial native handoff holds this exact committed journal.
-    // Reserve its snapshot before initializing the queue. An interrupted
-    // setup stays closed for recovery, never an invitation to initialize again.
+    // Reserve its snapshot before initializing the queue. Only commit the
+    // snapshot after the fresh queue is durable and trust still holds.
     fn finish_handoff(
         &self,
         daemon: &Daemon,
@@ -325,22 +325,29 @@ impl Installation {
         {
             return Err(INVALID.into());
         }
-        self.check(
-            &self.endpoint,
-            &recover(&daemon.devices, key, pins.roots(), pins.ssh)?,
-        )?;
-        Snapshot::create(self, &journal)?;
-        let store = Mutex::new(Store::new(journal, |_| Err(INVALID.into()))?);
-        status::Home::open(
-            &daemon.host,
-            &store,
-            pins.uid,
-            &pins.data_dir,
-            pins.roots(),
-            key,
-            true,
-        )?;
-        Ok(())
+        let trusted = || {
+            if !lock.covers(&daemon.data) {
+                return Err(INVALID.into());
+            }
+            self.check(
+                &self.endpoint,
+                &recover(&daemon.devices, key, pins.roots(), pins.ssh)?,
+            )
+        };
+        trusted()?;
+        Snapshot::create(self, journal, |journal| {
+            let store = Mutex::new(Store::new(journal, |_| Err(INVALID.into()))?);
+            status::Home::open(
+                &daemon.host,
+                &store,
+                pins.uid,
+                &pins.data_dir,
+                pins.roots(),
+                key,
+                true,
+            )?;
+            trusted()
+        })
     }
 }
 
