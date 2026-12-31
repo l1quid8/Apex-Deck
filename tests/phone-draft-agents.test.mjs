@@ -36,6 +36,7 @@ test('the first Send creates the room with the chosen agents and an empty select
     const { profileHostId, profiles: draftProfiles } = agentEdit.resolveDraftRoster(hostId, cachedMac, { hostId, profiles });
     const opened = [];
     const env = {
+    activeBox: { current: 'draft' }, lock: { reserve: () => true },
       openWorkspace:{id:"ws",path:"/project"}, canStartOn:()=>({ok:true}), viewingPending:true, pending:{id:'draft',workspaceId:'ws',agents:picked},
       pendingAgents:agentEdit.draftAgents(draftProfiles,picked), pendingRoomIds:{current:{}},
       pane:null, participants:[], transcriptLength:0, serverCatalog:machine === 'vps', profileHostId,
@@ -57,7 +58,7 @@ test('the first Send creates the room with the chosen agents and an empty select
       threadTitleFromMessage:text=>text,
       toPerson:config=>config, threadKey:(pane,host)=>`${host}:${pane.id}`,
       setDrafts:update=>{env.drafts=update(env.drafts);}, tldrOf:()=>false,
-      setPending:value=>{env.nextPending=value;}, setPendingDraftPlans:()=>{},
+      setPending:value=>{env.nextPending=value(env.pending);}, setPendingDraftPlans:()=>{},
       setOpenHost:id=>{env.openHost=id;}, setOpenId:id=>{env.openId=id;},
       setNotice:text=>{env.notice=text;}, setMenu:value=>{env.menu=value;},
     };

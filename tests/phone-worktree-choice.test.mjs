@@ -80,6 +80,7 @@ function machine(kind) {
 
 function sending(box, kind, tree) {
   const env = {
+    activeBox: { current: 'draft' }, lock: { reserve: () => true },
     openWorkspace: { id: 'ws', name: 'apex-deck', path: ROOT }, canStartOn: () => ({ ok: true }), viewingPending: true,
     pending: { id: 'draft', workspaceId: 'ws', tree }, pendingAgents: [{ id: 'opussy', backend: { kind: 'agent' } }], pendingRoomIds: { current: {} },
     pane: null, participants: [], transcriptLength: 0, serverCatalog: kind === 'server', profileHostId: kind === 'server' ? 'server' : null, host: box.host,
@@ -90,7 +91,7 @@ function sending(box, kind, tree) {
     async saveSession(update) { env.saved = update(env.saved); },
     async refreshChats() { env.listed = Object.entries(box.rooms).map(([id, room]) => ({ id, kind: 'work', ...room })); return env.listed; },
     threadTitleFromMessage: (text) => text, toPerson: (config) => config, threadKey: (pane, host) => `${host}:${pane.id}`, movedRef: { current: {} }, shareDrafts: { move() {} },
-    setDrafts: (update) => { env.drafts = update(env.drafts); }, tldrOf: () => false, setPending: (value) => { env.nextPending = value; }, setPendingDraftPlans() {},
+    setDrafts: (update) => { env.drafts = update(env.drafts); }, tldrOf: () => false, setPending: (value) => { env.nextPending = value(env.pending); }, setPendingDraftPlans() {},
     setOpenHost() {}, setOpenId: (id) => { env.openId = id; }, setNotice() {}, setMenu() {},
   };
   return env;
@@ -179,4 +180,19 @@ test('any other refusal to open the thread is shown, and is not tried again', as
   await assert.rejects(create(env), /Connection lost/);
   await assert.rejects(create(env), /Connection lost/);
   assert.equal(opens, 2, 'one try for each Send');
+});
+
+test('first send reserves the room before publication and leaves a different thread open', async () => {
+  const box = machine('mac'), env = sending(box, 'mac', undefined);
+  let reserved;
+  env.lock.reserve = key => { reserved = key; return true; };
+  env.saveSession = async update => {
+    env.saved = update(env.saved);
+    assert.equal(reserved, 'mac:' + env.saved.panes[0].id);
+    env.activeBox.current = 'mac:another';
+  };
+  await create(env);
+  assert.equal(env.openId, undefined);
+  assert.equal(env.drafts[reserved].text, 'hello');
+  assert.equal(env.nextPending, null);
 });

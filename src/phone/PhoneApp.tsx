@@ -1,3 +1,4 @@
+import { usePhoneSending } from "./usePhoneSending";
 import { MAX_STEPS_SHOWN, PhoneActivitySteps, PhoneWorkingTurn } from './PhoneWorkingTurn';
 import { phoneCompanionMode } from './phoneCompanion';
 import { LinkedMedia } from '../media/LinkedMedia';
@@ -987,8 +988,6 @@ export function PhoneApp() {
   const [seen, setSeen] = useState<Record<string, number>>({});
   /** Bots working in each thread, by thread id, from every machine's events. */
   const [busy, setBusy] = useState<Record<string, readonly string[]>>({});
-  const [sending, setSending] = useState(false);
-  const sendingRef = useRef(false);
   /** Each thread's messages waiting for a bot to finish, as on the desktop. They live on the phone while the app is open. */
   const queues = useRef(new Map<string, ParticipantQueues>());
   /** Queues, and every thread's live state (working bots, queued rows, approvals, queued drafts), are kept by
@@ -1002,8 +1001,8 @@ export function PhoneApp() {
   /** The queued message whose Steer now is asking first. */
   const [steerAsk, setSteerAsk] = useState<number | null>(null);
   /** Files still being read into a draft; Send waits for them. */
-  const [reading, setReading] = useState(0);
-  const readingRef = useRef(0);
+  const [reading, setReading] = useState<string[]>([]);
+  const readingRef = useRef(reading);
   /** A sent draft's id → the thread it became, so a file that finishes reading late follows it. */
   const movedRef = useRef<Record<string, string>>({});
   const endRef = useRef<HTMLDivElement>(null);
@@ -1407,6 +1406,24 @@ export function PhoneApp() {
   /** Where the open thread's draft, quotes and TL;DR are kept: its machine and its id, so a same-id thread
    *  on another machine never shares them. */
   const openKey = openPane ? threadKey(openPane, openHostId) : openId;
+  const { sending, begin: beginSend, isSending } = usePhoneSending(openKey ?? "");
+  const activeBox = useRef(openKey);
+  activeBox.current = openKey;
+  // Keep the latest failure for its own composer, even when a command already cleared the box.
+  const sendFailures = useRef(new Map<string, string>());
+  function reportSendFailure(key: string, message: string) {
+    const target = movedRef.current[key] ?? key;
+    if (activeBox.current === key || activeBox.current === target) setNotice(message);
+    else sendFailures.current.set(target, message);
+  }
+  useEffect(() => {
+    if (!openKey) return;
+    const failure = sendFailures.current.get(openKey);
+    if (!failure) return;
+    sendFailures.current.delete(openKey);
+    setNotice(failure);
+  }, [openKey, setNotice]);
+  const readingBox = (key: string) => movedRef.current[key] ?? key;
   const openPath = openPane?.executionPath ?? openPane?.mount ?? (viewingPending ? pending?.tree : undefined) ?? openWorkspace?.path ?? "";
   const openLink = linkOf(openHostId) ?? hostOf(openWorkspace);
   const codeLink = links.find(link => link.id === codeMachine) ?? openLink ?? mac ?? links[0] ?? null;
@@ -2214,7 +2231,10 @@ export function PhoneApp() {
       },
       (id) => backend().roomStop(paneId, id),
       (items) => setQueued((all) => ({ ...all, [queueKey(hostId, paneId)]: { items, paused: [...queue.paused], lost: queue.connectionPaused } })),
-      (error, unsent) => setNotice(words(unsent ? unsentDraft(unsent.text, unsent.to, error) : error)),
+      (error, unsent) => {
+        const failure = unsent ? unsentDraft(unsent.text, unsent.to, error) : error;
+        reportSendFailure(threadKey({ id: paneId }, hostId), words(failure));
+      },
       () => { const found = host(); return queues.current.get(queueKey(hostId, paneId)) === queue && found !== null && toLink(found.connection.get().status) === "online"; },
       false, // Phone restores the complete draft itself on dispatch failure.
       // Asked again when a queued message is actually sent, so a rule changed while it waited still applies.
@@ -2389,6 +2409,7 @@ export function PhoneApp() {
   function startIn(workspace: Workspace) {
     const gate = canStartOn(workspace);
     if (!gate.ok) { setNotice(gate.reason); return; }
+    if (pending && isSending(pending.id)) { openThread(pending.id); return; }
     const action = pressNewThread(pending ? { workspaceId: pending.workspaceId, text: draftFor(pending.id).text, files: draftFor(pending.id).files.length } : null, workspace.id);
     if (action === "blocked" && pending) { setNotice("Send or clear the draft you already started."); openThread(pending.id); return; }
     const id = action === "move" && pending ? pending.id : (pending?.workspaceId === workspace.id ? pending.id : `draft-${Date.now().toString(36)}`);
@@ -2947,10 +2968,11 @@ export function PhoneApp() {
   async function send() {
     const id = openId;
     if (openChat) { sendChat(openChat); return; }
-    if (!id || !openWorkspace || !openLink || sendingRef.current) return;
-    if (readingRef.current > 0) { setNotice("Wait for the file to finish attaching."); return; }
-    // This thread's box, quotes and TL;DR, under its machine and id: a pending draft has neither yet.
+    if (!id || !openWorkspace || !openLink) return;
     const box = openKey ?? id;
+    if (isSending(box)) return;
+    if (readingRef.current.some(key => readingBox(key) === box)) { setNotice("Wait for the file to finish attaching."); return; }
+    // This thread's box, quotes and TL;DR, under its machine and id: a pending draft has neither yet.
     const draft = draftFor(box);
     if (imageNotice?.blocked) { setNotice(imageNotice.text); return; }
     const gate = threadSend(links, openLink.id, draft.text, draft.files.length);
@@ -2960,10 +2982,11 @@ export function PhoneApp() {
     // Files upload before the message goes. Whether it may reopen this job is settled now, so that
     // stopping the job meanwhile still holds.
     const reopenAfter = openPane?.assistantTaskId ? queueFor(openPane.id, host.machine.id).written() ?? null : undefined;
-    // One send at a time: a second tap must not post twice or start a second thread.
-    sendingRef.current = true;
+    const lock = beginSend(box);
+    if (!lock) return;
+    const visible = () => activeBox.current === box || activeBox.current === movedRef.current[box];
+    const notify = (message: string) => { if (visible()) setNotice(message); };
     stick(true);
-    setSending(true);
     // The shares in the box now go with this message. One that lands while it is sending waits for the next.
     const sentShares = shareDrafts.hold(box);
     let sharesQueued = false;
@@ -3018,6 +3041,9 @@ export function PhoneApp() {
             throw new Error(`Couldn’t start in ${tree ? folderName(tree) : openWorkspace.name}: ${words(error).replace(/\.?$/, ".")} Your draft is still here.`);
           }
         }
+        // The room can become visible during the catalog refresh, before the draft moves.
+        const madeBox = threadKey(made, host.machine.id);
+        if (!lock.reserve(madeBox)) return;
         await setPlanBeforeContinuation(
           made.id,
           pendingDraftPlans[pending.id] ?? false,
@@ -3039,16 +3065,17 @@ export function PhoneApp() {
         transcriptLength = snapshot.transcript.length;
         // The new thread's box names its machine, as every Work thread's does. Files picked while this
         // was still a draft go there, which is where the box now reads them from.
-        const madeBox = threadKey(made, host.machine.id);
         movedRef.current[pending.id] = madeBox;
         shareDrafts.move(pending.id, { kind: "thread", key: madeBox, hostId: host.machine.id, paneId: made.id });
         setDrafts((all) => { const next = { ...all, [madeBox]: all[pending.id] ?? draft }; delete next[pending.id]; return next; });
         if (tldrOf(pending.id)) { setTldr(madeBox, true); setTldr(pending.id, false); }
-        setPending(null);
+        setPending(current => current?.id === pending.id ? null : current);
         delete pendingRoomIds.current[pending.id];
         setPendingDraftPlans((all) => { const next = { ...all }; delete next[pending.id]; return next; });
-        setOpenHost(null);
-        setOpenId(made.id);
+        if (activeBox.current === pending.id) {
+          setOpenHost(null);
+          setOpenId(made.id);
+        }
       } else if (pane && !loaded) {
         const state = await loadRoomState(host.backend, pane.id, [], NEW_THREAD, openPath);
         participants = state.snapshot.participants.map(toPerson);
@@ -3058,18 +3085,24 @@ export function PhoneApp() {
       const sentPane = pane;
       // The box key for the thread that actually gets this, which is a new thread when the draft started one.
       const sentBox = threadKey(sentPane, host.machine.id);
-      if (participants.length === 0) { setNotice("This thread has no agents yet, so nothing would answer. Add one from Agents in the thread’s ⋯ menu."); return; }
+      if (participants.length === 0) { notify("This thread has no agents yet, so nothing would answer. Add one from Agents in the thread’s ⋯ menu."); return; }
       const parsed=parseComposer(draft.text.trim());
       if ('command' in parsed) {
         const command=parsed.command;
         if(command.name==='goal'||command.name==='loop') {
           const workers=await host.backend.roomTargets(sentPane.id,'arg' in command?command.arg:'');
           const result=await runnerCommand(host.backend,sentPane.id,command.name,command.arg,workers,defaultLimitsForKind(command.name),runnerConfig);
-          setRunner(result.snapshot??null);if(result.confirmEnd){runnerClear.current=result.snapshot?.id??(runner?.roomId===sentPane.id?runner.id:null);setRunnerSheet(true);}if(result.show)setRunnerSheet(true);if(result.message)setNotice(result.message);
+          if (visible()) {
+            setRunner(result.snapshot ?? null);
+            if (result.confirmEnd) runnerClear.current = result.snapshot?.id ?? (runner?.roomId === sentPane.id ? runner.id : null);
+            if (result.confirmEnd || result.show) setRunnerSheet(true);
+            if (result.message) setNotice(result.message);
+            setRunnerMode(null);
+          }
           if(result.started)nameFromRun(sentPane,result.started);
-          setDraft(sentBox,{...draft,text:''});setRunnerMode(null);return;
+          setDraft(sentBox,{...draft,text:''});return;
         }
-        await runCommand(command, host, sentPane, () => setDraft(sentBox, { ...draft, text: "" }));
+        await runCommand(command, host, sentPane, notify, () => setDraft(sentBox, { ...draft, text: "" }));
         return;
       }
       const paths: string[] = [];
@@ -3108,8 +3141,8 @@ export function PhoneApp() {
         return { ...all, [sentBox]: { text: now.text === draft.text ? "" : now.text, files: now.files.filter((file) => !draft.files.includes(file)), skills: (now.skills ?? []).filter((skillId) => !sentSkills.includes(skillId)) } };
       });
       if (sentQuotes.length) setQuotes((all) => ({ ...all, [sentBox]: (all[sentBox] ?? []).filter((quote) => !sentQuotes.includes(quote)) }));
-      setNotice("");
-      if (talk) { outcome ??= await talk.act(); showOutcome(outcome); }
+      notify("");
+      if (talk) { outcome ??= await talk.act(); if (visible()) showOutcome(outcome); }
       if (serverCatalog && (viewingPending || !macOnline)) {
         setSeen(all => ({ ...all, [sentBox]: Date.now() }));
         return;
@@ -3120,12 +3153,11 @@ export function PhoneApp() {
         hostId: host.machine.id, daemonId, roomId: sentPane.id, title, at: Date.now(),
       })).catch(() => {});
     } catch (error) {
-      setNotice(words(error));
+      reportSendFailure(box, words(error));
     } finally {
+      lock.release();
       if (!sharesQueued) shareDrafts.release(sentShares);
       checkShareBoxes();
-      sendingRef.current = false;
-      setSending(false);
     }
   }
 
@@ -3145,22 +3177,24 @@ export function PhoneApp() {
   /** Answer a goal's or loop's question with a button: it is said in the thread, then done. */
   async function answerRunner(answer: RunnerAnswer) {
     const host = openLink && phoneHost(openLink.id);
-    if (!host || !openPane || runner?.roomId !== openPane.id || sendingRef.current) return;
+    if (!host || !openPane || runner?.roomId !== openPane.id || !openKey) return;
     if (openLink.status !== "online") { setNotice(downLine(openLink)); return; }
     const { to, act } = runnerAnswerTalk(host.backend, openPane.id, runner, answer, room?.id === openPane.id ? room.participants : []);
-    sendingRef.current = true;
-    setSending(true);
+    const lock = beginSend(openKey);
+    if (!lock) return;
     stick(true);
     try {
       const queue = queueFor(openPane.id, host.machine.id);
       const posted = await (to ? postTalk(host, openPane.id, answer.text, to) : queue.send(answer.text));
       // One the machine refused has its own notice, and nothing happens to the run.
-      if (posted === undefined || !["failed", "removed"].includes(queue.status(posted))) showOutcome(await act());
+      if (posted === undefined || !["failed", "removed"].includes(queue.status(posted))) {
+        const outcome = await act();
+        if (activeBox.current === openKey) showOutcome(outcome);
+      }
     } catch (error) {
-      setNotice(words(error));
+      reportSendFailure(openKey, words(error));
     } finally {
-      sendingRef.current = false;
-      setSending(false);
+      lock.release();
     }
   }
 
@@ -3425,49 +3459,59 @@ export function PhoneApp() {
   }
 
   async function readAttachments(capturedId: string | null, selected: File[] | (() => Promise<File[]>)) {
+    if (!capturedId) return;
+    const updateReads = (next: string[]) => {
+      readingRef.current = next;
+      setReading(next);
+    };
     await readCapturedFiles({
       capturedId, moved: movedRef.current, files: selected,
       makeAttachment: async (file) => ({ id: crypto.randomUUID(), name: file.name, type: file.type, bytes: new Uint8Array(await file.arrayBuffer()) }),
-      onStart: () => { readingRef.current += 1; setReading(readingRef.current); },
+      onStart: () => updateReads([...readingRef.current, capturedId]),
       onAdd: (target, added) => setDrafts((all) => { const now = all[target] ?? emptyDraft(); return { ...all, [target]: { ...now, files: [...now.files, ...added] } }; }),
-      onError: (error) => setNotice(words(error)),
-      onFinish: () => { readingRef.current -= 1; setReading(readingRef.current); },
+      onError: (error) => { reportSendFailure(capturedId, words(error)); },
+      onFinish: () => {
+        const next = [...readingRef.current];
+        next.splice(next.indexOf(capturedId), 1);
+        updateReads(next);
+      },
     });
   }
 
   /** A /command typed in a Work thread, other than /goal and /loop. The rules are the Mac's (commandRules.ts); this runs them on the phone. */
-  async function runCommand(command: SlashCommand, host: PhoneHost, pane: Pane, clearBox: () => void) {
+  async function runCommand(command: SlashCommand, host: PhoneHost, pane: Pane, notify: (message: string) => void, clearBox: () => void) {
+    const failed = (message: string) => reportSendFailure(threadKey(pane, host.machine.id), message);
     const refused = commandRefusal(command, { talkOnly: false, readOnly: false });
-    if (refused) { setNotice(refused.text); return; }
+    if (refused) { notify(refused.text); return; }
     const shown = room && room.id === pane.id && room.hostId === host.machine.id ? room : null;
     const busy = !!shown && Object.keys(shown.working).length > 0;
     switch (command.name) {
       case "goal": case "loop": return;
       case "clear":
-        if (busy) { setNotice(CLEAR_BUSY); return; }
+        if (busy) { notify(CLEAR_BUSY); return; }
         await host.backend.roomClear(pane.id);
         clearBox();
         setRoom((current) => current && current.id === pane.id && current.hostId === host.machine.id ? { ...current, messages: [], formerParticipants: [], pins: [], asks: NO_ASKS, compaction: null } : current);
-        setNotice(CLEARED);
+        notify(CLEARED);
         return;
       case "compact": case "curate": case "curate_undo": {
-        if (busy) { setNotice("Wait for the agents to finish before changing what they see."); return; }
+        if (busy) { notify("Wait for the agents to finish before changing what they see."); return; }
         const typed = command.name === "compact" ? "/compact" : command.name === "curate" ? "/curate" : "/curate undo";
         clearBox();
-        setNotice(command.name === "compact" ? "Compacting: an agent is summing up the chat…" : command.name === "curate" ? "Curating: an agent is picking old messages to hide…" : "Bringing hidden messages back…");
+        notify(command.name === "compact" ? "Compacting: an agent is summing up the chat…" : command.name === "curate" ? "Curating: an agent is picking old messages to hide…" : "Bringing hidden messages back…");
         try {
-          if (command.name === "compact") { await host.backend.roomCompact(pane.id); setNotice("Compacted. The agents now see a summary; you still see every message."); }
+          if (command.name === "compact") { await host.backend.roomCompact(pane.id); notify("Compacted. The agents now see a summary; you still see every message."); }
           else if (command.name === "curate") {
             const reply = await host.backend.roomCurate(pane.id);
             const name = roomAgentLabel(shown, reply.by);
-            setNotice(curateNotice({ ...reply, by: name })?.text ?? "Done. Old messages are hidden from the agents.");
-          } else setNotice(undoNotice(await host.backend.roomCurateUndo(pane.id)).text);
-        } catch (error) { setNotice(failedNotice(typed, error)); }
+            notify(curateNotice({ ...reply, by: name })?.text ?? "Done. Old messages are hidden from the agents.");
+          } else notify(undoNotice(await host.backend.roomCurateUndo(pane.id)).text);
+        } catch (error) { failed(failedNotice(typed, error)); }
         return;
       }
       case "fork": {
         const last = shown?.messages.at(-1);
-        if (!last) { setNotice("Nothing to fork yet."); return; }
+        if (!last) { notify("Nothing to fork yet."); return; }
         clearBox();
         await forkFrom(pane, last.seq, command.title || undefined);
         return;
@@ -3481,7 +3525,7 @@ export function PhoneApp() {
         return;
       }
       case "diff":
-        setNotice("Changes open on your Mac for now. The phone gets its own changes view in a later update.");
+        notify("Changes open on your Mac for now. The phone gets its own changes view in a later update.");
         return;
       case "plan":
         clearBox();
@@ -3490,16 +3534,16 @@ export function PhoneApp() {
       case "image": {
         const label = imageLabel(command.provider);
         clearBox();
-        setNotice(`Making a picture with ${label}…`);
+        notify(`Making a picture with ${label}…`);
         try {
           const path = await host.backend.generateImage(pane.id, command.provider, command.prompt);
           await host.backend.roomPostTo(pane.id, withAttachments(imageMessage(label, command.prompt), [path]), []);
-          setNotice("");
-        } catch (error) { setNotice(`Could not make the picture: ${words(error)}`); }
+          notify("");
+        } catch (error) { failed(`Could not make the picture: ${words(error)}`); }
         return;
       }
       case "unknown":
-        setNotice(unknownCommand(command.typed));
+        notify(unknownCommand(command.typed));
         return;
     }
   }
@@ -3513,7 +3557,7 @@ export function PhoneApp() {
   async function changeComposerPlan(on: boolean) {
     if(on&&runnerMode){setRunnerMode(null);setNotice("Goal/Loop start mode cleared; Plan selected.");}
     if (pending && openId === pending.id) {
-      if (sendingRef.current) return;
+      if (isSending(pending.id)) return;
       setPendingDraftPlans((all) => ({ ...all, [pending.id]: on }));
       return;
     }
@@ -3855,9 +3899,9 @@ export function PhoneApp() {
         await host.backend.roomDelete(id).catch(() => {});
         throw error;
       }
-      openThread(id);
+      if (activeBox.current === openKey) openThread(id);
     } catch (error) {
-      setNotice(words(error));
+      reportSendFailure(threadKey(source, host.machine.id), words(error));
     }
   }
 
@@ -4014,7 +4058,7 @@ export function PhoneApp() {
 
   /** An unsent draft has no room yet, so pointing it elsewhere only changes where it will be saved. */
   function pointDraft(target: Workspace) {
-    if (!pending) return;
+    if (!pending || isSending(pending.id)) return;
     const gate = canStartOn(target);
     if (!gate.ok) { setNotice(gate.reason); return; }
     // A worktree belongs to one project on one machine, so another starts in its own folder.
@@ -4876,7 +4920,7 @@ export function PhoneApp() {
             imageNotice={imageNotice?.text}
             gate={openChat ? chatGate : imageNotice?.blocked ? { enabled: false, reason: imageNotice.text } : sendGate}
             sending={sending}
-            attaching={reading > 0}
+            attaching={reading.some(key => readingBox(key) === openKey)}
             fork={openPane?.fork}
             approvalStays={openPane ? Boolean(approvalStays[openPane.id]) : false}
             other={links.find((link) => link.kind === "server" && link.status === "online" && link.id !== openLink.id) ?? null}
