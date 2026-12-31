@@ -120,7 +120,7 @@ impl Turn<'_> {
             let mut slots: Vec<Vec<Option<String>>> = Vec::new();
             // Per call, the children a person or the access level refused.
             let mut denied: Vec<Vec<usize>> = Vec::new();
-            let mut clipped = vec![false; stage.len()];
+            let mut clipped_children = vec![0; stage.len()];
             let mut jobs = Vec::new();
             for (position, call) in stage.iter().enumerate() {
                 let mut trace = json!({"id":call.id,"tool":call.tool,"status":"blocked"});
@@ -239,7 +239,7 @@ impl Turn<'_> {
                     // A display excerpt can omit entire matching records. It cannot
                     // be used as a complete input to a later stage or aggregate.
                     if reply.text_cut && !matches!(stage[*position].tool, "write_file" | "edit_file") {
-                        clipped[*position] = true;
+                        clipped_children[*position] += 1;
                         continue;
                     }
                     if let Some(end) = reply.data_end {
@@ -275,12 +275,12 @@ impl Turn<'_> {
                                 trace["refused"] = json!(denied.iter().take(16).collect::<Vec<_>>());
                             }
                         }
-                        if clipped[position] {
+                        if clipped_children[position] > 0 {
                             trace["outputCut"] = json!(true);
                         }
                         if failed.iter().all(|i| denied.contains(i)) {
                             Err(expressions::REFUSED)
-                        } else if clipped[position] && denied.is_empty() {
+                        } else if clipped_children[position] == failed.len() {
                             Err("included a shortened tool result; request smaller read ranges or narrower searches")
                         } else {
                             Err(expressions::FAILED)

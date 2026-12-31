@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Transparent benchmark-only CLI relay. Persist model identity and counters, never frames."""
+import argparse
 import json
 import os
 from pathlib import Path
@@ -8,23 +9,44 @@ import sys
 
 provider = os.environ["STUDY_PROVIDER"]
 args = sys.argv[1:]
-if "app-server" not in args and "--output-format" not in args:
-    os.execv(provider, [provider, *args])
 
 family = os.environ.get("STUDY_FAMILY")
 if family == "gemini" and os.environ.get("STUDY_HOLDOUT") == "1":
-    # Both flags apply only to this process. Keep Deck's file permissions and
-    # disable Google One credit fallback even when the desktop app enables it.
-    args = args.copy()
-    if "--settings" in args:
-        idx = args.index("--settings") + 1
-        settings = json.loads(args[idx])
-        settings["useG1Credits"] = False
-        args[idx] = json.dumps(settings)
-    else:
-        args += ["--settings", '{"useG1Credits":false}']
-    if "--no-server" not in args:
-        args.append("--no-server")
+    # Only the read-only stream transport used by the study is metered. Refuse
+    # other invocations before agy can start a server or spend any credits.
+    class HoldoutArgs(argparse.ArgumentParser):
+        def error(self, message):
+            raise SystemExit("Holdout refused an unsupported agy invocation")
+
+    parser = HoldoutArgs(add_help=False, allow_abbrev=False)
+    parser.add_argument("--output-format", required=True, choices=["stream-json"])
+    parser.add_argument("--input-format", required=True, choices=["stream-json"])
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--settings", action="append", default=[])
+    parser.add_argument("--add-dir", action="append", default=[])
+    parser.add_argument("--effort")
+    parser.add_argument("--no-server", action="store_true")
+    flags = parser.parse_args(args)
+    if len(flags.settings) > 1:
+        parser.error("multiple settings")
+    source = flags.settings[0] if flags.settings else "{}"
+    try:
+        settings = json.loads(source if source.lstrip().startswith("{") else Path(source).read_bytes())
+        if not isinstance(settings, dict):
+            raise ValueError()
+    except (OSError, ValueError, RecursionError):
+        raise SystemExit("Holdout refused unreadable agy session settings") from None
+    # Emit one unambiguous setting even for JSON decoded case-insensitively.
+    settings = {k: v for k, v in settings.items() if k.casefold() != "useg1credits"}
+    settings["useG1Credits"] = False
+    args = ["--model", flags.model, "--output-format", "stream-json", "--input-format", "stream-json",
+            "--no-server", "--settings", json.dumps(settings)]
+    if flags.effort is not None:
+        args.extend(["--effort", flags.effort])
+    for directory in flags.add_dir:
+        args.extend(["--add-dir", directory])
+elif "app-server" not in args and "--output-format" not in args:
+    os.execv(provider, [provider, *args])
 
 with Path(os.environ["STUDY_COUNTERS"]).open("a", buffering=1) as counters:
     launch = os.getpid()

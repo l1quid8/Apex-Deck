@@ -55,6 +55,27 @@ async fn code_mode_never_counts_a_display_excerpt_as_the_whole_file() {
 }
 
 #[tokio::test]
+async fn code_mode_reports_mixed_read_failures_when_only_one_child_was_clipped() {
+    let dir = scratch("code-mode-mixed-read-failures");
+    std::fs::write(dir.join("wide"), "x".repeat(2001)).unwrap();
+    let tools = toolbox(&dir);
+    let answers = approver(Decision::Reject);
+    let progress = |_: Progress<'_>| {};
+    let mut turn = Turn::new(&tools, Access::Read, false, Access::Read, &answers, &progress);
+    let batch = plan(json!([[{
+        "id":"files", "tool":"read_file", "forEach":["wide", "missing"],
+        "args":{"path":{"$item":true}}
+    }]]), json!({"$ref":"files"}));
+    let result = turn.run(&call("deck_code_mode", batch)).await;
+    let report: Value = serde_json::from_str(&result.text).unwrap();
+    assert_eq!(report["steps"][0]["outputCut"], true);
+    assert_eq!(report["steps"][0]["failed"], json!([0, 1]));
+    assert!(report["output"].is_null());
+    assert_eq!(report["outputError"], "Output unavailable: call \"files\" failed, so its result is unavailable.");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn code_mode_counts_requested_pages_and_rejects_incomplete_file_results() {
     let dir = scratch("code-mode-file-caps");
     std::fs::write(dir.join("paged"), "x\n".repeat(2001)).unwrap();

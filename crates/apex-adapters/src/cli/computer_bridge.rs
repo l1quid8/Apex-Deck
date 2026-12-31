@@ -25,8 +25,40 @@ fn invalid() -> ParticipantError {
     ParticipantError::Failed("Incomplete or invalid private tool request. No call was made.".into())
 }
 
+// A bare prefix can occur in prose. An actual nonce or a prefix followed by a
+// request object stays private even when a provider quotes a stale frame.
+#[derive(PartialEq, Eq)]
+enum InlineFrame {
+    Ordinary,
+    NeedMore,
+    Private,
+}
+
+fn inline_frame(after_prefix: &str) -> InlineFrame {
+    let tail = after_prefix.trim_start_matches(|c: char| !c.is_whitespace() && c != '{');
+    if (after_prefix.len() >= 16
+        && after_prefix.as_bytes()[..16]
+            .iter()
+            .all(u8::is_ascii_hexdigit))
+        || tail.trim_start().starts_with('{')
+    {
+        InlineFrame::Private
+    } else if tail.trim().is_empty() {
+        InlineFrame::NeedMore
+    } else {
+        InlineFrame::Ordinary
+    }
+}
+
+pub(super) fn mentions_request(text: &str) -> bool {
+    text.trim_start().starts_with(PREFIX)
+        || text
+            .match_indices(PREFIX)
+            .any(|(i, _)| inline_frame(&text[i + PREFIX.len()..]) == InlineFrame::Private)
+}
+
 fn parse(text: &str, marker: &str) -> Result<Option<Request>, ParticipantError> {
-    if !text.contains(PREFIX) {
+    if !mentions_request(text) {
         return Ok(None);
     }
     let body = text
@@ -125,18 +157,28 @@ impl Stream {
             return;
         }
         self.pending.push_str(text);
-        if self.pending.contains(PREFIX) {
-            self.private = true;
-            self.pending.clear();
-            return;
-        }
         // A marker can be split between any two chunks, even after
-        // commentary or a markdown fence. Hold only its matching suffix.
+        // commentary or a markdown fence. Hold a possible inline frame
+        // until there is enough text to distinguish it from ordinary prose.
         let hold = (1..PREFIX.len())
             .rev()
             .find(|&n| self.pending.ends_with(&PREFIX[..n]))
             .unwrap_or(0);
-        let end = self.pending.len() - hold;
+        let mut end = self.pending.len() - hold;
+        for (i, _) in self.pending.match_indices(PREFIX) {
+            let candidate = inline_frame(&self.pending[i + PREFIX.len()..]);
+            if candidate == InlineFrame::Private
+                || (!self.ordinary && self.pending[..i].trim().is_empty())
+            {
+                self.private = true;
+                self.pending.clear();
+                return;
+            }
+            if candidate == InlineFrame::NeedMore {
+                end = i;
+                break;
+            }
+        }
         if end > 0 {
             let ready = &self.pending[..end];
             // parse accepts whitespace before a request. Don't publish it
@@ -176,6 +218,28 @@ fn mentions_frame(event: &Progress<'_>) -> bool {
         }),
         _ => false,
     }
+}
+
+/// Native edit parameters can echo a result into the diff or even the path.
+/// Keep the path and line counts for an actual file, without publishing its contents.
+fn report_private_change(
+    file: &apex_core::FileChange,
+    cwd: Option<&Path>,
+    progress: ProgressSink<'_>,
+) {
+    if file.path.contains(PREFIX)
+        || file.path.chars().any(char::is_control)
+        || !cwd.unwrap_or(Path::new("")).join(&file.path).is_file()
+    {
+        progress(Progress::Activity("Updated a file"));
+        return;
+    }
+    progress(Progress::Change(&apex_core::FileChange {
+        path: file.path.clone(),
+        diff: String::new(),
+        added: file.added,
+        removed: file.removed,
+    }));
 }
 
 /// A later provider round may echo the previous batch result in a command, tool
@@ -223,7 +287,6 @@ fn report_batch_progress(event: Progress<'_>, round: usize, progress: ProgressSi
                 .collect::<Vec<_>>();
             progress(Progress::Todo(&public));
         }
-        Progress::Change(_) => progress(Progress::Activity("Updated a file")),
         other => progress(other),
     }
 }
@@ -340,6 +403,7 @@ impl CliParticipant {
         let mut history = VecDeque::<String>::new();
         let mut total = Reply::default();
         let mut stuck = StuckRounds::default();
+        let mut runner = self.clone();
         let stopped = || ParticipantError::Failed("Tool use stopped.".into());
         for round in 0..=MAX_CALLS {
             if approver.stopped() {
@@ -379,15 +443,15 @@ Tool definition: {definition}
             let mut flags = args.to_vec();
             let stream = Mutex::new(Stream::default());
             let filter = |event: Progress<'_>| match event {
-                // The legacy text CLI writes failures to the same stdout stream as an
-                // answer. Its exit status is the first trustworthy completion boundary.
-                Progress::Text(_) if format == OutputFormat::Text => {}
+                // The legacy CLI's stdout can be a failure echoing its input. Hold it
+                // until successful exit when the invocation received private data.
+                Progress::Text(_) if format == OutputFormat::Text && (computer || round > 0) => {}
                 Progress::Text(text) => stream.lock().unwrap().push(text, progress),
+                Progress::Change(file) if round > 0 || mentions_frame(&event) => {
+                    report_private_change(file, self.cwd.as_deref(), progress)
+                }
                 _ if mentions_frame(&event) => progress(Progress::Activity("Using a tool")),
                 // Don't copy private screen data from provider diagnostics into work steps.
-                Progress::Change(_) if computer_history => {
-                    progress(Progress::Activity("Updated a file"))
-                }
                 Progress::Work(_) | Progress::Activity(_) | Progress::Todo(_)
                     if computer_history => {}
                 _ if round != 0 && !computer_history => {
@@ -402,10 +466,11 @@ Tool definition: {definition}
                     &screenshots
                 };
                 let _files = self.stage_inputs(program, &mut flags, &mut input, images)?;
+                runner.reply_round = Some(round);
                 tokio::select! {
                     biased;
                     _ = self.code_mode_cancel.cancelled() => return Err(stopped()),
-                    result = self.run_one_shot(program, flags, format, input, &filter, approver) => result?,
+                    result = runner.run_one_shot(program, flags, format, input, &filter, approver) => result?,
                 }
             };
             add_usage(&mut total, &reply, round);

@@ -6,6 +6,7 @@ consumes a reset grant, or changes billing preferences.
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from threading import Timer
@@ -24,8 +25,12 @@ PROGRAMS = {"codex": "codex", "claude_code": "claude", "gemini": "agy"}
 def subscription_env():
     blocked = ("ANTHROPIC_", "CLAUDE_CODE_USE_", "OPENAI_", "AZURE_OPENAI_",
                "GOOGLE_", "GEMINI_", "AGY_", "VERTEX_", "APEX_GATEWAY_", "CODEX_API_")
-    return {k: v for k, v in os.environ.items()
-            if not k.startswith(blocked) and k != "CLAUDE_CODE_OAUTH_TOKEN"}
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(blocked) and k != "CLAUDE_CODE_OAUTH_TOKEN"}
+    # The preflight and driver change working directories. Resolve relative
+    # entries now so both use the same installed provider and interpreter.
+    env["PATH"] = os.pathsep.join(os.path.abspath(entry) for entry in os.get_exec_path(env))
+    return env
 
 
 class EnrollmentError(ValueError):
@@ -35,6 +40,18 @@ class EnrollmentError(ValueError):
 def require(condition, reason):
     if not condition:
         raise EnrollmentError(reason)
+
+
+def require_meter(family, meter_dir, env):
+    # The example driver inherits this PATH. On Unix Deck searches each
+    # directory for agy, gemini, then antigravity, and starts the chosen name.
+    # Windows resolves .exe/.cmd launchers instead of the study's shebang.
+    name = PROGRAMS[family]
+    wrapper = meter_dir / name
+    require(os.name == "posix" and env["PATH"].split(os.pathsep, 1)[0] == str(meter_dir)
+            and shutil.which(name, path=env["PATH"]) == str(wrapper)
+            and wrapper.resolve() == Path(__file__).with_name("code-mode-provider-meter.py").resolve(),
+            "The provider meter could not be selected before launch")
 
 
 def metadata(args, env):

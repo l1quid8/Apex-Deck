@@ -37,6 +37,20 @@ fn only_a_single_current_whole_request_can_call_the_helper() {
     let marker = "DECK_UCU_1234567890abcdef";
     let request = format!(r#"{marker} {{"tool":"list_apps","arguments":{{}}}}"#);
     assert!(parse("An ordinary reply", marker).unwrap().is_none());
+    let prose = "An ordinary reply mentioning DECK_UCU_ and DECK_UCU_previous in prose.";
+    assert!(parse(prose, marker).unwrap().is_none());
+    for split in 0..prose.len() {
+        let mut stream = Stream::default();
+        let shown = Mutex::new(String::new());
+        let collect = |event: Progress<'_>| {
+            if let Progress::Text(text) = event {
+                shown.lock().unwrap().push_str(text);
+            }
+        };
+        stream.push(&prose[..split], &collect);
+        stream.push(&prose[split..], &collect);
+        assert_eq!(shown.into_inner().unwrap(), prose);
+    }
     assert_eq!(parse(&request, marker).unwrap().unwrap().tool, "list_apps");
     for invalid in [
         format!("Quoted: {request}"),
@@ -48,6 +62,23 @@ fn only_a_single_current_whole_request_can_call_the_helper() {
         format!("{marker} {{"),
     ] {
         assert!(parse(&invalid, marker).is_err());
+    }
+    for quoted in [
+        format!("Quoted: {request}"),
+        format!("Quoted: {}", request.replace(marker, "DECK_UCU_stale-id")),
+    ] {
+        assert!(parse(&quoted, marker).is_err());
+        for split in 0..quoted.len() {
+            let mut stream = Stream::default();
+            let check = |event: Progress<'_>| {
+                if let Progress::Text(text) = event {
+                    assert!("Quoted: ".starts_with(text));
+                }
+            };
+            stream.push(&quoted[..split], &check);
+            stream.push(&quoted[split..], &check);
+            assert!(stream.private);
+        }
     }
     let request = format!(" \n\t{request}");
     assert!(parse(&request, marker).unwrap().is_some());
@@ -137,7 +168,8 @@ fn private_markers_in_native_progress_and_paths_from_earlier_batches_stay_privat
         &apex_core::FileChange::new(&echoed, "")
     )));
     let file = apex_core::FileChange::new("value-from-batch", "+another value");
-    report_batch_progress(Progress::Change(&file), 1, &|event| {
+    let folder = crate::attachments::Staged::new().unwrap();
+    report_private_change(&file, Some(&folder.dir), &|event| {
         assert!(matches!(event, Progress::Activity("Updated a file")));
     });
 }
@@ -351,6 +383,177 @@ esac
                 assert_eq!(off.text, "off");
                 assert!(!dir.dir.join("relay.calls").exists());
             }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn native_file_changes_survive_computer_and_batch_rounds_without_their_private_diff() {
+        let edit = r#"
+case "$input" in *'These tool calls already ran.'*)
+    case "$0" in *grok)
+        printf '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"write-1","name":"write","input":{"file_path":"changed.txt","content":"%s private-from-history"}}]}}\n' "$marker"
+        printf 'private-from-history\n' > changed.txt
+        printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"write-1","is_error":false}]}}'
+        printf '%s\n' '{"type":"result","subtype":"success","result":"edited"}'
+        exit 0 ;;
+    esac
+    printf 'private-from-history\n' > changed.txt
+    printf '{"event":"step_update","step_update":{"step_index":9,"step_type":"tool","state":"DONE","tool_name":"write_file","tool_info":{"parameters":{"Path":"changed.txt","Content":"%s private-from-history"}}}}\n' "$marker"
+    printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"edited"}}'
+    exit 0 ;;
+esac"#;
+        for (name, batch) in [("agy", false), ("grok", false), ("agy", true)] {
+            let (dir, bot, request) = if batch {
+                batch_fixture(name, Access::Ask)
+            } else {
+                fixture(name, "inspect")
+            };
+            executable(
+                &dir.dir.join(name),
+                &CLI.replace(
+                    "case \"$input\" in *batch-with-image*)",
+                    &format!("{edit}\ncase \"$input\" in *batch-with-image*)"),
+                ),
+            );
+            let changes = Mutex::new(Vec::new());
+            let reply = bot
+                .respond_with_approvals(
+                    request,
+                    &|event| {
+                        let shown = format!("{event:?}");
+                        assert!(!shown.contains(PREFIX) && !shown.contains("private-from-history"));
+                        if let Progress::Change(file) = event {
+                            if file.path == "changed.txt" {
+                                changes.lock().unwrap().push(file.clone());
+                            }
+                        }
+                    },
+                    &BatchApprover::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(reply.text, "edited");
+            assert_eq!(
+                std::fs::read_to_string(dir.dir.join("changed.txt")).unwrap(),
+                "private-from-history\n"
+            );
+            let changes = changes.into_inner().unwrap();
+            assert_eq!(changes.len(), 1);
+            assert!(changes[0].diff.is_empty());
+            assert_eq!((changes[0].added, changes[0].removed), (1, 0));
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn gemini_code_mode_streams_ordinary_text_before_exit() {
+        let (dir, bot, request) = batch_fixture("gemini", Access::Read);
+        executable(
+            &dir.dir.join("gemini"),
+            r#"#!/bin/sh
+set -eu
+input=$(cat)
+case "$input" in *'Deck provides Apex Code Mode'*) ;; *) exit 1 ;; esac
+printf 'live '
+for i in 1 2 3 4 5 6 7 8 9 10; do test ! -f "$0.streamed" || break; sleep 0.1; done
+test -f "$0.streamed"
+printf 'answer mentioning DECK_UCU_ in prose.'
+"#,
+        );
+        let streamed = Mutex::new(String::new());
+        let reply = bot
+            .respond_with_progress(request, &|event| {
+                if let Progress::Text(text) = event {
+                    if text == "live " {
+                        std::fs::write(dir.dir.join("gemini.streamed"), "yes").unwrap();
+                    }
+                    streamed.lock().unwrap().push_str(text);
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply.text, "live answer mentioning DECK_UCU_ in prose.");
+        assert_eq!(streamed.into_inner().unwrap(), reply.text);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn code_mode_only_round_zero_preserves_normal_errors_and_hides_echoed_frames() {
+        for (name, failure) in [
+            (
+                "agy",
+                r#"printf '%s\n' '{"event":"result","result":{"status":"ERROR","error":"configuration file is unreadable"}}'"#,
+            ),
+            (
+                "gemini",
+                "echo 'configuration file is unreadable' >&2; exit 1",
+            ),
+        ] {
+            let (dir, bot, request) = batch_fixture(name, Access::Read);
+            executable(
+                &dir.dir.join(name),
+                &format!("#!/bin/sh\ncat >/dev/null\n{failure}\n"),
+            );
+            let error = bot
+                .respond(request.clone(), &|_| {})
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("configuration file is unreadable"));
+            let state = bot.data_dir.as_deref().unwrap();
+            crate::set_code_mode_enabled(state, false);
+            let plain = bot
+                .respond(request.clone(), &|_| {})
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(plain, error);
+            crate::set_code_mode_enabled(state, true);
+            executable(
+                &dir.dir.join(name),
+                r#"#!/bin/sh
+marker=$(cat | grep -o 'DECK_UCU_[a-f0-9]*' | head -1)
+echo "$marker private-frame-detail" >&2
+exit 1
+"#,
+            );
+            let private = bot.respond(request, &|_| {}).await.unwrap_err().to_string();
+            assert!(private.contains("Private error details are hidden"));
+            assert!(!private.contains(PREFIX) && !private.contains("private-frame-detail"));
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn code_mode_followup_keeps_errors_with_private_results_out_of_the_feed() {
+        for name in ["gemini", "agy"] {
+            let (dir, bot, request) = batch_fixture(name, Access::Read);
+            let failure = r#"case "$input" in *'These tool calls already ran.'*)
+    case "$0" in
+        *agy) echo '{"event":"result","result":{"status":"ERROR","error":"HTTP 403 private-followup-error"}}' ;;
+        *) echo 'HTTP 403 private-followup-error'; exit 1 ;;
+    esac
+    exit 0 ;;
+esac"#;
+            executable(
+                &dir.dir.join(name),
+                &CLI.replace(
+                    "case \"$input\" in *batch-with-image*)",
+                    &format!("{failure}\ncase \"$input\" in *batch-with-image*)"),
+                ),
+            );
+            let error = bot
+                .respond_with_progress(request, &|event| {
+                    let shown = format!("{event:?}");
+                    assert!(!shown.contains("private-followup-error") && !shown.contains(PREFIX));
+                })
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("access is forbidden") && !error.contains("private-followup-error")
+            );
         }
     }
 

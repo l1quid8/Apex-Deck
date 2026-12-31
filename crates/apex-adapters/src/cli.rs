@@ -143,8 +143,8 @@ pub struct CliParticipant {
     /// settings instead of requiring the standalone `gemini` CLI.
     prefer_agy: bool,
     code_mode: Option<crate::code_mode_mcp::Launch>,
-    /// A one-shot CLI is returning framed requests. Keep incomplete or failed results private.
-    private_reply: bool,
+    /// A reply bridge accepts frames in round zero and feeds private tool results to later rounds.
+    reply_round: Option<usize>,
     code_mode_cancel: std::sync::Arc<crate::code_mode_mcp::Cancellation>,
     /// Skills the agent may look up itself.
     skills: Option<apex_core::deck_skills::AgentSkills>,
@@ -184,7 +184,7 @@ enum Unloaded {
 
 impl CliParticipant {
     pub fn new(config: ParticipantConfig) -> Self {
-        Self { config, live: None, timeout: TURN_TIMEOUT, watchdog_managed: false, cwd: None, path: None, find_path: None, codex_hook: None, temp: None, plan: None, tools_disabled: false, native_guarded: false, review_scoped: false, mcp_disabled: false, isolation: None, processes: Registry::default(), cargo_target_dir: None, attachment_roots: Vec::new(), deck: None, data_dir: None, observed_addrs: Vec::new(), computer: None, computer_only: false, own_login: false, prefer_agy: false, code_mode: None, private_reply: false, code_mode_cancel: Default::default(), skills: None, home: None }
+        Self { config, live: None, timeout: TURN_TIMEOUT, watchdog_managed: false, cwd: None, path: None, find_path: None, codex_hook: None, temp: None, plan: None, tools_disabled: false, native_guarded: false, review_scoped: false, mcp_disabled: false, isolation: None, processes: Registry::default(), cargo_target_dir: None, attachment_roots: Vec::new(), deck: None, data_dir: None, observed_addrs: Vec::new(), computer: None, computer_only: false, own_login: false, prefer_agy: false, code_mode: None, reply_round: None, code_mode_cancel: Default::default(), skills: None, home: None }
     }
 
     /// Start a conversation turn with tools disabled at both the CLI and
@@ -1154,16 +1154,24 @@ fn random_token() -> String {
         stderr_text: &str,
         reader: EventReader,
     ) -> Result<Reply, ParticipantError> {
-        let private=self.private_reply || self.computer.is_some() || reader.has_computer_content();
-        let shown = if private {"[computer content hidden]".into()} else {reader.streamed().to_string()};
-        let private_summary = private.then(|| reader.private_failure_summary());
-        let incomplete = self.private_reply && !reader.complete_response();
+        let private_input = self.computer.is_some() || reader.has_computer_content()
+            || self.reply_round.is_some_and(|round| round > 0);
+        let streamed = if private_input { String::new() } else { reader.streamed().to_string() };
+        let private_summary = (private_input || self.reply_round.is_some()).then(|| reader.private_failure_summary());
+        let incomplete = self.reply_round.is_some() && !reader.complete_response();
         let outcome = reader.outcome();
         if !success || outcome.error.is_some() {
             if self.bridges_computer() && (outcome.error.as_deref().is_some_and(|e| crate::openai::refuses_images(&e.to_lowercase()))
                 || crate::openai::refuses_images(&stderr_text.to_lowercase())) {
                 return Err(ParticipantError::Failed(crate::api_tools::NO_SCREENSHOTS.into()));
             }
+            // Even round zero can fail while echoing its request or the framed prompt.
+            let echoes_frame = |text: &str| text.contains(computer_bridge::PREFIX) ||
+                (text.contains('\x1b') && AnsiStripper::default().push(text).contains(computer_bridge::PREFIX));
+            let private = private_input || (self.reply_round.is_some() &&
+                [Some(streamed.as_str()), Some(stderr_text), Some(outcome.text.as_str()), outcome.error.as_deref()]
+                    .into_iter().flatten().any(echoes_frame));
+            let shown = if private { "[computer content hidden]" } else { &streamed };
             let detail = if private {"[computer content hidden]".into()} else {AnsiStripper::default().push(stderr_text.trim())};
             // The full output can run to pages; keep it in the app's log
             // and show the chat only the part that says what went wrong.
@@ -1173,20 +1181,20 @@ fn random_token() -> String {
             );
             // A tool's own statement of what went wrong beats anything
             // picked out of its log.
-            let gemini_summary = if self.private_reply && matches!(program, "agy" | "antigravity" | "gemini") {
+            let gemini_summary = if private && self.reply_round.is_some() && matches!(program, "agy" | "antigravity" | "gemini") {
                 [outcome.error.as_deref(), Some(stderr_text), (!success).then_some(outcome.text.as_str())]
                     .into_iter().flatten().find_map(computer_bridge::gemini_failure).map(str::to_owned)
             } else { None };
-            let summary = gemini_summary.or(private_summary).unwrap_or_else(|| outcome
+            let summary = gemini_summary.or(private_summary.filter(|_| private)).unwrap_or_else(|| outcome
                 .error
                 .as_deref()
                 .and_then(last_lines)
-                .unwrap_or_else(|| failure_summary(&detail, &shown)));
+                .unwrap_or_else(|| failure_summary(&detail, shown)));
             // Private errors can still give sign-in guidance. Only the
             // fixed local hint is displayed, never provider diagnostics.
             let hint = self.sign_in_hint(program, &summary)
                 .or_else(|| {
-                    if !self.private_reply { return None; }
+                    if !private || self.reply_round.is_none() { return None; }
                     outcome.error.as_deref().and_then(|error| self.sign_in_hint(program, error))
                         .or_else(|| self.sign_in_hint(program, stderr_text))
                 })
@@ -1194,7 +1202,7 @@ fn random_token() -> String {
             let how = if success { "reported an error".to_string() } else { format!("exited with {status}") };
             return Err(ParticipantError::Failed(format!("`{program}` {how}: {summary}{hint}")));
         }
-        if incomplete && outcome.text.contains(computer_bridge::PREFIX) {
+        if incomplete && computer_bridge::mentions_request(&outcome.text) {
             return Err(ParticipantError::Failed("Incomplete private tool response. No call was made.".into()));
         }
         Ok(Reply {
@@ -1816,7 +1824,6 @@ impl Participant for CliParticipant {
                 return Ok(reply);
             }
             if reply_bridge {
-                runner.private_reply = true;
                 return runner.run_reply_bridge(program, &args, format, prompt, images, on_progress, &approver, reply_batch).await;
             }
             self.run_one_shot(program, args, format, prompt, on_progress, &approver).await

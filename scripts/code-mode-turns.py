@@ -18,6 +18,7 @@ from pathlib import Path
 import random
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -27,6 +28,12 @@ import code_mode_subscription as subscription
 
 ARMS = ("off", "forced", "selective")
 TASKS = ("lookup", "conditional", "indexed")
+DRIVER_TIMEOUT = 210
+DRIVER_CLEANUP_EXIT = 74
+
+
+class DriverCleanupError(RuntimeError):
+    """The next turn must not start until this session's workers have stopped."""
 
 
 def fixture(seed, task):
@@ -68,6 +75,63 @@ def read_events(path, errors):
     return records
 
 
+def stop_driver_session(driver):
+    # The adapter puts the provider in a new process group within our private
+    # session. Killing the driver's group alone leaves the meter and CLI alive.
+    if driver.returncode is None:
+        driver.kill()
+    if os.name == "nt":
+        # The adapter owns Windows workers through kill-on-close Job handles.
+        return
+    deadline = time.monotonic() + 5
+    while True:
+        driver.poll()
+        listing = subprocess.check_output(
+            ["/bin/ps", "-U", str(os.getuid()), "-o", "pid=,stat="], timeout=3)
+        found = False
+        signaled = set()
+        for line in listing.splitlines():
+            pid, state = line.split()
+            pid = int(pid)
+            if state.startswith(b"Z"):
+                continue
+            try:
+                if os.getsid(pid) == driver.pid:
+                    found = True
+                    group = os.getpgid(pid)
+                    if group not in signaled:
+                        os.killpg(group, signal.SIGKILL)
+                        signaled.add(group)
+            except ProcessLookupError:
+                pass
+        if not found:
+            return
+        if time.monotonic() >= deadline:
+            raise OSError("Live processes remain in the driver session")
+        time.sleep(0.05)
+
+
+def driver_output(command, env):
+    # A descendant can inherit stdout. A file lets us enforce the timeout on
+    # the driver itself, even if that descendant outlives a successful driver.
+    with tempfile.TemporaryFile() as output:
+        driver = subprocess.Popen(command, env=env, stdout=output, stderr=subprocess.DEVNULL,
+                                  start_new_session=os.name == "posix")
+        try:
+            status = driver.wait(timeout=DRIVER_TIMEOUT)
+        finally:
+            try:
+                stop_driver_session(driver)
+                driver.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError, ValueError) as error:
+                raise DriverCleanupError(
+                    f"Could not verify cleanup of driver session {driver.pid}; stopping the study") from error
+        if status:
+            raise subprocess.CalledProcessError(status, command)
+        output.seek(0)
+        return output.read()
+
+
 def run(args, files, prompt, arm):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -83,6 +147,7 @@ def run(args, files, prompt, arm):
         provider = shutil.which(name)
         if not provider:
             raise FileNotFoundError(name)
+        provider = os.path.abspath(provider)
         meter = root / "bin"
         meter.mkdir()
         (meter / name).symlink_to(Path(__file__).resolve().with_name("code-mode-provider-meter.py"))
@@ -98,11 +163,14 @@ def run(args, files, prompt, arm):
         env = {**clean_env, "STUDY_FAMILY": args.family, "STUDY_HOLDOUT": "1" if holdout else "0",
                "APEX_DECK_BIN": str(relay), "STUDY_PROMPT": prompt, "STUDY_PROVIDER": provider,
                "STUDY_COUNTERS": str(counters), "PATH": str(meter) + os.pathsep + clean_env["PATH"]}
+        if holdout:
+            subscription.require_meter(args.family, meter, env)
         started = time.monotonic()
         try:
-            proc = subprocess.run([args.driver, args.family, args.model, arm, workspace, state],
-                                  env=env, capture_output=True, text=True, check=True, timeout=210)
-            row = json.loads(proc.stdout)
+            row = json.loads(driver_output([args.driver, args.family, args.model, arm, workspace, state], env))
+        except DriverCleanupError as error:
+            row = {"result": {"error": str(error)}, "steps": [], "seconds": time.monotonic() - started,
+                   "setup_error": True, "cleanup_error": True}
         except subprocess.TimeoutExpired:
             row = {"result": {"error": "timeout"}, "steps": [], "seconds": time.monotonic() - started}
         except (OSError, subprocess.SubprocessError, ValueError) as error:
@@ -199,8 +267,9 @@ def main():
     args = parser.parse_args()
     if args.check_subscription:
         try:
+            clean_env = subscription.subscription_env()
             with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
-                subscription.check(args.family, args.model, subscription.subscription_env())
+                subscription.check(args.family, args.model, clean_env)
         except subscription.EnrollmentError as error:
             parser.exit(1, f"{error}\n")
         print("Subscription preflight passed")
@@ -241,6 +310,8 @@ def main():
                                scope_bytes=sum(len(files[p].encode()) for p in scope) if scope is not None else None,
                                fixture_files=len(files), fixture_bytes=sum(len(s.encode()) for s in files.values()))
                     print(json.dumps(row), file=log)
+                    if row.get("cleanup_error"):
+                        parser.exit(DRIVER_CLEANUP_EXIT, row["result"]["error"] + "\n")
                     if (args.suite == "holdout" and "error" not in row["result"]
                             and not row["observed_model_matches"]):
                         raise SystemExit(f"Observed model identity {row['model_verification']}; stopping this stream")
