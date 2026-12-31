@@ -150,8 +150,8 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
             .access(|roster| self.queue.completed(roster, now_ms()))
     }
 
-    pub fn cancel(&self, ticket: Ticket) -> Result<(), String> {
-        self.queue.cancel(ticket)
+    pub fn cancel(&self, assistant: &str, ticket: Ticket) -> Result<(), String> {
+        self.queue.cancel(assistant, ticket)
     }
 
     pub(super) fn stops(&self) -> Arc<Queue<'a>> {

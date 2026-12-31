@@ -81,6 +81,7 @@ pub struct Home<'a, F> {
 /// ledger even while the service is waiting on the computer or provider.
 pub struct Stops<'a> {
     host: &'a Host,
+    id: &'a str,
     queue: Arc<apex_host::one_alfred::status::Home<'a>>,
     stopped: Arc<Notify>,
 }
@@ -88,7 +89,7 @@ pub struct Stops<'a> {
 impl Stops<'_> {
     pub fn cancel(&self, ticket: apex_host::one_alfred::status::Ticket) -> Result<(), String> {
         let _maintenance = self.host.maintenance.enter()?;
-        self.queue.cancel(ticket)?;
+        self.queue.cancel(self.id, ticket)?;
         self.stopped.notify_one();
         Ok(())
     }
@@ -148,6 +149,7 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
     pub fn stops(&self) -> Stops<'a> {
         Stops {
             host: self.owner.home,
+            id: self.id,
             queue: self.queue.stops(),
             stopped: Arc::clone(&self.stopped),
         }
@@ -171,8 +173,11 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
         owner.recover_interrupted(id)?;
         let (received, mut incoming) = watch::channel(None::<Ready>);
         let settled = incoming.clone();
-        let (routed, mut work) = watch::channel(None::<Ready>);
-        let dirty = Notify::new();
+        let mut work = incoming.clone();
+        // Keep one pending publication across simultaneous pull, route and
+        // reply changes. A second Notify permit can start a duplicate stream
+        // before a newer wake or removal is processed.
+        let (dirty, mut updates) = watch::channel(());
         // A later wake invalidates admission immediately, even if a slow
         // peer is still completing its previous exchange.
         let mut stop = sessions.clone();
@@ -196,6 +201,9 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
                             admit,
                             version: sessions.clone(),
                         }));
+                        // Status proofs may be waiting on an offline peer.
+                        // Readers and ordinary questions need only the pull.
+                        dirty.send_replace(());
                     }
                     if sessions.changed().await.is_err() {
                         return;
@@ -219,14 +227,14 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
                         let result = queue.run_ready(id, &ready.links).await;
                         let more = matches!(result, Ok(status::Progress::Yielded));
                         report(result.map(Event::Routing).unwrap_or(Event::RoutingFailed));
+                        // A partial pass can already have committed answers.
+                        if ready.current() {
+                            dirty.send_replace(());
+                        }
                         if !more || incoming.has_changed().unwrap_or(true) {
                             break;
                         }
                         tokio::task::yield_now().await;
-                    }
-                    if ready.current() {
-                        routed.send_replace(Some(ready));
-                        dirty.notify_one();
                     }
                 }
             };
@@ -255,7 +263,7 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
                                     break;
                                 }
                             }
-                            dirty.notify_one();
+                            dirty.send_replace(());
                             if (n + 1) % DRAIN_LIMIT == 0 {
                                 tokio::task::yield_now().await;
                             }
@@ -266,9 +274,8 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
             // One publisher per home. A slow model must never delay the
             // initial catch-up or a durable result from another computer.
             let delivery = async {
-                loop {
-                    dirty.notified().await;
-                    let ready = routed.borrow().clone();
+                while updates.changed().await.is_ok() {
+                    let ready = settled.borrow().clone();
                     if let Some(ready) = ready.filter(Ready::current) {
                         publish(owner, id, &ready.links, &report).await;
                     }

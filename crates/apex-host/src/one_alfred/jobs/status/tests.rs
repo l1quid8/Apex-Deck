@@ -18,6 +18,7 @@ const THREAD: &str = "status-trial";
 
 struct Trial<'a> {
     hub: &'a Host,
+    assistant: &'a str,
     home: &'a Ed25519KeyPair,
     service: &'a Ed25519KeyPair,
     link: &'a Ed25519KeyPair,
@@ -130,7 +131,7 @@ fn trial(
         device.service,
         roots.home,
         id.clone(),
-        hid,
+        hid.clone(),
         "api.openai.com".into(),
     )?;
     {
@@ -158,6 +159,7 @@ fn trial(
     }
     let fixtures = Trial {
         hub: &hub,
+        assistant: &hid,
         home: &home_key,
         service: &service,
         link: &link,

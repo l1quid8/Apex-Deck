@@ -305,11 +305,19 @@ impl<'a> Home<'a> {
 
     /// A stop can be recorded offline. Even a queued copy needs the target's
     /// signed answer before the home can say whether the job stopped.
-    pub fn cancel(&self, ticket: Ticket) -> Result<(), String> {
+    pub fn cancel(&self, assistant: &str, ticket: Ticket) -> Result<(), String> {
         let _guard = authority_guard(self.host.store().folder());
         let mut ledger = self.load(false)?;
         let i = ledger.index(ticket)?;
         let e = &mut ledger.entries[i];
+        // The ledger covers all assistants on this installation. Only the
+        // original signed action establishes which one can stop the ticket.
+        if e.status
+            .verify_request(self.admission)?
+            .is_some_and(|note| note.home_id != assistant)
+        {
+            return Err("Unknown Alfred status ticket".into());
+        }
         if matches!(
             e.state,
             State::Queued | State::Sent | State::Accepted | State::Resuming { .. }

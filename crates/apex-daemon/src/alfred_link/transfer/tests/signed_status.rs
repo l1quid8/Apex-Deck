@@ -184,11 +184,14 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
         )
     };
     let send_path = handoff(agreement, author, &src_id, &owner)?;
-    let worker_owner = if case == Scenario::OtherAssistant {
-        hub.personal_create(serde_json::from_value(json!({
+    let create_other = || -> Result<String, String> {
+        Ok(hub.personal_create(serde_json::from_value(json!({
             "name":"Other", "folder":temp.0.join("home/other"), "style":"",
             "profile":{"id":"p","display_name":"Provider","backend":{"kind":"agent","tool":"codex"},"access":"ask"}
-        })).unwrap())?.id
+        })).unwrap())?.id)
+    };
+    let worker_owner = if case == Scenario::OtherAssistant {
+        create_other()?
     } else {
         owner.clone()
     };
@@ -449,7 +452,7 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
         assert_eq!(pending.len(), total);
         ticket = pending[0];
         if case == Scenario::Refusal {
-            queue.cancel(pending[1])?;
+            queue.cancel(&owner, pending[1])?;
             let peers = [peer];
             dst.personal_configure(
                 &dst_id,
@@ -476,6 +479,13 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
             use tokio::sync::{mpsc, watch};
 
             drop(queue);
+            let other_id = create_other()?;
+            let foreign =
+                service::Home::open(HomeChat { ..chat }, &other_id, server.secret_key(), false)?;
+            let before = std::fs::read(&file).unwrap();
+            assert!(foreign.stops().cancel(ticket).is_err());
+            assert_eq!(std::fs::read(&file).unwrap(), before);
+            drop(foreign);
             let mut running = service::Home::open(chat, &owner, server.secret_key(), false)?;
             let stops = running.stops();
             let (wake, sessions) = watch::channel(vec![]);
@@ -507,7 +517,14 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
                 }
                 wake.send_replace(vec![peer]);
                 assert_eq!(events.recv().await.unwrap(), Event::Received(0));
-                assert_eq!(events.recv().await.unwrap(), Event::Routing(Progress::Idle));
+                // Initial publication is independent of the computer's reply.
+                let first = events.recv().await.unwrap();
+                let routed = if first == delivered {
+                    events.recv().await.unwrap()
+                } else {
+                    first
+                };
+                assert_eq!(routed, Event::Routing(Progress::Idle));
                 assert_eq!(events.recv().await.unwrap(), delivered);
                 drop(wake);
                 Ok::<_, String>(())
@@ -524,7 +541,7 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
             return Ok(());
         }
         if case == Scenario::Cancel {
-            queue.cancel(ticket)?;
+            queue.cancel(&owner, ticket)?;
         } else {
             let peers = [peer];
             let (step, served) = tokio::join!(queue.step(&owner, &peers), worker.handle(local));

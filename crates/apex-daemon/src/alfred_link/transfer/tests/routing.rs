@@ -100,7 +100,7 @@ async fn trial(case: Case) -> Result<(), String> {
             device.service,
             roots.home,
             id.clone(),
-            target,
+            target.clone(),
             "api.openai.com".into(),
         )?;
         let sender = Transfer {
@@ -172,7 +172,7 @@ async fn trial(case: Case) -> Result<(), String> {
             assert!(queue.enqueue(request, &[], THREAD, asked)? == Some(ticket));
         }
         if case == Case::Cancel {
-            queue.cancel(ticket)?;
+            queue.cancel(&target, ticket)?;
             assert_eq!(book()["rows"], json!([]));
         } else {
             let before = std::fs::read(&local_path).unwrap();

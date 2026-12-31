@@ -109,7 +109,7 @@ async fn sleeping_route_is_sticky_across_reconnect_restart_and_lost_receipt() ->
             // A backup predating completion cannot turn a completed read
             // into a successful cancellation.
             authority_file::write(&path, &accepted).unwrap();
-            queue.cancel(ticket)?;
+            queue.cancel(keys.assistant, ticket)?;
             assert_eq!(queue.advance(ticket, &mut worker, session, NOW)?, None);
             assert_eq!(
                 queue.advance(ticket, &mut worker, session, NOW)?,
@@ -147,7 +147,7 @@ async fn restored_queue_recovers_acknowledged_result_on_cancel_and_expiry() -> R
         for now in [NOW, NOW + 1] {
             authority_file::write(&path, &queued).unwrap();
             if now == NOW {
-                queue.cancel(ticket)?;
+                queue.cancel(keys.assistant, ticket)?;
             }
             assert!(queue.pending(session.home, now)? == [ticket]);
             let restored = Home::open(keys.hub, session.home, keys.home, false)?;
@@ -185,7 +185,7 @@ async fn stops_cover_unsent_uncertain_and_accepted_work_across_restart() -> Resu
         let unsent = enqueue(1)?;
         let sent = enqueue(2)?;
         let accepted = enqueue(3)?;
-        queue.cancel(unsent)?;
+        queue.cancel(keys.assistant, unsent)?;
         // The home persisted a send, but the target declined before saving.
         host.change_assistant(id, |a| {
             a.modes.read = ActionMode::Ask;
@@ -193,7 +193,7 @@ async fn stops_cover_unsent_uncertain_and_accepted_work_across_restart() -> Resu
         })?;
         assert!(queue.advance(sent, &mut worker, session, NOW).is_err());
         assert!(worker.target.book.rows.is_empty());
-        queue.cancel(sent)?;
+        queue.cancel(keys.assistant, sent)?;
         assert!(queue.advance(sent, &mut worker, session, NOW).is_err());
         assert_eq!(
             worker.target.book.rows[0].phase,
@@ -204,12 +204,12 @@ async fn stops_cover_unsent_uncertain_and_accepted_work_across_restart() -> Resu
             Ok(())
         })?;
         assert_eq!(queue.advance(accepted, &mut worker, session, NOW)?, None);
-        queue.cancel(accepted)?;
+        queue.cancel(keys.assistant, accepted)?;
         let queue = Home::open(keys.hub, session.home, keys.home, false)?;
         let mut worker = Worker::open(host, id, keys.service, session, false, NOW)?;
         assert!(queue.pending(session.home, NOW)? == [unsent, sent, accepted]);
         for ticket in [unsent, sent, accepted] {
-            queue.cancel(ticket)?;
+            queue.cancel(keys.assistant, ticket)?;
             assert_eq!(queue.advance(ticket, &mut worker, session, NOW)?, None);
             assert_eq!(
                 queue.advance(ticket, &mut worker, session, NOW)?,
@@ -388,12 +388,12 @@ async fn repeated_enqueue_and_offline_stop_confirm_the_save_after_reopening() ->
             .unwrap();
         queue.advance(ticket, &mut worker, session, NOW)?;
         queue.fail_after_publish.set(true);
-        assert!(queue.cancel(ticket).is_err());
+        assert!(queue.cancel(keys.assistant, ticket).is_err());
         let retry = Home::open(keys.hub, session.home, keys.home, false)?;
         retry.fail_after_publish.set(true);
-        assert!(retry.cancel(ticket).is_err());
+        assert!(retry.cancel(keys.assistant, ticket).is_err());
         retry.fail_after_publish.set(false);
-        retry.cancel(ticket)?;
+        retry.cancel(keys.assistant, ticket)?;
         let restored = Home::open(keys.hub, session.home, keys.home, false)?;
         assert_eq!(restored.advance(ticket, &mut worker, session, NOW)?, None);
         assert_eq!(
@@ -521,7 +521,7 @@ async fn delayed_accept_and_restart_challenge_cannot_replace_a_persisted_stop() 
                 (n, &reply),
                 (1, Reply::Saved) | (2, Reply::Held(_)) | (3, Reply::Pending(Some(_)))
             ));
-            queue.cancel(ticket)?;
+            queue.cancel(keys.assistant, ticket)?;
             // A blocked sender may not write even a FIN after cancellation.
             assert!(queue
                 .with_current(

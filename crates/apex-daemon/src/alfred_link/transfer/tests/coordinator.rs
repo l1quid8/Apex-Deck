@@ -25,6 +25,15 @@ enum Case {
     Stale,
     Remove,
     SmallerBudget,
+    SlowStatus,
+}
+
+#[tokio::test]
+async fn a_stalled_status_proof_cannot_block_initial_catchup_or_an_ordinary_reply() {
+    timeout(WAIT * 10, exercise(Case::SlowStatus))
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
@@ -205,6 +214,10 @@ async fn exercise(case: Case) -> Result<(), String> {
             if matches!(case, Case::Stop | Case::Abort) {
                 send("Next question")?;
             }
+            if case == Case::SlowStatus {
+                let note = path.fixture_status(&src, r.head(), THREAD)?;
+                path.queue_message(&src, r, sign(&a, &note)?)?;
+            }
             Ok(())
         })?;
     drop((src, dst, hub, local, remote, home));
@@ -281,17 +294,27 @@ async fn exercise(case: Case) -> Result<(), String> {
         execute: Arc::new(|_, _| panic!("Unexpected command")),
     };
     let held = RefCell::new(None);
+    let stalled = Notify::new();
     let keep_alive = (case == Case::Abort).then(|| wake.clone());
     let scenario = async {
         let next = |n| Event::Received(n);
         let routed = || Event::Routing(status::Progress::Idle);
-        let count = if matches!(case, Case::SmallerBudget | Case::Stop | Case::Abort) {
+        let count = if matches!(
+            case,
+            Case::SmallerBudget | Case::Stop | Case::Abort | Case::SlowStatus
+        ) {
             2
         } else {
             1
         };
         assert_eq!(events.recv().await.unwrap(), next(count));
-        assert_eq!(events.recv().await.unwrap(), routed());
+        if case == Case::SlowStatus {
+            // Keep the proof open. A routing timeout before either
+            // publication would surface as an unexpected RoutingFailed.
+            stalled.notified().await;
+        } else {
+            assert_eq!(events.recv().await.unwrap(), routed());
+        }
         if case == Case::Stale {
             // The first answer is parked at the journal, with the old
             // snapshot. The next wake cannot establish current membership.
@@ -381,7 +404,19 @@ async fn exercise(case: Case) -> Result<(), String> {
                     wake.send_replace(links.clone());
                 }
                 assert_eq!(events.recv().await.unwrap(), next(2));
-                assert_eq!(events.recv().await.unwrap(), routed());
+                // The initial catch-up may finish before routing. No
+                // question is terminal until the computer answers.
+                let first = events.recv().await.unwrap();
+                let status = if first
+                    == (Event::Delivered {
+                        readers: 2,
+                        rows: 0,
+                    }) {
+                    events.recv().await.unwrap()
+                } else {
+                    first
+                };
+                assert_eq!(status, routed());
                 // Both followers see the durable status before the earlier
                 // inference is allowed to complete.
                 assert_eq!(
@@ -420,10 +455,12 @@ async fn exercise(case: Case) -> Result<(), String> {
                 release.notify_one();
                 assert_eq!(events.recv().await.unwrap(), Event::Unconfirmed);
             }
-            Case::SmallerBudget => {
+            Case::SlowStatus | Case::SmallerBudget => {
                 release.notify_one();
                 assert_eq!(events.recv().await.unwrap(), Event::Answered);
-                assert_eq!(events.recv().await.unwrap(), Event::Deferred);
+                if case == Case::SmallerBudget {
+                    assert_eq!(events.recv().await.unwrap(), Event::Deferred);
+                }
             }
         }
         let expected = if case == Case::Forget { 4 } else { 2 };
@@ -443,13 +480,17 @@ async fn exercise(case: Case) -> Result<(), String> {
             assert_eq!(
                 rows.iter()
                     .any(|r| matches!(r, History::Quote { text, .. } if text == ANSWER)),
-                case == Case::SmallerBudget
+                matches!(case, Case::SmallerBudget | Case::SlowStatus)
             );
             if matches!(case, Case::Forget | Case::InFlight) {
                 assert!(rows
                     .iter()
                     .any(|r| matches!(r, History::Quote { role, .. } if role == "system")));
             }
+        }
+        if case == Case::SlowStatus {
+            drop(wake);
+            return Ok(());
         }
         wake.send_replace(links.clone());
         assert_eq!(events.recv().await.unwrap(), next(0));
@@ -496,7 +537,14 @@ async fn exercise(case: Case) -> Result<(), String> {
         res = src_queue.serve_queue(left, author, from_mac) => panic!("Mac queue ended {res:?}"),
         res = dst_queue.serve_queue(right, worker, from_pc) => panic!("PC queue ended {res:?}"),
         res = sender.serve_connection(mac_agent) => panic!("Mac worker ended {res:?}"),
-        res = receiver.serve_connection(pc_agent) => panic!("PC worker ended {res:?}"),
+        res = async {
+            if case == Case::SlowStatus {
+                let _held_proof = pc_agent.accept_bi().await.unwrap();
+                stalled.notify_one();
+                std::future::pending::<()>().await;
+            }
+            receiver.serve_connection(pc_agent).await
+        } => panic!("PC worker ended {res:?}"),
         res = phone_reader.follow_catchup(phone_in, &owner, |rows| {
             display.send(("phone",rows.to_vec())).unwrap(); Ok(())
         }) => panic!("Phone ended {res:?}"),
