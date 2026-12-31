@@ -80,6 +80,9 @@ pub enum HostEvent {
     /// Automatic use of expiring usage resets changed. Clients reload with `auto_resets_get`.
     #[serde(rename = "auto-resets-changed")]
     AutoResetsChanged {},
+    /// An API provider or its key changed. Payload-free: clients reload with `provider_list`.
+    #[serde(rename = "providers-changed")]
+    ProvidersChanged {},
     /// The person's skills or the skills preference changed. Clients reload with `skills_list`.
     #[serde(rename = "skills-changed")]
     SkillsChanged {},
@@ -104,6 +107,7 @@ impl HostEvent {
             HostEvent::SettingsChanged(_) => "settings-changed",
             HostEvent::FinanceChanged {} => "finance-changed",
             HostEvent::AutoResetsChanged {} => "auto-resets-changed",
+            HostEvent::ProvidersChanged {} => "providers-changed",
             HostEvent::SkillsChanged {} => "skills-changed",
         }
     }

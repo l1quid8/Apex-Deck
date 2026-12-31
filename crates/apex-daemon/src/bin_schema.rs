@@ -16,6 +16,7 @@ fn main() {
             "HostEvent": schemars::schema_for!(apex_host::events::HostEvent),
             "DevicesRequest": schemars::schema_for!(apex_daemon::protocol::DevicesRequest),
             "FinanceSnapshot": schemars::schema_for!(apex_host::finance::FinanceSnapshot),
+            "ProviderConnection": schemars::schema_for!(apex_host::provider_connections::ProviderConnection),
             "AutoResetsState": schemars::schema_for!(apex_host::auto_resets::AutoResetsState),
             "GatewayAdminRequest": schemars::schema_for!(apex_daemon::gateway_admin::Request),
             "KeysRequest": schemars::schema_for!(apex_daemon::gateway_cli::KeysRequest),

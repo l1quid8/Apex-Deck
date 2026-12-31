@@ -6,7 +6,7 @@
 export const PROTOCOL = 1 as const;
 
 /** What a daemon may list in its welcome; clients gate features on these. */
-export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "alfred_home_v1", "alfred_delivery_v1", "alfred_reply_stop_v1", "alfred_worker_health_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_all_providers_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "auto_compact_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "auto_resets_v1", "finance_v1", "skills_v1", "alfred_machine_v2", "alfred_selection_v1", "alfred_task_controls_v1", "alfred_chat_work_v1", "alfred_remote_projects_v1", "alfred_worker_threads_v1", "push_gateway_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1", "alfred_owner_transfer_v1", "alfred_return_preview_v1", "alfred_paired_setup_v1", "deck_viewer_v1"] as const;
+export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "alfred_home_v1", "alfred_delivery_v1", "alfred_reply_stop_v1", "alfred_worker_health_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_all_providers_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "auto_compact_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "auto_resets_v1", "finance_v1", "skills_v1", "alfred_machine_v2", "alfred_selection_v1", "alfred_task_controls_v1", "alfred_chat_work_v1", "alfred_remote_projects_v1", "alfred_worker_threads_v1", "push_gateway_v1", "provider_connections_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1", "alfred_owner_transfer_v1", "alfred_return_preview_v1", "alfred_paired_setup_v1", "deck_viewer_v1"] as const;
 export type Capability = (typeof CAPABILITIES)[number];
 
 /** What a participant is allowed to do to the workspace it runs in. */
@@ -854,6 +854,9 @@ export type Key = "enter" | "backspace" | "tab" | "escape" | "space" | "up" | "d
 
 /** Backend family a gateway key may access. */
 export type KeyScope = "sub" | "api" | "cli";
+
+/** Key text on its way to the store. Never printed, whoever logs a command. */
+export type KeyText = string;
 
 export type Look = {
   color?: string | null;
@@ -3091,6 +3094,40 @@ export type Command = {
   };
   cmd: "api_key_remove";
 } | {
+  args: Record<string, never>;
+  cmd: "provider_list";
+} | {
+  args: {
+    baseUrl: string;
+    id?: string | null;
+    name: string;
+    needsKey: boolean;
+  };
+  cmd: "provider_save";
+} | {
+  args: {
+    anyway?: boolean;
+    id: string;
+  };
+  cmd: "provider_remove";
+} | {
+  args: {
+    baseUrl: string;
+    id: string;
+    key: KeyText;
+  };
+  cmd: "provider_key_set";
+} | {
+  args: {
+    id: string;
+  };
+  cmd: "provider_key_remove";
+} | {
+  args: {
+    id: string;
+  };
+  cmd: "provider_models";
+} | {
   args: {
     confirmationToken?: string | null;
     id: string;
@@ -4403,6 +4440,9 @@ export type HostEvent = {
   name: "auto-resets-changed";
   payload: Record<string, never>;
 } | {
+  name: "providers-changed";
+  payload: Record<string, never>;
+} | {
   name: "skills-changed";
   payload: Record<string, never>;
 };
@@ -4499,6 +4539,19 @@ export type PersonalWorkerHealth = {
   lastTickAt?: number | null;
   provider: PersonalProviderStatus;
   worker: PersonalWorkerStatus;
+};
+
+/** One provider as every client sees it. Says whether there is a key, never what it is. */
+export type ProviderConnection = {
+  /** The saved agents that use it. */
+  agents: Array<string>;
+  baseUrl: string;
+  id: string;
+  /** Whether there is a key. None: it needs none, or its name is one that isn't told here. */
+  key?: string | null;
+  /** What an agent on this provider saves as its key name. None: it needs no key. */
+  keyName?: string | null;
+  name: string;
 };
 
 /** Things that happen while a room works through a human message. */
@@ -5959,6 +6012,28 @@ export interface Commands {
   provenance_execute: {
     receipt: Signed;
   };
+  provider_key_remove: {
+    id: string;
+  };
+  provider_key_set: {
+    baseUrl: string;
+    id: string;
+    key: KeyText;
+  };
+  provider_list: Record<string, never>;
+  provider_models: {
+    id: string;
+  };
+  provider_remove: {
+    anyway?: boolean;
+    id: string;
+  };
+  provider_save: {
+    baseUrl: string;
+    id?: string | null;
+    name: string;
+    needsKey: boolean;
+  };
   provider_setup_begin: {
     method: string;
     provider: string;
@@ -6495,6 +6570,7 @@ export interface HostEvents {
     receipt?: AdminReceipt | null;
     text?: string | null;
   };
+  "providers-changed": Record<string, never>;
   "pty-data": {
     cursor: number;
     data: string;

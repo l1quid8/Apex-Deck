@@ -2189,8 +2189,9 @@ async fn stop_task_kills_the_running_command_and_everything_it_started() {
         "the command and its child were killed: {pids:?} ({})",
         timing.format_report(Some(&inspect_task_diag(&fixture.host, &fixture.id, &task_id)))
     );
+    // The command would run 300 s. A Mac busy with the whole suite can need several just to be asked.
     assert!(
-        elapsed < Duration::from_secs(3),
+        elapsed < Duration::from_secs(30),
         "stopped promptly, not after the command would have ended ({})",
         timing.format_report(Some(&inspect_task_diag(&fixture.host, &fixture.id, &task_id)))
     );

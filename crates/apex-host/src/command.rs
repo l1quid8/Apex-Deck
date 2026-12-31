@@ -762,6 +762,36 @@ pub enum Command {
     ApiKeyRemove {
         name: String,
     },
+    /// The API providers set up on this machine, each with whether it has a key. Never the key.
+    ProviderList {},
+    /// Add a provider, or change the one called `id`.
+    ProviderSave {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        name: String,
+        base_url: String,
+        needs_key: bool,
+    },
+    /// Take a provider off, with its key. Refused while a saved agent uses it, and
+    /// while a thread does unless `anyway` is set.
+    ProviderRemove {
+        id: String,
+        #[serde(default)]
+        anyway: bool,
+    },
+    /// File a provider's key. The answer says only that there is one. `base_url` is
+    /// the address the person was shown; the key is refused if it has changed.
+    ProviderKeySet {
+        id: String,
+        base_url: String,
+        key: crate::provider_connections::KeyText,
+    },
+    ProviderKeyRemove {
+        id: String,
+    },
+    ProviderModels {
+        id: String,
+    },
     RoomDelete {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1963,6 +1993,14 @@ impl Command {
             | ApiKeyStatus { .. }
             | ApiKeySave { .. }
             | ApiKeyRemove { .. }
+            // Open, never protected: a receipt would keep the key in the journal.
+            // What a phone may reach is held by `provider_connections`.
+            | ProviderList { .. }
+            | ProviderSave { .. }
+            | ProviderRemove { .. }
+            | ProviderKeySet { .. }
+            | ProviderKeyRemove { .. }
+            | ProviderModels { .. }
             | ApiModels { .. }
             | ApiBalance { .. }
             | ApiQuote { .. } => Policy::OPEN,
@@ -2073,6 +2111,7 @@ pub fn attested_on_linux(command: &Command) -> bool {
             | Command::SkillDelete { .. }
             | Command::SettingsSkillsSet { .. }
             | Command::MonitorWatchSave { .. }
+            | Command::ProviderSave { .. }
     )
 }
 
@@ -3263,6 +3302,27 @@ impl Host {
             ApiKeyRemove { name } => {
                 reply(blocking(move || apex_adapters::keys::remove(&name)).await?)
             }
+            ProviderList {} => {
+                let host = Arc::clone(self);
+                reply(blocking(move || host.provider_list()).await?)
+            }
+            ProviderSave { id, name, base_url, needs_key } => {
+                let host = Arc::clone(self);
+                reply(blocking(move || host.provider_save(id, name, base_url, needs_key)).await?)
+            }
+            ProviderRemove { id, anyway } => {
+                let host = Arc::clone(self);
+                reply(blocking(move || host.provider_remove(id, anyway)).await?)
+            }
+            ProviderKeySet { id, base_url, key } => {
+                let host = Arc::clone(self);
+                reply(blocking(move || host.provider_key_set(id, base_url, key)).await?)
+            }
+            ProviderKeyRemove { id } => {
+                let host = Arc::clone(self);
+                reply(blocking(move || host.provider_key_remove(id)).await?)
+            }
+            ProviderModels { id } => reply(self.provider_models(id).await?),
             RoomDelete { id, confirmation_token } => {
                 reply(self.room_delete_owned_confirmed(id, confirmation_token).await?)
             }
@@ -4616,7 +4676,7 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 339);
+        assert_eq!(names.len(), 345);
         for name in [
             "personal_push_info",
             "alfred_selection",
@@ -4649,6 +4709,12 @@ mod tests {
             "auto_resets_get",
             "auto_resets_set",
             "auto_resets_seen",
+            "provider_list",
+            "provider_save",
+            "provider_remove",
+            "provider_key_set",
+            "provider_key_remove",
+            "provider_models",
             "finance_snapshot",
             "finance_keys_save",
             "finance_keys_remove",
@@ -5208,6 +5274,7 @@ mod linux_attested_saves {
             ("skill_save", json!({"skill": {"title": "T", "description": "D", "instructions": "I"}})),
             ("skill_delete", json!({"id": "my-t"})),
             ("settings_skills_set", json!({"agentsLoad": true})),
+            ("provider_save", json!({"id": "p-1", "name": "P", "baseUrl": "https://p.example/v1", "needsKey": true})),
         ] {
             let command = cmd(name, args);
             assert!(

@@ -190,7 +190,7 @@ pub(super) async fn proxy(
         .json(&body);
     let mut configured_secret: Option<String> = None;
     if let Some(name) = api_key_env.as_deref().filter(|s| !s.is_empty()) {
-        let Some(secret) = apex_adapters::keys::lookup(name) else {
+        let Some(secret) = apex_adapters::keys::lookup_for(name, base_url) else {
             state.keys.release_turn(&key.id);
             write_openai_error(
                 stream,

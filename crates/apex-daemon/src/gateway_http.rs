@@ -580,7 +580,7 @@ pub fn provider_readiness(data: &Path) -> Value {
             "detail": isolation.unwrap_or_else(|| if installed { "Installed; login and completion not checked.".into() } else { "Not installed.".into() }) }));
     }
     for p in KNOWN_API_PROVIDERS {
-        let configured = apex_adapters::keys::lookup(p.key_env).is_some();
+        let configured = apex_adapters::keys::present(p.key_env);
         rows.push(json!({ "id": p.prefix, "name": p.prefix, "kind": "API provider", "available": configured,
             "detail": if configured { "API key configured; connection not checked." } else { "No API key configured." } }));
     }
@@ -650,7 +650,7 @@ pub async fn build_models_catalog(state: &GatewayHttpState, key: &GatewayKey) ->
             if !key.allows_api_provider(provider.prefix) {
                 continue;
             }
-            if apex_adapters::keys::lookup(provider.key_env).is_some() {
+            if apex_adapters::keys::present(provider.key_env) {
                 if let Ok(models) = list_models(provider.base_url, Some(provider.key_env)).await {
                     for m in models {
                         push(format!("{}/{}", provider.prefix, m.id), provider.prefix, m.context_tokens, m.label);

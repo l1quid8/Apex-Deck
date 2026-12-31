@@ -355,11 +355,12 @@ const KEY_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Look up an API key off Tokio's async worker pool so a locked or prompting
 /// macOS Keychain never stalls runtime worker threads.
-async fn lookup_key(api_key_env: Option<&str>) -> Option<String> {
+async fn lookup_key(api_key_env: Option<&str>, base_url: &str) -> Option<String> {
+    let address = base_url.to_string();
     let name = api_key_env.map(str::trim).filter(|n| !n.is_empty())?.to_string();
     tokio::time::timeout(
         KEY_LOOKUP_TIMEOUT,
-        tokio::task::spawn_blocking(move || crate::keys::lookup(&name)),
+        tokio::task::spawn_blocking(move || crate::keys::lookup_for(&name, &address)),
     )
     .await
     .ok()
@@ -367,9 +368,18 @@ async fn lookup_key(api_key_env: Option<&str>) -> Option<String> {
     .flatten()
 }
 
+/// What the server says now, whatever it said before: its key may have changed.
+pub async fn models_now(base_url: &str, api_key_env: Option<&str>) -> Result<Vec<ApiModel>, String> {
+    ask_models(base_url, api_key_env, false).await
+}
+
 /// The models a server offers, from its `/models` endpoint. Successful
 /// answers are kept for ten minutes per endpoint and key name.
 pub async fn models(base_url: &str, api_key_env: Option<&str>) -> Result<Vec<ApiModel>, String> {
+    ask_models(base_url, api_key_env, true).await
+}
+
+async fn ask_models(base_url: &str, api_key_env: Option<&str>, remembered: bool) -> Result<Vec<ApiModel>, String> {
     let base = base_url.trim_end_matches('/');
     let key = (base.to_owned(), api_key_env.unwrap_or_default().to_owned());
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -377,7 +387,7 @@ pub async fn models(base_url: &str, api_key_env: Option<&str>) -> Result<Vec<Api
         .lock()
         .unwrap()
         .get(&key)
-        .filter(|(at, _)| at.elapsed() < CACHE_FOR)
+        .filter(|(at, _)| remembered && at.elapsed() < CACHE_FOR)
         .map(|(_, models)| models.clone());
     if let Some(models) = cached {
         return Ok(models);
@@ -386,9 +396,15 @@ pub async fn models(base_url: &str, api_key_env: Option<&str>) -> Result<Vec<Api
     // Venice lists only text models unless asked for every kind; the
     // others ignore the parameter.
     let url = if is_venice(base) { format!("{base}/models?type=all") } else { format!("{base}/models") };
-    let mut call = reqwest::Client::new().get(&url).timeout(Duration::from_secs(8));
+    // A server may not send this on to another machine, such as one inside this network.
+    let same_place = reqwest::redirect::Policy::custom(|hop| {
+        let stays = hop.previous().last().is_some_and(|from| from.origin() == hop.url().origin());
+        if stays && hop.previous().len() < 5 { hop.follow() } else { hop.stop() }
+    });
+    let client = reqwest::Client::builder().redirect(same_place).build().map_err(|e| e.to_string())?;
+    let mut call = client.get(&url).timeout(Duration::from_secs(8));
     // The list is often public, so a missing key isn't an error here.
-    if let Some(key) = lookup_key(api_key_env).await {
+    if let Some(key) = lookup_key(api_key_env, base_url).await {
         call = call.bearer_auth(key);
     }
     let response = call.send().await.map_err(|e| format!("could not reach {url}: {e}"))?;
@@ -472,7 +488,7 @@ pub fn cached_tools(base_url: &str, key: Option<&str>, id: &str) -> Option<bool>
 /// The remaining account balance in US dollars, for the providers that
 /// report one. None when there is no key, no balance API, or no answer.
 pub async fn balance(base_url: &str, api_key_env: Option<&str>) -> Result<Option<f64>, String> {
-    let Some(key) = lookup_key(api_key_env).await else {
+    let Some(key) = lookup_key(api_key_env, base_url).await else {
         return Ok(None);
     };
     let host = reqwest::Url::parse(base_url).ok().and_then(|url| url.host_str().map(str::to_lowercase));
@@ -713,6 +729,24 @@ mod tests {
             {"id":"seedance-2-5-us-image-to-video-private","type":"video","model_spec":{"name":"Seedance 2.5 US","constraints":{"model_type":"image-to-video","aspect_ratios":["16:9"],"resolutions":["720p"],"durations":["5s"],"audio":true,"audio_configurable":true}}},
             {"id":"wan-2-5-image-to-video","type":"video","model_spec":{"name":"Wan 2.5","constraints":{"model_type":"image-to-video","aspect_ratios":[],"resolutions":["720p"],"durations":["5s"],"audio":false,"audio_configurable":false}}}
         ] })
+    }
+
+    #[tokio::test]
+    async fn a_model_list_may_not_send_this_machine_somewhere_else() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn answer(listener: tokio::net::TcpListener, reply: String) {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 2048]).await;
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        }
+        let inside = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let outside = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (to, at) = (inside.local_addr().unwrap(), outside.local_addr().unwrap());
+        let list = r#"{"data":[{"id":"private"}]}"#;
+        let hit = tokio::spawn(answer(inside, format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{list}", list.len())));
+        tokio::spawn(answer(outside, format!("HTTP/1.1 302 Found\r\nlocation: http://{to}/models\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")));
+        assert!(models(&format!("http://{at}"), None).await.unwrap_err().contains("302"));
+        assert!(!hit.is_finished(), "the other server was never asked");
     }
 
     #[tokio::test]
