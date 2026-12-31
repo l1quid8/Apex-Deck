@@ -23,6 +23,7 @@ import { appFile, safeName, snapshotFile, startupFolders, writeNew } from './fil
 import { LOCAL, LOCAL_NAME, loadHosts, saveHosts, validHost, assertHostUnused } from './hosts.mjs';
 import { openTauriApps, tauriStorage } from './legacy.mjs';
 import { savedSshLink, socketLink, sshLink } from './link.mjs';
+import { desktopEndpoint, sshControlLink } from './sshControl.mjs';
 import { createHostLinks } from './hostLinks.mjs';
 import { applyHostUpdate, bindHostIdentity, checkWelcome, probeWelcome, verifiedLink, usesPairedAlfred } from './hostIdentity.mjs';
 import { QuitGate, editsElsewhere, unsavedFile } from './quit.mjs';
@@ -258,12 +259,12 @@ function front(entry) {
 
 /** Each window can connect to many saved execution hosts. */
 const links = createHostLinks({
-  open: async (hostId, handlers) => {
+  open: async (hostId, handlers, contentsId) => {
     knownHost(hostId);
     const remote = remoteHost(hostId);
     return verifiedLink({
       remote,
-      open: callbacks => remote ? openRemoteHost(remote, callbacks) : ensureLocal().then(d => socketLink(d.socket, callbacks)),
+      open: callbacks => remote ? openRemoteHost(remote, callbacks, contentsId) : ensureLocal().then(d => socketLink(d.socket, callbacks)),
       handlers,
       accept: welcome => {
         if (!remote) { checkWelcome(undefined, welcome); return; }
@@ -751,9 +752,29 @@ handle('connection:add', async (_entry, host) => {
 /** Say hello at candidate SSH settings; nothing else runs there. */
 const connectionKnownHosts = () => path.join(app.getPath('userData'), 'ssh_known_hosts');
 const remoteKey = () => desktopKey(app.getPath('userData'));
-const openRemoteHost = (host, handlers) => host.transport === 'paired'
-  ? pairedLink(bin, remoteKey(), host, handlers)
-  : savedSshLink({ ...host, knownHostsFile: connectionKnownHosts() }, handlers);
+function openRemoteHost(host, handlers, contentsId) {
+  if (host.transport === 'paired') return pairedLink(bin, remoteKey(), host, handlers);
+  const openSsh = callbacks => savedSshLink({ ...host, knownHostsFile: connectionKnownHosts() }, callbacks);
+  if (process.platform !== 'darwin' || !app.isPackaged) return openSsh(handlers);
+  return sshControlLink({
+    handlers, openSsh,
+    current: () => remoteHost(host.id),
+    device: () => desktopEndpoint(remoteKey()),
+    pair: (link, receive) => remotePipe(bin, remoteKey(), { op: 'pair', link, label: 'This Mac · Apex Deck desktop' }, receive),
+    openPaired: (target, callbacks, signal) => pairedLink(bin, remoteKey(), target, callbacks, signal),
+    confirm: async saved => {
+      const contents = webContents.fromId(contentsId);
+      const win = contents && BrowserWindow.fromWebContents(contents);
+      if (!win?.isFocused()) return false;
+      const choice = await dialog.showMessageBox(win, {
+        type: 'question', buttons: ['Cancel', 'Enable Control'], cancelId: 0, defaultId: 0,
+        message: `Enable Control for this Mac on ${saved.ssh}?`,
+        detail: 'Deck will use your saved SSH connection to pair this Mac with full access to all threads and run the requested action. You can revoke access on the host under Machines.',
+      });
+      return choice.response === 1;
+    },
+  });
+}
 const folders = installMachineService({
   selection: process.platform === 'darwin' && app.isPackaged ? createTextEditSelection({
     open: async handlers => socketLink((await ensureLocal()).socket, handlers),
