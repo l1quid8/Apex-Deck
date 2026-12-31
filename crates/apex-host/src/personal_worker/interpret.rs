@@ -57,7 +57,7 @@ impl Host {
         let Some(event) = live
             .events
             .last()
-            .filter(|e| e.id == event_id && !e.spend_approved)
+            .filter(|e| e.id == event_id && !e.spend_approved && !e.admin_started && !e.computer_started)
         else {
             return Ok(Interpretation::unavailable(parsed));
         };

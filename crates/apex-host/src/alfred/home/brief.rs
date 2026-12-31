@@ -82,6 +82,7 @@ pub(super) fn words(home: &Home, name: &str, spoken: bool) -> (String, bool) {
 pub(super) fn asks_to_catch_up(text: &str, name: &str) -> bool {
     const ASKS: &[&str] = &[
         "catch me up", "catch up", "what did i miss", "what have i missed", "what's new", "whats new", "what is new",
+        "status update", "show my briefing", "show me my briefing", "give me my briefing",
         "brief me", "give me a brief", "give me the brief", "give me my brief", "what needs me", "what needs my attention",
         "does anything need me", "anything need me", "is there anything that needs me",
     ];
@@ -190,6 +191,11 @@ impl crate::Host {
         if event.saved_reply.is_some()
             || !matches!(&event.source, EventSource::Human { text: source, .. } if source == text)
             || !asks_to_catch_up(text, &assistant.name)
+            // "Status update" can also be the title Alfred just asked for.
+            || assistant.pending_handoffs.iter().any(|draft| {
+                draft.missing == crate::personal_handoff::HandoffSlot::Thread
+                    && draft.destination.as_ref().is_some_and(|d| d.new_thread && d.new_thread_title.is_none())
+            })
         {
             return Ok(false);
         }
