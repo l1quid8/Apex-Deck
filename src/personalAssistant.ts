@@ -298,7 +298,7 @@ export type SendblueStatus = {
 };
 /** A missing field means an older host. Even a successful check only sees participating copies. */
 export function sendblueLineNote(status: SendblueStatus): string | undefined {
-  if (!status.configured || !status.enabled || !status.connected || status.lineWarning) return;
+  if (!status.configured || !status.enabled || !status.connected || !status.pollingHere || status.lineWarning) return;
   return status.lineWarning === undefined
     ? "This version of Deck can’t check for other copies."
     : "Older copies of Deck can reply without triggering a warning.";

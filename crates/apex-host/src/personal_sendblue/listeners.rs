@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Weak};
 
 const DUPLICATE: &str = "Another copy of Apex Deck on this computer is set to answer this line. Turn off texting in one copy to avoid duplicate replies.";
-const UNAVAILABLE: &str = "Couldn't check whether another copy of Apex Deck is using this line.";
+const UNAVAILABLE: &str = "Couldn't check whether another copy of Apex Deck is using this line. Keep texting on in only one copy.";
 
 #[derive(Default)]
 pub(super) struct Listeners {
@@ -82,6 +82,15 @@ impl Marker {
     }
 
     fn acquire(root: &Path, line: &str) -> io::Result<Self> {
+        let (mut marker, published) = Self::stage(root, line)?;
+        // Publish only after locking. Otherwise a concurrent status probe can
+        // take a shared lock between create_new and try_lock, blocking startup.
+        fs::rename(&marker.path, &published)?;
+        marker.path = published;
+        Ok(marker)
+    }
+
+    fn stage(root: &Path, line: &str) -> io::Result<(Self, PathBuf)> {
         let mut dir = fs::DirBuilder::new();
         dir.recursive(true);
         #[cfg(unix)]
@@ -92,11 +101,12 @@ impl Marker {
         SystemRandom::new()
             .fill(&mut id)
             .map_err(|_| io::Error::other("No listener ID"))?;
-        let path = root.join(format!("{}{:032x}", prefix(line), u128::from_le_bytes(id)));
+        let id = format!("{:032x}", u128::from_le_bytes(id));
+        let path = root.join(&id);
         let file = File::create_new(&path)?;
         let marker = Self { path, lock: file };
         marker.lock.try_lock()?;
-        Ok(marker)
+        Ok((marker, root.join(format!("{}{id}", prefix(line)))))
     }
 }
 
@@ -197,6 +207,20 @@ impl crate::Host {
 mod tests {
     use super::*;
     const LINE: &str = "+15551234567";
+
+    #[test]
+    fn a_probe_only_sees_markers_published_after_locking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("listeners");
+        let (pending, _) = Marker::stage(&dir, LINE).unwrap();
+        assert!(!another(&dir, LINE, None).unwrap());
+        let active = Marker::acquire(&dir, LINE).unwrap();
+        assert!(another(&dir, LINE, None).unwrap());
+        drop(active);
+        assert!(!another(&dir, LINE, None).unwrap());
+        drop(pending);
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+    }
 
     #[test]
     fn live_copies_see_each_other_but_never_themselves_or_other_lines() {

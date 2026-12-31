@@ -30,7 +30,7 @@ test('texting is only shown as on when the service says it is connected and heal
 
 test('Connections explains the limits when an older and an updated host share a line', () => {
   // Older hosts never register and omit lineWarning. The newer host sees no peer lock.
-  const stable = { configured: true, connected: true, enabled: true, sendblueNumber: '+15551234567' };
+  const stable = { configured: true, connected: true, enabled: true, pollingHere: true, sendblueNumber: '+15551234567' };
   const dev = { ...stable, lineWarning: null };
   let status = dev;
   const { Connections } = load('Connections.tsx', 'Connections', {
@@ -44,6 +44,8 @@ test('Connections explains the limits when an older and an updated host share a 
   assert.equal(row().value.props.state, 'on');
   status = stable;
   assert.match(row().note, /can’t check for other copies/);
+  status = { ...dev, pollingHere: false };
+  assert.equal(row().note, undefined);
   status = { ...dev, lineWarning: 'Another copy is listening.' };
   assert.equal(row().note, undefined);
   assert.equal(row().value.props.state, 'problem');
@@ -76,7 +78,7 @@ test('Connections follows texting enabled elsewhere even when initially unconfig
 });
 
 test('iMessage warns about duplicate replies without hiding delivery issues or switching texting off', () => {
-  const status = { configured: true, enabled: true, connected: true, notices: 'off', undelivered: 0,
+  const status = { configured: true, enabled: true, connected: true, pollingHere: true, notices: 'off', undelivered: 0,
     lineWarning: 'Another copy is listening.', deliveryFailure: 'Delivery failed.' };
   const { IMessage } = load('IMessage.tsx', 'IMessage', {
     useState: initial => [initial === null ? status : initial, () => {}], useRef: current => ({ current }), useEffect() {},
