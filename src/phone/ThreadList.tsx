@@ -22,7 +22,7 @@ export interface ThreadListProps {
   draft: { id: string; workspaceId: string; text: string } | null;
   waiting: Record<string, string[]>;
   busy: Record<string, readonly string[]>;
-  nameOf(botId: string, hostId: string): string;
+  nameOf(botId: string, hostId: string, roomId: string): string;
   /** False until the saved threads have been read, so "No threads yet" doesn't flash. */
   loaded: boolean;
   /** Whether a thread's pull request shows under its title, from Settings on this phone. */
@@ -109,7 +109,7 @@ export function ThreadList({ sections, workspaces, links, folded, draft, waiting
     return threadState({
       down: machineNote(hostId === null ? null : linkOf(hostId)).down,
       waiting: at !== null && (waiting[at]?.length ?? 0) > 0,
-      working: hostId === null || at === null ? [] : (busy[at] ?? []).map((id) => nameOf(id, hostId)),
+      working: hostId === null || at === null ? [] : (busy[at] ?? []).map((id) => nameOf(id, hostId, pane.id)),
       unread: Boolean(pane.unread),
     });
   };

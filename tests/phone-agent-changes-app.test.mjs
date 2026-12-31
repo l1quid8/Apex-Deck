@@ -37,6 +37,22 @@ const commands = (host) => {
   };
 };
 
+test('phone: restored and live departures use the last thread name without reviving former members', { timeout: 90000 }, async () => {
+  const old = 'claude-copy2-123abc';
+  const missing = 'agent-aaa-copy2-456def';
+  const transcript = [old, missing, claude.id].map((id, seq) => ({ seq, speaker: { kind: 'bot', id }, text: 'Reply ' + seq }));
+  const room = { ...machine.rooms.room, transcript, formerParticipants: [{ id: old, display_name: 'Nova', mention: 'nova' }] };
+  await withPhoneApp('phone-former-names', { ...machine, rooms: { room } }, commands, String.raw`
+    await open('My thread');
+    const labels = '[...document.querySelectorAll(".ph-said .ph-by-name")].map(el=>el.textContent)';
+    await until(labels+'.length===3','three replies');
+    assert.deepEqual(await run(labels),['Nova','Former agent','Claude']);
+    await run('window.host.setAgent({display_name:"Atlas"});window.host.emit("room-event",{room:"room",event:{type:"participants_changed",participants:[]}});0');
+    await until('!document.querySelector(".ph-crew-pill")','no live agents');
+    assert.deepEqual(await run(labels),['Nova','Former agent','Atlas']);
+  `);
+});
+
 test('phone: an agent change keeps to what the person saw, wherever the thread now works', { timeout: 150000 }, async () => {
   await withPhoneApp('phone-agent-changes', machine, commands, String.raw`
     const agent=()=>run('window.host.rooms.room.participants[0]');

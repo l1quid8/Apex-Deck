@@ -58,6 +58,7 @@ pub struct RoomText {
     pub project_cwd: Option<String>,
     pub chat: bool,
     pub names: HashMap<String, String>,
+    pub former_names: HashMap<String, String>,
     pub lines: Vec<Line>,
     bytes: usize,
 }
@@ -89,6 +90,8 @@ struct FileSnapshot {
     kind: apex_core::RoomKind,
     #[serde(default)]
     participants: Vec<FileParticipant>,
+    #[serde(default, rename = "formerParticipants")]
+    former_participants: Vec<FileParticipant>,
     #[serde(default)]
     transcript: Vec<apex_core::Message>,
 }
@@ -128,6 +131,7 @@ fn parse(bytes: &[u8]) -> Option<RoomText> {
         cwd: room.cwd,
         chat: room.snapshot.kind.is_chat(),
         names: room.snapshot.participants.into_iter().map(|p| (p.id, p.display_name)).collect(),
+        former_names: room.snapshot.former_participants.into_iter().map(|p| (p.id, p.display_name)).collect(),
         lines,
         bytes: size,
     })

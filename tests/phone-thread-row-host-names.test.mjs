@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
+import { findRoom } from "../src/chatCatalog.ts";
+import { speakerLabel } from "../src/copyNames.ts";
 import { machineThreadKey } from "../src/phone/chatRoutes.ts";
 import { machineNote, threadState } from "../src/phone/threadListRules.ts";
 import { workspaceHost } from "../src/hostSession.ts";
@@ -15,8 +17,13 @@ const to = list.indexOf("\n  // Inside its project", from);
 assert.ok(from >= 0 && to > from);
 const row = stripTypeScriptTypes(list.slice(from, to));
 const panel = app.slice(app.indexOf("<ThreadList"), app.indexOf("loaded={session !== null}", app.indexOf("<ThreadList")));
-const callback = panel.match(/nameOf=\{([^\n]+)\}/)?.[1];
-assert.ok(callback);
+assert.match(panel, /nameOf=\{workingName\}/);
+const callback = app.match(/  const workingName = [\s\S]*?\n  \};/)?.[0];
+assert.ok(callback, "PhoneApp's workingName callback");
+const makeWorkingName = new Function(
+  "rostersRef", "queueKey", "findRoom", "catalogRef", "rosterFor", "speakerLabel", "openHostId",
+  stripTypeScriptTypes(callback) + "\nreturn workingName;"
+);
 
 function fixture(openHostId) {
   const workspaces = [{ id: "proj-a", hostId: "a" }, { id: "proj-b", hostId: "b" }];
@@ -29,12 +36,14 @@ function fixture(openHostId) {
   const rosterFor = (id) => { calls.push(id); return profiles[id]; };
   const working = { [machineThreadKey("a","same-room")]: ["same"], [machineThreadKey("b","same-room")]: ["same"], [machineThreadKey("b","unknown")]: ["only-a"] };
   const waits = { [machineThreadKey("a","wait")]: ["question"] };
-  const nameOf = new Function("rosterFor", "openHostId", "return (" + callback + ");")(rosterFor, openHostId);
+  const rosters = new Map();
+  const catalog = { hosts: {} };
+  const nameOf = makeWorkingName({ current: rosters }, machineThreadKey, findRoom, { current: catalog }, rosterFor, speakerLabel, openHostId);
   const stateOf = new Function("workspaceOf", "workspaceHost", "machineThreadKey", "machineNote", "linkOf", "waiting", "busy", "nameOf", "threadState", row + "\nreturn stateOf;")(
     pane => workspaces.find(w => w.id === pane.workspaceId), workspaceHost, machineThreadKey, machineNote,
     id => links.find(l => l.id === id) ?? null, waits, working, nameOf, threadState
   );
-  return { calls, stateOf };
+  return { calls, stateOf, rosters, catalog };
 }
 
 test("a namesake worker is labelled by the row's host, not the currently open host", () => {
@@ -46,9 +55,20 @@ test("a namesake worker is labelled by the row's host, not the currently open ho
   }
 });
 
-test("a missing worker on the row's host falls back to its own ID, never another roster", () => {
+test("the row prefers its thread nickname, then its catalog name, before host profiles", () => {
+  const { calls, stateOf, rosters, catalog } = fixture("a");
+  const pane = { id: "same-room", workspaceId: "proj-b" };
+  catalog.hosts.b = { rooms: [{ id: pane.id, bots: [{ id: "same", name: "Nova" }] }] };
+  rosters.set(machineThreadKey("a", pane.id), { participants: [{ id: "same", display_name: "Other host" }] });
+  assert.equal(stateOf(pane).words, "Nova is working");
+  rosters.set(machineThreadKey("b", pane.id), { participants: [{ id: "same", display_name: "Atlas" }] });
+  assert.equal(stateOf(pane).words, "Atlas is working");
+  assert.deepEqual(calls, []);
+});
+
+test("a missing worker on the row's host shows neither its ID nor another host's name", () => {
   const { calls, stateOf } = fixture("a");
-  assert.equal(stateOf({ id: "unknown", workspaceId: "proj-b" }).words, "only-a is working");
+  assert.equal(stateOf({ id: "unknown", workspaceId: "proj-b" }).words, "Agent is working");
   assert.deepEqual(calls, ["b"]);
 });
 

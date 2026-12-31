@@ -618,6 +618,16 @@ pub struct RoomSnapshot {
     pub sub_thread_seed: Option<crate::SubThreadSeed>,
 }
 
+impl From<&ParticipantConfig> for FormerParticipant {
+    fn from(config: &ParticipantConfig) -> Self {
+        Self {
+            id: config.id.clone(),
+            display_name: config.display_name.clone(),
+            mention: crate::mention::mention_for(config),
+        }
+    }
+}
+
 impl RoomSnapshot {
     /// The number the next message gets, also for a chat saved before they were counted.
     fn next_origin(&self) -> usize {
@@ -668,6 +678,13 @@ impl RoomSnapshot {
     /// Copy the first `upto` messages, retaining only context from that point.
     pub fn fork(&self, upto: usize) -> Self {
         let upto = upto.min(self.transcript.len());
+        // A live copy doesn't join the fork, but the replies it wrote do.
+        let mut former_participants = self.former_participants.clone();
+        for copy in self.participants.iter().filter(|p| self.agent_copies.contains_key(&p.id)) {
+            if self.transcript[..upto].iter().any(|m| matches!(&m.speaker, Speaker::Bot(by) if by == &copy.id)) {
+                former_participants.push(FormerParticipant::from(copy));
+            }
+        }
         Self {
             next_origin_seq: self.next_origin_seq,
             client_messages: HashMap::new(),
@@ -678,7 +695,7 @@ impl RoomSnapshot {
             kind: self.kind,
             // Copies belong to the source thread's turns, folders and branches.
             participants: self.participants.iter().filter(|p| !self.agent_copies.contains_key(&p.id)).cloned().collect(),
-            former_participants: self.former_participants.clone(),
+            former_participants,
             agent_copies: HashMap::new(),
             transcript: self.transcript[..upto].to_vec(),
             options: self.options,
@@ -992,6 +1009,11 @@ impl Room {
         &self.agent_copies
     }
 
+    /// Saved alongside live members even when only the roster is checkpointed.
+    pub fn former_participants(&self) -> &[FormerParticipant] {
+        &self.former_participants
+    }
+
     /// Find a participant in the room by id.
     pub fn participant(&self, id: &ParticipantId) -> Option<Arc<dyn Participant>> {
         self.roster.iter().find(|p| p.config().id == *id).cloned()
@@ -1026,15 +1048,13 @@ impl Room {
     /// Remove a participant. Its past messages stay in the transcript.
     pub fn remove_participant(&mut self, id: &ParticipantId) -> bool {
         let before = self.roster.len();
-        if !self.agent_copies.contains_key(id) {
+        // Unused copies (including rolled-back admissions) leave no history.
+        if !self.agent_copies.contains_key(id)
+            || self.transcript.iter().any(|m| matches!(&m.speaker, Speaker::Bot(by) if by == id))
+        {
             if let Some(config) = self.roster.iter().find(|p| &p.config().id == id).map(|p| p.config()) {
-                let entry = FormerParticipant {
-                    id: config.id.clone(),
-                    display_name: config.display_name.clone(),
-                    mention: crate::mention::mention_for(config),
-                };
                 self.former_participants.retain(|f| &f.id != id);
-                self.former_participants.push(entry);
+                self.former_participants.push(FormerParticipant::from(config));
             }
         }
         self.roster.retain(|p| &p.config().id != id);
@@ -2883,6 +2903,43 @@ mod approver_tests {
         assert_eq!(drained.dropped_skills, vec!["missing-skill"]);
         let (_, req) = room.request_for(&a).unwrap();
         assert!(req.notes.contains("Deck Skill: Security Review (security-review)"));
+    }
+
+    #[test]
+    fn removed_copy_keeps_its_last_name_only_if_it_spoke() {
+        use crate::testing::ScriptedParticipant;
+        let original = Arc::new(ScriptedParticipant::new("lead", &[]));
+        let mut room = Room::new(vec![original.clone()], RoomOptions::default());
+        let mut config = crate::agent_copies::plan_copy(&room, &original.config().id, None).unwrap();
+        let id = config.id.clone();
+        config.backend = crate::Backend::Scripted { lines: vec!["hello".into()] };
+        let copy = Arc::new(ScriptedParticipant::from_config(config.clone()));
+        assert!(room.add_agent_copy(copy.clone(), &original.config().id));
+        assert!(room.remove_participant(&id));
+        assert!(room.snapshot().former_participants.is_empty(), "unused admission");
+
+        assert!(room.add_agent_copy(copy, &original.config().id));
+        futures::executor::block_on(room.post_human("@lead-2 hi", &|_| {}));
+        config.display_name = "Nova".into();
+        assert!(room.replace_participant(Arc::new(ScriptedParticipant::from_config(config))));
+        let full = room.snapshot().fork(usize::MAX);
+        assert_eq!(full.former_participants[0].display_name, "Nova");
+        assert!(full.participants.iter().all(|p| p.id != id));
+        assert!(room.snapshot().fork(0).former_participants.is_empty());
+        assert!(room.remove_participant(&id));
+        assert!(room.remove_participant(&original.config().id));
+        let saved = serde_json::to_string(&room.snapshot()).unwrap();
+        let mut restored = Room::restore(vec![], serde_json::from_str(&saved).unwrap());
+        let snap = restored.snapshot();
+        assert_eq!(snap.former_participants.iter().find(|p| p.id == id).unwrap().display_name, "Nova");
+        assert!(snap.agent_copies.is_empty());
+        assert!(restored.configs().is_empty());
+        let new_agent = Arc::new(ScriptedParticipant::new("nova", &[]));
+        assert!(restored.add_participant(new_agent.clone()));
+        let (_, req) = restored.request_for(&new_agent.config().id).unwrap();
+        assert!(!req.system.contains("Nova (@nova)"), "a reused handle is live");
+        restored.clear();
+        assert!(restored.snapshot().former_participants.is_empty());
     }
 
     #[test]
