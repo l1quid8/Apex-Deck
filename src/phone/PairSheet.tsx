@@ -78,7 +78,8 @@ export function PairSheet({ plugin, link, os, label, customRelay, nameForEndpoin
 
   if (state.kind === "dialing") return (
     <>
-      <p className="ph-sheet-text">Reaching the machine…</p>
+      <PairingArt machine={machine} phase="dialing" caption="Connect" />
+      <p className="ph-sheet-text" role="status">Reaching the machine…</p>
       <button type="button" className="ph-plain ph-wide" onClick={() => onClose("cancelled")}>Cancel</button>
     </>
   );

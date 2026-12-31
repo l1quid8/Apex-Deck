@@ -235,6 +235,7 @@ test("camera, paste and links share one sheet, and a failure can be retried whil
     button(tree, "Scan QR code").props.onClick();
     tree = duringCamera.draw();
     assert.match(text(tree), /Reaching the machine/);
+    assert.equal(find(tree, node => node.type === "pairing-art")?.props.phase, "dialing");
     assert.deepEqual(plugin.calls, [LINK_A]);
     camera.emit(LINK_B);
     await flush();
@@ -283,6 +284,7 @@ test("camera, paste and links share one sheet, and a failure can be retried whil
     await flush();
     tree = retry.draw();
     assert.match(text(tree), /Pairing didn't finish: no route/);
+    assert.equal(find(tree, node => node.type === "pairing-art"), null);
     assert.equal(button(tree, "OK").type, "button", "the error is still on screen");
     const before = plugin.calls.length;
     failing.emit(LINK_A);
@@ -416,6 +418,7 @@ test("a custom self-hosted relay requires explicit confirmation in PairSheet bef
     const initial = host.draw(View);
     await flush();
     assert.equal(dialed.length, 0, "must not dial a custom relay before explicit confirmation");
+    assert.equal(find(initial, node => node.type === "pairing-art"), null);
     assert.match(text(initial), /custom relay/i);
     assert.match(text(initial), /relay\.selfhosted\.example:8443/);
     button(initial, "Use this relay").props.onClick();

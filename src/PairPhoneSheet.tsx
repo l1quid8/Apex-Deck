@@ -80,6 +80,7 @@ export function PairPhoneSheet({ backend, onClose, onPaired }: { backend: Backen
   const invite = state.kind === "waiting" || state.kind === "claimed" || state.kind === "approving" ? state.invite : null;
   const qr = useMemo(() => (invite ? qrSvgPath(invite.link) : null), [invite?.link]);
   const claim = state.kind === "claimed" || state.kind === "approving" ? state.claim : null;
+  const artPhase = state.kind === "approving" || state.kind === "paired" ? state.kind : "pair";
   const showCode = !claim && state.kind !== "paired" && state.kind !== "ended";
 
   const copy = async () => {
@@ -97,7 +98,7 @@ export function PairPhoneSheet({ backend, onClose, onPaired }: { backend: Backen
   return createPortal(
     <div className="confirm-backdrop">
       <div className="confirm pair-sheet" role="dialog" aria-modal="true" aria-labelledby="pair-title">
-        {(claim || state.kind === "paired") && <PairingArt machine={isWindows ? "pc" : "mac"} phase={state.kind === "paired" ? "paired" : "pair"} caption={claim ? "Device check" : "Connect"} />}
+        {(claim || state.kind === "paired") && <PairingArt machine={isWindows ? "pc" : "mac"} phase={artPhase} caption={claim ? "Device check" : "Connect"} />}
         {!claim && state.kind !== "paired" && <strong id="pair-title">Pair a phone</strong>}
 
         {turningOn && <p className="pair-note" role="status">Turning on phone connections…</p>}

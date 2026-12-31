@@ -57,6 +57,7 @@ test('DeviceMatch submits one typed choice per step and keeps matching separate 
           assert.deepEqual(await run(() => window.fixture.calls), [{ attemptId: 'attempt-1', step: 'choose', choice: '004321' }]);
           await run(() => { window.fixture.calls = []; window.fixture.attemptId = 'attempt-2'; window.fixture.challenges = ['123456', '123456', '012345']; window.fixture.mount(); });
           await wait(() => !!document.querySelector('.device-match [role=alert]'));
+          assert.equal(await run(() => document.querySelector('.pairing-art').getAnimations({subtree:true}).length), 0, 'invalid numbers show no activity');
           assert.deepEqual(await run(() => [...document.querySelectorAll('.device-match-number')].map(b => b.disabled)), [true, true, true]);
           await clickTwice('None of these');
           await wait(() => window.fixture.calls.length === 1);

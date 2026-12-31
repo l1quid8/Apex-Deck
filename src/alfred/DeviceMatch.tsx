@@ -57,7 +57,7 @@ function MatchStep(props: DeviceMatchProps) {
     : props.step === "waiting" || validCode(props.code);
 
   return <section className="device-match" aria-labelledby={title} aria-busy={locked}>
-    <PairingArt machine={props.machine} phase={confirmedNumber ? "confirm" : "number"} caption="Device check" />
+    <PairingArt machine={props.machine} phase={!valid ? "unavailable" : confirmedNumber ? "confirm" : "number"} caption="Device check" />
     {props.step === "choose" && <>
       <h2 id={title}>Match your {kind}</h2>
       {valid ? <p>Tap the number you see on {device}.</p>

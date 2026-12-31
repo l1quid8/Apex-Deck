@@ -3,7 +3,7 @@ import { useId, type CSSProperties } from "react";
 import "./pairing-art.css";
 
 export type PairingArtMachine = "mac" | "pc";
-export type PairingArtPhase = "number" | "confirm" | "pair" | "paired";
+export type PairingArtPhase = "number" | "confirm" | "unavailable" | "dialing" | "pair" | "approving" | "paired";
 
 const face = [1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 1, 0];
 
@@ -11,7 +11,7 @@ export function PairingArt({ machine, phase, caption }: { machine: PairingArtMac
   const id = `pairing-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const pc = machine === "pc";
   const complete = phase === "paired";
-  const matched = phase === "confirm";
+  const towardComputer = phase === "dialing" || phase === "pair" || phase === "confirm";
   const signal = complete ? "#64e3c0" : "#a997fa";
   return <div className="pairing-art" data-machine={machine} data-phase={phase}>
     <div className="pairing-art-brand">
@@ -42,8 +42,15 @@ export function PairingArt({ machine, phase, caption }: { machine: PairingArtMac
           {face.map((on, i) => <rect key={i} x={(i % 5) * 4.8} y={Math.floor(i / 5) * 4.8} width="3.95" height="3.95" rx=".4" opacity={on ? 1 : .11}/>) }
         </g>
         <path d="M221 91h14" stroke="#eae5ff" strokeWidth="1.35"/>
-        {Array.from({ length: 7 }, (_, i) => <circle key={i} className="pairing-art-signal" style={{ "--pairing-step": matched ? 6 - i : i } as CSSProperties} cx={144 + i * 9} cy="52" r={i === 3 ? 2.6 : 1.65} fill={i < 3 ? "#55d9b3" : signal}/>) }
-        {complete && <><circle cx="171" cy="52" r="12" fill="#69e3c3"/><path d="m165.5 52 4 4 7-8" stroke="#133e35" strokeWidth="2.25"/></>}
+        <g key={phase}>
+          {Array.from({ length: 7 }, (_, i) => <circle key={i} className="pairing-art-signal"
+            style={{ "--pairing-step": towardComputer ? 6 - i : i } as CSSProperties}
+            cx={144 + i * 9} cy="52" r={i === 3 ? 2.6 : 1.65} fill={i < 3 ? "#55d9b3" : signal}/>)}
+          {complete && <g className="pairing-art-check">
+            <circle cx="171" cy="52" r="12" fill="#69e3c3"/>
+            <path d="m165.5 52 4 4 7-8" stroke="#133e35" strokeWidth="2.25"/>
+          </g>}
+        </g>
       </g>
     </svg>
   </div>;
