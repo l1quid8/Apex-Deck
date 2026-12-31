@@ -603,3 +603,71 @@ async fn nothing_waiting_means_no_repair_request() {
     until("the stream opens and reads the line state", || wire.count("/api/v2/lines/state") >= 1).await;
     assert_eq!(wire.seen.lock().unwrap().iter().filter(|seen| seen.path.contains("is_outbound=true")).count(), 0);
 }
+
+#[tokio::test]
+async fn duplicate_warning_follows_active_local_lines_without_changing_texting() {
+    let wire = wire(vec![], json!([])).await;
+    let setup = setup(&wire.base).await;
+    let host = &setup.host;
+    let root = host.sendblue_listener_dir().unwrap();
+    let other = super::super::listeners::Listeners::default();
+    let sees_host = || other.warning(Some(&root), LINE).is_some();
+    let status = || host.personal_sendblue_status("a").unwrap();
+    assert!(status().line_warning.is_none());
+    assert!(!sees_host(), "viewing settings never advertises a listener");
+
+    host.personal_sendblue_stream_tick();
+    assert!(sees_host(), "the worker advertises without an open settings page");
+    other.sync(Some(&root), [LINE].into_iter());
+    let both = status();
+    assert!(both.enabled && both.connected);
+    assert!(both.line_warning.as_deref().unwrap().contains("duplicate replies"));
+    assert!(both.line_health_note.is_none());
+    assert!(sees_host());
+
+    for reason in ["pause", "local only", "remote", "archived"] {
+        host.change_assistant("a", |assistant| {
+            assistant.paused = reason == "pause";
+            assistant.privacy.local_only = reason == "local only";
+            assistant.host_id = if reason == "remote" { "away" } else { "h" }.into();
+            assistant.archived_at = (reason == "archived").then_some(1);
+            Ok(())
+        }).unwrap();
+        host.personal_sendblue_stream_tick();
+        assert!(!sees_host(), "{reason}");
+        assert!(status().line_warning.is_none(), "{reason}");
+    }
+    host.change_assistant("a", |assistant| { assistant.archived_at = None; Ok(()) }).unwrap();
+    host.personal_sendblue_stream_tick();
+    assert!(sees_host());
+    let mut cfg = Configure::load(&host.personal_get("a").unwrap());
+    cfg.enabled = false;
+    assert!(host.personal_sendblue_configure("a", cfg.clone()).await.unwrap().line_warning.is_none());
+    host.personal_sendblue_stream_tick();
+    assert!(!sees_host());
+    cfg.enabled = true;
+    assert!(host.personal_sendblue_configure("a", cfg.clone()).await.unwrap().line_warning.is_some());
+    host.personal_sendblue_stream_tick();
+    assert!(sees_host());
+
+    // A key provided by the environment is a valid fallback for a removed key.
+    if std::env::var_os(super::super::KEY_SECRET).is_none() {
+        apex_adapters::keys::remove(super::super::KEY_SECRET).unwrap();
+        host.personal_sendblue_stream_tick();
+        assert!(!sees_host());
+        assert!(status().line_warning.is_none());
+        apex_adapters::keys::save(super::super::KEY_SECRET, "secret").unwrap();
+        host.personal_sendblue_stream_tick();
+        assert!(sees_host());
+    }
+    cfg.sendblue_number = "+15550002222".into();
+    let changed = host.personal_sendblue_configure("a", cfg.clone()).await.unwrap();
+    assert!(changed.line_warning.is_none());
+    host.personal_sendblue_stream_tick();
+    assert!(!sees_host());
+    assert!(other.warning(Some(&root), &cfg.sendblue_number).is_some());
+    host.personal_sendblue_disconnect("a").await.unwrap();
+    host.personal_sendblue_stream_tick();
+    assert!(other.warning(Some(&root), &cfg.sendblue_number).is_none());
+    assert!(wire.seen.lock().unwrap().iter().all(|req| req.method != "POST"));
+}

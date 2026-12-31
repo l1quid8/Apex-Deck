@@ -31,7 +31,7 @@ export function useConnectors() {
 
 export function textingState(status: SendblueStatus): "on" | "off" | "problem" {
   if (!status.configured) return "off";
-  if (status.lastError || status.lineHealthNote || status.deliveryFailure || (status.enabled && !status.connected)) return "problem";
+  if (status.lineWarning || status.lastError || status.lineHealthNote || status.deliveryFailure || (status.enabled && !status.connected)) return "problem";
   return status.enabled ? "on" : "off";
 }
 
@@ -60,8 +60,19 @@ export default function Connections() {
   useEffect(() => {
     let live = true;
     if (offline || !sendblue.current) return;
-    sendblue.current().then((status) => { if (live) setTexting(status); }, () => { if (live) setTexting("failed"); });
-    return () => { live = false; };
+    // Another Deck copy can start or stop while this page stays open.
+    let timer: ReturnType<typeof setTimeout>;
+    const check = async () => {
+      if (!sendblue.current) return;
+      try {
+        const status = await sendblue.current();
+        if (live) setTexting(status);
+        if (!status.configured || !status.enabled) return;
+      } catch { if (live) setTexting("failed"); }
+      if (live) timer = setTimeout(check, 5000);
+    };
+    void check();
+    return () => { live = false; clearTimeout(timer); };
   }, [offline, asked]);
 
   const linked = (connected: boolean, problem?: boolean) => problem ? <Status state="problem">Needs attention</Status>

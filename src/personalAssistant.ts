@@ -289,6 +289,8 @@ export type SendblueStatus = {
   lineStatus?: string | null;
   /** Set when the line is anything but online. */
   lineHealthNote?: string | null;
+  /** Another local Deck copy may reply on this line, or the check was unavailable. */
+  lineWarning?: string | null;
   /** The newest delivery update for a reply: DELIVERED, READ, ERROR… */
   lastDeliveryStatus?: string | null;
   /** Why the newest failed reply didn't arrive. Stays until a later reply is delivered. */

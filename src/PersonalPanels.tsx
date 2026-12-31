@@ -704,6 +704,7 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
               {sendblueStatus.lastPollAt ? ` Last check ${Math.max(0, Math.round((now - sendblueStatus.lastPollAt) / 1000))}s ago.` : ''}
               {sendblueStatus.lastDeliveryStatus ? ` Last reply: ${deliveryLabel(sendblueStatus.lastDeliveryStatus)}.` : ''}
             </p>
+            {sendblueStatus.lineWarning && <p role="alert" className="personal-panels-alert">{sendblueStatus.lineWarning}</p>}
             {sendblueStatus.lineHealthNote && <p role="alert" className="personal-panels-alert">{sendblueStatus.lineHealthNote}</p>}
             {sendblueStatus.lastError && <p role="alert" className="personal-panels-alert">{sendblueStatus.lastError}</p>}
             {sendblueStatus.deliveryFailure && <p role="alert" className="personal-panels-alert">{sendblueStatus.deliveryFailure}</p>}

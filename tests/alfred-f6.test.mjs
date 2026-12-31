@@ -23,6 +23,47 @@ test('texting is only shown as on when the service says it is connected and heal
   assert.equal(textingState({ ...ok, configured: false }), 'off');
   assert.equal(textingState({ ...ok, connected: false }), 'problem');
   assert.equal(textingState({ ...ok, lastError: 'no' }), 'problem');
+  assert.equal(textingState({ ...ok, lineWarning: 'Another copy is listening.' }), 'problem');
+  assert.equal(textingState({ ...ok, lineWarning: null }), 'on');
+});
+
+test('Connections updates the warning while open and stops checking when closed', async () => {
+  let warning = null, timer;
+  const effects = [], updates = [];
+  const lane = { sendblue: async () => ({ configured: true, connected: true, enabled: true, lineWarning: warning }) };
+  const { Connections, textingState } = load('Connections.tsx', 'Connections, textingState', {
+    useState: value => [value, next => updates.push(next)], useRef: current => ({current}), useCallback: fn => fn,
+    useEffect: effect => effects.push(effect), useAlfred: () => ({ lane, record: {hostId:'home'}, machineName:'Studio' }),
+    setTimeout: fn => { timer = fn; return 1; }, clearTimeout: () => { timer = undefined; },
+    Group:'group', LinkRow:'link-row', Status:'status', GitBranch:'git', Globe:'globe', Laptop:'laptop', MessageSquare:'message', TITLE:{},
+  });
+  Connections();
+  const close = effects.at(-1)();
+  await Promise.resolve();
+  warning = 'Another copy is listening.';
+  await timer();
+  warning = null;
+  await timer();
+  assert.deepEqual(updates.map(textingState), ['on', 'problem', 'on']);
+  close();
+  assert.equal(timer, undefined);
+});
+
+test('iMessage warns about duplicate replies without hiding delivery issues or switching texting off', () => {
+  const status = { configured: true, enabled: true, connected: true, notices: 'off', undelivered: 0,
+    lineWarning: 'Another copy is listening.', deliveryFailure: 'Delivery failed.' };
+  const { IMessage } = load('IMessage.tsx', 'IMessage', {
+    useState: initial => [initial === null ? status : initial, () => {}], useRef: current => ({ current }), useEffect() {},
+    useAlfred: () => ({ lane: { sendblue() {}, configureSendblue() {}, saveKey() {} }, record: {}, name: 'Alfred', machineName: 'Studio' }),
+    Group:'group', Row:'row', Status:'status', Switch:'switch', Segments:'segments', Button:'button', Field:'field', Note:'note', Confirm:'confirm',
+  });
+  const render = () => nodes(IMessage());
+  const alerts = tree => tree.filter(n => n.props?.role === 'alert').map(n => n.props.children.props.note);
+  const tree = render();
+  assert.deepEqual(alerts(tree), [status.lineWarning, status.deliveryFailure]);
+  assert.equal(tree.find(n => n.type === 'switch').props.on, true);
+  status.lineWarning = null;
+  assert.deepEqual(alerts(render()), [status.deliveryFailure]);
 });
 
 test('the GitHub token is trimmed, saved, and cleared only when the save worked', async () => {

@@ -132,7 +132,7 @@ export default function IMessage() {
   const problems = [
     failed && !offline && "Couldn't check iMessage. This may be out of date.",
     !status.connected && "No Sendblue keys are saved.",
-    status.lineHealthNote, status.lastError, status.deliveryFailure,
+    status.lineWarning, status.lineHealthNote, status.lastError, status.deliveryFailure,
     status.undelivered === 1 ? "A reply may not have arrived. Sendblue didn't confirm it, so it isn't sent again." : status.undelivered > 1 && `${status.undelivered} replies may not have arrived. Sendblue didn't confirm them, so they aren't sent again.`,
   ].filter((text): text is string => !!text);
   const state = offline ? "off" : problems.length ? "problem" : status.enabled && !why ? "on" : "off";
